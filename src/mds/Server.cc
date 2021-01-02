@@ -3399,7 +3399,7 @@ void Server::handle_peer_auth_pin(const MDRequestRef& mdr)
     /* freeze authpin wrong inode */
     if (mdr->has_more() && mdr->more()->is_freeze_authpin &&
 	mdr->more()->rename_inode != auth_pin_freeze)
-      mdr->unfreeze_auth_pin(true);
+      mdr->unfreeze_auth_pin();
 
     /* handle_peer_rename_prep() call freeze_inode() to wait for all other operations
      * on the source inode to complete. This happens after all locks for the rename
@@ -10648,6 +10648,7 @@ void Server::_rename_apply(const MDRequestRef& mdr, CDentry *srcdn, CDentry *des
       // hack: fix auth bit
       in->state_set(CInode::STATE_AUTH);
 
+      ceph_assert(mdr->more()->is_ambiguous_auth);
       mdr->clear_ambiguous_auth();
     }
 
@@ -10800,16 +10801,10 @@ void Server::handle_peer_rename_prep(const MDRequestRef& mdr)
       //     (this could also be accomplished with the versionlock)
       int allowance = 3; // 1 for the mdr auth_pin, 1 for the link lock, 1 for the snap lock
       dout(10) << " freezing srci " << *srcdnl->get_inode() << " with allowance " << allowance << dendl;
-      bool frozen_inode = srcdnl->get_inode()->freeze_inode(allowance);
-
-      if (!frozen_inode) {
-        srcdnl->get_inode()->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
-        return;
+      if (!srcdnl->get_inode()->freeze_inode(allowance)) {
+	srcdnl->get_inode()->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
+	return;
       }
-
-      // unfreeze auth pin after freezing the inode to avoid queueing waiters
-      if (srcdnl->get_inode()->is_frozen_auth_pin())
-        mdr->unfreeze_auth_pin();
 
       /*
        * set ambiguous auth for srci
@@ -11073,16 +11068,20 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
       mdcache->migrator->finish_export_inode(in, mdr->peer_to_mds, peer_imported, finished);
       mds->queue_waiters(finished);   // this includes SINGLEAUTH waiters.
 
+      // singleauth
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
+
       // unfreeze
       ceph_assert(in->is_frozen_inode());
-      in->unfreeze_inode(finished);
+      ceph_assert(mdr->more()->is_freeze_authpin);
+      mdr->unfreeze_auth_pin(finished);
+    } else {
+      // singleauth
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
     }
 
-    // singleauth
-    if (mdr->more()->is_ambiguous_auth) {
-      mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-      mdr->more()->is_ambiguous_auth = false;
-    }
 
     if (straydn && mdr->more()->peer_update_journaled) {
       CInode *strayin = straydn->get_projected_linkage()->get_inode();
@@ -11123,13 +11122,10 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     } else {
       dout(10) << " rollback_bl empty, not rollback back rename (leader failed after getting extra witnesses?)" << dendl;
       // singleauth
-      if (mdr->more()->is_ambiguous_auth) {
-	if (srcdn->is_auth())
-	  mdr->more()->rename_inode->unfreeze_inode(finished);
-
-	mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-	mdr->more()->is_ambiguous_auth = false;
-      }
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
+      if (mdr->more()->is_freeze_authpin)
+	mdr->unfreeze_auth_pin(finished);
       mds->queue_waiters(finished);
       mdcache->request_finish(mdr);
     }
@@ -11570,13 +11566,10 @@ void Server::_rename_rollback_finish(MutationRef& mut, const MDRequestRef& mdr, 
 
   if (mdr) {
     MDSContext::vec finished;
-    if (mdr->more()->is_ambiguous_auth) {
-      if (srcdn->is_auth())
-	mdr->more()->rename_inode->unfreeze_inode(finished);
-
-      mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-      mdr->more()->is_ambiguous_auth = false;
-    }
+    if (mdr->more()->is_ambiguous_auth)
+      mdr->clear_ambiguous_auth(finished);
+    if (mdr->more()->is_freeze_authpin)
+      mdr->unfreeze_auth_pin(finished);
     mds->queue_waiters(finished);
     if (finish_mdr || mdr->aborted)
       mdcache->request_finish(mdr);
