@@ -301,6 +301,8 @@ void StrayManager::_journal_purged_strays(CDir *dir,
   // update dirfrag fragstat, rstat
   auto pf = dir->project_fnode(mut);
   pf->version = dir->pre_dirty();
+  dir->resync_accounted_fragstat();
+  dir->resync_accounted_rstat();
   le->metablob.add_dir_context(dir);
   auto& dl = le->metablob.add_dir(dir, true);
   for (const auto& s : strays) {
