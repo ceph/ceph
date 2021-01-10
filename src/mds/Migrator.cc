@@ -450,8 +450,15 @@ void Migrator::export_try_cancel(CDir *dir, bool notify_peer)
       ceph_assert(mdr);
       mdcache->request_kill(mdr);
     } else if (mut) {
-      mds->locker->drop_locks(mut.get());
-      mut->cleanup();
+      // the export request is kept while freezing if the subtree could
+      // be frozen at once, see handle_export_discover_ack()
+      MDRequestRef mdr = dynamic_cast<MDRequestImpl*>(mut.get());
+      if (mdr) {
+	mdcache->request_kill(mdr);
+      } else {
+	mds->locker->drop_locks(mut.get());
+	mut->cleanup();
+      }
     }
 
     mdcache->show_subtrees();
@@ -1384,15 +1391,24 @@ void Migrator::handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m
     if (m->is_success()) {
       // move to freezing the subtree
       it->second.set_state(EXPORT_FREEZING);
-      auto&& mdr = boost::static_pointer_cast<MDRequestImpl>(std::move(it->second.mut));
-      ceph_assert(!it->second.mut); // should have been moved out of
 
-      // release locks to avoid deadlock
-      ceph_assert(mdr);
-      // We should only call request_finish after we changed the state.
-      // Other requests may run as part of the finish here, so we want them
-      // to see this export in the updated state.
-      mdcache->request_finish(mdr);
+      // The freeze holds one auth pin and the export holds another.  If
+      // nothing else in the subtree is auth pinned, the subtree gets
+      // frozen as soon as the export drops its auth pin below, and no
+      // other request can be waiting for the locks the export holds.
+      // Keep them then, so export_frozen() does not have to take them
+      // again, which can fail and cancel the export.
+      if (dir->freeze_tree_state->auth_pins > 2) {
+	auto&& mdr = boost::static_pointer_cast<MDRequestImpl>(std::move(it->second.mut));
+	ceph_assert(!it->second.mut); // should have been moved out of
+
+	// release locks to avoid deadlock
+	ceph_assert(mdr);
+	// We should only call request_finish after we changed the state.
+	// Other requests may run as part of the finish here, so we want them
+	// to see this export in the updated state.
+	mdcache->request_finish(mdr);
+      }
 
       dir->auth_unpin(this);
       ceph_assert(g_conf()->mds_kill_export_at != 3);
@@ -1506,22 +1522,46 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
     mds->logger->tinc(l_mds_export_freeze_lat,
                       ceph_clock_now() - it->second.get_start_time(EXPORT_FREEZING));
 
-  it->second.mut = new MutationImpl();
+  if (!it->second.mut) {
+    it->second.mut = new MutationImpl();
 
-  // ok, try to grab all my locks.
-  CInode *diri = dir->get_inode();
-  if ((diri->is_auth() && diri->is_frozen()) ||
-      !export_try_grab_locks(dir, it->second.mut)) {
-    dout(7) << "export_dir couldn't acquire all needed locks, failing. "
-	    << *dir << dendl;
-    if (mds->logger)
-      mds->logger->inc(l_mds_export_trylock_fail);
-    export_try_cancel(dir);
-    return;
+    // ok, try to grab all my locks.
+    CInode *diri = dir->get_inode();
+    if ((diri->is_auth() && diri->is_frozen()) ||
+	!export_try_grab_locks(dir, it->second.mut)) {
+      dout(7) << "export_dir couldn't acquire all needed locks, failing. "
+	      << *dir << dendl;
+      if (mds->logger)
+	mds->logger->inc(l_mds_export_trylock_fail);
+      export_try_cancel(dir);
+      return;
+    }
+
+    if (diri->is_auth())
+      it->second.mut->auth_pin(diri);
+  } else {
+    // The export request kept its locks while the subtree was frozen.
+    // Switch to the locks an export normally holds while it runs, if they
+    // can be taken now, so that the request's scatter-gather wrlocks
+    // (remote ones if the directory inode is not auth) and the ancestors'
+    // layout rdlocks are not held for the whole export.  Otherwise keep
+    // the request's locks rather than failing the export.
+    MutationRef mut(new MutationImpl());
+    CInode *diri = dir->get_inode();
+    if (!(diri->is_auth() && diri->is_frozen()) &&
+	export_try_grab_locks(dir, mut)) {
+      if (diri->is_auth())
+	mut->auth_pin(diri);
+      auto mdr = boost::static_pointer_cast<MDRequestImpl>(std::move(it->second.mut));
+      it->second.mut = std::move(mut);
+      mdcache->request_finish(mdr);
+      dout(7) << "switched to the export locks" << dendl;
+    } else {
+      mds->locker->drop_locks(mut.get());
+      mut->cleanup();
+      dout(7) << "keeping the locks of the export request" << dendl;
+    }
   }
-
-  if (diri->is_auth())
-    it->second.mut->auth_pin(diri);
 
   mdcache->show_subtrees();
 
@@ -2401,8 +2441,13 @@ void Migrator::export_finish(CDir *dir)
 
   // drop locks, unpin path
   if (mut) {
-    mds->locker->drop_locks(mut.get());
-    mut->cleanup();
+    MDRequestRef mdr = dynamic_cast<MDRequestImpl*>(mut.get());
+    if (mdr) {
+      mdcache->request_finish(mdr);
+    } else {
+      mds->locker->drop_locks(mut.get());
+      mut->cleanup();
+    }
   }
 
   if (parent)
