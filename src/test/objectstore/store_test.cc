@@ -4316,9 +4316,9 @@ TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
     {
       auto bluestore = new BlueStore(g_ceph_context, data_dir);
       KeyValueDB* db_ptr;
-      int r = bluestore->open_db_environment(&db_ptr, false, false);
+      int r = bluestore->open_db();
       ASSERT_EQ(r, 0);
-
+      db_ptr = bluestore->get_db();
       {
 	// to be inline with BlueStore.cc
 	const std::string PREFIX_SHARED_BLOB = "X";
@@ -4343,7 +4343,7 @@ TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
 	ASSERT_EQ(r, 0);
       }
 
-      bluestore->close_db_environment();
+      bluestore->close_db();
       delete bluestore;
     }
 
@@ -12313,7 +12313,6 @@ TEST_P(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
 
 TEST_P(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
 {
-  //Note: cold_open() logic is now served by open_db(true == readonly)
   g_ceph_context->_conf._clear_safe_to_start_threads();
   GTEST_FLAG_SET(death_test_style, "threadsafe");   // mount() leaves threads running
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
