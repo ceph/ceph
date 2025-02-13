@@ -236,7 +236,9 @@ class CloneProgressReporter:
                                  f'Printing the exception: {e}')
                         continue
                     except VolumeException as e:
-                        if e.errno != -errno.EINVAL:
+                        # v3 raises ENOENT for a snap that is already
+                        # removed.
+                        if e.errno not in (-errno.EINVAL, -errno.ENOENT):
                             raise
                         log.info('Exception VolumeException was raised. Apparently '
                                  'an entry from the metadata file of clone source '

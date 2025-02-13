@@ -4,6 +4,7 @@ import logging
 import mgr_util
 import inspect
 import functools
+from os.path import join, dirname
 from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -14,20 +15,23 @@ from ceph.fs.enctag import CephFSVolumeEncryptionTag, EncryptionTagException
 
 from mgr_util import CephfsClient
 
-from .fs_util import listdir, has_subdir
+from .fs_util import listdir, has_subdir, path_exists
 from .stats_util import get_stats
 
 from .operations.group import open_group, create_group, remove_group, \
-    open_group_unique, set_group_attrs
+    open_group_unique, set_group_attrs, open_group_in_vol
 from .operations.volume import create_volume, delete_volume, rename_volume, \
     list_volumes, open_volume, get_pool_names, get_pool_ids, \
     get_pending_subvol_deletions_count, get_all_pending_clones_count, get_mds_map
 from .operations.subvolume import open_subvol, create_subvol, remove_subvol, \
     create_clone, open_subvol_in_group, open_subvol_in_vol
+from .operations.versions import loaded_subvolumes
+from .operations.versions.subvolume_attrs import SubvolumeStates
+from .operations.versions.subvolume_base import SubvolumeBase
 
 from .vol_spec import VolSpec
 from .exception import VolumeException, ClusterError, ClusterTimeout, \
-    EvictionError
+    EvictionError, MetadataMgrException, is_quarantined_error
 from .async_cloner import Cloner
 from .purge_queue import ThreadPoolPurgeQueueMixin
 from .operations.template import SubvolumeOpType
@@ -254,43 +258,71 @@ class VolumeClient(CephfsClient["Module"]):
 
     ### subvolume operations
 
-    def _create_subvolume(self, fs_handle, volname, group, subvolname, **kwargs):
-        size       = kwargs['size']
-        pool       = kwargs['pool_layout']
-        uid        = kwargs['uid']
-        gid        = kwargs['gid']
-        mode       = kwargs['mode']
-        isolate_nspace = kwargs['namespace_isolated']
-        earmark    = kwargs['earmark']
-        normalization = kwargs['normalization']
-        casesensitive = kwargs['casesensitive']
-        enctag = kwargs['enctag']
-
-        # inherit namespace isolation from group if not explicitly specified.
-        # Every group directory has an explicit pool layout, so reading its
-        # pool_namespace succeeds with an empty value when the group is not
-        # namespace isolated. The default group directory does not exist
-        # until its first subvolume is created.
-        if not isolate_nspace:
-            try:
-                group_nspace = fs_handle.getxattr(group.path,
-                                                  'ceph.dir.layout.pool_namespace')
-                isolate_nspace = bool(group_nspace)
-            except (cephfs.NoData, cephfs.ObjectNotFound):
-                pass
-            except cephfs.Error as e:
-                raise VolumeException(-e.args[0], e.args[1])
-
-        oct_mode = octal_str_to_decimal_int(mode)
-
+    def _create_subvol_incar(self, subvol, attrs, volname):
         try:
-            create_subvol(
-                self.mgr, fs_handle, self.volspec, group, subvolname, size, isolate_nspace, pool, oct_mode, uid, gid, earmark, normalization, casesensitive, enctag)
+            subvol.create(attrs)
+        except VolumeException as e:
+            # kick the purge threads for async removal -- note that this
+            # assumes that the subvolume is moved to trashcan for cleanup on
+            # error.
+            self.purge_queue.queue_job(volname)
+            raise e
+
+    def _create_new_subvol(self, fs, group, subvolname, attrs, volname):
+        try:
+            create_subvol(self.mgr, fs, self.volspec, group, subvolname, attrs)
         except VolumeException as ve:
             # kick the purge threads for async removal -- note that this
             # assumes that the subvolume is moved to trashcan for cleanup on error.
             self.purge_queue.queue_job(volname)
             raise ve
+
+    def _recreate_retained_pre_v3_subvol(self, fs, group, subvolname, attrs,
+                                         volname):
+        '''
+        Recreate a retained v2 subvol the pre-v3 way. Retained v2 subvol is
+        opened as v2 subvol when its auto-upgrade has been deferred (e.g. MDS
+        hasn't been upgraded yet) and v2 subvol can't be opened for CREATE
+        while retained.
+
+        Return False if subvol is not a retained pre-v3 subvol.
+        '''
+        subvol = loaded_subvolumes.get_subvolume_object(self.mgr, fs,
+                                                        self.volspec, group,
+                                                        subvolname)
+        if (subvol.VERSION == 3 or
+            subvol.state != SubvolumeStates.STATE_RETAINED):
+            return False
+
+        try:
+            subvol.create(attrs['quota'], bool(attrs['pool_namespace']),
+                          attrs['data_pool'], attrs['mode'], attrs['uid'],
+                          attrs['gid'], attrs['earmark'],
+                          attrs['normalization'], attrs['casesensitive'],
+                          attrs['enctag'])
+        except VolumeException as ve:
+            # kick the purge threads for async removal -- note that this
+            # assumes that the subvolume is moved to trashcan for cleanup on
+            # error.
+            self.purge_queue.queue_job(volname)
+            raise ve
+        return True
+
+    def _set_group_namespace_on_subvol(self, fs, group, attrs):
+        # inherit namespace isolation from group if not explicitly specified.
+        # Every group directory has an explicit pool layout, so reading its
+        # pool_namespace succeeds with an empty value when the group is not
+        # namespace isolated. The default group directory does not exist
+        # until its first subvolume is created.
+        if not attrs['pool_namespace']:
+            try:
+                group_nspace = fs.getxattr(group.path,
+                                           'ceph.dir.layout.pool_namespace')
+                attrs['pool_namespace'] = True if group_nspace else None
+            except (cephfs.NoData, cephfs.ObjectNotFound):
+                pass
+            except cephfs.Error as e:
+                raise VolumeException(-e.args[0], e.args[1])
 
     def create_subvolume(self, **kwargs):
         kwargs = _normalize_volume_create_options(kwargs)
@@ -309,30 +341,47 @@ class VolumeClient(CephfsClient["Module"]):
         casesensitive = kwargs['casesensitive']
         enctag    = kwargs['enctag']
 
+        op = SubvolumeOpType.CREATE
+        mode = octal_str_to_decimal_int(mode)
+        attrs = {'mode': mode, 'uid': uid, 'gid': gid, 'data_pool': pool,
+                 'quota': size, 'earmark': earmark, 'enctag': enctag,
+                 'pool_namespace': isolate_nspace if isolate_nspace else None,
+                 'normalization': normalization, 'casesensitive': casesensitive}
+
         try:
-            with open_volume(self, volname) as fs_handle:
-                with open_group(fs_handle, self.volspec, groupname) as group:
-                    try:
-                        with open_subvol(self.mgr, fs_handle, self.volspec, group, subvolname, SubvolumeOpType.CREATE) as subvolume:
-                            # idempotent creation -- valid. Attributes set is supported.
-                            attrs = {
-                                'uid': uid if uid else subvolume.uid,
-                                'gid': gid if gid else subvolume.gid,
-                                'mode': octal_str_to_decimal_int(mode),
-                                'data_pool': pool,
-                                'pool_namespace': subvolume.namespace if isolate_nspace else None,
-                                'quota': size,
-                                'earmark': earmark,
-                                'normalization': normalization,
-                                'casesensitive': casesensitive,
-                                'enctag': enctag,
-                            }
-                            subvolume.set_attrs(subvolume.path, attrs)
-                    except VolumeException as ve:
-                        if ve.errno == -errno.ENOENT:
-                            self._create_subvolume(fs_handle, volname, group, subvolname, **kwargs)
+            with open_group_in_vol(self, volname, groupname) as (fs, group):
+                self._set_group_namespace_on_subvol(fs, group, attrs)
+
+                subvol_base_path = join(self.volspec.VOL_BASE_PATH, group.name,
+                                        subvolname)
+                if not path_exists(fs, subvol_base_path):
+                    self._create_new_subvol(fs, group, subvolname, attrs, volname)
+                    return ret
+
+                try:
+                    with open_subvol_in_group(self.mgr, fs, self.volspec,
+                                              groupname, subvolname, op) \
+                                              as subvol:
+                        attrs['uid'] = uid if uid else subvol.uid
+                        attrs['gid'] = gid if gid else subvol.gid
+                        if attrs['pool_namespace']:
+                            attrs['pool_namespace'] = subvol.namespace
                         else:
-                            raise
+                            attrs['pool_namespace'] = None
+
+                        if (subvol.state == SubvolumeStates.STATE_RETAINED and
+                            subvol.VERSION == 3):
+                            self._create_subvol_incar(subvol, attrs, volname)
+                        else:
+                            # idempotent creation on active subvolume
+                            subvol.set_attrs(subvol.path, attrs)
+                except VolumeException as ve:
+                    # v2 subvol can't be opened for CREATE while retained,
+                    # which happens when its auto-upgrade has been deferred.
+                    if not (ve.errno == -errno.ENOENT and
+                            self._recreate_retained_pre_v3_subvol(
+                                fs, group, subvolname, attrs, volname)):
+                        raise
         except VolumeException as ve:
             # volume/group does not exist or subvolume creation failed
             ret = self.volume_exception_to_retval(ve)
@@ -864,9 +913,9 @@ class VolumeClient(CephfsClient["Module"]):
         Quarantine blocks normal client access while allowing recovery clients
         with 'rwq' capabilities to access the data.
 
-        The subvolume root path is constructed directly from the volume spec
-        without opening the subvolume via CephFS, because the mgr's CephFS
-        client does not have quarantine access and would be blocked.
+        The subvolume root path is figured out without opening the subvolume
+        via CephFS, because the mgr's CephFS client does not have quarantine
+        access and would be blocked. See _get_quarantine_path().
         """
         ret        = 0, "", ""
         volname    = kwargs['vol_name']
@@ -875,11 +924,7 @@ class VolumeClient(CephfsClient["Module"]):
         cmd_prefix = "quarantine enable" if kwargs['enable'] else "quarantine disable"
 
         try:
-            group_name = groupname if groupname else "_nogroup"
-            path = "{base_dir}/{group}/{subvol}".format(
-                base_dir=self.volspec.base_dir,
-                group=group_name,
-                subvol=subvolname)
+            path = self._get_quarantine_path(volname, groupname, subvolname)
             log.info("Sending %s for subvolume root path %s", cmd_prefix, path)
 
             mds_map = get_mds_map(self.mgr, volname)
@@ -895,6 +940,43 @@ class VolumeClient(CephfsClient["Module"]):
         except VolumeException as ve:
             ret = self.volume_exception_to_retval(ve)
         return ret
+
+    def _get_quarantine_path(self, volname, groupname, subvolname):
+        '''
+        Return path of the dir marked as subvolume, MDS accepts quarantine
+        commands only for it. It is the incar dir ("roots/<uuid>") for a v3
+        subvolume and the base dir for a pre-v3 subvolume.
+
+        Subvolume is not opened since that would also access the dir being
+        (un)quarantined. Only the meta file is read. v3 subvolume's meta file
+        lies outside its incar dir and stays accessible during quarantine,
+        pre-v3 subvolume's lies inside its base dir. So, quarantine blocking
+        the access implies that it is a pre-v3 subvolume.
+        '''
+        group_name = groupname if groupname else "_nogroup"
+        base_path = "{base_dir}/{group}/{subvol}".format(
+            base_dir=self.volspec.base_dir,
+            group=group_name,
+            subvol=subvolname)
+
+        with open_volume(self, volname) as fs_handle:
+            with open_group(fs_handle, self.volspec, groupname) as group:
+                subvol = SubvolumeBase(self.mgr, fs_handle, self.volspec,
+                                       group, subvolname)
+                try:
+                    disc_version = subvol.discover_version()
+                    if disc_version != 3:
+                        return base_path
+                    mnt_path = subvol.md.get_global_option('path')
+                except cephfs.PermissionError:
+                    return base_path
+                except (VolumeException, MetadataMgrException) as e:
+                    if is_quarantined_error(e):
+                        return base_path
+                    raise
+
+        # mnt dir or ".retained" dir, its parent dir is the incar dir.
+        return dirname(mnt_path)
 
     def _send_quarantine_command(self, mds_map, cmd_prefix, path):
         """
