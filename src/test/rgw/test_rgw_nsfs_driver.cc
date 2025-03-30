@@ -774,7 +774,9 @@ public:
 
     quota_handler = RGWQuotaHandler::generate_handler(this, false);
     bucket_cache.reset(new nsfs::BucketCache(
-        this, fs_reference_path(), cache_base, 100, 3, 3, 3,
+        this, fs_reference_path(), cache_base,
+        g_conf().get_val<std::string>("rgw_standalone_notification_option"),
+        100, 3, 3, 3,
         g_conf().get_val<bool>("rgw_nsfs_inotify")));
     /* as initialize() does */
     bucket_cache->set_revalidation(get_listing_revalidation());
