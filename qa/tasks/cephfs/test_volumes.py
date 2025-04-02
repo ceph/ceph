@@ -2,7 +2,6 @@ import os
 import json
 import time
 import errno
-import random
 import logging
 import collections
 import uuid
@@ -13,6 +12,10 @@ from io import StringIO
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.fuse_mount import FuseMount
+from tasks.cephfs.helpers.misc import (gen_name, gen_vol_name, gen_subvol_name,
+                                      gen_subvol_grp_name, gen_subvol_snap_name,
+                                      gen_subvol_clone_name)
+
 from teuthology.contextutil import safe_while
 from teuthology.exceptions import CommandFailedError, MaxWhileTries
 
@@ -215,24 +218,23 @@ class TestVolumesHelper(CephFSTestCase):
         self._verify_clone_root(path1, path2, clone, clone_group, clone_pool)
         self._verify_clone_attrs(path1, path2)
 
-    def _gen_name(self, name, n):
-        names = [f'{name}{random.randrange(0, 9999)}{i}' for i in range(n)]
-        return names[0] if n == 1 else names
+    def _gen_name(self, name, n=1):
+        return gen_name(name, n)
 
     def _gen_vol_name(self, n=1):
-        return self._gen_name('vol', n)
+        return gen_vol_name(n)
 
     def _gen_subvol_name(self, n=1):
-        return self._gen_name('subvol', n)
+        return gen_subvol_name(n)
 
     def _gen_subvol_grp_name(self, n=1):
-        return self._gen_name('subvol_grp', n)
+        return gen_subvol_grp_name(n)
 
     def _gen_subvol_snap_name(self, n=1):
-        return self._gen_name('subvol_snap', n)
+        return gen_subvol_snap_name(n)
 
     def _gen_subvol_clone_name(self, n=1):
-        return self._gen_name('subvol_clone', n)
+        return gen_subvol_clone_name(n)
 
     def _enable_multi_fs(self):
         self._fs_cmd("flag", "set", "enable_multiple", "true", "--yes-i-really-mean-it")
@@ -2815,6 +2817,36 @@ class TestSubvolumes(TestVolumesHelper):
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
 
         # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_create_idempotence_failure_keeps_data(self):
+        """
+        Test that a failed idempotent create of an existing subvolume leaves
+        the subvolume and its data in place.
+        """
+        subvolume = self._gen_subvol_name()
+        num_files = 4
+        # mode 777 since IO below isn't done as root.
+        self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                     "--mode=777", "--normalization", "nfd")
+        subvol_path = self._get_subvolume_path(self.volname, subvolume)
+        self._do_subvolume_io(subvolume, number_of_files=num_files)
+
+        # charmap can't be set on a non-empty dir, so this must fail
+        try:
+            self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                         "--normalization", "nfd")
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.ENOTEMPTY)
+        else:
+            self.fail('expected idempotent create of non-empty subvol with '
+                      '"--normalization" to fail')
+
+        self.assertEqual(self._get_subvolume_path(self.volname, subvolume),
+                         subvol_path)
+        self.assertEqual(len(self.mount_a.ls(subvol_path)), num_files)
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
         self._wait_for_trash_empty()
 
     def test_subvolume_create_idempotence_resize(self):
