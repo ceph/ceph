@@ -128,6 +128,9 @@ def is_inherited_snap(snapname):
 def listsnaps(fs, volspec, snapdirpath, filter_inherited_snaps=True):
     """
     Get the snap names from a given snap directory path
+
+    :returns: list of snap names
+    :rtype: list of utf8 encoded bytes
     """
     if os.path.basename(snapdirpath) != volspec.SNAP_BASE_DIR.encode('utf-8'):
         raise VolumeException(-errno.EINVAL, "Not a snap directory: {0}".format(snapdirpath))
@@ -146,6 +149,26 @@ def listsnaps(fs, volspec, snapdirpath, filter_inherited_snaps=True):
     except cephfs.Error as e:
         raise VolumeException(-e.args[0], e.args[1])
     return snaps
+
+def has_snaps(fs, volspec, snapdirpath):
+    """
+    Return True if the given snap directory path has at least one snap,
+    inherited snaps are not counted.
+    """
+    if os.path.basename(snapdirpath) != volspec.SNAP_BASE_DIR.encode('utf-8'):
+        raise VolumeException(-errno.EINVAL,
+                              "Not a snap directory: {0}".format(snapdirpath))
+    try:
+        with fs.opendir(snapdirpath) as dir_handle:
+            d = fs.readdir(dir_handle)
+            while d:
+                if (d.d_name not in (b".", b"..")) and d.is_dir():
+                    if not is_inherited_snap(d.d_name.decode('utf-8')):
+                        return True
+                d = fs.readdir(dir_handle)
+    except cephfs.Error as e:
+        raise VolumeException(-e.args[0], e.args[1])
+    return False
 
 def list_one_entry_at_a_time(fs, dirpath):
     """
