@@ -2001,6 +2001,7 @@ class CephadmAgent(DaemonForm):
         # optional agent.json settings, overridden by pull_conf_settings()
         self.initial_startup_delay_max = 0
         self.jitter_seconds = 0
+        self.metadata_compresion_enabled = False
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         self.cached_ls_values: Dict[str, Dict[str, str]] = {}
@@ -2118,6 +2119,7 @@ class CephadmAgent(DaemonForm):
                 self.target_port = config['target_port']
                 self.loop_interval = int(config['refresh_period'])
                 self.starting_port = int(config['listener_port'])
+                self.metadata_compresion_enabled = bool(config.get('metadata_compresion_enabled', False))
                 self.initial_startup_delay_max = int(config.get('initial_startup_delay_max', 0))
                 self.jitter_seconds = int(config.get('jitter_seconds', 0))
                 self.host = config['host']
@@ -2126,6 +2128,7 @@ class CephadmAgent(DaemonForm):
                 if 'container_image' in config:
                     self.ctx.image = config['container_image'] or None
                 use_lsm = config['device_enhanced_scan']
+                logger.info(f'Agent configuration at startup: {config}')
         except Exception as e:
             self.shutdown()
             raise Error(f'Failed to get agent target ip and port from config: {e}')
@@ -2152,7 +2155,7 @@ class CephadmAgent(DaemonForm):
         # Introduce the randomness in the initialization (up to initial_startup_delay_max delay)
         if self.initial_startup_delay_max:
             delay = random.uniform(0, self.initial_startup_delay_max)
-            logger.debug(f"Delaying startup for {delay} seconds.")
+            logger.debug(f'Delaying startup for {delay} seconds.')
             time.sleep(delay)
 
         try:
@@ -2211,7 +2214,8 @@ class CephadmAgent(DaemonForm):
                                               port=self.target_port,
                                               data=data,
                                               endpoint='/data',
-                                              ssl_ctx=self.ssl_ctx)
+                                              ssl_ctx=self.ssl_ctx,
+                                              compress=self.metadata_compresion_enabled)
                 if status != 200:
                     logger.error(f'HTTP error {status} while querying agent endpoint: {response}')
                     raise RuntimeError(f'non-200 response <{status}> from agent endpoint: {response}')
