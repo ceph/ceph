@@ -75,6 +75,8 @@ describe('Mirroring page', () => {
           cy.get('body').type('{esc}');
 
           cy.get('cd-submit-button').click();
+          // Wait for form submission navigation to complete
+          cy.url().should('include', '/pool');
           cy.get('cd-pool-list').should('exist');
 
           cy.visit('#/block/mirroring').wait(1000);
