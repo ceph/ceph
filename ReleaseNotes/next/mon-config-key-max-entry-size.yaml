@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          The default value of `mon_config_key_max_entry_size` changed from
+          64 KiB to 256 KiB. The cephadm host inventory, which is stored in one
+          config-key entry, can exceed the old limit in clusters with about 375
+          or more hosts. See
+          [issue 75346](https://tracker.ceph.com/issues/75346).
