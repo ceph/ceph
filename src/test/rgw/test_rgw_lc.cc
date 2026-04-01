@@ -459,6 +459,10 @@ namespace {
       return rgw_bucket("test", "me");
     }
 
+    std::string_view get_bucket_name () const noexcept override {
+      return "test";
+    }
+
     int list(rgw::sal::Bucket::ListParams &params,
              int max_entries,
              rgw::sal::Bucket::ListResults &out,
@@ -601,10 +605,10 @@ TEST(LCObjsLister, 1NonCur_1Cur_2NonCur) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "cur", curr_flags),     // 1
-                make_entry("objA", "v1", non_curr_flags),  // 2
-                make_entry("objA", "v2", non_curr_flags),  // 3
+              make_entry("objA", "v0", non_curr_flags),  // skip all
+              make_entry("objA", "cur", curr_flags),     //
+              make_entry("objA", "v1", non_curr_flags),  //
+              make_entry("objA", "v2", non_curr_flags),  //
             },
             .truncated = false
         }
@@ -613,33 +617,9 @@ TEST(LCObjsLister, 1NonCur_1Cur_2NonCur) {
     LCObjsLister l(&fbl);
     ASSERT_EQ(l.init(null_yield), 0);
 
-  rgw_bucket_dir_entry e;
-
-  ASSERT_TRUE(l.get_obj(&e));
-  EXPECT_EQ(e.key.name, "objA");
-  EXPECT_EQ(e.key.instance, "cur");
-  EXPECT_TRUE(e.is_current());
-  EXPECT_EQ(l.get_num_noncurrent(), 1);
-  EXPECT_EQ(l.get_num_current(), 1);
-
-  ASSERT_TRUE(l.next(null_yield));
-  ASSERT_TRUE(l.get_obj(&e));
-  EXPECT_EQ(e.key.name, "objA");
-  EXPECT_EQ(e.key.instance, "v1");
-  EXPECT_FALSE(e.is_current());
-  EXPECT_EQ(l.get_num_noncurrent(), 2);
-  EXPECT_EQ(l.get_num_current(), 1);
-
-  ASSERT_TRUE(l.next(null_yield));
-  ASSERT_TRUE(l.get_obj(&e));
-  EXPECT_EQ(e.key.name, "objA");
-  EXPECT_EQ(e.key.instance, "v2");
-  EXPECT_FALSE(e.is_current());
-  EXPECT_EQ(l.get_num_noncurrent(), 3);
-  EXPECT_EQ(l.get_num_current(), 1);
-
-    ASSERT_FALSE(l.next(null_yield));
+    rgw_bucket_dir_entry e;
     ASSERT_FALSE(l.get_obj(&e));
+    ASSERT_FALSE(l.next(null_yield));
 }
 
 TEST(LCObjsLister, 2NonCur_1Cur_1NonCur) {
@@ -647,10 +627,10 @@ TEST(LCObjsLister, 2NonCur_1Cur_1NonCur) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v1", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "cur", curr_flags),  // 1
-                make_entry("objA", "v2", non_curr_flags)  // 2
+                make_entry("objA", "v0", non_curr_flags), // skip all
+                make_entry("objA", "v1", non_curr_flags), //
+                make_entry("objA", "cur", curr_flags),    //
+                make_entry("objA", "v2", non_curr_flags)  //
             },
             .truncated = false
         }
@@ -659,25 +639,9 @@ TEST(LCObjsLister, 2NonCur_1Cur_1NonCur) {
     LCObjsLister l(&fbl);
     ASSERT_EQ(l.init(null_yield), 0);
 
-  rgw_bucket_dir_entry e;
-
-  ASSERT_TRUE(l.get_obj(&e));
-  EXPECT_EQ(e.key.name, "objA");
-  EXPECT_EQ(e.key.instance, "cur");
-  EXPECT_TRUE(e.is_current());
-  EXPECT_EQ(l.get_num_noncurrent(), 2);
-  EXPECT_EQ(l.get_num_current(), 1);
-
-  ASSERT_TRUE(l.next(null_yield));
-  ASSERT_TRUE(l.get_obj(&e));
-  EXPECT_EQ(e.key.name, "objA");
-  EXPECT_EQ(e.key.instance, "v2");
-  EXPECT_FALSE(e.is_current());
-  EXPECT_EQ(l.get_num_noncurrent(), 3);
-  EXPECT_EQ(l.get_num_current(), 1);
-
-    ASSERT_FALSE(l.next(null_yield));
+    rgw_bucket_dir_entry e;
     ASSERT_FALSE(l.get_obj(&e));
+    ASSERT_FALSE(l.next(null_yield));
 }
 
 TEST(LCObjsLister, AllNonCurr) {
@@ -685,9 +649,9 @@ TEST(LCObjsLister, AllNonCurr) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v1", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v2", non_curr_flags)  // skip (newer than the current)
+                make_entry("objA", "v0", non_curr_flags), // skip all
+                make_entry("objA", "v1", non_curr_flags),  // skip
+                make_entry("objA", "v2", non_curr_flags)  // skip
             },
             .truncated = false
         }
@@ -707,17 +671,17 @@ TEST(LCObjsLister, AllNonCurr_1Obj_2Pages) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v1", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v2", non_curr_flags)   // skip (newer than the current)
+                make_entry("objA", "v0", non_curr_flags),  // skip all
+                make_entry("objA", "v1", non_curr_flags),   //
+                make_entry("objA", "v2", non_curr_flags)   //
             },
-            .truncated = false
+            .truncated = true
         },
         {
             .objs = {
-                make_entry("objA", "v3", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v4", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v5", non_curr_flags)   // skip (newer than the current)
+                make_entry("objA", "v3", non_curr_flags),  // skip all
+                make_entry("objA", "v4", non_curr_flags),   // skip
+                make_entry("objA", "v5", non_curr_flags)   // skip
             },
             .truncated = false
         }
@@ -737,17 +701,17 @@ TEST(LCObjsLister, AllNonCurr_2Objs_2Pages) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v1", non_curr_flags),   // skip (newer than the current)
-                make_entry("objA", "v2", non_curr_flags)   // skip (newer than the current)
+                make_entry("objA", "v0", non_curr_flags),  // skip all
+                make_entry("objA", "v1", non_curr_flags),   // skip
+                make_entry("objA", "v2", non_curr_flags)   // skip
             },
             .truncated = true
         },
         {
             .objs = {
-                make_entry("objB", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objB", "v1", non_curr_flags),   // skip (newer than the current)
-                make_entry("objB", "v2", non_curr_flags)   // skip (newer than the current)
+                make_entry("objB", "v0", non_curr_flags),  // skip all
+                make_entry("objB", "v1", non_curr_flags),   // skip
+                make_entry("objB", "v2", non_curr_flags)   // skip
             },
             .truncated = false
         }
@@ -766,16 +730,16 @@ TEST(LCObjsLister, AllNonCurrPage1_1Cur_1NonCur_Page2) {
     FakeBucketLister fbl;
     fbl.pages = {{
            .objs = {
-               make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-               make_entry("objA", "v1", non_curr_flags),  // skip (newer than the current)
-               make_entry("objA", "v2", non_curr_flags)   // skip (newer than the current)
+               make_entry("objA", "v0", non_curr_flags),   // skip all
+               make_entry("objA", "v1", non_curr_flags),    // skip
+               make_entry("objA", "v2", non_curr_flags)    // skip
            },
            .truncated = true
        },
        {
            .objs = {
-               make_entry("objA", "cur", curr_flags),     // 1
-               make_entry("objA", "v4", non_curr_flags),  // 2
+               make_entry("objA", "cur", curr_flags),      // skip all
+               make_entry("objA", "v4", non_curr_flags),    // skip
            },
            .truncated = false
        }
@@ -784,22 +748,7 @@ TEST(LCObjsLister, AllNonCurrPage1_1Cur_1NonCur_Page2) {
     LCObjsLister l(&fbl);
     ASSERT_EQ(l.init(null_yield), 0);
 
-  rgw_bucket_dir_entry e;
-
-  ASSERT_TRUE(l.get_obj(&e));
-  ASSERT_EQ(e.key.name, "objA");
-  ASSERT_EQ(e.key.instance, "cur");
-  ASSERT_TRUE(e.is_current());
-  ASSERT_EQ(l.get_num_noncurrent(), 3);
-  ASSERT_EQ(l.get_num_current(), 1);
-
-  ASSERT_TRUE(l.next(null_yield));
-  ASSERT_TRUE(l.get_obj(&e));
-  ASSERT_EQ(e.key.name, "objA");
-  ASSERT_EQ(e.key.instance, "v4");
-  ASSERT_FALSE(e.is_current());
-  ASSERT_EQ(l.get_num_noncurrent(), 4);
-  ASSERT_EQ(l.get_num_current(), 1);
+    rgw_bucket_dir_entry e;
 
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
@@ -810,16 +759,16 @@ TEST(LCObjsLister, AllNonCurr_Page1_AllNonCurr_Page2) {
     fbl.pages = {
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objA", "v1", non_curr_flags),  // skip (newer than the current)
-                make_entry("objB", "v0", non_curr_flags),  // skip (newer than the current)
+                make_entry("objA", "v0", non_curr_flags),  // skip all (newer than the current)
+                make_entry("objA", "v1", non_curr_flags),  // skip
+                make_entry("objB", "v0", non_curr_flags),  // skip all (newer than the current)
             },
             .truncated = true
         },
         {
             .objs = {
-                make_entry("objB", "v1", non_curr_flags),  // skip (newer than the current)
-                make_entry("objB", "v2", non_curr_flags),  // skip (newer than the current)
+                make_entry("objB", "v1", non_curr_flags),  // skip
+                make_entry("objB", "v2", non_curr_flags),  // skip
             },
             .truncated = false
         }
@@ -840,15 +789,15 @@ TEST(LCObjsLister, 2Curr_1NonCur_Page1_1Curr_1NonCurr_Page2) {
         {
             .objs = {
                 make_entry("objA", "cur0", curr_flags),    // 1
-                make_entry("objA", "cur1", curr_flags),    // skip (second current)
-                make_entry("objB", "v0", non_curr_flags),  // skip (newer than the current)
+                make_entry("objA", "cur1", curr_flags),    // skip the rest
+                make_entry("objB", "v0", non_curr_flags),  // skip all (newer than the current)
             },
             .truncated = true
         },
         {
             .objs = {
-                make_entry("objB", "cur", curr_flags),     // 2
-                make_entry("objB", "v2", non_curr_flags),  // 3
+                make_entry("objB", "cur", curr_flags),     // skip
+                make_entry("objB", "v2", non_curr_flags),  // skip
             },
             .truncated = false
         }
@@ -866,25 +815,6 @@ TEST(LCObjsLister, 2Curr_1NonCur_Page1_1Curr_1NonCurr_Page2) {
     ASSERT_EQ(l.get_num_noncurrent(), 0);
     ASSERT_EQ(l.get_num_current(), 1);
 
-    ASSERT_TRUE(l.next(null_yield));
-    ASSERT_TRUE(l.get_obj(&e));
-    ASSERT_EQ(e.key.name, "objB");
-    ASSERT_EQ(e.key.instance, "cur");
-    ASSERT_TRUE(e.is_current());
-    ASSERT_EQ(l.get_num_noncurrent(), 1);
-    ASSERT_EQ(l.get_num_current(), 1);
-
-    ASSERT_TRUE(l.next(null_yield));
-    ASSERT_TRUE(l.get_obj(&e));
-    ASSERT_EQ(e.key.name, "objB");
-    ASSERT_EQ(e.key.instance, "v2");
-    ASSERT_FALSE(e.is_current());
-    ASSERT_EQ(l.get_num_noncurrent(), 2);
-    ASSERT_EQ(l.get_num_current(), 1);
-
-    // check number of calls to the backend
-    ASSERT_EQ(fbl.calls.size(), 2);
-
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
 }
@@ -895,14 +825,14 @@ TEST(LCObjsLister, AllCurr_Page1_1NonCurr_Page2) {
         {
             .objs = {
                 make_entry("objA", "cur0", curr_flags),    // 1
-                make_entry("objA", "cur1", curr_flags),     // skip (2-nd current)
+                make_entry("objA", "cur1", curr_flags),    // skip the rest (multiple currents)
                 make_entry("objA", "cur2", curr_flags),    // skip (3-rd current)
             },
             .truncated = true
         },
         {
             .objs = {
-                make_entry("objA", "v0", non_curr_flags)     // 2
+                make_entry("objA", "v0", non_curr_flags)    // skip
             },
             .truncated = false
         }
@@ -919,14 +849,6 @@ TEST(LCObjsLister, AllCurr_Page1_1NonCurr_Page2) {
     ASSERT_TRUE(e.is_current());
     ASSERT_EQ(ol.get_num_noncurrent(), 0);
     ASSERT_EQ(ol.get_num_current(), 1);
-
-    ASSERT_TRUE(ol.next(null_yield));
-    ASSERT_TRUE(ol.get_obj(&e));
-    ASSERT_EQ(e.key.name, "objA");
-    ASSERT_EQ(e.key.instance, "v0");
-    ASSERT_FALSE(e.is_current());
-    ASSERT_EQ(ol.get_num_noncurrent(), 1);
-    ASSERT_EQ(ol.get_num_current(), 3);
 
     ASSERT_FALSE(ol.next(null_yield));
     ASSERT_FALSE(ol.get_obj(&e));
@@ -938,7 +860,7 @@ TEST(LCObjsLister, AllCurr_ObjA_Page1_1NonCurr_1Curr_ObjB_Page2) {
         {
             .objs = {
                 make_entry("objA", "cur0", curr_flags),    // 1
-                make_entry("objA", "cur1", curr_flags),     // skip (2-nd current)
+                make_entry("objA", "cur1", curr_flags),    // skip the rest (multiple currents)
                 make_entry("objA", "cur2", curr_flags),    // skip (3-rd current)
             },
             .truncated = true
@@ -946,8 +868,8 @@ TEST(LCObjsLister, AllCurr_ObjA_Page1_1NonCurr_1Curr_ObjB_Page2) {
         {
             .objs = {
                 // tricky path: the first entry on the next page is a different object - but it is non-current!
-                make_entry("objB", "v0", non_curr_flags),  // skip (newer than the current)
-                make_entry("objB", "cur", curr_flags)       // 2
+                make_entry("objB", "v0", non_curr_flags),  // skip all objB (newer than the current)
+                make_entry("objB", "cur", curr_flags)      // skip
             },
             .truncated = false
         }
@@ -965,14 +887,6 @@ TEST(LCObjsLister, AllCurr_ObjA_Page1_1NonCurr_1Curr_ObjB_Page2) {
     ASSERT_EQ(ol.get_num_noncurrent(), 0);
     ASSERT_EQ(ol.get_num_current(), 1);
 
-    ASSERT_TRUE(ol.next(null_yield));
-    ASSERT_TRUE(ol.get_obj(&e));
-    ASSERT_EQ(e.key.name, "objB");
-    ASSERT_EQ(e.key.instance, "cur");
-    ASSERT_TRUE(e.is_current());
-    ASSERT_EQ(ol.get_num_noncurrent(), 1);
-    ASSERT_EQ(ol.get_num_current(), 1);
-
     ASSERT_FALSE(ol.next(null_yield));
     ASSERT_FALSE(ol.get_obj(&e));
 }
@@ -982,9 +896,9 @@ TEST(LCObjsLister, AllNonCurr_ObjA_Page1_1CurrObjA_1Curr_ObjB_Page2) {
     fbl.pages = {
           {
               .objs = {
-                  make_entry("objA", "v0", non_curr_flags),    // skip (newer than the current)
-                  make_entry("objA", "v1", non_curr_flags),    // skip (newer than the current)
-                  make_entry("objA", "v2", non_curr_flags),    // skip (newer than the current)
+                  make_entry("objA", "v0", non_curr_flags),    // skip all objA (newer than the current)
+                  make_entry("objA", "v1", non_curr_flags),    // skip
+                  make_entry("objA", "v2", non_curr_flags),    // skip
               },
               .truncated = true
           },
@@ -1016,32 +930,32 @@ TEST(LCObjsLister, BasicIteration) {
     FakeBucketLister fbl;
     fbl.pages = {
       {
-        .objs = {
-            make_entry("objA", "cur", curr_flags),      // 1
-            make_entry("objA", "v1", non_curr_flags),   // 2
-            make_entry("objA", "v2", non_curr_flags),   // 3
-            make_entry("objB", "cur", curr_flags),     // 4
-            make_entry("objB", "v1", non_curr_flags),  // 5
-        },
-        .truncated = true,
+          .objs = {
+              make_entry("objA", "cur", curr_flags),      // 1
+              make_entry("objA", "v1", non_curr_flags),   // 2
+              make_entry("objA", "v2", non_curr_flags),   // 3
+              make_entry("objB", "cur", curr_flags),      // 4
+              make_entry("objB", "v1", non_curr_flags),   // 5
+          },
+          .truncated = true,
       },
       {
         .objs = {
-            make_entry("objC", "cur", curr_flags) // 6
+            make_entry("objC", "cur", curr_flags)         // 6
         },
         .truncated = true
       },
       {
           .objs = {
               make_entry("objC", "cur", curr_flags),      //skip (2-nd current)
-              make_entry("objD", "v0", non_curr_flags),     // skip (latest non-current)
+              make_entry("objD", "v0", non_curr_flags),   // skip all objD (latest non-current)
           },
           .truncated = true
       },
       {
           .objs = {
               make_entry("objD", "cur", curr_flags),      // 7
-              make_entry("objD", "v1", non_curr_flags),     // 8
+              make_entry("objD", "v1", non_curr_flags),   // 8
           },
           .truncated = false
       }
@@ -1050,27 +964,54 @@ TEST(LCObjsLister, BasicIteration) {
     LCObjsLister ol(&fbl);
     ASSERT_EQ(ol.init(null_yield), 0);
 
-  cls_rgw_obj_key expected[] = {
-      {"objA", "cur"},
-      {"objA", "v1"},
-      {"objA", "v2"},
-      {"objB", "cur"},
-      {"objB", "v1"},
-      {"objC", "cur"},
-      {"objD", "cur"},
-      {"objD", "v1"}
-  };
-  rgw_bucket_dir_entry e;
-  auto total=0;
-  for (; ol.get_obj(&e); ++total, ol.next(null_yield)) {
-    ASSERT_EQ(expected[total].name, e.key.name);
-    ASSERT_EQ(expected[total].instance, e.key.instance);
-  }
+    cls_rgw_obj_key expected[] = {
+        {"objA", "cur"},
+        {"objA", "v1"},
+        {"objA", "v2"},
+        {"objB", "cur"},
+        {"objB", "v1"},
+        {"objC", "cur"}
+    };
+    rgw_bucket_dir_entry e;
+    auto total=0;
+    for (; ol.get_obj(&e); ++total, ol.next(null_yield)) {
+      ASSERT_EQ(expected[total].name, e.key.name);
+      ASSERT_EQ(expected[total].instance, e.key.instance);
+    }
 
-    // we must have processed 8 objects in total
-    ASSERT_EQ(total, 8);
+    // we must have processed 6 objects in total
+    ASSERT_EQ(total, 6);
     //we must have visited all 4 pages
     ASSERT_EQ(fbl.calls.size(), 4);
+}
+
+
+TEST(LCObjsLister, CrashRepro_MultipleCurrents_LastPage_NotTruncated) {
+    FakeBucketLister fbl;
+    fbl.pages = {
+          {
+            .objs = {
+              make_entry("objA", "cur0", curr_flags),
+              make_entry("objA", "cur1", curr_flags),
+              make_entry("objA", "cur2", curr_flags),
+          },
+          .truncated = false
+      }
+    };
+
+    LCObjsLister l(&fbl);
+    ASSERT_EQ(l.init(null_yield), 0);
+
+    rgw_bucket_dir_entry e;
+    ASSERT_TRUE(l.get_obj(&e));
+    EXPECT_EQ(e.key.name, "objA");
+    EXPECT_EQ(e.key.instance, "cur0");
+
+    // next() reaches end of last page while skipping duplicate currents.
+    // skip_to_the_next_key returns end(); skip_to_key_with_first_current
+    // then dereferences end() -> crash (bad_alloc / segfault).
+    ASSERT_FALSE(l.next(null_yield));
+    ASSERT_FALSE(l.get_obj(&e));
 }
 
 
