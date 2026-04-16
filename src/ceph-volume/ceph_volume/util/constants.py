@@ -2,6 +2,22 @@
 # LVM tag that stores the cephx secret for an encrypted OSD lockbox
 cephx_lockbox_secret_tag = 'ceph.cephx_lockbox_secret'
 
+# Crimson/SeaStore superblock. Magic at offset 0 matches
+# CRIMSON_DEVICE_SUPERBLOCK_MAGIC. The DENC blob starts at byte 60.
+# The reader walks DENC lengths. v1 meta holds the OSD fsid only.
+seastore_disk_signature = b'CRIMSON_DEVICE\x00\x00\x00\x00\x00\x00\x00\x00\x00'
+seastore_superblock_offset = 60
+seastore_superblock_read_len = 65536
+seastore_denc_header_len = 6
+seastore_denc_version = 1
+seastore_superblock_fixed_len = 20  # u16 version, u16 shard_num, u64, u64
+seastore_config_fixed_len = 1       # bool major_dev
+seastore_spec_fixed_len = 11        # u64 magic, three u8
+seastore_meta_uuid_len = 16
+seastore_meta_osd_id_len = 8
+seastore_meta_v1 = 1
+seastore_meta_v2 = 2
+
 # mount flags
 mount = dict(
     xfs=['rw', 'noatime' , 'inode64']
