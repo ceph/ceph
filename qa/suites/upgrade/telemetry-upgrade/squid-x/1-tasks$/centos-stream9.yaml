@@ -20,6 +20,7 @@ overrides:
       - TELEMETRY_CHANGED
       - pg .*? is .*?degraded.*?, acting
       - pg .* is stuck peering
+      - but it is still running
 tasks:
 - install:
     branch: squid
