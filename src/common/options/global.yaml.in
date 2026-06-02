@@ -7375,11 +7375,11 @@ options:
   - rgw
   - osd
   with_legacy: true
-- name: jaeger_agent_port
-  type: int
+- name: jaeger_agent
+  type: str
   level: advanced
-  desc: TCP port number of the Jaeger agent
-  default: 6799
+  desc: Address and port of the OpenTelemetry collector (OTLP gRPC endpoint)
+  default: localhost:4317
   services:
   - rgw
   - osd
