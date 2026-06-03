@@ -244,6 +244,11 @@ class NFSService(CephService):
         # NFS-Ganesha server file logging (opt-in via spec)
         if nfs_spec.log_to_file:
             deps.append('log_to_file: True')
+        # cluster QoS configuration
+        if nfs_spec.cluster_qos_config:
+            import json
+            qos_hash = utils.config_hash(json.dumps(nfs_spec.cluster_qos_config, sort_keys=True))
+            deps.append(f'cluster_qos_config: {qos_hash}')
 
         return sorted(deps)
 
