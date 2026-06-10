@@ -202,6 +202,11 @@ class NFSService(CephService):
             deps.append(f'enable_rdma: {nfs_spec.enable_rdma}')
             if nfs_spec.rdma_port is not None:
                 deps.append(f'rdma_port: {nfs_spec.rdma_port}')
+        # TSM related
+        if nfs_spec.enable_tsm:
+            deps.append(f'enable_tsm: {nfs_spec.enable_tsm}')
+            if nfs_spec.tsm_port:
+                deps.append(f'tsm_port: {nfs_spec.tsm_port}')
         # CephFS client logging
         if nfs_spec.enable_cephfs_client_log:
             deps.append(f'enable_cephfs_client_log: {nfs_spec.enable_cephfs_client_log}')
@@ -437,6 +442,18 @@ class NFSService(CephService):
         elif nfs_spec.enable_rdma:
             rdma_port = nfs_spec.rdma_port
 
+        tsm_port = None
+        if spec.enable_tsm and daemon_spec.ports:
+            # If RDMA enabled: ports = [nfs, mon, qos, rdma, tsm] -> index 4
+            # If RDMA disabled: ports = [nfs, mon, qos, tsm] -> index 3
+            tsm_port_index = 4 if spec.enable_rdma else 3
+            if len(daemon_spec.ports) > tsm_port_index:
+                tsm_port = daemon_spec.ports[tsm_port_index]
+            else:
+                tsm_port = spec.tsm_port
+        elif spec.enable_tsm:
+            tsm_port = spec.tsm_port
+
         def get_ganesha_conf() -> str:
             context: Dict[str, Any] = {
                 "user": rados_user,
@@ -478,7 +495,9 @@ class NFSService(CephService):
                 ),
                 "mem_stats_disable": nfs_spec.mem_stats_disable,
                 "clients_per_pool": nfs_spec.clients_per_pool,
-                "ceph_nodeid": daemon_id
+                "ceph_nodeid": daemon_id,
+                "enable_tsm": nfs_spec.enable_tsm,
+                "tsm_port": tsm_port,
             }
             if nfs_spec.enable_haproxy_protocol:
                 context["haproxy_hosts"] = self._haproxy_hosts()

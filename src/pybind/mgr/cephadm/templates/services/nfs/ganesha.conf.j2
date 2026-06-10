@@ -38,6 +38,12 @@ NFS_CORE_PARAM {
 {% if mem_stats_disable %}
         Mem_Stats_Disable = true;
 {% endif %}
+{% if enable_tsm %}
+        enable_TSM = {{ enable_tsm|lower }};
+{% if tsm_port %}
+        Tsm_Port = {{ tsm_port }};
+{% endif %}
+{% endif %}
 }
 
 NFSv4 {

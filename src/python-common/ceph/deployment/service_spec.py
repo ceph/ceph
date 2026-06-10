@@ -1457,6 +1457,8 @@ class NFSServiceSpec(ServiceSpec):
                  mem_stats_disable: bool = False,
                  clients_per_pool: Optional[int] = None,
                  log_to_file: bool = False,
+                 enable_tsm: bool = False,
+                 tsm_port: Optional[int] = None,
                  ):
         assert service_type == 'nfs'
         super(NFSServiceSpec, self).__init__(
@@ -1537,16 +1539,25 @@ class NFSServiceSpec(ServiceSpec):
         self.tls_debug = tls_debug
         self.tls_min_version = tls_min_version
 
+        # TSM (Transparent State Migration) fields
+        self.enable_tsm = enable_tsm
+        self.tsm_port = tsm_port
+
     def get_colocation_port_fields(self) -> List[str]:
-        """Return port fields for colocation; include rdma_port when RDMA is enabled."""
+        """Return port fields for colocation; dynamically include rdma_port and/or tsm_port when enabled."""
+        fields = list(self.COLOCATION_PORT_FIELDS)
         if self.enable_rdma:
-            return self.COLOCATION_PORT_FIELDS_WITH_RDMA
-        return self.COLOCATION_PORT_FIELDS
+            fields.append('rdma_port')
+        if self.enable_tsm:
+            fields.append('tsm_port')
+        return fields
 
     def get_port_start(self) -> List[int]:
         ports = [self.port or 2049, self.monitoring_port or 9587, self.cluster_qos_port or 31311]
         if self.enable_rdma:
             ports.append(self.rdma_port or 20049)
+        if self.enable_tsm:
+            ports.append(self.tsm_port or 36369)  # Default TSM port from NFS-Ganesha
         return ports
 
     def get_colocation_ports_list(self) -> List[List[int]]:
