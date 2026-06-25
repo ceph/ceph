@@ -1,14 +1,15 @@
 from typing import TYPE_CHECKING, Tuple, Union, List, Dict, Optional, cast, Any
 import logging
 
-from cephadm.ssl_certs import SSLCerts, SSLConfigException
+from cephadm.ssl_certs import SSLCerts
 from mgr_util import verify_tls, certificate_days_to_expire, ServerConfigException
-from cephadm.ssl_certs import (
+from ceph.deployment.tls_utils import (
     get_certificate_info,
     get_private_key_info,
     parse_tls_pem_bundle,
     contains_private_key,
     is_fullchain_pem,
+    SSLConfigException
 )
 from cephadm.tlsobject_types import Cert, PrivKey
 from cephadm.tlsobject_store import TLSObjectStore, TLSObjectScope, TLSObjectException
