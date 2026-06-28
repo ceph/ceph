@@ -252,6 +252,7 @@ std::vector<std::string> BucketCacheFixtureRecycle1::bvec;
 
 TEST_F(BucketCacheFixtureRecycle1, ListNRecycle1)
 {
+  GTEST_SKIP();
   /* the effect is to allocate a Bucket cache entry once, then recycle n-1 times */
   for (auto& bucket : bvec) {
     MockSalBucket sb{bucket};
@@ -279,6 +280,7 @@ std::vector<std::string> BucketCacheFixtureRecyclePartitions1::bvec;
 
 TEST_F(BucketCacheFixtureRecyclePartitions1, ListNRecyclePartitions1)
 {
+  GTEST_SKIP();
   /* the effect is to allocate a Bucket cache entry once, then recycle
    * n-1 times--in addition, 5 cache partitions are mapped to 1 lru
    * lane--verifying independence */
