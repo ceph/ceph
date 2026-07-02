@@ -120,6 +120,7 @@
                 type="button"
                 cdsButton="primary"
                 size="xl"
+                [disabled]="steps[currentStep]?.invalid"
                 (click)="onNext()"
                 i18n
               >
