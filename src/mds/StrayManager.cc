@@ -512,7 +512,7 @@ struct C_MDC_EvalStray : public StrayManagerContext {
   }
 };
 
-bool StrayManager::_eval_stray(CDentry *dn)
+bool StrayManager::_eval_stray(CDentry *dn, const MutationImpl *mut)
 {
   dout(10) << "eval_stray " << *dn << dendl;
   CDentry::linkage_t *dnl = dn->get_projected_linkage();
@@ -630,7 +630,7 @@ bool StrayManager::_eval_stray(CDentry *dn)
      * if we can do anything with them if we happen to have them in
      * cache.
      */
-    _eval_stray_remote(dn, NULL);
+    _eval_stray_remote(dn, NULL, mut);
     return false;
   }
 }
@@ -642,14 +642,14 @@ void StrayManager::activate()
   purge_queue.activate();
 }
 
-bool StrayManager::eval_stray(CDentry *dn)
+bool StrayManager::eval_stray(CDentry *dn, const MutationImpl *mut)
 {
   // avoid nested eval_stray
   if (dn->state_test(CDentry::STATE_EVALUATINGSTRAY))
       return false;
 
   dn->state_set(CDentry::STATE_EVALUATINGSTRAY);
-  bool ret = _eval_stray(dn);
+  bool ret = _eval_stray(dn, mut);
   dn->state_clear(CDentry::STATE_EVALUATINGSTRAY);
   return ret;
 }
@@ -696,7 +696,8 @@ class C_RetryEvalRemote : public StrayManagerContext {
     }
 };
 
-void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
+void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn,
+				      const MutationImpl *mut)
 {
   dout(20) << __func__ << " " << *stray_dn << dendl;
   ceph_assert(stray_dn != NULL);
@@ -750,7 +751,7 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
   if (!remote_dn->is_projected()) {
     if (remote_dn->is_auth()) {
       if (remote_dn->dir->can_auth_pin()) {
-	reintegrate_stray(stray_dn, remote_dn);
+	reintegrate_stray(stray_dn, remote_dn, mut);
       } else {
 	remote_dn->dir->add_waiter(CDir::WAIT_UNFREEZE, new C_RetryEvalRemote(this, remote_dn));
 	dout(20) << __func__ << ": not reintegrating (can't authpin remote parent)" << dendl;
@@ -768,7 +769,8 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
   }
 }
 
-void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn)
+void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn,
+				     const MutationImpl *mut)
 {
   dout(10) << __func__ << " " << *straydn << " to " << *rdn << dendl;
 
@@ -782,6 +784,52 @@ void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn)
   if (!mds->mdsmap->is_up(to)) {
     // send_message_mds() would drop the request and nothing would reply
     dout(10) << __func__ << ": mds." << to << " is not up" << dendl;
+    return;
+  }
+
+  /*
+   * Check for lock contention on both the source stray dentry and the
+   * destination dentry before sending the internal rename.  The rename
+   * will try to xlock both source and dest dentries, and wrlock both
+   * parent directories' filelock/nestlock.  If a client operation
+   * (lookup, unlink) already holds or is waiting for a conflicting lock
+   * on either dentry, the rename will block and become a slow request.
+   * Defer the reintegration — it will be retried the next time a
+   * dentry link operation on the remote parent triggers eval_remote().
+   *
+   * Check both the current lock state (held) and the waiter queue
+   * (waiting).  A lock that is currently held but has no waiters yet
+   * would pass a waiter-only check, but the rename would still block
+   * trying to acquire it.  Likewise the source stray dentry may be
+   * under contention from a client holding caps on the stray inode.
+   *
+   * An unlink or rename evaluates the stray it created before it drops
+   * its locks.  Its own xlock on the stray dentry is not contention: it
+   * is dropped before the rename is handled.
+   */
+  auto has_lock_contention = [mut](CDentry *dn) -> bool {
+    if (!dn->is_auth())
+      return false;
+    // lock is currently held in a conflicting mode
+    if (dn->lock.is_rdlocked() ||
+        dn->lock.is_wrlocked() ||
+        dn->lock.get_num_xlocks() > (mut && mut->is_xlocked(&dn->lock) ? 1 : 0))
+      return true;
+    // lock has waiters queued for conflicting modes
+    if (dn->lock.is_waiter_for(SimpleLock::WAIT_WR) ||
+        dn->lock.is_waiter_for(SimpleLock::WAIT_XLOCK))
+      return true;
+    return false;
+  };
+
+  if (has_lock_contention(rdn)) {
+    dout(10) << __func__ << ": dest dentry " << *rdn
+             << " has lock contention, deferring" << dendl;
+    return;
+  }
+  if (has_lock_contention(straydn)) {
+    dout(10) << __func__ << ": stray dentry " << *straydn
+             << " has lock contention, deferring" << dendl;
     return;
   }
 

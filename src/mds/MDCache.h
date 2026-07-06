@@ -296,14 +296,15 @@ class MDCache {
 
   /**
    * Call this when you know that a CDentry is ready to be passed
-   * on to StrayManager (i.e. this is a stray you've just created)
+   * on to StrayManager (i.e. this is a stray you've just created).
+   * mut is the request that created it, if that still holds its locks.
    */
-  void notify_stray(CDentry *dn) {
+  void notify_stray(CDentry *dn, const MutationImpl *mut = nullptr) {
     ceph_assert(dn->get_dir()->get_inode()->is_stray());
     if (dn->state_test(CDentry::STATE_PURGING))
       return;
 
-    stray_manager.eval_stray(dn);
+    stray_manager.eval_stray(dn, mut);
   }
 
   mds_rank_t hash_into_rank_bucket(inodeno_t ino, frag_t fg=0);
