@@ -118,6 +118,40 @@ static ostream& _prefix(std::ostream *_dout, T *pg) {
   return pg->gen_prefix(*_dout);
 }
 
+static force_allocated_extents_t detect_zero_blocks(
+  const bufferlist& bl,
+  uint64_t write_offset)
+{
+  force_allocated_extents_t zero_blocks;
+  if (bl.length() == 0) {
+    return zero_blocks;
+  }
+
+  const uint64_t write_end = write_offset + bl.length();
+  const uint64_t first_block = round_up_to(write_offset, FAE_BLOCK_SIZE) /
+    FAE_BLOCK_SIZE;
+  const uint64_t last_block = write_end / FAE_BLOCK_SIZE;
+
+  for (uint64_t block = first_block; block < last_block; ++block) {
+    const uint64_t block_offset = block * FAE_BLOCK_SIZE;
+    const uint64_t in_bl_offset = block_offset - write_offset;
+
+    ceph_assert(block_offset >= write_offset);
+    ceph_assert(in_bl_offset + FAE_BLOCK_SIZE <= bl.length());
+
+    bufferlist block_bl;
+    block_bl.substr_of(bl, in_bl_offset, FAE_BLOCK_SIZE);
+
+    // is_zero() short-circuits on the first non-zero word, so a write of
+    // random data is rejected after reading only its first bytes.
+    if (block_bl.is_zero()) {
+      zero_blocks.insert_exact(block_offset, FAE_BLOCK_SIZE);
+    }
+  }
+
+  return zero_blocks;
+}
+
 /**
  * The CopyCallback class defines an interface for completions to the
  * copy_start code. Users of the copy infrastructure must implement
@@ -7570,6 +7604,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	write_update_size_and_usage(ctx->delta_stats, oi, ctx->modified_ranges,
 				    op.extent.offset, op.extent.length);
 	ctx->clean_regions.mark_data_region_dirty(op.extent.offset, op.extent.length);
+	if (pool.info.tracks_zero_blocks()) {
+	  if (op.extent.length > 0) {
+	    oi.force_allocated_extents.remove(op.extent.offset,
+	                                      op.extent.length);
+	  }
+	  oi.force_allocated_extents.union_of(
+	    detect_zero_blocks(osd_op.indata, op.extent.offset));
+	}
 	dout(10) << "clean_regions modified" << ctx->clean_regions << dendl;
       }
       break;
@@ -7611,6 +7653,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
           std::max((uint64_t)op.extent.length, oi.size));
 	write_update_size_and_usage(ctx->delta_stats, oi, ctx->modified_ranges,
 	    0, op.extent.length, true);
+	if (pool.info.tracks_zero_blocks()) {
+	  // WRITEFULL replaces the entire object: reset FAE and re-detect.
+	  oi.force_allocated_extents.clear();
+	  oi.force_allocated_extents.union_of(
+	    detect_zero_blocks(osd_op.indata, 0));
+	}
       }
       break;
 
@@ -7629,28 +7677,83 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
     case CEPH_OSD_OP_ZERO:
       tracepoint(osd, do_osd_op_pre_zero, soid.oid.name.c_str(), soid.snap.val, op.extent.offset, op.extent.length);
       if (pool.info.requires_aligned_append()) {
-	result = -EOPNOTSUPP;
-	break;
+        result = -EOPNOTSUPP;
+        break;
       }
       ++ctx->num_write;
       { // zero
-	result = check_offset_and_length(
-	  op.extent.offset, op.extent.length,
+        result = check_offset_and_length(
+          op.extent.offset, op.extent.length,
           *osd->osd_max_object_size, get_dpp());
-	if (result < 0)
-	  break;
+        if (result < 0)
+          break;
 
-	if (op.extent.length && obs.exists && !oi.is_whiteout()) {
-	  t->zero(soid, op.extent.offset, op.extent.length);
-	  interval_set<uint64_t> ch;
-	  ch.insert(op.extent.offset, op.extent.length);
-	  ctx->modified_ranges.union_of(ch);
-	  ctx->clean_regions.mark_data_region_dirty(op.extent.offset, op.extent.length);
-	  ctx->delta_stats.num_wr++;
-	  oi.clear_data_digest();
-	} else {
-	  // no-op
-	}
+        if (op.extent.length && obs.exists && !oi.is_whiteout()) {
+          const uint64_t zero_off = op.extent.offset;
+          const uint64_t zero_len = op.extent.length;
+          const uint64_t zero_end = zero_off + zero_len;
+
+          // For EC pools with ecoptimizations, ZERO is a deallocation
+          // operation at 4K (FAE_BLOCK_SIZE) granularity.  Full blocks
+          // entirely covered by the range are deallocated; partial leading
+          // and trailing blocks are written with literal zeros instead.
+          // For all other pools, use the original single zero() call.
+          if (pool.info.is_erasure() && pool.info.allows_ecoptimizations()) {
+            // Inward-rounded boundaries: only fully-covered 4K blocks.
+            const uint64_t interior_start =
+              round_up_to(zero_off, FAE_BLOCK_SIZE);
+            const uint64_t interior_end =
+              round_down_to(zero_end, FAE_BLOCK_SIZE);
+
+            if (interior_start >= interior_end) {
+              // No fully-covered blocks: write literal zeros for the whole range.
+              bufferlist whole_bl;
+              whole_bl.append_zero(zero_len);
+              t->write(soid, zero_off, zero_len, whole_bl, op.flags);
+            } else {
+              // Sub-4K head: partial leading block gets a literal-zero write.
+              if (zero_off < interior_start) {
+                const uint64_t head_len = interior_start - zero_off;
+                bufferlist head_bl;
+                head_bl.append_zero(head_len);
+                t->write(soid, zero_off, head_len, head_bl, op.flags);
+              }
+              // 4K-aligned interior: fully-covered blocks are deallocated.
+              t->zero(soid, interior_start, interior_end - interior_start);
+              // Sub-4K tail: partial trailing block gets a literal-zero write.
+              if (zero_end > interior_end) {
+                const uint64_t tail_len = zero_end - interior_end;
+                bufferlist tail_bl;
+                tail_bl.append_zero(tail_len);
+                t->write(soid, interior_end, tail_len, tail_bl, op.flags);
+              }
+            }
+          } else {
+            t->zero(soid, zero_off, zero_len);
+          }
+
+          interval_set<uint64_t> ch;
+          ch.insert(zero_off, zero_len);
+          ctx->modified_ranges.union_of(ch);
+          ctx->clean_regions.mark_data_region_dirty(zero_off, zero_len);
+          ctx->delta_stats.num_wr++;
+          oi.clear_data_digest();
+          if (pool.info.tracks_zero_blocks()) {
+            // ZERO punches holes only in fully-covered 4K blocks; partial
+            // leading/trailing blocks are written as zeros (not holes) so
+            // their FAE entries must not be removed here.
+            const uint64_t interior_start =
+              round_up_to(zero_off, FAE_BLOCK_SIZE);
+            const uint64_t interior_end =
+              round_down_to(zero_end, FAE_BLOCK_SIZE);
+            if (interior_start < interior_end) {
+              oi.force_allocated_extents.remove(interior_start,
+                                               interior_end - interior_start);
+            }
+          }
+        } else {
+          // no-op
+        }
       }
       break;
     case CEPH_OSD_OP_CREATE:
@@ -7737,6 +7840,11 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	// do no set exists, or we will break above DELETE -> TRUNCATE munging.
 
 	oi.clear_data_digest();
+	if (pool.info.tracks_zero_blocks()) {
+	  // TRUNCATE removes all data at or beyond the new size:
+	  // drop any FAE entries that fall beyond the truncate point.
+	  oi.force_allocated_extents.truncate(op.extent.offset);
+	}
       }
       break;
 
@@ -9106,7 +9214,6 @@ inline int PrimaryLogPG::_delete_oid(
   if (whiteout) {
     dout(20) << __func__ << " setting whiteout on " << soid << dendl;
     oi.set_flag(object_info_t::FLAG_WHITEOUT);
-    oi.force_allocated_extents.clear();
     ctx->delta_stats.num_whiteouts++;
     t->create(soid);
     ctx->use_replace_op = true;
