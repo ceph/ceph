@@ -18,6 +18,7 @@
 
 #include "msg/Message.h"
 #include "messages/MOSDPeeringOp.h"
+#include "osd/BackfillReservation.h"
 #include "osd/PGPeeringEvent.h"
 
 class MBackfillReserve : public MOSDPeeringOp {
@@ -57,7 +58,10 @@ public:
       return new PGPeeringEvent(
 	query_epoch,
 	query_epoch,
-	RequestBackfillPrio(priority, primary_num_bytes, shard_num_bytes));
+	RequestBackfillPrio(
+	  priority,
+	  primary_num_bytes,
+	  shard_num_bytes));
     case GRANT:
       return new PGPeeringEvent(
 	query_epoch,
@@ -101,7 +105,7 @@ public:
 		   spg_t pgid,
 		   epoch_t query_epoch, unsigned prio = -1,
 		   int64_t primary_num_bytes = 0,
-                   int64_t shard_num_bytes = 0)
+		   int64_t shard_num_bytes = 0)
     : MOSDPeeringOp{MSG_OSD_BACKFILL_RESERVE, HEAD_VERSION, COMPAT_VERSION},
       pgid(pgid), query_epoch(query_epoch),
       type(type), priority(prio), primary_num_bytes(primary_num_bytes),
