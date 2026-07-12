@@ -5,12 +5,15 @@
 
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include <boost/intrusive_ptr.hpp>
 #include <boost/statechart/event.hpp>
 
+#include "osd/BackfillReservation.h"
 #include "osd/osd_types.h"
 
 class MOSDPGLog;
@@ -171,7 +174,10 @@ struct RequestBackfillPrio : boost::statechart::event< RequestBackfillPrio > {
   unsigned priority;
   int64_t primary_num_bytes;
   int64_t local_num_bytes;
-  explicit RequestBackfillPrio(unsigned prio, int64_t pbytes, int64_t lbytes) :
+  explicit RequestBackfillPrio(
+    unsigned prio,
+    int64_t pbytes,
+    int64_t lbytes) :
     boost::statechart::event< RequestBackfillPrio >(),
     priority(prio), primary_num_bytes(pbytes), local_num_bytes(lbytes) {}
   void print(std::ostream *out) const {
