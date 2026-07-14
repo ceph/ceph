@@ -3,8 +3,12 @@ import { NotificationSidebarPageHelper } from '../ui/notification.po';
 import { HostsPageHelper } from './hosts.po';
 import { ServicesPageHelper } from './services.po';
 
-export class OnboardingHelper extends PageHelper {
-  pages = { index: { url: '#/add-storage?welcome=true', id: 'cd-create-cluster' } };
+const pages = {
+  index: { url: '#/add-storage?welcome=true', id: 'cd-create-cluster' }
+};
+export class CreateClusterWizardHelper extends PageHelper {
+  [x: string]: any;
+  pages = pages;
 
   onboarding() {
     cy.get('cd-create-cluster').should('contain.text', 'Welcome to Ceph Dashboard');

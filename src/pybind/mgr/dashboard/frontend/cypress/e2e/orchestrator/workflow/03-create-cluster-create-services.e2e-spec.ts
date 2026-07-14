@@ -17,7 +17,7 @@ describe('Create cluster create services page', () => {
     onboardingPage.navigateTo();
     onboardingPage.onboarding();
 
-    onboardingPage.selectStep('Create Services');
+    createCluster.selectStep('Create Services');
   });
 
   it('should check if title contains Create Services', () => {

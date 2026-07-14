@@ -11,7 +11,7 @@ describe('Create Cluster Review page', () => {
     onboarding.navigateTo();
     onboarding.onboarding();
 
-    onboarding.selectStep('Review');
+    createCluster.selectStep('Review');
   });
 
   describe('fields check', () => {
