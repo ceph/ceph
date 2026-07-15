@@ -1080,29 +1080,6 @@ void ECCommon::ReadPipeline::filter_read_op(
 namespace ECUtil {
 
 /**
- * ec_sparse_decode - zero-pad and EC-decode a shard_extent_map_t.
- */
-int ec_sparse_decode(
-    shard_extent_map_t &buffers_read,
-    const shard_extent_set_t &shard_want_to_read,
-    shard_extent_set_t &zeros_for_decode,
-    const shard_id_map<std::map<uint64_t, uint64_t>> &sparse_extents_read,
-    const ceph::ErasureCodeInterfaceRef &ec_impl,
-    uint64_t object_size,
-    DoutPrefixProvider *dpp);
-
-/**
- * ec_sparse_scan_shard_extents - scan a single reconstructed shard's decoded
- * buffer data and return a map of allocated extents for the shard.
- */
-std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
-    const shard_extent_map_t &buffers_read,
-    shard_id_t shard,
-    const interval_set<uint64_t> &shard_fae,
-    const interval_set<uint64_t> &shard_scan_window,
-    DoutPrefixProvider *dpp);
-
-/**
  * ec_sparse_clip_to_map - clip an interval_set or std::map of extents to
  * [offset, req_end) and return as std::map<uint64_t, uint64_t>.
  * Templated so both containers can be used without conversion overhead.

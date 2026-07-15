@@ -942,6 +942,21 @@ public:
   void ro_size_to_zero_mask(
       uint64_t ro_size,
       ECUtil::shard_extent_set_t &shard_extent_set) const;
+
+  /**
+   * Project an interval_set in RO (object) address space onto a single
+   * shard's address space.
+   *
+   * Each RO interval [off, off+len) is mapped to the contiguous range
+   * [shard_start, shard_end) in the target shard's address space using
+   * ro_offset_to_shard_offset().  If the interval contains no bytes
+   * belonging to this shard (i.e. start == end) it is silently skipped.
+   *
+   * Parity shards are not in RO space; an empty set is returned for them.
+   */
+  interval_set<uint64_t> ro_intervals_to_shard_intervals(
+      const interval_set<uint64_t> &ro_intervals,
+      shard_id_t shard) const;
 };
 
 class shard_extent_map_t {
@@ -1178,7 +1193,8 @@ public:
   }
 
   template <typename IntervalSetT> requires is_interval_set_v<IntervalSetT>
-  void get_sparse_buffer(shard_id_t shard, bufferlist &bl_out, IntervalSetT &iset) {
+  void get_sparse_buffer(shard_id_t shard, bufferlist &bl_out, IntervalSetT &iset,
+                         const interval_set<uint64_t> *force_alloc_shard = nullptr) {
     ceph_assert(bl_out.length() == 0);
     if (!extent_maps.contains(shard)) {
       return;
@@ -1190,8 +1206,9 @@ public:
       auto bl_iter = bl.begin();
       for (const auto &bp : bl.buffers()) {
         uint64_t len = bp.length();
-        if (!bp.is_zero_fast()) {
-          iset.insert(off, bp.length());
+        if (!bp.is_zero_fast() ||
+            (force_alloc_shard && force_alloc_shard->intersects(off, len))) {
+          iset.insert(off, len);
           bl_out.append(bp);
         }
         off += len;
@@ -1282,3 +1299,44 @@ std::map<uint64_t, uint64_t> merge_shard_extent_maps(
     const stripe_info_t &sinfo);
 }
 
+// ---------------------------------------------------------------------------
+// EC sparse-read / mapext helper functions
+// ---------------------------------------------------------------------------
+
+namespace ECUtil {
+
+/**
+ * ec_sparse_decode - zero-pad and EC-decode a shard_extent_map_t.
+ */
+int ec_sparse_decode(
+    shard_extent_map_t &buffers_read,
+    const shard_extent_set_t &shard_want_to_read,
+    shard_extent_set_t &zeros_for_decode,
+    const shard_id_map<std::map<uint64_t, uint64_t>> &sparse_extents_read,
+    const ceph::ErasureCodeInterfaceRef &ec_impl,
+    uint64_t object_size,
+    DoutPrefixProvider *dpp);
+
+/**
+ * ec_sparse_scan_shard_extents - scan a single reconstructed shard's decoded
+ * buffer data and return a map of allocated extents for the shard.
+ */
+std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
+    const shard_extent_map_t &buffers_read,
+    shard_id_t shard,
+    const interval_set<uint64_t> &shard_fae,
+    const interval_set<uint64_t> &shard_scan_window,
+    DoutPrefixProvider *dpp);
+
+/**
+ * Compute the data and interval set to push to a recovering shard.
+ */
+void ec_recovery_compute_shard_push(
+    shard_extent_map_t &returned_data,
+    shard_id_t shard,
+    uint64_t chunk_size,
+    const interval_set<uint64_t> *shard_fae,
+    ceph::bufferlist &out_data,
+    interval_set<uint64_t> &out_data_included);
+
+} // namespace ECUtil
