@@ -1,7 +1,6 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 
 #include "ECUtil.h"
-#include "ECCommon.h"
 
 #include <sstream>
 #include <optional>
@@ -195,6 +194,28 @@ void ECUtil::stripe_info_t::ro_size_to_zero_mask(
                                align_next(ro_size),
                                shard_extent_set);
   trim_shard_extent_set_for_ro_offset(ro_size, shard_extent_set);
+}
+
+interval_set<uint64_t>
+ECUtil::stripe_info_t::ro_intervals_to_shard_intervals(
+    const interval_set<uint64_t> &ro_intervals,
+    shard_id_t shard) const {
+  interval_set<uint64_t> result;
+
+  raw_shard_id_t raw_shard = get_raw_shard(shard);
+  if (int(raw_shard) >= int(k)) {
+    return result;
+  }
+
+  for (auto [ro_off, ro_len] : ro_intervals) {
+    uint64_t shard_start = ro_offset_to_shard_offset(ro_off, raw_shard);
+    uint64_t shard_end   = ro_offset_to_shard_offset(ro_off + ro_len, raw_shard);
+    if (shard_end > shard_start) {
+      result.union_insert(shard_start, shard_end - shard_start);
+    }
+  }
+
+  return result;
 }
 
 namespace ECUtil {
@@ -1326,6 +1347,65 @@ std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
   }
 
   return result;
+}
+
+void ec_recovery_compute_shard_push(
+    shard_extent_map_t &returned_data,
+    shard_id_t shard,
+    uint64_t chunk_size,
+    const interval_set<uint64_t> *shard_fae,
+    bufferlist &out_data,
+    interval_set<uint64_t> &out_data_included)
+{
+  ceph_assert(chunk_size > 0);
+  const uint64_t scan_stride = std::min(chunk_size, FAE_BLOCK_SIZE);
+
+  if (!returned_data.extent_maps.contains(shard)) {
+    return;
+  }
+
+  for (auto iter = returned_data.extent_maps.at(shard).begin();
+       iter != returned_data.extent_maps.at(shard).end(); ++iter) {
+    const uint64_t ext_off = iter.get_off();
+    const uint64_t ext_len = iter.get_len();
+    bufferlist &ext_bl = iter.get_val();
+
+    uint64_t block = ext_off;
+    const uint64_t ext_end = ext_off + ext_len;
+
+    while (block < ext_end) {
+      const uint64_t block_len = std::min(scan_stride, ext_end - block);
+      const uint64_t in_ext = block - ext_off;
+
+      bool allocated;
+      if (shard_fae && shard_fae->intersects(block, block_len)) {
+        // FAE covers this block: push it regardless of content.
+        allocated = true;
+      } else {
+        // Stage 1: test first word for a quick non-zero check.
+        bufferlist block_bl;
+        block_bl.substr_of(ext_bl, in_ext, block_len);
+        const auto &first_ptr = block_bl.front();
+        if (first_ptr.length() >= sizeof(uint64_t) &&
+            !mem_is_zero(first_ptr.c_str(), sizeof(uint64_t))) {
+          allocated = true;
+        } else {
+          // Stage 2: full scan.
+          allocated = !block_bl.is_zero();
+        }
+      }
+
+      if (allocated) {
+        out_data_included.insert(block, block_len);
+        bufferlist tmp;
+        tmp.substr_of(ext_bl, in_ext, block_len);
+        out_data.append(tmp);
+      }
+      block += block_len;
+    }
+  }
+
+  ceph_assert(out_data.length() == out_data_included.size());
 }
 
 } // namespace ECUtil

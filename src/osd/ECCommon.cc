@@ -1456,7 +1456,14 @@ void ECCommon::RecoveryBackend::handle_recovery_push(
   if (op.after_progress.data_complete && op.after_progress.omap_complete) {
     uint64_t shard_size = sinfo.object_size_to_shard_size(op.recovery_info.size,
       get_parent()->whoami_shard().shard);
-    ceph_assert(shard_size >= tobj_size);
+    if (shard_size < tobj_size) {
+      derr << __func__ << ": shard_size=" << shard_size
+           << " < tobj_size=" << tobj_size
+           << " recovery_info.size=" << op.recovery_info.size
+           << " shard=" << get_parent()->whoami_shard()
+           << " soid=" << op.soid << dendl;
+      ceph_abort_msg("shard_size < tobj_size: stale FAE or size inconsistency");
+    }
     if (shard_size != tobj_size) {
       m->t.truncate( coll, tobj, shard_size);
     }
@@ -1877,14 +1884,36 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         shard_id_t rel_shard = sinfo.get_rel_shard(pg_shard.shard);
         pop.version = op.recovery_info.oi.get_version_for_shard(rel_shard);
 
-        op.returned_data->get_sparse_buffer(rel_shard, pop.data, pop.data_included);
-        ceph_assert(pop.data.length() == pop.data_included.size());
+        const interval_set<uint64_t> *force_alloc_ptr = nullptr;
+        interval_set<uint64_t> shard_fae;
+        if (op.obc && !sinfo.get_parity_shards().contains(pg_shard.shard) &&
+            !op.obc->obs.oi.is_whiteout()) {
+          const interval_set<uint64_t> ro_fae =
+            op.obc->obs.oi.force_allocated_extents.get_intervals();
+          if (!ro_fae.empty()) {
+            shard_fae = sinfo.ro_intervals_to_shard_intervals(ro_fae,
+                                                              pg_shard.shard);
+            force_alloc_ptr = &shard_fae;
+            dout(20) << __func__ << ": shard=" << pg_shard.shard
+                     << " force_alloc_shard=" << shard_fae << dendl;
+          }
+        } else if (op.obc && op.obc->obs.oi.is_whiteout()) {
+          dout(10) << __func__ << ": skipping FAE for whiteout soid="
+                   << op.hoid << dendl;
+        }
+
+        ECUtil::ec_recovery_compute_shard_push(*op.returned_data, rel_shard,
+                                               sinfo.get_chunk_size(),
+                                               force_alloc_ptr,
+                                               pop.data, pop.data_included);
+
         if (is_cross_zone(get_parent(), sinfo, pg_shard)) {
           get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_recovery_push_ops);
           get_parent()->get_perf_logger().inc(l_osd_stretch_cross_zone_recovery_push_bytes,
                                           pop.data.length());
           op.cross_zone_recovery_push_dispatch_time[pg_shard] = ceph_clock_now();
         }
+
         dout(10) << __func__ << ": pop shard=" << pg_shard
                  << ", oid=" << pop.soid
                  << ", before_progress=" << op.recovery_progress
