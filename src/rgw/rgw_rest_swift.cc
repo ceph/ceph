@@ -122,27 +122,7 @@ public:
 };
 
 std::unique_ptr<RGWFormPost::SignatureHelper> RGWFormPost::SignatureHelper::get_sig_helper(std::string_view x) {
-  size_t pos = x.find(':');
-  if (pos == x.npos || pos <= 0) {
-    switch(x.length()) {
-    case CEPH_CRYPTO_HMACSHA1_DIGESTSIZE*2:
-      return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA1,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    case CEPH_CRYPTO_HMACSHA256_DIGESTSIZE*2:
-      return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA256,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    case CEPH_CRYPTO_HMACSHA512_DIGESTSIZE*2:
-      return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA512,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    }
-    return std::make_unique<BadSignatureHelper>();
-  }
-  std::string_view type { x.substr(0,pos) };
-  if (type == "sha1") {
-    return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA1,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  } else if (type == "sha256") {
-    return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA256,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  } else if (type == "sha512") {
-    return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA512,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  }
-  return std::make_unique<BadSignatureHelper>();
+  return rgw::auth::swift::swift_digests::make<SignatureHelper, SignatureHelper_x>(x);
 };
 
 int RGWListBuckets_ObjStore_SWIFT::get_params(optional_yield y)
@@ -2044,6 +2024,11 @@ void RGWInfo_ObjStore_SWIFT::list_tempurl_data(Formatter& formatter,
   formatter.dump_string("methodname", "PUT");
   formatter.dump_string("methodname", "POST");
   formatter.dump_string("methodname", "DELETE");
+  formatter.close_section();
+  formatter.open_array_section("allowed_digests");
+  for (const auto digest_name : rgw::auth::swift::swift_digests::names) {
+    formatter.dump_string("algorithm", digest_name);
+  }
   formatter.close_section();
   formatter.close_section();
 }
