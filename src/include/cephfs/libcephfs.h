@@ -2500,6 +2500,38 @@ int ceph_get_perf_counters(struct ceph_mount_info *cmount, char **perf_dump);
 
 int ceph_fcopyfile(struct ceph_mount_info *cmount, const char *spath, const char *dpath, mode_t mode);
 
+/**
+ * Copy a range of data from one file to another, using server-side copy
+ * offload (CEPH_OSD_OP_COPY_FROM2) for whole objects, except for the first
+ * object of the destination, and read/write for the rest or when the
+ * OSDs can't do the copy.
+ *
+ * The semantics are those of the Linux copy_file_range(2) syscall: the copy
+ * ends at the EOF of the source, and it may be shorter than asked for (at
+ * most about 1 GiB is copied by one call), so call it again, with the updated
+ * offsets, until it returns 0 or everything is copied.  If a copy fails
+ * halfway, the destination may have been changed, and extended, past the
+ * bytes reported as copied.
+ *
+ * On success, *src_off and *dst_off are updated to the byte after the
+ * last byte copied.
+ *
+ * @param cmount the ceph mount handle to use.
+ * @param src_fd source file descriptor (must be opened for reading).
+ * @param src_off pointer to source offset, updated on successful return.
+ * @param dst_fd destination file descriptor (must be opened for writing,
+ *               without O_APPEND).
+ * @param dst_off pointer to destination offset, updated on successful return.
+ * @param len number of bytes to copy.
+ * @param flags copy flags (currently reserved, must be 0).
+ * @return number of bytes copied on success, 0 at the EOF of the source, or a
+ *         negative error code on failure: -EBADF for a descriptor that is not
+ *         open in the right mode, -EINVAL for a flag, or for ranges of the same
+ *         file that overlap.
+ */
+int ceph_copy_file_range(struct ceph_mount_info *cmount, int src_fd, int64_t *src_off,
+                         int dst_fd, int64_t *dst_off, size_t len, unsigned int flags);
+
 #if __GNUC__ >= 4
   #pragma GCC diagnostic pop
 #endif

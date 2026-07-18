@@ -2793,3 +2793,17 @@ extern "C" int ceph_fcopyfile(struct ceph_mount_info *cmount, const char *spath,
     return -ENOTCONN;
   return cmount->get_client()->fcopyfile(spath, dpath, cmount->default_perms, mode);
 }
+
+extern "C" int ceph_copy_file_range(struct ceph_mount_info *cmount, int src_fd, int64_t *src_off,
+                                    int dst_fd, int64_t *dst_off, size_t len, unsigned int flags)
+{
+  if (!cmount->is_mounted())
+    return -ENOTCONN;
+
+  int r = cmount->get_client()->copy_file_range(src_fd, *src_off, dst_fd, *dst_off, len, flags);
+  if (r > 0) {
+    *src_off += r;
+    *dst_off += r;
+  }
+  return r;
+}

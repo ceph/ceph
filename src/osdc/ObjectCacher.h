@@ -370,6 +370,7 @@ class ObjectCacher {
     void replace_journal_tid(BufferHead *bh, ceph_tid_t tid);
     void truncate(loff_t s);
     void discard(loff_t off, loff_t len, C_GatherBuilder* commit_gather);
+    void invalidate(loff_t off, loff_t len);
 
     // reference counting
     int get() {
@@ -667,6 +668,13 @@ public:
   void discard_set(ObjectSet *oset, const std::vector<ObjectExtent>& ex);
   void discard_writeback(ObjectSet *oset, const std::vector<ObjectExtent>& ex,
                          Context* on_finish);
+
+  /**
+   * Forget what is cached of these extents, dirty data included, after
+   * the objects were changed behind our back.  In-flight reads of them are
+   * sent again, unlike with a discard, which makes them return zeros.
+   */
+  void invalidate_set(ObjectSet *oset, const std::vector<ObjectExtent>& ex);
 
   /**
    * Retry any in-flight reads that get -ENOENT instead of marking
