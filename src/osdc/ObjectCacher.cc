@@ -675,6 +675,39 @@ void ObjectCacher::Object::discard(loff_t off, loff_t len,
   finish_contexts(oc->cct, waiting_for_read, 0); /* restart reads */
 }
 
+void ObjectCacher::Object::invalidate(loff_t off, loff_t len)
+{
+  ceph_assert(ceph_mutex_is_locked(oc->lock));
+  ldout(oc->cct, 10) << "invalidate " << *this << " " << off << "~" << len
+		     << dendl;
+
+  // an in-flight read may return the -ENOENT of before the change
+  for (auto p = reads.begin(); !p.end(); ++p)
+    (*p)->distrust_enoent();
+
+  /*
+   * bh_read_finish() skips the buffers that are gone or that another read
+   * was sent for, so the ones with an in-flight read can be removed.
+   */
+  std::list<Context*> waiting_for_read;
+  for (auto p = data_lower_bound(off); p != data.end(); ) {
+    BufferHead *bh = p->second;
+    if (bh->start() >= off + len)
+      break;
+    ++p;
+    if (!bh->is_rx())
+      continue;
+    for ([[maybe_unused]] auto& [o, ctxs] : bh->waitfor_read)
+      waiting_for_read.splice(waiting_for_read.end(), ctxs);
+    bh->waitfor_read.clear();
+    oc->bh_remove(this, bh);
+    delete bh;
+  }
+
+  discard(off, len, nullptr);
+  finish_contexts(oc->cct, waiting_for_read, 0); /* restart reads */
+}
+
 
 
 /*** ObjectCacher ***/
@@ -2564,6 +2597,30 @@ void ObjectCacher::discard_set(ObjectSet *oset, const vector<ObjectExtent>& exls
  * exls from the in-memory oset. If the bh is in TX state, the discard
  * will wait for the write to commit prior to invoking on_finish.
  */
+void ObjectCacher::invalidate_set(ObjectSet *oset,
+				  const vector<ObjectExtent>& exls)
+{
+  ceph_assert(ceph_mutex_is_locked(lock));
+  // objects may have no entry for the pool yet
+  if (oset->objects.empty())
+    return;
+  bool was_dirty = oset->dirty_or_tx > 0;
+
+  for (auto& ex : exls) {
+    auto& obs = objects[oset->poolid];
+    auto p = obs.find(sobject_t(ex.oid, CEPH_NOSNAP));
+    if (p == obs.end())
+      continue;
+    // the reads that are restarted may close it
+    Object *ob = p->second;
+    ob->get();
+    ob->invalidate(ex.offset, ex.length);
+    ob->put();
+  }
+
+  _discard_finish(oset, was_dirty, nullptr);
+}
+
 void ObjectCacher::discard_writeback(ObjectSet *oset,
                                      const vector<ObjectExtent>& exls,
                                      Context* on_finish)
