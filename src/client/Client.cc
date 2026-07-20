@@ -19997,6 +19997,20 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   return 0;
 }
 
+int Client::ll_copy_file_range(Fh *src_fh, int64_t src_off,
+                               Fh *dst_fh, int64_t dst_off,
+                               size_t len, unsigned int flags)
+{
+  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+  if (!mref_reader.is_state_satisfied())
+    return -ENOTCONN;
+
+  std::unique_lock lock(client_lock);
+  if (!src_fh || !_ll_fh_exists(src_fh) || !dst_fh || !_ll_fh_exists(dst_fh))
+    return -EBADF;
+  return _copy_file_range(src_fh, src_off, dst_fh, dst_off, len, flags);
+}
+
 int Client::copy_file_range(int src_fd, int64_t src_off,
                             int dst_fd, int64_t dst_off,
                             size_t len, unsigned int flags)
