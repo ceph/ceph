@@ -472,6 +472,9 @@ public:
                       int dst_fd, int64_t dst_off,
                       size_t len, unsigned int flags);
 
+  int ll_copy_file_range(Fh *src_fh, int64_t src_off,
+                         Fh *dst_fh, int64_t dst_off,
+                         size_t len, unsigned int flags);
 
   int mds_command(
     const std::string &mds_spec,
