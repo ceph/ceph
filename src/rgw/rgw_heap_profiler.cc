@@ -22,7 +22,7 @@
 #include "common/dout.h"
 #include "global/global_context.h"
 #include "include/compat.h"
-#include "include/str_list.h"
+#include "include/str_lib.h"
 #include "perfglue/heap_profiler.h"
 #include "rgw_main.h"
 
@@ -50,8 +50,7 @@ public:
       errss << "unable to get value for command \"heap\"";
       return -EINVAL;
     }
-    vector<string> cmd_vec;
-    get_str_vec(heapcmd, cmd_vec);
+    auto cmd_vec = ceph::split_strings(heapcmd);
     string value;
     if (cmd_getval(cmdmap, "value", value)) {
       cmd_vec.push_back(value);
