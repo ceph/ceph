@@ -25,6 +25,7 @@
 #include "json_spirit/json_spirit.h"
 #include "common/ceph_json.h"
 
+#include <list>
 #include <ostream>
 #include <sstream>
 
@@ -540,7 +541,7 @@ bool arg_in_range(T value, const arg_desc_t& desc, std::ostream& os) {
   if (range == desc.end()) {
     return true;
   }
-  auto min_max = get_str_list(string(range->second), "|");
+  auto min_max = ceph::split_strings(string(range->second), "|");
   auto min = str_to_num<T>(min_max.front());
   auto max = std::numeric_limits<T>::max();
   if (min_max.size() > 1) {
