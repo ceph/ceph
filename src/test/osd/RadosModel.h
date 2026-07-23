@@ -47,6 +47,7 @@ enum TestOpType {
   TEST_OP_WRITE,
   TEST_OP_WRITE_EXCL,
   TEST_OP_WRITESAME,
+  TEST_OP_ZERO,
   TEST_OP_DELETE,
   TEST_OP_SNAP_CREATE,
   TEST_OP_SNAP_REMOVE,
@@ -69,7 +70,10 @@ enum TestOpType {
   TEST_OP_TIER_PROMOTE,
   TEST_OP_TIER_FLUSH,
   TEST_OP_SET_CHUNK,
-  TEST_OP_TIER_EVICT
+  TEST_OP_TIER_EVICT,
+  TEST_OP_MAPEXT,
+  TEST_OP_WRITE_ZEROS,
+  NUM_TEST_OP_TYPES // not an op: number of enumerators above; must remain last
 };
 
 class LogHelper {
@@ -224,7 +228,7 @@ public:
   const uint64_t max_stride_size;
   AttrGenerator attr_gen;
   bool no_omap;
-  const bool no_sparse;
+  bool no_sparse;
   bool pool_snaps;
   bool write_fadvise_dontneed;
   std::string low_tier_pool_name;
@@ -242,6 +246,7 @@ public:
   int initial_migration_delay;
   std::thread pool_migration_thread;
   std::string crush_location;
+  uint64_t mapext_alignment = 1;
 
   RadosTestContext(const std::string &pool_name,
      int max_in_flight,
@@ -381,6 +386,13 @@ public:
       }
     }
 
+    {
+      uint64_t alignment = 0;
+      r = io_ctx.pool_required_alignment2(&alignment);
+      if (r == 0 && alignment != 0)
+        mapext_alignment = alignment;
+    }
+
     char hostname_cstr[100];
     gethostname(hostname_cstr, 100);
     std::stringstream hostpid;
@@ -404,9 +416,10 @@ public:
   //   min_expected = get_min_written_extents() clipped to query range (no
   //                  rounding).  The OSD must return at least these extents.
   //
-  // Full alignment-sized all-zero blocks are excluded from min because after
-  // shard recovery the OSD may drop them.  Sub-aligned edge fragments are kept
-  // in min because the OSD always allocates them as literal-zero writes.
+  // All-zero byte ranges are excluded from min because after shard recovery
+  // the OSD may drop them — this applies to full alignment-sized blocks and
+  // to sub-aligned head/tail fragments alike: a fragment written into a
+  // pre-existing hole is all-zero and the OSD may leave it as a hole.
   // Outward rounding of max allows for partial writes being rounded to full
   // alignment blocks after recovery.
   bool check_sparse_extent_map(
@@ -514,6 +527,11 @@ public:
   void set_no_omap(bool value)
   {
     no_omap = value;
+  }
+
+  void set_no_sparse(bool value)
+  {
+    no_sparse = value;
   }
 
   void loop(TestOpGenerator *gen)
@@ -1640,6 +1658,209 @@ public:
   }
 };
 
+class ZeroOp : public TestOp {
+public:
+  std::string oid;
+  librados::AioCompletion *comp = nullptr;
+  uint64_t offset = 0;
+  uint64_t length = 0;
+
+  ZeroOp(int n,
+         RadosTestContext *context,
+         const std::string &oid,
+         TestOpStat *stat = 0)
+    : TestOp(n, context, stat), oid(oid)
+  {}
+
+  void _begin() override
+  {
+    std::lock_guard state_locker{context->state_lock};
+
+    ObjectDesc obj;
+    context->find_object(oid, &obj);
+    if (obj.deleted() || !obj.has_contents()) {
+      // nothing to zero on a non-existent object; skip silently
+      done = true;
+      context->kick();
+      return;
+    }
+
+    uint64_t obj_size = obj.most_recent_gen()->get_length(obj.most_recent());
+    if (obj_size == 0) {
+      done = true;
+      context->kick();
+      return;
+    }
+
+    offset = rand() % obj_size;
+    length = (rand() % (obj_size - offset)) + 1;
+
+    std::stringstream acc;
+    acc << context->prefix << "OID: " << oid << " snap " << context->current_snap << std::endl;
+    ContDesc cont(context->seq_num, context->current_snap, context->seq_num, acc.str());
+    context->update_object(new ZeroGenerator(offset, length, obj_size), oid, cont);
+    context->seq_num++;
+
+    context->oid_in_use.insert(oid);
+    context->oid_not_in_use.erase(oid);
+
+    // The OSD munges a zero reaching the end of the object into a truncate
+    // to offset; ZeroGenerator models this by shrinking the object.
+    std::stringstream trunc_note;
+    if (offset + length >= obj_size) {
+      trunc_note << " (reaches end of object, size "
+                 << obj_size << " -> " << offset << ")";
+    }
+    context->cout_prefix() << num << ":  zero oid " << oid
+      << " [" << offset << ", " << offset + length << ")"
+      << trunc_note.str() << std::endl;
+
+    auto *cb_arg = new std::pair<TestOp*, TestOp::CallbackInfo*>(
+      this, new TestOp::CallbackInfo(0));
+    comp = context->rados.aio_create_completion(
+      (void*) cb_arg, &write_callback);
+
+    librados::ObjectWriteOperation op;
+    op.zero(offset, length);
+    bufferlist contbl;
+    encode(cont, contbl);
+    op.setxattr("_header", contbl);
+    context->io_ctx.aio_operate(context->prefix + oid, comp, &op);
+  }
+
+  void _finish(CallbackInfo *info) override
+  {
+    std::lock_guard state_locker{context->state_lock};
+    ceph_assert(!done);
+    int r = comp->get_return_value();
+    if (r) {
+      std::cerr << "Error: oid " << oid << " zero returned error code "
+                << r << std::endl;
+      ceph_abort();
+    }
+    context->update_object_version(oid, comp->get_version64());
+    comp->release();
+    comp = nullptr;
+    context->oid_in_use.erase(oid);
+    context->oid_not_in_use.insert(oid);
+    context->kick();
+    done = true;
+  }
+
+  bool finished() override
+  {
+    return done;
+  }
+
+  std::string getType() override
+  {
+    return "ZeroOp";
+  }
+};
+
+class WriteZeroDataOp : public TestOp {
+public:
+  std::string oid;
+  librados::AioCompletion *comp = nullptr;
+  uint64_t offset = 0;
+  uint64_t length = 0;
+  uint64_t obj_size = 0;
+
+  WriteZeroDataOp(int n,
+                  RadosTestContext *context,
+                  const std::string &oid,
+                  TestOpStat *stat = 0)
+    : TestOp(n, context, stat), oid(oid)
+  {}
+
+  void _begin() override
+  {
+    std::lock_guard state_locker{context->state_lock};
+
+    ObjectDesc obj;
+    context->find_object(oid, &obj);
+
+    if (obj.deleted() || !obj.has_contents()) {
+      // Object does not exist yet — write at offset 0 with a random length.
+      offset = 0;
+      length = (rand() % context->max_size) + 1;
+      obj_size = length;
+    } else {
+      obj_size = obj.most_recent_gen()->get_length(obj.most_recent());
+      if (obj_size == 0) {
+        offset = 0;
+        length = (rand() % context->max_size) + 1;
+        obj_size = length;
+      } else {
+        offset = rand() % obj_size;
+        length = (rand() % (obj_size - offset)) + 1;
+      }
+    }
+
+    std::stringstream acc;
+    acc << context->prefix << "OID: " << oid << " snap "
+        << context->current_snap << std::endl;
+    ContDesc cont(context->seq_num, context->current_snap,
+                  context->seq_num, acc.str());
+    context->update_object(
+      new WriteZeroDataGenerator(offset, length, obj_size), oid, cont);
+    context->seq_num++;
+
+    context->oid_in_use.insert(oid);
+    context->oid_not_in_use.erase(oid);
+
+    context->cout_prefix() << num << ":  write_zeros oid " << oid
+      << " [" << offset << ", " << offset + length << ")"
+      << " obj_size " << obj_size << std::endl;
+
+    bufferlist bl;
+    bl.append_zero(length);
+
+    bufferlist contbl;
+    encode(cont, contbl);
+
+    auto *cb_arg = new std::pair<TestOp*, TestOp::CallbackInfo*>(
+      this, new TestOp::CallbackInfo(0));
+    comp = context->rados.aio_create_completion(
+      (void*) cb_arg, &write_callback);
+
+    librados::ObjectWriteOperation op;
+    op.write(offset, bl);
+    op.setxattr("_header", contbl);
+    op.truncate(obj_size);
+    context->io_ctx.aio_operate(context->prefix + oid, comp, &op);
+  }
+
+  void _finish(CallbackInfo *info) override
+  {
+    std::lock_guard state_locker{context->state_lock};
+    ceph_assert(!done);
+    int r = comp->get_return_value();
+    if (r) {
+      std::cerr << "Error: oid " << oid << " write_zeros returned error code "
+                << r << std::endl;
+      ceph_abort();
+    }
+    context->update_object_version(oid, comp->get_version64());
+    comp->release();
+    comp = nullptr;
+    context->oid_in_use.erase(oid);
+    context->oid_not_in_use.insert(oid);
+    context->kick();
+    done = true;
+  }
+
+  bool finished() override
+  {
+    return done;
+  }
+
+  std::string getType() override
+  {
+    return "WriteZeroDataOp";
+  }
+};
+
 class DeleteOp : public TestOp {
 public:
   std::string oid;
@@ -1905,6 +2126,10 @@ public:
 
     context->oid_in_use.erase(oid);
     context->oid_not_in_use.insert(oid);
+
+    int local_errors = 0;
+    state_locker.unlock();
+
     int retval = completions[0]->get_return_value();
     for (auto it = completions.begin();
          it != completions.end(); ++it) {
@@ -1955,32 +2180,32 @@ public:
 	if (to_check != old_value.most_recent()) {
 	  std::cerr << num << ": oid " << oid << " found incorrect object contents " << to_check
 	       << ", expected " << old_value.most_recent() << std::endl;
-	  context->errors++;
+	  local_errors++;
 	}
-        for (unsigned i = 0; i < results.size(); i++) {
-          if (is_sparse_read[i]) {
-            bool ok = old_value.check_sparse(extent_results[i], results[i], offlens[i]);
-            if (!ok) {
-              std::cerr << num << ": CORRUPTION: oid " << oid
-                        << " header claims " << to_check
-                        << " but byte content does not match" << std::endl;
-              context->errors++;
-            }
-            // Check allocation: the returned extent map must satisfy
-            // min_expected ⊆ actual ⊆ max_expected
-            const auto [sr_offset, sr_length] = offlens[i];
-            if (!context->check_sparse_extent_map(num, oid, sr_offset, sr_length,
-                                                  extent_results[i], old_value)) {
-              context->errors++;
-            }
-          } else {
-            bool ok = old_value.check(results[i], offlens[i]);
-            if (!ok) {
-              std::cerr << num << ": CORRUPTION: oid " << oid
-                        << " header claims " << to_check
-                        << " but byte content does not match" << std::endl;
-              context->errors++;
-            }
+	       for (unsigned i = 0; i < results.size(); i++) {
+	         if (is_sparse_read[i]) {
+	           bool ok = old_value.check_sparse(extent_results[i], results[i], offlens[i]);
+	           if (!ok) {
+	             std::cerr << num << ": CORRUPTION: oid " << oid
+	                       << " header claims " << to_check
+	                       << " but byte content does not match" << std::endl;
+	             local_errors++;
+	           }
+	           // Check allocation: the returned extent map must satisfy
+	           // min_expected ⊆ actual ⊆ max_expected
+	           const auto [sr_offset, sr_length] = offlens[i];
+	           if (!context->check_sparse_extent_map(num, oid, sr_offset, sr_length,
+	                                                 extent_results[i], old_value)) {
+	             local_errors++;
+	           }
+	         } else {
+	           bool ok = old_value.check(results[i], offlens[i]);
+	           if (!ok) {
+	             std::cerr << num << ": CORRUPTION: oid " << oid
+	                       << " header claims " << to_check
+	                       << " but byte content does not match" << std::endl;
+	             local_errors++;
+	           }
 
 	    uint32_t checksum = 0;
 	    if (checksum_retvals[i] == 0) {
@@ -1996,12 +2221,12 @@ public:
 	    if (checksum_retvals[i] != 0 || checksum != results[i].crc32c(-1)) {
 	      std::cerr << num << ": oid " << oid << " checksum " << checksums[i]
 	           << " incorrect, expecting " << results[i].crc32c(-1)
-                   << std::endl;
-	      context->errors++;
+	                  << std::endl;
+	      local_errors++;
 	    }
 	  }
 	}
-	if (context->errors) ceph_abort();
+	if (local_errors) ceph_abort();
       }
 
       // Attributes
@@ -2073,6 +2298,9 @@ public:
 	}
       }
     }
+
+    state_locker.lock();
+    context->errors += local_errors;
     for (auto it = completions.begin(); it != completions.end(); ++it) {
       (*it)->release();
     }

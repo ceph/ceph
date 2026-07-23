@@ -246,6 +246,110 @@ public:
   }
 };
 
+class ZeroGenerator : public ContentsGenerator {
+  uint64_t zero_offset;
+  uint64_t zero_length;
+  uint64_t obj_size;
+
+  class iterator_impl : public ContentsGenerator::iterator_impl {
+  public:
+    uint64_t pos;
+    const uint64_t end_pos;
+    explicit iterator_impl(uint64_t offset, uint64_t length)
+      : pos(offset), end_pos(offset + length) {}
+    char operator*() override { return '\0'; }
+    iterator_impl &operator++() override { ++pos; return *this; }
+    void seek(uint64_t _pos) override { pos = _pos; }
+    bool end() override { return pos >= end_pos; }
+    ContDesc get_cont() const override { return ContDesc(); }
+    uint64_t get_pos() const override { return pos; }
+  };
+
+public:
+  ZeroGenerator(uint64_t offset, uint64_t length, uint64_t obj_size)
+    : zero_offset(offset), zero_length(length), obj_size(obj_size) {}
+
+  // A zero that reaches (or passes) the end of the object is converted by the
+  // OSD into a truncate to zero_offset (see "munge ZERO -> TRUNCATE" in
+  // PrimaryLogPG::do_osd_op), so the object shrinks to zero_offset.
+  bool truncates() const {
+    return zero_offset + zero_length >= obj_size;
+  }
+
+  uint64_t get_length(const ContDesc &) override {
+    return truncates() ? zero_offset : obj_size;
+  }
+
+  uint64_t get_zero_offset() const { return zero_offset; }
+  uint64_t get_zero_length() const { return zero_length; }
+
+  void get_ranges_map(const ContDesc &, std::map<uint64_t, uint64_t> &out) override {
+    out.insert(std::make_pair(zero_offset, zero_length));
+  }
+
+  ContentsGenerator::iterator_impl *get_iterator_impl(const ContDesc &) override {
+    return new iterator_impl(zero_offset, zero_length);
+  }
+
+  ContentsGenerator::iterator_impl *dup_iterator_impl(
+    const ContentsGenerator::iterator_impl *in) override {
+    auto *ret = new iterator_impl(zero_offset, zero_length);
+    ret->seek(in->get_pos());
+    return ret;
+  }
+
+  void put_iterator_impl(ContentsGenerator::iterator_impl *in) override {
+    delete in;
+  }
+};
+
+class WriteZeroDataGenerator : public ContentsGenerator {
+  uint64_t write_offset;
+  uint64_t write_length;
+  uint64_t obj_size;
+
+  class iterator_impl : public ContentsGenerator::iterator_impl {
+  public:
+    uint64_t pos;
+    const uint64_t end_pos;
+    explicit iterator_impl(uint64_t offset, uint64_t length)
+      : pos(offset), end_pos(offset + length) {}
+    char operator*() override { return '\0'; }
+    iterator_impl &operator++() override { ++pos; return *this; }
+    void seek(uint64_t _pos) override { pos = _pos; }
+    bool end() override { return pos >= end_pos; }
+    ContDesc get_cont() const override { return ContDesc(); }
+    uint64_t get_pos() const override { return pos; }
+  };
+
+public:
+  WriteZeroDataGenerator(uint64_t offset, uint64_t length, uint64_t obj_size)
+    : write_offset(offset), write_length(length), obj_size(obj_size) {}
+
+  uint64_t get_length(const ContDesc &) override {
+    return obj_size;
+  }
+
+  void get_ranges_map(const ContDesc &, std::map<uint64_t, uint64_t> &out) override {
+    out.insert(std::make_pair(write_offset, write_length));
+  }
+
+  ContentsGenerator::iterator_impl *get_iterator_impl(const ContDesc &) override {
+    return new iterator_impl(write_offset, write_length);
+  }
+
+  ContentsGenerator::iterator_impl *dup_iterator_impl(
+    const ContentsGenerator::iterator_impl *in) override {
+    auto *ret = new iterator_impl(write_offset, write_length);
+    ret->seek(in->get_pos());
+    return ret;
+  }
+
+  void put_iterator_impl(ContentsGenerator::iterator_impl *in) override {
+    delete in;
+  }
+};
+
 class AttrGenerator : public RandGenerator {
   uint64_t max_len;
   uint64_t big_max_len;
@@ -405,9 +509,9 @@ public:
 
     char operator*() {
       if (current == layers.end()) {
-	return '\0';
+        return '\0';
       } else {
-	return pos >= size ? '\0' : *(current->iter);
+        return pos >= current->get_size() ? '\0' : *(current->iter);
       }
     }
 
@@ -444,7 +548,7 @@ public:
       while (s > 0) {
 	ceph_assert(cur_valid_till >= pos);
 	uint64_t next = std::min(s, cur_valid_till - pos);
-	if (current != layers.end() && pos < size) {
+	if (current != layers.end() && pos < current->get_size()) {
 	  ret.append(current->iter.gen_bl_advance(next));
 	} else {
 	  ret.append_zero(next);
@@ -475,10 +579,11 @@ public:
 
 	bufferlist to_check;
 	to_check.substr_of(bl, off, next);
-	if (current != layers.end() && pos < size) {
-	  if (!current->iter.check_bl_advance(to_check, error_at)) {
+	if (current != layers.end() && pos < current->get_size()) {
+	  uint64_t inner_error_at = 0;
+	  if (!current->iter.check_bl_advance(to_check, &inner_error_at)) {
 	    if (error_at)
-	      *error_at += off;
+	      *error_at = off + inner_error_at;
 	    return false;
 	  }
 	} else {
@@ -521,15 +626,15 @@ public:
   // takes ownership of gen
   void update(ContentsGenerator *gen, const ContDesc &next);
   bool check(bufferlist &to_check,
-	     const std::pair<uint64_t, uint64_t>& offlen);
+      const std::pair<uint64_t, uint64_t>& offlen);
   bool check_sparse(const std::map<uint64_t, uint64_t>& extends,
-		    bufferlist &to_check,
-		    const std::pair<uint64_t, uint64_t>& offlen);
+      bufferlist &to_check,
+      const std::pair<uint64_t, uint64_t>& offlen);
   const ContDesc &most_recent();
 
   // Returns the minimum set of byte ranges that MUST appear in the OSD's
-  // mapext result.  This is get_written_extents(alignment) minus any
-  // 4k-aligned, 4k-length blocks whose content is entirely zeros.
+  // mapext result.  This is get_written_extents(alignment) minus any byte
+  // range whose content (as read through the object model) is entirely zeros.
   //
   // Because writes and appends never produce zero bytes, a block is all-zeros
   // if and only if no write/append layer covers it (i.e. it was zeroed by a
@@ -537,10 +642,11 @@ public:
   // the OSD is free to drop such blocks from its allocation map, so the model
   // must not require them in the actual mapext result.
   //
-  // Partial blocks at the edges of extents (smaller than a full alignment
-  // unit) are included in the returned set — they will be narrowed further
-  // by inward rounding in the caller (MapextOp::_finish) so that sub-4k
-  // edge fragments are not required in the actual result either.
+  // This zero-check applies to all ranges: full alignment-unit blocks AND the
+  // partial fragments at the head and tail of each extent.  A head or tail
+  // fragment written into a pre-existing hole contains only zeros; the OSD
+  // may leave that region as a hole rather than allocating a new extent, so
+  // it must not be required in min_expected.
   interval_set<uint64_t> get_min_written_extents(uint64_t alignment) const;
 
   // Returns the set of byte ranges that are allocated (have data) on the
@@ -558,20 +664,22 @@ public:
   //    masked as data); the older zero's hole is clipped to the unmasked
   //    remainder, so it cannot remove bytes the newer write restored.
   //
-  // ZeroGenerator layers do not truncate.  Only write layers (VarLenGenerator,
-  // AppendGenerator, …) impose a truncation via get_length(); older data
-  // beyond any newer write-layer truncation is clamped away.
+  // Write layers (VarLenGenerator, AppendGenerator, …) impose a truncation via
+  // get_length(); older data beyond any newer write-layer truncation is
+  // clamped away.  A ZeroGenerator only truncates when the zero reaches the
+  // end of the object (the OSD converts it to a truncate to the zero offset);
+  // otherwise it does not truncate.
   //
   // EC pools (alignment > 1) have an additional consideration: the zero
   // operation in PrimaryLogPG emits a literal-zero write for any partial
   // alignment block at either edge of the zero range (head and tail).
-  // This write allocates the whole alignment-sized block on the OSD, even
-  // if no prior write ever touched it.  The tail partial block specifically
-  // — [hole_end, round_up(z_end, alignment)) — may not be covered by any
-  // older write layer, so it must be explicitly added to written here.
-  // (The head partial block [z_off, hole_start) is always within the
-  // previously-written object region, so older layers cover it naturally,
-  // but we add both for symmetry and correctness.)
+  // This write *may* allocate the whole alignment-sized block on the OSD —
+  // hence both edge blocks are added to written here (for max_expected).
+  // However, when the edge block was already a hole from a prior zero op,
+  // writing all-zero bytes into it does not necessarily allocate a new
+  // extent; the OSD may leave it as a hole.  That case is handled by
+  // get_min_written_extents(), which scans each partial fragment for
+  // all-zero content and excludes it from min_expected when found.
   interval_set<uint64_t> get_written_extents(uint64_t alignment = 1) const {
     interval_set<uint64_t> written;
     interval_set<uint64_t> masked;
@@ -581,7 +689,15 @@ public:
     for (auto &layer : layers) {
       ContentsGenerator *gen = layer.first.get();
       auto *zero_gen = dynamic_cast<ZeroGenerator *>(gen);
-      if (zero_gen != nullptr) {
+      if (zero_gen != nullptr && zero_gen->truncates()) {
+        // The zero was converted to a truncate to z_off: everything at or
+        // beyond z_off no longer exists, and nothing below z_off is changed,
+        // so there are no holes or EC edge blocks to account for.
+        const uint64_t z_off = zero_gen->get_zero_offset();
+        if (z_off < min_write_trunc) {
+          min_write_trunc = z_off;
+        }
+      } else if (zero_gen != nullptr) {
         // Compute the aligned hole range:
         //   alignment == 1 (replicated): full zeroed range is deallocated.
         //   alignment >  1 (EC):         only the aligned interior is
@@ -623,10 +739,15 @@ public:
         // mask) so the model reflects those allocations.
         if (alignment > 1) {
           // Head partial block: [z_off, hole_start).
-          // Only present if the zero range starts mid-block.
+          // Only present if the zero range starts mid-block.  Clamp to
+          // min_write_trunc: if a newer truncate cuts through the head edge,
+          // the part below the truncation point is still allocated.
           if (z_off < hole_start) {
             uint64_t head_block_end = hole_start;
-            if (min_write_trunc == UINT64_MAX || head_block_end <= min_write_trunc) {
+            if (min_write_trunc != UINT64_MAX && head_block_end > min_write_trunc) {
+              head_block_end = min_write_trunc;
+            }
+            if (z_off < head_block_end) {
               interval_set<uint64_t> head_edge;
               head_edge.insert(z_off, head_block_end - z_off);
               interval_set<uint64_t> head_unmasked;
@@ -665,6 +786,32 @@ public:
       } else {
         interval_set<uint64_t> layer_ranges;
         gen->get_ranges(layer.second, layer_ranges);
+        // EC pools (alignment > 1): if this older layer has data in the
+        // sub-alignment tail block containing min_write_trunc = T, i.e. in
+        // [T, align_up(T)), it allocated that whole block on the OSD.  A newer
+        // truncate down to T removes the data at and above T but leaves
+        // [align_down(T), T) allocated.  Record it (max_expected only;
+        // get_min_written_extents() drops it as all-zero unless a layer
+        // actually wrote data there).
+        if (alignment > 1 && min_write_trunc != UINT64_MAX &&
+            min_write_trunc % alignment != 0) {
+          const uint64_t t = min_write_trunc;
+          const uint64_t b_down = t / alignment * alignment;
+          const uint64_t b_up = b_down + alignment;
+          interval_set<uint64_t> tail_blk;
+          tail_blk.insert(t, b_up - t);
+          interval_set<uint64_t> inter;
+          inter.intersection_of(layer_ranges, tail_blk);
+          if (!inter.empty()) {
+            interval_set<uint64_t> residual;
+            residual.insert(b_down, t - b_down);
+            interval_set<uint64_t> res_decided;
+            res_decided.intersection_of(residual, masked);
+            residual.subtract(res_decided);
+            written.union_of(residual);
+            masked.union_of(residual);
+          }
+        }
         // Clamp this layer's ranges to the truncation imposed by all
         // newer write layers.
         if (min_write_trunc != UINT64_MAX) {
