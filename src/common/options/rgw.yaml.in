@@ -4014,7 +4014,9 @@ options:
     in a zone should use the same key. In multisite configurations, all
     zones in a realm should use the same key. A key of 16 characters is
     still accepted and uses AES-128-CBC. Such keys should be replaced
-    with a key of 32 characters.
+    with a key of 32 characters. When set, this option takes precedence
+    over the legacy key stored in the mon config-key store at
+    rgw/sts/legacy_key.
   see_also:
   - rgw_sts_token_format
   services:
