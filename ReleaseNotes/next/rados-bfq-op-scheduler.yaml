@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          A new experimental OSD op queue, `bfq`, is available via
+          `osd_op_queue = bfq`. Modeled on the Linux BFQ elevator as exposed through
+          the cgroups v2 io controller, it shares OSD throughput purely proportionally
+          between a background group and client workload-type streams (block, object
+          data and metadata, file data and metadata -- classified by pool application
+          metadata, including an explicit per-pool `traffic-class` key), using
+          weighted budget fair queueing with no device capacity estimate. Weights,
+          budgets, and an optional additive op cost model (`osd_bfq_cost_per_op`,
+          `osd_bfq_cost_per_io`) are tunable at runtime via the `osd_bfq_*`
+          options.
