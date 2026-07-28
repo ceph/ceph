@@ -32,6 +32,7 @@ set(osd_srcs
   Watch.cc
   Session.cc
   SnapMapper.cc
+  scheduler/BfqScheduler.cc
   scheduler/OpScheduler.cc
   scheduler/OpSchedulerItem.cc
   scheduler/mClockScheduler.cc
