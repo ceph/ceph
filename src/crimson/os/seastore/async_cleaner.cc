@@ -1577,9 +1577,18 @@ SegmentCleaner::mount_ret SegmentCleaner::mount()
         return mount_ertr::make_ready_future<
           segment_header_t>(NULL_SEGMENT_HEADER);
       }),
-      crimson::ct_error::enodata::handle([](auto) {
-        return mount_ertr::make_ready_future<
-          segment_header_t>(NULL_SEGMENT_HEADER);
+      crimson::ct_error::enodata::handle([this, segment_id](auto) {
+        return sm_group->release_segment(segment_id
+        ).handle_error(
+          crimson::ct_error::invarg::handle([](auto) {
+            return mount_ertr::now();
+          }),
+          crimson::ct_error::input_output_error::pass_further{},
+          crimson::ct_error::assert_all("unexpected error")
+        ).safe_then([] {
+          return mount_ertr::make_ready_future<
+            segment_header_t>(NULL_SEGMENT_HEADER);
+        });
       }),
       crimson::ct_error::input_output_error::pass_further{},
       crimson::ct_error::assert_all("unexpected error")
