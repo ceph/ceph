@@ -4705,7 +4705,7 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
                    CEPH_OSD_COPY_FROM_FLAG_RWORDERED;
   start_copy(cb, obc, src_hoid, my_oloc, 0, flags,
 	     obc->obs.oi.soid.snap == CEPH_NOSNAP,
-	     src_fadvise_flags, 0);
+	     src_fadvise_flags, 0, pool.info.tracks_zero_blocks());
 
   ceph_assert(obc->is_blocked());
 
@@ -8274,7 +8274,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  unsigned src_fadvise_flags = LIBRADOS_OP_FLAG_FADVISE_SEQUENTIAL;
 	  start_copy(cb, ctx->obc, src_hoid, my_oloc, 0, flags,
 		     obs.oi.soid.snap == CEPH_NOSNAP,
-		     src_fadvise_flags, 0);
+		     src_fadvise_flags, 0, pool.info.tracks_zero_blocks());
 
 	  dout(10) << "tier-promote oid:" << oi.soid << " manifest: " << obs.oi.manifest << dendl;
 	  result = -EINPROGRESS;
@@ -9047,8 +9047,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  start_copy(cb, ctx->obc, src, src_oloc, src_version,
 		     op.copy_from.flags | op.copy_from.flags2,
                      (op.copy_from.flags2 & CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES),
-		     op.copy_from.src_fadvise_flags,
-		     op.flags);
+                      op.copy_from.src_fadvise_flags,
+                      op.flags, pool.info.tracks_zero_blocks());
 	  result = -EINPROGRESS;
 	} else {
 	  // finish
@@ -10143,24 +10143,45 @@ struct C_Copyfrom : public Context {
 };
 
 struct C_CopyFrom_AsyncReadCb : public Context {
+  PrimaryLogPG *pg;
+  PrimaryLogPG::OpContext *opctx;
   OSDOp *osd_op;
   object_copy_data_t reply_obj;
   uint64_t features;
   size_t len;
-  C_CopyFrom_AsyncReadCb(OSDOp *osd_op, uint64_t features) :
-    osd_op(osd_op), features(features), len(0) {}
+  uint64_t data_offset_start = 0; // cursor.data_offset before the read advance
+  uint64_t data_offset_end = 0;   // cursor.data_offset after the read advance
+  // Populated by the sparse-read path (Fast EC); empty for the legacy path.
+  std::map<uint64_t, uint64_t> ext_map;
+  ceph::buffer::list data_bl;
+  bool sparse_read = false;
+  C_CopyFrom_AsyncReadCb(PrimaryLogPG *pg, PrimaryLogPG::OpContext *ctx,
+                         OSDOp *osd_op, uint64_t features) :
+    pg(pg), opctx(ctx), osd_op(osd_op), features(features), len(0) {}
   void finish(int r) override {
     osd_op->rval = r;
-    if (r < 0) {
-      return;
+    if (r >= 0) {
+      if (sparse_read) {
+        // Sparse path: data_bl contains only the non-hole bytes; ext_map has
+        // the object-space extent map.
+        reply_obj.data.swap(data_bl);
+        reply_obj.extent_map = std::move(ext_map);
+        reply_obj.flags |= object_copy_data_t::FLAG_SPARSE_READ;
+        reply_obj.cursor.data_offset = data_offset_end;
+      } else {
+        // Legacy path: reply_obj.data was written directly; truncate to len.
+        ceph_assert(len > 0);
+        ceph_assert(len <= reply_obj.data.length());
+        bufferlist bl;
+        bl.substr_of(reply_obj.data, 0, len);
+        reply_obj.data.swap(bl);
+      }
+      encode(reply_obj, osd_op->outdata, features);
     }
 
-    ceph_assert(len > 0);
-    ceph_assert(len <= reply_obj.data.length());
-    bufferlist bl;
-    bl.substr_of(reply_obj.data, 0, len);
-    reply_obj.data.swap(bl);
-    encode(reply_obj, osd_op->outdata, features);
+    if (sparse_read) {
+      opctx->finish_read(pg);
+    }
   }
 };
 
@@ -10211,7 +10232,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
   object_copy_data_t _reply_obj;
   C_CopyFrom_AsyncReadCb *cb = nullptr;
   if (pool.info.is_erasure()) {
-    cb = new C_CopyFrom_AsyncReadCb(&osd_op, features);
+    cb = new C_CopyFrom_AsyncReadCb(this, ctx, &osd_op, features);
   }
   object_copy_data_t &reply_obj = cb ? cb->reply_obj : _reply_obj;
   // size, mtime
@@ -10261,24 +10282,45 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
     if (cursor.data_offset < oi.size) {
       uint64_t max_read = std::min(oi.size - cursor.data_offset, (uint64_t)left);
       if (cb) {
-	async_read_started = true;
-	ctx->pending_async_reads.push_back(
-	  make_pair(
-	    boost::make_tuple(cursor.data_offset, max_read, osd_op.op.flags),
-	    make_pair(&bl, cb)));
-	cb->len = max_read;
-
-        ctx->op_finishers[ctx->current_osd_subop_num].reset(
-          new ReadFinisher(osd_op));
-	result = -EINPROGRESS;
-
-	dout(10) << __func__ << ": async_read noted for " << soid << dendl;
+        async_read_started = true;
+        // Fast EC: try sparse read to get data + extent map in one pass.
+        int sparse_r = pgbackend->objects_sparse_read_async(
+          oi.soid, cursor.data_offset, max_read, oi.size, osd_op.op.flags,
+          &cb->ext_map, &cb->data_bl, cb,
+          oi.force_allocated_extents.get_intervals());
+        if (sparse_r == 0) {
+          // Sparse read accepted: completion will fire cb->finish().
+          cb->sparse_read = true;
+          cb->data_offset_start = cursor.data_offset;
+          cb->data_offset_end = cursor.data_offset + max_read;
+          ctx->op_finishers[ctx->current_osd_subop_num].reset(
+            new ReadFinisher(osd_op));
+          ctx->inflightreads = 1;
+          in_progress_async_reads.push_back(make_pair(ctx->op, ctx));
+          result = -EINPROGRESS;
+          dout(10) << __func__ << ": ec sparse_read async noted for " << soid << dendl;
+        } else if (sparse_r == -EOPNOTSUPP) {
+          // Classic EC: fall back to the legacy async read path.
+          ctx->pending_async_reads.push_back(
+            make_pair(
+              boost::make_tuple(cursor.data_offset, max_read, osd_op.op.flags),
+              make_pair(&bl, cb)));
+          cb->len = max_read;
+          ctx->op_finishers[ctx->current_osd_subop_num].reset(
+            new ReadFinisher(osd_op));
+          result = -EINPROGRESS;
+          dout(10) << __func__ << ": async_read noted for " << soid << dendl;
+        } else {
+          delete cb;
+          cb = nullptr;
+          return sparse_r;
+        }
       } else {
- result = pgbackend->objects_read_sync(
-   oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
-   oi.size, ctx->op->coro_handles);
-	if (result < 0)
-	  return result;
+        result = pgbackend->objects_read_sync(
+          oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
+          oi.size, ctx->op->coro_handles);
+        if (result < 0)
+          return result;
       }
       left -= max_read;
       cursor.data_offset += max_read;
@@ -10419,7 +10461,8 @@ void PrimaryLogPG::start_copy(CopyCallback *cb, ObjectContextRef obc,
 			      version_t version, unsigned flags,
 			      bool mirror_snapset,
 			      unsigned src_obj_fadvise_flags,
-			      unsigned dest_obj_fadvise_flags)
+			      unsigned dest_obj_fadvise_flags,
+			      bool track_fae)
 {
   const hobject_t& dest = obc->obs.oi.soid;
   dout(10) << __func__ << " " << dest
@@ -10443,6 +10486,7 @@ void PrimaryLogPG::start_copy(CopyCallback *cb, ObjectContextRef obc,
   CopyOpRef cop(std::make_shared<CopyOp>(cb, obc, src, oloc, version, flags,
 			   mirror_snapset, src_obj_fadvise_flags,
 			   dest_obj_fadvise_flags));
+  cop->track_fae = track_fae;
   copy_ops[dest] = cop;
   dout(20) << fmt::format("{}: blocking {}", __func__, dest) << dendl;
   obc->start_block();
@@ -10527,6 +10571,7 @@ void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
 	      &cop->results.truncate_seq,
 	      &cop->results.truncate_size,
               &cop->results.watchers,
+              &cop->extent_map,
 	      &cop->rval);
   op.set_last_op_flags(cop->src_obj_fadvise_flags);
 
@@ -10759,6 +10804,8 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
 
   ceph_assert(cop->rval >= 0);
 
+  cop->is_sparse_read = cop->results.flags & object_copy_data_t::FLAG_SPARSE_READ;
+
   if (!cop->temp_cursor.data_complete) {
     cop->results.data_digest = cop->data.crc32c(cop->results.data_digest);
   }
@@ -10776,8 +10823,8 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
 
   if (!cop->temp_cursor.attr_complete) {
     for (map<string,bufferlist>::iterator p = cop->attrs.begin();
-	 p != cop->attrs.end();
-	 ++p) {
+         p != cop->attrs.end();
+         ++p) {
       cop->results.attrs[string("_") + p->first] = p->second;
     }
     cop->attrs.clear();
@@ -11052,10 +11099,45 @@ void PrimaryLogPG::_write_copy_chunk(CopyOpRef cop, PGTransaction *t)
     t->create(cop->results.temp_oid);
   }
   if (!cop->temp_cursor.data_complete) {
-    ceph_assert(cop->data.length() + cop->temp_cursor.data_offset ==
-	   cop->cursor.data_offset);
+    if (cop->is_sparse_read && pool.info.requires_aligned_append()) {
+      /**
+       * Append-only EC destinations cannot store holes: every write must be a
+       * stripe-aligned append at the object's current size. Rebuild this chunk
+       * as dense, zero-filling the holes, and write it through the dense /
+       * aligned-append path below (which keeps the required_alignment() trim).
+       */
+      const uint64_t chunk_start = cop->temp_cursor.data_offset;
+      const uint64_t chunk_end = cop->cursor.data_offset;
+      bufferlist dense;
+      uint64_t bl_pos = 0;      // cursor into the packed, non-hole bytes
+      uint64_t pos = chunk_start;
+      for (auto& [ext_off, ext_len] : cop->extent_map) {
+        ceph_assert(ext_off >= pos);
+        if (ext_off > pos) {
+          dense.append_zero(ext_off - pos);
+        }
+        bufferlist slice;
+        slice.substr_of(cop->data, bl_pos, ext_len);
+        dense.append(slice);
+        bl_pos += ext_len;
+        pos = ext_off + ext_len;
+      }
+      if (pos < chunk_end) {
+        dense.append_zero(chunk_end - pos);
+      }
+      cop->data.swap(dense);
+      cop->extent_map.clear();
+      cop->is_sparse_read = false;
+    }
+    ceph_assert(cop->is_sparse_read ||
+    cop->data.length() + cop->temp_cursor.data_offset ==
+    cop->cursor.data_offset);
+    ceph_assert(!cop->is_sparse_read ||
+    cop->data.length() + cop->temp_cursor.data_offset <=
+    cop->cursor.data_offset);
     if (pool.info.required_alignment() &&
-	!cop->cursor.data_complete) {
+        !cop->cursor.data_complete &&
+        !cop->is_sparse_read) {
       /**
        * Trim off the unaligned bit at the end, we'll adjust cursor.data_offset
        * to pick it up on the next pass.
@@ -11073,13 +11155,48 @@ void PrimaryLogPG::_write_copy_chunk(CopyOpRef cop, PGTransaction *t)
 	       cop->cursor.data_offset);
       }
     }
-    if (cop->data.length()) {
+    const bool track_fae = cop->track_fae;
+    if (cop->is_sparse_read) {
+      // Sparse path: write only the extents that have data, leaving holes.
+      // cop->data holds the non-hole bytes for this chunk packed sequentially.
+      const uint64_t chunk_start = cop->temp_cursor.data_offset;
+      uint64_t bl_pos = 0;
+      for (auto& [ext_off, ext_len] : cop->extent_map) {
+        ceph_assert(ext_off >= chunk_start);
+        if (bl_pos + ext_len > cop->data.length()) {
+          derr << __func__ << " extent overflows data buffer:"
+               << " ext_off=" << ext_off
+               << " ext_len=" << ext_len
+               << " bl_pos=" << bl_pos
+               << " data_length=" << cop->data.length()
+               << " extent_map=" << cop->extent_map
+               << " chunk_start=" << chunk_start
+               << dendl;
+          ceph_abort_msg("bl_pos + ext_len > cop->data.length()");
+        }
+        bufferlist slice;
+        slice.substr_of(cop->data, bl_pos, ext_len);
+        t->write(cop->results.temp_oid, ext_off, ext_len, slice,
+                 cop->dest_obj_fadvise_flags);
+        if (track_fae) {
+          cop->results.force_allocated_extents.union_of(
+            detect_zero_blocks(slice, ext_off));
+        }
+        bl_pos += ext_len;
+      }
+      cop->extent_map.clear();
+    } else if (!cop->is_sparse_read && cop->data.length()) {
+      // Non-sparse path (Classic EC or old peer): single contiguous write.
       t->write(
-	cop->results.temp_oid,
-	cop->temp_cursor.data_offset,
-	cop->data.length(),
-	cop->data,
-	cop->dest_obj_fadvise_flags);
+        cop->results.temp_oid,
+        cop->temp_cursor.data_offset,
+        cop->data.length(),
+        cop->data,
+        cop->dest_obj_fadvise_flags);
+      if (track_fae) {
+        cop->results.force_allocated_extents.union_of(
+          detect_zero_blocks(cop->data, cop->temp_cursor.data_offset));
+      }
     }
     cop->data.clear();
   }
@@ -11140,6 +11257,8 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
     obs.exists = true;
   }
   cb->results->fill_in_final_tx(ctx->op_t.get());
+
+  obs.oi.force_allocated_extents = cb->results->force_allocated_extents;
 
   // CopyFromCallback fills this in for us
   obs.oi.user_version = ctx->user_at_version;
