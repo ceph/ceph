@@ -6378,27 +6378,25 @@ PeeringState::Backfilling::Backfilling(my_context ctx)
   }
 }
 
-void PeeringState::Backfilling::backfill_release_reservations()
+void PeeringState::backfill_release_reservations()
 {
-  DECLARE_LOCALS;
   pl->cancel_local_background_io_reservation();
-  for (auto it = ps->backfill_targets.begin();
-       it != ps->backfill_targets.end();
+  for (auto it = backfill_targets.begin();
+       it != backfill_targets.end();
        ++it) {
-    ceph_assert(*it != ps->pg_whoami);
+    ceph_assert(*it != pg_whoami);
     pl->send_cluster_message(
       it->osd,
       TOPNSPC::make_message<MBackfillReserve>(
 	MBackfillReserve::RELEASE,
-	spg_t(ps->info.pgid.pgid, it->shard),
-	ps->get_osdmap_epoch()),
-      ps->get_osdmap_epoch());
+	spg_t(info.pgid.pgid, it->shard),
+	get_osdmap_epoch()),
+      get_osdmap_epoch());
   }
 }
 
-void PeeringState::Backfilling::suspend_backfill()
+void PeeringState::suspend_backfill()
 {
-  DECLARE_LOCALS;
   backfill_release_reservations();
   pl->on_backfill_suspended();
 }
@@ -6407,7 +6405,7 @@ boost::statechart::result
 PeeringState::Backfilling::react(const Backfilled &c)
 {
   DECLARE_LOCALS;
-  backfill_release_reservations();
+  ps->backfill_release_reservations();
   if (ps->needs_recovery()) {
     return transit<WaitLocalRecoveryReserved>();
   }
@@ -6417,7 +6415,8 @@ PeeringState::Backfilling::react(const Backfilled &c)
 boost::statechart::result
 PeeringState::Backfilling::react(const DoPoolMigration &c)
 {
-  backfill_release_reservations();
+  DECLARE_LOCALS;
+  ps->backfill_release_reservations();
   return transit<WaitLocalPoolMigrationReserved>();
 }
 
@@ -6429,7 +6428,7 @@ PeeringState::Backfilling::react(const DeferBackfill &c)
     psdout(10) << "defer backfill, retry delay " << c.delay << dendl;
     ps->state_set(PG_STATE_BACKFILL_WAIT);
     ps->state_clear(PG_STATE_BACKFILLING);
-    suspend_backfill();
+    ps->suspend_backfill();
 
     pl->schedule_event_after(
       std::make_shared<PGPeeringEvent>(
@@ -6454,7 +6453,7 @@ PeeringState::Backfilling::react(const UnfoundBackfill &c)
   psdout(10) << "backfill has unfound, can't continue" << dendl;
   ps->state_set(PG_STATE_BACKFILL_UNFOUND);
   ps->state_clear(PG_STATE_BACKFILLING);
-  suspend_backfill();
+  ps->suspend_backfill();
   return transit<NotBackfilling>();
 }
 
@@ -6465,7 +6464,7 @@ PeeringState::Backfilling::react(const RemoteReservationRevokedTooFull &)
 
   ps->state_set(PG_STATE_BACKFILL_TOOFULL);
   ps->state_clear(PG_STATE_BACKFILLING);
-  suspend_backfill();
+  ps->suspend_backfill();
 
   pl->schedule_event_after(
     std::make_shared<PGPeeringEvent>(
@@ -6483,7 +6482,7 @@ PeeringState::Backfilling::react(const RemoteReservationRevoked &)
   DECLARE_LOCALS;
   if (ps->needs_backfill()) {
     ps->state_set(PG_STATE_BACKFILL_WAIT);
-    suspend_backfill();
+    ps->suspend_backfill();
     return transit<WaitLocalBackfillReserved>();
   } else {
     // raced with MOSDPGBackfill::OP_BACKFILL_FINISH, ignore
