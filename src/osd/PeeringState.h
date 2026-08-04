@@ -1087,7 +1087,6 @@ public:
       post_event(RemoteReservationRevokedTooFull());
       return discard_event();
     }
-    void backfill_release_reservations();
     boost::statechart::result react(const Backfilled& evt);
     boost::statechart::result react(const RemoteReservationRevokedTooFull& evt);
     boost::statechart::result react(const RemoteReservationRevoked& evt);
@@ -1957,6 +1956,8 @@ public:
     }
   }
 
+  void suspend_backfill();
+  void backfill_release_reservations();
 private:
   bool check_prior_readable_down_osds(const OSDMapRef& map);
 
