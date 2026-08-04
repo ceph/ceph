@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          `connect()` can now retry after a transient failure, such as during a
+          monitor election. Set `rados_connect_retries` (default `0`, no retries)
+          and `rados_connect_retry_interval` (the delay in seconds).
