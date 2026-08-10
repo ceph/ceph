@@ -924,7 +924,7 @@ int RadosBucket::read_stats(const DoutPrefixProvider *dpp, optional_yield y,
 			    const bucket_index_layout_generation& idx_layout,
 			    int shard_id, std::string* bucket_ver, std::string* master_ver,
 			    std::map<RGWObjCategory, RGWStorageStats>& stats,
-			    std::optional<std::map<std::string, RGWStorageStats>>& sc_stats,
+			    std::optional<std::map<std::string, RGWStorageClassStats>>& sc_stats,
 			    std::string* max_marker, bool* syncstopped)
 {
   return store->getRados()->get_bucket_stats(dpp, y, info, idx_layout, shard_id, bucket_ver, master_ver, stats,sc_stats, max_marker, syncstopped);
