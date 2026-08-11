@@ -5,6 +5,8 @@
 
 #include "common/dout.h"
 #include "common/errno.h"
+#include "include/neorados/RADOS.hpp"
+#include "osd/osd_types.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/Utils.h"
 #include "librbd/crypto/EncryptionFormat.h"
@@ -40,7 +42,31 @@ void FormatRequest<I>::send() {
     finish(-ENOTSUP);
     return;
   }
-  
+
+  {
+    // An EC data pool can only be used for an encrypted image if it keeps
+    // blocks that were written as zeros allocated, which needs EC overwrites,
+    // EC optimizations and preserve allocation.
+    auto pool_id = m_image_ctx->data_ctx.get_id();
+    auto& rados_api = m_image_ctx->rados_api;
+    if (rados_api.pool_is_erasure(pool_id)) {
+      bool has_overwrites = rados_api.pool_has_flag(
+        pool_id, pg_pool_t::FLAG_EC_OVERWRITES);
+      bool has_optimizations = rados_api.pool_has_flag(
+        pool_id, pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+      bool has_preserve = rados_api.pool_has_flag(
+        pool_id, pg_pool_t::FLAG_PRESERVE_ALLOCATION);
+      if (!has_overwrites || !has_optimizations || !has_preserve) {
+        lderr(m_image_ctx->cct)
+          << "cannot format image for encryption: its EC data pool must have "
+          << "EC overwrites, EC optimizations and preserve allocation enabled"
+          << dendl;
+        finish(-EINVAL);
+        return;
+      }
+    }
+  }
+
   if (m_image_ctx->encryption_format.get() == nullptr) {
     format();
     return;
