@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "common/Clock.h"
 #include "rgw_sync.h"
 #include "rgw_rest_conn.h"
 #include "rgw_cr_rados.h"
@@ -1381,6 +1382,19 @@ int RGWMetaSyncSingleEntryCR::operate(const DoutPrefixProvider *dpp) {
       if (marker_tracker) {
         marker_tracker->reset_need_retry(raw_key);
       }
+      if (raw_key.starts_with("bucket.instance:") &&
+          cct->_conf->rgw_inject_delay_sec > 0 &&
+          std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
+              "delay_meta_sync_bucket_instance_fetch") {
+        delay_end = ceph_clock_now();
+        delay_end += cct->_conf->rgw_inject_delay_sec;
+        tn->log(0, SSTR("injecting a delay of " << cct->_conf->rgw_inject_delay_sec
+                        << "s for bucket.instance metadata fetch"));
+        // wait() can be woken early by a stale timer, so wait out the deadline
+        while (ceph_clock_now() < delay_end) {
+          yield wait(delay_end - ceph_clock_now());
+        }
+      }
       for (tries = 0; tries < NUM_TRANSIENT_ERROR_RETRIES; tries++) {
         yield {
           pos = raw_key.find(':');
@@ -1441,22 +1455,26 @@ int RGWMetaSyncSingleEntryCR::operate(const DoutPrefixProvider *dpp) {
               cct->_conf->rgw_inject_delay_sec > 0 &&
               std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
                   "delay_meta_sync_bucket_instance_store") {
-            yield {
-              utime_t dur;
-              dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
-              tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket.instance metadata store"));
-              wait(dur);
+            delay_end = ceph_clock_now();
+            delay_end += cct->_conf->rgw_inject_delay_sec;
+            tn->log(0, SSTR("injecting a delay of " << cct->_conf->rgw_inject_delay_sec
+                            << "s for bucket.instance metadata store"));
+            // wait() can be woken early by a stale timer, so wait out the deadline
+            while (ceph_clock_now() < delay_end) {
+              yield wait(delay_end - ceph_clock_now());
             }
           }
           if (section == "bucket" &&
               cct->_conf->rgw_inject_delay_sec > 0 &&
               std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
                   "delay_meta_sync_bucket_entrypoint_store") {
-            yield {
-              utime_t dur;
-              dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
-              tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket entrypoint metadata store"));
-              wait(dur);
+            delay_end = ceph_clock_now();
+            delay_end += cct->_conf->rgw_inject_delay_sec;
+            tn->log(0, SSTR("injecting a delay of " << cct->_conf->rgw_inject_delay_sec
+                            << "s for bucket entrypoint metadata store"));
+            // wait() can be woken early by a stale timer, so wait out the deadline
+            while (ceph_clock_now() < delay_end) {
+              yield wait(delay_end - ceph_clock_now());
             }
           }
           tn->log(10, SSTR("storing local metadata entry: " << section << ":" << key));

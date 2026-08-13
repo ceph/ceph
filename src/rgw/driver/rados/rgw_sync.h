@@ -512,6 +512,7 @@ class RGWMetaSyncSingleEntryCR : public RGWCoroutine {
   int tries;
 
   bool error_injection;
+  utime_t delay_end;
 
   RGWSyncTraceNodeRef tn;
 
