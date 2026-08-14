@@ -15136,6 +15136,23 @@ inode_snapshot_view(CInode *in, snapid_t snapid)
     {in->ino(), it->second.first, it->first}, snapid, it->second.inode};
 }
 
+// In a multi-object layout where each object spans multiple stripe units,
+// a contiguous object range can map to disjoint file ranges.
+static void add_file_extents(const file_layout_t& layout, uint64_t objectno,
+			     const interval_set<uint64_t>& object_extent,
+			     interval_set<uint64_t> *file_extents)
+{
+  file_layout_t l = layout; // extent_to_file() wants a non-const layout
+  std::vector<std::pair<uint64_t, uint64_t>> mapped;
+  for (const auto& [off, len] : object_extent) {
+    mapped.clear();
+    Striper::extent_to_file(g_ceph_context, &l, objectno, off, len, mapped);
+    for (const auto& [file_off, file_len] : mapped) {
+      file_extents->union_insert(file_off, file_len);
+    }
+  }
+}
+
 struct C_ListSnapsAggregator : public MDSIOContext {
   C_ListSnapsAggregator(MDSRank *mds,
                         const MDCache::FileBlockDiffSnapshot *in1,
@@ -15362,15 +15379,16 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
       auto it1 = find_clone(snapid1);
       auto it2 = find_clone(snapid2);
 
-      uint64_t offset = Striper::get_file_offset(g_ceph_context, &(in2->get_inode()->layout),
-                                                 snap_set->objectid, 0);
-
       if (it1 == it2) {
         dout(10) << __func__ << ": objectid=" << snap_set->objectid
                  << (it1 == clones.end() ? " exists in neither snap" : " is the same version in both snaps")
                  << " (seq=" << snap_set->snaps.seq << ")" << dendl;
         continue;
       }
+
+      const auto& layout = in2->get_inode()->layout;
+      // both in object coordinates, like clone_info_t::size and ::overlap
+      interval_set<uint64_t> object_extent, unchanged;
 
       // If the object exists in only one snapshot, report that version's full
       // data extent. CephFS reads a removed object as a hole in the newer
@@ -15380,15 +15398,15 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
         auto sz = created ? it2->size : it1->size;
         dout(10) << __func__ << ": objectid=" << snap_set->objectid << " exists only in snap "
                  << (created ? snapid2 : snapid1) << " (seq=" << snap_set->snaps.seq << "): ["
-                 << offset << "~" << sz << "]" << dendl;
-        extents.union_insert(offset, sz);
+                 << "0~" << sz << "] (object extent)" << dendl;
+        object_extent.union_insert(0, sz);
+        add_file_extents(layout, snap_set->objectid, object_extent, &extents);
         dout(20) << __func__ << ": (modified) extents=" << extents << dendl;
         continue;
       }
 
       ceph_assert(snapid1 < snapid2);
       ceph_assert(it1 < it2);
-      interval_set<uint64_t> extent;
 
       for (auto hops = std::distance(it1, it2); hops > 0; --hops) {
 	dout(20) << __func__ << ": [cloneid: " << it1->cloneid << " snaps: " << it1->snaps
@@ -15412,16 +15430,17 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
 	// and punch holes rather than writing zeros.
 	auto sz = std::max(it1->size, next_it->size);
 
-	extent.clear();
-	extent.union_insert(offset, sz);
+	object_extent.clear();
+	object_extent.union_insert(0, sz);
+	unchanged.clear();
 	for (auto &overlap_region : it1->overlap) {
-	  uint64_t overlap_offset = Striper::get_file_offset(g_ceph_context, &(in2->get_inode()->layout),
-							     snap_set->objectid, overlap_region.first);
-	  extent.erase(overlap_offset, overlap_region.second);
+	  unchanged.union_insert(overlap_region.first, overlap_region.second);
 	}
+	unchanged.intersection_of(object_extent);
+	object_extent.subtract(unchanged);
 
-	dout(20) << __func__ << ": (non overlapping) extent=" << extent << dendl;
-	extents.union_of(extent);
+	dout(20) << __func__ << ": (non overlapping) object extent=" << object_extent << dendl;
+	add_file_extents(layout, snap_set->objectid, object_extent, &extents);
 	dout(20) << __func__ << ": (modified) extents=" << extents << dendl;
 	++it1;
       }
