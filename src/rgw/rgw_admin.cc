@@ -8803,6 +8803,11 @@ next:
   }
 
   if (opt_cmd == OPT::GC_LIST) {
+    if (bypass_gc) {
+      cerr << "ERROR: 'gc list' command does not support --bypass-gc option" << std::endl;
+      return EINVAL;
+    }
+
     int index = 0;
     bool truncated;
     bool processing_queue = false;
@@ -8840,6 +8845,11 @@ next:
   }
 
   if (opt_cmd == OPT::GC_PROCESS) {
+    if (bypass_gc) {
+      cerr << "ERROR: 'gc process' command does not support --bypass-gc option" << std::endl;
+      return EINVAL;
+    }
+    
     rgw::sal::RadosStore* rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
     if (!rados_store) {
       cerr <<
