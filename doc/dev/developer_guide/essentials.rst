@@ -54,6 +54,8 @@ A working knowledge of git_ is essential to make a meaningful contribution to th
 Although the `Ceph "organization"`_ includes several software repositories,
 this document covers only one: https://github.com/ceph/ceph.
 
+.. _redmine-issue-tracker:
+
 Redmine issue tracker
 ---------------------
 

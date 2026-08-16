@@ -361,6 +361,9 @@ void Mgr::init()
   dout(4) << "Waiting for new OSDMap (e=" << e
           << ") that may blocklist prior active." << dendl;
   objecter->wait_for_osd_map(e);
+  // Not under Mgr::lock: send_beacon() takes it once
+  // mgr_module_load_expiration passes.
+  py_module_registry->standby_shutdown();
   lock.lock();
 
   // Start communicating with daemons to learn statistics etc

@@ -712,6 +712,19 @@ If the modules are still failing to initialize, please file a bug
 report under the `"mgr" project <https://tracker.ceph.com/projects/mgr>`_
 for further assistance.
 
+MGR_MODULE_SHUTDOWN_TIMEOUT
+___________________________
+
+When a standby Manager was promoted to active, a module's standby
+``shutdown()`` did not finish within :confval:`mgr_module_shutdown_timeout`.
+The promotion went ahead without waiting for it. The abandoned standby code
+may still be running and holding resources, such as a listening port, so the
+active instance of the module might not work correctly.
+
+This indicates a bug in the module. Please open a bug report in the
+:ref:`Ceph issue tracker <redmine-issue-tracker>`. To clear the warning,
+restart the active Manager daemon with ``ceph mgr fail``.
+
 OSDs
 ----
 

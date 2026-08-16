@@ -58,7 +58,10 @@ protected:
 
 public:
   int serve();
-  void shutdown();
+  // Calls shutdown() and joins the serve() thread on a detached thread.
+  // The future is ready once both finished. Until then the module code
+  // is still running, so the caller must not destroy this object.
+  [[nodiscard]] std::future<void> start_shutdown();
   void log(const std::string &record);
 
   const char *get_thread_name() const

@@ -52,6 +52,10 @@ private:
   std::unique_ptr<StandbyPyModules> standby_modules;
   std::unique_ptr<ThreadMonitor> thread_monitor;
 
+  // Modules whose standby shutdown() timed out during promotion, with
+  // the reason. Their code may still be running; reported in health.
+  std::map<std::string, std::string> abandoned_standby_modules;
+
   PyThreadState *pMainThreadState;
 
   // We have our own copy of MgrMap, because we are constructed
@@ -139,6 +143,10 @@ public:
       MonClient *monc,
       const std::map<std::string, std::string> &old_config);
 
+  // Stop standby modules ahead of active_start(). Blocks for up to
+  // mgr_module_shutdown_timeout, so callers must not hold locks that
+  // the beacon path takes (e.g. Mgr::lock).
+  void standby_shutdown();
   void active_start(
                 DaemonStateIndex &ds, ClusterState &cs,
                 const std::map<std::string, std::string> &kv_store,
