@@ -59,7 +59,7 @@
           i18n
         >
           <option value="">Select a filesystem</option>
-          @for (fs of filesystems; track fs) {
+          @for (fs of filesystems; track fs.name) {
             <option [value]="fs.name">
               {{ fs.name }}
             </option>

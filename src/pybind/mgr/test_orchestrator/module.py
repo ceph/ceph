@@ -315,3 +315,8 @@ class TestOrchestrator(MgrModule, orchestrator.Orchestrator):
         assert not spec.placement.hosts or len(spec.placement.hosts) == spec.placement.count
         assert all([isinstance(h, str) for h in spec.placement.hosts])
         return spec.one_line_str()
+
+    @handle_orch_error
+    def apply_cephfs_mirror(self, spec):
+        # type: (ServiceSpec) -> str
+        return spec.one_line_str()

@@ -665,6 +665,7 @@ class Orchestrator(object):
             'alloy': self.apply_alloy,
             'pushgateway': self.apply_pushgateway,
             'rbd-mirror': self.apply_rbd_mirror,
+            'cephfs-mirror': self.apply_cephfs_mirror,
             'rgw': self.apply_rgw,
             'rgw-gap-list': self.apply_rgw_gap_list,
             'ingress': self.apply_ingress,
@@ -846,6 +847,10 @@ class Orchestrator(object):
 
     def apply_rbd_mirror(self, spec: ServiceSpec) -> OrchResult[str]:
         """Update rbd-mirror cluster"""
+        raise NotImplementedError()
+
+    def apply_cephfs_mirror(self, spec: ServiceSpec) -> OrchResult[str]:
+        """Update cephfs-mirror daemon"""
         raise NotImplementedError()
 
     def apply_nfs(self, spec: NFSServiceSpec) -> OrchResult[str]:
