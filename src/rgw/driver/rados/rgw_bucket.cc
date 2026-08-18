@@ -3989,6 +3989,10 @@ int RGWBucketCtl::link_bucket(librados::Rados& rados,
     if (pinfo) {
       ep = pinfo->ep;
       pattrs = &pinfo->attrs;
+      // without a version the mdlog entry gets an empty tag and zero version
+      if (rot.read_version.tag.empty()) {
+        rot.generate_new_write_ver(dpp->get_cct());
+      }
     } else {
       ret = svc.bucket->read_bucket_entrypoint_info(meta_key,
                                                     &ep, &rot,
