@@ -59,4 +59,18 @@ describe('RgwStorageClassDetailsComponent', () => {
     );
     expect(row.textContent).toContain('mock-value');
   });
+
+  it('should show target_storage_class for cloud tiers', () => {
+    component.selection = {
+      ...mockSelection,
+      tier_type: TIER_TYPE_DISPLAY.CLOUD_TIER,
+      target_storage_class: 'mock-value'
+    };
+    fixture.detectChanges();
+
+    const row = Array.from<HTMLElement>(fixture.nativeElement.querySelectorAll('tr')).find((tr) =>
+      tr.textContent.includes('Target Storage Class')
+    );
+    expect(row.textContent).toContain('mock-value');
+  });
 });
