@@ -1,6 +1,6 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { RgwStorageClassDetailsComponent } from './rgw-storage-class-details.component';
-import { StorageClassDetails } from '../models/rgw-storage-class.model';
+import { StorageClassDetails, TIER_TYPE_DISPLAY } from '../models/rgw-storage-class.model';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { SharedModule } from '~/app/shared/shared.module';
 import { HttpClientTestingModule } from '@angular/common/http/testing';
@@ -44,5 +44,19 @@ describe('RgwStorageClassDetailsComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should show location_constraint for cloud tiers', () => {
+    component.selection = {
+      ...mockSelection,
+      tier_type: TIER_TYPE_DISPLAY.CLOUD_TIER,
+      location_constraint: 'mock-value'
+    };
+    fixture.detectChanges();
+
+    const row = Array.from<HTMLElement>(fixture.nativeElement.querySelectorAll('tr')).find((tr) =>
+      tr.textContent.includes('Location Constraint')
+    );
+    expect(row.textContent).toContain('mock-value');
   });
 });

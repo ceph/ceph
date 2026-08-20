@@ -3,6 +3,7 @@ import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import {
   ALLOW_READ_THROUGH_TEXT,
   HOST_STYLE,
+  LOCATION_CONSTRAINT_TEXT,
   MULTIPART_MIN_PART_TEXT,
   MULTIPART_SYNC_THRESHOLD_TEXT,
   RETAIN_HEAD_OBJECT_TEXT,
@@ -49,6 +50,7 @@ export class RgwStorageClassDetailsComponent implements OnChanges, OnInit {
   restoreDaysText = RESTORE_DAYS_TEXT;
   readthroughrestoreDaysText = READTHROUGH_RESTORE_DAYS_TEXT;
   restoreStorageClassText = RESTORE_STORAGE_CLASS_TEXT;
+  locationConstraintText = LOCATION_CONSTRAINT_TEXT;
   zoneGroupText = ZONEGROUP_TEXT;
   groupedACLs: GroupedACLs = {};
   localStorageClassDetails = { zone_name: '', data_pool: '' };
