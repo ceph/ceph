@@ -4876,12 +4876,18 @@ options:
   level: advanced
   desc: Default data checksum algorithm.
   long_desc: The default checksum algorithm BlueStore uses. Available algorithms are
-    crc32c, xxhash32, and xxhash64; the _16 and _8 variants (for example, crc32c_16,
-    crc32c_8) use only a subset of the bits for a more compact but less reliable checksum.
+    crc32c, xxhash32, xxhash64, and crc64nvme; the _16 and _8 variants (for example,
+    crc32c_16, crc32c_8) use only a subset of the bits for a more compact but less
+    reliable checksum. crc64nvme stores the canonical CRC-64/NVME value of each block
+    (8 bytes), the checksum family used by S3 full-object checksums and NVMe protection
+    information; adjacent block values can be combined without rereading data.
   fmt_desc: The default checksum algorithm BlueStore uses. Available algorithms are
-    ``crc32c``, ``xxhash32``, and ``xxhash64``; the ``_16`` and ``_8`` variants (for
-    example, ``crc32c_16``, ``crc32c_8``) use only a subset of the bits for a more
-    compact but less reliable checksum.
+    ``crc32c``, ``xxhash32``, ``xxhash64``, and ``crc64nvme``; the ``_16`` and ``_8``
+    variants (for example, ``crc32c_16``, ``crc32c_8``) use only a subset of the bits
+    for a more compact but less reliable checksum. ``crc64nvme`` stores the canonical
+    CRC-64/NVME value of each block (8 bytes), the checksum family used by S3
+    full-object checksums and NVMe protection information; adjacent block values can
+    be combined without rereading data.
   default: crc32c
   enum_values:
   - none
@@ -4890,6 +4896,7 @@ options:
   - crc32c_8
   - xxhash32
   - xxhash64
+  - crc64nvme
   flags:
   - runtime
   with_legacy: true

@@ -1,5 +1,19 @@
 >=22.0.0
 
+* RADOS: BlueStore gains a new data checksum algorithm, ``crc64nvme``
+  (``bluestore_csum_type`` or per-pool ``csum_type``). It stores the canonical
+  CRC-64/NVME value of each checksum block (8 bytes per block, like
+  ``xxhash64``), the same checksum family used by S3 full-object checksums
+  and NVMe 64-bit protection-information guard tags; per-block values combine
+  linearly, so range checksums can be derived from stored metadata without
+  rereading data. Checksumming uses ISA-L's carry-less-multiply kernels on
+  x86-64. The 8-byte values double BlueStore's per-block checksum metadata
+  relative to ``crc32c``, growing onodes by roughly one third; metadata-
+  sensitive pools can raise ``csum_min_block`` to checksum in larger chunks.
+  Data written with ``crc64nvme`` is not readable by OSDs older
+  than this release (reads fail rather than skip verification), so only
+  enable it once a downgrade is off the table.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
