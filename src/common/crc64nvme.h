@@ -46,6 +46,9 @@ uint64_t crc64nvme_crc32c(const ceph::buffer::list& bl, uint32_t* crc32c);
 /// checksum of the concatenation A||B given crc(A), crc(B) and len(B)
 uint64_t crc64nvme_combine(uint64_t crc_a, uint64_t crc_b, uint64_t len_b);
 
+/// checksum of len zero bytes in O(log len) time
+uint64_t crc64nvme_zeros(uint64_t len);
+
 /// each implementation this host can run, by name, for tests to check
 /// against each other; crc64nvme() uses the first
 using crc64nvme_func_t = uint64_t (*)(uint64_t crc, const void* data,
