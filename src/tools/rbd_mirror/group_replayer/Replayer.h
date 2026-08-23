@@ -408,7 +408,6 @@ private:
   std::vector<std::pair<std::string, ImageReplayer<ImageCtxT> *>> m_replayers_by_image_id;
   std::set<std::pair<std::string, uint64_t>> m_prune_image_snapshots_in_progress;
   const cls::rbd::GroupSnapshot* m_last_local_snap = nullptr;
-  const cls::rbd::GroupSnapshot* m_prune_group_snap = nullptr;
   bool m_update_group_state = true;
 
   Context* m_load_snapshots_task = nullptr;
@@ -433,7 +432,7 @@ private:
   bool m_refresh_snaps = false;
 
   std::vector<cls::rbd::GroupImageStatus> m_local_group_images;
-  cls::rbd::GroupSnapshot m_pending_remote_snap;
+  cls::rbd::GroupSnapshot *m_pending_remote_snap = nullptr;
   std::vector<cls::rbd::GroupSnapshot> m_pending_user_snapshots;
   std::vector<cls::rbd::ImageSnapshotSpec> m_pending_local_image_snaps;
 
@@ -474,18 +473,15 @@ private:
 
   void scan_for_unsynced_group_snapshots(std::unique_lock<ceph::mutex>* locker);
 
-  void prepare_group_snapshot(std::unique_lock<ceph::mutex>* locker,
-    const cls::rbd::GroupSnapshot& mirror_snap,
-    std::vector<cls::rbd::GroupSnapshot> user_snapshots);
+  void prepare_group_snapshot(std::unique_lock<ceph::mutex>* locker);
   void handle_prepare_group_snapshot(int r);
   void create_user_group_snapshots(std::unique_lock<ceph::mutex>* locker);
   void handle_create_user_group_snapshots(int r);
   void create_mirror_group_snapshot(std::unique_lock<ceph::mutex>* locker);
   void handle_create_mirror_group_snapshot(int r);
 
-  void update_local_group_state(std::unique_lock<ceph::mutex>* locker,
-                                cls::rbd::GroupSnapshot snap);
-  void handle_update_local_group_state(int r, cls::rbd::GroupSnapshot snap);
+  void update_local_group_state(std::unique_lock<ceph::mutex>* locker);
+  void handle_update_local_group_state(int r);
 
   void mirror_snapshot_complete(
     const std::string &group_snap_id, Context *on_finish);
@@ -555,15 +551,15 @@ private:
       const std::vector<cls::rbd::GroupImageStatus>& local_images,
       const std::vector<cls::rbd::GroupSnapshot>& prune_creating_snaps);
 
-  int prune_group_snapshots(std::unique_lock<ceph::mutex>* locker);
-  int prune_user_group_snapshots(std::unique_lock<ceph::mutex>* locker);
-  int prune_mirror_group_snapshot(std::unique_lock<ceph::mutex>* locker);
+  void prune_user_group_snapshots(std::unique_lock<ceph::mutex>* locker);
+  void prune_mirror_group_snapshot(std::unique_lock<ceph::mutex>* locker,
+                                   const cls::rbd::GroupSnapshot* snap);
   int prune_group_snapshot(const cls::rbd::GroupSnapshot* snap,
                            std::unique_lock<ceph::mutex>* locker);
 
   void get_replayers_by_image_id(std::unique_lock<ceph::mutex>* locker);
   bool mirror_snapshot_membership_matches(
-    const cls::rbd::GroupSnapshot &remote_snap,
+    const cls::rbd::GroupSnapshot *remote_snap,
     const std::vector<cls::rbd::GroupImageStatus> &local_group_images,
     std::vector<cls::rbd::ImageSnapshotSpec> *local_image_snaps,
     std::unique_lock<ceph::mutex> *locker);

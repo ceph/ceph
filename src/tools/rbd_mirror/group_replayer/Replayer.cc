@@ -591,7 +591,7 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
     return;
   }
 
-  m_prune_group_snap = nullptr;
+  const cls::rbd::GroupSnapshot* prune_mirror_group_snap = nullptr;
   auto prune_creating_group_snaps =
     std::make_shared<std::vector<cls::rbd::GroupSnapshot>>();
   m_last_local_snap = nullptr;
@@ -619,8 +619,8 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
         last_complete_local_snap = &local_snap;
 
         // oldest complete non-primary snapshot
-        if (!m_prune_group_snap) {
-          m_prune_group_snap = &local_snap;
+        if (!prune_mirror_group_snap) {
+          prune_mirror_group_snap = &local_snap;
         }
       } else if (m_check_creating_snaps &&
         local_snap.state == cls::rbd::GROUP_SNAPSHOT_STATE_CREATING) {
@@ -631,22 +631,22 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
       if (is_mirror_group_snapshot_complete(local_snap.state,
                                             mirror_ns->complete)) {
         last_complete_local_snap = &local_snap;
-        if (!m_prune_group_snap) {
+        if (!prune_mirror_group_snap) {
           const auto& peer_uuids = mirror_ns->mirror_peer_uuids;
           if (peer_uuids.empty() ||
               (mirror_ns->state == cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY_DEMOTED &&
                 peer_uuids.size() == 1 &&
                 peer_uuids.count(m_local_mirror_peer_uuid) == 1)) {
-            m_prune_group_snap = &local_snap;
+            prune_mirror_group_snap = &local_snap;
           }
         }
       }
     }
   }
 
-  // Retain the newest complete mirror snapshot as the local sync point.
-  if (m_prune_group_snap == last_complete_local_snap) {
-    m_prune_group_snap = nullptr;
+  // retain newest complete non-primary snapshot
+  if (prune_mirror_group_snap == last_complete_local_snap) {
+    prune_mirror_group_snap = nullptr;
   }
 
   // We must determine whether the local group is already primary here.
@@ -683,6 +683,11 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
   }
 
   m_check_creating_snaps = false;
+  if (prune_mirror_group_snap) {
+    prune_mirror_group_snapshot(&locker, prune_mirror_group_snap);
+    return;
+  }
+
   if (m_resync_requested) {
     m_resync_requested = false;
     check_local_group_snapshots(&locker);
@@ -735,26 +740,6 @@ void Replayer<I>::check_local_group_snapshots(
   if (m_retry_validate_snap) {
     locker->unlock();
     schedule_load_group_snapshots();
-    return;
-  }
-
-  int r = prune_group_snapshots(locker);
-  if (r == -EAGAIN) { // retry later
-    m_refresh_snaps = false;
-    locker->unlock();
-    // Allow some time for the ImageReplayer to complete pending prune operations before retrying.
-    schedule_load_group_snapshots();
-    return;
-  }
-
-  if (r < 0) {
-    derr << "failed to prune group snapshots" << cpp_strerror(r) << dendl;
-    // ignore
-  }
-
-  if (m_refresh_snaps) {
-    m_refresh_snaps = false;
-    load_replayer(locker); // immediately reload
     return;
   }
 
@@ -825,9 +810,9 @@ void Replayer<I>::scan_for_unsynced_group_snapshots(
     m_update_group_state = false;
   }
   bool found = false;
-  bool is_mirror_snap_exist = false;
+  m_pending_remote_snap = nullptr;
   std::vector<std::string> unlink_snap_uuids;
-  std::vector<cls::rbd::GroupSnapshot> user_snapshots;
+  m_pending_user_snapshots.clear();
   auto snap = m_remote_group_snaps.end();
   for (auto remote_snap = m_remote_group_snaps.begin();
       remote_snap != m_remote_group_snaps.end(); ++remote_snap) {
@@ -845,7 +830,7 @@ void Replayer<I>::scan_for_unsynced_group_snapshots(
           if (snap->state == cls::rbd::GROUP_SNAPSHOT_STATE_CREATED) {
             dout(10) << "found remote user group snapshot: "
                      << snap->id << dendl;
-            user_snapshots.push_back(*snap);
+            m_pending_user_snapshots.push_back(*snap);
             continue;
           }
         } else if (next_remote_snap_ns->is_primary()) {
@@ -853,7 +838,7 @@ void Replayer<I>::scan_for_unsynced_group_snapshots(
                                                 next_remote_snap_ns->complete)) {
             dout(10) << "found primary remote mirror group snapshot: "
                      << snap->id << dendl;
-            is_mirror_snap_exist = true;
+            m_pending_remote_snap = &(*snap);
             break;
           }
         } else {
@@ -900,11 +885,10 @@ void Replayer<I>::scan_for_unsynced_group_snapshots(
     return;
   }
 
-  if (is_mirror_snap_exist) {
-    prepare_group_snapshot(locker, *snap, std::move(user_snapshots));
+  if (m_pending_remote_snap) {
+    prune_user_group_snapshots(locker);
     return;
   }
-
   dout(10) << "all remote mirror snapshots synced: idling waiting for new "
            << "mirror snapshot" << dendl;
   ceph_assert(m_state == STATE_REPLAYING);
@@ -914,14 +898,80 @@ void Replayer<I>::scan_for_unsynced_group_snapshots(
 }
 
 template <typename I>
-void Replayer<I>::prepare_group_snapshot(
-    std::unique_lock<ceph::mutex>* locker,
-    const cls::rbd::GroupSnapshot& mirror_snap,
-    std::vector<cls::rbd::GroupSnapshot> user_snapshots) {
-  dout(10) << "mirror_snap_id=" << mirror_snap.id << dendl;
+void Replayer<I>::prune_user_group_snapshots(
+    std::unique_lock<ceph::mutex>* locker) {
+  dout(20) << dendl;
+  m_refresh_snaps = false;
+  std::unordered_set<std::string> remote_snap_ids;
 
-  m_pending_remote_snap = mirror_snap;
-  m_pending_user_snapshots = std::move(user_snapshots);
+  for (const auto& remote_snap : m_remote_group_snaps) {
+    remote_snap_ids.insert(remote_snap.id);
+  }
+
+  // prune all eligible user snapshots in a single replayer cycle
+  int r = 0;
+  for (auto& local_snap : m_local_group_snaps) {
+    auto snap_type = cls::rbd::get_group_snap_namespace_type(
+        local_snap.snapshot_namespace);
+    if (snap_type != cls::rbd::GROUP_SNAPSHOT_NAMESPACE_TYPE_USER) {
+      continue;
+    }
+
+    if (remote_snap_ids.contains(local_snap.id)) {
+      continue;
+    }
+
+    dout(10) << "pruning user group snap in-progress: " << local_snap.name
+             << ", with id: " << local_snap.id << dendl;
+    m_in_flight_op_tracker.start_op();
+    r = prune_group_snapshot(&local_snap, locker);
+    m_in_flight_op_tracker.finish_op();
+    if (r != 0) {
+      break;
+    }
+  }
+  /*
+  * r == 0 && m_refresh_snaps == true
+  *   One or more group snapshots were successfully removed.
+  *   Reload local and remote snapshots.
+  *
+  * r == 0 && m_refresh_snaps == false
+  *   No snapshot state changes occurred.
+  *   Continue syncing the next snapshots.
+  *
+  * r == -EAGAIN
+  *   Snapshot pruning is still in progress
+  *   (typically waiting for image snapshot pruning).
+  *   Reload local and remote snapshots and retry.
+  *
+  */
+  if (r == -EAGAIN) { // retry later
+    locker->unlock();
+    // Allow some time for the ImageReplayer to complete pending prune operations before retrying.
+    schedule_load_group_snapshots();
+    return;
+  }
+
+  if (r < 0) {
+    derr << "failed to prune group snapshots" << cpp_strerror(r) << dendl;
+    handle_replay_complete(locker, r, "failed to prune user group snapshots");
+    return;
+  }
+
+  if (m_refresh_snaps) {
+    m_refresh_snaps = false;
+    load_replayer(locker); // immediately reload
+    return;
+  }
+
+  prepare_group_snapshot(locker);
+}
+
+template <typename I>
+void Replayer<I>::prepare_group_snapshot(
+    std::unique_lock<ceph::mutex>* locker) {
+  dout(10) << "mirror_snap_id=" << m_pending_remote_snap->id << dendl;
+
   m_pending_local_image_snaps.clear();
   m_local_group_images.clear();
   m_out_bl.clear();
@@ -961,16 +1011,16 @@ void Replayer<I>::handle_prepare_group_snapshot(int r) {
   m_local_group_images.clear();
   m_out_bl.clear();
 
-  if (!m_pending_user_snapshots.empty()) {
-    create_user_group_snapshots(&locker);
-  } else {
-    create_mirror_group_snapshot(&locker);
-  }
+  create_user_group_snapshots(&locker);
 }
 
 template <typename I>
 void Replayer<I>::create_user_group_snapshots(
     std::unique_lock<ceph::mutex>* locker) {
+  if (m_pending_user_snapshots.empty()) {
+     create_mirror_group_snapshot(locker);
+     return;
+  }
   dout(10) << dendl;
 
   auto ctx = new LambdaContext([this](int r) {
@@ -1007,8 +1057,7 @@ void Replayer<I>::handle_create_user_group_snapshots(int r) {
 template <typename I>
 void Replayer<I>::create_mirror_group_snapshot(
     std::unique_lock<ceph::mutex>* locker) {
-  auto* snap = &m_pending_remote_snap;
-  auto group_snap_id = snap->id;
+  auto group_snap_id = m_pending_remote_snap->id;
   dout(10) << group_snap_id << dendl;
 
   if (m_snapshot_start.is_zero()) {
@@ -1016,7 +1065,8 @@ void Replayer<I>::create_mirror_group_snapshot(
   }
 
   const auto& snap_ns = std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
-      snap->snapshot_namespace);
+      m_pending_remote_snap->snapshot_namespace);
+
   auto snap_state =
     snap_ns.state == cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY ?
     cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY :
@@ -1079,7 +1129,7 @@ void Replayer<I>::create_mirror_group_snapshot(
 
 template <typename I>
 void Replayer<I>::handle_create_mirror_group_snapshot(int r) {
-  dout(10) << "group_snap_id=" << m_pending_remote_snap.id << ", r=" << r
+  dout(10) << "group_snap_id=" << m_pending_remote_snap->id << ", r=" << r
            << dendl;
   std::unique_lock locker{m_lock};
 
@@ -1088,30 +1138,30 @@ void Replayer<I>::handle_create_mirror_group_snapshot(int r) {
   }
 
   if (r < 0) {
-    derr << "failed to create mirror snapshot: " << m_pending_remote_snap.id
+    derr << "failed to create mirror snapshot: " << m_pending_remote_snap->id
          << ", error: " << cpp_strerror(r) << dendl;
     handle_replay_complete(&locker, r, "failed to create mirror snapshot");
     return;
   }
 
   m_retry_validate_snap = true;
-  update_local_group_state(&locker, m_pending_remote_snap);
+  update_local_group_state(&locker);
 }
 
 template <typename I>
 void Replayer<I>::update_local_group_state(
-    std::unique_lock<ceph::mutex>* locker, cls::rbd::GroupSnapshot snap) {
+    std::unique_lock<ceph::mutex>* locker) {
   if (!m_update_group_state) {
-    set_image_replayer_limits(&snap, locker);
+    set_image_replayer_limits(m_pending_remote_snap, locker);
     locker->unlock();
     schedule_load_group_snapshots();
     return;
   }
 
-  ceph_assert(ceph_mutex_is_locked_by_me(m_lock));
+  dout(10) << dendl;
   m_in_flight_op_tracker.start_op();
-  auto ctx = new LambdaContext([this, snap](int r) {
-    handle_update_local_group_state(r, snap);
+  auto ctx = new LambdaContext([this](int r) {
+    handle_update_local_group_state(r);
     m_in_flight_op_tracker.finish_op();
   });
 
@@ -1125,8 +1175,7 @@ void Replayer<I>::update_local_group_state(
 }
 
 template <typename I>
-void Replayer<I>::handle_update_local_group_state(int r,
-                                                  cls::rbd::GroupSnapshot snap) {
+void Replayer<I>::handle_update_local_group_state(int r) {
   std::unique_lock locker{m_lock};
   dout(10) << dendl;
   if (is_replay_interrupted(&locker)) {
@@ -1140,7 +1189,7 @@ void Replayer<I>::handle_update_local_group_state(int r,
 
   m_update_group_state = false;
 
-  set_image_replayer_limits(&snap, &locker);
+  set_image_replayer_limits(m_pending_remote_snap, &locker);
   locker.unlock();
   schedule_load_group_snapshots();
 }
@@ -1288,12 +1337,17 @@ void Replayer<I>::post_mirror_snapshot_created(
     }
   }
 
-  // Old synced user snap is removed and not yet reflecting locally, wait for it.
   bool prune_user_snap = false ;
   std::unordered_set<std::string> remote_snap_ids;
   remote_snap_ids.reserve(m_remote_group_snaps.size());
   for (const auto& remote_snap : m_remote_group_snaps) {
     remote_snap_ids.insert(remote_snap.id);
+  }
+
+  std::unordered_set<std::string> current_user_snap_ids;
+  current_user_snap_ids.reserve(m_pending_user_snapshots.size());
+  for (const auto& user_snap : m_pending_user_snapshots) {
+    current_user_snap_ids.insert(user_snap.id);
   }
 
   for (auto& local_snap : m_local_group_snaps) {
@@ -1306,8 +1360,12 @@ void Replayer<I>::post_mirror_snapshot_created(
     if (remote_snap_ids.contains(local_snap.id)) {
       continue;
     }
+    if (!current_user_snap_ids.contains(local_snap.id)) {
+      continue;
+    }
 
-    // there is a user group snap removed on remote, so lets wait for it to removed locally
+    // user group snap associated with the in-sync mirror group snapshot
+    // removed on remote, so prune it locally
     prune_user_snap = true;
     int r = prune_group_snapshot(&local_snap, &locker);
     if (r != 0) {
@@ -1893,7 +1951,7 @@ void Replayer<I>::get_replayers_by_image_id(
 
 template <typename I>
 bool Replayer<I>::mirror_snapshot_membership_matches(
-  const cls::rbd::GroupSnapshot& remote_snap,
+  const cls::rbd::GroupSnapshot* remote_snap,
   const std::vector<cls::rbd::GroupImageStatus>& local_group_images,
   std::vector<cls::rbd::ImageSnapshotSpec>* local_image_snaps,
   std::unique_lock<ceph::mutex>* locker) {
@@ -1902,7 +1960,7 @@ bool Replayer<I>::mirror_snapshot_membership_matches(
   std::set<std::string> remote_global_ids;
 
   local_image_snaps->clear();
-  local_image_snaps->reserve(remote_snap.snaps.size());
+  local_image_snaps->reserve(remote_snap->snaps.size());
 
   for (const auto& image : local_group_images) {
     cls::rbd::MirrorImage mirror_image;
@@ -1922,7 +1980,7 @@ bool Replayer<I>::mirror_snapshot_membership_matches(
     local_global_ids.emplace(mirror_image.global_image_id);
   }
 
-  for (const auto& spec : remote_snap.snaps) {
+  for (const auto& spec : remote_snap->snaps) {
     cls::rbd::MirrorImage mirror_image;
 
     locker->unlock();
@@ -1960,7 +2018,7 @@ bool Replayer<I>::mirror_snapshot_membership_matches(
   // Bootstrap must reconcile membership and create the group ImageReplayers
   // before this saved snapshot starts syncing.
   return local_global_ids == remote_global_ids &&
-         local_image_snaps->size() == remote_snap.snaps.size();
+         local_image_snaps->size() == remote_snap->snaps.size();
 }
 
 template <typename I>
@@ -2271,87 +2329,31 @@ void Replayer<I>::handle_prune_creating_group_snapshots(
   m_in_flight_op_tracker.finish_op();
 }
 
-/* prune_group_snapshots() semantics:
- *
- * r == 0 && m_refresh_snaps == true
- *   One or more group snapshots were successfully removed.
- *   Reload local and remote snapshots.
- *
- * r == 0 && m_refresh_snaps == false
- *   No snapshot state changes occurred.
- *   Continue syncing the next snapshots.
- *
- * r == -EAGAIN
- *   Snapshot pruning is still in progress
- *   (typically waiting for image snapshot pruning).
- *   Reload local and remote snapshots and retry.
- *
- * r < 0 && r != -EAGAIN
- *   Return the errno to caller.
- */
-
 template <typename I>
-int Replayer<I>::prune_group_snapshots(
-    std::unique_lock<ceph::mutex>* locker) {
-  dout(10) << dendl;
-
-  m_refresh_snaps = false;
-  int r = prune_user_group_snapshots(locker);
-  if (r != 0) {
-    return r;
-  }
-
-  return prune_mirror_group_snapshot(locker);
-}
-
-template <typename I>
-int Replayer<I>::prune_user_group_snapshots(
-    std::unique_lock<ceph::mutex>* locker) {
-  dout(20) << dendl;
-
-  std::unordered_set<std::string> remote_snap_ids;
-  for (const auto& remote_snap : m_remote_group_snaps) {
-    remote_snap_ids.insert(remote_snap.id);
-  }
-
-  // prune all eligible user snapshots in a single replayer cycle
-  for (auto& local_snap : m_local_group_snaps) {
-    auto snap_type = cls::rbd::get_group_snap_namespace_type(
-        local_snap.snapshot_namespace);
-    if (snap_type != cls::rbd::GROUP_SNAPSHOT_NAMESPACE_TYPE_USER) {
-      continue;
-    }
-
-    if (remote_snap_ids.contains(local_snap.id)) {
-      continue;
-    }
-
-    dout(10) << "pruning user group snap in-progress: " << local_snap.name
-             << ", with id: " << local_snap.id << dendl;
-    int r = prune_group_snapshot(&local_snap, locker);
-    if (r != 0) {
-      return r;
-    }
-  }
-
-  return 0;
-}
-
-template <typename I>
-int Replayer<I>::prune_mirror_group_snapshot(
-    std::unique_lock<ceph::mutex>* locker) {
-  dout(20) << dendl;
-
+void Replayer<I>::prune_mirror_group_snapshot(
+    std::unique_lock<ceph::mutex>* locker,
+    const cls::rbd::GroupSnapshot* snap) {
   // prune only a single mirror snapshot per replayer cycle
-  if (!m_prune_group_snap) {
-    return 0;
+  dout(10) << "pruning mirror group snap in-progress: "
+           << snap->name << ", with id: " << snap->id << dendl;
+  m_in_flight_op_tracker.start_op();
+  int r = prune_group_snapshot(snap, locker);
+  m_in_flight_op_tracker.finish_op();
+  if (r == -EAGAIN) { // retry later
+    locker->unlock();
+    // Allow some time for the ImageReplayer to complete
+    // pending prune operations before retrying.
+    schedule_load_group_snapshots();
+    return;
   }
 
-  dout(10) << "pruning mirror group snap in-progress: "
-           << m_prune_group_snap->name << ", with id: "
-           << m_prune_group_snap->id << dendl;
+  if (r < 0) {
+    derr << "failed to prune mirror group snapshot" << dendl;
+    handle_replay_complete(locker, r, "failed to prune mirror group snapshot");
+    return;
+  }
 
-  return prune_group_snapshot(m_prune_group_snap, locker);
+  load_replayer(locker);
 }
 
 template <typename I>
