@@ -676,10 +676,12 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    }
 
    /**
-    * Async sparse read for EC pools using per-shard fiemap+readv.
+    * Async sparse read or mapext for EC pools using per-shard fiemap+readv.
     * On completion, calls on_complete->complete(r) where r >= 0 means success.
-    * On success, *out_map is populated with the object-space extent map and
-    * *out_bl with the corresponding data.
+    * On success, *out_map is populated with the object-space extent map.
+    * If out_bl is non-null it also receives the corresponding data (sparse
+    * read); a null out_bl selects mapext, which reads the extent map only and
+    * does not fetch data.
     * Returns -EOPNOTSUPP if not supported (non-EC or legacy EC).
     */
    virtual int objects_sparse_read_async(
@@ -690,24 +692,6 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      uint32_t op_flags,
      std::map<uint64_t, uint64_t> *out_map,
      ceph::buffer::list *out_bl,
-     Context *on_complete,
-     const interval_set<uint64_t> &force_allocated_extents = {}) {
-     return -EOPNOTSUPP;
-   }
-
-   /**
-    * Async mapext for EC pools using per-shard fiemap (no data read).
-    * On completion, calls on_complete->complete(r) where r >= 0 means success.
-    * On success, *out_map is populated with the object-space extent map.
-    * Returns -EOPNOTSUPP if not supported (non-EC or legacy EC).
-    */
-   virtual int objects_mapext_async(
-     const hobject_t &hoid,
-     uint64_t offset,
-     uint64_t length,
-     uint64_t object_size,
-     uint32_t op_flags,
-     std::map<uint64_t, uint64_t> *out_map,
      Context *on_complete,
      const interval_set<uint64_t> &force_allocated_extents = {}) {
      return -EOPNOTSUPP;
