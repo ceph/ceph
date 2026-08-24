@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The Admin Ops user API now accepts the `tenant` request parameter on
+          user info, modify and remove, as user create already does. A tenant may
+          still be embedded in `uid` (`tenant$uid`) on all operations; if the
+          parameter and `uid` name different tenants, the request now fails with
+          `EINVAL` rather than one spelling being silently ignored. User create's
+          existing behavior (the parameter overwrites the tenant embedded in `uid`)
+          is unchanged.
