@@ -3,6 +3,7 @@
 #include "common/admin_socket_client.h"
 #include <atomic>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,11 @@ private:
                           std::string &counter_schema_response,
                           int64_t prio_limit, const std::string &daemon_name);
   void get_process_metrics(std::vector<std::pair<std::string, int>> daemon_pids);
-  std::string asok_request(AdminSocketClient &asok, std::string command, std::string daemon_name);
+  std::optional<int> get_daemon_pid(AdminSocketClient &asok,
+                                    const std::string &daemon_name);
+  std::string asok_request(AdminSocketClient &asok, std::string command,
+                           std::string daemon_name,
+                           boost::json::object args = {});
 };
 
 class Metric {
