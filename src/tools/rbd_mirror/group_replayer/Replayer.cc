@@ -1046,40 +1046,84 @@ void Replayer<I>::create_mirror_group_snapshot(
     m_snapshot_start = ceph_clock_now();
   }
 
+  m_mirror_peer_uuids.clear();
   const auto& snap_ns = std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
-      m_pending_remote_snap->snapshot_namespace);
+  m_pending_remote_snap->snapshot_namespace);
 
-  auto snap_state =
-    snap_ns.state == cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY ?
-    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY :
-    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED;
-
-  int r;
-  std::set<std::string> mirror_peer_uuids;
-  if (snap_state == cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED) {
-    librados::IoCtx default_ns_io_ctx;
-    default_ns_io_ctx.dup(m_local_io_ctx);
-
-    default_ns_io_ctx.set_namespace("");
-    std::vector<cls::rbd::MirrorPeer> mirror_peers;
-    r = librbd::cls_client::mirror_peer_list(&default_ns_io_ctx, &mirror_peers);
-    if (r < 0) {
-      derr << "failed to list mirror peers: " << cpp_strerror(r) << dendl;
-      handle_replay_complete(locker, r, "failed to list mirror peers");
-      return;
-    }
-
-    for (auto &peer : mirror_peers) {
-      if (peer.mirror_peer_direction == cls::rbd::MIRROR_PEER_DIRECTION_RX) {
-        continue;
-      }
-      mirror_peer_uuids.insert(peer.uuid);
-    }
+  if (snap_ns.state == cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY_DEMOTED) {
+    get_mirror_peer_list(locker);
+    return;
   }
+  set_mirror_snapshot_metadata(locker,
+    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY);
+}
+
+template <typename I>
+void Replayer<I>::get_mirror_peer_list(
+    std::unique_lock<ceph::mutex>* locker) {
+  dout(10) << dendl;
+
+  m_default_ns_ioctx.dup(m_local_io_ctx);
+  m_default_ns_ioctx.set_namespace("");
+
+  m_in_flight_op_tracker.start_op();
+  librados::ObjectReadOperation op;
+  librbd::cls_client::mirror_peer_list_start(&op);
+
+  auto comp = create_rados_callback<
+      Replayer<I>,
+      &Replayer<I>::handle_get_mirror_peer_list>(this);
+
+  m_out_bl.clear();
+  int r = m_default_ns_ioctx.aio_operate(RBD_MIRRORING, comp, &op, &m_out_bl);
+  ceph_assert(r == 0);
+  comp->release();
+}
+
+template <typename I>
+void Replayer<I>::handle_get_mirror_peer_list(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  std::unique_lock locker{m_lock};
+  m_in_flight_op_tracker.finish_op();
+  if (is_replay_interrupted(&locker)) {
+    return;
+  }
+
+  std::vector<cls::rbd::MirrorPeer> peers;
+  if (r == 0) {
+    auto it = m_out_bl.cbegin();
+    r = librbd::cls_client::mirror_peer_list_finish(&it, &peers);
+  }
+
+  if (r < 0) {
+    derr << "error listing mirror peers" << cpp_strerror(r) << dendl;
+    handle_replay_complete(&locker, r, "error listing mirror peers");
+    return;
+  }
+
+  m_mirror_peer_uuids.clear();
+  for (auto &peer : peers) {
+    if (peer.mirror_peer_direction == cls::rbd::MIRROR_PEER_DIRECTION_RX) {
+      continue;
+    }
+    m_mirror_peer_uuids.insert(peer.uuid);
+  }
+
+  set_mirror_snapshot_metadata(&locker,
+    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED);
+}
+
+template <typename I>
+void Replayer<I>::set_mirror_snapshot_metadata(
+    std::unique_lock<ceph::mutex>* locker,
+    cls::rbd::MirrorSnapshotState snap_state) {
+  auto group_snap_id = m_pending_remote_snap->id;
+  dout(10) << group_snap_id << dendl;
 
   librados::Rados rados(m_local_io_ctx);
   int8_t require_osd_release;
-  r = rados.get_min_compatible_osd(&require_osd_release);
+  int r = rados.get_min_compatible_osd(&require_osd_release);
   if (r < 0) {
     derr << "failed to retrieve min OSD release: " << cpp_strerror(r)
          << dendl;
@@ -1089,32 +1133,28 @@ void Replayer<I>::create_mirror_group_snapshot(
 
   auto complete = cls::rbd::get_mirror_group_snapshot_complete_initial(require_osd_release);
   auto mirror_namespace = cls::rbd::GroupSnapshotNamespaceMirror(snap_state,
-                           mirror_peer_uuids, m_remote_mirror_uuid, group_snap_id,
-                           complete);
+        m_mirror_peer_uuids, m_remote_mirror_uuid, group_snap_id, complete);
 
   cls::rbd::GroupSnapshot local_snap =
   {group_snap_id, mirror_namespace,
     {}, cls::rbd::GROUP_SNAPSHOT_STATE_CREATING};
   local_snap.snaps = m_pending_local_image_snaps;
-
   local_snap.name = prepare_non_primary_mirror_snap_name(m_global_group_id,
                                                          group_snap_id);
 
   auto on_finish = new LambdaContext([this](int r) {
-    handle_create_mirror_group_snapshot(r);
+    handle_set_mirror_snapshot_metadata(r);
     m_in_flight_op_tracker.finish_op();
   });
-
   m_in_flight_op_tracker.start_op();
   write_replay_group_snapshot(local_snap, on_finish);
 }
 
 template <typename I>
-void Replayer<I>::handle_create_mirror_group_snapshot(int r) {
-  dout(10) << "group_snap_id=" << m_pending_remote_snap->id << ", r=" << r
-           << dendl;
-  std::unique_lock locker{m_lock};
+void Replayer<I>::handle_set_mirror_snapshot_metadata(int r) {
+  dout(10) << "r=" << r << dendl;
 
+  std::unique_lock locker{m_lock};
   if (is_replay_interrupted(&locker)) {
     return;
   }
