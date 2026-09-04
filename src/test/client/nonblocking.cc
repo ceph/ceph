@@ -156,6 +156,55 @@ TEST_F(TestClient, LlreadvLlwritev) {
   // ASSERT_EQ(0, client->ll_unlink(root, filename, myperm));
 }
 
+// A write that ends in a fsync must not wait for the cap refs that its own
+// O_APPEND reservation holds.
+TEST_F(TestClient, LlreadvLlwritevAppendFsync) {
+  client->unmount();
+  TearDown();
+  SetUp();
+
+  const std::string filename = fmt::format("test_llappendfsync{}", getpid());
+  Inode *root = client->get_root();
+  ASSERT_NE(root, nullptr);
+
+  Inode *file;
+  Fh *fh;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, client->ll_createx(root, filename.c_str(), 0666,
+				  O_RDWR | O_CREAT | O_TRUNC | O_APPEND,
+				  &file, &fh, &stx, 0, 0, myperm));
+
+  std::string expected;
+  int round = 0;
+  for (bool async : {true, false}) {
+    for (bool dataonly : {false, true}) {
+      std::string data = fmt::format("append {} async {} dataonly {}\n",
+				     round++, async, dataonly);
+      struct iovec iov = {data.data(), data.size()};
+      C_SaferCond onfinish("test-append-fsync");
+      int64_t rc = client->ll_preadv_pwritev(fh, &iov, 1, -1, true,
+					     async ? &onfinish : nullptr,
+					     nullptr, true, dataonly);
+      if (async) {
+        ASSERT_EQ(0, rc);
+        rc = onfinish.wait_for(std::chrono::seconds(60));
+      }
+      ASSERT_EQ((int64_t)data.size(), rc);
+      expected += data;
+    }
+  }
+
+  std::string got(expected.size() + 1, 0);
+  struct iovec iov = {got.data(), got.size()};
+  ASSERT_EQ((int64_t)expected.size(),
+	    client->ll_preadv_pwritev(fh, &iov, 1, 0, false));
+  got.resize(expected.size());
+  ASSERT_EQ(expected, got);
+
+  client->ll_release(fh);
+  ASSERT_EQ(0, client->ll_unlink(root, filename.c_str(), myperm));
+}
+
 TEST_F(TestClient, LlreadvLlwritevNullContext) {
   /* Test that if Client::ll_preadv_pwritev is called with nullptr context
   then it performs a sync call. */
