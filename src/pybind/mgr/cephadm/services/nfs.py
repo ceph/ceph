@@ -380,7 +380,8 @@ class NFSService(CephService):
         if nfs_spec.log_to_file:
             deps.append('log_to_file: True')
         # gRPC related
-        deps.append(f'grpc_certificate_source: {nfs_spec.grpc_certificate_source}')
+        if nfs_spec.grpc_certificate_source != CertificateSource.CEPHADM_SIGNED.value:
+            deps.append(f'grpc_certificate_source: {nfs_spec.grpc_certificate_source}')
         if nfs_spec.grpc_certificate_source == CertificateSource.INLINE.value:
             for field in ['grpc_server_cert', 'grpc_server_key',
                           'grpc_client_cert', 'grpc_client_key', 'grpc_ca_cert']:
@@ -676,7 +677,7 @@ class NFSService(CephService):
                     'tls_ca_cert.pem': tls_creds.ca_cert,
                 })
 
-            server_cert, server_key, client_cert, client_key, ca_cert = self._get_grpc_certs(spec, daemon_spec)
+            server_cert, server_key, client_cert, client_key, ca_cert = self._get_grpc_certs(nfs_spec, daemon_spec)
             config['files'].update({
                 'grpc_server.crt': server_cert,
                 'grpc_server.key': server_key,
