@@ -178,7 +178,6 @@ if(FREEBSD)
   list(APPEND CMAKE_REQUIRED_INCLUDES /usr/local/include)
 endif(FREEBSD)
 
-
 #put all the libs and binaries in one place
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
@@ -625,7 +624,7 @@ if(WITH_CATCH2)
     message(WARNING "Catch2 unavailable, disabling Catch2 tests")
     set(WITH_CATCH2 OFF)
   else()
-    message("-- Enabled Catch2 support")
+    message(STATUS "Enabled Catch2 support")
   endif()
 endif()
 
