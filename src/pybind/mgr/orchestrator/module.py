@@ -1001,10 +1001,16 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
                        service_name: Optional[str] = None,
                        export: bool = False,
                        format: Format = Format.plain,
-                       refresh: bool = False) -> HandleCommandResult:
+                       refresh: bool = False,
+                       last_success: bool = False) -> HandleCommandResult:
         """
         List services known to orchestrator
+
+        With --export --last-success, print the last spec of each service
+        that cephadm applied without an error being reported.
         """
+        if last_success and not export:
+            return HandleCommandResult(-errno.EINVAL, stderr='--last-success requires --export')
         if export and format == Format.plain:
             format = Format.yaml
 
@@ -1025,6 +1031,12 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
             with service_spec_allow_invalid_from_json():
                 if export:
                     data = [s.spec for s in services if s.deleted is None]
+                    if last_success:
+                        last = raise_if_exception(self.get_last_success_specs())
+                        data = [last[d.service_name()] for d in data if d.service_name() in last]
+                        if service_name and not data:
+                            err = 'No successful apply recorded yet for' if services else 'Unknown service'
+                            return HandleCommandResult(-errno.ENOENT, stderr=f"{err} '{service_name}'")
                     return HandleCommandResult(stdout=to_format(data, format, many=True, cls=ServiceSpec))
                 else:
                     return HandleCommandResult(stdout=to_format(services, format, many=True, cls=ServiceDescription))
