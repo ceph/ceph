@@ -17,12 +17,12 @@
 
 #include <cassert>
 #include <functional>
+#include <string>
 
 struct _ts;
 typedef struct _ts PyThreadState;
 
 #include <pthread.h>
-
 
 /**
  * Wrap PyThreadState to carry a record of which POSIX thread
@@ -66,12 +66,18 @@ public:
   Gil(const Gil&) = delete;
   Gil& operator=(const Gil&) = delete;
 
-  Gil(SafeThreadState &ts, bool new_thread = false);
+  // module_name tags the thread with that module while the Gil lives, so
+  // slow GIL waits on it are logged under that module. Only a pointer is
+  // kept: module_name must outlive the Gil, and temporaries are rejected.
+  Gil(SafeThreadState &ts, bool new_thread = false,
+      const std::string &module_name = {});
+  Gil(SafeThreadState &ts, bool new_thread, std::string &&) = delete;
   ~Gil();
 
 private:
   SafeThreadState &pThreadState;
   PyThreadState *pNewThreadState = nullptr;
+  const std::string *pPreviousModuleName;
 };
 
 // because the Python runtime could relinquish the GIL when performing GC

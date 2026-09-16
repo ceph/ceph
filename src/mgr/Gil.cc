@@ -15,8 +15,21 @@
 
 
 #include "Python.h"
+#include <frameobject.h>
+#include "mgr/mgr_perf_counters.h"
+#include "common/perf_counters.h"
 
+#include "common/ceph_time.h"
 #include "common/debug.h"
+#include "global/global_context.h"
+
+#include <fmt/format.h>
+
+#include <mutex>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -24,6 +37,195 @@
 #define dout_prefix *_dout << "mgr " << __func__ << " "
 
 #include "Gil.h"
+
+using namespace std::literals;
+
+namespace {
+
+// The module the thread is tagged with, or nullptr. Points at a name that
+// outlives the tag (see Gil.h), so tagging copies nothing.
+thread_local const std::string *thread_module_name = nullptr;
+
+// Empty when the thread isn't tagged with a module.
+std::string_view thread_tag()
+{
+  return thread_module_name ? *thread_module_name : std::string_view{};
+}
+
+// CPython's default sys.getswitchinterval(): how long a waiter lets the
+// holder run before asking it to drop the GIL.
+constexpr auto slow_wait_threshold = 5ms;
+constexpr auto slow_wait_log_interval = 1s;
+
+// At debug_mgr 5, at most one slow wait is logged per interval; the rest
+// are summed up in the next report.
+struct {
+  ceph::mono_time next_report;
+  uint64_t skipped = 0;
+  ceph::timespan worst_skipped{};
+  std::string worst_skipped_module;
+} slow_wait_log_limit;
+// Taken with the GIL held; a leaf lock, never held while logging.
+std::mutex slow_wait_log_limit_lock;
+
+// Read once: called with the GIL held, and get_val() takes a lock.
+std::string_view module_root()
+{
+  static const std::string root =
+    g_conf().get_val<std::string>("mgr_module_path");
+  return root;
+}
+
+// "balancer" for <root>/balancer/module.py, empty for files outside a
+// module package (mgr_module.py, stdlib, <root>2/...).
+std::string_view module_package(std::string_view path, std::string_view root)
+{
+  if (root.ends_with('/')) {
+    root.remove_suffix(1);
+  }
+  if (root.empty() || !path.starts_with(root) ||
+      !path.substr(root.size()).starts_with('/')) {
+    return {};
+  }
+  path.remove_prefix(root.size() + 1);
+  const auto slash = path.find('/');
+  return slash == path.npos ? std::string_view{} : path.substr(0, slash);
+}
+
+// str as UTF-8, or "?" (clearing the error) if it can't be converted.
+const char *utf8_or_unknown(PyObject *str)
+{
+  if (const char *s = PyUnicode_AsUTF8(str)) {
+    return s;
+  }
+  PyErr_Clear();
+  return "?";
+}
+
+struct python_context {
+  std::string mgr_module;
+  std::string location; // "func (file:line)", empty without Python frames
+};
+
+// Gets two things from the Python stack, from innermost (borrowed) out:
+// - mgr_module: package of the outermost frame under mgr_module_path, the
+//   module that owns the thread. Inner frames can be shared packages such
+//   as orchestrator.
+// - location: the innermost frame, or, when that one is outside any module
+//   (e.g. MgrModule.get()), the innermost frame inside one, so the log
+//   points at the module code that made the call.
+// Needs the GIL.
+python_context get_python_context(PyFrameObject *innermost)
+{
+  python_context ctx;
+  if (PyErr_Occurred()) {
+    // Reading names clears errors, which would lose this one.
+    ctx.location = "?";
+    return ctx;
+  }
+  const auto root = module_root();
+  bool location_in_module = false;
+  PyFrameObject *frame = innermost;
+  Py_XINCREF(frame);
+  while (frame != nullptr) {
+    PyCodeObject *code = PyFrame_GetCode(frame);
+    const std::string_view path = utf8_or_unknown(code->co_filename);
+    const auto package = module_package(path, root);
+    if (!package.empty()) {
+      ctx.mgr_module = package;
+    }
+    if (ctx.location.empty() || (!location_in_module && !package.empty())) {
+      ctx.location = fmt::format("{} ({}:{})", utf8_or_unknown(code->co_name),
+                                 path, PyFrame_GetLineNumber(frame));
+      location_in_module = !package.empty();
+    }
+    Py_DECREF(code);
+    PyFrameObject *back = PyFrame_GetBack(frame);
+    Py_DECREF(frame);
+    frame = back;
+  }
+  return ctx;
+}
+
+// One finished GIL acquire.
+struct gil_wait {
+  const char *caller; // "Gil::Gil" or "without_gil_t::acquire_gil"
+  ceph::timespan wait;
+};
+
+// Walks the Python stack, so only stream it once the line is gathered.
+std::ostream &operator<<(std::ostream &out, const gil_wait &w)
+{
+  // The waiter's tag is exact, so it wins over its stack.
+  auto waiter_ctx = get_python_context(PyEval_GetFrame());
+  if (const auto tag = thread_tag(); !tag.empty()) {
+    waiter_ctx.mgr_module = tag;
+  }
+  out << w.caller << ": module '"
+      << (waiter_ctx.mgr_module.empty() ? "(unknown)" : waiter_ctx.mgr_module)
+      << "' waited " << w.wait << " for the GIL";
+  if (!waiter_ctx.location.empty()) {
+    out << ", python frame: " << waiter_ctx.location;
+  }
+  return out;
+}
+
+void log_slow_wait(const gil_wait &w)
+{
+  if (g_conf()->subsys.should_gather<ceph_subsys_mgr, 20>()) {
+    dout(20) << w << dendl;
+    return;
+  }
+  if (!g_conf()->subsys.should_gather<ceph_subsys_mgr, 5>()) {
+    return;
+  }
+  std::unique_lock l{slow_wait_log_limit_lock};
+  auto &limit = slow_wait_log_limit;
+  const auto now = ceph::mono_clock::now();
+  if (now < limit.next_report) {
+    ++limit.skipped;
+    if (w.wait > limit.worst_skipped) {
+      limit.worst_skipped = w.wait;
+      limit.worst_skipped_module = thread_tag();
+    }
+    return;
+  }
+  const auto ended =
+    std::exchange(limit, {.next_report = now + slow_wait_log_interval});
+  l.unlock();
+  dout(5) << w;
+  if (ended.skipped > 0) {
+    const auto &worst_module = ended.worst_skipped_module;
+    *_dout << " (" << ended.skipped << " slow waits not logged since the "
+           << "last report, worst " << ended.worst_skipped << " in '"
+           << (worst_module.empty() ? "(unknown)" : worst_module) << "')";
+  }
+  *_dout << dendl;
+}
+
+void record_gil_wait(int counter, const gil_wait &w)
+{
+  const bool slow = w.wait > slow_wait_threshold;
+  if (perfcounter) {
+    perfcounter->tinc_with_max(counter, w.wait);
+    if (slow) {
+      perfcounter->inc(l_mgr_gil_slow_waits);
+    }
+  }
+  if (slow) {
+    log_slow_wait(w);
+  }
+}
+
+// Restores ts, taking the GIL. caller names the waiting code in the log.
+gil_wait timed_restore_thread(const char *caller, PyThreadState *ts)
+{
+  const auto start = ceph::mono_clock::now();
+  PyEval_RestoreThread(ts);
+  return {caller, ceph::mono_clock::now() - start};
+}
+
+} // anonymous namespace
 
 static void assert_gil()
 {
@@ -56,8 +258,16 @@ SafeThreadState::SafeThreadState(PyThreadState *ts_)
   thread = pthread_self();
 }
 
-Gil::Gil(SafeThreadState &ts, bool new_thread) : pThreadState(ts)
+Gil::Gil(SafeThreadState &ts, bool new_thread, const std::string &module_name)
+  : pThreadState(ts), pPreviousModuleName(thread_module_name)
 {
+  // Tag before acquiring, so a slow acquisition is logged under this
+  // module. ~Gil() puts the previous tag back: dispatch_remote() runs
+  // module B on module A's thread, which must not stay tagged as B.
+  if (!module_name.empty()) {
+    thread_module_name = &module_name;
+  }
+
   //
   // If called from a separate OS thread (i.e. a thread not created
   // by Python, that does't already have a python thread state that
@@ -76,16 +286,20 @@ Gil::Gil(SafeThreadState &ts, bool new_thread) : pThreadState(ts)
   // PyInterpreterState *interp", i.e. doing this would violate
   // something that's meant to be a black box.
   //
+  PyThreadState *tstate = pThreadState.ts;
   if (new_thread) {
-    pNewThreadState = PyThreadState_New(pThreadState.ts->interp);
-    PyEval_RestoreThread(pNewThreadState);
-    dout(20) << "Switched to new thread state " << pNewThreadState << dendl;
+    tstate = pNewThreadState = PyThreadState_New(tstate->interp);
+  }
+  // Acquire the GIL, set the current thread state
+  const auto w = timed_restore_thread("Gil::Gil", tstate);
+  if (new_thread) {
+    dout(20) << "Switched to new thread state " << tstate << dendl;
   } else {
-    // Acquire the GIL, set the current thread state
-    PyEval_RestoreThread(pThreadState.ts);
-    dout(25) << "GIL acquired for thread state " << pThreadState.ts << dendl;
     ceph_assert(pthread_self() == pThreadState.thread);
   }
+  dout(25) << "GIL acquired for thread state " << tstate << " in " << w.wait
+           << dendl;
+  record_gil_wait(l_mgr_gil_acquire_lat, w);
   assert_gil();
 }
 
@@ -101,6 +315,7 @@ Gil::~Gil()
     PyEval_SaveThread();
   }
   dout(25) << "GIL released for thread state " << pThreadState.ts << dendl;
+  thread_module_name = pPreviousModuleName;
 }
 
 without_gil_t::without_gil_t()
@@ -124,8 +339,9 @@ void without_gil_t::release_gil()
 void without_gil_t::acquire_gil()
 {
   assert(save);
-  PyEval_RestoreThread(save);
+  const auto w = timed_restore_thread("without_gil_t::acquire_gil", save);
   save = nullptr;
+  record_gil_wait(l_mgr_gil_reacquire_lat, w);
 }
 
 with_gil_t::with_gil_t(without_gil_t& allow_threads)
