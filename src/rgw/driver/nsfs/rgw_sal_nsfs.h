@@ -2681,6 +2681,10 @@ public:
   /* TODO dang Escape the bucket name for file use */
   std::string get_fname();
   std::optional<std::string> get_ns() { return ns; }
+  /* Key under which this bucket is tracked in the BucketCache. nsfs does not use
+   * bucket namespaces, so the plain name is unique; keep get_name() to preserve
+   * the existing cache key (get_fname() may remap names via the path strategy). */
+  std::string get_cache_key() { return get_name(); }
   int rename(const DoutPrefixProvider* dpp, optional_yield y, Object* target_obj);
 
   /* enumerate all entries by callback, in any order;  `rec` as
