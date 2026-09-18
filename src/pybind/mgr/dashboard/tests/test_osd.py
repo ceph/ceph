@@ -530,9 +530,9 @@ class OsdTest(ControllerTestCase):
         self.assertFalse(res['options'][OsdDeploymentOptions.THROUGHPUT]['available'])
         self.assertTrue(res['options'][OsdDeploymentOptions.IOPS]['available'])
 
-    @mock.patch('dashboard.controllers.osd.time.sleep')
+    @mock.patch('dashboard.controllers.osd.time')
     @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
-    def test_osd_delete_with_dict_status(self, instance, mock_sleep):
+    def test_osd_delete_with_dict_status(self, instance, mock_time):
         fake_client = mock.Mock()
         instance.return_value = fake_client
         fake_client.get_missing_features.return_value = []
@@ -547,7 +547,7 @@ class OsdTest(ControllerTestCase):
 
         fake_client.osds.remove.assert_called_once_with(['7'], True)
         self.assertEqual(fake_client.osds.removing_status.call_count, 2)
-        mock_sleep.assert_called_once_with(60)
+        mock_time.sleep.assert_called_once_with(60)
 
     @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
     def test_get_removing_osds_with_dict_status(self, instance):
