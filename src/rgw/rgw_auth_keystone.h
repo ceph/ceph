@@ -7,6 +7,9 @@
 #include <utility>
 #include <boost/optional.hpp>
 
+#include "common/async/call_once.h"
+#include "common/web_cache.h"
+#include "include/expected.hpp"
 #include "rgw_auth.h"
 #include "rgw_rest_s3.h"
 #include "rgw_common.h"
@@ -80,53 +83,93 @@ public:
 class SecretCache {
   using token_envelope_t = rgw::keystone::TokenEnvelope;
 
+public:
   struct secret_entry {
     token_envelope_t token;
-    std::string secret;
+    boost::optional<std::string> secret;
     utime_t expires;
-    std::list<std::string>::iterator lru_iter;
   };
+  using result_t = tl::expected<secret_entry, int>;
+  using FetchFn = std::function<result_t()>;
+  using VerifyFn = std::function<bool(const std::string& secret)>;
+
+private:
+  using value_t = ceph::async::once_result<result_t>;
+  using value_ptr = std::shared_ptr<value_t>;
 
   const boost::intrusive_ptr<CephContext> cct;
-
-  std::map<std::string, secret_entry> secrets;
-  std::list<std::string> secrets_lru;
-
-  std::mutex lock;
-
   const size_t max;
+
+  webcache::WebCache<std::string, value_t> cache;
+
+  // requests keystone has not answered yet. they stay out of the cache
+  // so an unknown access key cannot evict a validated entry
+  ceph::mutex lock = ceph::make_mutex("rgw::auth::keystone::SecretCache");
+  std::map<std::string, value_ptr> inflight;
 
   const utime_t s3_token_expiry_length;
 
-  SecretCache()
-    : cct(g_ceph_context),
-      lock(),
-      max(cct->_conf->rgw_keystone_token_cache_size),
+  value_ptr lookup_or_insert(const std::string& access_key_id) {
+    if (auto cached = cache.lookup(access_key_id)) {
+      return std::move(*cached);
+    }
+    std::lock_guard l{lock};
+    if (auto i = inflight.find(access_key_id); i != inflight.end()) {
+      return i->second;
+    }
+    // the request may have been answered since the lookup above
+    if (auto cached = cache.lookup(access_key_id)) {
+      return std::move(*cached);
+    }
+    return inflight[access_key_id] = std::make_shared<value_t>();
+  }
+  void retire(const std::string& access_key_id) {
+    std::lock_guard l{lock};
+    inflight.erase(access_key_id);
+  }
+  void remove(const std::string& access_key_id, const value_ptr& value) {
+    cache.remove_if(access_key_id, value);
+  }
+  void add(const std::string& access_key_id, value_ptr value) {
+    if (max > 0) {
+      cache.add(access_key_id, std::move(value));
+    }
+  }
+  // swap a cached entry for a newer one. the lock keeps a miss from
+  // slipping in between
+  void replace(const std::string& access_key_id, const value_ptr& old,
+               value_ptr fresh) {
+    std::lock_guard l{lock};
+    cache.remove_if(access_key_id, old);
+    add(access_key_id, std::move(fresh));
+  }
+
+public:
+  SecretCache(CephContext* cct, size_t max)
+    : cct(cct),
+      max(max),
+      cache(cct, "keystone-secret-cache", max),
       s3_token_expiry_length(cct->_conf->rgw_keystone_token_cache_ttl, 0) {
   }
 
-  ~SecretCache() {}
-
-public:
   SecretCache(const SecretCache&) = delete;
   void operator=(const SecretCache&) = delete;
 
   static SecretCache& get_instance() {
     /* In C++11 this is thread safe. */
-    static SecretCache instance;
+    static SecretCache instance(g_ceph_context,
+                                g_ceph_context->_conf->rgw_keystone_token_cache_size);
     return instance;
   }
 
-  bool find(const std::string& token_id, token_envelope_t& token, std::string& secret);
-  boost::optional<boost::tuple<token_envelope_t, std::string>> find(const std::string& token_id) {
-    token_envelope_t token_envlp;
-    std::string secret;
-    if (find(token_id, token_envlp, secret)) {
-      return boost::make_tuple(token_envlp, secret);
-    }
-    return boost::none;
+  // return the cached secret if verify() accepts it, otherwise fetch it.
+  // concurrent misses share one fetch
+  result_t get(const std::string& access_key_id, const FetchFn& fetch,
+               const VerifyFn& verify, optional_yield y);
+
+  utime_t expiry() const {
+    return ceph_clock_now() + s3_token_expiry_length;
   }
-  void add(const std::string& token_id, const token_envelope_t& token, const std::string& secret);
 }; /* class SecretCache */
 
 class EC2Engine : public rgw::auth::s3::AWSEngine {
@@ -152,12 +195,7 @@ class EC2Engine : public rgw::auth::s3::AWSEngine {
                     const std::string_view& signature,
                     optional_yield y) const;
 
-  struct access_token_result {
-    boost::optional<token_envelope_t> token;
-    boost::optional<std::string> secret_key;
-    int failure_reason = 0;
-  };
-  access_token_result
+  SecretCache::result_t
   get_access_token(const DoutPrefixProvider* dpp,
                    const std::string_view& access_key_id,
                    const std::string& string_to_sign,
@@ -178,7 +216,7 @@ class EC2Engine : public rgw::auth::s3::AWSEngine {
                                 const std::string& user_id,
                                 const std::string_view& access_key_id,
                                 optional_yield y) const
-      -> std::pair<boost::optional<std::string>, int>;
+      -> boost::optional<std::string>;
 public:
   EC2Engine(CephContext* const cct,
             const rgw::auth::s3::AWSEngine::VersionAbstractor* const ver_abstractor,
