@@ -8,3 +8,6 @@ release-notes:
           those lengths during transition, so restored objects returned corrupted
           data (AES-CBC) or failed to decrypt (AES-GCM). Already-transitioned
           objects with missing lengths remain affected.
+        - |
+          Encrypted objects are skipped during cloud-s3 lifecycle transitions when
+          `retain_head_object` is false, preserving their encryption attributes.
