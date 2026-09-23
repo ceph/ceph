@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Cloud transitions now preserve the original part lengths of encrypted
+          objects created with S3 Multipart Upload. Earlier releases could discard
+          those lengths during transition, so restored objects returned corrupted
+          data (AES-CBC) or failed to decrypt (AES-GCM). Already-transitioned
+          objects with missing lengths remain affected.
