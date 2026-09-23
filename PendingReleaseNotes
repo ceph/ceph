@@ -76,6 +76,11 @@
   erasure-coded pool that uses the ``default`` erasure code profile gets a
   profile of its own, such as ``mypool-k2-m2``, as does each new pool created
   without a named profile.
+* RGW: Cloud transitions now preserve the original part lengths of
+  encrypted objects created with S3 Multipart Upload. Earlier releases
+  could discard those lengths during transition, so restored objects
+  returned corrupted data (AES-CBC) or failed to decrypt (AES-GCM).
+  Already-transitioned objects with missing lengths remain affected.
 
 * RGW: The default value of ``rgw_rest_conn_connect_to_resolved_ips`` changed
   from ``false`` to ``true``.
