@@ -133,6 +133,12 @@ class VolumeClient(CephfsClient["Module"]):
                     return self.volume_exception_to_retval(ve)
             return wrapper
         elif ve is not None:
+            log.error(ve)
+            # log traceback too since error is being returned. at debug
+            # level, since errors like ENOENT for a non-existent subvol are
+            # common and would flood the logs otherwise.
+            log.debug(ve.traceback)
+
             # used as a method on self with a VolumeException argument
             return ve.to_tuple()
         else:
@@ -352,7 +358,8 @@ class VolumeClient(CephfsClient["Module"]):
                     self.purge_queue.queue_job(volname)
         except VolumeException as ve:
             if ve.errno == -errno.EAGAIN and not force:
-                ve = VolumeException(ve.errno, ve.error_str + " (use --force to override)")
+                ve = VolumeException(
+                    ve.errno, ve.errmsg + " (use --force to override)")
                 ret = self.volume_exception_to_retval(ve)
             elif not (ve.errno == -errno.ENOENT and force):
                 ret = self.volume_exception_to_retval(ve)

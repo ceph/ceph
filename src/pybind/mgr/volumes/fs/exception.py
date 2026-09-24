@@ -1,42 +1,80 @@
-import errno
+from errno import errorcode, EACCES
+from sys import exc_info
+from traceback import format_exception, format_stack
 
-class VolumeException(Exception):
-    def __init__(self, error_code, error_message):
+
+class VolumesError(Exception):
+    '''
+    Generic exception for CephFS volumes plugin.
+    '''
+
+    def __init__(self, error_code=None, error_message=None, exception=None):
+        assert error_code is not None or exception is not None, \
+            'either error_code or exception must be passed'
+
         self.errno = error_code
-        self.error_str = error_message
+        self.errmsg = error_message
+
+        self.exception = exception
+        if self.exception:
+            self.errno = self.exception.args[0]
+            self.errmsg = self.exception.args[1]
+
+        self.errcode = 'UNKNOWN_ERROR'
+        if self.errno:
+            self.errcode = errorcode.get(abs(self.errno), 'UNKNOWN_ERROR')
+        # since error numbers are always negative.
+        if self.errno > 0:
+            self.errno = -self.errno
+
+        # full tracebacks are to be logged at debug level when an exception is
+        # left unhandled beyond bounds of volumes plugin. format_exc() won't
+        # log full traceback.
+        self.traceback = 'Traceback -\n' + ''.join(format_stack())
+        cause = self.exception or exc_info()[1]
+        if cause is not None:
+            self.traceback += 'Caused by -\n' + ''.join(format_exception(
+                type(cause), cause, cause.__traceback__))
 
     def to_tuple(self):
-        return self.errno, "", self.error_str
+        return self.errno, "", self.errmsg
 
     def __str__(self):
-        return "{0} ({1})".format(self.errno, self.error_str)
+        return (f'{self.__class__.__name__}: self.errno = {self.errno}, '
+                f'self.errcode = {self.errcode}, self.errmsg = {self.errmsg}, '
+                f'self.exception = {self.exception}')
 
-class MetadataMgrException(Exception):
-    def __init__(self, error_code, error_message):
-        self.errno = error_code
-        self.error_str = error_message
 
-    def __str__(self):
-        return "{0} ({1})".format(self.errno, self.error_str)
-
-class IndexException(Exception):
-    def __init__(self, error_code, error_message):
-        self.errno = error_code
-        self.error_str = error_message
-
-    def __str__(self):
-        return "{0} ({1})".format(self.errno, self.error_str)
-
-class OpSmException(Exception):
-    def __init__(self, error_code, error_message):
-        self.errno = error_code
-        self.error_str = error_message
-
-    def __str__(self):
-        return "{0} ({1})".format(self.errno, self.error_str)
-
-class InvalidUuidError(VolumeException):
+class VolumeException(VolumesError):
+    '''
+    Although "VolumeException" sounds like a volumes puign-wide exception it is
+    not one. And promoting it to such an exception can cause bugs (although
+    there only few such instances but those are better avoided now) since the
+    order of the "except" clauses would matter then, unlike now. Use
+    VolumesError instead for blanket-catching volumes plugin exceptions.
+    '''
     pass
+
+
+class MetadataMgrException(VolumesError):
+    pass
+
+
+class IndexException(VolumesError):
+    pass
+
+
+class OpSmException(VolumesError):
+    pass
+
+
+class InvalidUuidError(VolumesError):
+    pass
+
+
+class EvictionError(VolumesError):
+    pass
+
 
 class NotImplementedException(Exception):
     pass
@@ -60,7 +98,7 @@ def is_quarantined_error(e):
     Since the mgr's caps otherwise permit everything, EACCES is only expected
     due to quarantine.
     """
-    return getattr(e, 'errno', None) == -errno.EACCES
+    return getattr(e, 'errno', None) == -EACCES
 
 class ClusterTimeout(Exception):
     """
@@ -82,8 +120,5 @@ class ClusterError(Exception):
         self._result_str = result_str
 
     def __str__(self):
-        return "Error {0} (\"{1}\") while {2}".format(
-            self._result_code, self._result_str, self._action)
-
-class EvictionError(Exception):
-    pass
+        return (f'{self.__class__.__name__}: {self._result_code} '
+                f'"{self._result_str}" while {self._action}')
