@@ -1083,6 +1083,9 @@ void CDir::split(int bits, std::vector<CDir*>* subs, MDSContext::vec& waiters, b
     f->pop_auth_subtree_nested = pop_auth_subtree_nested;
     f->pop_auth_subtree_nested.scale(fac);
 
+    // a readdir walking us goes on in the subfrags
+    f->readdir_stamp = readdir_stamp;
+
     dout(10) << " subfrag " << fg << " " << *f << dendl;
     subfrags[n++] = f;
     subs->push_back(f);
@@ -1197,6 +1200,9 @@ void CDir::merge(const std::vector<CDir*>& subs, MDSContext::vec& waiters, bool 
 
     // merge state
     state_set(dir->get_state() & MASK_STATE_FRAGMENT_KEPT);
+
+    // a readdir walking any of the subfrags goes on in us
+    readdir_stamp = std::max(readdir_stamp, dir->readdir_stamp);
 
     dir->finish_old_fragment(waiters, replay);
     inode->close_dirfrag(dir->get_frag());
