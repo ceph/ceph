@@ -9,7 +9,16 @@ import {
 } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { BehaviorSubject, forkJoin, Observable, of, Subscription } from 'rxjs';
-import { catchError, finalize, map, shareReplay, startWith, switchMap, tap } from 'rxjs/operators';
+import {
+  catchError,
+  defaultIfEmpty,
+  finalize,
+  map,
+  shareReplay,
+  startWith,
+  switchMap,
+  tap
+} from 'rxjs/operators';
 import { CephfsService } from '~/app/shared/api/cephfs.service';
 import { CephfsSnapshotScheduleService } from '~/app/shared/api/cephfs-snapshot-schedule.service';
 import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
@@ -867,7 +876,9 @@ export class CephfsMirroringFsMirrorPathsComponent implements OnInit, OnDestroy 
   }
 
   private deleteSchedulePolicy(policy: MirrorPathSchedule) {
-    const retentionPolicy = this.buildRetentionPolicyString(policy.retention);
+    const retentionPolicy = this.snapshotScheduleService.buildRetentionPolicyParam(
+      policy.retention
+    );
 
     this.removingSchedule = `${policy.path}@${policy.schedule}`;
     return this.taskWrapper.wrapTaskAroundCall({
@@ -929,21 +940,6 @@ export class CephfsMirroringFsMirrorPathsComponent implements OnInit, OnDestroy 
 
   private formatRetentionCopy(retentionCopy?: string[]): string {
     return retentionCopy?.length ? retentionCopy.join(', ') : '-';
-  }
-
-  private buildRetentionPolicyString(
-    retention?: Record<string, number> | string
-  ): string | undefined {
-    if (!retention || typeof retention === 'string') {
-      return undefined;
-    }
-
-    const retentionPolicy = Object.entries(retention)
-      .filter(([, interval]) => interval !== null && interval !== undefined)
-      .map(([frequency, interval]) => `${interval}-${frequency}`)
-      .join('|');
-
-    return retentionPolicy || undefined;
   }
 
   private buildRetentionCopy(retention?: Record<string, number>): string[] {
@@ -1027,9 +1023,11 @@ export class CephfsMirroringFsMirrorPathsComponent implements OnInit, OnDestroy 
   }
 
   private deleteSnapshotSchedulesForPath(path: string): Observable<void> {
-    return this.snapshotScheduleService.getSnapshotSchedule(path, this.fsName, false).pipe(
+    return this.snapshotScheduleService.getSnapshotSchedule(path, this.fsName, true).pipe(
       catchError(() => of([])),
       switchMap((policies) => {
+        // Backend uses path LIKE '<path>%'; keep only exact path matches so
+        // removing /data does not also delete /data/sub or /data2 schedules.
         const normalizedPath = this.normalizePath(path);
         const schedules = policies.filter(
           (policy) =>
@@ -1042,19 +1040,26 @@ export class CephfsMirroringFsMirrorPathsComponent implements OnInit, OnDestroy 
 
         return forkJoin(
           schedules.map((policy) => {
-            const retentionPolicy = this.buildRetentionPolicyString(policy.retention);
+            const retentionPolicy = this.snapshotScheduleService.buildRetentionPolicyParam(
+              policy.retention
+            );
 
-            return this.snapshotScheduleService
-              .delete({
-                path: policy.path,
-                schedule: policy.schedule,
-                start: policy.start,
-                fs: policy.fs || this.fsName,
-                retentionPolicy,
-                subvol: policy.subvol,
-                group: policy.group
+            return this.taskWrapper
+              .wrapTaskAroundCall({
+                task: new FinishedTask('cephfs/snapshot/schedule/delete', {
+                  path: policy.path
+                }),
+                call: this.snapshotScheduleService.delete({
+                  path: policy.path,
+                  schedule: policy.schedule,
+                  start: policy.start,
+                  fs: policy.fs || this.fsName,
+                  retentionPolicy,
+                  subvol: policy.subvol,
+                  group: policy.group
+                })
               })
-              .pipe(catchError(() => of(undefined)));
+              .pipe(defaultIfEmpty(undefined));
           })
         ).pipe(map(() => undefined));
       })
