@@ -267,7 +267,7 @@ class TestVolumesHelper(CephFSTestCase):
         group_md = self._fs_cmd(*args)
         return group_md
 
-    def  _get_subvolume_path(self, vol_name, subvol_name, group_name=None):
+    def _get_subvolume_path(self, vol_name, subvol_name, group_name=None):
         args = ["subvolume", "getpath", vol_name, subvol_name]
         if group_name:
             args.append(group_name)
