@@ -218,6 +218,18 @@ add_executable(unittest_stretch_ec_min_size
 add_ceph_unittest(unittest_stretch_ec_min_size)
 target_link_libraries(unittest_stretch_ec_min_size osd global ${BLKID_LIBRARIES})
 
+# unittest_log_budget: level<=10 debug log entries/bytes per op
+# (see doc/dev/osd_internals/debug_log_levels.rst)
+add_executable(unittest_log_budget
+  TestLogBudget.cc
+  $<TARGET_OBJECTS:unit-main>
+  $<TARGET_OBJECTS:store_test_fixture>
+  $<TARGET_OBJECTS:pg_backend_test_fixture>
+  $<TARGET_OBJECTS:ec_peering_test_fixture>
+  )
+add_ceph_unittest(unittest_log_budget)
+target_link_libraries(unittest_log_budget osd os global ${CMAKE_DL_LIBS} ${BLKID_LIBRARIES})
+add_dependencies(unittest_log_budget erasure_code_plugins)
 # unittest_hitset
 add_executable(unittest_hitset
   hitset.cc
@@ -304,6 +316,7 @@ set(OSD_UNITTESTS
   unittest_extent_cache
   unittest_extent_cache_l
   unittest_hitset
+  unittest_log_budget
   unittest_mclock_scheduler
   unittest_osd_osdcap
   unittest_osd_types
