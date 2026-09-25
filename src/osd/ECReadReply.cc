@@ -124,7 +124,8 @@ void ECCommon::merge_sub_read_reply(
     // ignore all zeros, or minimum_to_decode may conclude that it has enough
     // shards available.
     to_read.at(hoid).zeros_for_decode.erase(from_rel_shard);
-    ldpp_dout(dpp, 20) << __func__ << " tid=" << reply.tid << " " << hoid
+    // dout-lint: error-path
+    ldpp_dout(dpp, 10) << __func__ << " tid=" << reply.tid << " " << hoid
                        << " shard=" << from << " error=" << err << dendl;
   }
 }
