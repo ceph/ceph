@@ -161,6 +161,13 @@
   version could be replaced by a delete marker or, with ``retain_head_object``
   and ``retain_current_version`` enabled, by a cloud-tiered stub, leaving its
   data only on the cloud endpoint.
+* OSD: with ``debug_osd`` below 20 (and its memory level not above its log
+  level), a PG's debug log lines print the full ``pg[...]`` state prefix only
+  when it changes, and at least every 1000 lines per PG; other lines carry a
+  compact ``pg[<pgid>( v <last_update>) ... r=<role> <state>]`` prefix.
+  ``src/script/expand_pg_log_prefix.py`` restores the full prefix on every
+  line. Tools that parse fields such as ``les/c``, ``lpr=`` or ``crt=`` out
+  of ``debug_osd = 10`` logs should run that script first.
 
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
