@@ -40,9 +40,10 @@ struct C_CompleteFlushes : public Context {
 
 } // anonymous namespace
 
-void AsyncOperation::start_op(ImageCtx &image_ctx) {
+void AsyncOperation::start_op(ImageCtx &image_ctx, FlushPolicy policy) {
   ceph_assert(m_image_ctx == NULL);
   m_image_ctx = &image_ctx;
+  m_flush_policy = policy;
 
   ldout(m_image_ctx->cct, 20) << this << " " << __func__ << dendl;
   std::lock_guard l{m_image_ctx->async_ops_lock};
@@ -76,16 +77,20 @@ void AsyncOperation::finish_op() {
   }
 }
 
-void AsyncOperation::flush(Context* on_finish) {
+void AsyncOperation::flush(Context* on_finish, FlushMode mode) {
   {
     std::lock_guard locker{m_image_ctx->async_ops_lock};
-    xlist<AsyncOperation *>::iterator iter(&m_xlist_item);
-    ++iter;
+    xlist<AsyncOperation *>::iterator first(&m_xlist_item);
+    ++first;
 
-    // linked list stored newest -> oldest ops
-    if (!iter.end()) {
-      (*iter)->m_flush_contexts.push_back(on_finish);
-      return;
+    // If we find an earlier write or flush, wait for all earlier IO
+    // starting with the newest op, even if it is a read.
+    for (auto it = first; !it.end(); ++it) {
+      if (mode == FlushMode::FULL ||
+          (*it)->m_flush_policy == FlushPolicy::MUST_WAIT) {
+        (*first)->m_flush_contexts.push_back(on_finish);
+        return;
+      }
     }
   }
 

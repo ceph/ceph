@@ -1300,7 +1300,7 @@ int validate_pool(IoCtx &io_ctx, CephContext *cct) {
 	  io::AIO_TYPE_FLUSH);
       auto req = io::ImageDispatchSpec::create_flush(
 	  *src, io::IMAGE_DISPATCH_LAYER_INTERNAL_START,
-	  aio_comp, io::FLUSH_SOURCE_INTERNAL, {});
+	  aio_comp, io::FLUSH_SOURCE_INTERNAL_SKIP_READS, {});
       req->send();
     }
     int r = flush_ctx.wait();

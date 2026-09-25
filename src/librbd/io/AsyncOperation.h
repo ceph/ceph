@@ -18,6 +18,17 @@ namespace io {
 
 class AsyncOperation {
 public:
+  // Whether a later flush may skip this operation.
+  enum class FlushPolicy {
+    MUST_WAIT,
+    MAY_SKIP,
+  };
+
+  // Whether this flush may skip earlier reads.
+  enum class FlushMode {
+    FULL,
+    SKIP_READS,
+  };
 
   AsyncOperation()
     : m_image_ctx(NULL), m_xlist_item(this)
@@ -33,14 +44,17 @@ public:
     return m_xlist_item.is_on_list();
   }
 
-  void start_op(ImageCtx &image_ctx);
+  void start_op(ImageCtx &image_ctx,
+                FlushPolicy policy = FlushPolicy::MUST_WAIT);
   void finish_op();
 
-  void flush(Context *on_finish);
+  // Skip reads only if there are no earlier writes or flushes in flight.
+  void flush(Context *on_finish, FlushMode mode = FlushMode::FULL);
 
 private:
 
   ImageCtx *m_image_ctx;
+  FlushPolicy m_flush_policy;
   xlist<AsyncOperation *>::item m_xlist_item;
   std::list<Context *> m_flush_contexts;
 

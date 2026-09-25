@@ -123,7 +123,10 @@ void AioCompletion::start_op() {
   }
 
   ceph_assert(!async_op.started());
-  async_op.start_op(*ictx);
+  using FlushPolicy = AsyncOperation::FlushPolicy;
+  auto policy = (aio_type == AIO_TYPE_READ || aio_type == AIO_TYPE_GENERIC)
+                  ? FlushPolicy::MAY_SKIP : FlushPolicy::MUST_WAIT;
+  async_op.start_op(*ictx, policy);
 }
 
 void AioCompletion::queue_complete() {

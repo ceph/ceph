@@ -21,6 +21,7 @@
 #include "librbd/api/PoolMetadata.h"
 #include "librbd/api/Snapshot.h"
 #include "librbd/io/AioCompletion.h"
+#include "librbd/io/AsyncOperation.h"
 #include "librbd/io/ImageRequest.h"
 #include "osdc/Striper.h"
 #include "common/Cond.h"
@@ -2394,6 +2395,57 @@ TEST_F(TestInternal, MissingDataPool) {
   ASSERT_EQ(0, librbd::api::Image<>::remove(m_ioctx, m_image_name, no_op));
 
   ASSERT_EQ(0, create_image_pp(m_rbd, m_ioctx, m_image_name, m_image_size));
+}
+
+TEST_F(TestInternal, AsyncOperationFlushSkipReads) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  auto start = [ictx](io::aio_type_t type) {
+    Context* ctx = new DummyContext();
+    return io::AioCompletion::create_and_start(ctx, ictx, type);
+  };
+  auto read = start(io::AIO_TYPE_READ);
+  auto list_snaps = start(io::AIO_TYPE_GENERIC);
+  io::AsyncOperation flusher;
+  flusher.start_op(*ictx);
+
+  C_SaferCond skip_reads, full;
+  flusher.flush(&skip_reads, io::AsyncOperation::FlushMode::SKIP_READS);
+  flusher.flush(&full);
+
+  EXPECT_EQ(0, skip_reads.wait_for(10));
+  EXPECT_EQ(ETIMEDOUT, full.wait_for(0.1));
+  list_snaps->set_request_count(0);
+  read->set_request_count(0);
+  skip_reads.wait();
+  EXPECT_EQ(0, full.wait());
+  flusher.finish_op();
+}
+
+TEST_F(TestInternal, AsyncOperationSkipReadsFallsBackToFullFlush) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  for (auto type : {io::AIO_TYPE_WRITE, io::AIO_TYPE_FLUSH}) {
+    SCOPED_TRACE(type);
+    C_SaferCond op_done;
+    auto op = io::AioCompletion::create_and_start(&op_done, ictx, type);
+    io::AsyncOperation read, flusher;
+    read.start_op(*ictx, io::AsyncOperation::FlushPolicy::MAY_SKIP);
+    flusher.start_op(*ictx);
+
+    C_SaferCond done;
+    flusher.flush(&done, io::AsyncOperation::FlushMode::SKIP_READS);
+
+    // The earlier write or flush forces a full wait, including the newer read.
+    op->set_request_count(0);
+    EXPECT_EQ(0, op_done.wait());
+    EXPECT_EQ(ETIMEDOUT, done.wait_for(0.1));
+    read.finish_op();
+    EXPECT_EQ(0, done.wait());
+    flusher.finish_op();
+  }
 }
 
 } // namespace librbd
