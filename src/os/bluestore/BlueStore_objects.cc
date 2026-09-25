@@ -128,7 +128,7 @@ bluestore::OnodeRef bluestore::OnodeSpace::lookup(const ghobject_t& oid)
 void bluestore::OnodeSpace::clear()
 {
   std::lock_guard l(cache->lock);
-  ldout(cache->cct, 10) << __func__ << " " << onode_map.size() << dendl;
+  ldout(cache->cct, 15) << __func__ << " " << onode_map.size() << dendl;
   for (auto& p : onode_map) {
     cache->_rm(p.second.get());
   }
@@ -289,14 +289,14 @@ void bluestore::Collection::load_shared_blob(SharedBlobRef sb)
     sb->persistent = new bluestore_shared_blob_t(sbid);
     auto p = v.cbegin();
     decode(*(sb->persistent), p);
-    ldout(store->cct, 10) << __func__ << " sbid 0x" << std::hex << sbid
+    ldout(store->cct, 15) << __func__ << " sbid 0x" << std::hex << sbid
       << std::dec << " loaded shared_blob " << *sb << dendl;
   }
 }
 
 void bluestore::Collection::make_blob_shared(uint64_t sbid, BlobRef b)
 {
-  ldout(store->cct, 10) << __func__ << " " << *b << dendl;
+  ldout(store->cct, 15) << __func__ << " " << *b << dendl;
 
   // update blob
   bluestore_blob_t& blob = b->dirty_blob();
@@ -320,7 +320,7 @@ void bluestore::Collection::make_blob_shared(uint64_t sbid, BlobRef b)
 
 uint64_t bluestore::Collection::make_blob_unshared(SharedBlob* sb)
 {
-  ldout(store->cct, 10) << __func__ << " " << *sb << dendl;
+  ldout(store->cct, 15) << __func__ << " " << *sb << dendl;
   ceph_assert(sb->is_loaded());
 
   uint64_t sbid = sb->get_sbid();
@@ -390,7 +390,7 @@ BlueStore::OnodeRef bluestore::Collection::get_onode(
 void bluestore::Collection::split_cache(
   Collection* dest)
 {
-  ldout(store->cct, 10) << __func__ << " to " << dest << dendl;
+  ldout(store->cct, 10) << __func__ << " to " << dest << " " << dest->cid << dendl;
 
   auto* ocache = get_onode_cache();
   auto* ocache_dest = dest->get_onode_cache();
@@ -462,7 +462,7 @@ void bluestore::Collection::split_cache(
 
       for (auto& b : o->bc.buffer_map) {
 	ceph_assert(!b.is_writing());
-	ldout(store->cct, 1)
+	ldout(store->cct, 20)
 	  << __func__ << "   moving " << b << dendl;
 	dest->cache->_move(cache, &b);
       }
@@ -1167,7 +1167,7 @@ uint32_t bluestore::Blob::merge_blob(Blob* blob_to_dissolve)
 
 void bluestore::Blob::split(bluestore::Collection *coll, uint32_t blob_offset, Blob *r)
 {
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
+  dout(15) << __func__ << " 0x" << std::hex << blob_offset << std::dec
 	   << " start " << *this << dendl;
   ceph_assert(r);
   ceph_assert(blob.can_split());
@@ -1185,9 +1185,9 @@ void bluestore::Blob::split(bluestore::Collection *coll, uint32_t blob_offset, B
   r->maybe_prune_tail(); // likely redundant (as we tend to prune original blob beforehand)
                          // but let it be
 
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
+  dout(20) << __func__ << " 0x" << std::hex << blob_offset << std::dec
 	   << " finish " << *this << dendl;
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
+  dout(20) << __func__ << " 0x" << std::hex << blob_offset << std::dec
 	   << "    and " << *r << dendl;
 }
 
@@ -1464,13 +1464,13 @@ void bluestore::Onode::finish_write(TransContext* txc, uint32_t offset, uint32_t
 	       << dendl;
       continue;
     }
-    ldout(c->store->cct, 10) << __func__ << " txc " << txc << std::hex
+    ldout(c->store->cct, 20) << __func__ << " txc " << txc << std::hex
                              << " 0x" << offset << "~" << length << std::dec
                              << dendl;
     bc._finish_write(cache, txc, offset, length);
     break;
   }
-  ldout(c->store->cct, 10) << __func__ << " done " << txc << dendl;
+  ldout(c->store->cct, 20) << __func__ << " done " << txc << dendl;
 }
 
 int bluestore::Onode::get_fragmentation_score()
@@ -2084,7 +2084,7 @@ bluestore::ExtentMap::reshard_decision(uint32_t segment_size) {
   ReshardPlan plan;
   auto cct = onode->c->store->cct; // used by dout
 
-  dout(10) << __func__ << " 0x[" << std::hex << needs_reshard_begin << ","
+  dout(15) << __func__ << " 0x[" << std::hex << needs_reshard_begin << ","
 	   << needs_reshard_end << ") segment 0x" << segment_size << std::dec
 	   << " of " << onode->onode.extent_map_shards.size()
 	   << " shards on " << onode->oid << dendl;
