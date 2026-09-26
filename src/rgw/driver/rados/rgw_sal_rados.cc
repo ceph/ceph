@@ -15,8 +15,11 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <string_view>
 #include <shared_mutex>
+#include <utility>
 
 #include <unistd.h>
 
@@ -4835,6 +4838,65 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
   if (ret < 0)
     return ret;
+
+  if (obj_op.meta.canceled) {
+    // another write of the key won the race, and the completion is
+    // answered as success. the cancel removed the parts' index entries and
+    // the caller deletes the meta object, so nothing will name the parts
+    // again: send them to GC, as an abort would.
+    //
+    // Guard against a retried completion whose earlier attempt already wrote
+    // the head (leaving the meta object behind) racing with an in-place
+    // metadata update (e.g. set_attrs rotating RGW_ATTR_ID_TAG): re-read the
+    // live head and skip GC if it still references any of these parts, or if
+    // the re-read fails (prefer leaking over deleting live data).
+    cls_rgw_obj_chain chain;
+    store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), manifest, &chain);
+
+    bool skip_gc = chain.empty();
+    if (!skip_gc) {
+      RGWObjectCtx fresh_ctx(store);
+      RGWObjState* cur_state = nullptr;
+      RGWObjManifest* cur_manifest = nullptr;
+      int r = store->getRados()->get_obj_state(
+          dpp, &fresh_ctx, target_obj->get_bucket()->get_info(),
+          target_obj->get_obj(), &cur_state, &cur_manifest, false, y);
+      if (r < 0) {
+        ldpp_dout(dpp, 5) << __func__ << ": failed to re-read head after canceled complete ("
+                          << cpp_strerror(-r) << "); skipping GC of upload parts" << dendl;
+        skip_gc = true;
+      } else if (cur_state && cur_state->exists && cur_manifest) {
+        cls_rgw_obj_chain cur_chain;
+        store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), *cur_manifest, &cur_chain);
+        if (!cur_chain.empty()) {
+          std::set<std::pair<std::string_view, std::string_view>> live_objs;
+          for (const auto& o : cur_chain.objs) {
+            live_objs.emplace(o.pool, o.key.name);
+          }
+          for (const auto& o : chain.objs) {
+            if (live_objs.contains({o.pool, o.key.name})) {
+              ldpp_dout(dpp, 10) << __func__ << ": live head still references parts of upload "
+                                 << mp_obj.get_upload_id() << "; skipping GC" << dendl;
+              skip_gc = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!skip_gc) {
+      if (store->getRados()->get_gc() == nullptr) {
+        store->getRados()->delete_objs_inline(dpp, chain, mp_obj.get_upload_id(), y);
+      } else {
+        auto [r, leftover_chain] = store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
+        if (r < 0 && leftover_chain) {
+          ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << r << dendl;
+          store->getRados()->delete_objs_inline(dpp, *leftover_chain, mp_obj.get_upload_id(), y);
+        }
+      }
+    }
+  }
 
   return ret;
 }
