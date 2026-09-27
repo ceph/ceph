@@ -11,3 +11,15 @@ release-notes:
         - |
           Encrypted objects are skipped during cloud-s3 lifecycle transitions when
           `retain_head_object` is false, preserving their encryption attributes.
+        - |
+          Cloud-s3 lifecycle transitions now upload unencrypted compressed objects
+          decompressed.
+    upgrade:
+      notes:
+        - |
+          If RGW lifecycle rules transition objects to a cloud-s3 storage class,
+          keep lifecycle off (`rgw_enable_lc_threads=false`) on every cluster in the
+          zonegroup until all radosgw daemons run this release, then re-enable it and
+          restart them. An older radosgw repeating a transition of a compressed
+          object started by a newer one can leave the object unreadable after
+          restore.
