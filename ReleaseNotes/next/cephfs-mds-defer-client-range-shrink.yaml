@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The new MDS option `mds_defer_client_range_shrink`
+          (default: `false`) saves a journal event for each file
+          that is created and closed without data: the MDS drops the
+          writeable range of the client in memory only. After an MDS
+          failure, recovery can then have to probe the size of such
+          files.
