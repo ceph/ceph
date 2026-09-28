@@ -1,4 +1,4 @@
-from errno import errorcode, EACCES
+from errno import errorcode, EACCES, ENOTSUP
 from logging import getLogger
 from traceback import format_stack
 
@@ -70,6 +70,27 @@ class OpSmException(VolumesError):
 
 class InvalidUuidError(VolumesError):
     pass
+
+
+class SubvolAutoUpgradeDeferred(VolumesError):
+    '''
+    Raised when subvol auto-upgrade has to be skipped and deferred until a
+    later op, e.g. because MDS has not been upgraded yet or because subvol is
+    involved in an ongoing clone. errmsg tells why.
+    '''
+
+    def __init__(self, errmsg):
+        super().__init__(errno=ENOTSUP, errmsg=errmsg)
+
+
+class V2UpgradeError(VolumesError):
+    '''
+    Subvol auto-upgrade from v2 to v3.
+    '''
+
+    def __init__(self, exception=None):
+        super().__init__(exception=exception)
+        self.errmsg = f'Error upgrading subvol from v2 to v3: {self.errmsg}'
 
 
 class EvictionError(VolumesError):
