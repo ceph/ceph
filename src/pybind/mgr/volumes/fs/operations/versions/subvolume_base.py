@@ -14,8 +14,9 @@ from .subvolume_attrs import SubvolumeTypes
 from .metadata_manager import MetadataManager
 from ..trash import create_trashcan, open_trashcan
 from ...utils import verify_uuid, to_str, to_bytes
-from ...fs_util import get_ancestor_xattr, path_exists
-from ...exception import MetadataMgrException, VolumeException
+from ...fs_util import get_ancestor_xattr, path_exists, listdir, listsnaps
+from ...exception import (MetadataMgrException, VolumeException,
+                          InvalidUuidError)
 from .auth_metadata import AuthMetadataManager
 from .subvolume_attrs import SubvolumeStates
 
@@ -533,7 +534,7 @@ class SubvolumeBase(object):
         elif disc_version in (2, 1):
             if self.is_it_retained_v2(disc_version, subvol_mnt_path,
                                    self.md.get_global_option('state')):
-                return None
+                return self._find_v2_uuid_in_snaps()
 
             disc_uuid = basename(subvol_mnt_path)
         else:
@@ -541,6 +542,27 @@ class SubvolumeBase(object):
 
         verify_uuid(disc_uuid)
         return disc_uuid
+
+    def _find_v2_uuid_in_snaps(self):
+        '''
+        A retained v2 subvol has no UUID dir anymore, the UUID survives only
+        inside its snaps (".snap/<snap>/<uuid>").
+        '''
+        snap_base_path = os.path.join(bytes(self.base_path),
+                                      self.spec.SNAP_BASE_DIR.encode('utf-8'))
+        for snap in sorted(listsnaps(self.fs, self.spec, snap_base_path)):
+            snap_path = os.path.join(snap_base_path, snap)
+            for entry in listdir(self.fs, snap_path):
+                try:
+                    verify_uuid(entry)
+                except InvalidUuidError:
+                    continue
+                return to_str(entry)
+
+        msg = (f'subvolume "{self.name}" is a retained v2 subvolume but UUID '
+               'could not be found in any of its snapshots')
+        log.error(msg)
+        raise VolumeException(-errno.EINVAL, msg)
 
     def is_pre_legacy_subvol(self):
         assert not self.legacy_mode
@@ -859,8 +881,7 @@ class SubvolumeBase(object):
             raise VolumeException(-me.args[0], me.args[1])
 
     def get_snap_section_name(self, snapname):
-        section = "SNAP_METADATA" + "_" + snapname;
-        return section;
+        return "SNAP_METADATA" + "_" + to_str(snapname)
 
     def set_snapshot_metadata(self, snapname, keyname, value):
         try:

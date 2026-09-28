@@ -76,6 +76,8 @@ def listdir(fs, dirpath, filter_entries=None, filter_files=True):
     """
     Get the directory entries for a given path. List only dirs if 'filter_files' is True.
     Don't list the entries passed in 'filter_entries'
+
+    :rtype: list of bytes
     """
     entries = []
     if filter_entries is None:
@@ -95,6 +97,10 @@ def listdir(fs, dirpath, filter_entries=None, filter_files=True):
     except cephfs.Error as e:
         raise VolumeException(-e.args[0], e.args[1])
     return entries
+
+
+def list_files(fs, path):
+    return listdir(fs, path, filter_files=False)
 
 
 def has_subdir(fs, dirpath, filter_entries=None):
@@ -229,6 +235,7 @@ def get_ancestor_xattr(fs, path, attr):
             raise VolumeException(-e.args[0], e.args[1])
         else:
             return get_ancestor_xattr(fs, os.path.split(path)[0], attr)
+
 
 def create_base_dir(fs, path, mode):
     """

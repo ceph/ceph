@@ -14,13 +14,17 @@ from .auth_metadata import AuthMetadataManager
 from .op_sm import SubvolumeOpSm
 from ..trash import create_trashcan, open_trashcan
 from ..clone_index import open_clone_index
+from ..access import deny_access
+from ..rankevicter import RankEvicter
+from ..volume import get_mds_map
 from ..snapshot_util import mksnap, rmsnap
 from ..template import SubvolumeOpType
 from ...utils import gen_uuid, verify_uuid, safe_join, to_bytes, to_str
 from ...fs_util import (listdir, path_exists, listsnaps, has_snaps,
                         is_inherited_snap)
 from ...exception import (VolumeException, MetadataMgrException, OpSmException,
-                          IndexException)
+                          IndexException, SubvolAutoUpgradeDeferred,
+                          InvalidUuidError, V2UpgradeError, EvictionError)
 
 
 log = getLogger(__name__)
@@ -61,6 +65,153 @@ class SubvolHelper:
         return rmsnap(self.fs, snap_path)
 
 
+class V2Incar(SubvolHelper):
+    '''
+    For helping SubvolV3 with its v2 incarnation.
+    '''
+
+    def __init__(self, fs, spec, base_path, md, creating_v3):
+        self.fs = fs
+        self.spec = spec
+        self.base_path: Final = base_path
+        self.md = md
+        self.upgrading = False
+        self.reset_attrs()
+
+        if creating_v3:
+            self.empty = True
+            return
+
+        self.v3_incar_base_path = safe_join(self.base_path, INCAR_BASE_DIR)
+        if uuid := self.fetch_uuid():
+            self.empty = False
+            self._uuid = uuid
+        else:
+            self.empty = True
+
+    def reset_attrs(self):
+        self._uuid = None
+        self._meta_path = None
+        self._uuid_path = None
+        self._snap_base_path = None
+
+    def mark_empty(self):
+        assert not self.empty
+        self.empty = True
+
+        self.fs = None
+        self.spec = None
+        self._meta_path = None
+        self._uuid_path = None
+
+    def mark_upgraded(self):
+        assert self.upgrading
+        self.upgrading = False
+        self._meta_path = None
+
+    def is_upgraded(self):
+        if self.upgrading:
+            return False
+        else:
+            return self.path_exists(self.v3_incar_base_path)
+
+    def fetch_uuid(self):
+        if self.is_upgraded():
+            self.md.refresh()
+            return self.md.get_pre_v3_uuid(def_val=None)
+
+        subdirs = self.list_dirs(self.base_path)
+        if INCAR_BASE_DIR in subdirs:
+            subdirs.remove(INCAR_BASE_DIR)
+        if subdirs:
+            verify_uuid(subdirs[0])
+            return subdirs[0]
+
+    @property
+    def uuid(self):
+        if not self._uuid:
+            self._uuid = self.fetch_uuid()
+        return self._uuid
+
+    @property
+    def uuid_path(self):
+        if not self._uuid_path:
+            self._uuid_path = safe_join(self.base_path, self.uuid)
+        return self._uuid_path
+
+    @property
+    def meta_path(self):
+        if not self.uuid:
+            return
+
+        if not self._meta_path:
+            self._meta_path = safe_join(self.base_path, '.meta')
+        return self._meta_path
+
+    def get_snap_base_path(self):
+        if not self.uuid:
+            return
+
+        if not self._snap_base_path:
+            self._snap_base_path = safe_join(self.base_path,
+                                             self.spec.SNAP_BASE_DIR)
+        return self._snap_base_path
+
+    def get_snap_names(self):
+        if not self.uuid:
+            return []
+
+        return self.list_snaps(self.get_snap_base_path())
+
+    def get_snap_path(self, snap_name):
+        if not self.uuid:
+            return None
+
+        if snap_name in self.get_snap_names():
+            return safe_join(self.get_snap_base_path(), snap_name)
+
+    def get_snap_data_path(self, snap_name):
+        if self.empty:
+            return
+
+        if snap_name not in self.get_snap_names():
+            return
+
+        # each v2 incar had its own UUID, so snaps taken in different v2
+        # incars contain different UUID dirs.
+        snap_path = safe_join(self.get_snap_base_path(), snap_name)
+        uuids = self.list_dirs(snap_path)
+        if self.uuid in uuids:
+            return safe_join(snap_path, self.uuid)
+        for uuid in uuids:
+            try:
+                verify_uuid(uuid)
+            except InvalidUuidError:
+                continue
+            return safe_join(snap_path, uuid)
+
+    def has_snap(self, snap_name=None, uuid=None):
+        if not self.uuid:
+            return False
+
+        if uuid and uuid != self.uuid:
+            return False
+
+        if snap_name:
+            return snap_name in self.get_snap_names()
+        else:
+            if not self.path_exists(self.get_snap_base_path()):
+                return False
+            return self.has_snaps(self.get_snap_base_path())
+
+    def is_snap_path(self, path):
+        if self.empty:
+            return
+
+        subvol_name = to_str(basename(self.base_path))
+        return (subvol_name == to_str(basename(dirname(dirname(path)))))
+
+
 class SubvolumeV3(SubvolHelper, SubvolumeV2):
     '''
     Code for v3 subvolumes.
@@ -72,7 +223,8 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
     # ----- init and related helper methods -----
 
 
-    def __init__(self, mgr, fs, spec, group, name, uuid=None):
+    def __init__(self, mgr, fs, spec, group, name, uuid=None,
+                 disc_version=None):
         super().__init__(fs, spec)
 
         self.mgr = mgr
@@ -90,12 +242,27 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
         self._reset_basic_attrs()
 
+        # TODO: check if we can do without self.creating without too much
+        # hassle?
+        self.creating = False
         # UUID of retained incar while a new incar is being created
         self._old_uuid = None
+
+        if disc_version is None:
+            self.creating = True
+        elif disc_version == self.VERSION:
+            verify_uuid(self.uuid)
+        elif disc_version < self.VERSION:
+            self._init_upgrade(disc_version)
+        else:
+            msg = f'disc_version = {disc_version}'
+            log.error(msg)
+            assert False, msg
 
     def _reset_basic_attrs(self):
         self._reset_basic_paths()
         self._reset_md_attrs()
+        self._reset_v2_helper()
 
     def _reset_basic_paths(self):
         self._base_path = None
@@ -158,7 +325,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         return self._auth_md
 
 
-    # ----- basic helper methods for v3 incars -----
+    # ----- v3 helpers -----
 
 
     def gen_meta_file_name(self, uuid=None):
@@ -189,6 +356,20 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
     def get_incars(self):
         return self.list_dirs(self.incar_base_path)
+
+
+    # ----- v2 helpers -----
+
+
+    @property
+    def v2(self):
+        if not self._v2: # type: ignore
+            self._v2 = V2Incar(self.fs, self.spec, # type: ignore
+                               self.base_path, self.md, self.creating)
+        return self._v2
+
+    def _reset_v2_helper(self):
+        self._v2 = None # type: ignore
 
 
     # ----- methods for subvol creation, opening and removal -----
@@ -334,6 +515,10 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         self.set_attrs(self.gen_mnt_path(), attrs)
 
         self._write_meta_file(subvol_type)
+        if old_uuid:
+            # v1/v2 snaps outlive the incar that was upgraded from v1/v2,
+            # so pre-v3 incar info is needed in meta file of new incar too.
+            self.copy_pre_v3_incar_sec_in_meta(old_uuid)
         self.set_meta_symlink(old_uuid)
         if old_uuid:
             self._reset_md_attrs()
@@ -399,6 +584,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             # retaining, so trash it rather than leaving behind an empty
             # retained incar that nothing would ever clean up.
             if not self._cur_incar_has_snaps():
+                self._clear_prev_path()
                 if self.state != SubvolumeStates.STATE_RETAINED:
                     self.update_meta_file_after_retain()
                 self.trash_incar_dir(self.uuid)
@@ -415,6 +601,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
                                       'cancel the clone and retry')
 
             if len(self.get_incars()) == 1:
+                self._clear_prev_path()
                 self.trash_base_dir()
 
             # Delete the volume meta file, if it's not already deleted
@@ -423,9 +610,12 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
     def _cur_incar_has_snaps(self):
         '''
-        Return True if current incar has snaps.
+        Return True if current incar has v3 snaps or is the upgraded v2 incar
+        that still holds v2 snaps.
         '''
-        return self.has_snaps(self.gen_snap_base_path())
+        if self.has_snaps(self.gen_snap_base_path()):
+            return True
+        return not self.v2.empty and self.v2.uuid == self.uuid
 
     def trash_base_dir(self):
         create_trashcan(self.fs, self.spec)
@@ -447,6 +637,119 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         # it, meta file of any other incar is not needed anymore.
         if uuid != self.uuid and self.path_exists(self.gen_meta_path(uuid)):
             self.fs.unlink(self.gen_meta_path(uuid))
+
+
+    # ----- helper methods for subvol auth code -----
+
+
+    def _get_prev_path_xattr(self):
+        try:
+            prev_path = self.fs.getxattr(self.gen_mnt_path(),
+                                         'ceph.dir.subvolume.prevpath')
+            return to_str(prev_path) if prev_path else None
+        except Error:
+            return None
+
+    def _get_prev_path(self):
+        '''
+        Return pre-v3 path of this subvol, so that caps for it can be removed
+        and clients that use it can be evicted.
+        '''
+        if prev_path := self._get_prev_path_xattr():
+            return prev_path
+
+        # prevpath xattr is on the mnt dir of the upgraded incarnation, if
+        # current incarnation is a newer one, fall back to meta file.
+        prev_path = self.md.get_option(self.md.PRE_V3_INCAR_SEC,
+                                       self.md.PRE_V3_PATH_KEY, def_val=None)
+        if not prev_path:
+            return None
+        return prev_path if prev_path[0] == '/' else '/' + prev_path
+
+    def _clear_prev_path(self):
+        '''
+        Clients with pre-v3 caps must not keep access to data that is being
+        retained or trashed. Without this, the MDS would keep allowing them
+        access since prevpath stays on the srnode of mnt dir across renames.
+        '''
+        if not self._get_prev_path_xattr():
+            return
+
+        try:
+            self.fs.removexattr(self.gen_mnt_path(),
+                                'ceph.dir.subvolume.prevpath')
+        except Error as e:
+            raise VolumeException(exception=e)
+
+    def deauthorize(self, auth_id):
+        super().deauthorize(auth_id)
+        prev_path = self._get_prev_path()
+        if not prev_path:
+            return
+        client_entity = f'client.{auth_id}'
+
+        # pre-v3 caps were granted as per layout of pre-v3 UUID dir, which is
+        # mnt dir now.
+        mnt_path = self.gen_mnt_path()
+        try:
+            pool = to_str(self.fs.getxattr(mnt_path, 'ceph.dir.layout.pool'))
+        except Error as e:
+            raise VolumeException(exception=e)
+        try:
+            namespace = to_str(self.fs.getxattr(
+                mnt_path, 'ceph.dir.layout.pool_namespace'))
+        except NoData:
+            namespace = None
+
+        # deny_access() pairs MDS and OSD caps by index, keep both lists in
+        # sync.
+        want_mds_caps = [f'allow rw path={prev_path}',
+                         f'allow r path={prev_path}']
+
+        osd_cap_suffix = f'pool={pool}'
+        if namespace:
+            osd_cap_suffix += f' namespace={namespace}'
+        want_osd_caps = [f'allow rw {osd_cap_suffix}',
+                         f'allow r {osd_cap_suffix}']
+
+        deny_access(self.mgr, client_entity, want_mds_caps, want_osd_caps)
+
+    def evict(self, volname, auth_id, timeout=30):
+        super().evict(volname, auth_id, timeout)
+        prev_path = self._get_prev_path()
+        if not prev_path:
+            return
+
+        client_spec = [f'auth_name={auth_id}',
+                       f'client_metadata.root={prev_path}']
+        log.info(f'evict clients with {",".join(client_spec)}')
+
+        mds_map = get_mds_map(self.mgr, volname)
+        if not mds_map:
+            raise VolumeException(ENOENT, f'mdsmap for volume {volname} not '
+                                  'found')
+
+        up = {}
+        for name, gid in mds_map['up'].items():
+            assert name.startswith('mds_')
+            up[int(name[4:])] = gid
+
+        threads = []
+        for rank,gid in up.items():
+            thread = RankEvicter(self.mgr, self.fs, client_spec, volname,
+                                 rank, gid, mds_map, timeout)
+            thread.start()
+            threads.append(thread)
+
+        for t in threads:
+            t.join()
+
+        for t in threads:
+            if not t.success:
+                msg = (f'Failed to evict client with {",".join(client_spec)} '
+                       f'from mds {t.rank}/{t.gid}: {t.exception}')
+                log.info(msg)
+                raise EvictionError(msg)
 
 
     # ----- helper methods for snap code -----
@@ -483,7 +786,12 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         this meta file, since each incar has its own meta file. For a
         non-existent snap, return the one for current incar.
         '''
-        return self.get_incar_md(self.get_v3_incar_of_snap(snap_name))
+        # v2 snaps were taken in the incar that was upgraded from v2
+        if self.v2.has_snap(snap_name):
+            uuid = self.v2.uuid
+        else:
+            uuid = self.get_v3_incar_of_snap(snap_name)
+        return self.get_incar_md(uuid)
 
     # Listing all snaps to find one can be unncessary and also expensive due to
     # possibility of multiple snaps in multiple incarnations. Therefore, use
@@ -499,6 +807,11 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
                 return True
         else:
             return False
+
+    def is_v3_snap_path(self, path):
+        for i in range(3):
+            path = dirname(path)
+        return (INCAR_BASE_DIR == to_str(basename(path)))
 
 
     # ----- methods for snaps -----
@@ -518,7 +831,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
         self.mksnap(self.gen_snap_path(snap_name))
 
-    def _rm_base_dir_after_snap_removal(self, snap_path):
+    def _rm_base_dir_after_snap_removal(self):
         should_purge = False
 
         if len(self.get_incars()) == 0:
@@ -527,15 +840,42 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
         return should_purge
 
+    def _trash_pre_v3_incar_if_unneeded(self, pre_v3_uuid):
+        '''
+        After the last pre-v3 snap is gone, trash the incar dir of pre-v3 incar
+        if it has been retained and has no v3 snaps either.
+        '''
+        if (pre_v3_uuid and
+            self.path_exists(self.gen_incar_path(pre_v3_uuid)) and
+            self.is_incar_retained(pre_v3_uuid) and
+            not self.has_snaps(self.gen_snap_base_path(pre_v3_uuid))):
+            self.trash_incar_dir(pre_v3_uuid)
+
     def _rm_incar_dir_after_snap_removal(self, snap_path):
         should_purge = False
 
-        uuid = basename(dirname(dirname(snap_path)))
-        verify_uuid(uuid)
-        if (self.is_incar_retained(uuid) and
-            not self.has_snaps(self.gen_snap_base_path(uuid))):
-            self.trash_incar_dir(uuid)
+        if self.v2.is_snap_path(snap_path):
+            if self.v2.has_snap():
+                return False
+            pre_v3_uuid = self.v2.uuid
+
+            self.md.rm_pre_v3_incar_sec()
+            self.md.flush()
+
+            self.v2.mark_empty()
+            self._trash_pre_v3_incar_if_unneeded(pre_v3_uuid)
             should_purge = True
+        elif self.is_v3_snap_path(snap_path):
+            uuid = to_str(basename(dirname(dirname(snap_path))))
+            verify_uuid(uuid)
+            if (self.is_incar_retained(uuid) and
+                not self.has_snaps(self.gen_snap_base_path(uuid))):
+                self.trash_incar_dir(uuid)
+                should_purge = True
+        else:
+            msg = f'snap_path = {snap_path}'
+            log.error(msg)
+            assert False, msg
 
         return should_purge
 
@@ -581,31 +921,51 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
         should_purge = self._rm_incar_dir_after_snap_removal(snap_path)
         if should_purge:
-            self._rm_base_dir_after_snap_removal(snap_path)
+            self._rm_base_dir_after_snap_removal()
 
         return should_purge
 
     def has_snap(self, snap_name=None):
-        return self.has_v3_snap(snap_name)
+        if self.v2.has_snap(snap_name):
+            return True
+        elif self.has_v3_snap(snap_name):
+            return True
+        else:
+            return False
 
     def get_snap_names(self):
-        return self.get_v3_snap_names()
+        all_snap_names = []
+        all_snap_names += self.v2.get_snap_names()
+        all_snap_names += self.get_v3_snap_names()
+        return all_snap_names
 
     def get_snap_path(self, snap_name):
         '''
         Return path of an existing snapshot. Raise exception if the snapshot
         does not exist.
         '''
-        if uuid := self.get_v3_incar_of_snap(snap_name):
-            return self.gen_snap_path(snap_name, uuid)
+        if snap_path := self.v2.get_snap_path(snap_name):
+            pass
+        elif uuid := self.get_v3_incar_of_snap(snap_name):
+            snap_path = self.gen_snap_path(snap_name, uuid)
+        else:
+            return None
+
+        return snap_path
 
     def get_snap_data_path(self, snap_name):
         '''
         Return path where the actual data of the snapshot resides. Raise
         exception if the snapshot does not exist.
         '''
-        if uuid := self.get_v3_incar_of_snap(snap_name):
-            return self.gen_snap_data_path(snap_name, uuid)
+        if snap_data_path := self.v2.get_snap_data_path(snap_name):
+            pass
+        elif uuid := self.get_v3_incar_of_snap(snap_name):
+            snap_data_path = self.gen_snap_data_path(snap_name, uuid)
+        else:
+            return None
+
+        return snap_data_path
 
     def get_pending_clones_info(self, snap_name):
         try:
@@ -682,8 +1042,17 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
                                   f'snapshot "{snap_name}" does not exist')
 
         snap_path = self.get_snap_data_path(snap_name)
+        # XXX: for a v2 snap, read btime from the snap dir (<base>/.snap/
+        # <snap>), not from the snap data dir in it. auto-upgrade moves v2
+        # UUID dir under roots/<uuid>, which is marked as subvol after the
+        # snap was taken, so MDS no longer finds the snap from the UUID dir
+        # and returns ENODATA for its btime.
+        btime_path = snap_path
+        if v2_snap_path := self.v2.get_snap_path(snap_name):
+            btime_path = v2_snap_path
+
         try:
-            created_at = self.fs.getxattr(snap_path, 'ceph.snap.btime')
+            created_at = self.fs.getxattr(btime_path, 'ceph.snap.btime')
             created_at = datetime.fromtimestamp(float(created_at))
             created_at = str(created_at)
             data_pool = self.fs.getxattr(snap_path, 'ceph.dir.layout.pool')
@@ -825,6 +1194,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
     def retain_mnt_dir_content(self):
         try:
+            self._clear_prev_path()
             # meta file is already updated if a previous attempt was
             # interrupted before mnt dir was renamed.
             if self.state != SubvolumeStates.STATE_RETAINED:
@@ -913,10 +1283,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             raise VolumeException(exception=e)
 
 
-    # ==================================================================
-    # Methods that makes code of this class compatible with SubvolumeV2,
-    # SubvolumeV1 and SubvolumeBase.
-    # ==================================================================
+    # ----- methods for compatibility with pre-v3 subvolume code -----
 
 
     @property
@@ -949,6 +1316,14 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
     def has_pending_purges(self):
         # since v3 does not have in-subvol ".trash" dir, this method must always
         # return False.
+        return False
+
+    @property
+    def purgeable(self):
+        # purge queue checks this after purging an entry of in-subvol ".trash"
+        # dir of a v2 subvol, which can still be pending after the subvol has
+        # been upgraded. v3 code trashes base dir itself once subvol has no
+        # incar left, purge queue mustn't purge it.
         return False
 
     @property
@@ -998,3 +1373,234 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
     def create_clone(self, pool, src_volname, src_subvol, snap_name):
         self.create_as_clone(pool, src_volname, src_subvol, snap_name)
+
+
+    # ----- methods for subvol auto-upgrade -----
+
+
+    def _init_upgrade(self, disc_version):
+        if disc_version == 2:
+            self._upgrade_v2_subvol()
+        else:
+            assert False, \
+                f'disc_version = {disc_version}'
+
+    def defer_upgrade_if_cloning(self):
+        '''
+        Skip and defer auto-upgrade, by raising SubvolAutoUpgradeDeferred,
+        while subvol is involved in an ongoing clone. Auto-upgrade moves pre-v3
+        UUID dir and the cloner would lose track of paths it is working on,
+        making the clone fail.
+
+        Subvol is a clone that hasn't completed yet: its UUID dir is where
+        the cloner is copying data to.
+        '''
+        md = MetadataManager(self.fs, self.get_pre_v3_meta_path(), 0o640)
+        md.refresh()
+
+        sv_type = md.get_global_option(MetadataManager.GLOBAL_META_KEY_TYPE)
+        state = md.get_global_option(MetadataManager.GLOBAL_META_KEY_STATE)
+        if (sv_type == SubvolumeTypes.TYPE_CLONE.value and
+            state in (SubvolumeStates.STATE_PENDING.value,
+                      SubvolumeStates.STATE_INPROGRESS.value)):
+            raise SubvolAutoUpgradeDeferred(
+                f'subvol "{to_str(self.name)}": auto-upgrade skipped and '
+                'deferred since it is a clone that hasn\'t completed yet '
+                f'(state "{state}")')
+
+    def set_prev_path(self, prev_subvol_mnt_path):
+        xattr = 'ceph.dir.subvolume.prevpath'
+
+        prev_path = to_str(prev_subvol_mnt_path)
+        # caps will have '/' prefixing path, so ensure prev_path also has it.
+        if prev_path[0] != '/':
+            prev_path = '/' + prev_path
+
+        # XXX: needs to be done as **early** as possible to keep the possibility
+        # of client IO interruption minimum, keeping subvol upgrade seamless.
+        #
+        # XXX: applying prevpath vxattr on v1/v2 UUID path as it would be
+        # renamed to mnt path. setting it after renaming v1/v2 UUID path to mnt
+        # path create a minute period between them during which MDS will reject
+        # client requests, causing client IO interruption.
+        try:
+            self.fs.setxattr(prev_subvol_mnt_path, xattr, to_bytes(prev_path),
+                             0)
+        except InvalidValue:
+            # TODO: better to cache "mds is not upgraded yet somewhere" than
+            # requesting MDS to apply prevpath xattr everytime.
+            raise SubvolAutoUpgradeDeferred(
+                f'subvol "{to_str(self.name)}": auto-upgrade skipped and '
+                f'deferred since MDS did not recognize "{xattr}" xattr, '
+                'perhaps cluster is under upgrade and MGR has been upgraded '
+                'but MDS hasn\'t been')
+
+    def get_pre_v3_meta_path(self):
+        '''
+        Return path of meta file that has pre-v3 content. It is ".meta.<uuid>"
+        if previous attempt of auto-upgrade has renamed it already, otherwise
+        ".meta".
+        '''
+        if self.path_exists(self.meta_path):
+            return self.meta_path
+        return self.meta_symlink_path
+
+    def add_pre_v3_incar_sec(self, pre_v3_ver, pre_v3_uuid_path):
+        '''
+        Add pre-v3 incar section to meta file, unless previous attempt of
+        auto-upgrade has added it already.
+        '''
+        md = MetadataManager(self.fs, self.get_pre_v3_meta_path(), 0o640)
+        md.refresh()
+        if md.config.has_section(md.PRE_V3_INCAR_SEC):
+            return
+
+        md.add_pre_v3_incar_sec(pre_v3_ver, self.uuid, pre_v3_uuid_path)
+        md.flush()
+
+    def copy_pre_v3_incar_sec_in_meta(self, old_uuid):
+        '''
+        Copy pre-v3 incar section from meta file of previous incar to meta
+        file of current incar, if there's one.
+        '''
+        old_md = MetadataManager(self.fs, self.gen_meta_path(old_uuid), 0o640)
+        old_md.refresh()
+
+        sec = old_md.PRE_V3_INCAR_SEC
+        if not old_md.config.has_section(sec):
+            return
+
+        self.md.add_pre_v3_incar_sec(
+            old_md.get_option(sec, old_md.PRE_V3_VERSION_KEY),
+            old_md.get_option(sec, old_md.PRE_V3_UUID_KEY),
+            old_md.get_option(sec, old_md.PRE_V3_PATH_KEY))
+        self.md.flush()
+
+    def link_pre_v3_meta_file(self):
+        '''
+        Rename pre-v3 meta file to v3 meta file and create ".meta" symlink to
+        it, unless previous attempt of auto-upgrade has done it already.
+        '''
+        if not self.path_exists(self.meta_path):
+            self.fs.rename(self.meta_symlink_path, self.meta_path)
+        if not self.path_exists(self.meta_symlink_path, follow_symlink=False):
+            self.fs.symlink(self.meta_file_name, self.meta_symlink_path[1:])
+        for path in (self.meta_path, self.meta_symlink_path):
+            self.fs.chown(path, 0, 0)
+            self.fs.chmod(path, 0o644)
+
+
+    # ----- methods for subvol auto-upgrade from v2 -----
+
+
+    def _add_v2_incar_to_meta_file(self, v2_uuid_path):
+        '''
+        Add v2 incar to meta file, if v2 subvol has snaps.
+
+        XXX: this is done before upgrading layout so that this info is not
+        lost in case auto-upgrade is interrupted.
+        '''
+        log.info(f'subvol {self.name}: adding v2 incar to meta file as part of '
+                 'v2 to v3 auto-upgrade...')
+
+        try:
+            v2_snap_base_path = safe_join(self.base_path,
+                                          self.spec.SNAP_BASE_DIR)
+            if self.has_snaps(v2_snap_base_path):
+                self.add_pre_v3_incar_sec('v2', v2_uuid_path)
+        except (MetadataMgrException, VolumeException, Error) as e:
+            raise V2UpgradeError(e)
+
+        log.info(f'subvol {self.name}: adding v2 incar to meta file as part of '
+                 'v2 to v3 auto-upgrade was successful')
+
+    def _update_v2_meta_file(self):
+        '''
+        Update subvolume meta file from v2 to v3.
+
+        XXX: this must be the last step of auto-upgrade. until this is done,
+        subvol is discovered as v2 subvol and auto-upgrade is attempted again.
+        '''
+        log.info(f'subvol {self.name}: updating meta file as part of v2 to v3'
+                 'auto-upgrade...')
+
+        try:
+            self.md.refresh()
+
+            self.md.update_global_section('version', self.VERSION)
+            # incar of a retained v2 subvol is retained after upgrade
+            if self.path_exists(self.gen_mnt_path()):
+                self.md.update_global_section('path', self.gen_mnt_path())
+            else:
+                self.md.update_global_section('path', self.gen_retained_path())
+
+            self.md.flush()
+        except MetadataMgrException as e:
+            raise V2UpgradeError(e)
+
+        log.info(f'subvol {self.name}: meta file update as part of v2 to v3 '
+                 'upgrade was successful')
+
+    def _upgrade_v2_layout(self, v2_uuid_path):
+        '''
+        Upgrade subvolume layout from v2 to v3.
+        '''
+        log.info(f'subvol {self.name}: upgrading layout from v2 to v3...')
+
+        try:
+            # v2 UUID dir is absent if previous attempt of auto-upgrade has
+            # renamed it already.
+            if self.path_exists(v2_uuid_path):
+                self.fs.mkdirs(self.gen_incar_path(), 0o755)
+                self.fs.rename(v2_uuid_path, self.gen_mnt_path())
+
+            # retained v2 subvol has no UUID dir, v3 needs an incar that is
+            # retained to represent it.
+            if not self.path_exists(self.gen_mnt_path()):
+                self.fs.mkdirs(self.gen_retained_path(), 0o755)
+
+            # v2 subvol is marked as subvol at its base dir whereas v3 subvol
+            # is marked at incar dir. unmark base dir first since MDS doesn't
+            # allow marking a dir as subvol inside another subvol.
+            self.fs.setxattr(self.base_path, 'ceph.dir.subvolume', b'0', 0)
+            self.mark_subvolume()
+
+            self.link_pre_v3_meta_file()
+        except Exception as e:
+            raise V2UpgradeError(e)
+
+        log.info(f'subvol {self.name}: layout upgrade from v2 to v3 was '
+                 'successful')
+
+    def _upgrade_v2_subvol(self):
+        '''
+        Upgrade v2 subvolume to v3 subvolume.
+        '''
+        log.info(f'subvol {self.name}: initiating v2 to v3 auto-upgrade')
+
+        # XXX: every step of auto-upgrade is skipped if it has been done
+        # already, so that auto-upgrade that was interrupted earlier (due to
+        # MGR crash, MGR failover or an exception) can be resumed. v1/v2
+        # helpers can't be used here since they can't deal with partially
+        # upgraded layout.
+        v2_uuid_path = safe_join(self.base_path, self.uuid)
+        # prevpath was set by previous attempt of auto-upgrade if v2 UUID dir
+        # is absent, it moves along with the dir. and auto-upgrade can be
+        # deferred only if it hasn't begun yet.
+        if self.path_exists(v2_uuid_path):
+            self.defer_upgrade_if_cloning()
+            self.set_prev_path(v2_uuid_path)
+
+        self._reset_basic_paths()
+
+        self._add_v2_incar_to_meta_file(v2_uuid_path)
+        self._upgrade_v2_layout(v2_uuid_path)
+        self._reset_md_attrs()
+        self._update_v2_meta_file()
+
+        self._reset_md_attrs()
+        self._reset_v2_helper()
+        self.clean_stale_snapshot_metadata()
+
+        log.info(f'subvol {self.name}: auto-upgrade from v2 to v3 was '
+                 'successful')
