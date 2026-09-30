@@ -1556,7 +1556,19 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
     dir->last_popularity_sample = last_sample;
 
     dout(20) << type << " pop " << dir_pop << " spread in " << *dir << dendl;
-    if (dir->is_auth() && !dir->is_ambiguous_auth() && dir->can_rep()) {
+    if (dir->is_auth() && !dir->is_ambiguous_auth() &&
+	dir->inode->is_ephemeral_dist()) {
+      // The dirfrags of an ephemerally distributed directory are already
+      // spread over the MDSs.  Replicating one as well only makes clients
+      // send lookups to replicas that rarely hold the dentry, and those
+      // get forwarded back to the auth.  Undo a replication from before
+      // the directory got the pin.
+      if (dir->is_rep()) {
+	dout(5) << "unreplicating ephemerally distributed dir " << *dir << dendl;
+	dir->dir_rep = CDir::REP_NONE;
+	mds->mdcache->send_dir_updates(dir);
+      }
+    } else if (dir->is_auth() && !dir->is_ambiguous_auth() && dir->can_rep()) {
       if (dir_pop >= bal_replicate_threshold) {
 	// replicate
 	double rdp = dir->pop_me.get(META_POP_IRD).get();
