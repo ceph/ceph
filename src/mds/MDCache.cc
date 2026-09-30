@@ -249,6 +249,12 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   if (ephemeral_pin_config_changed) {
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
+    /* A ceph.dir.pin.fragtree policy may now distribute a fragmented
+     * directory that it did not before, which has no ephemeral pin yet. */
+    for (auto in : fragmented_dirs) {
+      if (!in->is_ephemerally_pinned())
+	migrate.push_back(in);
+    }
     for (auto& in : migrate) {
       in->maybe_export_pin(true);
     }
@@ -398,6 +404,7 @@ void MDCache::remove_inode(CInode *o)
     export_pin_delayed_queue.erase(o);
 
   o->clear_ephemeral_pin(true, true);
+  fragmented_dirs.erase(o);
 
   // remove from inode map
   if (o->last == CEPH_NOSNAP) {
@@ -980,6 +987,27 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
 }
 
 
+/*
+ * Rank for dirfrag @fg of a directory whose fragments are distributed by a
+ * ceph.dir.pin.fragtree policy above it.  Fragments are mapped by
+ * their ancestor at the minimum distribution depth, so that later splits
+ * of a large directory leave every fragment where it is, and those
+ * ancestors are dealt out to the ranks in turn, so that each rank gets an
+ * equal share of the name space.
+ */
+mds_rank_t MDCache::dist_tree_rank(inodeno_t ino, frag_t fg)
+{
+  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
+  if (max_mds == 0)
+    return MDS_RANK_NONE;
+  const unsigned bits = export_ephemeral_dist_frag_bits;
+  uint64_t n = rjhash64(ino);
+  if (bits > 0)
+    n += frag_t(fg.value(), bits).value() >> (24 - bits);
+  return mds_rank_t(n % max_mds);
+}
+
+
 // ====================================================================
 // subtree management
 
@@ -1467,6 +1495,21 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
   projected_subtree_renames[diri].push_back(pair<CDir*,CDir*>(olddir, newdir));
 }
 
+// whether @in or a directory above it carries a ceph.dir.pin.fragtree
+// policy
+static bool has_dist_tree_policy_above(const CInode *in)
+{
+  while (in) {
+    if (in->get_inode()->get_ephemeral_dist_tree_pin())
+      return true;
+    const CDentry *pdn = in->get_parent_dn();
+    if (!pdn)
+      break;
+    in = pdn->get_dir()->get_inode();
+  }
+  return false;
+}
+
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 {
   dout(10) << "adjust_subtree_after_rename " << *diri << " from " << *olddir << dendl;
@@ -1548,6 +1591,23 @@ void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 
     if (olddir != newdir)
       mds->balancer->adjust_pop_for_rename(newdir, dir, true);
+  }
+
+  /* A ceph.dir.pin.fragtree policy above a fragmented directory
+   * decides where its dirfrags go (see CInode::get_export_pin()).  A
+   * rename to another parent can bring the fragmented directories of the
+   * renamed tree under a policy or take them out of one, which nothing
+   * else would look at until they split or merge again: requeue them, as
+   * setting or clearing the policy does.  A policy inside the renamed
+   * tree moves with it, so only the two parents matter, and without a
+   * policy above either of them nothing changes.
+   */
+  if (olddir != newdir && diri->is_dir() &&
+      (has_dist_tree_policy_above(olddir->get_inode()) ||
+       has_dist_tree_policy_above(newdir->get_inode()))) {
+    if (fragmented_dirs.count(diri))
+      diri->maybe_export_pin(true);
+    diri->maybe_export_pin_fragmented_descendants();
   }
 
   show_subtrees();
