@@ -536,9 +536,12 @@ void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const Mutati
     mut->remove_projected_node(this);
 
   bool pool_updated = get_inode()->layout.pool_id != front.inode->layout.pool_id;
+  bool tree_pin_updated = get_inode()->get_ephemeral_dist_tree_pin() !=
+			  front.inode->get_ephemeral_dist_tree_pin();
   bool pin_updated = (get_inode()->export_pin != front.inode->export_pin) ||
 		     (get_inode()->get_ephemeral_distributed_pin() !=
-		      front.inode->get_ephemeral_distributed_pin());
+		      front.inode->get_ephemeral_distributed_pin()) ||
+		     tree_pin_updated;
 
   reset_inode(std::move(front.inode));
   if (front.xattrs != get_xattrs())
@@ -555,6 +558,10 @@ void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const Mutati
 
   if (pin_updated || bal_rank_mask_updated)
     maybe_export_pin(true);
+  /* a ceph.dir.bal.mask hides a ceph.dir.pin.fragtree policy above it from
+   * the fragmented directories below it */
+  if (tree_pin_updated || bal_rank_mask_updated)
+    maybe_export_pin_fragmented_descendants();
 }
 
 sr_t *CInode::prepare_new_srnode(snapid_t snapid)
@@ -865,6 +872,9 @@ CDir *CInode::add_dirfrag(CDir *dir)
     dir->get(CDir::PIN_STICKY);
   }
 
+  if (dir->get_frag() != frag_t())
+    mdcache->fragmented_dirs.insert(this);
+
   maybe_export_pin();
 
   return dir;
@@ -897,6 +907,18 @@ void CInode::close_dirfrag(frag_t fg)
   ceph_assert(dir->get_num_ref() == 0);
   delete dir;
   dirfrags.erase(fg);
+
+  if (fg != frag_t()) {
+    bool fragmented = false;
+    for (const auto& p : dirfrags) {
+      if (p.first != frag_t()) {
+	fragmented = true;
+	break;
+      }
+    }
+    if (!fragmented)
+      mdcache->fragmented_dirs.erase(this);
+  }
 }
 
 void CInode::close_dirfrags()
@@ -2214,6 +2236,8 @@ void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
 
   std::string bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
   maybe_export_pin(prev_bal_rank_mask != bal_rank_mask);
+  if (prev_bal_rank_mask != bal_rank_mask)
+    maybe_export_pin_fragmented_descendants();
 }
 
 void CInode::encode_lock_isnap(bufferlist& bl)
@@ -2310,11 +2334,16 @@ void CInode::decode_lock_ipolicy(bufferlist::const_iterator& p)
   DECODE_FINISH(p);
 
   const bool is_quarantined = _inode->has_quarantined();
+  bool tree_pin_updated = get_inode()->get_ephemeral_dist_tree_pin() !=
+			  _inode->get_ephemeral_dist_tree_pin();
   bool pin_updated = (get_inode()->export_pin != _inode->export_pin) ||
 		     (get_inode()->get_ephemeral_distributed_pin() !=
-		      _inode->get_ephemeral_distributed_pin());
+		      _inode->get_ephemeral_distributed_pin()) ||
+		     tree_pin_updated;
   reset_inode(std::move(_inode));
   maybe_export_pin(pin_updated);
+  if (tree_pin_updated)
+    maybe_export_pin_fragmented_descendants();
 
   if (snaprealm && snaprealm->get_subvolume_ino() == ino() &&
       was_quarantined != is_quarantined) {
@@ -5642,7 +5671,7 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
 	queue = true;
 	break;
       }
-      target = mdcache->hash_into_rank_bucket(ino(), dir->get_frag());
+      target = get_ephemeral_dist_rank(dir->get_frag());
     }
 
     if (target != MDS_RANK_NONE) {
@@ -5691,6 +5720,42 @@ void CInode::maybe_export_pin(bool update)
 
   check_pin_policy(export_pin);
   queue_export_pin(export_pin);
+}
+
+void CInode::maybe_export_pin_fragmented_descendants()
+{
+  if (!mdcache->mds->balancer->get_bal_export_pin())
+    return;
+  if (!is_dir())
+    return;
+
+  dout(10) << __func__ << " " << *this << dendl;
+
+  /* A ceph.dir.pin.fragtree policy decides the pins of every
+   * fragmented directory below it, so setting or clearing it has to
+   * requeue those too, not only the directory it is set on.  Each rank
+   * does this for the dirfrags it holds, as it sees the policy change.
+   * Only directories with a fragment in cache can have one to move, and
+   * MDCache keeps those in a set, so this does not walk every dentry
+   * below.  Fragments opened later are looked at in add_dirfrag().
+   */
+  std::vector<CInode*> ls;
+  for (auto in : mdcache->fragmented_dirs) {
+    if (in == this)
+      continue;
+    for (const CInode *cur = in; cur; ) {
+      if (cur == this) {
+	ls.push_back(in);
+	break;
+      }
+      const CDentry *pdn = cur->get_parent_dn();
+      if (!pdn)
+	break;
+      cur = pdn->get_dir()->get_inode();
+    }
+  }
+  for (auto in : ls)
+    in->maybe_export_pin(true);
 }
 
 void CInode::set_ephemeral_pin(bool dist, bool rand)
@@ -5842,6 +5907,22 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
   return in;
 }
 
+void CInode::setxattr_ephemeral_dist_tree(bool val)
+{
+  ceph_assert(is_dir());
+  _get_projected_inode()->set_ephemeral_dist_tree_pin(val);
+}
+
+mds_rank_t CInode::get_ephemeral_dist_rank(frag_t fg) const
+{
+  // ceph.dir.pin.distributed on the directory itself keeps the original
+  // per-fragment hash; otherwise the fragments are distributed by a
+  // ceph.dir.pin.fragtree policy above it
+  if (get_inode()->get_ephemeral_distributed_pin())
+    return mdcache->hash_into_rank_bucket(ino(), fg);
+  return mdcache->dist_tree_rank(ino(), fg);
+}
+
 void CInode::set_export_pin(mds_rank_t rank)
 {
   ceph_assert(is_dir());
@@ -5874,6 +5955,22 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
   mds_rank_t r_target = MDS_RANK_NONE;
   const CInode *in = this;
   const CDir *dir = nullptr;
+  /* The nearest fragmented directory on the way up, and its dirfrag we came
+   * through: a ceph.dir.pin.fragtree policy further up distributes
+   * the fragments of every fragmented directory below it.
+   */
+  const CInode *fragged = nullptr;
+  frag_t fragged_fg;
+  /* Without inherit, a fragmented directory still looks further up, but
+   * only for the tree policy that would distribute its own fragments.
+   */
+  bool tree_only = false;
+  /* A ceph.dir.bal.mask was passed on the way up, while looking for the
+   * policy of a random pin below it: a tree policy above the mask is
+   * hidden by it.
+   */
+  bool masked = false;
+  const bool dist_config = mdcache->get_export_ephemeral_distributed_config();
   while (true) {
     if (in->is_system())
       break;
@@ -5886,18 +5983,42 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
     }
 
     if (in->get_inode()->export_pin >= 0) {
+      if (tree_only)
+	break;
       return in->get_inode()->export_pin;
     } else if (in->get_inode()->get_ephemeral_distributed_pin() &&
-	       mdcache->get_export_ephemeral_distributed_config()) {
+	       dist_config) {
+      if (tree_only)
+	break;
       if (in != this)
 	return mdcache->hash_into_rank_bucket(in->ino(), dir->get_frag());
       return MDS_RANK_EPHEMERAL_DIST;
-    } else if (r_target != MDS_RANK_NONE && in->get_inode()->export_ephemeral_random_pin > 0.0) {
+    }
+
+    if (!fragged && in->is_dir() && !in->dirfragtree.empty()) {
+      fragged = in;
+      if (in != this)
+	fragged_fg = dir->get_frag();
+    }
+    if (fragged && !masked &&
+	in->get_inode()->get_ephemeral_dist_tree_pin() && dist_config) {
+      if (fragged == this)
+	return MDS_RANK_EPHEMERAL_DIST;
+      return mdcache->dist_tree_rank(fragged->ino(), fragged_fg);
+    }
+
+    if (r_target != MDS_RANK_NONE && in->get_inode()->export_ephemeral_random_pin > 0.0) {
+      /* A directory between here and the tree policy was randomly pinned,
+       * by a random policy closer than the tree policy: that pin decides,
+       * as it does when inheriting.
+       */
+      if (tree_only)
+	break;
       return r_target;
     } else if (r_target == MDS_RANK_NONE && in->is_ephemeral_rand() &&
 	       mdcache->get_export_ephemeral_random_config()) {
       /* If a parent overrides a grandparent ephemeral pin policy with an export pin, we use that export pin instead. */
-      if (!inherit)
+      if (!inherit && !tree_only)
 	return MDS_RANK_EPHEMERAL_RAND;
       if (in == this)
 	r_target = MDS_RANK_EPHEMERAL_RAND;
@@ -5908,12 +6029,17 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
     /* The nearest policy up the tree wins: a ceph.dir.bal.mask hides the
      * export pins of the directories above it. A pin on the directory
      * that carries the mask was returned above and wins over the mask. */
-    if (r_target == MDS_RANK_NONE && in->has_bal_rank_mask()) {
-      break;
+    if (in->has_bal_rank_mask()) {
+      if (r_target == MDS_RANK_NONE)
+	break;
+      masked = true;
     }
 
-    if (!inherit)
-      break;
+    if (!inherit && !tree_only) {
+      if (fragged != this)
+	break;
+      tree_only = true;
+    }
     dir = pdn->get_dir();
     in = dir->inode;
   }
