@@ -501,6 +501,9 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
                            boost::optional<Policy>& policy,
                            rgw::sal::Bucket* bucket,
                            rgw::sal::Object* object,
+                           // for a bucket other than s->bucket, what the
+                           // checks take from it; nullptr for s->bucket
+                           const bucket_perm_inputs* inputs,
                            optional_yield y,
                            bool copy_src=false)
 {
@@ -525,9 +528,12 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     mpobj->set_in_extra_data(true);
     object = mpobj.get();
   }
-  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
+  const std::string& tenant =
+      inputs ? bucket_info.bucket.tenant : s->bucket_tenant;
+  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, tenant);
 
-  int ret = get_obj_policy_from_attr(dpp, s->cct, driver, s->bucket_owner,
+  const ACLOwner& bucket_owner = inputs ? inputs->owner : s->bucket_owner;
+  int ret = get_obj_policy_from_attr(dpp, s->cct, driver, bucket_owner,
 				     acl, storage_class, object, s->yield);
   if (ret == -ENOENT) {
     // the object doesn't exist, but we can't expose that information to clients
@@ -546,13 +552,22 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
 
     s->env.emplace("s3:prefix", object->get_name());
 
-    if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
-                                 bucket_policy, policy, s->iam_identity_policies,
-                                 s->session_policies, rgw::IAM::s3ListBucket)) {
-      return -ENOENT;
+    bool may_list;
+    if (inputs) {
+      may_list = verify_bucket_permission(dpp, s, inputs->perm, s->env,
+                                          rgw::ARN(bucket->get_key()),
+                                          s->user_acl, bucket_policy, policy,
+                                          s->iam_identity_policies,
+                                          s->session_policies,
+                                          rgw::IAM::s3ListBucket);
     } else {
-      return -EACCES;
+      may_list = verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
+                                          bucket_policy, policy,
+                                          s->iam_identity_policies,
+                                          s->session_policies,
+                                          rgw::IAM::s3ListBucket);
     }
+    return may_list ? -ENOENT : -EACCES;
   }
 
   return ret;
@@ -832,7 +847,7 @@ int rgw_build_object_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 
   return read_obj_policy(dpp, driver, s, s->bucket->get_info(), s->bucket_attrs,
                          s->object_acl, nullptr, s->iam_policy, s->bucket.get(),
-                         s->object.get(), y);
+                         s->object.get(), nullptr, y);
 }
 
 static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Object* object, bool has_existing_obj_tag, bool has_resource_tag) {
@@ -4915,6 +4930,21 @@ int RGWPutObj::verify_permission(optional_yield y)
 {
   if (! copy_source.empty()) {
 
+    RGWAccessControlPolicy cs_bucket_acl;
+    int ret = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver,
+                                                 copy_source_bucket_info.owner,
+                                                 copy_source_bucket_attrs, cs_bucket_acl, y);
+    if (ret < 0) {
+      return ret;
+    }
+
+    bucket_perm_inputs cs;
+    ret = get_bucket_perm_inputs(this, y, driver, s, copy_source_bucket_info,
+                                 copy_source_bucket_attrs, cs_bucket_acl, cs);
+    if (ret < 0) {
+      return ret;
+    }
+
     RGWAccessControlPolicy cs_acl;
     boost::optional<Policy> policy;
     auto cs_bucket = driver->get_bucket(copy_source_bucket_info);
@@ -4924,16 +4954,8 @@ int RGWPutObj::verify_permission(optional_yield y)
     cs_object->set_prefetch_data();
 
     /* check source object permissions */
-    int ret = read_obj_policy(this, driver, s, copy_source_bucket_info, copy_source_bucket_attrs, cs_acl, nullptr,
-                              policy, cs_bucket.get(), cs_object.get(), y, true);
-    if (ret < 0) {
-      return ret;
-    }
-
-    RGWAccessControlPolicy cs_bucket_acl;
-    ret = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver,
-                                             copy_source_bucket_info.owner,
-                                             copy_source_bucket_attrs, cs_bucket_acl, y);
+    ret = read_obj_policy(this, driver, s, copy_source_bucket_info, copy_source_bucket_attrs, cs_acl, nullptr,
+                          policy, cs_bucket.get(), cs_object.get(), &cs, y, true);
     if (ret < 0) {
       return ret;
     }
@@ -4947,7 +4969,8 @@ int RGWPutObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
-    if (!verify_object_permission(this, s, cs_object->get_obj(),
+    if (!verify_object_permission(this, s, cs.perm, s->env,
+                                  cs_object->get_obj(),
                                   s->user_acl, cs_bucket_acl, cs_acl,
                                   policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
@@ -6839,19 +6862,27 @@ int RGWCopyObj::verify_permission(optional_yield y)
     s->src_object->set_atomic(true);
     s->src_object->set_prefetch_data();
 
-    /* check source object permissions */
-    op_ret = read_obj_policy(this, driver, s, src_bucket->get_info(),
-			     src_bucket->get_attrs(), src_acl, &src_placement.storage_class,
-			     src_policy, src_bucket.get(), s->src_object.get(), y);
-    if (op_ret < 0) {
-      return op_ret;
-    }
-
     RGWAccessControlPolicy src_bucket_acl;
     op_ret = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver,
                                                 src_bucket->get_owner(),
                                                 src_bucket->get_attrs(),
                                                 src_bucket_acl, y);
+    if (op_ret < 0) {
+      return op_ret;
+    }
+
+    bucket_perm_inputs src;
+    op_ret = get_bucket_perm_inputs(this, y, driver, s, src_bucket->get_info(),
+                                    src_bucket->get_attrs(), src_bucket_acl,
+                                    src);
+    if (op_ret < 0) {
+      return op_ret;
+    }
+
+    /* check source object permissions */
+    op_ret = read_obj_policy(this, driver, s, src_bucket->get_info(),
+			     src_bucket->get_attrs(), src_acl, &src_placement.storage_class,
+			     src_policy, src_bucket.get(), s->src_object.get(), &src, y);
     if (op_ret < 0) {
       return op_ret;
     }
@@ -6864,7 +6895,8 @@ int RGWCopyObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
-    if (!verify_bucket_permission(this, s, ARN(s->src_object->get_obj()),
+    if (!verify_bucket_permission(this, s, src.perm, s->env,
+                                  ARN(s->src_object->get_obj()),
                                   s->user_acl, src_bucket_acl,
                                   src_policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
