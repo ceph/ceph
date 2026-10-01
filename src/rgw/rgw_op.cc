@@ -530,7 +530,15 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
   }
   const std::string& tenant =
       inputs ? bucket_info.bucket.tenant : s->bucket_tenant;
-  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, tenant);
+  try {
+    policy = get_iam_policy_from_attr(s->cct, bucket_attrs, tenant);
+  } catch (const std::exception& e) {
+    // refuse, as rgw_build_bucket_policies() does for the request's bucket
+    ldpp_dout(dpp, 0) << "Error reading IAM Policy: " << e.what() << dendl;
+    if (!s->auth.identity->is_admin()) {
+      return -EACCES;
+    }
+  }
 
   const ACLOwner& bucket_owner = inputs ? inputs->owner : s->bucket_owner;
   int ret = get_obj_policy_from_attr(dpp, s->cct, driver, bucket_owner,
@@ -6917,7 +6925,16 @@ int RGWCopyObj::verify_permission(optional_yield y)
   if (op_ret < 0) {
     return op_ret;
   }
-  auto dest_iam_policy = get_iam_policy_from_attr(s->cct, s->bucket->get_attrs(), s->bucket_tenant);
+  boost::optional<Policy> dest_iam_policy;
+  try {
+    dest_iam_policy = get_iam_policy_from_attr(s->cct, s->bucket->get_attrs(), s->bucket_tenant);
+  } catch (const std::exception& e) {
+    // refuse, as rgw_build_bucket_policies() does for the request's bucket
+    ldpp_dout(this, 0) << "Error reading IAM Policy: " << e.what() << dendl;
+    if (!s->auth.identity->is_admin()) {
+      return -EACCES;
+    }
+  }
 
   //Add destination bucket tags for authorization
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, dest_iam_policy, s->iam_identity_policies, s->session_policies);
@@ -9060,7 +9077,16 @@ bool RGWBulkDelete::Deleter::verify_permission(RGWBucketInfo& binfo,
     return false;
   }
 
-  auto policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  boost::optional<Policy> policy;
+  try {
+    policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  } catch (const std::exception& e) {
+    // refuse, as rgw_build_bucket_policies() does for the request's bucket
+    ldpp_dout(dpp, 0) << "Error reading IAM Policy: " << e.what() << dendl;
+    if (!s->auth.identity->is_admin()) {
+      return false;
+    }
+  }
 
   bucket_owner = bacl.get_owner();
 
@@ -9403,7 +9429,16 @@ bool RGWBulkUploadOp::handle_file_verify_permission(RGWBucketInfo& binfo,
     return false;
   }
 
-  auto policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  boost::optional<Policy> policy;
+  try {
+    policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  } catch (const std::exception& e) {
+    // refuse, as rgw_build_bucket_policies() does for the request's bucket
+    ldpp_dout(this, 0) << "Error reading IAM Policy: " << e.what() << dendl;
+    if (!s->auth.identity->is_admin()) {
+      return false;
+    }
+  }
 
   return verify_bucket_permission(this, s, ARN(obj), s->user_acl, bacl, policy,
                                   s->iam_identity_policies, s->session_policies,
