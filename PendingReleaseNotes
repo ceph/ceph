@@ -34,6 +34,16 @@
   ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
+* CephFS: A new directory policy ``ceph.dir.pin.fragtree`` spreads the
+  fragments of every fragmented directory below the directory it is set on
+  across the active MDS ranks; see
+  ``mds_export_ephemeral_fragtree_min_entries`` and
+  ``mds_export_ephemeral_fragtree_gather_ratio``. The MDS no longer
+  read-replicates the dirfrags of ephemerally distributed directories, lists
+  only the dirfrag replicas made for read load in its replies, and lets those
+  replicas answer reads (``mds_bal_replica_discover_reads``);
+  ``mds_bal_skip_replicate_ephemeral_random`` keeps randomly pinned
+  directories from being replicated. See doc/cephfs/multimds.rst.
 
 * Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
   each OSD of the host instead of on the host's CRUSH bucket, so it no longer

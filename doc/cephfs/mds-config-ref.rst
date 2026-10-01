@@ -50,6 +50,8 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_bal_sample_interval
 .. confval:: mds_bal_replicate_threshold
 .. confval:: mds_bal_unreplicate_threshold
+.. confval:: mds_bal_replica_discover_reads
+.. confval:: mds_bal_skip_replicate_ephemeral_random
 .. confval:: mds_bal_split_size
 .. confval:: mds_bal_split_rd
 .. confval:: mds_bal_split_wr
@@ -60,6 +62,8 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_bal_fragment_fast_factor
 .. confval:: mds_bal_fragment_size_max
 .. confval:: mds_bal_idle_threshold
+.. confval:: mds_export_ephemeral_fragtree_min_entries
+.. confval:: mds_export_ephemeral_fragtree_gather_ratio
 .. confval:: mds_replay_interval
 .. confval:: mds_min_caps_per_client
 .. confval:: mds_symlink_recovery
