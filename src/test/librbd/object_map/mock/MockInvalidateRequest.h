@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "common/container_concepts.h"
+#include <vector>
+
 #include "librbd/object_map/InvalidateRequest.h"
 
 // template definitions
@@ -11,7 +14,7 @@ namespace object_map {
 
 template <typename I>
 struct MockInvalidateRequestBase {
-  static std::list<InvalidateRequest<I>*> s_requests;
+  static std::vector<InvalidateRequest<I>*> s_requests;
   uint64_t snap_id = 0;
   bool force = false;
   Context *on_finish = nullptr;
@@ -23,7 +26,7 @@ struct MockInvalidateRequestBase {
     req->snap_id = snap_id;
     req->force = force;
     req->on_finish = on_finish;
-    s_requests.pop_front();
+    ceph::util::pop_front(s_requests);
     return req;
   }
 
@@ -35,7 +38,7 @@ struct MockInvalidateRequestBase {
 };
 
 template <typename I>
-std::list<InvalidateRequest<I>*> MockInvalidateRequestBase<I>::s_requests;
+std::vector<InvalidateRequest<I>*> MockInvalidateRequestBase<I>::s_requests;
 
 } // namespace object_map
 } // namespace librbd
