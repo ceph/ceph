@@ -14,6 +14,7 @@
  */
 
 #include <algorithm>
+#include <utility>
 #include <iterator>
 #include <random>
 
@@ -1033,8 +1034,9 @@ void MonClient::_finish_hunting(int auth_err)
   if (!auth_err) {
     last_rotating_renew_sent = utime_t();
     while (!waiting_for_session.empty()) {
-      _send_mon_message(std::move(waiting_for_session.front()));
-      waiting_for_session.pop_front();
+      for (auto& message : std::exchange(waiting_for_session, {})) {
+        _send_mon_message(std::move(message));
+      }
     }
     _resend_mon_commands();
     send_log(true);
