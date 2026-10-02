@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <iostream>
+#include <vector>
 #include <errno.h>
 
 #include "include/types.h"
@@ -30,7 +31,7 @@ static void list_entries(IoCtx &ioctx,
                          const std::string &oid,
                          const utime_t &start_ts,
                          const utime_t &end_ts,
-                         std::list<cls_timeindex_entry> *entries) {
+                         std::vector<cls_timeindex_entry> *entries) {
   std::string out_marker;
   bool truncated = true;
   bufferlist bl;
@@ -111,13 +112,12 @@ TEST_F(TestClsTimeindex, Basic) {
   add_entry(ioctx, oid, utime_t(200, 0), "key2", bl);
 
   // list
-  std::list<cls_timeindex_entry> entries;
+  std::vector<cls_timeindex_entry> entries;
 
   list_entries(ioctx, oid, utime_t(0, 0), utime_t(1000, 0), &entries);
   ASSERT_EQ(2U, entries.size());
-  check_entry(*(entries.begin()), utime_t(100, 0), "key1", bufferlist());
-  entries.pop_front();
-  check_entry(*(entries.begin()), utime_t(200, 0), "key2", bl);
+  check_entry(entries.front(), utime_t(100, 0), "key1", bufferlist());
+  check_entry(entries[1], utime_t(200, 0), "key2", bl);
 
   // trim
   trim_entries(ioctx, oid, utime_t(0, 0), utime_t(150, 0));
@@ -163,7 +163,7 @@ TEST_F(TestClsTimeindex, LegacyEntries) {
   bl2.append("v2");
   add_entry(ioctx, oid, utime_t(200, 0), "key", bl2);
 
-  std::list<cls_timeindex_entry> entries;
+  std::vector<cls_timeindex_entry> entries;
   list_entries(ioctx, oid, utime_t(0, 0), utime_t(1000, 0), &entries);
   ASSERT_EQ(2U, entries.size());
   check_entry(entries.front(), utime_t(100, 0), "key", bl1);
@@ -210,7 +210,7 @@ TEST_F(TestClsTimeindex, LongKeyExt) {
   add_entry(ioctx, oid, utime_t(200, 0), key1, bl);
   add_entry(ioctx, oid, utime_t(300, 0), key2, bl);
 
-  std::list<cls_timeindex_entry> entries;
+  std::vector<cls_timeindex_entry> entries;
   list_entries(ioctx, oid, utime_t(0, 0), utime_t(1000, 0), &entries);
   ASSERT_EQ(2U, entries.size());
   check_entry(entries.front(), utime_t(200, 0), key1, bl);
@@ -240,7 +240,7 @@ TEST_F(TestClsTimeindex, SameTimestamp) {
   // re-adding the same entry updates its value
   add_entry(ioctx, oid, utime_t(100, 0), "key1", bl2);
 
-  std::list<cls_timeindex_entry> entries;
+  std::vector<cls_timeindex_entry> entries;
   list_entries(ioctx, oid, utime_t(0, 0), utime_t(1000, 0), &entries);
   ASSERT_EQ(2U, entries.size());
   check_entry(entries.front(), utime_t(100, 0), "key1", bl2);
@@ -268,7 +268,7 @@ TEST_F(TestClsTimeindex, SameKeyExtInOneOp) {
 
   add_entry(ioctx, oid, utime_t(50, 0), "key1", bl1);
 
-  std::list<cls_timeindex_entry> add_entries(3);
+  std::vector<cls_timeindex_entry> add_entries(3);
   auto it = add_entries.begin();
   cls_timeindex_add_prepare_entry(*it++, utime_t(100, 0), "key1", bl1);
   cls_timeindex_add_prepare_entry(*it++, utime_t(200, 0), "key1", bl2);
@@ -277,7 +277,7 @@ TEST_F(TestClsTimeindex, SameKeyExtInOneOp) {
   cls_timeindex_add(op, add_entries);
   ASSERT_EQ(0, ioctx.operate(oid, &op));
 
-  std::list<cls_timeindex_entry> entries;
+  std::vector<cls_timeindex_entry> entries;
   list_entries(ioctx, oid, utime_t(0, 0), utime_t(1000, 0), &entries);
   ASSERT_EQ(2U, entries.size());
   check_entry(entries.front(), utime_t(150, 0), "key2", bl3);
