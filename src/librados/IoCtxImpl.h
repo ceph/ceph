@@ -17,6 +17,7 @@
 #define CEPH_LIBRADOS_IOCTXIMPL_H
 
 #include <atomic>
+#include <vector>
 
 #include "common/Cond.h"
 #include "common/ceph_mutex.h"
@@ -50,7 +51,7 @@ struct librados::IoCtxImpl {
   ceph_tid_t aio_write_seq = 0;
   ceph::condition_variable aio_write_cond;
   xlist<AioCompletionImpl*> aio_write_list;
-  std::map<ceph_tid_t, std::list<AioCompletionImpl*> > aio_write_waiters;
+  std::map<ceph_tid_t, std::vector<AioCompletionImpl*>> aio_write_waiters;
 
   Objecter *objecter = nullptr;
 
@@ -230,6 +231,8 @@ struct librados::IoCtxImpl {
 		  const char *name);
   int aio_cancel(AioCompletionImpl *c);
 
+  int hit_set_vector(uint32_t hash, AioCompletionImpl *c,
+                     std::vector<std::pair<time_t, time_t>>& intervals);
   int hit_set_list(uint32_t hash, AioCompletionImpl *c,
 		   std::list< std::pair<time_t, time_t> > *pls);
   int hit_set_get(uint32_t hash, AioCompletionImpl *c, time_t stamp,
