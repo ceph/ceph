@@ -14,6 +14,7 @@
 #include "librbd/managed_lock/Types.h"
 #include "librbd/managed_lock/Utils.h"
 #include "cls/lock/cls_lock_client.h"
+#include "common/container_concepts.h"
 #include "common/dout.h"
 #include "common/errno.h"
 #include "common/Cond.h"
@@ -438,7 +439,7 @@ void ManagedLock<I>::complete_active_action(State next_state, int r) {
   ceph_assert(!m_actions_contexts.empty());
 
   ActionContexts action_contexts(std::move(m_actions_contexts.front()));
-  m_actions_contexts.pop_front();
+  ceph::util::pop_front(m_actions_contexts);
   m_state = next_state;
 
   m_lock.unlock();
@@ -844,7 +845,7 @@ void ManagedLock<I>::complete_shutdown(int r) {
     ceph_assert(m_actions_contexts.size() == 1);
 
     action_contexts = std::move(m_actions_contexts.front());
-    m_actions_contexts.pop_front();
+    ceph::util::pop_front(m_actions_contexts);
     m_state = STATE_SHUTDOWN;
   }
 
