@@ -78,6 +78,11 @@
 
 #pragma once
 
+#include <span>
+#include <deque>
+#include <vector>
+#include <iterator>
+
 #include "ECUtil.h"
 #include "include/Context.h"
 
@@ -86,7 +91,6 @@ class ECExtentCache {
   class Line;
   class Object;
   typedef std::shared_ptr<Line> LineRef;
-  typedef std::list<LineRef>::iterator LineIter;
 
  public:
   class LRU;
@@ -163,10 +167,10 @@ class ECExtentCache {
     bool read_done = false;
     uint64_t projected_size = 0;
     GenContextURef<OpRef&> cache_ready_cb;
-    std::list<LineRef> lines;
+    std::vector<LineRef> lines;
 
-    // List of callbacks to be executed on write completion (not commit)
-    std::list<std::function<void(void)>> on_write;
+    // One-shot callbacks consumed on write completion (not commit)
+    std::vector<std::function<void(void)>> on_write;
 
     const extent_set get_pin_eset(uint64_t alignment) const;
 
@@ -200,10 +204,18 @@ class ECExtentCache {
       return true;
     }
 
-    void write_done(ECUtil::shard_extent_map_t const &update) const {
+    void write_done(ECUtil::shard_extent_map_t const &update) {
       object.write_done(update, projected_size, did_invalidate_cache);
-      for (auto &cb: on_write) {
-        cb();
+
+      while (!on_write.empty()) {
+        auto batch = std::move(on_write);
+        on_write.clear();
+
+        // Detach the batch so callbacks may safely enqueue more callbacks:
+        for (auto& next : batch) {
+          auto callback = std::move(next);
+          callback();
+        }
       }
     }
   };
@@ -220,8 +232,8 @@ private:
     ECExtentCache &pg;
     ECUtil::shard_extent_set_t requesting;
     ECUtil::shard_extent_set_t do_not_read;
-    std::list<OpRef> reading_ops;
-    std::list<OpRef> requesting_ops;
+    std::vector<OpRef> reading_ops;
+    std::vector<OpRef> requesting_ops;
     // Map of the byte-offset of the start of the line to the line.
     std::map<uint64_t, std::weak_ptr<Line>> lines;
     int active_ios = 0;
@@ -232,7 +244,7 @@ private:
     bool cache_invalidate_expected = false;
     bool invalidate_write_pending = false;
 
-    void request(OpRef &op);
+    void request(const OpRef &op);
     void send_reads();
     void unpin(Op &op) const;
     void delete_maybe() const;
@@ -307,7 +319,7 @@ private:
   BackendReadListener &backend_read;
   LRU &lru;
   const ECUtil::stripe_info_t &sinfo;
-  std::list<OpRef> waiting_ops;
+  std::deque<OpRef> waiting_ops;
   void cache_maybe_ready();
   uint32_t active_ios = 0;
   CephContext *cct;
@@ -362,7 +374,7 @@ private:
                    projected_size, invalidates_cache);
   }
 
-  void execute(std::list<OpRef> &op_list);
+  void execute(std::span<const OpRef> operations);
   [[nodiscard]] bool idle() const;
 
   void add_on_write(std::function<void(void)> &&cb) const {

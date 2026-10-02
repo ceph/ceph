@@ -1773,12 +1773,16 @@ bool OSDMap::is_blocklisted(const entity_addrvec_t& av, CephContext *cct) const
   return false;
 }
 
-void OSDMap::get_blocklist(list<pair<entity_addr_t,utime_t> > *bl,
-			   std::list<std::pair<entity_addr_t,utime_t> > *rl) const
+void OSDMap::get_blocklist(
+  vector<pair<entity_addr_t, utime_t>>& blocklisted,
+  vector<pair<entity_addr_t, utime_t>>& range_blocklisted) const
 {
-   std::copy(blocklist.begin(), blocklist.end(), std::back_inserter(*bl));
-   std::copy(range_blocklist.begin(), range_blocklist.end(),
-	     std::back_inserter(*rl));
+  blocklisted.reserve(blocklisted.size() + blocklist.size());
+  std::ranges::copy(blocklist, std::back_inserter(blocklisted));
+
+  range_blocklisted.reserve(
+    range_blocklisted.size() + range_blocklist.size());
+  std::ranges::copy(range_blocklist, std::back_inserter(range_blocklisted));
 }
 
 void OSDMap::get_blocklist(std::set<entity_addr_t> *bl,
@@ -4769,17 +4773,15 @@ void OSDMap::dump(Formatter *f, CephContext *cct,
   f->close_section();
 }
 
-std::deque<OSDMap> OSDMap::generate_test_instances()
+std::vector<OSDMap> OSDMap::generate_test_instances()
 {
-  std::deque<OSDMap> o;
-  o.emplace_back();
+  std::vector<OSDMap> o(2);
 
   CephContext *cct = new CephContext(CODE_ENVIRONMENT_UTILITY);
-  o.emplace_back();
   uuid_d fsid;
-  o.back().build_simple(cct, 1, fsid, 16);
-  o.back().created = o.back().modified = utime_t(1, 2);  // fix timestamp
-  o.back().blocklist[entity_addr_t()] = utime_t(5, 6);
+  o[1].build_simple(cct, 1, fsid, 16);
+  o[1].created = o[1].modified = utime_t(1, 2);  // fix timestamp
+  o[1].blocklist[entity_addr_t()] = utime_t(5, 6);
   cct->put();
   return o;
 }

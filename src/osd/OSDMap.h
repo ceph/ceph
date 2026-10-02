@@ -27,7 +27,6 @@
  */
 #include <vector>
 #include <list>
-#include <deque>
 #include <set>
 #include <map>
 #include <memory>
@@ -673,8 +672,9 @@ public:
 
   bool is_blocklisted(const entity_addr_t& a, CephContext *cct=nullptr) const;
   bool is_blocklisted(const entity_addrvec_t& a, CephContext *cct=nullptr) const;
-  void get_blocklist(std::list<std::pair<entity_addr_t,utime_t > > *bl,
-		     std::list<std::pair<entity_addr_t,utime_t> > *rl) const;
+  void get_blocklist(
+    std::vector<std::pair<entity_addr_t, utime_t>>& blocklisted,
+    std::vector<std::pair<entity_addr_t, utime_t>>& range_blocklisted) const;
   void get_blocklist(std::set<entity_addr_t> *bl,
 		     std::set<entity_addr_t> *rl) const;
 
@@ -1732,7 +1732,7 @@ public:
   void dump_pool(CephContext *cct, int64_t pid, const pg_pool_t &pdata, ceph::Formatter *f,
 		 bool with_read_balance) const;
   void dump_read_balance_score(CephContext *cct, int64_t pid, const pg_pool_t &pdata, ceph::Formatter *f) const;
-  static std::deque<OSDMap> generate_test_instances();
+  static std::vector<OSDMap> generate_test_instances();
   bool check_new_blocklist_entries() const { return new_blocklist_entries; }
 
   void check_health(CephContext *cct, health_check_map_t *checks) const;
