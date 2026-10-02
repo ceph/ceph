@@ -370,9 +370,39 @@ public:
   }
 }; // class PGLogTest
 
+TEST_F(PGLogTest, indexed_storage_keeps_element_identity)
+{
+  PGLog::IndexedLog indexed;
+  const auto client = entity_name_t::CLIENT(777);
+  const auto first_reqid = osd_reqid_t(client, 1, 1);
+  const auto first = mk_ple_mod(
+    mk_obj(1), mk_evt(1, 1), eversion_t(), first_reqid);
+
+  indexed.add(first);
+  indexed.dups.emplace_back(indexed.log.front());
+  indexed.index();
+
+  const auto *const first_entry = &indexed.log.front();
+  const auto *const first_dup = &indexed.dups.front();
+  indexed.complete_to = indexed.log.begin();
+
+  for (unsigned i = 2; i != 130; ++i) {
+    const auto reqid = osd_reqid_t(client, 1, i);
+    indexed.add(mk_ple_mod(
+      mk_obj(i), mk_evt(1, i), mk_evt(1, i - 1), reqid));
+    indexed.dups.emplace_back(indexed.log.back());
+    indexed.index(indexed.dups.back());
+  }
+
+  EXPECT_EQ(first_entry, indexed.objects.at(first.soid));
+  EXPECT_EQ(first_entry, indexed.caller_ops.at(first_reqid));
+  EXPECT_EQ(first_dup, indexed.dup_index.at(first_reqid));
+  EXPECT_EQ(first.version, indexed.complete_to->version);
+}
+
 struct TestHandler : public PGLog::LogEntryHandler {
-  list<hobject_t> &removed;
-  explicit TestHandler(list<hobject_t> &removed) : removed(removed) {}
+  vector<hobject_t> &removed;
+  explicit TestHandler(vector<hobject_t> &removed) : removed(removed) {}
 
   void rollback(
     const pg_log_entry_t &entry) override {}
@@ -420,7 +450,7 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     clear();
 
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -500,7 +530,7 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     clear();
 
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -547,7 +577,7 @@ TEST_F(PGLogTest, rewind_divergent_log) {
   {
     clear();
 
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     pg_info_t info;
     info.log_tail = log.tail = eversion_t(1, 5);
     info.last_update = eversion_t(1, 6);
@@ -586,7 +616,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     info.last_backfill = hobject_t();
     info.last_backfill.set_hash(100);
@@ -617,7 +647,7 @@ TEST_F(PGLogTest, merge_old_entry) {
 
     ObjectStore::Transaction t;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     pg_log_entry_t ne;
     ne.mark_unrollbackable();
@@ -677,7 +707,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     pg_log_entry_t ne;
     ne.mark_unrollbackable();
@@ -715,7 +745,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     pg_log_entry_t ne;
     ne.mark_unrollbackable();
@@ -756,7 +786,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     info.log_tail = eversion_t(1,1);
     oe.op = pg_log_entry_t::MODIFY;
@@ -794,7 +824,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     info.log_tail = eversion_t(2,1);
     oe.soid.set_hash(1);
@@ -831,7 +861,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     info.log_tail = eversion_t(2,1);
     oe.soid.set_hash(1);
@@ -869,7 +899,7 @@ TEST_F(PGLogTest, merge_old_entry) {
     pg_log_entry_t oe;
     oe.mark_unrollbackable();
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
 
     info.log_tail = eversion_t(10,1);
     oe.soid.set_hash(1);
@@ -908,7 +938,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -953,7 +983,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -1038,7 +1068,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
     missing.may_include_deletes = false;
@@ -1131,7 +1161,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -1250,7 +1280,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
@@ -1365,7 +1395,7 @@ TEST_F(PGLogTest, merge_log) {
     pg_info_t oinfo;
     pg_shard_t fromosd;
     pg_info_t info;
-    list<hobject_t> remove_snap;
+    vector<hobject_t> remove_snap;
     bool dirty_info = false;
     bool dirty_big_info = false;
 
