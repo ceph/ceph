@@ -388,11 +388,14 @@ private:
   * single chunk in EC pool), this method configures the operation for
   * direct execution without splitting.
   *
+  * @param requires_primary Whether the request contains primary-only work
   * @param op Operation to prepare
   * @param objecter Objecter instance
   * @param cct CephContext for logging
+  * @return true if prepared; false leaves the target unchanged
   */
- static void prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContext *cct);
+ static bool prepare_single_op(bool requires_primary, Objecter::Op *op,
+                               Objecter &objecter, CephContext *cct);
 
  /**
   * @brief Add version tracking to sub-operations for consistency.
