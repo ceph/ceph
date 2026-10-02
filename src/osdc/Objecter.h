@@ -2364,9 +2364,9 @@ public:
     ceph::buffer::list bl;   // raw data read to here
 
     // Pool Migration specific attributes
-  	std::list<librados::ListObjectImpl> tgt_list;
-  	std::list<librados::ListObjectImpl> src_list;
-  	std::list<librados::ListObjectImpl> intermediate_list;
+    std::vector<librados::ListObjectImpl> tgt_list;
+    std::vector<librados::ListObjectImpl> src_list;
+    std::vector<librados::ListObjectImpl> intermediate_list;
 
   	collection_list_handle_t end_of_tgt;
 
@@ -2380,7 +2380,8 @@ public:
   	bool end_of_triple_read = false;
   	// End of Pool Migration attributes
 
-    std::list<librados::ListObjectImpl> list;
+    // Migration can return a whole pool; iterators consume and copy the remaining suffix:
+    std::deque<librados::ListObjectImpl> list;
 
     ceph::buffer::list filter;
 
@@ -3048,7 +3049,7 @@ private:
     bool cluster_full,
     std::map<int64_t, bool> *pool_full_map,
     std::map<ceph_tid_t, Op*>& need_resend,
-    std::list<LingerOp*>& need_resend_linger,
+    std::vector<LingerOp*>& need_resend_linger,
     std::map<ceph_tid_t, CommandOp*>& need_resend_command,
     ceph::shunique_lock<ceph::shared_mutex>& sul);
 

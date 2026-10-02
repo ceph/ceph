@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <sstream>
+#include <iterator>
+#include <vector>
+#include <utility>
 
 #include "osd/OSDMap.h"
 #include "osd/error_code.h"
@@ -66,7 +69,6 @@
 
 #include "osdc/SplitOp.h"
 
-using std::list;
 using std::make_pair;
 using std::map;
 using std::ostream;
@@ -1403,13 +1405,13 @@ void Objecter::_scan_requests(
   bool cluster_full,
   map<int64_t, bool> *pool_full_map,
   map<ceph_tid_t, Op*>& need_resend,
-  list<LingerOp*>& need_resend_linger,
+  vector<LingerOp*>& need_resend_linger,
   map<ceph_tid_t, CommandOp*>& need_resend_command,
   ceph::shunique_lock<ceph::shared_mutex>& sul)
 {
   ceph_assert(sul.owns_lock() && sul.mutex() == &rwlock);
 
-  list<LingerOp*> unregister_lingers;
+  vector<LingerOp*> unregister_lingers;
 
   std::unique_lock sl(s->lock);
 
@@ -1518,11 +1520,9 @@ void Objecter::_scan_requests(
 
   sl.unlock();
 
-  for (auto iter = unregister_lingers.begin();
-       iter != unregister_lingers.end();
-       ++iter) {
-    _linger_cancel(*iter);
-    (*iter)->put();
+  for (auto op : unregister_lingers) {
+    _linger_cancel(op);
+    op->put();
   }
 }
 
@@ -1549,7 +1549,7 @@ void Objecter::handle_osd_map(MOSDMap *m)
        it != osdmap->get_pools().end(); ++it)
     pool_full_map[it->first] = _osdmap_pool_full(it->second);
 
-  list<LingerOp*> need_resend_linger;
+  vector<LingerOp*> need_resend_linger;
   map<ceph_tid_t, Op*> need_resend;
   map<ceph_tid_t, CommandOp*> need_resend_command;
 
@@ -1726,9 +1726,7 @@ void Objecter::handle_osd_map(MOSDMap *m)
     sl.unlock();
     put_session(s);
   }
-  for (auto p = need_resend_linger.begin();
-       p != need_resend_linger.end(); ++p) {
-    LingerOp *op = *p;
+  for (auto op : need_resend_linger) {
     ceph_assert(op->session);
     if (!op->session->is_homeless()) {
       logger->inc(l_osdc_linger_resend);
@@ -2332,9 +2330,13 @@ void Objecter::close_session(OSDSession *s)
   unique_lock sl(s->lock);
   _close_core_cons(s);
 
-  std::list<LingerOp*> homeless_lingers;
-  std::list<CommandOp*> homeless_commands;
-  std::list<Op*> homeless_ops;
+  std::vector<LingerOp*> homeless_lingers;
+  std::vector<CommandOp*> homeless_commands;
+  std::vector<Op*> homeless_ops;
+
+  homeless_lingers.reserve(std::size(s->linger_ops));
+  homeless_commands.reserve(std::size(s->command_ops));
+  homeless_ops.reserve(std::size(s->ops));
 
   while (!s->linger_ops.empty()) {
     auto i = s->linger_ops.begin();
@@ -2364,17 +2366,16 @@ void Objecter::close_session(OSDSession *s)
   // Assign any leftover ops to the homeless session
   {
     unique_lock hsl(homeless_session->lock);
-    for (auto i = homeless_lingers.begin();
-	 i != homeless_lingers.end(); ++i) {
-      _session_linger_op_assign(homeless_session, *i);
+    for (auto op : homeless_lingers) {
+      _session_linger_op_assign(homeless_session, op);
     }
-    for (auto i = homeless_ops.begin();
-	 i != homeless_ops.end(); ++i) {
-      _session_op_assign(homeless_session, *i);
+
+    for (auto op : homeless_ops) {
+      _session_op_assign(homeless_session, op);
     }
-    for (auto i = homeless_commands.begin();
-	 i != homeless_commands.end(); ++i) {
-      _session_command_op_assign(homeless_session, *i);
+
+    for (auto op : homeless_commands) {
+      _session_command_op_assign(homeless_session, op);
     }
   }
 
@@ -4952,7 +4953,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
       // Calculate previous and new watermark
       hobject_t previous_watermark;
       hobject_t new_watermark;
-      std::list<Op*> retry;
+      std::vector<Op*> retry;
       {
         const auto& it = pool_migration_watermarks.find(m->get_pg());
         if (it != pool_migration_watermarks.end()) {
@@ -5520,9 +5521,9 @@ void Objecter::_nlist_reply(NListContext *list_context, int r,
 
           combine_result_lists(list_context);
 
-          list_context->tgt_list.clear();
-          list_context->src_list.clear();
-          list_context->intermediate_list.clear();
+          std::exchange(list_context->tgt_list, {});
+          std::exchange(list_context->src_list, {});
+          std::exchange(list_context->intermediate_list, {});
 
           list_context->end_of_triple_read = true;
         }
@@ -5540,6 +5541,8 @@ void Objecter::combine_result_lists(NListContext *list_context) {
   //create a pair of objects and there hash values
   using HashObjectPair = std::pair<uint64_t, librados::ListObjectImpl>;
   std::vector<HashObjectPair> sortingPair;
+  sortingPair.reserve(list_context->tgt_list.size() + list_context->src_list.size() +
+                      list_context->intermediate_list.size());
 
   //add all the objects from the tgt pool read
   for (const auto& obj : list_context->tgt_list) {
