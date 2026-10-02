@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "common/container_concepts.h"
 #include "test/librbd/test_mock_fixture.h"
 #include "test/librbd/test_support.h"
 #include "librbd/ManagedLock.h"
@@ -11,7 +12,7 @@
 #include "librbd/managed_lock/ReleaseRequest.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include <list>
+#include <vector>
 
 using namespace std;
 
@@ -48,7 +49,7 @@ namespace managed_lock {
 
 template<typename T>
 struct BaseRequest {
-  static std::list<T *> s_requests;
+  static std::vector<T *> s_requests;
   Context *on_finish = nullptr;
 
   static T* create(librados::IoCtx& ioctx, MockImageWatcher *watcher,
@@ -57,7 +58,7 @@ struct BaseRequest {
     ceph_assert(!s_requests.empty());
     T* req = s_requests.front();
     req->on_finish = on_finish;
-    s_requests.pop_front();
+    ceph::util::pop_front(s_requests);
     return req;
   }
 
@@ -67,7 +68,7 @@ struct BaseRequest {
 };
 
 template<typename T>
-std::list<T *> BaseRequest<T>::s_requests;
+std::vector<T *> BaseRequest<T>::s_requests;
 
 template <>
 struct AcquireRequest<MockManagedLockImageCtx>
