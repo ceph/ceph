@@ -16,6 +16,8 @@
 #include <iostream>
 #include <errno.h>
 #include <signal.h>
+#include <type_traits>
+#include <vector>
 #include "osd/ECUtil.h"
 #include "gtest/gtest.h"
 #include "osd/osd_types.h"
@@ -34,6 +36,36 @@ void verify_offset_cache(const shard_extent_map_t& sem)
 }
 
 } // anonymous namespace
+
+TEST(ECUtil, read_log_growth)
+{
+  static_assert(std::is_nothrow_move_constructible_v<log_entry_t>);
+
+  const pg_shard_t shard(4, shard_id_t(1));
+  extent_set extents;
+  extents.insert(4096, 8192);
+
+  std::vector<log_entry_t> log;
+  log.emplace_back(READ_REQUEST, shard, extents);
+  extents.clear();
+  ASSERT_TRUE(log.front().io.contains(4096, 8192));
+
+  const auto initial_capacity = log.capacity();
+  for (std::size_t i = 0; i < initial_capacity; ++i) {
+    log.emplace_back(READ_DONE, shard);
+  }
+
+  ASSERT_GT(log.capacity(), initial_capacity);
+  EXPECT_EQ(READ_REQUEST, log.front().event);
+  EXPECT_EQ(shard, log.front().shard);
+  EXPECT_EQ(8192u, log.front().io.size());
+  EXPECT_TRUE(log.front().io.contains(4096, 8192));
+  for (std::size_t i = 1; i < log.size(); ++i) {
+    EXPECT_EQ(READ_DONE, log[i].event);
+    EXPECT_EQ(shard, log[i].shard);
+    EXPECT_TRUE(log[i].io.empty());
+  }
+}
 
 TEST(ECUtil, stripe_info_t)
 {
