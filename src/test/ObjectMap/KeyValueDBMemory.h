@@ -3,6 +3,8 @@
 
 #include <map>
 #include <set>
+#include <utility>
+#include <vector>
 #include <string>
 
 #include "kv/KeyValueDB.h"
@@ -65,7 +67,7 @@ public:
 
   class TransactionImpl_ : public TransactionImpl {
   public:
-    std::list<Context *> on_commit;
+    std::vector<Context *> on_commit;
     KeyValueDBMemory *db;
 
     explicit TransactionImpl_(KeyValueDBMemory *db) : db(db) {}
@@ -141,19 +143,18 @@ public:
     }
 
     int complete() {
-      for (auto i = on_commit.begin();
-	   i != on_commit.end();
-	   on_commit.erase(i++)) {
-	(*i)->complete(0);
+      for (size_t next = 0; next < on_commit.size(); ++next) {
+        auto* operation = std::exchange(on_commit[next], nullptr);
+        operation->complete(0);
       }
+      on_commit.clear();
+
       return 0;
     }
 
     ~TransactionImpl_() override {
-      for (auto i = on_commit.begin();
-	   i != on_commit.end();
-	   on_commit.erase(i++)) {
-	delete *i;
+      for (size_t next = 0; next < on_commit.size(); ++next) {
+        delete std::exchange(on_commit[next], nullptr);
       }
     }
   };
