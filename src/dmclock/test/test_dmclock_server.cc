@@ -13,11 +13,11 @@
  */
 
 
-#include <memory>
+#include <algorithm>
 #include <chrono>
-#include <iostream>
-#include <list>
+#include <memory>
 #include <vector>
+#include <iostream>
 
 
 #include "dmclock_server.h"
@@ -472,11 +472,11 @@ namespace crimson {
 
       EXPECT_EQ(5u, pq.request_count());
 
-      std::list<MyReq> capture;
+      std::vector<MyReq> capture;
       pq.remove_by_req_filter(
 	[&capture] (MyReqRef&& r) -> bool {
 	  if (0 == r->id % 2) {
-	    capture.push_front(*r);
+	    capture.push_back(*r);
 	    return true;
 	  } else {
 	    return false;
@@ -703,21 +703,19 @@ namespace crimson {
       EXPECT_EQ(2u, pq.client_count());
       EXPECT_EQ(9u, pq.request_count());
 
-      std::list<MyReq> removed;
+      std::vector<MyReq> removed;
 
       pq.remove_by_client(client1,
 			  true,
 			  [&removed] (MyReqRef&& r) {
-			    removed.push_front(*r);
+			    removed.push_back(*r);
 			  });
 
-      EXPECT_EQ(3u, removed.size());
-      EXPECT_EQ(1, removed.front().id);
-      removed.pop_front();
-      EXPECT_EQ(11, removed.front().id);
-      removed.pop_front();
-      EXPECT_EQ(44, removed.front().id);
-      removed.pop_front();
+      ASSERT_EQ(3u, removed.size());
+      std::reverse(removed.begin(), removed.end());
+      EXPECT_EQ(1, removed[0].id);
+      EXPECT_EQ(11, removed[1].id);
+      EXPECT_EQ(44, removed[2].id);
 
       EXPECT_EQ(6u, pq.request_count());
 
@@ -783,11 +781,11 @@ namespace crimson {
 
       EXPECT_EQ(3u, pq.request_count());
 
-      std::list<MyReq> capture;
+      std::vector<MyReq> capture;
       pq.remove_by_req_filter(
         [&capture] (MyReqRef&& r) -> bool {
           if (1 == r->id % 2) {
-            capture.push_front(*r);
+            capture.push_back(*r);
             return true;
           } else {
             return false;
@@ -851,11 +849,11 @@ namespace crimson {
 
       EXPECT_EQ(2u, pq.request_count());
 
-      std::list<MyReq> capture;
+      std::vector<MyReq> capture;
       pq.remove_by_req_filter(
         [&capture] (MyReqRef&& r) -> bool {
           if (0 == r->id % 2) {
-            capture.push_front(*r);
+            capture.push_back(*r);
             return true;
           } else {
             return false;
