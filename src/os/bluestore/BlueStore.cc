@@ -6365,7 +6365,7 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
   const ghobject_t& oid,
   const string& key,
   const bufferlist& value,
-  mempool::bluestore_fsck::list<string>* expecting_shards,
+  shard_key_queue *expecting_shards,
   map<BlobRef, bluestore_blob_t::unused_t>* referenced,
   BlueStore::FSCK_ObjectCtx& ctx)
 {
@@ -6414,6 +6414,7 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
     ++num_sharded_objects;
     if (depth != FSCK_SHALLOW) {
       ceph_assert(expecting_shards);
+      expecting_shards->reserve(expecting_shards->size() + o->extent_map.shards.size());
       for (auto& s : o->extent_map.shards) {
         dout(20) << __func__ << "    shard " << *s.shard_info << dendl;
         expecting_shards->push_back(string());
@@ -7026,7 +7027,8 @@ void BlueStore::_fsck_check_objects(
   size_t processed_myself = 0;
 
   auto it = db->get_iterator(PREFIX_OBJ, KeyValueDB::ITERATOR_NOCACHE);
-  mempool::bluestore_fsck::list<string> expecting_shards;
+  shard_key_queue expecting_shards;
+  size_t next_shard = 0;
   if (it) {
     const size_t thread_count = cct->_conf->bluestore_fsck_quick_fix_threads;
     typedef ShallowFSCKThreadPool::FSCKWorkQueue<256> WQ;
@@ -7060,18 +7062,18 @@ void BlueStore::_fsck_check_objects(
         if (depth == FSCK_SHALLOW) {
           continue;
         }
-        while (!expecting_shards.empty() &&
-          expecting_shards.front() < it->key()) {
+        while (next_shard < expecting_shards.size() &&
+          expecting_shards[next_shard] < it->key()) {
           derr << "fsck error: missing shard key "
-            << pretty_binary_string(expecting_shards.front())
+            << pretty_binary_string(expecting_shards[next_shard])
             << dendl;
           ++errors;
-          expecting_shards.pop_front();
+          string{}.swap(expecting_shards[next_shard++]);
         }
-        if (!expecting_shards.empty() &&
-          expecting_shards.front() == it->key()) {
+        if (next_shard < expecting_shards.size() &&
+          expecting_shards[next_shard] == it->key()) {
           // all good
-          expecting_shards.pop_front();
+          string{}.swap(expecting_shards[next_shard++]);
           continue;
         }
 
@@ -7080,7 +7082,7 @@ void BlueStore::_fsck_check_objects(
         get_key_extent_shard(it->key(), &okey, &offset);
         derr << "fsck error: stray shard 0x" << std::hex << offset
           << std::dec << dendl;
-        if (expecting_shards.empty()) {
+        if (next_shard == expecting_shards.size()) {
           derr << "fsck error: " << pretty_binary_string(it->key())
             << " is unexpected" << dendl;
           ++errors;
@@ -7089,11 +7091,11 @@ void BlueStore::_fsck_check_objects(
           }
           continue;
         }
-        if (expecting_shards.front() > it->key()) {
+        if (expecting_shards[next_shard] > it->key()) {
           derr << "fsck error:   saw " << pretty_binary_string(it->key())
             << dendl;
           derr << "fsck error:   exp "
-            << pretty_binary_string(expecting_shards.front()) << dendl;
+            << pretty_binary_string(expecting_shards[next_shard]) << dendl;
           ++errors;
           if (repairer) {
             repairer->remove_key(db, PREFIX_OBJ, it->key());
@@ -7133,14 +7135,16 @@ void BlueStore::_fsck_check_objects(
       }
 
       if (depth != FSCK_SHALLOW &&
-        !expecting_shards.empty()) {
-        for (auto& k : expecting_shards) {
+        next_shard < expecting_shards.size()) {
+        for (size_t shard = next_shard; shard < expecting_shards.size(); ++shard) {
+          const auto& k = expecting_shards[shard];
           derr << "fsck error: missing shard key "
             << pretty_binary_string(k) << dendl;
         }
         ++errors;
-        expecting_shards.clear();
       }
+      std::exchange(expecting_shards, {});
+      next_shard = 0;
 
       bool queued = false;
       if (depth == FSCK_SHALLOW && thread_count > 0) {
@@ -9332,14 +9336,13 @@ void BlueStore::_read_cache(
             if (r_off <= (pre.r_off + pre.r_len)) {
               front += (r_off - pre.r_off);
               pre.r_len += (r_off + r_len - pre.r_off - pre.r_len);
-              pre.regs.emplace_back(region_t(pos, b_off, l, front));
+              pre.regs.emplace_back(pos, b_off, l, front);
               merged = true;
             }
           }
           if (!merged) {
-            read_req_t req(r_off, r_len);
-            req.regs.emplace_back(region_t(pos, b_off, l, front));
-            r2r.emplace_back(std::move(req));
+            r2r.emplace_back(r_off, r_len);
+            r2r.back().regs.emplace_back(pos, b_off, l, front);
           }
         }
       }
@@ -9528,7 +9531,7 @@ void BlueStore::_measure_runtime_frag(
   for (auto& p : blobs2read) {
     const BlobRef& bptr = p.first;
     const regions2read_t& r2r = p.second;
-    for (auto req : r2r) {
+    for (const auto& req : r2r) {
       bptr->get_blob().map(
         req.r_off, req.r_len,
         [&](uint64_t offset, uint64_t length) {
@@ -11024,7 +11027,7 @@ void BlueStore::get_db_statistics(Formatter *f)
 
 BlueStore::TransContext *BlueStore::_txc_create(
   Collection *c, OpSequencer *osr, //FIXME: osr is redundant, could be taken from c
-  list<Context*> *on_commits,
+  vector<Context *> *on_commits,
   TrackedOpRef osd_op)
 {
   TransContext *txc = new TransContext(cct, c, osr, on_commits);
@@ -11430,7 +11433,9 @@ void BlueStore::_txc_committed_kv(TransContext *txc)
     txc->set_state(TransContext::STATE_KV_DONE);
     if (txc->ch->commit_queue) {
       txc->ch->commit_queue->queue(txc->oncommits);
-    } else {
+    }
+
+    if (!std::empty(txc->oncommits)) {
       finisher.queue(txc->oncommits);
     }
   }
@@ -11467,10 +11472,11 @@ void BlueStore::_txc_finish(TransContext *txc)
 
   txc->finish_writing();
 
-  while (!txc->removed_collections.empty()) {
-    _queue_reap_collection(txc->removed_collections.front());
-    txc->removed_collections.pop_front();
+  for (auto& collection : txc->removed_collections) {
+    _queue_reap_collection(collection);
+    collection.reset();
   }
+  txc->removed_collections.clear();
 
   OpSequencerRef osr = txc->osr;
   bool empty = false;
@@ -11764,7 +11770,7 @@ void BlueStore::_kv_stop()
 void BlueStore::_kv_sync_thread()
 {
   dout(10) << __func__ << " start" << dendl;
-  deque<DeferredBatch*> deferred_stable_queue; ///< deferred ios done + stable
+  std::vector<DeferredBatch*> deferred_stable_queue; ///< deferred ios done + stable
   std::unique_lock l{kv_lock};
   ceph_assert(!kv_sync_started);
   ceph_assert(!db_was_opened_read_only);
@@ -11803,8 +11809,8 @@ void BlueStore::_kv_sync_thread()
 
       dout(20) << __func__ << " wake" << dendl;
     } else {
-      deque<TransContext*> kv_submitting;
-      deque<DeferredBatch*> deferred_done, deferred_stable;
+      std::vector<TransContext*> kv_submitting;
+      std::vector<DeferredBatch*> deferred_done, deferred_stable;
       uint64_t aios = 0, costs = 0, txcs = 0;
 
       dout(20) << __func__ << " committing " << kv_queue.size()
@@ -12038,8 +12044,8 @@ void BlueStore::_kv_sync_thread()
 
 void BlueStore::_kv_finalize_thread()
 {
-  deque<TransContext*> kv_committed;
-  deque<DeferredBatch*> deferred_stable;
+  std::vector<TransContext*> kv_committed;
+  std::vector<DeferredBatch*> deferred_stable;
   dout(10) << __func__ << " start" << dendl;
   std::unique_lock l(kv_finalize_lock);
   ceph_assert(!kv_finalize_started);
@@ -12065,12 +12071,11 @@ void BlueStore::_kv_finalize_thread()
 
       auto start = mono_clock::now();
 
-      while (!kv_committed.empty()) {
-	TransContext *txc = kv_committed.front();
+      for (TransContext* txc : kv_committed) {
 	ceph_assert(txc->get_state() == TransContext::STATE_KV_SUBMITTED);
 	_txc_state_proc(txc);
-	kv_committed.pop_front();
       }
+      kv_committed.clear();
 
       for (auto b : deferred_stable) {
 	auto p = b->txcs.begin();
@@ -12388,11 +12393,10 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
 bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* deferred_txn,
 					     interval_set<uint64_t>& bluefs_extents)
 {
-  bool has_some = false;
   dout(30) << __func__ << " bluefs_extents: " << std::hex << bluefs_extents << std::dec << dendl;
-  auto it = deferred_txn->ops.begin();
-  while (it != deferred_txn->ops.end()) {
-    // We process a pair of _data_/_extents_ (here: it->data/it->extents)
+  const char* function_name = __func__;
+  std::erase_if(deferred_txn->ops, [this, &bluefs_extents, function_name](auto& op) {
+    // We process a pair of _data_/_extents_ (here: op.data/op.extents)
     // by eliminating _extents_ that belong to bluefs, removing relevant parts of _data_
     // example:
     // +------------+---------------+---------------+---------------+
@@ -12407,9 +12411,9 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
     // +------------+---------------+---------------+
     PExtentVector new_extents;
     ceph::buffer::list new_data;
-    uint32_t data_offset = 0; // this tracks location of extent 'e' inside it->data
-    dout(10) << __func__ << " input extents: " << it->extents << dendl;
-    for (auto& e: it->extents) {
+    uint32_t data_offset = 0; // this tracks location of extent 'e' inside op.data
+    dout(10) << function_name << " input extents: " << op.extents << dendl;
+    for (auto& e: op.extents) {
       interval_set<uint64_t> region;
       region.insert(e.offset, e.length);
 
@@ -12428,31 +12432,30 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
 	++mi;
       }
       // 'region' is now a subset of e, without parts used by bluefs
-      // we trim coresponding parts from it->data (actally constructing new_data / new_extents)
+      // we trim coresponding parts from op.data (actally constructing new_data / new_extents)
       for (auto ki = region.begin(); ki != region.end(); ki++) {
 	ceph::buffer::list chunk;
-	// A chunk from it->data; data_offset is a an offset where 'e' was located;
+	// A chunk from op.data; data_offset is a an offset where 'e' was located;
 	// 'ki.get_start() - e.offset' is an offset of ki inside 'e'.
-	chunk.substr_of(it->data, data_offset + (ki.get_start() - e.offset), ki.get_len());
+	chunk.substr_of(op.data, data_offset + (ki.get_start() - e.offset), ki.get_len());
 	new_data.claim_append(chunk);
 	new_extents.emplace_back(bluestore_pextent_t(ki.get_start(), ki.get_len()));
       }
       data_offset += e.length;
     }
-    dout(10) << __func__ << " output extents: " << new_extents << dendl;
-    if (it->data.length() != new_data.length()) {
-      dout(10) << __func__ << " trimmed deferred extents: " << it->extents << "->" << new_extents << dendl;
+    dout(10) << function_name << " output extents: " << new_extents << dendl;
+    if (op.data.length() != new_data.length()) {
+      dout(10) << function_name << " trimmed deferred extents: " << op.extents << "->" << new_extents << dendl;
     }
-    if (new_extents.size() == 0) {
-      it = deferred_txn->ops.erase(it);
-    } else {
-      has_some = true;
-      std::swap(it->extents, new_extents);
-      std::swap(it->data, new_data);
-      ++it;
+    if (new_extents.empty()) {
+      op = bluestore_deferred_op_t{};
+      return true;
     }
-  }
-  return has_some;
+    std::swap(op.extents, new_extents);
+    std::swap(op.data, new_data);
+    return false;
+  });
+  return !deferred_txn->ops.empty();
 }
 
 // ---------------------------
@@ -12465,9 +12468,9 @@ int BlueStore::queue_transactions(
   ThreadPool::TPHandle *handle)
 {
   FUNCTRACE(cct);
-  list<Context *> on_applied, on_commit, on_applied_sync;
+  vector<Context *> on_applied, on_commit, on_applied_sync;
   ObjectStore::Transaction::collect_contexts(
-    tls, &on_applied, &on_commit, &on_applied_sync);
+    tls, on_applied, on_commit, on_applied_sync);
 
   auto start = mono_clock::now();
 
@@ -12541,15 +12544,13 @@ int BlueStore::queue_transactions(
   _txc_state_proc(txc);
 
   // we're immediately readable (unlike FileStore)
-  for (auto c : on_applied_sync) {
-    c->complete(0);
+  finish_contexts(nullptr, on_applied_sync);
+  if (c->commit_queue) {
+    c->commit_queue->queue(on_applied);
   }
-  if (!on_applied.empty()) {
-    if (c->commit_queue) {
-      c->commit_queue->queue(on_applied);
-    } else {
-      finisher.queue(on_applied);
-    }
+
+  if (!std::empty(on_applied)) {
+    finisher.queue(on_applied);
   }
 
 #ifdef WITH_BLKIN

@@ -12,6 +12,7 @@
 #include "KeyValueDB.h"
 #include <set>
 #include <map>
+#include <vector>
 #include <string>
 #include <memory>
 #include <boost/scoped_ptr.hpp>
@@ -190,7 +191,7 @@ private:
   ceph::mutex compact_queue_lock =
     ceph::make_mutex("RocksDBStore::compact_thread_lock");
   ceph::condition_variable compact_queue_cond;
-  std::list<std::pair<std::string,std::string>> compact_queue;
+  std::vector<std::pair<std::string,std::string>> compact_queue;
   bool compact_queue_stop;
   class CompactThread : public Thread {
     RocksDBStore *db;
