@@ -168,12 +168,12 @@ void ThreadPool::start_threads()
 void ThreadPool::join_old_threads()
 {
   ceph_assert(ceph_mutex_is_locked(_lock));
-  while (!_old_threads.empty()) {
-    ldout(cct, 10) << "join_old_threads joining and deleting " << _old_threads.front() << dendl;
-    _old_threads.front()->join();
-    delete _old_threads.front();
-    _old_threads.pop_front();
+  for (auto* thread : _old_threads) {
+    ldout(cct, 10) << "join_old_threads joining and deleting " << thread << dendl;
+    thread->join();
+    delete thread;
   }
+  _old_threads.clear();
 }
 
 void ThreadPool::start()
