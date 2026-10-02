@@ -14,6 +14,7 @@
  */
 
 #include "MDSRank.h"
+#include <utility>
 #include "osdc/Journaler.h"
 
 #include <typeinfo>
@@ -1359,7 +1360,7 @@ void MDSRank::_advance_queues()
     if (beacon.is_laggy())
       break;
 
-    cref_t<Message> old = waiting_for_nolaggy.front();
+    auto old = std::move(waiting_for_nolaggy.front());
     waiting_for_nolaggy.pop_front();
 
     if (!is_stale_message(old)) {
@@ -1454,8 +1455,9 @@ Session *MDSRank::get_session(const cref_t<Message> &m)
         imported_session->set_connection(session->get_connection().get());
         // send out any queued messages
         while (!session->preopen_out_queue.empty()) {
-          imported_session->get_connection()->send_message2(std::move(session->preopen_out_queue.front()));
-          session->preopen_out_queue.pop_front();
+          for (auto& message : std::exchange(session->preopen_out_queue, {})) {
+            imported_session->get_connection()->send_message2(std::move(message));
+          }
         }
         imported_session->auth_caps = session->auth_caps;
         imported_session->last_seen = session->last_seen;

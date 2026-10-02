@@ -213,7 +213,7 @@ int Capability::confirm_receipt(ceph_seq_t seq, unsigned caps) {
       _revokes.pop_front();
     if (!_revokes.empty()) {
       if (_revokes.front().seq == seq)
-        _revokes.begin()->before = caps;
+        _revokes.front().before = caps;
       calc_issued();
     } else {
       // seq < last_sent
@@ -319,23 +319,21 @@ void Capability::dump(ceph::Formatter *f) const
   f->close_section();
 }
 
-std::deque<Capability> Capability::generate_test_instances()
+std::vector<Capability> Capability::generate_test_instances()
 {
-  std::deque<Capability> ls;
-  ls.emplace_back();
-  ls.emplace_back();
-  ls.back().last_sent = 11;
-  ls.back().last_issue_stamp = utime_t(12, 13);
-  ls.back().set_wanted(14);
-  ls.back()._pending = 15;
+  std::vector<Capability> ls(2);
+  ls[1].last_sent = 11;
+  ls[1].last_issue_stamp = utime_t(12, 13);
+  ls[1].set_wanted(14);
+  ls[1]._pending = 15;
   {
-    auto &r = ls.back()._revokes.emplace_back();
+    auto &r = ls[1]._revokes.emplace_back();
     r.before = 16;
     r.seq = 17;
     r.last_issue = 18;
   }
   {
-    auto &r = ls.back()._revokes.emplace_back();
+    auto &r = ls[1]._revokes.emplace_back();
     r.before = 19;
     r.seq = 20;
     r.last_issue = 21;

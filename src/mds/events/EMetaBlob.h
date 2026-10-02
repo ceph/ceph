@@ -17,6 +17,7 @@
 #define CEPH_MDS_EMETABLOB_H
 
 #include <deque>
+#include <vector>
 #include <string_view>
 
 #include "../CInode.h"
@@ -218,7 +219,7 @@ public:
   private:
     mutable bufferlist dnbl;
     mutable bool dn_decoded;
-    mutable std::list<fullbit> dfull;
+    mutable std::deque<fullbit> dfull;
     mutable std::vector<remotebit> dremote;
     mutable std::vector<nullbit> dnull;
 
@@ -238,8 +239,8 @@ public:
     bool is_dirty_dft() { return state & STATE_DIRTYDFT; }
     void mark_dirty_dft() { state |= STATE_DIRTYDFT; }
 
-    const std::list<fullbit>		&get_dfull() const { return dfull; }
-    std::list<fullbit>			&_get_dfull() { return dfull; }
+    const std::deque<fullbit>		&get_dfull() const { return dfull; }
+    std::deque<fullbit>			&_get_dfull() { return dfull; }
     const std::vector<remotebit>	&get_dremote() const { return dremote; }
     const std::vector<nullbit>		&get_dnull() const { return dnull; }
 
@@ -308,7 +309,7 @@ public:
     void encode(bufferlist& bl, uint64_t features) const;
     void decode(bufferlist::const_iterator &bl);
     void dump(Formatter *f) const;
-    static std::deque<dirlump> generate_test_instances();
+    static std::vector<dirlump> generate_test_instances();
   };
   WRITE_CLASS_ENCODER_FEATURES(dirlump)
 

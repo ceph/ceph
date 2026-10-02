@@ -14,6 +14,7 @@
  */
 
 #include "MDSDaemon.h"
+#include <utility>
 
 #include <unistd.h>
 
@@ -1314,8 +1315,9 @@ void MDSDaemon::ms_handle_accept(Connection *con)
 
       // send out any queued messages
       while (!s->preopen_out_queue.empty()) {
-	con->send_message2(std::move(s->preopen_out_queue.front()));
-	s->preopen_out_queue.pop_front();
+        for (auto& message : std::exchange(s->preopen_out_queue, {})) {
+          con->send_message2(std::move(message));
+        }
       }
     }
   }
