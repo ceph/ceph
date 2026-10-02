@@ -8,6 +8,9 @@
 #include "include/stringify.h"
 #include "common/errno.h"
 
+#include <span>
+#include <vector>
+
 #include <fuse_lowlevel.h>
 
 #include <sys/types.h>
@@ -28,7 +31,6 @@
 #define dout_prefix *_dout << "fuse "
 
 using std::less;
-using std::list;
 using std::map;
 using std::set;
 using std::string;
@@ -123,19 +125,20 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
 		    ghobject_t *oid, string *key,
 		    uint32_t *hash, uint32_t *hash_bits)
 {
-  list<string> v;
+  vector<string> components;
   for (const char *p = path; *p; ++p) {
     if (*p == '/')
       continue;
     const char *e;
     for (e = p + 1; *e && *e != '/'; e++) ;
     string c(p, e-p);
-    v.push_back(c);
+    components.push_back(c);
     p = e;
     if (!*p)
       break;
   }
-  ldout(cct, 10) << __func__ << " path " << path << " -> " << v << dendl;
+  ldout(cct, 10) << __func__ << " path " << path << " -> " << components << dendl;
+  std::span<const string> v{components};
 
   if (v.empty())
     return FN_ROOT;
@@ -148,7 +151,7 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
   }
   if (v.size() == 1)
     return FN_COLLECTION;
-  v.pop_front();
+  v = v.subspan(1);
 
   if (v.front() == "bitwise_hash_start")
     return FN_HASH_START;
@@ -160,7 +163,7 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
     spg_t pgid;
     if (cid->is_pg(&pgid)) {
       *oid = pgid.make_pgmeta_oid();
-      v.pop_front();
+      v = v.subspan(1);
       if (v.empty())
 	return FN_OBJECT;
       goto do_object;
@@ -168,13 +171,13 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
     return -ENOENT;
   }
   if (v.front() == "all") {
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_ALL;
     goto do_dir;
   }
   if (v.front() == "by_bitwise_hash") {
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_HASH_DIR;
     unsigned long hv, hm;
@@ -182,7 +185,7 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
     if (r != 1)
       return -ENOENT;
     int shift = 32 - v.front().length() * 4;
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_HASH_DIR;
     r = sscanf(v.front().c_str(), "%ld", &hm);
@@ -190,7 +193,7 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
       return -ENOENT;
     if (hm < 1 || hm > 32)
       return -ENOENT;
-    v.pop_front();
+    v = v.subspan(1);
     *hash = hv << shift;//hobject_t::_reverse_bits(hv << shift);
     *hash_bits = hm;
     if (v.empty())
@@ -205,7 +208,7 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
     if (!oid->parse(o)) {
       return -ENOENT;
     }
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_OBJECT;
   }
@@ -216,21 +219,21 @@ static int parse_fn(CephContext* cct, const char *path, coll_t *cid,
   if (v.front() == "omap_header")
     return FN_OBJECT_OMAP_HEADER;
   if (v.front() == "omap") {
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_OBJECT_OMAP;
     *key = v.front();
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_OBJECT_OMAP_VAL;
     return -ENOENT;
   }
   if (v.front() == "attr") {
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_OBJECT_ATTR;
     *key = v.front();
-    v.pop_front();
+    v = v.subspan(1);
     if (v.empty())
       return FN_OBJECT_ATTR_VAL;
     return -ENOENT;

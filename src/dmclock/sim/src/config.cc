@@ -15,12 +15,10 @@
 #include <string.h>
 #include <stdarg.h>
 
-#include <iostream>
 #include <vector>
-#include <list>
+#include <iostream>
 
 #include "config.h"
-#include "str_list.h"
 
 
 static void dashes_to_underscores(const char *input, char *output) {
@@ -122,7 +120,7 @@ static bool stobool(const std::string & v) {
 
 int crimson::qos_simulation::parse_config_file(const std::string &fname, sim_config_t &g_conf) {
   ConfFile cf;
-  std::deque<std::string> err;
+  std::vector<std::string> err;
   std::ostringstream warn;
   int ret = cf.parse_file(fname.c_str(), &err, &warn);
   if (ret) {

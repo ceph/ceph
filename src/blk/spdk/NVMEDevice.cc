@@ -24,11 +24,12 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <thread>
-#include <boost/intrusive/slist.hpp>
+#include <vector>
 
 #include <spdk/nvme.h>
 #include <spdk/version.h>
@@ -68,10 +69,6 @@ struct IORequest {
   void *inline_segs[inline_segment_num];
   void **extra_segs = nullptr;
 };
-
-namespace bi = boost::intrusive;
-struct data_cache_buf : public bi::slist_base_hook<bi::link_mode<bi::normal_link>>
-{};
 
 struct Task;
 
@@ -156,12 +153,13 @@ class SharedDriverQueueData {
   public:
     uint32_t current_queue_depth = 0;
     std::atomic_ulong completed_op_seq, queue_op_seq;
-    bi::slist<data_cache_buf, bi::constant_time_size<true>> data_buf_list;
+    std::vector<void*> free_buffers;
     void _aio_handle(Task *t, IOContext *ioc);
 
     SharedDriverQueueData(NVMEDevice *bdev, SharedDriverData *driver)
       : bdev(bdev),
         driver(driver) {
+    free_buffers.reserve(data_buffer_default_num);
     ctrlr = driver->ctrlr;
     ns = driver->ns;
     block_size = driver->block_size;
@@ -181,7 +179,7 @@ class SharedDriverQueueData {
         derr << __func__ << " failed to create memory pool for nvme data buffer" << dendl;
         ceph_assert(b);
       }
-      data_buf_list.push_front(*reinterpret_cast<data_cache_buf *>(b));
+      free_buffers.push_back(b);
     }
   }
 
@@ -190,7 +188,9 @@ class SharedDriverQueueData {
       spdk_nvme_ctrlr_free_io_qpair(qpair);
     }
 
-    data_buf_list.clear_and_dispose(spdk_dma_free);
+    for (void* buffer : free_buffers) {
+      spdk_dma_free(buffer);
+    }
   }
 };
 
@@ -226,14 +226,12 @@ struct Task {
   void release_segs(SharedDriverQueueData *queue_data) {
     if (io_request.extra_segs) {
       for (uint16_t i = 0; i < io_request.nseg; i++) {
-        auto buf = reinterpret_cast<data_cache_buf *>(io_request.extra_segs[i]);
-        queue_data->data_buf_list.push_front(*buf);
+        queue_data->free_buffers.push_back(io_request.extra_segs[i]);
       }
       delete io_request.extra_segs;
     } else if (io_request.nseg) {
       for (uint16_t i = 0; i < io_request.nseg; i++) {
-        auto buf = reinterpret_cast<data_cache_buf *>(io_request.inline_segs[i]);
-        queue_data->data_buf_list.push_front(*buf);
+        queue_data->free_buffers.push_back(io_request.inline_segs[i]);
       }
     }
     ctx->total_nseg -= io_request.nseg;
@@ -317,7 +315,7 @@ int SharedDriverQueueData::alloc_buf_from_pool(Task *t, bool write)
   if (t->len % data_buffer_size)
     ++count;
   void **segs;
-  if (count > data_buf_list.size())
+  if (count > free_buffers.size())
     return -ENOMEM;
   if (count <= inline_segment_num) {
     segs = t->io_request.inline_segs;
@@ -326,10 +324,10 @@ int SharedDriverQueueData::alloc_buf_from_pool(Task *t, bool write)
     segs = t->io_request.extra_segs;
   }
   for (uint16_t i = 0; i < count; i++) {
-    ceph_assert(!data_buf_list.empty());
-    segs[i] = &data_buf_list.front();
+    ceph_assert(!free_buffers.empty());
+    segs[i] = free_buffers.back();
     ceph_assert(segs[i] != nullptr);
-    data_buf_list.pop_front();
+    free_buffers.pop_back();
   }
   t->io_request.nseg = count;
   t->ctx->total_nseg += count;
@@ -457,7 +455,7 @@ class NVMEManager {
   std::thread dpdk_thread;
   ceph::mutex probe_queue_lock = ceph::make_mutex("NVMEManager::probe_queue_lock");
   ceph::condition_variable probe_queue_cond;
-  std::list<ProbeContext*> probe_queue;
+  std::deque<ProbeContext *> probe_queue;
 
  public:
   NVMEManager() {}

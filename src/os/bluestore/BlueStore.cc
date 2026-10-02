@@ -13,6 +13,7 @@
  *
  */
 
+#include <vector>
 #include <bit>
 #include <iomanip>  // for std::fixed, std::setprecision
 #include <random>
@@ -12584,14 +12585,14 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 
   _dump_transaction<30>(cct, t);
 
-  vector<CollectionRef> cvec(i.colls.size());
+  std::vector<CollectionRef> cvec(i.colls.size());
   unsigned j = 0;
   for (vector<coll_t>::iterator p = i.colls.begin(); p != i.colls.end();
        ++p, ++j) {
     cvec[j] = _get_collection(*p);
   }
   
-  vector<OnodeRef> ovec(i.objects.size());
+  std::vector<OnodeRef> ovec(i.objects.size());
 
   for (int pos = 0; i.have_op(); ++pos) {
     Transaction::Op *op = i.decode_op();
