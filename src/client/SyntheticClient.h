@@ -19,6 +19,9 @@
 
 #include <pthread.h>
 
+#include <string>
+#include <vector>
+
 #include "Client.h"
 #include "include/Distribution.h"
 
@@ -192,9 +195,11 @@ class SyntheticClient {
   }
 
   // run() will do one of these things:
-  std::list<int> modes;
-  std::list<std::string> sargs;
-  std::list<int> iargs;
+  std::vector<int> modes;
+  std::vector<std::string> sargs;
+  size_t next_sarg = 0;
+  std::vector<int> iargs;
+  size_t next_iarg = 0;
   utime_t run_start;
   utime_t run_until;
 
@@ -203,9 +208,7 @@ class SyntheticClient {
 
   std::string get_sarg(int seq);
   int get_iarg() {
-    int i = iargs.front();
-    iargs.pop_front();
-    return i;
+    return iargs[next_iarg++];
   }
 
   bool time_to_stop() {

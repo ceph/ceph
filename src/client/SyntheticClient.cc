@@ -15,8 +15,9 @@
 
 #include "include/compat.h"
 
-#include <iostream>
 #include <sstream>
+#include <iostream>
+#include <iterator>
 #include <unordered_map>
 
 
@@ -53,9 +54,9 @@ using namespace std;
 //void trace_openssh(SyntheticClient *syn, Client *cl, string& prefix);
 
 int num_client = 1;
-list<int> syn_modes;
-list<int> syn_iargs;
-list<string> syn_sargs;
+vector<int> syn_modes;
+vector<int> syn_iargs;
+vector<string> syn_sargs;
 int syn_filer_flags = 0;
 
 void parse_syn_options(vector<const char*>& args)
@@ -304,9 +305,8 @@ void *synthetic_client_thread_entry(void *ptr)
 string SyntheticClient::get_sarg(int seq) 
 {
   string a;
-  if (!sargs.empty()) {
-    a = sargs.front(); 
-    sargs.pop_front();
+  if (next_sarg < sargs.size()) {
+    a = std::move(sargs[next_sarg++]);
   }
   if (a.length() == 0 || a == "~") {
     char s[30];
@@ -340,10 +340,7 @@ int SyntheticClient::run()
 
   int seq = 0;
 
-  for (list<int>::iterator it = modes.begin();
-       it != modes.end();
-       ++it) {
-    int mode = *it;
+  for (const auto mode : modes) {
     dout(3) << "mode " << mode << dendl;
 
     switch (mode) {
@@ -353,18 +350,15 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_ONLY:
       {
-        run_only = iargs.front();
-        iargs.pop_front();
+        run_only = get_iarg();
         if (run_only == client->get_nodeid())
           dout(2) << "only " << run_only << dendl;
       }
       break;
     case SYNCLIENT_MODE_ONLYRANGE:
       {
-        int first = iargs.front();
-        iargs.pop_front();
-        int last = iargs.front();
-        iargs.pop_front();
+        int first = get_iarg();
+        int last = get_iarg();
         if (first <= client->get_nodeid() &&
 	    last > client->get_nodeid()) {
 	  run_only = client->get_nodeid();
@@ -375,8 +369,7 @@ int SyntheticClient::run()
       break;
     case SYNCLIENT_MODE_EXCLUDE:
       {
-        exclude = iargs.front();
-        iargs.pop_front();
+        exclude = get_iarg();
         if (exclude == client->get_nodeid()) {
 	  run_only = client->get_nodeid().v + 1;
           dout(2) << "not running " << exclude << dendl;
@@ -389,8 +382,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_UNTIL:
       {
-        int iarg1 = iargs.front();
-        iargs.pop_front();
+        int iarg1 = get_iarg();
 	if (run_me()) {
 	  if (iarg1) {
 	    dout(2) << "until " << iarg1 << dendl;
@@ -416,8 +408,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_RANDOMSLEEP:
       {
-        int iarg1 = iargs.front();
-        iargs.pop_front();
+        int iarg1 = get_iarg();
         if (run_me()) {
           srand(time(0) + getpid() + client->whoami.v);
           sleep(rand() % iarg1);
@@ -428,8 +419,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_SLEEP:
       {
-        int iarg1 = iargs.front();
-        iargs.pop_front();
+        int iarg1 = get_iarg();
         if (run_me()) {
           dout(2) << "sleep " << iarg1 << dendl;
           sleep(iarg1);
@@ -440,8 +430,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_SLEEPUNTIL:
       {
-        int iarg1 = iargs.front();
-        iargs.pop_front();
+        int iarg1 = get_iarg();
         if (iarg1 && run_me()) {
           dout(2) << "sleepuntil " << iarg1 << dendl;
           utime_t at = ceph_clock_now() - run_start;
@@ -454,8 +443,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_RANDOMWALK:
       {
-        int iarg1 = iargs.front();
-        iargs.pop_front();
+        int iarg1 = get_iarg();
         if (run_me()) {
           dout(2) << "randomwalk " << iarg1 << dendl;
           random_walk(iarg1);
@@ -487,7 +475,7 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_MAKEDIRMESS:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
         if (run_me()) {
           dout(2) << "makedirmess " << sarg1 << " " << iarg1 << dendl;
           make_dir_mess(sarg1.c_str(), iarg1);
@@ -498,9 +486,9 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_MAKEDIRS:
       {
         string sarg1 = get_sarg(seq++);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
-        int iarg3 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
+        int iarg3 = get_iarg();
         if (run_me()) {
           dout(2) << "makedirs " << sarg1 << " " << iarg1 << " " << iarg2 << " " << iarg3 << dendl;
           make_dirs(sarg1.c_str(), iarg1, iarg2, iarg3);
@@ -511,9 +499,9 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_STATDIRS:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
-        int iarg3 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
+        int iarg3 = get_iarg();
         if (run_me()) {
           dout(2) << "statdirs " << sarg1 << " " << iarg1 << " " << iarg2 << " " << iarg3 << dendl;
           stat_dirs(sarg1.c_str(), iarg1, iarg2, iarg3);
@@ -524,9 +512,9 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_READDIRS:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
-        int iarg3 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
+        int iarg3 = get_iarg();
         if (run_me()) {
           dout(2) << "readdirs " << sarg1 << " " << iarg1 << " " << iarg2 << " " << iarg3 << dendl;
           read_dirs(sarg1.c_str(), iarg1, iarg2, iarg3);
@@ -539,10 +527,10 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_THRASHLINKS:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
-        int iarg3 = iargs.front();  iargs.pop_front();
-        int iarg4 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
+        int iarg3 = get_iarg();
+        int iarg4 = get_iarg();
         if (run_me()) {
           dout(2) << "thrashlinks " << sarg1 << " " << iarg1 << " " << iarg2 << " " << iarg3 << dendl;
           thrash_links(sarg1.c_str(), iarg1, iarg2, iarg3, iarg4);
@@ -563,9 +551,9 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_MAKEFILES:
       {
-        int num = iargs.front();  iargs.pop_front();
-        int count = iargs.front();  iargs.pop_front();
-        int priv = iargs.front();  iargs.pop_front();
+        int num = get_iarg();
+        int count = get_iarg();
+        int priv = get_iarg();
         if (run_me()) {
           dout(2) << "makefiles " << num << " " << count << " " << priv << dendl;
           make_files(num, count, priv, false);
@@ -575,9 +563,9 @@ int SyntheticClient::run()
       break;
     case SYNCLIENT_MODE_MAKEFILES2:
       {
-        int num = iargs.front();  iargs.pop_front();
-        int count = iargs.front();  iargs.pop_front();
-        int priv = iargs.front();  iargs.pop_front();
+        int num = get_iarg();
+        int count = get_iarg();
+        int priv = get_iarg();
         if (run_me()) {
           dout(2) << "makefiles2 " << num << " " << count << " " << priv << dendl;
           make_files(num, count, priv, true);
@@ -588,7 +576,7 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_CREATESHARED:
       {
         string sarg1 = get_sarg(0);
-        int num = iargs.front();  iargs.pop_front();
+        int num = get_iarg();
         if (run_me()) {
           dout(2) << "createshared " << num << dendl;
           create_shared(num);
@@ -599,8 +587,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_OPENSHARED:
       {
         string sarg1 = get_sarg(0);
-        int num = iargs.front();  iargs.pop_front();
-        int count = iargs.front();  iargs.pop_front();
+        int num = get_iarg();
+        int count = get_iarg();
         if (run_me()) {
           dout(2) << "openshared " << num << dendl;
           open_shared(num, count);
@@ -611,9 +599,9 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_CREATEOBJECTS:
       {
-        int count = iargs.front();  iargs.pop_front();
-        int size = iargs.front();  iargs.pop_front();
-        int inflight = iargs.front();  iargs.pop_front();
+        int count = get_iarg();
+        int size = get_iarg();
+        int inflight = get_iarg();
         if (run_me()) {
           dout(2) << "createobjects " << count << " of " << size << " bytes"
 		  << ", " << inflight << " in flight" << dendl;
@@ -624,12 +612,12 @@ int SyntheticClient::run()
       break;
     case SYNCLIENT_MODE_OBJECTRW:
       {
-        int count = iargs.front();  iargs.pop_front();
-        int size = iargs.front();  iargs.pop_front();
-        int wrpc = iargs.front();  iargs.pop_front();
-        int overlap = iargs.front();  iargs.pop_front();
-        int rskew = iargs.front();  iargs.pop_front();
-        int wskew = iargs.front();  iargs.pop_front();
+        int count = get_iarg();
+        int size = get_iarg();
+        int wrpc = get_iarg();
+        int overlap = get_iarg();
+        int rskew = get_iarg();
+        int wskew = get_iarg();
         if (run_me()) {
           dout(2) << "objectrw " << count << " " << size << " " << wrpc 
 		  << " " << overlap << " " << rskew << " " << wskew << dendl;
@@ -673,8 +661,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_WRITEFILE:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
         dout(1) << "WRITING SYN CLIENT" << dendl;
         if (run_me()) {
           write_file(sarg1, iarg1, iarg2);
@@ -695,9 +683,9 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_OVERLOAD_OSD_0:
       {
 	dout(1) << "OVERLOADING OSD 0" << dendl;
-	int iarg1 = iargs.front(); iargs.pop_front();
-	int iarg2 = iargs.front(); iargs.pop_front();
-	int iarg3 = iargs.front(); iargs.pop_front();
+	int iarg1 = get_iarg();
+	int iarg2 = get_iarg();
+	int iarg3 = get_iarg();
 	if (run_me()) {
 	  overload_osd_0(iarg1, iarg2, iarg3);
 	}
@@ -708,8 +696,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_WRSHARED:
       {
         string sarg1 = "shared";
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
         if (run_me()) {
           write_file(sarg1, iarg1, iarg2);
 	}
@@ -719,8 +707,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_READSHARED:
       {
         string sarg1 = "shared";
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
         if (run_me()) {
           read_file(sarg1, iarg1, iarg2, true);
 	}
@@ -729,9 +717,9 @@ int SyntheticClient::run()
       break;
     case SYNCLIENT_MODE_WRITEBATCH:
       {
-	int iarg1 = iargs.front(); iargs.pop_front();
-        int iarg2 = iargs.front(); iargs.pop_front();
-        int iarg3 = iargs.front(); iargs.pop_front();
+	int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
+        int iarg3 = get_iarg();
 
         if (run_me()) {
           write_batch(iarg1, iarg2, iarg3);
@@ -743,8 +731,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_READFILE:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
 
         dout(1) << "READING SYN CLIENT" << dendl;
         if (run_me()) {
@@ -757,8 +745,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_RDWRRANDOM:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
 
         dout(1) << "RANDOM READ WRITE SYN CLIENT" << dendl;
         if (run_me()) {
@@ -771,8 +759,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_RDWRRANDOM_EX:
       {
         string sarg1 = get_sarg(0);
-        int iarg1 = iargs.front();  iargs.pop_front();
-        int iarg2 = iargs.front();  iargs.pop_front();
+        int iarg1 = get_iarg();
+        int iarg2 = get_iarg();
 
         dout(1) << "RANDOM READ WRITE SYN CLIENT" << dendl;
         if (run_me()) {
@@ -784,9 +772,9 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_TRACE:
       {
         string tfile = get_sarg(0);
-        sargs.push_front(string("~"));
-        int iarg1 = iargs.front();  iargs.pop_front();
-	int playdata = iargs.front(); iargs.pop_front();
+        sargs.insert(sargs.begin() + next_sarg, string("~"));
+        int iarg1 = get_iarg();
+	int playdata = get_iarg();
         string prefix = get_sarg(0);
 	char realtfile[100];
 	snprintf(realtfile, sizeof(realtfile), tfile.c_str(), (int)client->get_nodeid().v);
@@ -827,7 +815,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_OPENTEST:
       {
-        int count = iargs.front();  iargs.pop_front();
+        int count = get_iarg();
         if (run_me()) {
           for (int i=0; i<count; i++) {
             int fd = client->open("test", (rand()%2) ?
@@ -842,7 +830,7 @@ int SyntheticClient::run()
 
     case SYNCLIENT_MODE_OPTEST:
       {
-        int count = iargs.front();  iargs.pop_front();
+        int count = get_iarg();
         if (run_me()) {
 	  client->mknod("test", 0777, perms);
 	  struct stat st;
@@ -858,8 +846,8 @@ int SyntheticClient::run()
     case SYNCLIENT_MODE_TRUNCATE:
       {
         string file = get_sarg(0);
-        sargs.push_front(file);
-        int iarg1 = iargs.front();  iargs.pop_front();
+        sargs.insert(sargs.begin() + next_sarg, file);
+        int iarg1 = get_iarg();
 	if (run_me()) {
 	  client->truncate(file.c_str(), iarg1, perms);
 	}
@@ -1142,7 +1130,7 @@ int SyntheticClient::play_trace(Trace& t, string& prefix, bool metadata_only)
       client->mknod(a, b, perms, 0);
     } else if (strcmp(op, "getdir") == 0) {
       const char *a = t.get_string(buf, p);
-      list<string> contents;
+      vector<string> contents;
       int r = client->getdir(a, contents, perms);
       if (r < 0) {
         dout(1) << "getdir on " << a << " returns " << r << dendl;
@@ -1542,7 +1530,7 @@ int SyntheticClient::play_trace(Trace& t, string& prefix, bool metadata_only)
 int SyntheticClient::clean_dir(string& basedir)
 {
   // read dir
-  list<string> contents;
+  vector<string> contents;
   UserPerm perms = client->pick_my_perms();
   int r = client->getdir(basedir.c_str(), contents, perms);
   if (r < 0) {
@@ -1550,12 +1538,10 @@ int SyntheticClient::clean_dir(string& basedir)
     return r;
   }
 
-  for (list<string>::iterator it = contents.begin();
-       it != contents.end();
-       ++it) {
-    if (*it == ".") continue;
-    if (*it == "..") continue;
-    string file = basedir + "/" + *it;
+  for (const auto& name : contents) {
+    if (name == ".") continue;
+    if (name == "..") continue;
+    string file = basedir + "/" + name;
 
     if (time_to_stop()) break;
 
@@ -1583,8 +1569,8 @@ int SyntheticClient::full_walk(string& basedir)
 {
   if (time_to_stop()) return -1;
 
-  list<string> dirq;
-  list<frag_info_t> statq;
+  deque<string> dirq;
+  deque<frag_info_t> statq;
   dirq.push_back(basedir);
   frag_info_t empty;
   statq.push_back(empty);
@@ -1602,20 +1588,18 @@ int SyntheticClient::full_walk(string& basedir)
     frag_info_t actual = empty;
 
     // read dir
-    list<string> contents;
+    vector<string> contents;
     int r = client->getdir(dir.c_str(), contents, perms);
     if (r < 0) {
       dout(1) << "getdir on " << dir << " returns " << r << dendl;
       continue;
     }
     
-    for (list<string>::iterator it = contents.begin();
-	 it != contents.end();
-	 ++it) {
-      if (*it == "." ||
-	  *it == "..") 
+    for (const auto& name : contents) {
+      if (name == "." ||
+	  name == "..")
 	continue;
-      string file = dir + "/" + *it;
+      string file = dir + "/" + name;
       
       struct stat st;
       frag_info_t dirstat;
@@ -1796,7 +1780,7 @@ int SyntheticClient::read_dirs(const char *basedir, int dirs, int files, int dep
   char d[500];
   dout(3) << "read_dirs " << basedir << " dirs " << dirs << " files " << files << " depth " << depth << dendl;
 
-  list<string> contents;
+  vector<string> contents;
   UserPerm perms = client->pick_my_perms();
   utime_t s = ceph_clock_now();
   int r = client->getdir(basedir, contents, perms);
@@ -1936,7 +1920,12 @@ int SyntheticClient::open_shared(int num, int count)
   UserPerm perms = client->pick_my_perms();
   for (int c=0; c<count; c++) {
     // open
-    list<int> fds;
+    vector<int> fds;
+
+    if (0 < num) {
+      fds.reserve(num);
+    }
+
     for (int n=0; n<num; n++) {
       snprintf(d, sizeof(d), "test/file.%d", n);
       int fd = client->open(d, O_RDONLY, perms);
@@ -1949,9 +1938,7 @@ int SyntheticClient::open_shared(int num, int count)
 	client->unlink(d, perms);
       }
 
-    while (!fds.empty()) {
-      int fd = fds.front();
-      fds.pop_front();
+    for (const auto fd : fds) {
       client->close(fd);
     }
   }
@@ -2255,8 +2242,6 @@ int SyntheticClient::create_objects(int nobj, int osize, int inflight)
   
   int unsafe = 0;
   
-  list<utime_t> starts;
-
   for (int i=start; i<end; i += inc) {
     if (time_to_stop()) break;
 
@@ -2269,7 +2254,6 @@ int SyntheticClient::create_objects(int nobj, int osize, int inflight)
     }
     dout(10) << "writing " << oid << dendl;
 
-    starts.push_back(ceph_clock_now());
     {
       std::lock_guard locker{client->client_lock};
       client->objecter->write(oid, oloc, 0, osize, snapc, bl,
@@ -2285,9 +2269,6 @@ int SyntheticClient::create_objects(int nobj, int osize, int inflight)
 	return unsafe <= inflight;
       });
     }
-    utime_t lat = ceph_clock_now();
-    lat -= starts.front();
-    starts.pop_front();
   }
   {
     std::unique_lock locker{lock};
@@ -2780,19 +2761,11 @@ int SyntheticClient::random_walk(int num_req)
     if (op == CEPH_MDS_OP_READDIR) {
       clear_dir();
       
-      list<string> c;
+      vector<string> c;
       r = client->getdir(cwd.c_str(), c, perms);
-      
-      for (list<string>::iterator it = c.begin();
-           it != c.end();
-           ++it) {
-        //dout(DBL) << " got " << *it << dendl;
+
+      if (!std::empty(c)) {
 	ceph_abort();
-	/*contents[*it] = it->second;
-        if (it->second &&
-	    S_ISDIR(it->second->st_mode)) 
-          subdirs.insert(*it);
-	*/
       }
       
       did_readdir = true;
