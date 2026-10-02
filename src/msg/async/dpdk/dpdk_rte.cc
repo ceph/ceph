@@ -17,6 +17,7 @@
  */
 
 #include <bitset>
+#include <utility>
 
 #include <rte_config.h>
 #include <rte_common.h>
@@ -162,12 +163,13 @@ namespace dpdk {
       cond.notify_all();
       while (!stopped) {
         cond.wait(locker, [this] { return !funcs.empty() || stopped; });
-        if (!funcs.empty()) {
-          auto f = std::move(funcs.front());
-          funcs.pop_front();
+        const size_t count = stopped && !funcs.empty() ? 1 : funcs.size();
+        for (size_t i = 0; i < count; ++i) {
+          auto f = std::exchange(funcs[i], {});
           f();
           cond.notify_all();
         }
+        funcs.erase(funcs.begin(), funcs.begin() + count);
       }
     });
     std::unique_lock locker(lock);
