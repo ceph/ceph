@@ -101,12 +101,12 @@ void SyncPointPruneRequest<I>::send() {
 
 template <typename I>
 void SyncPointPruneRequest<I>::send_remove_snap() {
-  if (m_snap_names.empty()) {
+  if (m_next_snap_name == m_snap_names.size()) {
     send_refresh_image();
     return;
   }
 
-  const std::string &snap_name = m_snap_names.front();
+  const std::string &snap_name = m_snap_names[m_next_snap_name];
 
   dout(20) << ": snap_name=" << snap_name << dendl;
 
@@ -122,9 +122,8 @@ template <typename I>
 void SyncPointPruneRequest<I>::handle_remove_snap(int r) {
   dout(20) << ": r=" << r << dendl;
 
-  ceph_assert(!m_snap_names.empty());
-  std::string snap_name = m_snap_names.front();
-  m_snap_names.pop_front();
+  ceph_assert(m_next_snap_name < m_snap_names.size());
+  std::string snap_name = std::move(m_snap_names[m_next_snap_name++]);
 
   if (r == -ENOENT) {
     r = 0;
@@ -167,7 +166,7 @@ void SyncPointPruneRequest<I>::send_update_sync_points() {
   dout(20) << dendl;
 
   if (m_sync_complete) {
-    m_sync_points_copy.pop_front();
+    m_sync_points_copy.erase(m_sync_points_copy.begin());
   } else {
     while (m_sync_points_copy.size() > 1) {
       m_sync_points_copy.pop_back();
