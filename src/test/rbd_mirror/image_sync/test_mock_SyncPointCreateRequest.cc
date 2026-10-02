@@ -116,7 +116,7 @@ TEST_F(TestMockImageSyncSyncPointCreateRequest, Success) {
 }
 
 TEST_F(TestMockImageSyncSyncPointCreateRequest, ResyncSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "start snap",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "start snap",
                               "", boost::none);
   auto sync_point = m_sync_points.front();
 
