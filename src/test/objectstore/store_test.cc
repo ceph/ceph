@@ -21,6 +21,7 @@
 #include <iostream>
 #include <memory>
 #include <semaphore>
+#include <set>
 #include <time.h>
 #include <sys/mount.h>
 #include <boost/random/mersenne_twister.hpp>
@@ -8044,7 +8045,36 @@ INSTANTIATE_TEST_SUITE_P(
     deferred_test_t{4 * 1024, 16 * 1024, 64 * 1024, 128 * 1024}
   ));
 
-class DeferredReplayTest : public DeferredWriteTest {
+class DeferredReplayTest : public DeferredWriteTest
+{
+protected:
+  int mount_and_track_replay(std::set<uint64_t>& replayed, bool readonly = false)
+  {
+    auto* bs = dynamic_cast<BlueStore*>(store.get());
+    ceph_assert(bs);
+    replayed.clear();
+    bs->dtr_deferred_replay_track = [&](const bluestore_deferred_transaction_t& txn) {
+      // Readonly mount can replay the same transaction more than once:
+      replayed.insert(txn.seq);
+    };
+
+    int r = readonly ? store->mount_readonly() : store->mount();
+    bs->dtr_deferred_replay_track = nullptr;
+    return r;
+  }
+
+  void check_replayed_data()
+  {
+    coll_t cid;
+    auto ch = store->open_collection(cid);
+    ASSERT_TRUE(ch);
+    std::string hname = fmt::format("test-{}-{}", offsets[0], lengths[0]);
+    ghobject_t hoid(hobject_t(hname, "", CEPH_NOSNAP, 0, -1, ""));
+
+    bufferlist actual;
+    ASSERT_EQ(lengths[0], store->read(ch, hoid, offsets[0], lengths[0], actual));
+    EXPECT_EQ(std::string(lengths[0], 'x'), actual.to_str());
+  }
 };
 
 TEST_P(DeferredReplayTest, DeferredReplay) {
@@ -8125,11 +8155,10 @@ TEST_P(DeferredReplayTest, DeferredReplay) {
                               get_type(),
                               get_data_dir(),
                               "store_test_temp_journal");
-  store->mount();
-  logger = store->get_perf_counters();
-  // mount performs deferred ops replay and submits pending ones,
-  // hence we get a submitted deferred write.
-  ASSERT_EQ(1, logger->get(l_bluestore_submitted_deferred_writes));
+  std::set<uint64_t> replayed;
+  ASSERT_EQ(0, mount_and_track_replay(replayed));
+  EXPECT_EQ(1, replayed.size());
+  check_replayed_data();
 }
 
 
@@ -8211,26 +8240,24 @@ TEST_P(DeferredReplayTest, DeferredReplayInReadOnly) {
                               get_type(),
                               get_data_dir(),
                               "store_test_temp_journal");
-  store->mount_readonly();
+  std::set<uint64_t> replayed;
+  ASSERT_EQ(0, mount_and_track_replay(replayed, true));
   logger = store->get_perf_counters();
-  // make sure we don't inherit old perf counters from the previous mount
-  ASSERT_EQ(0, logger->get(l_bluestore_issued_deferred_writes));
-  // mount_readonly performs deferred ops replay and submits pending ones,
-  // hence we get a submitted deferred write.
-  // Deferred op isn't removed though - will see that on the next mount.
-  ASSERT_EQ(1, logger->get(l_bluestore_submitted_deferred_writes));
+  // Keep checks nonfatal so readonly unmount always runs before fixture teardown:
+  EXPECT_EQ(0, logger->get(l_bluestore_issued_deferred_writes));
+  EXPECT_EQ(1, replayed.size());
+  check_replayed_data();
 
-  store->umount_readonly();
+  const auto readonly_replayed = replayed;
+  ASSERT_EQ(0, store->umount_readonly());
   store = ObjectStore::create(cct,
                               get_type(),
                               get_data_dir(),
                               "store_test_temp_journal");
-  store->mount();
-  logger = store->get_perf_counters();
-  // mount performs deferred ops replay and submits pending ones,
-  // preceding mount_readonly left deferred op pending, although applied it.
-  // Hence we get a submitted deferred write once again.
-  ASSERT_EQ(1, logger->get(l_bluestore_submitted_deferred_writes));
+  ASSERT_EQ(0, mount_and_track_replay(replayed));
+  // Readonly replay leaves the same deferred transaction pending for the next mount:
+  EXPECT_EQ(readonly_replayed, replayed);
+  check_replayed_data();
 }
 
 INSTANTIATE_TEST_SUITE_P(
