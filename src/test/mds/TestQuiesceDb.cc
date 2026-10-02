@@ -16,12 +16,11 @@
 #include <ranges>
 #include <system_error>
 #include <thread>
-#include <queue>
 #include <functional>
 #include <algorithm>
 #include <iostream>
 #include <future>
-#include <list>
+#include <vector>
 #include <array>
 #include <utility>
 #include <cstdlib>
@@ -116,7 +115,7 @@ class QuiesceDbTest: public testing::Test {
 
     std::unordered_map<QuiesceInterface::PeerId, QuiesceMap> latest_acks;
     using AckHook = std::function<bool(QuiesceInterface::PeerId, QuiesceMap&)>;
-    std::list<std::pair<AckHook, std::promise<void>>> ack_hooks;
+    std::vector<std::pair<AckHook, std::promise<void>>> ack_hooks;
 
     std::future<void> add_ack_hook(AckHook&& predicate)
     {
@@ -126,7 +125,7 @@ class QuiesceDbTest: public testing::Test {
     }
 
     using ListingHook = std::function<bool(QuiesceInterface::PeerId, QuiesceDbListing&)>;
-    std::list<std::pair<ListingHook, std::promise<void>>> listing_hooks;
+    std::vector<std::pair<ListingHook, std::promise<void>>> listing_hooks;
 
     std::future<void> add_listing_hook(ListingHook&& predicate)
     {
@@ -175,12 +174,12 @@ class QuiesceDbTest: public testing::Test {
             std::unique_lock l(comms_mutex);
             if (epoch == this->epoch) {
               if (this->managers.contains(recipient)) {
-                std::queue<std::promise<void>> done_hooks;
+                std::vector<std::promise<void>> done_hooks;
                 dout(10) << "listing from " << me << " (leader=" << leader << ") to " << recipient << " for version " << listing.db_version << " with " << listing.sets.size() << " sets" << dendl;
 
                 for (auto it = listing_hooks.begin(); it != listing_hooks.end();) {
                   if (it->first(recipient, listing)) {
-                    done_hooks.emplace(std::move(it->second));
+                    done_hooks.emplace_back(std::move(it->second));
                     it = listing_hooks.erase(it);
                   } else {
                     it++;
@@ -196,9 +195,9 @@ class QuiesceDbTest: public testing::Test {
                 this->managers[recipient]->submit_peer_listing({me, std::move(listing)});
                 comms_cond.notify_all();
                 l.unlock();
-                while (!done_hooks.empty()) {
-                  done_hooks.front().set_value();
-                  done_hooks.pop();
+                for (auto& hook : done_hooks) {
+                  auto ready = std::move(hook);
+                  ready.set_value();
                 }
                 return 0;
               }
@@ -209,7 +208,7 @@ class QuiesceDbTest: public testing::Test {
             std::unique_lock l(comms_mutex);
             if (epoch == this->epoch) {
               if (this->managers.contains(leader)) {
-                std::queue<std::promise<void>> done_hooks;
+                std::vector<std::promise<void>> done_hooks;
                 dout(10) << "ack from " << me << " to the leader (" << leader << ") for version " << diff_map.db_version << " with " << diff_map.roots.size() << " roots" << dendl;
                 auto [it, inserted] = latest_acks.insert({me, diff_map});
                 if (!inserted) {
@@ -222,7 +221,7 @@ class QuiesceDbTest: public testing::Test {
                 }
                 for (auto it = ack_hooks.begin(); it != ack_hooks.end();) {
                   if (it->first(me, diff_map)) {
-                    done_hooks.emplace(std::move(it->second));
+                    done_hooks.emplace_back(std::move(it->second));
                     it = ack_hooks.erase(it);
                   } else {
                     it++;
@@ -238,9 +237,9 @@ class QuiesceDbTest: public testing::Test {
                 this->managers[leader]->submit_peer_ack({me, std::move(diff_map)});
                 comms_cond.notify_all();
                 l.unlock();
-                while(!done_hooks.empty()) {
-                  done_hooks.front().set_value();
-                  done_hooks.pop();
+                for (auto& hook : done_hooks) {
+                  auto ready = std::move(hook);
+                  ready.set_value();
                 }
                 return 0;
               }
@@ -304,7 +303,7 @@ class QuiesceDbTest: public testing::Test {
       }
     };
 
-    std::deque<std::unique_ptr<TestRequestContext>> requests;
+    std::vector<std::unique_ptr<TestRequestContext>> requests;
     std::unique_ptr<TestRequestContext> last_request;
 
     const QuiesceDbManager::AgentCallback::Notify QUIESCING_AGENT_CB = [](QuiesceMap& quiesce_map) {
@@ -364,9 +363,9 @@ class QuiesceDbTest: public testing::Test {
 
     TestRequestContext& start_request(std::invocable<QuiesceDbRequest&> auto const& c)
     {
-      auto &ptr = requests.emplace_back(new TestRequestContext(*this));
-      ptr->start(c);
-      return *ptr;
+      auto* request = requests.emplace_back(new TestRequestContext(*this)).get();
+      request->start(c);
+      return *request;
     }
 
     TestQuiesceDbManager::Db& db(QuiesceInterface::PeerId peer) {
@@ -1329,13 +1328,13 @@ TEST_F(QuiesceDbTest, LeaderShutdown)
     r.include_roots({ "root2", "root3"});
   }));
 
-  std::queue<TestRequestContext*> outstanding_awaits;
-  std::queue<TestRequestContext*> pending_requests;
+  std::vector<TestRequestContext*> outstanding_awaits;
+  std::vector<TestRequestContext*> pending_requests;
 
   // let's have several awaits pending
   for(auto&& set_id: {"set1", "set2"}) {
     for (int i=0; i<2; i++) {
-      outstanding_awaits.emplace(&start_request([set_id](auto&r) {
+      outstanding_awaits.emplace_back(&start_request([set_id](auto&r) {
         r.set_id = set_id;
         r.await = sec(100);
       }));
@@ -1368,19 +1367,19 @@ TEST_F(QuiesceDbTest, LeaderShutdown)
   }
 
   // now that the db thread is sleeping we can pile up some pending requests
-  pending_requests.emplace(&start_request([](auto& r) {
+  pending_requests.emplace_back(&start_request([](auto& r) {
     r.set_id = "set3";
     r.include_roots({"root4"});
   }));
   EXPECT_EQ(NA(), pending_requests.front()->check_result());
 
-  pending_requests.emplace(&start_request([](auto& r) {
+  pending_requests.emplace_back(&start_request([](auto& r) {
     r.set_id = "set4";
     r.include_roots({"root5"});
   }));
   EXPECT_EQ(NA(), pending_requests.front()->check_result());
 
-  pending_requests.emplace(&start_request([](auto& r) {
+  pending_requests.emplace_back(&start_request([](auto& r) {
     r.set_id = "set1";
     r.await = sec(100);
   }));
@@ -1393,16 +1392,12 @@ TEST_F(QuiesceDbTest, LeaderShutdown)
   managers.at(mds_gid_t(1))->shutdown();
 
   // as of now all requests must have finished
-  while(!outstanding_awaits.empty()) {
-    auto& r = *outstanding_awaits.front();
-    EXPECT_EQ(ERR(EINPROGRESS), r.check_result());
-    outstanding_awaits.pop();
+  for (auto* request : outstanding_awaits) {
+    EXPECT_EQ(ERR(EINPROGRESS), request->check_result());
   }
 
-  while (!pending_requests.empty()) {
-    auto& r = *pending_requests.front();
-    EXPECT_EQ(ERR(ENOTTY), r.check_result());
-    pending_requests.pop();
+  for (auto* request : pending_requests) {
+    EXPECT_EQ(ERR(ENOTTY), request->check_result());
   }
 }
 
