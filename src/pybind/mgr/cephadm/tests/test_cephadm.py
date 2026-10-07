@@ -1974,6 +1974,31 @@ class TestCephadm(object):
             assert loaded.encrypted is True
             assert loaded.osds_per_device == 2
 
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @mock.patch('cephadm.services.osd.OSDService.create_single_host', return_value='created')
+    def test_create_osds_defers_serve_loop_on_busy_host(self, create, cephadm_module):
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.cache.update_host_devices('test', [
+                Device('/dev/sdb', available=True),
+                Device('/dev/sdc', available=True),
+            ])
+            cephadm_module.spec_store.save(DriveGroupSpec(
+                service_id='all-available-devices',
+                placement=PlacementSpec(host_pattern='*'),
+                data_devices=DeviceSelection(all=True),
+            ))
+            dg = DriveGroupSpec(
+                placement=PlacementSpec(host_pattern='test'),
+                data_devices=DeviceSelection(paths=['/dev/sdb']),
+            )
+            # Run the serve loop immediately when publishing osd.default
+            # and again when the CLI releases the host.
+            serve = CephadmServe(cephadm_module)
+            with mock.patch.object(cephadm_module, '_kick_serve_loop', serve._apply_all_services):
+                wait(cephadm_module, cephadm_module.create_osds(dg))
+            assert [c.args[0].service_id for c in create.call_args_list] == [
+                'default', 'all-available-devices']
+
     def test_create_osds_skips_default_spec_when_osd_default_exists(self, cephadm_module):
         with mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}')):
             with mock.patch.object(CephadmOrchestrator, 'validate_device', return_value=''):
