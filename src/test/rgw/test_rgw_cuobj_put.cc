@@ -38,6 +38,8 @@ struct FakeRdma {
   unsigned prepares = 0;
   unsigned processes = 0;
   unsigned completes = 0;
+  unsigned compression_lookups = 0;
+  std::optional<uint64_t> compression_size;
   std::string stored;
   std::vector<std::string> events;
 
@@ -46,6 +48,8 @@ struct FakeRdma {
     available = true;
     process_error = complete_error = 0;
     acquisitions = reads = releases = prepares = processes = completes = 0;
+    compression_lookups = 0;
+    compression_size.reset();
     stored.clear();
     events.clear();
     buffer.ptr = data.data();
@@ -101,7 +105,9 @@ public:
     return std::make_unique<FakeWriter>();
   }
   const std::string& get_compression_type(const rgw_placement_rule&,
-                                          std::optional<uint64_t> = std::nullopt) override {
+                                          std::optional<uint64_t> size = std::nullopt) override {
+    ++rdma.compression_lookups;
+    rdma.compression_size = size;
     static const std::string none = "none";
     return none;
   }
@@ -273,6 +279,17 @@ TEST_F(CuObjPut, CompleteReadCommitsThePayloadBeforeSuccess)
       {"rdma_complete", "storage_complete", "http_status"}));
 }
 
+TEST_F(CuObjPut, CompressionUsesTheDescriptorSize)
+{
+  // an RDMA PUT has no body, so the compression min size must see the
+  // descriptor's size rather than the Content-Length
+  state->content_length = 0;
+  op->execute(null_yield);
+  ASSERT_EQ(op->get_ret(), 0);
+  EXPECT_EQ(rdma.compression_lookups, 1);
+  EXPECT_EQ(rdma.compression_size, std::optional<uint64_t>(4));
+}
+
 TEST_F(CuObjPut, TokenWithoutCuObjectFailsWith500)
 {
   RGWCuObjServer::shutdown(); // library absent or init failed
@@ -286,6 +303,9 @@ TEST_F(CuObjPut, InvalidDescriptorSizeReturnsInvalidArgument)
   rdma.descriptor_size = 0;
   op->execute(null_yield);
   expect_error(-EINVAL, 400, "InvalidArgument");
+  // the size is unknown, not the Content-Length
+  EXPECT_EQ(rdma.compression_lookups, 1);
+  EXPECT_EQ(rdma.compression_size, std::nullopt);
   EXPECT_EQ(rdma.acquisitions, 0);
   EXPECT_EQ(rdma.reads, 0);
   EXPECT_EQ(rdma.releases, 0);
