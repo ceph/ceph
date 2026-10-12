@@ -5079,15 +5079,54 @@ void RGWPutObj::execute(optional_yield y)
   // no filters by default
   rgw::sal::DataProcessor *filter = processor.get();
 
+  std::string rdma_descr;
+  bool rdma_put = false;
+  size_t rdma_size = 0; // 0 if the descriptor can't be parsed
+  auto* cuobj_srv = RGWCuObjServer::get_instance();
+  // An RDMA token without a usable cuObject server was already rejected in
+  // RGWPutObj_ObjStore_S3::get_params().
+  if (cuobj_srv && cuobj_srv->is_available() && copy_source.empty()) {
+    auto rdma_token = s->info.env->get_optional("HTTP_X_AMZ_RDMA_TOKEN");
+    if (rdma_token) {
+      rdma_descr = *rdma_token;
+      rdma_put = true;
+      rdma_size = RGWCuObjServer::parse_rdma_descriptor_size(rdma_descr);
+    }
+  }
+
+  // objects below the placement's minimum size are stored uncompressed.
+  // multipart parts keep one type per upload and appends are never
+  // compressed, so both are excluded; the min size doesn't apply to an
+  // upload of unknown size
+  std::optional<uint64_t> size;
+  if (!multipart && !append) {
+    if (!copy_source.empty()) {
+      // a copy has no request body; the size is the length of the copy range.
+      // the range comes from a client header, so compute it unsigned to avoid
+      // signed overflow (e.g. a range of 0-INT64_MAX)
+      size = lst >= fst ? static_cast<uint64_t>(lst) - static_cast<uint64_t>(fst) + 1 : 0;
+    } else if (rdma_put) {
+      // an RDMA PUT has no request body; the size is in its descriptor, and
+      // an unparsable one is rejected below
+      if (rdma_size > 0) {
+        size = rdma_size;
+      }
+    } else if (!chunked_upload) {
+      size = s->content_length;
+    }
+  }
   // multipart parts use the compression type frozen at upload init, if any,
   // so a placement config change mid-upload doesn't change it for later parts
   const std::string& compression_type = multipart_compression_type ?
       *multipart_compression_type :
-      driver->get_compression_type(*pdest_placement);
+      driver->get_compression_type(*pdest_placement, size);
   if (multipart) {
     ldpp_dout(this, 20) << "compression type for part=" << compression_type
         << (multipart_compression_type ? " (from upload)" : " (from placement)")
         << dendl;
+  } else if (size) {
+    ldpp_dout(this, 20) << "compression type for object of size " << *size
+        << "=" << compression_type << dendl;
   }
   CompressorRef plugin;
   std::optional<RGWPutObj_Compress> compressor;
@@ -5153,21 +5192,8 @@ void RGWPutObj::execute(optional_yield y)
     }
   } /* !append */
 
-  std::string rdma_descr;
-  bool rdma_put = false;
-  auto* cuobj_srv = RGWCuObjServer::get_instance();
-  // An RDMA token without a usable cuObject server was already rejected in
-  // RGWPutObj_ObjStore_S3::get_params().
-  if (cuobj_srv && cuobj_srv->is_available() && copy_source.empty()) {
-    auto rdma_token = s->info.env->get_optional("HTTP_X_AMZ_RDMA_TOKEN");
-    if (rdma_token) {
-      rdma_descr = *rdma_token;
-      rdma_put = true;
-    }
-  }
-
   if (rdma_put) {
-    size_t total = RGWCuObjServer::parse_rdma_descriptor_size(rdma_descr);
+    const size_t total = rdma_size;
     if (total == 0) {
       ldpp_dout(this, 0) << "rgw_cuobj: ERROR: failed to parse size from RDMA descriptor" << dendl;
       op_ret = -EINVAL;
@@ -6888,8 +6914,13 @@ void RGWCopyObj::execute(optional_yield y)
    * doesn't support compress_encrypted, force "none" to prevent
    * writing an incompatible compressed+encrypted layout.
    */
+  // objects smaller than the destination's minimum size are stored
+  // uncompressed. compare the logical size, not the stored size
+  const uint64_t size = s->src_object->get_accounted_size();
   const auto& raw_dest_compression =
-      driver->get_compression_type(s->dest_placement);
+      driver->get_compression_type(s->dest_placement, size);
+  ldpp_dout(this, 20) << "compression type for copy of size " << size
+      << "=" << raw_dest_compression << dendl;
   std::string dest_compression = raw_dest_compression;
 
   if (copy_dest_requests_encryption(s) &&
