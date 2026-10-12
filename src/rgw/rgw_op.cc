@@ -5079,15 +5079,33 @@ void RGWPutObj::execute(optional_yield y)
   // no filters by default
   rgw::sal::DataProcessor *filter = processor.get();
 
+  // objects below the placement's minimum size are stored uncompressed.
+  // multipart parts keep one type per upload and appends are never
+  // compressed, so both are excluded; the min size doesn't apply to an
+  // upload of unknown size
+  std::optional<uint64_t> size;
+  if (!multipart && !append) {
+    if (!copy_source.empty()) {
+      // a copy has no request body; the size is the length of the copy range.
+      // the range comes from a client header, so compute it unsigned to avoid
+      // signed overflow (e.g. a range of 0-INT64_MAX)
+      size = lst >= fst ? static_cast<uint64_t>(lst) - static_cast<uint64_t>(fst) + 1 : 0;
+    } else if (!chunked_upload) {
+      size = s->content_length;
+    }
+  }
   // multipart parts use the compression type frozen at upload init, if any,
   // so a placement config change mid-upload doesn't change it for later parts
   const std::string& compression_type = multipart_compression_type ?
       *multipart_compression_type :
-      driver->get_compression_type(*pdest_placement);
+      driver->get_compression_type(*pdest_placement, size);
   if (multipart) {
     ldpp_dout(this, 20) << "compression type for part=" << compression_type
         << (multipart_compression_type ? " (from upload)" : " (from placement)")
         << dendl;
+  } else if (size) {
+    ldpp_dout(this, 20) << "compression type for object of size " << *size
+        << "=" << compression_type << dendl;
   }
   CompressorRef plugin;
   std::optional<RGWPutObj_Compress> compressor;
@@ -6888,8 +6906,13 @@ void RGWCopyObj::execute(optional_yield y)
    * doesn't support compress_encrypted, force "none" to prevent
    * writing an incompatible compressed+encrypted layout.
    */
+  // objects smaller than the destination's minimum size are stored
+  // uncompressed. compare the logical size, not the stored size
+  const uint64_t size = s->src_object->get_accounted_size();
   const auto& raw_dest_compression =
-      driver->get_compression_type(s->dest_placement);
+      driver->get_compression_type(s->dest_placement, size);
+  ldpp_dout(this, 20) << "compression type for copy of size " << size
+      << "=" << raw_dest_compression << dendl;
   std::string dest_compression = raw_dest_compression;
 
   if (copy_dest_requests_encryption(s) &&
