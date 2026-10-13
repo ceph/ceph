@@ -539,7 +539,9 @@ class RgwUserControllerTestCase(ControllerTestCase):
             {
                 "user_ratelimit": {
                     "max_read_ops": 100,
-                    "max_write_ops": 50
+                    "max_write_ops": 50,
+                    "max_list_ops": 30,
+                    "max_delete_ops": 20
                 }
             },
             ""   # empty error msg
@@ -548,6 +550,8 @@ class RgwUserControllerTestCase(ControllerTestCase):
         self._get('/test/api/rgw/user/testuser/ratelimit')
         self.assertStatus(200)
         self.assertInJsonBody('user_ratelimit')
+        self.assertEqual(self.json_body()['user_ratelimit']['max_list_ops'], 30)
+        self.assertEqual(self.json_body()['user_ratelimit']['max_delete_ops'], 20)
 
     @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
     @patch('dashboard.controllers.rgw.RgwRESTController.proxy')

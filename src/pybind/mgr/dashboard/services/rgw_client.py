@@ -54,6 +54,8 @@ DEFAULT_USER_RATELIMIT = {
     "user_ratelimit": {
         "max_read_ops": 0,
         "max_write_ops": 0,
+        "max_list_ops": 0,
+        "max_delete_ops": 0,
         "max_read_bytes": 0,
         "max_write_bytes": 0,
         "enabled": False
@@ -1920,17 +1922,33 @@ class RgwRateLimit:
             raise DashboardException(error, http_status_code=500, component='rgw')
 
     def set_rateLimit(self, scope: str, enabled: bool, name: str,
-                      max_read_ops: int, max_write_ops: int,
-                      max_read_bytes: int, max_write_bytes: int,
+                      max_read_ops: Optional[int] = None,
+                      max_write_ops: Optional[int] = None,
+                      max_read_bytes: Optional[int] = None,
+                      max_write_bytes: Optional[int] = None,
+                      max_list_ops: Optional[int] = None,
+                      max_delete_ops: Optional[int] = None,
                       daemon_name: Optional[str] = None,
                       realm_name: Optional[str] = None):
         if daemon_name and realm_name is None:
             realm_name = self._realm_name_for_daemon(daemon_name)
         enabled = str(enabled)
-        rgw_rate_limit_cmd = ['ratelimit', 'set', '--ratelimit-scope', scope,
-                              '--max-read-ops', str(max_read_ops), '--max-write-ops',
-                              str(max_write_ops), '--max-write-bytes', str(max_write_bytes),
-                              '--max-read-bytes', str(max_read_bytes)]
+        # radosgw-admin updates a limit only when its flag is present. 0 means
+        # unlimited, so an omitted value must not be sent as 0.
+        limit_flags = (
+            ('--max-read-ops', max_read_ops),
+            ('--max-write-ops', max_write_ops),
+            ('--max-read-bytes', max_read_bytes),
+            ('--max-write-bytes', max_write_bytes),
+            ('--max-list-ops', max_list_ops),
+            ('--max-delete-ops', max_delete_ops),
+        )
+        rgw_rate_limit_cmd = ['ratelimit', 'set', '--ratelimit-scope', scope]
+        has_limit = False
+        for flag, value in limit_flags:
+            if value is not None:
+                rgw_rate_limit_cmd.extend([flag, str(value)])
+                has_limit = True
 
         rgw_rate_limit_enable_cmd = ['ratelimit', 'enable' if enabled == 'True' else 'disable',
                                      '--ratelimit-scope', scope]
@@ -1946,7 +1964,8 @@ class RgwRateLimit:
             rgw_rate_limit_cmd.extend(['--bucket', name])
             rgw_rate_limit_enable_cmd.extend(['--bucket', name])
         try:
-            if enabled == 'True':
+            # `ratelimit set` with no limit flags is rejected by radosgw-admin.
+            if enabled == 'True' and has_limit:
                 exit_code, _, err = mgr.send_rgwadmin_command(rgw_rate_limit_cmd)
                 if exit_code > 0:
                     raise DashboardException(f'Unable to set rate limit: {err}',
