@@ -23,6 +23,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { URLBuilderService } from '~/app/shared/services/url-builder.service';
 
 import {
+  formatNfsProtocol,
   getClusterStatus,
   NFS_CLUSTER_STATUS_MAP,
   NFSClusterStatus
@@ -217,7 +218,7 @@ export class NfsClusterComponent implements OnInit {
       ...cluster,
       status: getClusterStatus(cluster.backend),
       shares: shareCounts[cluster.name] || 0,
-      protocol: cluster.enable_nfsv3 ? $localize`NFSv3, NFSv4` : $localize`NFSv4`,
+      protocol: formatNfsProtocol(cluster.enable_nfsv3),
       placementDisplay: this.formatPlacement(cluster.placement),
       ingressModeDisplay: this.formatIngressMode(cluster)
     }));
