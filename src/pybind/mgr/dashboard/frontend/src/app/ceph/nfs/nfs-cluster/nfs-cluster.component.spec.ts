@@ -91,10 +91,10 @@ describe('NfsClusterComponent', () => {
       expect(statusColumn.cellTransformation).toBe(CellTemplate.tag);
       expect(statusColumn.customTemplateConfig.class).toBe('tag-dark');
       expect(statusColumn.customTemplateConfig.map).toEqual({
-        Active: { class: 'tag-success', status: 'success' },
+        Running: { class: 'tag-success', status: 'success' },
         Degraded: { class: 'tag-warning', status: 'warning' },
         Stopped: { class: 'tag-danger', status: 'danger' },
-        Unknown: { class: 'tag-dark', status: 'info-circle' }
+        Unknown: { class: 'tag-dark', status: 'info' }
       });
     });
   });
@@ -131,7 +131,7 @@ describe('NfsClusterComponent', () => {
         [
           {
             name: 'cluster1',
-            status: 'Active',
+            status: 'Running',
             shares: 2,
             protocol: 'NFSv3, NFSv4',
             placementDisplay: 'host1;host2;count:2',
@@ -184,7 +184,7 @@ describe('NfsClusterComponent', () => {
       );
     });
 
-    it('should show Active when every backend is running', async () => {
+    it('should show Running when every backend is running', async () => {
       await expectClusterRows(
         [
           {
@@ -199,7 +199,7 @@ describe('NfsClusterComponent', () => {
         [
           {
             name: 'cluster1',
-            status: 'Active'
+            status: 'Running'
           }
         ]
       );
@@ -323,7 +323,7 @@ describe('NfsClusterComponent', () => {
       expect(clusters).toEqual([
         jasmine.objectContaining({
           name: 'cluster1',
-          status: 'Active',
+          status: 'Running',
           shares: 0,
           protocol: 'NFSv3, NFSv4'
         })
