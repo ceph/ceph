@@ -278,3 +278,85 @@ TEST(ZonePlacementInfo, CompressionMinSizeFallbacks)
   EXPECT_EQ(0u, info.get_compression_min_size("STANDARD"));
   EXPECT_EQ(0u, info.get_compression_min_size("MISSING"));
 }
+
+TEST(SyncCompressionTypes, StorageClasses)
+{
+  RGWZonePlacementInfo info;
+  const std::string zstd = "zstd", zlib = "zlib", none = "none", random = "random";
+  const std::string missing = "nosuchplugin";
+  info.storage_classes.set_storage_class("STANDARD", nullptr, &zstd);
+  info.storage_classes.set_storage_class("COLD", nullptr, &zlib);
+  info.storage_classes.set_storage_class("ARCHIVE", nullptr, &none);
+  info.storage_classes.set_storage_class("TEST", nullptr, &random);
+  info.storage_classes.set_storage_class("NOPLUGIN", nullptr, &missing);
+  info.storage_classes.set_storage_class("BAD,NAME", nullptr, &zstd);
+  info.storage_classes.set_storage_class("BAD:NAME", nullptr, &zstd);
+  info.storage_classes.set_storage_class("*", nullptr, &zstd);
+  auto cct = g_ceph_context;
+  // objects without a storage class go to the bucket's default class. classes
+  // without a fixed type or a loadable plugin, and names with separators, are
+  // left out
+  EXPECT_EQ(":zstd,COLD:zlib,STANDARD:zstd",
+            rgw_sync_compression_types(cct, info, "STANDARD", std::nullopt));
+  EXPECT_EQ(":zlib,COLD:zlib,STANDARD:zstd",
+            rgw_sync_compression_types(cct, info, "COLD", std::nullopt));
+  // sync policy puts every object in one storage class, and an empty one
+  // means the bucket's default
+  EXPECT_EQ("*:zlib", rgw_sync_compression_types(cct, info, "STANDARD", "COLD"));
+  EXPECT_EQ("*:zstd", rgw_sync_compression_types(cct, info, "STANDARD", ""));
+  EXPECT_EQ("*:zlib", rgw_sync_compression_types(cct, info, "COLD", ""));
+  EXPECT_EQ("", rgw_sync_compression_types(cct, info, "STANDARD", "ARCHIVE"));
+  EXPECT_EQ("", rgw_sync_compression_types(cct, info, "STANDARD", "NOPLUGIN"));
+  EXPECT_EQ("", rgw_sync_compression_types(cct, info, "STANDARD", "MISSING"));
+  EXPECT_EQ("", rgw_sync_compression_types(cct, RGWZonePlacementInfo{}, "STANDARD",
+                                           std::nullopt));
+}
+
+TEST(SyncCompressionTypes, TooLong)
+{
+  const std::string zstd = "zstd";
+  // STANDARD, 56 archive tiers and one more storage class, all zstd
+  auto placement = [&zstd] (const std::string& last) {
+    RGWZonePlacementInfo info;
+    info.storage_classes.set_storage_class("STANDARD", nullptr, &zstd);
+    for (int i = 10; i < 66; ++i) {
+      info.storage_classes.set_storage_class(
+          "ARCHIVE_LONG_RETENTION_TIER_" + std::to_string(i), nullptr, &zstd);
+    }
+    info.storage_classes.set_storage_class(last, nullptr, &zstd);
+    return info;
+  };
+  auto cct = g_ceph_context;
+  // ":zstd,STANDARD:zstd" is 19 bytes, each ",ARCHIVE_LONG_RETENTION_TIER_NN:zstd"
+  // 36 and ",GLACIER:zstd" 13, so the list is exactly at the limit
+  const auto at_limit = rgw_sync_compression_types(cct, placement("GLACIER"),
+                                                   "STANDARD", std::nullopt);
+  EXPECT_EQ(2048u, at_limit.size());
+  EXPECT_TRUE(rgw_sync_compression_type_matches(at_limit, "GLACIER", "zstd"));
+  // a byte over the limit is advertised as nothing, so every object is
+  // fetched decompressed
+  const auto over_limit = placement("GLACIER2");
+  EXPECT_EQ("", rgw_sync_compression_types(cct, over_limit, "STANDARD",
+                                           std::nullopt));
+  // with a storage class from sync policy there's only the one entry
+  EXPECT_EQ("*:zstd", rgw_sync_compression_types(cct, over_limit, "STANDARD", ""));
+}
+
+TEST(SyncCompressionTypes, Matches)
+{
+  const std::string_view types = ":zlib,COLD:zlib,STANDARD:zstd";
+  EXPECT_TRUE(rgw_sync_compression_type_matches(types, "", "zlib"));
+  EXPECT_TRUE(rgw_sync_compression_type_matches(types, "STANDARD", "zstd"));
+  EXPECT_TRUE(rgw_sync_compression_type_matches(types, "COLD", "zlib"));
+  // an object without a storage class uses the empty entry, an object with
+  // an explicit one uses that one's
+  EXPECT_FALSE(rgw_sync_compression_type_matches(types, "", "zstd"));
+  EXPECT_FALSE(rgw_sync_compression_type_matches(types, "STANDARD", "zlib"));
+  // the type of another storage class doesn't match
+  EXPECT_FALSE(rgw_sync_compression_type_matches(types, "COLD", "zstd"));
+  EXPECT_FALSE(rgw_sync_compression_type_matches(types, "MISSING", "zstd"));
+  EXPECT_TRUE(rgw_sync_compression_type_matches("*:zlib", "STANDARD", "zlib"));
+  EXPECT_FALSE(rgw_sync_compression_type_matches("*:zlib", "COLD", "zstd"));
+  EXPECT_FALSE(rgw_sync_compression_type_matches("", "STANDARD", "zstd"));
+  EXPECT_FALSE(rgw_sync_compression_type_matches("zstd,COLD", "COLD", "zstd"));
+}
