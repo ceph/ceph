@@ -530,31 +530,34 @@ void RGWGC::process_queue(int index, Clock::time_point deadline, bool expired_on
   with_workpool(cct, yield, [&] (ceph::async::spawn_throttle& workpool) {
       std::string marker;
       bool truncated = true;
-      while (truncated) {
+      bool stop = false;
+      while (!stop && truncated) {
         std::list<cls_rgw_gc_obj_info> entries;
         if (list_shard(index, marker, list_max, expired_only, entries, truncated,
                        yield) < 0 || entries.empty()) {
           break;
         }
         failed.clear();
-        bool stop = false;
         for (const auto& info : entries) {
-          // past the deadline or after a failed delete, stop without a trim
+          // stop admitting at the deadline or a failed delete
           if (Clock::now() >= deadline || first_failed(failed) < failed.size()) {
             stop = true;
             break;
           }
           admit_entry(workpool, failed, pool_ctxs, info);
         }
-        // trim the batch only once all of it finished
         workpool.wait();
-        if (stop || first_failed(failed) < failed.size()) {
-          break;
+        // trim the finished prefix; stop after a failed delete or removal
+        const size_t count = first_failed(failed);
+        if (count > 0) {
+          librados::ObjectWriteOperation op;
+          l.assert_locked_exclusive(&op);
+          cls_rgw_gc_queue_remove_entries(op, count);
+          if (trim_shard(index, std::move(op), count, yield) < 0) {
+            break;
+          }
         }
-        librados::ObjectWriteOperation op;
-        l.assert_locked_exclusive(&op);
-        cls_rgw_gc_queue_remove_entries(op, failed.size());
-        if (trim_shard(index, std::move(op), failed.size(), yield) < 0) {
+        if (count < failed.size()) {
           break;
         }
       }
