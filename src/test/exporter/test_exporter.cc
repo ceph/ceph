@@ -10,6 +10,9 @@
 #include "global/global_init.h"
 #include "exporter/util.h"
 #include "exporter/DaemonMetricCollector.h"
+#include "exporter/web_server.h"
+#include <boost/asio/ssl.hpp>
+#include <openssl/ssl.h>
 #include <filesystem>
 
 #include <regex>
@@ -1593,4 +1596,77 @@ TEST(Exporter, HealthMetrics) {
 
     // Test an admin socket answering: metric value should be "1"
     verifyMetricValue("1", true);
+}
+
+TEST(Exporter, TLSEmptyOptionsDefaultToTLS13) {
+    // Empty or separator-only options must restrict the server to TLS 1.3
+    for (const std::string options : {"", ":", "::"}) {
+        boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+        configure_ssl_context(ssl_ctx, options, "", "", "");
+        ASSERT_EQ(SSL_CTX_get_min_proto_version(ssl_ctx.native_handle()), TLS1_3_VERSION);
+    }
+}
+
+TEST(Exporter, TLSOptionsApplied) {
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+    configure_ssl_context(ssl_ctx, "no_sslv2:no_sslv3:no_tlsv1:no_tlsv1_1", "", "", "");
+
+    auto ssl_options = SSL_CTX_get_options(ssl_ctx.native_handle());
+    ASSERT_TRUE(ssl_options & SSL_OP_NO_TLSv1);
+    ASSERT_TRUE(ssl_options & SSL_OP_NO_TLSv1_1);
+    ASSERT_FALSE(ssl_options & SSL_OP_NO_TLSv1_2);
+
+    // Explicit protocol options lower the minimum to the TLS 1.2 floor
+    ASSERT_EQ(SSL_CTX_get_min_proto_version(ssl_ctx.native_handle()), TLS1_2_VERSION);
+}
+
+TEST(Exporter, TLSNonProtocolOptionsKeepTLS13) {
+    // Options that do not select a protocol version must not relax TLS 1.3
+    for (const std::string options : {"no_compression", "single_dh_use:default_workarounds"}) {
+        boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+        configure_ssl_context(ssl_ctx, options, "", "", "");
+        ASSERT_EQ(SSL_CTX_get_min_proto_version(ssl_ctx.native_handle()), TLS1_3_VERSION);
+    }
+}
+
+TEST(Exporter, TLSFloorIsTLS12) {
+    // Old protocols cannot be enabled, whatever protocol options are given
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+    configure_ssl_context(ssl_ctx, "no_sslv3", "", "", "");
+    ASSERT_EQ(SSL_CTX_get_min_proto_version(ssl_ctx.native_handle()), TLS1_2_VERSION);
+}
+
+TEST(Exporter, TLSUnknownOptionFails) {
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+    ASSERT_THROW(configure_ssl_context(ssl_ctx, "no_tlsv1:bogus", "", "", ""), std::runtime_error);
+}
+
+TEST(Exporter, TLSCiphers) {
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+
+    // Valid TLS 1.2 cipher list
+    ASSERT_NO_THROW(configure_ssl_context(ssl_ctx, "", "ECDHE-RSA-AES256-GCM-SHA384", "", ""));
+
+    // Cipher list from which no cipher can be selected
+    ASSERT_THROW(configure_ssl_context(ssl_ctx, "", "NOT-A-CIPHER", "", ""), std::runtime_error);
+}
+
+TEST(Exporter, TLSCiphersuites) {
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+
+    // Valid TLS 1.3 ciphersuites
+    ASSERT_NO_THROW(configure_ssl_context(ssl_ctx, "", "", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", ""));
+
+    // Unknown ciphersuite
+    ASSERT_THROW(configure_ssl_context(ssl_ctx, "", "", "TLS_NOT_A_CIPHERSUITE", ""), std::runtime_error);
+}
+
+TEST(Exporter, TLSGroups) {
+    boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_server);
+
+    // Valid key exchange groups
+    ASSERT_NO_THROW(configure_ssl_context(ssl_ctx, "", "", "", "P-256:P-384:P-521"));
+
+    // Unknown group
+    ASSERT_THROW(configure_ssl_context(ssl_ctx, "", "", "", "not-a-group"), std::runtime_error);
 }
