@@ -285,9 +285,9 @@ Ceph cluster can reach.
 Running the Bootstrap Command
 -----------------------------
 
-For a cluster on one host, in an isolated network, or with your own SSH keys,
-use the bootstrap command in `Different Deployment Scenarios`_ instead of the
-one in this step.
+For a cluster on one host, on an IPv6 network, in an isolated network, or with
+your own SSH keys, use the bootstrap command in `Different Deployment
+Scenarios`_ instead of the one in this step.
 
 #. On the bootstrap host, run the ``cephadm bootstrap`` command, replacing
    ``<mon-ip>`` with the IP address of the host:
@@ -761,7 +761,8 @@ The default bootstrap process works for most users. These options of
      - What it does
    * - ``--mon-ip <mon-ip>``
      - The IP address of the bootstrap host, for the first Monitor. See `What
-       to Know Before You Bootstrap`_.
+       to Know Before You Bootstrap`_. For an IPv6 address, see `Deployment
+       on an IPv6 Network`_.
    * - ``--config <config-file>``, ``-c``
      - Passes initial Ceph configuration options to the new cluster, from a
        standard ini-style configuration file. See the example below the
@@ -914,6 +915,44 @@ unless the file given with ``--config`` sets them:
 
 For more information on these options, see :ref:`one-node-cluster` and
 :confval:`mgr_standby_modules` in :ref:`mgr-administrator-guide`.
+
+.. _cephadm-bootstrap-ipv6:
+
+Deployment on an IPv6 Network
+-----------------------------
+
+To bootstrap a cluster on IPv6, pass an IPv6 address to ``--mon-ip``. If you
+also specify a port, enclose the address in square brackets, so that the port
+can be distinguished from the last group of the address:
+
+.. prompt:: bash #
+
+   cephadm bootstrap --mon-ip 2001:db8::11
+   cephadm bootstrap --mon-ip '[2001:db8::11]:3300'
+
+The same applies to ``--mon-addrv``, and ``--mon-net`` accepts an IPv6 subnet
+in CIDR notation:
+
+.. prompt:: bash #
+
+   cephadm bootstrap --mon-addrv '[v2:[2001:db8::11]:3300,v1:[2001:db8::11]:6789]'
+   cephadm bootstrap --mon-net 2001:db8::/64
+
+Quote the bracketed forms so that the shell does not interpret the brackets.
+The output is the same as in `Running the Bootstrap Command`_, with two more
+lines, ``Enabling IPv6 (ms_bind_ipv6) binding`` and ``Disabling IPv4
+(ms_bind_ipv4) binding``.
+
+When the Monitor address is IPv6, bootstrap sets ``ms_bind_ipv6`` to ``true``
+and ``ms_bind_ipv4`` to ``false`` in the cluster configuration, as it does for
+an IPv6 ``--cluster-network``, because Ceph does not support dual-stack
+operation. The ``public_network`` is inferred from the host's IPv6 routes
+unless ``--skip-mon-network`` is given or a ``public_network`` is set in the
+file passed with ``--config``.
+
+In `Adding Hosts`_, pass the IPv6 address of each host explicitly (``ceph orch
+host add <hostname> <ipv6-address>``); on a host that has both an IPv4 and an
+IPv6 address, name resolution otherwise prefers the IPv4 address.
 
 .. _cephadm-airgap:
 
