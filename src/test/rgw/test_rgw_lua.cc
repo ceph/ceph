@@ -899,7 +899,7 @@ TEST(TestRGWLuaBackground, Start)
 constexpr auto wait_time = std::chrono::milliseconds(100);
 
 template<typename T>
-const T& get_table_value(const TestBackground& b, const std::string& index) {
+T get_table_value(const TestBackground& b, const std::string& index) {
   try {
     return std::get<T>(b.get_table_value(index));
   } catch (std::bad_variant_access const& ex) {
@@ -1285,16 +1285,16 @@ TEST(TestRGWLuaBackground, TableIterateWrite)
     RGW["c"] = 3
     RGW["d"] = 4
     RGW["e"] = 5
-    counter = 0 
+    local counter = 0
     for k, v in pairs(RGW) do
       counter = counter + 1
       if tostring(k) == "c" then
         RGW["c"] = nil
-        print("'c' is deleted and iterator moves")
-        assert(tostring(k) ~= "c")
+        print("'c' is deleted")
+        assert(RGW["c"] == nil)
       end
     end
-    assert(counter == 4)
+    assert(counter == 5)
   )";
 
   pe.lua.background = &lua_background;
