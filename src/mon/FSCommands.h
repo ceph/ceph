@@ -52,6 +52,10 @@ protected:
    * the passed ostream with an explanation.
    *
    * @param metadata whether the pool will be for metadata (stricter checks)
+   * @param confirm_ec the user has confirmed (with
+   *        --yes-i-really-really-mean-it) the use of an erasure-coded
+   *        metadata pool and/or default data pool; does not skip any
+   *        other check
    */
   int _check_pool(
       OSDMap &osd_map,
@@ -59,7 +63,8 @@ protected:
       int type,
       bool force,
       std::ostream *ss,
-      bool allow_overlay = false) const;
+      bool allow_overlay = false,
+      bool confirm_ec = false) const;
 
   virtual std::string const &get_prefix() const {return prefix;}
 

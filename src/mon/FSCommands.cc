@@ -276,16 +276,35 @@ class FsNewHandler : public FileSystemCommandHandler
     pg_pool_t const *metadata_pool = mon->osdmon()->osdmap.get_pg_pool(metadata);
     ceph_assert(metadata_pool != NULL);  // Checked it existed above
 
-    int r = _check_pool(mon->osdmon()->osdmap, data, POOL_DATA_DEFAULT, force, &ss, allow_overlay);
-    if (r < 0) {
-      return r;
-    }
+    // EC metadata and default data pools are confirmed with
+    // --yes-i-really-really-mean-it instead of --force. Unlike --force, this
+    // keeps the empty-pool check above and the application/in-use checks in
+    // _check_pool() active for both pools. --force is still accepted for an
+    // EC default data pool for backwards compatibility.
+    bool confirm_ec = false;
+    cmd_getval(cmdmap, "yes_i_really_really_mean_it", confirm_ec);
 
-    r = _check_pool(mon->osdmon()->osdmap, metadata, POOL_METADATA, force, &ss, allow_overlay);
+    int r = _check_pool(mon->osdmon()->osdmap, data, POOL_DATA_DEFAULT, force,
+                        &ss, allow_overlay, confirm_ec);
     if (r < 0) {
       return r;
     }
     
+    if (metadata_pool->is_erasure() && !data_pool->is_erasure()) {
+      ss << "metadata pool '" << metadata_name << "' is an erasure-coded pool"
+         << " but default data pool '" << data_name << "' is not."
+         << " An erasure-coded metadata pool requires an erasure-coded"
+         << " default data pool; use a replicated metadata pool, or"
+         << " use erasure-coded pools for both.";
+      return -EINVAL;
+    }
+
+    r = _check_pool(mon->osdmon()->osdmap, metadata, POOL_METADATA, force, &ss,
+                    allow_overlay, confirm_ec);
+    if (r < 0) {
+      return r;
+    }
+
     if (!mon->osdmon()->is_writeable()) {
       // not allowed to write yet, so retry when we can
       mon->osdmon()->wait_for_writeable(op, new PaxosService::C_RetryMessage(mon->mdsmon(), op));
@@ -1103,6 +1122,23 @@ class AddDataPoolHandler : public FileSystemCommandHandler
     if (fsp->get_mds_map().is_data_pool(poolid)) {
       ss << "data pool " << poolid << " is already on fs " << fs_name;
       return 0;
+    }
+
+    // An EC metadata pool is only allowed together with EC data pools.
+    // This must be checked before anything is changed.
+    const OSDMap& osdmap = mon->osdmon()->osdmap;
+    const int64_t metadata_poolid = fsp->get_mds_map().get_metadata_pool();
+    const pg_pool_t *metadata_pool = osdmap.get_pg_pool(metadata_poolid);
+    const pg_pool_t *new_pool = osdmap.get_pg_pool(poolid);
+    if (metadata_pool && new_pool &&
+        metadata_pool->is_erasure() && !new_pool->is_erasure()) {
+      ss << "pool '" << osdmap.get_pool_name(poolid) << "' is not an"
+         << " erasure-coded pool, so it cannot be added to filesystem '"
+         << fs_name << "', whose metadata pool '"
+         << osdmap.get_pool_name(metadata_poolid) << "' is erasure-coded."
+         << " An erasure-coded metadata pool requires erasure-coded"
+         << " data pools.";
+      return -EINVAL;
     }
 
     if (!mon->osdmon()->is_writeable()) {
@@ -1924,7 +1960,8 @@ int FileSystemCommandHandler::_check_pool(
     int type,
     bool force,
     ostream *ss,
-    bool allow_overlay) const
+    bool allow_overlay,
+    bool confirm_ec) const
 {
   ceph_assert(ss != NULL);
 
@@ -1966,17 +2003,27 @@ int FileSystemCommandHandler::_check_pool(
   }
 
   if (pool->is_erasure()) {
-    if (type == POOL_METADATA) {
+    if (type == POOL_METADATA && !pool->supports_omap()) {
       *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
-         << " is an erasure-coded pool.  Use of erasure-coded pools"
-         << " for CephFS metadata is not permitted";
+         << " is an erasure-coded pool that doesn't support omap."
+         << " Erasure-coded pools require EC optimizations to be enabled to support omap,"
+         << " which is necessary for use as a CephFS metadata pool."
+         << " Enable EC optimizations on this pool to make it available as a metadata pool.";
       return -EINVAL;
-    } else if (type == POOL_DATA_DEFAULT && !force) {
+    } else if (type == POOL_METADATA && !confirm_ec) {
+      *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
+             " is an erasure-coded pool."
+             " Use of an EC pool as a CephFS metadata pool is a tech preview"
+             " feature; pass --yes-i-really-really-mean-it to confirm.";
+      return -EINVAL;
+    } else if (type == POOL_DATA_DEFAULT && !force && !confirm_ec) {
       *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
              " is an erasure-coded pool."
              " Use of an EC pool for the default data pool is discouraged;"
              " see the online CephFS documentation for more information."
-             " Use --force to override.";
+             " Use --yes-i-really-really-mean-it (or --force) to override;"
+             " note that --force also turns off the empty-pool and in-use"
+             " checks.";
       return -EINVAL;
     } else if (!pool->allows_ecoverwrites()) {
       // non-overwriteable EC pools are only acceptable with a cache tier overlay
