@@ -1,0 +1,11 @@
+# replicated metadata + replicated default data pool, plus an erasure-coded
+# extra data pool that is set on the root directory layout
+overrides:
+  ceph:
+    cephfs:
+      pool_types:
+        extra_data_pool:
+          - type=erasure
+          - k=2
+          - m=2
+          - crush-failure-domain=osd

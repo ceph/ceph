@@ -1,8 +1,14 @@
+# A file layout cannot be set on a file system that uses fscrypt
+# (https://tracker.ceph.com/issues/73461), so opt out of the EC extra data
+# pool (pool-types/ec-layout.yaml), which is selected with a root layout.
+# EC default data and metadata pools (ec-data, ec-all) need no layout and
+# are still used.
 overrides:
   ceph:
     cephfs:
-      ec_profile:
-        - disabled
+      pool_types:
+        extra_data_pool:
+          - type=none
     conf:
       client:
         client_fscrypt_dummy_encryption: true

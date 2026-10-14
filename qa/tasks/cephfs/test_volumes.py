@@ -1020,6 +1020,189 @@ class TestVolumeCreate(TestVolumesHelper):
         self.assertIn(data_pool, o)
         self.assertNotIn(non_existent_meta_pool, o)
 
+    def _create_ec_pool(self, pool_name):
+        '''
+        Create an EC pool with overwrites and EC optimizations enabled, which
+        can be used as a CephFS metadata pool or default data pool.
+        '''
+        profile = f'{pool_name}-profile'
+        self.run_ceph_cmd(f'osd erasure-code-profile set {profile} k=2 m=2 '
+                          'crush-failure-domain=osd')
+        self.run_ceph_cmd(f'osd pool create {pool_name} erasure {profile}')
+        self.run_ceph_cmd(f'osd pool set {pool_name} allow_ec_overwrites true')
+        self.run_ceph_cmd(f'osd pool set {pool_name} allow_ec_optimizations true')
+
+    def _assert_volume_pools(self, v, meta, data):
+        # "fs ls" may not list a new volume straight away (see
+        # test_with_both_pool_names), so retry for a short while.
+        with safe_while(tries=3, sleep=1,
+                        action=f'find volume {v} in "fs ls"') as proceed:
+            while proceed():
+                o = json.loads(self.get_ceph_cmd_stdout('fs ls --format json-pretty'))
+                for d in o:
+                    if d['name'] == v:
+                        self.assertEqual(meta, d['metadata_pool'])
+                        self.assertIn(data, d['data_pools'])
+                        return
+
+    def _assert_no_volume(self, v):
+        o = json.loads(self.get_ceph_cmd_stdout('fs ls --format json-pretty'))
+        for d in o:
+            if d['name'] == v:
+                raise RuntimeError(f'volume "{v}" was found in "fs ls" output')
+
+    def test_with_ec_pools_without_confirmation(self):
+        '''
+        Test that "ceph fs volume create" fails with an EC metadata pool and
+        EC data pool when neither --force nor --yes-i-really-really-mean-it is
+        passed.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self._create_ec_pool(data)
+
+        self.negtest_ceph_cmd(
+            f'fs volume create {v} --meta-pool {meta} --data-pool {data}',
+            retval=errno.EINVAL,
+            errmsgs='use of an ec pool for the default data pool is discouraged')
+        self._assert_no_volume(v)
+
+    def test_with_ec_data_pool_rep_meta_pool(self):
+        '''
+        Test that "ceph fs volume create" with a replicated metadata pool and
+        an EC data pool requires --yes-i-really-really-mean-it, rejects
+        --force, and succeeds with --yes-i-really-really-mean-it.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self.run_ceph_cmd(f'osd pool create {meta}')
+        self._create_ec_pool(data)
+
+        self.negtest_ceph_cmd(
+            f'fs volume create {v} --meta-pool {meta} --data-pool {data}',
+            retval=errno.EINVAL,
+            errmsgs='use of an ec pool for the default data pool is discouraged')
+        self._assert_no_volume(v)
+        self.negtest_ceph_cmd(
+            f'fs volume create {v} --meta-pool {meta} '
+            f'--data-pool {data} --force',
+            retval=errno.EINVAL)
+        self._assert_no_volume(v)
+        self.run_ceph_cmd(f'fs volume create {v} --meta-pool {meta} '
+                          f'--data-pool {data} '
+                          '--yes-i-really-really-mean-it')
+        self._assert_volume_pools(v, meta, data)
+
+    def test_with_ec_meta_pool_rep_data_pool(self):
+        '''
+        Test that "ceph fs volume create" fails with an EC metadata pool and a
+        replicated data pool, whatever flags are passed, and that the pools
+        are left as they were.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self.run_ceph_cmd(f'osd pool create {data}')
+
+        for flags in ('', '--yes-i-really-really-mean-it'):
+            self.negtest_ceph_cmd(
+                f'fs volume create {v} --meta-pool {meta} '
+                f'--data-pool {data} {flags}',
+                retval=errno.EINVAL,
+                errmsgs='requires an erasure-coded default data pool')
+            self._assert_no_volume(v)
+        pools = self.get_ceph_cmd_stdout('osd pool ls').split()
+        self.assertIn(meta, pools)
+        self.assertIn(data, pools)
+
+    def test_with_ec_pools_confirmed(self):
+        '''
+        Test that "ceph fs volume create" accepts an EC metadata pool and EC
+        data pool with --yes-i-really-really-mean-it.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self._create_ec_pool(data)
+
+        self.run_ceph_cmd(f'fs volume create {v} --meta-pool {meta} '
+                          f'--data-pool {data} '
+                          '--yes-i-really-really-mean-it')
+        self._assert_volume_pools(v, meta, data)
+
+    def test_with_ec_pool_other_app_meta_pool(self):
+        '''
+        Test that "ceph fs volume create" with --yes-i-really-really-mean-it
+        still rejects an EC metadata pool tagged with another application.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self._create_ec_pool(data)
+        self.run_ceph_cmd(f'osd pool application enable {meta} rbd')
+
+        self.negtest_ceph_cmd(
+            f'fs volume create {v} --meta-pool {meta} --data-pool {data} '
+            '--yes-i-really-really-mean-it',
+            retval=errno.EINVAL,
+            errmsgs='non-cephfs application')
+        self._assert_no_volume(v)
+        self.assertIn('rbd', json.loads(self.get_ceph_cmd_stdout(
+            f'osd pool application get {meta}')))
+
+    def test_with_ec_pool_force_rejected(self):
+        '''
+        Test that "ceph fs volume create" rejects --force (the option does not
+        exist) and leaves existing pools untouched.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self._create_ec_pool(data)
+        self.run_ceph_cmd(f'osd pool application enable {meta} rbd')
+
+        for flags in ('--force', '--force --yes-i-really-really-mean-it'):
+            self.negtest_ceph_cmd(
+                f'fs volume create {v} --meta-pool {meta} '
+                f'--data-pool {data} {flags}',
+                retval=errno.EINVAL)
+            self._assert_no_volume(v)
+        pools = self.get_ceph_cmd_stdout('osd pool ls').split()
+        self.assertIn(meta, pools)
+        self.assertIn(data, pools)
+        self.assertIn('rbd', json.loads(self.get_ceph_cmd_stdout(
+            f'osd pool application get {meta}')))
+
+    def test_with_nonempty_ec_meta_pool_confirmed(self):
+        '''
+        Test that "ceph fs volume create" with --yes-i-really-really-mean-it
+        still rejects a non-empty EC metadata pool.
+        '''
+        v = self._gen_vol_name()
+        meta = f'cephfs.{v}.meta'
+        data = f'cephfs.{v}.data'
+        self._create_ec_pool(meta)
+        self._create_ec_pool(data)
+        self.mon_manager.controller.run(args='echo somedata > file1')
+        self.mon_manager.do_rados(['put', 'obj1', 'file1', '--pool', meta])
+        log.info('sleeping for 10 secs for stats to be generated so that "fs '
+                 'new" can detect that the metadata pool is not empty.')
+        time.sleep(10)
+
+        self.negtest_ceph_cmd(
+            f'fs volume create {v} --meta-pool {meta} --data-pool {data} '
+            '--yes-i-really-really-mean-it',
+            retval=errno.EINVAL,
+            errmsgs='already contains some objects')
+        self._assert_no_volume(v)
+
 class TestRenameCmd(TestVolumesHelper):
 
     def test_volume_rename(self):
