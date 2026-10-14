@@ -1781,8 +1781,13 @@ static bool format_bucket_limit_entry(const DoutPrefixProvider *dpp,
 
   bool warn;
   stringstream ss;
-  const uint64_t fill_pct = safe_max_objs_per_shard
-    ? objs_per_shard * 100 / safe_max_objs_per_shard
+  size_t bucket_safe_max_objs_per_shard = safe_max_objs_per_shard;
+  if (bucket.get_info().versioned() && bucket_safe_max_objs_per_shard > 0) {
+    bucket_safe_max_objs_per_shard =
+      std::max<size_t>(1, bucket_safe_max_objs_per_shard / 3);
+  }
+  const uint64_t fill_pct = bucket_safe_max_objs_per_shard
+    ? objs_per_shard * 100 / bucket_safe_max_objs_per_shard
     : 0;
   if (fill_pct > 100) {
     ss << "OVER " << fill_pct << "%";
