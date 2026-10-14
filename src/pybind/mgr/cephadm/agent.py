@@ -1187,10 +1187,11 @@ class AgentMessageThread(threading.Thread):
             return
         for attempt in (1, 2):
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as agent_socket:
-                    agent_socket.settimeout(AGENT_MESSAGE_TIMEOUT)
+                # create_connection() picks the address family from the
+                # target address; the timeout also stays set on the socket
+                with socket.create_connection((self.addr, self.port),
+                                              timeout=AGENT_MESSAGE_TIMEOUT) as agent_socket:
                     with ssl_ctx.wrap_socket(agent_socket, server_hostname=self.addr) as secure_agent_socket:
-                        secure_agent_socket.connect((self.addr, self.port))
                         msg = (bytes_len + self.data)
                         secure_agent_socket.sendall(msg.encode('utf-8'))
                         self.agent_response = secure_agent_socket.recv(1024).decode()
