@@ -993,7 +993,7 @@ class LocalFilesystem(LocalMDSCluster, tasks.cephfs.filesystem.FilesystemBase):
         self.data_pool_name = None
         self.data_pools = None
         self.fs_config = fs_config
-        self.ec_profile = fs_config.get('ec_profile')
+        self._init_pool_types(fs_config)
 
         self.mon_manager = LocalCephManager(ctx=self._ctx, cluster_name=cluster_name)
 

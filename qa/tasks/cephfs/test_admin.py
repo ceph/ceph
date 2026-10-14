@@ -19,6 +19,18 @@ from tasks.cephfs.caps_helper import (CapTester, gen_mon_cap_str,
 log = logging.getLogger(__name__)
 MDS_RESTART_GRACE = 60
 
+# Error messages from FileSystemCommandHandler::_check_pool() for EC pools.
+EC_DEFAULT_DATA_ERR = "Use of an EC pool for the default data pool is discouraged"
+EC_METADATA_CONFIRM_ERR = ("Use of an EC pool as a CephFS metadata pool is a "
+                           "tech preview feature; pass "
+                           "--yes-i-really-really-mean-it to confirm")
+EC_METADATA_REP_DATA_ERR = ("An erasure-coded metadata pool requires an "
+                            "erasure-coded default data pool")
+EC_METADATA_REP_ADD_DATA_ERR = ("is not an erasure-coded pool, so it cannot be "
+                                "added to filesystem")
+EC_METADATA_NO_OMAP_ERR = "is an erasure-coded pool that doesn't support omap"
+EC_NO_OVERWRITES_ERR = "is an erasure-coded pool, with no overwrite support"
+
 class TestLabeledPerfCounters(CephFSTestCase):
     CLIENTS_REQUIRED = 2
     MDSS_REQUIRED = 1
@@ -156,14 +168,37 @@ class TestAdminCommands(CephFSTestCase):
             'osd', 'pool', 'application', 'get', pool, app, key)
         self.assertEqual(str(output.strip()), value)
 
-    def setup_ec_pools(self, n, metadata=True, overwrites=True):
-        if metadata:
-            self.run_ceph_cmd('osd', 'pool', 'create', n+"-meta", "8")
-        cmd = ['osd', 'erasure-code-profile', 'set', n+"-profile", "m=2", "k=2", "crush-failure-domain=osd"]
-        self.run_ceph_cmd(cmd)
-        self.run_ceph_cmd('osd', 'pool', 'create', n+"-data", "8", "erasure", n+"-profile")
-        if overwrites:
-            self.run_ceph_cmd('osd', 'pool', 'set', n+"-data", 'allow_ec_overwrites', 'true')
+    def setup_pools(self, n, meta_type='rep', data_type='rep',
+                    meta_overwrites=False, data_overwrites=False,
+                    meta_fast=False, data_fast=False):
+        """
+        Sets up metadata and data pools with specific configurations.
+        Types can be 'rep' (Replicated),'ec' (Erasure Coded) or 'none' (Skip Creation).
+        `fast` refers to Fast EC (EC optimizations enabled).
+        """
+        if meta_type == 'ec' or data_type == 'ec':
+            cmd = ['osd', 'erasure-code-profile', 'set', n+"-profile", "m=2", "k=2", "crush-failure-domain=osd"]
+            try:
+                self.run_ceph_cmd(cmd)
+            except CommandFailedError:
+                pass # Profile might already exist
+
+        pools = [
+            (meta_type, n+"-meta", meta_overwrites, meta_fast),
+            (data_type, n+"-data", data_overwrites, data_fast)
+        ]
+
+        for p_type, p_name, p_ow, p_fast in pools:
+            if p_type == 'none':
+                continue
+            if p_type == 'ec':
+                self.run_ceph_cmd('osd', 'pool', 'create', p_name, "8", "erasure", n+"-profile")
+                if p_ow:
+                    self.run_ceph_cmd('osd', 'pool', 'set', p_name, 'allow_ec_overwrites', 'true')
+                if p_fast:
+                    self.run_ceph_cmd('osd', 'pool', 'set', p_name, 'allow_ec_optimizations', 'true')
+            else:
+                self.run_ceph_cmd('osd', 'pool', 'create', p_name, "8")
 
     def gen_health_warn_mds_cache_oversized(self, mds_id=None, fs=None, path='.'):
         health_warn = 'MDS_CACHE_OVERSIZED'
@@ -429,8 +464,67 @@ class TestAddDataPool(TestAdminCommands):
         """
 
         n = "test_add_data_pool_ec"
-        self.setup_ec_pools(n, metadata=False)
+        self.setup_pools(n, meta_type='none', data_type='ec', data_overwrites=True)
         self.fs.add_data_pool(n+"-data", create=False)
+
+    def _new_ec_meta_ec_data_fs(self, n):
+        """
+        Replace the file systems with one that has an EC metadata pool and an
+        EC default data pool.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=True,
+                         data_overwrites=True, meta_fast=True, data_fast=True)
+        self.run_ceph_cmd('fs', 'new', n, n+"-meta", n+"-data", "--force",
+                          "--yes-i-really-really-mean-it")
+
+    def _get_fs_data_pools(self, fs_name):
+        fs = json.loads(self.get_ceph_cmd_stdout(
+            'fs', 'get', fs_name, '--format=json'))
+        return fs['mdsmap']['data_pools']
+
+    def test_add_data_pool_ec_meta_ec_data(self):
+        """
+        That an EC data pool can be added to a file system with an EC metadata
+        pool.
+        """
+        n = "test_add_data_pool_ec_meta_ec_data"
+        self._new_ec_meta_ec_data_fs(n)
+        self.setup_pools(n+"-extra", meta_type='none', data_type='ec',
+                         data_overwrites=True, data_fast=True)
+        self.run_ceph_cmd('fs', 'add_data_pool', n, n+"-extra-data")
+        self.check_pool_application_metadata_key_value(
+            n+"-extra-data", 'cephfs', 'data', n)
+
+    def test_add_data_pool_ec_meta_rep_data(self):
+        """
+        That adding a replicated data pool to a file system with an EC
+        metadata pool fails, and that the failure leaves the cluster unchanged.
+        """
+        n = "test_add_data_pool_ec_meta_rep_data"
+        self._new_ec_meta_ec_data_fs(n)
+        self.setup_pools(n+"-extra", meta_type='none', data_type='rep')
+        pool = n+"-extra-data"
+        data_pools_before = self._get_fs_data_pools(n)
+        self.negtest_ceph_cmd(
+            args=['fs', 'add_data_pool', n, pool],
+            retval=errno.EINVAL, errmsgs=EC_METADATA_REP_ADD_DATA_ERR)
+        # the pool was not added to the file system or marked as in use
+        self.assertEqual(self._get_fs_data_pools(n), data_pools_before)
+        self.assertNotIn('cephfs', json.loads(self.get_ceph_cmd_stdout(
+            'osd', 'pool', 'application', 'get', pool)))
+
+    def test_add_data_pool_ec_no_overwrites(self):
+        """
+        That adding a new EC data pool without overwrites enabled fails.
+        """
+
+        n = "test_add_data_pool_ec_no_overwrite"
+        self.setup_pools(n, meta_type='none', data_type='ec', data_overwrites=False)
+        self.negtest_ceph_cmd(
+            args=['fs', 'add_data_pool', self.fs.name, n+"-data"],
+            retval=errno.EINVAL, errmsgs=EC_NO_OVERWRITES_ERR)
 
     def test_add_already_in_use_data_pool(self):
         """
@@ -528,7 +622,7 @@ class TestFsNew(TestAdminCommands):
         self.mount_a.umount_wait(require_clean=True)
         self.mds_cluster.delete_all_filesystems()
         n = "test_new_default_ec"
-        self.setup_ec_pools(n)
+        self.setup_pools(n, data_type='ec', data_overwrites=True)
         try:
             self.run_ceph_cmd('fs', 'new', n, n+"-meta", n+"-data")
         except CommandFailedError as e:
@@ -547,7 +641,7 @@ class TestFsNew(TestAdminCommands):
         self.mount_a.umount_wait(require_clean=True)
         self.mds_cluster.delete_all_filesystems()
         n = "test_new_default_ec_force"
-        self.setup_ec_pools(n)
+        self.setup_pools(n, data_type='ec', data_overwrites=True)
         self.run_ceph_cmd('fs', 'new', n, n+"-meta", n+"-data", "--force")
 
     def test_new_default_ec_no_overwrite(self):
@@ -558,7 +652,7 @@ class TestFsNew(TestAdminCommands):
         self.mount_a.umount_wait(require_clean=True)
         self.mds_cluster.delete_all_filesystems()
         n = "test_new_default_ec_no_overwrite"
-        self.setup_ec_pools(n, overwrites=False)
+        self.setup_pools(n, data_type='ec', data_overwrites=False)
         try:
             self.run_ceph_cmd('fs', 'new', n, n+"-meta", n+"-data")
         except CommandFailedError as e:
@@ -578,6 +672,113 @@ class TestFsNew(TestAdminCommands):
                 raise
         else:
             raise RuntimeError("expected failure")
+
+    def _wait_for_pool_objects(self, pool_name, timeout=60):
+        """
+        Wait until the pool stats used by "fs new" report objects in the pool.
+        """
+        with safe_while(sleep=2, tries=timeout // 2,
+                        action=f'wait for objects in pool {pool_name}') as proceed:
+            while proceed():
+                df = json.loads(self.get_ceph_cmd_stdout('df', '--format=json'))
+                for pool in df['pools']:
+                    if pool['name'] == pool_name and pool['stats']['objects'] > 0:
+                        return
+
+    def test_new_ec_meta_ec_data(self):
+        """
+        That a new file system fails with an EC metadata pool and EC data pool
+        without --force: the default data pool is checked first.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_ec_data"
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=True,
+                         data_overwrites=True, meta_fast=True, data_fast=True)
+        self.negtest_ceph_cmd(
+            args=['fs', 'new', n, n+"-meta", n+"-data"],
+            retval=errno.EINVAL, errmsgs=EC_DEFAULT_DATA_ERR)
+
+    def test_new_ec_meta_ec_data_force(self):
+        """
+        That a new file system fails with an EC metadata pool and EC data pool
+        with only --force: the EC metadata pool needs
+        --yes-i-really-really-mean-it.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_ec_data_force"
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=True,
+                         data_overwrites=True, meta_fast=True, data_fast=True)
+        self.negtest_ceph_cmd(
+            args=['fs', 'new', n, n+"-meta", n+"-data", "--force"],
+            retval=errno.EINVAL, errmsgs=EC_METADATA_CONFIRM_ERR)
+
+    def test_new_ec_meta_ec_data_confirmed(self):
+        """
+        That a new file system succeeds with an EC metadata pool and EC data pool
+        with --force and --yes-i-really-really-mean-it.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_ec_data_confirmed"
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=True,
+                         data_overwrites=True, meta_fast=True, data_fast=True)
+        self.run_ceph_cmd('fs', 'new', n, n+"-meta", n+"-data", "--force",
+                          "--yes-i-really-really-mean-it")
+
+    def test_new_ec_meta_rep_data(self):
+        """
+        That a new file system fails with an EC metadata pool and a replicated
+        default data pool, whatever flags are given, and that the failure
+        leaves the cluster unchanged.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_rep_data"
+        self.setup_pools(n, meta_type='ec', data_type='rep', meta_overwrites=True,
+                         meta_fast=True)
+        for flags in ([], ['--force'], ['--yes-i-really-really-mean-it'],
+                      ['--force', '--yes-i-really-really-mean-it']):
+            self.negtest_ceph_cmd(
+                args=['fs', 'new', n, n+"-meta", n+"-data"] + flags,
+                retval=errno.EINVAL, errmsgs=EC_METADATA_REP_DATA_ERR)
+        # nothing was created, and the pools were not marked as in use
+        self.assertEqual(json.loads(self.get_ceph_cmd_stdout(
+            'fs', 'ls', '--format=json')), [])
+        for pool in (n+"-meta", n+"-data"):
+            self.assertNotIn('cephfs', json.loads(self.get_ceph_cmd_stdout(
+                'osd', 'pool', 'application', 'get', pool)))
+
+    def test_new_ec_meta_no_optimizations(self):
+        """
+        That a new file system fails with an EC metadata pool lacking
+        optimizations (and so omap support), even when confirmed.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_no_optimizations"
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=True,
+                         data_overwrites=True, meta_fast=False, data_fast=True)
+        self.negtest_ceph_cmd(
+            args=['fs', 'new', n, n+"-meta", n+"-data", "--force",
+                  "--yes-i-really-really-mean-it"],
+            retval=errno.EINVAL, errmsgs=EC_METADATA_NO_OMAP_ERR)
+
+    def test_new_ec_meta_no_overwrites(self):
+        """
+        That a new file system fails with an EC metadata pool that has
+        optimizations but not overwrites enabled, even when confirmed.
+        """
+        self.mount_a.umount_wait(require_clean=True)
+        self.mds_cluster.delete_all_filesystems()
+        n = "test_new_ec_meta_no_overwrites"
+        self.setup_pools(n, meta_type='ec', data_type='ec', meta_overwrites=False,
+                         data_overwrites=True, meta_fast=True, data_fast=True)
+        self.negtest_ceph_cmd(
+            args=['fs', 'new', n, n+"-meta", n+"-data", "--force",
+                  "--yes-i-really-really-mean-it"],
+            retval=errno.EINVAL, errmsgs=EC_NO_OVERWRITES_ERR)
 
     def test_fs_new_pool_application_metadata(self):
         """
