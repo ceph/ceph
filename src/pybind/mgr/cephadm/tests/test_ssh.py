@@ -736,7 +736,7 @@ class TestSSHConnectionUnmanagedHost:
             m.returncode = returncode
             yield m
 
-    @mock.patch("cephadm.utils.resolve_ip", lambda _: '10.0.0.1')
+    @mock.patch("cephadm.utils.resolve_ip", lambda *_, **__: '10.0.0.1')
     def test_failed_add_closes_connection(self, cephadm_module, connect):
         connect.returncode[0] = 1  # check-host fails
         with pytest.raises(OrchestratorError):
@@ -746,7 +746,7 @@ class TestSSHConnectionUnmanagedHost:
         assert connect.call_count == 1
         connect.conns[0].close.assert_called_once_with()
 
-    @mock.patch("cephadm.utils.resolve_ip", lambda _: '10.0.0.1')
+    @mock.patch("cephadm.utils.resolve_ip", lambda *_, **__: '10.0.0.1')
     def test_add_failing_after_check_closes_connection(self, cephadm_module, connect):
         # check-host passed, but adding the host failed before registering it
         with mock.patch.object(cephadm_module, 'check_mon_command',
@@ -757,7 +757,7 @@ class TestSSHConnectionUnmanagedHost:
         assert 'new1' not in cephadm_module.ssh.cons
         connect.conns[0].close.assert_called_once_with()
 
-    @mock.patch("cephadm.utils.resolve_ip", lambda _: '10.0.0.1')
+    @mock.patch("cephadm.utils.resolve_ip", lambda *_, **__: '10.0.0.1')
     def test_failure_after_registration_keeps_connection(self, cephadm_module, connect):
         # once in the inventory, the host is managed: keep its connection
         cephadm_module.sudo_hardening = True
@@ -770,7 +770,7 @@ class TestSSHConnectionUnmanagedHost:
         assert cephadm_module.ssh.cons['new1'] is connect.conns[0]
         connect.conns[0].close.assert_not_called()
 
-    @mock.patch("cephadm.utils.resolve_ip", lambda _: '10.0.0.1')
+    @mock.patch("cephadm.utils.resolve_ip", lambda *_, **__: '10.0.0.1')
     def test_added_host_keeps_connection(self, cephadm_module, connect):
         cephadm_module._add_host(HostSpec('new1', '10.0.0.1'))
         assert 'new1' in cephadm_module.inventory
