@@ -26,6 +26,8 @@
 #include "include/uuid_fmt.h"
 
 #include "messages/MCommand.h"
+#include "messages/MMonGetPurgedSnaps.h"
+#include "messages/MMonGetPurgedSnapsReply.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDFull.h"
@@ -148,6 +150,7 @@ OSD::OSD(int id, uint32_t nonce,
       ).then([this] {
 	update_stats();
 	check_debug_levels();
+        maybe_get_purged_snaps();
         mgrc->update_daemon_health(get_health_metrics());
 	if (++trim_queue_length_countdown >= TRIM_QLENGTHS_UPDATE_PERIOD) {
 	  trim_queue_length_countdown = 0;
@@ -1058,6 +1061,7 @@ OSD::do_ms_dispatch(
     case CEPH_MSG_OSD_MAP:
     case MSG_COMMAND:
     case MSG_OSD_MARK_ME_DOWN:
+    case MSG_MON_GET_PURGED_SNAPS_REPLY:
       // FIXME: order is not guaranteed in this path
       return conn.get_foreign(
       ).then([this, m=std::move(m)](auto f_conn) {
@@ -1075,6 +1079,9 @@ OSD::do_ms_dispatch(
   switch (m->get_type()) {
   case CEPH_MSG_OSD_MAP:
     return handle_osd_map(boost::static_pointer_cast<MOSDMap>(m));
+  case MSG_MON_GET_PURGED_SNAPS_REPLY:
+    return handle_get_purged_snaps_reply(
+      boost::static_pointer_cast<MMonGetPurgedSnapsReply>(m));
   case CEPH_MSG_OSD_OP:
     return handle_osd_op(conn, boost::static_pointer_cast<MOSDOp>(m));
   case CEPH_MSG_PING:
@@ -1560,8 +1567,8 @@ seastar::future<> OSD::_handle_osd_map(Ref<MOSDMap> m)
     co_await record_purged_snaps(t, new_purged);
     superblock.purged_snaps_last = last;
   } else {
-    // some epochs are missing: their purged snaps are to be fetched
-    // from the monitor
+    // some epochs are missing: their purged snaps (and those of these
+    // maps) are fetched from the monitor - see maybe_get_purged_snaps()
     DEBUG("superblock purged_snaps_last is {}, not recording new purged_snaps",
           superblock.purged_snaps_last);
   }
@@ -1616,6 +1623,102 @@ seastar::future<> OSD::record_purged_snaps(
         added.size(), existing.size(), upd.rm_keys.size(),
         upd.set_rows.size());
   meta_coll.update_purged_snaps(t, upd);
+}
+
+void OSD::maybe_get_purged_snaps()
+{
+  // the request (or its reply) may be lost with the monitor session
+  static constexpr std::chrono::seconds retry_interval{30};
+  const epoch_t start = superblock.purged_snaps_last;
+  if (start >= superblock.current_epoch) {
+    // nothing is missing (the common case)
+    return;
+  }
+  if (purged_snaps_request && purged_snaps_request->start == start &&
+      seastar::lowres_clock::now() <
+        purged_snaps_request->sent + retry_interval) {
+    // waiting for the monitor's reply
+    return;
+  }
+  gate.dispatch_in_background("get_purged_snaps", *this, [this] {
+    return get_purged_snaps();
+  });
+}
+
+seastar::future<> OSD::get_purged_snaps()
+{
+  LOG_PREFIX(OSD::get_purged_snaps);
+  // The monitor returns the epochs (start, last]. Only ask for the epochs
+  // we have maps for. No purged snaps are recorded from the maps that
+  // arrive while epochs are missing (see _handle_osd_map()): those maps
+  // are covered by the request that follows this one.
+  const epoch_t start = superblock.purged_snaps_last;
+  if (start >= superblock.current_epoch) {
+    co_return;
+  }
+  const auto now = seastar::lowres_clock::now();
+  const bool resend =
+    purged_snaps_request && purged_snaps_request->start == start;
+  if (resend) {
+    // the same range: a reply to either request then covers it
+    purged_snaps_request->sent = now;
+  } else {
+    purged_snaps_request = purged_snaps_request_t{
+      start, superblock.current_epoch, now};
+  }
+  const epoch_t last = purged_snaps_request->last;
+  INFO("requesting the purged snaps of epochs ({}, {}]{}",
+       start, last, resend ? " (again)" : "");
+  co_await monc->send_message(
+    crimson::make_message<MMonGetPurgedSnaps>(start, last));
+}
+
+seastar::future<> OSD::handle_get_purged_snaps_reply(
+  Ref<MMonGetPurgedSnapsReply> m)
+{
+  LOG_PREFIX(OSD::handle_get_purged_snaps_reply);
+  bool all_recorded = false;
+  {
+    const auto lock = co_await seastar::get_unique_lock(handle_osd_map_lock);
+    INFO("epochs ({}, {}], purged_snaps_last {}",
+         m->start, m->last, superblock.purged_snaps_last);
+    if (pg_shard_manager.is_stopping() || !purged_snaps_request ||
+        m->start != purged_snaps_request->start ||
+        m->start != superblock.purged_snaps_last) {
+      DEBUG("stopping, or not matching the pending request: ignored");
+      co_return;
+    }
+    // The reply covers the epochs (start, last] - but its 'last' may be
+    // beyond the requested range: the monitor may report the first epoch
+    // it did not return, or (if it found nothing) the requested 'last'.
+    // Capping at the current epoch would not do: maps may have advanced
+    // since the request was sent.
+    const epoch_t covered = std::min(m->last, purged_snaps_request->last);
+    // the rows of the epochs beyond 'covered' are fetched again later
+    m->purged_snaps.erase(
+      m->purged_snaps.upper_bound(covered), m->purged_snaps.end());
+
+    ceph::os::Transaction t;
+    co_await record_purged_snaps(t, m->purged_snaps);
+    superblock.purged_snaps_last = covered;
+    auto meta_coll = pg_shard_manager.get_meta_coll();
+    meta_coll.store_superblock(t, superblock);
+    co_await pg_shard_manager.set_superblock(superblock);
+    co_await store.get_sharded_store().do_transaction(
+      meta_coll.collection(), std::move(t));
+    // only now: if anything above fails, the request is re-sent (see
+    // maybe_get_purged_snaps())
+    purged_snaps_request.reset();
+    all_recorded = superblock.purged_snaps_last >= superblock.current_epoch;
+  }
+  if (all_recorded) {
+    INFO("the purged snaps of all epochs (up to {}) are recorded",
+         superblock.purged_snaps_last);
+  } else {
+    // the monitor limits the size of each reply, and maps may have
+    // arrived since the request was sent
+    co_await get_purged_snaps();
+  }
 }
 
 seastar::future<> OSD::committed_osd_maps(

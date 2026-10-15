@@ -34,6 +34,7 @@
 #include "osd/PGPeeringEvent.h"
 
 class MCommand;
+class MMonGetPurgedSnapsReply;
 class MOSDMap;
 class MOSDPGPCT;
 class MOSDRepOpReply;
@@ -189,6 +190,15 @@ class OSD final : public crimson::net::Dispatcher,
   /// updated periodically by the tick_timer
   uint64_t snap_trim_queue_total = 0;
 
+  /// the epochs (start, last] asked of the monitor by the pending
+  /// purged-snaps request, and when it was (last) sent
+  struct purged_snaps_request_t {
+    epoch_t start = 0;
+    epoch_t last = 0;
+    seastar::lowres_clock::time_point sent;
+  };
+  std::optional<purged_snaps_request_t> purged_snaps_request;
+
   DebugLevelGuard debug_level_guard;
 
   seastar::timer<seastar::lowres_clock> stats_timer;
@@ -343,6 +353,16 @@ private:
   seastar::future<> record_purged_snaps(
     ceph::os::Transaction& t,
     const ceph::osd::purged_snaps::by_epoch_t& new_purged);
+
+  /// called on every tick: if the purged snaps of some epochs are not
+  /// recorded (superblock.purged_snaps_last is behind the current epoch),
+  /// ask the monitor for them. A request that is not answered in time is
+  /// re-sent. Note that booting does not wait for this.
+  void maybe_get_purged_snaps();
+  /// ask the monitor for the purged snaps of the epochs not yet recorded
+  seastar::future<> get_purged_snaps();
+  seastar::future<> handle_get_purged_snaps_reply(
+    Ref<MMonGetPurgedSnapsReply> m);
 
 public:
   seastar::future<> send_beacon();
