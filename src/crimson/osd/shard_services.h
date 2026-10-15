@@ -625,6 +625,19 @@ public:
   // owning reactor.
   seastar::future<bool> is_storage_full(store_index_t store_index) const;
 
+  /// the OSD is shutting down
+  bool is_stopping() const {
+    return local_state.osd_state.is_stopping();
+  }
+
+  /**
+   * scan the snap-mappers of the local active primary PGs for clones
+   * still mapped to purged snaps, and requeue those snaps for trimming.
+   * \returns the number of (PG, snap) pairs requeued
+   */
+  seastar::future<std::size_t> scrub_purged_snaps(
+    const ceph::osd::purged_snaps::index_t& purged);
+
   struct shard_stats_t {
     double reactor_utilization;
   };
