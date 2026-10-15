@@ -16,6 +16,7 @@
 #include <fmt/os.h>
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
+#include <seastar/util/defer.hh>
 #include <seastar/core/timer.hh>
 #include <seastar/coroutine/parallel_for_each.hh>
 
@@ -984,6 +985,12 @@ seastar::future<> OSD::stop()
     co_await asok->stop();
     co_await heartbeat->stop();
     co_await pg_shard_manager.stop_registries();
+    // The purged snaps scrub scans the PGs and reads from the store: it
+    // must be done before the PGs are stopped and the store is unmounted.
+    // It is not a registered operation (those were stopped above). And
+    // 'gate', through which the scrub is dispatched, is only waited for
+    // after the PGs are stopped. Hence a gate of its own.
+    co_await purged_snaps_scrub_gate.close();
     // No store write may still be in flight when the store is unmounted.
     // Stop the PGs, then wait for the work dispatched through the OSD gate
     // (e.g. the commit of the osdmap transaction in _handle_osd_map(), still
@@ -1719,6 +1726,57 @@ seastar::future<> OSD::handle_get_purged_snaps_reply(
     // arrived since the request was sent
     co_await get_purged_snaps();
   }
+}
+
+seastar::future<> OSD::scrub_purged_snaps()
+{
+  LOG_PREFIX(OSD::scrub_purged_snaps);
+  const auto holder = purged_snaps_scrub_gate.try_hold();
+  if (!holder) {
+    DEBUG("stopping");
+    co_return;
+  }
+  if (purged_snaps_scrub_running) {
+    INFO("already running");
+    co_return;
+  }
+  purged_snaps_scrub_running = true;
+  const auto done = seastar::defer([this] {
+    purged_snaps_scrub_running = false;
+  });
+
+  // If the purged snaps of some epochs are not recorded yet (see
+  // maybe_get_purged_snaps()), strays may be missed: such a scrub does
+  // not count as the last one.
+  const bool all_recorded =
+    superblock.purged_snaps_last >= superblock.current_epoch;
+  if (!all_recorded) {
+    INFO("the purged snaps of epochs ({}, {}] are not recorded yet: "
+         "strays may be missed",
+         superblock.purged_snaps_last, superblock.current_epoch);
+  }
+  clog->debug() << "purged_snaps scrub starts";
+  auto meta_coll = pg_shard_manager.get_meta_coll();
+  const purged_snaps::index_t purged{co_await meta_coll.load_purged_snaps()};
+  INFO("{} purged intervals", purged.size());
+  if (const auto requeued = co_await pg_shard_manager.scrub_purged_snaps(purged);
+      requeued > 0) {
+    clog->debug() << fmt::format("purged_snaps scrub found {} strays", requeued);
+  } else {
+    clog->debug() << "purged_snaps scrub ok";
+  }
+
+  if (!all_recorded || pg_shard_manager.is_stopping()) {
+    co_return;
+  }
+  const auto lock = co_await seastar::get_unique_lock(handle_osd_map_lock);
+  // reported to the monitor by the next beacon
+  superblock.last_purged_snaps_scrub = ceph_clock_now();
+  ceph::os::Transaction t;
+  meta_coll.store_superblock(t, superblock);
+  co_await pg_shard_manager.set_superblock(superblock);
+  co_await store.get_sharded_store().do_transaction(
+    meta_coll.collection(), std::move(t));
 }
 
 seastar::future<> OSD::committed_osd_maps(

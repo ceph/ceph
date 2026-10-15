@@ -198,6 +198,11 @@ class OSD final : public crimson::net::Dispatcher,
     seastar::lowres_clock::time_point sent;
   };
   std::optional<purged_snaps_request_t> purged_snaps_request;
+  bool purged_snaps_scrub_running = false;
+  /// held by the purged snaps scrub. Closed (i.e. waited for) before the
+  /// PGs are stopped - unlike 'gate', which stop() only waits for after
+  /// the PGs are stopped.
+  seastar::gate purged_snaps_scrub_gate;
 
   DebugLevelGuard debug_level_guard;
 
@@ -366,6 +371,9 @@ private:
 
 public:
   seastar::future<> send_beacon();
+  /// find the clones still mapped to purged snaps (in all PGs), and
+  /// requeue those snaps for trimming
+  seastar::future<> scrub_purged_snaps();
   seastar::future<double> run_bench(int64_t count,
     int64_t bsize,
     int64_t osize,
