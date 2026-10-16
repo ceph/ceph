@@ -50,11 +50,12 @@ describe('NvmeofSubsystemsStepOneComponent', () => {
 
     nvmeofService = TestBed.inject(NvmeofService);
     spyOn(nvmeofService, 'getHostsForGroup').and.returnValue(of([]));
+    spyOn(nvmeofService, 'listGatewayGroups').and.returnValue(of([[]]));
+    component.group = mockGroupName;
     component.ngOnInit();
     form = component.formGroup;
     formHelper = new FormHelper(form);
     fixture.detectChanges();
-    component.group = mockGroupName;
   });
 
   it('should create', () => {
@@ -102,6 +103,77 @@ describe('NvmeofSubsystemsStepOneComponent', () => {
       form.get('listeners')?.updateValueAndValidity();
 
       expect(form.get('listeners')?.hasError('required')).toBeFalsy();
+    });
+
+    it('should not require subnet mask when useGroupNetworkMask is true', () => {
+      formHelper.setValue('listenerMode', component.LISTENER_MODE.AUTO_FETCH);
+      formHelper.setValue('useGroupNetworkMask', true);
+      formHelper.setValue('subnetMask', '');
+      form.get('subnetMask')?.updateValueAndValidity();
+
+      expect(form.get('subnetMask')?.hasError('required')).toBeFalsy();
+      expect(form.get('subnetMask')?.hasError('cidrNetwork')).toBeFalsy();
+    });
+
+    it('should reject invalid CIDR when subnet mask is required', () => {
+      formHelper.setValue('listenerMode', component.LISTENER_MODE.AUTO_FETCH);
+      formHelper.setValue('useGroupNetworkMask', false);
+      formHelper.setValue('subnetMask', '192.168.1.0/2888');
+      form.get('subnetMask')?.updateValueAndValidity();
+
+      expect(form.get('subnetMask')?.hasError('cidrNetwork')).toBeTruthy();
+    });
+
+    it('should accept a valid CIDR subnet mask', () => {
+      formHelper.setValue('listenerMode', component.LISTENER_MODE.AUTO_FETCH);
+      formHelper.setValue('useGroupNetworkMask', false);
+      formHelper.setValue('subnetMask', '192.168.1.0/24');
+      form.get('subnetMask')?.updateValueAndValidity();
+
+      expect(form.get('subnetMask')?.hasError('cidrNetwork')).toBeFalsy();
+      expect(form.get('subnetMask')?.valid).toBeTruthy();
+    });
+
+    it('should populate gwGroupNetworkMasks and set useGroupNetworkMask when group has listener_network_masks', () => {
+      const mockGwGroup = {
+        service_id: mockGroupName,
+        spec: {
+          group: mockGroupName,
+          listener_network_masks: ['10.0.0.0/24', '192.168.1.0/24']
+        }
+      };
+      (nvmeofService.listGatewayGroups as jasmine.Spy).and.returnValue(of([[mockGwGroup]]));
+
+      component.setHosts();
+
+      expect(component.hasGroupNetworkMask).toBe(true);
+      expect(component.gwGroupNetworkMasks).toEqual(['10.0.0.0/24', '192.168.1.0/24']);
+      expect(component.formGroup.get('useGroupNetworkMask')?.value).toBe(true);
+    });
+
+    it('should fetch gateway groups once and share with getHostsForGroup', () => {
+      (nvmeofService.listGatewayGroups as jasmine.Spy).calls.reset();
+      (nvmeofService.getHostsForGroup as jasmine.Spy).calls.reset();
+
+      component.listenersOnly = false;
+      component.setHosts();
+
+      expect(nvmeofService.listGatewayGroups).toHaveBeenCalledTimes(1);
+      expect(nvmeofService.getHostsForGroup).toHaveBeenCalledWith(
+        mockGroupName,
+        jasmine.any(Object)
+      );
+    });
+
+    it('should not fetch gateway groups separately when listenersOnly is true', () => {
+      (nvmeofService.listGatewayGroups as jasmine.Spy).calls.reset();
+      (nvmeofService.getHostsForGroup as jasmine.Spy).calls.reset();
+
+      component.listenersOnly = true;
+      component.setHosts();
+
+      expect(nvmeofService.listGatewayGroups).not.toHaveBeenCalled();
+      expect(nvmeofService.getHostsForGroup).toHaveBeenCalledWith(mockGroupName, undefined);
     });
   });
 });

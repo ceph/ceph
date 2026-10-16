@@ -148,9 +148,12 @@ export class NvmeofService {
     });
   }
 
-  getHostsForGroup(groupName: string): Observable<Host[]> {
+  getHostsForGroup(
+    groupName: string,
+    gwGroups$?: Observable<CephServiceSpec[][]>
+  ): Observable<Host[]> {
     return forkJoin({
-      gwGroups: this.listGatewayGroups(),
+      gwGroups: gwGroups$ || this.listGatewayGroups(),
       allHosts: this.hostService.getAllHosts()
     }).pipe(
       map(({ gwGroups, allHosts }) => {
@@ -270,6 +273,7 @@ export class NvmeofService {
     gw_group: string;
     dhchap_key: string;
     network_mask?: string[];
+    use_group_config_network_masks?: boolean;
   }) {
     return this.http.post(`${API_PATH}/subsystem`, request, { observe: 'response' });
   }
