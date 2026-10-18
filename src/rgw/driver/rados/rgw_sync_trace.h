@@ -14,6 +14,7 @@
 #include <list>
 #include <memory>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <shared_mutex>
 #include <boost/circular_buffer.hpp>
