@@ -130,7 +130,7 @@ class MetadataManager(object):
         self.update_section_multi(
             MetadataManager.GLOBAL_SECTION, {MetadataManager.GLOBAL_META_KEY_VERSION : str(version),
                                              MetadataManager.GLOBAL_META_KEY_TYPE    : str(typ),
-                                             MetadataManager.GLOBAL_META_KEY_PATH    : str(path),
+                                             MetadataManager.GLOBAL_META_KEY_PATH    : to_str(path),
                                              MetadataManager.GLOBAL_META_KEY_STATE   : str(state)
             })
 
@@ -239,4 +239,8 @@ class MetadataManager(object):
 
     def get_pre_v3_uuid(self, def_val=_MISSING):
         return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_UUID_KEY,
+                               def_val)
+
+    def get_pre_v3_version(self, def_val=_MISSING):
+        return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_VERSION_KEY,
                                def_val)

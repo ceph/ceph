@@ -19,7 +19,8 @@ from ..template import SubvolumeTemplate
 from ..snapshot_util import mksnap, rmsnap
 from ..access import allow_access, deny_access
 from ...exception import IndexException, OpSmException, VolumeException, MetadataMgrException, EvictionError
-from ...fs_util import listsnaps, is_inherited_snap, create_base_dir
+from ...fs_util import (listsnaps, is_inherited_snap, create_base_dir,
+                        path_exists)
 from ..template import SubvolumeOpType
 from ..group import Group
 from ..rankevicter import RankEvicter
@@ -46,6 +47,31 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
     component in the path.
     """
     VERSION = 1
+
+    def __init__(self, mgr, fs, spec, group, name, legacy=False):
+        super().__init__(mgr, fs, spec, group, name, legacy)
+        if (self.legacy_mode and
+                not path_exists(self.fs, self.legacy_config_path)):
+            self._create_legacy_meta_file()
+
+    def _create_legacy_meta_file(self):
+        assert self.legacy_mode
+
+        try:
+            self.fs.mkdirs(self.legacy_dir, 0o700)
+        except cephfs.Error as e:
+            raise VolumeException(exception=e)
+
+        subvol_type = SubvolumeTypes.TYPE_NORMAL
+        try:
+            init_state = SubvolumeOpSm.get_init_state(subvol_type)
+        except OpSmException as e:
+            raise VolumeException(-errno.EINVAL,
+                                  'subvolume init state could not be fetched.'
+                                  f'exception: {e}')
+
+        # XXX: v0/legacy is only upgradable to v1
+        self.init_config(self.VERSION, subvol_type, self.base_path, init_state)
 
     # TODO: probably redundant now
     # for compatibility with v3
