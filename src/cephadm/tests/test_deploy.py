@@ -639,7 +639,10 @@ def test_rotate_osd_lv_keyring_encrypted_noexec_tmp(cephadm_fs):
             {
                 'type': 'block',
                 'lv_path': '/dev/ceph-vg/osd-block-lv',
-                'tags': {'ceph.encrypted': '1'},
+                'tags': {
+                    'ceph.encrypted': '1',
+                    'ceph.osd_fsid': '00000000-0000-0000-0000-000000000000',
+                },
             }
         ]
     }
