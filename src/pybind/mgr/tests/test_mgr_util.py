@@ -1,5 +1,6 @@
 import datetime
-from unittest.mock import MagicMock, patch
+import errno
+from unittest.mock import MagicMock, PropertyMock, patch
 import mgr_util
 
 import pytest
@@ -153,3 +154,72 @@ def test_is_valid_digest(digest: str, expected: bool):
 )
 def test_is_valid_container_image_ref(ref: str, expected: bool):
     assert mgr_util.is_valid_container_image_ref(ref) is expected
+
+
+class TestCephfsConnection:
+
+    @pytest.fixture
+    def conn(self):
+        mgr = MagicMock()
+        mgr.get.return_value = {'filesystems': [{'id': 1, 'mdsmap': {'fs_name': 'a'}}]}
+        return mgr_util.CephfsConnectionPool.Connection(mgr, 'a')
+
+    @patch('mgr_util.cephfs.LibCephFS')
+    def test_connect_registers_before_mount(self, libcephfs, conn):
+        fs = libcephfs.return_value
+        fs.get_addrs.return_value = '10.0.0.1:0/1'
+        order = []
+        fs.mount.side_effect = lambda **kw: order.append('mount')
+        conn.mgr._ceph_register_client.side_effect = lambda *a: order.append(('register',) + a)
+        conn.connect()
+        assert order == [('register', None, '10.0.0.1:0/1', False), 'mount']
+
+    @patch('mgr_util.cephfs.LibCephFS')
+    def test_connect_cleans_up_failed_registration(self, libcephfs, conn):
+        fs = libcephfs.return_value
+        fs.get_addrs.return_value = '10.0.0.1:0/1'
+        conn.mgr._ceph_register_client.side_effect = RuntimeError('timed out')
+        with pytest.raises(RuntimeError):
+            conn.connect()
+        fs.mount.assert_not_called()
+        fs.shutdown.assert_called_once_with()
+        conn.mgr._ceph_unregister_client.assert_called_once_with(None, '10.0.0.1:0/1')
+        assert conn.fs is None
+
+    @patch('mgr_util.cephfs.LibCephFS')
+    def test_connect_cleans_up_failed_mount(self, libcephfs, conn):
+        fs = libcephfs.return_value
+        fs.get_addrs.return_value = '10.0.0.1:0/1'
+        fs.mount.side_effect = mgr_util.cephfs.Error(-110, 'mount timed out')
+        with pytest.raises(mgr_util.cephfs.Error):
+            conn.connect()
+        fs.shutdown.assert_called_once_with()
+        conn.mgr._ceph_unregister_client.assert_called_once_with(None, '10.0.0.1:0/1')
+        assert conn.fs is None
+
+    @patch('mgr_util.cephfs.LibCephFS')
+    def test_abort_unregisters(self, libcephfs, conn):
+        fs = libcephfs.return_value
+        fs.get_addrs.return_value = '10.0.0.1:0/1'
+        conn.connect()
+        conn.mgr.get.return_value = {'filesystems': []}
+        conn.del_fs_handle(waiter=None)
+        fs.abort_conn.assert_called_once_with()
+        fs.shutdown.assert_called_once_with()
+        conn.mgr._ceph_unregister_client.assert_called_once_with(None, '10.0.0.1:0/1')
+        assert conn.fs is None
+
+    @pytest.mark.parametrize('failing', ['rados', 'cephfs'])
+    @patch('mgr_util.RTimer')
+    @patch('mgr_util.cephfs.LibCephFS')
+    def test_pool_converts_failed_registration(self, libcephfs, timer, conn, failing):
+        err = RuntimeError('timed out')
+        if failing == 'rados':
+            type(conn.mgr).rados = PropertyMock(side_effect=err)
+        else:
+            conn.mgr._ceph_register_client.side_effect = err
+        pool = mgr_util.CephfsConnectionPool(conn.mgr)
+        with pytest.raises(mgr_util.CephfsConnectionException) as e:
+            pool.get_fs_handle('a')
+        assert e.value.errno == -errno.EAGAIN
+        assert pool.connections == {'a': []}

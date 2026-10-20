@@ -250,10 +250,19 @@ class CephfsConnectionPool(object):
             self.fs.conf_set("client_alternate_name_visible", "true")
             logger.debug("CephFS initializing...")
             self.fs.init()
-            logger.debug("CephFS mounting...")
-            self.fs.mount(filesystem_name=self.fs_name.encode('utf-8'))
+            # Register before mounting: the mount is this client's first
+            # I/O, and only a registered client can be blocklisted.
+            addrs = self.fs.get_addrs()
+            try:
+                self.mgr._ceph_register_client(None, addrs, False)
+                logger.debug("CephFS mounting...")
+                self.fs.mount(filesystem_name=self.fs_name.encode('utf-8'))
+            except Exception:
+                self.fs.shutdown()
+                self.mgr._ceph_unregister_client(None, addrs)
+                self.fs = None
+                raise
             logger.debug("Connection to cephfs '{0}' complete".format(self.fs_name))
-            self.mgr._ceph_register_client(None, self.fs.get_addrs(), False)
 
         def disconnect(self) -> None:
             try:
@@ -272,7 +281,10 @@ class CephfsConnectionPool(object):
             assert self.fs
             assert self.ops_in_progress == 0
             logger.info("aborting connection from cephfs '{0}'".format(self.fs_name))
+            addrs = self.fs.get_addrs()
             self.fs.abort_conn()
+            self.fs.shutdown()
+            self.mgr._ceph_unregister_client(None, addrs)
             logger.info("abort done from cephfs '{0}'".format(self.fs_name))
             self.fs = None
 
@@ -352,6 +364,9 @@ class CephfsConnectionPool(object):
                     raise CephfsConnectionException(
                         -errno.ENOENT, "FS '{0}' not found".format(fs_name))
                 raise CephfsConnectionException(-e.args[0], e.args[1])
+            except RuntimeError as e:
+                # registering the RADOS or the CephFS client failed
+                raise CephfsConnectionException(-errno.EAGAIN, str(e))
 
     def put_fs_handle(self, fs_name: str, fs_handle: cephfs.LibCephFS) -> None:
         with self.lock:
