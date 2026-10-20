@@ -1434,7 +1434,11 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
             (addrv,) = cur.fetchone()
             assert addrv is not None
             self.log.debug(f"new libcephsqlite addrv = {addrv}")
+        try:
             self._ceph_register_client("libcephsqlite", addrv, True)
+        except RuntimeError as e:
+            db.close()
+            raise MgrDBNotReady() from e
         self.configure_db(db)
         return db
 
@@ -2660,10 +2664,17 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
             return self._rados
 
         ctx_capsule = self.get_context()
-        self._rados = rados.Rados(context=ctx_capsule)
-        self._rados.connect()
-        self._ceph_register_client(None, self._rados.get_addrs(), False)
-        return self._rados
+        r = rados.Rados(context=ctx_capsule)
+        r.connect()
+        addrs = r.get_addrs()
+        try:
+            self._ceph_register_client(None, addrs, False)
+        except RuntimeError:
+            r.shutdown()
+            self._ceph_unregister_client(None, addrs)
+            raise
+        self._rados = r
+        return r
 
     @property
     def cephfs(self) -> cephfs.LibCephFS:
