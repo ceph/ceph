@@ -13,4 +13,8 @@ release-notes:
           and lets those replicas answer reads
           (`mds_bal_replica_discover_reads`);
           `mds_bal_skip_replicate_ephemeral_random` keeps randomly pinned
-          directories from being replicated. See doc/cephfs/multimds.rst.
+          directories from being replicated. `ceph-fuse` clients and
+          `libcephfs` applications need the fix for
+          [issue 81952](https://tracker.ceph.com/issues/81952) in directories
+          spread this way, and kernel clients its MDS side. See
+          doc/cephfs/multimds.rst.

@@ -254,6 +254,14 @@ that number.
 Spreading one directory over several ranks helps workloads with many clients
 working in it. A single client gains little.
 
+.. note:: ``ceph-fuse`` clients need the fix for
+   https://tracker.ceph.com/issues/81952 to work well in a directory spread over
+   several ranks, by this policy or by a distributed ephemeral pin.
+   ``libcephfs`` applications need it too, and should not ask for the ``Fs``
+   cap (size, times, blocks or link count) when they look up such a directory
+   with ``ceph_ll_lookup()``. Kernel clients need the MDS side of that fix for
+   fast unlinks in such a directory.
+
 The ranks do not replicate, for read load, the fragments of a directory that a
 distributed ephemeral pin or a fragtree policy spreads: those fragments are
 already on different ranks. Fragments of other hot directories can be
