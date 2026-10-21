@@ -43,7 +43,10 @@
   only the dirfrag replicas made for read load in its replies, and lets those
   replicas answer reads (``mds_bal_replica_discover_reads``);
   ``mds_bal_skip_replicate_ephemeral_random`` keeps randomly pinned
-  directories from being replicated. See doc/cephfs/multimds.rst.
+  directories from being replicated. ``ceph-fuse`` clients and ``libcephfs``
+  applications need the fix for https://tracker.ceph.com/issues/81952 in
+  directories spread this way, and kernel clients its MDS side. See
+  doc/cephfs/multimds.rst.
 
 * Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
   each OSD of the host instead of on the host's CRUSH bucket, so it no longer
