@@ -888,6 +888,11 @@ public:
   friend class RadosMultipartUpload;
 };
 
+template <typename F>
+concept meta_write_func = std::invocable<F,
+        ::rados::cls::lock::Lock&,
+        librados::ObjectWriteOperation&>;
+
 class MPRadosSerializer {
   const DoutPrefixProvider* dpp;
   optional_yield y;
@@ -918,6 +923,9 @@ public:
   int unlock(const DoutPrefixProvider* dpp, optional_yield y);
   bool is_locked() { return locked; }
   void clear_locked() { locked = false; }
+
+  int write_meta(const DoutPrefixProvider* dpp, optional_yield y,
+                 meta_write_func auto& func);
 };
 
 class RadosMultipartUpload : public StoreMultipartUpload {
@@ -993,10 +1001,10 @@ protected:
   // object before its head write, which is the ID tag its head carries,
   // and the version instance of that head
   int set_completion_record(const DoutPrefixProvider* dpp, optional_yield y,
-                            const bufferlist* tag, const std::string& instance);
+                            const bufferlist& tag, const std::string& instance);
+  int clear_completion_record(const DoutPrefixProvider* dpp, optional_yield y,
+                              const bufferlist& tag);
   std::unique_ptr<rgw::sal::Object> recorded_head(const rgw::sal::Attrs& meta_attrs);
-  int head_carries(const DoutPrefixProvider* dpp, optional_yield y,
-                   rgw::sal::Object* head, const bufferlist& tag);
 };
 
 class LCRadosSerializer : public StoreLCSerializer {
