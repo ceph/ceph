@@ -1,4 +1,6 @@
 
+# pylint: disable=too-many-lines
+
 import json
 from unittest.mock import Mock, call, patch
 
