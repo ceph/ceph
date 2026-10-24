@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Failed requests in the ops log now record `error_ret` (internal errno
+          or RGW error code). HTTP error mapping uses distinct S3 `Code` values
+          for connection failures (e.g. `ConnectionReset`) and bucket resharding
+          (`BucketResharding`) instead of `UnknownError`.
