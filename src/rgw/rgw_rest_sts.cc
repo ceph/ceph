@@ -36,6 +36,7 @@
 #include "rgw_auth_registry.h"
 #include "jwt-cpp/jwt.h"
 #include "rgw_rest_sts.h"
+#include "rgw_sts_jwks.h"
 
 #include "rgw_formats.h"
 #include "rgw_client_io.h"
@@ -651,7 +652,14 @@ WebTokenEngine::validate_signature(
   }
 
   try {
-    for (const auto& key : ceph_json::require_array(cert_json, "keys")) {
+    std::optional<std::string> token_kid;
+    if (decoded.has_key_id()) {
+      token_kid = decoded.get_key_id();
+    }
+    auto keys = detail::select_jwks_keys(
+        ceph_json::require_array(cert_json, "keys"), token_kid);
+    for (const auto* selected_key : keys) {
+      const auto& key = *selected_key;
       if (const auto kid = ceph_json::field<std::string>(key, "kid"); kid) {
         ldpp_dout(dpp, 20) << "Checking key id: " << *kid << dendl;
       }
