@@ -145,12 +145,27 @@ public:
    * to free block search algorithm and availability of contiguous space.
    */
   virtual int64_t allocate(uint64_t want_size, uint64_t block_size,
-			   uint64_t max_alloc_size, int64_t hint,
-			   PExtentVector *extents) = 0;
+	                        uint64_t max_alloc_size, int64_t hint,
+	                        alloc_tag_t tag,
+	                        PExtentVector *extents) = 0;
 
   int64_t allocate(uint64_t want_size, uint64_t block_size,
-		   int64_t hint, PExtentVector *extents) {
-    return allocate(want_size, block_size, want_size, hint, extents);
+                  uint64_t max_alloc_size, int64_t hint,
+                  PExtentVector *extents) {
+    return allocate(want_size, block_size, max_alloc_size, hint,
+                    alloc_tag_t::unknown(), extents);
+  }
+
+  int64_t allocate(uint64_t want_size, uint64_t block_size,
+                  int64_t hint, PExtentVector *extents) {
+    return allocate(want_size, block_size, want_size, hint,
+                    alloc_tag_t::unknown(), extents);
+  }
+
+  int64_t allocate(uint64_t want_size, uint64_t block_size,
+                  int64_t hint, alloc_tag_t tag,
+                  PExtentVector *extents) {
+    return allocate(want_size, block_size, want_size, hint, tag, extents);
   }
 
   /*
