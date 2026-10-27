@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=too-many-lines
 # This file is moved from the original work of "nvmeof-top" tool in:
 # https://github.com/pcuzner/ceph-nvmeof-top
 # by Paul Cuzner <pcuzner@ibm.com>
@@ -26,6 +27,7 @@ except ImportError as e:
     logger.error("Failed to import NVMeoFClient and related components: %s", e)
 else:
     MAX_SESSION_TTL = 60 * 60
+    GRPC_TIMEOUT = 5.0  # seconds
 
     def get_collector(session_id: Optional[str]):
         return mgr.get_nvmeof_collector(session_id, MAX_SESSION_TTL)
@@ -46,11 +48,19 @@ else:
             ret_status, out, _ = mgr.mon_command(cmd)
             if ret_status == 0 and out is not None:
                 lbg_gws_map = {}
-                gws_info = json.loads(out)
-                for gw in gws_info["Created Gateways:"]:
+                gws = json.loads(out)["Created Gateways:"]
+                for gw in gws:
                     gw_id = str(gw["gw-id"]).removeprefix("client.")
-                    gw_lbg = int(gw["anagrp-id"])
-                    lbg_gws_map[gw_lbg] = gw_id
+                    lbg_gws_map[int(gw["anagrp-id"])] = gw_id
+                # override with the gateway currently ACTIVE for the LBG
+                for gw in gws:
+                    if gw.get("Availability") != "AVAILABLE":
+                        continue
+                    gw_id = str(gw["gw-id"]).removeprefix("client.")
+                    for entry in gw.get("ana states", "").split(","):
+                        grp, _, state = entry.partition(":")
+                        if state.strip() == "ACTIVE" and grp.strip().isdigit():
+                            lbg_gws_map[int(grp)] = gw_id
                 return lbg_gws_map
             return {}
         except Exception:  # pylint: disable=broad-except
@@ -64,19 +74,30 @@ else:
 
     class Counter:
         def __init__(self):
-            self.current = 0.0
-            self.last = 0.0
+            self.current: Optional[float] = None
+            self.last: Optional[float] = None
 
         def update(self, new_value: float):
             """Update the stats maintaining current and last"""
             self.last = self.current
             self.current = new_value
 
+        @property
+        def has_previous(self) -> bool:
+            """True once at least two samples exist, i.e. a rate can be computed"""
+            return self.last is not None
+
+        def delta(self) -> float:
+            """Change since the previous sample"""
+            if self.current is None or self.last is None:
+                return 0.0
+            return self.current - self.last
+
         def rate(self, interval: float):
             """Calculate the per second change rate"""
             if not interval:
                 return 0.0
-            return (self.current - self.last) / interval
+            return self.delta() / interval
 
     class PerformanceStats:  # pylint: disable=too-many-instance-attributes
         def __init__(self, bdev: str):
@@ -99,6 +120,10 @@ else:
             self.wareq_sz = 0.0
             self.r_await = 0.0
             self.w_await = 0.0
+
+        @property
+        def has_rate(self) -> bool:
+            return self.read_ops.has_previous
 
         def calculate(self, delay: float):
             self.read_ops_rate = self.read_ops.rate(delay)
@@ -132,6 +157,10 @@ else:
             self.busy_rate = 0.0
             self.idle_rate = 0.0
 
+        @property
+        def has_rate(self) -> bool:
+            return self.busy_secs.has_previous
+
         def calculate(self, delay: float):
             self.busy_rate = self.busy_secs.rate(delay)
             self.idle_rate = self.idle_secs.rate(delay)
@@ -150,6 +179,10 @@ else:
             self.qos_mean = 0.0
             self.total_mean = 0.0
 
+        @property
+        def has_rate(self) -> bool:
+            return self.io_count.has_previous
+
         def update(self, io_count: int, bdev_mean: float, net_mean: float,
                    qos_mean: float, total_mean: float):
             self.io_count.update(io_count)
@@ -160,7 +193,7 @@ else:
 
         def calculate(self, delay: float):
             self.ops_rate = self.io_count.rate(delay)
-            delta_count = self.io_count.current - self.io_count.last
+            delta_count = self.io_count.delta()
             self.bdev_mean = self.bdev_sum.rate(delta_count)
             self.net_mean = self.net_sum.rate(delta_count)
             self.qos_mean = self.qos_sum.rate(delta_count)
@@ -223,18 +256,15 @@ else:
 
         def get_sorted_namespaces(self, sort_pos: int, reverse_sort: bool):
             logger.debug("get_sorted_namespaces")
-            ns_data = []
+            ns_data: List[Tuple[Any, ...]] = []
             for ns in self.namespaces[self.subsystem_nqn]:
                 bdev_name = ns.bdev_name
 
-                daemon_name = ""
+                daemon_name = self.lbg_to_gateway.get(ns.load_balancing_group, '')
                 if self.tool.args.get('server_address'):
-                    # only show namespaces owned by this gateway's LBG
-                    if ns.load_balancing_group != self.load_balancing_group:
+                    # only show namespaces this gateway serves (ACTIVE for their LBG)
+                    if daemon_name != self.client.daemon_name:
                         continue
-                    daemon_name = self.client.daemon_name
-                else:
-                    daemon_name = self.lbg_to_gateway.get(ns.load_balancing_group, '')
                 if not daemon_name:
                     logger.warning("No gateway found for load balancing group %s, "
                                    "skipping namespace %s",
@@ -252,47 +282,60 @@ else:
                 else:
                     rbd_image_path = f"{ns.rbd_pool_name}/{ns.rbd_image_name}"
 
-                ns_data.append((
-                    ns.nsid,
-                    rbd_image_path,
-                    int(perf_stats.total_ops_rate),
-                    int(perf_stats.read_ops_rate),
-                    self.bytes_to_MB(perf_stats.read_bytes_rate),
-                    perf_stats.r_await,
-                    perf_stats.rareq_sz,
-                    int(perf_stats.write_ops_rate),
-                    self.bytes_to_MB(perf_stats.write_bytes_rate),
-                    perf_stats.w_await,
-                    perf_stats.wareq_sz,
-                    self.lb_group(ns.load_balancing_group),
-                    self.qos_enabled(ns)
-                ))
+                if perf_stats.has_rate:
+                    ns_data.append((
+                        ns.nsid,
+                        rbd_image_path,
+                        int(perf_stats.total_ops_rate),
+                        int(perf_stats.read_ops_rate),
+                        self.bytes_to_MB(perf_stats.read_bytes_rate),
+                        perf_stats.r_await,
+                        perf_stats.rareq_sz,
+                        int(perf_stats.write_ops_rate),
+                        self.bytes_to_MB(perf_stats.write_bytes_rate),
+                        perf_stats.w_await,
+                        perf_stats.wareq_sz,
+                        self.lb_group(ns.load_balancing_group),
+                        self.qos_enabled(ns)
+                    ))
+                else:
+                    ns_data.append((
+                        ns.nsid,
+                        rbd_image_path,
+                        None, None, None, None, None, None, None, None, None,
+                        self.lb_group(ns.load_balancing_group),
+                        self.qos_enabled(ns)
+                    ))
 
-            ns_data.sort(key=lambda t: t[sort_pos], reverse=reverse_sort)
+            ns_data.sort(key=lambda t: t[sort_pos] if t[sort_pos] is not None else 0,
+                         reverse=reverse_sort)
             return ns_data
 
         def get_reactor_data(self, sort_pos: int, reverse_sort: bool):
-            reactor_data = []
+            reactor_data: List[Tuple[Any, ...]] = []
             for gw_addr, threads in self.reactor_stats.items():
                 for _, thread_stats in threads.items():
-                    reactor_data.append((
-                        gw_addr,
-                        thread_stats.thread,
-                        min(thread_stats.busy_rate * 100, 100.0),
-                        min(thread_stats.idle_rate * 100, 100.0),
-                    ))
-            reactor_data.sort(key=lambda t: t[sort_pos], reverse=reverse_sort)
+                    busy: Optional[float]
+                    idle: Optional[float]
+                    if thread_stats.has_rate:
+                        busy = min(thread_stats.busy_rate * 100, 100.0)
+                        idle = min(thread_stats.idle_rate * 100, 100.0)
+                    else:
+                        busy = idle = None
+                    reactor_data.append((gw_addr, thread_stats.thread, busy, idle))
+            reactor_data.sort(key=lambda t: t[sort_pos] if t[sort_pos] is not None else 0.0,
+                              reverse=reverse_sort)
             return reactor_data
 
         def get_connection_data(self, sort_pos: int, reverse_sort: bool):
             conn_data: List[Tuple[Any, ...]] = []
             for (gw_addr, size_kb), io_stats in self.connection_stats.items():
-                total_iops = 0.0
+                total_iops: Optional[float] = None
                 metrics: List[Optional[float]] = []
                 for io_type in ('read', 'write'):
                     stats = io_stats.get(io_type)
-                    if stats:
-                        total_iops += stats.ops_rate
+                    if stats and stats.has_rate:
+                        total_iops = (total_iops or 0.0) + stats.ops_rate
                         metrics += [stats.ops_rate, stats.bdev_mean, stats.net_mean,
                                     max(0.0, stats.qos_mean), stats.total_mean]
                     else:
@@ -346,8 +389,10 @@ else:
                 client = self.client
             try:
                 method = getattr(client.stub, method_name)
-                response = method(request)
+                response = method(request, timeout=GRPC_TIMEOUT)
             except Exception as exc:  # pylint: disable=broad-except
+                if client is self.client:
+                    self.gw_info = None  # re-pick a reachable gateway on next refresh
                 self.health.rc = -errno.ECONNREFUSED
                 self.health.msg = f"RPC endpoint unavailable at {client.gateway_addr}"
                 logger.error("grpc call to %s failed: %s (%s)", method_name, self.health.msg, exc)
@@ -364,7 +409,8 @@ else:
                                     NVMeoFClient.pb2.list_namespaces_io_stats_req(), client)
             logger.debug("list_namespaces_io_stats stats=%s", stats)
             if stats is None:
-                return
+                self.iostats.pop(daemon_name, None)
+                return False
             if daemon_name not in self.iostats:
                 self.iostats[daemon_name] = {}
 
@@ -386,6 +432,7 @@ else:
                 ns_stats.write_bytes.update(ns.bytes_written)
                 ns_stats.write_secs.update((ns.write_latency_ticks / stats.tick_rate))
                 ns_stats.calculate(self.delay)
+            return True
 
         def _fetch_namespaces(self, subsystem_nqn):
             return self._call_grpc(
@@ -399,7 +446,8 @@ else:
                                     NVMeoFClient.pb2.get_thread_stats_req(), client)
             logger.debug("get_thread_stats stats=%s", stats)
             if stats is None:
-                return
+                self.reactor_stats.pop(gateway_addr, None)
+                return False
             if gateway_addr not in self.reactor_stats:
                 self.reactor_stats[gateway_addr] = {}
             tick_rate = stats.tick_rate
@@ -417,6 +465,7 @@ else:
                 thread_stats.busy_secs.update(thread.busy / tick_rate)
                 thread_stats.idle_secs.update(thread.idle / tick_rate)
                 thread_stats.calculate(self.delay)
+            return True
 
         def _fetch_gateway_info(self, client):
             return self._call_grpc(
@@ -426,6 +475,46 @@ else:
         def _fetch_subsystems(self):
             return self._call_grpc('list_subsystems', NVMeoFClient.pb2.list_subsystems_req())
 
+        def _clear_connection_stats(self, gw_addr):
+            for key in list(self.connection_stats):
+                if key[0] == gw_addr:
+                    del self.connection_stats[key]
+
+        def _fetch_connection_iostats(self, client):
+            gw_addr = client.gateway_addr
+            logger.debug("fetching connection iostats from %s", gw_addr)
+            req = NVMeoFClient.pb2.get_connection_io_statistics_req(
+                subsystem_nqn=self.tool.subsystem_nqn,
+                host_nqn=self.tool.host_nqn,
+                reset=False
+            )
+            ret = self._call_grpc('get_connection_io_statistics', req, client)
+            if ret is None:
+                self._clear_connection_stats(gw_addr)
+                return False
+            if ret.status != 0:
+                logger.debug("No connection stats from %s: %s", gw_addr, ret.error_message)
+                self._clear_connection_stats(gw_addr)
+                return True
+            for bucket in ret.buckets:
+                key = (gw_addr, bucket.size)
+                for io_type, lat_group in (('read', bucket.read), ('write', bucket.write)):
+                    if not lat_group.io_count:
+                        continue
+                    if key not in self.connection_stats:
+                        self.connection_stats[key] = {}
+                    if io_type not in self.connection_stats[key]:
+                        self.connection_stats[key][io_type] = ConnectionBucketStats()
+                    self.connection_stats[key][io_type].update(
+                        lat_group.io_count,
+                        lat_group.bdev.mean,
+                        lat_group.net.mean,
+                        lat_group.qos.mean,
+                        lat_group.total.mean,
+                    )
+                    self.connection_stats[key][io_type].calculate(self.delay)
+            return True
+
         def _get_client(self, group, server_addr):
             key = (group, server_addr)
             if key not in self.clients:
@@ -434,9 +523,6 @@ else:
 
         def _set_gateways(self, group_filter: str, addr_filter: str,
                           port_filter: Optional[int] = None):
-            if self.service and self.group:
-                return
-
             services = NvmeofGatewaysConfig.get_gateways_config().get("gateways", {})
 
             if not services:
@@ -484,8 +570,18 @@ else:
 
             self.service = matched_service_name
             self.group = matched_gws[0].get('group', '')
-            for gw in matched_gws:
-                self._get_client(self.group, gw['service_url'])
+            self._init_clients(matched_gws)
+
+        def _init_clients(self, gateways):
+            for gw in gateways:
+                try:
+                    self._get_client(self.group, gw['service_url'])
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning("Failed to initialise client for %s: %s",
+                                   gw['service_url'], exc)
+            if not self.clients:
+                self.health.rc = -errno.ECONNREFUSED
+                self.health.msg = "Unable to initialise a client for any gateway in the group"
 
         def initialise(self, tool):
             self.health = Health()
@@ -503,20 +599,43 @@ else:
             self.delay = (now - self.timestamp)
             self.timestamp = now
 
-            self.client = next(iter(self.clients.values()))
-
             if self.gw_info is None:
-                self.gw_info = self._fetch_gateway_info(self.client)
-                if not self.ready:
-                    self.health.msg = f"Unable to connect to {self.client.gateway_addr}"
+                client_ips = []
+                for client in self.clients.values():
+                    client_ips.append(client.gateway_addr)
+                    gw_info = self._fetch_gateway_info(client)
+                    if gw_info is not None:
+                        self.client = client
+                        self.gw_info = gw_info
+                        logger.debug("Connected to %s", client.gateway_addr)
+                        break
+                self.health = Health()
+                if self.gw_info is None:
+                    self.health.rc = -errno.ECONNREFUSED
+                    self.health.msg = (
+                        "Unable to connect to any gateway in the group "
+                        f"(tried: {', '.join(client_ips)})"
+                    )
                     return
-                logger.debug("Connected to %s", self.client.gateway_addr)
+
+            if self.client is None:
+                self.client = next(iter(self.clients.values()))
+
+        def _fetch_from_all_gateways(self, fetch):
+            reachable = 0
+            for client in self.clients.values():
+                if fetch(client):
+                    reachable += 1
+                else:
+                    logger.warning("Gateway %s unreachable, skipping", client.gateway_addr)
+            if reachable == 0:
+                self.health.rc = -errno.ECONNREFUSED
+                self.health.msg = "Unable to connect to any gateway in the group"
+                return
+            self.health = Health()
 
         def collect_cpu_data(self):
-            for client in self.clients.values():
-                self._fetch_thread_stats(client)
-                if not self.ready:
-                    return
+            self._fetch_from_all_gateways(self._fetch_thread_stats)
             logger.debug("collect_cpu_data completed")
 
         def _set_subsystem_and_namespaces(self):
@@ -556,60 +675,19 @@ else:
             if not self.ready:
                 return
 
-            if not self.tool.args.get('server_address'):
-                self.lbg_to_gateway = get_lbg_gws_map(self.service)
-                if not self.lbg_to_gateway:
-                    self.health.rc = -errno.ENOENT
-                    self.health.msg = (
-                        f'Failed to retrieve load balancing group '
-                        f'mapping for service {self.service}'
-                    )
-                    return
-            for client in self.clients.values():
-                self._fetch_namespace_iostats(client)
-                if not self.ready:
-                    return
+            self.lbg_to_gateway = get_lbg_gws_map(self.service)
+            if not self.lbg_to_gateway:
+                self.health.rc = -errno.ENOENT
+                self.health.msg = (
+                    f'Failed to retrieve load balancing group '
+                    f'mapping for service {self.service}'
+                )
+                return
+            self._fetch_from_all_gateways(self._fetch_namespace_iostats)
             logger.debug("collect_io_data completed")
 
         def collect_connection_data(self):
-            nqn = self.tool.subsystem_nqn
-            host_nqn = self.tool.host_nqn
-            for client in self.clients.values():
-                req = NVMeoFClient.pb2.get_connection_io_statistics_req(
-                    subsystem_nqn=nqn,
-                    host_nqn=host_nqn,
-                    reset=False
-                )
-                ret = self._call_grpc('get_connection_io_statistics', req, client)
-                if ret is None:
-                    if not self.ready:
-                        return
-                    continue
-                gw_addr = client.gateway_addr
-                if ret.status != 0:
-                    logger.debug("No connection stats from %s: %s",
-                                 gw_addr, ret.error_message)
-                    stale_keys = [key for key in self.connection_stats if key[0] == gw_addr]
-                    for key in stale_keys:
-                        del self.connection_stats[key]
-                    continue
-                for bucket in ret.buckets:
-                    key = (gw_addr, bucket.size)
-                    for io_type, lat_group in (('read', bucket.read), ('write', bucket.write)):
-                        if not lat_group.io_count:
-                            continue
-                        if key not in self.connection_stats:
-                            self.connection_stats[key] = {}
-                        if io_type not in self.connection_stats[key]:
-                            self.connection_stats[key][io_type] = ConnectionBucketStats()
-                        self.connection_stats[key][io_type].update(
-                            lat_group.io_count,
-                            lat_group.bdev.mean,
-                            lat_group.net.mean,
-                            lat_group.qos.mean,
-                            lat_group.total.mean,
-                        )
-                        self.connection_stats[key][io_type].calculate(self.delay)
+            self._fetch_from_all_gateways(self._fetch_connection_iostats)
             logger.debug("collect_connection_data completed")
 
     class NVMeoFTopTool:
@@ -677,6 +755,15 @@ else:
         def format_output(self):
             raise NotImplementedError
 
+        @staticmethod
+        def format_value(v, float_fmt: str = '.2f'):
+            """Format a table cell: '-' for no value, floats with float_fmt"""
+            if v is None:
+                return '-'
+            if isinstance(v, float):
+                return format(v, float_fmt)
+            return v
+
     class NVMeoFTopCPU(NVMeoFTopTool):
         reactors_headers = ['Gateway', 'Thread Name', 'Busy Rate%', 'Idle Rate%']
         reactors_template = "{:<30}   {:<30}   {:<20}   {:<20}\n"
@@ -703,7 +790,9 @@ else:
                 rows.append(NVMeoFTopCPU.reactors_template.format(*NVMeoFTopCPU.reactors_headers))
             for gw_addr, thread_name, busy_rate, idle_rate in reactor_data:
                 rows.append(NVMeoFTopCPU.reactors_template.format(
-                    gw_addr, thread_name, f"{busy_rate:.2f}", f"{idle_rate:.2f}"
+                    gw_addr, thread_name,
+                    self.format_value(busy_rate),
+                    self.format_value(idle_rate),
                 ))
             rows.append("\n")
 
@@ -766,7 +855,7 @@ else:
                 rows.append(NVMeoFTopIO.ns_template.format(*NVMeoFTopIO.ns_headers))
             if ns_data:
                 for ns in ns_data:
-                    formatted = [f"{v:.2f}" if isinstance(v, float) else v for v in ns]
+                    formatted = [self.format_value(v, '.2f') for v in ns]
                     rows.append(NVMeoFTopIO.ns_template.format(*formatted))
             else:
                 rows.append("<no namespaces defined>\n")
@@ -815,10 +904,7 @@ else:
                     *NVMeoFTopConnection.connection_headers))
             if conn_data:
                 for row in conn_data:
-                    formatted = [
-                        '-' if v is None else (f"{v:.0f}" if isinstance(v, float) else v)
-                        for v in row
-                    ]
+                    formatted = [self.format_value(v, '.0f') for v in row]
                     rows.append(NVMeoFTopConnection.connection_template.format(*formatted))
             else:
                 rows.append("<no IO statistics available>\n")
