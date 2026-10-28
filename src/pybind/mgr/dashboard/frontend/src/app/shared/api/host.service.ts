@@ -199,6 +199,17 @@ export class HostService extends ApiClient {
   }
 
   /**
+   * Sums host memory in raw bytes (sum-then-format). Skips hosts without
+   * usable memory_total_kb. Returns undefined when no host contributes.
+   */
+  getHostsTotalMemoryBytes(hosts: HostFactsCapacitySource[] = []): number | undefined {
+    return hosts.reduce<number | undefined>((total, host) => {
+      const memoryBytes = this.getTotalMemoryBytes(host);
+      return memoryBytes === undefined ? total : (total ?? 0) + memoryBytes;
+    }, undefined);
+  }
+
+  /**
    * Returns raw capacity in bytes when both HDD and flash capacities are available.
    */
   getRawCapacityBytes(host?: HostFactsCapacitySource): number | undefined {
