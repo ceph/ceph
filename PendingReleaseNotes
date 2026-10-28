@@ -125,6 +125,26 @@
   and ``retain_current_version`` enabled, by a cloud-tiered stub, leaving its
   data only on the cloud endpoint.
 
+* CephFS: Introduce subvolume v3 which comes with an upgraded layout for better
+  housing of subvolume data, metadata, subvolume snapshots within as well as
+  across different subvolume incarnations. This enables users to keep and
+  manage multiple incarnations of a subvolume along with their individual
+  metadata and snapshots without any collision and internally simplifies
+  subvolume operations.
+* CephFS: Introduce auto-upgrade for subvolume v1 and v2 to v3. The subvolume
+  upgrade happens seamlessly without interrupting or disturbing any ongoing
+  user IO on the subvolume. The subvolume auto-upgrade is triggered by subvolume
+  discovery (which happens whenever a "ceph fs subvolume" command opens the
+  subvolume). The auto-upgrade first upgrades the subvolume layout, preserves
+  the snapshots from the previous version of the subvolume as they are and then
+  updates the .meta file to reflect v3 subvolume details. The change in the
+  subvolume layout leads to change in directory hierarchy yet the subvolume IO
+  remains unaffected. CephX clients whose MDS caps have the v1/v2 subvolume
+  path keep working after the auto-upgrade, and can mount the subvolume at its
+  v3 path as well. Still, it is recommended for the administrators to update
+  the path in the MDS caps of such clients from the v1/v2 subvolume path to the
+  v3 subvolume path.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
