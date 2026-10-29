@@ -1837,37 +1837,46 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint6
 }
 
 
-int verify_object_lock(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& attrs, const bool bypass_perm, const bool bypass_governance_mode) {
-  auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
-  if (aiter != attrs.end()) {
-    RGWObjectRetention obj_retention;
+int decode_object_lock_attrs(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& attrs, ObjectLockAttrs& lock) {
+  if (auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION); aiter != attrs.end()) {
     try {
-      decode(obj_retention, aiter->second);
+      decode(lock.retention.emplace(), aiter->second);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 0) << "ERROR: failed to decode RGWObjectRetention" << dendl;
       return -EIO;
     }
-    if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) > ceph_clock_now()) {
-      if (obj_retention.get_mode().compare("GOVERNANCE") != 0 || !bypass_perm || !bypass_governance_mode) {
-        return -EACCES;
-      }
-    }
   }
-  aiter = attrs.find(RGW_ATTR_OBJECT_LEGAL_HOLD);
-  if (aiter != attrs.end()) {
-    RGWObjectLegalHold obj_legal_hold;
+  if (auto aiter = attrs.find(RGW_ATTR_OBJECT_LEGAL_HOLD); aiter != attrs.end()) {
     try {
-      decode(obj_legal_hold, aiter->second);
+      decode(lock.legal_hold.emplace(), aiter->second);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 0) << "ERROR: failed to decode RGWObjectLegalHold" << dendl;
       return -EIO;
     }
-    if (obj_legal_hold.is_enabled()) {
+  }
+  return 0;
+}
+
+int verify_object_lock(const DoutPrefixProvider* dpp, const ObjectLockAttrs& lock, const bool bypass_perm, const bool bypass_governance_mode) {
+  if (lock.retention &&
+      ceph::real_clock::to_time_t(lock.retention->get_retain_until_date()) > ceph_clock_now()) {
+    if (lock.retention->get_mode().compare("GOVERNANCE") != 0 || !bypass_perm || !bypass_governance_mode) {
       return -EACCES;
     }
   }
-
+  if (lock.legal_hold && lock.legal_hold->is_enabled()) {
+    return -EACCES;
+  }
   return 0;
+}
+
+int verify_object_lock(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& attrs, const bool bypass_perm, const bool bypass_governance_mode) {
+  ObjectLockAttrs lock;
+  int r = decode_object_lock_attrs(dpp, attrs, lock);
+  if (r < 0) {
+    return r;
+  }
+  return verify_object_lock(dpp, lock, bypass_perm, bypass_governance_mode);
 }
 
 

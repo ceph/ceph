@@ -3716,11 +3716,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
 
   if (!real_clock::is_zero(meta.delete_at)) {
-    rgw_obj_index_key obj_key;
-    obj.key.get_index_key(&obj_key);
-
-    r = store->obj_expirer->hint_add(rctx.dpp, meta.delete_at, obj.bucket.tenant, obj.bucket.name,
-                                     obj.bucket.bucket_id, obj_key);
+    r = store->objexp_hint_add(rctx.dpp, meta.delete_at, obj);
     if (r < 0) {
       ldpp_dout(rctx.dpp, 0) << "ERROR: objexp_hint_add() returned r=" << r << ", object will not get removed" << dendl;
       /* ignoring error, nothing we can do at this point */
@@ -8091,8 +8087,6 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
     }
   }
 
-  const rgw_bucket& bucket = obj.bucket;
-
   for (iter = attrs.begin(); iter != attrs.end(); ++iter) {
     const string& name = iter->first;
     bufferlist& bl = iter->second;
@@ -8106,11 +8100,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
       real_time ts;
       try {
         decode(ts, bl);
-
-        rgw_obj_index_key obj_key;
-        obj.key.get_index_key(&obj_key);
-
-        obj_expirer->hint_add(dpp, ts, bucket.tenant, bucket.name, bucket.bucket_id, obj_key);
+        objexp_hint_add(dpp, ts, obj);
       } catch (buffer::error& err) {
 	ldpp_dout(dpp, 0) << "ERROR: failed to decode " RGW_ATTR_DELETE_AT << " attr" << dendl;
       }
@@ -11391,6 +11381,28 @@ int RGWRados::process_lc(const std::unique_ptr<rgw::sal::Bucket>& optional_bucke
 bool RGWRados::process_expired_objects(const DoutPrefixProvider *dpp, optional_yield y)
 {
   return obj_expirer->inspect_all_shards(dpp, utime_t(), ceph_clock_now(), y);
+}
+
+// The object expirer lists hints from the start of its last completed round
+// on, so a hint added at a time that has already passed isn't seen until the
+// RGW restarts. Hint writes don't take the expirer's shard lock, so keep a
+// margin for a round that starts during the write and for clock skew between
+// RGWs.
+static constexpr auto objexp_hint_margin = std::chrono::seconds(5);
+
+int RGWRados::objexp_hint_add(const DoutPrefixProvider *dpp,
+                              ceph::real_time delete_at,
+                              const rgw_obj& obj)
+{
+  if (ceph::real_clock::is_zero(delete_at)) {
+    return 0;
+  }
+  delete_at = std::max(delete_at, ceph::real_clock::now() + objexp_hint_margin);
+
+  rgw_obj_index_key obj_key;
+  obj.key.get_index_key(&obj_key);
+  return obj_expirer->hint_add(dpp, delete_at, obj.bucket.tenant, obj.bucket.name,
+                               obj.bucket.bucket_id, obj_key);
 }
 
 int RGWRados::cls_obj_prepare_op(const DoutPrefixProvider *dpp, BucketShard& bs, RGWModifyOp op, string& tag,
