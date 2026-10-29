@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Swift object expiration no longer deletes object versions that are
+          protected by an S3 object lock retention period or legal hold. The
+          object expirer keeps such a version past its `X-Delete-At` or
+          `X-Delete-After` time, and deletes it once the retention ends or the
+          legal hold is released.
