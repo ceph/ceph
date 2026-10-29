@@ -317,6 +317,9 @@ class SubvolumeBase(object):
         # isolate namespace
         xattr_key = xattr_val = None
         pool_namespace = attrs.get("pool_namespace")
+        # a bool isn't a namespace, catch it here with a clear message.
+        assert not isinstance(pool_namespace, bool), \
+            f'pool_namespace = {pool_namespace}'
         if pool_namespace is not None:
             # enforce security isolation, use separate namespace
             # for this subvolume
