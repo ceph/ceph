@@ -1945,7 +1945,6 @@ static int bucket_stats(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
   }
   ut.gmtime(formatter->dump_stream("mtime"));
   ctime_ut.gmtime(formatter->dump_stream("creation_time"));
-  dump_bucket_storage_classes_usage(stats, sc_stats, formatter);
 
   // if this is an archive zone "-deleted-" bucket, expose when this instance was created
   auto archive_mtime_iter = bucket->get_attrs().find(RGW_ATTR_ARCHIVE_INSTANCE_MTIME);
