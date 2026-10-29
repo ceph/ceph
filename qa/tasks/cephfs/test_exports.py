@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 import random
 import signal
 import time
@@ -8,6 +10,17 @@ from teuthology.exceptions import CommandFailedError
 from teuthology.contextutil import safe_while, MaxWhileTries
 
 log = logging.getLogger(__name__)
+
+def _config_set_tmp(test, key, value):
+    """
+    Set an MDS option for this test only.  tearDown() resets the config to
+    the epoch saved in ctx.conf_epoch, but vstart_runner saves that epoch
+    again whenever it creates a LocalCephManager (e.g. when a mount is torn
+    down in the middle of a test), so the reset can keep the option and
+    change the tests that run after this one in the same cluster.
+    """
+    test.config_set('mds', key, value)
+    test.addCleanup(test.config_rm, 'mds', key)
 
 class TestExports(CephFSTestCase):
     MDSS_REQUIRED = 2
@@ -517,6 +530,937 @@ done
         self.assertGreaterEqual(len(rank1)/nsubtrees, 0.15)
         self.assertGreaterEqual(len(rank2)/nsubtrees, 0.15)
 
+    def _setup_big_dir(self, path="tree/a/big", count=1000, tree=None):
+        """
+        Create @path with @count files, small split sizes so that it gets
+        fragmented, and optionally set ceph.dir.pin.fragtree on
+        @tree first.
+        """
+        _config_set_tmp(self, 'mds_bal_split_size', 100)
+        _config_set_tmp(self, 'mds_bal_merge_size', 1)
+        _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
+        self.mount_a.run_shell_payload(f"""
+set -ex
+mkdir -p {path}
+{f"setfattr -n ceph.dir.pin.fragtree -v 1 {tree}" if tree else ""}
+for ((i = 0; i < {count}; i++)); do
+    touch "{path}/f$i"
+done
+""")
+
+    def _dirfrag_auth(self, path):
+        """
+        The auth rank of each dirfrag of @path that some rank has in cache,
+        as {dirfrag: rank}.
+        """
+        auth = {}
+        for info in self.fs.get_ranks(status=self.status):
+            try:
+                dirs = self.fs.rank_asok(["dump", "dir", path], rank=info['rank'], status=self.status)
+            except CommandFailedError:
+                continue
+            for d in dirs or []:
+                if d.get('is_auth'):
+                    auth[d['dirfrag']] = info['rank']
+        return auth
+
+    def _wait_dist_tree(self, path, nranks, timeout=150):
+        """
+        Wait until the dirfrags of @path are distributed over @nranks ranks:
+        those away from the rank of the parent directory as subtrees on
+        their target ranks, the rest in the subtree of the parent.  Returns
+        the auth rank of each dirfrag.
+        """
+        parent = os.path.dirname(path)
+        try:
+            with safe_while(sleep=5, tries=timeout//5) as proceed:
+                while proceed():
+                    prank = set(self._dirfrag_auth(parent).values())
+                    auth = self._dirfrag_auth(path)
+                    subtrees = self._get_subtrees(status=self.status, rank="all", path=path)
+                    subtrees = [s for s in subtrees if s['dir']['path'] == path and s['is_auth']]
+                    dist = [s for s in subtrees if s['distributed_ephemeral_pin'] and
+                                                   s['auth_first'] == s['export_pin_target']]
+                    away = [f for f, r in auth.items() if r not in prank]
+                    ranks = set(auth.values())
+                    log.info(f"{path}: parent on {prank}, {len(auth)} dirfrags on ranks {ranks}, "
+                             f"{len(subtrees)} subtrees, {len(dist)} distributed")
+                    if (len(prank) == 1 and len(ranks) >= nranks and
+                            len(dist) == len(subtrees) and
+                            sorted(s['dir']['dirfrag'] for s in dist) == sorted(away)):
+                        return auth
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} was not distributed over {nranks} ranks") from e
+
+    @staticmethod
+    def _dist_map(auth):
+        return sorted(auth.items())
+
+    def _wait_dist_stable(self, path, nranks, timeout=150):
+        """
+        Like _wait_dist_tree, but also wait until the dirfrags stop
+        splitting and moving: the same map twice in a row, 10s apart.
+        """
+        prev = None
+        try:
+            with safe_while(sleep=10, tries=timeout//10) as proceed:
+                while proceed():
+                    dist = self._wait_dist_tree(path, nranks, timeout=timeout)
+                    cur = self._dist_map(dist)
+                    if cur == prev:
+                        return dist
+                    prev = cur
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} distribution did not settle") from e
+
+    def _wait_no_dist_tree(self, path, timeout=150):
+        """
+        Wait until no dirfrag of @path is an ephemerally distributed subtree.
+        """
+        try:
+            with safe_while(sleep=5, tries=timeout//5) as proceed:
+                while proceed():
+                    subtrees = self._get_subtrees(status=self.status, rank="all", path=path)
+                    dist = [s for s in subtrees if s['dir']['path'] == path and
+                                                   s['distributed_ephemeral_pin']]
+                    log.info(f"{path}: {len(dist)} distributed subtrees left")
+                    if not dist:
+                        return
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} is still distributed") from e
+
+    def test_ephemeral_pin_dist_tree(self):
+        """
+        That ceph.dir.pin.fragtree distributes the dirfrags of a
+        fragmented directory two levels below it over all the ranks.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self.mount_a.run_shell_payload("mkdir -p tree/small && touch tree/small/f")
+        self._wait_dist_tree("/tree/a/big", 3)
+        # a directory that is not fragmented is not distributed
+        for s in self._get_subtrees(status=self.status, rank="all", path="/tree/small"):
+            self.assertFalse(s['distributed_ephemeral_pin'])
+
+    def test_ephemeral_pin_dist_tree_bal_mask(self):
+        """
+        That a ceph.dir.bal.mask on the directory of a ceph.dir.pin.fragtree
+        policy does not limit the ranks the fragments are distributed over:
+        the policy wins on its own directory, as any pin does.
+        """
+
+        self.mount_a.run_shell_payload("mkdir -p tree")
+        self.mount_a.setfattr("tree", "ceph.dir.bal.mask", "1,2")
+        self._setup_big_dir(tree="tree")
+        auth = self._wait_dist_stable("/tree/a/big", 3)
+        self.assertEqual(set(auth.values()), {0, 1, 2})
+
+    def test_ephemeral_pin_dist_tree_bal_mask_below(self):
+        """
+        That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and a
+        fragmented directory hides the policy, as it hides any pin above
+        it: the directory is left to the balancer and its mask.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "0")
+        self._wait_no_dist_tree("/tree/a/big")
+        # and the balancer brings the fragments to the rank of the mask
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {0},
+            timeout=150)
+
+    def _wait_dist_tree_small(self, ino, ranks, timeout=120):
+        """
+        Wait until none of @ranks holds the directory @ino as large enough
+        for its ceph.dir.pin.fragtree policy.
+        """
+        try:
+            with safe_while(sleep=5, tries=timeout//5) as proceed:
+                while proceed():
+                    large = []
+                    for r in ranks:
+                        try:
+                            out = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=r)
+                        except CommandFailedError:
+                            continue
+                        if 'disttreelarge' in json.dumps(out):
+                            large.append(r)
+                    log.info(f"{ino}: large on ranks {large}")
+                    if not large:
+                        return
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{ino} is still large") from e
+
+    def test_ephemeral_pin_dist_tree_bal_mask_below_small(self):
+        """
+        That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and
+        a fragmented directory hides the policy also once the directory is
+        too small for it: the ranks do not gather the fragments to the auth
+        of the directory, neither when it turns small nor when the mask
+        changes.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_stable("/tree/a/big", 3)
+        self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "0,1,2")
+        self._wait_no_dist_tree("/tree/a/big")
+        auth = self._dirfrag_auth("/tree/a/big")
+        self.assertEqual(set(auth.values()), {0, 1, 2})
+        ino = self.mount_a.path_to_ino("tree/a/big")
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._wait_dist_tree_small(ino, range(3))
+        # the same ranks: only the mask is requeued
+        self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "2,1,0")
+        for _ in range(6):
+            time.sleep(5)
+            auth = self._dirfrag_auth("/tree/a/big")
+            log.info(f"/tree/a/big: {self._dist_map(auth)}")
+            self.assertEqual(set(auth.values()), {0, 1, 2})
+
+    def test_ephemeral_pin_dist_tree_fs_bal_rank_mask(self):
+        """
+        That the file system's bal_rank_mask, which is for the balancer,
+        does not limit the ranks a ceph.dir.pin.fragtree policy distributes
+        the fragments over, as it does not limit a distributed ephemeral
+        pin.
+        """
+
+        # no cleanup: tearDown removes the file system
+        self.fs.set_bal_rank_mask("0x6")
+        self._setup_big_dir(tree="tree")
+        auth = self._wait_dist_stable("/tree/a/big", 3)
+        self.assertEqual(set(auth.values()), {0, 1, 2})
+
+    def _assert_one_rank(self, path, secs=30):
+        """
+        Wait until @path is fragmented, then check for @secs that all its
+        dirfrags stay on one rank and none is a distributed subtree.
+        """
+        self.wait_until_true(lambda: len(self._dirfrag_auth(path)) > 1, timeout=120)
+        for _ in range(secs // 5):
+            auth = self._dirfrag_auth(path)
+            subtrees = self._get_subtrees(status=self.status, rank="all", path=path)
+            dist = [s for s in subtrees if s['dir']['path'] == path and
+                                           s['distributed_ephemeral_pin']]
+            log.info(f"{path}: {len(auth)} dirfrags on ranks {set(auth.values())}, "
+                     f"{len(dist)} distributed subtrees")
+            self.assertEqual(len(set(auth.values())), 1)
+            self.assertEqual(dist, [])
+            time.sleep(5)
+
+    @staticmethod
+    def _frag_bits(dirfrag):
+        # "0x10000000467.011*" -> "011", "0x10000000467.*" -> ""
+        return dirfrag.split('.', 1)[1].rstrip('*')
+
+    def test_ephemeral_pin_dist_tree_distributed_between(self):
+        """
+        That a ceph.dir.pin.distributed between ceph.dir.pin.fragtree and a
+        fragmented directory takes precedence: the directory stays in the
+        fragment of its parent, on one rank.  And that a fragmented
+        directory pinned by ceph.dir.pin.distributed itself is spread by
+        that pin, below a tree policy too.
+        """
+
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p tree/a
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+setfattr -n ceph.dir.pin.distributed -v 1 tree/a
+""")
+        self._setup_big_dir()
+        self._assert_one_rank("/tree/a/big")
+
+        self.mount_a.setfattr("tree/a/big", "ceph.dir.pin.distributed", "1")
+        self.wait_until_true(
+            lambda: len(set(self._dirfrag_auth("/tree/a/big").values())) > 1,
+            timeout=150)
+
+    def test_ephemeral_pin_dist_tree_split_keeps_rank(self):
+        """
+        That a distributed dirfrag that splits further leaves all of its
+        fragments on its rank: the fragments are placed by their ancestor at
+        the minimum distribution depth.
+        """
+
+        self._setup_big_dir(tree="tree")
+        before = self._wait_dist_stable("/tree/a/big", 3)
+        # The 1000 files of _setup_big_dir() are about 16 in each of the
+        # 64 dirfrags of the distribution.  Lower the split size below
+        # that: a dirfrag splits the next time it is accessed.  Access
+        # them with a few creates and a listing of the directory from a
+        # fresh mount; creates in a distributed directory are slow with
+        # some clients, so do not rely on many of them.
+        self.config_set('mds', 'mds_bal_split_size', 10)
+        self.mount_a.run_shell_payload("""
+set -e
+for ((i = 1000; i < 1100; i++)); do
+    touch "tree/a/big/f$i"
+done
+""")
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("ls -l tree/a/big > /dev/null")
+        after = self._wait_dist_stable("/tree/a/big", 3)
+        log.info(f"before: {self._dist_map(before)}")
+        log.info(f"after: {self._dist_map(after)}")
+        self.assertGreater(len(after), len(before))
+        old = {self._frag_bits(f): r for f, r in before.items()}
+        for f, r in after.items():
+            bits = self._frag_bits(f)
+            parents = [b for b in old if bits.startswith(b)]
+            self.assertEqual(len(parents), 1, f"{f}: no single ancestor in {sorted(old)}")
+            self.assertEqual(r, old[parents[0]], f"{f} moved from rank {old[parents[0]]} to {r}")
+
+    def test_ephemeral_pin_dist_tree_grow_mds(self):
+        """
+        That raising max_mds spreads the distributed dirfrags over the new
+        rank too.
+        """
+
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        self._setup_big_dir(tree="tree")
+        auth = self._wait_dist_tree("/tree/a/big", 2)
+        self.assertEqual(set(auth.values()), {0, 1})
+
+        self.fs.set_max_mds(3)
+        self.status = self.fs.wait_for_daemons()
+        self._wait_dist_tree("/tree/a/big", 3)
+
+    def test_ephemeral_pin_dist_tree_distributed_config_off(self):
+        """
+        That ceph.dir.pin.fragtree follows mds_export_ephemeral_distributed:
+        turning it off stops distributing, turning it on again resumes.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_tree("/tree/a/big", 3)
+        _config_set_tmp(self, 'mds_export_ephemeral_distributed', False)
+        self._wait_no_dist_tree("/tree/a/big")
+        self.config_set('mds', 'mds_export_ephemeral_distributed', True)
+        self._wait_dist_tree("/tree/a/big", 3)
+
+    def test_ephemeral_pin_dist_tree_rename(self):
+        """
+        That a fragmented directory renamed into the tree of a
+        ceph.dir.pin.fragtree policy gets distributed, and that renamed out
+        of it, it no longer is.
+        """
+
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p tree/a out
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+""")
+        self._setup_big_dir(path="out/big")
+        self._assert_one_rank("/out/big", secs=15)
+
+        # a rename with no policy above either parent changes nothing
+        self.mount_a.run_shell_payload("mkdir out2 && mv out/big out2/big")
+        self._assert_one_rank("/out2/big", secs=15)
+
+        self.mount_a.run_shell_payload("mv out2/big tree/a/big")
+        self._wait_dist_tree("/tree/a/big", 3)
+
+        self.mount_a.run_shell_payload("mv tree/a/big out/big2")
+        self._wait_no_dist_tree("/out/big2")
+
+    def test_ephemeral_pin_dist_tree_getfattr(self):
+        """
+        That ceph.dir.pin.fragtree can be read back, rejects bad
+        values and is only accepted on directories.
+        """
+
+        self.mount_a.run_shell_payload("mkdir -p tree && touch tree/file")
+        self.assertEqual(self.mount_a.getfattr("tree", "ceph.dir.pin.fragtree"), "0")
+        self.mount_a.setfattr("tree", "ceph.dir.pin.fragtree", "1")
+        self.assertEqual(self.mount_a.getfattr("tree", "ceph.dir.pin.fragtree"), "1")
+        self.mount_a.setfattr("tree", "ceph.dir.pin.fragtree", "0")
+        self.assertEqual(self.mount_a.getfattr("tree", "ceph.dir.pin.fragtree"), "0")
+        with self.assertRaises(CommandFailedError):
+            self.mount_a.setfattr("tree", "ceph.dir.pin.fragtree", "foo")
+        with self.assertRaises(CommandFailedError):
+            self.mount_a.setfattr("tree/file", "ceph.dir.pin.fragtree", "1")
+
+    def test_ephemeral_pin_dist_tree_set_after(self):
+        """
+        That setting ceph.dir.pin.fragtree above a directory that is
+        already fragmented distributes it.
+        """
+
+        self._setup_big_dir()
+        self.mount_a.setfattr("tree", "ceph.dir.pin.fragtree", "1")
+        self._wait_dist_tree("/tree/a/big", 3)
+
+    def test_ephemeral_pin_dist_tree_off(self):
+        """
+        That clearing ceph.dir.pin.fragtree stops distributing the
+        fragmented directories below it.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.mount_a.setfattr("tree", "ceph.dir.pin.fragtree", "0")
+        self._wait_no_dist_tree("/tree/a/big")
+
+    def test_ephemeral_pin_dist_tree_override_pin(self):
+        """
+        That an export pin between the tree policy and a fragmented
+        directory takes precedence.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.mount_a.setfattr("tree/a", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/tree/a", 1)], timeout=120, status=self.status, rank="all", path="/tree/a")
+
+    def test_ephemeral_pin_dist_tree_failover(self):
+        """
+        That after an MDS failover the distributed dirfrags end up on the
+        same ranks as before.  (The restarted rank hands the imports it has
+        not loaded yet back to the inode's auth, like any empty import, and
+        the policy then moves them back.)
+        """
+
+        self._setup_big_dir(tree="tree")
+        before = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload("ls -l tree/a/big > /dev/null")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    after = self._dist_map(self._wait_dist_tree("/tree/a/big", 3))
+                    log.info(f"before={before}\nafter={after}")
+                    if after == before:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError("distribution not restored after failover") from e
+
+    def test_ephemeral_pin_dist_tree_failover_min_entries(self):
+        """
+        That a rank that fails and comes back learns again from the auth
+        of a directory that it is large enough for its
+        ceph.dir.pin.fragtree policy, when
+        mds_export_ephemeral_fragtree_min_entries is set: the decision
+        is not journaled, the auth sends it with the rejoin ack.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._setup_big_dir(tree="tree")
+        before = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        ino = self.mount_a.path_to_ino("tree/a/big")
+        auth = self._dirfrag_auth("/tree/a")
+        self.assertEqual(set(auth.values()), {0})
+        self.assertIn(1, set(dict(before).values()))
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload("ls -l tree/a/big > /dev/null")
+
+        def large():
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=1,
+                                      status=self.status)
+            log.info(f"rank 1: {inode['states']}")
+            return 'disttreelarge' in inode['states']
+        self.wait_until_true(large, timeout=60)
+        after = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        log.info(f"before={before}\nafter={after}")
+        self.assertEqual(after, before)
+
+    def test_ephemeral_pin_dist_tree_failover_idle(self):
+        """
+        That the filelock of an idle distributed directory comes to rest
+        when mds_export_ephemeral_fragtree_min_entries is set, and that a
+        rank that fails then learns from the rejoin ack of the auth that
+        the directory is large enough, without any other lock message,
+        and keeps its dirfrags.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._setup_big_dir(tree="tree")
+        before = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        ino = self.mount_a.path_to_ino("tree/a/big")
+        self.assertIn(1, set(dict(before).values()))
+        self.mount_a.umount_wait() # no caps: nothing moves the filelock
+
+        def inode(rank):
+            return self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank,
+                                     status=self.status)
+        def filelock(rank):
+            # SimpleLock::dump() leaves out a sync lock that nobody holds
+            return inode(rank)['filelock'].get('state', 'sync')
+        # the auth stops nudging the filelock once the replicas have the
+        # decision: the same stable state on both ranks for 20s.  That is
+        # sync if the last request of the client read it, or mix if a
+        # replica asked for it to be scattered after that: a directory with
+        # subtree dirfrags stays scattered when nobody uses it.
+        stable = [0, None]
+        def at_rest():
+            s0, s1 = filelock(0), filelock(1)
+            log.info(f"filelock: rank 0 {s0} rank 1 {s1}")
+            same = s0 == s1 and s0 in ('sync', 'mix')
+            stable[0] = stable[0] + 1 if same and s0 == stable[1] else 0
+            stable[1] = s0 if same else None
+            return stable[0] >= 4
+        self.wait_until_true(at_rest, timeout=300, period=5)
+
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+        states = inode(1)['states']
+        log.info(f"rank 1 after the failover: {states}")
+        self.assertIn('disttreelarge', states)
+        # a few looks at the pins
+        for _ in range(15):
+            cur = self._dist_map(self._dirfrag_auth("/tree/a/big"))
+            moved = [(f, r) for f, r in cur if r != dict(before).get(f)]
+            self.assertEqual(moved, [], "dirfrags moved after the failover")
+            time.sleep(2)
+        after = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        log.info(f"before={before}\nafter={after}")
+        self.assertEqual(after, before)
+
+    def test_ephemeral_pin_dist_tree_shrink_mds(self):
+        """
+        That shrinking max_mds moves the distributed dirfrags off the
+        stopped rank and keeps them distributed over the rest.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        auth = self._wait_dist_tree("/tree/a/big", 2)
+        self.assertTrue(all(r < 2 for r in auth.values()))
+
+    def test_ephemeral_pin_dist_tree_min_entries(self):
+        """
+        That a fragmented directory smaller than
+        mds_export_ephemeral_fragtree_min_entries stays in the
+        subtree of its parent, and is distributed once it grows past it.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 1500)
+        self._setup_big_dir(tree="tree", count=1000)
+        # fragmented, all on the rank of the parent, and no subtree of its own
+        for i in range(4):
+            time.sleep(5)
+            auth = self._dirfrag_auth("/tree/a/big")
+            prank = set(self._dirfrag_auth("/tree/a").values())
+            subtrees = [s for s in self._get_subtrees(status=self.status, rank="all", path="/tree/a/big")
+                        if s['dir']['path'] == "/tree/a/big"]
+            log.info(f"dirfrags on {auth}, parent on {prank}, {len(subtrees)} subtrees")
+            self.assertGreater(len(auth), 1)
+            self.assertEqual(set(auth.values()), prank)
+            self.assertEqual(subtrees, [])
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 1000; i < 2000; i++)); do
+    touch "tree/a/big/f$i"
+done
+""")
+        self._wait_dist_tree("/tree/a/big", 3)
+
+    def test_ephemeral_pin_dist_tree_min_entries_lowered(self):
+        """
+        That lowering mds_export_ephemeral_fragtree_min_entries below
+        the size of a fragmented directory distributes it, with no further
+        change to the directory, and raising it again gathers it back.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._setup_big_dir(tree="tree", count=1000)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.wait_until_true(
+            lambda: len(self._dirfrag_auth("/tree/a/big")) > 1, timeout=60)
+        time.sleep(10)
+        self.assertEqual(set(self._dirfrag_auth("/tree/a/big").values()), prank)
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._wait_no_dist_tree("/tree/a/big")
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == prank,
+            timeout=150)
+
+    def test_ephemeral_pin_dist_tree_min_entries_importer(self):
+        """
+        That only the auth of a directory decides from its size whether a
+        ceph.dir.pin.fragtree policy distributes it.  The directory
+        is shrunk to between half of
+        mds_export_ephemeral_fragtree_min_entries and the threshold,
+        where it stays distributed, and max_mds is grown: the new rank
+        imports dirfrags of a directory it has never seen distributed, and
+        has to keep them.  On its own it would find the directory too small,
+        and the export pin above the policy would send them back to rank 0.
+        Once the directory shrinks below half of the threshold, every
+        dirfrag goes back to rank 0.
+        """
+
+        path = "/top/tree/a/big"
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.status = self.fs.status()
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 1500)
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p top/tree
+setfattr -n ceph.dir.pin -v 0 top
+""")
+        self._setup_big_dir(path="top/tree/a/big", count=2000, tree="top/tree")
+        self._wait_dist_stable(path, 2)
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 1000; i < 2000; i++)); do
+    rm "top/tree/a/big/f$i"
+done
+""")
+        self._wait_dist_stable(path, 2)
+
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+        self.status = self.fs.status()
+        auth = self._wait_dist_stable(path, 3)
+        for i in range(6):
+            time.sleep(5)
+            self.assertEqual(self._dist_map(self._dirfrag_auth(path)), self._dist_map(auth))
+        ino = self.mount_a.path_to_ino("top/tree/a/big")
+        for rank in set(auth.values()) - {0}:
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank, status=self.status)
+            log.info(f"rank {rank}: {inode['states']}")
+            self.assertIn('disttreelarge', inode['states'])
+
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 500; i < 1000; i++)); do
+    rm "top/tree/a/big/f$i"
+done
+""")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    auth = self._dirfrag_auth(path)
+                    subtrees = [s for s in self._get_subtrees(status=self.status, rank="all", path=path)
+                                if s['dir']['path'] == path]
+                    log.info(f"dirfrags on {auth}, {len(subtrees)} subtrees")
+                    if set(auth.values()) == {0} and not subtrees:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} did not go back to rank 0") from e
+
+    def test_ephemeral_pin_dist_tree_min_entries_odd(self):
+        """
+        That a distributed directory goes back to rank 0 once it shrinks
+        below half of mds_export_ephemeral_fragtree_min_entries,
+        rounded up.  With a threshold of 3, the directory is emptied but for
+        one file in a dirfrag on another rank: one entry is below the half,
+        2, so the export pin above the policy takes that dirfrag back to
+        rank 0.  Rounded down, the half would be 1, and the directory would
+        stay distributed.
+        """
+
+        path = "/top/tree/a/big"
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 3)
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p top/tree
+setfattr -n ceph.dir.pin -v 0 top
+""")
+        self._setup_big_dir(path="top/tree/a/big", tree="top/tree")
+        self._wait_dist_stable(path, 3)
+        keep = None
+        for info in self.fs.get_ranks(status=self.status):
+            if info['rank'] == 0:
+                continue
+            dirs = self.fs.rank_asok(['dump', 'dir', path, '--dentry_dump'],
+                                     rank=info['rank'], status=self.status)
+            for d in dirs or []:
+                if not d.get('is_auth'):
+                    continue
+                names = [os.path.basename(dn['path']) for dn in d.get('dentries', [])]
+                names = [n for n in names if n.startswith('f')]
+                if names:
+                    keep = names[0]
+                    log.info(f"keeping {keep} in {d['dirfrag']} on rank {info['rank']}")
+                    break
+            if keep:
+                break
+        self.assertIsNotNone(keep)
+        self.mount_a.run_shell_payload(f"""
+set -ex
+for ((i = 0; i < 1000; i++)); do
+    [ "f$i" = "{keep}" ] || rm "top/tree/a/big/f$i"
+done
+""")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    auth = self._dirfrag_auth(path)
+                    subtrees = [s for s in self._get_subtrees(status=self.status, rank="all", path=path)
+                                if s['dir']['path'] == path]
+                    log.info(f"dirfrags on {auth}, {len(subtrees)} subtrees")
+                    if set(auth.values()) == {0} and not subtrees:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} did not go back to rank 0") from e
+
+    def test_ephemeral_pin_dist_tree_min_entries_gather(self):
+        """
+        That a distributed directory that shrinks below half of
+        mds_export_ephemeral_fragtree_min_entries goes back to the
+        rank of its parent without an export pin above the policy: no
+        dirfrag is left on another rank, as a subtree of its own.
+        """
+
+        path = "/tree/a/big"
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 1500)
+        self._setup_big_dir(tree="tree", count=2000)
+        self._wait_dist_stable(path, 3)
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 500; i < 2000; i++)); do
+    rm "tree/a/big/f$i"
+done
+""")
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    auth = self._dirfrag_auth(path)
+                    subtrees = [s for s in self._get_subtrees(status=self.status, rank="all", path=path)
+                                if s['dir']['path'] == path]
+                    log.info(f"dirfrags on {auth}, parent on {prank}, {len(subtrees)} subtrees")
+                    if set(auth.values()) <= prank and not subtrees:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} did not go back to the rank of its parent") from e
+        # and it stays there
+        for i in range(6):
+            time.sleep(5)
+            auth = self._dirfrag_auth(path)
+            log.info(f"dirfrags on {auth}")
+            self.assertLessEqual(set(auth.values()), prank)
+
+    def test_ephemeral_pin_dist_tree_gather_ratio(self):
+        """
+        That mds_export_ephemeral_fragtree_gather_ratio sets the size
+        below which a distributed directory goes back to the rank of its
+        parent.  With a threshold of 1500 and a ratio of 0.9, the directory
+        stays distributed at 1400 entries and goes back at 1300, below 1350.
+        With the default ratio of 0.5 it would stay distributed down to 750.
+        """
+
+        path = "/tree/a/big"
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 1500)
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_gather_ratio', 0.9)
+        self._setup_big_dir(tree="tree", count=2000)
+        self._wait_dist_stable(path, 3)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 1400; i < 2000; i++)); do
+    rm "tree/a/big/f$i"
+done
+""")
+        # still above the gather size: it stays distributed
+        for i in range(6):
+            time.sleep(5)
+            auth = self._dirfrag_auth(path)
+            log.info(f"1400 entries: dirfrags on {auth}, parent on {prank}")
+            self.assertFalse(set(auth.values()) <= prank)
+        self.mount_a.run_shell_payload("""
+set -ex
+for ((i = 1300; i < 1400; i++)); do
+    rm "tree/a/big/f$i"
+done
+""")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    auth = self._dirfrag_auth(path)
+                    subtrees = [s for s in self._get_subtrees(status=self.status, rank="all", path=path)
+                                if s['dir']['path'] == path]
+                    log.info(f"1300 entries: dirfrags on {auth}, parent on {prank}, {len(subtrees)} subtrees")
+                    if set(auth.values()) <= prank and not subtrees:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} did not go back to the rank of its parent") from e
+
+    def test_ephemeral_pin_dist_tree_gather_keeps_moved(self):
+        """
+        That the ranks do not gather to its auth the fragments of a
+        directory too small for its ceph.dir.pin.fragtree policy that were
+        moved by other means, like the balancer: only the fragments the
+        policy put on a rank are its to take back.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p tree/a/big
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+for ((i = 0; i < 20; i++)); do
+    touch "tree/a/big/pre$i"
+done
+""")
+        # move the directory, not fragmented yet, as the balancer would
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {0},
+            timeout=60)
+        self.fs.rank_asok(['export', 'dir', '/tree/a/big', '1'], rank=0,
+                          status=self.status)
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {1},
+            timeout=60)
+        # it fragments on rank 1
+        self._setup_big_dir()
+        self.wait_until_true(
+            lambda: len(self._dirfrag_auth("/tree/a/big")) > 4, timeout=120)
+        # requeue every fragmented directory
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 99999)
+        # none goes back to rank 0, not even those the policy maps to
+        # rank 1
+        for _ in range(8):
+            time.sleep(5)
+            auth = self._dirfrag_auth("/tree/a/big")
+            log.info(f"/tree/a/big: {self._dist_map(auth)}")
+            self.assertEqual(set(auth.values()), {1})
+        self._wait_no_dist_tree("/tree/a/big", timeout=30)
+
+    def test_ephemeral_pin_dist_tree_gather_reversed(self):
+        """
+        That a fragment that a rank gathers to the auth of its inode, as
+        its directory is too small for its ceph.dir.pin.fragtree policy,
+        is gathered again when the export is reversed: the fragment stays
+        the policy's until the export to the auth finishes.
+        """
+
+        path = "/tree/a/big"
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_stable(path, 3)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.assertEqual(len(prank), 1)
+        prank = prank.pop()
+        others = [r for r in range(3) if r != prank]
+
+        # The auth of the inode holds every import at MExportDir, until a
+        # client connects.
+        self.fs.rank_asok(['config', 'set', 'mds_inject_migrator_session_race',
+                           'true'], rank=prank, status=self.status)
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+
+        def exporting():
+            n = 0
+            for r in others:
+                for st in self.fs.rank_asok(['dump_export_states'], rank=r,
+                                            status=self.status):
+                    if st['state'] == 'exporting' and st['peer'] == prank:
+                        n += 1
+            log.info(f"{n} gathers held at the auth, mds.{prank}")
+            return n > 0
+        self.wait_until_true(exporting, timeout=60)
+
+        # The exporters reverse the held exports when the auth fails.  The
+        # daemon that takes the rank over does not hold the imports.
+        self.fs.rank_fail(rank=prank)
+        self.status = self.fs.wait_for_daemons()
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth(path).values()) == {prank},
+            timeout=120)
+        self._wait_no_dist_tree(path, timeout=60)
+
+    def _check_random_between(self, base, setup):
+        """
+        Create fragmented directories @base/c$c/big after running @setup,
+        which sets ceph.dir.pin.random 0.5 above them, and check that each
+        big directory whose parent was randomly pinned but which was not
+        itself stays with its parent, on one rank, and is not distributed.
+        """
+        n = 24
+        _config_set_tmp(self, 'mds_bal_split_size', 100)
+        _config_set_tmp(self, 'mds_bal_merge_size', 1)
+        _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
+        self.mount_a.run_shell_payload(f"""
+set -ex
+mkdir -p {base}
+{setup}
+for ((c = 0; c < {n}; c++)); do
+    mkdir -p {base}/c$c/big
+    for ((i = 0; i < 400; i++)); do
+        touch "{base}/c$c/big/f$i"
+    done
+done
+""")
+        top = "/" + base.split("/")[0]
+        def random_pinned():
+            subtrees = self._get_subtrees(status=self.status, rank="all", path=top)
+            return set(s['dir']['path'] for s in subtrees if s['random_ephemeral_pin'])
+        # wait until the random pins have all become subtrees
+        prev = None
+        with safe_while(sleep=10, tries=12) as proceed:
+            while proceed():
+                pinned = random_pinned()
+                if pinned == prev:
+                    break
+                prev = pinned
+        # the directories whose parent was randomly pinned but which were not
+        cases = [c for c in range(n)
+                 if f"/{base}/c{c}" in pinned and f"/{base}/c{c}/big" not in pinned]
+        log.info(f"randomly pinned: {sorted(pinned)}; checking {cases}")
+        self.assertTrue(cases)
+
+        def settled():
+            pinned = random_pinned()
+            for c in cases:
+                big = f"/{base}/c{c}/big"
+                self.assertNotIn(big, pinned)
+                auth = self._dirfrag_auth(big)
+                crank = set(self._dirfrag_auth(f"/{base}/c{c}").values())
+                dist = [s for s in self._get_subtrees(status=self.status, rank="all", path=big)
+                        if s['dir']['path'] == big and s['distributed_ephemeral_pin']]
+                log.info(f"{big}: {len(auth)} dirfrags on {set(auth.values())}, parent on {crank}, {len(dist)} distributed")
+                if len(auth) < 2 or len(crank) != 1 or set(auth.values()) != crank or dist:
+                    return False
+            return True
+        # and so for 20s in a row
+        ok = 0
+        with safe_while(sleep=5, tries=40) as proceed:
+            while proceed():
+                ok = ok + 1 if settled() else 0
+                if ok >= 4:
+                    break
+
+    def test_ephemeral_pin_dist_tree_random_between(self):
+        """
+        That a directory randomly pinned by a ceph.dir.pin.random policy
+        between ceph.dir.pin.fragtree and a fragmented directory
+        takes precedence: a fragmented directory below it that was not
+        randomly pinned itself stays with it, on one rank, and is not
+        distributed.
+        """
+
+        self._check_random_between("tree/r", """
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+setfattr -n ceph.dir.pin.random -v 0.5 tree/r
+""")
+
+    def test_ephemeral_pin_dist_tree_random_bal_mask(self):
+        """
+        That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and
+        a randomly pinned directory hides the policy, also when the
+        ceph.dir.pin.random policy of that pin is above the tree policy: a
+        fragmented directory below the randomly pinned one that was not
+        randomly pinned itself stays with it, on one rank, and is not
+        distributed.
+        """
+
+        self._check_random_between("rp/tree/m", """
+setfattr -n ceph.dir.pin.random -v 0.5 rp
+setfattr -n ceph.dir.pin.fragtree -v 1 rp/tree
+setfattr -n ceph.dir.bal.mask -v 0,1,2 rp/tree/m
+""")
 
     def test_ephemeral_random(self):
         """
@@ -698,6 +1642,181 @@ done
         log.info("{0} migrations have occured due to the cluster resizing".format(count))
         # rebalancing from 3 -> 2 may cause half of rank 0/1 to move and all of rank 2
         self.assertLessEqual((count/len(subtrees_old)), (1.0/3.0/2.0 + 1.0/3.0/2.0 + 1.0/3.0)*1.25) # aka .66 with 25% overbudget
+
+class TestDistTreeClients(CephFSTestCase):
+    MDSS_REQUIRED = 3
+    CLIENTS_REQUIRED = 2
+
+    def _wait_dist_tree_settled(self, path, ino, timeout=150):
+        """
+        Wait until the dirfrags of @path stay on the same ranks for 10s
+        and every rank that has the inode @ino has the dirfragtree of its
+        auth.
+        """
+        def state():
+            frags = {}
+            trees = {}
+            for info in self.fs.get_ranks(status=self.status):
+                r = info['rank']
+                try:
+                    dirs = self.fs.rank_asok(["dump", "dir", path], rank=r,
+                                             status=self.status) or []
+                    i = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=r,
+                                          status=self.status)
+                except CommandFailedError:
+                    continue
+                for d in dirs:
+                    if d.get('is_auth'):
+                        frags[d['dirfrag']] = r
+                if i:
+                    trees[r] = (i['is_auth'], sorted(
+                        (s['frag'], s['children'])
+                        for s in i['dirfragtree']['splits']))
+            return frags, trees
+        prev = None
+        try:
+            with safe_while(sleep=10, tries=timeout//10) as proceed:
+                while proceed():
+                    frags, trees = state()
+                    auth = [t for a, t in trees.values() if a]
+                    agree = (len(auth) == 1 and
+                             all(t == auth[0] for _, t in trees.values()))
+                    log.info(f"{path}: {len(frags)} dirfrags on ranks "
+                             f"{sorted(set(frags.values()))}, trees agree: {agree}")
+                    if agree and frags == prev:
+                        return frags
+                    prev = frags
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{path} did not settle") from e
+
+    def test_dist_tree_lookups_not_forwarded(self):
+        """
+        That the lookups clients send for the files of a directory spread
+        over the ranks by ceph.dir.pin.fragtree go to the rank of each
+        fragment and are not forwarded, and that its hot dirfrags are not
+        replicated for read load: they are spread over the ranks already,
+        and replies list no replicas that are not there for read load.
+        """
+
+        self.fs.set_max_mds(3)
+        self.status = self.fs.wait_for_daemons()
+        _config_set_tmp(self, 'mds_export_ephemeral_distributed', True)
+        _config_set_tmp(self, 'mds_bal_split_size', 100)
+        _config_set_tmp(self, 'mds_bal_merge_size', 1)
+        _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
+        # replicate any dirfrag that gets read
+        _config_set_tmp(self, 'mds_bal_replicate_threshold', 1)
+        nfiles = 1000
+        self.mount_a.run_shell_payload(f"""
+set -ex
+mkdir -p tree/a/big
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+for ((i = 0; i < {nfiles}; i++)); do
+    touch "tree/a/big/f$i"
+done
+""")
+        path = "/tree/a/big"
+
+        def ranks():
+            auth = {}
+            for info in self.fs.get_ranks(status=self.status):
+                for d in self.fs.rank_asok(["dump", "dir", path], rank=info['rank'],
+                                           status=self.status) or []:
+                    if d.get('is_auth'):
+                        auth[d['dirfrag']] = (info['rank'], d.get('is_rep'))
+            return auth
+        self.wait_until_true(lambda: len(set(r for r, _ in ranks().values())) == 3,
+                             timeout=150)
+        # Count on a settled directory.  The fragments, with about 125
+        # entries each, are above the split size, and the ranks they were
+        # placed on go on splitting them; until the auth of the inode has
+        # gathered those splits, clients get the old dirfragtree and send
+        # the lookups of the new fragments to the auth, which forwards
+        # them.  test_dist_tree_replicas_get_split_fragtree covers that
+        # case; this one is about the routing once the tree is known.
+        _config_set_tmp(self, 'mds_bal_split_size', 100000)
+        self._wait_dist_tree_settled(path, self.mount_a.path_to_ino("tree/a/big"))
+
+        def counters():
+            out = {}
+            for info in self.fs.get_ranks(status=self.status):
+                c = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=info['rank'],
+                                      status=self.status)['mds']
+                out[info['rank']] = (c['request'], c['forward'])
+            return out
+        before = counters()
+        for _ in range(3):
+            # a new client each pass, so that the lookups go to the MDS
+            self.mount_b.umount_wait()
+            self.mount_b.mount_wait()
+            self.mount_b.run_shell_payload(f"""
+for ((i = 0; i < {nfiles}; i++)); do
+    stat "tree/a/big/f$i" > /dev/null
+done
+""")
+        after = counters()
+        requests = sum(after[r][0] - before[r][0] for r in after)
+        forwards = sum(after[r][1] - before[r][1] for r in after)
+        log.info(f"{requests} requests, {forwards} forwarded: {before} -> {after}")
+        self.assertGreater(requests, nfiles)
+        # Each pass is a new client: it learns the rank of a fragment from
+        # the first reply for it, and its first lookup there goes to the
+        # auth of the directory and is forwarded once.  Without the routing
+        # to the fragment auth about two thirds of the lookups would be.
+        self.assertLess(forwards, requests // 4)
+        auth = ranks()
+        log.info(f"{path}: {auth}")
+        self.assertFalse(any(rep for _, rep in auth.values()))
+
+    def test_dist_tree_shared_dir_unlink(self):
+        """
+        That clients unlinking the files of one directory spread over two
+        ranks by ceph.dir.pin.fragtree, while they also look it up,
+        do not stall: a scatterlock gather on the directory inode, with the
+        replica holding the wrlocks of unlinks that early replied, used to
+        wait for the next MDS tick for every few unlinks.
+        """
+
+        _config_set_tmp(self, 'mds_bal_split_size', 100)
+        _config_set_tmp(self, 'mds_bal_merge_size', 1)
+        _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        n = 2000
+        self.mount_a.run_shell_payload("mkdir -p tree/a/shared && setfattr -n ceph.dir.pin.fragtree -v 1 tree")
+        procs = [m.run_shell_payload(f"""
+set -e
+for ((i = 0; i < {n}; i++)); do touch "tree/a/shared/{m.client_id}.$i"; done
+""", wait=False) for m in (self.mount_a, self.mount_b)]
+        for p in procs:
+            p.wait()
+
+        def ranks():
+            subtrees = self._get_subtrees(status=self.status, rank="all", path="/tree/a/shared")
+            return set(s['auth_first'] for s in subtrees
+                       if s['dir']['path'] == "/tree/a/shared" and s['distributed_ephemeral_pin'])
+        with safe_while(sleep=5, tries=30) as proceed:
+            while proceed():
+                r = ranks()
+                log.info(f"distributed subtrees on ranks {r}")
+                if r:
+                    break
+
+        start = time.time()
+        procs = [m.run_shell_payload(f"""
+set -e
+( while :; do stat tree/a/shared > /dev/null; ls tree/a > /dev/null; sleep 0.01; done ) &
+looker=$!
+for ((i = 0; i < {n}; i++)); do rm "tree/a/shared/{m.client_id}.$i"; done
+kill $looker
+""", wait=False) for m in (self.mount_a, self.mount_b)]
+        for p in procs:
+            p.wait()
+        elapsed = time.time() - start
+        log.info(f"{2 * n} unlinks took {elapsed:.1f}s")
+        self.assertLess(elapsed, 300)
+        self.mount_a.run_shell_payload("rmdir tree/a/shared")
+
 
 class TestDumpExportStates(CephFSTestCase):
     MDSS_REQUIRED = 2
