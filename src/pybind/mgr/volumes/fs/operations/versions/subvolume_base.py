@@ -317,6 +317,10 @@ class SubvolumeBase(object):
         # isolate namespace
         xattr_key = xattr_val = None
         pool_namespace = attrs.get("pool_namespace")
+        # to_utf8b() below turns a bool into b'True'/b'False', which would
+        # silently be set as pool namespace.
+        assert not isinstance(pool_namespace, bool), \
+            f'pool_namespace = {pool_namespace}'
         if pool_namespace is not None:
             # enforce security isolation, use separate namespace
             # for this subvolume
@@ -336,6 +340,7 @@ class SubvolumeBase(object):
                                                "ceph.dir.layout.pool")
         if xattr_key and xattr_val:
             try:
+                xattr_val = to_utf8b(xattr_val)
                 self.fs.setxattr(path, xattr_key, xattr_val.encode('utf-8'), 0)
             except cephfs.Error as e:
                 raise VolumeException(-e.args[0], e.args[1])
