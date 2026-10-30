@@ -5606,23 +5606,25 @@ void RGWPostObj::execute(optional_yield y)
     }
 
     if (cksum_filter) {
+      const auto &hdr = cksum_filter->header();
+
+      auto expected_ck = cksum_filter->expected(*s->info.env);
       auto cksum_verify =
           cksum_filter->verify(*s->info.env); // valid or no supplied cksum
       cksum = get<1>(cksum_verify);
-      if (std::get<0>(cksum_verify)) {
+      if ((!expected_ck) ||
+	  std::get<0>(cksum_verify)) {
         buffer::list cksum_bl;
         cksum->encode(cksum_bl);
         emplace_attr(RGW_ATTR_CKSUM, std::move(cksum_bl));
       } else {
         /* content checksum mismatch */
-        const auto &hdr = cksum_filter->header();
-
         ldpp_dout_fmt(this, 4,
 		      "{} content checksum mismatch"
 		      "\n\tcalculated={} != \n\texpected={}",
-		      hdr.second,
+		      (hdr.second) ? hdr.second : "(no supplied checksum header)",
 		      cksum->to_armor(),
-		      cksum_filter->expected(*s->info.env));
+		      (!!expected_ck) ? expected_ck : "(checksum unavailable)");
 
         op_ret = -ERR_BAD_DIGEST;
         return;
