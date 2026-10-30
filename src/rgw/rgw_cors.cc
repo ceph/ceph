@@ -175,7 +175,7 @@ static bool is_string_in_set(set<string>& s, string h) {
       list<string> ssplit;
       unsigned flen = 0;
       
-      get_str_list((*it), "* \t", ssplit);
+      get_str_list((*it), "*", ssplit);
       if (off != 0) {
         if (ssplit.empty())
           continue;
@@ -192,7 +192,7 @@ static bool is_string_in_set(set<string>& s, string h) {
         string sl = ssplit.front();
         dout(10) << "Finding " << sl << ", in " << h 
           << ", at offset not less than " << flen << dendl;
-        if (h.size() < sl.size() ||
+        if (h.size() < flen + sl.size() ||
 	    h.compare((h.size() - sl.size()), sl.size(), sl) != 0)
           continue;
         ssplit.pop_front();

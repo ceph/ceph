@@ -71,3 +71,28 @@ TEST(RGWCORS, HostNameRuleStillOriginOnly)
   auto it_first = cfg.get_rules().begin();
   EXPECT_EQ(cfg.host_name_rule("https://app.example"), &(*it_first));
 }
+
+TEST(RGWCORS, WildcardPrefixAndSuffixDoNotOverlap)
+{
+  RGWCORSRule rule = make_rule("https://a*a.com", RGW_CORS_GET);
+  EXPECT_FALSE(rule.is_origin_present("https://a.com"));
+  EXPECT_TRUE(rule.is_origin_present("https://aa.com"));
+  EXPECT_TRUE(rule.is_origin_present("https://abca.com"));
+}
+
+TEST(RGWCORS, WildcardKeepsBlanksLiteral)
+{
+  RGWCORSRule blank = make_rule("* example.com", RGW_CORS_GET);
+  EXPECT_FALSE(blank.is_origin_present("https://myexample.com"));
+
+  RGWCORSRule dot = make_rule("*.example.com", RGW_CORS_GET);
+  EXPECT_TRUE(dot.is_origin_present("https://app.example.com"));
+  EXPECT_FALSE(dot.is_origin_present("https://myexample.com"));
+}
+
+TEST(RGWCORS, WildcardAllowedHeaderDoesNotOverlap)
+{
+  RGWCORSRule rule = make_rule("https://app.example", RGW_CORS_GET, "x-*-id");
+  EXPECT_FALSE(rule.is_header_allowed("x-id", 4));
+  EXPECT_TRUE(rule.is_header_allowed("x-a-id", 6));
+}
