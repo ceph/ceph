@@ -35,6 +35,9 @@ class OpSmException(Exception):
     def __str__(self):
         return "{0} ({1})".format(self.errno, self.error_str)
 
+class InvalidUuidError(VolumeException):
+    pass
+
 class NotImplementedException(Exception):
     pass
 
