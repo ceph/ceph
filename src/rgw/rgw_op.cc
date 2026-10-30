@@ -9927,6 +9927,17 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
     op_ret = -ERR_INVALID_RETENTION_PERIOD;
     return;
   }
+  // refuse a period that is representable on its own but whose lock-until date
+  // would not be, rather than accepting the rule and then failing every object
+  // write against the bucket
+  if (obj_lock.has_rule() &&
+      !obj_lock.get_lock_until_date(ceph::real_clock::now())) {
+    s->err.message = "retention period ends after the latest representable "
+        "date and would not protect the object";
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -ERR_INVALID_RETENTION_PERIOD;
+    return;
+  }
 
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                          &data, nullptr, s->info, s->err, y);

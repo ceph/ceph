@@ -102,14 +102,27 @@ void RGWObjectLock::dump(Formatter *f) const {
   }
 }
 
-ceph::real_time RGWObjectLock::get_lock_until_date(const ceph::real_time& mtime) const {
+std::optional<ceph::real_time> RGWObjectLock::get_lock_until_date(
+    const ceph::real_time& mtime) const {
   if (!rule_exist) {
     return ceph::real_time();
   }
-  if (int days = get_days(); days > 0) {
-    return mtime + std::chrono::days(days);
+  // a rule stored before retention_period_valid() bounded the period, or one
+  // replicated from a zone that has not been upgraded, can still be out of
+  // range. Converting it would wrap, so report the failure instead.
+  if (!retention_period_valid()) {
+    return std::nullopt;
   }
-  return mtime + std::chrono::years(get_years());
+  const ceph::timespan period = get_days() > 0
+      ? std::chrono::duration_cast<ceph::timespan>(
+	  std::chrono::days(get_days()))
+      : std::chrono::duration_cast<ceph::timespan>(
+	  std::chrono::years(get_years()));
+  // the period alone is representable, but mtime + period need not be
+  if (period > ceph::timespan::max() - mtime.time_since_epoch()) {
+    return std::nullopt;
+  }
+  return mtime + period;
 }
 
 list<RGWObjectLock> RGWObjectLock::generate_test_instances() {

@@ -1907,9 +1907,15 @@ int DB::Object::Write::_do_write_meta(const DoutPrefixProvider *dpp,
     // && meta.flags == PUT_OBJ_CREATE) {
     auto iter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
     if (iter == attrs.end()) {
-      real_time lock_until_date = target->bucket_info.obj_lock.get_lock_until_date(meta.set_mtime);
+      auto lock_until_date = target->bucket_info.obj_lock.get_lock_until_date(meta.set_mtime);
+      if (!lock_until_date) {
+        ldpp_dout(dpp, 0) << "ERROR: the bucket's object lock rule has a "
+            "retention period that cannot be represented; refusing to write an "
+            "object that could not be locked" << dendl;
+        return -ERR_INVALID_RETENTION_PERIOD;
+      }
       string mode = target->bucket_info.obj_lock.get_mode();
-      RGWObjectRetention obj_retention(mode, lock_until_date);
+      RGWObjectRetention obj_retention(mode, *lock_until_date);
       bufferlist bl;
       obj_retention.encode(bl);
       (*attrset)[RGW_ATTR_OBJECT_RETENTION] = bl;

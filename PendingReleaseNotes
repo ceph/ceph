@@ -33,6 +33,16 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: Fixed a S3 Object Lock bug where a default retention period ending
+  after 2554-07-21T23:34:33Z was stored as a wrapped, usually already-expired,
+  date. ``PutObjectLockConfiguration`` now rejects a ``DefaultRetention`` of
+  more than 213503 ``Days`` or 584 ``Years``, or one whose period would end
+  after that date, with ``InvalidRetentionPeriod``. Existing object locks
+  cannot be repaired; affected objects can be identified with a HeadObject
+  request based on the ``x-amz-object-lock-retain-until-date`` response header.
+  A bucket that still carries an out-of-range rule now rejects new object
+  writes with ``InvalidRetentionPeriod`` until the rule is replaced.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a

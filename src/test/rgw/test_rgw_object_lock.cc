@@ -131,7 +131,7 @@ TEST(ObjectLockConfiguration, LockUntilDateDays)
   // compare counts: gtest cannot print std::chrono::duration with every libstdc++
   EXPECT_EQ(std::chrono::seconds(720 * 24h).count(),
             std::chrono::duration_cast<std::chrono::seconds>(
-                lock.get_lock_until_date(mtime) - mtime).count());
+                *lock.get_lock_until_date(mtime) - mtime).count());
 }
 
 TEST(ObjectLockConfiguration, LockUntilDateYears)
@@ -140,7 +140,35 @@ TEST(ObjectLockConfiguration, LockUntilDateYears)
   // one year is the average Gregorian year of 365.2425 days
   EXPECT_EQ(31556952,
             std::chrono::duration_cast<std::chrono::seconds>(
-                lock.get_lock_until_date(mtime) - mtime).count());
+                *lock.get_lock_until_date(mtime) - mtime).count());
+}
+
+TEST(ObjectLockConfiguration, RetentionPeriodRange)
+{
+  // ceph::real_time counts nanoseconds in 64 bits: 213503 days, or 584 years
+  EXPECT_TRUE(lock_from_rule("<Mode>GOVERNANCE</Mode><Days>213503</Days>").retention_period_valid());
+  EXPECT_FALSE(lock_from_rule("<Mode>GOVERNANCE</Mode><Days>213504</Days>").retention_period_valid());
+  EXPECT_TRUE(lock_from_rule("<Mode>GOVERNANCE</Mode><Years>584</Years>").retention_period_valid());
+  EXPECT_FALSE(lock_from_rule("<Mode>GOVERNANCE</Mode><Years>585</Years>").retention_period_valid());
+}
+
+TEST(ObjectLockConfiguration, LockUntilDateOutOfRange)
+{
+  // a period that retention_period_valid() refuses
+  EXPECT_FALSE(lock_from_rule("<Mode>COMPLIANCE</Mode><Years>585</Years>")
+               .get_lock_until_date(mtime).has_value());
+
+  // a period that fits on its own must still fit when added to mtime
+  auto until = lock_from_rule("<Mode>COMPLIANCE</Mode><Years>530</Years>")
+               .get_lock_until_date(mtime);
+  ASSERT_TRUE(until.has_value());
+  EXPECT_GT(*until, mtime);
+  EXPECT_FALSE(lock_from_rule("<Mode>COMPLIANCE</Mode><Years>531</Years>")
+               .get_lock_until_date(mtime).has_value());
+  EXPECT_TRUE(lock_from_rule("<Mode>COMPLIANCE</Mode><Days>193828</Days>")
+              .get_lock_until_date(mtime).has_value());
+  EXPECT_FALSE(lock_from_rule("<Mode>COMPLIANCE</Mode><Days>193829</Days>")
+               .get_lock_until_date(mtime).has_value());
 }
 
 TEST(ObjectLockConfiguration, EncodeDecode)
