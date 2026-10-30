@@ -3871,7 +3871,26 @@ int RGWCreateBucket::verify_permission(optional_yield y)
     return -EACCES;
   }
 
-  if (object_ownership) {
+  // an ACL other than private requires s3:PutBucketAcl permission
+  if (s->has_acl_header ||
+      (!s->canned_acl.empty() && s->canned_acl != "private")) {
+    if (!verify_user_permission(this, s, arn, rgw::IAM::s3PutBucketAcl, false)) {
+      return -EACCES;
+    }
+  }
+
+  // x-amz-bucket-object-lock-enabled: true requires the
+  // s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning permissions
+  if (s->amz_bucket_object_lock_enabled &&
+      boost::algorithm::iequals(*s->amz_bucket_object_lock_enabled, "true")) {
+    if (!verify_user_permission(this, s, arn, rgw::IAM::s3PutBucketObjectLockConfiguration, false) ||
+        !verify_user_permission(this, s, arn, rgw::IAM::s3PutBucketVersioning, false)) {
+      return -EACCES;
+    }
+  }
+
+  // test the header: the object_ownership member is not parsed until execute()
+  if (s->amz_object_ownership) {
     // x-amz-object-ownership requires s3:PutBucketOwnershipControls permission
     if (!verify_user_permission(this, s, arn, rgw::IAM::s3PutBucketOwnershipControls, false)) {
       return -EACCES;

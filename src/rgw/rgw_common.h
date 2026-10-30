@@ -1429,6 +1429,11 @@ struct req_state : DoutPrefixProvider {
 
   std::string canned_acl;
   bool has_acl_header{false};
+  /* CreateBucket headers that need their own S3 permissions. Parsed at
+   * handler init, like canned_acl, because RGWCreateBucket::get_params()
+   * only runs in execute(), after verify_permission(). */
+  std::optional<std::string> amz_bucket_object_lock_enabled;
+  std::optional<std::string> amz_object_ownership;
   bool granted_by_acl{false};
   bool local_source{false}; /* source is local */
 

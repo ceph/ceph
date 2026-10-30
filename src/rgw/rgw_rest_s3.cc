@@ -2806,18 +2806,18 @@ int RGWCreateBucket_ObjStore_S3::get_params(optional_yield y)
   } else {
     createparams.placement_rule.storage_class = s->info.storage_class;
   }
-  auto iter = s->info.x_meta_map.find("x-amz-bucket-object-lock-enabled");
-  if (iter != s->info.x_meta_map.end()) {
-    if (!boost::algorithm::iequals(iter->second, "true") && !boost::algorithm::iequals(iter->second, "false")) {
+  // apply the values verify_permission() tested
+  if (s->amz_bucket_object_lock_enabled) {
+    const auto& lock = *s->amz_bucket_object_lock_enabled;
+    if (!boost::algorithm::iequals(lock, "true") && !boost::algorithm::iequals(lock, "false")) {
       return -EINVAL;
     }
-    createparams.obj_lock_enabled = boost::algorithm::iequals(iter->second, "true");
+    createparams.obj_lock_enabled = boost::algorithm::iequals(lock, "true");
   }
 
-  if (auto i = s->info.x_meta_map.find("x-amz-object-ownership");
-      i != s->info.x_meta_map.end()) {
+  if (s->amz_object_ownership) {
     rgw::s3::ObjectOwnership tmp;
-    if (!rgw::s3::parse(i->second, tmp, s->err.message)) {
+    if (!rgw::s3::parse(*s->amz_object_ownership, tmp, s->err.message)) {
       return -EINVAL;
     }
     object_ownership = std::move(tmp);
@@ -5857,6 +5857,13 @@ int RGWHandler_REST_S3::init(rgw::sal::Driver* driver, req_state *s,
     s->canned_acl = cacl;
 
   s->has_acl_header = s->info.env->exists_prefix("HTTP_X_AMZ_GRANT");
+
+  if (const char *lock = s->info.env->get("HTTP_X_AMZ_BUCKET_OBJECT_LOCK_ENABLED")) {
+    s->amz_bucket_object_lock_enabled = lock;
+  }
+  if (const char *ownership = s->info.env->get("HTTP_X_AMZ_OBJECT_OWNERSHIP")) {
+    s->amz_object_ownership = ownership;
+  }
 
   const char *copy_source = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE");
   if (copy_source &&
