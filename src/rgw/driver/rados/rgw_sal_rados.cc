@@ -3293,12 +3293,31 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
 
 int RadosObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y)
 {
+  rgw_obj target = get_obj();
+  rgw_obj save = get_obj();
+  RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
+  RGWRados::Object::Read read_op(&op_target);
+
+  // with no instance, follow the olh to the current version as
+  // modify_obj_attrs() does; otherwise the removal lands on the olh head,
+  // which is the null version or no version at all
+  int r = read_attrs(dpp, read_op, y, &target);
+  if (r < 0) {
+    return r;
+  }
+
+  /* Temporarily set target */
+  state.obj = target;
+  set_atomic(true);
+
   Attrs rmattr;
   bufferlist bl;
-
-  set_atomic(true);
   rmattr[attr_name] = bl;
-  return set_obj_attrs(dpp, nullptr, &rmattr, y, rgw::sal::FLAG_LOG_OP);
+  r = set_obj_attrs(dpp, nullptr, &rmattr, y, rgw::sal::FLAG_LOG_OP);
+  /* Restore target */
+  state.obj = save;
+
+  return r;
 }
 
 bool RadosObject::is_expired() {
