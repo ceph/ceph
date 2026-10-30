@@ -210,6 +210,43 @@ void RGWXMLParser::call_xml_handle_data(void* user_data, const char *s, int len)
   handler->cur_obj->xml_handle_data(s, len);
 }
 
+void RGWXMLParser::abort_parse()
+{
+  success = false;
+  // XML_Parse() then returns XML_STATUS_ERROR with XML_ERROR_ABORTED, which
+  // parse() already reports as a failure, so every caller keeps returning the
+  // malformed-XML error it returns today
+  XML_StopParser(p, XML_FALSE);
+}
+
+/*
+ * Nothing radosgw parses legitimately carries a document type definition: every
+ * input is either an S3/IAM request body or a reply from a peer radosgw or a
+ * cloud endpoint, and none of those declares a DTD. Accepting one is what lets
+ * an input amplify itself -- entities it declares are expanded into
+ * XMLObj::data, and an <!ATTLIST> default is copied into XMLObj::attr_map once
+ * per element that omits the attribute. Refuse the DTD rather than budget its
+ * expansion, so the input class is removed instead of merely bounded.
+ */
+void RGWXMLParser::call_xml_doctype_decl(void* user_data, const char *doctype_name,
+                                         const char *sysid, const char *pubid,
+                                         int has_internal_subset)
+{
+  static_cast<RGWXMLParser *>(user_data)->abort_parse();
+}
+
+// belt and braces for a declaration that reaches the parser by some route other
+// than the internal subset -- an entity defined in a parsed external subset
+// would not pass through call_xml_doctype_decl()
+void RGWXMLParser::call_xml_entity_decl(void* user_data, const char *entity_name,
+                                        int is_parameter_entity, const char *value,
+                                        int value_length, const char *base,
+                                        const char *sysid, const char *pubid,
+                                        const char *notation_name)
+{
+  static_cast<RGWXMLParser *>(user_data)->abort_parse();
+}
+
 bool RGWXMLParser::init()
 {
   if (!p) {
@@ -218,6 +255,8 @@ bool RGWXMLParser::init()
   init_called = true;
   XML_SetElementHandler(p, RGWXMLParser::call_xml_start, RGWXMLParser::call_xml_end);
   XML_SetCharacterDataHandler(p, RGWXMLParser::call_xml_handle_data);
+  XML_SetStartDoctypeDeclHandler(p, RGWXMLParser::call_xml_doctype_decl);
+  XML_SetEntityDeclHandler(p, RGWXMLParser::call_xml_entity_decl);
   XML_SetUserData(p, (void *)this);
   return true;
 }

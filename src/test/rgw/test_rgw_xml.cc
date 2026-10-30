@@ -465,3 +465,71 @@ TEST(TestEncoder, ListWithAttrsAndNS)
   ASSERT_STREQ(ss.str().c_str(), expected_xml_output);
 }
 
+
+static const char* internal_entity_input = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  "<!DOCTYPE Items ["
+  "<!ENTITY a \"AAAAAAAAAA\">"
+  "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">"
+  "]>"
+  "<Items><Item><NameAndStatus><Name>&b;</Name></NameAndStatus>"
+  "<Value>0</Value></Item></Items>";
+
+static const char* external_entity_input = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  "<!DOCTYPE Items [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>"
+  "<Items><Item><NameAndStatus><Name>&e;</Name></NameAndStatus>"
+  "<Value>0</Value></Item></Items>";
+
+static const char* doctype_only_input = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  "<!DOCTYPE Items>"
+  "<Items><Item><NameAndStatus><Name>hello</Name></NameAndStatus>"
+  "<Value>0</Value></Item></Items>";
+
+static const char* attlist_default_input = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  "<!DOCTYPE Items [<!ATTLIST Item Order CDATA \"AAAAAAAAAA\">]>"
+  "<Items><Item><NameAndStatus><Name>hello</Name></NameAndStatus>"
+  "<Value>0</Value></Item></Items>";
+
+// a body that declares its own entities is refused, not expanded: expansion is
+// an amplifier bounded only by libexpat's own cap, and no S3, IAM or multisite
+// input has a legitimate reason to declare one
+TEST(TestParser, RejectsInternalEntityDeclaration)
+{
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_FALSE(parser.parse(internal_entity_input,
+                            strlen(internal_entity_input), 1));
+}
+
+TEST(TestParser, RejectsExternalEntityDeclaration)
+{
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_FALSE(parser.parse(external_entity_input,
+                            strlen(external_entity_input), 1));
+}
+
+// an <!ATTLIST> default is copied into XMLObj::attr_map once per element that
+// omits the attribute, so the DTD amplifies even with no entity declared
+TEST(TestParser, RejectsAttributeListDeclaration)
+{
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_FALSE(parser.parse(attlist_default_input,
+                            strlen(attlist_default_input), 1));
+}
+
+TEST(TestParser, RejectsBareDoctype)
+{
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_FALSE(parser.parse(doctype_only_input,
+                            strlen(doctype_only_input), 1));
+}
+
+// the rejection is of the DTD only: an ordinary body still parses
+TEST(TestParser, AcceptsBodyWithoutDoctype)
+{
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_TRUE(parser.parse(good_input, strlen(good_input), 1));
+}
