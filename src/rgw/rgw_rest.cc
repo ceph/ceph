@@ -29,6 +29,7 @@
 #include "rgw_resolve.h"
 
 #include "rgw_ratelimit.h"
+#include <algorithm>
 #include <numeric>
 
 #define dout_subsys ceph_subsys_rgw
@@ -1276,6 +1277,20 @@ int RGWPostObj_ObjStore::read_data(ceph::bufferlist& bl,
   return read_with_boundary(bl, max, false, reached_boundary, done);
 }
 
+/*
+ * A form-part name is subsequently compared and looked up with
+ * NUL-terminated C string functions (strcasecmp via ltstr_nocase,
+ * strncasecmp), and is appended to xattr names, so a name carrying a NUL or
+ * any other control byte can be made to compare equal to a shorter,
+ * privileged name such as "acl". Refuse those names outright.
+ */
+static bool valid_form_part_name(const std::string_view name)
+{
+  return std::none_of(name.begin(), name.end(),
+                      [](const unsigned char c) {
+                        return c < 0x20 || c == 0x7f;
+                      });
+}
 
 int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part,
                                                bool& done)
@@ -1322,7 +1337,11 @@ int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part
     part->fields[field_name] = field;
 
     if (stringcasecmp(field_name, "Content-Disposition") == 0) {
-      part->name = field.params["name"];
+      const std::string& part_name = field.params["name"];
+      if (! valid_form_part_name(part_name)) {
+        return -EINVAL;
+      }
+      part->name = part_name;
     }
 
     if (reached_boundary) {
