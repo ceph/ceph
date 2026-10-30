@@ -2958,6 +2958,11 @@ void Locker::handle_inode_file_caps(const cref_t<MInodeFileCaps> &m)
   CInode *in = mdcache->get_inode(m->get_ino());
   mds_rank_t from = mds_rank_t(m->get_source().num());
 
+  if (!in && mdcache->is_rejoin_lost(m->get_ino())) {
+    dout(7) << "handle_inode_file_caps " << m->get_ino() << " from mds." << from
+	    << ", lost with its dirfrag, ignoring" << dendl;
+    return;
+  }
   ceph_assert(in);
   ceph_assert(in->is_auth());
 
