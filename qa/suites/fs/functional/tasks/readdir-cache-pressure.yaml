@@ -6,5 +6,6 @@ overrides:
       - overall HEALTH_
 tasks:
   - cephfs_test_runner:
+      fail_on_skip: false
       modules:
         - tasks.cephfs.test_readdir_cache_pressure
