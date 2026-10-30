@@ -1303,6 +1303,73 @@ TEST_P(TestClsRgw, usage_basic)
   ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, "", bucket2, start_epoch, end_epoch));
 }
 
+TEST_P(TestClsRgw, usage_user_prefix)
+{
+  string oid="usage.2";
+  uint64_t start_epoch{0}, log_epoch{1755892800}, end_epoch{log_epoch + 60};
+  uint64_t max_entries = 100;
+  bool truncated;
+
+  // every by-user key of "test_ops" starts with "test_"
+  for (const string user : {"test", "test_ops"}) {
+    auto info = populate_usage_log_info(user, "", 4, log_epoch);
+    ObjectWriteOperation op;
+    cls_rgw_usage_log_add(op, info);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+
+  string read_iter;
+  map <rgw_user_bucket, rgw_usage_log_entry> usage;
+  ASSERT_EQ(0, cls_rgw_usage_log_read(ioctx, oid, "test", "", start_epoch, end_epoch,
+                                      max_entries, read_iter, usage, &truncated));
+  ASSERT_EQ(4u, usage.size());
+  for (const auto& [ub, entry] : usage) {
+    ASSERT_EQ("test", ub.user);
+  }
+
+  ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, "test", "", start_epoch, end_epoch));
+
+  read_iter.clear();
+  usage.clear();
+  ASSERT_EQ(0, cls_rgw_usage_log_read(ioctx, oid, "test_ops", "", start_epoch, end_epoch,
+                                      max_entries, read_iter, usage, &truncated));
+  ASSERT_EQ(4u, usage.size());
+}
+
+TEST_P(TestClsRgw, usage_trim_bucket_after_full_page)
+{
+  string oid="usage.3";
+  uint64_t start_epoch{0}, log_epoch{1755892800}, end_epoch{log_epoch + 3600};
+  bool truncated;
+
+  // more than one trim page (1000) of other-bucket records sort first
+  auto info_a = gen_usage_log_info("", "bucket-a", 1500, log_epoch);
+  ObjectWriteOperation op;
+  cls_rgw_usage_log_add(op, info_a);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  auto info_b = gen_usage_log_info("", "bucket-b", 1, log_epoch + 60);
+  ObjectWriteOperation op2;
+  cls_rgw_usage_log_add(op2, info_b);
+  ASSERT_EQ(0, ioctx.operate(oid, &op2));
+
+  ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, "", "bucket-b", start_epoch, end_epoch));
+
+  map <rgw_user_bucket, rgw_usage_log_entry> usage;
+  string read_iter;
+  ASSERT_EQ(0, cls_rgw_usage_log_read(ioctx, oid, "", "bucket-b", start_epoch, end_epoch,
+                                      2000, read_iter, usage, &truncated));
+  ASSERT_EQ(0u, usage.size());
+  size_t remaining = 0;
+  read_iter.clear();
+  do {
+    usage.clear();
+    ASSERT_EQ(0, cls_rgw_usage_log_read(ioctx, oid, "", "bucket-a", start_epoch, end_epoch,
+                                        1000, read_iter, usage, &truncated));
+    remaining += usage.size();
+  } while (truncated);
+  ASSERT_EQ(1500u, remaining);
+}
+
 TEST_P(TestClsRgw, usage_clear_no_obj)
 {
   string user="user1";
