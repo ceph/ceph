@@ -4263,8 +4263,9 @@ static int rgw_user_usage_log_add(cls_method_context_t hctx, bufferlist *in, buf
 }
 
 static int usage_handle_range(cls_method_context_t hctx, uint64_t start_epoch, uint64_t end_epoch,
-                              const string& start_key, const string& end_key, const string& user_key,
-                              const string& bucket, string& key_iter, uint32_t max_entries, bool& truncated,
+                              const string& start_key, const string& end_key, const string& user,
+                              const string& user_key, const string& bucket, string& key_iter,
+                              uint32_t max_entries, bool& truncated,
                               int (*cb)(cls_method_context_t, const string&, rgw_usage_log_entry&, void *),
                               void *param)
 {
@@ -4301,6 +4302,10 @@ static int usage_handle_range(cls_method_context_t hctx, uint64_t start_epoch, u
     ret = usage_record_decode(log.second, e);
     if (ret < 0)
       return ret;
+
+    // user_key is only a prefix: "test_" also matches the records of "test_ops"
+    if (by_user && (e.payer.empty() ? e.owner : e.payer).to_str() != user)
+      continue;
 
     if (!bucket.empty() && bucket.compare(e.bucket))
       continue;
@@ -4348,7 +4353,7 @@ static int usage_iterate_range_by_user(cls_method_context_t hctx, uint64_t start
     } else {
       start_key = key_iter;
     }
-    int ret = usage_handle_range(hctx, start_epoch, end_epoch, start_key, "", user_key,
+    int ret = usage_handle_range(hctx, start_epoch, end_epoch, start_key, "", user, user_key,
                                  bucket, old_key_iter, max_entries, truncated, cb, param);
     if (ret < 0) {
       return ret;
@@ -4374,7 +4379,7 @@ static int usage_iterate_range_by_user(cls_method_context_t hctx, uint64_t start
       start_key = key_iter;
     }
 
-    return usage_handle_range(hctx, start_epoch, end_epoch, start_key, "", user_key,
+    return usage_handle_range(hctx, start_epoch, end_epoch, start_key, "", user, user_key,
                               bucket, key_iter, max_entries, truncated, cb, param);
   }
 
@@ -4398,7 +4403,7 @@ static int usage_iterate_range_by_time(cls_method_context_t hctx, uint64_t start
     start_key = key_iter;
   }
 
-  return usage_handle_range(hctx, start_epoch, end_epoch, start_key, end_key, "",
+  return usage_handle_range(hctx, start_epoch, end_epoch, start_key, end_key, "", "",
                             bucket, key_iter, max_entries, truncated, cb, param);
 }
 
@@ -4522,10 +4527,13 @@ int rgw_user_usage_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlis
   usage_trim_param trim_param{false, conf->rgw_usage_log_key_transition};
 
 #define MAX_USAGE_TRIM_ENTRIES 1000
-  ret = usage_iterate_range(hctx, op.start_epoch, op.end_epoch, op.user, op.bucket, iter, MAX_USAGE_TRIM_ENTRIES, more, usage_log_trim_cb, (void *)&trim_param);
-
-  if (ret < 0)
-    return ret;
+  // a window of only skipped records must not end the call, or the client
+  // repeats the same window forever
+  do {
+    ret = usage_iterate_range(hctx, op.start_epoch, op.end_epoch, op.user, op.bucket, iter, MAX_USAGE_TRIM_ENTRIES, more, usage_log_trim_cb, (void *)&trim_param);
+    if (ret < 0)
+      return ret;
+  } while (more && !trim_param.found);
 
   if (!more && !trim_param.found)
     return -ENODATA;
