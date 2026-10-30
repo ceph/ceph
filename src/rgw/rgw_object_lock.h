@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include "include/encoding.h"
 #include "common/ceph_time.h"
@@ -114,11 +115,25 @@ public:
     return rule.get_mode();
   }
 
+  // ceph::real_time counts nanoseconds since the epoch in an unsigned 64-bit
+  // integer, so the longest retention it can express at all is 2^64-1
+  // nanoseconds: 213503 days, or 584 years of 365.2425 days. A longer period
+  // wraps in get_lock_until_date() and yields a lock-until date in the past,
+  // so it is refused here, where PutObjectLockConfiguration can still report
+  // the error to the caller. Note that these bounds only make the *period*
+  // representable; get_lock_until_date() checks mtime + period as well.
+  static constexpr int max_retention_days = 213503;
+  static constexpr int max_retention_years = 584;
+
   bool retention_period_valid() const {
     // DefaultRetention requires either Days or Years.
     // You can't specify both at the same time.
     // see https://docs.aws.amazon.com/AmazonS3/latest/API/RESTBucketPUTObjectLockConfiguration.html
-    return (get_years() > 0) != (get_days() > 0);
+    if ((get_years() > 0) == (get_days() > 0)) {
+      return false;
+    }
+    return get_days() <= max_retention_days &&
+	get_years() <= max_retention_years;
   }
 
   bool has_rule() const {
@@ -148,7 +163,12 @@ public:
   void decode_json(JSONObj *obj);
   void decode_xml(XMLObj *obj);
   void dump_xml(Formatter *f) const;
-  ceph::real_time get_lock_until_date(const ceph::real_time& mtime) const;
+  // returns std::nullopt if the stored rule is out of range, so that a caller
+  // fails the write instead of storing a wrapped, already-expired lock. A rule
+  // that predates the validation in retention_period_valid() can still be out
+  // of range, so this must be checked on every write.
+  std::optional<ceph::real_time> get_lock_until_date(
+      const ceph::real_time& mtime) const;
   void dump(Formatter *f) const;
   static std::list<RGWObjectLock> generate_test_instances();
 };
