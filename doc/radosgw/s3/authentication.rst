@@ -216,6 +216,16 @@ access the same resources when things like Swift user ACLs are in
 play. This is one of the many reasons that you should use S3 bucket
 policies rather than S3 ACLs when possible.
 
+ACL grants do not authorize a bucket's configuration or an object's
+retention and legal hold, although those operations are mapped to
+``READ_ACP``, ``WRITE_ACP`` or ``WRITE``: every bucket operation mapped to
+``READ_ACP`` or ``WRITE_ACP`` other than ``s3:GetBucketAcl`` and
+``s3:PutBucketAcl``, and ``s3:PutObjectRetention`` and
+``s3:PutObjectLegalHold``. When no bucket, identity or session policy allows
+or denies one of them, only the bucket owner may perform it. The mapped
+permission still limits what an identity with reduced permissions, such as
+a Swift subuser, may do.
+
 The SNS topic actions are mapped the same way, so that the Keystone
 project-reader role (see :ref:`radosgw-keystone`) can inspect topics but
 not modify them:

@@ -30,6 +30,18 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: ACL grants no longer authorize a bucket's configuration or an object's
+  retention and legal hold. A ``WRITE_ACP`` or ``FULL_CONTROL`` grant on a
+  bucket lets the grantee write the bucket ACL only, not its policy, public
+  access block, versioning, lifecycle, CORS, website, tagging, replication,
+  encryption, logging, notification, request-payment, object lock or ownership
+  configuration, and ``READ_ACP`` no longer lets it read them; a ``WRITE``
+  grant on an object, including the ``FULL_CONTROL`` grant the object's writer
+  holds, no longer lets the grantee change its retention or legal hold. When
+  no bucket, identity or session policy allows or denies these actions, only
+  the bucket owner may perform them; other users, including a writer that
+  does not own the bucket, need a policy that allows them.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
