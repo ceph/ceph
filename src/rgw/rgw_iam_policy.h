@@ -390,6 +390,59 @@ inline int op_to_perm(std::uint64_t op) {
   }
   return RGW_PERM_INVALID;
 }
+
+// Actions no ACL grant authorizes, although op_to_perm() maps them to an ACL
+// permission: a bucket's configuration other than its ACL, and an object's
+// retention and legal hold. As in S3, a WRITE_ACP grantee may write only the
+// ACL. When no policy decides one of these actions, only the bucket owner may
+// perform it; op_to_perm() still caps what a reduced perm_mask allows.
+// Please update doc/radosgw/s3/authentication.rst if you modify this function.
+inline bool op_is_owner_reserved(std::uint64_t op) {
+  switch (op) {
+  case s3PutObjectRetention:
+  case s3PutObjectLegalHold:
+
+  case s3GetAccelerateConfiguration:
+  case s3GetBucketCORS:
+  case s3GetBucketEncryption:
+  case s3GetBucketLocation:
+  case s3GetBucketLogging:
+  case s3GetBucketNotification:
+  case s3GetBucketPolicy:
+  case s3GetBucketPolicyStatus:
+  case s3GetBucketRequestPayment:
+  case s3GetBucketTagging:
+  case s3GetBucketVersioning:
+  case s3GetBucketWebsite:
+  case s3GetLifecycleConfiguration:
+  case s3GetReplicationConfiguration:
+  case s3GetBucketObjectLockConfiguration:
+  case s3GetBucketPublicAccessBlock:
+  case s3GetBucketOwnershipControls:
+
+  case s3DeleteBucketPolicy:
+  case s3DeleteBucketWebsite:
+  case s3DeleteReplicationConfiguration:
+  case s3PutAccelerateConfiguration:
+  case s3PutBucketCORS:
+  case s3PutBucketEncryption:
+  case s3PutBucketLogging:
+  case s3PostBucketLogging:
+  case s3PutBucketNotification:
+  case s3PutBucketPolicy:
+  case s3PutBucketRequestPayment:
+  case s3PutBucketTagging:
+  case s3PutBucketVersioning:
+  case s3PutBucketWebsite:
+  case s3PutLifecycleConfiguration:
+  case s3PutReplicationConfiguration:
+  case s3PutBucketObjectLockConfiguration:
+  case s3PutBucketPublicAccessBlock:
+  case s3PutBucketOwnershipControls:
+    return true;
+  }
+  return false;
+}
 }
 
 std::string_view action_bit_string(action_t action);
