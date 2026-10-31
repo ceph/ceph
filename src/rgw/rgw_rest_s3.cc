@@ -5829,7 +5829,10 @@ int RGWHandler_REST_S3::postauth_init(optional_yield y)
   }
 
   const char *mfa = s->info.env->get("HTTP_X_AMZ_MFA");
-  if (mfa) {
+  /* a CORS preflight is granted without comparing its signature and performs
+   * no MFA-gated operation, so it must not use up one of the device's
+   * attempts */
+  if (mfa && s->op_type != RGW_OP_OPTIONS_CORS) {
     ret = s->user->verify_mfa(string(mfa), &s->mfa_verified, s, y);
   }
 
