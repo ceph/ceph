@@ -1144,6 +1144,10 @@ bool rgw::auth::LocalApplier::is_root() const
 bool rgw::auth::LocalApplier::is_identity(const Principal& p) const {
   if (p.is_wildcard()) {
     return true;
+  } else if (is_anonymous()) {
+    // the anonymous user stands for unauthenticated requests: it belongs to
+    // no tenant or account, so only the wildcard principal may match it
+    return false;
   } else if (p.is_account()) {
     return match_account_or_tenant(account, user_info.user_id.tenant,
                                    p.get_account());
