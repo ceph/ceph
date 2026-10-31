@@ -4880,6 +4880,140 @@ def test_bucket_acl_grant_userid_writeacp():
     # can write acl
     _check_bucket_acl_grant_can_writeacp(bucket_name)
 
+def _bucket_grantee_policy(bucket_name, action):
+    return json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": ["arn:aws:iam:::user/" + get_alt_user_id()]},
+            "Action": action,
+            "Resource": ["arn:aws:s3:::" + bucket_name, "arn:aws:s3:::" + bucket_name + "/*"],
+        }]
+    })
+
+_public_access_block = {
+    'BlockPublicAcls': True,
+    'IgnorePublicAcls': True,
+    'BlockPublicPolicy': True,
+    'RestrictPublicBuckets': True,
+}
+
+@pytest.mark.fails_on_aws
+def test_bucket_acl_grant_userid_writeacp_no_bucket_config():
+    # a WRITE_ACP grant, or FULL_CONTROL, lets the grantee write the bucket
+    # acl, not the bucket's configuration
+    client = get_client()
+    alt_client = get_alt_client()
+    for permission in ['WRITE_ACP', 'FULL_CONTROL']:
+        bucket_name = _bucket_acl_grant_userid(permission)
+        client.put_public_access_block(Bucket=bucket_name,
+                                       PublicAccessBlockConfiguration=_public_access_block)
+        policy = _bucket_grantee_policy(bucket_name, 's3:GetObject')
+
+        check_access_denied(alt_client.delete_public_access_block, Bucket=bucket_name)
+        check_access_denied(alt_client.put_public_access_block, Bucket=bucket_name,
+                            PublicAccessBlockConfiguration=_public_access_block)
+        check_access_denied(alt_client.put_bucket_policy, Bucket=bucket_name, Policy=policy)
+        check_access_denied(alt_client.delete_bucket_policy, Bucket=bucket_name)
+        check_access_denied(alt_client.put_bucket_versioning, Bucket=bucket_name,
+                            VersioningConfiguration={'Status': 'Enabled'})
+        check_access_denied(alt_client.put_bucket_cors, Bucket=bucket_name,
+                            CORSConfiguration={'CORSRules': [{'AllowedMethods': ['GET'], 'AllowedOrigins': ['*']}]})
+        check_access_denied(alt_client.put_bucket_lifecycle_configuration, Bucket=bucket_name,
+                            LifecycleConfiguration={'Rules': [{'ID': 'rule1', 'Filter': {'Prefix': 'x/'},
+                                                               'Status': 'Enabled', 'Expiration': {'Days': 1}}]})
+        check_access_denied(alt_client.put_bucket_tagging, Bucket=bucket_name,
+                            Tagging={'TagSet': [{'Key': 'k', 'Value': 'v'}]})
+
+        # the bucket owner still can
+        client.delete_public_access_block(Bucket=bucket_name)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+        client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={'Status': 'Enabled'})
+
+        # and a bucket policy can still grant the grantee these actions
+        client.put_bucket_policy(Bucket=bucket_name,
+                                 Policy=_bucket_grantee_policy(bucket_name, 's3:PutBucketVersioning'))
+        alt_client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={'Status': 'Suspended'})
+
+@pytest.mark.fails_on_aws
+def test_bucket_acl_grant_userid_readacp_no_bucket_config():
+    # a READ_ACP grant, or FULL_CONTROL, lets the grantee read the bucket acl,
+    # not the bucket's configuration
+    client = get_client()
+    alt_client = get_alt_client()
+    for permission in ['READ_ACP', 'FULL_CONTROL']:
+        bucket_name = _bucket_acl_grant_userid(permission)
+        client.put_bucket_policy(Bucket=bucket_name,
+                                 Policy=_bucket_grantee_policy(bucket_name, 's3:ListBucket'))
+        client.put_public_access_block(Bucket=bucket_name,
+                                       PublicAccessBlockConfiguration=_public_access_block)
+
+        _check_bucket_acl_grant_can_readacp(bucket_name)
+        check_access_denied(alt_client.get_bucket_policy, Bucket=bucket_name)
+        check_access_denied(alt_client.get_public_access_block, Bucket=bucket_name)
+        check_access_denied(alt_client.get_bucket_versioning, Bucket=bucket_name)
+
+        # the bucket owner still can
+        client.get_bucket_policy(Bucket=bucket_name)
+        client.get_public_access_block(Bucket=bucket_name)
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_legal_hold_not_granted_by_acl():
+    # an object WRITE grant (public-read-write grants it to everyone) doesn't
+    # authorize s3:PutObjectLegalHold; without a policy only the bucket owner may
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    alt_client = get_alt_client()
+    unauthenticated_client = get_unauthenticated_client()
+
+    key = 'file1'
+    client.put_object(Bucket=bucket_name, Key=key, Body='abc', ACL='public-read-write',
+                      ObjectLockLegalHoldStatus='ON')
+    key2 = 'file2'
+    client.put_object(Bucket=bucket_name, Key=key2, Body='abc', ObjectLockLegalHoldStatus='ON')
+    grant = {'Grantee': {'ID': get_alt_user_id(), 'Type': 'CanonicalUser'}, 'Permission': 'WRITE'}
+    client.put_object_acl(Bucket=bucket_name, Key=key2,
+                          AccessControlPolicy=add_obj_user_grant(bucket_name, key2, grant))
+
+    try:
+        for k, c in [(key, unauthenticated_client), (key, alt_client), (key2, alt_client)]:
+            check_access_denied(c.put_object_legal_hold, Bucket=bucket_name, Key=k,
+                                LegalHold={'Status': 'OFF'})
+            response = client.get_object_legal_hold(Bucket=bucket_name, Key=k)
+            assert response['LegalHold']['Status'] == 'ON'
+    finally:
+        # the bucket owner still can
+        for k in [key, key2]:
+            client.put_object_legal_hold(Bucket=bucket_name, Key=k, LegalHold={'Status': 'OFF'})
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_retention_not_granted_by_acl():
+    # an object WRITE grant doesn't authorize s3:PutObjectRetention; without a
+    # policy only the bucket owner may
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    alt_client = get_alt_client()
+    unauthenticated_client = get_unauthenticated_client()
+
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Key=key, Body='abc', ACL='public-read-write')
+    version_id = response['VersionId']
+    retention = {'Mode': 'GOVERNANCE', 'RetainUntilDate': datetime.datetime(2140, 1, 1, tzinfo=pytz.UTC)}
+
+    for c in [unauthenticated_client, alt_client]:
+        check_access_denied(c.put_object_retention, Bucket=bucket_name, Key=key, Retention=retention)
+    e = assert_raises(ClientError, client.get_object_retention, Bucket=bucket_name, Key=key)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+
+    # the bucket owner still can
+    client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention)
+    client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+
 def test_bucket_acl_grant_nonexist_user():
     bucket_name = get_new_bucket()
     client = get_client()
