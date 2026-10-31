@@ -2,8 +2,10 @@
 # pylint: disable=too-many-lines
 import json
 from unittest.mock import Mock, call, patch
+from urllib.parse import quote
 
 from .. import mgr
+from ..controllers._version import APIVersion
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
 from ..exceptions import DashboardException
 from ..rest_client import RequestException
@@ -941,6 +943,38 @@ class RgwBucketControllerTestCase(ControllerTestCase):
 
         # pylint: disable=protected-access
         self.assertEqual(RgwBucket()._get_lifecycle_progress('d'), [])
+
+    @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
+    def test_list_uid_with_query_characters(self, mock_admin_instance):
+        # A uid holding '&' and '=' is passed on as one parameter value, which
+        # the HTTP client percent-encodes, and the request path stays 'bucket'.
+        mock_instance = Mock()
+        mock_admin_instance.return_value = mock_instance
+        mock_instance.proxy.return_value = '[]'
+        uid = 'user1&key=value&flag'
+
+        self._get('/test/api/rgw/bucket?uid={}'.format(quote(uid, safe='')),
+                  version=APIVersion(1, 1))
+
+        self.assertStatus(200)
+        mock_instance.proxy.assert_called_once_with(
+            'GET', 'bucket', {'stats': False, 'uid': uid}, None)
+
+    @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
+    def test_list_uid_filter(self, mock_admin_instance):
+        mock_instance = Mock()
+        mock_admin_instance.return_value = mock_instance
+        mock_instance.proxy.return_value = '["bucket1"]'
+
+        self._get('/test/api/rgw/bucket?uid=%20testuser%20', version=APIVersion(1, 1))
+        self.assertStatus(200)
+        self.assertJsonBody(['bucket1'])
+        mock_instance.proxy.assert_called_with(
+            'GET', 'bucket', {'stats': False, 'uid': 'testuser'}, None)
+
+        self._get('/test/api/rgw/bucket', version=APIVersion(1, 1))
+        self.assertStatus(200)
+        mock_instance.proxy.assert_called_with('GET', 'bucket', {'stats': False}, None)
 
 
 class RgwBucketUiControllerTestCase(ControllerTestCase):
