@@ -65,6 +65,16 @@
   of bucket policy against user or role principals is unchanged and still does
   not require identity policy.
 
+* RGW: The bucket policy principals ``arn:aws:iam:::root``, ``""`` and
+  ``arn:aws:iam:::user/anonymous`` no longer match unauthenticated requests;
+  only the wildcard principal ``"*"`` does. A statement that allows one of
+  these principals no longer allows unauthenticated requests, and a Deny
+  statement that names one of them no longer applies to unauthenticated
+  requests: it no longer refuses, for example, an unauthenticated read of a
+  public-read object. To refuse unauthenticated requests, write a Deny
+  statement whose principal is ``"*"``; it applies to authenticated requests
+  as well.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.
