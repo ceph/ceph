@@ -3382,6 +3382,20 @@ void RGWGetBucketVersioning::execute(optional_yield y)
   mfa_enabled = s->bucket->get_info().mfa_enabled();
 }
 
+/* s->mfa_verified says only that the requester proved one of its own MFA
+ * tokens. MFA delete protects the bucket owner's object versions, so that
+ * counts only for the bucket owner's root identity or for an admin. A
+ * request that another zone forwards here is signed by that zone's system
+ * user, an admin, after the forwarding zone has checked the requester. */
+static bool mfa_verified_for_bucket(const req_state* s)
+{
+  if (!s->mfa_verified) {
+    return false;
+  }
+  return s->auth.identity->is_admin() ||
+         s->auth.identity->is_root_of(s->bucket_owner.id);
+}
+
 int RGWSetBucketVersioning::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
@@ -3423,7 +3437,7 @@ void RGWSetBucketVersioning::execute(optional_yield y)
   mfa_set_status &= (mfa_status != cur_mfa_status);
 
   if (mfa_set_status &&
-      !s->mfa_verified) {
+      !mfa_verified_for_bucket(s)) {
     op_ret = -ERR_MFA_REQUIRED;
     return;
   }
@@ -3436,7 +3450,7 @@ void RGWSetBucketVersioning::execute(optional_yield y)
     } else if (versioning_status == VersioningSuspended) {
       req_versioning_status = (s->bucket->get_info().flags & BUCKET_VERSIONS_SUSPENDED) == 0;
     }
-    if (req_versioning_status && !s->mfa_verified) {
+    if (req_versioning_status && !mfa_verified_for_bucket(s)) {
       op_ret = -ERR_MFA_REQUIRED;
       return;
     }
@@ -6004,7 +6018,7 @@ int RGWDeleteObj::verify_permission(optional_yield y)
 
   if (s->bucket->get_info().mfa_enabled() &&
       !s->object_key.instance.empty() &&
-      !s->mfa_verified) {
+      !mfa_verified_for_bucket(s)) {
     ldpp_dout(this, 5) << "NOTICE: object delete request with a versioned object, mfa auth not provided" << dendl;
     return -ERR_MFA_REQUIRED;
   }
@@ -8528,7 +8542,7 @@ void RGWDeleteMultiObj::execute(optional_yield y)
         break;
       }
     }
-    if (has_versioned && !s->mfa_verified) {
+    if (has_versioned && !mfa_verified_for_bucket(s)) {
       ldpp_dout(this, 5) << "NOTICE: multi-object delete request with a versioned object, mfa auth not provided" << dendl;
       op_ret = -ERR_MFA_REQUIRED;
       return;

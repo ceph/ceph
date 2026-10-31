@@ -27,6 +27,18 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: The ``x-amz-mfa`` pin that MFA delete requires is now accepted only
+  from the bucket owner: the user that owns the bucket, or the root user of
+  the account that owns it, with one of that user's MFA tokens. A subuser of
+  the owning user counts only if it has full access. This applies to
+  enabling or disabling MFA delete and, on a bucket with MFA delete enabled,
+  to deleting object versions and changing the versioning state. Other
+  users, such as an account's IAM users or users granted
+  ``s3:DeleteObjectVersion`` or ``s3:PutBucketVersioning`` by a bucket
+  policy, now get ``AccessDenied`` for these requests even with a valid pin
+  from their own token; the bucket owner has to send them instead. Admin
+  and system users are not affected.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 

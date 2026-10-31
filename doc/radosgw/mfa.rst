@@ -10,6 +10,14 @@ objects on certain buckets. The buckets need to be configured
 with versioning and MFA enabled which can be done through
 the S3 API.
 
+Only the bucket owner can supply the one-time password: the request
+must come from the user that owns the bucket, or from the root user of
+the account that owns it, with a password from one of that user's
+tokens. A subuser of the owning user counts only if it has full access.
+Other users, even when a bucket policy allows them to delete object
+versions or to change the versioning state, cannot use tokens of their
+own. Admin and system users can use their own tokens.
+
 Time-based one time password tokens can be assigned to a user
 through radosgw-admin. Each token has a secret seed, and a serial
 id that is assigned to it. Tokens are added to the user, can
