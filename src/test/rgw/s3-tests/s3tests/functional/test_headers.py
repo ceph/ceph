@@ -5,6 +5,7 @@ import requests
 
 from botocore.auth import S3SigV4Auth
 from botocore.auth import S3SigV4QueryAuth
+from botocore.auth import HmacV1Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
@@ -755,6 +756,57 @@ def test_sigv4_xgoog_signed():
     assert req.url is not None
     resp = requests.get(req.url, headers=dict(req.headers), verify=get_config_ssl_verify())
     assert(resp.status_code == 200)
+
+@pytest.mark.auth_aws4
+def test_sigv4_presigned_put_xgoog_meta_unsigned():
+    # On S3 an X-Goog- header is not an x-amz- header, so an X-Goog-Meta-Foo
+    # that a presigned PUT does not sign must not become user metadata. The
+    # server may refuse the request, or store the object without the header,
+    # as S3 does.
+    bucket = get_new_bucket()
+    key = 'foo'
+    signer = _get_s3sigv4_query_signer()
+    req = AWSRequest(method="PUT", url=get_config_endpoint() + "/" + bucket + "/" + key)
+    signer.add_auth(req)
+    resp = requests.put(req.url, data=b'bar', headers={'X-Goog-Meta-Foo': 'unsigned-value'},
+                        verify=get_config_ssl_verify())
+    client = get_client()
+    if resp.status_code == 403:
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key=key)
+        assert(_get_status(e.response) == 404)
+    else:
+        assert(resp.status_code == 200)
+        assert(client.head_object(Bucket=bucket, Key=key)['Metadata'] == {})
+
+    # the same URL without the unsigned header is accepted
+    resp = requests.put(req.url, data=b'bar', verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(client.head_object(Bucket=bucket, Key=key)['Metadata'] == {})
+
+@pytest.mark.auth_aws2
+def test_sigv2_signed_copy_source_moved_to_xgoog():
+    # SigV2 signs x-amz- headers, and X-Goog-Copy-Source is not one. A
+    # request signed with X-Amz-Copy-Source and sent with X-Goog-Copy-Source
+    # in its place does not match its signature and must be refused, not
+    # served as a PutObject of the empty body.
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket, Key='src', Body=b'source')
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+    req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/dst',
+                     headers={'X-Amz-Copy-Source': bucket + '/src'})
+    HmacV1Auth(credentials=creds).add_auth(req)
+    moved = dict(req.headers)
+    moved['X-Goog-Copy-Source'] = moved.pop('X-Amz-Copy-Source')
+    resp = requests.put(req.url, headers=moved, verify=get_config_ssl_verify())
+    assert(resp.status_code == 403)
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='dst')
+    assert(_get_status(e.response) == 404)
+
+    # the same signature with the header as signed copies the source
+    resp = requests.put(req.url, headers=dict(req.headers), verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(client.get_object(Bucket=bucket, Key='dst')['Body'].read() == b'source')
 
 @pytest.mark.auth_aws4
 def test_sigv4_presigned_xamz_bad():
