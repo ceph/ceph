@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Outside the Swift API, request headers that start with `X-Goog-`,
+          `X-Dho-`, `X-Rgw-`, `X-Object-`, `X-Container-` or `X-Account-`
+          are no longer handled as the `X-Amz-` header of the same name: they are
+          not stored as object metadata, do not set encryption or other `x-amz-`
+          options, and are not part of the SigV2 string to sign. Clients that send
+          such headers to the S3 API must send the `X-Amz-` form instead.
+          `POST /{bucket}?mdsearch` reads only `X-Amz-Meta-Search`. Swift
+          requests are unchanged.
