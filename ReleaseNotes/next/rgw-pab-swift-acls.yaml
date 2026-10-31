@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The S3 public access block now treats the Swift container ACL grants
+          that reach unauthenticated requests as public ACLs: referrer grants such as
+          `.r:*` and `.r:.example.com`, and grants to the user `anonymous`.
+          With `IgnorePublicAcls`, unauthenticated requests no longer get access
+          through these grants, and no requester gets access through a referrer
+          grant. With `BlockPublicAcls`, a Swift container `POST` whose
+          `X-Container-Read` or `X-Container-Write` sets such a grant is refused
+          with `403`. `GetBucketPolicyStatus` reports a bucket whose ACL holds
+          such a grant as public.
