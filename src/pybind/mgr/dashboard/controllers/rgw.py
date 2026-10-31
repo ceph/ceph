@@ -650,10 +650,12 @@ class RgwBucket(RgwRESTController):
     @RESTController.MethodMap(version=APIVersion(1, 1))  # type: ignore
     def list(self, stats: bool = False, daemon_name: Optional[str] = None,
              uid: Optional[str] = None) -> List[Union[str, Dict[str, Any]]]:
-        query_params = f'?stats={str_to_bool(stats)}'
+        # uid goes through params so that it is percent-encoded: formatted into
+        # the path, a '&' or '=' in it would add arguments to the admin request.
+        params: Dict[str, Any] = {'stats': str_to_bool(stats)}
         if uid and uid.strip():
-            query_params = f'{query_params}&uid={uid.strip()}'
-        result = self.proxy(daemon_name, 'GET', 'bucket{}'.format(query_params))
+            params['uid'] = uid.strip()
+        result = self.proxy(daemon_name, 'GET', 'bucket', params)
         if str_to_bool(stats):
             result = [self._append_bid(bucket) for bucket in result]
             result = self.map_bucket_owners(result, daemon_name)
