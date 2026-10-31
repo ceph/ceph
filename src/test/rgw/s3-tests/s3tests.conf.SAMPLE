@@ -58,6 +58,14 @@ secret_key = h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==
 #rgw_restore_debug_interval = 60
 #rgw_restore_processor_period = 60
 
+## MFA device for the MFA delete tests, created with
+## radosgw-admin mfa create --uid=<user_id> --totp-serial=<totp_serial>
+##   --totp-seed=<totp_seed> --totp-seed-type=base32 --totp-seconds=<totp_seconds>
+## (the tests are skipped unless both s3 main and s3 alt have one)
+#totp_serial = 0123456789
+#totp_seed = <base32 seed>
+#totp_seconds = 5
+
 [s3 alt]
 # alt display_name set in vstart.sh
 display_name = john.doe
@@ -109,6 +117,14 @@ secret_key = nopqrstuvwxyzabcdefghijklmnabcdefghijklm
 
 ## another regular storage class to test multiple transition rules,
 # storage_class = S1
+
+## MFA device for the MFA delete tests, created with
+## radosgw-admin mfa create --uid=<user_id> --totp-serial=<totp_serial>
+##   --totp-seed=<totp_seed> --totp-seed-type=base32 --totp-seconds=<totp_seconds>
+## (see s3 main)
+#totp_serial = 0123456789
+#totp_seed = <base32 seed>
+#totp_seconds = 5
 
 [s3 tenant]
 # tenant display_name set in vstart.sh

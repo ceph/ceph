@@ -67,6 +67,8 @@ from . import (
     get_alt_display_name,
     get_alt_user_id,
     get_alt_email,
+    get_main_totp,
+    get_alt_totp,
     get_alt_client,
     get_iam_root_client,
     get_iam_root_s3client,
@@ -7972,6 +7974,124 @@ def _do_test_create_remove_versions(client, bucket_name, key, num_versions, remo
     if 'Versions' in response:
         print(response['Versions'])
 
+
+class _TOTPDevice:
+    """A software authenticator for a device made with radosgw-admin mfa
+    create --totp-seed-type base32. radosgw refuses a code whose time step
+    was already accepted, so each call returns a code of an unused step,
+    away from a step boundary. The step in progress when the device is first
+    built may already have been used by an earlier test run, so it is skipped."""
+
+    def __init__(self, serial, seed, seconds):
+        self.serial = serial
+        self.key = base64.b32decode(seed + '=' * (-len(seed) % 8))
+        self.seconds = seconds
+        self.last_step = int(time.time()) // seconds
+
+    def mfa(self):
+        while True:
+            now = time.time()
+            step = int(now) // self.seconds
+            into = now - step * self.seconds
+            if step > self.last_step and 1 <= into <= self.seconds - 2:
+                self.last_step = step
+                mac = hmac.new(self.key, step.to_bytes(8, 'big'), hashlib.sha1).digest()
+                off = mac[-1] & 0x0f
+                code = (int.from_bytes(mac[off:off + 4], 'big') & 0x7fffffff) % 1000000
+                return f'{self.serial} {code:06d}'
+            time.sleep(0.25)
+
+_totp_devices = {}
+
+def _mfa_devices():
+    main, alt = get_main_totp(), get_alt_totp()
+    if main is None or alt is None:
+        pytest.skip('needs totp_serial and totp_seed in [s3 main] and [s3 alt]')
+    # one authenticator per device for the whole run, so no test reuses a
+    # step that an earlier test spent
+    for cfg in (main, alt):
+        if cfg not in _totp_devices:
+            _totp_devices[cfg] = _TOTPDevice(*cfg)
+    return _totp_devices[main], _totp_devices[alt]
+
+def _mfa_delete_bucket(client, device, key, num_versions):
+    bucket_name = get_new_bucket(client)
+    client.put_bucket_versioning(Bucket=bucket_name, MFA=device.mfa(),
+                                 VersioningConfiguration={'MFADelete': 'Enabled', 'Status': 'Enabled'})
+    version_ids = [client.put_object(Bucket=bucket_name, Key=key, Body=f'v{i}')['VersionId']
+                   for i in range(num_versions)]
+    return bucket_name, version_ids
+
+def _mfa_delete_disable(client, device, bucket_name):
+    # lets the fixture teardown delete the remaining versions
+    client.put_bucket_versioning(Bucket=bucket_name, MFA=device.mfa(),
+                                 VersioningConfiguration={'MFADelete': 'Disabled', 'Status': 'Enabled'})
+
+@pytest.mark.versioning
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_versioning_mfa_delete_owner_device():
+    main_device, _ = _mfa_devices()
+    client = get_client()
+    key = 'testobj'
+    bucket_name, version_ids = _mfa_delete_bucket(client, main_device, key, 2)
+    try:
+        e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key,
+                          VersionId=version_ids[0])
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+
+        client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_ids[0],
+                             MFA=main_device.mfa())
+        response = client.list_object_versions(Bucket=bucket_name)
+        assert [v['VersionId'] for v in response['Versions']] == [version_ids[1]]
+    finally:
+        _mfa_delete_disable(client, main_device, bucket_name)
+
+@pytest.mark.versioning
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_versioning_mfa_delete_grantee_own_device():
+    main_device, alt_device = _mfa_devices()
+    client = get_client()
+    alt_client = get_alt_client()
+    key = 'testobj'
+    bucket_name, version_ids = _mfa_delete_bucket(client, main_device, key, 2)
+    try:
+        policy = json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"AWS": [f"arn:aws:iam:::user/{get_alt_user_id()}"]},
+                "Action": ["s3:DeleteObjectVersion", "s3:PutBucketVersioning",
+                           "s3:GetBucketVersioning"],
+                "Resource": [f"arn:aws:s3:::{bucket_name}", f"arn:aws:s3:::{bucket_name}/*"]
+            }]
+        })
+        client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+
+        # a grantee's own device is not the bucket owner's second factor
+        e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key=key,
+                          VersionId=version_ids[0], MFA=alt_device.mfa())
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+
+        e = assert_raises(ClientError, alt_client.put_bucket_versioning, Bucket=bucket_name,
+                          MFA=alt_device.mfa(),
+                          VersioningConfiguration={'MFADelete': 'Disabled', 'Status': 'Enabled'})
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+
+        response = client.get_bucket_versioning(Bucket=bucket_name)
+        assert response['MFADelete'] == 'Enabled'
+        response = client.list_object_versions(Bucket=bucket_name)
+        assert sorted(v['VersionId'] for v in response['Versions']) == sorted(version_ids)
+    finally:
+        _mfa_delete_disable(client, main_device, bucket_name)
 
 def test_versioning_obj_create_read_remove():
     bucket_name = get_new_bucket()

@@ -259,6 +259,11 @@ def configure():
     except (configparser.NoSectionError, configparser.NoOptionError):
         config.rgw_restore_processor_period = 100
 
+    # an MFA device per user, as qa/tasks/s3tests.py provisions with
+    # radosgw-admin mfa create --totp-seed-type base32; optional
+    config.main_totp = _get_totp(cfg, 's3 main')
+    config.alt_totp = _get_totp(cfg, 's3 alt')
+
     config.alt_access_key = cfg.get('s3 alt',"access_key")
     config.alt_secret_key = cfg.get('s3 alt',"secret_key")
     config.alt_display_name = cfg.get('s3 alt',"display_name")
@@ -304,6 +309,13 @@ def configure():
         get_cloud_config(cfg)
     else:
         config.cloud_storage_class = None
+
+def _get_totp(cfg, section):
+    serial = cfg.get(section, 'totp_serial', fallback=None)
+    seed = cfg.get(section, 'totp_seed', fallback=None)
+    if not serial or not seed:
+        return None
+    return (serial, seed, int(cfg.get(section, 'totp_seconds', fallback='30')))
 
 def setup():
     alt_client = get_alt_client()
@@ -748,6 +760,14 @@ def get_alt_display_name():
 
 def get_alt_user_id():
     return config.alt_user_id
+
+def get_main_totp():
+    """(serial, base32 seed, step seconds) of the main user's MFA device, or None"""
+    return config.main_totp
+
+def get_alt_totp():
+    """(serial, base32 seed, step seconds) of the alt user's MFA device, or None"""
+    return config.alt_totp
 
 def get_alt_account_id():
     return config.alt_account_id
