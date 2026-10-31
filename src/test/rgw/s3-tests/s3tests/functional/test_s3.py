@@ -15217,6 +15217,88 @@ def test_block_public_restrict_public_buckets():
     assert _get_body(response) == 'bar'
 
 
+# RGW runs unauthenticated requests as the user "anonymous" of the default
+# (empty) tenant. That user stands for no tenant or account, so only the
+# wildcard principal names it: these principals name the default tenant, an
+# empty tenant and the anonymous user, and neither allow nor deny an
+# unauthenticated request.
+_anonymous_naming_principals = [
+    {"AWS": "arn:aws:iam:::root"},
+    {"AWS": ""},
+    {"AWS": "arn:aws:iam:::user/anonymous"},
+]
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.parametrize("principal", _anonymous_naming_principals)
+def test_bucket_policy_anonymous_naming_principal(principal):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, principal=principal)
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    unauthenticated_client = get_unauthenticated_client()
+    check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+def test_bucket_policy_deny_default_tenant_root_excludes_anonymous():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(ACL='public-read', Bucket=bucket_name, Key='foo', Body='bar')
+
+    unauthenticated_client = get_unauthenticated_client()
+    response = unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')
+    assert _get_body(response) == 'bar'
+
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource,
+                                       principal={"AWS": "arn:aws:iam:::root"}, effect="Deny")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    # the Deny reaches the authenticated users of the default tenant
+    alt_client = get_alt_client()
+    check_access_denied(alt_client.get_object, Bucket=bucket_name, Key='foo')
+
+    # but not an unauthenticated request, which the public-read ACL admits
+    response = unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')
+    assert _get_body(response) == 'bar'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_block_public_anonymous_naming_principal():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+    access_conf = {'BlockPublicAcls': True,
+                   'IgnorePublicAcls': True,
+                   'BlockPublicPolicy': True,
+                   'RestrictPublicBuckets': True}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    # a grant to the default tenant is not public, so the block admits it
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, principal={"AWS": "arn:aws:iam:::root"})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    resp = client.get_bucket_policy_status(Bucket=bucket_name)
+    assert resp['PolicyStatus']['IsPublic'] == False
+
+    # and it must not open the bucket to an unauthenticated request
+    unauthenticated_client = get_unauthenticated_client()
+    check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+
+    response = client.get_object(Bucket=bucket_name, Key='foo')
+    assert _get_body(response) == 'bar'
+
+
 def test_ignore_public_acls():
     bucket_name = get_new_bucket()
     client = get_client()
