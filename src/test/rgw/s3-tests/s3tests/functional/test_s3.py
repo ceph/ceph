@@ -30,6 +30,7 @@ import pdb
 from collections import namedtuple
 from collections import defaultdict
 from io import BytesIO
+from urllib.parse import urlparse
 
 from .utils import assert_raises
 from .utils import generate_random
@@ -62,6 +63,8 @@ from . import (
     get_main_user_id,
     get_main_email,
     get_main_api_name,
+    get_main_swift_user,
+    get_main_swift_key,
     get_alt_aws_access_key,
     get_alt_aws_secret_key,
     get_alt_display_name,
@@ -15242,6 +15245,170 @@ def test_ignore_public_acls():
     # IgnorePublicACLs is true, so regardless this should behave as a private bucket
     check_access_denied(alt_client.list_objects, Bucket=bucket_name)
     check_access_denied(alt_client.get_object, Bucket=bucket_name, Key='key1')
+
+
+def _swift_main_container_url(bucket_name):
+    """Swift URL of bucket_name and an auth token for the main user's Swift
+    subuser; skips unless swift_user and swift_key are set in [s3 main]."""
+    user = get_main_swift_user()
+    key = get_main_swift_key()
+    if not user or not key:
+        pytest.skip('requires swift_user and swift_key in [s3 main]')
+    endpoint = get_config_endpoint()
+    res = requests.get(endpoint + '/auth/1.0',
+                       headers={'X-Auth-User': user, 'X-Auth-Key': key},
+                       verify=get_config_ssl_verify())
+    assert res.status_code // 100 == 2
+    # the gateway may advertise a host name the tests cannot reach
+    path = urlparse(res.headers['X-Storage-Url']).path.rstrip('/')
+    return endpoint + path + '/' + bucket_name, res.headers['X-Auth-Token']
+
+def _swift_post_container_acl(bucket_name, **acl_headers):
+    url, token = _swift_main_container_url(bucket_name)
+    headers = {'X-Auth-Token': token}
+    headers.update({k.replace('_', '-'): v for k, v in acl_headers.items()})
+    return requests.post(url, headers=headers, verify=get_config_ssl_verify()).status_code
+
+def _anonymous_status(bucket_name, key=None, referer=None):
+    url = get_config_endpoint() + '/' + bucket_name
+    if key:
+        url += '/' + key
+    headers = {'Referer': referer} if referer else {}
+    return requests.get(url, headers=headers, verify=get_config_ssl_verify()).status_code
+
+@pytest.mark.fails_on_aws
+def test_ignore_public_acls_swift_referrer_wildcard():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='key1', Body='abcde')
+
+    assert _swift_post_container_acl(bucket_name, X_Container_Read='.r:*') // 100 == 2
+    # .r:* opens the container to unauthenticated reads
+    assert _anonymous_status(bucket_name, 'key1') == 200
+    assert _anonymous_status(bucket_name, referer='http://example.com/') == 200
+
+    access_conf = {'BlockPublicAcls': False,
+                   'IgnorePublicAcls': True,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    # IgnorePublicAcls is true, so the bucket must behave as a private bucket
+    assert _anonymous_status(bucket_name, 'key1') == 403
+    assert _anonymous_status(bucket_name, 'key1', referer='http://example.com/') == 403
+    assert _anonymous_status(bucket_name, referer='http://example.com/') == 403
+    resp = client.get_object(Bucket=bucket_name, Key='key1')
+    assert _get_body(resp) == 'abcde'
+
+@pytest.mark.fails_on_aws
+def test_ignore_public_acls_swift_anonymous_user():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='key1', Body='abcde')
+
+    # a Swift container ACL can name the user of unauthenticated requests
+    assert _swift_post_container_acl(bucket_name, X_Container_Read='anonymous') // 100 == 2
+    unauthenticated_client = get_unauthenticated_client()
+    unauthenticated_client.list_objects(Bucket=bucket_name)
+    resp = unauthenticated_client.get_object(Bucket=bucket_name, Key='key1')
+    assert _get_body(resp) == 'abcde'
+
+    access_conf = {'BlockPublicAcls': False,
+                   'IgnorePublicAcls': True,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    check_access_denied(unauthenticated_client.list_objects, Bucket=bucket_name)
+    check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='key1')
+    resp = client.get_object(Bucket=bucket_name, Key='key1')
+    assert _get_body(resp) == 'abcde'
+
+@pytest.mark.fails_on_aws
+def test_ignore_public_acls_swift_anonymous_user_write():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    assert _swift_post_container_acl(bucket_name, X_Container_Write='anonymous') // 100 == 2
+    unauthenticated_client = get_unauthenticated_client()
+    unauthenticated_client.put_object(Bucket=bucket_name, Key='key1', Body='abcde')
+
+    access_conf = {'BlockPublicAcls': False,
+                   'IgnorePublicAcls': True,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    check_access_denied(unauthenticated_client.put_object, Bucket=bucket_name, Key='key2', Body='abcde')
+    check_access_denied(unauthenticated_client.delete_public_access_block, Bucket=bucket_name)
+    resp = client.get_public_access_block(Bucket=bucket_name)
+    assert resp['PublicAccessBlockConfiguration']['IgnorePublicAcls'] == True
+
+@pytest.mark.fails_on_aws
+@pytest.mark.parametrize('acl_header, grantee', [
+    ('X_Container_Read', '.r:*'),
+    ('X_Container_Read', '.r:.example.com'),
+    ('X_Container_Read', 'anonymous'),
+    ('X_Container_Write', 'anonymous'),
+])
+def test_block_public_acls_swift_container_acl(acl_header, grantee):
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    access_conf = {'BlockPublicAcls': True,
+                   'IgnorePublicAcls': False,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    assert _swift_post_container_acl(bucket_name, **{acl_header: grantee}) == 403
+    # a grant to a named user is not public
+    assert _swift_post_container_acl(bucket_name, **{acl_header: get_alt_user_id()}) // 100 == 2
+
+@pytest.mark.fails_on_aws
+@pytest.mark.parametrize('acl_header, grantee', [
+    ('X_Container_Read', '.r:*'),
+    ('X_Container_Read', '.r:.example.com'),
+    ('X_Container_Read', 'anonymous'),
+    ('X_Container_Write', 'anonymous'),
+])
+def test_get_swift_public_acl_bucket_policy_status(acl_header, grantee):
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    assert _swift_post_container_acl(bucket_name, **{acl_header: get_alt_user_id()}) // 100 == 2
+    resp = client.get_bucket_policy_status(Bucket=bucket_name)
+    assert resp['PolicyStatus']['IsPublic'] == False
+
+    assert _swift_post_container_acl(bucket_name, **{acl_header: grantee}) // 100 == 2
+    resp = client.get_bucket_policy_status(Bucket=bucket_name)
+    assert resp['PolicyStatus']['IsPublic'] == True
+
+@pytest.mark.fails_on_aws
+def test_block_public_acls_anonymous_upload_default_acl():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    client.put_bucket_policy(Bucket=bucket_name,
+                             Policy=make_json_policy("s3:PutObject", resource))
+
+    access_conf = {'BlockPublicAcls': True,
+                   'IgnorePublicAcls': False,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    # the default ACL of an unauthenticated upload grants the anonymous user
+    # FULL_CONTROL, and BlockPublicAcls does not refuse the upload for it
+    unauthenticated_client = get_unauthenticated_client()
+    unauthenticated_client.put_object(Bucket=bucket_name, Key='key1', Body='abcde')
+    resp = unauthenticated_client.create_multipart_upload(Bucket=bucket_name, Key='key2')
+    client.abort_multipart_upload(Bucket=bucket_name, Key='key2', UploadId=resp['UploadId'])
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['key1']
+
+    # the block refuses a public ACL that a request sends
+    check_access_denied(client.put_object, Bucket=bucket_name, Key='key3', Body='', ACL='public-read')
 
 def test_put_get_delete_public_block():
     bucket_name = get_new_bucket()

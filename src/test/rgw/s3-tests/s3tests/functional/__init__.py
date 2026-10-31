@@ -238,6 +238,9 @@ def configure():
         config.main_api_name = ""
         pass
 
+    config.main_swift_user = cfg.get('s3 main', "swift_user", fallback=None)
+    config.main_swift_key = cfg.get('s3 main', "swift_key", fallback=None)
+
     try:
         config.storage_classes = cfg.get('s3 main',"storage_classes")
     except (configparser.NoSectionError, configparser.NoOptionError):
@@ -730,6 +733,12 @@ def get_main_account_id():
 
 def get_main_api_name():
     return config.main_api_name
+
+def get_main_swift_user():
+    return config.main_swift_user
+
+def get_main_swift_key():
+    return config.main_swift_key
 
 def get_main_kms_keyid():
     return config.main_kms_keyid

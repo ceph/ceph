@@ -49,6 +49,11 @@ secret_key = h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==
 ## replace with key id obtained when secret is created, or delete if KMS not tested
 #kms_keyid = 01234567-89ab-cdef-0123-456789abcdef
 
+## Swift subuser of the main user and its swift key, or delete if Swift
+## container ACLs are not tested
+#swift_user = testid:swift
+#swift_key = swiftsecret
+
 ## Storage classes
 #storage_classes = "LUKEWARM, FROZEN"
 
