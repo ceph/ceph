@@ -50,6 +50,15 @@
   enable it. ``rgw_heap_release_bytes`` (64 MiB by default) sets how much it
   tries to return each time; a pass is skipped while less than that is free.
 
+* RGW: Outside the Swift API, request headers that start with ``X-Goog-``,
+  ``X-Dho-``, ``X-Rgw-``, ``X-Object-``, ``X-Container-`` or ``X-Account-``
+  are no longer handled as the ``X-Amz-`` header of the same name: they are
+  not stored as object metadata, do not set encryption or other ``x-amz-``
+  options, and are not part of the SigV2 string to sign. Clients that send
+  such headers to the S3 API must send the ``X-Amz-`` form instead.
+  ``POST /{bucket}?mdsearch`` reads only ``X-Amz-Meta-Search``. Swift
+  requests are unchanged.
+
 * RGW: ``radosgw-admin bilog trim`` without ``--end-marker`` now requires
   ``--yes-i-really-mean-it``, because such a trim has no upper bound and can
   remove bilog entries that other zones have not synced yet.

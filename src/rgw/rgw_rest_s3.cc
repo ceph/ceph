@@ -5157,7 +5157,7 @@ int RGWConfigBucketMetaSearch_ObjStore_S3::get_params(optional_yield y)
 {
   auto iter = s->info.x_meta_map.find("x-amz-meta-search");
   if (iter == s->info.x_meta_map.end()) {
-    s->err.message = "X-Rgw-Meta-Search header not provided";
+    s->err.message = "X-Amz-Meta-Search header not provided";
     ldpp_dout(this, 5) << s->err.message << dendl;
     return -EINVAL;
   }
