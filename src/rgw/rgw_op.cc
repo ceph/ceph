@@ -5805,6 +5805,14 @@ void RGWPutMetadataBucket::execute(optional_yield y)
     return;
   }
 
+  // BlockPublicAcls refuses a public container ACL (.r:*, a referrer or the
+  // anonymous user) as it refuses a public S3 ACL
+  if (has_policy && s->public_access_block.BlockPublicAcls &&
+      policy.is_public(this)) {
+    op_ret = -EACCES;
+    return;
+  }
+
   op_ret = put_swift_bucket_metadata(this, s, policy, has_policy,
                                      policy_rw_mask, cors_config, has_cors,
                                      swift_ver_location, rmattr_names, y);

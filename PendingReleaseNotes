@@ -71,6 +71,16 @@
   This means that account users will now require an Allow from identity policy
   to assume roles in other accounts.
 
+* RGW: The S3 public access block now treats the Swift container ACL grants
+  that reach unauthenticated requests as public ACLs: referrer grants such as
+  ``.r:*`` and ``.r:.example.com``, and grants to the user ``anonymous``.
+  With ``IgnorePublicAcls``, unauthenticated requests no longer get access
+  through these grants, and no requester gets access through a referrer
+  grant. With ``BlockPublicAcls``, a Swift container ``POST`` whose
+  ``X-Container-Read`` or ``X-Container-Write`` sets such a grant is refused
+  with ``403``. ``GetBucketPolicyStatus`` reports a bucket whose ACL holds
+  such a grant as public.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
