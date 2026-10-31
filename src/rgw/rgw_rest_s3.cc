@@ -290,6 +290,11 @@ int RGWGetObj_ObjStore_S3Website::send_response_data(bufferlist& bl, off_t bl_of
   map<string, bufferlist>::iterator iter;
   iter = attrs.find(RGW_ATTR_AMZ_WEBSITE_REDIRECT_LOCATION);
   if (iter != attrs.end()) {
+    if (sent_header) {
+      // RGWGetObj::execute() calls send_response_data_error() after the
+      // error returned below, which comes back here: the 301 is complete
+      return op_ret;
+    }
     bufferlist &bl = iter->second;
     s->redirect = bl.c_str();
     s->err.http_ret = 301;
@@ -300,6 +305,7 @@ int RGWGetObj_ObjStore_S3Website::send_response_data(bufferlist& bl, off_t bl_of
     dump_content_length(s, 0);
     dump_redirect(s, s->redirect);
     end_header(s, this);
+    sent_header = true;
     return op_ret;
   } else {
     return RGWGetObj_ObjStore_S3::send_response_data(bl, bl_ofs, bl_len);
@@ -5386,6 +5392,9 @@ void RGWGetBucketPublicAccessBlock_ObjStore_S3::send_response()
   }
   dump_errno(s);
   end_header(s, this, to_mime_type(s->format));
+  if (op_ret) {
+    return;
+  }
   dump_start(s);
 
   access_conf.dump_xml(s->formatter);
@@ -6357,7 +6366,8 @@ int RGWHandler_REST_S3Website::serve_errordoc(const DoutPrefixProvider *dpp, int
   int ret = 0;
   s->formatter->reset(); /* Try to throw it all away */
 
-  std::shared_ptr<RGWGetObj_ObjStore_S3Website> getop( static_cast<RGWGetObj_ObjStore_S3Website*>(op_get()));
+  // a HEAD response has no body (RFC 9110 9.3.2): serve only the headers
+  std::shared_ptr<RGWGetObj_ObjStore_S3Website> getop( static_cast<RGWGetObj_ObjStore_S3Website*>(get_obj_op(s->op != OP_HEAD)));
   if (getop.get() == NULL) {
     return -1; // Trigger double error handler
   }
