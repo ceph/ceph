@@ -30,6 +30,7 @@ import pdb
 from collections import namedtuple
 from collections import defaultdict
 from io import BytesIO
+from urllib.parse import urlparse
 
 from .utils import assert_raises
 from .utils import generate_random
@@ -56,6 +57,7 @@ from . import (
     get_config_port,
     get_config_endpoint,
     get_config_ssl_verify,
+    get_config_s3website_domain,
     get_main_aws_access_key,
     get_main_aws_secret_key,
     get_main_display_name,
@@ -15037,6 +15039,134 @@ def test_get_undefined_public_block():
         response_code = e.response['Error']['Code']
 
     assert response_code == 'NoSuchPublicAccessBlockConfiguration'
+
+def _raw_http_request(method, target, host, connect_host=None):
+    """
+    Send one request on a new connection to connect_host (by default the
+    configured host) with Connection: close and return (status, headers,
+    body), where body is every byte the server sent after the header block.
+    Unlike an HTTP client, this keeps bytes past the declared
+    Content-Length, which on a keep-alive connection would be read as the
+    start of the next response.
+    """
+    if connect_host is None:
+        connect_host = get_config_host()
+    req = '{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.format(
+        method=method, target=target, host=host)
+    s = socket.create_connection((connect_host, get_config_port()), timeout=10)
+    if get_config_is_secure():
+        ctx = ssl.create_default_context()
+        if not get_config_ssl_verify():
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=connect_host)
+    s.sendall(req.encode())
+    data = b''
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+
+    head, sep, body = data.partition(b'\r\n\r\n')
+    assert sep, 'no complete header block in {!r}'.format(data)
+    lines = head.decode('latin-1').split('\r\n')
+    status = int(lines[0].split(' ', 2)[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(':')
+        headers[name.strip().lower()] = value.strip()
+    return status, headers, body
+
+def _raw_http_request_url(method, url):
+    parts = urlparse(url)
+    target = parts.path + ('?' + parts.query if parts.query else '')
+    return _raw_http_request(method, target, parts.netloc)
+
+def test_get_undefined_public_block_content_length():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.delete_public_access_block(Bucket=bucket_name)
+
+    url = client.generate_presigned_url('get_public_access_block',
+                                        Params={'Bucket': bucket_name}, ExpiresIn=300)
+    status, headers, body = _raw_http_request_url('GET', url)
+    assert status == 404
+    assert b'NoSuchPublicAccessBlockConfiguration' in body
+    # nothing may follow the error document
+    assert len(body) == int(headers['content-length'])
+
+def _get_s3website_domain():
+    domain = get_config_s3website_domain()
+    if not domain:
+        pytest.skip('s3website_domain is not configured')
+    return domain
+
+def _create_public_website_bucket(client, error_doc=None):
+    bucket_name = get_new_bucket()
+    client.put_bucket_acl(Bucket=bucket_name, ACL='public-read')
+    website = {'IndexDocument': {'Suffix': 'index.html'}}
+    if error_doc:
+        website['ErrorDocument'] = {'Key': error_doc}
+    client.put_bucket_website(Bucket=bucket_name, WebsiteConfiguration=website)
+    return bucket_name
+
+@pytest.mark.s3website
+def test_website_head_error_document_no_body():
+    domain = _get_s3website_domain()
+    client = get_client()
+    bucket_name = _create_public_website_bucket(client, error_doc='error.html')
+    host = '{}.{}'.format(bucket_name, domain)
+    error_doc = b'<html><body>custom error page</body></html>\n'
+    client.put_object(Bucket=bucket_name, Key='error.html', Body=error_doc,
+                      ACL='public-read', ContentType='text/html')
+
+    status, headers, body = _raw_http_request('GET', '/missing', host, domain)
+    assert status == 404
+    assert body == error_doc
+    assert int(headers['content-length']) == len(error_doc)
+
+    # a HEAD response carries no body, whatever its Content-Length says
+    status, headers, body = _raw_http_request('HEAD', '/missing', host, domain)
+    assert status == 404
+    assert body == b''
+
+@pytest.mark.s3website
+@pytest.mark.s3website_redirect_location
+def test_website_redirect_location_sent_once():
+    domain = _get_s3website_domain()
+    client = get_client()
+    bucket_name = _create_public_website_bucket(client)
+    host = '{}.{}'.format(bucket_name, domain)
+
+    # radosgw stores x-amz-website-redirect-location only from a POST upload
+    key = 'moved.html'
+    location = '/target.html'
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "conditions": [
+                           {"bucket": bucket_name},
+                           {"key": key},
+                           {"acl": "public-read"},
+                           {"x-amz-website-redirect-location": location},
+                           ["content-length-range", 0, 1024]]}
+    policy = base64.b64encode(bytes(json.JSONEncoder().encode(policy_document), 'utf-8'))
+    signature = base64.b64encode(hmac.new(bytes(get_main_aws_secret_key(), 'utf-8'),
+                                          policy, hashlib.sha1).digest())
+    payload = OrderedDict([("key", key), ("AWSAccessKeyId", get_main_aws_access_key()),
+                           ("acl", "public-read"), ("signature", signature), ("policy", policy),
+                           ("x-amz-website-redirect-location", location),
+                           ('file', ('a non-empty body'))])
+    r = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+    assert r.status_code == 204
+
+    status, headers, body = _raw_http_request('GET', '/' + key, host, domain)
+    assert status == 301
+    assert headers['location'] == location
+    # one response: no second status line and header block after this one
+    assert int(headers['content-length']) == 0
+    assert body == b''
 
 def test_get_public_block_deny_bucket_policy():
     bucket_name = get_new_bucket()

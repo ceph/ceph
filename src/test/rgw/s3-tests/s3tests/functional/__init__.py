@@ -206,6 +206,8 @@ def configure():
     proto = 'https' if config.default_is_secure else 'http'
     config.default_endpoint = "%s://%s:%d" % (proto, config.default_host, config.default_port)
 
+    config.s3website_domain = defaults.get("s3website_domain")
+
     try:
         config.default_ssl_verify = cfg.getboolean('DEFAULT', "ssl_verify")
     except configparser.NoOptionError:
@@ -709,6 +711,9 @@ def get_config_endpoint():
 
 def get_config_ssl_verify():
     return config.default_ssl_verify
+
+def get_config_s3website_domain():
+    return config.s3website_domain
 
 def get_main_aws_access_key():
     return config.main_access_key
