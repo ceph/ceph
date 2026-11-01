@@ -311,6 +311,31 @@ DaemonStateCollection DaemonStateIndex::get_by_server(
   }
 }
 
+DaemonKey DaemonStateIndex::resolve_rgw_key(const DaemonKey& key) const
+{
+  const std::string& name = key.name;
+  if (name.find("rgw") == name.npos) {
+    return key;
+  }
+  const auto dot = name.find('.');
+  DaemonKey resolved = key;
+  for (const auto& [dmk, daemon] : get_by_service("rgw")) {
+    std::lock_guard l(daemon->lock);
+    // a service daemon's metadata is whatever its client registered,
+    // which need not include an id
+    auto id = daemon->metadata.find("id");
+    if (id == daemon->metadata.end()) {
+      continue;
+    }
+    if (dot == name.npos) {
+      resolved = daemon->key;
+    } else if (name.compare(dot + 1, name.npos, id->second) == 0) {
+      return daemon->key;
+    }
+  }
+  return resolved;
+}
+
 bool DaemonStateIndex::exists(const DaemonKey &key) const
 {
   std::shared_lock l{lock};
