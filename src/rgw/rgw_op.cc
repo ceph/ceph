@@ -8253,11 +8253,6 @@ int RGWDeleteMultiObj::verify_permission(optional_yield y)
   if (has_s3_existing_tag || has_s3_resource_tag)
     rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
 
-  if (s->bucket->get_info().obj_lock_enabled() && bypass_governance_mode) {
-    // require s3BypassGovernanceRetention for x-amz-bypass-governance-retention
-    bypass_perm = verify_bucket_permission(this, s, rgw::IAM::s3BypassGovernanceRetention);
-  }
-
   return 0;
 }
 
@@ -8338,10 +8333,11 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
   }
 
   // verify object delete permission
+  const auto arn = ARN(obj->get_obj());
   const auto action = o.instance.empty() ?
       rgw::IAM::s3DeleteObject :
       rgw::IAM::s3DeleteObjectVersion;
-  if (!verify_bucket_permission(dpp, s, ARN(obj->get_obj()), s->user_acl,
+  if (!verify_bucket_permission(dpp, s, arn, s->user_acl,
                                 s->bucket_acl, s->iam_policy,
                                 s->iam_identity_policies,
                                 s->session_policies, action)) {
@@ -8373,6 +8369,10 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
 
     if (check_obj_lock) {
       ceph_assert(state_loaded == 0);
+      // require s3BypassGovernanceRetention for x-amz-bypass-governance-retention
+      // on this object, as DeleteObject does, not once on the bucket
+      const bool bypass_perm = bypass_governance_mode &&
+          verify_bucket_permission(dpp, s, arn, rgw::IAM::s3BypassGovernanceRetention);
       int object_lock_response = verify_object_lock(dpp, obj->get_attrs(), bypass_perm, bypass_governance_mode);
       if (object_lock_response != 0) {
         send_partial_response(o, false, "", object_lock_response);

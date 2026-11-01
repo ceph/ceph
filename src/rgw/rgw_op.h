@@ -2306,14 +2306,12 @@ protected:
   rgw::sal::Bucket* bucket;
   bool quiet;
   bool status_dumped;
-  bool bypass_perm;
   bool bypass_governance_mode;
 
 public:
   RGWDeleteMultiObj() {
     quiet = false;
     status_dumped = false;
-    bypass_perm = true;
     bypass_governance_mode = false;
   }
 
