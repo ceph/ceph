@@ -1506,6 +1506,35 @@ static void rename_swift_keys(const rgw_user& user,
   }
 }
 
+// A bucket list entry can name a bucket its owner no longer holds: a bucket
+// removal that stopped between deleting the entry point and unlinking the
+// owner leaves the entry behind, and so does a bucket link that raced the old
+// owner's CreateBucket. Admin operations that walk the list must not act on
+// whatever such an entry resolves to. Resolve the entry by name, as requests
+// do, and accept it only while the name still holds the listed instance and
+// that instance belongs to the given owner. Returns -ENOENT otherwise.
+static int load_owned_bucket(const DoutPrefixProvider* dpp, optional_yield y,
+                             rgw::sal::Driver* driver,
+                             const rgw_bucket& entry, const rgw_owner& owner,
+                             std::unique_ptr<rgw::sal::Bucket>* bucket)
+{
+  int r = driver->load_bucket(dpp, rgw_bucket{entry.tenant, entry.name},
+                              bucket, y);
+  if (r < 0) {
+    return r;
+  }
+  if ((!entry.bucket_id.empty() &&
+       (*bucket)->get_bucket_id() != entry.bucket_id) ||
+      (*bucket)->get_owner() != owner) {
+    ldpp_dout(dpp, 0) << "WARNING: skipping stale bucket list entry " << entry
+        << " of " << owner << ": the name holds " << (*bucket)->get_key()
+        << " owned by " << (*bucket)->get_owner() << dendl;
+    bucket->reset();
+    return -ENOENT;
+  }
+  return 0;
+}
+
 int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
 {
   int ret;
@@ -1566,9 +1595,13 @@ int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
 
     for (const auto& ent : listing.buckets) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
-      ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
+      ret = load_owned_bucket(dpp, y, driver, ent.bucket, old_user->get_id(),
+                              &bucket);
+      if (ret == -ENOENT) {
+        continue;
+      }
       if (ret < 0) {
-        set_err_msg(err_msg, "failed to fetch bucket info for bucket=" + bucket->get_name());
+        set_err_msg(err_msg, "failed to fetch bucket info for bucket=" + ent.bucket.name);
         return ret;
       }
 
@@ -1630,6 +1663,7 @@ static int adopt_user_bucket(const DoutPrefixProvider* dpp,
                              optional_yield y,
                              rgw::sal::Driver* driver,
                              const rgw_bucket& bucketid,
+                             const rgw_user& user,
                              const rgw_owner& new_owner,
                              const std::string& new_owner_name) {
   // retry in case of racing writes to the bucket instance metadata
@@ -1641,7 +1675,7 @@ static int adopt_user_bucket(const DoutPrefixProvider* dpp,
     ldpp_dout(dpp, 1) << "adopting bucket " << bucketid << "..." << dendl;
 
     std::unique_ptr<rgw::sal::Bucket> bucket;
-    r = driver->load_bucket(dpp, bucketid, &bucket, y);
+    r = load_owned_bucket(dpp, y, driver, bucketid, user, &bucket);
     if (r < 0) {
       ldpp_dout(dpp, 1) << "failed to load bucket " << bucketid
           << ": " << cpp_strerror(r) << dendl;
@@ -1678,7 +1712,7 @@ static int adopt_user_buckets(const DoutPrefixProvider* dpp, optional_yield y,
     }
 
     for (const auto& ent : listing.buckets) {
-      r = adopt_user_bucket(dpp, y, driver, ent.bucket, account_id,
+      r = adopt_user_bucket(dpp, y, driver, ent.bucket, user, account_id,
                             account_name);
       if (r < 0 && r != -ENOENT) {
         return r;
@@ -1951,7 +1985,11 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
 
     for (const auto& ent : listing.buckets) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
-      ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
+      ret = load_owned_bucket(dpp, y, driver, ent.bucket, user->get_id(),
+                              &bucket);
+      if (ret == -ENOENT) {
+        continue;
+      }
       if (ret < 0) {
         set_err_msg(err_msg, "unable to load bucket " + ent.bucket.name);
         return ret;
@@ -2103,7 +2141,17 @@ int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
 
       std::vector<rgw_bucket> bucket_names;
       for (auto& ent : listing.buckets) {
-        bucket_names.push_back(std::move(ent.bucket));
+        std::unique_ptr<rgw::sal::Bucket> bucket;
+        ret = load_owned_bucket(dpp, y, driver, ent.bucket, user->get_id(),
+                                &bucket);
+        if (ret == -ENOENT) {
+          continue;
+        }
+        if (ret < 0) {
+          set_err_msg(err_msg, "could not load bucket " + ent.bucket.name);
+          return ret;
+        }
+        bucket_names.push_back(bucket->get_key());
       }
 
       ret = driver->set_buckets_enabled(dpp, bucket_names, !suspended, y);

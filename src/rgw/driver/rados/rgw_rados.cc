@@ -6709,6 +6709,13 @@ int RGWRados::set_buckets_enabled(vector<rgw_bucket>& buckets, bool enabled, con
       ret = r;
       continue;
     }
+    if (!bucket.bucket_id.empty() &&
+        info.bucket.bucket_id != bucket.bucket_id) {
+      // the name was given to another bucket since the caller looked it up
+      ldpp_dout(dpp, 0) << "NOTICE: bucket=" << bucket.name << " now names "
+          << info.bucket << ", not " << bucket << ", skipping bucket" << dendl;
+      continue;
+    }
     if (enabled) {
       info.flags &= ~BUCKET_SUSPENDED;
     } else {

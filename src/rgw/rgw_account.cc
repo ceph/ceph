@@ -381,11 +381,25 @@ int remove(const DoutPrefixProvider* dpp,
     }
 
     for (const auto& ent : buckets.buckets) {
+      // resolve the entry by name and remove only the instance it lists, and
+      // only while the account owns it: a stale entry must not delete the
+      // bucket another owner now holds under that name or id
       std::unique_ptr<rgw::sal::Bucket> bucket;
-      ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
+      ret = driver->load_bucket(dpp, rgw_bucket{ent.bucket.tenant, ent.bucket.name},
+                                &bucket, y);
+      if (ret == -ENOENT) {
+        continue;
+      }
       if (ret < 0) {
         err_msg = fmt::format("unable to load bucket {}", ent.bucket.name);
         return ret;
+      }
+      if ((!ent.bucket.bucket_id.empty() &&
+           bucket->get_bucket_id() != ent.bucket.bucket_id) ||
+          bucket->get_owner() != rgw_owner{info.id}) {
+        ldpp_dout_fmt(dpp, 0, "WARNING: skipping stale bucket list entry {} "
+                      "of the account", ent.bucket.name);
+        continue;
       }
 
       constexpr bool delete_objects = true;
