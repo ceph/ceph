@@ -2280,6 +2280,52 @@ def test_post_object_set_key_from_filename():
     body = _get_body(response)
     assert body == 'bar'
 
+def _post_object_signed_by(bucket_name, access_key, secret_key, key, key_prefix):
+    utc = pytz.utc
+    expires = datetime.datetime.now(utc) + datetime.timedelta(seconds=+6000)
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "conditions": [
+                           {"bucket": bucket_name},
+                           ["starts-with", "$key", key_prefix],
+                           ["starts-with", "$Content-Type", "text/plain"],
+                           ["content-length-range", 0, 1024]]}
+    policy = base64.b64encode(bytes(json.JSONEncoder().encode(policy_document), 'utf-8'))
+    signature = base64.b64encode(hmac.new(bytes(secret_key, 'utf-8'), policy, hashlib.sha1).digest())
+    payload = OrderedDict([("key", key), ("AWSAccessKeyId", access_key),
+                           ("signature", signature), ("policy", policy),
+                           ("Content-Type", "text/plain"), ('file', ('bar'))])
+    return requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_post_object_key_with_nul_rejected():
+    """a POST object key with an embedded NUL must be refused, as a request path
+    with one is, so a bucket policy's resource pattern sees the whole key"""
+    bucket_name = get_new_bucket()
+    client = get_client()
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": [f"arn:aws:iam:::user/{get_alt_user_id()}"]},
+            "Action": "s3:PutObject",
+            "Resource": f"arn:aws:s3:::{bucket_name}/uploads/*.jpg"
+        }]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+    alt_key, alt_secret = get_alt_aws_access_key(), get_alt_aws_secret_key()
+
+    r = _post_object_signed_by(bucket_name, alt_key, alt_secret, 'uploads/ok.jpg', 'uploads/')
+    assert r.status_code == 204
+    r = _post_object_signed_by(bucket_name, alt_key, alt_secret, 'uploads/no.html', 'uploads/')
+    assert r.status_code == 403
+    r = _post_object_signed_by(bucket_name, alt_key, alt_secret, 'uploads/ok.jpg\x00.html', 'uploads/')
+    assert r.status_code == 400
+
+    response = client.list_objects_v2(Bucket=bucket_name)
+    keys = [o['Key'] for o in response.get('Contents', [])]
+    assert keys == ['uploads/ok.jpg']
+
 def test_post_object_ignored_header():
     bucket_name = get_new_bucket()
     client = get_client()
