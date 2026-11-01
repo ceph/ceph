@@ -18427,6 +18427,95 @@ def test_bucket_logging_put_objects():
     _bucket_logging_put_objects(False)
 
 
+def _put_object_aws_chunked_trailers(client, bucket, key, data, trailers):
+    """PutObject with an aws-chunked STREAMING-UNSIGNED-PAYLOAD-TRAILER body, signed
+    with SigV4 by hand; http.client adds no User-Agent or Referer of its own"""
+    import http.client
+    import urllib.parse
+    creds = client._request_signer._credentials
+    region = client.meta.region_name or 'us-east-1'
+    endpoint = urllib.parse.urlsplit(client.meta.endpoint_url)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date, day = now.strftime('%Y%m%dT%H%M%SZ'), now.strftime('%Y%m%d')
+    tsec = ''.join(f'{k}:{v}\r\n' for k, v in trailers).encode()
+    body = f'{len(data):x}\r\n'.encode() + data + b'\r\n0\r\n' + tsec + b'\r\n'
+    path = f'/{bucket}/{key}'
+    hdrs = {'host': endpoint.netloc, 'x-amz-date': amz_date,
+            'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+            'content-encoding': 'aws-chunked',
+            'x-amz-decoded-content-length': str(len(data)),
+            'x-amz-trailer': ','.join(k for k, _ in trailers)}
+    signed = sorted(hdrs)
+    canonical = '\n'.join(['PUT', urllib.parse.quote(path, safe='/~'), '',
+                            ''.join(f'{k}:{hdrs[k]}\n' for k in signed), ';'.join(signed),
+                            hdrs['x-amz-content-sha256']])
+    scope = f'{day}/{region}/s3/aws4_request'
+    to_sign = '\n'.join(['AWS4-HMAC-SHA256', amz_date, scope,
+                          hashlib.sha256(canonical.encode()).hexdigest()])
+    k = ('AWS4' + creds.secret_key).encode()
+    for part in (day, region, 's3', 'aws4_request'):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    hdrs['authorization'] = (f'AWS4-HMAC-SHA256 Credential={creds.access_key}/{scope}, '
+                             f'SignedHeaders={";".join(signed)}, Signature={sig}')
+    if endpoint.scheme == 'https':
+        context = (ssl.create_default_context() if get_config_ssl_verify()
+                   else ssl._create_unverified_context())
+        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, context=context)
+    else:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port)
+    conn.request('PUT', path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    return resp.status
+
+@pytest.mark.bucket_logging
+@pytest.mark.fails_on_aws
+def test_bucket_logging_trailer_not_request_header():
+    """an aws-chunked trailer other than a checksum must not become a request header:
+    a user-agent trailer with a bare LF must not split the Standard log record"""
+    import zlib
+    if not _has_bucket_logging_extension():
+        pytest.skip('ceph extension to bucket logging not supported at client')
+    src_bucket_name = get_new_bucket()
+    log_bucket_name = get_new_bucket_name()
+    log_bucket = get_new_bucket_resource(name=log_bucket_name)
+    client = get_client()
+    prefix = 'log/'
+    _set_log_bucket_policy(client, log_bucket_name, [src_bucket_name], [prefix])
+    response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={
+        'LoggingEnabled': {'TargetBucket': log_bucket_name, 'TargetPrefix': prefix,
+                           'LoggingType': 'Standard'},
+    })
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    data = b'trailer test payload'
+    crc = base64.b64encode(zlib.crc32(data).to_bytes(4, 'big')).decode()
+    status = _put_object_aws_chunked_trailers(client, src_bucket_name, 'myobject', data, [
+        ('x-amz-checksum-crc32', crc),
+        ('referer', 'referer-from-trailer'),
+        ('user-agent', 'agent-from-trailer\nSPLIT-RECORD')])
+    assert status == 200
+    response = client.get_object(Bucket=src_bucket_name, Key='myobject')
+    assert _get_body(response) == data.decode()
+
+    _flush_logs(client, src_bucket_name)
+    response = client.list_objects_v2(Bucket=log_bucket_name, Prefix=prefix)
+    log_keys = _get_keys(response)
+    assert len(log_keys) >= 1
+    lines = []
+    for log_key in log_keys:
+        body = _get_body(client.get_object(Bucket=log_bucket_name, Key=log_key))
+        lines += [line for line in body.splitlines() if line]
+    assert not [line for line in lines if line.startswith('SPLIT-RECORD')]
+    records = [_parse_standard_log_record(line) for line in lines]
+    put_records = [r for r in records
+                   if r['Key'] == 'myobject' and r['Operation'] == 'REST.PUT.OBJECT']
+    assert len(put_records) == 1
+    assert 'trailer' not in put_records[0]['Referrer']
+    assert 'trailer' not in put_records[0]['UserAgent']
+
 @pytest.mark.bucket_logging
 @pytest.mark.fails_on_aws
 @pytest.mark.fails_without_logging_rollover
