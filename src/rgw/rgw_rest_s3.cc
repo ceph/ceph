@@ -3490,6 +3490,13 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
       ldpp_dout(this, 20) << "Successful Signature Verification!" << dendl;
     }
 
+    /* process_request() checked the suspension before the form named its
+     * signer, when the request was still anonymous. */
+    if (s->user->get_info().suspended) {
+      ldpp_dout(this, 10) << "user is suspended, uid=" << s->user->get_id() << dendl;
+      return -ERR_USER_SUSPENDED;
+    }
+
     ceph::bufferlist decoded_policy;
     try {
       decoded_policy.decode_base64(s->auth.s3_postobj_creds.encoded_policy);
