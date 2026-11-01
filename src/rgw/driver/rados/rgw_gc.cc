@@ -591,6 +591,14 @@ int RGWGC::process(int index, int max_secs, bool expired_only,
       }
       if (! chain.objs.empty()) {
 	for (const auto& obj : chain.objs) {
+	  if (obj.pool.empty()) {
+	    // last_pool is also "" while ctx is unopened (before the first init
+	    // and after a failed one), so an empty pool would skip the init below
+	    // and dereference an IoCtx that was never opened
+	    ldpp_dout(this, 0) << "ERROR: gc chain object has no pool, tag=" <<
+	      info.tag << " oid=" << obj.key.name << dendl;
+	    continue;
+	  }
 	  if (obj.pool != last_pool) {
 	    delete ctx;
 	    ctx = new IoCtx;
