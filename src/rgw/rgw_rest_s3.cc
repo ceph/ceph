@@ -3301,6 +3301,14 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     return -EINVAL;
   }
 
+  /* A request path with an embedded NUL is refused with ERR_ZERO_IN_URL; the
+   * form's key, and a filename substituted into it, must be refused too,
+   * because policy matching compares the object name as a C string. */
+  if (s->object->get_name().find('\0') != std::string::npos) {
+    err_msg = "Object key contains a NUL character";
+    return -EINVAL;
+  }
+
   env.add_var("key", s->object->get_name());
 
   part_str(parts, "Content-Type", &content_type);
