@@ -2822,6 +2822,19 @@ int RGWCreateBucket_ObjStore_S3::get_params(optional_yield y)
     }
     object_ownership = std::move(tmp);
   }
+
+  // BucketOwnerEnforced disables ACLs, so refuse a bucket ACL other than the
+  // default private one, as PutBucketOwnershipControls does. create_s3_policy()
+  // above could not, because it ran before the ownership header was parsed.
+  if (object_ownership == rgw::s3::ObjectOwnership::BucketOwnerEnforced) {
+    RGWAccessControlPolicy private_acl;
+    private_acl.create_default(s->owner.id, s->owner.display_name);
+    if (policy != private_acl) {
+      s->err.message = "Bucket cannot have ACLs set with ObjectOwnership's "
+          "BucketOwnerEnforced setting";
+      return -ERR_INVALID_BUCKET_ACL;
+    }
+  }
   return 0;
 }
 
