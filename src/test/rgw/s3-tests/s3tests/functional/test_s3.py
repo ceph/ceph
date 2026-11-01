@@ -14629,6 +14629,116 @@ def test_object_lock_multi_delete_object_with_retention():
     assert deleted_object['VersionId'] == versionId1
 
 
+def _put_governance_retained_objects(client, bucket_name, keys):
+    retain_until = datetime.datetime(2030,1,1,tzinfo=pytz.UTC)
+    versions = {}
+    for key in keys:
+        response = client.put_object(Bucket=bucket_name, Body='abc', Key=key,
+                                     ObjectLockMode='GOVERNANCE',
+                                     ObjectLockRetainUntilDate=retain_until)
+        versions[key] = response['VersionId']
+    return versions
+
+@pytest.mark.object_lock
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_object_lock_multi_delete_bypass_governance_object_deny():
+    """DeleteObjects must honor a Deny of s3:BypassGovernanceRetention scoped to
+    an object, as DeleteObject does, even when an Allow covers the bucket"""
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    denied_key = 'legal/file1'
+    allowed_key = 'free/file1'
+    versions = _put_governance_retained_objects(client, bucket_name, [denied_key, allowed_key])
+
+    alt_principal = {"AWS": [f"arn:aws:iam:::user/{get_alt_user_id()}"]}
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": alt_principal,
+            "Action": ["s3:DeleteObjectVersion", "s3:BypassGovernanceRetention"],
+            "Resource": [f"arn:aws:s3:::{bucket_name}", f"arn:aws:s3:::{bucket_name}/*"]
+        }, {
+            "Effect": "Deny",
+            "Principal": alt_principal,
+            "Action": "s3:BypassGovernanceRetention",
+            "Resource": f"arn:aws:s3:::{bucket_name}/legal/*"
+        }]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key=denied_key,
+                      VersionId=versions[denied_key], BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    delete_response = alt_client.delete_objects(
+        Bucket=bucket_name,
+        Delete={'Objects': [{'Key': key, 'VersionId': versions[key]}
+                            for key in (denied_key, allowed_key)]},
+        BypassGovernanceRetention=True
+    )
+
+    errors = delete_response.get('Errors', [])
+    assert len(errors) == 1
+    failed_object = errors[0]
+    assert failed_object['Code'] == 'AccessDenied'
+    assert failed_object['Key'] == denied_key
+    assert failed_object['VersionId'] == versions[denied_key]
+
+    assert len(delete_response['Deleted']) == 1
+    deleted_object = delete_response['Deleted'][0]
+    assert deleted_object['Key'] == allowed_key
+    assert deleted_object['VersionId'] == versions[allowed_key]
+
+    response = client.head_object(Bucket=bucket_name, Key=denied_key, VersionId=versions[denied_key])
+    assert response['ObjectLockMode'] == 'GOVERNANCE'
+
+    response = client.delete_object(Bucket=bucket_name, Key=denied_key,
+                                    VersionId=versions[denied_key], BypassGovernanceRetention=True)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+
+@pytest.mark.object_lock
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_object_lock_multi_delete_bypass_governance_object_allow():
+    """DeleteObjects must honor an Allow of s3:BypassGovernanceRetention that
+    covers only the objects, as DeleteObject does"""
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    versions = _put_governance_retained_objects(client, bucket_name, [key])
+
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": [f"arn:aws:iam:::user/{get_alt_user_id()}"]},
+            "Action": ["s3:DeleteObjectVersion", "s3:BypassGovernanceRetention"],
+            "Resource": f"arn:aws:s3:::{bucket_name}/*"
+        }]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+
+    delete_response = alt_client.delete_objects(
+        Bucket=bucket_name,
+        Delete={'Objects': [{'Key': key, 'VersionId': versions[key]}]},
+        BypassGovernanceRetention=True
+    )
+
+    assert delete_response.get('Errors', []) == []
+    assert len(delete_response['Deleted']) == 1
+    deleted_object = delete_response['Deleted'][0]
+    assert deleted_object['Key'] == key
+    assert deleted_object['VersionId'] == versions[key]
+
+
 
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_legal_hold():
