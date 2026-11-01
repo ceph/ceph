@@ -71,6 +71,7 @@ class RadosWriter : public rgw::sal::DataProcessor {
   rgw_obj head_obj;
   rgw_rados_ref stripe_obj; // current stripe object
   RawObjSet written; // set of written objects for deletion
+  bool head_accounted = false; // head counted in the quota stats
   const DoutPrefixProvider *dpp;
   optional_yield y;
   jspan_context& trace;
@@ -105,6 +106,10 @@ class RadosWriter : public rgw::sal::DataProcessor {
   // when the operation completes successfully, clear the set of written objects
   // so they aren't deleted on destruction
   void clear_written() { written.clear(); }
+
+  // write_meta() has added the head to the quota stats, so removing the head
+  // on destruction must subtract it again
+  void set_head_accounted() { head_accounted = true; }
 
   jspan_context& get_trace() { return trace; }
 };

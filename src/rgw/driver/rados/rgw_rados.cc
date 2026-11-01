@@ -7343,8 +7343,9 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     return r;
   }
 
-  /* update quota cache */
-  store->quota_handler->update_stats(params.bucket_owner, obj.bucket, -1, 0, obj_accounted_size);
+  if (params.update_quota_stats) {
+    store->quota_handler->update_stats(params.bucket_owner, obj.bucket, -1, 0, obj_accounted_size);
+  }
 
   return 0;
 }
