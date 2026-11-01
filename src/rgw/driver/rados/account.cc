@@ -433,12 +433,20 @@ int remove(const DoutPrefixProvider* dpp,
     } // not fatal
   }
   if (!info.email.empty()) {
-    // remove the email object
-    const rgw_raw_obj obj = get_email_obj(zone, info.email);
-    r = rgw_delete_system_obj(dpp, &sysobj, obj.pool, obj.oid, nullptr, y);
+    // remove the email object, unless a user has since taken the address
+    RedirectObj redirect;
+    redirect.obj = get_email_obj(zone, info.email);
+    r = read_redirect(dpp, y, sysobj, redirect);
+    if (r == 0 && redirect.data.id != info.id) {
+      ldpp_dout(dpp, 10) << "not removing email obj " << redirect.obj
+          << ", it names " << redirect.data.id << dendl;
+    } else if (r == 0) {
+      r = rgw_delete_system_obj(dpp, &sysobj, redirect.obj.pool,
+                                redirect.obj.oid, &redirect.objv, y);
+    }
     if (r < 0) {
       ldpp_dout(dpp, 20) << "WARNING: failed to remove email obj "
-        << obj << " with: " << cpp_strerror(r) << dendl;
+        << redirect.obj << " with: " << cpp_strerror(r) << dendl;
     } // not fatal
   }
   {
