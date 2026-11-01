@@ -21568,6 +21568,31 @@ def test_create_bucket_bucket_owner_enforced():
 
 @pytest.mark.object_ownership
 @pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('acl_args', [
+    {'ACL': 'public-read'},
+    {'ACL': 'public-read-write'},
+    {'ACL': 'authenticated-read'},
+    {'GrantRead': 'uri="http://acs.amazonaws.com/groups/global/AllUsers"'},
+])
+def test_create_bucket_bucket_owner_enforced_with_acl(acl_args):
+    client = get_client()
+    bucket = get_new_bucket_name()
+    # ACLs are disabled under BucketOwnerEnforced, so a non-private bucket
+    # ACL is refused as PutBucketOwnershipControls refuses it
+    e = assert_raises(ClientError, client.create_bucket, Bucket=bucket,
+                      ObjectOwnership='BucketOwnerEnforced', **acl_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidBucketAclWithObjectOwnership'
+    e = assert_raises(ClientError, client.head_bucket, Bucket=bucket)
+    assert _get_status(e.response) == 404
+
+    # the private canned ACL is the default and is accepted
+    client.create_bucket(Bucket=bucket, ObjectOwnership='BucketOwnerEnforced', ACL='private')
+    assert 'BucketOwnerEnforced' == get_bucket_ownership(client, bucket)
+
+@pytest.mark.object_ownership
+@pytest.mark.fails_on_dbstore
 def test_create_bucket_bucket_owner_preferred():
     client = get_client()
     bucket_owner = (get_main_user_id(), get_main_display_name())
