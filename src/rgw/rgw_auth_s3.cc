@@ -1518,8 +1518,12 @@ inline void AWSv4ComplMulti::extract_trailing_headers(
 	}
 	/* populate trailer map with expected headers and their values, if sent */
 	trailer_map.insert(trailer_map_t::value_type(k, v));
-	/* populate to req_info.env as well */
-	put_prop(ys_header_mangle(fmt::format("HTTP-{}", k)), v);
+	/* The checksum filter reads checksum trailers from req_info.env. Any
+	 * other trailer would become a request header that was never sent,
+	 * after authorization, and reach the ops log and bucket logging. */
+	if (boost::algorithm::istarts_with(k, "x-amz-checksum-")) {
+	  put_prop(ys_header_mangle(fmt::format("HTTP-{}", k)), v);
+	}
       });
       consumed += get<2>(ex_header);
     } /* one trailer */
