@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          S3 POST object and Swift FormPost requests now limit the form data
+          that precedes the file to `rgw_max_post_pre_data_length` bytes, 20 KiB
+          (20480 bytes) by default. Every byte of the request body before the file's
+          content counts: the multipart boundaries, each part's header lines (those
+          of the file part included), and the values of the fields sent before the
+          file, such as `key`, `policy`, the signature, credential and session
+          token fields, `x-amz-meta-*` and `success_action_*`. A form over the
+          limit is refused with `400 Bad Request`, in S3 with the error code
+          `MaxPostPreDataLengthExceeded`. Forms that need more can be allowed by
+          raising `rgw_max_post_pre_data_length`.
