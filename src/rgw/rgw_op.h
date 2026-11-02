@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <span>
@@ -2439,6 +2440,15 @@ inline int rgw_get_request_metadata(const DoutPrefixProvider *dpp,
   for (auto& kv : info.x_meta_map) {
     const std::string& name = kv.first;
     std::string& xattr = kv.second;
+
+    /* the name becomes an xattr key and, on a later GET or HEAD, a response
+     * header name. A control character is never valid there: a CR or LF,
+     * which can arrive url-decoded in a query-string x-amz-meta-* parameter,
+     * would end the header line. */
+    if (std::any_of(name.begin(), name.end(),
+                    [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+      return -EINVAL;
+    }
 
     if (blocklisted_headers.count(name) == 1) {
       ldpp_subdout(dpp, rgw, 10) << "skipping x>> " << name << dendl;
