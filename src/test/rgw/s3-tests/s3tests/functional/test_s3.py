@@ -3647,6 +3647,80 @@ def test_object_raw_get_x_amz_expires_out_positive_range():
     res = requests.get(url, verify=get_config_ssl_verify()).__dict__
     assert res['status_code'] == 403
 
+def _rgwx_uid_arg():
+    # radosgw reads rgwx- arguments only for a system user's request; for the
+    # main user they change nothing but what the signature has to cover
+    return 'rgwx-uid=' + get_main_user_id()
+
+def _register_rgwx_uid(client, event):
+    def add_rgwx_uid(**kwargs):
+        url = kwargs['params']['url']
+        kwargs['params']['url'] = url + ('&' if '?' in url else '?') + _rgwx_uid_arg()
+    client.meta.events.register(event, add_rgwx_uid)
+
+@pytest.mark.auth_aws2
+@pytest.mark.fails_on_aws
+def test_object_presigned_v2_refuses_added_rgwx_arg():
+    bucket_name = _setup_bucket_object_acl('private', 'private')
+    params = {'Bucket': bucket_name, 'Key': 'foo'}
+    url = get_v2_client().generate_presigned_url(ClientMethod='get_object', Params=params, ExpiresIn=100000, HttpMethod='GET')
+
+    res = requests.get(url, verify=get_config_ssl_verify())
+    assert res.status_code == 200
+
+    res = requests.get(url + '&' + _rgwx_uid_arg(), verify=get_config_ssl_verify())
+    assert res.status_code == 403
+
+@pytest.mark.auth_aws2
+@pytest.mark.fails_on_aws
+def test_object_v2_header_auth_refuses_rgwx_arg():
+    bucket_name = _setup_bucket_object_acl('private', 'private')
+    client = get_v2_client()
+    _register_rgwx_uid(client, 'before-call.s3.GetObject')
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.fails_on_aws
+def test_object_v4_header_auth_signs_rgwx_arg():
+    bucket_name = _setup_bucket_object_acl('private', 'private')
+    client = get_client()
+    _register_rgwx_uid(client, 'before-call.s3.GetObject')
+
+    response = client.get_object(Bucket=bucket_name, Key='foo')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.fails_on_aws
+def test_post_object_refuses_rgwx_arg():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    url = _get_post_url(bucket_name)
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "conditions": [{"bucket": bucket_name},
+                                      ["starts-with", "$key", "foo"],
+                                      {"acl": "private"},
+                                      ["starts-with", "$Content-Type", "text/plain"],
+                                      ["content-length-range", 0, 1024]]}
+    policy = base64.b64encode(bytes(json.JSONEncoder().encode(policy_document), 'utf-8'))
+    signature = base64.b64encode(hmac.new(bytes(get_main_aws_secret_key(), 'utf-8'), policy, hashlib.sha1).digest())
+
+    def payload(key):
+        return OrderedDict([("key", key), ("AWSAccessKeyId", get_main_aws_access_key()),
+                            ("acl", "private"), ("signature", signature), ("policy", policy),
+                            ("Content-Type", "text/plain"), ('file', ('bar'))])
+
+    r = requests.post(url + '?' + _rgwx_uid_arg(), files=payload('foo-rgwx.txt'), verify=get_config_ssl_verify())
+    assert r.status_code == 403
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='foo-rgwx.txt')
+    status, _ = _get_status_and_error_code(e.response)
+    assert status == 404
+
+    r = requests.post(url, files=payload('foo.txt'), verify=get_config_ssl_verify())
+    assert r.status_code == 204
+
 def test_object_content_encoding_aws_chunked():
     client = get_client()
     bucket = get_new_bucket(client)
