@@ -781,6 +781,14 @@ void RGW_SWIFT_Auth_Get::execute(optional_yield y)
   }
   swift_key = &siter->second;
 
+  // a key with no secret cannot be used: an empty X-Auth-Key would compare
+  // equal to it
+  if (swift_key->key.empty()) {
+    dout(0) << "NOTICE: RGW_SWIFT_Auth_Get::execute(): empty swift key" << dendl;
+    ret = -EPERM;
+    goto done;
+  }
+
   if (swift_key->key.compare(key) != 0) {
     dout(0) << "NOTICE: RGW_SWIFT_Auth_Get::execute(): bad swift key" << dendl;
     ret = -EPERM;

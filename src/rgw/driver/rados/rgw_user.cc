@@ -618,6 +618,12 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
   RGWAccessKey modify_key;
   map<std::string, RGWAccessKey>::iterator kiter;
   if (key_type == KEY_TYPE_SWIFT) {
+    // start from the stored key, as the S3 branch does, so that the fields the
+    // request does not set (secret, active, create_date) keep their values
+    kiter = swift_keys->find(id);
+    if (kiter != swift_keys->end()) {
+      modify_key = kiter->second;
+    }
     modify_key.id = id;
     modify_key.subuser = op_state.get_subuser();
   } else if (key_type == KEY_TYPE_S3) {
