@@ -1322,6 +1322,10 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
     return -EIO;
   }
 
+  // `owner` is reused for the new owner below; a failed rename relinks the
+  // bucket to this one.
+  const rgw_owner old_owner = owner.id;
+
   auto* rados = radosdriver->getRados()->get_rados_handle();
   int r = radosdriver->ctl()->bucket->unlink_bucket(*rados, owner.id, old_bucket->get_info().bucket, y, dpp, false);
   if (r < 0) {
@@ -1371,19 +1375,39 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
   }
 
   if (*loc_bucket != *old_bucket) {
-    // like RGWRados::delete_bucket -- excepting no bucket_index work.
-    r = radosdriver->ctl()->bucket->remove_bucket_entrypoint_info(
-					old_bucket->get_key(), y, dpp,
-					RGWBucketCtl::Bucket::RemoveParams()
-					.set_objv_tracker(&ep_data.ep_objv));
-    if (r < 0) {
-      set_err_msg(err, "failed to unlink old bucket " + old_bucket->get_tenant() + "/" + old_bucket->get_name());
-      return r;
-    }
+    // Both names now resolve to this bucket id, and so to the same index and
+    // objects, each under its own owner. Remove the old instance first, checked
+    // against the version bucket.init() read: an S3 config write through the
+    // old name since then has changed it, and the new instance was written
+    // from the attrs read before that write.
+    RGWObjVersionTracker old_instance_objv = old_bucket->get_info().objv_tracker;
     r = radosdriver->ctl()->bucket->remove_bucket_instance_info(
 					old_bucket->get_key(), old_bucket->get_info(),
 					y, dpp,
 					RGWBucketCtl::BucketInstance::RemoveParams()
+					.set_objv_tracker(&old_instance_objv));
+    if (r < 0) {
+      set_err_msg(err, "failed to remove old bucket instance " + old_bucket->get_tenant() + "/" + old_bucket->get_name() + ": " + cpp_strerror(-r));
+      // roll the new name back, leaving the old name and owner as they were
+      RGWObjVersionTracker new_instance_objv;
+      radosdriver->ctl()->bucket->remove_bucket_entrypoint_info(
+					loc_bucket->get_key(), y, dpp);
+      radosdriver->ctl()->bucket->remove_bucket_instance_info(
+					loc_bucket->get_key(), loc_bucket->get_info(),
+					y, dpp,
+					RGWBucketCtl::BucketInstance::RemoveParams()
+					.set_objv_tracker(&new_instance_objv));
+      radosdriver->ctl()->bucket->unlink_bucket(*rados, new_owner,
+					loc_bucket->get_info().bucket, y, dpp, false);
+      radosdriver->ctl()->bucket->link_bucket(*rados, old_owner,
+					old_bucket->get_info().bucket,
+					old_bucket->get_info().creation_time, y, dpp, false);
+      return r;
+    }
+    // like RGWRados::delete_bucket -- excepting no bucket_index work.
+    r = radosdriver->ctl()->bucket->remove_bucket_entrypoint_info(
+					old_bucket->get_key(), y, dpp,
+					RGWBucketCtl::Bucket::RemoveParams()
 					.set_objv_tracker(&ep_data.ep_objv));
     if (r < 0) {
       set_err_msg(err, "failed to unlink old bucket " + old_bucket->get_tenant() + "/" + old_bucket->get_name());
