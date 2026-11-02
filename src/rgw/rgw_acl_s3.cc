@@ -7,6 +7,7 @@
 #include <map>
 
 #include "include/types.h"
+#include "common/escape.h"
 #include "common/split.h"
 
 #include "rgw_acl_s3.h"
@@ -174,9 +175,9 @@ void to_xml(const ACLOwner& o, std::ostream& out)
   const std::string s = to_string(o.id);
   if (s.empty())
     return;
-  out << "<Owner>" << "<ID>" << s << "</ID>";
+  out << "<Owner>" << "<ID>" << xml_stream_escaper(s) << "</ID>";
   if (!o.display_name.empty())
-    out << "<DisplayName>" << o.display_name << "</DisplayName>";
+    out << "<DisplayName>" << xml_stream_escaper(o.display_name) << "</DisplayName>";
   out << "</Owner>";
 }
 
@@ -254,19 +255,19 @@ void to_xml(const ACLGrant& grant, ostream& out)
   const std::string type = ACLGranteeType_S3::to_string(grant.get_type());
 
   out << "<Grant>" <<
-         "<Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"" << type << "\">";
+         "<Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"" << xml_stream_escaper(type) << "\">";
 
   if (const auto* user = grant.get_user(); user) {
-    out << "<ID>" << user->id << "</ID>";
+    out << "<ID>" << xml_stream_escaper(to_string(user->id)) << "</ID>";
     if (user->name.size()) {
-      out << "<DisplayName>" << user->name << "</DisplayName>";
+      out << "<DisplayName>" << xml_stream_escaper(user->name) << "</DisplayName>";
     }
   } else if (const auto* email = grant.get_email(); email) {
-    out << "<EmailAddress>" << email->address << "</EmailAddress>";
+    out << "<EmailAddress>" << xml_stream_escaper(email->address) << "</EmailAddress>";
   } else if (const auto* group = grant.get_group(); group) {
     std::string uri;
     rgw::s3::acl_group_to_uri(group->type, uri);
-    out << "<URI>" << uri << "</URI>";
+    out << "<URI>" << xml_stream_escaper(uri) << "</URI>";
   }
   out << "</Grantee>";
   to_xml(perm, out);
