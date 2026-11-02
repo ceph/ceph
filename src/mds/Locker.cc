@@ -3196,8 +3196,9 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   wrlock_force(&in->filelock, mut);  // wrlock for duration of journal
   mut->auth_pin(in);
 
-  // make max_size _increase_ timely
-  if (max_increased)
+  // make max_size _increase_ timely, and do not keep a freeze waiting for
+  // the auth pin until the next tick
+  if (max_increased || in->is_freezing())
     mds->mdlog->flush();
 
   return true;
@@ -4091,6 +4092,9 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
 
   mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, UPDATE_SNAPFLUSH,
 							      ack, client));
+  // a freeze waits for the auth pin until this update is journaled
+  if (in->is_freezing())
+    mds->mdlog->flush();
 }
 
 void Locker::_update_cap_fields(CInode *in, int dirty, const cref_t<MClientCaps> &m, CInode::mempool_inode *pi)
@@ -4374,7 +4378,10 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
        // in answer to a revoke: the change waits for the wrlock held
        // above until this update is journaled.  Dirty Fx/Fw is covered
        // by _need_flush_mdlog(), as that wrlock is already taken.
-       (change_max && !in->filelock.is_stable())))
+       (change_max && !in->filelock.is_stable()) ||
+       // a freeze, of the inode for a peer rename or of the subtree it is
+       // in for an export, waits for this update's auth pin
+       in->is_freezing()))
     *need_flush = true;
 
   return true;
