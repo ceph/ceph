@@ -4880,6 +4880,39 @@ def test_bucket_acl_grant_userid_writeacp():
     # can write acl
     _check_bucket_acl_grant_can_writeacp(bucket_name)
 
+# radosgw keeps the Owner DisplayName sent in an ACL body
+@pytest.mark.fails_on_aws
+def test_bucket_acl_display_name_xml_escaped():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    main_user_id = get_main_user_id()
+    name = 'R&D <team> "a" \'b\''
+
+    policy = {'Grants': [{'Grantee': {'ID': main_user_id, 'Type': 'CanonicalUser'}, 'Permission': 'FULL_CONTROL'}],
+              'Owner': {'DisplayName': name, 'ID': main_user_id}}
+    client.put_bucket_acl(Bucket=bucket_name, AccessControlPolicy=policy)
+
+    response = client.get_bucket_acl(Bucket=bucket_name)
+    assert response['Owner']['DisplayName'] == name
+    assert len(response['Grants']) == 1
+
+# radosgw keeps the Owner DisplayName sent in an ACL body
+@pytest.mark.fails_on_aws
+def test_object_acl_display_name_xml_escaped():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    main_user_id = get_main_user_id()
+    name = 'R&D <team> "a" \'b\''
+
+    policy = {'Grants': [{'Grantee': {'ID': main_user_id, 'Type': 'CanonicalUser'}, 'Permission': 'FULL_CONTROL'}],
+              'Owner': {'DisplayName': name, 'ID': main_user_id}}
+    client.put_object_acl(Bucket=bucket_name, Key='foo', AccessControlPolicy=policy)
+
+    response = client.get_object_acl(Bucket=bucket_name, Key='foo')
+    assert response['Owner']['DisplayName'] == name
+    assert len(response['Grants']) == 1
+
 def test_bucket_acl_grant_nonexist_user():
     bucket_name = get_new_bucket()
     client = get_client()
