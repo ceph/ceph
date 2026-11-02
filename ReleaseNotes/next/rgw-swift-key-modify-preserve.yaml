@@ -1,0 +1,23 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Commands that modify an existing Swift key, such as
+          `radosgw-admin key create` and `subuser modify`, and the admin API's
+          `PUT /admin/user?key` and `POST /admin/user?subuser`, used to reset
+          the fields the request did not set: the key became active unless the
+          request deactivated it, its `create_date` became `0.000000`, and its
+          secret was emptied unless a new one was generated or given. These fields
+          now keep their values unless the request changes them. Swift TempAuth
+          accepted an empty `X-Auth-Key`, and a token signed with an empty
+          secret, for an active key whose secret was empty; it now refuses both.
+          The upgrade does not change keys that are stored this way. In
+          `radosgw-admin user info`, a key that these commands rewrote shows
+          `"create_date": "0.000000"`, as do keys created before Squid, which
+          added the field. Among those, look for a `swift_keys` entry whose
+          `secret_key` is empty, or that is `"active": true` although the key
+          was deactivated. `radosgw-admin key create --uid <uid> --subuser
+          <uid>:<subuser> --key-type swift --gen-secret` gives such a key a new
+          secret, and the same command with `--key-active=false` instead of
+          `--gen-secret` deactivates it. Neither changes the key's other fields.
