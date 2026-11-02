@@ -2065,6 +2065,68 @@ def test_post_object_anonymous_request():
     body = _get_body(response)
     assert body == 'bar'
 
+# rgw_max_post_pre_data_length's default
+_POST_PRE_DATA_LIMIT = 20480
+_POST_PRE_DATA_BOUNDARY = 's3testsPreDataBoundary'
+
+def _post_object_pre_data(key, extra_parts):
+    """the bytes of an anonymous POST object form before the file's
+    content; extra_parts are (Content-Disposition parameters, value) pairs
+    sent before the file part"""
+    parts = [('name="key"', key), ('name="acl"', 'public-read'),
+             ('name="Content-Type"', 'text/plain')] + list(extra_parts)
+    pre = ''.join('--%s\r\nContent-Disposition: form-data; %s\r\n\r\n%s\r\n'
+                  % (_POST_PRE_DATA_BOUNDARY, disposition, value)
+                  for disposition, value in parts)
+    pre += ('--%s\r\nContent-Disposition: form-data; name="file"; filename="bar.txt"\r\n\r\n'
+            % _POST_PRE_DATA_BOUNDARY)
+    return pre
+
+def _post_object_padded_pre_data(key, length):
+    """_post_object_pre_data() with an x-ignore-pad field that makes it
+    exactly length bytes long"""
+    base = len(_post_object_pre_data(key, [('name="x-ignore-pad"', '')]))
+    return _post_object_pre_data(key, [('name="x-ignore-pad"', 'x' * (length - base))])
+
+def _post_object_anonymous_pre_data(bucket_name, pre):
+    body = pre + 'bar\r\n--%s--\r\n' % _POST_PRE_DATA_BOUNDARY
+    content_type = 'multipart/form-data; boundary=' + _POST_PRE_DATA_BOUNDARY
+    return requests.post(_get_post_url(bucket_name), data=body.encode('ascii'),
+                         headers={'Content-Type': content_type},
+                         verify=get_config_ssl_verify())
+
+def _assert_post_pre_data_refused(r):
+    assert r.status_code == 400
+    assert ET.fromstring(r.content).find('Code').text == 'MaxPostPreDataLengthExceeded'
+
+@pytest.mark.fails_on_aws
+def test_post_object_pre_data_length_limit():
+    """the bytes of a POST object form before the file's content,
+    boundaries and part headers included, are limited to
+    rgw_max_post_pre_data_length (default 20480); more is refused with 400
+    MaxPostPreDataLengthExceeded, also when one part header carries them"""
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+
+    pre = _post_object_padded_pre_data('under.txt', _POST_PRE_DATA_LIMIT - 1)
+    assert len(pre) == _POST_PRE_DATA_LIMIT - 1
+    r = _post_object_anonymous_pre_data(bucket_name, pre)
+    assert r.status_code == 204
+
+    pre = _post_object_padded_pre_data('over.txt', _POST_PRE_DATA_LIMIT + 1)
+    assert len(pre) == _POST_PRE_DATA_LIMIT + 1
+    _assert_post_pre_data_refused(_post_object_anonymous_pre_data(bucket_name, pre))
+
+    params = ''.join('; p%05d="v"' % i for i in range(2000))
+    assert len(params) > _POST_PRE_DATA_LIMIT
+    pre = _post_object_pre_data('params.txt', [('name="x-ignore-params"' + params, 'x')])
+    _assert_post_pre_data_refused(_post_object_anonymous_pre_data(bucket_name, pre))
+
+    response = client.list_objects_v2(Bucket=bucket_name)
+    keys = [o['Key'] for o in response.get('Contents', [])]
+    assert keys == ['under.txt']
+
 def test_post_object_authenticated_request():
     bucket_name = get_new_bucket()
     client = get_client()
