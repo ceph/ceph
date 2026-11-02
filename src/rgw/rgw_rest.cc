@@ -1254,6 +1254,15 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
     }
   }
 
+  if (in_pre_data) {
+    pre_data_len += max;
+    if (pre_data_len > s->cct->_conf.get_val<Option::size_t>(
+                         "rgw_max_post_pre_data_length")) {
+      err_msg = "Your POST request fields preceding the upload file were too large";
+      return -ERR_MAX_POST_PRE_DATA_LENGTH_EXCEEDED;
+    }
+  }
+
   new_read_data.substr_of(in_data, max, in_data.length() - max);
   in_data = new_read_data;
 
@@ -1276,14 +1285,41 @@ int RGWPostObj_ObjStore::read_data(ceph::bufferlist& bl,
   return read_with_boundary(bl, max, false, reached_boundary, done);
 }
 
+uint64_t RGWPostObj_ObjStore::form_read_max() const
+{
+  const uint64_t chunk_size = s->cct->_conf->rgw_max_chunk_size;
+  if (!in_pre_data) {
+    return chunk_size;
+  }
+  /* Read at most one byte past the limit: a header line or a field over it
+   * is refused without first buffering rgw_max_chunk_size of it. */
+  const uint64_t limit =
+    s->cct->_conf.get_val<Option::size_t>("rgw_max_post_pre_data_length");
+  const uint64_t left = limit > pre_data_len ? limit - pre_data_len : 0;
+  return left < chunk_size ? left + 1 : chunk_size;
+}
+
+int RGWPostObj_ObjStore::read_form_field(ceph::bufferlist& bl,
+                                         bool& reached_boundary,
+                                         bool& done)
+{
+  const int r = read_data(bl, form_read_max(), reached_boundary, done);
+  if (r < 0) {
+    return r;
+  }
+  /* bl is a substring of in_data, whose buffer read_with_boundary()
+   * reallocates on every read: copy the field out so that a kept field
+   * does not pin a whole receive buffer. */
+  bl.rebuild();
+  return 0;
+}
 
 int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part,
                                                bool& done)
 {
   bufferlist bl;
   bool reached_boundary;
-  uint64_t chunk_size = s->cct->_conf->rgw_max_chunk_size;
-  int r = read_line(bl, chunk_size, reached_boundary, done);
+  int r = read_line(bl, form_read_max(), reached_boundary, done);
   if (r < 0) {
     return r;
   }
@@ -1293,7 +1329,7 @@ int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part
   }
 
   if (reached_boundary) { // skip the first boundary
-    r = read_line(bl, chunk_size, reached_boundary, done);
+    r = read_line(bl, form_read_max(), reached_boundary, done);
     if (r < 0) {
       return r;
     } else if (done) {
@@ -1329,7 +1365,7 @@ int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part
       break;
     }
 
-    r = read_line(bl, chunk_size, reached_boundary, done);
+    r = read_line(bl, form_read_max(), reached_boundary, done);
     if (r < 0) {
       return r;
     }

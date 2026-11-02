@@ -30,6 +30,17 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: S3 POST object and Swift FormPost requests now limit the form data
+  that precedes the file to ``rgw_max_post_pre_data_length`` bytes, 20 KiB
+  (20480 bytes) by default. Every byte of the request body before the file's
+  content counts: the multipart boundaries, each part's header lines (those
+  of the file part included), and the values of the fields sent before the
+  file, such as ``key``, ``policy``, the signature, credential and session
+  token fields, ``x-amz-meta-*`` and ``success_action_*``. A form over the
+  limit is refused with ``400 Bad Request``, in S3 with the error code
+  ``MaxPostPreDataLengthExceeded``. Forms that need more can be allowed by
+  raising ``rgw_max_post_pre_data_length``.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
