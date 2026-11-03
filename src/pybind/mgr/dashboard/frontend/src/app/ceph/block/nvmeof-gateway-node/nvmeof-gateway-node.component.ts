@@ -12,7 +12,7 @@ import {
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Observable, Subject, Subscription, of } from 'rxjs';
-import { catchError, finalize, tap } from 'rxjs/operators';
+import { catchError, finalize, takeUntil, tap } from 'rxjs/operators';
 
 import _ from 'lodash';
 
@@ -91,6 +91,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   count = 0;
   orchStatus: OrchestratorStatus | undefined;
   private destroy$ = new Subject<void>();
+  private destroyed = false;
   private sub: Subscription | undefined;
 
   constructor(
@@ -152,45 +153,39 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     if (
       changes['preSelectedHostnames'] &&
       !changes['preSelectedHostnames'].firstChange &&
-      changes['preSelectedHostnames'].currentValue?.length > 0
+      this.preselectedNames().length > 0
     ) {
       this.selectionInitialized = false;
-      this.table.refreshBtn();
+      this.table?.refreshBtn();
     }
   }
 
+  private preselectedNames(): string[] {
+    return this.preSelectedHostnames ?? [];
+  }
+
+  private placementHostnames(group: CephServiceSpec): string[] {
+    return group.placement?.hosts ?? [];
+  }
+
+  private shouldLoadEditHosts(): boolean {
+    return this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preselectedNames().length > 0;
+  }
+
   private applyPreSelection(): void {
-    if (!this.preSelectedHostnames?.length || !this.table) {
+    if (!this.preselectedNames().length || !this.table || this.selectionInitialized) {
       return;
     }
 
-    if (this.selectionInitialized) {
-      return;
-    }
-
-    const hostsToSelect = this.hosts.filter((host) =>
-      this.preSelectedHostnames.includes(host.hostname)
-    );
+    const preselected = new Set(this.preselectedNames());
+    const hostsToSelect = this.hosts.filter((host) => preselected.has(host.hostname));
 
     if (hostsToSelect.length > 0) {
       this.selectionInitialized = true;
-      this.selection.selected = hostsToSelect;
+      // cd-table checks these rows in updateSelected() when [data] is applied.
+      this.table.selection.selected = hostsToSelect.slice();
+      this.selection = this.table.selection;
       this.selectionChange.emit(this.selection);
-
-      setTimeout(() => {
-        hostsToSelect.forEach((host) => {
-          const rowIndex = this.table.model?.data?.findIndex(
-            (row: any) => _.get(row, [0, 'selected', 'hostname']) === host.hostname
-          );
-          if (rowIndex > -1) {
-            this.table.model.selectRow(rowIndex, true);
-          }
-        });
-        // Sync the table's internal selection so toggling a pre-selected row
-        // filters from the correct list instead of an empty one.
-        this.table.selection.selected = hostsToSelect;
-        this.table.updateSelection.emit(this.selection);
-      });
     }
   }
 
@@ -293,6 +288,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.destroy$.next();
     this.destroy$.complete();
     if (this.sub) {
@@ -306,10 +302,17 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   }
 
   getSelectedHostnames(): string[] {
-    return this.selection.selected.map((host: Host) => host.hostname);
+    return (this.selection?.selected ?? [])
+      .map((host: Host) => host?.hostname)
+      .filter((hostname: string | undefined): hostname is string => !!hostname);
   }
 
   getHosts(context: CdTableFetchDataContext): void {
+    // The table can emit fetchData after this view is destroyed.
+    // takeUntil only cancels a request that is already running.
+    if (this.destroyed) {
+      return;
+    }
     this.tableContext =
       context || this.tableContext || new CdTableFetchDataContext(() => undefined);
     if (this.isLoadingHosts) {
@@ -321,8 +324,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
       this.sub.unsubscribe();
     }
 
-    const useEditMode =
-      this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preSelectedHostnames?.length > 0;
+    const useEditMode = this.shouldLoadEditHosts();
 
     const fetchData$: Observable<any> =
       this.mode === NvmeofGatewayNodeMode.DETAILS || useEditMode
@@ -331,6 +333,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
 
     this.sub = fetchData$
       .pipe(
+        takeUntil(this.destroy$),
         finalize(() => {
           this.isLoadingHosts = false;
         })
@@ -351,15 +354,26 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
       });
   }
 
+  private isCurrentGatewayGroup(group: CephServiceSpec, preSelectedSet: Set<string>): boolean {
+    if (this.groupName) {
+      return group.spec?.group === this.groupName;
+    }
+    const hosts = this.placementHostnames(group);
+    return (
+      hosts.length > 0 &&
+      hosts.length === preSelectedSet.size &&
+      hosts.every((hostname: string) => preSelectedSet.has(hostname))
+    );
+  }
+
   private processEditModeData(groups: any[][], hostList: Host[]) {
     const groupList = groups?.[0] ?? [];
-    const preSelectedSet = new Set(this.preSelectedHostnames);
+    const preSelectedSet = new Set(this.preselectedNames());
 
     const usedByOtherGroups = new Set<string>();
     groupList.forEach((group: CephServiceSpec) => {
-      const hosts = group.placement?.hosts || [];
-      const isCurrentGroup =
-        hosts.every((h: string) => preSelectedSet.has(h)) && hosts.length === preSelectedSet.size;
+      const hosts = this.placementHostnames(group);
+      const isCurrentGroup = this.isCurrentGatewayGroup(group, preSelectedSet);
 
       if (!isCurrentGroup) {
         hosts.forEach((hostname: string) => usedByOtherGroups.add(hostname));
@@ -405,7 +419,6 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     });
     this.usedHostnames = allUsedHostnames;
 
-    // Check if there are any available hosts globally (not used by any group)
     this.hasAvailableHosts = (hostList || []).some(
       (host: Host) => !this.usedHostnames.has(host.hostname)
     );
