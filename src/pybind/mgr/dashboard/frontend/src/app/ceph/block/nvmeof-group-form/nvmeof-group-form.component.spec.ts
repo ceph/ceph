@@ -5,7 +5,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router } from '@angular/router';
 import { CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
 
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 
 import { NgbActiveModal, NgbTypeaheadModule } from '@ng-bootstrap/ng-bootstrap';
 
@@ -19,6 +19,8 @@ import { CheckboxModule, GridModule, InputModule, SelectModule } from 'carbon-co
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { CephServiceService } from '~/app/shared/api/ceph-service.service';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
+import { NotificationService } from '~/app/shared/services/notification.service';
+import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { FormHelper } from '~/testing/unit-test-helper';
 
 describe('NvmeofGroupFormComponent', () => {
@@ -86,6 +88,8 @@ describe('NvmeofGroupFormComponent', () => {
 
   it('should set action to CREATE on init', () => {
     expect(component.action).toBe('Create');
+    expect(component.editing).toBe(false);
+    expect(component.groupLoaded).toBe(false);
   });
 
   it('should set resource to gateway group', () => {
@@ -341,7 +345,31 @@ describe('NvmeofGroupFormComponent', () => {
       expect(nvmeofService.listGatewayGroups).toHaveBeenCalled();
       expect(cephServiceService.list).toHaveBeenCalled();
       expect(component.preSelectedHostnames).toEqual(['ceph-node-01', 'ceph-node-02']);
+      expect(component.groupLoaded).toBe(true);
       expect(form.controls.groupName.value).toBe('Test1');
+    });
+
+    it('should notify and return to the list when the group is not found', () => {
+      const notificationService = TestBed.inject(NotificationService);
+      spyOn(notificationService, 'show');
+      spyOn(router, 'navigateByUrl');
+
+      component.loadGatewayGroupData('Missing');
+
+      expect(notificationService.show).toHaveBeenCalledWith(
+        NotificationType.error,
+        "Gateway group 'Missing' not found."
+      );
+      expect(router.navigateByUrl).toHaveBeenCalledWith('/block/nvmeof/gateways');
+    });
+
+    it('should return to the list when loading the groups fails', () => {
+      spyOn(router, 'navigateByUrl');
+      (nvmeofService.listGatewayGroups as jasmine.Spy).and.returnValue(throwError(() => 'error'));
+
+      component.loadGatewayGroupData('Test1');
+
+      expect(router.navigateByUrl).toHaveBeenCalledWith('/block/nvmeof/gateways');
     });
 
     it('should prepopulate encryption checkbox and key when encryption_key is present', () => {
@@ -536,6 +564,19 @@ describe('NvmeofGroupFormComponent', () => {
       // Gateway-group listing values must win over cephadm internal ssl/enable_auth
       expect(component.groupForm.controls.enableEncryption.value).toBe(false);
       expect(component.groupForm.controls.enableMtls.value).toBe(false);
+    });
+
+    it('should not save the original gateways when a loaded selection is cleared', () => {
+      spyOn(cephServiceService, 'update').and.returnValue(of({}));
+
+      component.preSelectedHostnames = ['ceph-node-01', 'ceph-node-02'];
+      component.gatewayNodeComponent = {
+        getSelectedHostnames: (): string[] => []
+      } as any;
+
+      component.onSubmit();
+
+      expect(cephServiceService.update).not.toHaveBeenCalled();
     });
 
     it('should update service on submit in edit mode using existing service_id', () => {
