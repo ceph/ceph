@@ -1,5 +1,12 @@
 >=22.0.0
 
+* RBD: The Python ``RBD.trash_purge()`` method now interprets the ``expire_ts``
+  argument as UTC, as documented. Previously a naive ``datetime`` was
+  interpreted as local time and the timezone of a timezone-aware ``datetime``
+  was ignored, so the purge threshold could be off by the host's UTC offset.
+  Callers that pass a naive local time, e.g. ``datetime.now()``, must switch to
+  ``datetime.now(timezone.utc)``.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
