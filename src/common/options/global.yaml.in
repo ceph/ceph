@@ -5401,6 +5401,42 @@ options:
   see_also:
   - bluestore_cache_meta_ratio
   with_legacy: true
+- name: bluestore_onode_cache_probation_ratio
+  type: float
+  level: advanced
+  desc: Share of each onode cache shard for onodes used only once
+  long_desc: An onode is held in this probation part on its first use and
+    moves to the main LRU only after it is used again in two later cache age
+    bins, so one pass over many objects, such as a scrub, a backfill or a bulk
+    write that is not read back, cycles through the probation part instead of
+    filling the cache. Probation may hold the largest of this share,
+    bluestore_onode_cache_probation_floor onodes, and the onodes that arrived
+    in the last four age bins, but only as far as the shard's budget allows
+    after the main LRU; when the main LRU fills the budget, probation keeps
+    half of this share. A shard evicts from probation first only beyond that
+    limit. 0 admits every onode to the main LRU at once.
+  default: 0.1
+  min: 0
+  max: 1
+  see_also:
+  - bluestore_onode_cache_probation_floor
+  - bluestore_cache_meta_evict_limit
+  - bluestore_cache_age_bin_interval
+- name: bluestore_onode_cache_probation_floor
+  type: uint
+  level: advanced
+  desc: Onodes per onode cache shard that probation may hold, budget permitting
+  long_desc: Probation may hold this many onodes in each shard whatever
+    bluestore_onode_cache_probation_ratio allows, as long as the main LRU
+    leaves room for them in the shard's budget, so that the objects a
+    backfill scan reads (up to osd_backfill_scan_max objects of one PG, all in
+    one shard) are still cached when they are pushed. If you raise
+    osd_backfill_scan_max, raise this too; the default is twice that
+    option's default.
+  default: 1024
+  see_also:
+  - bluestore_onode_cache_probation_ratio
+  - osd_backfill_scan_max
 - name: bluestore_cache_autotune
   type: bool
   level: dev
