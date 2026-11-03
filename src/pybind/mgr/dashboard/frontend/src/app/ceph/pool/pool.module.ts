@@ -40,7 +40,8 @@ import {
   GridModule,
   MenuButtonModule,
   ContextMenuModule,
-  LinkModule
+  LinkModule,
+  ToggleModule
 } from 'carbon-components-angular';
 import HelpIcon from '@carbon/icons/es/help/16';
 import UnlockedIcon from '@carbon/icons/es/unlocked/16';
@@ -87,6 +88,7 @@ import UserAccessLocked from '@carbon/icons/es/user--access-locked/16';
     GridModule,
     MenuButtonModule,
     ContextMenuModule,
+    ToggleModule,
     AreaChartComponent
   ],
   exports: [PoolListComponent, PoolFormComponent],
