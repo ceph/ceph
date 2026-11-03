@@ -1,5 +1,6 @@
 from io import StringIO
 from os.path import basename
+import base64
 import json
 import os
 import random
@@ -9,6 +10,7 @@ import time
 from logging import getLogger
 from teuthology.contextutil import safe_while
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.xfstests_dev import XFSTestsDev
 
 log = getLogger(__name__)
@@ -100,6 +102,81 @@ class TestFSCryptRecovery(FSCryptTestCase):
         verify_alternate_name()
 
         self.mount_a.run_shell_payload(f"cd {self.path} && stat {file}")
+
+    def _get_altname(self):
+        """
+        Get the alternate_name of the only dentry in the encrypted directory
+        from the MDS cache.
+        """
+
+        dentries = []
+        for frag in self.fs.read_cache("/dir", depth=0)[0]['dirfrags']:
+            dentries += [dn for dn in frag['dentries'] if not dn['is_null']]
+        self.assertEqual(len(dentries), 1)
+        return base64.b64decode(dentries[0]['alternate_name'])
+
+    def _replay_and_check(self, name):
+        """
+        Fail the file system so that an MDS replays the journal, then check
+        that the encrypted directory has name and that its alternate_name did
+        not change.
+        """
+
+        # The unmount waits for the MDS to journal everything, so read the
+        # cache after it. See TestCharMapRecovery._replay_and_check.
+        self.mount_a.umount_wait()
+        altname = self._get_altname()
+
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload(f"sudo fscrypt unlock --verbose --key={self.key_file} {self.path}")
+        self.mount_a.run_shell_payload(f"stat {self.path}/{name}")
+        self.assertEqual(self.mount_a.ls(self.path), [name])
+        self.assertEqual(self._get_altname(), altname)
+
+    def test_fscrypt_recreate_after_unlink_recovery(self):
+        """
+        That the MDS can replay an unlink and a create of the same long name
+        when the journal no longer has the first create. Only a long name has
+        an alternate_name, and it is the same one both times.
+        """
+
+        file = ''.join(random.choice(string.ascii_letters) for _ in range(255))
+
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of={self.path}/{file} conv=fsync bs=1 count=1")
+        altname = self._get_altname()
+        self.assertGreater(len(altname), 0)
+        # replay should not see the create
+        self.fs.flush()
+
+        self.mount_a.run_shell_payload(f"rm {self.path}/{file}")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of={self.path}/{file} conv=fsync bs=1 count=1")
+        self.assertEqual(self._get_altname(), altname)
+
+        self._replay_and_check(file)
+
+    def test_fscrypt_recreate_other_case_recovery(self):
+        """
+        That the MDS can replay "rm Foo; touch FOO" in an encrypted
+        case-insensitive directory. The alternate_name is the encrypted
+        original name, so it changes.
+        """
+
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Requires FUSE client for charmap")
+
+        self.mount_a.setfattr(self.path, "ceph.dir.casesensitive", "0")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of={self.path}/Foo conv=fsync bs=1 count=1")
+        altname = self._get_altname()
+        self.assertGreater(len(altname), 0)
+        self.mount_a.run_shell_payload(f"rm {self.path}/Foo")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of={self.path}/FOO conv=fsync bs=1 count=1")
+        self.assertNotEqual(self._get_altname(), altname)
+
+        self._replay_and_check("FOO")
 
 class TestFSCryptRMW(FSCryptTestCase):
     CLIENTS_REQUIRED = 2
