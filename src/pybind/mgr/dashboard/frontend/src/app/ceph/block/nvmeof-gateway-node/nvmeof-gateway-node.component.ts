@@ -12,7 +12,7 @@ import {
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Observable, Subject, Subscription, of } from 'rxjs';
-import { catchError, finalize, tap } from 'rxjs/operators';
+import { catchError, finalize, takeUntil, tap } from 'rxjs/operators';
 
 import _ from 'lodash';
 
@@ -41,6 +41,9 @@ import { FinishedTask } from '~/app/shared/models/finished-task';
 import { NotificationService } from '~/app/shared/services/notification.service';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { DetailItem } from '~/app/shared/components/details-card/details-card.component';
+
+/** A placement entry is a hostname, or an object that carries one. */
+type PlacementHost = string | { hostname?: string };
 
 @Component({
   selector: 'cd-nvmeof-gateway-node',
@@ -152,46 +155,72 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     if (
       changes['preSelectedHostnames'] &&
       !changes['preSelectedHostnames'].firstChange &&
-      changes['preSelectedHostnames'].currentValue?.length > 0
+      this.preselectedNames().length > 0
     ) {
       this.selectionInitialized = false;
-      this.table.refreshBtn();
+      this.table?.refreshBtn();
     }
   }
 
+  private hostnamesOf(hosts?: readonly PlacementHost[]): string[] {
+    return (hosts || [])
+      .map((host: PlacementHost) => (typeof host === 'string' ? host : host?.hostname))
+      .filter((hostname: string | undefined): hostname is string => !!hostname);
+  }
+
+  private preselectedNames(): string[] {
+    return this.hostnamesOf(this.preSelectedHostnames);
+  }
+
+  private placementHostnames(group: CephServiceSpec): string[] {
+    return this.hostnamesOf(group.placement?.hosts);
+  }
+
+  private shouldLoadEditHosts(): boolean {
+    return this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preselectedNames().length > 0;
+  }
+
   private applyPreSelection(): void {
-    if (!this.preSelectedHostnames?.length || !this.table) {
+    if (!this.preselectedNames().length || !this.table || this.selectionInitialized) {
       return;
     }
 
-    if (this.selectionInitialized) {
-      return;
-    }
-
-    const hostsToSelect = this.hosts.filter((host) =>
-      this.preSelectedHostnames.includes(host.hostname)
-    );
+    const preselected = new Set(this.preselectedNames());
+    const hostsToSelect = this.hosts.filter((host) => preselected.has(host.hostname));
 
     if (hostsToSelect.length > 0) {
       this.selectionInitialized = true;
-      this.selection.selected = hostsToSelect;
+      this.table.selection.selected = hostsToSelect.slice();
+      this.selection = this.table.selection;
       this.selectionChange.emit(this.selection);
 
-      setTimeout(() => {
-        hostsToSelect.forEach((host) => {
-          const rowIndex = this.table.model?.data?.findIndex(
-            (row: any) => _.get(row, [0, 'selected', 'hostname']) === host.hostname
-          );
-          if (rowIndex > -1) {
-            this.table.model.selectRow(rowIndex, true);
-          }
-        });
-        // Sync the table's internal selection so toggling a pre-selected row
-        // filters from the correct list instead of an empty one.
-        this.table.selection.selected = hostsToSelect;
-        this.table.updateSelection.emit(this.selection);
-      });
+      // The table builds its row model after hosts is assigned.
+      setTimeout(() => this.syncCheckboxSelection(hostsToSelect));
     }
+  }
+
+  /**
+   * Check the preselected rows after the table builds its model, and sync
+   * the table selection so toggling a pre-selected row filters from that list.
+   */
+  private syncCheckboxSelection(hostsToSelect: Host[]): void {
+    if (this.destroy$.isStopped || !this.table?.model || !this.table.selection) {
+      return;
+    }
+
+    hostsToSelect.forEach((host: Host) => {
+      const rowIndex = this.table.model?.data?.findIndex(
+        (row: any) => _.get(row, [0, 'selected', 'hostname']) === host.hostname
+      );
+      if (rowIndex > -1) {
+        this.table.model.selectRow(rowIndex, true);
+      }
+    });
+
+    this.table.selection.selected = hostsToSelect.slice();
+    this.selection = this.table.selection;
+    this.selectionChange.emit(this.selection);
+    this.table.updateSelection.emit(this.table.selection);
   }
 
   private setTableActions() {
@@ -306,10 +335,19 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   }
 
   getSelectedHostnames(): string[] {
-    return this.selection.selected.map((host: Host) => host.hostname);
+    const tableHosts = this.hostnamesOf(this.table?.selection?.selected);
+    const componentHosts = this.hostnamesOf(this.selection?.selected);
+
+    if (this.selectionInitialized && this.table) {
+      return tableHosts;
+    }
+    return tableHosts.length > 0 ? tableHosts : componentHosts;
   }
 
   getHosts(context: CdTableFetchDataContext): void {
+    if (this.destroy$.isStopped) {
+      return;
+    }
     this.tableContext =
       context || this.tableContext || new CdTableFetchDataContext(() => undefined);
     if (this.isLoadingHosts) {
@@ -321,8 +359,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
       this.sub.unsubscribe();
     }
 
-    const useEditMode =
-      this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preSelectedHostnames?.length > 0;
+    const useEditMode = this.shouldLoadEditHosts();
 
     const fetchData$: Observable<any> =
       this.mode === NvmeofGatewayNodeMode.DETAILS || useEditMode
@@ -331,6 +368,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
 
     this.sub = fetchData$
       .pipe(
+        takeUntil(this.destroy$),
         finalize(() => {
           this.isLoadingHosts = false;
         })
@@ -351,15 +389,26 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
       });
   }
 
+  private isCurrentGatewayGroup(group: CephServiceSpec, preSelectedSet: Set<string>): boolean {
+    if (this.groupName) {
+      return group.spec?.group === this.groupName;
+    }
+    const hosts = this.placementHostnames(group);
+    return (
+      hosts.length > 0 &&
+      hosts.length === preSelectedSet.size &&
+      hosts.every((hostname: string) => preSelectedSet.has(hostname))
+    );
+  }
+
   private processEditModeData(groups: any[][], hostList: Host[]) {
     const groupList = groups?.[0] ?? [];
-    const preSelectedSet = new Set(this.preSelectedHostnames);
+    const preSelectedSet = new Set(this.preselectedNames());
 
     const usedByOtherGroups = new Set<string>();
     groupList.forEach((group: CephServiceSpec) => {
-      const hosts = group.placement?.hosts || [];
-      const isCurrentGroup =
-        hosts.every((h: string) => preSelectedSet.has(h)) && hosts.length === preSelectedSet.size;
+      const hosts = this.placementHostnames(group);
+      const isCurrentGroup = this.isCurrentGatewayGroup(group, preSelectedSet);
 
       if (!isCurrentGroup) {
         hosts.forEach((hostname: string) => usedByOtherGroups.add(hostname));
@@ -405,7 +454,6 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     });
     this.usedHostnames = allUsedHostnames;
 
-    // Check if there are any available hosts globally (not used by any group)
     this.hasAvailableHosts = (hostList || []).some(
       (host: Host) => !this.usedHostnames.has(host.hostname)
     );

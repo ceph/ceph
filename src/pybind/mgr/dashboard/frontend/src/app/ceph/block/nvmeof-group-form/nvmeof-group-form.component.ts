@@ -44,6 +44,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
   pageURL = '';
   hasAvailableNodes = true;
   editing = false;
+  groupLoaded = false;
   gatewayGroupName = '';
   existingServiceData: CephServiceSpec | null = null;
   preSelectedHostnames: string[] = [];
@@ -72,6 +73,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     this.route.params.subscribe((params) => {
       if (params['name']) {
         this.editing = true;
+        this.groupLoaded = false;
         this.gatewayGroupName = params['name'];
         this.action = this.actionLabels.EDIT;
         this.createForm();
@@ -262,6 +264,9 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
 
     this.updateExternalCertValidity();
     this.groupForm.get('enableEncryption')?.setValue(!!encryptionKey, { emitEvent: true });
+    // Create the node table only after the group and its hosts are known,
+    // so its first fetch already runs in edit mode.
+    this.groupLoaded = true;
   }
 
   onHostsLoaded(count: number): void {
@@ -297,8 +302,11 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     if (selected.length > 0) {
       return selected;
     }
-    // Edit: fall back to loaded placement while table selection syncs
-    return this.editing ? this.preSelectedHostnames : [];
+    // The node table is not mounted yet. Use the loaded placement until it reports a selection.
+    if (this.editing && !this.gatewayNodeComponent) {
+      return this.preSelectedHostnames;
+    }
+    return [];
   }
 
   onSubmit() {

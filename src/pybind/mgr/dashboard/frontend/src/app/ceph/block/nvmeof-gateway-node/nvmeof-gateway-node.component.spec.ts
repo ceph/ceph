@@ -250,6 +250,142 @@ describe('NvmeofGatewayNodeComponent', () => {
     expect(nvmeofService.getAvailableHosts).not.toHaveBeenCalled();
   }));
 
+  it('should load edit-mode hosts on the first fetch when the group is already known', fakeAsync(() => {
+    spyOn(nvmeofService, 'getAvailableHosts');
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              service_id: 'group1',
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-2'];
+    const tableSelection = new CdTableSelection();
+    component.table = {
+      selection: tableSelection,
+      model: { data: [], selectRow: () => undefined },
+      updateSelection: {
+        emit: (selection: CdTableSelection) => component.updateSelection(selection)
+      }
+    } as any;
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(nvmeofService.getAvailableHosts).not.toHaveBeenCalled();
+    expect(nvmeofService.fetchHostsAndGroups).toHaveBeenCalledTimes(1);
+    expect(component.hosts.map((host) => host.hostname)).toEqual([
+      'gateway-node-1',
+      'gateway-node-2',
+      'gateway-node-3'
+    ]);
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+
+    component.table.selection.selected = mockGatewayNodes.slice();
+    expect(component.getSelectedHostnames()).toEqual([
+      'gateway-node-1',
+      'gateway-node-2',
+      'gateway-node-3'
+    ]);
+    tick();
+  }));
+
+  it('should read placement hosts given as hostname objects', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              spec: { group: 'group1' },
+              placement: {
+                hosts: [{ hostname: 'gateway-node-1' }, { hostname: 'gateway-node-2' }]
+              }
+            },
+            {
+              spec: { group: 'other' },
+              placement: { hosts: [{ hostname: 'gateway-node-3' }] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = [{ hostname: 'gateway-node-1' }, 'gateway-node-2'] as any;
+    component.table = {
+      selection: new CdTableSelection(),
+      model: { data: [], selectRow: () => undefined },
+      updateSelection: { emit: () => undefined }
+    } as any;
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(component.hosts.map((host) => host.hostname)).toEqual([
+      'gateway-node-1',
+      'gateway-node-2'
+    ]);
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+    tick();
+  }));
+
+  it('should not fetch hosts after the component is destroyed', () => {
+    spyOn(nvmeofService, 'getAvailableHosts');
+
+    component.ngOnDestroy();
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(nvmeofService.getAvailableHosts).not.toHaveBeenCalled();
+  });
+
+  it('should keep gateways across a table rebuild and allow a later clear', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-2'];
+    const tableSelection = new CdTableSelection();
+    component.table = {
+      selection: tableSelection,
+      model: { data: [], selectRow: () => undefined },
+      updateSelection: {
+        emit: (selection: CdTableSelection) => component.updateSelection(selection)
+      }
+    } as any;
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    component.updateSelection(new CdTableSelection());
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+
+    tick();
+    component.table.selection.selected = [];
+    component.updateSelection(new CdTableSelection());
+    expect(component.getSelectedHostnames()).toEqual([]);
+  }));
+
   it('should unsubscribe on component destroy', fakeAsync(() => {
     spyOn(hostService, 'list').and.returnValue(of([]));
     spyOn(orchService, 'status').and.returnValue(of({} as any));
