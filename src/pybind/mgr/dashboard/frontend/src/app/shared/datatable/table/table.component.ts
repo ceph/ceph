@@ -140,6 +140,9 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   // Display the column visibility toggle button in the toolbar?
   @Input()
   showColumnToggle? = true;
+  // Custom settings template rendered in the toolbar settings overflow menu.
+  @Input()
+  settingsTemplate?: TemplateRef<any>;
   // Placeholder text shown inside the Carbon toolbar search field.
   @Input()
   searchPlaceholder = $localize`Search`;
