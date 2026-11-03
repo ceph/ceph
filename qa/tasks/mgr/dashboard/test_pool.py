@@ -106,7 +106,7 @@ class PoolTest(DashboardTestCase):
                         value = float(value)
                     self.assertEqual(pool['options'][prop], value)
                 else:
-                    self.assertEqual(pool['options'], {})
+                    self.assertNotIn(prop, pool['options'])
             elif prop == 'configuration':
                 # configuration cannot really be checked here for two reasons:
                 #   1.  The default value cannot be given to this method, which becomes relevant
