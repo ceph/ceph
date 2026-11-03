@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { ActivatedRouteSnapshot, Router } from '@angular/router';
 
-import { of as observableOf } from 'rxjs';
+import { forkJoin, of as observableOf } from 'rxjs';
 import { catchError, map } from 'rxjs/operators';
 
 import { MgrModuleService } from '~/app/shared/api/mgr-module.service';
@@ -76,13 +76,32 @@ export class ModuleStatusGuardService {
         }
       );
     }
-    return this.http.get(`ui-api/${config.uiApiPath}/status`).pipe(
-      map((resp: any) => {
-        if (!resp.available && !backendCheck) {
+
+    const status$ = this.http.get(`ui-api/${config.uiApiPath}/status`);
+    const backendCheckEnabled =
+      !!config.backend && !!this.authStorageService.getPermissions().configOpt?.read;
+
+    // Resolve backend match in the same stream as status. A fire-and-forget
+    // getConfig().subscribe() error handler previously redirected independently
+    // of the guard result and raced with the status request.
+    const backendMatch$ = backendCheckEnabled
+      ? this.mgrModuleService.getConfig('orchestrator').pipe(
+          map((resp) => config.backend === resp['orchestrator']),
+          catchError(() => observableOf(false))
+        )
+      : observableOf(false);
+
+    return forkJoin([status$, backendMatch$]).pipe(
+      map(([resp, backendMatch]: [any, boolean]) => {
+        // Allow when the module status is available OR the configured backend
+        // matches. Both checks must finish together so a late/failed getConfig
+        // cannot redirect after status already allowed the route.
+        const allow = !!resp?.available || backendMatch;
+        if (!allow) {
           this.router.navigate([config.redirectTo || ''], {
             state: {
               header: config.header,
-              message: resp.message,
+              message: resp?.message,
               section: config.section,
               section_info: config.section_info,
               button_name: config.button_name,
@@ -100,7 +119,7 @@ export class ModuleStatusGuardService {
             }
           });
         }
-        return resp.available;
+        return allow;
       }),
       catchError(() => {
         this.router.navigate([config.redirectTo]);
