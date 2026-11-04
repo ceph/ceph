@@ -265,6 +265,40 @@ split by bytes held also applies when ``bluestore_cache_autotune`` is disabled.
 .. confval:: bluestore_cache_data_shard_weighted
 
 
+Cache Admission
+===============
+
+BlueStore's onode cache and its ``binned_lru`` RocksDB block caches hold each
+new entry in a probation part. An entry moves to the main part only after it
+is used again in two later cache age bins (one second each, by default). A
+scrub, a backfill or a bulk write that is not read back touches each object
+once, so its entries pass through the probation part and are evicted from it.
+They no longer push the working set out of the main part or grow the OSD's
+memory toward :confval:`osd_memory_target`.
+
+In the block caches, the probation part holds at most
+:confval:`rocksdb_cache_probation_ratio` of the cache. In the onode cache,
+each shard's probation part may hold the largest of
+:confval:`bluestore_onode_cache_probation_ratio` of the shard,
+:confval:`bluestore_onode_cache_probation_floor` onodes, and the onodes that
+arrived in the last four age bins, but only as far as the shard's budget
+allows after its main part. When the main part fills the budget, the
+probation part keeps half of its ratio share. Beyond that limit the shard
+evicts from its probation part first; otherwise it evicts from its main part
+first. Setting a ratio to ``0`` admits every entry to that cache at once, as
+in earlier releases.
+
+The onode cache also remembers the keys of the onodes most recently evicted
+from its main part, up to its budget. An onode that is looked up again while
+its key is remembered goes straight back to the main part, so a working set
+larger than the cache keeps as much of itself cached as a plain LRU would. The
+``onodes_probation`` perf counter reports the number of onodes on probation.
+
+.. confval:: bluestore_onode_cache_probation_ratio
+.. confval:: bluestore_onode_cache_probation_floor
+.. confval:: rocksdb_cache_probation_ratio
+
+
 Manual Cache Sizing
 ===================
 
