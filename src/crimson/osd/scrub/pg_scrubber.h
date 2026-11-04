@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <set>
+
 #include <boost/intrusive/set.hpp>
 
 #include <seastar/core/condition-variable.hh>
@@ -129,6 +131,25 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
 
   std::optional<eversion_t> waiting_for_update;
 
+  /* The highest version known to be durably applied to the local object
+   * store, as reported by on_log_update() (which is only invoked once the
+   * corresponding ObjectStore transaction has committed).  await_update()
+   * must check against this instead of the in-memory pg log tail, since
+   * log entries are appended to the pg log before the transaction commits
+   * -- using the log tail there would let the scrub chunk scan race ahead
+   * of an in-flight write. */
+  eversion_t last_applied_durable;
+
+  /* Versions of rep-op transactions that have been submitted to the
+   * object store but whose commits have not yet been acknowledged via
+   * on_log_update().  In a multi-shard Crimson OSD, transactions can
+   * commit out of version order: a higher-versioned transaction may
+   * complete before a lower-versioned one.  Tracking in-flight versions
+   * prevents await_update(V) from being satisfied prematurely -- we must
+   * ensure no pending write with version <= V exists before allowing a
+   * scrub chunk scan to proceed. */
+  std::set<eversion_t> pending_writes;
+
   template <typename E>
   void handle_event(E &&e)
   {
@@ -169,6 +190,11 @@ public:
 
   /// notify machine that PG has committed up to versino v
   void on_log_update(eversion_t v);
+
+  /// notify scrubber that a rep-op transaction at version v has been
+  /// submitted to the object store (before commit).  Must be paired with
+  /// a subsequent on_log_update(v) call once the transaction commits.
+  void on_rep_op_submitted(eversion_t v);
 
   /// handle scrub request
   void handle_scrub_requested(bool deep);
