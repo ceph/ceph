@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    dashboard:
+      notes:
+        - |
+          NFS clusters can now be edited from the dashboard. The placement,
+          port, monitoring port, bind addresses, networks, NFSv3 and RDMA settings, and
+          the ingress (virtual IP, mode and placement) of an existing cluster can be
+          changed, and ingress can be removed. This is also available through the new
+          `PUT /api/nfs-ganesha/cluster/{cluster_id}` REST endpoint and the
+          `cluster_update` method of the `nfs` manager module.
