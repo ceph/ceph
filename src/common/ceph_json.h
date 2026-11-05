@@ -1484,7 +1484,7 @@ public:
   // Intrusive test support:
   private:
   template <typename> friend class DencoderBase;
-  static std::list<JSONFormattable> generate_test_instances();
+  static std::vector<JSONFormattable> generate_test_instances();
   static void generate_test_instances(std::list<JSONFormattable*>& o);
 };
 WRITE_CLASS_ENCODER(JSONFormattable)
