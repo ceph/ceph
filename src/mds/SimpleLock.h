@@ -580,7 +580,7 @@ public:
    * to formatter, or nothing if is_sync_and_unlocked.
    */
   void dump(ceph::Formatter *f) const;
-  static std::list<SimpleLock> generate_test_instances();
+  static std::vector<SimpleLock> generate_test_instances();
 
   virtual void print(std::ostream& out) const {
     out << "(";
