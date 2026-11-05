@@ -3339,7 +3339,7 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     string str = string(data.c_str(), data.length());
 
     bufferlist attr_bl;
-    attr_bl.append(str.c_str(), str.size() + 1);
+    attr_bl.push_back(ceph::buffer::copy(str.c_str(), str.size() + 1));
 
     attrs[attr_name] = attr_bl;
   }

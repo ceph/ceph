@@ -2479,7 +2479,10 @@ inline int rgw_get_request_metadata(const DoutPrefixProvider *dpp,
        * pair is an empty bufferlist. */
 
       ceph::bufferlist& bl = rval.first->second;
-      bl.append(xattr.c_str(), xattr.size() + 1);
+      /* append() to an empty bufferlist allocates a whole append buffer
+       * (about 4 KiB) however short the value, and attrs is kept for the
+       * rest of the request: copy the value into a buffer of its size. */
+      bl.push_back(ceph::buffer::copy(xattr.c_str(), xattr.size() + 1));
     }
   }
 
