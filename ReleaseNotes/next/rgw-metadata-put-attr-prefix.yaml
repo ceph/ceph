@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin metadata put` and the `PUT /admin/metadata` API now
+          reject `user`, `bucket.instance`, `account` and `group` metadata when a
+          name in `attrs` does not start with `user.rgw.`. The API returns `400`.
+          Previously, an attribute named `ceph.objclass.version` could make the
+          entry unreadable. See
+          [issue 82422](https://tracker.ceph.com/issues/82422).
