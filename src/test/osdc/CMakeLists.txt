@@ -34,6 +34,13 @@ add_executable(unittest_splitop
 add_ceph_unittest(unittest_splitop)
 target_link_libraries(unittest_splitop global ${BLKID_LIBRARIES})
 
+# unittest_object_operation
+add_executable(unittest_object_operation
+  test_object_operation.cc
+  )
+add_ceph_unittest(unittest_object_operation)
+target_link_libraries(unittest_object_operation osdc global ${BLKID_LIBRARIES})
+
 # unittest_objecter_direct_reads
 add_executable(unittest_objecter_direct_reads
   test_objecter_direct_reads.cc
