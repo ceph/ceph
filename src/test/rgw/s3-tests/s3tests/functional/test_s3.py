@@ -1991,6 +1991,23 @@ def test_object_set_get_metadata_overwrite_to_empty():
     got = _set_get_metadata('', bucket_name)
     assert got == ''
 
+def test_object_set_get_many_metadata(monkeypatch):
+    # http.client refuses a response with more than 100 header lines
+    monkeypatch.setattr('http.client._MAXHEADERS', 1000)
+    bucket_name = get_new_bucket()
+    client = get_client()
+    # 350 two-character names fit the default 16 KiB request header limit
+    # of the beast frontend with every header signed (SigV4)
+    chars = string.digits + string.ascii_lowercase
+    metadata = {}
+    for i in range(350):
+        name = chars[i // 36] + chars[i % 36]
+        metadata[name] = name
+    client.put_object(Bucket=bucket_name, Key='foo', Body='', Metadata=metadata)
+
+    response = client.head_object(Bucket=bucket_name, Key='foo')
+    assert response['Metadata'] == metadata
+
 # TODO: the decoding of this unicode metadata is not happening properly for unknown reasons
 @pytest.mark.fails_on_rgw
 def test_object_set_get_unicode_metadata():
