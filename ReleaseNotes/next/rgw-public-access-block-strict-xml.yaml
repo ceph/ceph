@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutPublicAccessBlock`, for a bucket or an account, now returns
+          `400 MalformedXML` when the configuration has an unknown or repeated
+          element. Previously an unknown element was ignored, so a misspelled flag
+          such as `BlockPublicAcl` was accepted and the intended flag was stored as
+          `false`. See [issue 82454](https://tracker.ceph.com/issues/82454).
