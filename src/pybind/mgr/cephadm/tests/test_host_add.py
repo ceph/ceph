@@ -117,7 +117,7 @@ class TestApplyHosts:
         but are not added: the connections opened to check them are closed."""
         async def run(self, host, entity, cmd, args, addr=None, **kwargs):
             # as _remote_connection(): cache a connection to the host
-            self.mgr.ssh.cons[host] = mock.Mock(addr=addr)
+            self.mgr.ssh.cons[host] = {addr: mock.Mock(addr=addr)}
             if host == 'host2':
                 return [''], ['ERROR: hostname "other" does not match expected hostname'], 1
             return [''], [''], 0
@@ -241,7 +241,7 @@ class TestApplyHosts:
         assert sorted(calls[:2]) == [('host2', '10.0.0.2'), ('host3', '10.0.0.3')]
         assert calls[2:] == [('host1', '10.0.0.11')]
         assert [c.args[0] for c in one_by_one.call_args_list] == ['host1']
-        reset.assert_called_once_with('host1')
+        reset.assert_called_once_with('host1', keep_addr='10.0.0.11')
         assert results[0] == "Added host 'host1' with addr '10.0.0.11'"
         assert cephadm_module.inventory.get_addr('host1') == '10.0.0.11'
 
@@ -266,7 +266,7 @@ class TestApplyHosts:
         def connecting(failing):
             async def run(self, host, entity, cmd, args, addr=None, **kwargs):
                 # as _remote_connection(): cache a connection to the address
-                self.mgr.ssh.cons[host] = mock.Mock(addr=addr)
+                self.mgr.ssh.cons[host] = {addr: mock.Mock(addr=addr)}
                 if host in failing:
                     return [''], ['ERROR: hostname "other" does not match expected hostname'], 1
                 return [''], [''], 0
