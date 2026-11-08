@@ -924,8 +924,9 @@ private:
 
   // store open_db options:
   bool db_was_opened_read_only = true;
-  bool need_to_destage_allocation_file = false;
-
+  std::atomic<bool> need_to_destage_allocation_file = false;
+  ceph::mutex allocator_changed_lock = ceph::make_mutex("first_transaction");
+  void _mark_allocator_changed();
   alloc_recovery_policy_t alloc_recovery_policy = alloc_recovery_policy_t::strict;
   std::atomic<uint64_t> alloc_recovery_skipped_onodes = {0};
   bool _alloc_recovery_tolerates_corruption() const;
@@ -2646,6 +2647,7 @@ public:
     mempool::bluestore_fsck::list<std::string>* expecting_shards,
     std::map<BlobRef, bluestore_blob_t::unused_t>* referenced,
     BlueStore::FSCK_ObjectCtx& ctx);
+
 #ifdef CEPH_BLUESTORE_TOOL_RESTORE_ALLOCATION
   int  push_allocation_to_rocksdb();
   int  read_allocation_from_drive_for_bluestore_tool();

@@ -3546,7 +3546,6 @@ int BlueStore::_open_fm(KeyValueDB::Transaction t,
   // When allocation-info is stored in a single file we set freelist_type to "null"
   if (can_have_null_fm) {
     freelist_type = "null";
-    need_to_destage_allocation_file = true;
   }
   fm = FreelistManager::create(cct, freelist_type, PREFIX_ALLOC);
   ceph_assert(fm);
@@ -3713,7 +3712,6 @@ int BlueStore::_init_alloc()
                  << std::dec << dendl;
         alloc->init_add_free(before_expansion_bdev_size,
                              delta);
-        need_to_destage_allocation_file = true;
       }
     } else {
       // This must mean that we had an unplanned shutdown and didn't manage to destage the allocator
@@ -4297,8 +4295,6 @@ int BlueStore::_open_db_and_around(
   if (!is_db_rotational() && !read_only && !to_repair && cct->_conf->bluestore_allocation_from_file) {
     dout(5) << __func__ << "::NCB::Commit to Null-Manager" << dendl;
     commit_to_null_manager();
-    need_to_destage_allocation_file = true;
-    dout(10) << __func__ << "::NCB::need_to_destage_allocation_file was set" << dendl;
   }
 
   return 0;
@@ -11371,6 +11367,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
 {
   ceph_assert(txc->get_state() == TransContext::STATE_KV_QUEUED);
+  _mark_allocator_changed();
   {
 #if defined(WITH_LTTNG)
     auto start = mono_clock::now();
