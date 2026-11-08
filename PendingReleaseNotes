@@ -5,6 +5,13 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* Daemons now count the cluster log entries the monitors have not acknowledged
+  yet, in the ``clog`` perf counters: ``queue_len`` (entries waiting for an
+  acknowledgement), ``sent``, ``resent`` (queued again for a new monitor
+  session) and ``acked``.  A ``queue_len`` that keeps growing means the
+  daemon's monitor does not acknowledge its log entries, and the whole queue
+  will be sent again when its monitor session is reset.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
