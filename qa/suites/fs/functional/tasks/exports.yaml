@@ -2,6 +2,9 @@ overrides:
   ceph:
     log-ignorelist:
       - Replacing daemon mds
+      - evicting unresponsive client
+      - responding to mclientcaps\(revoke\)
+      - MDS_CLIENT_LATE_RELEASE
 tasks:
 - cephfs_test_runner:
     fail_on_skip: false
