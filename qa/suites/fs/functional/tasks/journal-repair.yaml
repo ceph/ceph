@@ -8,6 +8,8 @@ overrides:
       - Behind on trimming
       - error reading sessionmap
       - Error recovering journal
+      - replayed ESubtreeMap at
+      - ESession.replay sessionmap v
 tasks:
   - cephfs_test_runner:
       modules:
