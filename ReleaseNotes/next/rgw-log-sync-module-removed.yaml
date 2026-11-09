@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The `log` sync module has been removed. It only logged the objects
+          that a zone would sync and had no other effect. A zone whose `tier_type`
+          is `log` must be changed to another sync module before upgrading, or its
+          RGW daemons will fail to start.
