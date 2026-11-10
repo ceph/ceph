@@ -517,6 +517,24 @@ as when creating a new export), with the exception of the
 authentication credentials, which will be carried over from the
 previous state of the export where possible.
 
+.. note:: If the top-level ``access_type`` is omitted from the JSON, it
+   defaults to ``none``. In that case only the clients listed in the
+   ``clients`` section are granted access, each with the ``access_type``
+   given for it. Any other client is denied. To grant access to all clients,
+   set the top-level ``access_type`` to ``RW`` or ``RO`` explicitly. The
+   ``access_type`` is not carried over from the previous state of the export,
+   so it must be included in the JSON whenever access other than ``none`` is
+   intended for unlisted clients.
+
+   In earlier releases, an omitted top-level ``access_type`` defaulted to
+   ``RO``. Exports created that way are not changed on upgrade, and
+   ``ceph nfs export info`` reports them with ``"access_type": "RO"``. This
+   allows read-only access to any client, in addition to the listed
+   ``clients``. To restrict such an export to its listed clients, remove the
+   top-level ``access_type`` from the dumped JSON (or set it to ``none``)
+   and re-apply it with ``ceph nfs export apply``. Re-applying the dumped
+   JSON unchanged leaves the export readable by all clients.
+
 .. note:: The ``user_id`` in the ``fsal`` block should not be modified or
    mentioned in the JSON file as it is auto-generated for CephFS exports.  It
    is auto-generated in the format ``nfs.<cluster_id>.<fs_name>.<hash_id>``.
