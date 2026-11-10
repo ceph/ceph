@@ -1,7 +1,7 @@
 # flake8: noqa
 import json
 import pytest
-from typing import Optional, Tuple, Iterator, List, Any
+from typing import Optional, Tuple, Iterator, List, Any, Dict
 
 from contextlib import contextmanager
 from unittest import mock
@@ -1079,7 +1079,97 @@ NFS_CORE_PARAM {
         assert export.fsal.cmount_path == "/"
         assert export.fsal.user_id == "nfs.foo.c.02de2980"
         assert export.cluster_id == self.cluster_id
-    
+
+    def _cephfs_export_with_clients_dict(self) -> Dict[str, Any]:
+        # export-level access_type intentionally omitted
+        return {
+            'export_id': 4,
+            'path': '/',
+            'cluster_id': self.cluster_id,
+            'pseudo': '/cephfs_d',
+            'squash': 'none',
+            'security_label': True,
+            'protocols': [4],
+            'transports': ['TCP'],
+            'clients': [{
+                'addresses': ['192.168.0.10'],
+                'access_type': 'RW',
+                'squash': 'root_squash'
+            }, {
+                'addresses': ['192.168.0.20'],
+                'access_type': 'RO',
+                'squash': 'root_squash'
+            }],
+            'fsal': {
+                'name': 'CEPH',
+                'fs_name': 'c',
+            }
+        }
+
+    def _assert_export_clients_unchanged(self, export: Export) -> None:
+        assert len(export.clients) == 2
+        assert export.clients[0].addresses == ['192.168.0.10']
+        assert export.clients[0].access_type == 'RW'
+        assert export.clients[1].addresses == ['192.168.0.20']
+        assert export.clients[1].access_type == 'RO'
+
+    def test_apply_export_default_access_type(self):
+        self._do_mock_test(self._do_test_apply_export_default_access_type)
+
+    def _do_test_apply_export_default_access_type(self):
+        """
+        An export applied via JSON without a top-level access_type must
+        default to "none", so that only the listed clients get access.
+        """
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+        r = conf.apply_export(self.cluster_id,
+                              json.dumps(self._cephfs_export_with_clients_dict()))
+        assert len(r.changes) == 1
+        assert r.changes[0]['state'] == 'added'
+
+        export = conf._fetch_export('foo', '/cephfs_d')
+        assert export.access_type == 'none'
+        self._assert_export_clients_unchanged(export)
+
+        block = export.to_export_block()
+        assert block.values['access_type'] == 'none'
+
+    def test_reapply_export_default_access_type(self):
+        self._do_mock_test(self._do_test_reapply_export_default_access_type)
+
+    def _do_test_reapply_export_default_access_type(self):
+        """
+        Re-applying an export that previously had an export-level access_type
+        of RO with a JSON that omits access_type must reset it to "none"
+        (the old access_type is not carried over).
+        """
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        ex_dict = self._cephfs_export_with_clients_dict()
+        ex_dict['access_type'] = 'RO'
+        r = conf.apply_export(self.cluster_id, json.dumps(ex_dict))
+        assert len(r.changes) == 1
+        assert r.changes[0]['state'] == 'added'
+
+        export = conf._fetch_export('foo', '/cephfs_d')
+        assert export.access_type == 'RO'
+        self._assert_export_clients_unchanged(export)
+
+        r = conf.apply_export(self.cluster_id,
+                              json.dumps(self._cephfs_export_with_clients_dict()))
+        assert len(r.changes) == 1
+        assert r.changes[0]['state'] == 'updated'
+
+        export = conf._fetch_export('foo', '/cephfs_d')
+        assert export.export_id == 4
+        assert export.access_type == 'none'
+        self._assert_export_clients_unchanged(export)
+
+        block = export.to_export_block()
+        assert block.values['access_type'] == 'none'
+
     def test_remove_export(self) -> None:
         self._do_mock_test(self._do_test_remove_export)
 
