@@ -591,7 +591,7 @@ def test_agent_get_ls(_ls_subset, _ls, cephadm_fs):
 @mock.patch("cephadm.CephadmAgent.pull_conf_settings")
 @mock.patch("cephadm.time.time", return_value=1234.5)
 def test_agent_run(_time, _pull_conf_settings, _port_in_use, _gatherer_start,
-                   _listener_start, _is_alive, _load_verify_locations,
+                   _listener_start, _listener_setup, _is_alive, _load_verify_locations,
                     _HF_dump, _list_networks, _urlopen, _RQ_init, _wait, _clear):
     target_ip = '192.168.0.0'
     target_port = '9999'
