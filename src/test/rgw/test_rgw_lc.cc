@@ -614,6 +614,7 @@ TEST_F(LCObjsListerTests, BaseCase_1Obj_3Vers) {
 
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
+    EXPECT_FALSE(l.stopped_mid_object());
 }
 
 
@@ -1047,6 +1048,7 @@ TEST_F(LCObjsListerTests, ListingErrorOnNextPage) {
 
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
+    EXPECT_TRUE(l.stopped_mid_object());
 }
 
 TEST_F(LCObjsListerTests, ListingErrorWhileSkipping) {
@@ -1067,6 +1069,33 @@ TEST_F(LCObjsListerTests, ListingErrorWhileSkipping) {
     rgw_bucket_dir_entry e;
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
+    EXPECT_FALSE(l.stopped_mid_object());
+}
+
+TEST_F(LCObjsListerTests, ListingErrorWhileSkippingNextObject) {
+    FakeBucketLister fbl;
+    fbl.pages = {
+      {
+        .objs = {
+          make_entry("objA", "cur", curr_flags),
+          make_entry("objA", "v1", non_curr_flags),
+          make_entry("objB", "v0", non_curr_flags),
+        },
+        .truncated = true
+      },
+      { .ret = -ETIMEDOUT }
+    };
+    LCObjsLister l(&fbl, cct.get());
+    ASSERT_EQ(l.init(null_yield), 0);
+
+    rgw_bucket_dir_entry e;
+    ASSERT_TRUE(l.next(null_yield));
+    ASSERT_TRUE(l.get_obj(&e));
+    EXPECT_EQ(e.key.instance, "v1");
+
+    // objA was listed in full before the failure
+    ASSERT_FALSE(l.next(null_yield));
+    EXPECT_FALSE(l.stopped_mid_object());
 }
 
 TEST_F(LCObjsListerTests, EmptyPageAfterTruncatedPage) {
@@ -1086,6 +1115,28 @@ TEST_F(LCObjsListerTests, EmptyPageAfterTruncatedPage) {
     rgw_bucket_dir_entry e;
     ASSERT_FALSE(l.next(null_yield));
     ASSERT_FALSE(l.get_obj(&e));
+    EXPECT_TRUE(l.stopped_mid_object());
+}
+
+// the listing filters out everything after objA: an empty last page
+TEST_F(LCObjsListerTests, EmptyLastPageAfterTruncatedPage) {
+    FakeBucketLister fbl;
+    fbl.pages = {
+      {
+        .objs = {
+          make_entry("objA", "cur", curr_flags),
+        },
+        .truncated = true
+      },
+      { .objs = {}, .truncated = false }
+    };
+    LCObjsLister l(&fbl, cct.get());
+    ASSERT_EQ(l.init(null_yield), 0);
+
+    rgw_bucket_dir_entry e;
+    ASSERT_FALSE(l.next(null_yield));
+    ASSERT_FALSE(l.get_obj(&e));
+    EXPECT_FALSE(l.stopped_mid_object());
 }
 
 TEST_F(LCObjsListerTests, SkippedKeyAfterMultipleCurrents) {
