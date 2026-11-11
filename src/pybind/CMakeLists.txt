@@ -50,31 +50,29 @@ install(FILES
   DESTINATION ${PYTHON3_INSTDIR})
 
 if(WITH_MGR)
-  execute_process(
-    COMMAND ${Python3_EXECUTABLE} -c "import ssl; print('.'.join(map(str,ssl.OPENSSL_VERSION_INFO[0:3])))"
-    RESULT_VARIABLE PYSSL_RESULT
-    OUTPUT_VARIABLE PYSSL_VER
-    ERROR_QUIET)
-  if (NOT ${PYSSL_RESULT})
-    # the ideal way to get the soversion is to parse the suffix of file name of
-    # `/lib/x86_64-linux-gnu/libssl.so.1.0.0`, but since we're lazy, and will just
-    # trust the version number here.
-    macro(get_openssl_soversion version prefix)
-      string(REPLACE "." ";" ssl_version_list ${version})
-      list(GET ssl_version_list 0 ssl_version_major)
-      list(GET ssl_version_list 1 ssl_version_minor)
-      set(${prefix}_SOVERSION ${ssl_version_major}.${ssl_version_minor})
-      unset(ssl_version_list)
-      unset(ssl_version_major)
-      unset(ssl_version_minor)
-    endmacro()
-    get_openssl_soversion(${OPENSSL_VERSION} OPENSSL)
-    get_openssl_soversion(${PYSSL_VER} PYSSL)
-    if(NOT (OPENSSL_SOVERSION VERSION_EQUAL PYSSL_SOVERSION))
-      message(FATAL_ERROR "Python and Ceph link to different OpenSSL versions: ${PYSSL_VER} vs ${OPENSSL_VERSION}")
+  # ceph-mgr loads libcrypto before embedded Python imports ssl.
+  if(NOT CMAKE_CROSSCOMPILING AND NOT OPENSSL_CRYPTO_LIBRARY MATCHES "\\.a$")
+    include(CheckCSourceRuns)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES OpenSSL::Crypto Python3::Python)
+    unset(MGR_SSL_WORKS CACHE)
+    check_c_source_runs([[
+      #include <Python.h>
+      #include <openssl/crypto.h>
+
+      int main(void) {
+        /* Keep libcrypto linked even with --as-needed. */
+        if (!OpenSSL_version_num())
+          return 1;
+        Py_Initialize();
+        return PyRun_SimpleString("import ssl; ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)");
+      }
+    ]] MGR_SSL_WORKS)
+    cmake_pop_check_state()
+    if(NOT MGR_SSL_WORKS)
+      message(FATAL_ERROR "Embedded Python SSL check failed with ${OPENSSL_CRYPTO_LIBRARY}")
     endif()
-  else()
-    message(WARNING "could not determine ssl version of python crypto lib")
   endif()
   add_subdirectory(mgr)
 endif(WITH_MGR)
