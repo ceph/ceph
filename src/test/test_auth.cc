@@ -11,6 +11,7 @@
 #include "auth/KeyRing.h"
 #include "auth/RotatingKeyRing.h"
 #include "auth/cephx/CephxClientHandler.h"
+#include "auth/cephx/CephxKeyServer.h"
 #include "auth/cephx/CephxProtocol.h"
 #include "common/Clock.h"
 
@@ -780,4 +781,61 @@ TEST_F(CephxClientTickets, skip_mgr_ticket_without_expiry)
 				       {CEPH_ENTITY_TYPE_OSD, 3600},
 				       {CEPH_ENTITY_TYPE_MGR, 0}}));
   ASSERT_FALSE(client->need_tickets());
+}
+
+// A service ticket carries the caps the entity has for that service, or none.
+// Caps already in the parent ticket (the client's auth ticket) are not copied.
+class CephxServiceTicketCaps : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+  KeyRing extra_secrets;
+  KeyServer key_server{cct, &extra_secrets};
+  CryptoKey service_secret;
+  AuthTicket parent;
+
+  // a client with mon caps only, and a parent ticket that already carries caps
+  void SetUp() override {
+    using ceph::encode;
+    EntityAuth auth;
+    ASSERT_EQ(0, auth.key.create(cct, CEPH_CRYPTO_AES));
+    encode(std::string("allow r"), auth.caps["mon"]);
+    parent.name.set(CEPH_ENTITY_TYPE_CLIENT, eid);
+    parent.global_id = gid;
+    parent.caps.caps = auth.caps["mon"];
+    key_server.add_auth(parent.name, auth);
+    ASSERT_EQ(0, service_secret.create(cct, CEPH_CRYPTO_AES));
+  }
+
+  // the caps in a new ticket for `service`, built from the parent ticket
+  std::string caps_for(uint32_t service) {
+    using ceph::decode;
+    CephXSessionAuthInfo info;
+    EXPECT_EQ(
+        0,
+        key_server.build_session_auth_info(
+            service, parent, service_secret, 1, std::nullopt, info));
+    std::string caps;
+    if (info.ticket.caps.caps.length()) {
+      auto p = info.ticket.caps.caps.cbegin();
+      decode(caps, p);
+    }
+    return caps;
+  }
+};
+
+// the client has no osd caps, so its osd ticket has none
+TEST_F(CephxServiceTicketCaps, without_osd_caps)
+{
+  EXPECT_EQ("", caps_for(CEPH_ENTITY_TYPE_OSD));
+}
+
+// the client has osd caps, so its osd ticket carries them
+TEST_F(CephxServiceTicketCaps, with_osd_caps)
+{
+  using ceph::encode;
+  EntityAuth auth;
+  ASSERT_TRUE(key_server.get_auth(parent.name, auth));
+  encode(std::string("allow r pool=foo"), auth.caps["osd"]);
+  key_server.add_auth(parent.name, auth);
+  EXPECT_EQ("allow r pool=foo", caps_for(CEPH_ENTITY_TYPE_OSD));
 }
