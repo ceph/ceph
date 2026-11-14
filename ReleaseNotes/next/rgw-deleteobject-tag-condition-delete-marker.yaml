@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed `DeleteObject` requests without a `versionId` that permanently
+          deleted the current version in a versioned bucket instead of adding a
+          delete marker. This could happen when a bucket or IAM policy had an
+          `s3:ExistingObjectTag` or `s3:ResourceTag` condition. See
+          [issue 83175](https://tracker.ceph.com/issues/83175).
