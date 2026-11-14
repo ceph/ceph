@@ -2657,6 +2657,8 @@ public:
     /// connections (see Objecter::main_keepalive_interval)
     ceph::coarse_mono_time last_main_keepalive{};
 
+    // MonClient::get_auth_generation() when con was opened
+    uint64_t auth_generation = 0;
     int num_locks;
     std::unique_ptr<std::mutex[]> completion_locks;
 
@@ -2837,6 +2839,7 @@ private:
   void put_session(OSDSession *s);
   void get_session(OSDSession *s);
   void _reopen_session(OSDSession *session);
+  void reconnect_for_new_caps(OSDSession *session, const ConnectionRef& con);
   void close_session(OSDSession *session);
   /// mark down and forget all of s's core connections, all of its
   /// connections having reset; s->lock is locked
