@@ -801,12 +801,125 @@ class TestNFS:
 
                 # certs are deployed only to admin hosts (_admin label)
                 assert 'test' in client_files, 'admin host missing from get_client_files() result'
-                # client certs are stored under /var/lib/ceph/<fsid>/nfs_grpc-client-certs/<svc_name>/
-                svc_name = nfs_spec.service_name()  # 'nfs.foo'
+                # cephadm-signed client certs go to a shared folder (not per-service)
                 fsid = cephadm_module._cluster_fsid
                 for fname in ['ca.crt', 'client.crt', 'client.key']:
-                    path = f'/var/lib/ceph/{fsid}/nfs_grpc-client-certs/{svc_name}/{fname}'
+                    path = f'/var/lib/ceph/{fsid}/nfs_grpc-client-certs/cephadm-signed/{fname}'
                     assert path in client_files['test'], f'Missing {fname} for admin host'
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+    def test_nfs_grpc_two_clusters_same_host_cephadm_signed(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Two NFS clusters on one host, both cephadm-signed: each daemon gets its own
+        gRPC port and server cert, while the CA and the client cert are shared."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        def generate(spec, daemon_id):
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id=daemon_id, service_name=spec.service_name())))
+            return conf
+
+        with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+            cephadm_module.inventory.add_label('test', '_admin')
+            spec1 = NFSServiceSpec(service_id='c1', placement=PlacementSpec(hosts=['test']),
+                                   port=2049, grpc_port=6000)
+            spec2 = NFSServiceSpec(service_id='c2', placement=PlacementSpec(hosts=['test']),
+                                   port=2050, grpc_port=6010)
+            with with_service(cephadm_module, spec1), with_service(cephadm_module, spec2):
+                conf1 = generate(spec1, 'c1.test.0.0')
+                conf2 = generate(spec2, 'c2.test.0.0')
+
+                # each cluster listens on its own gRPC port
+                assert 'Grpc_Port = 6000;' in conf1['files']['ganesha.conf']
+                assert 'Grpc_Port = 6010;' in conf2['files']['ganesha.conf']
+
+                # each daemon has its own server cert/key, signed by the same CA
+                for fname in ['grpc_server.crt', 'grpc_server.key', 'grpc_ca.crt']:
+                    assert conf1['files'][fname].startswith('-----BEGIN')
+                    assert conf2['files'][fname].startswith('-----BEGIN')
+                assert conf1['files']['grpc_server.crt'] != conf2['files']['grpc_server.crt']
+                assert conf1['files']['grpc_server.key'] != conf2['files']['grpc_server.key']
+                assert conf1['files']['grpc_ca.crt'] == conf2['files']['grpc_ca.crt']
+
+                # client cert is never deployed to the daemons
+                for conf in (conf1, conf2):
+                    assert 'grpc_client.crt' not in conf['files']
+                    assert 'grpc_client.key' not in conf['files']
+
+                # one shared cephadm-signed client cert folder for both clusters
+                client_files = service_registry.get_service('nfs').get_client_files()
+                fsid = cephadm_module._cluster_fsid
+                base = f'/var/lib/ceph/{fsid}/nfs_grpc-client-certs'
+                assert sorted(client_files['test']) == sorted(
+                    f'{base}/cephadm-signed/{f}' for f in ['ca.crt', 'client.crt', 'client.key'])
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+    def test_nfs_grpc_two_clusters_same_host_inline(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Two NFS clusters on one host with different user-provided gRPC certs: each
+        daemon gets its own certs and each cluster gets its own client cert folder."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        def inline_spec(service_id, port, grpc_port, server_cert, ca_cert):
+            return NFSServiceSpec(
+                service_id=service_id,
+                placement=PlacementSpec(hosts=['test']),
+                port=port,
+                grpc_port=grpc_port,
+                grpc_certificate_source='inline',
+                grpc_server_cert=server_cert,
+                grpc_server_key=ceph_generated_key,
+                grpc_client_cert=server_cert,
+                grpc_client_key=ceph_generated_key,
+                grpc_ca_cert=ca_cert,
+            )
+
+        def generate(spec, daemon_id):
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id=daemon_id, service_name=spec.service_name())))
+            return conf
+
+        with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+            cephadm_module.inventory.add_label('test', '_admin')
+            spec1 = inline_spec('c1', 2049, 6000, ceph_generated_cert, cephadm_root_ca)
+            spec2 = inline_spec('c2', 2050, 6010, cephadm_root_ca, ceph_generated_cert)
+            with with_service(cephadm_module, spec1), with_service(cephadm_module, spec2):
+                conf1 = generate(spec1, 'c1.test.0.0')
+                conf2 = generate(spec2, 'c2.test.0.0')
+
+                assert 'Grpc_Port = 6000;' in conf1['files']['ganesha.conf']
+                assert 'Grpc_Port = 6010;' in conf2['files']['ganesha.conf']
+
+                # each daemon gets the certs of its own spec
+                assert conf1['files']['grpc_server.crt'] == ceph_generated_cert
+                assert conf1['files']['grpc_ca.crt'] == cephadm_root_ca
+                assert conf2['files']['grpc_server.crt'] == cephadm_root_ca
+                assert conf2['files']['grpc_ca.crt'] == ceph_generated_cert
+
+                for conf in (conf1, conf2):
+                    assert 'grpc_client.crt' not in conf['files']
+                    assert 'grpc_client.key' not in conf['files']
+
+                # a client cert folder per cluster, holding that cluster's CA and client cert
+                client_files = service_registry.get_service('nfs').get_client_files()
+                fsid = cephadm_module._cluster_fsid
+                base = f'/var/lib/ceph/{fsid}/nfs_grpc-client-certs'
+                host_files = client_files['test']
+                assert sorted(host_files) == sorted(
+                    f'{base}/nfs.{c}/{f}'
+                    for c in ('c1', 'c2') for f in ['ca.crt', 'client.crt', 'client.key'])
+                assert host_files[f'{base}/nfs.c1/ca.crt'][3] == cephadm_root_ca.encode()
+                assert host_files[f'{base}/nfs.c2/ca.crt'][3] == ceph_generated_cert.encode()
 
     @patch("cephadm.serve.CephadmServe._run_cephadm_json")
     @patch("cephadm.serve.CephadmServe._run_cephadm")
