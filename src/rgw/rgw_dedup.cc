@@ -1672,11 +1672,11 @@ namespace rgw::dedup {
           // TBD: should we bailout ???
           ldpp_dout(dpp, 1) << __func__ << "::ERR: calling check_disk_state bucket="
                             << bucket->get_name() << " entry=" << dirent.key << dendl;
-          // make sure we're advancing marker
-          marker = dirent.key;
+          // make sure we're advancing marker (name null versions so the scan resumes after them)
+          marker = rgw_list_resume_marker(dirent, list_versions);
           continue;
         }
-        marker = dirent.key;
+        marker = rgw_list_resume_marker(dirent, list_versions);
         ret = ingress_bucket_idx_single_object(disk_arr, bucket, dirent, p_worker_stats);
       }
       // TBD: advance marker only once here!
