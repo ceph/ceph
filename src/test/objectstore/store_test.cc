@@ -943,7 +943,7 @@ TEST_P(StoreTest, FiemapHoles) {
     //fiemap test from 0 to SKIP_STEP * (MAX_EXTENTS - 1) + 3
     bufferlist bl;
     store->fiemap(ch, oid, 0, SKIP_STEP * (MAX_EXTENTS - 1) + 3, bl);
-    map<uint64_t,uint64_t> m, e;
+    map<uint64_t,uint64_t> m;
     auto p = bl.cbegin();
     decode(m, p);
     cout << " got " << m << std::endl;
@@ -963,7 +963,7 @@ TEST_P(StoreTest, FiemapHoles) {
     // fiemap test from SKIP_STEP to SKIP_STEP * (MAX_EXTENTS - 2) + 3
     bufferlist bl;
     store->fiemap(ch, oid, SKIP_STEP, SKIP_STEP * (MAX_EXTENTS - 2) + 3, bl);
-    map<uint64_t,uint64_t> m, e;
+    map<uint64_t,uint64_t> m;
     auto p = bl.cbegin();
     decode(m, p);
     cout << " got " << m << std::endl;
@@ -5218,7 +5218,6 @@ public:
       if (objects.size() == 0)
         break;
       ObjectStore::Transaction t;
-      std::map<std::string, ceph::buffer::list> attrset;
       for (vector<ghobject_t>::iterator p = objects.begin();
            p != objects.end(); ++p) {
         t.remove(cid, *p);
@@ -5731,7 +5730,6 @@ public:
     ObjectStore::Transaction& t = tt.emplace_back();
 
     map<string, bufferlist, less<>> attrs;
-    set<string> keys;
 
     while (entries--) {
       bufferlist name, value;
@@ -13348,7 +13346,6 @@ TEST_P(StoreTestOmapUpgrade, WithOmapHeader) {
     ASSERT_EQ(r, 0);
   }
 
-  map<string, bufferlist> attrs;
   bufferlist expected_header;
   expected_header.append("this is a header");
   {
@@ -13458,7 +13455,6 @@ TEST_P(StoreTestOmapUpgrade, NoOmapHeader) {
     ASSERT_EQ(r, 0);
   }
 
-  map<string, bufferlist> attrs;
   {
     ObjectStore::Transaction t;
     t.touch(cid, hoid);
@@ -13528,7 +13524,6 @@ TEST_P(StoreTestOmapUpgrade, LargeLegacyToPG) {
     ASSERT_EQ(r, 0);
   }
   //ASSERT_EQ(false, g_conf().get_val<bool>("bluestore_debug_inject_upgrade_bug53062"));
-  map<string, bufferlist> attrs;
   bufferlist expected_header;
   expected_header.append("this is a header");
 
