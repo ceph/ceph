@@ -299,7 +299,9 @@ class Pool(RESTController):
                 cmd_args[key] = value
         CephService.send_command('mon', 'osd pool migrate', pool=pool_name,
                                  **cmd_args)
-        self._set_pool_values(pool_name, application_metadata, flags, False, kwargs)
+        if application_metadata is not None or flags or kwargs:
+            self._set_pool_values(pool_name, application_metadata, flags, False,
+                                  kwargs)
 
     def _set_mirroring_mode(self, mirroring_enabled, pool):
         rbd_mirroring = RbdMirroringPoolMode()
@@ -483,7 +485,6 @@ class PoolUi(Pool):
 
         mgr_config = mgr.get('config')
         osd_map = mgr.get('osd_map')
-        osd_map_dump = mgr.get_osdmap().dump()
         return {
             "pool_names": pool_names,
             "crush_rules_replicated": rules(1),
@@ -501,8 +502,8 @@ class PoolUi(Pool):
             "used_rules": used_rules,
             "used_profiles": used_profiles,
             'nodes': mgr.get('osd_map_tree')['nodes'],
-            'require_min_compat_client': osd_map_dump.get('require_min_compat_client', ''),
-            'require_osd_release': osd_map_dump.get('require_osd_release', ''),
+            'require_min_compat_client': osd_map.get('require_min_compat_client', ''),
+            'require_osd_release': osd_map.get('require_osd_release', ''),
         }
 
 
