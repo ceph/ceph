@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          ListObjectsV2 no longer accepts the non-S3 `versions` subresource
+          (`GET /bucket?list-type=2&versions`) and answers it with
+          `405 MethodNotAllowed`. Its paging never worked. Use ListObjectVersions
+          (`GET /bucket?versions`) to list object versions.
