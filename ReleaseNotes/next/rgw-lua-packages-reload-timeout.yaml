@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          New config option `rgw_lua_packages_reload_timeout` (default: 120
+          seconds). It sets how long `radosgw-admin script-package reload` waits
+          for all RGWs to install the Lua packages from the allowlist.
+          Previously the reload used the default `client_notify_timeout` of 10
+          seconds and could fail when installing the packages took longer.
