@@ -764,7 +764,8 @@ static bool zonegroup_lc_check(const DoutPrefixProvider *dpp, rgw::sal::Zone* zo
     }
     const auto& tier_type = zone->get_tier_type();
     ldpp_dout(dpp, 20) << "checking zone tier_type=" << tier_type << dendl;
-    return (tier_type == "rgw" || tier_type == "archive" || tier_type == "");
+    return (tier_type == "rgw" || tier_type == "archive" ||
+            tier_type == "backup" || tier_type == "");
   });
 }
 
@@ -1187,11 +1188,16 @@ static bool is_valid_op(const lc_op& op)
 
 static bool zone_check(const lc_op& op, rgw::sal::Zone* zone)
 {
+  constexpr uint32_t archive_flag = LCFilter::make_flag(LCFlagType::ArchiveZone);
+  constexpr uint32_t backup_flag = LCFilter::make_flag(LCFlagType::BackupZone);
 
-  if (zone->get_tier_type() == "archive") {
-    return (op.rule_flags & uint32_t(LCFlagType::ArchiveZone));
+  const auto& tier_type = zone->get_tier_type();
+  if (tier_type == "archive") {
+    return (op.rule_flags & archive_flag);
+  } else if (tier_type == "backup") {
+    return (op.rule_flags & backup_flag);
   } else {
-    return (! (op.rule_flags & uint32_t(LCFlagType::ArchiveZone)));
+    return (! (op.rule_flags & (archive_flag | backup_flag)));
   }
 }
 
@@ -3562,6 +3568,9 @@ void LCFilter::dump(Formatter *f) const
   f->dump_object("obj_tags", obj_tags);
   if (have_flag(LCFlagType::ArchiveZone)) {
     f->dump_string("archivezone", "");
+  }
+  if (have_flag(LCFlagType::BackupZone)) {
+    f->dump_string("backupzone", "");
   }
 }
 
