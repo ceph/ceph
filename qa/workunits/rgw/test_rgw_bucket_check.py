@@ -4,7 +4,7 @@ import logging as log
 import json
 import botocore
 import subprocess
-from common import exec_cmd, create_user, boto_connect, put_objects, create_unlinked_objects, create_orphaned_list_entries, create_orphaned_data_list_entries
+from common import exec_cmd, create_user, boto_connect, put_objects, create_unlinked_objects, create_orphaned_list_entries, create_orphaned_data_list_entries, index_key_name
 from botocore.config import Config
 
 """
@@ -48,7 +48,7 @@ def test_bucket_check_stats(connection, bucket):
 
     connection.BucketVersioning(BUCKET_NAME).enable()
 
-    ok_keys = ['a', 'b', 'c', 'd']
+    ok_keys = ['a', 'b', '_c', 'd']
     ok_objs = put_objects(bucket, ok_keys)
 
     # TESTCASE 'recalculated bucket check stats are correct'
@@ -64,7 +64,8 @@ def test_bucket_check_stats(connection, bucket):
 def test_bucket_check_unlinked(connection, bucket, ok_keys, ok_objs, null_version_keys, null_version_objs):
     """Test bucket check unlinked - finds instance entries without list entries."""
 
-    unlinked_keys = ['c', 'd', 'e', 'f']
+    # '_c' and '_e' start with '_', which the bucket index escapes
+    unlinked_keys = ['_c', 'd', '_e', 'f']
 
     # TESTCASE 'bucket check unlinked does not report normal entries'
     log.debug('TEST: bucket check unlinked does not report normal entries\n')
@@ -78,7 +79,7 @@ def test_bucket_check_unlinked(connection, bucket, ok_keys, ok_objs, null_versio
     log.debug('TEST: bucket check unlinked finds unlistable entries\n')
     out = exec_cmd(f'radosgw-admin bucket check unlinked --bucket {BUCKET_NAME} --min-age-hours 0 --dump-keys')
     json_out = json.loads(out)
-    assert len(json_out) == len(unlinked_keys)
+    assert sorted((o['name'], o['instance']) for o in json_out) == sorted(unlinked_objs)
 
     # TESTCASE 'unlinked entries are not listable'
     log.debug('TEST: unlinked entries are not listable\n')
@@ -138,7 +139,7 @@ def test_bucket_check_olh(connection, bucket, ok_keys, ok_objs, unlinked_keys):
         connection.ObjectVersion(bucket.name, o[0], o[1]).delete()
 
     for key in leftover_pending_xattr_keys:
-        out = exec_cmd(f'radosgw-admin bi list --bucket {BUCKET_NAME} --object {key}')
+        out = exec_cmd(f'radosgw-admin bi list --bucket {BUCKET_NAME} --object {index_key_name(key)}')
         idx_entries = json.loads(out.replace(b'\x80', b'0x80'))
         assert len(idx_entries) > 0, 'failed to create leftover OLH entries for key {key}'
         
@@ -146,7 +147,7 @@ def test_bucket_check_olh(connection, bucket, ok_keys, ok_objs, unlinked_keys):
     log.debug('TEST: bucket check olh finds leftover OLH entries\n')
     out = exec_cmd(f'radosgw-admin bucket check olh --bucket {BUCKET_NAME} --dump-keys')
     json_out = json.loads(out)
-    assert len(json_out) == len(leftover_pending_xattr_keys)
+    assert sorted(json_out) == sorted(leftover_pending_xattr_keys)
 
     # TESTCASE 'bucket check olh fixes leftover OLH entries'
     log.debug('TEST: bucket check olh fixes leftover OLH entries\n')
@@ -155,7 +156,7 @@ def test_bucket_check_olh(connection, bucket, ok_keys, ok_objs, unlinked_keys):
     assert len(json_out) == len(leftover_pending_xattr_keys)
     
     for key in leftover_pending_xattr_keys:
-        out = exec_cmd(f'radosgw-admin bi list --bucket {BUCKET_NAME} --object {key}')
+        out = exec_cmd(f'radosgw-admin bi list --bucket {BUCKET_NAME} --object {index_key_name(key)}')
         idx_entries = json.loads(out.replace(b'\x80', b'0x80'))
         assert len(idx_entries) == 0, 'index entries still exist for key={key} after olh fix'
 
@@ -183,8 +184,8 @@ def test_stats_with_unlinked(connection, bucket):
     """Test bucket check stats are correct in the presence of unlinked entries."""
 
     null_version_keys = ['a', 'z']
-    ok_keys = ['a', 'b', 'c', 'd']
-    unlinked_keys = ['c', 'd', 'e', 'f']
+    ok_keys = ['a', 'b', '_c', 'd']
+    unlinked_keys = ['_c', 'd', '_e', 'f']
 
     # TESTCASE 'bucket check stats are correct in the presence of unlinked entries'
     log.debug('TEST: bucket check stats are correct in the presence of unlinked entries\n')
