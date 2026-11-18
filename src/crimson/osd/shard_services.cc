@@ -205,9 +205,7 @@ ShardServices::resident_storage_full(const crimson::os::CollectionRef& ch) const
 seastar::future<bool>
 ShardServices::is_storage_full(crimson::os::CollectionRef ch) const
 {
-  return crimson::os::with_store<
-      &crimson::os::FuturizedStore::Shard::is_coll_storage_full>(
-    get_store(), std::move(ch));
+  return get_store().is_coll_storage_full(std::move(ch));
 }
 
 seastar::future<Ref<PG>> ShardServices::extract_pg(spg_t pgid) {
@@ -1110,11 +1108,9 @@ seastar::future<Ref<PG>> ShardServices::make_pg(
   auto get_collection = [pgid, do_create, this] {
     const coll_t cid{pgid};
     if (do_create) {
-      return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::create_new_collection>(
-        get_store(), cid);
+      return get_store().create_new_collection(cid);
     } else {
-      return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::open_collection>(
-        get_store(), cid);
+      return get_store().open_collection(cid);
     }
   };
   return seastar::when_all(
@@ -1315,8 +1311,7 @@ seastar::future<> ShardServices::dispatch_context_transaction(
   }
 
   DEBUG("do_transaction ...");
-  co_await crimson::os::with_store_do_transaction(
-    get_store(),
+  co_await get_store().do_transaction(
     col,
     ctx.transaction.claim_and_reset());
   co_return;

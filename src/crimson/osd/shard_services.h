@@ -71,7 +71,7 @@ class PerShardState {
 #define assert_core() ceph_assert(seastar::this_shard_id() == core);
 
   const int whoami;
-  crimson::os::BackendStore b_store;
+  crimson::os::FuturizedStore::Shard& b_store;
   crimson::common::CephContext cct;
 
   OSDState &osd_state;
@@ -608,7 +608,7 @@ public:
     --client_ops_in_flight;
   }
 
-  crimson::os::BackendStore get_store() const {
+  crimson::os::FuturizedStore::Shard& get_store() const {
     return local_state.b_store;
   }
 
