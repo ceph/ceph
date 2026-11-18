@@ -105,6 +105,9 @@ public:
   std::optional<std::string_view> get_omap_header_attr_name() const override {
     return FuturizedStore::get_omap_header_attr_name();
   }
+  uint64_t get_max_object_size() const override {
+    return FuturizedStore::get_max_object_size();
+  }
   stat_ertr::future<struct stat> stat(
     CollectionRef,
     const ghobject_t&,

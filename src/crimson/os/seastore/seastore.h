@@ -220,6 +220,12 @@ public:
       return OMAP_HEADER_XATTR_KEY;
     }
 
+    uint64_t get_max_object_size() const override final {
+      return std::min<uint64_t>(
+        crimson::common::local_conf()->osd_max_object_size,
+        crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
+    }
+
     bool is_storage_full() const override final {
       return transaction_manager ? transaction_manager->is_storage_full() : false;
     }

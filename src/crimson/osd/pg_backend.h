@@ -482,13 +482,7 @@ protected:
   CollectionRef coll;
   crimson::osd::ShardServices &shard_services;
   DoutPrefixProvider &dpp; ///< provides log prefix context
-  crimson::os::BackendStore store;
-
-  /// Size limits of the store for one xattr or one omap entry. They do
-  /// not change, so get_store_kv_limits() asks the store only once.
-  using store_kv_limits_t = crimson::os::FuturizedStore::Shard::kv_limits_t;
-  std::optional<store_kv_limits_t> store_kv_limits;
-  seastar::future<store_kv_limits_t> get_store_kv_limits();
+  crimson::os::FuturizedStore::Shard& store;
   virtual seastar::future<> request_committed(
     const osd_reqid_t& reqid,
     const eversion_t& at_version) = 0;
