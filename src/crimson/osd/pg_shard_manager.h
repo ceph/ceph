@@ -234,19 +234,17 @@ public:
   template <typename T>
   seastar::future<> run_with_pg_maybe_create(
     typename T::IRef op,
-    ShardServices &target_shard_services,
-    store_index_t store_index
+    ShardServices &target_shard_services
   ) {
     static_assert(T::can_create());
     auto &logger = crimson::get_logger(ceph_subsys_osd);
     auto &opref = *op;
     return opref.template with_blocking_event<
       PGMap::PGCreationBlockingEvent
-    >([&target_shard_services, &opref, store_index](auto &&trigger) {
+    >([&target_shard_services, &opref](auto &&trigger) {
       return target_shard_services.get_or_create_pg(
         std::move(trigger),
         opref.get_pgid(),
-        store_index,
         opref.get_create_info()
       );
     }).safe_then([&logger, &target_shard_services, &opref](Ref<PG> pgref) {
@@ -420,7 +418,7 @@ public:
       const bool is_primary = mapping.get_pg_mapping(pgid) == NULL_CORE &&
         get_shard_services().is_mapping_primary(pgid);
       return mapping.get_or_create_pg_mapping(
-        pgid, NULL_CORE, NULL_STORE_INDEX, is_primary);
+        pgid, NULL_CORE, is_primary);
     }).then_wrapped([this, &logger, op=std::move(op)](auto fut) mutable {
       if (unlikely(fut.failed())) {
         logger.error("{}: failed before with_pg", *op);
@@ -428,24 +426,23 @@ public:
         return seastar::make_exception_future<>(fut.get_exception());
       }
 
-      auto core_store = fut.get();
+      auto core = fut.get();
       logger.debug("{}: can_create={}, target-core={}",
-                   *op, T::can_create(), core_store.first);
+                   *op, T::can_create(), core);
       return this->template with_remote_shard_state_and_op<T>(
-        core_store.first, std::move(op),
-        [this, core_store](ShardServices &target_shard_services,
+        core, std::move(op),
+        [this](ShardServices &target_shard_services,
                typename T::IRef op) {
         auto &opref = *op;
         auto &logger = crimson::get_logger(ceph_subsys_osd);
         logger.debug("{}: entering create_or_wait_pg", opref);
         return opref.template enter_stage<>(
           opref.get_pershard_pipeline(target_shard_services).create_or_wait_pg
-        ).then([this, &target_shard_services, op=std::move(op), core_store]() mutable {
+        ).then([this, &target_shard_services, op=std::move(op)]() mutable {
           if constexpr (T::can_create()) {
             return this->template run_with_pg_maybe_create<T>(
-                std::move(op), target_shard_services, core_store.second);
+                std::move(op), target_shard_services);
           } else {
-            (void)core_store; // silence unused capture warning
             return this->template run_with_pg_maybe_wait<T>(
                 std::move(op), target_shard_services);
           }

@@ -31,18 +31,17 @@ public:
   /// Returns mapping if present, NULL_CORE otherwise
   core_id_t get_pg_mapping(spg_t pgid) {
     auto iter = pg_to_core.find(pgid);
-    ceph_assert_always(iter == pg_to_core.end() || iter->second.first != NULL_CORE);
-    return iter == pg_to_core.end() ? NULL_CORE : iter->second.first;
+    ceph_assert_always(iter == pg_to_core.end() || iter->second != NULL_CORE);
+    return iter == pg_to_core.end() ? NULL_CORE : iter->second;
   }
 
   /// Returns mapping for pgid, creates new one if it doesn't already exist.
   /// is_primary only matters for a new mapping: it is counted as a primary
   /// and, if core_expected is NULL_CORE, placed on the core with the fewest
   /// primary PGs.
-  seastar::future<std::pair<core_id_t, store_index_t>> get_or_create_pg_mapping(
+  seastar::future<core_id_t> get_or_create_pg_mapping(
     spg_t pgid,
     core_id_t core_expected = NULL_CORE,
-    store_index_t store_index = NULL_STORE_INDEX,
     bool is_primary = false);
 
   /// Remove pgid mapping
@@ -57,26 +56,11 @@ public:
   seastar::future<> dump_store_shards(Formatter *f) const;
 
   /// Map to cores in [min_core_mapping, core_mapping_limit)
-  PGShardMapping(core_id_t min_core_mapping, core_id_t core_mapping_limit, uint32_t store_shard_nums)
-    : store_shard_nums(store_shard_nums) {
+  PGShardMapping(core_id_t min_core_mapping, core_id_t core_mapping_limit) {
     ceph_assert_always(min_core_mapping < core_mapping_limit);
-    auto max_core_mapping = std::min(min_core_mapping + store_shard_nums, core_mapping_limit);
-    auto num_shard_services = (store_shard_nums + seastar::this_smp_shard_count() - 1 ) / seastar::this_smp_shard_count();
-    auto num_alien_cores = (seastar::this_smp_shard_count() + store_shard_nums -1 ) / store_shard_nums;
-
-    for (auto i = min_core_mapping; i != max_core_mapping; ++i) {
-      for (unsigned int j = 0; j < num_shard_services; ++j) {
-        if (i - min_core_mapping + j * seastar::this_smp_shard_count() < store_shard_nums) {
-          core_shard_to_num_pgs[i].emplace(j, 0);
-        }
-      }
+    for (auto i = min_core_mapping; i != core_mapping_limit; ++i) {
       core_to_num_pgs.emplace(i, 0);
       core_to_num_primaries.emplace(i, 0);
-      for (unsigned int j = 0; j < num_alien_cores; ++j) {
-        if (store_shard_nums * j + i < core_mapping_limit) {
-          core_alien_to_num_pgs[i].emplace(store_shard_nums * j + i, 0);
-        }
-      }
     }
   }
 
@@ -89,27 +73,16 @@ public:
 
 private:
 
-  uint32_t store_shard_nums;
   // only in shard 0
   //<core_id, num_pgs>
   std::map<core_id_t, unsigned> core_to_num_pgs;
-  // keyed like core_to_num_pgs, see primary_count_core()
   //<core_id, num_primary_pgs>
   std::map<core_id_t, unsigned> core_to_num_primaries;
   // pgs counted in core_to_num_primaries
   std::set<spg_t> primary_pgs;
-  /// The core a pg on core is counted under in core_to_num_primaries.
-  /// An alien core (store_shard_nums * j + i) is counted under core i.
-  core_id_t primary_count_core(core_id_t core) const {
-    return core % store_shard_nums;
-  }
-  //<core_id, <shard_index, num_pgs>>  // when smp < store_shard_nums, each core more than one store shard
-  std::map<core_id_t, std::map<unsigned, unsigned>> core_shard_to_num_pgs;
-  //<core_id, <alien_core_id, num_pgs>> // when smp > store_shard_nums, more than one core share store shard
-  std::map<core_id_t, std::map<core_id_t, unsigned>> core_alien_to_num_pgs;
   // per-shard, updated by shard 0
-  //<pg, <core_id, store_index>>
-  std::map<spg_t, std::pair<core_id_t, store_index_t>> pg_to_core;
+  //<pg, core_id>
+  std::map<spg_t, core_id_t> pg_to_core;
 
 };
 
