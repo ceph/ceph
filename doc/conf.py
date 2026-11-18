@@ -198,6 +198,16 @@ breathe_doxygen_config_options = {
 # graphviz options
 graphviz_output_format = 'svg'
 
+# linkcheck options
+# The release notes hold tens of thousands of PR and tracker links. Checking
+# them trips GitHub's rate limits and finds nothing to fix.
+linkcheck_exclude_documents = [r'releases/.*']
+# GitHub adds its heading and line anchors with JavaScript.
+linkcheck_anchors_ignore_for_url = [r'https?://github\.com/']
+# Sphinx's default user agent poses as Firefox. tracker.ceph.com, SourceForge,
+# and others answer that with 403, and wiki.samba.org with an endless 429.
+user_agent = f'Sphinx/{sphinx.__version__} (+https://docs.ceph.com)'
+
 def generate_state_diagram(input_paths, output_path):
     sys.path.append(os.path.join(top_level, 'doc', 'scripts'))
     from gen_state_diagram import do_filter, StateMachineRenderer
