@@ -485,7 +485,7 @@ protected:
   CollectionRef coll;
   crimson::osd::ShardServices &shard_services;
   DoutPrefixProvider &dpp; ///< provides log prefix context
-  crimson::os::BackendStore store;
+  crimson::os::FuturizedStore::Shard& store;
 
   /// Size limits of the store for one xattr or one omap entry. They do
   /// not change, so get_store_kv_limits() asks the store only once.

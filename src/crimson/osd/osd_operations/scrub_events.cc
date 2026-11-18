@@ -244,19 +244,15 @@ ScrubScan::ifut<> ScrubScan::scan_object(
   DEBUGDPP("obj: {}", pg, obj);
   auto &entry = ret.objects[obj.hobj];
   return interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::stat>(
-      pg.shard_services.get_store(),
+    pg.shard_services.get_store().stat(
       pg.get_collection_ref(),
-      obj,
-      0)
+      obj)
   ).safe_then_interruptible([FNAME, &pg, &obj, &entry](struct stat obj_stat) {
     DEBUGDPP("obj: {}, stat complete, size {}", pg, obj, obj_stat.st_size);
     entry.size = obj_stat.st_size;
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attrs>(
-      pg.shard_services.get_store(),
+    return pg.shard_services.get_store().get_attrs(
       pg.get_collection_ref(),
-      obj,
-      0);
+      obj);
   }).safe_then_interruptible([FNAME, &pg, &obj, &entry](auto &&attrs) {
     DEBUGDPP("obj: {}, got {} attrs", pg, obj, attrs.size());
     for (auto &i : attrs) {
@@ -306,13 +302,11 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
                 pg, *this, obj, progress);
       const auto stride = local_conf().get_val<Option::size_t>(
         "osd_deep_scrub_stride");
-      return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::read>(
-        pg.shard_services.get_store(),
+      return pg.shard_services.get_store().read(
         pg.get_collection_ref(),
         obj,
         *(progress.offset),
-        stride,
-        0
+        stride
       ).safe_then([this, FNAME, stride, &obj, &progress, &entry, &pg](auto bl) {
         size_t offset = *progress.offset;
         DEBUGDPP("op: {}, obj: {}, progress: {} got offset {}",
@@ -343,11 +337,9 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
    {
       DEBUGDPP("op: {}, obj: {}, progress: {} scanning omap header",
                 pg, *this, obj, progress);
-      return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_header>(
-        pg.shard_services.get_store(),
+      return pg.shard_services.get_store().omap_get_header(
         pg.get_collection_ref(),
-        obj,
-        0
+        obj
       ).safe_then([&progress](auto bl) {
         progress.omap_hash << bl;
       }).handle_error(
@@ -385,14 +377,11 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
     {
       DEBUGDPP("op: {}, obj: {}, progress: {} scanning omap keys",
                 pg, *this, obj, progress);
-      return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
-        pg.shard_services.get_store(),
+      return pg.shard_services.get_store().omap_iterate(
         pg.get_collection_ref(),
         obj,
         start_from,
-        callback,
-        0,
-	nullptr
+        callback
       ).safe_then([FNAME, this, &obj, &progress, &entry, &pg](auto result) {
         assert(result == ObjectStore::omap_iter_ret_t::NEXT);
         DEBUGDPP("op: {}, obj: {}, progress: {} omap done",
@@ -669,8 +658,7 @@ ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::run(PG &pg)
 
   if (*need_write) {
     co_await interruptor::make_interruptible(
-      crimson::os::with_store_do_transaction(
-        pg.shard_services.get_store(),
+      pg.shard_services.get_store().do_transaction(
         pg.get_collection_ref(),
         std::move(*txn)));
     DEBUGDPP("snap mapper repair complete for {}", pg, hoid);
