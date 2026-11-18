@@ -233,7 +233,7 @@ seastar::future<> OSD::open_meta_coll()
     coll_t::meta()
   ).then([this, FNAME](auto ch) {
     DEBUG("registering metadata collection");    
-    pg_shard_manager.init_meta_coll(ch, store.get_backend_store(META_STORE_INDEX));
+    pg_shard_manager.init_meta_coll(ch, store.get_sharded_store());
     return seastar::now();
   });
 }
@@ -312,11 +312,11 @@ seastar::future<OSDMeta> OSD::open_or_create_meta_coll(FuturizedStore &store)
       return store.get_sharded_store().create_new_collection(
 	coll_t::meta()
       ).then([&store](auto ch) {
-	return OSDMeta(ch, store.get_backend_store(META_STORE_INDEX));
+	return OSDMeta(ch, store.get_sharded_store());
       });
     } else {
       DEBUG("meta collection already exists");
-      return seastar::make_ready_future<OSDMeta>(ch, store.get_backend_store(META_STORE_INDEX));
+      return seastar::make_ready_future<OSDMeta>(ch, store.get_sharded_store());
     }
   });
 }
@@ -570,8 +570,8 @@ seastar::future<> OSD::start()
 
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   DEBUG("starting store");
-  uint32_t store_shards_num = co_await store.start();
-  co_await pg_to_shard_mappings.start(0, seastar::this_smp_shard_count(), store_shards_num);
+  co_await store.start();
+  co_await pg_to_shard_mappings.start(0, seastar::this_smp_shard_count());
   co_await osd_singleton_state.start_single(
         whoami, std::ref(*cluster_msgr), std::ref(*public_msgr),
         std::ref(*monc), std::ref(*mgrc));
@@ -579,7 +579,6 @@ seastar::future<> OSD::start()
   co_await shard_services.start(
         std::ref(osd_singleton_state),
         std::ref(pg_to_shard_mappings),
-        store_shards_num,
         whoami,
         osd_singleton_state.local().perf,
         osd_singleton_state.local().recoverystate_perf,
