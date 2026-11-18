@@ -27,22 +27,6 @@ class Transaction;
 }
 
 namespace crimson::os {
-class FuturizedStore;
-struct BackendStore {
-  FuturizedStore &f_store;  // indicate alienstore/seastore/cyanstore, not shard store
-  store_shard_t shard_id;       // indicate on which core it should run
-  store_index_t store_index;    // indicate which shard store on this core
-  BackendStore(FuturizedStore &f_store, store_shard_t shard_id, store_index_t store_index)
-    : f_store(f_store), shard_id(shard_id), store_index(store_index) {}
-};
-
-// True when the store shard can be used on this reactor. GLOBAL_STORE
-// (AlienStore) is not pinned to one core.
-inline bool is_store_local(const BackendStore& store) {
-  return store.shard_id == seastar::this_shard_id() ||
-         store.shard_id == GLOBAL_STORE;
-}
-
 class FuturizedStore {
 public:
   class Shard {
@@ -53,20 +37,26 @@ public:
     explicit Shard(const Shard& o) = delete;
     const Shard& operator=(const Shard& o) = delete;
 
-    bool is_shard_store_active(store_index_t store_index, uint32_t store_shard_nums) {
-      if(seastar::this_shard_id() + seastar::this_smp_shard_count() * store_index >= store_shard_nums) {
-        // store_index is out of range {} - inactivating this store shard
-        return false;
-      }
-      return true;
-    }
-
     // Returns true when the local store is full (failsafe limit); checked at
     // OSDOp boundary, where data-allocating ops are dropped with -EAGAIN so
     // the client resends. Default false.
     virtual bool is_storage_full() const { return false; }
 
     using CollectionRef = boost::intrusive_ptr<FuturizedCollection>;
+    /// Synchronous fullness check when the storage shard owning `ch` resides
+    /// on this reactor; returns std::nullopt when checking requires
+    /// cross-reactor dispatch (e.g. an alien reactor under RelayStore), in
+    /// which case the caller should fall back to is_coll_storage_full(ch).
+    virtual std::optional<bool> resident_coll_storage_full(const CollectionRef& ch) const {
+      return is_storage_full();
+    }
+    virtual seastar::future<bool> is_coll_storage_full(CollectionRef ch) const {
+      return seastar::make_ready_future<bool>(is_storage_full());
+    }
+
+    virtual seastar::future<std::vector<coll_t>> list_shard_collections() {
+      return seastar::make_ready_future<std::vector<coll_t>>();
+    }
     using base_errorator = crimson::errorator<crimson::ct_error::input_output_error>;
     using read_errorator = crimson::errorator<crimson::ct_error::enoent,
 					      crimson::ct_error::input_output_error>;
@@ -245,6 +235,11 @@ public:
     virtual kv_limits_t get_kv_limits() const {
       return kv_limits_t{.max_attr_name_len = get_max_attr_name_length()};
     }
+
+    /// See FuturizedStore::get_omap_header_attr_name().
+    virtual std::optional<std::string_view> get_omap_header_attr_name() const {
+      return std::nullopt;
+    }
   };
 
 public:
@@ -305,14 +300,14 @@ public:
   virtual seastar::future<> write_meta(const std::string& key,
 				       const std::string& value) = 0;
 
-  // called on the shard and get this FuturizedStore::shard;
-  virtual BackendStore get_backend_store(store_index_t store_index) = 0;
   virtual Shard& get_sharded_store(store_index_t store_index = 0) = 0;
+
+  virtual uint32_t get_storage_shard_count() const = 0;
 
   virtual seastar::future<std::tuple<int, std::string>> read_meta(
     const std::string& key) = 0;
 
-  using coll_core_t = std::pair<coll_t, std::pair<core_id_t, store_index_t>>;
+  using coll_core_t = std::pair<coll_t, core_id_t>;
   virtual seastar::future<std::vector<coll_core_t>> list_collections() = 0;
 
   virtual seastar::future<std::string> get_default_device_class() = 0;
@@ -332,73 +327,28 @@ protected:
   const core_id_t primary_core;
 };
 
+using BackendStore = FuturizedStore::Shard&;
+
 template<auto MemberFunc, typename... Args>
 auto with_store(BackendStore store, Args&&... args)
 {
-  using raw_return_type = decltype((std::declval<crimson::os::FuturizedStore::Shard>().*MemberFunc)(std::forward<Args>(args)...));
-
+  using raw_return_type = decltype((store.*MemberFunc)(std::forward<Args>(args)...));
   constexpr bool is_errorator = is_errorated_future_v<raw_return_type>;
   constexpr bool is_seastar_future = seastar::is_future<raw_return_type>::value && !is_errorator;
-  constexpr bool is_plain = !is_errorator && !is_seastar_future;
-  const auto original_core = seastar::this_shard_id();
-  if(crimson::common::get_conf<bool>("seastore_require_partition_count_match_reactor_count") &&
-     !is_store_local(store) &&
-     store.shard_id != GLOBAL_STORE) {
-    ceph_assert(store.shard_id == seastar::this_shard_id());
-  }
-  if (is_store_local(store)) {
-    if constexpr (is_plain) {
-      return seastar::make_ready_future<raw_return_type>(
-        (store.f_store.get_sharded_store(store.store_index).*MemberFunc)(std::forward<Args>(args)...));
-    } else {
-      return (store.f_store.get_sharded_store(store.store_index).*MemberFunc)(std::forward<Args>(args)...);
-    }
+  if constexpr (!is_errorator && !is_seastar_future) {
+    return seastar::make_ready_future<raw_return_type>(
+      (store.*MemberFunc)(std::forward<Args>(args)...));
   } else {
-    if constexpr (is_errorator) {
-      auto fut = seastar::smp::submit_to(
-        store.shard_id,
-        [store, args=std::make_tuple(std::forward<Args>(args)...)]() mutable {
-          return std::apply([store](auto&&... args) {
-            return (store.f_store.get_sharded_store(store.store_index).*MemberFunc)(
-              std::forward<decltype(args)>(args)...).to_base();
-          }, std::move(args));
-        }).then([original_core] (auto&& result) {
-          return seastar::smp::submit_to(original_core,
-            [result = std::forward<decltype(result)>(result)]() mutable {
-              return std::forward<decltype(result)>(result);
-          });
-        });
-      return raw_return_type(std::move(fut));
-    } else {
-      auto fut = seastar::smp::submit_to(
-        store.shard_id,
-        [store, args=std::make_tuple(std::forward<Args>(args)...)]() mutable {
-        return std::apply([store](auto&&... args) {
-          return (store.f_store.get_sharded_store(store.store_index).*MemberFunc)(
-            std::forward<decltype(args)>(args)...);
-        }, std::move(args));
-      });
-      if constexpr (std::is_same_v<raw_return_type, seastar::future<>>) {
-        return fut.then([original_core] {
-          return seastar::smp::submit_to(original_core, [] {
-            return seastar::make_ready_future<>();
-          });
-        });
-      } else {
-        return fut.then([original_core](auto&& result) {
-          return seastar::smp::submit_to(original_core,
-            [result = std::forward<decltype(result)>(result)]() mutable {
-              return std::forward<decltype(result)>(result);
-          });
-        });
-      }
-    }
+    return (store.*MemberFunc)(std::forward<Args>(args)...);
   }
 }
 
-seastar::future<> with_store_do_transaction(
+inline seastar::future<> with_store_do_transaction(
   BackendStore store,
   FuturizedStore::Shard::CollectionRef ch,
-  ceph::os::Transaction&& txn);
+  ceph::os::Transaction&& txn)
+{
+  return store.do_transaction(std::move(ch), std::move(txn));
+}
 
 }

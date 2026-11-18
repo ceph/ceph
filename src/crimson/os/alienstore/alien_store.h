@@ -102,6 +102,9 @@ public:
   seastar::future<store_statfs_t> stat() const override;
   seastar::future<store_statfs_t> pool_statfs(int64_t pool_id) const override;
   unsigned get_max_attr_name_length() const override;
+  std::optional<std::string_view> get_omap_header_attr_name() const override {
+    return FuturizedStore::get_omap_header_attr_name();
+  }
   stat_ertr::future<struct stat> stat(
     CollectionRef,
     const ghobject_t&,
@@ -118,12 +121,12 @@ public:
     uint64_t len,
     uint32_t op_flags) override;
 
-  BackendStore get_backend_store(store_index_t store_index) override {
-    return BackendStore(*this, GLOBAL_STORE, store_index);
-  }
-
   FuturizedStore::Shard& get_sharded_store(store_index_t store_index = 0) override {
     return *this;
+  }
+
+  uint32_t get_storage_shard_count() const override {
+    return seastar::this_smp_shard_count();
   }
 
 private:
