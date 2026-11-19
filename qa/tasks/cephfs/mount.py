@@ -1648,6 +1648,19 @@ class CephFSMountBase(object):
                 md5.update(contents.encode("utf-8"))
                 return md5.hexdigest()
 
+            def _compare_xattrs(file1, file2):
+                src_xattrs = os.listxattr(file1, follow_symlinks=False)
+                dst_xattrs = os.listxattr(file2, follow_symlinks=False)
+                for xattr in src_xattrs:
+                    if xattr.startswith("user."):
+                        if xattr not in dst_xattrs:
+                            return False
+                        src_value = os.getxattr(file1, xattr, follow_symlinks=False)
+                        dst_value = os.getxattr(file2, xattr, follow_symlinks=False)
+                        if src_value != dst_value:
+                            return False
+                return True
+
             compare_data = {compare_data}
             files = os.listdir('{src}')
             for file in files:
@@ -1676,6 +1689,8 @@ class CephFSMountBase(object):
                         dest_hash = _md5hash_file(dst_file)
                         if src_hash != dest_hash:
                             raise
+                if not _compare_xattrs(src_file, dst_file):
+                    raise
             """).format(src=src, dst=dst, compare_data=compare_data)
         proc = self._run_python(pyscript)
         proc.wait()
