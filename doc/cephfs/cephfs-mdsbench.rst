@@ -6,13 +6,16 @@ cephfs-mdsbench
 
 ``cephfs-mdsbench`` is a client-side MDS **metadata** stress and benchmark tool.
 It drives tunable lookup/stat, open/close, create/unlink, setattr, mkdir/rmdir,
-readdir, and small-write pressure against CephFS through ``libcephfs``.
+readdir, and small-write pressure against CephFS through ``libcephfs``, or against
+an already-mounted host path (kernel CephFS, ceph-fuse, NFS, or any POSIX FS)
+via ``--mount``.
 
 It is intended for:
 
 * Reproducing metadata-heavy load that stresses MDS journal, PurgeQueue, capability
   flush, and Objecter throttle paths (regression for journaler / balanced-budget
   stalls and Init ``CLIENT_CAPS`` storms).
+* Comparing ``libcephfs`` vs kernel / FUSE / NFS client behavior under the same mix.
 * Standalone MDS metadata performance measurement (ops/s and latency percentiles).
 
 Default mix and tree scale target typical **software-build style** metadata load
@@ -30,10 +33,11 @@ Key features
   or a custom ``--mix``.
 * Target aggregate rate limiting (``--ops-per-sec``).
 * Single-process multi-client threads, or multi-process launches with
-  ``--client-id`` and a CephFS ready-file start barrier.
+  ``--client-id`` and a ready-file start barrier under the workdir.
 * Init populate path (create / optional write-fill / close) for ``CLIENT_CAPS``
   storm reproduction (``--cap-storm``, ``--prep-only``).
-* Progress reporting and optional JSON summary.
+* Progress reporting and optional JSON summary (includes ``backend``).
+* Dual backends: ``libcephfs`` (default) or POSIX ``--mount``.
 
 Building
 ========
@@ -96,33 +100,42 @@ General / cluster
 
    Show help
 
+.. option:: --mount <path>
+
+   Use an already-mounted host directory (kernel CephFS, ceph-fuse, NFS, …)
+   instead of ``libcephfs``. ``--workdir`` is resolved under this path
+   (default ``/mdsbench`` → ``<mount>/mdsbench``). Ignores ``--conf`` /
+   ``--id`` / ``--keyring`` / ``--filesystem`` / ``--root-path`` / ``--uid`` /
+   ``--gid``.
+
 .. option:: -c, --conf <path>
 
-   Ceph config file
+   Ceph config file (``libcephfs`` mode)
 
 .. option:: -i, --id <id>
 
-   CephX client id (default: ``admin``)
+   CephX client id (default: ``admin``; ``libcephfs`` mode)
 
 .. option:: -k, --keyring <path>
 
-   Keyring path
+   Keyring path (``libcephfs`` mode)
 
 .. option:: --filesystem, --fs <name>
 
-   CephFS name (``client_mds_namespace``)
+   CephFS name (``client_mds_namespace``; ``libcephfs`` mode)
 
 .. option:: --root-path <path>
 
-   Mount root inside the filesystem (default: ``/``)
+   Mount root inside the filesystem (default: ``/``; ``libcephfs`` mode)
 
 .. option:: --uid <uid>, --gid <gid>
 
-   Mount credentials (default: ``-1`` = unset)
+   Mount credentials (default: ``-1`` = unset; ``libcephfs`` mode)
 
 .. option:: --workdir <path>
 
-   Work directory in CephFS (default: ``/mdsbench``)
+   Work directory (CephFS path in ``libcephfs`` mode, or under ``--mount``;
+   default: ``/mdsbench``)
 
 Workload / Run mix
 ------------------
@@ -257,8 +270,8 @@ Outputs
 Console reports elapsed time, aggregate ops/s, errors, and per-op count with
 mean / p50 / p99 latency (µs).
 
-``--json`` includes configuration (clients, mix, init fill settings, tree
-counts), summary rates, and per-op percentiles.
+``--json`` includes configuration (``backend``, optional ``mount``, clients, mix,
+init fill settings, tree counts), summary rates, and per-op percentiles.
 
 Examples
 ========
@@ -335,7 +348,29 @@ lane depth (or ``mds_server`` / session cap counters).
 
    Cap-flush storms seen on **kernel** CephFS clients may differ in rate from
    ``libcephfs``. Prefer many concurrent ``--client-id`` processes (sessions)
-   over a single process when aiming for storm scale.
+   over a single process when aiming for storm scale. To drive the kernel (or
+   FUSE/NFS) client path directly, use ``--mount`` (see below).
+
+Local mount (POSIX)
+-------------------
+
+Mount the filesystem yourself, then point ``cephfs-mdsbench`` at the host path.
+The tool does not mount or unmount; it uses ordinary POSIX syscalls under
+``--mount``::
+
+    # example: kernel CephFS already mounted at /mnt/ceph
+    cephfs-mdsbench --mount /mnt/ceph --workdir /mdsbench \
+      --clients 1 --client-id 0 --ops-per-sec 12000 --duration 60 \
+      --mode balanced --progress --json /tmp/mdsbench-posix.json
+
+With ``--mount /mnt/ceph`` and default ``--workdir /mdsbench``, trees land at
+``/mnt/ceph/mdsbench/CL{id}_MDSBENCH/...``. Multi-process ``--client-id`` and
+the ready-file barrier work the same way (markers under the resolved workdir).
+
+``libcephfs`` mode creates one MDS client session per process. Local-mount mode
+uses whatever sessions the mounted client already has (typically one kernel /
+FUSE / NFS client). Cap-id assert races under a small ``client_cache_size`` are
+``libcephfs``-specific; POSIX mode exercises the mounted client's cache instead.
 
 Staged Init then Run
 --------------------
@@ -368,9 +403,10 @@ Limitations
 ===========
 
 * Op selection and path naming are intentionally simplified.
-* libcephfs only (no kernel ``--mount`` path yet).
+* ``--mount`` requires a pre-mounted host path; the tool does not mount NFS /
+  FUSE / CephFS itself.
 * ``--ops-per-sec`` applies to the measured Run phase, not Init populate.
-* Multi-process barrier uses marker files under the CephFS workdir; clear
+* Multi-process barrier uses marker files under the workdir; clear
   ``.mdsbench_barrier`` if a crashed run leaves the directory inconsistent
   (each client also unlinks its own ``ready.{id}`` at start).
 
