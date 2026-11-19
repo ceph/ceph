@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bitset>
 #include <chrono>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -394,7 +396,47 @@ inline int op_to_perm(std::uint64_t op) {
 
 std::string_view action_bit_string(action_t action);
 
-using Environment = std::unordered_multimap<std::string, std::string>;
+// Condition key names are case-insensitive, as on AWS: aws:SourceIP is
+// aws:SourceIp. Only the name is: in a key such as
+// s3:ExistingObjectTag/<tag-key>, what follows the first '/' is a tag key,
+// which S3 treats as case-sensitive, so it is compared exactly.
+struct condition_key {
+  static std::size_t name_length(std::string_view key) {
+    return std::min(key.find('/'), key.size());
+  }
+  static char fold(char c) {
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+  }
+  struct hash {
+    std::size_t operator()(std::string_view key) const {
+      const auto n = name_length(key);
+      std::size_t h = 14695981039346656037ULL;
+      for (std::size_t i = 0; i < key.size(); ++i) {
+        h ^= static_cast<unsigned char>(i < n ? fold(key[i]) : key[i]);
+        h *= 1099511628211ULL;
+      }
+      return h;
+    }
+  };
+  struct equal {
+    bool operator()(std::string_view a, std::string_view b) const {
+      const auto n = name_length(a);
+      if (a.size() != b.size() || name_length(b) != n) {
+        return false;
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        if (fold(a[i]) != fold(b[i])) {
+          return false;
+        }
+      }
+      return a.substr(n) == b.substr(n);
+    }
+  };
+};
+
+using Environment = std::unordered_multimap<std::string, std::string,
+                                            condition_key::hash,
+                                            condition_key::equal>;
 
 using Address = std::bitset<128>;
 struct MaskedIP {
@@ -586,9 +628,8 @@ struct Condition {
     }
   };
 
-  using unordered_multimap_it_pair = std::pair<
-    std::unordered_multimap<std::string, std::string>::const_iterator,
-    std::unordered_multimap<std::string, std::string>::const_iterator>;
+  using unordered_multimap_it_pair = std::pair<Environment::const_iterator,
+                                               Environment::const_iterator>;
 
   template<typename F>
   static bool multimap_all(F&& f,

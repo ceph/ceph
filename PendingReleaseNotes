@@ -91,6 +91,15 @@
   ``aws:PrincipalAccount``, are never set by radosgw: a negated condition on
   one of them now holds on every request.
 
+* RGW: Policy condition key names, and variable names in condition values such
+  as ``${aws:username}``, are now matched without regard to case, as on AWS:
+  ``aws:SourceIP`` names the same key as ``aws:SourceIp``. A key spelled in
+  another case used to be treated as absent, so its condition never matched.
+  Statements whose condition keys differ in case from the documented names now
+  take effect, both Deny and Allow. The tag key after the ``/`` in keys such as
+  ``s3:ExistingObjectTag/<tag-key>`` or ``aws:PrincipalTag/<tag-key>`` is still
+  matched exactly.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.

@@ -803,7 +803,7 @@ static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, r
     }
     for (auto& tag: tagset.get_tags()) {
       if (has_existing_obj_tag) {
-        vector<std::unordered_multimap<string, string>::iterator> iters;
+        vector<rgw::IAM::Environment::iterator> iters;
         string key = "s3:ExistingObjectTag/" + tag.first;
         auto result = s->env.equal_range(key);
         for (auto& it = result.first; it != result.second; ++it)
@@ -817,7 +817,7 @@ static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, r
         }
       }//end if has_existing_obj_tag
       if (has_resource_tag) {
-        vector<std::unordered_multimap<string, string>::iterator> iters;
+        vector<rgw::IAM::Environment::iterator> iters;
         string key = "s3:ResourceTag/" + tag.first;
         auto result = s->env.equal_range(key);
         for (auto& it = result.first; it != result.second; ++it)

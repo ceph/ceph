@@ -29,7 +29,7 @@ using rgw::auth::Identity;
 void
 evaluate(CephContext* cct, const std::string* tenant,
          const std::string& fname, std::istream& in,
-         const std::unordered_multimap<std::string, std::string>& environment,
+         const rgw::IAM::Environment& environment,
          boost::optional<const rgw::auth::Identity&> ida, uint64_t action,
          boost::optional<const rgw::ARN&> resource)
 {
@@ -79,7 +79,7 @@ int main(int argc, const char* argv[])
 {
   std::string_view cmdname = argv[0];
   std::string tenant{}; // Explicitly defaulted to the empty tenant if none is provided.
-  std::unordered_multimap<std::string, std::string> environment;
+  rgw::IAM::Environment environment;
   boost::optional<rgw::auth::PrincipalIdentity> identity_;
   boost::optional<const rgw::auth::Identity&> identity;
   uint64_t action = 0;
