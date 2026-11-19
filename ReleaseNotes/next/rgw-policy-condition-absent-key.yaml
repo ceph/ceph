@@ -28,3 +28,12 @@ release-notes:
           are unchanged. Some keys that AWS always sets, such as
           `aws:PrincipalAccount`, are never set by radosgw: a negated condition on
           one of them now holds on every request.
+        - |
+          Policy condition key names, and variable names in condition values such
+          as `${aws:username}`, are now matched without regard to case, as on AWS:
+          `aws:SourceIP` names the same key as `aws:SourceIp`. A key spelled in
+          another case used to be treated as absent, so its condition never matched.
+          Statements whose condition keys differ in case from the documented names now
+          take effect, both Deny and Allow. The tag key after the `/` in keys such as
+          `s3:ExistingObjectTag/<tag-key>` or `aws:PrincipalTag/<tag-key>` is still
+          matched exactly.
