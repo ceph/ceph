@@ -1,6 +1,153 @@
-from typing import Collection, Dict, Iterator, Optional
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+)
+
+import json
+import re
+import sys
 
 from .proto import ConfigEntry, ConfigStore, EntryKey, FindParams, Simplified
+
+# The mon option mon_config_key_max_entry_size (64KiB by default) limits the
+# size of one config-key entry.
+MON_MAX_ENTRY_SIZE = 64 * 1024
+
+
+def chunk_key(ns: str, name: str, idx: int) -> EntryKey:
+    """Return the key of chunk number `idx` of the chunked entry `name`.
+
+    This naming is the contract for anything that reads chunked entries:
+    the chunks of an entry called `name` are called `name.<N>.json`, where N
+    is a decimal number without leading zeros, counted from 0. A reader finds
+    all of them with a prefix lookup on `name.` and must read them in
+    numerical (not alphabetical) order.
+    """
+    return (ns, f'{name}.{idx}.json')
+
+
+def _split_data_by_serialized_size(
+    items: Dict[str, Any],
+    wrap_fn: Callable[[Dict[str, Any]], Any],
+    max_bytes: int,
+) -> List[Dict[str, Any]]:
+    """Split items into as few chunks as possible that, wrapped by wrap_fn
+    and serialized with json.dumps, fit within max_bytes. Items are packed in
+    the order given. An item too big for max_bytes gets a chunk of its own.
+    """
+    base = len(json.dumps(wrap_fn({})))
+    chunks: List[Dict[str, Any]] = []
+    current: Dict[str, Any] = {}
+    size = base
+    for name in items:
+        item = len(json.dumps(name)) + 2 + len(json.dumps(items[name]))
+        sep = 2 if current else 0
+        if current and size + sep + item > max_bytes:
+            chunks.append(current)
+            current, size, sep = {}, base, 0
+        current[name] = items[name]
+        size += sep + item
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _write_chunks(
+    store: ConfigStore,
+    ns: str,
+    name: str,
+    items: Dict[str, Any],
+    wrap_fn: Callable[[Dict[str, Any]], Any],
+    max_bytes: Optional[int],
+) -> List[EntryKey]:
+    chunks = _split_data_by_serialized_size(
+        items, wrap_fn, max_bytes or sys.maxsize
+    )
+    written: List[EntryKey] = []
+    for idx, chunk in enumerate(chunks):
+        key = chunk_key(ns, name, idx)
+        store[key].set(wrap_fn(chunk))
+        written.append(key)
+    return written
+
+
+def _find_chunk_keys(
+    store: ConfigStore, ns: str, name: str
+) -> List[EntryKey]:
+    pattern = re.compile(re.escape(name) + r'\.(0|[1-9][0-9]*)\.json')
+    found: Dict[int, EntryKey] = {}
+    for key_name in find_keys(store, ns, f'{name}.'):
+        match = pattern.fullmatch(key_name)
+        if match:
+            found[int(match.group(1))] = (ns, key_name)
+    return [found[num] for num in sorted(found)]
+
+
+class ChunkedStoreMixin:
+    """Mixin for a store that can not hold an entry of any size. It lets the
+    caller save a mapping of items without knowing about the limit: the items
+    are spread over numbered entries (see chunk_key) that each fit
+    `max_entry_size`. None means there is no limit.
+
+    Stores implementing this fulfil the ChunkingConfigStore protocol.
+    """
+
+    max_entry_size: Optional[int] = MON_MAX_ENTRY_SIZE
+
+    def set_chunked(
+        self,
+        ns: str,
+        name: str,
+        items: Dict[str, Any],
+        wrap_fn: Callable[[Dict[str, Any]], Any],
+    ) -> List[EntryKey]:
+        """Save the items packed, in the order given, into as few chunk
+        entries as fit the limit. Each entry holds wrap_fn(subset of items),
+        sized as serialized by json.dumps. Return the keys written. Entries
+        of earlier chunks that are not needed any more are not touched.
+        """
+        return _write_chunks(
+            self,  # type: ignore[arg-type]
+            ns,
+            name,
+            items,
+            wrap_fn,
+            self.max_entry_size,
+        )
+
+    def chunk_keys(self, ns: str, name: str) -> List[EntryKey]:
+        """Return the keys of all existing chunks of `name`, in order."""
+        return _find_chunk_keys(self, ns, name)  # type: ignore[arg-type]
+
+
+def set_chunked(
+    store: ConfigStore,
+    ns: str,
+    name: str,
+    items: Dict[str, Any],
+    wrap_fn: Callable[[Dict[str, Any]], Any],
+) -> List[EntryKey]:
+    """Save the items with the chunking of the store. A store that does not
+    implement the ChunkingConfigStore protocol has no size limit, so all the
+    items go in the first chunk.
+    """
+    _set_chunked = getattr(store, 'set_chunked', None)
+    if _set_chunked:
+        return _set_chunked(ns, name, items, wrap_fn)  # type: ignore
+    return _write_chunks(store, ns, name, items, wrap_fn, None)
+
+
+def chunk_keys(store: ConfigStore, ns: str, name: str) -> List[EntryKey]:
+    """Return the keys of all existing chunks of `name`, in order."""
+    _chunk_keys = getattr(store, 'chunk_keys', None)
+    if _chunk_keys:
+        return _chunk_keys(ns, name)  # type: ignore
+    return _find_chunk_keys(store, ns, name)
 
 
 class MemConfigEntry:
@@ -42,7 +189,7 @@ class MemConfigEntry:
         return (self._ns, self._name)
 
 
-class MemConfigStore:
+class MemConfigStore(ChunkedStoreMixin):
     """A simple in-memory config store. Meant only for testing."""
 
     def __init__(self) -> None:
@@ -185,3 +332,20 @@ def _find_in_store(
         if all(obj[pkey] == pval for pkey, pval in params.items()):
             found.append(ObjectCachingEntry(entry, obj=obj))
     return found
+
+
+def find_keys(store: ConfigStore, ns: str, prefix: str) -> List[str]:
+    """Return the sorted names of the entries in the namespace `ns` whose
+    names start with `prefix`. Only names are matched, no entry is read or
+    deserialized.
+    If the store implements the PrefixFindingConfigStore protocol the store
+    performs the search itself, otherwise all the names in the namespace are
+    listed and filtered here.
+    """
+    _find_keys = getattr(store, 'find_keys', None)
+    if _find_keys:
+        try:
+            return sorted(_find_keys(ns, prefix))
+        except NotImplementedError:
+            pass
+    return sorted(k for k in store.contents(ns) if k.startswith(prefix))

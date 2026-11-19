@@ -3,6 +3,7 @@
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Collection,
     ContextManager,
     Dict,
@@ -142,6 +143,43 @@ class FindingConfigStore(ConfigStore, Protocol):
         Params is a dict that will be compared to the same keys/attributes of
         the objects being searched. Only exact matches will be returned.
         """
+        ...  # pragma: no cover
+
+
+class PrefixFindingConfigStore(ConfigStore, Protocol):
+    """A protocol for a config store that can list the keys of a namespace
+    that start with a prefix without listing everything else.
+    """
+
+    def find_keys(self, ns: str, prefix: str) -> Collection[str]:
+        """Return the names of entries in the namespace starting with prefix."""
+        ...  # pragma: no cover
+
+
+class ChunkingConfigStore(ConfigStore, Protocol):
+    """A protocol for a config store that limits the size of an entry and
+    can spread a mapping of items over numbered entries to fit the limit.
+    The chunks of the entry `name` are called `name.<N>.json`: N is a decimal
+    number without leading zeros counted from 0, and the chunks must be read in
+    numerical order. A consumer outside the mgr, that is given a URI per
+    entry, finds the chunks with a prefix lookup on `name.`.
+    """
+
+    def set_chunked(
+        self,
+        ns: str,
+        name: str,
+        items: Dict[str, Any],
+        wrap_fn: Callable[[Dict[str, Any]], Any],
+    ) -> List[EntryKey]:
+        """Save items, in the order given, packed into as few chunks as fit
+        the entry size limit. Each chunk holds wrap_fn(its items). Return the
+        keys written.
+        """
+        ...  # pragma: no cover
+
+    def chunk_keys(self, ns: str, name: str) -> List[EntryKey]:
+        """Return the keys of all existing chunks of `name`, in order."""
         ...  # pragma: no cover
 
 
