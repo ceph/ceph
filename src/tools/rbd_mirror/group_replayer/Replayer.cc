@@ -2053,6 +2053,14 @@ void Replayer<I>::prune_image_snapshot(
     const cls::rbd::ImageSnapshotSpec& spec,
     const std::string& local_group_snap_id,
     std::unique_lock<ceph::mutex>* locker) {
+  const auto paused_image_id = g_ceph_context->_conf.get_val<std::string>(
+    "rbd_mirror_test_pause_group_snapshot_prune_image_id");
+  if (!paused_image_id.empty() && paused_image_id == spec.image_id) {
+    dout(10) << "test option retaining snapshot " << spec.snap_id
+             << " for image " << spec.image_id << dendl;
+    return;
+  }
+
   auto ir = std::find_if(
       m_replayers_by_image_id.begin(),
       m_replayers_by_image_id.end(),
