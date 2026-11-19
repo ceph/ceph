@@ -1864,3 +1864,59 @@ TEST_F(ConditionTest, KeystoneUserIdStringEquals)
   EXPECT_TRUE(cond.eval({{key, "user-123"}}, nullptr));
   EXPECT_FALSE(cond.eval({{key, "user-456"}}, nullptr));
 }
+
+TEST_F(ConditionTest, SecureTransportEnvironment)
+{
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  std::unique_ptr<rgw::sal::User> user = std::make_unique<DumbUser>(rgw_user());
+  req_state rgw_req_state(cct.get(), penv, &rgw_env, 0);
+  rgw_req_state.set_user(user);
+  const std::string key = "aws:SecureTransport";
+
+  rgw_build_iam_environment(&rgw_req_state);
+  ASSERT_EQ(rgw_req_state.env.count(key), 1u);
+  EXPECT_EQ(rgw_req_state.env.find(key)->second, "false");
+
+  rgw_env.set("SERVER_PORT_SECURE", "443");
+  rgw_req_state.env.clear();
+  rgw_build_iam_environment(&rgw_req_state);
+  ASSERT_EQ(rgw_req_state.env.count(key), 1u);
+  EXPECT_EQ(rgw_req_state.env.find(key)->second, "true");
+}
+
+TEST_F(ConditionTest, RequireSecureTransport)
+{
+  // The usual "require TLS" bucket policy
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::bucket", "arn:aws:s3:::bucket/*"],
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  std::unique_ptr<rgw::sal::User> user = std::make_unique<DumbUser>(rgw_user());
+  req_state rgw_req_state(cct.get(), penv, &rgw_env, 0);
+  rgw_req_state.set_user(user);
+
+  rgw_build_iam_environment(&rgw_req_state);
+  EXPECT_EQ(p.eval(rgw_req_state.env, ident, s3GetObject, arn, principal),
+            Effect::Deny);
+
+  rgw_env.set("SERVER_PORT_SECURE", "443");
+  rgw_req_state.env.clear();
+  rgw_build_iam_environment(&rgw_req_state);
+  EXPECT_EQ(p.eval(rgw_req_state.env, ident, s3GetObject, arn, principal),
+            Effect::Pass);
+}
