@@ -65,6 +65,16 @@
   of bucket policy against user or role principals is unchanged and still does
   not require identity policy.
 
+* RGW: The ``aws:SecureTransport`` policy condition key is now ``false`` on a
+  request that did not arrive over TLS, as on AWS. It used to be absent, so a
+  statement such as ``"Deny" ... "Bool": {"aws:SecureTransport": "false"}``,
+  the usual way to require TLS, never applied and plain-HTTP requests were
+  allowed. Such statements now deny plain-HTTP requests. A gateway behind a
+  proxy that terminates TLS treats every request as plain HTTP unless
+  ``rgw_trust_forwarded_https`` is enabled and the proxy sends
+  ``X-Forwarded-Proto`` or ``Forwarded``; enable it before upgrading, or these
+  statements deny every request.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.

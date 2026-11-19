@@ -1004,9 +1004,8 @@ void rgw_build_iam_environment(req_state* s)
     s->env.emplace("aws:Referer", i->second);
   }
 
-  if (rgw_transport_is_secure(s->cct, *s->info.env)) {
-    s->env.emplace("aws:SecureTransport", "true");
-  }
+  s->env.emplace("aws:SecureTransport",
+                 rgw_transport_is_secure(s->cct, *s->info.env) ? "true" : "false");
 
   const auto remote_addr_param = s->cct->_conf->rgw_remote_addr_param;
   if (remote_addr_param.length()) {
