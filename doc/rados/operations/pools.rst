@@ -475,6 +475,10 @@ with no options succeeds without changing anything; one with options succeeds
 without changing anything if it asks for the layout that the pool is being
 migrated to, and fails otherwise.
 
+Pool migration is experimental: ``poolmigration`` must be listed in the
+``enable_experimental_unrecoverable_data_corrupting_features`` option before
+a pool can be migrated.
+
 .. _pool_migration_clients:
 
 Every client must be able to follow a pool migration. Clients of earlier
@@ -503,6 +507,11 @@ Once the cluster requires clients of that release, the Monitors and OSDs refuse
 clients and MDSes that can't follow a migration, after a migration too: a client that
 still holds a migrated pool's old id cannot follow the redirect to it. The
 requirement cannot be lowered below that release again.
+
+The renamed source pool is kept after the migration finishes, with its
+placement group count fixed, so that clients that still refer to it by its
+original pool ID are directed to the new pool. It is removed when the new
+pool is deleted.
 
 
 .. _associate-pool-to-application:
