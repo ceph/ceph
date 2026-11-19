@@ -1263,35 +1263,35 @@ echo ""
 echo "=== bucket check: flags out of position, and repeated flags (cluster) ==="
 # ============================================================
 
-check_cluster "check: --bucket before bucket" 0 -- --bucket nonexistent_test bucket check
-check_cluster "check: --fix before bucket" 0 -- --fix bucket check
-check_cluster "check: --bucket between bucket and check" 0 -- bucket --bucket nonexistent_test check
-check_cluster "check: --fix between bucket and check" 0 -- bucket --fix check
-check_cluster "check: duplicate --bucket" 0 -- bucket check --bucket nonexistent1_test --bucket nonexistent2_test
+check_cluster "check: --bucket before bucket" 2 -- --bucket nonexistent_test bucket check
+check_cluster "check: --fix before bucket" 22 -- --fix bucket check
+check_cluster "check: --bucket between bucket and check" 2 -- bucket --bucket nonexistent_test check
+check_cluster "check: --fix between bucket and check" 22 -- bucket --fix check
+check_cluster "check: duplicate --bucket" 2 -- bucket check --bucket nonexistent1_test --bucket nonexistent2_test
 check_cluster "check: duplicate --tenant" 22 -- bucket check --tenant foo --tenant bar
-check_cluster "check: duplicate --bucket, one before the command" 0 -- --bucket nonexistent1_test bucket check --bucket nonexistent2_test
+check_cluster "check: duplicate --bucket, one before the command" 2 -- --bucket nonexistent1_test bucket check --bucket nonexistent2_test
 
 # check-specific flags out of position
-check_cluster "check: --remove-bad before bucket" 0 -- --remove-bad bucket check
-check_cluster "check: --remove-bad between bucket and check" 0 -- bucket --remove-bad check
+check_cluster "check: --remove-bad before bucket" 22 -- --remove-bad bucket check
+check_cluster "check: --remove-bad between bucket and check" 22 -- bucket --remove-bad check
 check_cluster "check: --check-head-obj-locator before bucket" 22 -- --check-head-obj-locator bucket check
 check_cluster "check: --tenant before bucket" 22 -- --tenant foo bucket check
-check_cluster "check: duplicate --fix" 0 -- bucket check --fix --fix
+check_cluster "check: duplicate --fix" 22 -- bucket check --fix --fix
 # a flag given twice with explicit values is accepted
-check_cluster "check: duplicate --fix=value (accepted)" 0 -- bucket check --fix=true --fix=false
+check_cluster "check: duplicate --fix=value (accepted)" 22 -- bucket check --fix=true --fix=false
 
 # --fix is a binary flag: bare, =true, =false and the space form all work.
-# With no --bucket the check is a silent no-op, so these test parsing only:
+# With no --bucket the check fails with EINVAL, so these test parsing only:
 # whether the value was consumed or left behind as a stray word.
-# A real stray like "zzz" gives exit 1, so exit 0 here means --fix took the token.
-check_cluster "check: --fix (bare)" 0 -- bucket check --fix
-check_cluster "check: --fix=true" 0 -- bucket check --fix=true
-check_cluster "check: --fix true (space, bool consumed)" 0 -- bucket check --fix true
-check_cluster "check: --fix=false" 0 -- bucket check --fix=false
-check_cluster "check: --fix false (space, bool consumed)" 0 -- bucket check --fix false
+# A real stray like "zzz" gives exit 1, so exit 22 here means --fix took the token.
+check_cluster "check: --fix (bare)" 22 -- bucket check --fix
+check_cluster "check: --fix=true" 22 -- bucket check --fix=true
+check_cluster "check: --fix true (space, bool consumed)" 22 -- bucket check --fix true
+check_cluster "check: --fix=false" 22 -- bucket check --fix=false
+check_cluster "check: --fix false (space, bool consumed)" 22 -- bucket check --fix false
 # a non-bool value leaves an error value in the flag. Any non-zero value counts
-# as set, so the command exits 0, with no message.
-check_cluster "check: --fix=banana (accepted)" 0 -- bucket check --fix=banana
+# as set, and the command goes on to fail on the missing --bucket (exit 22).
+check_cluster "check: --fix=banana (accepted)" 22 -- bucket check --fix=banana
 # gc list ignores --fix, so an invalid value does not affect the exit code
 check_cluster "gc list --fix=banana (parse-safe)" 0 -- gc list --fix=banana
 
@@ -1299,8 +1299,8 @@ check_cluster "gc list --fix=banana (parse-safe)" 0 -- gc list --fix=banana
 # treated as set. bare, =true and =banana all give the same result.
 check_cluster "list: --allow-unordered=banana" 0 -- bucket list --allow-unordered=banana
 check_cluster "stats: --show-restore-stats=banana" 0 -- bucket stats --show-restore-stats=banana
-check_cluster "check: --remove-bad=banana" 0 -- bucket check --remove-bad=banana
-check_cluster "check: --check-objects=banana" 0 -- bucket check --check-objects=banana
+check_cluster "check: --remove-bad=banana" 22 -- bucket check --remove-bad=banana
+check_cluster "check: --check-objects=banana" 22 -- bucket check --check-objects=banana
 # set -> locator path needs a bucket name -> exit 22 (same as bare/=true)
 check_cluster "check: --check-head-obj-locator=banana" 22 -- bucket check --check-head-obj-locator=banana
 check_cluster "rm: --purge-objects=banana" 0 -- bucket rm --purge-objects=banana
@@ -1310,13 +1310,14 @@ check_cluster "rm: --inconsistent-index=banana" 1 -- bucket rm --inconsistent-in
 check_cluster "rm: --yes-i-really-mean-it=banana" 0 -- bucket rm --yes-i-really-mean-it=banana
 
 # check: several flags out of position at once
-check_cluster "check: --fix + --remove-bad before" 0 -- --fix --remove-bad bucket check
+check_cluster "check: --fix + --remove-bad before" 22 -- --fix --remove-bad bucket check
 check_cluster "check: --fix + --remove-bad + --tenant before" 22 -- --fix --remove-bad --tenant foo bucket check
 
-# check flags before the subcommand: accepted, the command runs normally
-check_cluster "check: --check-objects before bucket" 0 -- --check-objects bucket check
-check_cluster "check: --max-concurrent-ios before bucket" 0 -- --max-concurrent-ios 5 bucket check
-check_cluster "check: duplicate --max-concurrent-ios" 0 -- bucket check --max-concurrent-ios 5 --max-concurrent-ios 10
+# check flags before the subcommand: accepted, then the command fails on the
+# missing --bucket (exit 22)
+check_cluster "check: --check-objects before bucket" 22 -- --check-objects bucket check
+check_cluster "check: --max-concurrent-ios before bucket" 22 -- --max-concurrent-ios 5 bucket check
+check_cluster "check: duplicate --max-concurrent-ios" 22 -- bucket check --max-concurrent-ios 5 --max-concurrent-ios 10
 
 # ============================================================
 echo ""
@@ -1383,7 +1384,7 @@ check_cluster "link: -b and -i correct position (nonexistent)" 2 -- bucket link 
 check_cluster "unlink: -b and -i correct position (nonexistent)" 2 -- bucket unlink -b nonexistent_test -i nonexistent_user_test
 check_cluster "rm: -b correct position (nonexistent)" 0 -- bucket rm -b nonexistent_test
 check_cluster "stats: -b correct position (nonexistent)" 2 -- bucket stats -b nonexistent_test
-check_cluster "check: -b correct position" 0 -- bucket check -b nonexistent_test
+check_cluster "check: -b correct position" 2 -- bucket check -b nonexistent_test
 
 # ============================================================
 echo ""
@@ -1406,8 +1407,8 @@ check_cluster "functional: bucket stats --show-restore-stats" 0 -- bucket stats 
 check "functional: buckets stats --format json (alias)" 1 buckets stats --format json
 
 # bucket check: new flags
-check_cluster "functional: bucket check --check-objects" 0 -- bucket check --check-objects
-check_cluster "functional: bucket check --max-concurrent-ios" 0 -- bucket check --max-concurrent-ios 4
+check_cluster "functional: bucket check --check-objects" 22 -- bucket check --check-objects
+check_cluster "functional: bucket check --max-concurrent-ios" 22 -- bucket check --max-concurrent-ios 4
 
 # bucket check olh/unlinked: no --bucket (global scan) and new flags
 check_cluster "functional: bucket check olh (no --bucket)" 0 -- bucket check olh
@@ -1580,7 +1581,7 @@ echo "=== which token a flag takes as its value ==="
 
 # a command word is never taken as a binary flag's value
 check_cluster "list: --fix before the command" 0 -- bucket --fix list
-check_cluster "check: --fix before the command" 0 -- bucket --fix check --bucket demo
+check_cluster "check: --fix before the command" 2 -- bucket --fix check --bucket demo
 check_cluster "list: --fix before any command word" 0 -- --fix bucket list
 check_cluster "list: --fix before the command, bool value" 0 -- bucket --fix true list
 check_cluster "list: --allow-unordered before the command" 0 -- bucket --allow-unordered list
@@ -1753,8 +1754,8 @@ check_cluster "integration: bucket stats nonexistent" 2 -- bucket stats --bucket
 # (it is taken as a bucket named "-ibanana", which does not exist)
 check_cluster "integration: glued token in value position is a value" 2 -- bucket stats --bucket -ibanana
 
-# bucket check with no args runs index check — always succeeds (even with 0 buckets)
-check_cluster "integration: bucket check (all)" 0 -- bucket check
+# bucket check with no args has no bucket to check and fails with EINVAL
+check_cluster "integration: bucket check (all)" 22 -- bucket check
 
 # 'buckets' is only accepted for list; stats and check are unrecognized
 check "integration: buckets stats (alias)" 1 buckets stats
@@ -2035,6 +2036,61 @@ if [ "$_have_bucket" = "1" ]; then
 fi
 
 check_bucket "lifecycle: bucket rm --purge-objects (empty bucket)" 0 -- bucket rm --purge-objects --bucket "$_test_bucket"
+
+# bucket check --check-objects used to retry a failed index listing forever,
+# since a failed list() leaves the marker where it was. Make one index shard
+# unreadable by overwriting its omap header, and check that the command now
+# stops with the listing error (EIO) instead of hanging; the timeout turns a
+# regression into exit 124 rather than a stuck test run.
+RADOS="${RADOS:-$(dirname "$RGW_ADMIN")/rados}"
+_badidx_bucket="${_test_bucket}-badidx"
+_badidx_pool=""
+_badidx_shard=""
+_badidx_header=$(mktemp)
+if [ "$_have_bucket" = "1" ] && [ -x "$RADOS" ]; then
+  AWS_ACCESS_KEY_ID="$_access_key" \
+  AWS_SECRET_ACCESS_KEY="$_secret_key" \
+  aws --endpoint-url "$_rgw_endpoint" \
+    s3 mb "s3://$_badidx_bucket" >/dev/null 2>&1
+  for _o in a b c; do
+    echo "$_o" | AWS_ACCESS_KEY_ID="$_access_key" \
+    AWS_SECRET_ACCESS_KEY="$_secret_key" \
+    aws --endpoint-url "$_rgw_endpoint" \
+      s3 cp - "s3://$_badidx_bucket/$_o" >/dev/null 2>&1
+  done
+  _badidx_marker=$("$RGW_ADMIN" bucket stats --bucket "$_badidx_bucket" 2>/dev/null | \
+    python3 -c "import sys,json; print(json.load(sys.stdin)['marker'])" 2>/dev/null)
+  _badidx_pool=$("$RGW_ADMIN" zone get 2>/dev/null | \
+    python3 -c "import sys,json; print(json.load(sys.stdin)['placement_pools'][0]['val']['index_pool'])" 2>/dev/null)
+  # pick a shard that holds no entry, so only its header is broken
+  if [ -n "$_badidx_marker" ] && [ -n "$_badidx_pool" ]; then
+    for _s in $("$RADOS" -p "$_badidx_pool" ls 2>/dev/null | grep -F ".dir.$_badidx_marker."); do
+      if [ -z "$("$RADOS" -p "$_badidx_pool" listomapkeys "$_s" 2>/dev/null)" ]; then
+        _badidx_shard="$_s"
+        break
+      fi
+    done
+  fi
+  if [ -n "$_badidx_shard" ]; then
+    "$RADOS" -p "$_badidx_pool" getomapheader "$_badidx_shard" "$_badidx_header" >/dev/null 2>&1
+    "$RADOS" -p "$_badidx_pool" setomapheader "$_badidx_shard" garbage >/dev/null 2>&1
+  fi
+fi
+
+if [ -n "$_badidx_shard" ]; then
+  _rgw_admin_unbounded="$RGW_ADMIN"
+  _rgw_admin_bounded() { timeout 60 "$_rgw_admin_unbounded" "$@"; }
+  RGW_ADMIN=_rgw_admin_bounded
+  check_bucket "lifecycle: bucket check --check-objects --fix (unreadable index shard)" 5 -- bucket check --check-objects --fix --bucket "$_badidx_bucket"
+  RGW_ADMIN="$_rgw_admin_unbounded"
+  "$RADOS" -p "$_badidx_pool" setomapheader "$_badidx_shard" --input-file "$_badidx_header" >/dev/null 2>&1
+  check_bucket "lifecycle: bucket check --check-objects --fix (index shard restored)" 0 -- bucket check --check-objects --fix --bucket "$_badidx_bucket"
+  "$RGW_ADMIN" bucket rm --purge-objects --bucket "$_badidx_bucket" >/dev/null 2>&1
+else
+  echo "SKIP [lifecycle: bucket check --check-objects --fix (unreadable index shard)]: could not set up a bucket with an empty index shard"
+  SKIP=$((SKIP+1))
+fi
+rm -f "$_badidx_header"
 
 # Cleanup: remove the test user
 if cluster_running; then
