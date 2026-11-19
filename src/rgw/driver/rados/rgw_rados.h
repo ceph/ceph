@@ -1173,6 +1173,12 @@ public:
 		       int part_num, int* parts_count,
 		       uint64_t* part_offset_out, bool prefetch,
 		       RGWObjState** pstate, RGWObjManifest** pmanifest);
+  // the same, for the part that starts at iter
+  static int get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y,
+		       RGWRados* store, RGWBucketInfo& bucket_info,
+		       RGWObjectCtx* rctx, RGWObjManifest* manifest,
+		       RGWObjManifest::obj_iterator iter, bool prefetch,
+		       RGWObjState** pstate, RGWObjManifest** pmanifest);
 
   int on_last_entry_in_listing(const DoutPrefixProvider *dpp,
                                RGWBucketInfo& bucket_info,
