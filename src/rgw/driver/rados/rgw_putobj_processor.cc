@@ -405,6 +405,7 @@ int AtomicObjectProcessor::complete(
 				const req_context& rctx,
 				uint32_t flags)
 {
+  head_written = false;
   int r = writer.drain();
   if (r < 0) {
     return r;
@@ -458,6 +459,7 @@ int AtomicObjectProcessor::complete(
 
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
+  head_written = obj_op.meta.head_written;
   if (r < 0) {
     if (r == -ETIMEDOUT || obj_op.meta.head_written) {
       // The head object write succeeded or may eventually succeed, clear the set of objects for

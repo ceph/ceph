@@ -180,6 +180,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   const bool apply_default_retention;
   // manifest of data written by other processors, see set_manifest()
   std::optional<RGWObjManifest> written_manifest;
+  bool head_written = false; // set by complete()
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -204,6 +205,8 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   // complete() writes a head with this manifest, for data that was written by
   // other processors, instead of processing any data itself
   void set_manifest(RGWObjManifest m) { written_manifest = std::move(m); }
+  // whether complete() wrote the head, even if it then returned an error
+  bool is_head_written() const { return head_written; }
   // write the head object atomically in a bucket index transaction
   int complete(size_t accounted_size, const std::string& etag,
                ceph::real_time *mtime, ceph::real_time set_mtime,
