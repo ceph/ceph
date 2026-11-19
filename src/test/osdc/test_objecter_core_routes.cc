@@ -32,6 +32,7 @@
 #include "global/global_context.h"
 #include "include/rados.h"
 #include "messages/MOSDOp.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDOpReply.h"
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
@@ -218,6 +219,19 @@ protected:
     poll();
   }
 
+  /// the OSD backs off the (whole) PG, on con (or lifts it, by 'op')
+  void backoff(const ceph::ref_t<RecordingConnection>& con,
+               uint8_t op = CEPH_OSD_BACKOFF_OP_BLOCK)
+  {
+    const epoch_t epoch =
+      objecter->with_osdmap([](const OSDMap& m) { return m.get_epoch(); });
+    auto m = ceph::make_message<MOSDBackoff>(
+      spg_t(pgid), epoch, op, 1, hobject_t(), hobject_t::get_max());
+    m->set_connection(con);
+    objecter->ms_dispatch2(m);
+    poll();
+  }
+
   /// the PG is due to switch to pg_core, with tids in flight on the main
   /// connection. Returns the tids sent
   tids_t make_busy_pg()
@@ -328,6 +342,44 @@ TEST_F(TestObjecterCoreRoutes, NotRoutedUntilConnected)
   auto c = submit();
   EXPECT_EQ((tids_t{c}), core_con->tids());
   EXPECT_EQ(1u, counter("core_route_switch"));
+}
+
+// a backoff on the main connection holds the PG's ops even while they
+// are routed to a core connection (it is checked per PG); once lifted,
+// they are sent on the PG's core connection
+TEST_F(TestObjecterCoreRoutes, BackoffOnMainConHoldsCoreRoutedPg)
+{
+  no_holds();
+  auto a = submit();
+  reply(main_con, a);
+  auto b = submit();
+  ASSERT_EQ((tids_t{b}), core_con->tids());
+  reply(core_con, b);
+  backoff(main_con);
+  // held by the backoff: not sent
+  auto c = submit();
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+
+  backoff(main_con, CEPH_OSD_BACKOFF_OP_UNBLOCK);
+  EXPECT_EQ((tids_t{b, c}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+  std::shared_lock l(session->lock);
+  EXPECT_TRUE(session->backoffs.empty());
+}
+
+// backoffs on core connections are not implemented: the OSD would number
+// them per connection, while the session's maps of backoffs are shared by
+// all of its connections
+TEST_F(TestObjecterCoreRoutes, BackoffOnCoreConIsNotImplemented)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  no_holds();
+  auto a = submit();
+  reply(main_con, a);
+  auto b = submit();
+  ASSERT_EQ((tids_t{b}), core_con->tids());
+  EXPECT_DEATH(backoff(core_con), "not implemented");
 }
 
 // a busy PG keeps its connection during the grace period, and switches
