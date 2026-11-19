@@ -13993,6 +13993,83 @@ def test_bucket_policy_put_obj_kms_s3():
     client.meta.events.register('before-call.s3.PutObject', lf)
     check_access_denied(client.put_object, Bucket=bucket_name, Key=key1_str, Body=key1_str)
 
+def _put_alt_get_policy(client, bucket_name, deny_condition):
+    alt_principal = {"AWS": [f"arn:aws:iam:::user/{get_alt_user_id()}"]}
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy = Policy()
+    policy.add_statement(Statement("s3:GetObject", resource,
+                                   principal=alt_principal))
+    policy.add_statement(Statement("s3:GetObject", resource,
+                                   principal=alt_principal, effect="Deny",
+                                   condition=deny_condition))
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy.to_json())
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_deny_by_transport():
+    # aws:SecureTransport is "true" over TLS and "false" otherwise, so a
+    # Deny on the value of the scheme in use applies and one on the other
+    # value does not. This assumes radosgw sees the scheme the client uses:
+    # it terminates TLS itself, or trusts the proxy that does
+    # (rgw_trust_forwarded_https).
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    alt_client = get_alt_client()
+    scheme = 'true' if get_config_is_secure() else 'false'
+    other = 'false' if get_config_is_secure() else 'true'
+
+    _put_alt_get_policy(client, bucket_name,
+                        {"Bool": {"aws:SecureTransport": scheme}})
+    check_access_denied(alt_client.get_object, Bucket=bucket_name, Key='foo')
+
+    _put_alt_get_policy(client, bucket_name,
+                        {"Bool": {"aws:SecureTransport": other}})
+    response = alt_client.get_object(Bucket=bucket_name, Key='foo')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.encryption
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('operator', ['StringNotEquals', 'StringNotLike'])
+def test_bucket_policy_deny_negated_condition_key_absent(operator):
+    # A request without the condition key matches none of the values, so a
+    # negated operator holds and the Deny applies.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    deny = {operator: {
+        "s3:x-amz-server-side-encryption-customer-algorithm": "AES256"}}
+    s = Statement("s3:PutObject", resource, effect="Deny", condition=deny)
+    client.put_bucket_policy(Bucket=bucket_name,
+                             Policy=Policy().add_statement(s).to_json())
+
+    check_access_denied(client.put_object, Bucket=bucket_name, Key='foo',
+                        Body='bar')
+
+    client.put_object(
+        Bucket=bucket_name, Key='foo', Body='bar',
+        SSECustomerAlgorithm='AES256',
+        SSECustomerKey='pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=',
+        SSECustomerKeyMD5='DWygnHRtgiJ77HCm+1rvHw=='
+    )
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_condition_key_name_case():
+    # Condition key names are case-insensitive: aws:SourceIP is aws:SourceIp.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    alt_client = get_alt_client()
+
+    _put_alt_get_policy(client, bucket_name,
+                        {"IpAddress": {"aws:SourceIP": ["0.0.0.0/0", "::/0"]}})
+    check_access_denied(alt_client.get_object, Bucket=bucket_name, Key='foo')
+
+    _put_alt_get_policy(client, bucket_name,
+                        {"IpAddress": {"AWS:SOURCEIP": ["192.0.2.0/24"]}})
+    response = alt_client.get_object(Bucket=bucket_name, Key='foo')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
 @pytest.mark.tagging
 @pytest.mark.bucket_policy
 # TODO: remove this fails_on_rgw when I fix it
