@@ -5,9 +5,14 @@ systems outside the mgr module. The naming is simpilfied and the
 cluster id acts as a namespace so that external entities can be
 granted access to only one cluster at a time.
 """
-from typing import Collection, Tuple
+from typing import Any, Collection, Dict, List, Tuple
 
+from . import config_store
 from .proto import ConfigStore, EntryKey
+
+# The RGW credential stubs are saved in chunks, see config_store.chunk_key,
+# named rgw.<N>.json.
+RGW_CHUNKED_NAME = 'rgw'
 
 # Convert identifiers into config entry keys
 
@@ -61,8 +66,33 @@ def spec_backup_key(cluster_id: str) -> EntryKey:
 
 
 def rgw_config_key(cluster_id: str) -> EntryKey:
-    """Return key for the RGW credential stub in the private store."""
+    """Return key for the legacy RGW credential stub in the private store.
+    Older versions kept the credentials of every share in this one entry. It
+    is no longer written but may still exist, and be in use by deployed
+    daemons, until the cluster is next updated.
+    """
     return (cluster_id, 'config.smb.rgw')
+
+
+def rgw_stub(shares: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a sambacc config:merge stub carrying the per-share options."""
+    return {
+        'samba-container-config': 'v0',
+        'config:merge': {'shares': shares},
+    }
+
+
+def stored_rgw_stub_keys(
+    store: ConfigStore, cluster_id: str
+) -> List[EntryKey]:
+    """Return the keys of every stored RGW credential stub that must be given
+    to the daemons: the legacy stub (if still present) and all the chunks.
+    """
+    keys = config_store.chunk_keys(store, cluster_id, RGW_CHUNKED_NAME)
+    legacy = rgw_config_key(cluster_id)
+    if store[legacy].exists():
+        keys.insert(0, legacy)
+    return keys
 
 
 def tls_credential_key(
