@@ -1317,6 +1317,32 @@ void PrimaryLogPG::do_command(
 
 // ==========================================================
 
+// Whether the sender authenticated as an OSD. m->get_source() is set by
+// the peer and is not authenticated.
+static bool sent_by_osd(const OpRequestRef& op)
+{
+  auto priv = op->get_req()->get_connection()->get_priv();
+  auto session = static_cast<Session*>(priv.get());
+  return session && session->entity_name.is_osd();
+}
+
+// Whether m has a COPY_FROM carrying a pool migration flag. Only the
+// migration source PG may send these. The flags can be in flags or flags2.
+static bool is_pool_migration_copy_from(const MOSDOp *m)
+{
+  for (const auto& osd_op : m->ops) {
+    if ((osd_op.op.op == CEPH_OSD_OP_COPY_FROM ||
+         osd_op.op.op == CEPH_OSD_OP_COPY_FROM2) &&
+        ((osd_op.op.copy_from.flags | osd_op.op.copy_from.flags2) &
+         (CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION |
+          CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES |
+          CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
 {
   const MOSDOp *m = static_cast<const MOSDOp *>(op->get_req());
@@ -1711,6 +1737,13 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
           break;
         }
 
+        if (!sent_by_osd(op)) {
+          dout(10) << __func__ << " rejecting PG_POOL_MIGRATION_RESERVE from "
+                   << m->get_source() << dendl;
+          result = -EPERM;
+          break;
+        }
+
         if (!pool.info.is_migration_target()) {
           // Our map may be behind the source's, or the migration may have
           // completed. Either way the source must hear back, or it waits
@@ -1757,6 +1790,13 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
     case CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE:
       {
         dout(20) << __func__ << " target CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE" << dendl;
+
+        if (!sent_by_osd(op)) {
+          dout(10) << __func__ << " rejecting PG_POOL_MIGRATION_RELEASE from "
+                   << m->get_source() << dendl;
+          result = -EPERM;
+          break;
+        }
 
         if (pool_migration_reservations_granted_target) {
           stop_target_pool_migration();
@@ -2333,6 +2373,15 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
     return;
   }
+  // Must come before the clone write check, which lets pool migration
+  // copies through.
+  if (!sent_by_osd(op) && is_pool_migration_copy_from(m)) {
+    dout(10) << __func__ << " rejecting pool migration copy_from from "
+             << m->get_source() << ": " << *m << dendl;
+    osd->reply_op_error(op, -EPERM);
+    return;
+  }
+
   if (op->may_write()) {
 
     // invalid?
