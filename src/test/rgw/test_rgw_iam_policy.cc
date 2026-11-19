@@ -1920,3 +1920,83 @@ TEST_F(ConditionTest, RequireSecureTransport)
   EXPECT_EQ(p.eval(rgw_req_state.env, ident, s3GetObject, arn, principal),
             Effect::Pass);
 }
+
+TEST_F(ConditionTest, AbsentKey)
+{
+  const std::string key = "s3:x-amz-server-side-encryption";
+  const Environment other = {{"s3:x-amz-acl", "private"}};
+
+  for (auto op : {TokenID::StringNotEquals, TokenID::StringNotEqualsIgnoreCase,
+                  TokenID::StringNotLike, TokenID::NumericNotEquals,
+                  TokenID::DateNotEquals, TokenID::NotIpAddress,
+                  TokenID::ArnNotEquals, TokenID::ArnNotLike,
+                  TokenID::ForAllValuesStringEquals,
+                  TokenID::ForAllValuesStringEqualsIgnoreCase,
+                  TokenID::ForAllValuesStringLike}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    Condition c{op, key.data(), key.size(), false};
+    c.vals.push_back("AES256");
+    EXPECT_TRUE(c.eval({}, nullptr));
+    EXPECT_TRUE(c.eval(other, nullptr));
+  }
+
+  for (auto op : {TokenID::StringEquals, TokenID::StringEqualsIgnoreCase,
+                  TokenID::StringLike, TokenID::ForAnyValueStringEquals,
+                  TokenID::ForAnyValueStringEqualsIgnoreCase,
+                  TokenID::ForAnyValueStringLike, TokenID::NumericEquals,
+                  TokenID::NumericLessThan, TokenID::NumericLessThanEquals,
+                  TokenID::NumericGreaterThan,
+                  TokenID::NumericGreaterThanEquals, TokenID::DateEquals,
+                  TokenID::DateLessThan, TokenID::DateLessThanEquals,
+                  TokenID::DateGreaterThan, TokenID::DateGreaterThanEquals,
+                  TokenID::Bool, TokenID::BinaryEquals, TokenID::IpAddress,
+                  TokenID::ArnEquals, TokenID::ArnLike}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    Condition c{op, key.data(), key.size(), false};
+    c.vals.push_back("AES256");
+    EXPECT_FALSE(c.eval({}, nullptr));
+    EXPECT_FALSE(c.eval(other, nullptr));
+
+    // ...IfExists holds whenever the key is absent
+    Condition ife{op, key.data(), key.size(), true};
+    ife.vals.push_back("AES256");
+    EXPECT_TRUE(ife.eval({}, nullptr));
+  }
+
+  Condition sne_ife{TokenID::StringNotEquals, key.data(), key.size(), true};
+  sne_ife.vals.push_back("AES256");
+  EXPECT_TRUE(sne_ife.eval({}, nullptr));
+}
+
+TEST_F(ConditionTest, DenyNegatedConditionOnAbsentKey)
+{
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket/*"
+    }, {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket/*",
+      "Condition": {
+        "StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}
+      }
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+  const auto put = rgw::IAM::s3PutObject;
+
+  EXPECT_EQ(p.eval({}, ident, put, arn, principal), Effect::Deny);
+  EXPECT_EQ(p.eval({{"s3:x-amz-server-side-encryption", "aws:kms"}},
+                   ident, put, arn, principal), Effect::Deny);
+  EXPECT_EQ(p.eval({{"s3:x-amz-server-side-encryption", "AES256"}},
+                   ident, put, arn, principal), Effect::Allow);
+}
