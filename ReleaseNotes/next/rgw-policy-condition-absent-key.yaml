@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The `aws:SecureTransport` policy condition key is now `false` on a
+          request that did not arrive over TLS, as on AWS. It used to be absent, so a
+          statement such as `"Deny" ... "Bool": {"aws:SecureTransport": "false"}`,
+          the usual way to require TLS, never applied and plain-HTTP requests were
+          allowed. Such statements now deny plain-HTTP requests. A gateway behind a
+          proxy that terminates TLS treats every request as plain HTTP unless
+          `rgw_trust_forwarded_https` is enabled and the proxy sends
+          `X-Forwarded-Proto` or `Forwarded`; enable it before upgrading, or these
+          statements deny every request.
