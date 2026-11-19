@@ -1781,8 +1781,8 @@ TEST_F(ConditionTest, KeyStoneRoleNotStringEquals)
   Condition cond{TokenID::StringNotEquals, key.data(), key.size(), false};
   cond.vals.push_back("admin");
 
-  // No roles
-  EXPECT_FALSE(cond.eval({}, nullptr));
+  // No roles: the key is absent, and a negated operator holds
+  EXPECT_TRUE(cond.eval({}, nullptr));
 
   // Role matches
   EXPECT_FALSE(cond.eval({{key, "admin"}}, nullptr));
