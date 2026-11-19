@@ -1402,6 +1402,12 @@ TEST_P(TestClsRbd, metadata)
   ASSERT_EQ(0, metadata_list(&ioctx, oid, "", 0, &pairs));
   ASSERT_TRUE(pairs.empty());
 
+  pairs[""].append("value");
+  pairs["key0"].append("value0");
+  ASSERT_EQ(-EINVAL, metadata_set(&ioctx, oid, pairs));
+  ASSERT_EQ(-ENOENT, metadata_get(&ioctx, oid, "key0", &value));
+  pairs.clear();
+
   pairs["key1"].append("value1");
   pairs["key2"].append("value2");
   ASSERT_EQ(0, metadata_set(&ioctx, oid, pairs));

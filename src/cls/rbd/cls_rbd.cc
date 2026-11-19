@@ -3795,6 +3795,13 @@ int metadata_set(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   }
 
   for (auto it = data.begin(); it != data.end(); ++it) {
+    // metadata_list() takes a "start after" name and no name sorts before
+    // the empty one, so a pair stored under an empty key could be read back
+    // with metadata_get() but never listed
+    if (it->first.empty()) {
+      CLS_ERR("metadata key cannot be empty");
+      return -EINVAL;
+    }
     CLS_LOG(20, "metadata_set key=%s value=%.*s", it->first.c_str(),
 	    it->second.length(), it->second.c_str());
     raw_data[metadata_key_for_name(it->first)].swap(it->second);

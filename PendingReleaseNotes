@@ -30,6 +30,11 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RBD: Setting image or pool metadata with an empty key now fails with
+  ``EINVAL`` (for example, ``rbd image-meta set <image> "" <value>``).
+  Such a key could be read back but was never listed. An empty key that
+  already exists can still be removed.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
