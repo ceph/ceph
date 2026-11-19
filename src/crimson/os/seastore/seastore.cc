@@ -2321,11 +2321,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   };
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);
 
-  co_await with_repeat_trans_intr(
-    [&, this] {
-      // Preserve handle before each retry attempt.
-      ctx.reset_preserve_handle(*transaction_manager);
-    },
+  co_await with_trans_intr(
     *ctx.transaction,
     seastar::coroutine::lambda([&ctx, &usage, total_ops, total_bytes, this, FNAME](auto &t)
 			       -> tm_ret {
