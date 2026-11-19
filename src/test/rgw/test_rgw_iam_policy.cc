@@ -2000,3 +2000,80 @@ TEST_F(ConditionTest, DenyNegatedConditionOnAbsentKey)
   EXPECT_EQ(p.eval({{"s3:x-amz-server-side-encryption", "AES256"}},
                    ident, put, arn, principal), Effect::Allow);
 }
+
+TEST_F(ConditionTest, KeyNameCase)
+{
+  const Environment env = {{"aws:SourceIp", "192.0.2.1"},
+                           {"aws:username", "alice"},
+                           {"s3:prefix", "alice"},
+                           {"s3:ExistingObjectTag/Project", "blue"}};
+  EXPECT_EQ(env.count("aws:SourceIp"), 1u);
+  EXPECT_EQ(env.count("aws:SourceIP"), 1u);
+  EXPECT_EQ(env.count("AWS:SOURCEIP"), 1u);
+  EXPECT_EQ(env.count("aws:SourceIpv6"), 0u);
+  // the tag key after the '/' keeps its case
+  EXPECT_EQ(env.count("S3:EXISTINGOBJECTTAG/Project"), 1u);
+  EXPECT_EQ(env.count("s3:ExistingObjectTag/project"), 0u);
+
+  for (std::string key : {"aws:SourceIp", "aws:SourceIP", "AWS:sourceip"}) {
+    Condition c{TokenID::IpAddress, key.data(), key.size(), false};
+    c.vals.push_back("192.0.2.0/24");
+    EXPECT_TRUE(c.eval(env, nullptr)) << key;
+  }
+
+  {
+    std::string key = "s3:existingobjecttag/Project";
+    Condition c{TokenID::StringEquals, key.data(), key.size(), false};
+    c.vals.push_back("blue");
+    EXPECT_TRUE(c.eval(env, nullptr));
+  }
+  {
+    std::string key = "s3:ExistingObjectTag/PROJECT";
+    Condition c{TokenID::StringEquals, key.data(), key.size(), false};
+    c.vals.push_back("blue");
+    EXPECT_FALSE(c.eval(env, nullptr));
+  }
+
+  const std::string tenant;
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::bucket",
+      "Condition": {"StringEquals": {"S3:Prefix": "${AWS:UserName}"}}
+    }]
+  })";
+  const Policy p(cct.get(), &tenant, text, true);
+  ASSERT_EQ(p.statements.size(), 1u);
+  ASSERT_EQ(p.statements[0].conditions.size(), 1u);
+  EXPECT_TRUE(p.statements[0].conditions[0].eval(env, nullptr));
+}
+
+TEST_F(ConditionTest, DenyWithKeyInOtherCase)
+{
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::bucket/*"
+    }, {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::bucket/*",
+      "Condition": {"IpAddress": {"aws:SourceIP": "0.0.0.0/0"}}
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+
+  EXPECT_EQ(p.eval({{"aws:SourceIp", "192.0.2.1"}}, ident, s3GetObject, arn,
+                   principal), Effect::Deny);
+}
