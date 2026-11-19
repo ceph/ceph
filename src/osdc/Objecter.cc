@@ -5005,6 +5005,18 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
     put_session(s);
     return;
   }
+  if (con != s->con) {
+    // On a core connection (objecter_use_osd_core_hints). The OSD keeps a
+    // backoff in the session of the connection it came on, numbering it
+    // per session. Here, the backoffs of all of an OSD's connections share
+    // the OSDSession's maps (backoffs_by_id is keyed by id alone), and a
+    // core connection's reset would not forget its backoffs. Not
+    // supported: no OSD that hints cores sends backoffs (Crimson does not
+    // implement them).
+    lderr(cct) << __func__ << " osd." << s->osd
+               << " sent a backoff on a core connection: " << *m << dendl;
+    ceph_abort_msg("OSD backoffs on core connections are not implemented");
+  }
 
   switch (m->op) {
   case CEPH_OSD_BACKOFF_OP_BLOCK:
