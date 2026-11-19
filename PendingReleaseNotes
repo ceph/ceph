@@ -75,6 +75,22 @@
   ``X-Forwarded-Proto`` or ``Forwarded``; enable it before upgrading, or these
   statements deny every request.
 
+* RGW: A negated policy condition operator (``StringNotEquals``,
+  ``StringNotEqualsIgnoreCase``, ``StringNotLike``, ``NumericNotEquals``,
+  ``DateNotEquals``, ``NotIpAddress``, ``ArnNotEquals``, ``ArnNotLike``) now
+  evaluates true when the request does not carry its condition key, as on AWS.
+  It used to evaluate false, so a statement such as ``"Deny" ...
+  "StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}`` did not
+  apply to a request that sent no such header. Policies change behavior where a
+  negated condition names a key the request lacks: such Deny statements now
+  deny, and such Allow statements now allow. This includes radosgw's own
+  evaluations with a partial request context, such as the bucket logging
+  delivery check, multisite sync permission checks and the public-policy
+  check. ``...IfExists`` operators, ``Null`` and the ``ForAllValues`` operators
+  are unchanged. Some keys that AWS always sets, such as
+  ``aws:PrincipalAccount``, are never set by radosgw: a negated condition on
+  one of them now holds on every request.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.

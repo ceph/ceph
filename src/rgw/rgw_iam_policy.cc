@@ -1023,6 +1023,25 @@ static bool arn_like(const std::string& input, const std::string& pattern)
   return match_policy(pattern, input, MATCH_POLICY_ARN);
 }
 
+// A key the request lacks matches no value, so a negated operator holds:
+// https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html
+static bool is_negated(TokenID op)
+{
+  switch (op) {
+  case TokenID::StringNotEquals:
+  case TokenID::StringNotEqualsIgnoreCase:
+  case TokenID::StringNotLike:
+  case TokenID::NumericNotEquals:
+  case TokenID::DateNotEquals:
+  case TokenID::NotIpAddress:
+  case TokenID::ArnNotEquals:
+  case TokenID::ArnNotLike:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
   std::vector<std::string> runtime_vals;
   auto i = env.find(key);
@@ -1040,6 +1059,11 @@ bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
         op == TokenID::ForAllValuesStringLike) {
       eval_log.format(
           "Evaluating `{}` when key `{}` is not present. Vacuously true.",
+          condop_string(op), key);
+      return true;
+    } else if (is_negated(op)) {
+      eval_log.format(
+          "Evaluating `{}` when key `{}` is not present. Negated, so true.",
           condop_string(op), key);
       return true;
     } else {
