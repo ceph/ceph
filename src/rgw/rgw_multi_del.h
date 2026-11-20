@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -68,6 +70,11 @@ class RGWMultiDelXMLParser : public RGWXMLParser
   XMLObj *alloc_obj(const char *el) override;
 public:
   RGWMultiDelXMLParser() {}
+  // an Object holds a Key, a VersionId, an ETag, a LastModifiedTime and a
+  // Size; the Delete element also holds Quiet
+  explicit RGWMultiDelXMLParser(uint64_t max_objects)
+    : RGWXMLParser(std::max<uint64_t>(default_max_elements,
+                                      2 + 6 * max_objects)) {}
   ~RGWMultiDelXMLParser() override {}
 };
 
