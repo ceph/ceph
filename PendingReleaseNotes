@@ -65,6 +65,19 @@
   of bucket policy against user or role principals is unchanged and still does
   not require identity policy.
 
+* RGW: S3 requires the tags of an object to have unique keys, and radosgw now
+  refuses a tag set that repeats a key, for objects and buckets alike. Since
+  Quincy such a request succeeded and stored every value; clients that send
+  one now get an error. PutObjectTagging, PutBucketTagging and the
+  ``tagging`` field of a POST upload answer ``400 InvalidTag``, and the
+  ``x-amz-tagging`` header of PutObject, CopyObject and CreateMultipartUpload
+  answers ``400 InvalidArgument``, as for its other invalid tags. Each stored
+  value of a repeated key counted as a separate value in policy conditions on
+  ``s3:RequestObjectTag``, ``s3:ExistingObjectTag`` and ``s3:ResourceTag`` and
+  in lifecycle and notification tag filters. Objects and buckets tagged that
+  way before the upgrade keep all of their values until their tags are
+  replaced.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.

@@ -20,11 +20,16 @@ void RGWObjTags::emplace_tag(std::string&& key, std::string&& val){
   tag_map.emplace(std::move(key), std::move(val));
 }
 
-int RGWObjTags::check_and_add_tag(const string&key, const string& val){
+int RGWObjTags::check_and_add_tag(const string&key, const string& val,
+                                  bool allow_duplicate_key){
   if (tag_map.size() == max_obj_tags ||
       key.size() > max_tag_key_size ||
       val.size() > max_tag_val_size ||
       key.size() == 0){
+    return -ERR_INVALID_TAG;
+  }
+  // S3 refuses a tag set that repeats a key
+  if (!allow_duplicate_key && tag_map.contains(key)) {
     return -ERR_INVALID_TAG;
   }
 
@@ -33,7 +38,7 @@ int RGWObjTags::check_and_add_tag(const string&key, const string& val){
   return 0;
 }
 
-int RGWObjTags::set_from_string(const string& input){
+int RGWObjTags::set_from_string(const string& input, bool allow_duplicate_keys){
   if (input.empty()) {
     return 0;
   }
@@ -45,9 +50,10 @@ int RGWObjTags::set_from_string(const string& input){
     string key,val;
     if (p != string::npos) {
       ret = check_and_add_tag(url_decode(kv.substr(0,p)),
-                              url_decode(kv.substr(p+1)));
+                              url_decode(kv.substr(p+1)),
+                              allow_duplicate_keys);
     } else {
-      ret = check_and_add_tag(url_decode(kv));
+      ret = check_and_add_tag(url_decode(kv), "", allow_duplicate_keys);
     }
 
     if (ret < 0)
