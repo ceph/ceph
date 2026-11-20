@@ -4914,6 +4914,26 @@ void RGWAbortMultipart_ObjStore_S3::send_response()
   end_header(s, this);
 }
 
+int RGWListMultipart_ObjStore_S3::verify_encryption(map<string, bufferlist>& attrs,
+                                                    rgw::cksum::Type cksum_type)
+{
+  // part checksums are of the plaintext. as CompleteMultipartUpload does,
+  // require the sse-c key for an upload created with a checksum algorithm and
+  // verify it whenever it's sent. a part of any other upload may still carry
+  // a checksum its UploadPart sent, which a request without the key isn't shown
+  const std::string stored_mode = get_str_attribute(attrs, RGW_ATTR_CRYPT_MODE);
+  if (!stored_mode.starts_with("SSE-C")) {
+    return 0;
+  }
+  if (cksum_type == rgw::cksum::Type::none &&
+      !s->info.env->exists_prefix("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_")) {
+    omit_part_cksums = true;
+    return 0;
+  }
+  static constexpr bool copy_source = false;
+  return rgw_s3_prepare_decrypt(s, s->yield, attrs, nullptr, nullptr, copy_source);
+}
+
 void RGWListMultipart_ObjStore_S3::send_response()
 {
   if (op_ret)
@@ -4966,7 +4986,7 @@ void RGWListMultipart_ObjStore_S3::send_response()
       s->formatter->dump_format("ETag", "\"%s\"", part->get_etag().c_str());
       s->formatter->dump_unsigned("Size", part->get_size());
       auto& part_cksum = part->get_cksum();
-      if (part_cksum && part_cksum->aws()) {
+      if (part_cksum && part_cksum->aws() && !omit_part_cksums) {
 	s->formatter->dump_string(part_cksum->element_name(),
 				  part_cksum->to_armor());
       }

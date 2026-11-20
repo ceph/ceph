@@ -27,6 +27,16 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: ListParts on a multipart upload encrypted with SSE-C now requires the
+  customer key headers if the upload was created with a checksum algorithm,
+  as CompleteMultipartUpload does, and refuses a request without them with
+  ``400 InvalidArgument``. A key sent for any SSE-C upload is checked.
+  Without the key, the parts of an SSE-C upload created with no checksum
+  algorithm are listed without their checksums. Part checksums are computed
+  over the plaintext, so they are no longer shown to a requester without the
+  key. Clients that list such uploads must send the same SSE-C headers as
+  UploadPart.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 

@@ -8172,6 +8172,10 @@ void RGWListMultipart::execute(optional_yield y)
   if (op_ret < 0)
     return;
 
+  op_ret = verify_encryption(attrs, upload->cksum_type);
+  if (op_ret < 0)
+    return;
+
   op_ret = upload->list_parts(this, s->cct, max_parts, marker, NULL, &truncated, y);
 }
 

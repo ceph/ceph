@@ -532,10 +532,14 @@ public:
 };
 
 class RGWListMultipart_ObjStore_S3 : public RGWListMultipart_ObjStore {
+private:
+  bool omit_part_cksums = false;
 public:
   RGWListMultipart_ObjStore_S3() {}
   ~RGWListMultipart_ObjStore_S3() override {}
 
+  int verify_encryption(std::map<std::string, bufferlist>& attrs,
+                        rgw::cksum::Type cksum_type) override;
   void send_response() override;
 };
 
