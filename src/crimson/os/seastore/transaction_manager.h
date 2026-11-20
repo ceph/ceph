@@ -911,6 +911,12 @@ public:
    *
    * Same as alloc_and_copy_non_data_extent(), for OBJECT_DATA_BLOCK,
    * which may span multiple destination extents.
+   *
+   * Takes zero-copy slices of `bl` where alignment allows, so `bl` must
+   * reference memory owned by seastore (another extent's buffer), never a
+   * caller-supplied write buffer -- the caller of a write is free to reuse
+   * its buffer afterwards, and the extent cache would alias it.  Both
+   * current callers pass extent data read back inside move_region().
    */
   move_region_iertr::future<> alloc_and_copy_data_extents(
     Transaction &t,
