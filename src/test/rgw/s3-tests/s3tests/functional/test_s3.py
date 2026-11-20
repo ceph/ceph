@@ -13114,6 +13114,107 @@ def test_put_obj_with_tags():
     tagset = tagset
     assert response_tagset == tagset
 
+_repeated_key_tagging = ['color=red&color=blue', 'color=red&color=red']
+
+def _repeated_key_tagset(tagging):
+    return {'TagSet': [{'Key': k, 'Value': v} for k, v in
+                       (kv.split('=') for kv in tagging.split('&'))]}
+
+def _assert_no_object(client, bucket_name, key):
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+    assert _get_status(e.response) == 404
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_put_obj_with_tags_repeated_key(tagging):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'testtagobj'
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key=key, Body='bar', Tagging=tagging)
+    assert _get_status(e.response) == 400
+    _assert_no_object(client, bucket_name, key)
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_create_multipart_upload_tags_repeated_key(tagging):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'mymultipart'
+
+    e = assert_raises(ClientError, client.create_multipart_upload, Bucket=bucket_name, Key=key, Tagging=tagging)
+    assert _get_status(e.response) == 400
+    response = client.list_multipart_uploads(Bucket=bucket_name)
+    assert len(response.get('Uploads', [])) == 0
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_object_copy_replacing_tagging_repeated_key(tagging):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo123bar', Body='foo', Tagging='key1=value1')
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo123bar'}
+
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, CopySource=copy_source,
+                      Key='bar321foo', TaggingDirective='REPLACE', Tagging=tagging)
+    assert _get_status(e.response) == 400
+    _assert_no_object(client, bucket_name, 'bar321foo')
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_put_obj_tagging_repeated_key(tagging):
+    key = 'testputtags'
+    bucket_name = _create_key_with_random_content(key)
+    client = get_client()
+    client.put_object_tagging(Bucket=bucket_name, Key=key, Tagging={'TagSet': [{'Key': 'color', 'Value': 'green'}]})
+
+    e = assert_raises(ClientError, client.put_object_tagging, Bucket=bucket_name, Key=key,
+                      Tagging=_repeated_key_tagset(tagging))
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidTag'
+
+    response = client.get_object_tagging(Bucket=bucket_name, Key=key)
+    assert response['TagSet'] == [{'Key': 'color', 'Value': 'green'}]
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_set_bucket_tagging_repeated_key(tagging):
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    e = assert_raises(ClientError, client.put_bucket_tagging, Bucket=bucket_name,
+                      Tagging=_repeated_key_tagset(tagging))
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidTag'
+
+    e = assert_raises(ClientError, client.get_bucket_tagging, Bucket=bucket_name)
+    assert _get_status(e.response) == 404
+
+@pytest.mark.tagging
+@pytest.mark.parametrize('tagging', _repeated_key_tagging)
+def test_post_object_tags_repeated_key(tagging):
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    url = _get_post_url(bucket_name)
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+
+    xml_tagset = '<Tagging><TagSet>' + ''.join(
+        '<Tag><Key>{}</Key><Value>{}</Value></Tag>'.format(t['Key'], t['Value'])
+        for t in _repeated_key_tagset(tagging)['TagSet']) + '</TagSet></Tagging>'
+    payload = OrderedDict([
+        ("key" , "foo.txt"),
+        ("acl" , "public-read"),
+        ("Content-Type" , "text/plain"),
+        ("tagging", xml_tagset),
+        ('file', ('bar')),
+    ])
+
+    r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+    assert r.status_code == 400
+    _assert_no_object(client, bucket_name, 'foo.txt')
+
 def _make_arn_resource(path="*"):
     return "arn:aws:s3:::{}".format(path)
 
