@@ -1434,6 +1434,7 @@ protected:
   const char *supplied_md5_b64;
   const char *supplied_etag;
   std::string etag;
+  std::string canned_acl; // the S3 form's acl field, which policy is built from
   RGWAccessControlPolicy policy;
   std::map<std::string, bufferlist> attrs;
   boost::optional<ceph::real_time> delete_at;

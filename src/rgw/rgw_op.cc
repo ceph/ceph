@@ -5386,6 +5386,10 @@ int RGWPostObj::verify_permission(optional_yield y)
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
 
+  // the object's ACL comes from the form's acl field alone; the x-amz-acl
+  // and x-amz-grant-* headers do not apply to POST object
+  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", canned_acl);
+
   ldpp_dout(this, 20) << "user policy count=" << s->iam_identity_policies.size() << dendl;
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
@@ -6463,6 +6467,10 @@ int RGWCopyObj::verify_permission(optional_yield y)
     rgw_add_to_iam_environment(s->env, "s3:x-amz-metadata-directive",
                                *md_directive);
 
+  // init_dest_policy() builds the destination's ACL from these headers
+  rgw_add_grant_to_iam_environment(s->env, s);
+  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
+
   /*
    * The destination object is tagged whether the tag-set is replaced (from the
    * request) or copied (from the source), so both paths must authorize object
@@ -7470,6 +7478,10 @@ int RGWInitMultipart::verify_permission(optional_yield y)
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
+
+  // the ACL the upload stores is built from these headers (get_params())
+  rgw_add_grant_to_iam_environment(s->env, s);
+  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {

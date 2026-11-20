@@ -3535,7 +3535,6 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
     ldpp_dout(this, 0) << "No attached policy found!" << dendl;
   }
 
-  string canned_acl;
   part_str(parts, "acl", &canned_acl);
 
   ldpp_dout(this, 20) << "canned_acl=" << canned_acl << dendl;

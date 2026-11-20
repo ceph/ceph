@@ -65,6 +65,17 @@
   of bucket policy against user or role principals is unchanged and still does
   not require identity policy.
 
+* RGW: CreateMultipartUpload, CopyObject and POST object now put the
+  ``s3:x-amz-acl`` condition key in the request context, as PutObject does,
+  and CreateMultipartUpload and CopyObject also the ``s3:x-amz-grant-*``
+  keys. Policy statements on ``s3:PutObject`` conditioned on these keys now
+  apply to those operations: a Deny that refused a PutObject now refuses the
+  same ACL sent through them, and an Allow that required a value now matches
+  them when the request carries it. As for PutObject, ``s3:x-amz-acl`` is the
+  empty string when the request names no canned ACL, so a Deny such as
+  ``StringNotEquals`` ``s3:x-amz-acl`` ``private`` now also refuses those
+  operations when they carry no canned ACL.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.
