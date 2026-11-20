@@ -6971,6 +6971,97 @@ def test_multipart_sse_c_checksum_complete():
                                                 MultipartUpload={'Parts': parts}, **sse_args)
     assert composite_sha256sum == response['ChecksumSHA256']
 
+def _sse_c_random_key_args():
+    key = os.urandom(32)
+    return {
+        'SSECustomerAlgorithm': 'AES256',
+        'SSECustomerKey': base64.b64encode(key).decode(),
+        'SSECustomerKeyMD5': base64.b64encode(hashlib.md5(key).digest()).decode(),
+    }
+
+def _sse_c_upload_sha256_part(client, bucket_name, key, upload_id, sse_args):
+    body = b'A' * 1024
+    sha256sum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    response = client.upload_part(UploadId=upload_id, Bucket=bucket_name, Key=key, PartNumber=1, Body=body,
+                                  ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256sum, **sse_args)
+    return {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': sha256sum, 'PartNumber': 1}
+
+@pytest.mark.encryption
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_multipart_sse_c_checksum_list_parts():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "mymultipart"
+    sse_args = _sse_c_random_key_args()
+
+    response = client.create_multipart_upload(Bucket=bucket_name, Key=key, ChecksumAlgorithm='SHA256', **sse_args)
+    upload_id = response['UploadId']
+    part = _sse_c_upload_sha256_part(client, bucket_name, key, upload_id, sse_args)
+
+    # the part checksums are of the plaintext, so listing them needs the key
+    e = assert_raises(ClientError, client.list_parts, Bucket=bucket_name, Key=key, UploadId=upload_id)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+    e = assert_raises(ClientError, client.list_parts, Bucket=bucket_name, Key=key, UploadId=upload_id,
+                      **_sse_c_random_key_args())
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+    response = client.list_parts(Bucket=bucket_name, Key=key, UploadId=upload_id, **sse_args)
+    assert response['Parts'][0]['ChecksumSHA256'] == part['ChecksumSHA256']
+
+@pytest.mark.encryption
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_multipart_sse_c_list_parts_omits_part_checksums():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "mymultipart"
+    sse_args = _sse_c_random_key_args()
+
+    # an upload created without a checksum algorithm, whose part carries one
+    response = client.create_multipart_upload(Bucket=bucket_name, Key=key, **sse_args)
+    upload_id = response['UploadId']
+    part = _sse_c_upload_sha256_part(client, bucket_name, key, upload_id, sse_args)
+
+    response = client.list_parts(Bucket=bucket_name, Key=key, UploadId=upload_id)
+    assert response['Parts'][0]['ETag'].strip('"') == part['ETag']
+    assert 'ChecksumSHA256' not in response['Parts'][0]
+
+    response = client.list_parts(Bucket=bucket_name, Key=key, UploadId=upload_id, **sse_args)
+    assert response['Parts'][0]['ChecksumSHA256'] == part['ChecksumSHA256']
+
+@pytest.mark.encryption
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_multipart_sse_c_checksum_complete_retry():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "mymultipart"
+    sse_args = _sse_c_random_key_args()
+
+    response = client.create_multipart_upload(Bucket=bucket_name, Key=key, ChecksumAlgorithm='SHA256', **sse_args)
+    upload_id = response['UploadId']
+    parts = [_sse_c_upload_sha256_part(client, bucket_name, key, upload_id, sse_args)]
+    completed = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                                 MultipartUpload={'Parts': parts}, **sse_args)
+
+    # a retry of the completion needs the key, as the completion did
+    e = assert_raises(ClientError, client.complete_multipart_upload,
+                      Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+    response = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                                MultipartUpload={'Parts': parts}, **sse_args)
+    assert response['ETag'] == completed['ETag']
+    assert response['ChecksumSHA256'] == completed['ChecksumSHA256']
+
 @pytest.mark.fails_on_dbstore
 def test_multipart_single_get_part():
     bucket_name = get_new_bucket()
