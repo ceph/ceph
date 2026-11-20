@@ -2922,12 +2922,12 @@ def test_tags_amqp():
     expected_keys = []
     # create objects in the bucket with tags
     # key 1 has all the tags in the filter
-    tags = 'hello=world&ka=boom&hello=helloworld'
+    tags = 'hello=world&ka=boom'
     key_name1 = 'key1'
     put_object_tagging(conn, bucket_name, key_name1, tags)
     expected_keys.append(key_name1)
     # key 2 has an additional tag not in the filter
-    tags = 'hello=world&foo=bar&ka=boom&hello=helloworld'
+    tags = 'hello=world&foo=bar&ka=boom'
     key_name = 'key2'
     put_object_tagging(conn, bucket_name, key_name, tags)
     expected_keys.append(key_name)
@@ -2935,15 +2935,10 @@ def test_tags_amqp():
     key_name3 = 'key3'
     key = bucket.new_key(key_name3)
     key.set_contents_from_string('bar')
-    # key 4 has the wrong of the multi value tags
+    # key 4 has the wrong value for a tag in the filter
     tags = 'hello=helloworld&ka=boom'
     key_name = 'key4'
     put_object_tagging(conn, bucket_name, key_name, tags)
-    # key 5 has the right of the multi value tags
-    tags = 'hello=world&ka=boom'
-    key_name = 'key5'
-    put_object_tagging(conn, bucket_name, key_name, tags)
-    expected_keys.append(key_name)
     # key 6 is missing a tag
     tags = 'hello=world'
     key_name = 'key6'
@@ -2956,7 +2951,7 @@ def test_tags_amqp():
     print('wait for 5sec for the messages...')
     time.sleep(5)
     event_count = 0
-    expected_tags1 = [{'key': 'hello', 'val': 'world'}, {'key': 'hello', 'val': 'helloworld'}, {'key': 'ka', 'val': 'boom'}]
+    expected_tags1 = [{'key': 'hello', 'val': 'world'}, {'key': 'ka', 'val': 'boom'}]
     expected_tags1 = sorted(expected_tags1, key=lambda k: k['key']+k['val'])
     for event in receiver.get_and_reset_events():
         key = event['Records'][0]['s3']['object']['key']

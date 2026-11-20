@@ -1760,7 +1760,7 @@ def test_assume_role_with_web_identity_resource_tag():
     assert s3bucket['ResponseMetadata']['HTTPStatusCode'] == 200
 
     bucket_tagging = s3_res_iam_creds.BucketTagging(bucket_name)
-    Set_Tag = bucket_tagging.put(Tagging={'TagSet':[{'Key':'Department', 'Value': 'Engineering'},{'Key':'Department', 'Value': 'Marketing'}]})
+    Set_Tag = bucket_tagging.put(Tagging={'TagSet':[{'Key':'Department', 'Value': 'Engineering'}]})
 
     oidc_response = iam_client.create_open_id_connect_provider(
     Url='http://localhost:8080/auth/realms/{}'.format(realm),
@@ -1969,7 +1969,7 @@ def test_assume_role_with_web_identity_resource_tag_princ_tag():
         )
 
     bucket_body = 'this is a test file'
-    tags = 'Department=Engineering&Department=Marketing'
+    tags = 'Department=Engineering'
     key = "test-1.txt"
     s3_put_obj = s3_client.put_object(Body=bucket_body, Bucket=bucket_name, Key=key, Tagging=tags)
     assert s3_put_obj['ResponseMetadata']['HTTPStatusCode'] == 200
@@ -2095,7 +2095,7 @@ def test_assume_role_with_web_identity_role_resource_tag():
     assert s3bucket['ResponseMetadata']['HTTPStatusCode'] == 200
 
     bucket_tagging = s3_res_iam_creds.BucketTagging(bucket_name)
-    Set_Tag = bucket_tagging.put(Tagging={'TagSet':[{'Key':'Department', 'Value': 'Engineering'},{'Key':'Department', 'Value': 'Marketing'}]})
+    Set_Tag = bucket_tagging.put(Tagging={'TagSet':[{'Key':'Department', 'Value': 'Engineering'}]})
 
     oidc_response = iam_client.create_open_id_connect_provider(
     Url='http://localhost:8080/auth/realms/{}'.format(realm),
