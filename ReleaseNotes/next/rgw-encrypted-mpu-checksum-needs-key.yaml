@@ -12,3 +12,9 @@ release-notes:
           over the plaintext, so they are no longer shown to a requester without the
           key. Clients that list such uploads must send the same SSE-C headers as
           UploadPart.
+        - |
+          A CompleteMultipartUpload repeated after the upload completed now makes
+          the encryption check of the original completion before it returns the
+          object's checksum. A retry for an SSE-C object stored with a checksum must
+          send the customer key headers, as the completion had to, and is refused with
+          `400 InvalidArgument` without them.
