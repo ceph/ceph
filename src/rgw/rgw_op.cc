@@ -7003,11 +7003,18 @@ void RGWPutACLs::execute(optional_yield y)
     return;
   }
 
+#define ACL_GRANTS_MAX_NUM      100
+  int max_num = s->cct->_conf->rgw_acl_grants_max_num;
+  if (max_num < 0) {
+    max_num = ACL_GRANTS_MAX_NUM;
+  }
+
   RGWAccessControlPolicy new_policy;
   if (!s->canned_acl.empty() || s->has_acl_header) {
     op_ret = get_policy_from_state(existing_owner, new_policy);
   } else {
     op_ret = rgw::s3::parse_policy(this, y, driver, {data.c_str(), data.length()},
+                                   static_cast<uint64_t>(max_num),
                                    new_policy, s->err.message);
   }
   if (op_ret < 0)
@@ -7026,12 +7033,6 @@ void RGWPutACLs::execute(optional_yield y)
 
   const RGWAccessControlList& req_acl = new_policy.get_acl();
   const multimap<string, ACLGrant>& req_grant_map = req_acl.get_grant_map();
-#define ACL_GRANTS_MAX_NUM      100
-  int max_num = s->cct->_conf->rgw_acl_grants_max_num;
-  if (max_num < 0) {
-    max_num = ACL_GRANTS_MAX_NUM;
-  }
-
   int grants_num = req_grant_map.size();
   if (grants_num > max_num) {
     ldpp_dout(this, 4) << "An acl can have up to " << max_num
@@ -7687,7 +7688,8 @@ try_sum_part_cksums(const DoutPrefixProvider *dpp,
 void RGWCompleteMultipart::execute(optional_yield y)
 {
   RGWMultiCompleteUpload* parts;
-  RGWMultiXMLParser parser;
+  RGWMultiXMLParser parser{static_cast<uint64_t>(std::max<int64_t>(
+      0, s->cct->_conf->rgw_multipart_part_upload_limit))};
   std::unique_ptr<rgw::sal::MultipartUpload> upload;
   off_t ofs = 0;
   uint64_t olh_epoch = 0;
@@ -8479,7 +8481,13 @@ void RGWDeleteMultiObj::execute(optional_yield y)
     return;
   }
 
-  RGWMultiDelXMLParser parser;
+  constexpr int DEFAULT_MAX_NUM = 1000;
+  int max_num = s->cct->_conf->rgw_delete_multi_obj_max_num;
+  if (max_num < 0) {
+    max_num = DEFAULT_MAX_NUM;
+  }
+
+  RGWMultiDelXMLParser parser{static_cast<uint64_t>(max_num)};
   if (!parser.init()) {
     op_ret = -EINVAL;
     return;
@@ -8504,11 +8512,6 @@ void RGWDeleteMultiObj::execute(optional_yield y)
     return;
   }
 
-  constexpr int DEFAULT_MAX_NUM = 1000;
-  int max_num = s->cct->_conf->rgw_delete_multi_obj_max_num;
-  if (max_num < 0) {
-    max_num = DEFAULT_MAX_NUM;
-  }
   const int multi_delete_object_num = multi_delete->objects.size();
   if (multi_delete_object_num > max_num) {
     s->err.message = fmt::format("Object count limit {} exceeded", max_num);

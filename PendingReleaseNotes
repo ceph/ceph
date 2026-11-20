@@ -27,6 +27,15 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: The XML parser now refuses a document with more than 65536 elements,
+  more than 4096 attributes in total, or elements nested more than 32 deep,
+  and the request fails as it does for malformed XML (``MalformedXML`` for most
+  S3 operations). CompleteMultipartUpload, DeleteObjects and the ACL
+  operations allow more when ``rgw_multipart_part_upload_limit``,
+  ``rgw_delete_multi_obj_max_num`` or ``rgw_acl_grants_max_num`` is set high
+  enough to need it: the element bound follows all three, and the attribute
+  bound follows ``rgw_acl_grants_max_num``.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
