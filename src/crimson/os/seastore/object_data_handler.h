@@ -254,6 +254,9 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
   explicit ObjectDataBlock(extent_len_t length)
     : LogicalChildNode(length) {}
 
+  using LogicalChildNode::set_bptr;
+  using LogicalChildNode::adopt_bptr;
+
   void do_on_state_commit() final {
     auto &prior = static_cast<ObjectDataBlock&>(*get_prior_instance());
     prior.delta = std::move(delta);
@@ -303,8 +306,11 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
       if (cached_overwrites.has_cached_bptr()) {
         set_bptr(cached_overwrites.move_cached_bptr());
       } else {
-        // The optimized path to minimize data copy
-        cached_overwrites.apply_changes_to(CachedExtent::get_bptr());
+        // The optimized path to minimize data copy: the changes are applied
+        // in place.  CachedExtent::get_mutable_bptr() rather than the virtual
+        // one -- there is no cached bptr here, and materializing one is
+        // exactly the copy this branch exists to avoid.
+        cached_overwrites.apply_changes_to(CachedExtent::get_mutable_bptr());
       }
     } else {
       assert(cached_overwrites.is_empty());
@@ -327,6 +333,15 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
     if (cached_overwrites.is_empty()) {
       return CachedExtent::get_bptr();
     } else {
+      return cached_overwrites.get_cached_bptr(CachedExtent::get_bptr());
+    }
+  }
+
+  bufferptr &get_mutable_bptr() override {
+    if (cached_overwrites.is_empty()) {
+      return CachedExtent::get_mutable_bptr();
+    } else {
+      // the local modified view is a private copy, always safe to write to
       return cached_overwrites.get_cached_bptr(CachedExtent::get_bptr());
     }
   }
