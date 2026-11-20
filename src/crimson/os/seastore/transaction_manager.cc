@@ -1211,13 +1211,21 @@ TransactionManager::alloc_and_copy_data_extents(
   ).handle_error_interruptible(
     move_region_iertr::pass_further(),
     crimson::ct_error::assert_all("invalid error"));
+  // This copies, and must keep copying.  bl may be built from buffers that
+  // are still live elsewhere -- move_region() passes both the bufferlist of a
+  // read_pin() (whose extents stay in the cache) and one appended straight
+  // from a stable dirty extent's bufferptr.  Adopting a slice of either would
+  // leave the fresh extent aliasing a cached extent's raw, and the two would
+  // then share the crc32c cached in that raw as well as any write that does
+  // not go through get_mutable_bptr().
   auto iter = bl.begin();
   extent_len_t off = 0;
   for (auto &extent : extents) {
     auto &ext = *extent;
     assert(off + ext.get_length() <= length);
-    iter.copy(ext.get_length(), ext.get_bptr().c_str());
-    off += ext.get_length();
+    auto ext_len = ext.get_length();
+    iter.copy(ext_len, ext.get_mutable_bptr().c_str());
+    off += ext_len;
   }
 }
 
@@ -1459,6 +1467,9 @@ TransactionManager::promote_extent(
     for (auto &extent : promoted_raw_extents) {
       auto slice_laddr = (orig_laddr + offset).checked_to_laddr();
       auto slice_length = extent->get_length();
+      // copies: orig_ext stays in the cache as this extent's shadow, so
+      // sharing its raw would alias two live extents, see
+      // prepare_inplace_modify()
       extent->rewrite(t, *orig_ext, offset, false);
       if (extent->get_paddr().is_absolute()) {
         assert(!cache->is_on_cold_tier(extent->get_paddr()));
@@ -1466,9 +1477,6 @@ TransactionManager::promote_extent(
 
       auto lext = extent->cast<LogicalChildNode>();
       lext->set_laddr(slice_laddr);
-      //TODO: this memory copy should be saved
-      orig_ext->get_bptr().copy_out(
-        offset, slice_length, lext->get_bptr().c_str());
       lext->set_last_committed_crc(lext->calc_crc32c());
 
       promoted_extents.push_back(lext);
@@ -1513,11 +1521,6 @@ TransactionManager::promote_extent(
       assert(!cache->is_on_cold_tier(lext->get_paddr()));
     }
     t.touch_laddr_prefix(orig_ext->get_laddr().get_object_prefix());
-    //TODO: this memory copy should be saved
-    orig_ext->get_bptr().copy_out(
-      0,
-      orig_ext->get_length(),
-      lext->get_bptr().c_str());
     promoted_extents.push_back(lext);
     auto remapped_cold_extent = cache->alloc_remapped_extent_by_type(
       t,

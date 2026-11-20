@@ -568,21 +568,29 @@ public:
            opt.hint == placement_hint_t::COLD);
 
     data_category_t category = get_extent_category(type);
-    opt.gen = adjust_generation(
-      category, type, opt.hint, opt.gen, opt.write_policy, opt.is_tracked);
-
+    rewrite_gen_t gen;
     paddr_t addr;
+
 #ifdef UNIT_TESTS_BUILT
     if (unlikely(opt.external_paddr.has_value())) {
       assert(opt.external_paddr->is_fake());
+      gen = adjust_generation(
+        category, type, opt.hint, opt.gen, opt.write_policy, opt.is_tracked);
       addr = *opt.external_paddr;
     } else
 #endif
-      if (opt.gen == INLINE_GENERATION) {
-      addr = make_record_relative_paddr(0);
-    } else {
-      assert(category == data_category_t::METADATA);
-      addr = get_writer(opt.hint, category, opt.gen)->alloc_paddr(length);
+    {
+      // adjust_generation() is the single source of truth for placement and
+      // carries its own fast path; get_writer() is two array lookups, so
+      // there is nothing left worth memoizing per transaction here.
+      gen = adjust_generation(
+        category, type, opt.hint, opt.gen, opt.write_policy, opt.is_tracked);
+      if (gen == INLINE_GENERATION) {
+        addr = make_record_relative_paddr(0);
+      } else {
+        assert(category == data_category_t::METADATA);
+        addr = get_writer(opt.hint, category, gen)->alloc_paddr(length);
+      }
     }
     assert(!(category == data_category_t::DATA));
 
@@ -594,7 +602,7 @@ public:
     // according to the allocator.
     auto bp = create_extent_ptr_zero(length);
 
-    return alloc_result_t{addr, std::move(bp), opt.gen};
+    return alloc_result_t{addr, std::move(bp), gen};
   }
 
   std::vector<alloc_result_t> alloc_new_data_extents(
@@ -611,9 +619,15 @@ public:
            opt.hint == placement_hint_t::COLD);
 
     data_category_t category = get_extent_category(type);
-    opt.gen = adjust_generation(
+    assert(category == data_category_t::DATA);
+
+    // adjust_generation() is the single source of truth for placement and
+    // carries its own fast path; get_writer() is two array lookups, so
+    // there is nothing left worth memoizing per transaction here.
+    rewrite_gen_t gen = adjust_generation(
       category, type, opt.hint, opt.gen, opt.write_policy, opt.is_tracked);
-    assert(opt.gen != INLINE_GENERATION);
+    assert(gen != INLINE_GENERATION);
+    ExtentOolWriter* writer = get_writer(opt.hint, category, gen);
 
     // XXX: bp might be extended to point to different memory (e.g. PMem)
     // according to the allocator.
@@ -621,14 +635,12 @@ public:
 #ifdef UNIT_TESTS_BUILT
     if (unlikely(opt.external_paddr.has_value())) {
       assert(opt.external_paddr->is_fake());
-      auto bp = create_extent_ptr_zero(length);
-      allocs.emplace_back(alloc_result_t{*opt.external_paddr, std::move(bp), opt.gen});
+      auto bp = create_extent_ptr_rand(length);
+      allocs.emplace_back(alloc_result_t{*opt.external_paddr, std::move(bp), gen});
     } else
 #endif
     {
-      assert(category == data_category_t::DATA);
-      auto addrs = get_writer(opt.hint, category, opt.gen)->alloc_paddrs(
-        length, opt.paddr_hint);
+      auto addrs = writer->alloc_paddrs(length, opt.paddr_hint);
       if (max_data_allocation_size && max_data_allocation_size < length) {
         allocs.reserve((length + max_data_allocation_size - 1) / max_data_allocation_size);
       } else {
@@ -641,14 +653,14 @@ public:
           if (max_data_allocation_size) {
             len = std::min(max_data_allocation_size, len);
           }
-          auto bp = create_extent_ptr_zero(len);
+          auto bp = create_extent_ptr_uninit(len);
           auto start = ext.start.is_delayed()
                         ? ext.start
                         : ext.start + (ext.len - left);
-          allocs.emplace_back(alloc_result_t{start, std::move(bp), opt.gen});
+          allocs.emplace_back(alloc_result_t{start, std::move(bp), gen});
           SUBDEBUGT(seastore_epm,
                     "allocated {} 0x{:x}B extent at {}, opt.hint={}, opt.gen={}",
-                    t, type, len, start, opt.hint, opt.gen);
+                    t, type, len, start, opt.hint, gen);
           left -= len;
         }
       }
@@ -857,6 +869,39 @@ private:
       write_policy_t policy,
       bool is_tracked) {
     assert(is_real_type(type));
+
+    // Fast path for the typical client write.  This is a shortcut only: it
+    // must return exactly what the general path below would, so everything
+    // that path special-cases is excluded here --
+    //   - root extents are pinned to INLINE_GENERATION on every backend,
+    //     not just SEGMENTED;
+    //   - placement_hint_t::COLD and tracked extents take tier adjustments;
+    //   - DATA under WRITE_THROUGH with a cold tier is pinned to the hot
+    //     tier, whether or not the background process is ready yet.
+    // The trailing dynamic_max_rewrite_generation clamp cannot apply because
+    // INLINE_GENERATION and OOL_GENERATION are below every rewrite
+    // generation.
+    if (likely(gen == INIT_GENERATION &&
+               hint != placement_hint_t::COLD &&
+               !is_tracked &&
+               !is_root_type(type))) {
+      if (category == data_category_t::METADATA) {
+        // matches both the SEGMENTED is_lba_backref_node() case and the
+        // INIT_GENERATION metadata case below
+        if (get_main_backend_type() == backend_type_t::SEGMENTED) {
+          return INLINE_GENERATION;
+        }
+        assert(get_main_backend_type() == backend_type_t::RANDOM_BLOCK);
+        return OOL_GENERATION;
+      }
+      assert(category == data_category_t::DATA);
+      if (!background_process.has_cold_tier() ||
+          policy != write_policy_t::WRITE_THROUGH) {
+        return OOL_GENERATION;
+      }
+      // else fall through: pinned to the hot tier
+    }
+
     if (is_root_type(type)) {
       gen = INLINE_GENERATION;
     } else if (get_main_backend_type() == backend_type_t::SEGMENTED &&

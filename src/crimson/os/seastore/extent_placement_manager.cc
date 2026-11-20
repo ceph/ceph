@@ -575,10 +575,13 @@ ExtentPlacementManager::dispatch_delayed_extents(Transaction &t)
         res.usage.cleaner_usage.cold_ool_usage += extent->get_length();
       }
       t.mark_delayed_extent_ool(extent);
+      // get_writer() is two array lookups keyed on (category, generation);
+      // memoizing it per transaction is not worth carrying stale placement
+      // state across reset_preserve_handle().
       auto writer_ptr = get_writer(
-          extent->get_user_hint(),
-          get_extent_category(extent->get_type()),
-          extent->get_rewrite_generation());
+        extent->get_user_hint(),
+        get_extent_category(extent->get_type()),
+        extent->get_rewrite_generation());
       assert(writer_ptr != nullptr);
       res.alloc_map[writer_ptr->get_writer_id()].extents.emplace_back(extent);
     }

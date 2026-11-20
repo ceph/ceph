@@ -911,6 +911,8 @@ public:
    *
    * Same as alloc_and_copy_non_data_extent(), for OBJECT_DATA_BLOCK,
    * which may span multiple destination extents.
+   *
+   * Copies out of `bl`; the destination extents never alias it.
    */
   move_region_iertr::future<> alloc_and_copy_data_extents(
     Transaction &t,
