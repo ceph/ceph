@@ -6202,6 +6202,8 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
     }
   }
   attrs.erase(RGW_ATTR_TAIL_TAG);
+  // the head may also be the olh; its olh xattrs belong to the olh ops
+  erase_olh_attrs(attrs);
 
   {
     bufferlist bl;

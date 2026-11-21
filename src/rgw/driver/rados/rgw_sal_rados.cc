@@ -3762,6 +3762,8 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
           attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
       	  attrs.erase(RGW_ATTR_RESTORE_VERSIONED_EPOCH);
       	  attrs.erase(RGW_ATTR_DELETE_AT);
+          // the head may also be the olh; its olh xattrs belong to the olh ops
+          RGWRados::erase_olh_attrs(attrs);
 
           bufferlist bl;
           bl.append(tier_config.name);
@@ -3868,6 +3870,8 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
 
   attrs.erase(RGW_ATTR_ID_TAG);
   attrs.erase(RGW_ATTR_TAIL_TAG);
+  // the head may also be the olh; its olh xattrs belong to the olh ops
+  RGWRados::erase_olh_attrs(attrs);
 
   // erase restore attrs
   attrs.erase(RGW_ATTR_RESTORE_STATUS);
