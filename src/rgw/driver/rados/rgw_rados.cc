@@ -3512,7 +3512,10 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
-  if (state->is_olh) {
+  // an olh head exists, so a reset removes it with remove_rgw_head_obj, which
+  // keeps its olh xattrs. writing the olh tag from state here could undo an
+  // olh change made since the read
+  if (state->is_olh && !reset_obj) {
     op.setxattr(RGW_ATTR_OLH_ID_TAG, state->olh_tag);
   }
 
