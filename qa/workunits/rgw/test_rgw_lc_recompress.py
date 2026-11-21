@@ -27,7 +27,8 @@ Test plan:
   5. GET object and verify data integrity
 
 Also checks that a transition canceled by a concurrent overwrite is
-not reported as transitioned.
+not reported as transitioned, and that transitioning a null version
+whose head is also the olh doesn't undo a racing versioned write.
 
 With --encrypt, objects are uploaded with SSE-KMS and the test
 verifies encryption is preserved across each transition. This
@@ -47,6 +48,10 @@ KMS_KEY_ID = 'testkey-1'
 
 LC_POLL_INTERVAL = 10
 LC_TIMEOUT = 120
+# rgw lc debug interval in qa/suites/rgw/lifecycle/overrides.yaml
+DAEMON_LC_DEBUG_INTERVAL = 10
+# how long radosgw-admin holds a transition for a racing request
+LC_INJECT_DELAY_SEC = 10
 
 
 def is_aead_crypt_mode(mode):
@@ -252,6 +257,150 @@ def run_happy_path_transition_tests(size_kb, encrypt):
     log.info(f'{label} test passed')
 
 
+def run_failure_test_null_version_transition_racing_olh(current, race):
+    """
+    Write a new version (race='put') or a delete marker (race='delete') while
+    lifecycle is transitioning a null version, current or noncurrent. The null
+    version's head is also the olh, which the racing write updates without
+    changing the head's tag or mtime, so the transition must not point the olh
+    back at the version that was current when it read the head.
+    """
+    which = 'current' if current else 'noncurrent'
+    log.info(f'=== Testing transition of a {which} null version racing a {race} ===')
+    object_key = f'test-object-olh-{which}-{race}'
+    null_body = b'null data'
+    new_body = b'new current data'
+    bucket_name = f'{BUCKET_NAME}-olh-{which}-{race}'
+
+    conn = boto_connect(ACCESS_KEY, SECRET_KEY)
+    client = conn.meta.client
+
+    def latest_versions():
+        listing = client.list_object_versions(Bucket=bucket_name, Prefix=object_key)
+        return [v['VersionId'] for v in
+                listing.get('Versions', []) + listing.get('DeleteMarkers', [])
+                if v['IsLatest']]
+
+    # a bucket left by an earlier run would already be versioned
+    try:
+        old = conn.Bucket(bucket_name)
+        old.object_versions.all().delete()
+        old.delete()
+    except client.exceptions.NoSuchBucket:
+        pass
+    bucket = conn.create_bucket(Bucket=bucket_name)
+    # both lifecycle clocks start no earlier than this
+    clock_start = time.time()
+    # written before versioning is enabled, so it's the null version. the next
+    # write makes its head the olh
+    bucket.put_object(Key=object_key, Body=null_body)
+    client.put_bucket_versioning(Bucket=bucket_name,
+                                 VersioningConfiguration={'Status': 'Enabled'})
+    v1 = client.put_object(Bucket=bucket_name, Key=object_key,
+                           Body=b'old current data')['VersionId']
+    if current:
+        # removing v1 makes the null version current again, its head still the olh
+        client.delete_object(Bucket=bucket_name, Key=object_key, VersionId=v1)
+        latest = latest_versions()
+        assert latest == ['null'], f'null version is not current: {latest}'
+
+    # due in 5s for radosgw-admin (1s days) but in 50s for rgw's own LC thread (10s days)
+    transition_days = 5
+    days_key, transitions_key = \
+        ('Days', 'Transitions') if current else \
+        ('NoncurrentDays', 'NoncurrentVersionTransitions')
+    client.put_bucket_lifecycle_configuration(
+        Bucket=bucket_name,
+        LifecycleConfiguration={'Rules': [{
+            'ID': f'{which}-to-lukewarm',
+            'Filter': {'Prefix': ''},
+            'Status': 'Enabled',
+            transitions_key: [{
+                days_key: transition_days,
+                'StorageClass': 'LUKEWARM',
+            }],
+        }]})
+    time.sleep(transition_days + 1)
+
+    # hold the transition after it reads the null version's head and before
+    # it rewrites it. finish before rgw's own LC thread could transition it
+    with tempfile.NamedTemporaryFile(suffix='.log') as lc_log:
+        def read_lc_log():
+            with open(lc_log.name, 'rb') as f:
+                return f.read()
+
+        lc = None
+        deadline = min(time.time() + LC_TIMEOUT,
+                       clock_start + transition_days * DAEMON_LC_DEBUG_INTERVAL
+                       - LC_INJECT_DELAY_SEC - 5)
+        assert time.time() < deadline, \
+            'setup too slow for the daemon LC window, rgw could transition the null version first'
+        try:
+            while b'injecting delay' not in read_lc_log():
+                if lc is None or lc.poll() is not None:
+                    lc = subprocess.Popen([
+                        'radosgw-admin', 'lc', 'process', f'--bucket={bucket_name}',
+                        '--rgw-lc-debug-interval=1',
+                        f'--rgw-inject-delay-sec={LC_INJECT_DELAY_SEC}',
+                        '--rgw-inject-delay-pattern=delay_copy_obj_data_complete',
+                        '--debug-rgw-lifecycle=2', f'--log-file={lc_log.name}'])
+                assert time.time() < deadline, 'timed out waiting for the transition to start'
+                time.sleep(0.5)
+            delay_start = time.time()
+            if race == 'put':
+                new_id = client.put_object(Bucket=bucket_name, Key=object_key,
+                                           Body=new_body)['VersionId']
+            else:
+                resp = client.delete_object(Bucket=bucket_name, Key=object_key)
+                assert resp.get('DeleteMarker'), f'no delete marker created: {resp}'
+                new_id = resp['VersionId']
+            # the log is polled every 0.5s, so allow for the delay having
+            # started up to that much before delay_start
+            elapsed = time.time() - delay_start
+            assert elapsed < LC_INJECT_DELAY_SEC - 1, \
+                f'{race} took {elapsed:.1f}s, past the transition\'s delay'
+            assert lc.poll() is None, \
+                f'the transition finished before the {race} returned'
+            assert lc.wait(timeout=LC_TIMEOUT) == 0
+        finally:
+            if lc is not None and lc.poll() is None:
+                lc.kill()
+                lc.wait()
+        out = read_lc_log()
+
+    # nothing changed the null version, so its transition went through
+    assert [line for line in out.splitlines()
+            if b'TRANSITIONED:' in line and object_key.encode() in line], \
+        'null version was not transitioned'
+    head = client.head_object(Bucket=bucket_name, Key=object_key, VersionId='null')
+    assert head.get('StorageClass') == 'LUKEWARM', \
+        f'null version was not transitioned: {head.get("StorageClass")}'
+    got = client.get_object(Bucket=bucket_name, Key=object_key, VersionId='null')
+    assert got['Body'].read() == null_body
+
+    # the listing and a plain GET agree on the version written during the
+    # transition
+    latest = latest_versions()
+    assert latest == [new_id], f'expected {new_id} to be current, listing shows {latest}'
+    # a GET of the null version returns no version id
+    if race == 'put':
+        got = client.get_object(Bucket=bucket_name, Key=object_key)
+        got_id = got.get('VersionId', 'null')
+        assert got_id == new_id, f'GET returned version {got_id}, expected {new_id}'
+        assert got['Body'].read() == new_body
+    else:
+        try:
+            got = client.get_object(Bucket=bucket_name, Key=object_key)
+            raise AssertionError(f'GET returned version {got.get("VersionId", "null")}'
+                                 ' behind a delete marker')
+        except client.exceptions.NoSuchKey:
+            pass
+
+    bucket.object_versions.all().delete()
+    bucket.delete()
+    log.info(f'Transition of a {which} null version racing a {race} test passed')
+
+
 def run_failure_test_canceled_transition():
     """
     Overwrite an object while lifecycle is transitioning it.
@@ -321,6 +470,12 @@ def main():
         run_happy_path_transition_tests(size_kb, encrypt)
 
     run_failure_test_canceled_transition()
+    if not encrypt:
+        # these races don't depend on encryption
+        run_failure_test_null_version_transition_racing_olh(False, 'put')
+        run_failure_test_null_version_transition_racing_olh(False, 'delete')
+        run_failure_test_null_version_transition_racing_olh(True, 'put')
+        run_failure_test_null_version_transition_racing_olh(True, 'delete')
 
     suffix = ' (with encryption)' if encrypt else ''
     log.info(f'All lifecycle recompression tests passed{suffix}')
