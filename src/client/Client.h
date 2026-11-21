@@ -1343,6 +1343,8 @@ protected:
   void signal_caps_inode(Inode *in);
   void wait_on_caps(Inode *in);
   int put_cap_ref_fast(Inode *in, int cap);
+  template <typename F>
+  bool _getattr_fast(Inode *in, unsigned mask, F&& fill);
   void _put_cap_ref_last(Inode *in, int last);
   bool _read_fast(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
                   int *pr, bool nowait = false);
@@ -1672,6 +1674,9 @@ protected:
       ~initialize_state_t() {}
   };
 
+  // client_trace is written: the calls take the slow paths, which do it.
+  // Next to mount_state, which every call looks at too.
+  std::atomic<bool> trace_calls = false;
   struct mount_state_t mount_state;
   struct initialize_state_t initialize_state;
 
