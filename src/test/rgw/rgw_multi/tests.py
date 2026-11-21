@@ -4407,6 +4407,17 @@ def test_topic_notification_sync():
         for topic_arn_map in topic_list:
             assert_true(topic_arn_map['TopicArn'] in topic_arns)
 
+    # verify the queue of each persistent topic exists in all zones. topics
+    # created on another zone reach this one through metadata sync, and
+    # "topic dump" fails if any of the queue shards is missing
+    for conn in zonegroup_conns.zones:
+        for topic_arn in topic_arns:
+            topic_name = topic_arn.split(':')[-1]
+            cmd = ['topic', 'dump', '--topic', topic_name,
+                   '--account-id', user.account] + conn.zone.zone_args()
+            _, retcode = conn.zone.cluster.admin(cmd, check_retcode=False, read_only=True)
+            assert_equal(retcode, 0, 'topic dump failed for zone=%s topic=%s' % (conn.name, topic_name))
+
     # create a bucket
     bucket = zonegroup_conns.rw_zones[0].create_bucket(gen_bucket_name())
     log.debug('created bucket=%s', bucket.name)
