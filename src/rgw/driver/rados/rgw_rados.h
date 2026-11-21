@@ -500,6 +500,9 @@ protected:
 public:
   RGWRados() = default;
 
+  // erase the olh xattrs (RGW_ATTR_OLH_PREFIX) from a head's attrs
+  static void erase_olh_attrs(std::map<std::string, bufferlist>& attrs);
+
   RGWRados& set_use_cache(bool status) {
     use_cache = status;
     return *this;
