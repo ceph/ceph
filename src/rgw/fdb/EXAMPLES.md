@@ -24,6 +24,11 @@ For a complete Ceph-specific use of these pieces, see
 composed key selection, borrowed typed helpers, and staged publication after
 one confirmed batch commit.
 
+For native asynchronous composition, see the separate
+[experimental Asio and NVIDIA stdexec extension](experimental/README.md).
+It keeps ordinary completion channels native and shares structured commit
+classification and conservative replay checks with the synchronous core.
+
 Choose the interface according to transaction ownership:
 
 | Need | Usual interface |
@@ -3073,3 +3078,73 @@ For traversal, callbacks, and paging examples, see
 - `query_options::result_limit` applies per emitted interval, across its native
   windows. `page` bounds the logical returned page; `target_bytes` is a native
   per-request size target. These controls do not impose a whole-query byte budget.
+
+## Optional native concurrency
+
+Configure Ceph with `WITH_RADOSGW_FDB=ON` and
+`LIBFDB_EXPERIMENTAL_CONCURRENCY=NVIDIA_STDEXEC`, then link `rgw_fdb_execution`.
+The concurrency selector defaults to `OFF`; its other choice is `ASIO`.
+Selecting a backend requires FoundationDB support. The extension requires C++23
+and uses the configured, pinned stdexec dependency for NVIDIA mode. See the
+[backend and operation tables](experimental/README.md) for the common interfaces
+and backend differences.
+
+The following example is NVIDIA-specific. It owns its read keys, supplies the
+coroutine's application scheduler, and returns the body's string inside a
+`transaction_result<std::tuple<std::string>>` after confirmed commit:
+
+```cpp
+#include "rgw/ceph_fdb_execution.h"
+#include <exec/single_thread_context.hpp>
+#include <array>
+#include <stop_token>
+#include <string>
+#include <tuple>
+
+namespace lfdb = ceph::libfdb;
+namespace lfdbx = lfdb::experimental;
+
+lfdb::transaction_result<std::tuple<std::string>>
+read_user(lfdb::database_handle dbh, optional_yield y, std::stop_token stop)
+{
+  exec::single_thread_context application;
+  auto body = [](lfdb::transaction_handle txn) -> stdexec::task<std::string> {
+    auto [name, count] = co_await lfdbx::get_all<std::string, int>(
+      txn, std::array<std::string, 2> {"user/name", "user/count"});
+    co_return name.value_or("unknown") + ":" + std::to_string(count.value_or(0));
+  };
+  auto work = lfdbx::transact(lfdb::with_result, lfdb::retry_if<> {}, dbh,
+                            lfdb::transaction_options {}, body);
+  return lfdbx::wait(stdexec::starts_on(application.get_scheduler(), std::move(work)),
+                     y, stop);
+}
+```
+
+An application normally reuses its own scheduler; this example owns one thread
+only for clarity. The library does not create an application worker pool. Keep
+the scheduler and other borrowed application state alive until completion.
+For a successful `outcome`, `std::get<0>(outcome->value)` holds the string and
+`outcome->status` records attempts and commit disposition. On failure,
+`outcome.error()` retains phase, status, primary cause, and any recovery cause.
+The tagged owner accepts exception-only body errors and nothrow-movable owning
+successful values. A body returning several sender values produces one tuple;
+a body returning a tuple contributes that tuple as one nested element.
+
+`retry_if<> {}` uses the ordinary recovery decision. Application policy can be
+supplied with `retry_if(policy)`; unknown or unconfirmed commits do not replay
+automatically. A confirmed commit remains successful after a late stop request.
+Grouped reads default to `read_mode::serializable`; their optional final argument
+also accepts `read_mode::snapshot`, with the same semantics as synchronous reads.
+Decoding resumes on the application scheduler, and codec exceptions retain their
+application origin. The typed grouped-read and tagged-owner overloads above are
+available in NVIDIA mode.
+
+To cancel from another part of the application, retain a `std::stop_source`, pass
+its `get_token()`, and call `request_stop()` when appropriate. The completion-token
+form is `lfdbx::async_wait(sender, stop, completion_token)`; it combines that token
+with the token's associated Asio cancellation slot and preserves its executor and
+allocator. `wait(sender, null_yield, stop)` blocks and forwards the same stop token.
+Stop does not establish rollback after commit submission. Existing terminal
+overloads without an external token remain available. See
+[native structured owners and cancellation](experimental/README.md#nvidia-structured-owners-and-grouped-reads)
+for result and recovery contracts.
