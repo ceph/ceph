@@ -55,5 +55,70 @@ For example::
 
 	sudo rbd device unmap /dev/rbd/rbd/foo
 
+Troubleshooting a Failed Map
+============================
+
+``rbd device map`` fails when the client kernel lacks a feature that the image
+or the cluster requires. The two cases fail differently.
+
+Image Features
+--------------
+
+If the kernel does not support a feature that is enabled on the image, the map
+fails at once. The error names the feature and the command that disables it::
+
+  rbd: sysfs write failed
+  RBD image feature set mismatch. You can disable features unsupported by the kernel with "rbd feature disable mypool/myimg journaling".
+  In some cases useful info is found in syslog - try "dmesg | tail".
+  rbd: map failed: (6) No such device or address
+
+Disabling a feature turns it off for every client of the image, so check first
+that nothing depends on it. For example, disabling ``journaling`` deletes the
+image's journal, and in a pool whose mirror mode is ``pool`` it also stops
+mirroring the image.
+
+Then disable the feature and map the image again:
+
+.. prompt:: bash $
+
+   rbd feature disable mypool/myimg journaling
+
+Cluster Features
+----------------
+
+If the kernel lacks a feature that the cluster requires of its clients, for
+example support for the cluster's CRUSH tunables, the Monitors refuse the
+connection. The client keeps retrying, so the map appears to hang for about 60
+seconds before it fails::
+
+  rbd: sysfs write failed
+  In some cases useful info is found in syslog - try "dmesg | tail".
+  rbd: map failed: (110) Connection timed out
+
+The kernel log names the missing feature bits:
+
+.. prompt:: bash $
+
+   sudo dmesg | tail
+
+::
+
+  libceph: RADOS feature set mismatch: server's required > my supported 0x2f018fb87aa4aafe, missing 0x80000000
+  libceph: mon0 (2)192.168.1.1:3300 missing required protocol features
+
+In this example, ``missing 0x80000000`` is bit 31, the part of the
+``SERVER_REEF`` feature mask that the kernel lacks (see
+``src/include/ceph_features.h``). The cluster requires ``SERVER_REEF`` of its
+clients while the OSD map holds ``pg-upmap-primary`` mappings. No kernel client
+supports ``pg-upmap-primary`` yet, so a newer kernel does not help here. If the
+balancer is in ``read`` or ``upmap-read`` mode, first switch it to a mode that
+does not use ``pg-upmap-primary``, so that it does not add the mappings back.
+Then remove the mappings. See :ref:`read_balancer`.
+
+For other missing features, upgrade the client kernel to one that has them.
+
+If the missing feature comes from the CRUSH tunables, you can instead set a
+tunables profile that the kernel supports, but this moves data. See
+:ref:`crush-map-tunables`.
 
 .. _cephx: ../../rados/operations/user-management/
