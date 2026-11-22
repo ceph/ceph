@@ -883,6 +883,9 @@ if(WITH_RADOSGW_FDB)
   FORCE YES
   OPTIONS "LIBFDB_BUILD_TESTS OFF" "LIBFDB_BUILD_EXAMPLES OFF" "LIBFDB_INSTALL OFF")
  add_library(rgw_fdb ALIAS libfdb)
+ if(TARGET libfdb_execution)
+  add_library(rgw_fdb_execution ALIAS libfdb_execution)
+ endif()
 
  target_link_libraries(rgw_common PUBLIC
   rgw_fdb)
