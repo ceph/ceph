@@ -6,6 +6,7 @@
   [disabled]="disabled"
   description="Copy to Clipboard"
   i18n-description
+  [attr.aria-label]="text ? null : copyLabel"
   type="button"
   (click)="onClick()"
 >
