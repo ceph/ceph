@@ -114,6 +114,11 @@ class SubvolumeV2(SubvolumeV1):
         except ValueError:
             return False
 
+    @property
+    def snap_root(self):
+        """Directory mirrored for snapshots. v2 snaps are on the name directory."""
+        return self.base_path
+
     def snapshot_base_path(self):
         return os.path.join(self.base_path, self.vol_spec.snapshot_dir_prefix.encode('utf-8'))
 

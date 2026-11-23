@@ -76,6 +76,11 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
         except cephfs.Error as e:
             raise VolumeException(-e.args[0], e.args[1])
 
+    @property
+    def snap_root(self):
+        """Directory mirrored for snapshots. v1 snaps are on the UUID directory."""
+        return self.path
+
     def snapshot_base_path(self):
         """ Base path for all snapshots """
         return os.path.join(self.path, self.vol_spec.snapshot_dir_prefix.encode('utf-8'))
