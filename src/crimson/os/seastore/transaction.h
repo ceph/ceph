@@ -6,6 +6,7 @@
 #include <chrono>
 #include <iostream>
 #include <memory_resource>
+#include <vector>
 
 #include <boost/intrusive/list.hpp>
 
@@ -181,21 +182,72 @@ public:
     }
   }
 
-  // Returns true if added, false if already added or weak
   struct maybe_add_readset_ret {
     bool added = false;
     bool is_paddr_known = true;
   };
+  // Without a read set a repeated access can't be told apart from the
+  // first: report every access as added, so the caller touches the LRU.
   maybe_add_readset_ret maybe_add_to_read_set(CachedExtentRef ref) {
-    return {false, true};
+    assert(ref->is_stable());
+    assert(ref->get_paddr().is_absolute()
+           || ref->get_paddr().is_record_relative());
+    if (is_weak()) {
+      return {false, true /* meaningless */};
+    }
+    bool is_paddr_known = ref->get_paddr().is_absolute();
+    reader_track(std::move(ref));
+    return {true, is_paddr_known};
   }
 
   bool is_in_read_set(CachedExtentRef extent) const {
     return false;
   }
 
-  void add_to_read_set(CachedExtentRef ref) {}
-  void maybe_add_to_read_set_step_2(CachedExtentRef ref) {}
+  void add_to_read_set(CachedExtentRef ref) {
+    reader_track(std::move(ref));
+  }
+  void maybe_add_to_read_set_step_2(CachedExtentRef ref) {
+    reader_track(std::move(ref));
+  }
+
+  /**
+   * Reader validation
+   *
+   * READ transactions run concurrently with the writer. A reader remembers
+   * the extents it accessed and is stale once one got invalidated, then it
+   * is interrupted at its next continuation and retried by repeat_eagain.
+   * Cache's invalidation epoch avoids rescanning until something was
+   * invalidated. Weak transactions are not validated.
+   */
+  bool is_validated_reader() const {
+    return src == src_t::READ && !weak;
+  }
+
+  bool is_reader_stale() {
+    if (!is_validated_reader() || !invalidation_epoch) {
+      return false;
+    }
+    if (reader_stale) {
+      return true;
+    }
+    if (*invalidation_epoch == reader_checked_epoch) {
+      return false;
+    }
+    reader_checked_epoch = *invalidation_epoch;
+    for (auto &e : reader_extents) {
+      if (!e->is_valid()) {
+        reader_stale = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void set_invalidation_epoch(const uint64_t *epoch) {
+    invalidation_epoch = epoch;
+    reader_checked_epoch = *epoch;
+  }
 
   void add_fresh_extent(
     CachedExtentRef ref) {
@@ -561,6 +613,7 @@ public:
     backref_tree_stats = {};
     ool_write_stats = {};
     rewrite_stats = {};
+    force_rewrite_invalidate = false;
     assert(backref_entries.empty());
     if (!has_reset) {
       has_reset = true;
@@ -702,6 +755,10 @@ public:
 
   btree_cursor_stats_t cursor_stats;
 
+  /// Set by a background rewrite that changes the LBA tree's shape: its
+  /// commit invalidates the priors so that readers holding one restart.
+  bool force_rewrite_invalidate = false;
+
   struct lmapping_t {
     laddr_t dest = L_ADDR_NULL;
     extent_len_t len = 0;
@@ -741,7 +798,28 @@ private:
   friend Ref make_test_transaction();
 
   void clear_read_set() {
+    reader_extents.clear();
+    reader_stale = false;
+    if (invalidation_epoch) {
+      reader_checked_epoch = *invalidation_epoch;
+    }
   }
+
+  void reader_track(CachedExtentRef ref) {
+    if (!is_validated_reader()) {
+      return;
+    }
+    // consecutive accesses to the same extent are common
+    if (!reader_extents.empty() && reader_extents.back() == ref) {
+      return;
+    }
+    reader_extents.emplace_back(std::move(ref));
+  }
+
+  const uint64_t *invalidation_epoch = nullptr;
+  uint64_t reader_checked_epoch = 0;
+  bool reader_stale = false;
+  std::vector<CachedExtentRef> reader_extents;
 
   std::pair<get_extent_ret, CachedExtentRef> do_get_extent(paddr_t addr) {
     LOG_PREFIX(Transaction::do_get_extent);
@@ -914,7 +992,7 @@ constexpr bool should_use_no_conflict_publish(const Transaction &t,
   if (is_root_type(ext_type)) {
     return false;
   }
-  return is_rewrite_transaction(t.get_src());
+  return !t.force_rewrite_invalidate && is_rewrite_transaction(t.get_src());
 }
 
 }

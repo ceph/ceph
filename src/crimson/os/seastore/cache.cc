@@ -1114,6 +1114,7 @@ void Cache::invalidate_extent(
     CachedExtent& extent)
 {
   extent.set_invalid(t);
+  ++invalidation_epoch;
 }
 
 void Cache::on_transaction_destruct(Transaction& t)

@@ -15,7 +15,7 @@ namespace crimson::os::seastore {
 
 bool TransactionConflictCondition::is_conflicted() const
 {
-  return false;
+  return t.is_reader_stale();
 }
 
 }
