@@ -214,6 +214,48 @@ class SubvolumeV2(SubvolumeV1):
                 e = VolumeException(-e.args[0], e.args[1])
             raise e
 
+    def create_from_template(self, spec, pool_layout=None):
+        """Create this v2 subvolume, or a new incarnation, from ``spec``."""
+        subvolume_type = SubvolumeTypes.from_value(spec['type'])
+        retained = self.retained
+        if retained and self.has_pending_purges:
+            raise VolumeException(-errno.EAGAIN, "asynchronous purge of subvolume in progress")
+        # A live subvolume is refreshed by the caller. Reaching here with
+        # metadata already loaded would init over it and then trash it.
+        if not retained and self.metadata_mgr.config.has_section(MetadataManager.GLOBAL_SECTION):
+            raise VolumeException(
+                -errno.EINVAL,
+                f"subvolume '{self.subvolname}' already exists")
+        subvol_path = os.path.join(self.base_path, spec['uuid'].encode('utf-8'))
+        try:
+            create_base_dir(self.fs, self.group.path, self.vol_spec.DEFAULT_MODE)
+            pool = self.template_data_pool(pool_layout)
+            self.fs.mkdirs(subvol_path, spec['mode'])
+            self.mark_subvolume()
+            qpath = subvol_path.decode('utf-8')
+            if retained:
+                self._set_incarnation_metadata(subvolume_type, qpath,
+                                               SubvolumeStates.STATE_COMPLETE)
+                self.metadata_mgr.flush()
+            else:
+                self.init_config(SubvolumeV2.VERSION, subvolume_type, qpath,
+                                 SubvolumeStates.STATE_COMPLETE)
+            self.auth_mdata_mgr.create_subvolume_metadata_file(
+                self.group.groupname, self.subvolname)
+            self.apply_template_attrs(spec, pool)
+        except (VolumeException, MetadataMgrException, cephfs.Error) as e:
+            try:
+                self._remove_on_failure(subvol_path, retained)
+            except VolumeException as ve:
+                log.info("failed to cleanup subvolume '{0}' ({1})".format(self.subvolname, ve))
+
+            if isinstance(e, MetadataMgrException):
+                log.error("metadata manager exception: {0}".format(e))
+                e = VolumeException(-errno.EINVAL, f"exception in subvolume metadata: {os.strerror(-e.args[0])}")
+            elif isinstance(e, cephfs.Error):
+                e = VolumeException(-e.args[0], e.args[1])
+            raise e
+
     def create_clone(self, pool, source_volname, source_subvolume, snapname):
         subvolume_type = SubvolumeTypes.TYPE_CLONE
         try:
