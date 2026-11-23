@@ -14,6 +14,7 @@
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include <seastar/util/defer.hh>
 
 #include "include/ceph_assert.h"
@@ -973,9 +974,30 @@ public:
    * submit_transaction
    *
    * Atomically submits transaction to persistence
+   *
+   * reserved: usage already reserved through reserve_writer_usage(). The
+   * submit then never waits for space (see writer_gate_t).
    */
   using submit_transaction_iertr = base_iertr;
-  submit_transaction_iertr::future<> submit_transaction(Transaction &);
+  submit_transaction_iertr::future<> submit_transaction(
+    Transaction &,
+    const io_usage_t *reserved = nullptr);
+
+  /**
+   * reserve_writer_usage
+   *
+   * Reserves the space a writer will consume, before it takes the writer
+   * gate. May wait for background work, so it must not be called while
+   * holding the gate. Reservations are serialized.
+   */
+  seastar::future<> reserve_writer_usage(io_usage_t usage) {
+    auto units = co_await seastar::get_units(reserve_lock, 1);
+    co_await epm->reserve_projected_usage(usage);
+  }
+
+  void release_writer_usage(const io_usage_t &usage) {
+    epm->release_projected_usage(usage);
+  }
 
   /**
    * flush
@@ -992,6 +1014,10 @@ public:
 
   shard_stats_t& get_shard_stats() {
     return shard_stats;
+  }
+
+  writer_gate_t& get_writer_gate() final {
+    return writer_gate;
   }
 
   /// weak transaction should be type READ
@@ -1455,6 +1481,10 @@ private:
   bool full_extent_integrity_check = true;
 
   shard_stats_t& shard_stats;
+
+  writer_gate_t writer_gate;
+  seastar::semaphore reserve_lock{1};
+  bool warned_ungated_commit = false;
 
   bool can_drop_backref() const {
     return cache->can_drop_backref();
