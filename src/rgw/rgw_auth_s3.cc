@@ -199,6 +199,12 @@ bool rgw_create_s3_canonical_header(const DoutPrefixProvider *dpp,
                                     std::string& dest,
                                     const bool qsr)
 {
+  // SigV2 cannot authenticate the non-x-amz RDMA descriptor.
+  if (info.env->get("HTTP_X_RDMA_INFO")) {
+    ldpp_dout(dpp, 1) << "Signature rejected: x-rdma-info requires SigV4" << dendl;
+    return false;
+  }
+
   const char* const content_md5 = info.env->get("HTTP_CONTENT_MD5");
   if (content_md5) {
     for (const char *p = content_md5; *p; p++) {
@@ -779,6 +785,14 @@ get_v4_canonical_headers(CephContext* cct,
     }
 
     canonical_hdrs_map[token] = rgw_trim_whitespace(token_value);
+  }
+
+  // An unsigned x-rdma-info could turn a signed empty PUT into an RDMA upload without invalidating the signature.
+  // Require it in SignedHeaders even when rgw_sigv4_insecure is enabled.
+  if (info.env->get("HTTP_X_RDMA_INFO") &&
+      !canonical_hdrs_map.contains("x-rdma-info")) {
+    dout(1) << "Signature rejected: x-rdma-info must be in SignedHeaders" << dendl;
+    return boost::none;
   }
 
   if (!cct->_conf->rgw_sigv4_insecure) {
