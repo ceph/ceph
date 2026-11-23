@@ -521,9 +521,11 @@ struct Inode : RefCountedObject {
     return opt.template get_meta< charmap_md_t >();
   }
   void set_quarantine() {
+    std::scoped_lock l(lock);  // a lookup of a cached name reads it
     optmetadata.get_or_create_opt(optkind_t::QUARANTINE);
   }
   void del_quarantine() {
+    std::scoped_lock l(lock);
     optmetadata.del_opt(optkind_t::QUARANTINE);
   }
   bool is_under_quarantine() const;
