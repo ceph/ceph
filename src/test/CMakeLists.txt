@@ -89,7 +89,11 @@ if(WITH_RADOSGW)
     # kafka_stub provides fake rd_kafka_* symbols for tests; needed
     # whenever we link against a dynamic system librdkafka (either
     # opted-in via WITH_SYSTEM_RDKAFKA, or as a fallback when the
-    # bundled submodule is not checked out).
+    # bundled submodule is not checked out). unittest_rgw_kafka does
+    # NOT use kafka_stub — it links the real librdkafka instead (see
+    # src/test/rgw/CMakeLists.txt), driving the in-process mock cluster
+    # shipped with librdkafka. The stub and the real library define
+    # the same symbols so they cannot coexist in one binary.
     if(WITH_SYSTEM_RDKAFKA OR NOT EXISTS "${CMAKE_SOURCE_DIR}/src/librdkafka/CMakeLists.txt")
       list(APPEND rgw_libs kafka_stub)
     endif()
