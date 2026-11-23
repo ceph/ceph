@@ -1510,6 +1510,7 @@ private:
   writer_gate_t writer_gate;
   seastar::semaphore reserve_lock{1};
   bool warned_ungated_commit = false;
+  bool warned_overcommit = false;
 
   bool can_drop_backref() const {
     return cache->can_drop_backref();
