@@ -11,6 +11,8 @@ namespace {
   seastar::logger& logger() {
     return crimson::get_logger(ceph_subsys_test);
   }
+
+  constexpr std::size_t ESTIMATED_METADATA = 16 << 10;
 }
 
 seastar::future<> TMDriver::write(
@@ -20,13 +22,19 @@ seastar::future<> TMDriver::write(
   logger().debug("Writing offset {}", offset);
   assert(offset % device->get_block_size() == 0);
   assert((ptr.length() % device->get_block_size()) == 0);
-  return seastar::do_with(ptr, [this, offset](auto& ptr) {
-    return repeat_eagain([this, offset, &ptr] {
+  // Reserve before the transaction takes the gate, see writer_gate_t.
+  io_usage_t usage;
+  usage.inline_usage = ptr.length() + ESTIMATED_METADATA;
+  usage.cleaner_usage.main_usage = usage.inline_usage;
+  return seastar::do_with(ptr, usage, [this, offset](auto& ptr, auto& usage) {
+    return tm->reserve_writer_usage(usage
+    ).then([this, offset, &ptr, &usage] {
+    return repeat_eagain([this, offset, &ptr, &usage] {
       return tm->with_transaction_intr(
         Transaction::src_t::MUTATE,
         "write",
 	CACHE_HINT_TOUCH,
-        [this, offset, &ptr](auto& t)
+        [this, offset, &ptr, &usage](auto& t)
       {
         return tm->remove(t, laddr_t::from_byte_offset(offset)
         ).discard_result().handle_error_interruptible(
@@ -38,7 +46,7 @@ seastar::future<> TMDriver::write(
 	    t,
 	    laddr_hint_t::create_as_fixed(laddr_t::from_byte_offset(offset)),
 	    ptr.length());
-        }).si_then([this, offset, &t, &ptr](auto extents) mutable {
+        }).si_then([this, offset, &t, &ptr, &usage](auto extents) mutable {
 	  boost::ignore_unused(offset);  // avoid clang warning;
 	  auto off = offset;
 	  auto left = ptr.length();
@@ -52,9 +60,12 @@ seastar::future<> TMDriver::write(
 	  }
 	  assert(!left);
           logger().debug("submitting transaction");
-          return tm->submit_transaction(t);
+          return tm->submit_transaction(t, &usage);
         });
       });
+    }).finally([this, &usage] {
+      tm->release_writer_usage(usage);
+    });
     });
   }).handle_error(
     crimson::ct_error::assert_all("store-nbd write")
