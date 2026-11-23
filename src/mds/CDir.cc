@@ -1087,7 +1087,7 @@ void CDir::split(int bits, std::vector<CDir*>* subs, MDSContext::vec& waiters, b
     subfrags[n++] = f;
     subs->push_back(f);
 
-    f->set_dir_auth(get_dir_auth());
+    f->set_dir_auth(get_dir_auth(), true);
     f->freeze_tree_state = freeze_tree_state;
     f->prepare_new_fragment(replay);
     f->init_fragment_pins();
@@ -1148,7 +1148,7 @@ void CDir::merge(const std::vector<CDir*>& subs, MDSContext::vec& waiters, bool 
 
   ceph_assert(subs.size() > 0);
 
-  set_dir_auth(subs.front()->get_dir_auth());
+  set_dir_auth(subs.front()->get_dir_auth(), true);
   freeze_tree_state = subs.front()->freeze_tree_state;
 
   for (const auto& dir : subs) {
@@ -3097,8 +3097,17 @@ mds_authority_t CDir::authority() const
 {
   if (is_subtree_root()) 
     return dir_auth;
-  else
-    return inode->authority();
+
+  const uint64_t gen = CInode::ancestry_gen.load(std::memory_order_relaxed);
+  const bool cache = CInode::cache_ancestry.load(std::memory_order_relaxed);
+  if (cache && auth_cache_gen == gen)
+    return auth_cache;
+  mds_authority_t a = inode->authority();
+  if (cache) {
+    auth_cache = a;
+    auth_cache_gen = gen;
+  }
+  return a;
 }
 
 /** is_subtree_root()
@@ -3154,8 +3163,12 @@ bool CDir::can_rep() const
 
 
 /** set_dir_auth
+ *
+ * same_ancestry: a new dirfrag from a split or merge, which takes the
+ * dir_auth of the dirfrag(s) it replaces under the same inode.  What
+ * authority() and find_snaprealm() return below it does not change.
  */
-void CDir::set_dir_auth(const mds_authority_t &a)
+void CDir::set_dir_auth(const mds_authority_t &a, bool same_ancestry)
 { 
   dout(10) << "setting dir_auth=" << a
 	   << " from " << dir_auth
@@ -3165,6 +3178,8 @@ void CDir::set_dir_auth(const mds_authority_t &a)
   bool was_ambiguous = dir_auth.second >= 0;
 
   // set it.
+  if (a != dir_auth && !same_ancestry)
+    CInode::ancestry_changed();
   dir_auth = a;
 
   // new subtree root?
