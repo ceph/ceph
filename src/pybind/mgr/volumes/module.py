@@ -244,6 +244,15 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             'perm': 'r'
         },
         {
+            'cmd': 'fs subvolume template export '
+                   'name=vol_name,type=CephString '
+                   'name=sub_name,type=CephString '
+                   'name=group_name,type=CephString,req=false ',
+            'desc': "Export a CephFS subvolume template for recreating its layout, "
+                    "optionally in a specific subvolume group",
+            'perm': 'r'
+        },
+        {
             'cmd': 'fs subvolume exist '
                    'name=vol_name,type=CephString '
                    'name=group_name,type=CephString,req=false ',
@@ -933,6 +942,12 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         return self.vc.subvolume_info(vol_name=cmd['vol_name'],
                                       sub_name=cmd['sub_name'],
                                       group_name=cmd.get('group_name', None))
+
+    @mgr_cmd_wrap
+    def _cmd_fs_subvolume_template_export(self, inbuf, cmd):
+        return self.vc.export_subvolume_template(vol_name=cmd['vol_name'],
+                                                 sub_name=cmd['sub_name'],
+                                                 group_name=cmd.get('group_name', None))
 
     @mgr_cmd_wrap
     def _cmd_fs_subvolume_exist(self, inbuf, cmd):
