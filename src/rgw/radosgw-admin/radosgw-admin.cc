@@ -136,9 +136,19 @@ static const DoutPrefixProvider* dpp() {
 using namespace std;
 using rgw::run_coro;
 
+// map rgw-private error codes to POSIX ones before using them as the exit
+// status: shells keep only the low 8 bits, so a raw ERR_* value (2000 and up)
+// would come out as some unrelated small number
 inline int posix_errortrans(int r)
 {
- return ERR_NO_SUCH_BUCKET == r ? ENOENT : r;
+  switch (r) {
+  case ERR_NO_SUCH_BUCKET:
+    return ENOENT;
+  case ERR_PERMANENT_REDIRECT: // the bucket belongs to another zonegroup
+    return EREMOTE;
+  default:
+    return r;
+  }
 }
 
 static const std::string LUA_CONTEXT_LIST("prerequest, postauth, postrequest, background, getdata, putdata");
@@ -9478,15 +9488,23 @@ next:
 #endif
 
   if (opt_cmd == OPT::BUCKET_RM) {
-    if (!inconsistent_index) {
-      RGWBucketAdminOp::remove_bucket(driver, *site, bucket_op, null_yield, dpp(), bypass_gc, true, false);
-    } else {
-      if (!yes_i_really_mean_it) {
-	cerr << "using --inconsistent_index can corrupt the bucket index " << std::endl
-	<< "do you really mean it? (requires --yes-i-really-mean-it)" << std::endl;
-	return 1;
+    if (inconsistent_index && !yes_i_really_mean_it) {
+      cerr << "using --inconsistent_index can corrupt the bucket index " << std::endl
+      << "do you really mean it? (requires --yes-i-really-mean-it)" << std::endl;
+      return 1;
+    }
+    int r = RGWBucketAdminOp::remove_bucket(driver, *site, bucket_op, null_yield, dpp(),
+                                            bypass_gc, !inconsistent_index, false);
+    if (r < 0) {
+      // a refused removal (non-empty bucket, foreign zonegroup) must not
+      // look like success to a script checking the exit status
+      const int err = posix_errortrans(-r);
+      cerr << "ERROR: could not remove bucket: " << cpp_strerror(err) << std::endl;
+      if (r == -ERR_PERMANENT_REDIRECT) {
+        cerr << "the bucket belongs to another zonegroup; remove it from a "
+                "zone in that zonegroup" << std::endl;
       }
-      RGWBucketAdminOp::remove_bucket(driver, *site, bucket_op, null_yield, dpp(), bypass_gc, false, false);
+      return err;
     }
   }
 
