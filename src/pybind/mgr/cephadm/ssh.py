@@ -648,7 +648,11 @@ class SSHManager:
         Without conn (host removed, address changed), a connection being
         opened to the host is not kept either: see _remote_connection().
         """
-        cached = self.cons.get(host)
+        # Work on one dict: _reset_cons() may swap self.cons from a mgr
+        # thread while this runs, and a del on the new dict would then
+        # raise KeyError.
+        cons = self.cons
+        cached = cons.get(host)
         if conn is None:
             self._con_generations[host] = self._con_generations.get(host, 0) + 1
             conn = cached
@@ -657,7 +661,7 @@ class SSHManager:
         logger.debug(f'_reset_con close {host}')
         conn.close()
         if cached is conn:
-            del self.cons[host]
+            cons.pop(host, None)
             self._con_addrs.pop(host, None)
 
     def reset_con(self, host: str) -> None:
