@@ -62,6 +62,19 @@ auto repeat_eagain(F &&f) {
 }
 
 /**
+ * run_writer_once
+ *
+ * A writer holds the writer gate and can't be interrupted, so eagain
+ * reaching it is a bug, not a reason to retry.
+ */
+template <typename F>
+auto run_writer_once(F &&f) {
+  return std::invoke(std::forward<F>(f)).handle_error(
+    crimson::ct_error::eagain::assert_failure("eagain in a writer"),
+    crimson::ct_error::pass_further_all{});
+}
+
+/**
  * TransactionManager
  *
  * Abstraction hiding reading and writing to persistence.
@@ -99,11 +112,6 @@ public:
 
   cache_stats_t get_cache_stats(bool report_detail, double seconds) const {
     return cache->get_stats(report_detail, seconds);
-  }
-
-  /// Resets transaction
-  void reset_transaction_preserve_handle(Transaction &t) {
-    return cache->reset_transaction_preserve_handle(t);
   }
 
   /**
