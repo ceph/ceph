@@ -30,6 +30,7 @@ from .exception import VolumeException, ClusterError, ClusterTimeout, \
     EvictionError
 from .async_cloner import Cloner
 from .purge_queue import ThreadPoolPurgeQueueMixin
+from .operations.subvolume_spec import export_subvolume_spec
 from .operations.template import SubvolumeOpType
 from .stats_util import CloneProgressReporter
 
@@ -572,6 +573,22 @@ class VolumeClient(CephfsClient["Module"]):
                 ret = 0, json.dumps(subvol_info_dict, indent=4, sort_keys=True), ""
             else:
                 ret = self.volume_exception_to_retval(ve)
+        return ret
+
+    def export_subvolume_template(self, **kwargs):
+        ret        = 0, "", ""
+        volname    = kwargs['vol_name']
+        subvolname = kwargs['sub_name']
+        groupname  = kwargs['group_name']
+
+        try:
+            with open_volume(self, volname) as fs_handle:
+                with open_group(fs_handle, self.volspec, groupname) as group:
+                    with open_subvol(self.mgr, fs_handle, self.volspec, group,
+                                     subvolname, SubvolumeOpType.INFO) as subvolume:
+                        ret = 0, export_subvolume_spec(subvolume), ""
+        except VolumeException as ve:
+            ret = self.volume_exception_to_retval(ve)
         return ret
 
     @volume_exception_to_retval
