@@ -16,7 +16,10 @@ import uuid
 import cephfs
 
 from ..exception import MetadataMgrException, VolumeException
+from .versions import loaded_subvolumes
+from .versions.metadata_manager import MetadataManager
 from .versions.subvolume_attrs import SubvolumeStates, SubvolumeTypes
+from .versions.subvolume_base import SubvolumeBase
 
 SPEC_FIELDS = (
     'version',
@@ -253,3 +256,90 @@ def decode_subvolume_spec(token):
 def export_subvolume_spec(subvolume):
     """Return the base64 template token for an open, complete subvolume."""
     return encode_subvolume_spec(build_subvolume_spec(subvolume))
+
+
+def _existing_subvolume(mgr, fs, vol_spec, group, subvolname):
+    """Return the subvolume at this name, or None when the name is absent.
+
+    Does not upgrade the on-disk version. A v1 subvolume must stay v1 when
+    a template is applied to it.
+    """
+    base = SubvolumeBase(mgr, fs, vol_spec, group, subvolname)
+    try:
+        base.discover()
+    except VolumeException as ve:
+        if ve.errno == -errno.ENOENT:
+            return None
+        raise
+    except MetadataMgrException as me:
+        raise VolumeException(me.errno, me.error_str)
+    if base.legacy_mode:
+        raise VolumeException(
+            -errno.EINVAL,
+            f"subvolume '{subvolname}' has a legacy layout")
+    version = int(base.metadata_mgr.get_global_option(
+        MetadataManager.GLOBAL_META_KEY_VERSION))
+    cls = loaded_subvolumes.get_subvolume_class(version)
+    subvolume = cls(mgr, fs, vol_spec, group, subvolname)
+    subvolume.metadata_mgr.refresh()
+    return subvolume
+
+
+def create_subvolume_from_template(mgr, fs, vol_spec, group, subvolname, spec,
+                                   pool_layout=None):
+    """Create or refresh a subvolume from a template on an open filesystem.
+
+    ``fs`` is an already-open libcephfs handle and ``group`` is the group
+    object under which ``subvolname`` is created. ``spec`` is a template dict
+    from ``decode_subvolume_spec``. ``pool_layout`` selects the data pool;
+    when it is omitted the pool is inherited from the filesystem. The
+    template's own ``data_pool`` is not applied.
+
+    A complete subvolume with the same UUID has its attributes refreshed.
+    A complete subvolume with a different UUID fails with EEXIST. A v2
+    subvolume in state ``snapshot-retained`` gains the template UUID as a
+    new incarnation.
+    """
+    spec = _validate_spec(spec)
+    subvolname = SubvolumeBase.validate_subvolume_name(subvolname)
+    if group.group_name != spec['group'] or subvolname != spec['subvol']:
+        raise VolumeException(
+            -errno.EINVAL,
+            f"subvolume '{group.group_name}/{subvolname}' does not match "
+            f"template '{spec['group']}/{spec['subvol']}'")
+    if pool_layout == '':
+        pool_layout = None
+
+    existing = _existing_subvolume(mgr, fs, vol_spec, group, subvolname)
+    if existing is None:
+        cls = loaded_subvolumes.get_subvolume_class(spec['version'])
+        subvolume = cls(mgr, fs, vol_spec, group, subvolname)
+        subvolume.create_from_template(spec, pool_layout)
+        return
+
+    if existing.version() != spec['version']:
+        raise VolumeException(
+            -errno.EINVAL,
+            f"subvolume '{subvolname}' is v{existing.version()}, "
+            f"template is v{spec['version']}")
+    if existing.state == SubvolumeStates.STATE_RETAINED:
+        if existing.version() != 2:
+            raise VolumeException(
+                -errno.EINVAL,
+                f"subvolume '{subvolname}' is v{existing.version()} "
+                "and cannot gain an incarnation")
+        existing.create_from_template(spec, pool_layout)
+        return
+    if existing.state != SubvolumeStates.STATE_COMPLETE:
+        raise VolumeException(
+            -errno.EINVAL,
+            f"subvolume '{subvolname}' is not complete "
+            f"(state '{existing.state.value}')")
+
+    existing_uuid = os.path.basename(os.fsdecode(existing.path))
+    if existing_uuid != spec['uuid']:
+        raise VolumeException(
+            -errno.EEXIST,
+            f"subvolume '{subvolname}' already exists with uuid "
+            f"'{existing_uuid}', template uuid is '{spec['uuid']}'")
+    existing.apply_template_attrs(spec, pool_layout)

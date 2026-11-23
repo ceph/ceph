@@ -137,6 +137,42 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                 e = VolumeException(-e.args[0], e.args[1])
             raise e
 
+    def create_from_template(self, spec, pool_layout=None):
+        """Create this v1 subvolume using the UUID from ``spec``."""
+        try:
+            self.metadata_mgr.refresh()
+        except MetadataMgrException as me:
+            if me.errno != -errno.ENOENT:
+                raise VolumeException(me.errno, me.error_str)
+        else:
+            raise VolumeException(
+                -errno.EINVAL,
+                f"subvolume '{self.subvolname}' already exists")
+        subvolume_type = SubvolumeTypes.from_value(spec['type'])
+        subvol_path = os.path.join(self.base_path, spec['uuid'].encode('utf-8'))
+        try:
+            create_base_dir(self.fs, self.group.path, self.vol_spec.DEFAULT_MODE)
+            pool = self.template_data_pool(pool_layout)
+            self.fs.mkdirs(subvol_path, spec['mode'])
+            qpath = subvol_path.decode('utf-8')
+            self.init_config(SubvolumeV1.VERSION, subvolume_type, qpath,
+                             SubvolumeStates.STATE_COMPLETE)
+            self.mark_subvolume()
+            self.apply_template_attrs(spec, pool)
+        except (VolumeException, MetadataMgrException, cephfs.Error) as e:
+            try:
+                log.info("cleaning up subvolume with path: {0}".format(self.subvolname))
+                self.remove()
+            except VolumeException as ve:
+                log.info("failed to cleanup subvolume '{0}' ({1})".format(self.subvolname, ve))
+
+            if isinstance(e, MetadataMgrException):
+                log.error("metadata manager exception: {0}".format(e))
+                e = VolumeException(-errno.EINVAL, f"exception in subvolume metadata: {os.strerror(-e.args[0])}")
+            elif isinstance(e, cephfs.Error):
+                e = VolumeException(-e.args[0], e.args[1])
+            raise e
+
     def add_clone_source(self, volname, subvolume, snapname, flush=False):
         self.metadata_mgr.add_section("source")
         self.metadata_mgr.update_section("source", "volume", volname)
