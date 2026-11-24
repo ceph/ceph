@@ -3180,8 +3180,8 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   wrlock_force(&in->filelock, mut);  // wrlock for duration of journal
   mut->auth_pin(in);
 
-  // make max_size _increase_ timely
-  if (max_increased)
+  // make max_size _increase_ timely and unblock waiting/gathering locks
+  if (max_increased || !in->filelock.is_stable() || in->filelock.has_any_waiter())
     mds->mdlog->flush();
 
   return true;
@@ -3230,18 +3230,20 @@ void Locker::share_inode_max_size(CInode *in, Capability *only_cap)
 
 bool Locker::_need_flush_mdlog(CInode *in, int wanted, bool lock_state_any)
 {
-  /* flush log if caps are wanted by client but corresponding lock is unstable and locked by
-   * pending mutations. */
-  if (((wanted & (CEPH_CAP_FILE_RD|CEPH_CAP_FILE_WR|CEPH_CAP_FILE_SHARED|CEPH_CAP_FILE_EXCL)) &&
-       (lock_state_any ? in->filelock.is_locked() : in->filelock.is_unstable_and_locked())) ||
-      ((wanted & (CEPH_CAP_AUTH_SHARED|CEPH_CAP_AUTH_EXCL)) &&
-       (lock_state_any ? in->authlock.is_locked() : in->authlock.is_unstable_and_locked())) ||
-      ((wanted & (CEPH_CAP_LINK_SHARED|CEPH_CAP_LINK_EXCL)) &&
-       (lock_state_any ? in->linklock.is_locked() : in->linklock.is_unstable_and_locked())) ||
-      ((wanted & (CEPH_CAP_XATTR_SHARED|CEPH_CAP_XATTR_EXCL)) &&
-       (lock_state_any ? in->xattrlock.is_locked() : in->xattrlock.is_unstable_and_locked())))
-    return true;
-  return false;
+  /*
+   * Return true if a held lock has waiters or corresponds to caps in wanted.
+   * The lock must also be unstable unless lock_state_any is true.
+   * Flushing the log can help pending mutations complete and release locks.
+   */
+  auto need_flush = [wanted, lock_state_any](const SimpleLock &lock, int caps) {
+    bool locked = lock_state_any ? lock.is_locked() : lock.is_unstable_and_locked();
+    return locked && ((wanted & caps) || lock.has_any_waiter());
+  };
+
+  return need_flush(in->filelock, CEPH_CAP_FILE_RD|CEPH_CAP_FILE_WR|CEPH_CAP_FILE_SHARED|CEPH_CAP_FILE_EXCL) ||
+         need_flush(in->authlock, CEPH_CAP_AUTH_SHARED|CEPH_CAP_AUTH_EXCL) ||
+         need_flush(in->linklock, CEPH_CAP_LINK_SHARED|CEPH_CAP_LINK_EXCL) ||
+         need_flush(in->xattrlock, CEPH_CAP_XATTR_SHARED|CEPH_CAP_XATTR_EXCL);
 }
 
 void Locker::adjust_cap_wanted(Capability *cap, int wanted, int issue_seq)
@@ -4250,7 +4252,7 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
   mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, update_flags,
 							      ack, client));
   if (need_flush && !*need_flush &&
-      ((change_max && new_max) || // max INCREASE
+      ((change_max && (new_max || in->filelock.is_unstable_and_locked())) ||
        _need_flush_mdlog(in, dirty)))
     *need_flush = true;
 
