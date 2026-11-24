@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `BlockPublicAcls` now also rejects a public ACL on `CopyObject`, POST
+          object and `CreateMultipartUpload` requests, and a public ACL set with
+          `x-amz-grant-*` headers on `PutObject`. These requests now return `403`.
+          See [issue 83619](https://tracker.ceph.com/issues/83619).
