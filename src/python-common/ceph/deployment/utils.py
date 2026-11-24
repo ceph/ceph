@@ -180,6 +180,7 @@ def verify_enum(field: Any, field_name: str, allowed: list) -> None:
 
 
 def validate_port(port: Optional[int], field_name: str = 'port') -> None:
+    verify_int(port, field_name)
     if port is not None and not (1 <= port <= 65535):
         raise SpecValidationError(
             f'Invalid {field_name}: {port}. Must be between 1 and 65535.'

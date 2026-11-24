@@ -1280,8 +1280,8 @@ class TestIngressService:
             '        GRPC_Server_Cert = "/etc/ganesha/certs/server.crt";\n'
             '        GRPC_Server_Key  = "/etc/ganesha/certs/server.key";\n'
             '        GRPC_CA_Cert     = "/etc/ganesha/certs/ca.crt";\n'
+            '        Grpc_Port = 50051;\n'
             '}\n'
-            '\n'
             "%url    rados://.nfs/foo/conf-nfs.foo"
         )
         nfs_expected_conf = {
