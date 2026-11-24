@@ -251,6 +251,11 @@ To scan for the reachability of external links, execute:
 
     admin/build-doc linkcheck
 
+The results are written to ``build-doc/output/linkcheck/output.txt``.  The
+release notes are not checked.  linkcheck looks for relative links in the
+source tree, so it reports most of them as broken.  Use ``:ref:`` or
+``:doc:`` to link to other pages in this documentation.
+
 Running ``admin/build-doc`` creates a ``build-doc`` directory under
 ``ceph``.  You may need to create a directory under ``ceph/build-doc`` for
 Javadoc file output:
