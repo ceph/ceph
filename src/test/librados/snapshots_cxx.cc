@@ -8,7 +8,6 @@
 #include "include/rados/librados.hpp"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
-#include "crimson_utils.h"
 
 using namespace librados;
 
@@ -594,7 +593,6 @@ TEST(LibRadosPoolIsInSelfmanagedSnapsMode, FreshInstance) {
 
 // EC testing
 TEST_P(LibRadosSnapshotsECPP, SnapListPP) {
-  SKIP_IF_CRIMSON();
   char buf[bufsize];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl1;
@@ -611,7 +609,6 @@ TEST_P(LibRadosSnapshotsECPP, SnapListPP) {
 }
 
 TEST_P(LibRadosSnapshotsECPP, SnapRemovePP) {
-  SKIP_IF_CRIMSON();
   char buf[bufsize];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl1;
@@ -625,7 +622,6 @@ TEST_P(LibRadosSnapshotsECPP, SnapRemovePP) {
 }
 
 TEST_P(LibRadosSnapshotsECPP, RollbackPP) {
-  SKIP_IF_CRIMSON();
   char buf[bufsize];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl1;
@@ -645,7 +641,6 @@ TEST_P(LibRadosSnapshotsECPP, RollbackPP) {
 }
 
 TEST_P(LibRadosSnapshotsECPP, SnapGetNamePP) {
-  SKIP_IF_CRIMSON();
   char buf[bufsize];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -664,7 +659,6 @@ TEST_P(LibRadosSnapshotsECPP, SnapGetNamePP) {
 }
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, SnapPP) {
-  SKIP_IF_CRIMSON();
   std::vector<uint64_t> my_snaps;
   my_snaps.push_back(-2);
   ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&my_snaps.back()));
@@ -712,7 +706,6 @@ TEST_P(LibRadosSnapshotsSelfManagedECPP, SnapPP) {
 }
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, RollbackPP) {
-  SKIP_IF_CRIMSON();
   std::vector<uint64_t> my_snaps;
   IoCtx readioctx;
   ASSERT_EQ(0, cluster.ioctx_create(pool_name.c_str(), readioctx));
@@ -799,7 +792,6 @@ TEST_P(LibRadosSnapshotsSelfManagedECPP, RollbackPP) {
 }
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Bug11677) {
-  SKIP_IF_CRIMSON();
   std::vector<uint64_t> my_snaps;
   my_snaps.push_back(-2);
   ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&my_snaps.back()));
@@ -889,7 +881,6 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, Xattrs) {
 }
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
-  SKIP_IF_CRIMSON();
   check_snap_xattrs(ioctx);
 }
 

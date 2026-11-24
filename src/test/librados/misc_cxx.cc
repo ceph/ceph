@@ -1047,7 +1047,6 @@ TEST_P(LibRadosMiscECPP, XattrsAfterRecreate) {
 }
 
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
-  SKIP_IF_CRIMSON();
   bufferlist bl1;
   bl1.append("ceph");
   ObjectWriteOperation write;

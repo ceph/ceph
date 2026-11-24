@@ -389,7 +389,6 @@ std::string RadosTestECPP::pool_name_stretch;
 
 void RadosTestECPP::SetUpTestCase()
 {
-  SKIP_IF_CRIMSON();
   auto pool_prefix = fmt::format("{}_", ::testing::UnitTest::GetInstance()->current_test_case()->name());
   pool_name_default = get_temp_pool_name(pool_prefix);
   pool_name_fast = get_temp_pool_name(pool_prefix);
@@ -408,7 +407,6 @@ void RadosTestECPP::SetUpTestCase()
 
 void RadosTestECPP::TearDownTestCase()
 {
-  SKIP_IF_CRIMSON();
   ASSERT_EQ(0, destroy_pool_pp(pool_name_default, s_cluster));
   ASSERT_EQ(0, destroy_pool_pp(pool_name_fast, s_cluster));
   if (!pool_name_stretch.empty()) {
@@ -420,7 +418,6 @@ void RadosTestECPP::TearDownTestCase()
 
 void RadosTestECPP::SetUp()
 {
-  SKIP_IF_CRIMSON();
   const auto& params = GetParam();
   fast_ec = std::get<0>(params);
   split_ops = std::get<1>(params);
@@ -430,6 +427,10 @@ void RadosTestECPP::SetUp()
     ASSERT_EQ(0, cluster.conf_set("osd_min_split_replica_read_size", "262144"));
   }
 
+  if (split_ops && is_crimson_cluster()) {
+    // The monitor does not set FLAG_CLIENT_SPLIT_READS on crimson pools.
+    GTEST_SKIP() << "crimson pools do not support split ops";
+  }
   if (fast_ec) {
     pool_name = pool_name_fast;
   } else if (!split_ops) {
@@ -452,7 +453,6 @@ void RadosTestECPP::SetUp()
 
 void RadosTestECPP::TearDown()
 {
-  SKIP_IF_CRIMSON();
   if (cleanup) {
     cleanup_default_namespace(ioctx);
     cleanup_namespace(ioctx, nspace);
@@ -468,6 +468,11 @@ void RadosTestECPP::TearDown()
 
 void RadosTestECPP::set_allow_ec_overwrites()
 {
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites. The monitor also refuses
+    // the flag if the OSDs do not use BlueStore (e.g. SeaStore).
+    return;
+  }
   ec_overwrites_set = true;
   ASSERT_EQ("", set_allow_ec_overwrites_pp(pool_name, cluster, true));
 
