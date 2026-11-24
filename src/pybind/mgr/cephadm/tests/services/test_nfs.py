@@ -738,6 +738,42 @@ class TestNFS:
     @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
     @patch("cephadm.services.nfs.NFSService.purge", MagicMock())
     @patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+    def test_nfs_grpc_port_in_ganesha_conf(self, _run_cephadm,
+                                           cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        def generate(nfs_spec, ports=None):
+            daemon_spec = CephadmDaemonDeploySpec(
+                host='test', daemon_id='foo.test.0.0',
+                service_name=nfs_spec.service_name(), ports=ports)
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(daemon_spec))
+            return conf['files']['ganesha.conf'], daemon_spec
+
+        scheduled_ports = [2049, 9587, 31311, 6000]
+        with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+            # nothing set: no Grpc_Port, Ganesha uses its defaults
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']))
+            with with_service(cephadm_module, nfs_spec):
+                conf, _ = generate(nfs_spec)
+                assert 'Grpc_Port' not in conf
+
+                # the port comes from the scheduled ports of the daemon
+                conf, _ = generate(nfs_spec, scheduled_ports)
+                assert 'Grpc_Port = 6000;' in conf
+
+            # without scheduled ports the spec's grpc_port is used
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']),
+                                      grpc_port=7000)
+            with with_service(cephadm_module, nfs_spec):
+                conf, _ = generate(nfs_spec)
+                assert 'Grpc_Port = 7000;' in conf
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
     def test_nfs_grpc_inline(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
         """Inline source: user-provided server cert deployed to daemon, client cert not in daemon config."""
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))

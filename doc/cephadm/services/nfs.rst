@@ -468,6 +468,9 @@ In this configuration, 4 daemons total are deployed (2 per host), distributed ac
      to cover the node down scenario (or ``count_per_host - 1`` when using ``count_per_host``).
    * Each entry must specify ``data_port``, ``monitoring_port``, and ``qos_cluster_port``.
      When ``enable_rdma`` is true, each entry must also include ``rdma_port``.
+   * When ``grpc_port`` is set in the spec, each entry must also include
+     ``grpc_port``. When it is not set, the base gRPC port is ``50051`` and the
+     entries use ``50052``, ``50053``, and so on, in order.
    * If ``colocation_ports`` is not specified, ports will be automatically
      incremented for colocated daemons (e.g., 2049 → 2050 → 2051 for data ports,
      and 9587 → 9588 → 9589 for monitoring ports).
@@ -712,6 +715,9 @@ gRPC Parameters
   server to verify client certificates. Required when using ``inline``
   certificate source.
 
+* ``grpc_port`` (integer, default ``50051``): The port the gRPC server
+  listens on. Must be between 1 and 65535.
+
 .. note::
    When ``grpc_certificate_source`` is set to ``inline``, all five fields
    (``grpc_server_cert``, ``grpc_server_key``, ``grpc_client_cert``,
@@ -758,7 +764,7 @@ Use the certificates with ``grpcurl`` to connect to the NFS gRPC server:
 .. prompt:: bash #
 
    cd /srv/ceph/<fsid>/nfs_grpc-client-certs/cephadm-signed/
-   grpcurl -cacert ca.crt -cert client.crt -key client.key <NFS-Node-IP>:50051 list
+   grpcurl -cacert ca.crt -cert client.crt -key client.key <NFS-Node-IP>:<grpc_port> list
 
 .. note::
    Certificates are deployed to all admin nodes automatically. No manual
