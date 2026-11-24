@@ -690,11 +690,11 @@ def test_alertmanager_spec_2():
 
 
 def test_nfs_spec_rdma_default():
-    """NFS spec without RDMA: enable_rdma is False, get_port_start returns 2 ports."""
+    """NFS spec without RDMA: enable_rdma is False, get_port_start returns 3 ports plus gRPC."""
     spec = NFSServiceSpec(service_id='mynfs', placement=PlacementSpec(count=1))
     assert spec.enable_rdma is False
     assert spec.rdma_port is None
-    assert spec.get_port_start() == [2049, 9587, 31311]
+    assert spec.get_port_start() == [2049, 9587, 31311, 50051]
     assert spec.get_colocation_port_fields() == ['data_port', 'monitoring_port', 'cluster_qos_port']
 
 
@@ -766,7 +766,7 @@ def test_nfs_spec_rdma_enabled():
     )
     assert spec.enable_rdma is True
     assert spec.rdma_port is None
-    assert spec.get_port_start() == [2049, 9587, 31311, 20049]
+    assert spec.get_port_start() == [2049, 9587, 31311, 20049, 50051]
     assert spec.get_colocation_port_fields() == ['data_port', 'monitoring_port', 'cluster_qos_port', 'rdma_port']
 
 
@@ -782,7 +782,64 @@ def test_nfs_spec_rdma_custom_port():
     )
     assert spec.enable_rdma is True
     assert spec.rdma_port == 20050
-    assert spec.get_port_start() == [3049, 9588, 31311, 20050]
+    assert spec.get_port_start() == [3049, 9588, 31311, 20050, 50051]
+
+
+def test_nfs_spec_grpc_port():
+    """grpc_port is the last scheduled port and defaults to 50051."""
+    spec = NFSServiceSpec(service_id='mynfs', placement=PlacementSpec(count=1))
+    assert spec.get_port_start() == [2049, 9587, 31311, 50051]
+
+    spec = NFSServiceSpec(service_id='mynfs', placement=PlacementSpec(count=1), grpc_port=6000)
+    spec.validate()
+    assert spec.get_port_start() == [2049, 9587, 31311, 6000]
+
+
+@pytest.mark.parametrize('grpc_port', [0, 65536, '50051'])
+def test_nfs_spec_grpc_port_invalid(grpc_port):
+    spec = NFSServiceSpec(service_id='mynfs', placement=PlacementSpec(count=1), grpc_port=grpc_port)
+    with pytest.raises(SpecValidationError, match='Invalid grpc_port'):
+        spec.validate()
+
+
+def test_nfs_spec_grpc_port_colocation():
+    """A colocation entry without grpc_port gets base + position, an explicit one is kept."""
+    spec = NFSServiceSpec(
+        service_id='mynfs',
+        placement=PlacementSpec(count=3),
+        grpc_port=6000,
+        colocation_ports=[
+            {'data_port': 3049, 'monitoring_port': 9588, 'cluster_qos_port': 31315},
+            {'data_port': 3050, 'monitoring_port': 9589, 'cluster_qos_port': 31316,
+             'grpc_port': 7000},
+        ],
+    )
+    assert spec.get_colocation_ports_list() == [
+        [3049, 9588, 31315, 6001],
+        [3050, 9589, 31316, 7000],
+    ]
+
+
+def test_nfs_spec_grpc_ip_addrs_and_networks():
+    spec = NFSServiceSpec(
+        service_id='mynfs',
+        placement=PlacementSpec(count=1),
+        grpc_ip_addrs={'host1': '10.0.0.1', 'host2': '::1'},
+        grpc_networks=['10.0.0.0/24'],
+    )
+    spec.validate()
+    assert NFSServiceSpec.from_json(spec.to_json()) == spec
+
+
+@pytest.mark.parametrize('kwargs, error_match', [
+    ({'grpc_ip_addrs': {'host1': 'nope'}}, "Invalid grpc_ip_addrs entry 'host1: nope'"),
+    ({'grpc_ip_addrs': ['10.0.0.1']}, 'grpc_ip_addrs must map'),
+    ({'grpc_networks': ['not-a-network']}, 'Cannot parse grpc_networks entry'),
+])
+def test_nfs_spec_grpc_ip_addrs_and_networks_invalid(kwargs, error_match):
+    spec = NFSServiceSpec(service_id='mynfs', placement=PlacementSpec(count=1), **kwargs)
+    with pytest.raises(SpecValidationError, match=error_match):
+        spec.validate()
 
 
 def test_nfs_spec_from_json_rdma():

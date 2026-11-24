@@ -415,6 +415,12 @@ class NFSService(CephService):
                 val = getattr(nfs_spec, field, None)
                 if val:
                     deps.append(f'{field}: {hashlib.sha256(val.encode()).hexdigest()[:8]}')
+        if nfs_spec.grpc_port is not None:
+            deps.append(f'grpc_port: {nfs_spec.grpc_port}')
+        if nfs_spec.grpc_ip_addrs:
+            deps.append(f'grpc_ip_addrs: {sorted(nfs_spec.grpc_ip_addrs.items())}')
+        if nfs_spec.grpc_networks:
+            deps.append(f'grpc_networks: {sorted(nfs_spec.grpc_networks)}')
 
         return sorted(deps)
 
@@ -608,6 +614,17 @@ class NFSService(CephService):
         elif nfs_spec.enable_rdma:
             rdma_port = nfs_spec.rdma_port
 
+        # ports layout: [nfs, monitoring, cluster_qos, (rdma), grpc]
+        grpc_port_index = 4 if nfs_spec.enable_rdma else 3
+        grpc_port = None
+        if daemon_spec.ports and len(daemon_spec.ports) > grpc_port_index:
+            grpc_port = daemon_spec.ports[grpc_port_index]
+        elif nfs_spec.grpc_port:
+            grpc_port = nfs_spec.grpc_port
+        grpc_addr = self.get_grpc_addr(nfs_spec, daemon_spec.host)
+        if grpc_addr and grpc_port:
+            daemon_spec.port_ips.update({str(grpc_port): grpc_addr})
+
         def get_ganesha_conf() -> str:
             context: Dict[str, Any] = {
                 "user": rados_user,
@@ -649,6 +666,8 @@ class NFSService(CephService):
                 ),
                 "mem_stats_disable": nfs_spec.mem_stats_disable,
                 "clients_per_pool": nfs_spec.clients_per_pool,
+                "grpc_port": grpc_port,
+                "grpc_addr": grpc_addr,
             }
             if nfs_spec.enable_haproxy_protocol:
                 context["haproxy_hosts"] = self._haproxy_hosts()
@@ -1050,6 +1069,27 @@ class NFSService(CephService):
             if not monitoring_addr:
                 logger.debug(f"No IP address found in the network {spec.monitoring_networks} on host {host}.")
         return monitoring_addr, monitoring_port
+
+    def get_grpc_addr(self, spec: NFSServiceSpec, host: str) -> Optional[str]:
+        """IP the gRPC server binds to on host, or None to use Ganesha's default.
+
+        Ganesha aborts if it cannot bind Grpc_Addr, so an IP is only returned if
+        it is configured on the host.
+        """
+        host_ips = set(self.mgr.cache.get_host_network_ips(host))
+        addr = spec.grpc_ip_addrs.get(host) if spec.grpc_ip_addrs else None
+        if addr:
+            ip = ipaddress.ip_address(addr)
+            if ip.is_unspecified or ip.is_loopback or str(ip) in host_ips:
+                return addr
+            logger.debug(f'gRPC IP {addr} is not configured on host {host}.')
+
+        if spec.grpc_networks:
+            addr = self.mgr.get_first_matching_network_ip(host, spec, spec.grpc_networks)
+            if not addr:
+                logger.debug(f'No IP address found in the network {spec.grpc_networks} on host {host}.')
+            return addr
+        return None
 
     def choose_next_action(
         self,

@@ -731,6 +731,97 @@ class TestNFS:
                 assert 'grpc_client.crt' not in conf['files']
                 assert 'grpc_client.key' not in conf['files']
 
+    @pytest.mark.parametrize('spec_kwargs, expected', [
+        # per host entry that is on the host
+        ({'grpc_ip_addrs': {'test': '1.2.3.1'}}, '1.2.3.1'),
+        # wildcard and loopback need not be on an interface
+        ({'grpc_ip_addrs': {'test': '0.0.0.0'}}, '0.0.0.0'),
+        # entry for another host, or an IP that is not on the host, is ignored
+        ({'grpc_ip_addrs': {'other': '1.2.3.1'}}, None),
+        ({'grpc_ip_addrs': {'test': '1.2.3.99'}}, None),
+        # networks are used as fallback
+        ({'grpc_networks': ['1.2.3.0/24']}, '1.2.3.1'),
+        ({'grpc_ip_addrs': {'test': '1.2.3.99'}, 'grpc_networks': ['1.2.3.0/24']}, '1.2.3.1'),
+        # a per host entry wins over networks
+        ({'grpc_ip_addrs': {'test': '0.0.0.0'}, 'grpc_networks': ['1.2.3.0/24']}, '0.0.0.0'),
+        # nothing configured, or a network the host is not in
+        ({}, None),
+        ({'grpc_networks': ['10.9.8.0/24']}, None),
+    ])
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_nfs_get_grpc_addr(self, _run_cephadm, spec_kwargs, expected,
+                               cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+            cephadm_module.cache.update_host_networks('test', {
+                '1.2.3.0/24': {
+                    'if0': ['1.2.3.1']
+                }
+            })
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']),
+                                      **spec_kwargs)
+            assert service_registry.get_service('nfs').get_grpc_addr(nfs_spec, 'test') == expected
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    @patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+    @patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+    def test_nfs_grpc_port_and_addr_in_ganesha_conf(self, _run_cephadm,
+                                                    cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        def generate(nfs_spec, ports=None):
+            daemon_spec = CephadmDaemonDeploySpec(
+                host='test', daemon_id='foo.test.0.0',
+                service_name=nfs_spec.service_name(), ports=ports)
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(daemon_spec))
+            return conf['files']['ganesha.conf'], daemon_spec
+
+        scheduled_ports = [2049, 9587, 31311, 6000]
+        with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+            cephadm_module.cache.update_host_networks('test', {
+                '1.2.3.0/24': {
+                    'if0': ['1.2.3.1']
+                }
+            })
+
+            # nothing set: no Grpc_Port or Grpc_Addr, Ganesha uses its defaults
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']))
+            with with_service(cephadm_module, nfs_spec):
+                conf, _ = generate(nfs_spec)
+                assert 'Grpc_Port' not in conf
+                assert 'Grpc_Addr' not in conf
+
+                # the port comes from the scheduled ports of the daemon
+                conf, _ = generate(nfs_spec, scheduled_ports)
+                assert 'Grpc_Port = 6000;' in conf
+
+            # without scheduled ports the spec's grpc_port is used
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']),
+                                      grpc_port=7000)
+            with with_service(cephadm_module, nfs_spec):
+                conf, _ = generate(nfs_spec)
+                assert 'Grpc_Port = 7000;' in conf
+
+            # a per host IP is rendered unquoted and recorded for the port check
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']),
+                                      grpc_ip_addrs={'test': '1.2.3.1'})
+            with with_service(cephadm_module, nfs_spec):
+                conf, daemon_spec = generate(nfs_spec, scheduled_ports)
+                assert 'Grpc_Addr = 1.2.3.1;' in conf
+                assert daemon_spec.port_ips['6000'] == '1.2.3.1'
+
+            # an IP that is not on the host is dropped: Ganesha aborts if it cannot bind it
+            nfs_spec = NFSServiceSpec(service_id='foo', placement=PlacementSpec(hosts=['test']),
+                                      grpc_ip_addrs={'test': '1.2.3.99'})
+            with with_service(cephadm_module, nfs_spec):
+                conf, daemon_spec = generate(nfs_spec, scheduled_ports)
+                assert 'Grpc_Addr' not in conf
+                assert '6000' not in daemon_spec.port_ips
+
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     @patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
     @patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())

@@ -264,6 +264,9 @@ In this configuration, 4 daemons total are deployed (2 per host), distributed ac
      to cover the node down scenario (or ``count_per_host - 1`` when using ``count_per_host``).
    * Each entry must specify ``data_port``, ``monitoring_port``, and ``qos_cluster_port``.
      When ``enable_rdma`` is true, each entry must also include ``rdma_port``.
+   * ``grpc_port`` is optional in each entry. When omitted, it defaults to the
+     base ``grpc_port`` (``50051`` unless set in the spec) plus the entry
+     position, for example ``50052`` for the first entry and ``50053`` for the second.
    * If ``colocation_ports`` is not specified, ports will be automatically
      incremented for colocated daemons (e.g., 2049 → 2050 → 2051 for data ports,
      and 9587 → 9588 → 9589 for monitoring ports).
@@ -508,6 +511,18 @@ gRPC Parameters
   server to verify client certificates. Required when using ``inline``
   certificate source.
 
+* ``grpc_port`` (integer, default ``50051``): The port the gRPC server
+  listens on. Must be between 1 and 65535.
+
+* ``grpc_ip_addrs`` (map of hostname to IP address): The IPv4 or IPv6 address
+  the gRPC server binds to on each host. A host without an entry, or whose
+  entry is not assigned to the host, falls back to ``grpc_networks``.
+
+* ``grpc_networks`` (list of CIDR networks): The gRPC server binds to the
+  first address of the host that is in one of these networks. If neither
+  ``grpc_ip_addrs`` nor ``grpc_networks`` gives an address, the server uses
+  the Ganesha default and binds to all addresses (``0.0.0.0``).
+
 .. note::
    When ``grpc_certificate_source`` is set to ``inline``, all five fields
    (``grpc_server_cert``, ``grpc_server_key``, ``grpc_client_cert``,
@@ -554,7 +569,7 @@ Use the certificates with ``grpcurl`` to connect to the NFS gRPC server:
 .. prompt:: bash #
 
    cd /srv/ceph/<fsid>/nfs_grpc-client-certs/cephadm-signed/
-   grpcurl -cacert ca.crt -cert client.crt -key client.key <NFS-Node-IP>:50051 list
+   grpcurl -cacert ca.crt -cert client.crt -key client.key <NFS-Node-IP>:<grpc_port> list
 
 .. note::
    Certificates are deployed to all admin nodes automatically. No manual

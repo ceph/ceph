@@ -1453,6 +1453,9 @@ class NFSServiceSpec(ServiceSpec):
                  grpc_client_cert: Optional[str] = None,
                  grpc_client_key: Optional[str] = None,
                  grpc_ca_cert: Optional[str] = None,
+                 grpc_port: Optional[int] = None,
+                 grpc_ip_addrs: Optional[Dict[str, str]] = None,
+                 grpc_networks: Optional[List[str]] = None,
                  ):
         assert service_type == 'nfs'
         super(NFSServiceSpec, self).__init__(
@@ -1540,6 +1543,11 @@ class NFSServiceSpec(ServiceSpec):
         self.grpc_client_cert = grpc_client_cert
         self.grpc_client_key = grpc_client_key
         self.grpc_ca_cert = grpc_ca_cert
+        self.grpc_port = grpc_port
+        # grpc_ip_addrs maps a hostname to the IP the gRPC server binds to on that host.
+        # grpc_networks lists networks to pick that IP from when the host has no usable entry.
+        self.grpc_ip_addrs = grpc_ip_addrs
+        self.grpc_networks = grpc_networks
 
     def get_colocation_port_fields(self) -> List[str]:
         """Return port fields for colocation; include rdma_port when RDMA is enabled."""
@@ -1548,9 +1556,29 @@ class NFSServiceSpec(ServiceSpec):
         return self.COLOCATION_PORT_FIELDS
 
     def get_port_start(self) -> List[int]:
-        ports = [self.port or 2049, self.monitoring_port or 9587, self.cluster_qos_port or 31311]
+        ports = [self.port or 2049, self.monitoring_port or 9587,
+                 self.cluster_qos_port or 31311]
         if self.enable_rdma:
             ports.append(self.rdma_port or 20049)
+        # Appended last so the layout of already deployed daemons stays a prefix.
+        ports.append(self.grpc_port or 50051)
+        return ports
+
+    def _build_colocation_port_list(self, port_dict: Dict[str, int], idx: int) -> List[int]:
+        """Build a complete port list for a colocated daemon.
+
+        Extracts mandatory fields, then appends optional ports. If an optional
+        port is not in port_dict, it is auto-incremented from its base default.
+        Reusable for any future optional port by adding entries to the
+        optional_ports list below.
+        """
+        fields = self.get_colocation_port_fields()
+        ports = [port_dict[field] for field in fields]
+        optional_ports = [
+            ('grpc_port', self.grpc_port or 50051),
+        ]
+        for field, base_default in optional_ports:
+            ports.append(port_dict.get(field, base_default + idx + 1))
         return ports
 
     def get_colocation_ports_list(self) -> List[List[int]]:
@@ -1560,9 +1588,8 @@ class NFSServiceSpec(ServiceSpec):
         """
         if not self.colocation_ports:
             return []
-        fields = self.get_colocation_port_fields()
-        return [[port_dict[field] for field in fields]
-                for port_dict in self.colocation_ports]
+        return [self._build_colocation_port_list(port_dict, idx)
+                for idx, port_dict in enumerate(self.colocation_ports)]
 
     def rados_config_name(self):
         # type: () -> str
@@ -1607,6 +1634,10 @@ class NFSServiceSpec(ServiceSpec):
                     f"Invalid NFS spec: colocation_ports[{idx}] missing required "
                     f"fields: {missing_str}. Expected format: {{{format_str}}}"
                 )
+            if 'grpc_port' in port_dict:
+                field_name = f'colocation_ports[{idx}].grpc_port'
+                verify_int(port_dict['grpc_port'], field_name)
+                validate_port(port_dict['grpc_port'], field_name)
 
     def validate(self) -> None:
         super(NFSServiceSpec, self).validate()
@@ -1690,6 +1721,28 @@ class NFSServiceSpec(ServiceSpec):
                 raise SpecValidationError(
                     f'All of {grpc_field_names} must be set when using inline certificate source'
                 )
+        if self.grpc_port is not None:
+            verify_int(self.grpc_port, 'grpc_port')
+            validate_port(self.grpc_port, 'grpc_port')
+        if self.grpc_ip_addrs is not None:
+            if not isinstance(self.grpc_ip_addrs, dict):
+                raise SpecValidationError('grpc_ip_addrs must map a hostname to an IP address')
+            for grpc_host, grpc_ip in self.grpc_ip_addrs.items():
+                try:
+                    ip_address(grpc_ip)
+                except ValueError:
+                    raise SpecValidationError(
+                        f"Invalid grpc_ip_addrs entry '{grpc_host}: {grpc_ip}'. "
+                        'Must be a valid IPv4 or IPv6 address'
+                    )
+        if self.grpc_networks is not None:
+            if not isinstance(self.grpc_networks, list):
+                raise SpecValidationError('grpc_networks must be a list of networks')
+            for network in self.grpc_networks:
+                try:
+                    ip_network(network)
+                except ValueError as e:
+                    raise SpecValidationError(f'Cannot parse grpc_networks entry {network}: {e}')
 
         # validate qos dict
         if self.cluster_qos_config:
