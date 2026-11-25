@@ -1282,7 +1282,44 @@ class RGWMetaSyncShardMarkerTrack : public RGWSyncShardMarkerTrack<string, strin
 
   RGWSyncTraceNodeRef tn;
 
+  // metadata keys with an entry in flight, so that two entries for the same
+  // key never sync concurrently (see defer_if_in_flight())
+  std::map<std::string, std::string> key_to_marker;
+  std::map<std::string, std::string> marker_to_key;
+
+  void handle_finish(const string& marker) override {
+    auto iter = marker_to_key.find(marker);
+    if (iter == marker_to_key.end()) {
+      return;
+    }
+    key_to_marker.erase(iter->second);
+    reset_need_retry(iter->second);
+    marker_to_key.erase(iter);
+  }
+
 public:
+  /*
+   * Returns true if an entry for key is already in flight. In that case the
+   * caller must not sync this entry: the key is flagged for retry instead, and
+   * the in-flight entry re-fetches the master's current state and applies it
+   * again before it finishes. If the in-flight entry fails instead, the shard
+   * restarts from a marker before it and replays the skipped entries.
+   */
+  bool defer_if_in_flight(const std::string& key) {
+    if (key_to_marker.find(key) == key_to_marker.end()) {
+      return false;
+    }
+    set_need_retry(key);
+    return true;
+  }
+
+  // record that the entry at marker, which start() has accepted, is syncing
+  // key. finish(marker) clears it.
+  void index_key_to_marker(const std::string& key, const std::string& marker) {
+    key_to_marker.emplace(key, marker);
+    marker_to_key.emplace(marker, key);
+  }
+
   RGWMetaSyncShardMarkerTrack(RGWMetaSyncEnv *_sync_env,
                          const string& _marker_oid,
                          const rgw_meta_sync_marker& _marker,
@@ -1346,80 +1383,93 @@ int RGWMetaSyncSingleEntryCR::operate(const DoutPrefixProvider *dpp) {
       return set_cr_done();
     }
     tn->set_flag(RGW_SNS_FLAG_ACTIVE);
-    for (tries = 0; tries < NUM_TRANSIENT_ERROR_RETRIES; tries++) {
-      yield {
-        pos = raw_key.find(':');
-        section = raw_key.substr(0, pos);
-        key = raw_key.substr(pos + 1);
-        tn->log(10, SSTR("fetching remote metadata entry" << (tries == 0 ? "" : " (retry)")));
-        call(new RGWReadRemoteMetadataCR(sync_env, section, key, &md_bl, tn));
+    // if another entry for this key arrives while we're syncing, it isn't
+    // spawned. Instead we're asked to retry, re-fetching the master's current
+    // state, which covers whatever that entry changed.
+    do {
+      if (marker_tracker) {
+        marker_tracker->reset_need_retry(raw_key);
       }
+      for (tries = 0; tries < NUM_TRANSIENT_ERROR_RETRIES; tries++) {
+        yield {
+          pos = raw_key.find(':');
+          section = raw_key.substr(0, pos);
+          key = raw_key.substr(pos + 1);
+          tn->log(10, SSTR("fetching remote metadata entry" << (tries == 0 ? "" : " (retry)")));
+          call(new RGWReadRemoteMetadataCR(sync_env, section, key, &md_bl, tn));
+        }
 
-      sync_status = retcode;
+        sync_status = retcode;
 
-      if (sync_status == -ENOENT) {
+        if (sync_status == -ENOENT) {
+          break;
+        }
+
+        if (sync_status < 0) {
+          if (tries < NUM_TRANSIENT_ERROR_RETRIES - 1) {
+            ldpp_dout(dpp, 20) << *this << ": failed to fetch remote metadata entry: " << section << ":" << key << ", will retry" << dendl;
+            continue;
+          }
+
+          tn->log(10, SSTR("failed to read remote metadata entry: section=" << section << " key=" << key << " status=" << sync_status));
+          log_error() << "failed to read remote metadata entry: section=" << section << " key=" << key << " status=" << sync_status << std::endl;
+          yield call(sync_env->error_logger->log_error_cr(dpp, sync_env->conn->get_remote_id(), section, key, -sync_status,
+                                                          string("failed to read remote metadata entry: ") + cpp_strerror(-sync_status)));
+          return set_cr_error(sync_status);
+        }
+
         break;
       }
 
-      if (sync_status < 0) {
-        if (tries < NUM_TRANSIENT_ERROR_RETRIES - 1) {
-          ldpp_dout(dpp, 20) << *this << ": failed to fetch remote metadata entry: " << section << ":" << key << ", will retry" << dendl;
+      retcode = 0;
+      for (tries = 0; tries < NUM_TRANSIENT_ERROR_RETRIES; tries++) {
+        if (sync_status != -ENOENT) {
+          if (section == "bucket.instance" &&
+              cct->_conf->rgw_inject_delay_sec > 0 &&
+              std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
+                  "delay_meta_sync_bucket_instance_store") {
+            yield {
+              utime_t dur;
+              dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
+              tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket.instance metadata store"));
+              wait(dur);
+            }
+          }
+          if (section == "bucket" &&
+              cct->_conf->rgw_inject_delay_sec > 0 &&
+              std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
+                  "delay_meta_sync_bucket_entrypoint_store") {
+            yield {
+              utime_t dur;
+              dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
+              tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket entrypoint metadata store"));
+              wait(dur);
+            }
+          }
+          tn->log(10, SSTR("storing local metadata entry: " << section << ":" << key));
+          yield call(new RGWMetaStoreEntryCR(sync_env, raw_key, md_bl));
+        } else {
+          tn->log(10, SSTR("removing local metadata entry:" << section << ":" << key));
+          yield call(new RGWMetaRemoveEntryCR(sync_env, raw_key));
+          if (retcode == -ENOENT) {
+            retcode = 0;
+            break;
+          }
+        }
+        if ((retcode < 0) && (tries < NUM_TRANSIENT_ERROR_RETRIES - 1)) {
+          ldpp_dout(dpp, 20) << *this << ": failed to store metadata entry: " << section << ":" << key << ", got retcode=" << retcode << ", will retry" << dendl;
           continue;
         }
-
-        tn->log(10, SSTR("failed to read remote metadata entry: section=" << section << " key=" << key << " status=" << sync_status));
-        log_error() << "failed to read remote metadata entry: section=" << section << " key=" << key << " status=" << sync_status << std::endl;
-        yield call(sync_env->error_logger->log_error_cr(dpp, sync_env->conn->get_remote_id(), section, key, -sync_status,
-                                                        string("failed to read remote metadata entry: ") + cpp_strerror(-sync_status)));
-        return set_cr_error(sync_status);
+        break;
       }
 
-      break;
-    }
-
-    retcode = 0;
-    for (tries = 0; tries < NUM_TRANSIENT_ERROR_RETRIES; tries++) {
-      if (sync_status != -ENOENT) {
-        if (section == "bucket.instance" &&
-            cct->_conf->rgw_inject_delay_sec > 0 &&
-            std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
-                "delay_meta_sync_bucket_instance_store") {
-          yield {
-            utime_t dur;
-            dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
-            tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket.instance metadata store"));
-            wait(dur);
-          }
-        }
-        if (section == "bucket" &&
-            cct->_conf->rgw_inject_delay_sec > 0 &&
-            std::string_view(cct->_conf->rgw_inject_delay_pattern) ==
-                "delay_meta_sync_bucket_entrypoint_store") {
-          yield {
-            utime_t dur;
-            dur.set_from_double(cct->_conf->rgw_inject_delay_sec);
-            tn->log(0, SSTR("injecting a delay of " << dur << "s for bucket entrypoint metadata store"));
-            wait(dur);
-          }
-        }
-        tn->log(10, SSTR("storing local metadata entry: " << section << ":" << key));
-        yield call(new RGWMetaStoreEntryCR(sync_env, raw_key, md_bl));
-      } else {
-        tn->log(10, SSTR("removing local metadata entry:" << section << ":" << key));
-        yield call(new RGWMetaRemoveEntryCR(sync_env, raw_key));
-        if (retcode == -ENOENT) {
-          retcode = 0;
-          break;
-        }
+      sync_status = retcode;
+      if (sync_status == 0 && marker_tracker &&
+          marker_tracker->need_retry(raw_key)) {
+        tn->log(10, SSTR("another entry for " << raw_key << " arrived while syncing, retrying"));
       }
-      if ((retcode < 0) && (tries < NUM_TRANSIENT_ERROR_RETRIES - 1)) {
-        ldpp_dout(dpp, 20) << *this << ": failed to store metadata entry: " << section << ":" << key << ", got retcode=" << retcode << ", will retry" << dendl;
-        continue;
-      }
-      break;
-    }
-
-    sync_status = retcode;
+    } while (sync_status == 0 && marker_tracker &&
+             marker_tracker->need_retry(raw_key));
 
     if (sync_status == 0 && marker_tracker) {
       /* update marker */
@@ -1935,10 +1985,20 @@ public:
               continue;
             }
             tn->log(20, SSTR("log_entry: " << log_iter->id << ":" << log_iter->section << ":" << log_iter->name << ":" << log_iter->timestamp));
-            if (!marker_tracker->start(log_iter->id, 0, log_iter->timestamp)) {
+            raw_key = log_iter->section + ":" + log_iter->name;
+            if (mdlog_entry.log_data.status == MDLOG_STATUS_COMPLETE &&
+                marker_tracker->defer_if_in_flight(raw_key)) {
+              // an entry for this key is in flight and will retry on our
+              // behalf. Don't let the marker advance past this entry until
+              // that one finishes.
+              tn->log(20, SSTR("skipping entry " << log_iter->id << ":" << raw_key << ", sync already in progress for key"));
+              marker_tracker->try_update_high_marker(log_iter->id, 0, log_iter->timestamp);
+            } else if (!marker_tracker->start(log_iter->id, 0, log_iter->timestamp)) {
               ldpp_dout(sync_env->dpp, 0) << "ERROR: cannot start syncing " << log_iter->id << ". Duplicate entry?" << dendl;
             } else {
-              raw_key = log_iter->section + ":" + log_iter->name;
+              if (mdlog_entry.log_data.status == MDLOG_STATUS_COMPLETE) {
+                marker_tracker->index_key_to_marker(raw_key, log_iter->id);
+              }
               yield {
                 RGWCoroutinesStack *stack = spawn(new RGWMetaSyncSingleEntryCR(sync_env, raw_key, log_iter->id, mdlog_entry.log_data.status, marker_tracker, tn), false);
                 ceph_assert(stack);
