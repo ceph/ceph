@@ -4659,6 +4659,146 @@ def test_secondary_local_write_races_meta_sync():
 
     zonegroup_meta_checkpoint(zonegroup)
 
+def _bucket_create_delete_meta_sync_race(delay_pattern, delay_sec=10,
+                                         num_buckets=5):
+    """
+    Create a batch of buckets on the master, delete them while the secondary's
+    metadata sync is still applying the creates (slowed down by
+    delay_pattern), then check that the secondary ends up with no trace of
+    them.
+
+    Without per-key serialisation in metadata sync, the bucket create's put
+    and the bucket delete's remove can run concurrently on the secondary:
+
+    - delay_distribute_cache holds the put after the entrypoint is written but
+      before it is linked into the owner's bucket list. The remove deletes the
+      entrypoint, then the put links it: the bucket list keeps an entry whose
+      entrypoint is gone.
+    - delay_meta_sync_bucket_entrypoint_store holds the put before the
+      entrypoint is written. The remove finds nothing to remove, then the put
+      writes and links it: the bucket is resurrected on the secondary.
+    """
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    primary = zonegroup_conns.master_zone
+    secondaries = [z for z in zonegroup_conns.rw_zones if z != primary]
+    if not secondaries:
+        raise SkipTest('requires a second rw zone in the master zonegroup')
+    secondary = secondaries[0]
+    cluster = secondary.zone.cluster
+    config_delay = 10
+
+    def metadata_exists(zone_conn, key):
+        _, ret = zone_conn.zone.cluster.admin(
+            ['metadata', 'get', key] + zone_conn.zone.zone_args(),
+            read_only=True, check_retcode=False)
+        assert ret in (0, errno.ENOENT), \
+            'metadata get %s on %s failed: ret=%d' % (key, zone_conn.name, ret)
+        return ret == 0
+
+    def bucket_instance_key(name):
+        meta_json, _ = primary.zone.cluster.admin(
+            ['metadata', 'get', 'bucket:' + name] + primary.zone.zone_args(),
+            read_only=True)
+        bucket_id = json.loads(meta_json)['data']['bucket']['bucket_id']
+        return 'bucket.instance:%s:%s' % (name, bucket_id)
+
+    def set_delay(enabled):
+        if enabled:
+            cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_sec', str(delay_sec)])
+            cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_pattern', delay_pattern])
+        else:
+            cluster.ceph_admin(['config', 'rm', 'client', 'rgw_inject_delay_sec'])
+            cluster.ceph_admin(['config', 'rm', 'client', 'rgw_inject_delay_pattern'])
+        # let the config reach the radosgws
+        time.sleep(config_delay)
+
+    zonegroup_meta_checkpoint(zonegroup)
+
+    names = [gen_bucket_name() for _ in range(num_buckets)]
+    try:
+        # pick up each mdlog entry within a second instead of waiting out the
+        # default poll interval, in case a notify from the master is missed
+        cluster.ceph_admin(['config', 'set', 'client', 'rgw_meta_sync_poll_interval', '1'])
+        set_delay(True)
+
+        for name in names:
+            primary.s3_client.create_bucket(Bucket=name)
+            time.sleep(0.1)
+
+        # Delete each bucket only once the secondary is applying its create,
+        # or the delete's entry can arrive first, there's no race and the
+        # test passes vacuously. With delay_distribute_cache the entrypoint is
+        # already written while the put is held. With the entrypoint store
+        # delay it isn't, so wait for the bucket instance instead: it shares
+        # the entrypoint's mdlog shard and its put isn't delayed.
+        if delay_pattern == 'delay_distribute_cache':
+            observe = dict((name, 'bucket:' + name) for name in names)
+        else:
+            observe = dict((name, bucket_instance_key(name)) for name in names)
+        pending = set(names)
+        in_window = []
+        deadline = time.time() + delay_sec * 2
+        while pending and time.time() < deadline:
+            for name in sorted(pending):
+                if metadata_exists(secondary, observe[name]):
+                    primary.s3_client.delete_bucket(Bucket=name)
+                    pending.remove(name)
+                    in_window.append(name)
+            if pending:
+                time.sleep(0.2)
+        for name in pending:
+            primary.s3_client.delete_bucket(Bucket=name)
+        log.info('deleted while the secondary was applying the create: %s, '
+                 'too late: %s', in_window, sorted(pending))
+        assert in_window, \
+            'inconclusive: the secondary never started applying any create ' \
+            'in time, so the race window was not exercised'
+
+        # let the delayed puts and the removes all run
+        time.sleep(delay_sec * 2)
+    finally:
+        set_delay(False)
+        cluster.ceph_admin(['config', 'rm', 'client', 'rgw_meta_sync_poll_interval'])
+
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # ListBuckets as the account root user reads the account's bucket list omap
+    listed = set(b['Name'] for b in secondary.s3_client.list_buckets()['Buckets'])
+
+    on_master = []
+    dangling = []
+    resurrected = []
+    for name in names:
+        if metadata_exists(primary, 'bucket:' + name):
+            on_master.append(name)
+        if metadata_exists(secondary, 'bucket:' + name):
+            resurrected.append(name)
+        elif name in listed:
+            dangling.append(name)
+    log.info('dangling=%s resurrected=%s', dangling, resurrected)
+
+    # clean up so later tests don't see them. bucket rm needs the entrypoint,
+    # so dangling bucket list entries can't be removed this way.
+    for name in resurrected:
+        cluster.admin(['bucket', 'rm', '--bucket', name, '--purge-objects'] +
+                      secondary.zone.zone_args(), check_retcode=False)
+    if dangling:
+        log.warning('leaving dangling entries in the bucket list of %s on %s: %s',
+                    user.name, secondary.name, dangling)
+
+    assert not on_master, 'buckets still exist on the master: %s' % on_master
+    assert not dangling, \
+        'secondary lists buckets whose entrypoint was removed: %s' % dangling
+    assert not resurrected, \
+        'secondary resurrected buckets deleted on the master: %s' % resurrected
+
+def test_bucket_create_delete_race_link_after_remove():
+    _bucket_create_delete_meta_sync_race('delay_distribute_cache')
+
+def test_bucket_create_delete_race_store_after_remove():
+    _bucket_create_delete_meta_sync_race('delay_meta_sync_bucket_entrypoint_store')
+
 @attr('copy_object')
 def test_copy_object_same_bucket():
     zonegroup = realm.master_zonegroup()
