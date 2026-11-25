@@ -37,8 +37,9 @@ from ..rest_client import RequestException, RestClient
 from ..settings import Settings
 from ..tools import dict_contains_path, dict_get, json_str_to_object, str_to_bool
 from .ceph_service import CephService
+from .multicluster_config import ClusterConfig, MultiClusterConfig
 from .orchestrator import OrchClient
-from .service import RgwServiceManager
+from .service import RgwServiceManager, wait_for_daemon_to_start
 
 try:
     from typing import Any, Dict, List, Optional, Tuple, Union
@@ -1493,6 +1494,75 @@ class RgwMultisiteAutomation:
             return endpoint.replace(hostname, hostname_to_ip[hostname])
         return endpoint
 
+    @staticmethod
+    def resolve_primary(primary_cluster: Optional[str] = None,
+                        primary_user: Optional[str] = None) -> Optional[ClusterConfig]:
+        """
+        The remote cluster the request explicitly targets as the primary of the
+        setup, or None when the primary is this cluster. The shared UI selection
+        is never used: it may be changed by another administrator at any time.
+        """
+        if not primary_cluster or primary_cluster == MultiClusterConfig.local_fsid():
+            return None
+        primary = MultiClusterConfig.load().find_by_name(primary_cluster, primary_user or '')
+        if primary is None or not primary.token:
+            raise DashboardException('The selected primary cluster is not connected',
+                                     http_status_code=400, component='rgw')
+        return primary
+
+    @staticmethod
+    def uses_stored_credentials(primary: Optional[ClusterConfig],
+                                cluster_fsid: Optional[str]) -> bool:
+        """Whether the setup acts on a remote cluster with stored credentials."""
+        secondary_is_remote = bool(cluster_fsid) and cluster_fsid != MultiClusterConfig.local_fsid()
+        return primary is not None or secondary_is_remote
+
+    def _setup_on_remote_primary(self, primary, realm_name, zonegroup_name, zonegroup_endpoints,
+                                 zone_name, zone_endpoints, username, cluster_fsid,
+                                 replication_zone_name, cluster_details, selectedRealmName,
+                                 secondary_tier_type, cluster_user=None):
+        """
+        The primary cluster only sets itself up and returns the realm tokens.
+        It is asked as any local setup (no secondary), so it works with remote
+        dashboards of any version. The secondary, which may be the hub itself,
+        is configured from here: the credentials are the hub's.
+        """
+        multi_cluster_instance = MultiCluster()
+        params = {'realm_name': realm_name, 'zonegroup_name': zonegroup_name,
+                  'zonegroup_endpoints': zonegroup_endpoints, 'zone_name': zone_name,
+                  'zone_endpoints': zone_endpoints, 'username': username}
+        if selectedRealmName:
+            params['selectedRealmName'] = selectedRealmName
+        # pylint: disable=protected-access
+        realm_token_info = multi_cluster_instance._proxy(
+            method='POST', base_url=primary.url,
+            path='ui-api/rgw/multisite/multisite-replications', params=params,
+            token=primary.token, verify=primary.ssl_verify, cert=primary.ssl_certificate)
+        if not isinstance(realm_token_info, list):
+            raise DashboardException('Failed to set up the selected cluster',
+                                     http_status_code=500, component='rgw')
+        if selectedRealmName:
+            # The system user of an existing realm lives in the primary. Remote
+            # dashboards that predate this route cannot tell it.
+            # pylint: disable=protected-access
+            username = multi_cluster_instance._proxy(
+                method='GET', base_url=primary.url,
+                path='ui-api/rgw/multisite/realm-system-user',
+                params={'realm_name': selectedRealmName}, token=primary.token,
+                verify=primary.ssl_verify, cert=primary.ssl_certificate)
+            if not isinstance(username, str):
+                raise DashboardException(
+                    'The selected primary cluster must be upgraded to set up the replication '
+                    'of an existing realm', http_status_code=400, component='rgw')
+            realm_name = selectedRealmName
+        if cluster_fsid and replication_zone_name and cluster_details:
+            self.progress_total = 2 if selectedRealmName else 4
+            self.import_realm_token_to_cluster(
+                cluster_fsid, realm_name, zonegroup_name, realm_token_info, username,
+                replication_zone_name, cluster_details, None, secondary_tier_type,
+                cluster_user)
+        return realm_token_info
+
     def setup_multisite_replication(self, realm_name: str, zonegroup_name: str,
                                     zonegroup_endpoints: str, zone_name: str,
                                     zone_endpoints: str, username: str,
@@ -1500,11 +1570,26 @@ class RgwMultisiteAutomation:
                                     replication_zone_name: Optional[str] = None,
                                     cluster_details: Optional[str] = None,
                                     selectedRealmName: Optional[str] = None,
-                                    secondary_tier_type: Optional[str] = None):
+                                    secondary_tier_type: Optional[str] = None,
+                                    primary: Optional[ClusterConfig] = None,
+                                    cluster_user: Optional[str] = None):
 
         logger.info("Starting multisite replication setup")
 
         cluster_details_dict = json.loads(cluster_details) if cluster_details else {}
+
+        # The request is client-controlled: reject a cluster that would be both the primary
+        # and the secondary before any cluster is touched.
+        primary_fsid = primary.name if primary else MultiClusterConfig.local_fsid()
+        if cluster_fsid and cluster_fsid == primary_fsid:
+            raise DashboardException('The secondary cluster cannot be the primary one',
+                                     http_status_code=400, component='rgw')
+        if primary:
+            return self._setup_on_remote_primary(
+                primary, realm_name, zonegroup_name, zonegroup_endpoints, zone_name,
+                zone_endpoints, username, cluster_fsid, replication_zone_name,
+                cluster_details_dict, selectedRealmName, secondary_tier_type, cluster_user)
+
         orch = OrchClient.instance()
 
         if cluster_fsid:
@@ -1524,7 +1609,8 @@ class RgwMultisiteAutomation:
 
         return self.export_and_import_realm(
             realm_name, zonegroup_name, cluster_fsid, replication_zone_name,
-            cluster_details_dict, selectedRealmName, username, secondary_tier_type
+            cluster_details_dict, selectedRealmName, username, secondary_tier_type,
+            cluster_user
         )
 
     def get_updated_endpoints(self, endpoints: str, orch: OrchClient) -> list[str]:
@@ -1595,7 +1681,8 @@ class RgwMultisiteAutomation:
     def export_and_import_realm(self, realm: str, zg: str,
                                 fsid: Optional[str], rep_zone: Optional[str],
                                 details_dict: dict, selectedRealm: Optional[str],
-                                username: str, secondary_tier_type: Optional[str] = None):
+                                username: str, secondary_tier_type: Optional[str] = None,
+                                cluster_user: Optional[str] = None):
         try:
             realm_token_info = CephService.get_realm_tokens()
             if fsid and realm_token_info and rep_zone and details_dict:
@@ -1606,7 +1693,7 @@ class RgwMultisiteAutomation:
                 )
                 self.import_realm_token_to_cluster(fsid, realm, zg, realm_token_info, username,
                                                    rep_zone, details_dict, selectedRealm,
-                                                   secondary_tier_type)
+                                                   secondary_tier_type, cluster_user)
             else:
                 self.update_progress("Realm Export Token fetched successfully", 'complete')
             logger.info("Multisite replication setup completed")
@@ -1620,7 +1707,7 @@ class RgwMultisiteAutomation:
     def import_realm_token_to_cluster(self, cluster_fsid, realm_name, zonegroup_name,
                                       realm_token_info, username, replication_zone_name,
                                       cluster_details, selectedRealmName,
-                                      secondary_tier_type=None):
+                                      secondary_tier_type=None, cluster_user=None):
         try:
             if selectedRealmName:
                 rgw_service_manager = RgwServiceManager()
@@ -1628,7 +1715,11 @@ class RgwMultisiteAutomation:
                 realm_name = selectedRealmName
 
             realm_export_token = self._get_realm_export_token(realm_token_info, realm_name)
-            cluster_url, cluster_token = self._get_cluster_details(cluster_fsid, cluster_details)
+            if cluster_fsid == MultiClusterConfig.local_fsid():
+                return self._import_realm_token_locally(
+                    cluster_fsid, realm_name, zonegroup_name, realm_export_token, username,
+                    replication_zone_name, secondary_tier_type)
+            cluster_url, cluster_token = self._get_cluster_details(cluster_fsid, cluster_user)
 
             self._enable_rgw_module(cluster_url=cluster_url, cluster_token=cluster_token)
 
@@ -1655,6 +1746,64 @@ class RgwMultisiteAutomation:
             logger.error("Failed to import realm token to cluster: %s", e)
             self.update_progress("Failed to import realm token to cluster:", 'fail', str(e))
             raise
+
+    def _import_realm_token_locally(self, cluster_fsid, realm_name, zonegroup_name,
+                                    realm_export_token, username, replication_zone_name,
+                                    secondary_tier_type=None):
+        """The hub is the secondary: it has no stored credentials, do it directly."""
+        self._enable_local_rgw_module()
+        CephService.set_multisite_config(realm_name, zonegroup_name, replication_zone_name,
+                                         f"{realm_name}.{replication_zone_name}")
+        port = RgwServiceManager().find_available_port()
+        token_import_response = CephService.import_realm_token(
+            realm_export_token, replication_zone_name, port, {"placement": {}},
+            secondary_tier_type or None)
+        self.progress_done += 1
+        self.update_progress(
+            f"Verifying system user and completing replication setup on "
+            f"cluster {cluster_fsid} || Ensuring presence of user "
+            f"'{username}' and assigning necessary RGW credentials"
+        )
+        service_name = f"rgw.{realm_name}.{replication_zone_name}"
+        if wait_for_daemon_to_start(service_name) is not True:
+            self.update_progress("Failed to set credentials in selected cluster", 'fail',
+                                 "RGW daemons failed to start")
+            return token_import_response
+        multisite = RgwMultisite()
+        has_default_realm = bool(multisite.list_realms().get('default_info'))
+        start_time = time.time()
+        while username not in multisite.get_user_list(
+                None if has_default_realm else replication_zone_name,
+                realm_name if has_default_realm else None):
+            if time.time() - start_time > 300:  # Timeout after 5 minutes
+                raise DashboardException(
+                    code='user_replication_timeout',
+                    msg="Timeout reached while waiting for user %s to appear "
+                        "in the second cluster." % username)
+            logger.info("User %s not found yet, retrying in 5 seconds", username)
+            time.sleep(5)
+        RgwServiceManager().configure_rgw_credentials()
+        self.progress_done += 1
+        self.update_progress("Multisite replication setup completed", 'complete')
+        return token_import_response
+
+    @staticmethod
+    def _enable_local_rgw_module():
+        def is_enabled():
+            mgr_map = mgr.get('mgr_map')
+            always_on = mgr_map['always_on_modules'].get(mgr.release_name, [])
+            return 'rgw' in mgr_map['modules'] or 'rgw' in always_on
+
+        if is_enabled():
+            return
+        logger.info("RGW module not enabled. Enabling it.")
+        CephService.send_command('mon', 'mgr module enable', module='rgw')
+        for _ in range(10):
+            time.sleep(5)
+            if is_enabled():
+                return
+        raise DashboardException('RGW module failed to enable after maximum retries',
+                                 http_status_code=500, component='rgw')
 
     def _enable_rgw_module(self, cluster_url, cluster_token):
         # Enable RGW module if not already enabled
@@ -1721,13 +1870,23 @@ class RgwMultisiteAutomation:
         raise DashboardException('Realm token not found',
                                  http_status_code=500, component='rgw')
 
-    def _get_cluster_details(self, cluster_fsid, cluster_details):
-        for cluster in cluster_details:
-            if cluster['name'] == cluster_fsid:
-                cluster_url = cluster['url'].rstrip('/') + '/'
-                return cluster_url, cluster['token']
-        raise DashboardException("Cluster details not found",
-                                 http_status_code=500, component='rgw')
+    def _get_cluster_details(self, cluster_fsid, cluster_user=None):
+        """
+        The URL and token of the connection to the secondary cluster. It is looked up
+        by cluster and user in the stored configuration, never from what the client
+        sent: several connections (users) may exist to the same cluster.
+        """
+        candidates = [c for c in MultiClusterConfig.load().clusters
+                      if c.name == cluster_fsid and (not cluster_user or c.user == cluster_user)]
+        if len(candidates) > 1:
+            raise DashboardException('Several connections exist to the secondary cluster: '
+                                     'the user to use is required',
+                                     http_status_code=400, component='rgw')
+        if not candidates or not candidates[0].token:
+            raise DashboardException("Cluster details not found",
+                                     http_status_code=500, component='rgw')
+        # The API does not expose the tokens: use the stored one
+        return candidates[0].url.rstrip('/') + '/', candidates[0].token
 
     def _configure_selected_cluster(self, cluster_url, cluster_token, realm_name,
                                     zonegroup_name, replication_zone_name):

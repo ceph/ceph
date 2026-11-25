@@ -45,6 +45,35 @@ describe('RgwMultisiteService', () => {
     expect(service).toBeTruthy();
   });
 
+  it('should identify the secondary cluster by its fsid and user', () => {
+    service
+      .setUpMultisiteReplication(
+        'r',
+        'zg',
+        'http://a',
+        'z',
+        'http://b',
+        'u',
+        'secondary-fsid',
+        'z2',
+        '',
+        [],
+        '',
+        'primary-fsid',
+        'primary-user',
+        'secondary-user'
+      )
+      .subscribe();
+    const req = httpTesting.expectOne(
+      (r) => r.url === 'ui-api/rgw/multisite/multisite-replications'
+    );
+    expect(req.request.params.get('cluster_fsid')).toBe('secondary-fsid');
+    expect(req.request.params.get('cluster_user')).toBe('secondary-user');
+    expect(req.request.params.get('primary_cluster')).toBe('primary-fsid');
+    expect(req.request.params.get('primary_user')).toBe('primary-user');
+    req.flush([]);
+  });
+
   it('should fetch all the sync policy related or un-related to a bucket', () => {
     service.getSyncPolicy('', '', true).subscribe();
     const req = httpTesting.expectOne(

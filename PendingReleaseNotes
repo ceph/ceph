@@ -1,5 +1,28 @@
 >=22.0.0
 
+* Dashboard: The Multi-Cluster configuration, which includes the tokens of the
+  connected clusters and the Prometheus credentials, was stored in the
+  plain-text ``MULTICLUSTER_CONFIG`` module option, readable by any user with
+  read access to the ``config-opt`` scope and visible in ``ceph config dump``.
+  It is now kept in the manager's private key/value store (one key per remote
+  cluster, under ``mgr/dashboard/multicluster/``) and it is migrated when the
+  dashboard module starts. The ``api/multi-cluster`` endpoints no longer return
+  tokens or credentials, and ``ceph dashboard get-multicluster-config`` and the
+  ``/api/settings/MULTICLUSTER_CONFIG`` setting have been removed. The legacy
+  option is not deleted automatically, so a downgrade keeps working: once the
+  upgrade is confirmed, remove it with
+  ``ceph config rm mgr mgr/dashboard/MULTICLUSTER_CONFIG``. The tokens of the
+  clusters connected before upgrading were exposed to the users mentioned above:
+  administrators of the remote clusters should invalidate them by changing the
+  password of the user each cluster was connected with (a token is rejected once
+  its user has been updated), and then reconnect the clusters. Reconnecting alone
+  issues a new token but does not invalidate the ones issued before, which stay
+  valid until they expire.
+* Dashboard: The ``ttl`` parameter of ``POST /api/auth`` has been removed. Login
+  tokens expire after the TTL set with ``ceph dashboard set-jwt-token-ttl``.
+  Tokens of the remote clusters connected through Multi-Cluster follow that same
+  TTL, so they have to be reconnected when they expire.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

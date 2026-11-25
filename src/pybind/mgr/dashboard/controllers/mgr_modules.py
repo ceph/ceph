@@ -6,6 +6,7 @@ from .. import mgr
 from ..security import Scope
 from ..services.ceph_service import CephService
 from ..services.exception import handle_send_command_error
+from ..services.multicluster_config import MultiClusterConfig
 from ..tools import find_object_in_list, str_to_bool
 from . import APIDoc, APIRouter, EndpointDoc, Param, RESTController, allow_empty_body
 
@@ -36,6 +37,9 @@ MGR_MODULE_SCHEMA = ([{
 @APIDoc("Get details of MGR Module", "MgrModule")
 class MgrModules(RESTController):
     ignore_modules = ['selftest']
+    # Options that hold secrets and must never be exposed or changed through
+    # this generic API (e.g. the legacy multi-cluster config with JWT tokens).
+    hidden_options = {'dashboard': {MultiClusterConfig.LEGACY_OPTION}}
 
     @EndpointDoc("List Mgr modules",
                  responses={200: MGR_MODULE_SCHEMA})
@@ -57,8 +61,10 @@ class MgrModules(RESTController):
                     'name': module_name,
                     'enabled': enabled,
                     'always_on': always_on,
-                    'options': self._convert_module_options(
-                        module_config['module_options'])
+                    'options': self._filter_hidden_options(
+                        module_name,
+                        self._convert_module_options(
+                            module_config['module_options']))
                 })
         return result
 
@@ -182,7 +188,13 @@ class MgrModules(RESTController):
         :rtype: dict
         """
         options = self._get_module_config(module_name)['module_options']
-        return self._convert_module_options(options)
+        return self._filter_hidden_options(
+            module_name, self._convert_module_options(options))
+
+    def _filter_hidden_options(self, module_name, options):
+        hidden = self.hidden_options.get(module_name, set())
+        return {name: option for name, option in options.items()
+                if name not in hidden}
 
     def _convert_module_options(self, options):
         # Workaround a possible bug in the Ceph Mgr implementation.

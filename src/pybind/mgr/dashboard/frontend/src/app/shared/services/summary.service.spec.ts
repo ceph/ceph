@@ -7,6 +7,7 @@ import { of as observableOf, Subscriber, Subscription } from 'rxjs';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { ExecutingTask } from '../models/executing-task';
 import { Summary } from '../models/summary.model';
+import { ApiInterceptorService } from './api-interceptor.service';
 import { AuthStorageService } from './auth-storage.service';
 import { SummaryService } from './summary.service';
 
@@ -27,7 +28,7 @@ describe('SummaryService', () => {
   };
 
   const httpClientSpy = {
-    get: () => observableOf(summary)
+    get: jasmine.createSpy('get').and.callFake(() => observableOf(summary))
   };
 
   const nextSummary = (newData: any) => summaryService['summaryDataSource'].next(newData);
@@ -67,6 +68,18 @@ describe('SummaryService', () => {
     tick(summaryService.REFRESH_INTERVAL * 2);
     expect(calledWith.length).toEqual(4);
     subs.unsubscribe();
+  }));
+
+  it('should poll the summary of the hub with the hub marker', fakeAsync(() => {
+    httpClientSpy.get.calls.reset();
+    const received: Summary[] = [];
+    const sub = summaryService.pollHubSummary().subscribe((data) => received.push(data));
+    tick();
+    sub.unsubscribe();
+    expect(received).toEqual([summary]);
+    const [url, options] = httpClientSpy.get.calls.mostRecent().args;
+    expect(url).toBe('api/summary');
+    expect(options.headers.has(ApiInterceptorService.HUB_REQUEST_HEADER)).toBe(true);
   }));
 
   describe('Should test subscribe without initial value', () => {

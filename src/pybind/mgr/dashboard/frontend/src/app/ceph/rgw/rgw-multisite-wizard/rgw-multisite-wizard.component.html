@@ -371,9 +371,9 @@
               "
               [invalidText]="clusterError1"
             >
-              @for (cluster_detail of clusterDetailsArray; track cluster_detail.name) {
-                <option [value]="cluster_detail.name">
-                  {{ cluster_detail.cluster_alias }} - {{ cluster_detail.name }}
+              @for (cluster_detail of clusterDetailsArray; track clusterKey(cluster_detail)) {
+                <option [value]="clusterKey(cluster_detail)">
+                  {{ clusterLabel(cluster_detail) }}
                 </option>
               }
             </cds-select>
@@ -480,9 +480,9 @@
             "
             [invalidText]="clusterError2"
           >
-            @for (cluster_detail of clusterDetailsArray; track cluster_detail.name) {
-              <option [value]="cluster_detail.name">
-                {{ cluster_detail.cluster_alias }} - {{ cluster_detail.name }}
+            @for (cluster_detail of clusterDetailsArray; track clusterKey(cluster_detail)) {
+              <option [value]="clusterKey(cluster_detail)">
+                {{ clusterLabel(cluster_detail) }}
               </option>
             }
           </cds-select>
