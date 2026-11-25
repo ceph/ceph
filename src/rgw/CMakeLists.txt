@@ -179,6 +179,7 @@ if(WITH_RADOSGW_LANCEDB)
     rgw_rest_vector_bucket.cc
     rgw_s3vector.cc
     rgw_s3vector_filter.cc
+    rgw_s3vector_parse.cc
     rgw_s3vector_background.cc)
 endif()
 
@@ -635,7 +636,10 @@ if(WITH_RADOSGW_LANCEDB)
     ${CMAKE_SOURCE_DIR}/src/rgw
     ${CMAKE_SOURCE_DIR}/src/rgw/lancedb-rgw-store/include
   )
+  target_include_directories(rgw_common SYSTEM PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/glaze/include)
   add_dependencies(rgw_common rgw-lancedb)
+  target_compile_definitions(rgw_common PRIVATE GLZ_USE_STD_FORMAT_FLOAT=0)
 
   if(WITH_RADOSGW_STANDALONE)
     # rgw_s3vector.cc and rgw_sal_wrapper.cc are part of librgw_common_srcs,
@@ -649,6 +653,8 @@ if(WITH_RADOSGW_LANCEDB)
       ${CMAKE_SOURCE_DIR}/src/rgw
       ${CMAKE_SOURCE_DIR}/src/rgw/lancedb-rgw-store/include
     )
+    target_include_directories(rgw_common_standalone SYSTEM PRIVATE
+      ${CMAKE_SOURCE_DIR}/src/glaze/include)
     add_dependencies(rgw_common_standalone rgw-lancedb)
   endif()
 endif()
