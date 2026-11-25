@@ -1,5 +1,13 @@
 >=22.0.0
 
+* RADOS: Sparse reads and ``mapext`` on erasure-coded pools with EC
+  optimizations are enabled by ``ceph osd require-osd-release`` with
+  ``vampire`` or a later release.
+
+* RBD: ``rbd encryption format`` now fails with ``-EINVAL`` for an image whose
+  data pool is an erasure-coded pool without EC overwrites, EC optimizations
+  or preserve allocation.
+
 * RADOS: Fixed a potential data corruption bug on Legacy Erasure Coded (EC) pools
   with EC overwrites enabled (Luminous onwards). Client I/O requests containing
   both a write and a truncate in the same request (theoretically possible via

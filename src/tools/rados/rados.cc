@@ -2612,6 +2612,12 @@ static int rados_tool_common(const std::map < std::string, std::string > &opts,
     ret = io_ctx.mapext(*obj_name, 0, -1, m);
     if (ret < 0) {
       cerr << "mapext error on " << pool_name << "/" << prettify(*obj_name) << ": " << cpp_strerror(ret) << std::endl;
+      if (ret == -EOPNOTSUPP) {
+        cerr << "mapext requires a replicated pool, or an erasure-coded pool "
+             << "with allow_ec_optimizations once sparse reads are enabled "
+             << "('ceph osd require-osd-release umbrella' or a later "
+             << "release)" << std::endl;
+      }
       return 1;
     }
     std::map<uint64_t,uint64_t>::iterator iter;

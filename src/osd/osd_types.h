@@ -1274,11 +1274,17 @@ struct pg_pool_t {
     // Note: requires that the pool is currently all bluestore.
     FLAG_CRIMSON_ALLOW_PG_MERGE = 1<<22,
     // When set, the OSD tracks which 4K-aligned extents in each EC object
-    // contain only zeroes (force-allocated extents).  This enables sparse
+    // contain only zeroes (force-allocated extents). This enables sparse
     // reads (MAPEXT / SPARSE_READ) and avoids unnecessary I/O for
-    // all-zero stripe units.  Only meaningful on EC pools with
-    // FLAG_EC_OPTIMIZATIONS; can be toggled without rebuilding existing data.
+    // all-zero stripe units. Only meaningful on EC pools with
+    // FLAG_EC_OPTIMIZATIONS. The mon sets it on those pools along with
+    // FLAG_SUPPORTS_SPARSE_READS. Clearing it stops tracking but does not
+    // rebuild or remove existing data.
     FLAG_PRESERVE_ALLOCATION = 1<<23,
+    // Set by the mon (never by the user) once every OSD understands sparse
+    // reads, mapext and sparse copy-get. Independent of
+    // FLAG_PRESERVE_ALLOCATION, which only decides whether FAE is modified.
+    FLAG_SUPPORTS_SPARSE_READS = 1<<24,
   };
 
   static const char *get_flag_name(uint64_t f) {
@@ -1307,6 +1313,7 @@ struct pg_pool_t {
     case FLAG_OMAP: return "supports_omap";
     case FLAG_CRIMSON_ALLOW_PG_MERGE: return "crimson_allow_pg_merge";
     case FLAG_PRESERVE_ALLOCATION: return "preserve_allocation";
+    case FLAG_SUPPORTS_SPARSE_READS: return "supports_sparse_reads";
     default: return "???";
     }
   }
@@ -1373,6 +1380,8 @@ struct pg_pool_t {
       return FLAG_OMAP;
     if (name == "preserve_allocation")
       return FLAG_PRESERVE_ALLOCATION;
+    if (name == "supports_sparse_reads")
+      return FLAG_SUPPORTS_SPARSE_READS;
     return 0;
   }
 
@@ -1830,6 +1839,12 @@ public:
     return has_flag(FLAG_OMAP) || is_replicated();
   }
 
+  // Replicated pools always support sparse reads (via fiemap), including
+  // before the mon sets the flag at upgrade commit.
+  bool supports_sparse_reads() const {
+    return has_flag(FLAG_SUPPORTS_SPARSE_READS) || is_replicated();
+  }
+
   bool requires_aligned_append() const {
     return is_erasure() && !has_flag(FLAG_EC_OVERWRITES);
   }
@@ -1849,6 +1864,13 @@ public:
 
   bool is_crimson() const {
     return has_flag(FLAG_CRIMSON);
+  }
+
+  // Whether the pool gets FLAG_SUPPORTS_SPARSE_READS once sparse reads are
+  // enabled (`ceph osd require-osd-release` with umbrella or later):
+  // replicated pools, and EC pools with optimizations (not crimson).
+  bool can_support_sparse_reads() const {
+    return is_replicated() || (allows_ecoptimizations() && !is_crimson());
   }
 
   bool is_bulk() const {
