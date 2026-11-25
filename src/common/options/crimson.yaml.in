@@ -485,6 +485,8 @@ options:
         is equal to or less than the value, otherwise do overwrite based on
         remapping, set to 0 to enforce the remap-based overwrite.
   default: 0
+  flags:
+  - startup
 - name: seastore_disable_end_to_end_data_protection
   type: bool
   level: dev
