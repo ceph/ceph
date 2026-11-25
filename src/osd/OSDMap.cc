@@ -8492,6 +8492,38 @@ void OSDMap::check_health(CephContext *cct,
     d.detail.push_back(ss.str());
   }
 
+  // OSD_SPARSE_READS_NOT_ENABLED
+  // Sparse reads turn on automatically once every OSD supports them. Warn
+  // while some OSDs do and others do not, so an operator can see which OSD
+  // (often one that is down and not yet upgraded, or dead and awaiting
+  // 'ceph osd purge') is holding the feature back. Stays quiet before the
+  // upgrade starts (no OSD supports it) and after it finishes (flag is set).
+  if (!test_flag(CEPH_OSDMAP_SPARSE_READS)) {
+    list<string> detail;
+    bool any_supported = false;
+    for (int osd = 0; osd < get_max_osd(); ++osd) {
+      if (!exists(osd) || is_destroyed(osd)) {
+        continue;
+      }
+      if (HAVE_FEATURE(get_xinfo(osd).features, SPARSE_READS)) {
+        any_supported = true;
+      } else {
+        ostringstream ss;
+        ss << "osd." << osd << " does not support sparse reads";
+        detail.push_back(ss.str());
+      }
+    }
+    if (any_supported && !detail.empty()) {
+      ostringstream ss;
+      ss << detail.size() << " OSD(s) do not support sparse reads; the "
+         << "sparse_reads flag is set automatically once every OSD does "
+         << "(remove a dead OSD with 'ceph osd purge')";
+      auto& d = checks->add("OSD_SPARSE_READS_NOT_ENABLED", HEALTH_WARN,
+                            ss.str(), detail.size());
+      d.detail.swap(detail);
+    }
+  }
+
   // POOL_NEARFULL/BACKFILLFULL/FULL
   {
     list<string> full_detail, backfillfull_detail, nearfull_detail;
