@@ -23,7 +23,7 @@
 
 class MBackfillReserve : public MOSDPeeringOp {
 private:
-  static constexpr int HEAD_VERSION = 5;
+  static constexpr int HEAD_VERSION = 6;
   static constexpr int COMPAT_VERSION = 4;
 public:
   spg_t pgid;
@@ -41,6 +41,7 @@ public:
   uint32_t priority;
   int64_t primary_num_bytes;
   int64_t shard_num_bytes;
+  int64_t primary_num_objects = 0;
 
   spg_t get_spg() const {
     return pgid;
@@ -61,7 +62,8 @@ public:
 	RequestBackfillPrio(
 	  priority,
 	  primary_num_bytes,
-	  shard_num_bytes));
+	  shard_num_bytes,
+          primary_num_objects));
     case GRANT:
       return new PGPeeringEvent(
 	query_epoch,
@@ -105,11 +107,13 @@ public:
 		   spg_t pgid,
 		   epoch_t query_epoch, unsigned prio = -1,
 		   int64_t primary_num_bytes = 0,
-		   int64_t shard_num_bytes = 0)
+		   int64_t shard_num_bytes = 0,
+                   int64_t primary_num_objects = 0)
     : MOSDPeeringOp{MSG_OSD_BACKFILL_RESERVE, HEAD_VERSION, COMPAT_VERSION},
       pgid(pgid), query_epoch(query_epoch),
       type(type), priority(prio), primary_num_bytes(primary_num_bytes),
-      shard_num_bytes(shard_num_bytes) {}
+      shard_num_bytes(shard_num_bytes),
+      primary_num_objects(primary_num_objects) {}
 
   std::string_view get_type_name() const override {
     return "MBackfillReserve";
@@ -155,6 +159,9 @@ public:
       primary_num_bytes = 0;
       shard_num_bytes = 0;
     }
+    if (header.version >= 6) {
+      decode(primary_num_objects, p);
+    }
   }
 
   void encode_payload(uint64_t features) override {
@@ -179,6 +186,7 @@ public:
     encode(pgid.shard, payload);
     encode(primary_num_bytes, payload);
     encode(shard_num_bytes, payload);
+    encode(primary_num_objects, payload);
   }
 };
 

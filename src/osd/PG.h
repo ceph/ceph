@@ -922,7 +922,8 @@ public:
   bool try_reserve_recovery_space(
     int64_t primary,
     int64_t local,
-    int64_t num_objects) override;
+    int64_t primary_num_objects,
+    int64_t local_num_objects) override;
   void unreserve_recovery_space() override;
 
   // If num_bytes are inconsistent and local_num- goes negative
