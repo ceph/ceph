@@ -8948,12 +8948,19 @@ next:
         utime_t ut(entry.meta.mtime);
         ut.gmtime(formatter->dump_stream("mtime"));
 
-        if ((entry.meta.size < min_rewrite_size) ||
+        if (entry.is_delete_marker() ||
+            (entry.meta.size < min_rewrite_size) ||
             (entry.meta.size > max_rewrite_size) ||
             (start_epoch > 0 && start_epoch > (uint64_t)ut.sec()) ||
             (end_epoch > 0 && end_epoch < (uint64_t)ut.sec())) {
           formatter->dump_string("status", "Skipped");
         } else {
+          // the index lists a null version, or an entry from before
+          // versioning, with an empty instance, which would read and rewrite
+          // the current version
+          if (key.instance.empty() && bucket->versioned()) {
+            key.instance = "null";
+          }
 	  std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(key);
 
           bool need_rewrite = true;
