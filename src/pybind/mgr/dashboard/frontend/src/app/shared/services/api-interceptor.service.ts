@@ -29,6 +29,9 @@ export class CdHttpErrorResponse extends HttpErrorResponse {
   providedIn: 'root'
 })
 export class ApiInterceptorService implements HttpInterceptor {
+  // Marks a request that has to be sent to the hub instead of the selected cluster
+  static readonly HUB_REQUEST_HEADER = 'X-Ceph-Hub-Request';
+
   constructor(
     private router: Router,
     public notificationService: NotificationService,
@@ -63,11 +66,26 @@ export class ApiInterceptorService implements HttpInterceptor {
       'api/auth/logout',
       'api/multi-cluster/set_config',
       'api/multi-cluster/get_config',
-      'api/multi-cluster/auth'
+      'api/multi-cluster/auth',
+      // Uses the token stored in the hub
+      'api/multi-cluster/reconnect_cluster',
+      // The tokens of all the connections are stored in the hub
+      'api/multi-cluster/check_token_status',
+      // Needs the credentials of the clusters, which only the hub holds
+      'ui-api/rgw/multisite/multisite-replications'
     ];
+
+    // A single request can ask to be served by the hub, whichever cluster is selected.
+    const toHub = reqWithVersion.headers.has(ApiInterceptorService.HUB_REQUEST_HEADER);
+    if (toHub) {
+      reqWithVersion = reqWithVersion.clone({
+        headers: reqWithVersion.headers.delete(ApiInterceptorService.HUB_REQUEST_HEADER)
+      });
+    }
 
     if (
       !currentRoute.includes('login') &&
+      !toHub &&
       !ALWAYS_TO_HUB_APIs.includes(request.url) &&
       apiUrl &&
       !apiUrl.includes(origin)

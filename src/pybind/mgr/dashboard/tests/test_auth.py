@@ -65,6 +65,30 @@ class AuthTest(ControllerTestCase):
             'pwdUpdateRequired': False
         })
 
+    @patch('dashboard.controllers.auth.JwtManager.gen_token', Mock(return_value='my-token'))
+    @patch('dashboard.mgr.get', Mock(return_value={
+        'config': {
+            'fsid': '943949f0-ce37-47ca-a33c-3413d46ee9ec'
+        }
+    }))
+    @patch('dashboard.controllers.auth.AuthManager.authenticate', Mock(return_value={
+        'permissions': {'rgw': ['read']},
+        'pwdExpirationDate': 1000000,
+        'pwdUpdateRequired': False
+    }))
+    def test_login_accepts_and_ignores_ttl(self):
+        # older hubs (Tentacle, Umbrella) always send a ttl when connecting a cluster
+        self._post('/api/auth', {'username': 'my-user', 'password': 'my-pass', 'ttl': 28800})
+        self.assertStatus(201)
+        self.assertJsonBody({
+            'token': 'my-token',
+            'username': 'my-user',
+            'permissions': {'rgw': ['read']},
+            'pwdExpirationDate': 1000000,
+            'sso': False,
+            'pwdUpdateRequired': False
+        })
+
     @patch('dashboard.controllers.auth.JwtManager', Mock())
     def test_logout(self):
         self._post('/api/auth/logout')

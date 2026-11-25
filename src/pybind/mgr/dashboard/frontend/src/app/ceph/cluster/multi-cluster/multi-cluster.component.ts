@@ -353,7 +353,7 @@ export class MultiClusterComponent implements OnInit, OnDestroy {
 
     if (this.clusterTokenStatus) {
       clusters.forEach((cluster: any) => {
-        cluster.cluster_connection_status = this.clusterTokenStatus[cluster.cluster]?.status;
+        cluster.cluster_connection_status = this.getConnectionStatus(cluster.cluster);
         if (cluster.cluster === this.localClusterName) {
           cluster.cluster_connection_status = 0;
         }
@@ -429,6 +429,7 @@ export class MultiClusterComponent implements OnInit, OnDestroy {
               url: clusterDetails.url
             });
 
+            // The token is kept on the server: the backend reuses it when no password is given
             this.multiClusterService
               .reConnectCluster(
                 clusterDetails.url,
@@ -436,8 +437,7 @@ export class MultiClusterComponent implements OnInit, OnDestroy {
                 null,
                 clusterDetails.ssl_verify,
                 clusterDetails.ssl_certificate,
-                clusterDetails.ttl,
-                clusterDetails.token
+                clusterDetails.name
               )
               .subscribe({
                 error: (errorResponse: any) => {
@@ -465,6 +465,21 @@ export class MultiClusterComponent implements OnInit, OnDestroy {
         }
       });
     });
+  }
+
+  /**
+   * The token status is reported per connection ('<fsid>-<user>'), while a row
+   * represents a cluster: it is connected if any of its connections is.
+   */
+  private getConnectionStatus(fsid: string): number {
+    const statuses = (this.clusterDetailsArray || [])
+      .filter((details) => details.name === fsid)
+      .map((details) => this.clusterTokenStatus[`${details.name}-${details.user}`]?.status)
+      .filter((status) => status !== undefined);
+    if (statuses.length === 0) {
+      return undefined;
+    }
+    return statuses.includes(0) ? 0 : statuses[0];
   }
 
   findClusterData(metrics: any, clusterName: string) {

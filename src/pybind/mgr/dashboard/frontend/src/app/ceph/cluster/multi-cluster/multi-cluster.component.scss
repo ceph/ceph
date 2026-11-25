@@ -1,1 +1,6 @@
 @use '../../../../styles/vendor/variables' as vv;
+
+.multi-cluster-loading {
+  display: flex;
+  justify-content: center;
+}
