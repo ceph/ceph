@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 
 import http.cookies
-import json
 import logging
 import sys
-from typing import Optional
 
 import cherrypy
 
@@ -52,20 +50,14 @@ class Auth(RESTController, ControllerAuthMixin):
     @EndpointDoc("Dashboard Authentication",
                  parameters={
                      'username': (str, 'Username'),
-                     'password': (str, 'Password'),
-                     'ttl': (int, 'Token Time to Live (in hours)')
+                     'password': (str, 'Password')
                  },
                  responses={201: AUTH_SCHEMA})
-    def create(self, username, password, ttl: Optional[int] = None):
+    def create(self, username, password):
         # pylint: disable=R0912
         user_data = AuthManager.authenticate(username, password)
         user_perms, pwd_expiration_date, pwd_update_required = None, None, None
         max_attempt = Settings.ACCOUNT_LOCKOUT_ATTEMPTS
-        origin = cherrypy.request.headers.get('Origin', None)
-        try:
-            fsid = mgr.get('config')['fsid']
-        except KeyError:
-            fsid = ''
         if max_attempt == 0 or mgr.ACCESS_CTRL_DB.get_attempt(username) < max_attempt:  # pylint: disable=R1702,line-too-long # noqa: E501
             if user_data:
                 user_perms = user_data.get('permissions')
@@ -78,62 +70,12 @@ class Auth(RESTController, ControllerAuthMixin):
                 logger.info('Login successful: %s', username)
                 mgr.ACCESS_CTRL_DB.reset_attempt(username)
                 mgr.ACCESS_CTRL_DB.save()
-                token = JwtManager.gen_token(username, ttl=ttl)
+                token = JwtManager.gen_token(username)
 
                 # For backward-compatibility: PyJWT versions < 2.0.0 return bytes.
                 token = token.decode('utf-8') if isinstance(token, bytes) else token
 
                 self._set_token_cookie(url_prefix, token)
-                if isinstance(Settings.MULTICLUSTER_CONFIG, str):
-                    try:
-                        item_to_dict = json.loads(Settings.MULTICLUSTER_CONFIG)
-                    except json.JSONDecodeError:
-                        item_to_dict = {}
-                    multicluster_config = item_to_dict.copy()
-                else:
-                    multicluster_config = Settings.MULTICLUSTER_CONFIG.copy()
-                try:
-                    if fsid in multicluster_config['config']:
-                        cluster_configurations = multicluster_config['config'][fsid]
-                        for config_item in cluster_configurations:
-                            if config_item['user'] == username or config_item['cluster_alias'] == 'local-cluster':  # noqa E501  #pylint: disable=line-too-long
-                                config_item['token'] = token  # Update token
-                                break
-                        else:
-                            cluster_configurations.append({
-                                "name": fsid,
-                                "url": origin,
-                                "cluster_alias": "local-cluster",
-                                "user": username,
-                                "token": token
-                            })
-                    else:
-                        multicluster_config['config'][fsid] = [{
-                            "name": fsid,
-                            "url": origin,
-                            "cluster_alias": "local-cluster",
-                            "user": username,
-                            "token": token
-                        }]
-
-                except KeyError:
-                    multicluster_config = {
-                        'current_url': origin,
-                        'current_user': username,
-                        'hub_url': origin,
-                        'config': {
-                            fsid: [
-                                {
-                                    "name": fsid,
-                                    "url": origin,
-                                    "cluster_alias": "local-cluster",
-                                    "user": username,
-                                    "token": token
-                                }
-                            ]
-                        }
-                    }
-                Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
                 return {
                     'token': token,
                     'username': username,

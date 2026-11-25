@@ -1,10 +1,11 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 
 import _ from 'lodash';
 import { BehaviorSubject, Observable, Subscription } from 'rxjs';
 import { filter, first } from 'rxjs/operators';
 
+import { ApiInterceptorService } from './api-interceptor.service';
 import { ExecutingTask } from '../models/executing-task';
 import { Summary } from '../models/summary.model';
 import { TimerService } from './timer.service';
@@ -32,6 +33,20 @@ export class SummaryService {
 
   refresh(): Subscription {
     return this.retrieveSummaryObservable().subscribe(this.retrieveSummaryObserver());
+  }
+
+  /**
+   * Polls the summary of the hub, even if another cluster is selected. The tasks
+   * and progress events of operations run by the hub are only visible there.
+   */
+  pollHubSummary(): Observable<Summary> {
+    return this.timerService.get(
+      () =>
+        this.http.get<Summary>('api/summary', {
+          headers: new HttpHeaders({ [ApiInterceptorService.HUB_REQUEST_HEADER]: 'true' })
+        }),
+      this.REFRESH_INTERVAL
+    );
   }
 
   private retrieveSummaryObservable(): Observable<Summary> {

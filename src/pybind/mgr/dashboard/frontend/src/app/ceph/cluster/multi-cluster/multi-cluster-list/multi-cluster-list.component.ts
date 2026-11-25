@@ -79,14 +79,14 @@ export class MultiClusterListComponent extends ListWithDetails implements OnInit
         icon: Icons.edit,
         name: this.actionLabels.EDIT,
         disable: (selection: CdTableSelection) => this.getDisable('edit', selection),
-        routerLink: () => this.urlBuilder.getEdit(this.selection.first().name)
+        routerLink: () => this.urlBuilder.getEdit(this.getIdentity())
       },
       {
         permission: 'update',
         icon: Icons.refresh,
         name: this.actionLabels.RECONNECT,
         disable: (selection: CdTableSelection) => this.getDisable('reconnect', selection),
-        routerLink: () => this.urlBuilder.getReconnect(this.selection.first().name)
+        routerLink: () => this.urlBuilder.getReconnect(this.getIdentity())
       },
       {
         permission: 'delete',
@@ -97,6 +97,12 @@ export class MultiClusterListComponent extends ListWithDetails implements OnInit
       }
     ];
     this.permissions = this.authStorageService.getPermissions();
+  }
+
+  // a cluster may be connected with several users: the route carries both the name and the user
+  private getIdentity(): string {
+    const { name, user } = this.selection.first();
+    return `${encodeURIComponent(name)}/${encodeURIComponent(user)}`;
   }
 
   ngOnInit(): void {
@@ -198,7 +204,7 @@ export class MultiClusterListComponent extends ListWithDetails implements OnInit
   checkClusterConnectionStatus() {
     if (this.clusterTokenStatus && this.data) {
       this.data.forEach((cluster: MultiCluster) => {
-        const clusterStatus = this.clusterTokenStatus[cluster.name];
+        const clusterStatus = this.clusterTokenStatus[`${cluster.name}-${cluster.user}`];
         if (clusterStatus !== undefined) {
           cluster.cluster_connection_status = clusterStatus.status;
           cluster.ttl = clusterStatus.time_left;

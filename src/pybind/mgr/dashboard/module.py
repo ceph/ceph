@@ -39,6 +39,7 @@ from .grafana import push_local_dashboards
 from .services import nvmeof_cli, nvmeof_top_cli  # noqa # pylint: disable=unused-import
 from .services.auth import AuthManager, AuthManagerTool, AuthType, JwtManager
 from .services.exception import dashboard_exception_handler
+from .services.multicluster_config import MultiClusterConfig
 from .services.nvmeof_top_cli import NvmeofTopCollector
 from .services.service import RgwServiceManager
 from .services.sso import SSO_COMMANDS, handle_sso_command
@@ -284,6 +285,8 @@ class Module(MgrModule, CherryPyConfig):
         Option(name='server_port', type='int', default=8080),
         Option(name='ssl_server_port', type='int', default=8443),
         Option(name='jwt_token_ttl', type='int', default=28800),
+        # only read, to migrate it to the KV store
+        Option(name=MultiClusterConfig.LEGACY_OPTION, type='str', default=''),
         Option(name='url_prefix', type='str', default=''),
         Option(name='key_file', type='str', default=''),
         Option(name='crt_file', type='str', default=''),
@@ -361,6 +364,7 @@ class Module(MgrModule, CherryPyConfig):
 
         AuthManager.initialize()
         load_sso_db()
+        MultiClusterConfig.migrate_legacy()
 
         conf_result = self.await_configuration()
         if conf_result is None:

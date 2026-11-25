@@ -63,13 +63,25 @@ class KVStoreMockMixin(object):
         return cls.CONFIG_KEY_DICT.get(attr, default)
 
     @classmethod
+    def mock_set_store(cls, key, val):
+        if val is None:
+            cls.CONFIG_KEY_DICT.pop(key, None)
+        else:
+            cls.CONFIG_KEY_DICT[key] = val
+
+    @classmethod
+    def mock_get_store_prefix(cls, prefix):
+        return {k: v for k, v in cls.CONFIG_KEY_DICT.items() if k.startswith(prefix)}
+
+    @classmethod
     def mock_kv_store(cls):
         cls.CONFIG_KEY_DICT.clear()
         mgr.set_module_option.side_effect = cls.mock_set_module_option
         mgr.get_module_option.side_effect = cls.mock_get_module_option
         # kludge below
-        mgr.set_store.side_effect = cls.mock_set_module_option
+        mgr.set_store.side_effect = cls.mock_set_store
         mgr.get_store.side_effect = cls.mock_get_module_option
+        mgr.get_store_prefix.side_effect = cls.mock_get_store_prefix
 
     @classmethod
     def get_key(cls, key):
