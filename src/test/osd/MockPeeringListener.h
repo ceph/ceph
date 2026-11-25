@@ -434,7 +434,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
   bool try_reserve_recovery_space(
     int64_t primary_num_bytes,
     int64_t local_num_bytes,
-    int64_t num_objects = 0,
+    int64_t primary_num_objects = 0,
     bool pool_migration = false) override {
     recovery_space_reserved = true;
     if (inject_fail_reserve_recovery_space) {

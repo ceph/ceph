@@ -1783,6 +1783,7 @@ TEST_F(PeeringStateTest, SpaceAwareRemoteBackfillReservationPriority) {
 	    39, osdmap->get_nearfull_ratio(), osdmap->get_full_ratio())
 	  : OSD_BACKFILL_PRIORITY_BASE),
 	200,
+	1000,
 	0));
     get_ps(osd)->handle_event(evt, get_ctx(osd));
   };
@@ -2609,7 +2610,7 @@ TEST_F(PeeringStateTest, BackfillTooFullInRepWaitBackfillReserved) {
   auto evt1 = std::make_shared<PGPeeringEvent>(
     osdmap->get_epoch(),
     osdmap->get_epoch(),
-    RequestBackfillPrio(OSD_BACKFILL_PRIORITY_BASE, 0, 0));
+    RequestBackfillPrio(OSD_BACKFILL_PRIORITY_BASE, 0, 1000, 0));
   get_ps(acting[1])->handle_event(evt1, get_ctx(acting[1]));
 
   // Verify OSD 9 is in RepWaitBackfillReserved

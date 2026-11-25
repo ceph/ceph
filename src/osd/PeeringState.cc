@@ -7380,7 +7380,8 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
   DECLARE_LOCALS;
 
   if (!pl->try_reserve_recovery_space(
-	evt.primary_num_bytes, evt.local_num_bytes, 0)) {
+	evt.primary_num_bytes, evt.local_num_bytes,
+        evt.primary_num_objects)) {
     post_event(RejectTooFullRemoteReservation());
   } else {
     PGPeeringEventURef preempt;

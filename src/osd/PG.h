@@ -931,7 +931,7 @@ public:
 
   bool try_reserve_recovery_space(int64_t primary,
 				  int64_t local,
-				  int64_t num_objects,
+				  int64_t primay_num_objects,
 				  bool pool_migration) override;
   void unreserve_recovery_space() override;
   void update_pool_migration_local_bytes();

@@ -1736,13 +1736,12 @@ std::optional<backfill_osd_space_usage_t> PG::get_local_osd_space_usage()
 // However, setting above zero reserves space for backfill and requires
 // the OSDService::stat_lock which protects all OSD usage
 bool PG::try_reserve_recovery_space(
-  int64_t primary_bytes, int64_t local_bytes, int64_t num_objects,
+  int64_t primary_bytes,
+  int64_t local_bytes,
+  int64_t primary_num_objects,
   bool pool_migration) {
   // Use tentative_bacfill_full() to make sure enough
   // space is available to handle target bytes from primary.
-
-  // TODO: If we passed num_objects from primary we could account for
-  // an estimate of the metadata overhead.
 
   // TODO: If we had compressed_allocated and compressed_original from primary
   // we could compute compression ratio and adjust accordingly.
@@ -1754,20 +1753,28 @@ bool PG::try_reserve_recovery_space(
   // statfs using ps->primary_bytes.
   uint64_t pending_adjustment = 0;
   if (primary_bytes) {
+    // backfill uses number of objects from the stats, pool migration
+    // tells the target PG how many objects will be migrated
+    int64_t local_num_objects = info.stats.stats.sum.num_objects;
+    if (!primary_num_objects) {
+      // backfill uses number of objects from the stats, pool migration
+      // tells the target PG how many objects will be migrated
+      primary_num_objects = info.stats.stats.sum.num_objects;
+    }
+
     if (pool_migration) {
       // what the source will copy in, on top of the shard's current size;
       // see update_pool_migration_local_bytes()
-      local_bytes = shard_num_bytes(info.stats.stats.sum.num_bytes,
-				    info.stats.stats.sum.num_objects);
-      primary_bytes = local_bytes + shard_num_bytes(primary_bytes, num_objects);
+      local_bytes = shard_num_bytes(info.stats.stats.sum.num_bytes, local_num_objects);
+      primary_bytes = local_bytes + shard_num_bytes(primary_bytes, primary_num_objects);
     } else {
       // backfill: the primary's size and this shard's current size, both
       // rounded up for this shard's number of objects
       if (!num_objects) {
 	num_objects = info.stats.stats.sum.num_objects;
       }
-      primary_bytes = shard_num_bytes(primary_bytes, num_objects);
-      local_bytes = shard_num_bytes(local_bytes, num_objects);
+      primary_bytes = shard_num_bytes(primary_bytes, primary_num_objects);
+      local_bytes = shard_num_bytes(local_bytes, local_num_objects);
     }
     pending_adjustment = pending_backfill(
       cct,
