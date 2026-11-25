@@ -1862,6 +1862,13 @@ public:
     return has_flag(FLAG_CRIMSON);
   }
 
+  // Whether the pool gets FLAG_SUPPORTS_SPARSE_READS once sparse reads are
+  // enabled (`ceph osd require-osd-release` with umbrella or later):
+  // replicated pools, and EC pools with optimizations (not crimson).
+  bool can_support_sparse_reads() const {
+    return is_replicated() || (allows_ecoptimizations() && !is_crimson());
+  }
+
   bool is_bulk() const {
     return has_flag(FLAG_BULK);
   }

@@ -21,6 +21,7 @@
 #include <boost/algorithm/string.hpp>
 #include <cmath>
 #include <experimental/iterator>
+#include <iterator>
 #include <locale>
 #include <iomanip>  // for std::quoted
 #include <sstream>
@@ -730,6 +731,15 @@ void OSDMonitor::create_initial()
     }
   } else {
     newmap.flags &= ~CEPH_OSDMAP_STRETCH_ZONES;
+  }
+
+  // A new cluster of this release has sparse reads from creation, if its
+  // require_osd_release allows it.
+  if (newmap.require_osd_release >= SPARSE_READS_RELEASE &&
+      !g_conf().get_val<bool>("mon_debug_no_sparse_reads")) {
+    newmap.set_flag(CEPH_OSDMAP_SPARSE_READS);
+  } else {
+    newmap.flags &= ~CEPH_OSDMAP_SPARSE_READS;
   }
 
   ceph_release_t r = ceph_release_from_name(g_conf()->mon_osd_initial_require_min_compat_client);
@@ -2049,6 +2059,14 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       }
     }
 
+    // `ceph osd require-osd-release` enabled sparse reads this epoch
+    bool sparse_reads = osdmap.sparse_reads();
+    if (!sparse_reads && tmp.sparse_reads()) {
+      dout(10) << __func__ << " sparse reads committed" << dendl;
+      enable_sparse_reads_at_commit(tmp, pending_inc);
+      sparse_reads = true;
+    }
+
     // after the blocks above, which may replace pending pools
     bool stretch_zones = osdmap.stretch_zones();
     if (!stretch_zones &&
@@ -2056,14 +2074,24 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
         tmp.require_osd_release >= NUM_ZONES_RELEASE) {
       dout(10) << __func__ << " upgrade to pools over zones committed"
                << dendl;
-      pending_inc.new_flags = tmp.get_flags() | CEPH_OSDMAP_STRETCH_ZONES;
+      // accumulate, do not overwrite: new_flags may already enable sparse
+      // reads
+      auto flags = (pending_inc.new_flags >= 0) ? pending_inc.new_flags
+                                                : tmp.get_flags();
+      pending_inc.new_flags = flags | CEPH_OSDMAP_STRETCH_ZONES;
       convert_stretch_pools_at_commit(
         tmp, pending_inc,
         g_conf().get_val<uint64_t>("mon_stretch_pool_min_size"));
       stretch_zones = true;
     }
-    if (tmp.require_osd_release > osdmap.require_osd_release) {
-      mark_down_osds_that_cannot_join(tmp.require_osd_release, stretch_zones);
+    // mark down OSDs that cannot judge the new map: whenever require_osd_release
+    // rose, or a commit flag was set this epoch (sparse reads can be enabled
+    // without any require_osd_release change).
+    if (tmp.require_osd_release > osdmap.require_osd_release ||
+        (sparse_reads && !osdmap.sparse_reads()) ||
+        (stretch_zones && !osdmap.stretch_zones())) {
+      mark_down_osds_that_cannot_join(tmp.require_osd_release, stretch_zones,
+                                      sparse_reads);
     }
   }
 
@@ -4944,7 +4972,8 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
 
 std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
                                             ceph_release_t release,
-                                            bool stretch_zones)
+                                            bool stretch_zones,
+                                            bool sparse_reads)
 {
   if (uint64_t need = ceph_release_server_feature(release);
       (features & need) != need) {
@@ -4954,6 +4983,9 @@ std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
   if (stretch_zones && !HAVE_FEATURE(features, OSD_STRETCH_ZONES)) {
     return "lacks support for pools over zones";
   }
+  if (sparse_reads && !HAVE_FEATURE(features, SPARSE_READS)) {
+    return "lacks support for sparse reads";
+  }
   return {};
 }
 
@@ -4962,15 +4994,18 @@ std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
 {
   ceph_release_t release = osdmap.require_osd_release;
   bool stretch_zones = num_zones_supported();
+  bool sparse_reads = osdmap.sparse_reads();
   if (pending) {
     release = std::max(release, pending_inc.new_require_osd_release);
     stretch_zones = stretch_zones || num_zones_commit_pending();
+    sparse_reads = sparse_reads || sparse_reads_commit_pending();
   }
-  return why_osd_cannot_join(features, release, stretch_zones);
+  return why_osd_cannot_join(features, release, stretch_zones, sparse_reads);
 }
 
 void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
-                                                 bool stretch_zones)
+                                                 bool stretch_zones,
+                                                 bool sparse_reads)
 {
   for (int osd = 0; osd < osdmap.get_max_osd(); ++osd) {
     if (!osdmap.is_up(osd)) {
@@ -4981,7 +5016,7 @@ void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
       continue;
     }
     if (auto why = why_osd_cannot_join(osdmap.get_xinfo(osd).features,
-                                       release, stretch_zones);
+                                       release, stretch_zones, sparse_reads);
         !why.empty()) {
       mon.clog->info() << "marking osd." << osd << " down because it " << why;
       // XORed onto previous state.
@@ -5944,7 +5979,7 @@ namespace {
     PG_AUTOSCALE_BIAS, DEDUP_TIER, DEDUP_CHUNK_ALGORITHM, 
     DEDUP_CDC_CHUNK_SIZE, POOL_EIO, BULK, PG_NUM_MAX, READ_RATIO,
     EC_OPTIMIZATIONS, EC_DATA_SHARD_COUNT, EC_CODING_SHARD_COUNT,
-    SUPPORTS_OMAP, NUM_ZONES, REPLICA };
+    SUPPORTS_OMAP, NUM_ZONES, REPLICA, SUPPORTS_SPARSE_READS };
 
   std::set<osd_pool_get_choices>
     subtract_second_from_first(const std::set<osd_pool_get_choices>& first,
@@ -6824,6 +6859,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       {"ec_data_shard_count", EC_DATA_SHARD_COUNT},
       {"ec_coding_shard_count", EC_CODING_SHARD_COUNT},
       {"supports_omap", SUPPORTS_OMAP},
+      {"supports_sparse_reads", SUPPORTS_SPARSE_READS},
       {"num_zones", NUM_ZONES},
       {"replica", REPLICA},
     };
@@ -7101,6 +7137,9 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
           case SUPPORTS_OMAP:
             f->dump_bool("supports_omap", p->supports_omap());
             break;
+          case SUPPORTS_SPARSE_READS:
+            f->dump_bool("supports_sparse_reads", p->supports_sparse_reads());
+            break;
           case NUM_ZONES:
             f->dump_int("num_zones", p->get_num_zones());
             break;
@@ -7296,6 +7335,10 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
           case SUPPORTS_OMAP:
             ss << "supports_omap: " <<
               (p->supports_omap() ? "true" : "false") << "\n";
+            break;
+          case SUPPORTS_SPARSE_READS:
+            ss << "supports_sparse_reads: " <<
+              (p->supports_sparse_reads() ? "true" : "false") << "\n";
             break;
           case NUM_ZONES:
             ss << "num_zones: " << p->get_num_zones() << "\n";
@@ -9671,6 +9714,9 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->type = pool_type;
   pi->fast_read = fread;
   pi->flags = g_conf()->osd_pool_default_flags;
+  if (!osdmap.sparse_reads()) {
+    pi->unset_flag(pg_pool_t::FLAG_PRESERVE_ALLOCATION);
+  }
   if (bulk) {
     pi->set_flag(pg_pool_t::FLAG_BULK);
   } else if (g_conf()->osd_pool_default_flag_bulk) {
@@ -9827,6 +9873,13 @@ int OSDMonitor::prepare_new_pool(string& name,
       (pool_type == pg_pool_t::TYPE_REPLICATED ||
        (pi->allows_ecoptimizations() && !crimson))) {
     pi->set_flag(pg_pool_t::FLAG_OMAP);
+  }
+
+  // Replicated pools, and fast EC pools, support sparse reads
+  if (osdmap.sparse_reads() &&
+      (pool_type == pg_pool_t::TYPE_REPLICATED ||
+       (pi->allows_ecoptimizations() && !crimson))) {
+    pi->set_flag(pg_pool_t::FLAG_SUPPORTS_SPARSE_READS);
   }
 
   if (enable_ec_optimizations) {
@@ -10099,6 +10152,12 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
     if (!p.is_crimson() && osdmap.require_osd_release >= ceph_release_t::umbrella) {
       p.flags |= pg_pool_t::FLAG_OMAP;
     }
+
+    // Automatically enable sparse reads in fast EC pools
+    if (osdmap.sparse_reads() &&
+        pool_gets_sparse_reads(p)) {
+      p.set_flag(pg_pool_t::FLAG_SUPPORTS_SPARSE_READS);
+    }
   } else {
     if ((p.flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) != 0) {
       return tl::unexpected(ErrorNMessage{
@@ -10107,6 +10166,87 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
     }
   }
   return {};
+}
+
+void OSDMonitor::enable_sparse_reads_at_commit(const OSDMap& tmp,
+                                               OSDMap::Incremental& inc)
+{
+  for (const auto& [id, committed] : tmp.get_pools()) {
+    if (inc.old_pools.contains(id)) {
+      continue;
+    }
+    // the pending pool can hold changes made after tmp was built
+    auto pending = inc.new_pools.find(id);
+    const pg_pool_t& current =
+      pending != inc.new_pools.end() ? pending->second : committed;
+    if (current.has_flag(pg_pool_t::FLAG_SUPPORTS_SPARSE_READS) ||
+        !pool_gets_sparse_reads(current)) {
+      continue;
+    }
+    inc.get_new_pool(id, &committed)->set_flag(
+      pg_pool_t::FLAG_SUPPORTS_SPARSE_READS);
+  }
+}
+
+std::vector<int> OSDMonitor::osds_lacking_feature(const OSDMap& map,
+                                                  uint64_t feature_mask)
+{
+  std::vector<int> osds;
+  for (int osd = 0; osd < map.get_max_osd(); ++osd) {
+    if (!map.exists(osd) || map.is_destroyed(osd)) {
+      continue;
+    }
+    // features == 0 means the OSD has never booted under a map that recorded
+    // them; it counts as lacking the feature
+    if ((map.get_xinfo(osd).features & feature_mask) != feature_mask) {
+      osds.push_back(osd);
+    }
+  }
+  return osds;
+}
+
+std::string OSDMonitor::describe_osds(const OSDMap& map,
+                                      const std::vector<int>& osds)
+{
+  std::ostringstream ss;
+  const char* sep = "";
+  for (int osd : osds) {
+    ss << sep << "osd." << osd;
+    sep = ", ";
+    if (map.is_up(osd)) {
+      ss << " (up)";
+    } else if (map.get_xinfo(osd).features == 0) {
+      ss << " (never booted)";
+    } else {
+      ss << " (down)";
+    }
+  }
+  return ss.str();
+}
+
+int OSDMonitor::check_enable_sparse_reads(bool sure, std::ostream& ss) const
+{
+  if ((mon.get_quorum_con_features() & CEPH_FEATUREMASK_SPARSE_READS) !=
+      CEPH_FEATUREMASK_SPARSE_READS) {
+    ss << "not all monitors in the quorum support sparse reads; upgrade the"
+       << " monitors first";
+    return -EPERM;
+  }
+  if (sure) {
+    return 0;
+  }
+  auto missing = osds_lacking_feature(osdmap, CEPH_FEATUREMASK_SPARSE_READS);
+  std::vector<int> missing_up;
+  std::copy_if(missing.begin(), missing.end(), std::back_inserter(missing_up),
+               [this](int osd) { return osdmap.is_up(osd); });
+  if (!missing_up.empty()) {
+    ss << missing_up.size() << " up OSD(s) do not support sparse reads: "
+       << describe_osds(osdmap, missing_up)
+       << "; upgrade them, or pass --yes-i-really-mean-it to continue anyway"
+       << " (they will then be marked down until upgraded)";
+    return -EPERM;
+  }
+  return 0;
 }
 
 void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
@@ -11515,6 +11655,35 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
     bool enable = (var == "set_pool_flags");
     if (enable) {
+      if (n & pg_pool_t::FLAG_PRESERVE_ALLOCATION) {
+        if (p.is_erasure() && !pool_gets_sparse_reads(p)) {
+          ss << "FLAG_PRESERVE_ALLOCATION can only be set on an EC pool "
+                "with optimizations enabled; run 'ceph osd pool set "
+             << poolstr << " allow_ec_optimizations true'";
+          return -EPERM;
+        }
+        if (!osdmap.sparse_reads()) {
+          ss << "FLAG_PRESERVE_ALLOCATION cannot be set until sparse reads "
+                "are enabled; run 'ceph osd require-osd-release umbrella' "
+                "(or a later release)";
+          return -EPERM;
+        }
+      }
+      if ((n & pg_pool_t::FLAG_SUPPORTS_SPARSE_READS) && p.is_erasure()) {
+        if (!pool_gets_sparse_reads(p)) {
+          ss << "FLAG_SUPPORTS_SPARSE_READS can only be set on an EC pool "
+                "with optimizations enabled; run 'ceph osd pool set "
+             << poolstr << " allow_ec_optimizations true'";
+          return -EPERM;
+        }
+        if (!osdmap.sparse_reads()) {
+          ss << "FLAG_SUPPORTS_SPARSE_READS cannot be set until sparse reads "
+                "are enabled; run 'ceph osd require-osd-release umbrella' "
+                "(or a later release)";
+          return -EPERM;
+        }
+      }
+
       p.set_flag(n);
     } else {
       p.unset_flag(n);
@@ -14868,10 +15037,20 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       goto reply_no_propose;
     }
+    // Sparse reads arrive within a release, so this release (or a later
+    // one) enables them even when require_osd_release is already set to it.
+    bool enable_sparse_reads = rel >= SPARSE_READS_RELEASE &&
+                               !osdmap.sparse_reads();
     if (rel == osdmap.require_osd_release) {
-      // idempotent
-      err = 0;
-      goto reply_no_propose;
+      if (!enable_sparse_reads) {
+        // idempotent
+        err = 0;
+        goto reply_no_propose;
+      }
+      if (sparse_reads_commit_pending()) {
+        ss << "enabling sparse reads";
+        goto update;
+      }
     }
     if (osdmap.require_osd_release < ceph_release_t::tentacle && !sure) {
       ss << "Not advisable to continue since current 'require_osd_release' "
@@ -14948,9 +15127,16 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    if (enable_sparse_reads) {
+      err = check_enable_sparse_reads(sure, ss);
+      if (err) {
+        goto reply_no_propose;
+      }
+    }
     if (auto why = why_osd_cannot_join(
           osdmap.get_up_osd_features(), rel,
-          num_zones_supported() || rel >= NUM_ZONES_RELEASE);
+          num_zones_supported() || rel >= NUM_ZONES_RELEASE,
+          osdmap.sparse_reads() || enable_sparse_reads);
         !why.empty() && !sure) {
       ss << "an up OSD " << why;
       err = -EPERM;
@@ -14996,7 +15182,24 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         pending_inc.set_erasure_code_profile("default", profile);
       }
     }
-    pending_inc.new_require_osd_release = rel;
+    if (rel > osdmap.require_osd_release) {
+      pending_inc.new_require_osd_release = rel;
+    }
+    if (enable_sparse_reads) {
+      if (pending_inc.new_flags < 0) {
+        pending_inc.new_flags = osdmap.get_flags();
+      }
+      pending_inc.new_flags |= CEPH_OSDMAP_SPARSE_READS;
+      ss << "enabled sparse reads";
+      // not an error: these OSDs cannot rejoin until they are upgraded
+      if (auto missing = osds_lacking_feature(osdmap,
+                                              CEPH_FEATUREMASK_SPARSE_READS);
+          !missing.empty()) {
+        ss << "; " << missing.size() << " OSD(s) do not support sparse reads"
+           << " and cannot join until upgraded: "
+           << describe_osds(osdmap, missing);
+      }
+    }
     goto update;
   } else if (prefix == "osd down" ||
              prefix == "osd out" ||
