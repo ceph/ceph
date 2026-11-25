@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The threads of one libcephfs mount (for example ceph-fuse,
+          NFS-Ganesha or Samba) no longer wait for one global client
+          lock for cached reads, buffered writes, getattr, lookup,
+          and open or close of a file that is already open.
+        - |
+          The object cache of the libcephfs and ceph-fuse clients is
+          now split into `client_oc_shards` shards (default: `8`),
+          which share the limits `client_oc_size` and
+          `client_oc_max_dirty`. Set `client_oc_shards` to `1` to
+          keep a single cache.
