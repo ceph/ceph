@@ -27,4 +27,19 @@ describe('MultiClusterListComponent', () => {
   it('should create', () => {
     expect(component).toBeTruthy();
   });
+
+  it('should match the token status of each user of the same cluster', () => {
+    component.data = [
+      { name: 'fsid', user: 'admin', cluster_alias: 'remote' },
+      { name: 'fsid', user: 'other', cluster_alias: 'remote' },
+      { name: 'fsid', user: 'unknown', cluster_alias: 'remote' }
+    ] as any;
+    component.clusterTokenStatus = {
+      'fsid-admin': { status: 0, user: 'admin', time_left: 100 },
+      'fsid-other': { status: 1, user: 'other', time_left: 0 }
+    };
+    component.checkClusterConnectionStatus();
+    expect(component.data.map((c) => c.cluster_connection_status)).toEqual([0, 1, 2]);
+    expect(component.data[0].ttl).toBe(100);
+  });
 });

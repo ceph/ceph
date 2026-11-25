@@ -325,12 +325,12 @@ const routes: Routes = [
                 data: { breadcrumbs: ActionLabels.CONNECT }
               },
               {
-                path: `${URLVerbs.EDIT}/:name`,
+                path: `${URLVerbs.EDIT}/:name/:user`,
                 component: MultiClusterFormComponent,
                 data: { breadcrumbs: ActionLabels.EDIT }
               },
               {
-                path: `${URLVerbs.RECONNECT}/:name`,
+                path: `${URLVerbs.RECONNECT}/:name/:user`,
                 component: MultiClusterFormComponent,
                 data: { breadcrumbs: ActionLabels.RECONNECT }
               }

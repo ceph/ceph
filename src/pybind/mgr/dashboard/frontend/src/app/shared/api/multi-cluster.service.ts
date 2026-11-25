@@ -5,11 +5,16 @@ import { TimerService } from '../services/timer.service';
 import { filter, first } from 'rxjs/operators';
 import { SummaryService } from '../services/summary.service';
 import { Router } from '@angular/router';
+import { CdHelperClass } from '../classes/cd-helper.class';
 
 @Injectable({
   providedIn: 'root'
 })
 export class MultiClusterService {
+  // API 2.0 of the endpoints that identify a cluster by its name and user (API 1.0 uses its
+  // name only): get_config, set_config and check_token_status.
+  private static readonly V2_HEADERS = { Accept: CdHelperClass.cdVersionHeader('2', '0') };
+
   TOKEN_CHECK_INTERVAL = 600000; // 10m interval
   private msSource = new BehaviorSubject<any>(null);
   msData$ = this.msSource.asObservable();
@@ -69,11 +74,17 @@ export class MultiClusterService {
   }
 
   setCluster(cluster: object) {
-    return this.http.put('api/multi-cluster/set_config', { config: cluster });
+    return this.http.put(
+      'api/multi-cluster/set_config',
+      { config: cluster },
+      { headers: MultiClusterService.V2_HEADERS }
+    );
   }
 
   getCluster() {
-    return this.http.get('api/multi-cluster/get_config');
+    return this.http.get('api/multi-cluster/get_config', {
+      headers: MultiClusterService.V2_HEADERS
+    });
   }
 
   deleteCluster(clusterName: string, clusterUser: string): Observable<any> {
@@ -105,8 +116,7 @@ export class MultiClusterService {
     password: string,
     hub_url = '',
     ssl = false,
-    cert = '',
-    ttl: number
+    cert = ''
   ) {
     return this.http.post('api/multi-cluster/auth', {
       url,
@@ -115,8 +125,7 @@ export class MultiClusterService {
       password,
       hub_url,
       ssl_verify: ssl,
-      ssl_certificate: cert,
-      ttl: ttl
+      ssl_certificate: cert
     });
   }
 
@@ -126,23 +135,16 @@ export class MultiClusterService {
     password: string,
     ssl = false,
     cert = '',
-    ttl: number,
-    cluster_token?: string
+    name = ''
   ) {
-    const requestBody: any = {
+    return this.http.put('api/multi-cluster/reconnect_cluster', {
       url,
       username,
       password,
       ssl_verify: ssl,
       ssl_certificate: cert,
-      ttl: ttl
-    };
-
-    if (cluster_token) {
-      requestBody.cluster_token = cluster_token;
-    }
-
-    return this.http.put('api/multi-cluster/reconnect_cluster', requestBody);
+      name
+    });
   }
 
   private getClusterObserver() {
@@ -158,7 +160,9 @@ export class MultiClusterService {
   }
 
   checkTokenStatus(): Observable<object> {
-    return this.http.get<object>('api/multi-cluster/check_token_status');
+    return this.http.get<object>('api/multi-cluster/check_token_status', {
+      headers: MultiClusterService.V2_HEADERS
+    });
   }
 
   showPrometheusDelayMessage(showDeletionMessage?: boolean) {

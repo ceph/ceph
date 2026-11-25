@@ -95,6 +95,60 @@ describe('ApiInterceptorService', () => {
     expect(service).toBeTruthy();
   });
 
+  describe('requests that always go to the hub', () => {
+    beforeEach(() => {
+      localStorage.setItem('cluster_api_url', 'https://remote:8443');
+      localStorage.setItem('current_cluster_name', 'fsid-admin');
+    });
+
+    afterEach(() => {
+      localStorage.removeItem('cluster_api_url');
+      localStorage.removeItem('current_cluster_name');
+    });
+
+    it('should not forward hub-only requests to the selected remote cluster', () => {
+      for (const hubUrl of [
+        'api/multi-cluster/reconnect_cluster',
+        'ui-api/rgw/multisite/multisite-replications'
+      ]) {
+        httpClient.put(hubUrl, {}).subscribe();
+        httpTesting.expectOne(hubUrl).flush({});
+      }
+      httpTesting.verify();
+    });
+
+    it('should send the token status check to the hub', () => {
+      httpClient.get('api/multi-cluster/check_token_status').subscribe();
+      httpTesting.expectOne('api/multi-cluster/check_token_status').flush({});
+      httpTesting.verify();
+    });
+
+    it('should send a request marked for the hub to the hub, without the marker', () => {
+      httpClient
+        .get('api/summary', {
+          headers: { [ApiInterceptorService.HUB_REQUEST_HEADER]: 'true' }
+        })
+        .subscribe();
+      const req = httpTesting.expectOne('api/summary');
+      expect(req.request.headers.has(ApiInterceptorService.HUB_REQUEST_HEADER)).toBe(false);
+      expect(req.request.headers.has('Authorization')).toBe(false);
+      req.flush({});
+      httpTesting.verify();
+    });
+
+    it('should still forward the summary to the selected remote cluster by default', () => {
+      httpClient.get('api/summary').subscribe();
+      httpTesting.expectOne('https://remote:8443/api/summary').flush({});
+      httpTesting.verify();
+    });
+
+    it('should forward other requests to the selected remote cluster', () => {
+      httpClient.get('api/osd').subscribe();
+      httpTesting.expectOne('https://remote:8443/api/osd').flush({});
+      httpTesting.verify();
+    });
+  });
+
   describe('test different error behaviours', () => {
     beforeEach(() => {
       spyOn(window, 'setTimeout').and.callFake((fn) => fn());
