@@ -417,6 +417,77 @@ TEST_F(TestSplitOpMapChange, ECBalancedShardWithOneZoneInActingSet)
   }
 }
 
+TEST_F(TestSplitOpMapChange, ECSplitReadWithCallSendsCallToThePrimary)
+{
+  bufferlist in, call_out, read_out;
+  int call_rval = -1;
+  ::ObjectOperation op;
+  op.call("cls_hello", "say_hello", in, &call_out, nullptr, &call_rval);
+  op.read(0, 2 * chunk_size, &read_out, nullptr, nullptr);
+
+  C_SaferCond onack;
+  objecter->read(object_t("obj"), object_locator_t(ec_pool_id), op,
+                 CEPH_NOSNAP, nullptr, CEPH_OSD_FLAG_BALANCE_READS, &onack);
+  poll();
+
+  ASSERT_EQ(1u, cons[primary]->sent.size());
+  ASSERT_EQ(1u, cons[shard1_osd]->sent.size());
+  EXPECT_TRUE(cons[parity_osd]->sent.empty());
+  auto sent_ops = [this](int osd) {
+    return boost::static_pointer_cast<_mosdop::MOSDOp<osdc_opvec>>(
+      cons[osd]->sent.front());
+  };
+  auto has_call = [](const auto& m) {
+    return std::ranges::any_of(m->ops, [](const OSDOp& o) {
+      return o.op.op == CEPH_OSD_OP_CALL;
+    });
+  };
+  EXPECT_TRUE(has_call(sent_ops(primary)));
+  EXPECT_FALSE(has_call(sent_ops(shard1_osd)));
+
+  const std::string hello = "Hello, world!";
+  std::map<shard_id_t, eversion_t> versions;
+  for (unsigned shard = 0; shard < acting.size(); shard++) {
+    versions[shard_id_t(shard)] = eversion_t();
+  }
+  for (int osd : {primary, shard1_osd}) {
+    auto m = sent_ops(osd);
+    std::vector<pg_log_op_return_item_t> returns(m->ops.size());
+    for (unsigned i = 0; i < m->ops.size(); i++) {
+      auto& r = returns[i];
+      r.rval = 0;
+      switch (m->ops[i].op.op) {
+      case CEPH_OSD_OP_CALL:
+        r.bl.append(hello);
+        break;
+      case CEPH_OSD_OP_GET_INTERNAL_VERSIONS:
+        encode(versions, r.bl);
+        break;
+      case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
+        encode(internal_versions_v2_response_t{versions}, r.bl);
+        break;
+      default:
+        r.bl.append(std::string(m->ops[i].op.extent.length,
+                                static_cast<char>('a' + osd)));
+        break;
+      }
+    }
+    auto reply = ceph::make_message<MOSDOpReply>();
+    reply->set_tid(m->get_tid());
+    reply->set_result(0);
+    reply->set_op_returns(returns);
+    reply->set_connection(cons[osd]);
+    objecter->ms_fast_dispatch2(reply);
+    poll();
+  }
+
+  EXPECT_EQ(0, onack.wait_for(0));
+  EXPECT_EQ(hello, call_out.to_str());
+  EXPECT_EQ(0, call_rval);
+  EXPECT_EQ(std::string(chunk_size, 'a') + std::string(chunk_size, 'b'),
+            read_out.to_str());
+}
+
 // A localized read of a replicated pool over two zones is split between the
 // replicas in the client's zone. A replicated acting set is not ordered by
 // zone, so the zone of each replica must come from CRUSH, not its position.
