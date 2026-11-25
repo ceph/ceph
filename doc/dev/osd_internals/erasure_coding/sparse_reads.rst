@@ -98,12 +98,11 @@ The requirement is to provide:
 
 1. **Sparse Read Support**: Enable EC pools to accurately report allocation
    state during sparse reads by querying BlueStore and correctly merging
-   results across shards. This is supported unconditionally: zero-detect
-   does not need to be enabled.
+   results across shards. This requires sparse reads to be enabled.
 
 2. **Logical Allocation Preservation**: Track which 4K-aligned blocks contain
    explicitly written zeros, ensuring they remain allocated through recovery
-   and reconstruction. This requires zero-detect to be enabled.
+   and reconstruction. This requires preserve allocation to be enabled.
 
 The core technical challenge is that EC pools maintain allocation information
 at 4K resolution during normal operations, but this information is lost during
@@ -140,29 +139,28 @@ allocated-zeros and unallocated regions.
    applications in future (for example, to enable efficient storage by
    avoiding writes of known-zero blocks).
 
-2. **Two mechanisms to enable zero detection**: Zero detection can be enabled
-   by either of two independent mechanisms:
+2. **A single per-pool control, on by default**: Preserve allocation is
+   controlled only by the ``preserve_allocation`` pool flag
+   (``FLAG_PRESERVE_ALLOCATION``).
+   It applies to every write to every object in the pool and needs no client
+   changes.
 
-   - **Pool property** (``preserve_allocation``): enables zero detection for
-     every write to every object in the pool. Simple to deploy — no client
-     changes required — but applies unconditionally to all workloads on that
-     pool, including unencrypted ones. In a mixed pool where only a subset of
-     images are encrypted, all writes pay the zero-detection cost and all
-     objects accumulate ``force_allocated_extents`` metadata, regardless of
-     whether they need it. In the worst case (large objects with highly
-     fragmented zero patterns), the per-object OI overhead could be
-     significant.
+   - The flag is set automatically on every Fast EC pool (EC optimizations
+     enabled, not Crimson), at upgrade for existing pools and at creation for
+     new ones (section 9). It is never set on replicated or Classic EC pools.
+   - There is no per-request or per-operation control. A per-request opt-in
+     was considered and rejected (section 13.3).
 
-   - **MOSDOp flag** (``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``): a flag carried on
-     the outer ``MOSDOp`` message, set by the client on a per-request basis.
-     This allows clients that know their data requires zero tracking (e.g. RBD
-     with encryption enabled) to opt in on a per-I/O basis, without affecting
-     unencrypted images sharing the same pool. Requires client-side support to
-     set the flag; older clients that do not set it receive no tracking.
-
-   Both mechanisms are supported. Zero detection is performed in PrimaryLogPG
-   whenever either the pool flag is set or the MOSDOp flag is present on the
-   incoming request.
+   Preserve allocation is unconditional because its measured cost is low.
+   The worst case is about 5%, for a heavy 256K random-write workload on data
+   that is close to all zeros. The impact for smaller writes is within noise,
+   and larger writes are generally not CPU limited. These figures were
+   measured on a single node with a local client, which has no network
+   transfer overhead and so exaggerates the impact. Real workloads are much
+   closer to random data than to zeros, which dilutes the 5% further. A saving
+   this small does not justify a per-request mechanism, and relying on each
+   client to opt in would weaken the allocation guarantee. The flag can be
+   turned off for the rare workload that cannot afford the cost.
 
 3. **4K block granularity**: Aligned with EC operations, LUKS2, and fscrypt
    block sizes.
@@ -353,21 +351,21 @@ data and an extent map showing which regions contained data.
 
 **New Behavior:**
 
-SPARSE_READ on EC pools has two code paths depending on the release gate and
-pool type:
+SPARSE_READ on EC pools has two code paths depending on the sparse-reads gate
+and pool type:
 
-**Legacy / pre-Vampire fallback:**
+**Legacy / pre-commit fallback:**
 
-When ``require_osd_release`` has not yet reached *Vampire*, or when the pool
+When the ``sparse_reads`` OSDMap flag is not yet set, or when the pool
 does not have EC optimisations enabled (Classic EC), ``objects_sparse_read_async``
 returns ``-EOPNOTSUPP`` and SPARSE_READ falls back to issuing a normal full
 async read.  The result is wrapped in a synthetic extent map that reports the
 entire requested range as a single allocated extent.
 
-This fallback does not violate any allocation-accuracy promise: the Vampire
-release gate and the ``preserve_allocation`` / ``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``
-tracking mechanisms are both inactive on these paths, so no FAE metadata has
-been accumulated and no accuracy guarantee has been made to the client.
+This fallback does not violate any allocation-accuracy promise: the
+``sparse_reads`` gate is inactive on these paths and the
+``preserve_allocation`` pool flag cannot be set on them, so no FAE metadata
+has been accumulated and no accuracy guarantee has been made to the client.
 
 **Good Path (No Recovery):**
 
@@ -442,7 +440,7 @@ The lack of MAPEXT support on EC pools is due to:
 MAPEXT is implemented for fast EC pools (those with EC optimisations enabled)
 following the same rules as SPARSE_READ.  Classic EC pools (without EC
 optimisations) continue to return ``-EOPNOTSUPP`` permanently, regardless of
-the release gate, because they lack the shard-level fiemap infrastructure
+the sparse-reads gate, because they lack the shard-level fiemap infrastructure
 required to construct an accurate extent map.
 
 **Good Path:**
@@ -464,9 +462,12 @@ extent map is returned to the client; no object data is transferred.
 
 **Behavior when tracking is enabled:**
 
-1. Check if op needs zero tracking (pool has ``preserve_allocation`` set, or
-   ``CEPH_OSD_FLAG_PRESERVE_ALLOCATION`` is set on the MOSDOp)
-2. If zero tracking is needed, perform zero-detection on the write data in
+(Tracking is enabled when the pool has ``preserve_allocation`` set. The same
+applies to sections 8.4 to 8.8.)
+
+1. Check if the pool has preserve allocation enabled (``preserve_allocation``
+   is set)
+2. If preserve allocation is enabled, perform zero-detection on the write data in
    ``PrimaryLogPG`` before dispatching to the backend
 3. Update object data as normal
 4. For fast EC pools only: add any detected all-zero 4K blocks to
@@ -570,8 +571,8 @@ OID (potentially in a different pool) to the destination object.
 
 Whether FAE is tracked on the destination is determined entirely by the
 *destination* pool: tracking is active when the destination is a fast EC pool
-(``allows_ecoptimizations()``) and the release gate has been reached.  The
-source pool type and whether the source object has FAE are irrelevant.
+(``allows_ecoptimizations()``) with ``preserve_allocation`` set.
+The source pool type and whether the source object has FAE are irrelevant.
 
 For each chunk of data received during the copy, two paths exist:
 
@@ -592,7 +593,7 @@ Classic EC destination pools do not have FAE set because the
 (e.g. replicated source → fast EC destination) are handled correctly because
 the FAE decision is based solely on the destination pool.
 
-This feature is gated on the *Vampire* release (see section 9).
+This feature is gated on the ``sparse_reads`` OSDMap flag (see section 9).
 
 8.9. Snapshots and Clones
 -------------------------
@@ -616,83 +617,150 @@ OID reflect the allocation state captured at snapshot time.
 
 All new OSD-side behaviour introduced by this design — FAE tracking on writes,
 MAPEXT support, SPARSE_READ reconstruction, and FAE handling on copy-from — is
-gated behind the *Vampire* release flag (``require_osd_release >= Vampire``).
+gated behind the ``sparse_reads`` OSDMap flag (``CEPH_OSDMAP_SPARSE_READS``),
+not behind ``require_osd_release`` alone. Sparse reads arrive within a release:
+OSDs of the same release (``umbrella``) may or may not support them, so the
+release by itself cannot tell whether every OSD does.
 
-**Behaviour before Vampire is reached**
+The gate has three parts, mirroring the pools-over-zones design:
 
-- OSDs running the new code but operating in a cluster whose
-  ``require_osd_release`` is below *Vampire* behave identically to unmodified
-  OSDs.  Zero detection is not performed, ``force_allocated_extents`` is never
-  written to object info, and MAPEXT continues to return ``-EOPNOTSUPP`` on EC
-  pools.
-- Pre-Vampire OSDs will therefore never encounter the
+- An OSD-to-OSD **feature bit**, ``SPARSE_READS`` (bit 55, incarnation 2), that
+  an OSD advertises only when it implements sparse reads, MAPEXT, sparse
+  copy-get and the FAE encoding. An OSD that predates sparse reads lacks it even
+  though it may share the same release and the ``OSD_STRETCH_ZONES`` bit with an
+  OSD that supports them.
+- The **OSDMap flag** ``sparse_reads``, the commit marker. It is set exactly
+  once and never cleared; the per-pool ``FLAG_SUPPORTS_SPARSE_READS`` is set in
+  the same incremental on replicated pools and on erasure-coded pools with EC
+  optimizations (excluding Crimson pools).
+- A **trigger**: the step that ends every upgrade,
+
+  .. prompt:: bash #
+
+     ceph osd require-osd-release umbrella
+
+  run by the operator or by ``cephadm``, with ``umbrella`` or any later
+  release. If sparse reads are not yet enabled, the command enables them as
+  well as setting ``require_osd_release``. Unlike for other releases, it is
+  not a no-op when ``require_osd_release`` is already that release: an
+  upgrade within ``umbrella`` must run it again to enable sparse reads. A new
+  cluster whose ``require_osd_release`` is ``umbrella`` or later has the flag
+  from creation.
+
+**Checks made by** ``ceph osd require-osd-release`` **when it enables sparse
+reads**
+
+These checks are made in addition to the usual checks for the release. If any
+check fails, the whole command fails and neither ``require_osd_release`` nor
+the flag is changed.
+
+- Every monitor in the quorum must support sparse reads. This check is always
+  enforced.
+- Every up OSD must have the ``SPARSE_READS`` feature; the command's error
+  names each up OSD that lacks it. As for the release itself, down OSDs are
+  not checked, and ``--yes-i-really-mean-it`` skips the OSD check (up OSDs
+  that lack the feature are then marked down).
+
+When the command succeeds, its reply lists any OSDs that lack the feature:
+down OSDs that have not been upgraded, OSDs that have never booted, and up
+OSDs if ``--yes-i-really-mean-it`` was passed. They cannot join the cluster
+until they are upgraded.
+
+At the end of an upgrade to ``umbrella`` or later, ``cephadm`` runs
+``ceph osd require-osd-release`` if the release is raised, or if the
+``sparse_reads`` flag is not yet set (even when the release is unchanged). If
+the command fails, the upgrade fails as it does for any other
+``require-osd-release`` failure; the monitor's message names the OSDs to
+upgrade or remove. Operators who upgrade without ``cephadm`` run the command
+after the last OSD is upgraded.
+
+**Behaviour before the flag is set**
+
+- OSDs running the new code in a cluster whose ``sparse_reads`` flag is unset
+  behave identically to unmodified OSDs. Preserve allocation is not enabled,
+  ``force_allocated_extents`` is never written to object info, and MAPEXT
+  continues to return ``-EOPNOTSUPP`` on EC pools.
+- OSDs without the feature therefore never encounter the
   ``force_allocated_extents`` field in an object info record.
+- SPARSE_READ on an erasure-coded pool falls back to a normal read. This is
+  correct, permanent behaviour (the extent map may report zeros as
+  allocated) and is not reported as an error; on a pool with EC
+  optimizations, the OSD's level 10 debug log says that sparse reads are not
+  enabled and how to enable them.
+- MAPEXT returns ``-EOPNOTSUPP``. ``rados mapext`` explains the requirements
+  and suggests ``ceph osd require-osd-release umbrella`` (or a later
+  release); the OSD logs
+  the reason at debug level 10. The monitor refuses to set
+  ``preserve_allocation`` or ``supports_sparse_reads`` with the same advice.
+- ``preserve_allocation`` is not set on any pool, including new pools.
+
+**Enabling preserve allocation**
+
+``preserve_allocation`` is set in the same OSDMap update that sets the
+``sparse_reads`` flag and ``FLAG_SUPPORTS_SPARSE_READS``, and only on Fast EC
+pools (EC optimizations enabled, excluding Crimson):
+
+- At upgrade commit, every existing Fast EC pool gets ``preserve_allocation``
+  along with ``FLAG_SUPPORTS_SPARSE_READS``. The flag is set at this point only.
+  It is not re-applied later, so a pool on which an operator has cleared it
+  does not get it back from a later ``ceph osd require-osd-release`` or an
+  OSDMap re-evaluation.
+- A Fast EC pool created after sparse reads are enabled, or an EC pool that
+  has ``allow_ec_optimizations`` enabled after that point, gets the flag when it
+  gets ``FLAG_SUPPORTS_SPARSE_READS``. A new cluster at ``umbrella`` or later
+  therefore has it on new Fast EC pools from creation.
+- Replicated pools, Classic EC pools and Crimson pools never get the flag.
+- ``osd_pool_default_flags`` does not need to carry the flag. The monitor still
+  removes it from the defaults of a new pool while sparse reads are not
+  enabled.
+
+The guarantee is not retroactive: only blocks written while the flag is set are
+recorded. Blocks written before the upgrade have no ``force_allocated_extents``.
 
 **Rolling-upgrade safety**
 
-During a rolling upgrade from a pre-Vampire release, the cluster passes through
-a mixed-version state.  Because all new behaviour is disabled until
-``require_osd_release`` is advanced by the operator, mixed-version clusters
-operate correctly throughout the upgrade:
+During a rolling upgrade the cluster passes through a mixed-version state.
+Because all new behaviour is gated on the ``sparse_reads`` flag, the flag is
+set only by an explicit step that checks every up OSD, and from then on an OSD
+without the feature cannot join, mixed-version clusters operate correctly
+throughout:
 
-1. New OSDs do not write ``force_allocated_extents`` until the gate opens.
+1. New OSDs do not write ``force_allocated_extents`` until the flag is set.
 2. Old OSDs never see an unknown OI field.
-3. Recovery code on new OSDs checks the release gate before consulting FAE,
-   so no shard will be incorrectly retained or discarded during a mixed-version
-   recovery.
+3. Recovery code on new OSDs checks the flag before consulting FAE, so no shard
+   is incorrectly retained or discarded during a mixed-version recovery.
 
-The gate is advanced by the operator with::
+Once the flag is set, an OSD that lacks the ``SPARSE_READS`` feature is refused
+at boot and marked down, so a down OSD that was not upgraded must be upgraded
+before it rejoins, and a downgrade is prevented.
 
-    ceph osd require-osd-release vampire
-
-after all OSDs have been upgraded to the *Vampire* release or later.
+(See also PR 72643, pools over zones, for the feature-bit / OSDMap-flag pattern
+this gate follows.)
 
 10. Development Notes
 =====================
 
-10.1. Enabling Zero Detection
------------------------------
+10.1. Preserve Allocation Control
+---------------------------------
 
-Zero detection in PrimaryLogPG is triggered by either of the two mechanisms
-described in section 5. Both can be used simultaneously.
-
-**Pool property (``preserve_allocation``)**
-
-A pool-level boolean property that enables zero detection for all writes to
-all objects in the pool. This is a coarse-grained mechanism: it applies to
-every write regardless of which client or image issued it. It is appropriate
-when all workloads on the pool require zero tracking, or when deploying
-without client changes.
-
-**MOSDOp flag (``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``)**
-
-A flag on the outer ``MOSDOp`` message, set by the client on individual
-requests. PrimaryLogPG checks for this flag in ``m->get_flags()`` when
-processing a write operation. If present, zero detection is performed for that
-request regardless of pool configuration. This is a fine-grained mechanism:
-only writes from clients that explicitly set the flag are tracked, avoiding
-unnecessary overhead and ``force_allocated_extents`` accumulation for
-unencrypted workloads sharing the same pool.
+Preserve allocation is controlled only by the ``preserve_allocation`` pool
+flag, which is on by default for Fast EC pools (section 9).
 
 **RBD implementation requirements**
 
-Once sparse read support is implemented, the following RBD client changes are
-needed:
+1. **Block encryption format on pools that cannot guarantee allocation**:
+   ``rbd encryption format`` returns ``-EINVAL`` with a clear message when the
+   image's data pool is an erasure-coded pool (``TYPE_ERASURE``), including a
+   stretch pool, that lacks any of ``FLAG_EC_OVERWRITES``,
+   ``FLAG_EC_OPTIMIZATIONS`` or ``FLAG_PRESERVE_ALLOCATION``. Replicated data
+   pools are accepted, as are Fast EC pools with the default flags. The check
+   needs the pool type as well as its flags, so neorados gains
+   ``RADOS::pool_is_erasure()``.
 
-1. **EC pool validation**: When enabling encryption (``rbd encryption format``),
-   verify that the EC data pool has ``preserve_allocation`` set. Return a clear
-   error if not.
-
-2. **CLI guidance**: Update ``rbd encryption format`` to check pool
-   configuration and provide helpful error messages guiding users to enable
-   the property.
-
-**Documentation**
-
-Full user-facing documentation of how to enable each mechanism (pool property
-CLI syntax, librados API for setting the MOSDOp flag, and client-specific
-guidance for RBD and CephFS) will be provided in a separate documentation
-update once the feature is implemented.
+2. **The check is not a complete defence**: It is made at format time only. It
+   cannot stop an administrator clearing the flag on a pool that already holds
+   encrypted images. That is the administrator's responsibility, and the best
+   that can be done is to warn in the documentation.
 
 10.2. Block Size and Zero-Detection Algorithm
 ---------------------------------------------
@@ -710,9 +778,11 @@ a separate concern and out of scope for this design.
 The primary unit test suite for this feature is
 ``ceph_test_rados_api_sparse_reads_pp``, built from
 ``src/test/librados/sparse_reads_cxx.cc``.  It covers FAE tracking, MAPEXT,
-SPARSE_READ, copy-from, snapshots, and the per-request flag across replicated
-and fast EC pools.  It is run as part of the RADOS API workunit
-(``qa/workunits/rados/test.sh``).
+SPARSE_READ, copy-from, snapshots, and clearing the pool flag across
+replicated and fast EC pools.  It is run as part of the RADOS API workunit
+(``qa/workunits/rados/test.sh``). Fast EC test pools already have
+``preserve_allocation`` set, so the tests do not set it. Tests that need
+tracking to be off clear the flag.
 
 **Most tests can be done without encryption** by using regular writes of zero
 data and verifying allocation state is preserved through recovery.
@@ -815,7 +885,38 @@ data and verifying allocation state is preserved through recovery.
     - Multiple recovery cycles
     - Verify allocation state remains consistent
 
-14. **ZERO op coverage in ceph_test_rados_io_sequence:**
+14. **Preserve allocation on by default (monitor):**
+
+    - A Fast EC pool created after sparse reads are enabled has
+      ``preserve_allocation`` set. A replicated, Classic EC or Crimson pool
+      does not
+    - Enabling ``allow_ec_optimizations`` on an existing pool after sparse
+      reads are enabled sets the flag
+    - ``ceph osd require-osd-release umbrella`` sets the flag on existing Fast
+      EC pools, in the same epoch as ``supports_sparse_reads``, and on no
+      other pool
+    - After the flag has been cleared on a pool, a repeat of ``ceph osd
+      require-osd-release umbrella`` does not set the flag again
+    - Before sparse reads are enabled, no pool has the flag, even if
+      ``osd_pool_default_flags`` carries it
+
+15. **Preserve allocation off (OSD):**
+
+    - With the flag cleared, WRITE, WRITEFULL, WRITESAME, ZERO, TRUNCATE and
+      COPY_FROM leave ``force_allocated_extents`` unchanged
+    - With the flag cleared, existing ``force_allocated_extents`` are still
+      used by recovery and sparse reads
+    - With the flag set again, tracking resumes
+
+16. **RBD encryption on EC pools:**
+
+    - ``rbd encryption format`` succeeds on a Fast EC data pool with the
+      default flags
+    - It fails with ``-EINVAL`` on a Fast EC data pool after the flag is
+      cleared, and on a Classic EC data pool
+    - It succeeds on a replicated data pool
+
+17. **ZERO op coverage in ceph_test_rados_io_sequence:**
 
     ``ceph_test_rados_io_sequence`` exercises random sequences of RADOS
     operations against EC and replicated pools and verifies correctness.
@@ -896,8 +997,11 @@ For encrypted workloads — the primary use case — the probability of the firs
 8 bytes being zero is negligible, so almost all blocks are rejected at the
 pre-check stage with a single comparison.
 
-This improvement will be implemented if performance measurements indicate that
-``mem_is_zero()`` is a bottleneck in the zero-detection path. It will be
+Preserve allocation is on by default for Fast EC pools, and the measured cost
+of the zero detection it enables is small (section 5), so this improvement is
+not required. It will be implemented
+if performance measurements indicate that ``mem_is_zero()`` is a bottleneck in
+the zero-detection path. It will be
 delivered under an independent PR, separate from the main sparse read
 implementation. It applies to all callers of ``mem_is_zero()`` throughout
 Ceph, not just the zero-detection path introduced here.
@@ -962,3 +1066,33 @@ The primary use case is encryption where zeros are pathologically rare. Force-
 allocated extent tracking optimizes for this case with minimal metadata
 overhead. Zero-detection is highly optimized (ISA-L, early exit) and operates
 on data already in CPU cache from EC encoding.
+
+13.3. Per-Request Preserve Allocation
+-------------------------------------
+
+**Approach:**
+
+Let a client opt in to preserve allocation on individual requests with a flag on
+the outer ``MOSDOp`` (``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``, set from librados
+with ``OPERATION_PRESERVE_ALLOCATION``), in addition to the pool flag.
+
+**Advantages:**
+
+- Clients that need the guarantee, such as RBD with encryption, could pay for
+  the cost of zero detection only on their own writes, leaving unencrypted
+  images that share the pool unaffected.
+
+**Disadvantages:**
+
+- Needs client support, and older clients that do not set the flag get no
+  tracking.
+- Adds a second control that has to be gated on the pool supporting sparse
+  reads and tested alongside the pool flag.
+- The saving is small: the measured worst case for the cost of zero detection
+  is about 5% (section 5).
+
+**Rejection Rationale:**
+
+Preserve allocation is cheap enough to be on for every write to a Fast EC
+pool, so the per-request flag was removed. The pool flag, on by default and with an
+administrator's escape hatch, is the only control.

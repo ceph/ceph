@@ -6584,6 +6584,17 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
   return result;
 }
 
+bool PrimaryLogPG::sparse_reads_not_enabled() const
+{
+  // Only pools that enabling sparse reads (`ceph osd require-osd-release`
+  // with umbrella or later) would give FLAG_SUPPORTS_SPARSE_READS.
+  // Replicated pools always support them.
+  return !get_osdmap()->sparse_reads() &&
+         pool.info.is_erasure() &&
+         pool.info.can_support_sparse_reads() &&
+         !pool.info.supports_sparse_reads();
+}
+
 int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   dout(20) << __func__ << dendl;
   auto& op = osd_op.op;
@@ -6612,10 +6623,13 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     if (length > 0) {
       auto *sparse_ctx = new ECSparseReadResult(
         this, ctx, &osd_op.rval, &osd_op.outdata, &op.extent.length);
-      int r = pgbackend->objects_sparse_read_async(
-        soid, offset, length, size, op.flags,
-        &sparse_ctx->ext_map, &sparse_ctx->data_bl,
-        sparse_ctx, oi.force_allocated_extents.get_intervals());
+      int r = -EOPNOTSUPP;
+      if (pool.info.supports_sparse_reads()) {
+        r = pgbackend->objects_sparse_read_async(
+          soid, offset, length, size, op.flags,
+          &sparse_ctx->ext_map, &sparse_ctx->data_bl,
+          sparse_ctx, oi.force_allocated_extents.get_intervals());
+      }
       if (r == -EOPNOTSUPP) {
         // legacy EC: fall back to translating sparse read to a normal async read
         delete sparse_ctx;
@@ -6626,7 +6640,12 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
               &osd_op.outdata,
               new ToSparseReadResult(&osd_op.rval, &osd_op.outdata, offset,
                                     &op.extent.length))));
-        dout(10) << " async_read (was sparse_read) noted for " << soid << dendl;
+        dout(10) << " async_read (was sparse_read) noted for " << soid
+                 << (sparse_reads_not_enabled()
+                     ? "; sparse reads are not enabled, run 'ceph osd "
+                       "require-osd-release umbrella' (or a later release)"
+                     : "")
+                 << dendl;
         ctx->op_finishers[ctx->current_osd_subop_num].reset(
           new ReadFinisher(osd_op));
         bytes_read = length;
@@ -6864,9 +6883,20 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
     /* map extents */
     case CEPH_OSD_OP_MAPEXT:
       tracepoint(osd, do_osd_op_pre_mapext, soid.oid.name.c_str(), soid.snap.val, op.extent.offset, op.extent.length);
-      if (pool.info.is_erasure() && !pool.info.allows_ecoptimizations()) {
- result = -EOPNOTSUPP;
- break;
+      if (pool.info.is_erasure() &&
+          (!pool.info.allows_ecoptimizations() ||
+           !pool.info.supports_sparse_reads())) {
+        if (sparse_reads_not_enabled()) {
+          dout(10) << " mapext on " << soid << ": sparse reads are not"
+                   << " enabled, run 'ceph osd require-osd-release"
+                   << " umbrella' (or a later release)" << dendl;
+        } else {
+          dout(10) << " mapext on " << soid << ": an erasure-coded pool"
+                   << " needs allow_ec_optimizations and"
+                   << " supports_sparse_reads" << dendl;
+        }
+        result = -EOPNOTSUPP;
+        break;
       }
       ++ctx->num_read;
       if (pool.info.is_erasure()) {
@@ -10283,6 +10313,10 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
 
   int64_t left = out_max - osd_op.outdata.length();
 
+  // Read the pool flag once, so every data chunk of this call is read the
+  // same way
+  const bool sparse_ok = pool.info.supports_sparse_reads();
+
   // data
   bufferlist& bl = reply_obj.data;
   if (left > 0 && !cursor.data_complete) {
@@ -10291,10 +10325,13 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
       if (cb) {
         async_read_started = true;
         // Fast EC: try sparse read to get data + extent map in one pass.
-        int sparse_r = pgbackend->objects_sparse_read_async(
-          oi.soid, cursor.data_offset, max_read, oi.size, osd_op.op.flags,
-          &cb->ext_map, &cb->data_bl, cb,
-          oi.force_allocated_extents.get_intervals());
+        int sparse_r = -EOPNOTSUPP;
+        if (sparse_ok) {
+          sparse_r = pgbackend->objects_sparse_read_async(
+            oi.soid, cursor.data_offset, max_read, oi.size, osd_op.op.flags,
+            &cb->ext_map, &cb->data_bl, cb,
+            oi.force_allocated_extents.get_intervals());
+        }
         if (sparse_r == 0) {
           // Sparse read accepted: completion will fire cb->finish().
           cb->sparse_read = true;
