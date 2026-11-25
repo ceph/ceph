@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
+import errno
 import logging as log
 import json
+import os
+import subprocess
 import uuid
 import botocore
 import time
@@ -27,11 +30,162 @@ SECRET_KEY = 'pvtchqajgzqx5581t6qbddbkj0bgf3a69qdkjcea'
 BUCKET_NAME = 'versioning-bucket'
 DATA_POOL = 'default.rgw.buckets.data'
 CEPH_CFG_PROPAGATION_WAIT = 5  # seconds for 'ceph config set/rm' to reach radosgw
+FLAG_CURRENT = 0x2  # rgw_bucket_dir_entry::FLAG_CURRENT
+FLAG_DELETE_MARKER = 0x4  # rgw_bucket_dir_entry::FLAG_DELETE_MARKER
 
 def head_objects(key):
     """ the key's head object in the data pool, if any (not its version instances) """
     out = exec_cmd(f'rados -p {DATA_POOL} ls')
     return [o for o in out.decode().split() if o.endswith(f'_{key}') and '__:' not in o]
+
+def create_versioned_bucket(connection, prefix):
+    name = f'{prefix}-{uuid.uuid4().hex[:8]}'
+    connection.create_bucket(Bucket=name)
+    connection.BucketVersioning(name).enable()
+    return name
+
+def delete_versioned_bucket(connection, name):
+    bucket = connection.Bucket(name)
+    bucket.object_versions.all().delete()
+    bucket.delete()
+
+def put_version(client, bucket_name, key, body):
+    return client.put_object(Bucket=bucket_name, Key=key, Body=body)['VersionId']
+
+def latest_versions(client, bucket_name, key):
+    """ the version ids of the key that are listed as latest """
+    resp = client.list_object_versions(Bucket=bucket_name, Prefix=key)
+    entries = resp.get('Versions', []) + resp.get('DeleteMarkers', [])
+    return [v['VersionId'] for v in entries if v['Key'] == key and v['IsLatest']]
+
+def version_count(client, bucket_name, key):
+    """ the number of versions and delete markers of the key """
+    resp = client.list_object_versions(Bucket=bucket_name, Prefix=key)
+    entries = resp.get('Versions', []) + resp.get('DeleteMarkers', [])
+    return len([v for v in entries if v['Key'] == key])
+
+def version_tag(bucket_name, key, version_id='null'):
+    """ the write tag of a version of the key, which a rewrite changes """
+    out = exec_cmd(f'radosgw-admin object stat --bucket {bucket_name} '
+                   f'--object {key} --object-version {version_id}')
+    # other attrs are dumped as raw bytes, which may not be utf-8
+    return json.loads(out.decode('utf-8', errors='replace'), strict=False)['tag']
+
+def bucket_rewrite(bucket_name):
+    """ runs bucket rewrite, checks that it rewrote every entry but the delete
+    markers, and returns the (name, instance) of each rewritten entry """
+    out = exec_cmd(f'radosgw-admin bucket rewrite --bucket {bucket_name} --min-rewrite-size 0')
+    rewritten = []
+    for o in json.loads(out)['objects']:
+        entry = (o['name'], o['instance'])
+        if o['flags'] & FLAG_DELETE_MARKER:
+            assert o['status'] == 'Skipped', f'bucket rewrite did not skip delete marker {entry}: {out}'
+        else:
+            assert o['status'] == 'Success', f'bucket rewrite failed to rewrite {entry}: {out}'
+            rewritten.append(entry)
+    return rewritten
+
+def bi_list(bucket_name, key):
+    """ the key's bucket index entries. the index stores a name that starts
+    with _ escaped, with another _ in front """
+    name = '_' + key if key.startswith('_') else key
+    out = exec_cmd(f'radosgw-admin bi list --bucket {bucket_name} --object {name}')
+    return json.loads(out.replace(b'\x80', b'0x80'))
+
+def index_entry_types(bucket_name, key):
+    """ the types of the key's bucket index entries (plain, instance, olh) """
+    return sorted(e['type'] for e in bi_list(bucket_name, key))
+
+def index_entries(bucket_name, key):
+    """ the key's bucket index entries as (type, instance, flags, exists,
+    delete marker, versioned epoch or olh epoch) """
+    entries = []
+    for e in bi_list(bucket_name, key):
+        d = e['entry']
+        if e['type'] == 'olh':
+            entries.append(('olh', d['key']['instance'], -1, d['exists'],
+                            d['delete_marker'], d['epoch']))
+        else:
+            entries.append((e['type'], d['instance'], d['flags'], d['exists'],
+                            False, d['versioned_epoch']))
+    return sorted(entries)
+
+def ignore_instance_current(entries):
+    """ index_entries() without the current flag of instance entries. a write
+    to a version (a rewrite, or e.g. a tagging) clears it on the version's
+    instance entry, but not on its list entry, which the listings read """
+    return [(t, i, f & ~FLAG_CURRENT if t == 'instance' else f, *rest)
+            for t, i, f, *rest in entries]
+
+def version_entries(bucket_name, key, instance):
+    """ the list entry and the instance entry of a version of the key """
+    list_entry, instance_entry = None, None
+    for e in bi_list(bucket_name, key):
+        d = e['entry']
+        if e['type'] == 'instance' and d['instance'] == instance:
+            instance_entry = d
+        elif e['type'] == 'plain' and d['instance'] == instance and '\0v' in e['idx']:
+            list_entry = d
+    return list_entry, instance_entry
+
+def held_rewrite(args, write, hold=60, wait=60):
+    """ runs radosgw-admin with args, holds it after it read the object and
+    before its head write, runs write() meanwhile, and returns its (exit
+    status, stderr, stdout) """
+    path = f'/tmp/versioning-rewrite-{uuid.uuid4().hex[:8]}'
+    log_file, err_file, out_file = f'{path}.log', f'{path}.err', f'{path}.out'
+    # log to the file only: a full stderr pipe would block radosgw-admin
+    cmd = ['radosgw-admin'] + args + [
+        '--log-file', log_file, '--log-to-stderr=false',
+        '--rgw-inject-delay-sec', str(hold),
+        '--rgw-inject-delay-pattern', 'delay_copy_obj_data_complete']
+    try:
+        with open(err_file, 'wb') as err, open(out_file, 'wb') as out:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        try:
+            # the injection point logs the delay when it starts holding the rewrite
+            deadline = time.time() + wait
+            seen = b''
+            while not os.path.exists(log_file):
+                assert proc.poll() is None, f'{cmd} exited before it was held'
+                assert time.time() < deadline, f'{cmd} was not held'
+                time.sleep(0.1)
+            with open(log_file, 'rb') as log_in:
+                while b'injecting delay' not in seen:
+                    assert proc.poll() is None, f'{cmd} exited before it was held'
+                    assert time.time() < deadline, f'{cmd} was not held'
+                    chunk = log_in.read()
+                    if not chunk:
+                        time.sleep(0.1)
+                    seen = seen[-64:] + chunk
+            held = time.time()
+            write()
+            # the hold started before it was seen, so leave a margin
+            assert time.time() - held < hold - 5, f'the write took longer than the hold of {cmd}'
+            assert proc.poll() is None, f'{cmd} was not held during the write'
+            proc.wait(timeout=hold + wait)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        with open(err_file, 'rb') as err, open(out_file, 'rb') as out:
+            return proc.returncode, err.read(), out.read()
+    finally:
+        for f in (log_file, err_file, out_file):
+            if os.path.exists(f):
+                os.remove(f)
+
+def get_version(client, bucket_name, key, version_id=None):
+    """ (version id, data) of a GET of the key, or None if it is not found """
+    kwargs = {'VersionId': version_id} if version_id else {}
+    try:
+        resp = client.get_object(Bucket=bucket_name, Key=key, **kwargs)
+    except botocore.exceptions.ClientError as e:
+        if e.response['Error']['Code'] in ('NoSuchKey', 'NoSuchVersion'):
+            return None
+        raise
+    # a null version that is current is returned without a version id
+    return resp.get('VersionId', 'null'), resp['Body'].read()
 
 def main():
     """
@@ -393,6 +547,421 @@ def main():
     finally:
         outer_bucket.object_versions.all().delete()
         outer_bucket.delete()
+
+    client = connection.meta.client
+
+    # TESTCASE 'verify that object rewrite of a noncurrent version keeps it noncurrent'
+    log.debug('TEST: verify that object rewrite of a noncurrent version keeps it noncurrent\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+        v2 = put_version(client, rewrite_bucket, key, b'v2 data')
+        v1_tag = version_tag(rewrite_bucket, key, v1)
+        exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key} --object-version {v1}')
+        assert version_tag(rewrite_bucket, key, v1) != v1_tag, \
+          f'object rewrite did not rewrite noncurrent {v1}'
+        latest = latest_versions(client, rewrite_bucket, key)
+        assert latest == [v2], f'object rewrite of noncurrent {v1} changed the latest version to {latest}'
+        assert get_version(client, rewrite_bucket, key) == (v2, b'v2 data'), \
+          'get did not return the latest version after object rewrite of a noncurrent version'
+        assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+          'object rewrite changed the data of the noncurrent version'
+        assert version_count(client, rewrite_bucket, key) == 2, \
+          'object rewrite of a noncurrent version changed the number of versions'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that object rewrite without a version rewrites the latest version in place'
+    log.debug('TEST: verify that object rewrite without a version rewrites the latest version in place\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+        v2 = put_version(client, rewrite_bucket, key, b'v2 data')
+        tags = {v: version_tag(rewrite_bucket, key, v) for v in (v1, v2)}
+        exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key}')
+        assert version_tag(rewrite_bucket, key, v2) != tags[v2], \
+          f'object rewrite without a version did not rewrite the latest version {v2}'
+        assert version_tag(rewrite_bucket, key, v1) == tags[v1], \
+          f'object rewrite without a version rewrote noncurrent {v1}'
+        latest = latest_versions(client, rewrite_bucket, key)
+        assert latest == [v2], f'object rewrite without a version changed the latest version to {latest}'
+        assert version_count(client, rewrite_bucket, key) == 2, \
+          'object rewrite without a version changed the number of versions'
+        assert get_version(client, rewrite_bucket, key) == (v2, b'v2 data'), \
+          'get did not return the latest version after object rewrite without a version'
+        assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+          'object rewrite without a version changed the data of the noncurrent version'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that bucket rewrite keeps the latest version and delete marker of each key'
+    log.debug('TEST: verify that bucket rewrite keeps the latest version and delete marker of each key\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        versions = {}
+        for key in ('obj', '_obj'):
+            versions[key] = (put_version(client, rewrite_bucket, key, b'v1 data'),
+                             put_version(client, rewrite_bucket, key, b'v2 data'))
+        deleted_v1 = put_version(client, rewrite_bucket, 'deleted', b'v1 data')
+        dm = client.delete_object(Bucket=rewrite_bucket, Key='deleted')['VersionId']
+        entries = index_entries(rewrite_bucket, 'deleted')
+        rewritten = bucket_rewrite(rewrite_bucket)
+        expected = [(k, v) for k, vs in versions.items() for v in vs] + [('deleted', deleted_v1)]
+        for version in expected:
+            assert version in rewritten, f'bucket rewrite did not rewrite {version}: {rewritten}'
+        for key, (v1, v2) in versions.items():
+            latest = latest_versions(client, rewrite_bucket, key)
+            assert latest == [v2], f'bucket rewrite changed the latest version of {key} from {v2} to {latest}'
+            assert get_version(client, rewrite_bucket, key) == (v2, b'v2 data'), \
+              f'get of {key} did not return the latest version after bucket rewrite'
+            assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+              f'bucket rewrite changed the data of the noncurrent version of {key}'
+            assert version_count(client, rewrite_bucket, key) == 2, \
+              f'bucket rewrite changed the number of versions of {key}'
+        latest = latest_versions(client, rewrite_bucket, 'deleted')
+        assert latest == [dm], f'bucket rewrite changed the latest version from delete marker {dm} to {latest}'
+        assert get_version(client, rewrite_bucket, 'deleted') is None, \
+          'bucket rewrite brought back a key hidden by a delete marker'
+        assert version_count(client, rewrite_bucket, 'deleted') == 2, \
+          'bucket rewrite changed the number of versions of a deleted key'
+        after = index_entries(rewrite_bucket, 'deleted')
+        assert after == entries, \
+          f'bucket rewrite changed the index entries of a deleted key from {entries} to {after}'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that bucket rewrite skips a null delete marker'
+    log.debug('TEST: verify that bucket rewrite skips a null delete marker\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+        connection.BucketVersioning(rewrite_bucket).suspend()
+        assert client.delete_object(Bucket=rewrite_bucket, Key=key).get('DeleteMarker'), \
+          'expected a null delete marker'
+        entries = index_entries(rewrite_bucket, key)
+        rewritten = bucket_rewrite(rewrite_bucket)
+        assert rewritten == [(key, v1)], f'bucket rewrite rewrote {rewritten}, expected only {v1}'
+        after = index_entries(rewrite_bucket, key)
+        assert after == entries, f'bucket rewrite changed the index entries from {entries} to {after}'
+        latest = latest_versions(client, rewrite_bucket, key)
+        assert latest == ['null'], f'bucket rewrite changed the latest version from the null delete marker to {latest}'
+        assert get_version(client, rewrite_bucket, key) is None, \
+          'bucket rewrite brought back a key hidden by a null delete marker'
+        assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+          f'bucket rewrite changed the data of {v1}'
+        assert version_count(client, rewrite_bucket, key) == 2, \
+          'bucket rewrite changed the number of versions'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite of the null version keeps its place and data'
+    log.debug('TEST: verify that a rewrite of the null version keeps its place and data\n')
+    null_cases = [
+        # (key, versions older than the null version, newer ones, versioning
+        #  enabled at the end, a sibling key, rewrite)
+        ('obj', 0, 2, True, False, 'bucket rewrite'),
+        ('obj', 0, 1, True, True, 'bucket rewrite'),
+        ('obj', 2, 0, False, False, 'object rewrite --object {key}'),
+        ('obj', 0, 2, True, False, 'object rewrite --object {key} --object-version null'),
+        ('_obj', 0, 2, True, False, 'object rewrite --object {key} --object-version null'),
+        # written before versioning, so it has no olh
+        ('obj', 0, 0, True, False, 'bucket rewrite'),
+        ('obj', 0, 0, True, False, 'object rewrite --object {key}'),
+        ('obj', 0, 0, True, False, 'object rewrite --object {key} --object-version null'),
+        ('obj', 0, 0, False, False, 'bucket rewrite'),
+        ('obj', 0, 0, False, False, 'object rewrite --object {key} --object-version null'),
+    ]
+    for key, older, newer, enabled, sibling, rewrite in null_cases:
+        rewrite = rewrite.format(key=key)
+        case = f'{rewrite} of {key} with {older} older and {newer} newer versions' + \
+            (', versioning enabled' if enabled else ', versioning suspended') + \
+            (' and a sibling key' if sibling else '')
+        rewrite_bucket = f'versioning-rewrite-{uuid.uuid4().hex[:8]}'
+        connection.create_bucket(Bucket=rewrite_bucket)
+        try:
+            data = {}
+            if older:
+                connection.BucketVersioning(rewrite_bucket).enable()
+                for i in range(older):
+                    body = f'older {i} data'.encode()
+                    data[put_version(client, rewrite_bucket, key, body)] = body
+                connection.BucketVersioning(rewrite_bucket).suspend()
+            client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'null data')
+            data['null'] = b'null data'
+            if enabled:
+                connection.BucketVersioning(rewrite_bucket).enable()
+            else:
+                connection.BucketVersioning(rewrite_bucket).suspend()
+            for i in range(newer):
+                body = f'newer {i} data'.encode()
+                data[put_version(client, rewrite_bucket, key, body)] = body
+            if sibling:
+                client.put_object(Bucket=rewrite_bucket, Key=f'{key}.x', Body=b'sibling data')
+            last = list(data)[-1]
+            null_tag = version_tag(rewrite_bucket, key)
+            entries = index_entries(rewrite_bucket, key)
+            # with an olh, the null version has a list entry
+            has_olh = older or newer
+            if has_olh:
+                null_before, _ = version_entries(rewrite_bucket, key, '')
+            if rewrite == 'bucket rewrite':
+                rewritten = bucket_rewrite(rewrite_bucket)
+                assert (key, '') in rewritten, f'{case} did not rewrite the null version: {rewritten}'
+            else:
+                exec_cmd(f'radosgw-admin {rewrite} --bucket {rewrite_bucket}')
+            # a rewrite doesn't relink a version: its epochs, and the flags of
+            # its list entry, stay as they were
+            after = index_entries(rewrite_bucket, key)
+            assert ignore_instance_current(after) == ignore_instance_current(entries), \
+              f'{case} changed the index entries from {entries} to {after}'
+            assert version_tag(rewrite_bucket, key) != null_tag, \
+              f'{case} did not rewrite the null version'
+            if has_olh:
+                # the listings read the list entry: the rewrite refreshed it
+                list_entry, instance_entry = version_entries(rewrite_bucket, key, '')
+                assert instance_entry['tag'] != null_before['tag'], \
+                  f'{case} did not write the instance entry of the null version'
+                assert list_entry['tag'] == instance_entry['tag'], \
+                  f'{case} left the tag of the null list entry {list_entry["tag"]}, ' \
+                  f'not {instance_entry["tag"]}'
+                for field in ('flags', 'versioned_epoch'):
+                    assert list_entry[field] == null_before[field], \
+                      f'{case} changed the {field} of the null list entry from ' \
+                      f'{null_before[field]} to {list_entry[field]}'
+            latest = latest_versions(client, rewrite_bucket, key)
+            assert latest == [last], f'{case} changed the latest version from {last} to {latest}'
+            assert version_count(client, rewrite_bucket, key) == len(data), \
+              f'{case} changed the number of versions'
+            assert get_version(client, rewrite_bucket, key) == (last, data[last]), \
+              f'{case}: get did not return the latest version'
+            assert get_version(client, rewrite_bucket, key, 'null') == ('null', b'null data'), \
+              f'{case} changed the data of the null version'
+            if sibling:
+                assert get_version(client, rewrite_bucket, f'{key}.x')[1] == b'sibling data', \
+                  f'{case} changed the sibling key'
+            if not older and not newer:
+                types = index_entry_types(rewrite_bucket, key)
+                assert types == ['plain'], f'{case} linked the plain entry to an olh: {types}'
+            if enabled:
+                # a version written after the rewrite must become the latest
+                new = put_version(client, rewrite_bucket, key, b'new data')
+                latest = latest_versions(client, rewrite_bucket, key)
+                assert latest == [new], f'{case}: a version written after it is not the latest: {latest}'
+                assert get_version(client, rewrite_bucket, key) == (new, b'new data'), \
+                  f'{case}: get did not return a version written after it'
+        finally:
+            delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite after a tagging of the latest version keeps it the latest'
+    log.debug('TEST: verify that a rewrite after a tagging of the latest version keeps it the latest\n')
+    # the tagging clears the current flag of the version's instance entry, but
+    # not of its list entry
+    for rewrite in ('object rewrite --object {key}', 'bucket rewrite'):
+        rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+        try:
+            key = 'obj'
+            case = f'{rewrite.format(key=key)} after a tagging of the latest version'
+            v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+            v2 = put_version(client, rewrite_bucket, key, b'v2 data')
+            tag_set = [{'Key': 'k', 'Value': 'v'}]
+            client.put_object_tagging(Bucket=rewrite_bucket, Key=key, VersionId=v2,
+                                      Tagging={'TagSet': tag_set})
+            v2_tag = version_tag(rewrite_bucket, key, v2)
+            entries = index_entries(rewrite_bucket, key)
+            if rewrite == 'bucket rewrite':
+                bucket_rewrite(rewrite_bucket)
+            else:
+                exec_cmd(f'radosgw-admin {rewrite.format(key=key)} --bucket {rewrite_bucket}')
+            assert version_tag(rewrite_bucket, key, v2) != v2_tag, f'{case} did not rewrite {v2}'
+            latest = latest_versions(client, rewrite_bucket, key)
+            assert latest == [v2], f'{case} changed the latest version to {latest}'
+            listed = [o['Key'] for o in client.list_objects_v2(Bucket=rewrite_bucket).get('Contents', [])]
+            assert listed == [key], f'{case}: ListObjects listed {listed}, not {key}'
+            assert get_version(client, rewrite_bucket, key) == (v2, b'v2 data'), \
+              f'{case}: get did not return the latest version'
+            assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+              f'{case} changed the data of {v1}'
+            tags = client.get_object_tagging(Bucket=rewrite_bucket, Key=key, VersionId=v2)['TagSet']
+            assert tags == tag_set, f'{case} changed the tags of {v2} to {tags}'
+            after = index_entries(rewrite_bucket, key)
+            assert ignore_instance_current(after) == ignore_instance_current(entries), \
+              f'{case} changed the index entries from {entries} to {after}'
+        finally:
+            delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite of older versions keeps the order of the versions'
+    log.debug('TEST: verify that a rewrite of older versions keeps the order of the versions\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        data = {}
+        for i in range(4):
+            body = f'v{i} data'.encode()
+            data[put_version(client, rewrite_bucket, key, body)] = body
+        versions = list(data)  # oldest first
+        def listed_versions():
+            resp = client.list_object_versions(Bucket=rewrite_bucket, Prefix=key)
+            return [(v['VersionId'], v['IsLatest']) for v in resp.get('Versions', [])]
+        listed = listed_versions()
+        assert listed == [(v, v == versions[-1]) for v in reversed(versions)], \
+          f'versions listed as {listed}, not newest first'
+        entries = index_entries(rewrite_bucket, key)
+        # a middle version, the oldest one, then the other middle one
+        for v in (versions[1], versions[0], versions[2]):
+            tag = version_tag(rewrite_bucket, key, v)
+            exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} '
+                     f'--object {key} --object-version {v}')
+            assert version_tag(rewrite_bucket, key, v) != tag, f'object rewrite did not rewrite {v}'
+        after = listed_versions()
+        assert after == listed, f'rewrites of older versions changed their order from {listed} to {after}'
+        after = index_entries(rewrite_bucket, key)
+        assert after == entries, \
+          f'rewrites of older versions changed the index entries from {entries} to {after}'
+        # removing the latest version promotes the next newer one each time
+        for i in range(len(versions) - 1, 0, -1):
+            client.delete_object(Bucket=rewrite_bucket, Key=key, VersionId=versions[i])
+            latest = latest_versions(client, rewrite_bucket, key)
+            assert latest == [versions[i - 1]], \
+              f'removing {versions[i]} made {latest} the latest, not {versions[i - 1]}'
+            assert get_version(client, rewrite_bucket, key) == (versions[i - 1], data[versions[i - 1]]), \
+              f'get did not return {versions[i - 1]} after removing {versions[i]}'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite refreshes the listing entry of the version'
+    log.debug('TEST: verify that a rewrite refreshes the listing entry of the version\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+        v2 = put_version(client, rewrite_bucket, key, b'v2 data')
+        before = {v: version_entries(rewrite_bucket, key, v)[0] for v in (v1, v2)}
+        exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key} --object-version {v1}')
+        exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key}')
+        for v in (v1, v2):
+            list_entry, instance_entry = version_entries(rewrite_bucket, key, v)
+            assert instance_entry['tag'] != before[v]['tag'], f'rewrite of {v} did not write its instance entry'
+            # the listings read the list entry: it has the rewritten data's
+            # metadata, and keeps its place and flags
+            for field in ('tag', 'ver', 'meta'):
+                assert list_entry[field] == instance_entry[field], \
+                  f'rewrite of {v} left the {field} of its list entry {list_entry[field]}, ' \
+                  f'not {instance_entry[field]}'
+            for field in ('flags', 'versioned_epoch', 'exists'):
+                assert list_entry[field] == before[v][field], \
+                  f'rewrite of {v} changed the {field} of its list entry from ' \
+                  f'{before[v][field]} to {list_entry[field]}'
+        # a plain rewrite moves a version to the default storage class, if the
+        # zone has another one (the rgw/verify suite does)
+        zonegroup = json.loads(exec_cmd('radosgw-admin zonegroup get'))
+        classes = {c for t in zonegroup['placement_targets']
+                   if t['name'] == 'default-placement'
+                   for c in t.get('storage_classes', [])}
+        v3 = None
+        if 'LUKEWARM' in classes:
+            v3 = client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'v3 data',
+                                   StorageClass='LUKEWARM')['VersionId']
+        else:
+            log.info('no LUKEWARM storage class, skipping the storage class check')
+        if v3:
+            exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key}')
+            resp = client.list_object_versions(Bucket=rewrite_bucket, Prefix=key)
+            listed = [(v['VersionId'], v['StorageClass'], v['IsLatest']) for v in resp['Versions']]
+            expected = [(v3, 'STANDARD', True), (v2, 'STANDARD', False), (v1, 'STANDARD', False)]
+            assert listed == expected, f'rewrite of {v3} listed the versions as {listed}, not {expected}'
+            listed = [(o['Key'], o['StorageClass']) for o in client.list_objects_v2(Bucket=rewrite_bucket)['Contents']]
+            assert listed == [(key, 'STANDARD')], f'rewrite of {v3}: ListObjects listed {listed}'
+            assert get_version(client, rewrite_bucket, key) == (v3, b'v3 data'), \
+              f'get did not return {v3} after its rewrite'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite of the null version fails if a write replaces it meanwhile'
+    log.debug('TEST: verify that a rewrite of the null version fails if a write replaces it meanwhile\n')
+    rewrite_bucket = create_versioned_bucket(connection, 'versioning-rewrite')
+    try:
+        key = 'obj'
+        v1 = put_version(client, rewrite_bucket, key, b'v1 data')
+        connection.BucketVersioning(rewrite_bucket).suspend()
+        client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'null data')
+        status, err, _ = held_rewrite(
+            ['object', 'rewrite', '--bucket', rewrite_bucket, '--object', key,
+             '--object-version', 'null'],
+            lambda: client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'new null data'))
+        assert status == errno.ECANCELED, \
+          f'rewrite racing a write returned {status}, expected ECANCELED: {err}'
+        latest = latest_versions(client, rewrite_bucket, key)
+        assert latest == ['null'], f'rewrite racing a write changed the latest version to {latest}'
+        assert get_version(client, rewrite_bucket, key) == ('null', b'new null data'), \
+          'rewrite racing a write replaced the data of the write'
+        assert get_version(client, rewrite_bucket, key, v1) == (v1, b'v1 data'), \
+          f'rewrite racing a write changed the data of {v1}'
+        assert version_count(client, rewrite_bucket, key) == 2, \
+          'rewrite racing a write changed the number of versions'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite in an unversioned bucket returns ECANCELED if a write replaces the object meanwhile'
+    log.debug('TEST: verify that a rewrite in an unversioned bucket returns ECANCELED if a write replaces the object meanwhile\n')
+    # the head write was already guarded against the write; this checks that
+    # the rewrite reports the race instead of success
+    rewrite_bucket = f'versioning-rewrite-{uuid.uuid4().hex[:8]}'
+    connection.create_bucket(Bucket=rewrite_bucket)
+    try:
+        key = 'obj'
+        client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'old data')
+        status, err, _ = held_rewrite(
+            ['object', 'rewrite', '--bucket', rewrite_bucket, '--object', key],
+            lambda: client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'new data'))
+        assert status == errno.ECANCELED, \
+          f'unversioned rewrite racing a write returned {status}, expected ECANCELED: {err}'
+        assert get_version(client, rewrite_bucket, key)[1] == b'new data', \
+          'unversioned rewrite racing a write replaced the data of the write'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that bucket rewrite skips a key that became versioned after it read the bucket'
+    log.debug('TEST: verify that bucket rewrite skips a key that became versioned after it read the bucket\n')
+    # this covers an olh head only. a version head is listed for a bucket
+    # read as unversioned only from multisite sync (e.g. a sync policy
+    # destination) or from a later listing batch (over 1000 entries), which
+    # this test doesn't set up
+    rewrite_bucket = f'versioning-rewrite-{uuid.uuid4().hex[:8]}'
+    connection.create_bucket(Bucket=rewrite_bucket)
+    try:
+        # the rewrite lists both keys, then is held at the first one while
+        # versioning is enabled and the second one gets a version
+        held, key = 'held', 'obj'
+        client.put_object(Bucket=rewrite_bucket, Key=held, Body=b'held data')
+        client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'null data')
+        v1 = []
+        def enable_and_put():
+            connection.BucketVersioning(rewrite_bucket).enable()
+            v1.append(put_version(client, rewrite_bucket, key, b'v1 data'))
+        status, err, out = held_rewrite(
+            ['bucket', 'rewrite', '--bucket', rewrite_bucket, '--min-rewrite-size', '0'],
+            enable_and_put)
+        assert status == 0, f'bucket rewrite racing versioning returned {status}: {err}'
+        objects = {o['name']: o for o in json.loads(out)['objects']}
+        assert objects.get(held, {}).get('status') == 'Success', \
+          f'bucket rewrite did not rewrite {held}: {out}'
+        assert objects.get(key, {}).get('status') == 'Skipped', \
+          f'bucket rewrite did not skip a key that became versioned meanwhile: {out}'
+        assert objects[key].get('reason'), \
+          f'bucket rewrite did not give a reason for skipping {key}: {out}'
+        latest = latest_versions(client, rewrite_bucket, key)
+        assert latest == v1, f'bucket rewrite racing versioning changed the latest version from {v1} to {latest}'
+        assert get_version(client, rewrite_bucket, key) == (v1[0], b'v1 data'), \
+          'bucket rewrite racing versioning: get did not return the latest version'
+        assert get_version(client, rewrite_bucket, key, 'null') == ('null', b'null data'), \
+          'bucket rewrite racing versioning changed the data of the null version'
+        assert version_count(client, rewrite_bucket, key) == 2, \
+          'bucket rewrite racing versioning changed the number of versions'
+    finally:
+        delete_versioned_bucket(connection, rewrite_bucket)
 
     # Clean up
     log.debug("Deleting bucket {}".format(BUCKET_NAME))
