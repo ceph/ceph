@@ -6,7 +6,12 @@
 */
 
 #include "radosgw-admin/orphan.h"
+#include <algorithm>
+#include <exception>
 #include <string>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/spawn.hpp>
 
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/config.h"
@@ -1254,6 +1259,21 @@ int RGWRadosList::process_bucket(
 	continue;
       }
 
+      // Upload metadata lives in the extra data pool. Its index key gives
+      // us the oid, and do_incomplete_multipart() reads its part manifests.
+      if (entry.meta.category == RGWObjCategory::MultiMeta) {
+        const rgw_obj obj(bucket_info.bucket, entry.key);
+        std::string oid;
+        prepend_bucket_marker(obj.bucket, obj.get_oid(), oid);
+        std::cout << oid;
+        if (include_rgw_obj_name) {
+          std::cout << field_separator << obj.bucket.get_namespaced_name()
+                    << field_separator << obj.key;
+        }
+        std::cout << '\n';
+        continue;
+      }
+
       auto bucket = store->get_bucket(bucket_info);
       // we need to do this in two cases below, so use a lambda
       auto do_stat_key =
@@ -1496,29 +1516,65 @@ int RGWRadosList::run(const DoutPrefixProvider *dpp,
 } // RGWRadosList::run(DoutPrefixProvider, string, bool)
 
 
+int RGWRadosList::process_incomplete_upload(const DoutPrefixProvider *dpp,
+                                           const std::string& bucket_name,
+                                           rgw::sal::MultipartUpload& upload,
+                                           optional_yield y)
+{
+  constexpr int max_parts = 1000;
+  int parts_marker = 0;
+  bool is_parts_truncated = false;
+
+  do {
+    int ret = upload.list_parts(dpp, store->ctx(), max_parts, parts_marker,
+                                &parts_marker, &is_parts_truncated, y);
+    if (ret == -ENOENT) {
+      ldpp_dout(dpp, 5) << "RGWRadosList::" << __func__
+        << ": WARNING: list_multipart_parts returned ret=-ENOENT for "
+        << upload.get_upload_id() << ", moving on" << dendl;
+      return 0;
+    } else if (ret < 0) {
+      ldpp_dout(dpp, -1) << "RGWRadosList::" << __func__
+        << ": ERROR: list_multipart_parts returned ret=" << ret << dendl;
+      return ret;
+    }
+
+    for (const auto& [num, part_entry] : upload.get_parts()) {
+      auto* part = dynamic_cast<rgw::sal::RadosMultipartPart*>(part_entry.get());
+      RGWObjManifest& manifest = part->get_manifest();
+      for (auto obj_it = manifest.obj_begin(dpp);
+           obj_it != manifest.obj_end(dpp); ++obj_it) {
+        const auto& loc = obj_it.get_location().get_raw_obj(store->getRados());
+        std::cout << loc.oid;
+        if (include_rgw_obj_name) {
+          std::cout << field_separator << bucket_name
+                    << field_separator << manifest.get_prefix() << '.'
+                    << num;
+        }
+        std::cout << '\n';
+      }
+    }
+  } while (is_parts_truncated);
+
+  return 0;
+} // RGWRadosList::process_incomplete_upload
+
 int RGWRadosList::do_incomplete_multipart(const DoutPrefixProvider *dpp,
-					  rgw::sal::Bucket* bucket)
+                                         rgw::sal::Bucket* bucket)
 {
   constexpr int max_uploads = 1000;
-  constexpr int max_parts = 1000;
   constexpr bool allow_unordered = true;
-
-  const std::string empty_prefix;
-  const std::string& empty_delim = empty_prefix;
-
+  const std::string bucket_name = bucket->get_key().get_namespaced_name();
   std::string marker;
   vector<std::unique_ptr<rgw::sal::MultipartUpload>> uploads;
   bool is_truncated;
-  int ret;
-
-  // use empty strings for params.{prefix,delim}
+  boost::asio::io_context context;
 
   do {
     uploads.clear();
-    ret = bucket->list_multiparts(dpp, empty_prefix, marker, empty_delim,
-                                  max_uploads, allow_unordered,
-                                  uploads, nullptr, &is_truncated,
-                                  null_yield);
+    int ret = bucket->list_multiparts(dpp, {}, marker, {}, max_uploads,
+                                     allow_unordered, uploads, nullptr,
+                                     &is_truncated, null_yield);
     if (ret == -ENOENT) {
       // could bucket have been removed while this is running?
       ldpp_dout(dpp, 5) << "RGWRadosList::" << __func__ <<
@@ -1531,49 +1587,37 @@ int RGWRadosList::do_incomplete_multipart(const DoutPrefixProvider *dpp,
       return ret;
     }
 
-    if (!uploads.empty()) {
-      // now process the uploads vector
-      for (const auto& upload : uploads) {
-	int parts_marker = 0;
-	bool is_parts_truncated = false;
-
-	do { // while (is_parts_truncated);
-	  ret = upload->list_parts(dpp, store->ctx(), max_parts, parts_marker,
-				   &parts_marker, &is_parts_truncated, null_yield);
-	  if (ret == -ENOENT) {
-	    ldpp_dout(dpp, 5) <<  "RGWRadosList::" << __func__ <<
-	      ": WARNING: list_multipart_parts returned ret=-ENOENT "
-	      "for " << upload->get_upload_id() << ", moving on" << dendl;
-	    break;
-	  } else if (ret < 0) {
-	    ldpp_dout(dpp, -1) << "RGWRadosList::" << __func__ <<
-	      ": ERROR: list_multipart_parts returned ret=" << ret <<
-	      dendl;
-	    return ret;
-	  }
-
-	  for (auto& p : upload->get_parts()) {
-	    rgw::sal::RadosMultipartPart* part =
-	      dynamic_cast<rgw::sal::RadosMultipartPart*>(p.second.get());
-	    RGWObjManifest& manifest = part->get_manifest();
-	    for (auto obj_it = manifest.obj_begin(dpp);
-		 obj_it != manifest.obj_end(dpp);
-		 ++obj_it) {
-	      const rgw_raw_obj& loc =
-		obj_it.get_location().get_raw_obj(store->getRados());
-	      if (include_rgw_obj_name) {
-		std::cout << loc.oid <<
-		  field_separator << bucket->get_key().get_namespaced_name() <<
-		  field_separator << manifest.get_prefix() << "." <<
-		  part->get_num() << std::endl;
-	      } else {
-		std::cout << loc.oid << std::endl;
-	      }
-	    } // for (auto obj_it
-	  } // for (auto& p
-	} while (is_parts_truncated);
-      } // for (const auto& upload
-    } // if objs not empty
+    size_t next_upload = 0;
+    int parts_error = 0;
+    std::exception_ptr worker_exception;
+    const size_t workers = std::min(max_concurrent_ios, uploads.size());
+    // Run the workers on this thread so they can share the upload page
+    // and write complete output lines without locks.
+    context.restart();
+    for (size_t i = 0; i < workers; ++i) {
+      boost::asio::spawn(context, [&](boost::asio::yield_context yield) {
+        while (parts_error == 0 && !worker_exception &&
+               next_upload < uploads.size()) {
+          auto upload = std::move(uploads[next_upload++]);
+          int r = process_incomplete_upload(dpp, bucket_name, *upload, yield);
+          if (r < 0 && parts_error == 0) {
+            parts_error = r;
+          }
+        }
+      }, [&](std::exception_ptr eptr) {
+        if (eptr && !worker_exception) {
+          worker_exception = eptr;
+        }
+      });
+    }
+    context.run();
+    std::cout << std::flush;
+    if (worker_exception) {
+      std::rethrow_exception(worker_exception);
+    }
+    if (parts_error < 0) {
+      return parts_error;
+    }
   } while (is_truncated);
 
   return 0;

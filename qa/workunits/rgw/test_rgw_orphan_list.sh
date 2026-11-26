@@ -267,12 +267,24 @@ for c in $(seq 1005) ;do
     mys3uploadkill $huge_obj $bkt incomplete-mp-obj-c-$c $fifo 3
 done
 
-# with a field separator radoslist lists the same rados objects,
-# including the tail objects of the parts of open uploads
-plain_out=$(radosgw-admin bucket radoslist --bucket=$bkt)
-fs_out=$(radosgw-admin bucket radoslist --bucket=$bkt --rgw-obj-fs=,)
-if ! diff <(sort -u <<<"$plain_out") <(cut -d, -f1 <<<"$fs_out" | sort -u) ;then
-    echo "ERROR: radoslist --rgw-obj-fs lists different rados objects"
+# Compare serial and concurrent lookups, including repeated oids and the
+# tail objects of the parts of open uploads.
+radoslist_err=$(mktemp)
+plain_out=$(radosgw-admin bucket radoslist --bucket="$bkt" \
+    --max-concurrent-ios=1 2>"$radoslist_err")
+if grep -E 'stat of head object resulted in ENOENT; oid=.*__multipart_.*\.meta$' "$radoslist_err" ;then
+    echo "ERROR: radoslist reported missing multipart metadata"
+    exit 1
+fi
+rm -f "$radoslist_err"
+fs_out=$(radosgw-admin bucket radoslist --bucket="$bkt" \
+    --rgw-bucket-index-max-aio=8 --rgw-obj-fs=,)
+if ! diff <(sort <<<"$plain_out") <(cut -d, -f1 <<<"$fs_out" | sort) ;then
+    echo "ERROR: serial and concurrent radoslist output differs"
+    exit 1
+fi
+if ! grep -Eq "__multipart_incomplete-mp-obj-c-1\..*\.meta,${bkt}," <<<"$fs_out" ;then
+    echo "ERROR: radoslist --rgw-obj-fs left out the metadata of an open upload"
     exit 1
 fi
 if ! grep -q "__shadow_incomplete-mp-obj-c-1\..*,${bkt},incomplete-mp-obj-c-1\." <<<"$fs_out" ;then

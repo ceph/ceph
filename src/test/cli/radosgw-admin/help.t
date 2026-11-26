@@ -441,6 +441,7 @@
   
   radoslist options:
      --rgw-obj-fs                  the field separator that will separate the rados object name from the rgw object name
+     --max-concurrent-ios          override rgw_bucket_index_max_aio for object and part lookups
   
   Bucket list objects options:
      --max-entries                 max number of entries listed (default 1000)
