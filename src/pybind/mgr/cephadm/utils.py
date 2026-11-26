@@ -1,6 +1,7 @@
 import logging
 import json
 import socket
+from concurrent.futures import wait
 from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
@@ -216,7 +217,13 @@ def forall_hosts(f: Callable[..., T]) -> Callable[..., List[T]]:
                 raise
 
         assert CephadmOrchestrator.instance is not None
-        return CephadmOrchestrator.instance._worker_pool.map(do_work, vals)
+        # Wait for the whole batch before raising, as ThreadPool.map() did:
+        # Executor.map() raises as soon as one result fails while other
+        # calls may still be running, so a retry could overlap with them.
+        pool = CephadmOrchestrator.instance._worker_pool
+        futures = [pool.submit(do_work, val) for val in vals]
+        wait(futures)
+        return [future.result() for future in futures]
 
     return forall_hosts_wrapper
 
