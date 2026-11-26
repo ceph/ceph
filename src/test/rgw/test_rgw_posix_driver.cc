@@ -13,6 +13,7 @@
  */
 
 #include "rgw_sal_posix.h"
+#include "driver/posix/posix_io_uring.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <array>
@@ -151,6 +152,25 @@ static bool test_decode_attr(Attrs &attrs, const char *name, F &f) {
   return true;
 }
 
+
+TEST(DirectWrite, PartialOverwritePreservesTailAndSize)
+{
+  std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+  ASSERT_NE(file, nullptr);
+  const int fd = fileno(file.get());
+  std::string expected(1000, 'a');
+  ASSERT_EQ(::write(fd, expected.data(), expected.size()), 1000);
+  for (int offset : {0, 250}) {
+    bufferlist data;
+    data.append(std::string(100, 'b'));
+    ASSERT_EQ(posix_direct_write(fd, offset, data, env->dpp), 0);
+    expected.replace(offset, 100, 100, 'b');
+    std::string actual(4096, '\0');
+    ASSERT_EQ(::pread(fd, actual.data(), actual.size(), 0), 1000);
+    actual.resize(1000);
+    EXPECT_EQ(actual, expected);
+  }
+}
 
 // posix::Directory
 
