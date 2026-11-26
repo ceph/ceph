@@ -705,8 +705,26 @@ class CephadmServe:
         # since the agent is the one who gather the metadata. If we don't we
         # end up stuck between wanting metadata to be up to date to apply specs
         # and needing to apply the agent spec to get up to date metadata
-        if self.mgr.use_agent and not self.mgr.cache.all_host_metadata_up_to_date():
-            self.mgr.agent_helpers.report_use_agent_waiting()
+        self.mgr.agent_helpers.report_use_agent_waiting()
+        is_metadata_fresh = not self.mgr.use_agent or self.mgr.cache.all_host_metadata_up_to_date()
+        if is_metadata_fresh:
+            # only clear the timer once metadata is actually fresh, so the
+            # wait cap stays expired instead of restarting every pass
+            self.mgr.agent_cache.apply_services_wait_since = None
+        is_ok_to_apply = (
+            is_metadata_fresh
+            or self.mgr.agent_helpers.ok_to_apply_despite_stale_metadata()
+        )
+        if not is_ok_to_apply:
+            if self.mgr.agent_cache.apply_services_wait_since is None:
+                self.mgr.agent_cache.apply_services_wait_since = datetime_now()
+            stale_hosts = sorted(
+                h for h in self.mgr.cache.get_hosts()
+                if not self.mgr.cache.host_metadata_up_to_date(h)
+                and not self.mgr.cache.is_host_unreachable(h)
+            )
+            self.log.info(
+                f'Metadata not up to date on {stale_hosts}. Skipping non agent specs')
             agent_spec = self.mgr.spec_store.active_specs.get('agent')
             if agent_spec is None:
                 # A missing or deleted agent spec is (re)created by
@@ -716,7 +734,6 @@ class CephadmServe:
                 return r
             specs.append(agent_spec)
         else:
-            self.mgr.agent_helpers.report_use_agent_waiting()
             _specs: List[ServiceSpec] = []
             for sn, spec in self.mgr.spec_store.active_specs.items():
                 _specs.append(spec)

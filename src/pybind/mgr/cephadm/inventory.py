@@ -2235,6 +2235,16 @@ class AgentCache():
         self.sending_agent_message = {}  # type: Dict[str, bool]
         # host -> value last written to the store for that agent
         self._persisted_agent = {}  # type: Dict[str, str]
+        # consecutive failed mgr -> agent messenger deliveries, per host
+        self.mgr_to_agent_messenger_failures = {}  # type: Dict[str, int]
+        # timestamp when _apply_all_services() started waiting on stale agent metadata
+        self.apply_services_wait_since = None  # type: Optional[datetime.datetime]
+
+    def record_message_failure(self, host: str) -> None:
+        self.mgr_to_agent_messenger_failures[host] = self.mgr_to_agent_messenger_failures.get(host, 0) + 1
+
+    def record_message_success(self, host: str) -> None:
+        self.mgr_to_agent_messenger_failures[host] = 0
 
     def load(self):
         # type: () -> None
@@ -2330,6 +2340,7 @@ class AgentCache():
             self.agent_keys,
             self.agent_ports,
             self.sending_agent_message,
+            self.mgr_to_agent_messenger_failures,
         ]
 
     def update_agent_config_deps(self, host: str, deps: List[str], stamp: datetime.datetime) -> None:
@@ -2359,6 +2370,9 @@ class AgentCache():
         self.update_agent_config_deps(
             daemon_spec.host, daemon_spec.deps, datetime_now())
         self.agent_counter[daemon_spec.host] = 1
+        # confirmed delivery, SSH or HTTP, means this host isn't push
+        # unreachable anymore, even if the counter hadn't hit 0 on its own
+        self.mgr_to_agent_messenger_failures[daemon_spec.host] = 0
         self.save_agent(daemon_spec.host)
         self.mgr.log.debug(
             f'Marked agent config delivered for {daemon_spec.host} '

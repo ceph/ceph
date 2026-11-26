@@ -17,7 +17,7 @@ def _patched_socket(connect_side_effect: Optional[BaseException] = None) -> Tupl
     raw.__enter__.return_value = raw
     secure = mock.MagicMock(name='tls_socket')
     secure.__enter__.return_value = secure
-    secure.recv.return_value = b'ok'
+    secure.recv.return_value = b'ACK'
     if connect_side_effect is not None:
         secure.connect.side_effect = connect_side_effect
     ctx = mock.MagicMock(name='ssl_ctx')
@@ -36,7 +36,7 @@ def test_send_sets_a_timeout_and_closes_the_socket() -> None:
     thread = _thread(mgr, ctx)
     with mock.patch('cephadm.agent.socket.socket', return_value=raw):
         thread.run()
-    assert thread.get_agent_response() == 'ok'
+    assert thread.get_agent_response() == 'ACK'
     raw.settimeout.assert_called_once_with(AGENT_MESSAGE_TIMEOUT)
     assert ctx.wrap_socket.call_args[0][0] is raw
     raw.__exit__.assert_called_once()
@@ -68,7 +68,7 @@ def test_refused_then_accepted_connection_is_delivered() -> None:
             mock.patch('cephadm.agent.time.sleep'):
         thread.run()
     assert secure.connect.call_count == 2
-    assert thread.get_agent_response() == 'ok'
+    assert thread.get_agent_response() == 'ACK'
     mgr.log.error.assert_not_called()
     assert mgr.agent_cache.sending_agent_message['h'] is False
 
