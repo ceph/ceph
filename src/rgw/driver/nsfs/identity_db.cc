@@ -366,6 +366,7 @@ int IdentityDB::Initialize(std::string logfile, int loglevel)
     return ret;
   }
 
+  placement_cache.observe(POSIXUserDB::cct->_conf);
   return 0;
 }
 
@@ -1307,6 +1308,11 @@ int IdentityDB::write_bucket_placement(const DoutPrefixProvider* dpp,
 			  "absolute canonical path", bp.bucket_name, bp.path);
     return -EINVAL;
   }
+  /* after the statement, whatever it did:  declared first, so it runs
+   * once the connection's mutex below is released */
+  auto drop = make_scope_guard([this, &bp] {
+    invalidate_bucket_placement(bp.bucket_name, bp.tenant);
+  });
 
   /* One statement, so that the containment test and the write cannot
    * be separated by another writer:  the row goes in only if no other
@@ -1353,7 +1359,7 @@ int IdentityDB::write_bucket_placement(const DoutPrefixProvider* dpp,
      * SQLite names:  the same name at the same path breaks both the key
      * and UNIQUE (Path), and it reports the latter. */
     BucketPlacement held;
-    if (get_bucket_placement(dpp, bp.bucket_name, bp.tenant, held) == 0) {
+    if (get_bucket_placement_db(dpp, bp.bucket_name, bp.tenant, held) == 0) {
       return -EEXIST;
     }
     return -EADDRINUSE;
@@ -1379,10 +1385,95 @@ int IdentityDB::insert_bucket_placement(const DoutPrefixProvider* dpp,
   return write_bucket_placement(dpp, bp, false);
 }
 
+void IdentityDB::PlacementCache::observe(ConfigProxy& config)
+{
+  if (!conf) {
+    conf = &config;
+    conf->add_observer(this);
+  }
+  handle_conf_change(config, {});
+}
+
+IdentityDB::PlacementCache::~PlacementCache()
+{
+  if (conf) {
+    conf->remove_observer(this);
+  }
+}
+
+void IdentityDB::PlacementCache::handle_conf_change(
+    const ConfigProxy& config, const std::set<std::string>&)
+{
+  ttl.store(config.get_val<uint64_t>(ttl_option));
+  for (auto& sh : shards) {
+    std::unique_lock l{sh.m};
+    ++sh.gen;
+    sh.map.clear();
+  }
+}
+
 int IdentityDB::get_bucket_placement(const DoutPrefixProvider* dpp,
 				     const std::string& bucket_name,
 				     const std::string& tenant,
-				     BucketPlacement& out) const
+				     BucketPlacement& out, bool* cache_hit) const
+{
+  if (!cache_hit) {
+    return get_bucket_placement_db(dpp, bucket_name, tenant, out);
+  }
+  *cache_hit = false;
+  const auto ttl = placement_cache.ttl.load();
+  if (!ttl) {
+    return get_bucket_placement_db(dpp, bucket_name, tenant, out);
+  }
+  const std::string k = PlacementCache::key(bucket_name, tenant);
+  auto& sh = placement_cache.shard(k);
+  const auto now = ceph::coarse_mono_clock::now();
+  uint64_t gen;
+  {
+    std::shared_lock l{sh.m};
+    if (auto it = sh.map.find(k); (it != sh.map.end()) &&
+	(!it->second.expired(now, ttl))) {
+      *cache_hit = true;
+      out = it->second.bp;
+      return 0;
+    }
+    gen = sh.gen;
+  }
+
+  const int r = get_bucket_placement_db(dpp, bucket_name, tenant, out);
+  if (r < 0) {
+    return r;	/* a miss, or an error:  neither is kept */
+  }
+  std::unique_lock l{sh.m};
+  if (sh.gen != gen) {
+    return 0;	/* changed while we read it:  what we read may be old */
+  }
+  if (sh.map.size() >= PlacementCache::MAX_PER_SHARD) {
+    std::erase_if(sh.map, [now, ttl](const auto& e) {
+      return e.second.expired(now, ttl);
+    });
+    if (sh.map.size() >= PlacementCache::MAX_PER_SHARD) {
+      sh.map.clear();
+    }
+  }
+  sh.map.insert_or_assign(k, PlacementCache::Entry{out, now});
+  return 0;
+}
+
+void IdentityDB::invalidate_bucket_placement(const std::string& bucket_name,
+					     const std::string& tenant)
+{
+  const std::string k = PlacementCache::key(bucket_name, tenant);
+  auto& sh = placement_cache.shard(k);
+  std::unique_lock l{sh.m};
+  ++sh.gen;
+  sh.map.erase(k);
+}
+
+int IdentityDB::get_bucket_placement_db(const DoutPrefixProvider* dpp,
+					const std::string& bucket_name,
+					const std::string& tenant,
+					BucketPlacement& out) const
 {
   const std::string sql =
     std::string("SELECT ") + PLACEMENT_COLUMNS + " FROM '"
@@ -1421,6 +1512,9 @@ int IdentityDB::remove_bucket_placement(const DoutPrefixProvider* dpp,
   const std::string sql =
     "DELETE FROM '" + placement_table
     + "' WHERE BucketName = ? AND Tenant = ?;";
+  auto drop = make_scope_guard([this, &bucket_name, &tenant] {
+    invalidate_bucket_placement(bucket_name, tenant);
+  });
 
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(handle(), sql.c_str(), -1, &st, nullptr)
@@ -1453,6 +1547,9 @@ int IdentityDB::set_bucket_placement_owner(const DoutPrefixProvider* dpp,
   const std::string sql =
     "UPDATE '" + placement_table + "' SET Owner = ? "
     "WHERE BucketName = ? AND Tenant = ?;";
+  auto drop = make_scope_guard([this, &bucket_name, &tenant] {
+    invalidate_bucket_placement(bucket_name, tenant);
+  });
 
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(handle(), sql.c_str(), -1, &st, nullptr)

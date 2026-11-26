@@ -1481,13 +1481,13 @@ public:
    * path is bound late. */
   std::unique_ptr<nsfs::Directory>
   placed_bucket_dir(const DoutPrefixProvider* dpp, const std::string& name,
-		    const std::string& tenant);
+		    const std::string& tenant, bool* cache_hit = nullptr);
 
   /* Every bucket's Directory:  placed by its row or NooBaa's record,
    * or else one with no path, which is -ENOENT. */
   std::unique_ptr<nsfs::Directory>
   bucket_dir(const DoutPrefixProvider* dpp, const std::string& name,
-	     const std::string& tenant);
+	     const std::string& tenant, bool* cache_hit = nullptr);
 
   /* The Directory for a bucket at an absolute path:  no parent, and
    * seeded with the strategies the base path's Directory is given. */
@@ -2334,6 +2334,9 @@ public:
    * directory, rather than a client's:  its keys are not clients'
    * names, so nsfs::resolve_key_path() does not reject reserved ones. */
   bool is_internal() const { return ns.has_value(); }
+
+  /* A fallback record or seeded info cannot identify the directory we opened. */
+  bool has_stored_bucket_info() const { return loaded_info.has_value(); }
 
   NSFSBucket(NSFSDriver *_dr, nsfs::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
     : StoreBucket(_b),

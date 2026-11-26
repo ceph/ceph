@@ -5128,6 +5128,23 @@ options:
   default: 1000
   services:
   - rgw
+- name: rgw_nsfs_bucket_placement_cache_ttl
+  type: uint
+  level: advanced
+  desc: Seconds a bucket's placement row stays cached in memory (0 disables)
+  long_desc: Every request resolves its bucket's directory from the placement
+    table in the user database, whose connection is shared and serialized, so
+    an uncached lookup per request caps the gateway's request rate. Rows found
+    are cached for this long; this gateway's own placement changes take effect
+    at once, and the value bounds how long a change made by another process on
+    the same database (radosgw-admin, another gateway) can go unseen. A bucket
+    with no row is never cached. A cache hit is checked against the bucket
+    identity stored in the directory. Changing the TTL clears existing entries.
+  default: 10
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_userdb_dir
 - name: rgw_nsfs_cache_lanes
   type: int
   level: advanced

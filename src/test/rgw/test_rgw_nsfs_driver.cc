@@ -16339,6 +16339,53 @@ TEST_F(NSFSIdentityDBTest, BucketPlacementRoundTrips)
   EXPECT_EQ(db->remove_bucket_placement(env->dpp, "elsewhere", ""), 0);
 }
 
+TEST_F(NSFSIdentityDBTest, LivePlacementTtlChangesInvalidateWarmRows)
+{
+  auto& conf = env->cct->_conf;
+  constexpr auto option = "rgw_nsfs_bucket_placement_cache_ttl";
+  const auto saved = conf.get_val<uint64_t>(option);
+  auto set_ttl = [&](uint64_t ttl) {
+    conf.set_val_or_die(option, std::to_string(ttl));
+    conf.apply_changes(nullptr);
+  };
+  auto restore = make_scope_guard([&] { set_ttl(saved); });
+  set_ttl(3600);
+
+  nsfs::IdentityDB peer((bp / "identity").string(), env->cct.get());
+  ASSERT_EQ(peer.Initialize("", -1), 0);
+  nsfs::BucketPlacement row;
+  row.bucket_name = "bucket";
+  row.path = "/first";
+  row.owner = "owner";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  nsfs::BucketPlacement got;
+  bool hit = false;
+  auto lookup = [&] {
+    return db->get_bucket_placement(env->dpp, "bucket", "", got, &hit);
+  };
+  ASSERT_EQ(lookup(), 0);
+  ASSERT_EQ(lookup(), 0);
+  ASSERT_TRUE(hit);
+
+  row.path = "/second";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  set_ttl(1);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+
+  set_ttl(0);
+  row.path = "/third";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+  set_ttl(3600);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+}
+
 /* A write's result is its own, whatever other threads do on the
  * connection meanwhile.
  *
@@ -21949,6 +21996,36 @@ TEST_F(NSFSPlaceBucketTest, ADirectoryThatIsThereBecomesABucket)
   EXPECT_TRUE(std::ranges::any_of(bl.buckets, [](const auto& e) {
     return e.bucket.name == "existing";
   })) << "the owner's listing does not show it";
+}
+
+TEST_F(NSFSPlaceBucketTest, CachedPlacementCannotLoadAnotherBucket)
+{
+  const sf::path at = elsewhere() / "lent";
+  sf::create_directories(at);
+  ASSERT_EQ(place("old-name", at), 0);
+  TestDriver reader{bp};
+  ASSERT_EQ(reader.init(env->dpp), 0);
+  std::unique_ptr<rgw::sal::Bucket> loaded;
+  auto read_old = [&] {
+    return reader.load_bucket(env->dpp, rgw_bucket{"", "old-name"},
+                              &loaded, null_yield);
+  };
+  ASSERT_EQ(read_old(), 0);
+  ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", "old-name"},
+                                &loaded, null_yield), 0);
+  ASSERT_EQ(loaded->remove(env->dpp, false, null_yield,
+                           rgw::sal::no_authenticated_user), 0);
+  EXPECT_EQ(read_old(), -ENOENT);  // The detached directory still exists.
+  ASSERT_EQ(place("new-name", at), 0);
+  EXPECT_EQ(read_old(), -ENOENT);
+
+  const sf::path replacement = elsewhere() / "replacement";
+  sf::create_directories(replacement);
+  ASSERT_EQ(place("old-name", replacement), 0);
+  ASSERT_EQ(read_old(), 0);
+  EXPECT_EQ(loaded->get_name(), "old-name");
+  EXPECT_EQ(static_cast<NSFSBucket*>(loaded.get())->get_dir()->get_name(),
+            replacement.string());
 }
 
 /* Deleting it leaves the directory, as NooBaa leaves one it did not
