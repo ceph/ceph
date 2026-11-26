@@ -6043,7 +6043,9 @@ std::unique_ptr<Object> NSFSDriver::get_object(const rgw_obj_key& k)
  * bucket nothing places is not looked for anywhere:  bucket_dir() gives
  * it a Directory with no path, which is -ENOENT when opened.
  *
- * **Bound per lookup, not cached.**  NooBaa's is read on every lookup --
+ * A cached placement is a candidate path until load_bucket_internal()
+ * verifies the bucket's identity on that directory. NooBaa's record is
+ * read on every lookup that falls back to it --
  * `read_bucket_sdk_info()` builds the namespace resource around the
  * record each time, so changing the record changes where the next
  * request goes -- and storage is attachable to a running Scale cluster
@@ -6054,7 +6056,7 @@ std::unique_ptr<Object> NSFSDriver::get_object(const rgw_obj_key& k)
 std::unique_ptr<nsfs::Directory>
 NSFSDriver::placed_bucket_dir(const DoutPrefixProvider* dpp,
 			      const std::string& name,
-			      const std::string& tenant)
+			      const std::string& tenant, bool* cache_hit)
 {
   if (!userDB) {
     return nullptr;
@@ -6062,7 +6064,7 @@ NSFSDriver::placed_bucket_dir(const DoutPrefixProvider* dpp,
   std::string path;
 
   nsfs::BucketPlacement bp;
-  if (userDB->get_bucket_placement(dpp, name, tenant, bp) == 0) {
+  if (userDB->get_bucket_placement(dpp, name, tenant, bp, cache_hit) == 0) {
     /* A row is nsfs's and is authoritative:  it stops here rather than
      * falling through to NooBaa's record. */
     path = bp.path;
@@ -6260,9 +6262,9 @@ int NSFSDriver::new_bucket_path(const DoutPrefixProvider* dpp,
  * load_bucket() returned, and create() places it. */
 std::unique_ptr<nsfs::Directory>
 NSFSDriver::bucket_dir(const DoutPrefixProvider* dpp, const std::string& name,
-		       const std::string& tenant)
+		       const std::string& tenant, bool* cache_hit)
 {
-  if (auto placed = placed_bucket_dir(dpp, name, tenant)) {
+  if (auto placed = placed_bucket_dir(dpp, name, tenant, cache_hit)) {
     return placed;
   }
   return make_placed_dir(std::string{});
@@ -6640,9 +6642,28 @@ int NSFSDriver::load_bucket_internal(const DoutPrefixProvider* dpp,
 				     std::unique_ptr<Bucket>* bucket,
 				     optional_yield y)
 {
-  *bucket = std::make_unique<NSFSBucket>(this, bucket_dir(dpp, b.name,
-							  b.tenant), b);
-  return (*bucket)->load_bucket(dpp, y);
+  bool cache_hit = false;
+  std::unique_ptr<NSFSBucket> loaded;
+  auto load = [&](bool* hit) {
+    loaded = std::make_unique<NSFSBucket>(
+        this, bucket_dir(dpp, b.name, b.tenant, hit), b);
+    int ret = loaded->load_bucket(dpp, y);
+    if (ret == 0 &&
+        (loaded->get_name() != b.name || loaded->get_tenant() != b.tenant ||
+         (hit && *hit && !loaded->has_stored_bucket_info()))) {
+      ret = -ESTALE;
+    }
+    return ret;
+  };
+
+  int ret = load(&cache_hit);
+  if (cache_hit && ret < 0) {
+    /* A peer may have removed the row and reused its directory. Resolve
+     * the current placement before returning a handle or a load error. */
+    ret = load(nullptr);
+  }
+  *bucket = std::move(loaded);
+  return ret;
 }
 
 int NSFSDriver::store_admits_adoption(const DoutPrefixProvider* dpp,
@@ -6845,6 +6866,11 @@ int NSFSDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& own
 			     const std::string& end_marker, uint64_t max,
 			     bool need_stats, BucketList &result, optional_yield y)
 {
+  /* Copy the marker before `result` is reset:  callers page with
+   * list_buckets(..., listing.next_marker, ..., listing), so `marker`
+   * can be a reference to `result.next_marker` itself, and clearing
+   * that first would restart every page from the owner's first bucket. */
+  std::string after = marker;
   result.buckets.clear();
   result.next_marker.clear();
   if (max == 0) {
@@ -6857,7 +6883,6 @@ int NSFSDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& own
    * has no row and an owner no RGW owner matches, so it is not listed
    * until the import, as before. */
   const std::string key = to_string(owner);
-  std::string after = marker;
   for (;;) {
     std::vector<nsfs::BucketPlacement> rows;
     int ret = userDB->list_bucket_placements_by_owner(
