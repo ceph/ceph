@@ -100,6 +100,9 @@ private:
   ceph::timespan rados_mon_op_timeout{};
 
   int wait_for_osdmap();
+  // Wait for a command started on mgrclient. On timeout it is cancelled, so
+  // that mgrclient doesn't keep pointers to the caller's stack.
+  int wait_for_mgr_command(C_SaferCond& cond, ceph_tid_t tid);
 
 public:
   boost::asio::strand<boost::asio::io_context::executor_type>
