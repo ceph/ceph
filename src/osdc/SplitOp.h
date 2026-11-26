@@ -331,6 +331,7 @@ class SplitOp {
     version_sub_read_key = reference_sub_read_key;
   }
   void init(OSDOp &op, int ops_index, bool single_op);
+  void init_single_shard_op(OSDOp& op, int ops_index, int sub_read_key);
 
   Objecter::Op *orig_op;
   Objecter &objecter;
@@ -369,6 +370,7 @@ class SplitOp {
   pg_shard_t reference_sub_read;
   int reference_sub_read_key = -1; ///< acting index of the reference entry; sub_reads is keyed by acting index
   int version_sub_read_key = -1; ///< acting index of the sub-read that returns the object's version
+  int primary_sub_read_key = -1; ///< acting index of the primary
   std::map<int, std::vector<int>> op_offset_map;
 
 private:
