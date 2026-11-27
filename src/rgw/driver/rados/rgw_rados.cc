@@ -11295,7 +11295,7 @@ RGWBILogUpdateBatch RGWRados::get_or_create_fifo_bilog_batch(
 
 template <class CLSRGWBucketModifyOpT>
 int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
-                                  const RGWBucketInfo& bucket_info,
+                                  RGWBucketInfo& bucket_info,
                                   BucketShard& bs, const rgw_obj& obj, string& tag,
                                   int64_t pool, uint64_t epoch,
                                   rgw_bucket_dir_entry& ent, RGWObjCategory category,
@@ -11324,10 +11324,17 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
   ver.epoch = epoch;
   cls_rgw_obj_key key(ent.key.name, ent.key.instance);
 
+  // a reshard in between can upgrade an InIndex bucket to a fifo one.
+  // the retry then places the log in the fifo generation and the
+  // InIndex backend we chose doesn't log anything. only in such a case,
+  // log the retry to the new fifo generation
+  const bool was_inindex = bucket_info.layout.logs.empty() ||
+    bucket_info.layout.logs.back().layout.type != rgw::BucketLogType::FIFO;
+
   return with_bilog<CLSRGWBucketModifyOpT>(
     dpp,
     [&](auto& op_issuer, auto& bilog_handler) {
-      // Record the bilog entry (into FIFO, or NOP for InIndex) before the CLS op.
+      // record the bilog entry (FIFO, or NOP for InIndex) before the CLS op.
       rgw_bucket_dir_entry bilog_ent = ent;
       bilog_ent.ver = ver;
       bilog_handler.add_maybe_flush(
@@ -11339,17 +11346,38 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
         return flush_r;
       }
 
-      // op_issuer.log_op is true for InIndex (writes in-index bilog),
-      // false for FIFO.
-      // yield until CLS complete_op finishes. guard_reshard retries -ERR_BUSY_RESHARDING
-      RGWBucketInfo info = bucket_info;
-      int ret = guard_reshard(dpp, &bs, obj, info,
+      // op_issuer.log_op is true for InIndex, false for FIFO.
+      // yield until cls complete_op finishes. guard_reshard retries -ERR_BUSY_RESHARDING
+      int ret = guard_reshard(dpp, &bs, obj, bucket_info,
         [&](RGWRados::BucketShard *bs) -> int {
-          ObjectWriteOperation o;
-          o.assert_exists(); // bucket index shard must exist
-          cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
-          op_issuer.complete_op(o, ver, dir_meta, remove_objs, obj.key.get_loc());
-          return bs->bucket_obj.operate(dpp, std::move(o), y);
+          auto issue = [&](auto& issuer) -> int {
+            ObjectWriteOperation o;
+            o.assert_exists(); // bucket index shard must exist
+            cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+            issuer.complete_op(o, ver, dir_meta, remove_objs, obj.key.get_loc());
+            return bs->bucket_obj.operate(dpp, std::move(o), y);
+          };
+          const bool now_fifo = !bucket_info.layout.logs.empty() &&
+            bucket_info.layout.logs.back().layout.type == rgw::BucketLogType::FIFO;
+          if (!was_inindex || !now_fifo) { // no change in logging type.
+            return issue(op_issuer);
+          }
+          // log again only if we upgraded from InIndex to fifo upon reshard
+          return with_bilog<CLSRGWBucketModifyOpT>(
+            dpp,
+            [&](auto& fifo_issuer, auto& fifo_bilog) -> int {
+              fifo_bilog.add_maybe_flush(fifo_issuer.op, bilog_ent, zones_trace);
+              int flush_r = fifo_bilog.flush(y);
+              if (flush_r < 0) {
+                ldout_bitx_c(bitx, cct, 0) << "ERROR: " << __func__
+                    << ": failed to flush bilog entry: " << cpp_strerror(flush_r) << dendl_bitx;
+                return flush_r;
+              }
+              return issue(fifo_issuer);
+            },
+            bucket_info,
+            log_op,
+            key, tag, &zones_trace, bilog_flags);
         }, y);
 
       ldout_bitx_c(bitx, cct, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
@@ -11362,23 +11390,23 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
 
 // explicit instantiations for the three complete-op types
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_ADD>>(
-    const DoutPrefixProvider*, const RGWBucketInfo&,
+    const DoutPrefixProvider*, RGWBucketInfo&,
     BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
     uint16_t, optional_yield, rgw_zone_set*, bool);
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_DEL>>(
-    const DoutPrefixProvider*, const RGWBucketInfo&,
+    const DoutPrefixProvider*, RGWBucketInfo&,
     BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
     uint16_t, optional_yield, rgw_zone_set*, bool);
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL>>(
-    const DoutPrefixProvider*, const RGWBucketInfo&,
+    const DoutPrefixProvider*, RGWBucketInfo&,
     BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
     uint16_t, optional_yield, rgw_zone_set*, bool);
 
 int RGWRados::cls_obj_complete_add(const DoutPrefixProvider* dpp,
-                                   const RGWBucketInfo& bucket_info,
+                                   RGWBucketInfo& bucket_info,
                                    BucketShard& bs, const rgw_obj& obj, string& tag,
                                    int64_t pool, uint64_t epoch,
                                    rgw_bucket_dir_entry& ent, RGWObjCategory category,
@@ -11391,7 +11419,7 @@ int RGWRados::cls_obj_complete_add(const DoutPrefixProvider* dpp,
 }
 
 int RGWRados::cls_obj_complete_del(const DoutPrefixProvider* dpp,
-                                   const RGWBucketInfo& bucket_info,
+                                   RGWBucketInfo& bucket_info,
                                    BucketShard& bs, string& tag,
                                    int64_t pool, uint64_t epoch,
                                    rgw_obj& obj,
@@ -11410,7 +11438,7 @@ int RGWRados::cls_obj_complete_del(const DoutPrefixProvider* dpp,
 }
 
 int RGWRados::cls_obj_complete_cancel(const DoutPrefixProvider* dpp,
-                                      const RGWBucketInfo& bucket_info,
+                                      RGWBucketInfo& bucket_info,
                                       BucketShard& bs, string& tag, rgw_obj& obj,
                                       list<rgw_obj_index_key>* remove_objs,
                                       uint16_t bilog_flags, optional_yield y,
