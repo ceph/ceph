@@ -489,19 +489,41 @@ tracks two per-OSD performance counters:
 - ``pg_vulnerability_duration``: the total wall-clock time a PG spent at
   reduced redundancy or placement health (``degraded``, ``undersized``, or
   with misplaced objects), from onset to the point it returned to
-  ``active+clean``.
+  ``active+clean``. Each such period, from onset until the PG is
+  ``active+clean`` again, is called an *episode*.
 - ``pg_rebuild_duration``: the subset of that time actually spent in
   active data movement (``Recovering`` or ``Backfilling``). The
   difference between the two is time spent *waiting* rather than
   *repairing*, for example waiting for a downed OSD with no spare
   capacity to take its place.
 
-Both counters are recorded once per PG episode, on whichever OSD is
-primary when the PG returns to ``active+clean``. Both persist their onset
-in ``pg_history_t`` (``pg_vulnerability_duration`` in
-``last_degraded``/``last_clean``, ``pg_rebuild_duration`` in
-``last_rebuild_active_start``), so both survive OSD restarts and primary
-handovers mid-episode or mid-rebuild.
+The two counters record their samples at different points:
+
+- ``pg_vulnerability_duration`` is recorded once per episode, when the PG
+  reaches ``active+clean`` (full redundancy restored), on whichever OSD is
+  primary at that moment.
+- ``pg_rebuild_duration`` accumulates time spent in ``Recovering`` or
+  ``Backfilling``. Leaving those states before the work is done (for
+  example, ``NotRecovering`` or ``NotBackfilling``) only pauses it. It is
+  recorded when recovery completes (the PG enters ``Recovered``), on
+  whichever OSD is primary at that moment. This can happen before the PG
+  reaches ``active+clean``, for example when recovery has finished on the
+  remaining OSDs but the PG is still ``undersized`` because a ``down`` OSD
+  has neither come back ``up`` nor been marked ``out`` (marking it ``out``
+  lets Ceph map the PG to another OSD and backfill it there).
+
+So one episode can record more than one ``pg_rebuild_duration`` sample:
+if that OSD later comes back and has to catch up, the PG recovers again
+and records a second rebuild span. The samples may also land on a
+different OSD than the one that records ``pg_vulnerability_duration``.
+For this reason, don't compare the two counters' ``avgcount`` values
+episode by episode, or subtract one from the other on a single OSD.
+Compare their sums across the cluster instead.
+
+Both counters persist their onset in ``pg_history_t``
+(``pg_vulnerability_duration`` in ``last_degraded``/``last_clean``,
+``pg_rebuild_duration`` in ``last_rebuild_active_start``), so both survive
+OSD restarts and primary handovers mid-episode or mid-rebuild.
 
 .. note:: These counters are available in Umbrella and later releases. Some
    Tentacle releases have an earlier counter under one of these names that
@@ -528,20 +550,24 @@ performance dump:
                 "max_inc": 350.123456789
             },
             "pg_vulnerability_duration_min": 45.678901234,
+            "pg_vulnerability_duration_max": 350.123456789,
             "pg_rebuild_duration": {
                 "avgcount": 3,
                 "sum": 90.123456789,
                 "avgtime": 30.041152263,
                 "max_inc": 40.987654321
             },
-            "pg_rebuild_duration_min": 12.345678901
+            "pg_rebuild_duration_min": 12.345678901,
+            "pg_rebuild_duration_max": 40.987654321
         }
     }
 
 ``sum``/``avgcount``/``avgtime`` behave like any other Ceph time-average
-counter. ``_min`` and ``max_inc`` additionally give the shortest and
-longest single episode recorded since the daemon started, so a single
-bad outlier is not hidden inside an average.
+counter. ``_min`` and ``_max`` additionally give the shortest and longest
+single sample recorded since the daemon started, so a single bad outlier
+is not hidden inside an average. ``max_inc`` holds the same value as
+``_max`` but appears only in ``perf dump`` and is not exported to
+Prometheus, so use ``_max`` for monitoring.
 
 Deriving metrics with Prometheus
 --------------------------------
@@ -559,19 +585,31 @@ to your own reporting needs.
    (for example, to scope by pool or host) to fit your environment
    before relying on them.
 
-* Weekly exposure report, showing how long data ran at reduced
-  redundancy across the cluster this week:
+* Weekly exposure report, showing the PG-seconds spent at reduced
+  redundancy across the cluster this week (see the PG-seconds entry under
+  `Known limitations`_):
 
   .. code-block:: promql
 
       sum(increase(ceph_recoverystate_perf_pg_vulnerability_duration_sum[7d]))
 
-* Mean time to restore redundancy (MTTR):
+* Mean time to restore redundancy (MTTR), per OSD. An OSD with no
+  completed episode in the range reports ``NaN``:
 
   .. code-block:: promql
 
       rate(ceph_recoverystate_perf_pg_vulnerability_duration_sum[1h])
       / rate(ceph_recoverystate_perf_pg_vulnerability_duration_count[1h])
+
+* Mean time to restore redundancy (MTTR), cluster-wide. Sum the
+  numerator and the denominator across OSDs, then divide once, so each
+  OSD is weighted by the number of episodes it recorded and idle OSDs
+  are left out:
+
+  .. code-block:: promql
+
+      sum(rate(ceph_recoverystate_perf_pg_vulnerability_duration_sum[1h]))
+      / sum(rate(ceph_recoverystate_perf_pg_vulnerability_duration_count[1h]))
 
 * Repair versus waiting: of the exposure time, how much was spent
   moving data, and how much waiting for something else (a downed OSD
@@ -581,8 +619,8 @@ to your own reporting needs.
 
   .. code-block:: promql
 
-      rate(ceph_recoverystate_perf_pg_vulnerability_duration_sum[1h])
-      - rate(ceph_recoverystate_perf_pg_rebuild_duration_sum[1h])
+      sum(rate(ceph_recoverystate_perf_pg_vulnerability_duration_sum[1h]))
+      - sum(rate(ceph_recoverystate_perf_pg_rebuild_duration_sum[1h]))
 
 * Reliability hot-spot triage, showing which OSDs are rebuilding most often.
   Treat this as a triage flag to investigate further, not a verdict on
@@ -591,6 +629,25 @@ to your own reporting needs.
   .. code-block:: promql
 
       topk(5, rate(ceph_recoverystate_perf_pg_vulnerability_duration_count[24h]))
+
+* Worst single episode, showing which OSDs recorded the longest single
+  vulnerability window since they last restarted:
+
+  .. code-block:: promql
+
+      topk(5, ceph_recoverystate_perf_pg_vulnerability_duration_max)
+
+* PG split in progress, for annotating or suppressing alerts on these
+  counters while a pool's ``pg_num`` is increasing (see the PG split
+  entry under `Known limitations`_). ``ceph_pg_total`` is the PG count
+  per pool, exported by the Manager's ``prometheus`` module. Keep the
+  annotation or suppression in place until the pool is
+  ``active+clean``, because the inflated samples are recorded only when
+  the split PGs recover:
+
+  .. code-block:: promql
+
+      changes(ceph_pg_total[1h]) > 0
 
 Spot-checking a single PG
 -------------------------
@@ -609,6 +666,13 @@ Known limitations
 - The counters are **per OSD, not per PG**: they answer "how much did
   this OSD's PGs collectively spend degraded," not "how many times has
   this specific PG been rebuilt."
+- ``_sum`` adds up each PG's episode separately, so it measures
+  PG-seconds, not wall-clock time. If one OSD failure degrades 50 PGs
+  for 10 minutes, ``_sum`` grows by about 500 minutes.
+- Don't compute a cluster-wide MTTR by taking ``avg()`` of the per-OSD
+  MTTR query. Making that query ``NaN``-safe with ``clamp_min()`` turns
+  an idle OSD's "no episode" into ``0``, and ``avg()`` then pulls the
+  result down. Use the cluster-wide ratio-of-sums query instead.
 - A benign, automated rebalance, such as the **balancer** or
   **pg_autoscaler** moving already-redundant data, a manual reweight,
   or added capacity, is currently counted the same as a genuine
@@ -631,18 +695,34 @@ Known limitations
   actively resizing a pool. A proper fix (classifying cause directly
   from OSDMap/interval history) is tracked as a separate,
   not-yet-implemented effort.
+- A PG split (``pg_num`` increase) while a PG is not ``active+clean``
+  copies the parent's onset to each new child PG. Each child's duration
+  is correct for its own data, but the part of the window before the
+  split is counted once by the parent and again by every child, which
+  inflates ``_sum`` and ``_count`` cluster-wide. This is routine during
+  pool growth, because ``pg_num`` can increase while earlier
+  ``pgp_num`` changes are still backfilling. See
+  `Deriving metrics with Prometheus`_ for a query that detects a split
+  in progress.
 - A PG that is *inactive* (stuck below the ``Activating`` state) is
   **not** counted: these counters measure redundancy loss, not
   availability loss.
-- These are ordinary perf counters: in-memory only, reset to zero on
-  that OSD's own restart. An episode's onset/duration bookkeeping in
-  ``pg_history_t`` survives restarts and primary handovers correctly,
-  but the one-time *record* of an already-closed episode is lost if
-  the OSD that recorded it restarts before anything scrapes it. This
-  risk does not compound with handovers. It is bounded to the episodes
-  that this OSD closed just before going down, not the counter's whole
-  history, and scraping by Prometheus or ``ceph-exporter`` only
-  mitigates it probabilistically, bounded by the scrape interval.
+- These are ordinary perf counters: like every Ceph perf counter, they
+  are in-memory only and reset to zero on that OSD's own restart. An
+  episode's onset/duration bookkeeping in ``pg_history_t`` survives
+  restarts and primary handovers correctly, but the one-time *record*
+  of a finished episode is lost if the OSD that recorded it
+  restarts before Prometheus has scraped it. The value reaches
+  Prometheus in two steps: ``ceph-exporter`` reads it from the OSD
+  every ``exporter_stats_period`` (default 5 seconds), and Prometheus
+  then scrapes ``ceph-exporter`` at its own scrape interval. So the risk
+  window after the episode is recorded is at most about one
+  ``exporter_stats_period`` plus one Prometheus scrape interval, and
+  shortening either narrows it. Values already scraped survive the
+  restart, and ``rate()``/``increase()`` handle the counter reset. This
+  risk does not compound with handovers: it is bounded to the episodes
+  that this OSD recorded just before going down, not the counter's whole
+  history.
 
 
 Identifying Troubled PGs
