@@ -52,6 +52,28 @@ TEST(features, release_server_feature) {
   EXPECT_NE(need, umbrella_osd & need);
 }
 
+TEST(features, sparse_reads) {
+  // an OSD that implements sparse reads advertises the bit
+  EXPECT_TRUE(HAVE_FEATURE(CEPH_FEATURES_ALL, SPARSE_READS));
+
+  // bit 55 was retired as HAMMER_0_94_4. It is reused with incarnation 2 (the
+  // SERVER_JEWEL marker), matching OSD_STRETCH_ZONES and the other reused bits
+  // in this block, so a bare bit 55 without that marker (a pre-Jewel peer that
+  // still advertised the old meaning) is not mistaken for sparse read support.
+  EXPECT_FALSE(HAVE_FEATURE((1ull << 55), SPARSE_READS));
+
+  // an OSD that predates sparse reads has every feature except this bit. It
+  // still has the stretch bit and the umbrella server bit, so only the sparse
+  // bit tells it apart from an OSD that supports sparse reads. This is the
+  // case the feature bit exists for. Clear only bit 55
+  // (CEPH_FEATURE_SPARSE_READS), not the full mask, which shares its
+  // incarnation bit (57) with other server features.
+  const uint64_t osd_no_sparse = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SPARSE_READS;
+  EXPECT_FALSE(HAVE_FEATURE(osd_no_sparse, SPARSE_READS));
+  EXPECT_TRUE(HAVE_FEATURE(osd_no_sparse, OSD_STRETCH_ZONES));
+  EXPECT_TRUE(HAVE_FEATURE(osd_no_sparse, SERVER_UMBRELLA));
+}
+
 int main(int argc, char **argv)
 {
   auto args = argv_to_vec(argc, argv);
