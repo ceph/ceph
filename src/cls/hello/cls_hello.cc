@@ -211,6 +211,27 @@ static int replay(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 }
 
 /**
+ * read_extent - a "read" method that returns the object data in a range
+ *
+ * The input is the offset and then the length, each an encoded uint64_t.
+ */
+static int read_extent(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  uint64_t off, len;
+  try {
+    auto p = in->cbegin();
+    decode(off, p);
+    decode(len, p);
+  } catch (const ceph::buffer::error &) {
+    return -EINVAL;
+  }
+  int r = cls_cxx_read(hctx, off, len, out);
+  if (r < 0)
+    return r;
+  return 0;
+}
+
+/**
  * turn_it_to_11 - a "write" method that mutates existing object data
  *
  * A write method can depend on previous object content (i.e., perform
@@ -320,6 +341,7 @@ CLS_INIT(hello)
   cls_method_handle_t h_say_hello;
   cls_method_handle_t h_record_hello;
   cls_method_handle_t h_replay;
+  cls_method_handle_t h_read_extent;
   cls_method_handle_t h_write_return_data;
   cls_method_handle_t h_writes_dont_return_data;
   cls_method_handle_t h_write_too_much_return_data;
@@ -347,6 +369,7 @@ CLS_INIT(hello)
   cls.register_cxx_method(method::writes_dont_return_data,    write_return_data,          &h_writes_dont_return_data);
   cls.register_cxx_method(method::write_too_much_return_data, write_too_much_return_data, &h_write_too_much_return_data);
   cls.register_cxx_method(method::replay,                     replay,                     &h_replay);
+  cls.register_cxx_method(method::read_extent,                read_extent,                &h_read_extent);
 
   // RD | WR is a read-modify-write method.
   cls.register_cxx_method(method::turn_it_to_11,              turn_it_to_11,              &h_turn_it_to_11);
