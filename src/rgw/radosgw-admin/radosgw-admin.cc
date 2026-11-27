@@ -8917,7 +8917,7 @@ next:
 	NUM_ENTRIES, true, expansion_factor,
 	result, &is_truncated, &cls_filtered, &marker,
 	null_yield,
-	rgw_bucket_object_check_filter);
+	nullptr);
       if (r < 0 && r != -ENOENT) {
         cerr << "ERROR: failed operation r=" << r << std::endl;
       } else if (r == -ENOENT) {
