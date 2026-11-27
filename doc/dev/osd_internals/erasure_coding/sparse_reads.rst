@@ -381,19 +381,20 @@ data and an extent map showing which regions contained data.
 
 **New Behavior:**
 
-SPARSE_READ on EC pools has two code paths depending on the release gate and
-pool type:
+SPARSE_READ on EC pools has two code paths depending on the sparse-reads gate
+and pool type:
 
-**Legacy / pre-Vampire fallback:**
+**Legacy / pre-commit fallback:**
 
-When ``require_osd_release`` has not yet reached *Vampire*, or when the pool
+When the ``sparse_reads`` OSDMap flag is not yet set, or when the pool
 does not have EC optimisations enabled (Classic EC), ``objects_sparse_read_async``
 returns ``-EOPNOTSUPP`` and SPARSE_READ falls back to issuing a normal full
 async read.  The result is wrapped in a synthetic extent map that reports the
 entire requested range as a single allocated extent.
 
-This fallback does not violate any allocation-accuracy promise: the Vampire
-release gate and the ``preserve_allocation`` / ``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``
+This fallback does not violate any allocation-accuracy promise: the
+``sparse_reads`` gate and the ``preserve_allocation`` /
+``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``
 tracking mechanisms are both inactive on these paths, so no FAE metadata has
 been accumulated and no accuracy guarantee has been made to the client.
 
@@ -470,7 +471,7 @@ The lack of MAPEXT support on EC pools is due to:
 MAPEXT is implemented for fast EC pools (those with EC optimisations enabled)
 following the same rules as SPARSE_READ.  Classic EC pools (without EC
 optimisations) continue to return ``-EOPNOTSUPP`` permanently, regardless of
-the release gate, because they lack the shard-level fiemap infrastructure
+the sparse-reads gate, because they lack the shard-level fiemap infrastructure
 required to construct an accurate extent map.
 
 **Good Path:**
@@ -598,7 +599,7 @@ OID (potentially in a different pool) to the destination object.
 
 Whether FAE is tracked on the destination is determined entirely by the
 *destination* pool: tracking is active when the destination is a fast EC pool
-(``allows_ecoptimizations()``) and the release gate has been reached.  The
+(``allows_ecoptimizations()``) and the sparse_reads flag has been set.  The
 source pool type and whether the source object has FAE are irrelevant.
 
 For each chunk of data received during the copy, two paths exist:
@@ -620,7 +621,7 @@ Classic EC destination pools do not have FAE set because the
 (e.g. replicated source → fast EC destination) are handled correctly because
 the FAE decision is based solely on the destination pool.
 
-This feature is gated on the *Vampire* release (see section 9).
+This feature is gated on the ``sparse_reads`` OSDMap flag (see section 9).
 
 8.9. Snapshots and Clones
 -------------------------
@@ -644,36 +645,94 @@ OID reflect the allocation state captured at snapshot time.
 
 All new OSD-side behaviour introduced by this design — FAE tracking on writes,
 MAPEXT support, SPARSE_READ reconstruction, and FAE handling on copy-from — is
-gated behind the *Vampire* release flag (``require_osd_release >= Vampire``).
+gated behind the ``sparse_reads`` OSDMap flag (``CEPH_OSDMAP_SPARSE_READS``),
+not behind ``require_osd_release`` alone. Sparse reads arrive within a release:
+OSDs of the same release (``umbrella``) may or may not support them, so the
+release by itself cannot tell whether every OSD does.
 
-**Behaviour before Vampire is reached**
+The gate has three parts, mirroring the pools-over-zones design:
 
-- OSDs running the new code but operating in a cluster whose
-  ``require_osd_release`` is below *Vampire* behave identically to unmodified
-  OSDs.  Zero detection is not performed, ``force_allocated_extents`` is never
-  written to object info, and MAPEXT continues to return ``-EOPNOTSUPP`` on EC
-  pools.
-- Pre-Vampire OSDs will therefore never encounter the
+- An OSD-to-OSD **feature bit**, ``SPARSE_READS`` (bit 55, incarnation 2), that
+  an OSD advertises only when it implements sparse reads, MAPEXT, sparse
+  copy-get and the FAE encoding. An OSD that predates sparse reads lacks it even
+  though it may share the same release and the ``OSD_STRETCH_ZONES`` bit with an
+  OSD that supports them.
+- The **OSDMap flag** ``sparse_reads``, the commit marker. It is set exactly
+  once and never cleared; the per-pool ``FLAG_SUPPORTS_SPARSE_READS`` is set in
+  the same incremental on replicated pools and on erasure-coded pools with EC
+  optimizations (excluding Crimson pools).
+- A **trigger**: the step that ends every upgrade,
+
+  .. prompt:: bash #
+
+     ceph osd require-osd-release umbrella
+
+  run by the operator or by ``cephadm``, with ``umbrella`` or any later
+  release. If sparse reads are not yet enabled, the command enables them as
+  well as setting ``require_osd_release``. Unlike for other releases, it is
+  not a no-op when ``require_osd_release`` is already that release: an
+  upgrade within ``umbrella`` must run it again to enable sparse reads. A new
+  cluster whose ``require_osd_release`` is ``umbrella`` or later has the flag
+  from creation.
+
+**Checks made by** ``ceph osd require-osd-release`` **when it enables sparse
+reads**
+
+These checks are made in addition to the usual checks for the release. If any
+check fails, the whole command fails and neither ``require_osd_release`` nor
+the flag is changed.
+
+- Every monitor in the quorum must support sparse reads. This check is always
+  enforced.
+- Every up OSD must have the ``SPARSE_READS`` feature; the command's error
+  names each up OSD that lacks it. As for the release itself, down OSDs are
+  not checked, and ``--yes-i-really-mean-it`` skips the OSD check (up OSDs
+  that lack the feature are then marked down).
+
+When the command succeeds, its reply lists any OSDs that lack the feature:
+down OSDs that have not been upgraded, OSDs that have never booted, and up
+OSDs if ``--yes-i-really-mean-it`` was passed. They cannot join the cluster
+until they are upgraded.
+
+At the end of an upgrade to ``umbrella`` or later, ``cephadm`` runs
+``ceph osd require-osd-release`` if the release is raised, or if the
+``sparse_reads`` flag is not yet set (even when the release is unchanged). If
+the command fails, the upgrade fails as it does for any other
+``require-osd-release`` failure; the monitor's message names the OSDs to
+upgrade or remove. Operators who upgrade without ``cephadm`` run the command
+after the last OSD is upgraded.
+
+**Behaviour before the flag is set**
+
+- OSDs running the new code in a cluster whose ``sparse_reads`` flag is unset
+  behave identically to unmodified OSDs. Zero detection is not performed,
+  ``force_allocated_extents`` is never written to object info, and MAPEXT
+  continues to return ``-EOPNOTSUPP`` on EC pools.
+- OSDs without the feature therefore never encounter the
   ``force_allocated_extents`` field in an object info record.
+- The monitor refuses to set ``preserve_allocation`` or
+  ``supports_sparse_reads``, and says to run
+  ``ceph osd require-osd-feature sparse_reads``.
 
 **Rolling-upgrade safety**
 
-During a rolling upgrade from a pre-Vampire release, the cluster passes through
-a mixed-version state.  Because all new behaviour is disabled until
-``require_osd_release`` is advanced by the operator, mixed-version clusters
-operate correctly throughout the upgrade:
+During a rolling upgrade the cluster passes through a mixed-version state.
+Because all new behaviour is gated on the ``sparse_reads`` flag, the flag is
+set only by an explicit step that checks every up OSD, and from then on an OSD
+without the feature cannot join, mixed-version clusters operate correctly
+throughout:
 
-1. New OSDs do not write ``force_allocated_extents`` until the gate opens.
+1. New OSDs do not write ``force_allocated_extents`` until the flag is set.
 2. Old OSDs never see an unknown OI field.
-3. Recovery code on new OSDs checks the release gate before consulting FAE,
-   so no shard will be incorrectly retained or discarded during a mixed-version
-   recovery.
+3. Recovery code on new OSDs checks the flag before consulting FAE, so no shard
+   is incorrectly retained or discarded during a mixed-version recovery.
 
-The gate is advanced by the operator with::
+Once the flag is set, an OSD that lacks the ``SPARSE_READS`` feature is refused
+at boot and marked down, so a down OSD that was not upgraded must be upgraded
+before it rejoins, and a downgrade is prevented.
 
-    ceph osd require-osd-release vampire
-
-after all OSDs have been upgraded to the *Vampire* release or later.
+(See also PR 72643, pools over zones, for the feature-bit / OSDMap-flag pattern
+this gate follows.)
 
 10. Development Notes
 =====================
