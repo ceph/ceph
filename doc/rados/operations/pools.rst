@@ -950,7 +950,7 @@ You may set values for the following keys:
 
 .. describe:: supports_sparse_reads
 
-    :Description: Determines whether sparse reads and mapext can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other erasure-coded pools. It is set automatically once all OSDs have been upgraded.
+    :Description: Determines whether sparse reads and mapext can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other erasure-coded pools. It is set automatically, with no operator action, once every OSD supports sparse reads (advertises the ``SPARSE_READS`` feature); until then the ``OSD_SPARSE_READS_NOT_ENABLED`` health warning names any OSD holding it back.
     :Type: Boolean
 
 .. describe:: preserve_allocation

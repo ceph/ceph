@@ -996,6 +996,25 @@ Run the following command to clear the warning:
 
 See :ref:`OSD_UPGRADE_FINISHED` for full details.
 
+OSD_SPARSE_READS_NOT_ENABLED
+____________________________
+
+Some OSDs support sparse reads (they advertise the ``SPARSE_READS``
+feature) but others do not, so the cluster-wide ``sparse_reads`` OSDMap
+flag has not been set. Until it is set, erasure-coded pools with EC
+optimizations do not gain the ``supports_sparse_reads`` pool flag and
+``preserve_allocation`` cannot be enabled.
+
+The flag is set automatically, with no operator action, once *every* OSD
+supports sparse reads; this warning lists the OSDs that do not yet. The
+usual cause is an OSD that is down and has not been upgraded. If such an
+OSD is permanently gone, remove it so that the remaining OSDs can enable
+the feature:
+
+.. prompt:: bash #
+
+   ceph osd purge <id>
+
 OSD_UNREACHABLE
 _______________
 
