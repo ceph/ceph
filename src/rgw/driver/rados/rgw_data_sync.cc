@@ -4372,6 +4372,8 @@ class RGWBucketSyncSingleEntryCR : public RGWCoroutine {
   rgw_bucket_shard& bs;
 
   rgw_obj_key key;
+  // Keep the explicit null-version HTTP identity alive across the sync call.
+  std::optional<rgw_obj_key> null_fetch_key;
   bool versioned;
   bool null_verid;
   std::optional<uint64_t> versioned_epoch;
@@ -4495,6 +4497,10 @@ public:
                             << " err=" << retcode));
           } else if (op == CLS_RGW_OP_ADD ||
                      op == CLS_RGW_OP_LINK_OLH) {
+            if (null_verid && key.instance.empty() && !null_fetch_key) {
+              null_fetch_key.emplace(key);
+              null_fetch_key->instance = "null";
+            }
             set_status("syncing obj");
             tn->log(5, SSTR("bucket sync: sync obj: " << sc->source_zone << "/" << bs.bucket << "/" << key << "[" << versioned_epoch.value_or(0) << "]"));
 	    if (versioned_epoch) {
@@ -4504,7 +4510,9 @@ public:
 	      pretty_print(sc->env, "Syncing object s3://{}/{} in sync from zone {}\n",
 			   bs.bucket.name, key, zone_name);
 	    }
-            call(data_sync_module->sync_object(dpp, sc, sync_pipe, key, versioned_epoch,
+            call(data_sync_module->sync_object(dpp, sc, sync_pipe,
+                                               null_fetch_key ? *null_fetch_key : key,
+                                               versioned_epoch,
                                                source_trace_entry, &zones_trace));
           } else if (op == CLS_RGW_OP_DEL || op == CLS_RGW_OP_UNLINK_INSTANCE) {
             set_status("removing obj");
