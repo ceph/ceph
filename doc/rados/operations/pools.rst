@@ -505,6 +505,22 @@ placement group count fixed, so that clients that still refer to it by its
 original pool ID are directed to the new pool. While it exists, clients must
 support Vampire features. It is removed when the new pool is deleted.
 
+These settings control how many placement groups migrate at a time, and how
+long a placement group waits before it retries a migration that was refused,
+for example because an OSD is too full. Set
+:confval:`mon_pool_migration_max_pg_ratio` for the monitors and
+:confval:`osd_pool_migration_retry_interval` for the OSDs, in the
+configuration database (see :ref:`ceph-conf-database`). Both take effect
+while a migration is running. The monitors read the ratio when a migration
+starts and each time a placement group finishes migrating. Raising it lets
+more placement groups start as others finish. Lowering it doesn't stop
+placement groups that are already migrating. If the source pool has more
+placement groups than the new pool, fewer may migrate at once than the ratio
+allows.
+
+.. confval:: mon_pool_migration_max_pg_ratio
+.. confval:: osd_pool_migration_retry_interval
+
 .. _associate-pool-to-application:
 
 Associating a Pool with an Application
