@@ -705,6 +705,7 @@ public:
     bool ignore_cache;    ///< true if IGNORE_CACHE flag is std::set
     bool ignore_log_op_stats;  // don't log op stats
     bool update_log_only; ///< this is a write that returned an error - just record in pg log for dup detection
+    bool direct_read_eagain_sent = false; ///< replied -EAGAIN to a direct read that needs the primary
     bool use_replace_op = false;  ///< use REPLACE op type instead of MODIFY/DELETE (set by finish_copyfrom)
     bool pool_migration;  ///< true if this is a pool migration copy — suppresses clone_overlap update in make_writeable
     ObjectCleanRegions clean_regions;
@@ -2122,6 +2123,7 @@ public:
       }
     }
   }
+  int reply_direct_read_eagain(OpContext *ctx);
   int rep_repair_primary_object(const hobject_t& soid, OpContext *ctx);
 
   // attr cache handling

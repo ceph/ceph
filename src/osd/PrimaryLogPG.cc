@@ -6348,7 +6348,14 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
         op.extent.length >= oi.size)
       maybe_crc = oi.data_digest;
 
-    if (ctx->op->ec_direct_read()) {
+    if (ctx->op->ec_direct_read() && op.op == CEPH_OSD_OP_SYNC_READ &&
+        !pgbackend->holds_whole_extent(op.extent.offset, op.extent.length)) {
+      // A class method's read (a nested SYNC_READ) needs the object's data,
+      // which this shard holds only within its own chunks.
+      dout(20) << " class read " << op.extent.offset << "~" << op.extent.length
+               << " of " << soid << " needs other shards" << dendl;
+      result = reply_direct_read_eagain(ctx);
+    } else if (ctx->op->ec_direct_read()) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
       if (r == -EIO) {
@@ -6747,6 +6754,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	int prev_rd = ctx->num_read;
 	int prev_wr = ctx->num_write;
 	result = method->exec((cls_method_context_t)&ctx, indata, outdata);
+        if (ctx->direct_read_eagain_sent) {
+          // Whatever the method made of its read's error, the op goes to the
+          // primary.
+          result = -EAGAIN;
+          break;
+        }
 
 	if (ctx->num_read > prev_rd && !(flags & CLS_METHOD_RD)) {
 	  derr << "method " << cname << "." << mname << " tried to read object but is not marked RD" << dendl;
@@ -18228,6 +18241,17 @@ bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,
   return true;
 }
 
+
+int PrimaryLogPG::reply_direct_read_eagain(OpContext *ctx)
+{
+  // The client sends the op again to the primary, without the direct read
+  // flags. Reply only once, however many of the op's reads fail.
+  if (!ctx->direct_read_eagain_sent) {
+    ctx->direct_read_eagain_sent = true;
+    osd->reply_op_error(ctx->op, -EAGAIN);
+  }
+  return -EAGAIN;
+}
 
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {

@@ -684,6 +684,12 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      return true;
    }
 
+   /// True if this shard holds all of the extent, so that a direct read of it
+   /// returns the object's data.
+   bool holds_whole_extent(uint64_t off, uint64_t len) {
+     return extent_to_shard_extent(off, len).second == len;
+   }
+
    /// -EINVAL if a read of a direct read op holds none of this shard's data.
    int check_direct_read(const std::vector<OSDOp> &ops) {
      for (auto &o : ops) {
