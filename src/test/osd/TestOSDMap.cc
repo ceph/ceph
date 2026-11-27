@@ -502,6 +502,50 @@ TEST_F(OSDMapTest, Features) {
   // FIXME: test tiering feature bits
 }
 
+TEST_F(OSDMapTest, SparseReadsFlag) {
+  set_up_map();
+  // build_simple sets the flag on a cluster of this release
+  ASSERT_TRUE(osdmap.sparse_reads());
+
+  // the OSD mask always covers the bit (check bit 55 only, since the mask
+  // shares its incarnation bits with other features); the feature itself is
+  // required only while the flag is set, so an OSD without it can boot before
+  // the commit
+  uint64_t pmask = 0;
+  uint64_t features = osdmap.get_features(CEPH_ENTITY_TYPE_OSD, &pmask);
+  ASSERT_TRUE(pmask & CEPH_FEATURE_SPARSE_READS);
+  ASSERT_TRUE(HAVE_FEATURE(features, SPARSE_READS));
+
+  // clear the flag through an incremental
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.new_flags = osdmap.get_flags() & ~CEPH_OSDMAP_SPARSE_READS;
+    osdmap.apply_incremental(inc);
+  }
+  ASSERT_FALSE(osdmap.sparse_reads());
+  features = osdmap.get_features(CEPH_ENTITY_TYPE_OSD, &pmask);
+  ASSERT_TRUE(pmask & CEPH_FEATURE_SPARSE_READS);
+  ASSERT_FALSE(HAVE_FEATURE(features, SPARSE_READS));
+
+  // set it again through an incremental, and round-trip through encode/decode
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.new_flags = osdmap.get_flags() | CEPH_OSDMAP_SPARSE_READS;
+    osdmap.apply_incremental(inc);
+  }
+  ASSERT_TRUE(osdmap.sparse_reads());
+  {
+    bufferlist bl;
+    osdmap.encode(bl, osdmap.get_encoding_features() | CEPH_FEATURE_RESERVED);
+    OSDMap decoded;
+    auto p = bl.cbegin();
+    decoded.decode(p);
+    ASSERT_TRUE(decoded.sparse_reads());
+  }
+  features = osdmap.get_features(CEPH_ENTITY_TYPE_OSD, &pmask);
+  ASSERT_TRUE(HAVE_FEATURE(features, SPARSE_READS));
+}
+
 TEST_F(OSDMapTest, MapPG) {
   set_up_map();
 

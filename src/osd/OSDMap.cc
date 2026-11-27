@@ -2082,6 +2082,11 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
       features |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
     }
     mask |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+    // an OSD that cannot do sparse reads must not take part
+    if (sparse_reads()) {
+      features |= CEPH_FEATUREMASK_SPARSE_READS;
+    }
+    mask |= CEPH_FEATUREMASK_SPARSE_READS;
   }
 
   if (require_min_compat_client >= ceph_release_t::nautilus) {
@@ -4804,6 +4809,8 @@ string OSDMap::get_flag_string(unsigned f)
     s += ",noautoscale";
   if (f & CEPH_OSDMAP_STRETCH_ZONES)
     s += ",stretch_zones";
+  if (f & CEPH_OSDMAP_SPARSE_READS)
+    s += ",sparse_reads";
   if (s.length())
     s.erase(0, 1);
   return s;
@@ -5289,6 +5296,7 @@ int OSDMap::build_simple_optioned(CephContext *cct, epoch_t e, uuid_d &fsid,
   set_fsid(fsid);
   // a cluster of this release, unless the monitor creates it for an upgrade
   set_flag(CEPH_OSDMAP_STRETCH_ZONES);
+  set_flag(CEPH_OSDMAP_SPARSE_READS);
   created = modified = ceph_clock_now();
 
   if (nosd >=  0) {
