@@ -1093,6 +1093,47 @@ options:
   - ms_service_mode
   flags:
   - startup
+- name: ms_pfs
+  type: str
+  level: advanced
+  desc: Forward secrecy for secure msgr2 connections (off, prefer, require)
+  long_desc: With prefer or require, secure (secure, secure-aes256)
+    connections add an ephemeral key exchange (one of ms_pfs_groups) to
+    the stream key, so that a later compromise of the CephX keys does not
+    reveal recorded traffic.  prefer uses it when the peer supports it and
+    has a group in common; require also refuses secure connections
+    without it.  crc connections are not affected.
+  default: 'off'
+  enum_values:
+  - 'off'
+  - prefer
+  - require
+  see_also:
+  - ms_pfs_groups
+  - ms_cluster_mode
+  - ms_service_mode
+  - ms_client_mode
+  flags:
+  - startup
+- name: ms_pfs_groups
+  type: str
+  level: advanced
+  desc: Key exchange groups for ms_pfs, in order of preference
+  long_desc: A list of key exchange groups (xwing, secp256r1mlkem768,
+    mlkem1024, secp384r1mlkem1024, x25519).  A client offers a key share
+    of each group, a server picks the first group of its own list that
+    the client offered.  xwing is the X25519 + ML-KEM-768 hybrid,
+    secp256r1mlkem768 the P-256 + ML-KEM-768 hybrid made of FIPS-approved
+    algorithms, mlkem1024 ML-KEM-1024 alone as CNSA 2.0 names it, and
+    secp384r1mlkem1024 the P-384 + ML-KEM-1024 hybrid.  All of them also
+    protect recorded traffic against a future quantum computer and need
+    OpenSSL 3.5 or later.  x25519 is classical only.  Groups that are not
+    available are skipped.  Ignored when ms_pfs is off.
+  default: xwing x25519
+  see_also:
+  - ms_pfs
+  flags:
+  - startup
 - name: ms_osd_compress_mode
   type: str
   level: advanced
