@@ -179,6 +179,7 @@ public:
   void snapflush_nudge(CInode *in);
   void mark_need_snapflush_inode(CInode *in);
   bool is_revoking_any_caps_from(client_t client);
+  bool is_revoking_any_leases_from(Session *session);
 
   // local
   void local_wrlock_grab(LocalLockC *lock, MutationRef& mut);
