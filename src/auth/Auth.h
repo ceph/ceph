@@ -138,8 +138,10 @@ struct AuthConnectionMeta {
   bool is_mode_crc() const {
     return con_mode == CEPH_CON_MODE_CRC;
   }
+  /// true for every mode that encrypts the stream, whatever the cipher
   bool is_mode_secure() const {
-    return con_mode == CEPH_CON_MODE_SECURE;
+    return con_mode == CEPH_CON_MODE_SECURE ||
+           con_mode == CEPH_CON_MODE_SECURE_AES256;
   }
 
   CryptoKey session_key;           ///< per-ticket key
@@ -149,6 +151,9 @@ struct AuthConnectionMeta {
     case CEPH_CON_MODE_CRC:
       return 0;
     case CEPH_CON_MODE_SECURE:
+    case CEPH_CON_MODE_SECURE_AES256:
+      // key || rx nonce || tx nonce: 16 + 12 + 12 for AES-128-GCM and
+      // 32 + 12 + 12 for AES-256-GCM, both fit in 64 bytes
       return 16 * 4;
     }
     return 0;
