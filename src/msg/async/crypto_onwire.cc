@@ -8,7 +8,11 @@
 #include "include/buffer.h"
 #include "include/types.h"
 
+#include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 
 #include <array>
 #include <numeric> // for std::accumulate()
@@ -17,7 +21,10 @@
 
 namespace ceph::crypto::onwire {
 
-static constexpr const std::size_t AESGCM_KEY_LEN{16};
+using ::TOPNSPC::crypto::zeroize_for_security;
+
+static constexpr const std::size_t AES128GCM_KEY_LEN{16};
+static constexpr const std::size_t AES256GCM_KEY_LEN{32};
 static constexpr const std::size_t AESGCM_IV_LEN{12};
 static constexpr const std::size_t AESGCM_TAG_LEN{16};
 static constexpr const std::size_t AESGCM_BLOCK_LEN{16};
@@ -32,14 +39,29 @@ struct nonce_t {
 } __attribute__((packed));
 static_assert(sizeof(nonce_t) == AESGCM_IV_LEN);
 
-using key_t = std::array<std::uint8_t, AESGCM_KEY_LEN>;
+// Cipher parameters of a secure connection mode.  AES-128-GCM and
+// AES-256-GCM differ only in the key length: nonce, tag and block size
+// and therefore the whole frame format are the same.
+struct aesgcm_cipher_t {
+  const EVP_CIPHER* (*evp)();
+  std::size_t key_len;
+  std::string_view name;
+};
+
+static const aesgcm_cipher_t aes128gcm{
+  EVP_aes_128_gcm, AES128GCM_KEY_LEN, "AES-128-GCM"};
+static const aesgcm_cipher_t aes256gcm{
+  EVP_aes_256_gcm, AES256GCM_KEY_LEN, "AES-256-GCM"};
+
+using key_t = std::array<std::uint8_t, AES256GCM_KEY_LEN>;
 
 // http://www.mindspring.com/~dmcgrew/gcm-nist-6.pdf
 // https://www.openssl.org/docs/man1.0.2/crypto/EVP_aes_128_gcm.html#GCM-mode
 // https://wiki.openssl.org/index.php/EVP_Authenticated_Encryption_and_Decryption
 // https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf
-class AES128GCM_OnWireTxHandler : public ceph::crypto::onwire::TxHandler {
+class AESGCM_OnWireTxHandler : public ceph::crypto::onwire::TxHandler {
   CephContext* const cct;
+  const aesgcm_cipher_t& cipher;
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
   ceph::bufferlist buffer;
   nonce_t nonce, initial_nonce;
@@ -48,18 +70,22 @@ class AES128GCM_OnWireTxHandler : public ceph::crypto::onwire::TxHandler {
   static_assert(sizeof(nonce) == AESGCM_IV_LEN);
 
 public:
-  AES128GCM_OnWireTxHandler(CephContext* const cct,
-			    const key_t& key,
-			    const nonce_t& nonce,
-			    bool new_nonce_format)
+  AESGCM_OnWireTxHandler(CephContext* const cct,
+			 const aesgcm_cipher_t& cipher,
+			 const key_t& key,
+			 const nonce_t& nonce,
+			 bool new_nonce_format)
     : cct(cct),
+      cipher(cipher),
       ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
       nonce(nonce), initial_nonce(nonce), used_initial_nonce(false),
       new_nonce_format(new_nonce_format) {
     ceph_assert_always(ectx);
-    ceph_assert_always(key.size() * CHAR_BIT == 128);
+    ceph_assert_always(cipher.key_len <= key.size());
+    ceph_assert_always(static_cast<int>(cipher.key_len) ==
+		       EVP_CIPHER_key_length(cipher.evp()));
 
-    if (1 != EVP_EncryptInit_ex(ectx.get(), EVP_aes_128_gcm(),
+    if (1 != EVP_EncryptInit_ex(ectx.get(), cipher.evp(),
 			        nullptr, nullptr, nullptr)) {
       throw std::runtime_error("EVP_EncryptInit_ex failed");
     }
@@ -70,7 +96,7 @@ public:
     }
   }
 
-  ~AES128GCM_OnWireTxHandler() override {
+  ~AESGCM_OnWireTxHandler() override {
     ::TOPNSPC::crypto::zeroize_for_security(&nonce, sizeof(nonce));
     ::TOPNSPC::crypto::zeroize_for_security(&initial_nonce, sizeof(initial_nonce));
   }
@@ -81,11 +107,11 @@ public:
   ceph::bufferlist authenticated_encrypt_final() override;
 
   std::string_view cipher_name() const override {
-    return "AES-128-GCM";
+    return cipher.name;
   };
 };
 
-void AES128GCM_OnWireTxHandler::reset_tx_handler(const uint32_t* first,
+void AESGCM_OnWireTxHandler::reset_tx_handler(const uint32_t* first,
                                                  const uint32_t* last)
 {
   if (nonce == initial_nonce) {
@@ -112,7 +138,7 @@ void AES128GCM_OnWireTxHandler::reset_tx_handler(const uint32_t* first,
   }
 }
 
-void AES128GCM_OnWireTxHandler::authenticated_encrypt_update(
+void AESGCM_OnWireTxHandler::authenticated_encrypt_update(
   const ceph::bufferlist& plaintext)
 {
   ceph_assert(buffer.get_append_buffer_unused_tail_length() >=
@@ -140,7 +166,7 @@ void AES128GCM_OnWireTxHandler::authenticated_encrypt_update(
 		 << dendl;
 }
 
-ceph::bufferlist AES128GCM_OnWireTxHandler::authenticated_encrypt_final()
+ceph::bufferlist AESGCM_OnWireTxHandler::authenticated_encrypt_final()
 {
   int final_len = 0;
   ceph_assert(buffer.get_append_buffer_unused_tail_length() ==
@@ -168,23 +194,28 @@ ceph::bufferlist AES128GCM_OnWireTxHandler::authenticated_encrypt_final()
 }
 
 // RX PART
-class AES128GCM_OnWireRxHandler : public ceph::crypto::onwire::RxHandler {
+class AESGCM_OnWireRxHandler : public ceph::crypto::onwire::RxHandler {
+  const aesgcm_cipher_t& cipher;
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
   nonce_t nonce;
   bool new_nonce_format;  // 64-bit counter?
   static_assert(sizeof(nonce) == AESGCM_IV_LEN);
 
 public:
-  AES128GCM_OnWireRxHandler(CephContext* const cct,
-			    const key_t& key,
-			    const nonce_t& nonce,
-			    bool new_nonce_format)
-    : ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
+  AESGCM_OnWireRxHandler(CephContext* const cct,
+			 const aesgcm_cipher_t& cipher,
+			 const key_t& key,
+			 const nonce_t& nonce,
+			 bool new_nonce_format)
+    : cipher(cipher),
+      ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
       nonce(nonce), new_nonce_format(new_nonce_format) {
     ceph_assert_always(ectx);
-    ceph_assert_always(key.size() * CHAR_BIT == 128);
+    ceph_assert_always(cipher.key_len <= key.size());
+    ceph_assert_always(static_cast<int>(cipher.key_len) ==
+		       EVP_CIPHER_key_length(cipher.evp()));
 
-    if (1 != EVP_DecryptInit_ex(ectx.get(), EVP_aes_128_gcm(),
+    if (1 != EVP_DecryptInit_ex(ectx.get(), cipher.evp(),
 			        nullptr, nullptr, nullptr)) {
       throw std::runtime_error("EVP_DecryptInit_ex failed");
     }
@@ -195,7 +226,7 @@ public:
     }
   }
 
-  ~AES128GCM_OnWireRxHandler() override {
+  ~AESGCM_OnWireRxHandler() override {
     ::TOPNSPC::crypto::zeroize_for_security(&nonce, sizeof(nonce));
   }
 
@@ -207,11 +238,11 @@ public:
   void authenticated_decrypt_update_final(ceph::bufferlist& bl) override;
 
   std::string_view cipher_name() const override {
-    return "AES-128-GCM";
+    return cipher.name;
   };
 };
 
-void AES128GCM_OnWireRxHandler::reset_rx_handler()
+void AESGCM_OnWireRxHandler::reset_rx_handler()
 {
   if(1 != EVP_DecryptInit_ex(ectx.get(), nullptr, nullptr, nullptr,
 	reinterpret_cast<const unsigned char*>(&nonce))) {
@@ -227,7 +258,7 @@ void AES128GCM_OnWireRxHandler::reset_rx_handler()
   }
 }
 
-void AES128GCM_OnWireRxHandler::authenticated_decrypt_update(
+void AESGCM_OnWireRxHandler::authenticated_decrypt_update(
   ceph::bufferlist& bl)
 {
   // discard cached crcs as we will be writing through c_str()
@@ -244,7 +275,7 @@ void AES128GCM_OnWireRxHandler::authenticated_decrypt_update(
   }
 }
 
-void AES128GCM_OnWireRxHandler::authenticated_decrypt_update_final(
+void AESGCM_OnWireRxHandler::authenticated_decrypt_update_final(
   ceph::bufferlist& bl)
 {
   unsigned orig_len = bl.length();
@@ -277,44 +308,116 @@ void AES128GCM_OnWireRxHandler::authenticated_decrypt_update_final(
   }
 }
 
+// HKDF (RFC 5869) with OpenSSL's KDF; an empty salt is a string of zeros
+static void hkdf(const EVP_MD* md, std::string_view ikm,
+                 std::string_view salt, std::string_view info,
+                 unsigned char* out, std::size_t out_len)
+{
+  std::unique_ptr<EVP_KDF, decltype(&::EVP_KDF_free)> kdf(
+    EVP_KDF_fetch(nullptr, "HKDF", nullptr), EVP_KDF_free);
+  std::unique_ptr<EVP_KDF_CTX, decltype(&::EVP_KDF_CTX_free)> ctx(
+    kdf ? EVP_KDF_CTX_new(kdf.get()) : nullptr, EVP_KDF_CTX_free);
+  // OpenSSL refuses a NULL pointer, which an empty string_view may have
+  const auto octets = [](const char* name, std::string_view v) {
+    return OSSL_PARAM_construct_octet_string(
+      name, const_cast<char*>(v.empty() ? "" : v.data()), v.size());
+  };
+  const OSSL_PARAM params[] = {
+    OSSL_PARAM_construct_utf8_string(
+      OSSL_KDF_PARAM_DIGEST, const_cast<char*>(EVP_MD_get0_name(md)), 0),
+    octets(OSSL_KDF_PARAM_KEY, ikm),
+    octets(OSSL_KDF_PARAM_SALT, salt),
+    octets(OSSL_KDF_PARAM_INFO, info),
+    OSSL_PARAM_construct_end()
+  };
+  if (!ctx || EVP_KDF_derive(ctx.get(), out, out_len, params) != 1) {
+    ERR_clear_error();
+    throw std::runtime_error("HKDF failed");
+  }
+}
+
+void derive_next_key(unsigned char* key, std::size_t key_len,
+                     bool server_to_client, std::uint64_t period,
+                     std::string_view salt)
+{
+  static constexpr std::string_view label{"ceph msgr2 key update"};
+  unsigned char next[AES256GCM_KEY_LEN];
+  if (key_len > sizeof(next) || salt.size() != KEY_UPDATE_SALT_LEN) {
+    throw std::invalid_argument("bad key update parameters");
+  }
+
+  std::string info(label);
+  info.push_back(server_to_client ? 1 : 0);
+  const ceph_le64 t{period};
+  info.append(reinterpret_cast<const char*>(&t), sizeof(t));
+
+  hkdf(key_len > AES128GCM_KEY_LEN ? EVP_sha384() : EVP_sha256(),
+       {reinterpret_cast<const char*>(key), key_len}, salt, info,
+       next, key_len);
+  ::memcpy(key, next, key_len);
+  zeroize_for_security(next, sizeof(next));
+}
+
+void derive_first_key(unsigned char* key, std::size_t key_len,
+                      bool server_to_client)
+{
+  static constexpr unsigned char zero_salt[KEY_UPDATE_SALT_LEN] = {};
+  derive_next_key(key, key_len, server_to_client, 0,
+                  {reinterpret_cast<const char*>(zero_salt),
+                   sizeof(zero_salt)});
+}
+
 ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
   CephContext* cct,
   const AuthConnectionMeta& auth_meta,
   bool new_nonce_format,
   bool crossed)
 {
-  if (auth_meta.is_mode_secure()) {
-    ceph_assert_always(auth_meta.connection_secret.length() >= \
-      sizeof(key_t) + 2 * sizeof(nonce_t));
-    const char* secbuf = auth_meta.connection_secret.c_str();
-
-    key_t key;
-    {
-      ::memcpy(key.data(), secbuf, sizeof(key));
-      secbuf += sizeof(key);
-    }
-
-    nonce_t rx_nonce;
-    {
-      ::memcpy(&rx_nonce, secbuf, sizeof(rx_nonce));
-      secbuf += sizeof(rx_nonce);
-    }
-
-    nonce_t tx_nonce;
-    {
-      ::memcpy(&tx_nonce, secbuf, sizeof(tx_nonce));
-      secbuf += sizeof(tx_nonce);
-    }
-
-    return {
-      std::make_unique<AES128GCM_OnWireRxHandler>(
-	cct, key, crossed ? tx_nonce : rx_nonce, new_nonce_format),
-      std::make_unique<AES128GCM_OnWireTxHandler>(
-	cct, key, crossed ? rx_nonce : tx_nonce, new_nonce_format)
-    };
-  } else {
+  if (!auth_meta.is_mode_secure()) {
     return { nullptr, nullptr };
   }
+
+  const aesgcm_cipher_t& cipher =
+    auth_meta.con_mode == CEPH_CON_MODE_SECURE_AES256 ? aes256gcm : aes128gcm;
+
+  // The connection secret is laid out as key || rx nonce || tx nonce;
+  // the key length depends on the cipher.
+  ceph_assert_always(auth_meta.connection_secret.length() >=
+		     cipher.key_len + 2 * sizeof(nonce_t));
+  const char* secbuf = auth_meta.connection_secret.c_str();
+
+  key_t rx_key{};
+  ::memcpy(rx_key.data(), secbuf, cipher.key_len);
+  key_t tx_key = rx_key;
+  secbuf += cipher.key_len;
+
+  nonce_t rx_nonce;
+  ::memcpy(&rx_nonce, secbuf, sizeof(rx_nonce));
+  secbuf += sizeof(rx_nonce);
+
+  nonce_t tx_nonce;
+  ::memcpy(&tx_nonce, secbuf, sizeof(tx_nonce));
+  secbuf += sizeof(tx_nonce);
+
+  // crossed is set on the server: it receives from the client and
+  // sends to it
+  const bool rx_server_to_client = !crossed;
+  const bool tx_server_to_client = crossed;
+  if (auth_meta.con_mode == CEPH_CON_MODE_SECURE_AES256) {
+    // one key per direction from the start, see derive_first_key()
+    derive_first_key(rx_key.data(), cipher.key_len, rx_server_to_client);
+    derive_first_key(tx_key.data(), cipher.key_len, tx_server_to_client);
+  }
+
+  rxtx_t ret{
+    std::make_unique<AESGCM_OnWireRxHandler>(
+      cct, cipher, rx_key, crossed ? tx_nonce : rx_nonce, new_nonce_format),
+    std::make_unique<AESGCM_OnWireTxHandler>(
+      cct, cipher, tx_key, crossed ? rx_nonce : tx_nonce, new_nonce_format)
+  };
+  ::TOPNSPC::crypto::zeroize_for_security(rx_key.data(), rx_key.size());
+  ::TOPNSPC::crypto::zeroize_for_security(tx_key.data(), tx_key.size());
+  return ret;
 }
 
 } // namespace ceph::crypto::onwire
