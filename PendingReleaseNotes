@@ -167,6 +167,19 @@
   longer start, because no remaining backend can open one; reconfigure the
   namespace to fsdax with ``ndctl`` or re-provision them before upgrading.
 
+* RADOS: A new ``BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET`` health warning
+  reports OSDs whose BlueStore caches cannot fit in ``osd_memory_target``:
+  ``osd_memory_cache_min`` plus ``osd_memory_base`` exceeds
+  ``osd_memory_target`` when the caches are autotuned, or, when they are
+  not, the fixed ``bluestore_cache_size``, ``bluestore_cache_size_hdd``, or
+  ``bluestore_cache_size_ssd``, plus RocksDB's separate onode block cache
+  (``rocksdb_cache_size``), plus ``osd_memory_base`` exceeds it. The caches
+  are not autotuned when ``bluestore_cache_autotune`` is disabled or when
+  ``rocksdb_cache_type`` is not ``binned_lru``. Such OSDs use more memory
+  than their target. Clusters that carry these settings over from a larger
+  ``osd_memory_target`` raise the warning after upgrading, as do SSD-backed
+  OSDs with cache autotuning disabled and otherwise default settings.
+
 * RBD: The PMEM backend of the persistent write log cache has been removed,
   together with the ``rwl`` value of the ``rbd_persistent_cache_mode`` option
   and the ``WITH_RBD_RWL`` build option. It targeted the same discontinued

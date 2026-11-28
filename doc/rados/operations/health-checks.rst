@@ -1258,6 +1258,79 @@ To disable this alert entirely, run the following command:
 
    ceph config set global bluestore_warn_on_legacy_min_alloc_size false
 
+BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET
+_____________________________________
+
+One or more OSDs have BlueStore cache settings that do not fit in
+:confval:`osd_memory_target`. BlueStore estimates that an OSD needs
+:confval:`osd_memory_base` of memory in addition to its caches. This warning
+is raised when that estimate plus the caches exceeds the OSD's
+``osd_memory_target``:
+
+- When :confval:`bluestore_cache_autotune` is enabled, which is the default,
+  BlueStore shrinks the caches when TCMalloc is in use, to keep the OSD near
+  ``osd_memory_target``, but never below :confval:`osd_memory_cache_min`.
+  The warning is raised when ``osd_memory_cache_min`` plus
+  ``osd_memory_base`` exceeds ``osd_memory_target``.
+- When ``bluestore_cache_autotune`` is disabled, nothing shrinks the caches,
+  and they fill up to a fixed size: :confval:`bluestore_cache_size` if it is
+  set, otherwise :confval:`bluestore_cache_size_hdd` or
+  :confval:`bluestore_cache_size_ssd`, depending on the OSD's primary
+  device. With the default :confval:`bluestore_rocksdb_cfs`, RocksDB also
+  keeps a separate block cache for onodes, sized by ``rocksdb_cache_size``
+  (512 MiB by default). The warning is raised when that size, plus the onode
+  block cache, plus ``osd_memory_base`` exceeds ``osd_memory_target``. With
+  the defaults, an SSD-backed OSD with cache autotuning disabled raises it.
+- When ``rocksdb_cache_type`` is not ``binned_lru``, the caches are not
+  autotuned even with ``bluestore_cache_autotune`` enabled, and the warning
+  is raised as when autotuning is disabled.
+
+Such an OSD uses more memory than its ``osd_memory_target``. Cephadm budgets
+a host's memory by each OSD's ``osd_memory_target`` (see :ref:`osd_autotune`),
+and container deployments often derive ``osd_memory_target`` from the memory
+limit, so the OSD can run its host short of memory or be killed for
+exceeding its limit. This typically happens when ``osd_memory_target`` is
+lowered, by hand or by cephadm, but the cache settings are not. For example,
+an OSD with an ``osd_memory_target`` of 4 GiB, ``bluestore_cache_autotune``
+disabled, and ``bluestore_cache_size_ssd`` set to 8 GiB was observed using
+more than 11 GiB of memory.
+
+The warning's detail names the values that each OSD uses and suggests fixes.
+To see the values that an OSD uses and where each one comes from, run a
+command of the following form:
+
+.. prompt:: bash #
+
+   ceph config show osd.123 | grep -E 'osd_memory|bluestore_cache|rocksdb_cache'
+
+To resolve the warning, do one of the following: remove the settings that
+override the defaults, lower ``osd_memory_cache_min`` or the cache size, or
+raise ``osd_memory_target``. Enabling cache autotuning helps only if
+``osd_memory_cache_min`` plus ``osd_memory_base`` fits in
+``osd_memory_target``. For example, to return OSDs to autotuned caches with
+the default minimum, run the following commands, using the ``WHO`` value
+that ``ceph config dump`` shows for each option, such as ``osd``,
+``osd/class:ssd``, or ``osd.123``:
+
+.. prompt:: bash #
+
+   ceph config rm osd bluestore_cache_autotune
+   ceph config rm osd bluestore_cache_size_ssd
+   ceph config rm osd osd_memory_cache_min
+
+Changes to ``osd_memory_target``, ``osd_memory_base``, and
+``osd_memory_cache_min`` take effect at once, and the warning clears without
+a restart. Changes to ``bluestore_cache_autotune``, ``rocksdb_cache_type``,
+``rocksdb_cache_size``, and the cache size options take effect when the OSD
+restarts.
+
+If the configuration is deliberate, for example on a host with memory to
+spare, mute the warning instead:
+
+.. prompt:: bash #
+
+   ceph health mute BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET
+
 BLUESTORE_DISK_SIZE_MISMATCH
 ____________________________
 

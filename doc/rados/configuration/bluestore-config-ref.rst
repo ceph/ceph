@@ -207,6 +207,13 @@ with a hierarchy of priorities.  But if priority information is not available,
 the values specified in the ``bluestore_cache_meta_ratio`` and
 ``bluestore_cache_kv_ratio`` options are used as fallback cache ratios.
 
+When the caches are not autotuned, for example because
+``bluestore_cache_autotune`` is disabled or ``rocksdb_cache_type`` is not
+``binned_lru``, the cache sizes are fixed. The OSD sets them from the options
+in `Manual Cache Sizing`_ when it starts and does not size them from
+``osd_memory_target``, so changing ``osd_memory_target``, whether by hand or
+through cephadm's :confval:`osd_memory_target_autotune`, does not resize them.
+
 .. confval:: bluestore_cache_autotune
 .. confval:: osd_memory_target
 .. confval:: bluestore_cache_autotune_interval
@@ -229,7 +236,18 @@ different configuration option to determine the default memory budget:
 BlueStore and the other subsystems within the OSD make every effort to work within
 this memory budget. Note that in addition to the configured cache size, there
 is also memory consumed by the OSD itself. There is additional utilization due
-to memory fragmentation and other allocator overhead. 
+to memory fragmentation and other allocator overhead.
+
+With the default column family sharding, RocksDB keeps a separate block cache
+for onodes. When the caches are autotuned, the autotuner sizes it within this
+budget. When they are not, it is sized by ``rocksdb_cache_size`` and is not part
+of this budget. The cache size, plus that onode block cache when the caches are
+not autotuned, plus :confval:`osd_memory_base` should fit within
+:confval:`osd_memory_target`, because cephadm budgets a host's memory by each
+OSD's ``osd_memory_target``, and container deployments often derive
+``osd_memory_target`` from the memory limit. An OSD whose caches do not fit
+raises the ``BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET`` health warning. See
+:ref:`health-checks`.
 
 The configured cache-memory budget can be used to store the following types of
 things:
