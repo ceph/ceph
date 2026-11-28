@@ -1,0 +1,9 @@
+overrides:
+  ceph:
+    conf:
+      global:
+        ms service mode: secure-aes256 secure crc
+        ms mon service mode: secure-aes256 secure crc
+        ms pfs: prefer
+      client:
+        rbd default map options: ms_mode=prefer-secure-aes256,ms_pfs=require
