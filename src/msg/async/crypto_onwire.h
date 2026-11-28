@@ -121,6 +121,38 @@ public:
   virtual std::string_view cipher_name() const = 0;
 };
 
+// One step of the key schedule of a direction, K(t+1) = KDF(s, Label,
+// Context, L, K(t)) as in the key update scheme of BSI TR-02102-1
+// (section 3.3), with HKDF as the KDF:
+//
+//   K(t+1) = HKDF-H(salt = s, ikm = K(t),
+//                   info = "ceph msgr2 key update" || d || t, L)
+//
+// where s is a salt of KEY_UPDATE_SALT_LEN bytes, d the direction (0 from
+// client to server, 1 from server to client) so that the two directions
+// get distinct keys, t the new period as a little-endian u64, L the key
+// length, and H SHA-384 for AES-256-GCM and SHA-256 for AES-128-GCM.  key
+// holds K(t) on entry and K(t+1) on return; nothing else is left behind.
+static constexpr std::size_t KEY_UPDATE_SALT_LEN = 32;
+void derive_next_key(unsigned char* key, std::size_t key_len,
+                     bool server_to_client, std::uint64_t period,
+                     std::string_view salt);
+
+// The first key of each direction in secure-aes256 mode (period 0):
+//
+//   K(0) = HKDF-H(salt = 0^32, ikm = K, info = "ceph msgr2 key update"
+//                 || d || 0, L)
+//
+// i.e. derive_next_key() with t = 0 and an all-zero salt, where K is the
+// key in the connection secret.  The two directions then never share a
+// key, and the nonce of each key is unique by construction (a 64-bit
+// counter that the sender refuses to wrap), not just with high
+// probability: the fixed fields of the two nonces are random and could be
+// equal.  secure mode keeps one key for both directions for
+// compatibility.
+void derive_first_key(unsigned char* key, std::size_t key_len,
+                      bool server_to_client);
+
 struct rxtx_t {
   //rxtx_t(rxtx_t&& r) : rx(std::move(rx)), tx(std::move(tx)) {}
   // Each peer can use different handlers.
