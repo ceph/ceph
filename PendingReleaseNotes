@@ -82,6 +82,15 @@
   profile of its own, such as ``mypool-k2-m2``, as does each new pool created
   without a named profile.
 
+* RADOS: ``ceph pg stat`` now reports how many PGs are not scrubbed in time
+  and how many are not deep-scrubbed in time: the counts that the
+  ``PG_NOT_SCRUBBED`` and ``PG_NOT_DEEP_SCRUBBED`` health checks report. Its
+  text output ends with ``; N pgs not scrubbed in time`` and
+  ``; N pgs not deep-scrubbed in time`` when N is not zero, and its JSON
+  output always includes the new ``num_pgs_not_scrubbed`` and
+  ``num_pgs_not_deep_scrubbed`` keys. Scripts that parse the text output
+  might need to be updated.
+
 * RGW: The default value of ``rgw_crypt_sse_algorithm`` changed from
   ``aes-256-cbc`` to ``aes-256-gcm``, so newly written objects using
   Server-Side Encryption are encrypted with AES-256-GCM. Existing objects are
