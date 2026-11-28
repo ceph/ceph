@@ -16,6 +16,7 @@
 #include "msg/msg_types.h"
 #include "global/global_context.h"
 #include <iostream>
+#include <string_view>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/scope_exit.hpp>
 #include <boost/program_options.hpp>
@@ -85,10 +86,44 @@ static std::string map_option_ms_mode_cb(const char *value_char)
 {
   if (!strcmp(value_char, "legacy") || !strcmp(value_char, "crc") ||
       !strcmp(value_char, "secure") || !strcmp(value_char, "prefer-crc") ||
-      !strcmp(value_char, "prefer-secure")) {
+      !strcmp(value_char, "prefer-secure") ||
+      !strcmp(value_char, "secure-aes256") ||
+      !strcmp(value_char, "prefer-secure-aes256")) {
     return value_char;
   }
   return "";
+}
+
+static std::string map_option_ms_pfs_cb(const char *value_char)
+{
+  if (!strcmp(value_char, "off") || !strcmp(value_char, "prefer") ||
+      !strcmp(value_char, "require")) {
+    return value_char;
+  }
+  return "";
+}
+
+// a ':'-separated list of key exchange groups
+static std::string map_option_ms_pfs_groups_cb(const char *value_char)
+{
+  std::string_view groups(value_char);
+  if (groups.empty()) {
+    return "";
+  }
+  for (size_t pos = 0; pos <= groups.size(); ) {
+    size_t end = groups.find(':', pos);
+    if (end == std::string_view::npos) {
+      end = groups.size();
+    }
+    auto group = groups.substr(pos, end - pos);
+    if (group != "x25519" && group != "xwing" &&
+        group != "secp256r1mlkem768" && group != "mlkem1024" &&
+        group != "secp384r1mlkem1024") {
+      return "";
+    }
+    pos = end + 1;
+  }
+  return value_char;
 }
 
 static void put_map_option(const std::string &key, const std::string &val,
@@ -207,6 +242,14 @@ static int parse_map_options(const std::string &options_string,
     } else if (!strcmp(this_char, "ms_mode")) {
       if (put_map_option_value("ms_mode", value_char, map_option_ms_mode_cb,
                                map_options))
+        return -EINVAL;
+    } else if (!strcmp(this_char, "ms_pfs")) {
+      if (put_map_option_value("ms_pfs", value_char, map_option_ms_pfs_cb,
+                               map_options))
+        return -EINVAL;
+    } else if (!strcmp(this_char, "ms_pfs_groups")) {
+      if (put_map_option_value("ms_pfs_groups", value_char,
+                               map_option_ms_pfs_groups_cb, map_options))
         return -EINVAL;
     } else if (!strcmp(this_char, "rxbounce")) {
       put_map_option("rxbounce", this_char, map_options);
