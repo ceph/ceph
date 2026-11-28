@@ -42,6 +42,7 @@ support older versions of Ceph.
     install
     adoption
     host-management
+    ports
     Service Management <services/index>
     certmgr
     upgrade
