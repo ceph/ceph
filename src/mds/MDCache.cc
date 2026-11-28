@@ -175,6 +175,14 @@ struct QuiesceInodeState {
 };
 using QuiesceInodeStateRef = std::shared_ptr<QuiesceInodeState>;
 
+// the option takes 30 to 86400 s; the max keeps duration_ms (32 bits, in
+// ms) from overflowing
+static double get_null_dentry_lease_duration()
+{
+  return std::min(g_conf().get_val<double>("mds_null_dentry_lease_duration"),
+                  86400.0);
+}
+
 MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   mds(m),
   open_file_table(m),
@@ -194,6 +202,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
   cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
   cache_reservation = g_conf().get_val<double>("mds_cache_reservation");
+  null_dentry_lease_duration = get_null_dentry_lease_duration();
   cache_health_threshold = g_conf().get_val<double>("mds_health_cache_threshold");
 
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
@@ -231,6 +240,8 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
   if (changed.count("mds_cache_reservation"))
     cache_reservation = g_conf().get_val<double>("mds_cache_reservation");
+  if (changed.count("mds_null_dentry_lease_duration"))
+    null_dentry_lease_duration = get_null_dentry_lease_duration();
 
   bool ephemeral_pin_config_changed = false;
   if (changed.count("mds_export_ephemeral_distributed")) {
