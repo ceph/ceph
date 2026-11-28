@@ -98,6 +98,17 @@ options:
   default: 7
   services:
   - mon
+- name: mon_nvmeofgw_delay_internal_failovers
+  type: secs
+  level: advanced
+  desc: Period in seconds in which no failovers are performed in GW's pool-group.
+        Used for self initiated failovers to prevent IO errors due to early blocklist
+        Examples of scenarios - GW delete, GW admin down.
+        Set to 0 to disable the delay (failover starts immediately).
+  default: 3
+  min: 0
+  services:
+  - mon
 - name: mon_nvmeofgw_skip_failovers_interval
   type: secs
   level: advanced
