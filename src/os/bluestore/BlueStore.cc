@@ -5518,6 +5518,10 @@ int BlueStore::expand_devices(ostream& out)
           << std::dec << "(" << byte_u_t(size) << ")"
           << std::endl;
 
+      // Offline expand needs it, otherwise file allocator does not get saves.
+      // Online expand might need it in very unlinkely scenario that there was no IO.
+      _mark_allocator_changed();
+
       if (need_to_close) {
         _close_db_and_around();
         //
