@@ -169,15 +169,19 @@ struct NvmeGwMonState {
    * initiators, up to the point that they might stuck.
    *
    * So was decided to set to GW new timeout varible "allow_failovers_ts" - no failovers
-   * are performed to GW's pool-group during 12 seconds from the time it is set.
+   * are performed to GW's pool-group until this time. The duration is configurable:
+   * "mon_nvmeofgw_skip_failovers_interval" for the fast-reboot/redeploy case and
+   * "mon_nvmeofgw_delay_internal_failovers" for self initiated failovers (GW delete,
+   * GW admin disable). The epoch value (default) means "not set". When the time
+   * expires, the monitor handles the abandoned ANA groups once and resets it to "not set".
    * this variable is not persistent - not serialized to peers, so need to prevent
    * it from being overriden by new epochs in monitor's function create_pending -
    * function restore_pending_map_info is called for this purpose
   */
   gw_admin_state_t gw_admin_state = gw_admin_state_t::GW_ADMIN_ENABLED;
   std::string location = "";
-  std::chrono::system_clock::time_point allow_failovers_ts =
-             std::chrono::system_clock::now();
+  // default (epoch) means "skip-failovers is not set"
+  std::chrono::system_clock::time_point allow_failovers_ts{};
   std::chrono::system_clock::time_point last_gw_down_ts =
              std::chrono::system_clock::now() - std::chrono::seconds(30);
   std::chrono::system_clock::time_point delay_failbacks_ts =
