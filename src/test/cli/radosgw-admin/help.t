@@ -171,6 +171,7 @@
     bilog autotrim                   auto trim bucket index log
     datalog list                     list data log
     datalog trim                     trim data log
+    datalog prune                    prune incomplete datalog entries
     datalog status                   read data log status
     datalog type                     change datalog type to --log_type=fifo
     datalog semaphore list           List recovery semaphores
