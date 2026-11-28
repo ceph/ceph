@@ -23,8 +23,10 @@
 #include <string>
 #include <string_view>
 
-#include "include/buffer_fwd.h"
+#include "include/buffer.h"
 #include "include/common_fwd.h"
+
+struct evp_pkey_st;  // EVP_PKEY, from <openssl/evp.h>
 
 struct AuthConnectionMeta;
 
@@ -119,6 +121,158 @@ public:
   virtual void authenticated_decrypt_update_final(ceph::bufferlist& bl) = 0;
 
   virtual std::string_view cipher_name() const = 0;
+};
+
+// Ephemeral key exchange for forward secrecy.
+//
+// The client sends one key share for each group it accepts in
+// AUTH_REQUEST, and the server answers with a key share of the group it
+// picks in AUTH_DONE.  A key share is a little-endian u16 group id
+// followed by the key material of that group:
+//
+//   GROUP_X25519              client: X25519 public key (32 bytes)
+//                             server: X25519 public key (32 bytes)
+//   GROUP_XWING               client: X-Wing public key (1216 bytes)
+//                             server: X-Wing ciphertext (1120 bytes)
+//   GROUP_SECP256R1MLKEM768   client: P-256 point || ML-KEM-768 key
+//                                     (1249 bytes)
+//                             server: P-256 point || ML-KEM-768
+//                                     ciphertext (1153 bytes)
+//   GROUP_MLKEM1024           client: ML-KEM-1024 key (1568 bytes)
+//                             server: ML-KEM-1024 ciphertext (1568 bytes)
+//   GROUP_SECP384R1MLKEM1024  client: P-384 point || ML-KEM-1024 key
+//                                     (1665 bytes)
+//                             server: P-384 point || ML-KEM-1024
+//                                     ciphertext (1665 bytes)
+//
+// X-Wing (draft-connolly-cfrg-xwing-kem) is the X25519 + ML-KEM-768
+// hybrid KEM.  SecP256r1MLKEM768 and SecP384r1MLKEM1024 are the hybrids
+// of draft-ietf-tls-ecdhe-mlkem (the TLS groups of the same names, built
+// only from FIPS-approved algorithms).  ML-KEM-1024 alone is the key
+// establishment algorithm of CNSA 2.0.  All but X25519 also hold against
+// a quantum computer.  The shared secret Z of the group (32 bytes; the
+// ECDH secret followed by the ML-KEM secret, 64 or 80 bytes, for the
+// SecP*MLKEM* hybrids) is mixed with the connection secret that the auth
+// method delivered:
+//
+//   prk    = HMAC-H(salt = connection secret, ikm = Z)
+//   secret = HKDF-Expand-H(prk, "ceph msgr2 key share" || A || B,
+//                          length of the connection secret)
+//
+// where H is SHA-384 in secure-aes256 mode and SHA-256 in secure mode,
+// and A is the client's and B the server's key material (without the
+// group id).  The ephemeral private keys and Z are wiped when the key
+// exchange is destroyed, so a later compromise of the auth keys does not
+// reveal the stream key.  The shares sit in the pre-auth frames that
+// AUTH_SIGNATURE covers, so a peer that replaces them fails the
+// signature check.
+class KeyExchange {
+public:
+  static constexpr std::uint16_t GROUP_NONE = 0;
+  static constexpr std::uint16_t GROUP_X25519 = 1;
+  static constexpr std::uint16_t GROUP_XWING = 2;
+  static constexpr std::uint16_t GROUP_SECP256R1MLKEM768 = 3;
+  static constexpr std::uint16_t GROUP_MLKEM1024 = 4;
+  static constexpr std::uint16_t GROUP_SECP384R1MLKEM1024 = 5;
+  static constexpr std::size_t X25519_KEY_LEN = 32;
+  static constexpr std::size_t XWING_SEED_LEN = 32;
+  static constexpr std::size_t XWING_ESEED_LEN = 64;
+  static constexpr std::size_t XWING_PUBLIC_KEY_LEN = 1216;
+  static constexpr std::size_t XWING_CIPHERTEXT_LEN = 1120;
+  static constexpr std::size_t P256MLKEM_PUBLIC_KEY_LEN = 1249;
+  static constexpr std::size_t P256MLKEM_CIPHERTEXT_LEN = 1153;
+  static constexpr std::size_t MLKEM1024_PUBLIC_KEY_LEN = 1568;
+  static constexpr std::size_t MLKEM1024_CIPHERTEXT_LEN = 1568;
+  static constexpr std::size_t P384MLKEM_PUBLIC_KEY_LEN = 1665;
+  static constexpr std::size_t P384MLKEM_CIPHERTEXT_LEN = 1665;
+  static constexpr std::size_t SHARED_SECRET_LEN = 32;
+  static constexpr std::size_t MAX_SHARED_SECRET_LEN = 80;
+
+  static const char* group_name(std::uint16_t group);
+  // the group of a name as used in ms_pfs_groups ("x25519", "xwing",
+  // "secp256r1mlkem768", "mlkem1024", "secp384r1mlkem1024"), GROUP_NONE
+  // if unknown
+  static std::uint16_t group_from_name(std::string_view name);
+  // the group id at the start of a key share, GROUP_NONE if too short
+  static std::uint16_t get_key_share_group(const ceph::bufferlist& key_share);
+  // all groups but X25519 need ML-KEM from OpenSSL (>= 3.5)
+  static bool is_group_supported(std::uint16_t group);
+
+  // Client side: a fresh key pair of the given group.  The X-Wing key
+  // pair is derived from xwing_seed if given (for tests), from a random
+  // seed otherwise.  Throws if the group is not supported.
+  static std::unique_ptr<KeyExchange> start(
+    std::uint16_t group, const unsigned char* xwing_seed = nullptr);
+
+  // Server side: answers one of the client's key shares.  Returns
+  // nullptr if the key share is malformed or of an unsupported group.
+  // The X-Wing encapsulation uses xwing_eseed if given (for tests).
+  static std::unique_ptr<KeyExchange> answer(
+    const ceph::bufferlist& client_key_share,
+    const unsigned char* xwing_eseed = nullptr);
+
+  ~KeyExchange();
+  KeyExchange(const KeyExchange&) = delete;
+  KeyExchange& operator=(const KeyExchange&) = delete;
+
+  std::uint16_t get_group() const {
+    return group;
+  }
+
+  // our key share, to be sent to the peer
+  const ceph::bufferlist& get_key_share() const {
+    return key_share;
+  }
+
+  // Client side: computes the shared secret from the server's key
+  // share.  Returns false if it is malformed or of another group.
+  bool set_server_key_share(const ceph::bufferlist& server_key_share);
+
+  // Replaces *connection_secret with the secret derived from it and the
+  // shared secret (see above), with HKDF-SHA384 if sha384 is set (the
+  // secure-aes256 mode), HKDF-SHA256 otherwise.  Needs the shared
+  // secret: on the client after set_server_key_share(), on the server
+  // after answer().
+  void derive(std::string* connection_secret, bool sha384);
+
+  // for tests
+  const unsigned char* get_shared_secret() const {
+    return have_z ? z : nullptr;
+  }
+  std::size_t get_shared_secret_len() const {
+    return have_z ? z_len : 0;
+  }
+
+private:
+  struct evp_pkey_deleter {
+    void operator()(::evp_pkey_st* p) const;
+  };
+  using pkey_ptr = std::unique_ptr<::evp_pkey_st, evp_pkey_deleter>;
+
+  KeyExchange(std::uint16_t group, bool is_client);
+  void start_x25519();
+  void start_xwing(const unsigned char* seed);
+  bool answer_x25519(const unsigned char* client_pub, std::size_t len);
+  bool answer_xwing(const unsigned char* client_pub, std::size_t len,
+                    const unsigned char* eseed);
+  // the groups that OpenSSL implements as one KEM: SecP256r1MLKEM768,
+  // ML-KEM-1024 and SecP384r1MLKEM1024
+  void start_kem();
+  bool answer_kem(const unsigned char* client_pub, std::size_t len);
+  bool decaps_kem(const unsigned char* ct, std::size_t len);
+  void set_key_share(const unsigned char* key, std::size_t len);
+
+  const std::uint16_t group;
+  const bool is_client;
+  pkey_ptr x25519_key;  // our X25519 key
+  pkey_ptr mlkem_key;   // client: our ML-KEM-768 key (X-Wing), or our
+                        // key of the other ML-KEM groups
+  std::string client_key;  // key material of A and B, see above
+  std::string server_key;
+  ceph::bufferlist key_share;
+  unsigned char z[MAX_SHARED_SECRET_LEN];
+  std::size_t z_len = SHARED_SECRET_LEN;
+  bool have_z = false;
 };
 
 struct rxtx_t {
