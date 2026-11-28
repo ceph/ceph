@@ -943,6 +943,25 @@ Per mapping (block device) `rbd device map` options:
   mode (since 5.11).  If the daemon denies 'secure' mode in favor of 'crc'
   mode, agree to 'crc' mode.
 
+* ms_mode=secure-aes256 - Like 'secure', but encrypt with AES-256-GCM
+  instead of AES-128-GCM.  If the daemon denies 'secure-aes256' mode, fail
+  the connection.
+
+* ms_mode=prefer-secure-aes256 - Select 'secure-aes256' mode.  If the daemon
+  denies it, agree to 'secure' mode, and if that is denied too, to 'crc'
+  mode.
+
+* ms_pfs=off|prefer|require - Forward secrecy for 'secure' and
+  'secure-aes256' connections (an ephemeral key exchange per connection,
+  see ms_pfs_groups).  'prefer' uses it if the daemon supports it,
+  'require' fails secure connections without it.  Default is 'off'.
+
+* ms_pfs_groups=<group>[:<group>...] - The key exchange groups to offer
+  for ms_pfs: 'xwing' (the post-quantum X25519 + ML-KEM-768 hybrid),
+  'mlkem1024' (post-quantum ML-KEM-1024 alone), 'secp256r1mlkem768' (the
+  post-quantum P-256 + ML-KEM-768 hybrid) and 'x25519'.  The daemon picks one of them.  Has no effect if ms_pfs is
+  'off'.  Default is every group the kernel supports.
+
 * rxbounce - Use a bounce buffer when receiving data (since 5.17).  The default
   behavior is to read directly into the destination buffer.  A bounce buffer
   is needed if the destination buffer is not guaranteed to be stable (i.e. remain

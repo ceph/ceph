@@ -271,6 +271,7 @@ Authentication
     __le32 num_preferred_modes;
     list<__le32> mode  // CEPH_CON_MODE_*
     method specific payload
+    key shares  // only if both peers advertise KEY_SHARE, see below
 
 * TAG_AUTH_BAD_METHOD server -> client: reject client-selected auth method::
 
@@ -300,9 +301,82 @@ Authentication
     __le64 global_id
     __le32 connection mode // CEPH_CON_MODE_*
     method specific payload
+    key share  // only if both peers advertise KEY_SHARE, see below
 
   - The server is the one to decide authentication has completed and what
     the final connection mode will be.
+
+Key exchange (forward secrecy)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If both peers advertise ``CEPH_MSGR2_FEATURE_KEY_SHARE`` (bit 2) in their
+banners, TAG_AUTH_REQUEST ends with a list of key shares, one per group
+the client accepts::
+
+    __le32 num_key_shares   // 0: no key exchange
+    list<key share>
+
+and TAG_AUTH_DONE ends with a single key share field.  A key share is::
+
+    __le32 len   // 0 in TAG_AUTH_DONE: no key exchange
+    __le16 group
+    u8 key[len - 2]
+
+The groups are:
+
+=====  ==================  ===========================  ===========================
+group  name                client key                   server key
+=====  ==================  ===========================  ===========================
+1      X25519              public key (32 bytes)        public key (32 bytes)
+2      X-Wing              public key (1216 bytes)      ciphertext (1120 bytes)
+3      SecP256r1MLKEM768   P-256 point || ML-KEM-768    P-256 point || ML-KEM-768
+                           public key (1249 bytes)      ciphertext (1153 bytes)
+4      ML-KEM-1024         public key (1568 bytes)      ciphertext (1568 bytes)
+5      SecP384r1MLKEM1024  P-384 point || ML-KEM-1024   P-384 point || ML-KEM-1024
+                           public key (1665 bytes)      ciphertext (1665 bytes)
+=====  ==================  ===========================  ===========================
+
+X-Wing is the X25519 + ML-KEM-768 hybrid KEM of
+draft-connolly-cfrg-xwing-kem.  SecP256r1MLKEM768 is the hybrid of the
+same name in draft-ietf-tls-ecdhe-mlkem: P-256 ECDH (uncompressed points)
+and ML-KEM-768, whose shared secret is the 32-byte ECDH secret followed by
+the 32-byte ML-KEM secret.  SecP384r1MLKEM1024 is built the same way
+from P-384 and ML-KEM-1024 (48-byte ECDH secret).  Both only use
+FIPS-approved algorithms.  ML-KEM-1024 is the FIPS 203 KEM alone, as
+CNSA 2.0 names it.
+
+The groups are negotiated by their ids, not by feature bits.  The client
+sends a fresh key share of every group in its ``ms_pfs_groups`` if any
+of its preferred modes is a secure mode.  The server picks the first
+group of its own ``ms_pfs_groups`` that the client sent a share of, and
+ignores the other shares, including those of groups it does not know.
+It answers with its key share of that group if it picks a secure mode,
+otherwise (or if there is no common group) with an empty field: an
+X25519 public key of its own, or the encapsulation against the client's
+public key.  A new group therefore only needs a new group id, and the
+choice never costs an extra round trip.  A client fails the connection
+if the server answers with a group it did not offer.
+
+Each side then gets the shared secret ``Z`` of the group (32 bytes for
+X25519, X-Wing and ML-KEM-1024, 64 bytes for SecP256r1MLKEM768, 80 bytes
+for SecP384r1MLKEM1024) and replaces the connection secret ``S`` that the
+auth method produced with::
+
+    prk = HMAC-H(key = S, Z)
+    T(0) = empty
+    T(i) = HMAC-H(key = prk, T(i-1) || "ceph msgr2 key share" ||
+                  client_key || server_key || i)
+    S'   = first len(S) bytes of T(1) || T(2) || ...
+
+i.e. HKDF-H (RFC 5869) with ``S`` as the salt, where ``H`` is SHA-384 in
+the secure-aes256 mode and SHA-256 in the secure mode, and ``client_key``
+and ``server_key`` are the key material (without the group id) of the
+picked group only.  The stream key and
+nonces are then taken from ``S'`` exactly as from ``S``.  The private keys
+and ``Z`` are discarded once ``S'`` is computed.  All key shares and the
+banners are part of the pre-auth frames that TAG_AUTH_SIGNATURE covers,
+so a man in the middle cannot remove a group from the client's offer
+unnoticed.
 
 
 Example of authentication phase interaction when the client uses an
@@ -354,6 +428,12 @@ Post-auth frame format
 Depending on the negotiated connection mode from TAG_AUTH_DONE, the
 connection either stays in crc mode or switches to the corresponding
 secure mode (msgr2.0-secure or msgr2.1-secure).
+
+The frames below show the AES-128-GCM cipher of CEPH_CON_MODE_SECURE.
+CEPH_CON_MODE_SECURE_AES256 uses AES-256-GCM with the same nonce, tag
+and block sizes, so its frames look exactly the same.  The connection
+secret is ``key || rx nonce || tx nonce``: 16 + 12 + 12 bytes for
+AES-128-GCM and 32 + 12 + 12 bytes for AES-256-GCM.
 
 msgr2.0-secure mode
 ~~~~~~~~~~~~~~~~~~~
