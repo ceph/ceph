@@ -1012,7 +1012,7 @@ options:
 - name: ms_mon_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-mon connections in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for intra-mon connections in order of preference
   fmt_desc: the connection mode (or permitted modes) to use between Monitors.
   default: secure crc
   see_also:
@@ -1026,7 +1026,7 @@ options:
 - name: ms_mon_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to mons
+  desc: Allowed connection modes (crc, secure, secure-aes256) for connections to mons
   fmt_desc: A list of permitted modes for clients or
     other Ceph daemons to use when connecting to Monitors.
   default: secure crc
@@ -1041,7 +1041,7 @@ options:
 - name: ms_mon_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients to Monitors in
+  desc: Connection modes (crc, secure, secure-aes256) for connections from clients to Monitors in
     order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients or non-Monitor daemons to use when
@@ -1058,7 +1058,7 @@ options:
 - name: ms_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-cluster connections in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for intra-cluster connections in order of preference
   fmt_desc: connection mode (or permitted modes) used
     for intra-cluster communication between Ceph daemons.  If multiple
     modes are listed, the modes listed first are preferred.
@@ -1071,7 +1071,7 @@ options:
 - name: ms_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to daemons
+  desc: Allowed connection modes (crc, secure, secure-aes256) for connections to daemons
   fmt_desc: a list of permitted modes for clients to use
     when connecting to the cluster.
   default: crc secure
@@ -1083,7 +1083,7 @@ options:
 - name: ms_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for connections from clients in order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients to use (or allow) when talking to a Ceph
     cluster.
