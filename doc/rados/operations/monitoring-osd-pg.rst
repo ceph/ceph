@@ -259,6 +259,30 @@ in a few cases:
 - Data is not being distributed across the cluster due to an error in the
   CRUSH configuration.
 
+If any PGs are overdue for a scrub or a deep scrub, the output ends with how
+many::
+
+    ...; 3 pgs not scrubbed in time; 12 pgs not deep-scrubbed in time
+
+A PG is not scrubbed in time when its last scrub is older than its scrub
+interval multiplied by (1 + :confval:`mon_warn_pg_not_scrubbed_ratio`). The
+scrub interval is the pool's :ref:`scrub_max_interval <scrub_max_interval>`, or
+:confval:`osd_scrub_max_interval` if the pool does not set one. Deep scrubs are
+counted the same way, with the pool's :ref:`deep_scrub_interval
+<deep_scrub_interval>` or :confval:`osd_deep_scrub_interval`, and
+:confval:`mon_warn_pg_not_deep_scrubbed_ratio`. These are the counts that the
+``PG_NOT_SCRUBBED`` and ``PG_NOT_DEEP_SCRUBBED`` health checks report (see
+:ref:`health-checks`), and each appears only when it is not zero. Setting a
+ratio to ``0`` disables that health check, and its count is then reported as
+``0``.
+
+The JSON output of ``ceph pg stat -f json`` always includes both counts, as
+``num_pgs_not_scrubbed`` and ``num_pgs_not_deep_scrubbed`` under
+``pg_summary``. Right after a Manager failover, these counts, like the other
+fields of ``ceph pg stat``, can be wrong until ``pg_ready`` in the JSON output
+is ``true``. Until then, the command also prints a warning that PG states might
+not be up to date.
+
 
 .. topic:: Placement Group IDs
 
