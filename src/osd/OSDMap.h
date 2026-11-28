@@ -428,6 +428,11 @@ public:
     /// propagate update pools' (snap and other) metadata to any of their tiers
     int propagate_base_properties_to_tiers(CephContext *cct, const OSDMap &base);
 
+    /// every pool of next, so a client decodes them all again in the format
+    /// next's encoding features promise; optimized EC pools, whose shards a
+    /// client computes from that format, also make it resend their ops
+    void resend_pools(const OSDMap& next);
+
     /// filter out osds with any pending state changing
     size_t get_pending_state_osds(std::vector<int> *osds) {
       ceph_assert(osds);
@@ -1239,6 +1244,10 @@ public:
   /// position in primary-first order as if the pool had one zone. False as
   /// undo_pre_tentacle_primaryfirst().
   bool undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const;
+
+  /// whether a client of an earlier release with OSD_STRETCH_ZONES decodes
+  /// pools in a different format from one map to the next
+  static bool pool_format_changes(const OSDMap& from, const OSDMap& to);
 
   bool in_removed_snaps_queue(int64_t pool, snapid_t snap) const {
     auto p = removed_snaps_queue.find(pool);

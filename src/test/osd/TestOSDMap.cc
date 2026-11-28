@@ -502,6 +502,31 @@ TEST_F(OSDMapTest, Features) {
   // FIXME: test tiering feature bits
 }
 
+// An Umbrella-based cluster upgraded to these OSDs: no pool over zones, its
+// four OSDs up and all reading the current pool format
+static void upgraded_umbrella_cluster(OSDMap& map)
+{
+  uuid_d fsid;
+  map.build_simple(g_ceph_context, 1, fsid, 4);
+  OSDMap::Incremental inc(map.get_epoch() + 1);
+  inc.new_flags = map.get_flags() & ~CEPH_OSDMAP_STRETCH_ZONES;
+  inc.new_require_osd_release = ceph_release_t::umbrella;
+  entity_addrvec_t addrs;
+  addrs.v.push_back(entity_addr_t());
+  for (int i = 0; i < 4; ++i) {
+    addrs.v[0].nonce = i;
+    inc.new_state[i] = CEPH_OSD_EXISTS | CEPH_OSD_NEW;
+    inc.new_up_client[i] = addrs;
+    inc.new_up_cluster[i] = addrs;
+    inc.new_hb_back_up[i] = addrs;
+    inc.new_hb_front_up[i] = addrs;
+    inc.new_weight[i] = CEPH_OSD_IN;
+    inc.new_uuid[i] = uuid_d();
+    inc.new_xinfo[i].features = CEPH_FEATURES_ALL;
+  }
+  map.apply_incremental(inc);
+}
+
 TEST_F(OSDMapTest, PoolMigrationFeatures) {
   // Clients must have the feature once the operator requires it
   set_up_map();
@@ -541,6 +566,144 @@ TEST_F(OSDMapTest, PoolMigrationFeatures) {
   // Luminous to Nautilus send bit 54 for OSD_HITSET_GMT
   uint64_t nautilus = CEPH_FEATUREMASK_SERVER_NAUTILUS | (1ull << 54);
   ASSERT_NE(needed, nautilus & needed);
+
+  // A client's map is encoded with its features and the map's own, and the
+  // monitors assert that they can encode it among themselves. Requiring
+  // migration clients must not add the bit while an Umbrella monitor may
+  // still be in the quorum, however many OSDs have it: the bit follows the
+  // stretch-zones flag, which require-osd-release sets once every monitor
+  // is at that release
+  OSDMap plain;
+  upgraded_umbrella_cluster(plain);
+  ASSERT_FALSE(plain.stretch_zones());
+  ASSERT_TRUE(HAVE_FEATURE(plain.get_up_osd_features(), OSD_STRETCH_ZONES));
+  ASSERT_FALSE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+  const uint64_t umbrella_quorum =
+    CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE &
+    ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+  {
+    OSDMap::Incremental inc(plain.get_epoch() + 1);
+    inc.new_flags = plain.get_flags() | CEPH_OSDMAP_REQUIRE_POOL_MIGRATION;
+    plain.apply_incremental(inc);
+  }
+  ASSERT_FALSE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+  ASSERT_EQ(0u, plain.get_encoding_features() & ~umbrella_quorum);
+  {
+    OSDMap::Incremental inc(plain.get_epoch() + 1);
+    inc.new_flags = plain.get_flags() | CEPH_OSDMAP_STRETCH_ZONES;
+    plain.apply_incremental(inc);
+  }
+  ASSERT_TRUE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+  {
+    // a kernel of the Nautilus era that has the bit, and the bit alone
+    const uint64_t kernel =
+      (CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_OCTOPUS &
+       ~CEPH_FEATURE_SERVER_PACIFIC & ~CEPH_FEATURE_SERVER_QUINCY &
+       ~CEPH_FEATURE_SERVER_REEF & ~CEPH_FEATURE_SERVER_SQUID &
+       ~CEPH_FEATURE_SERVER_TENTACLE & ~CEPH_FEATURE_SERVER_UMBRELLA &
+       ~CEPH_FEATURE_SERVER_VAMPIRE) | CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+    pg_pool_t p;
+    p.type = pg_pool_t::TYPE_REPLICATED;
+    p.size = 3;
+    p.set_pg_num(8);
+    p.set_pgp_num(8);
+    p.migration_src = 7;
+    p.migration_root = 7;
+    bufferlist bl;
+    p.encode(bl, kernel & plain.get_encoding_features());
+    EXPECT_EQ(35u, static_cast<uint8_t>(bl[0]));
+    auto q = bl.cbegin();
+    pg_pool_t out;
+    out.decode(q);
+    EXPECT_EQ(p.migration_src, out.migration_src);
+  }
+}
+
+TEST_F(OSDMapTest, PoolFormatChangeResendsPools) {
+  // A client with OSD_STRETCH_ZONES alone holds each pool in the format it
+  // last arrived in, and incrementals carry only changed pools. When the
+  // map's encoding features gain or lose the bit, every pool goes out again
+  // and optimized EC pools make clients resend the ops in flight, so the
+  // clients' shard computation and the OSDs' correction of it change at once
+  OSDMap plain;
+  upgraded_umbrella_cluster(plain);
+  {
+    OSDMap::Incremental inc(plain.get_epoch() + 1);
+    pg_pool_t rep;
+    rep.type = pg_pool_t::TYPE_REPLICATED;
+    rep.size = 3;
+    rep.set_pg_num(8);
+    rep.set_pgp_num(8);
+    inc.new_pools[1] = rep;
+    inc.new_pool_names[1] = "rep";
+    pg_pool_t ec;
+    ec.type = pg_pool_t::TYPE_ERASURE;
+    ec.size = 3;
+    ec.set_pg_num(8);
+    ec.set_pgp_num(8);
+    ec.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+    inc.new_pools[2] = ec;
+    inc.new_pool_names[2] = "ec";
+    inc.new_pools[3] = ec;
+    inc.new_pool_names[3] = "ec2";
+    plain.apply_incremental(inc);
+  }
+  ASSERT_FALSE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+
+  // an epoch that changes something else changes no pool's format
+  {
+    OSDMap::Incremental inc(plain.get_epoch() + 1);
+    inc.new_flags = plain.get_flags() | CEPH_OSDMAP_NOSCRUB;
+    OSDMap next;
+    next.deepish_copy_from(plain);
+    next.apply_incremental(inc);
+    EXPECT_FALSE(OSDMap::pool_format_changes(plain, next));
+    plain.apply_incremental(inc);
+  }
+
+  // the stretch-zones flag, set when the upgrade completes, does
+  const epoch_t flip = plain.get_epoch() + 1;
+  {
+    OSDMap::Incremental inc(flip);
+    inc.new_flags = plain.get_flags() | CEPH_OSDMAP_STRETCH_ZONES;
+    inc.new_pool_max = 7;
+    OSDMap next;
+    next.deepish_copy_from(plain);
+    next.apply_incremental(inc);
+    ASSERT_TRUE(OSDMap::pool_format_changes(plain, next));
+    inc.resend_pools(next);
+    EXPECT_EQ(3u, inc.new_pools.size());
+    EXPECT_EQ(0u, inc.new_pools[1].last_force_op_resend);
+    EXPECT_EQ(flip, inc.new_pools[2].last_force_op_resend);
+    EXPECT_EQ(flip, inc.new_pools[3].last_force_op_resend);
+    plain.apply_incremental(inc);
+  }
+  ASSERT_TRUE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+  EXPECT_EQ(7, plain.get_pool_max());
+  EXPECT_EQ(0u, plain.get_pg_pool(1)->last_force_op_resend);
+  EXPECT_EQ(flip, plain.get_pg_pool(2)->last_force_op_resend);
+  EXPECT_EQ(flip, plain.get_pg_pool(3)->last_force_op_resend);
+
+  // the flag never clears, so an OSD without the bit changes nothing; a
+  // pool changed in an epoch that resends keeps that change
+  {
+    OSDMap::Incremental inc(plain.get_epoch() + 1);
+    inc.new_xinfo[0] = plain.get_xinfo(0);
+    inc.new_xinfo[0].features = CEPH_FEATURES_ALL & ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+    inc.new_pools[1] = *plain.get_pg_pool(1);
+    inc.new_pools[1].size = 2;
+    OSDMap next;
+    next.deepish_copy_from(plain);
+    next.apply_incremental(inc);
+    EXPECT_FALSE(OSDMap::pool_format_changes(plain, next));
+    inc.resend_pools(next);
+    EXPECT_EQ(3u, inc.new_pools.size());
+    EXPECT_EQ(2u, inc.new_pools[1].size);
+    EXPECT_EQ(next.get_epoch(), inc.new_pools[2].last_force_op_resend);
+    plain.apply_incremental(inc);
+  }
+  ASSERT_TRUE(HAVE_FEATURE(plain.get_encoding_features(), OSD_STRETCH_ZONES));
+  EXPECT_EQ(2u, plain.get_pg_pool(1)->size);
 }
 
 TEST_F(OSDMapTest, MapPG) {
@@ -4098,8 +4261,11 @@ TEST_F(OSDMapTest, PoolRawUsedRateCountsZones) {
 // that commits the upgrade gives a pool of global stretch mode its zones.
 TEST_F(OSDMapTest, LegacyStretchPoolDecode) {
   set_up_map(6);
+  // an older monitor has neither the release nor the zones bit
   const uint64_t older_features =
-    (CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_UMBRELLA) | CEPH_FEATURE_RESERVED;
+    (CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_UMBRELLA &
+     ~CEPH_FEATURE_SERVER_VAMPIRE & ~CEPH_FEATURE_OSD_STRETCH_ZONES) |
+    CEPH_FEATURE_RESERVED;
   for (bool stretch_mode : {false, true}) {
     SCOPED_TRACE(stretch_mode ? "global stretch mode" : "individual stretch pool");
     OSDMap m;

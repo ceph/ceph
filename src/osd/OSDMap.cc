@@ -3338,6 +3338,23 @@ bool OSDMap::undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const
   return true;
 }
 
+bool OSDMap::pool_format_changes(const OSDMap& from, const OSDMap& to)
+{
+  return HAVE_FEATURE(from.get_encoding_features(), OSD_STRETCH_ZONES) !=
+    HAVE_FEATURE(to.get_encoding_features(), OSD_STRETCH_ZONES);
+}
+
+void OSDMap::Incremental::resend_pools(const OSDMap& next)
+{
+  for (const auto& [id, pool] : next.get_pools()) {
+    pg_pool_t& p = new_pools[id];
+    p = pool;
+    if (p.is_erasure() && p.allows_ecoptimizations()) {
+      p.set_last_force_op_resend(epoch);
+    }
+  }
+}
+
 bool OSDMap::undo_pre_tentacle_primaryfirst(spg_t *pgid) const
 {
   const pg_pool_t *pool = get_pg_pool(pgid->pool());
@@ -3622,6 +3639,9 @@ bool OSDMap::primary_changed_broken(
 uint64_t OSDMap::get_encoding_features() const
 {
   uint64_t f = SIGNIFICANT_FEATURES;
+  // The flag is set at the release whose monitors all have the bit, and
+  // only then: a client's map is encoded with no more than this, and the
+  // monitors must be able to encode it among themselves.
   if (!stretch_zones()) {
     f &= ~CEPH_FEATURE_OSD_STRETCH_ZONES;
   }
