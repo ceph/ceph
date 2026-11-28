@@ -92,6 +92,30 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_null_dentry_lease_duration
+  type: float
+  level: advanced
+  desc: Lease length in seconds for a name that does not exist
+  long_desc: A client that looks up a missing name gets a lease on the null
+    dentry and answers further lookups of that name itself while the lease
+    lasts.  Every dentry lease lasts 30 seconds, which is fixed in the MDS and
+    has no option; the default, 30, keeps it so for null dentries too.  A
+    longer value makes a later lookup (or renewal) of a name that is still
+    missing get a lease of this length; the first lease on a missing name
+    still lasts 30 seconds.  This saves the repeated lookups of names that are
+    checked now and then but never created (e.g. optional plugin or
+    translation files) in directories that other clients change.  The lease is
+    revoked when the name is created, and it keeps the null dentry in the MDS
+    cache while it lasts.  Lowering the value does not shorten the leases
+    already given.
+  default: 30
+  min: 30
+  max: 86400
+  services:
+  - mds
+  flags:
+  - runtime
+  with_legacy: true
 - name: mds_cache_release_free_interval
   type: secs
   level: dev
