@@ -13242,6 +13242,221 @@ TEST_P(StoreTest, BluestoreDefaultMinAllocSizeNoAlertTest) {
   ASSERT_EQ(alerts.count("BLUESTORE_LEGACY_MIN_ALLOC_SIZE"), 0);
 }
 
+// the BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET alert text, empty if not raised
+static std::string get_cache_memory_target_alert(ObjectStore* store)
+{
+  struct store_statfs_t statfs;
+  osd_alert_list_t alerts;
+  int r = store->statfs(&statfs, &alerts);
+  ceph_assert(r == 0);
+  auto p = alerts.find("BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET");
+  return p == alerts.end() ? std::string() : p->second;
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetAlertTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // by default the caches are autotuned, and osd_memory_cache_min
+  // (128 MiB) plus osd_memory_base (768 MiB) fit in osd_memory_target
+  StartDeferred(4096);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+
+  // osd_memory_cache_min plus osd_memory_base equal to osd_memory_target
+  // still fit
+  SetVal(g_conf(), "osd_memory_base", "805306368");        // 768 MiB
+  SetVal(g_conf(), "osd_memory_cache_min", "4294967296");  // 4 GiB
+  SetVal(g_conf(), "osd_memory_target", "5100273664");     // the sum
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+
+  // one byte less does not, and the alert is raised without a remount;
+  // this close to the target it shows the exact bytes too
+  SetVal(g_conf(), "osd_memory_target", "5100273663");
+  g_conf().apply_changes(nullptr);
+  std::string s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "osd_memory_cache_min (4 GiB, 4294967296 bytes) plus "
+	    "osd_memory_base (768 MiB, 805306368 bytes) exceeds "
+	    "osd_memory_target (4.7 GiB, 5100273663 bytes), suggest lowering "
+	    "osd_memory_cache_min or raising osd_memory_target");
+
+  // lowering osd_memory_cache_min clears it
+  SetVal(g_conf(), "osd_memory_cache_min", "134217728");   // 128 MiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+
+  // osd_memory_cache_min is at its minimum: lowering it can't help
+  SetVal(g_conf(), "osd_memory_base", "838860800");        // 800 MiB
+  SetVal(g_conf(), "osd_memory_target", "939524096");      // 896 MiB
+  g_conf().apply_changes(nullptr);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "osd_memory_cache_min (128 MiB, 134217728 bytes) plus "
+	    "osd_memory_base (800 MiB, 838860800 bytes) exceeds "
+	    "osd_memory_target (896 MiB, 939524096 bytes), suggest raising "
+	    "osd_memory_target or lowering osd_memory_base");
+
+  // osd_memory_base alone exceeds osd_memory_target
+  SetVal(g_conf(), "osd_memory_base", "6442450944");       // 6 GiB
+  g_conf().apply_changes(nullptr);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "osd_memory_cache_min (128 MiB) plus osd_memory_base "
+	    "(6 GiB) exceeds osd_memory_target (896 MiB), suggest raising "
+	    "osd_memory_target or lowering osd_memory_base");
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // the settings reported in https://tracker.ceph.com/issues/72884: an
+  // 8 GiB cache that is not autotuned, and a 4 GiB osd_memory_target
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "8589934592"); // 8 GiB
+  SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
+  SetVal(g_conf(), "osd_memory_cache_min", "4294967296");     // 4 GiB
+  g_conf().apply_changes(nullptr);
+
+  // RocksDB's own block cache for the onode column family (512 MiB by
+  // default) counts too; enabling autotuning alone would trade this alert
+  // for one about osd_memory_cache_min
+  StartDeferred(4096);
+  std::string s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "bluestore_cache_size_ssd (8 GiB) plus RocksDB's onode "
+	    "block cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
+	    "osd_memory_target (4 GiB) with bluestore_cache_autotune off, "
+	    "suggest enabling bluestore_cache_autotune with a lower "
+	    "osd_memory_cache_min, lowering bluestore_cache_size_ssd, or "
+	    "raising osd_memory_target");
+
+  // with osd_memory_cache_min that fits, enabling autotuning is enough
+  SetVal(g_conf(), "osd_memory_cache_min", "134217728");      // 128 MiB
+  g_conf().apply_changes(nullptr);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_NE(s.find("suggest enabling bluestore_cache_autotune, lowering "
+		   "bluestore_cache_size_ssd, or raising osd_memory_target"),
+	    std::string::npos);
+
+  // a larger osd_memory_target clears it without a remount, and
+  // osd_memory_cache_min does not count when the caches are not autotuned
+  SetVal(g_conf(), "osd_memory_target", "10737418240");       // 10 GiB
+  SetVal(g_conf(), "osd_memory_cache_min", "10737418240");    // 10 GiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+
+  // bluestore_cache_size, when set, sizes the cache at mount
+  SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
+  SetVal(g_conf(), "bluestore_cache_size", "6442450944");     // 6 GiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_NE(s.find("bluestore_cache_size (6 GiB) plus RocksDB's onode "
+		   "block cache (512 MiB) plus"), std::string::npos);
+
+  // autotuning needs a priority cache for RocksDB: without one the caches
+  // keep their configured size even with bluestore_cache_autotune on.
+  // rocksdb_cache_type can't change while threads run, so allow that.
+  g_conf()._clear_safe_to_start_threads();
+  SetVal(g_conf(), "bluestore_cache_autotune", "true");
+  SetVal(g_conf(), "rocksdb_cache_type", "lru");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "bluestore_cache_size (6 GiB) plus RocksDB's onode block "
+	    "cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
+	    "osd_memory_target (4 GiB) with a rocksdb_cache_type that the "
+	    "cache autotuner can't use, suggest setting rocksdb_cache_type to "
+	    "binned_lru with a lower osd_memory_cache_min, lowering "
+	    "bluestore_cache_size, or raising osd_memory_target");
+
+  // with the default binned_lru cache, osd_memory_cache_min counts instead
+  SetVal(g_conf(), "rocksdb_cache_type", "binned_lru");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_NE(s.find("osd_memory_cache_min (10 GiB) plus"), std::string::npos);
+  SetVal(g_conf(), "osd_memory_cache_min", "134217728");      // 128 MiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+
+  // on a rotational device, bluestore_cache_size_hdd sizes the cache
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size", "0");
+  SetVal(g_conf(), "bluestore_cache_size_hdd", "4294967296"); // 4 GiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_NE(s.find("bluestore_cache_size_hdd (4 GiB) plus RocksDB's onode "
+		   "block cache (512 MiB) plus"), std::string::npos);
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetOnodeCacheTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // the default 3 GiB SSD cache plus osd_memory_base fit in the default
+  // 4 GiB osd_memory_target, but without autotuning RocksDB's own 512 MiB
+  // onode block cache, which the default sharding sets up, makes it cross
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "3221225472"); // 3 GiB
+  SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
+  g_conf().apply_changes(nullptr);
+
+  StartDeferred(4096);
+  std::string s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_EQ(s, "bluestore_cache_size_ssd (3 GiB) plus RocksDB's onode "
+	    "block cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
+	    "osd_memory_target (4 GiB) with bluestore_cache_autotune off, "
+	    "suggest enabling bluestore_cache_autotune, lowering "
+	    "bluestore_cache_size_ssd, or raising osd_memory_target");
+
+  // a smaller onode block cache, sized when the database opens, fits
+  SetVal(g_conf(), "rocksdb_cache_size", "134217728");        // 128 MiB
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetSharedOnodeCacheTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // an onode column family that shares RocksDB's main block cache adds
+  // nothing to cache_size, which already covers that cache
+  SetVal(g_conf(), "bluestore_rocksdb_cfs",
+	 "m(3) p(3,0-12) O(3,0-13)=block_cache={block_size=4096} L P");
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "3221225472"); // 3 GiB
+  SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
+  g_conf().apply_changes(nullptr);
+
+  StartDeferred(4096);
+  std::string sharding;
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ASSERT_TRUE(bstore);
+  ASSERT_TRUE(bstore->get_db_sharding(sharding));
+  std::cout << "sharding:" << sharding << std::endl;
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+}
+
 TEST_P(StoreTestSpecificAUSize, Ticket45195Repro) {
   if (string(GetParam()) != "bluestore")
     return;

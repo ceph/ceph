@@ -3441,6 +3441,8 @@ void PGMap::get_health_checks(
 	summary += " not using RocksDB column family sharding";
       } else if (asum.first == "BLUESTORE_LEGACY_MIN_ALLOC_SIZE") {
 	summary += " using a BlueStore allocation unit that differs from the current default";
+      } else if (asum.first == "BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET") {
+	summary += " have BlueStore cache settings that exceed osd_memory_target";
       } else if (asum.first == "BLUESTORE_SPURIOUS_READ_ERRORS") {
         summary += " have spurious read errors";
       } else if (asum.first == "BLUESTORE_SLOW_OP_ALERT") {

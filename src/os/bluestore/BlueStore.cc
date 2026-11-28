@@ -2064,6 +2064,11 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("bluestore_use_optimal_io_size_for_min_alloc_size")) {
     _check_legacy_min_alloc_size_alert();
   }
+  if (changed.count("osd_memory_target") ||
+      changed.count("osd_memory_base") ||
+      changed.count("osd_memory_cache_min")) {
+    _check_cache_memory_target_alert();
+  }
 
   if (changed.count("bluestore_csum_type")) {
     _set_csum();
@@ -2323,12 +2328,15 @@ int BlueStore::_set_cache_sizes()
 
   if (cct->_conf->bluestore_cache_size) {
     cache_size = cct->_conf->bluestore_cache_size;
+    cache_size_option = "bluestore_cache_size";
   } else {
     // choose global cache size based on backend type
     if (_use_rotational_settings()) {
       cache_size = cct->_conf->bluestore_cache_size_hdd;
+      cache_size_option = "bluestore_cache_size_hdd";
     } else {
       cache_size = cct->_conf->bluestore_cache_size_ssd;
+      cache_size_option = "bluestore_cache_size_ssd";
     }
   }
 
@@ -8948,6 +8956,146 @@ void BlueStore::_check_legacy_min_alloc_size_alert()
   legacy_min_alloc_size_alert = s;
 }
 
+void BlueStore::_set_cache_memory_layout()
+{
+  // Record at mount what the caches are made of, for
+  // _check_cache_memory_target_alert(), which also runs from
+  // handle_conf_change() and so must not touch db. As
+  // MempoolThread::entry() does, treat the caches as autotuned only when
+  // RocksDB's block cache is a priority cache.
+  ceph_assert(db);
+  const bool autotuned =
+    cache_autotune && db->get_priority_cache() != nullptr;
+  uint64_t onode = 0;
+  if (!autotuned) {
+    // The default column family sharding gives the onode column family a
+    // block cache of its own, sized by rocksdb_cache_size. Without the
+    // autotuner nothing resizes it, so it adds to cache_size.
+    auto onode_cache = db->get_priority_cache(PREFIX_OBJ);
+    if (onode_cache && onode_cache != db->get_priority_cache()) {
+      onode = onode_cache->get_committed_size();
+    }
+  }
+  std::lock_guard l(qlock);
+  cache_layout_set = true;
+  cache_layout_autotune = cache_autotune;
+  cache_layout_autotuned = autotuned;
+  cache_layout_size = cache_size;
+  cache_layout_onode = onode;
+  cache_layout_option = cache_size_option;
+}
+
+// "a", "a or b", "a, b, or c"
+static std::string join_alternatives(const std::vector<std::string>& v)
+{
+  std::string s;
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i > 0) {
+      s += v.size() > 2 ? ", " : " ";
+      if (i == v.size() - 1) {
+	s += "or ";
+      }
+    }
+    s += v[i];
+  }
+  return s;
+}
+
+void BlueStore::_check_cache_memory_target_alert()
+{
+  // Warn if the caches cannot fit in osd_memory_target. The OSD needs
+  // about osd_memory_base for itself, plus its caches. When they are
+  // autotuned, the autotuner (with TCMalloc) shrinks them toward
+  // osd_memory_target, but never below osd_memory_cache_min. When they
+  // are not, they fill up to cache_size, plus RocksDB's own onode block
+  // cache when there is one. When that plus osd_memory_base exceeds
+  // osd_memory_target, the OSD is expected to use more memory than the
+  // target, which cephadm budgets host memory by and containers derive
+  // from their memory limit.
+  const uint64_t target =
+    cct->_conf.get_val<Option::size_t>("osd_memory_target");
+  const uint64_t base =
+    cct->_conf.get_val<Option::size_t>("osd_memory_base");
+  const uint64_t cache_min =
+    cct->_conf.get_val<Option::size_t>("osd_memory_cache_min");
+  // the smallest osd_memory_cache_min the option accepts
+  uint64_t cache_min_lowest = 0;
+  if (auto o = cct->_conf.get_schema("osd_memory_cache_min"); o) {
+    if (auto p = std::get_if<Option::size_t>(&o->min); p) {
+      cache_min_lowest = p->value;
+    }
+  }
+  // cache + base <= target, without overflowing
+  auto fits = [target, base](uint64_t cache) {
+    return base <= target && cache <= target - base;
+  };
+
+  std::lock_guard l(qlock);
+  cache_memory_target_alert.clear();
+  if (!cache_layout_set) {
+    return;
+  }
+  const uint64_t caches = cache_layout_autotuned ? cache_min :
+    cache_layout_size + cache_layout_onode;
+  if (fits(caches)) {
+    return;
+  }
+  // byte_u_t rounds, so near the target show the exact bytes too, or
+  // the values could look as if they fit
+  const bool exact = (long double)caches + base < (long double)target * 1.05L;
+  auto size = [exact](uint64_t v) {
+    ostringstream o;
+    o << byte_u_t(v);
+    if (exact) {
+      o << ", " << v << " bytes";
+    }
+    return o.str();
+  };
+  ostringstream ss;
+  std::vector<std::string> fixes;
+  if (cache_layout_autotuned) {
+    ss << "osd_memory_cache_min (" << size(cache_min) << ")";
+  } else {
+    ss << cache_layout_option << " (" << size(cache_layout_size) << ")";
+    if (cache_layout_onode) {
+      ss << " plus RocksDB's onode block cache ("
+	 << size(cache_layout_onode) << ")";
+    }
+  }
+  ss << " plus osd_memory_base (" << size(base)
+     << ") exceeds osd_memory_target (" << size(target) << ")";
+  if (cache_layout_autotuned) {
+    if (fits(cache_min_lowest)) {
+      fixes.push_back("lowering osd_memory_cache_min");
+    }
+  } else {
+    // turning autotuning on helps only if osd_memory_cache_min fits
+    std::string enable;
+    if (cache_layout_autotune) {
+      ss << " with a rocksdb_cache_type that the cache autotuner can't use";
+      enable = "setting rocksdb_cache_type to binned_lru";
+    } else {
+      ss << " with bluestore_cache_autotune off";
+      enable = "enabling bluestore_cache_autotune";
+    }
+    if (fits(cache_min)) {
+      fixes.push_back(enable);
+    } else if (fits(cache_min_lowest)) {
+      fixes.push_back(enable + " with a lower osd_memory_cache_min");
+    }
+    if (fits(cache_layout_onode)) {
+      fixes.push_back(std::string("lowering ") + cache_layout_option);
+    }
+  }
+  const bool cache_fix = !fixes.empty();
+  fixes.push_back("raising osd_memory_target");
+  if (!cache_fix) {
+    fixes.push_back("lowering osd_memory_base");
+  }
+  ss << ", suggest " << join_alternatives(fixes);
+  cache_memory_target_alert = ss.str();
+}
+
 // ---------------
 // cache
 
@@ -10948,6 +11096,8 @@ int BlueStore::_open_super_meta()
 
   _check_no_db_sharding_alert();
   _check_legacy_min_alloc_size_alert();
+  _set_cache_memory_layout();
+  _check_cache_memory_target_alert();
 
   _set_per_pool_omap();
 
@@ -16322,6 +16472,11 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
     alerts.emplace(
       "BLUESTORE_LEGACY_MIN_ALLOC_SIZE",
       legacy_min_alloc_size_alert);
+  }
+  if (!cache_memory_target_alert.empty()) {
+    alerts.emplace(
+      "BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET",
+      cache_memory_target_alert);
   }
   string s0(failed_cmode);
 
