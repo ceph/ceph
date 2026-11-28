@@ -256,6 +256,79 @@ TEST(AuthRegistry, con_modes)
   cct->_set_module_type(CEPH_ENTITY_TYPE_CLIENT);  
 }
 
+TEST(AuthRegistry, con_modes_aes256)
+{
+  auto cct = g_ceph_context;
+  AuthRegistry reg(cct);
+  std::vector<uint32_t> modes;
+
+  const std::vector<uint32_t> aes256 = { CEPH_CON_MODE_SECURE_AES256 };
+  const std::vector<uint32_t> aes256_secure_crc = {
+    CEPH_CON_MODE_SECURE_AES256, CEPH_CON_MODE_SECURE, CEPH_CON_MODE_CRC };
+  const std::vector<uint32_t> secure_crc = { CEPH_CON_MODE_SECURE,
+					     CEPH_CON_MODE_CRC };
+  const std::vector<uint32_t> crc = { CEPH_CON_MODE_CRC };
+
+  EXPECT_STREQ("secure-aes256",
+	       ceph_con_mode_name(CEPH_CON_MODE_SECURE_AES256));
+  EXPECT_TRUE(AuthRegistry::is_secure_mode(CEPH_CON_MODE_SECURE_AES256));
+  EXPECT_TRUE(AuthRegistry::is_secure_mode(CEPH_CON_MODE_SECURE));
+  EXPECT_FALSE(AuthRegistry::is_secure_mode(CEPH_CON_MODE_CRC));
+
+  AuthConnectionMeta meta;
+  meta.con_mode = CEPH_CON_MODE_SECURE_AES256;
+  EXPECT_TRUE(meta.is_mode_secure());
+  EXPECT_FALSE(meta.is_mode_crc());
+  // key(32) + rx nonce(12) + tx nonce(12) must fit
+  EXPECT_GE(meta.get_connection_secret_length(), 32u + 12u + 12u);
+
+  cct->_set_module_type(CEPH_ENTITY_TYPE_CLIENT);
+  cct->_conf.set_val("ms_client_mode", "secure-aes256 secure crc");
+  cct->_conf.set_val("ms_mon_client_mode", "secure-aes256");
+  cct->_conf.apply_changes(NULL);
+  reg.get_supported_modes(CEPH_ENTITY_TYPE_OSD, CEPH_AUTH_CEPHX, &modes);
+  ASSERT_EQ(modes, aes256_secure_crc);
+  reg.get_supported_modes(CEPH_ENTITY_TYPE_MON, CEPH_AUTH_CEPHX, &modes);
+  ASSERT_EQ(modes, aes256);
+  // AUTH_NONE only ever gets crc
+  reg.get_supported_modes(CEPH_ENTITY_TYPE_OSD, CEPH_AUTH_NONE, &modes);
+  ASSERT_EQ(modes, crc);
+
+  // a server that knows the mode picks it when the client prefers it ...
+  cct->_set_module_type(CEPH_ENTITY_TYPE_OSD);
+  cct->_conf.set_val("ms_service_mode", "secure-aes256 secure crc");
+  cct->_conf.apply_changes(NULL);
+  ASSERT_EQ((uint32_t)CEPH_CON_MODE_SECURE_AES256,
+	    reg.pick_mode(CEPH_ENTITY_TYPE_CLIENT, CEPH_AUTH_CEPHX,
+			  aes256_secure_crc));
+  // ... and an old client never offers it
+  ASSERT_EQ((uint32_t)CEPH_CON_MODE_SECURE,
+	    reg.pick_mode(CEPH_ENTITY_TYPE_CLIENT, CEPH_AUTH_CEPHX,
+			  secure_crc));
+
+  // a server that does not allow it falls back to the client's next choice
+  cct->_conf.set_val("ms_service_mode", "crc secure");
+  cct->_conf.apply_changes(NULL);
+  ASSERT_EQ((uint32_t)CEPH_CON_MODE_SECURE,
+	    reg.pick_mode(CEPH_ENTITY_TYPE_CLIENT, CEPH_AUTH_CEPHX,
+			  aes256_secure_crc));
+  // and a strict client gets nothing
+  ASSERT_EQ((uint32_t)CEPH_CON_MODE_UNKNOWN,
+	    reg.pick_mode(CEPH_ENTITY_TYPE_CLIENT, CEPH_AUTH_CEPHX, aes256));
+
+  // unknown mode names are skipped, not fatal
+  cct->_conf.set_val("ms_service_mode", "bogus secure-aes256");
+  cct->_conf.apply_changes(NULL);
+  reg.get_supported_modes(CEPH_ENTITY_TYPE_CLIENT, CEPH_AUTH_CEPHX, &modes);
+  ASSERT_EQ(modes, aes256);
+
+  // restore what the other tests expect
+  cct->_conf.set_val("ms_client_mode", "crc secure");
+  cct->_conf.set_val("ms_mon_client_mode", "secure crc");
+  cct->_conf.set_val("ms_service_mode", "crc secure");
+  cct->_conf.apply_changes(NULL);
+}
+
 namespace {
 
 // AES-CBC block size, i.e. strlen(CEPH_AES_IV)
