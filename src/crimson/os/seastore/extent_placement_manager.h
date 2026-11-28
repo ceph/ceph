@@ -128,7 +128,8 @@ public:
 
   virtual std::list<alloc_paddr_result> alloc_paddrs(
     extent_len_t length,
-    paddr_t hint) = 0;
+    paddr_t hint,
+    alloc_window_t window = {}) = 0;
 
   using alloc_write_ertr = base_ertr;
   using alloc_write_iertr = trans_iertr<alloc_write_ertr>;
@@ -191,7 +192,8 @@ public:
     return make_delayed_temp_paddr(0);
   }
 
-  std::list<alloc_paddr_result> alloc_paddrs(extent_len_t length, paddr_t) final {
+  std::list<alloc_paddr_result> alloc_paddrs(extent_len_t length, paddr_t,
+    alloc_window_t = {}) final {
     return {alloc_paddr_result{make_delayed_temp_paddr(0), length}};
   }
 
@@ -259,9 +261,9 @@ public:
   }
 
   std::list<alloc_paddr_result> alloc_paddrs(
-    extent_len_t length, paddr_t hint) final {
+    extent_len_t length, paddr_t hint, alloc_window_t window = {}) final {
     assert(rb_cleaner);
-    return rb_cleaner->alloc_paddrs(length, hint);
+    return rb_cleaner->alloc_paddrs(length, hint, window);
   }
 
   bool can_inplace_rewrite(Transaction& t,
@@ -474,6 +476,7 @@ public:
 #ifdef UNIT_TESTS_BUILT
     std::optional<paddr_t> external_paddr = std::nullopt;
 #endif
+    alloc_window_t window{};
   };
   struct alloc_result_t {
     paddr_t paddr;
@@ -553,7 +556,7 @@ public:
     {
       assert(category == data_category_t::DATA);
       auto addrs = get_writer(opt.hint, category, opt.gen)->alloc_paddrs(
-        length, opt.paddr_hint);
+        length, opt.paddr_hint, opt.window);
       for (auto &ext : addrs) {
         auto left = ext.len;
         while (left > 0) {

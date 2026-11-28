@@ -158,7 +158,8 @@ struct FLTreeOnode final : Onode, Value {
   boost::intrusive_ptr<Onode> offload_data_and_md(Transaction & t) final {
     assert(status != status_t::DELETED);
     auto fake_onode = new FakeOnode(hobj, get_layout());
-    object_data_t data{L_ADDR_NULL, 0};
+    auto data = get_layout().object_data.get();
+    data.clear();
     update_object_data(t, data);
     omap_root_t root;
     root.type = omap_type_t::OMAP;

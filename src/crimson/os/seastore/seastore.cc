@@ -2601,6 +2601,10 @@ SeaStore::Shard::_do_transaction_step(
       {
         DEBUGT("op SETALLOCHINT, oid={}, hint=0x{:x}",
                *ctx.transaction, oid, (uint32_t)op->hint);
+        if (op->expected_object_size > 0 &&
+            op->expected_object_size <= max_object_size) {
+          onode->set_alloc_hint(*ctx.transaction, op->expected_object_size);
+        }
  if (op->hint & CEPH_OSD_ALLOC_HINT_FLAG_LOG) {
    auto log_root = get_omap_root(omap_type_t::LOG, *onode);
    auto omap_root = get_omap_root(omap_type_t::OMAP, *onode);
@@ -2618,6 +2622,7 @@ SeaStore::Shard::_do_transaction_step(
      });
    }
  }
+
         return tm_iertr::now();
       }
       case Transaction::OP_CLONE:

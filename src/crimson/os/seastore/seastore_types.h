@@ -1668,15 +1668,19 @@ struct laddr_hint_t {
   laddr_conflict_policy_t policy;
   extent_len_t block_size;
 
+  extent_len_t expected_object_size = 0;
+
   static laddr_hint_t create_as_fixed(
     laddr_t laddr,
-    extent_len_t block_size = laddr_t::UNIT_SIZE)
+    extent_len_t block_size = laddr_t::UNIT_SIZE,
+    extent_len_t expected_object_size = 0)
   {
     return {
       laddr,
       laddr_conflict_condition_t::all_at_never,
       laddr_conflict_policy_t::linear_search,
-      block_size
+      block_size,
+      expected_object_size
     };
   }
   static laddr_hint_t create_global_md_hint(
@@ -1783,6 +1787,10 @@ struct laddr_hint_t {
     }
   }
 
+  bool has_alloc_hint() const {
+    return expected_object_size != 0;
+  }
+
   bool operator==(const laddr_hint_t&) const = default;
 };
 std::ostream &operator<<(std::ostream &out, const laddr_hint_t &hint);
@@ -1815,6 +1823,11 @@ struct __attribute__((packed)) laddr_le_t {
   }
 
   bool operator==(const laddr_le_t&) const = default;
+};
+
+struct alloc_window_t {
+  extent_len_t expected_object_size = 0;
+  extent_len_t logical_offset = 0;
 };
 
 /**
@@ -2273,14 +2286,17 @@ std::ostream &operator<<(std::ostream &out, const journal_tail_delta_t &delta);
 class object_data_t {
   laddr_t reserved_data_base = L_ADDR_NULL;
   extent_len_t reserved_data_len = 0;
+  uint16_t expected_len_blocks = 0;
 
   bool dirty = false;
 public:
   object_data_t(
     laddr_t reserved_data_base,
-    extent_len_t reserved_data_len)
+    extent_len_t reserved_data_len,
+    uint16_t expected_len_blocks = 0)
     : reserved_data_base(reserved_data_base),
-      reserved_data_len(reserved_data_len) {}
+      reserved_data_len(reserved_data_len),
+      expected_len_blocks(expected_len_blocks) {}
 
   laddr_t get_reserved_data_base() const {
     return reserved_data_base;
@@ -2288,6 +2304,15 @@ public:
 
   extent_len_t get_reserved_data_len() const {
     return reserved_data_len;
+  }
+
+  uint16_t get_expected_len_blocks() const {
+    return expected_len_blocks;
+  }
+
+  void set_expected_len_blocks(uint16_t blocks) {
+    expected_len_blocks = blocks;
+    dirty = true;
   }
 
   bool is_null() const {
@@ -2325,16 +2350,20 @@ constexpr object_data_t get_null_object_data() {
 struct __attribute__((packed)) object_data_le_t {
   laddr_le_t reserved_data_base = laddr_le_t(L_ADDR_NULL);
   extent_len_le_t reserved_data_len = init_extent_len_le(0);
+  ceph_le16 expected_len_blocks{0};
 
   void update(const object_data_t &nroot) {
     reserved_data_base = nroot.get_reserved_data_base();
     reserved_data_len = init_extent_len_le(nroot.get_reserved_data_len());
+    expected_len_blocks = ceph_le16(
+      nroot.get_expected_len_blocks());
   }
 
   object_data_t get() const {
     return object_data_t(
       reserved_data_base,
-      reserved_data_len);
+      reserved_data_len,
+      expected_len_blocks);
   }
 };
 

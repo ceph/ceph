@@ -684,14 +684,37 @@ public:
     LOG_PREFIX(TransactionManager::alloc_data_extents);
     SUBDEBUGT(seastore_tm, "{} hint {}~0x{:x} phint={} ...",
               t, T::TYPE, laddr_hint, len, placement_hint);
+
+    paddr_t paddr_hint = P_ADDR_NULL;
+    alloc_window_t window{};
+    if (laddr_hint.has_alloc_hint() && pos &&
+        laddr_hint.addr.is_object_address() &&
+        !laddr_hint.addr.is_metadata() &&
+        laddr_hint.addr.get_offset_bytes() + len <=
+        laddr_hint.expected_object_size &&
+        epm->get_main_backend_type() ==
+          backend_type_t::RANDOM_BLOCK) {
+      paddr_hint = pos->get_adjacent_paddr_hint(
+        laddr_hint.addr, laddr_hint.expected_object_size);
+      window = {
+        laddr_hint.expected_object_size,
+        static_cast<extent_len_t>(
+          laddr_hint.addr.get_offset_bytes())
+      };
+    }
+
     std::vector<TCachedExtentRef<T>> exts;
     while (exts.empty()) {
       try {
         exts = cache->alloc_new_data_extents<T>(
           t, len,
           {
-            placement_hint, INIT_GENERATION, false, P_ADDR_NULL,
-            epm->get_write_policy(T::TYPE, len)
+            .hint = placement_hint,
+            .gen = INIT_GENERATION,
+            .is_tracked = false,
+            .paddr_hint = paddr_hint,
+            .write_policy = epm->get_write_policy(T::TYPE, len),
+            .window = window
           });
       } catch (crimson::ct_error::eagain&) {}
       if (exts.empty()) {

@@ -216,6 +216,24 @@ public:
   void reset_sibling_object_id() {
     sibling_object_id.reset();
   }
+  void set_alloc_hint(extent_len_t size) {
+    constexpr auto unit = laddr_t::UNIT_SIZE;
+    if (!size || size % unit || size / unit > UINT16_MAX) {
+      return;
+    }
+
+    const auto blocks = static_cast<uint16_t>(size / unit);
+    auto data = get_layout().object_data.get();
+
+    if (data.get_expected_len_blocks() != blocks) {
+      data.set_expected_len_blocks(blocks);
+      update_object_data(t, data);
+    }
+  }
+  extent_len_t get_expected_object_size() const {
+    return get_layout().object_data.get()
+      .get_expected_len_blocks() * laddr_t::UNIT_SIZE;
+  }
   friend std::ostream& operator<<(std::ostream &out, const Onode &rhs);
 };
 
