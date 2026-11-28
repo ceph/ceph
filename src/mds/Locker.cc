@@ -3343,6 +3343,22 @@ bool Locker::is_revoking_any_caps_from(client_t client)
   return !it->second.empty();
 }
 
+/*
+ * A lease is being revoked from the client when its dentry lock has moved
+ * to a state that allows no lease: revoke_client_leases() was sent, and
+ * the lease stays until the client acks it or the lease expires.
+ */
+bool Locker::is_revoking_any_leases_from(Session *session)
+{
+  for (auto p = session->leases.begin(); !p.end(); ++p) {
+    ClientLease *l = *p;
+    CDentry *dn = static_cast<CDentry*>(l->parent);
+    if (!dn->lock.can_lease(l->get_client()))
+      return true;
+  }
+  return false;
+}
+
 void Locker::_do_null_snapflush(CInode *head_in, client_t client, snapid_t last)
 {
   dout(10) << "_do_null_snapflush client." << client << " on " << *head_in << dendl;
