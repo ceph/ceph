@@ -1,0 +1,24 @@
+roles:
+- [mon.a, mgr.x, osd.0, osd.1, client.0]
+overrides:
+  ceph:
+    conf:
+      global:
+        ms service mode: secure-aes256 secure crc
+        ms mon service mode: secure-aes256 secure crc
+        ms pfs: prefer
+        ms pfs groups: xwing mlkem1024 secp384r1mlkem1024 secp256r1mlkem768 x25519
+      osd:
+        ms cluster mode: secure-aes256 secure crc
+        ms mon cluster mode: secure-aes256 secure crc
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+tasks:
+- install:
+- ceph:
+    pre-mgr-commands:
+      - sudo ceph config set mgr mgr_pool false --force
+- workunit:
+    clients:
+      all:
+        - rados/test_msgr2_secure_modes.sh
