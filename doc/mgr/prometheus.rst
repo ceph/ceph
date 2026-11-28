@@ -404,6 +404,82 @@ OSDs have a ``ceph_osd_metadata`` metric of the following form:
 
     ceph_osd_metadata{back_iface="eth1",ceph_daemon="osd.0",cluster_addr="172.21.9.34",device_class="ssd",front_iface="eth0",hostname="senta04",objectstore="bluestore",public_addr="172.21.9.34",ceph_version="ceph version 20.2.4 (<sha1>) tentacle (stable)"} 1.0
 
+.. _prometheus-osd-crush-location:
+
+OSD CRUSH location
+------------------
+
+Beginning with the Vampire release, the ``ceph_osd_crush_location`` metric
+gives the location of each OSD in the CRUSH hierarchy. It has one series for
+each OSD in the OSD map. The ``ceph_daemon`` label names the OSD. Each of the
+other labels is named for a CRUSH bucket type, and its value is the name of the
+OSD's ancestor bucket of that type. For example, in a cluster with two hosts in
+one rack:
+
+::
+
+    ceph_osd_crush_location{ceph_daemon="osd.0",host="node1",rack="rack1",root="default"} 1.0
+    ceph_osd_crush_location{ceph_daemon="osd.1",host="node2",rack="rack1",root="default"} 1.0
+
+The labels are the :ref:`bucket types <crush_map_default_types>` that the
+cluster's CRUSH map uses, so a cluster that defines its own types gets labels
+named for them. A type that no bucket uses gets no label. In a type name that
+is not a valid Prometheus label name, each character other than a letter, a
+digit, or ``_`` becomes ``_``. A name that is still not valid, that begins with
+``__``, that would be ``ceph_daemon``, ``cluster``, ``instance``, or ``job``, or
+that another type already has gets the prefix ``crush_``, and then trailing
+``_`` characters until it is unique.
+
+The location is the one that ``ceph osd find`` reports:
+
+- Device-class shadow buckets, whose names contain ``~``, are ignored, as are
+  any other buckets whose names are not valid CRUSH names. The
+  ``device_class`` label of ``ceph_osd_metadata`` gives each OSD's device
+  class.
+- If an OSD or one of its ancestors is linked under more than one bucket, for
+  example a host under two roots, only the parent with the highest (least
+  negative) bucket ID is reported.
+- If an OSD has more than one ancestor of the same type, the one nearest the
+  OSD is reported.
+- OSDs that are down or out keep their series, because they keep their CRUSH
+  location. An OSD that is in the OSD map but in no CRUSH bucket has a series
+  whose location labels are all empty.
+
+Like the other metadata series, ``ceph_osd_crush_location`` has the value
+``1``. The PromQL ``*`` operator with ``group_left`` therefore adds its labels
+to any series that has a ``ceph_daemon`` label, whether the series comes from
+the ``prometheus`` module or from ``ceph-exporter``, without changing the
+series' values. For example, to list the OSDs that have slow operations along
+with their host, rack, and root:
+
+::
+
+    ceph_daemon_health_metrics{type="SLOW_OPS"}
+      * on (ceph_daemon) group_left(host, rack, root) ceph_osd_crush_location
+      > 0
+
+To count slow operations by rack and host:
+
+::
+
+    sum by (rack, host) (
+      ceph_daemon_health_metrics{type="SLOW_OPS"}
+        * on (ceph_daemon) group_left(host, rack) ceph_osd_crush_location
+    )
+
+Monitors also report slow operations in ``ceph_daemon_health_metrics``. They
+have no CRUSH location, so these queries leave them out. If one Prometheus
+server scrapes more than one cluster, also match on the label that tells the
+clusters apart, for example ``on (cluster, ceph_daemon)``.
+
+A CRUSH type can share its name with a label that Prometheus attaches, for
+example a ``zone`` or ``region`` target label or external label. If Prometheus
+scrapes the Manager with ``honor_labels: true``, the CRUSH label wins over a
+target label. Without ``honor_labels``, Prometheus renames the CRUSH label to
+``exported_<name>``, and joins must use that name. Prometheus adds an external
+label only to series that do not already have it, so these series keep their
+CRUSH value.
+
 
 Correlating drive statistics with node_exporter
 -----------------------------------------------

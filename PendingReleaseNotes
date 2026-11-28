@@ -194,6 +194,14 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* Monitoring: The ``prometheus`` Manager module exports a new metric,
+  ``ceph_osd_crush_location``, with one series per OSD and a label for each
+  CRUSH bucket type that the cluster uses, such as ``host``, ``rack``, and
+  ``root``. Joining it on ``ceph_daemon`` adds an OSD's CRUSH location to any
+  per-OSD series. For example, this counts slow operations by host and rack:
+  ``sum by (host, rack) (ceph_daemon_health_metrics{type="SLOW_OPS"} * on
+  (ceph_daemon) group_left(host, rack) ceph_osd_crush_location)``.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
