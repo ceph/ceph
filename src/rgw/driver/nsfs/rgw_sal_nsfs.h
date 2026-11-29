@@ -281,6 +281,7 @@ protected:
   struct statx stx{};
   bool stat_done{false};
   CephContext* ctx;
+  const NSFSIOConf* io_conf;
   FSStrategy* fs_strategy;
   /* the multipart layout, carried the same way and for the same reason as
    * fs_strategy:  an MPDirectory has to name and enumerate parts, and is
@@ -312,7 +313,7 @@ public:
   static constexpr uint32_t FLAG_CURRENT =   0x2;
   static constexpr uint32_t FLAG_LIST_VERSIONS = 0x4;
 
-  FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr);
+  FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr, const NSFSIOConf* root_io = nullptr);
   FSEnt(std::string _name, Directory* _parent, struct statx& _stx, CephContext* _ctx, FSStrategy* _strat = nullptr);
   FSEnt(const FSEnt& _ent) :
     fname(_ent.fname),
@@ -321,6 +322,7 @@ public:
     stx(_ent.stx),
     stat_done(_ent.stat_done),
     ctx(_ent.ctx),
+    io_conf(_ent.io_conf),
     fs_strategy(_ent.fs_strategy),
     mpu_strategy(_ent.mpu_strategy),
     xattr_strategy(_ent.xattr_strategy),
@@ -509,7 +511,7 @@ public:
 
 class Directory : public FSEnt {
 public:
-  Directory(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr) : FSEnt(_name, _parent, _ctx, _strat)
+  Directory(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr, const NSFSIOConf* root_io = nullptr) : FSEnt(_name, _parent, _ctx, _strat, root_io)
     {}
   Directory(std::string _name, Directory* _parent, struct statx& _stx, CephContext* _ctx) : FSEnt(_name, _parent, _stx, _ctx)
     {}
@@ -861,6 +863,7 @@ class NSFSDriver : public StoreDriver {
 
 protected:
   CephContext *cct;
+  std::optional<NSFSIOConf> io_config;
   /* The executor AppMain serves requests on, for work the driver spawns
    * itself.  Null only in unit tests that construct the driver directly. */
   boost::asio::io_context* io_context;
@@ -1228,6 +1231,8 @@ protected:
   std::atomic<bool> any_copy_bundle{false};
 
 public:
+  const NSFSIOConf& get_io_conf() const { return *io_config; }
+
   NSFSDriver(CephContext *_cct,
 	     boost::asio::io_context* _io_context = nullptr)
     : StoreDriver(), cct(_cct), io_context(_io_context), zone(this)

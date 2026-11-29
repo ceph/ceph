@@ -156,6 +156,7 @@ public:
 class POSIXDriver : public StoreDriver {
 protected:
   CephContext *cct;
+  bool use_uring{false};
   std::unique_ptr<rgw::store::POSIXUserDB> userDB;
   POSIXZone zone;
   std::unique_ptr<posix::BucketCache> bucket_cache;
@@ -170,6 +171,8 @@ protected:
   bool use_lc_thread{false};
 
 public:
+  bool uses_uring() const { return use_uring; }
+
   POSIXDriver(CephContext *_cct) : StoreDriver(), cct(_cct), zone(this)
   {
     const static std::string tenant = "default_ns";
