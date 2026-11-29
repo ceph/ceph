@@ -1,0 +1,10 @@
+# client.v2_attr_all (v2 ATTR_ALL, one snap) and client.v1_attr_group
+# (v1 ATTR_GROUP, two snaps) are ceph-fuse. client.v1_attr_all
+# (v1 ATTR_ALL, no snaps), client.v2_attr_group (v2 ATTR_GROUP, no snaps),
+# and client.fsadmin (admin) are kernel.
+# NB: ceph-fuse must come first: it unmounts any (kernel) mounts already
+# present that it was not asked to mount.
+tasks:
+- ceph-fuse: [client.v2_attr_all, client.v1_attr_group]
+- kclient: [client.fsadmin, client.v1_attr_all, client.v2_attr_group]
+- print: "**** done client"

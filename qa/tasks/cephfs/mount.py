@@ -904,6 +904,10 @@ class CephFSMountBase(object):
             p.wait()
         return p
 
+    def get_shell_payload_stdout(self, payload, timeout=900, **kwargs):
+        return self.run_shell_payload(
+            payload, timeout=timeout, **kwargs).stdout.getvalue()
+
     def run_as_user(self, **kwargs):
         """
         Besides the arguments defined for run_shell() this method also

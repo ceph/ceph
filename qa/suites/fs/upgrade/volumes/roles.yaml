@@ -1,0 +1,22 @@
+# client.fsadmin mounts the file system root and creates the subvolumes.
+# Each writer mounts one subvolume with subvolume-scoped caps.
+# The ceph-fuse clients share a host: the kclient and ceph-fuse tasks
+# each clear client network namespaces on the hosts of their clients,
+# which breaks the other's mounts.
+roles:
+- - mon.a
+  - mgr.x
+  - client.v2_attr_all
+  - client.v1_attr_group
+  - osd.0
+  - osd.1
+  - osd.2
+- - mon.b
+  - mon.c
+  - mgr.y
+  - client.fsadmin
+  - client.v1_attr_all
+  - client.v2_attr_group
+  - osd.3
+  - osd.4
+  - osd.5

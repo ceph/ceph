@@ -1,0 +1,6 @@
+tasks:
+- cephfs_volumes_upgrade.setup:
+    io_clients: [client.v2_attr_all, client.v1_attr_all,
+                 client.v2_attr_group, client.v1_attr_group]
+    admin_client: client.fsadmin
+- print: "**** done creating v1 and v2 subvolumes, clients doing IO, clones held pending and purges paused mid-way"
