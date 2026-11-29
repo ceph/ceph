@@ -255,6 +255,58 @@ TEST(Gil, NullPerfcounterIsSafe)
   EXPECT_NE(log.find("module 'moda' waited"), log.npos) << log;
 }
 
+static std::promise<void> *holder_busy;
+
+static PyObject *py_holder_busy(PyObject *, PyObject *)
+{
+  holder_busy->set_value();
+  Py_RETURN_NONE;
+}
+
+TEST(Gil, SlowWaitNamesHolder)
+{
+#if PY_VERSION_HEX >= 0x030F0000 // the version limit in gil_holder.c
+  GTEST_SKIP() << "gil_holder.c names no holder on this Python version";
+#endif
+
+  // The holder's per-call thread state is gone by the time the waiter
+  // logs, so its module comes from the last tagged release.
+  auto log = log_from_new_thread([] {
+    Gil gil(main_ts, true, moda_name);
+    slow_reacquire();
+  });
+  EXPECT_NE(log.find("held by module 'holder'"), log.npos) << log;
+
+  // A holder whose thread state is still alive is named from its stack.
+  log = log_from_new_thread([] {
+    std::promise<void> busy;
+    holder_busy = &busy;
+    std::thread holder([] {
+      static PyMethodDef def = {"busy", py_holder_busy, METH_NOARGS, nullptr};
+      Gil gil(main_ts, true);
+      PyObject *fn = PyCFunction_New(&def, nullptr);
+      PyObject *mod = PyImport_ImportModule("fakemod");
+      PyObject *ret = mod ? PyObject_CallMethod(mod, "busy_then_sleep", "dO",
+                                                0.1, fn)
+                          : nullptr;
+      if (ret == nullptr) {
+        PyErr_Print();
+      }
+      Py_XDECREF(ret);
+      Py_XDECREF(mod);
+      Py_DECREF(fn);
+    });
+    busy.get_future().wait();
+    {
+      Gil gil(main_ts, true, moda_name);
+    }
+    holder.join();
+  });
+  EXPECT_NE(log.find("module 'moda' waited"), log.npos) << log;
+  EXPECT_NE(log.find("held by module 'fakemod' at busy_then_sleep ("),
+            log.npos) << log;
+}
+
 TEST(Gil, SlowWaitLogIsRateLimited)
 {
   const auto log = log_from_new_thread([] {
@@ -319,7 +371,19 @@ int main(int argc, char **argv)
     << "    return helperpkg.call(f)\n"
     << "def run_via_wrapper(f):\n"
     << "    import wrapper\n"
-    << "    return wrapper.call(f)\n";
+    << "    return wrapper.call(f)\n"
+    // Calls started(), keeps the GIL for t seconds, then lets go of it
+    // in sleep(), with the thread state still alive.
+    << "def busy_then_sleep(t, started):\n"
+    << "    import sys, time\n"
+    << "    interval = sys.getswitchinterval()\n"
+    << "    sys.setswitchinterval(10)\n"
+    << "    started()\n"
+    << "    end = time.monotonic() + t\n"
+    << "    while time.monotonic() < end:\n"
+    << "        pass\n"
+    << "    sys.setswitchinterval(interval)\n"
+    << "    time.sleep(0.2)\n";
   for (const auto &file : {module_root / "helperpkg" / "__init__.py",
                            module_root / "wrapper.py"}) {
     std::ofstream(file) << "def call(f):\n"
