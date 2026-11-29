@@ -1,12 +1,16 @@
 '''
 Helper code for operating on subvolume v3, v2 and v1.
 '''
+from dataclasses import dataclass, field, replace
 from logging import getLogger
 from textwrap import dedent
 from errno import ENOENT
+from functools import partial
 from configparser import ConfigParser
 from io import StringIO
 from os.path import join, basename, dirname
+from struct import pack
+from typing import Dict, Optional, Tuple
 from uuid import uuid4, UUID
 from json import loads
 from time import sleep
@@ -24,10 +28,75 @@ VOL_BASE_PATH = '/volumes'
 DEFAULT_GRP_NAME = '_nogroup'
 META_FILE_NAME = '.meta'
 SNAP_BASE_DIR = '.snap'
+# v3 incarnation layout (see SubvolV3Helper / V3IncarHelper)
+INCAR_BASE_DIR = 'roots'
+MNT_DIR = 'mnt'
+RETAINED_DIR = '.retained'
+# as mgr/volumes VolSpec.DEFAULT_POOL_NS_PFX; SubvolumeBase.namespace is
+# f'{pfx}_{group}_{name}' (so '_nogroup' yields 'fsvolumens__nogroup_...').
+POOL_NS_PFX = 'fsvolumens_'
+EARMARK_XATTR = 'user.ceph.subvolume.earmark'
 
 
 def gen_uuid():
     return str(uuid4())
+
+
+def _acl_perm(text):
+    bits = 0
+    for ch in text:
+        if ch == 'r':
+            bits |= 4
+        elif ch == 'w':
+            bits |= 2
+        elif ch == 'x':
+            bits |= 1
+        else:
+            assert ch == '-', f'acl perm {text!r}'
+    return bits
+
+
+def _acl_named_users(acl):
+    """
+    Named-user entries of a setfacl -m spec, split into access and default.
+    Each list is (uid, perm bits).
+    """
+    access, default = [], []
+    for ent in acl.split(','):
+        if not ent:
+            continue
+        parts = ent.split(':')
+        is_default = parts[0] == 'd'
+        if is_default:
+            parts = parts[1:]
+        assert len(parts) == 3 and parts[0] in ('u', 'user') and parts[1], ent
+        users = default if is_default else access
+        users.append((int(parts[1]), _acl_perm(parts[2])))
+    return access, default
+
+
+def _posix_acl_xattr(mode, users):
+    """
+    system.posix_acl_* value as getfattr -e hex prints it, for a directory
+    of the given mode plus named-user entries. The mask is the union of the
+    group class and those entries, which is what setfacl stores.
+    """
+    user_obj = (mode >> 6) & 7
+    group_obj = (mode >> 3) & 7
+    other = mode & 7
+    mask = group_obj
+    for _, perm in users:
+        mask |= perm
+    entries = [(0x01, user_obj, 0xffffffff)]
+    for uid, perm in sorted(users):
+        entries.append((0x02, perm, uid))
+    entries.append((0x04, group_obj, 0xffffffff))
+    entries.append((0x10, mask, 0xffffffff))
+    entries.append((0x20, other, 0xffffffff))
+    buf = pack('<I', 2)
+    for tag, perm, eid in entries:
+        buf += pack('<HHI', tag, perm, eid)
+    return '0x' + buf.hex()
 
 
 def verify_uuid(uuid):
@@ -230,6 +299,29 @@ class SubvolOpsHelper(RunCephCmd):
 
         return self.get_ceph_cmd_stdout(cmd).strip()
 
+    def try_getpath(self, volname, subvol_name, grp_name=None):
+        """
+        Like getpath, but returns (exitstatus, path_or_empty) without raising.
+        """
+        from io import StringIO
+        cmd = f'fs subvolume getpath {volname} {subvol_name}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        p = self.run_ceph_cmd(args=cmd, check_status=False, stdout=StringIO())
+        return p.exitstatus, p.stdout.getvalue().strip()
+
+    def info(self, volname, subvol_name, grp_name=None):
+        cmd = f'fs subvolume info {volname} {subvol_name}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def exists(self, volname, subvol_name, grp_name=None):
+        cmd = f'fs subvolume info {volname} {subvol_name}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return self.get_ceph_cmd_result(args=cmd, check_status=False) == 0
+
     def ls(self, volname, grp_name=None):
         cmd = f'fs subvolume ls {volname}'
         if grp_name:
@@ -237,12 +329,65 @@ class SubvolOpsHelper(RunCephCmd):
 
         return loads(self.get_ceph_cmd_stdout(cmd))
 
-    def auth(self, volname, subvol_name, client_id, grp_name=None):
+    def metadata_ls(self, volname, subvol_name, grp_name=None):
+        cmd = f'fs subvolume metadata ls {volname} {subvol_name}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def metadata_set(self, volname, subvol_name, key, value, grp_name=None):
+        cmd = (f'fs subvolume metadata set {volname} {subvol_name} '
+               f'{key} {value}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return self.run_ceph_cmd(cmd)
+
+    def auth(self, volname, subvol_name, client_id, grp_name=None,
+             access_level=None):
         cmd = f'fs subvolume authorize {volname} {subvol_name} {client_id}'
         if grp_name:
             cmd += f' --group-name {grp_name}'
+        if access_level:
+            cmd += f' --access_level {access_level}'
 
         self.run_ceph_cmd(cmd)
+
+    def authorized_list(self, volname, subvol_name, grp_name=None):
+        cmd = f'fs subvolume authorized_list {volname} {subvol_name}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def deauthorize(self, volname, subvol_name, client_id, grp_name=None):
+        cmd = (f'fs subvolume deauthorize {volname} {subvol_name} '
+               f'{client_id}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return self.run_ceph_cmd(cmd)
+
+    def evict(self, volname, subvol_name, client_id, grp_name=None):
+        cmd = f'fs subvolume evict {volname} {subvol_name} {client_id}'
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return self.run_ceph_cmd(cmd)
+
+    def auth_get(self, client_id):
+        if not client_id.startswith('client.'):
+            client_id = f'client.{client_id}'
+        return self.get_ceph_cmd_stdout(f'auth get {client_id}')
+
+    def auth_rotate_aes(self, client_id):
+        """
+        Kernel clients on older releases may not support newer key types.
+        """
+        if not client_id.startswith('client.'):
+            client_id = f'client.{client_id}'
+        try:
+            self.run_ceph_cmd(f'auth rotate {client_id} --key-type=aes')
+        except Exception:
+            # rotate is best-effort (same as the kclient / volumes_upgrade
+            # tasks)
+            pass
 
 
     # ----- helpers for subvol snap ops -----
@@ -280,11 +425,92 @@ class SubvolOpsHelper(RunCephCmd):
 
         return loads(self.get_ceph_cmd_stdout(cmd))
 
+    def snap_info(self, volname, subvol_name, snap_name, grp_name=None):
+        cmd = (f'fs subvolume snapshot info {volname} {subvol_name} '
+               f'{snap_name}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def snap_metadata_ls(self, volname, subvol_name, snap_name, grp_name=None):
+        cmd = (f'fs subvolume snapshot metadata ls {volname} {subvol_name} '
+               f'{snap_name}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def snap_metadata_set(self, volname, subvol_name, snap_name, key, value,
+                          grp_name=None):
+        cmd = (f'fs subvolume snapshot metadata set {volname} {subvol_name} '
+               f'{snap_name} {key} {value}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        return self.run_ceph_cmd(cmd)
+
+    def snap_clone(self, volname, subvol_name, snap_name, target_name,
+                   grp_name=None, target_grp_name=None):
+        cmd = (f'fs subvolume snapshot clone {volname} {subvol_name} '
+               f'{snap_name} {target_name}')
+        if grp_name:
+            cmd += f' --group-name {grp_name}'
+        if target_grp_name:
+            cmd += f' --target_group_name {target_grp_name}'
+        return self.run_ceph_cmd(cmd)
+
     def clone_status(self, volname, clone_name, grp_name=None):
         cmd = f'fs clone status {volname} {clone_name}'
         if grp_name:
             cmd += f' --group-name {grp_name}'
         return loads(self.get_ceph_cmd_stdout(cmd))
+
+    def group_create(self, volname, group, opts=''):
+        cmd = f'fs subvolumegroup create {volname} {group}'
+        if opts:
+            cmd += f' {opts}'
+        return self.run_ceph_cmd(cmd)
+
+    def group_info(self, volname, group):
+        return loads(self.get_ceph_cmd_stdout(
+            f'fs subvolumegroup info {volname} {group}'))
+
+
+@dataclass(frozen=True)
+class SubvolAttrsSpec:
+    """Create-option and hand-set data-dir attributes for a subvolume."""
+
+    mode: Optional[int] = None
+    size: Optional[int] = None
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+    pass_uid_gid: bool = False
+
+    isolate_ns: bool = False
+    pool: Optional[str] = None
+    pool_layout: Optional[str] = None
+
+    earmark: Optional[str] = None
+    metadata: Optional[Dict[str, str]] = None
+
+    user_xattr: Optional[Tuple[str, str]] = None
+    max_files: Optional[int] = None
+    acl: Optional[str] = None
+
+    group_attrs: bool = False
+
+
+@dataclass(frozen=True)
+class SubvolSpec:
+    """One subvolume/clone/purge recipe; attrs are held by the helper."""
+
+    name: str
+    version: int
+    role: str
+    group_name: Optional[str] = None
+    attrs: SubvolAttrsSpec = field(default_factory=SubvolAttrsSpec)
+    nsnaps: int = 0
+    # For role=clone: source subvolume name and snapshot to clone from.
+    clone_src_subvol: Optional[str] = None
+    clone_src_subvol_snap: Optional[str] = None
 
 
 class SubvolBase(SubvolOpsHelper):
@@ -297,7 +523,8 @@ class SubvolBase(SubvolOpsHelper):
 
 
     def __init__(self, mon_manager=None, mount=None, volname=None, name=None,
-                 uuid=None, grp_name=None, snap_names=None, retained=False):
+                 uuid=None, grp_name=None, snap_names=None, retained=False,
+                 attrs=None):
         '''
         :param grp_name: should be None or True.
                             * True implies set self.grp_name to generated name
@@ -329,10 +556,20 @@ class SubvolBase(SubvolOpsHelper):
         self.snap_names = list(snap_names) if snap_names else []
         self.retained = retained
 
+        # Create options and hand-set data-dir attrs. namespace is filled
+        # after create (e.g. resolve_pool) and is not part of the spec.
+        self.attrs = attrs if attrs is not None else SubvolAttrsSpec()
+        self.namespace = None
+        # Baseline from `fs subvolume info` (e.g. before auto-upgrade).
+        self.recorded_info = None
+
         # NOTE subclasses should call these methods at end of their __init__()
         # self._reset_paths()
         # self._verify_attrs()
         return
+
+    def __str__(self):
+        return f'{self.grp_name or "_nogroup"}/{self.name}'
 
     def _verify_attrs(self):
         assert type(self.volname) is str, \
@@ -346,6 +583,15 @@ class SubvolBase(SubvolOpsHelper):
         self._base_path = None
         self._meta_path = None
 
+    def update_attrs(self, **kwargs):
+        self.attrs = replace(self.attrs, **kwargs)
+
+    def _uid(self):
+        return 0 if self.attrs.uid is None else self.attrs.uid
+
+    def _gid(self):
+        return 0 if self.attrs.gid is None else self.attrs.gid
+
 
     # ----- subvol basics -----
 
@@ -355,18 +601,108 @@ class SubvolBase(SubvolOpsHelper):
         raise NotImplementedError('should\'ve been overridden')
 
     def gen_base_path(self):
-        grp_name = self.grp_name if self.grp_name else DEFAULT_GRP_NAME
-        return join(VOL_BASE_PATH, grp_name, self.name)
+        grp = self.grp_name if self.grp_name else DEFAULT_GRP_NAME
+        return join(VOL_BASE_PATH, grp, self.name)
+
+    def gen_pool_namespace(self):
+        """RADOS namespace as mgr/volumes names it (SubvolumeBase.namespace)."""
+        grp = self.grp_name if self.grp_name else DEFAULT_GRP_NAME
+        return f'{POOL_NS_PFX}_{grp}_{self.name}'
+
+    def build_create_opts(self, *, default_mode=True):
+        """
+        CLI flags derived from create-option attrs. Unittest callers that
+        pass no attrs and default_mode=True still get --mode=777.
+        """
+        a = self.attrs
+        parts = []
+        if a.size is not None:
+            parts.append(f'--size {a.size}')
+        if a.pass_uid_gid:
+            parts.append(f'--uid {self._uid()} --gid {self._gid()}')
+        if a.mode is not None:
+            parts.append(f'--mode {a.mode:o}')
+        elif default_mode:
+            parts.append('--mode=777')
+        if a.isolate_ns:
+            parts.append('--namespace-isolated')
+        if a.earmark is not None:
+            parts.append(f'--earmark {a.earmark}')
+        if a.pool_layout is not None:
+            parts.append(f'--pool_layout {a.pool_layout}')
+        return (' ' + ' '.join(parts)) if parts else ''
+
+    def expected_info(self):
+        """
+        `fs subvolume info` fields implied by create-option attrs.
+        Callers merge recorded_info / features as needed.
+        """
+        a = self.attrs
+        expected = dict(uid=self._uid(), gid=self._gid(),
+                        mode=a.mode if a.mode is not None else 0o755)
+        if a.pool is not None:
+            expected['data_pool'] = a.pool
+        if a.isolate_ns or self.namespace:
+            expected['pool_namespace'] = self.namespace
+        if a.size is not None:
+            expected['bytes_quota'] = a.size
+        if a.earmark is not None:
+            expected['earmark'] = a.earmark
+        return expected
+
+    def expected_fs_attrs(self):
+        """
+        Data-dir owner/mode/layout/quota/xattrs as getfattr and stat report
+        them. Earmark and POSIX ACLs are included, as hex xattr values.
+        """
+        a = self.attrs
+        mode = a.mode if a.mode is not None else 0o755
+        expected = {
+            'uid': str(self._uid()),
+            'gid': str(self._gid()),
+            'mode': f'{mode:o}',
+        }
+        if a.pool is not None:
+            expected['ceph.dir.layout.pool'] = a.pool
+        if a.isolate_ns or self.namespace:
+            expected['ceph.dir.layout.pool_namespace'] = self.namespace
+        if a.size is not None:
+            expected['ceph.quota.max_bytes'] = str(a.size)
+        if a.max_files is not None:
+            expected['ceph.quota.max_files'] = str(a.max_files)
+        if a.user_xattr is not None:
+            name, val = a.user_xattr
+            expected[name] = '0x' + val.encode().hex()
+        if a.earmark is not None:
+            expected[EARMARK_XATTR] = '0x' + a.earmark.encode().hex()
+        if a.acl:
+            access, default = _acl_named_users(a.acl)
+            if access:
+                expected['system.posix_acl_access'] = _posix_acl_xattr(
+                    mode, access)
+            if default:
+                expected['system.posix_acl_default'] = _posix_acl_xattr(
+                    mode, default)
+        return expected
 
 
     # ----- helpers for subvol ops -----
 
 
-    def create(self, opts=''):
-        if 'mode' not in opts:
-            opts = opts + ' ' + ' --mode=777'
+    def create(self, opts='', default_mode=True):
+        # Prefer create-option attrs when the caller did not pass opts.
+        # Explicit opts keep the historical unittest path (append --mode=777).
+        if opts:
+            if default_mode and 'mode' not in opts:
+                opts = opts + ' --mode=777'
+        else:
+            opts = self.build_create_opts(default_mode=default_mode)
 
-        return super().create(self.volname, self.name, self.grp_name, opts)
+        ret = super().create(self.volname, self.name, self.grp_name, opts)
+        if self.attrs.metadata:
+            for k, v in self.attrs.metadata.items():
+                self.metadata_set(k, v)
+        return ret
 
     def rm(self, opts=''):
         return super().rm(self.volname, self.name, self.grp_name, opts)
@@ -375,11 +711,83 @@ class SubvolBase(SubvolOpsHelper):
         return super().getpath(self.volname, self.name, self.grp_name).\
                 strip()
 
+    def try_getpath(self):
+        return super().try_getpath(self.volname, self.name, self.grp_name)
+
+    def info(self):
+        return super().info(self.volname, self.name, self.grp_name)
+
+    def record_info(self):
+        """Snapshot current `fs subvolume info` into self.recorded_info."""
+        self.recorded_info = self.info()
+
+    def exists(self):
+        return super().exists(self.volname, self.name, self.grp_name)
+
     def ls(self):
         return super().ls(self.volname, self.grp_name)
 
-    def auth(self, client_id):
-        return super().auth(self.volname, self.name, client_id, self.grp_name)
+    def metadata_ls(self):
+        return super().metadata_ls(self.volname, self.name, self.grp_name)
+
+    def metadata_set(self, key, value):
+        return super().metadata_set(self.volname, self.name, key, value,
+                                    self.grp_name)
+
+    def auth(self, client_id, access_level=None):
+        return super().auth(self.volname, self.name, client_id, self.grp_name,
+                            access_level=access_level)
+
+    def authorized_list(self):
+        return super().authorized_list(self.volname, self.name, self.grp_name)
+
+    def deauthorize(self, client_id):
+        return super().deauthorize(self.volname, self.name, client_id,
+                                   self.grp_name)
+
+    def evict(self, client_id):
+        return super().evict(self.volname, self.name, client_id, self.grp_name)
+
+    def authorize(self, client_id, access_level='rw', rotate_aes=True):
+        """
+        Authorize client_id for this subvolume and return its keyring.
+        """
+        assert 'client.' not in client_id
+        self.auth(client_id, access_level=access_level)
+        if rotate_aes:
+            self.auth_rotate_aes(client_id)
+        return self.auth_get(client_id)
+
+    def set_uuid_from_path(self, path=None):
+        """
+        Update self.uuid from a getpath-style path (.../<uuid> or
+        .../roots/<uuid>/mnt).
+        """
+        path = path if path is not None else self.getpath()
+        path = path.rstrip('/')
+        if path.endswith('/' + MNT_DIR):
+            # v3: /volumes/.../roots/<uuid>/mnt
+            self.uuid = basename(dirname(path))
+        else:
+            self.uuid = basename(path)
+        verify_uuid(self.uuid)
+        self._reset_paths()
+        return self.uuid
+
+    @property
+    def rel_data_path(self):
+        """Data directory relative to the file system root."""
+        path = getattr(self, 'data_path', None)
+        if not path:
+            return path
+        return path.lstrip('/')
+
+    def set_uuid_from_data_path(self, data_path):
+        """Set uuid from a relative/absolute pre-v3 data path (.../<uuid>)."""
+        self.uuid = data_path.rstrip('/').rsplit('/', 1)[1]
+        verify_uuid(self.uuid)
+        self._reset_paths()
+        return self.uuid
 
 
     # ----- helpers for subvol snap ops -----
@@ -400,8 +808,30 @@ class SubvolBase(SubvolOpsHelper):
     def snap_ls(self):
         return super().snap_ls(self.volname, self.name, self.grp_name)
 
+    def snap_info(self, snap_name):
+        return super().snap_info(self.volname, self.name, snap_name,
+                                 self.grp_name)
+
+    def snap_metadata_ls(self, snap_name):
+        return super().snap_metadata_ls(self.volname, self.name, snap_name,
+                                        self.grp_name)
+
+    def snap_metadata_set(self, snap_name, key, value):
+        return super().snap_metadata_set(self.volname, self.name, snap_name,
+                                         key, value, self.grp_name)
+
+    def snap_clone(self, snap_name, target_name, target_grp_name=None):
+        return super().snap_clone(self.volname, self.name, snap_name,
+                                  target_name, self.grp_name, target_grp_name)
+
     def clone_status(self):
         return super().clone_status(self.volname, self.name, self.grp_name)
+
+    def group_create(self, group, opts=''):
+        return super().group_create(self.volname, group, opts)
+
+    def group_info(self, group):
+        return super().group_info(self.volname, group)
 
 
     # ----- helpers for operating on subvol/subvol mnt path -----
@@ -425,26 +855,38 @@ class SubvolBase(SubvolOpsHelper):
 
 
     def apply_create_options(self, options=''):
-        if not options:
-            return
-
-        assert type(options) is str
-        options = options.split()
+        """
+        Apply size / namespace xattrs for fabricated subvols. Prefer instance
+        create-option attrs; fall back to parsing a legacy options string.
+        """
         xattrs = {}
 
-        if '--size' in options:
-            size = options[options.index('--size') + 1]
-            # testing that value passed to "--size" is indeed a number
-            size = int(size)
-            xattrs['ceph.quota.max_bytes'] = str(size)
+        size = self.attrs.size
+        namespace_isolated = self.attrs.isolate_ns
+        if options:
+            assert type(options) is str
+            opts = options.split()
+            updates = {}
+            if '--size' in opts:
+                size = int(opts[opts.index('--size') + 1])
+                updates['size'] = size
+            if '--namespace-isolated' in opts:
+                namespace_isolated = True
+                updates['isolate_ns'] = True
+            if updates:
+                self.update_attrs(**updates)
 
-        if '--namespace-isolated' in options:
-            grp_name = self.grp_name if self.grp_name else DEFAULT_GRP_NAME
-            xattrs['ceph.dir.layout.pool_namespace'] = \
-            f'fsvolumens_{grp_name}_{self.name}'
+        if size is not None:
+            xattrs['ceph.quota.max_bytes'] = str(size)
+        if namespace_isolated:
+            ns = self.namespace or self.gen_pool_namespace()
+            xattrs['ceph.dir.layout.pool_namespace'] = ns
+            if not self.namespace:
+                self.namespace = ns
 
         for k, v in xattrs.items():
-            self.mount.run_shell(f'setfattr {k} {v} ./{self.gen_mnt_path()}')
+            self.mount.run_shell(
+                f'setfattr -n {k} -v {v} ./{self.gen_mnt_path()}')
 
 
     # ----- helpers for sanity testing ------
@@ -502,12 +944,16 @@ class V1V2Base(SubvolBase):
     '''
 
     def __init__(self, mon_manager=None, mount=None, volname=None, name=None,
-                 uuid=None, grp_name=None, snap_names=None, retained=False):
+                 uuid=None, grp_name=None, snap_names=None, retained=False,
+                 attrs=None):
         super().__init__(mon_manager=mon_manager, mount=mount, volname=volname,
                          name=name, uuid=uuid, grp_name=grp_name,
-                         snap_names=snap_names, retained=retained)
+                         snap_names=snap_names, retained=retained, attrs=attrs)
 
-        self.uuid = uuid if uuid else gen_uuid()
+        # SubvolBase already resolves uuid=True -> str; only invent one when
+        # still unset (do not overwrite the resolved value with the raw arg).
+        if not self.uuid:
+            self.uuid = gen_uuid()
 
         self._reset_paths()
         self._verify_attrs()
@@ -552,9 +998,52 @@ class V1V2Base(SubvolBase):
     def gen_snap_path(self, snap_name):
         return join(self.gen_snap_base_path(), snap_name)
 
+    def gen_meta_file_content(self, metadata=None, state='complete'):
+        """
+        Contents of a pre-v3 .meta file. GLOBAL.path is the absolute mnt path.
+        """
+        mnt_path = self.gen_mnt_path()
+        if not mnt_path.startswith('/'):
+            mnt_path = '/' + mnt_path
+        if metadata is None:
+            metadata = self.attrs.metadata
+        text = dedent(f'''\
+            [GLOBAL]
+            version = {self.version}
+            type = subvolume
+            path = {mnt_path}
+            state = {state}
+            ''')
+
+        if metadata:
+            text += '\n[USER_METADATA]\n'
+            text += ''.join(f'{k} = {v}\n' for k, v in metadata.items())
+        return text
+
     def gen_pre_v3_snap_path(self, snap_name, upgraded=False):
-        # v2 snap data stays under .snap/<snap>/<uuid> across auto-upgrade
-        return join(self.gen_base_path(), SNAP_BASE_DIR, snap_name, self.uuid)
+        """
+        Path of a pre-v3 snapshot (v1 under the data dir; v2 data under
+        .snap/<snap>/<uuid>). upgraded only applies to v1 after auto-upgrade.
+        """
+        raise NotImplementedError('derived class should override this method')
+
+    def pre_v3_snap_path(self, snap_name):
+        """Pre-v3 snapshot path relative to the file system root."""
+        if not self.uuid and self.rel_data_path:
+            self.uuid = self.rel_data_path.rsplit('/', 1)[1]
+        return self.gen_pre_v3_snap_path(snap_name, upgraded=False).lstrip('/')
+
+    def verify_pre_v3_snap_getpath(self, snap_name):
+        """
+        `fs subvolume snapshot getpath` of a snapshot on a v1/v2 subvolume
+        is the pre-v3 snapshot path.
+        """
+        reported = self.snap_getpath(snap_name)
+        expected = '/' + self.pre_v3_snap_path(snap_name)
+        assert reported == expected, (
+            f'{self}: snapshot {snap_name} getpath returned {reported}, '
+            f'expected {expected}')
+        return reported
 
 
     # ----- create stuff without create command ------
@@ -566,20 +1055,26 @@ class V1V2Base(SubvolBase):
     def custom_create_snap(self):
         raise NotImplementedError('derived class should override this method')
 
-    def custom_subvol_auth(self, client_id, data_pool_name):
+    def custom_subvol_auth(self, client_id, data_pool_name, namespace=None,
+                           rotate_aes=True):
+        """
+        Caps matching `fs subvolume authorize` on a pre-v3 subvolume.
+        """
         assert 'client.' not in client_id
 
         subvol_mnt_path = self.gen_mnt_path()
         if subvol_mnt_path[0] != '/':
             subvol_mnt_path = '/' + subvol_mnt_path
 
+        ns = f' namespace={namespace}' if namespace else ''
         client_name = f'client.{client_id}'
-        self.run_ceph_cmd(f'auth add {client_name} '
-                          'mon "allow r" '
-                          f'osd "allow rw pool={data_pool_name}" '
-                          f'mds "allow rw path={subvol_mnt_path}"')
-
-        return self.get_ceph_cmd_stdout(f'auth get {client_name}')
+        self.run_ceph_cmd(
+            f'auth get-or-create {client_name} mon "allow r" '
+            f'mds "allow rw path={subvol_mnt_path}" '
+            f'osd "allow rw pool={data_pool_name}{ns}"')
+        if rotate_aes:
+            self.auth_rotate_aes(client_id)
+        return self.auth_get(client_id)
 
 
 class SubvolV1Helper(V1V2Base):
@@ -605,17 +1100,16 @@ class SubvolV1Helper(V1V2Base):
 
     def gen_pre_v3_snap_path(self, snap_name, upgraded=False):
         if upgraded:
-            return join(self.gen_base_path(), SubvolV3Helper.INCAR_BASE_DIR,
-                        self.uuid, SubvolV3Helper.MNT_DIR, SNAP_BASE_DIR,
-                        snap_name)
+            return join(self.gen_base_path(), INCAR_BASE_DIR, self.uuid,
+                        MNT_DIR, SNAP_BASE_DIR, snap_name)
         return join(self.gen_base_path(), self.uuid, SNAP_BASE_DIR, snap_name)
 
 
     # ----- override subvol op methods ------
 
 
-    def create(self, opts=''):
-        super().create(opts)
+    def create(self, opts='', default_mode=True):
+        super().create(opts, default_mode=default_mode)
 
     def rm(self, opts=''):
         super().rm(opts)
@@ -633,39 +1127,83 @@ class SubvolV1Helper(V1V2Base):
     # ----- create stuff without create command ------
 
 
-    def custom_create(self, create_options=''):
+    def custom_create(self, create_options='', *, pool=None, uid=None, gid=None,
+                      mode=None, earmark=None, metadata=None,
+                      populate_files=True):
         '''
-        For testing subvol auto-upgrade, create v1 subvol without using
-        'subvolume create' command.
+        For testing subvol auto-upgrade, create a v1 subvol without using
+        'subvolume create' (same layout as SubvolumeV1.create), via the
+        admin mount, one command at a time.
+
+        Keyword args override create-option attrs when not None; attrs are
+        used otherwise (and updated from create_options when that is given).
         '''
         self.uuid = gen_uuid()
+        self._reset_paths()
 
-        self.mount.run_shell(f'mkdir -p ./{self.gen_mnt_path()}')
-        self.apply_create_options(create_options)
-        self.mount.run_shell(f'chmod -R 777 ./{self.gen_mnt_path()}')
+        if create_options:
+            opts = create_options.split()
+            updates = {}
+            if '--size' in opts:
+                updates['size'] = int(opts[opts.index('--size') + 1])
+            if '--namespace-isolated' in opts:
+                updates['isolate_ns'] = True
+            if updates:
+                self.update_attrs(**updates)
 
-        self.mount.write_file(self.gen_meta_path()[1:], dedent(f'''\
-            [GLOBAL]
-            version = 1
-            type = subvolume
-            path = {self.gen_mnt_path()}
-            state = complete'''), sudo=True)
+        a = self.attrs
+        if a.isolate_ns and not self.namespace:
+            self.namespace = self.gen_pool_namespace()
 
-        self.write_files(num=5, ifx='at-creation')
+        pool = a.pool if pool is None else pool
+        uid = self._uid() if uid is None else uid
+        gid = self._gid() if gid is None else gid
+        mode = (a.mode if a.mode is not None else 0o777) if mode is None \
+            else mode
+        earmark = a.earmark if earmark is None else earmark
+        metadata = a.metadata if metadata is None else metadata
+
+        path = self.gen_mnt_path().lstrip('/')
+        m = self.mount
+        m.run_shell(f'mkdir -p -m 755 {path}', sudo=True)
+        if pool is not None:
+            m.run_shell(f'setfattr -n ceph.dir.layout.pool -v {pool} {path}',
+                        sudo=True)
+        # as SubvolumeV1.mark_subvolume()
+        m.run_shell(f'setfattr -n ceph.dir.subvolume -v 1 {path}', sudo=True)
+        if a.isolate_ns and self.namespace:
+            m.run_shell(
+                'setfattr -n ceph.dir.layout.pool_namespace -v '
+                f'{self.namespace} '
+                f'{path}', sudo=True)
+        if a.size is not None:
+            m.run_shell(f'setfattr -n ceph.quota.max_bytes -v {a.size} {path}',
+                        sudo=True)
+        if earmark:
+            m.run_shell(f'setfattr -n {EARMARK_XATTR} -v {earmark} {path}',
+                        sudo=True)
+        m.run_shell(f'chown {uid}:{gid} {path}', sudo=True)
+        m.run_shell(f'chmod {mode:o} {path}', sudo=True)
+        m.write_file(self.gen_meta_path().lstrip('/'),
+                     self.gen_meta_file_content(metadata=metadata),
+                     sudo=True)
+
+        if populate_files:
+            self.write_files(num=5, ifx='at-creation')
 
     def custom_create_snap(self, snap_name=None):
         '''
-        For testing subvol auto-upgrade, create v1 snap subvol without using
-        'subvolume snapshot create' command.
+        For testing subvol auto-upgrade, create a v1 snapshot without using
+        'subvolume snapshot create'. mkdir of <data>/.snap/<name> on the
+        mount is how a client creates it. LibCephFS.mksnap snapshots the
+        directory it is given, so passing the .snap directory itself
+        returns EINVAL, and it also needs a host libcephfs that matches
+        the cluster.
         '''
         snap_name = snap_name if snap_name else gen_subvol_snap_name()
 
-        self.mount.run_libcephfs_pybind_code(dedent(f"""
-            cephfs.mksnap('{self.gen_snap_base_path()}', '{snap_name}', 0o755)
-        """))
-
-        snap_path = self.gen_snap_path(snap_name)
-        # verify that snap was created
+        snap_path = self.gen_snap_path(snap_name).lstrip('/')
+        self.mount.run_shell(f'mkdir {snap_path}', sudo=True)
         self.mount.run_shell(f'stat ./{snap_path}', sudo=True)
 
         self.snap_names.append(snap_name)
@@ -693,12 +1231,15 @@ class SubvolV2Helper(V1V2Base):
             self._snap_base_path = join(self.gen_base_path(), SNAP_BASE_DIR)
         return self._snap_base_path
 
+    def gen_pre_v3_snap_path(self, snap_name, upgraded=False):
+        # v2 snap data stays under .snap/<snap>/<uuid> across auto-upgrade
+        return join(self.gen_base_path(), SNAP_BASE_DIR, snap_name, self.uuid)
 
     # ----- subvol op methods -----
 
 
-    def create(self, opts=''):
-        super().create(opts)
+    def create(self, opts='', default_mode=True):
+        super().create(opts, default_mode=default_mode)
 
         if self.retained:
             self.retained = False
@@ -736,15 +1277,14 @@ class SubvolV2Helper(V1V2Base):
         self.uuid = gen_uuid()
 
         self.mount.run_shell(f'mkdir -p ./{self.gen_mnt_path()}')
+        self.mount.run_shell(
+            f'setfattr -n ceph.dir.subvolume -v 1 ./{self.gen_base_path()}')
         self.apply_create_options(create_options)
         self.mount.run_shell(f'chmod -R 777 ./{self.gen_mnt_path()}')
 
-        self.mount.write_file(self.gen_meta_path()[1:], dedent(f'''\
-            [GLOBAL]
-            version = 2
-            type = subvolume
-            path = {self.gen_mnt_path()}
-            state = complete'''), sudo=True)
+        self.mount.write_file(self.gen_meta_path().lstrip('/'),
+                              self.gen_meta_file_content(),
+                              sudo=True)
 
         if populate_files:
             self.write_files(num=5, ifx='at-creation')
@@ -818,26 +1358,29 @@ class SubvolV3Helper(SubvolBase):
         if subvol:
             assert subvol and not (mon_manager or mount or volname or name or
                                    uuid or grp_name or retained)
-            assert type(subvol) in (SubvolV2Helper, SubvolV1Helper)
+            assert isinstance(subvol, (SubvolV2Helper, SubvolV1Helper))
 
             super().__init__(mon_manager=subvol.mon_manager, mount=subvol.mount,
                              volname=subvol.volname, name=subvol.name,
                              uuid=subvol.uuid, grp_name=subvol.grp_name,
                              snap_names=[], retained=subvol.retained)
-            if type(subvol) is SubvolV2Helper:
+            if isinstance(subvol, SubvolV2Helper):
                 self.has_v2_snaps = (subvol.snap_names != [])
                 self.v2_uuid = subvol.uuid if self.has_v2_snaps else None
-
                 self.v1_uuid = None
                 self.has_v1_snaps = False
-            elif type(subvol) is SubvolV1Helper:
+            elif isinstance(subvol, SubvolV1Helper):
                 self.has_v1_snaps = (subvol.snap_names != [])
                 self.v1_uuid = subvol.uuid if self.has_v1_snaps else None
-
                 self.has_v2_snaps = False
                 self.v2_uuid = None
+            else:
+                assert False, f'unexpected pre-v3 helper {type(subvol)}'
 
             self.add_incar(self.uuid, subvol.snap_names, self.retained)
+            self.attrs = subvol.attrs
+            self.namespace = subvol.namespace
+            self.recorded_info = subvol.recorded_info
         else:
             assert mount and volname and not subvol
 
@@ -929,10 +1472,14 @@ class SubvolV3Helper(SubvolBase):
         return join(self.gen_incar_base_path(), uuid)
 
     def gen_mnt_path(self, uuid=None):
-        return join(self.gen_incar_path(uuid), self.MNT_DIR)
+        uuid = uuid if uuid else self.uuid
+        return join(self.gen_base_path(), self.INCAR_BASE_DIR, uuid,
+                    self.MNT_DIR)
 
     def gen_retained_path(self, uuid=None):
-        return join(self.gen_incar_path(uuid), self.RETAINED_DIR)
+        uuid = uuid if uuid else self.uuid
+        return join(self.gen_base_path(), self.INCAR_BASE_DIR, uuid,
+                    self.RETAINED_DIR)
 
     def gen_snap_base_path(self, uuid=None):
         return join(self.gen_incar_path(uuid), SNAP_BASE_DIR)
@@ -951,7 +1498,8 @@ class SubvolV3Helper(SubvolBase):
         return join(self.gen_base_path(), SNAP_BASE_DIR, snap_name)
 
     def gen_v2_snap_data_path(self, snap_name):
-        return join(self.gen_v2_snap_path(snap_name), self.v2_uuid)
+        return join(self.gen_base_path(), SNAP_BASE_DIR, snap_name,
+                    self.v2_uuid)
 
     def gen_v1_snap_path(self, snap_name):
         assert self.v1_uuid
@@ -964,7 +1512,8 @@ class SubvolV3Helper(SubvolBase):
 
     def fetch_uuid(self):
         meta_file_name = self.mount.get_shell_stdout(
-                f'readlink ./{self.gen_meta_symlink_path()}').strip()
+                f'readlink ./{self.gen_meta_symlink_path()}',
+                sudo=True).strip()
         uuid = meta_file_name.replace('.meta.', '')
         verify_uuid(uuid)
         return uuid
@@ -1006,8 +1555,8 @@ class SubvolV3Helper(SubvolBase):
     # ----- override subvol ops methods -----
 
 
-    def create(self, opts=''):
-        super().create(opts)
+    def create(self, opts='', default_mode=True):
+        super().create(opts, default_mode=default_mode)
 
         self.uuid = self.fetch_uuid()
         if self.uuid in self.incars:
@@ -1051,27 +1600,77 @@ class SubvolV3Helper(SubvolBase):
 
 
     def verify_uuid(self, subvol_mnt_path=None):
+        """
+        Uuid in getpath is well-formed, and .meta points at .meta.<that uuid>.
+        """
         if not subvol_mnt_path:
             subvol_mnt_path = self.getpath()
+        path = subvol_mnt_path.rstrip('/')
+        if basename(path) == self.MNT_DIR:
+            path_uuid = basename(dirname(path))
+        else:
+            path_uuid = self.get_uuid_from_path(path)
+        verify_uuid(path_uuid)
+        # sudo, since a v2 clone's base dir has the source's mode and is
+        # owned by root, so it can be untraversable for a regular user.
+        link = self.mount.get_shell_stdout(
+            f'readlink ./{self.gen_meta_symlink_path()}', sudo=True).strip()
+        assert link == f'.meta.{path_uuid}', (
+            f'{self}: .meta -> {link}, expected .meta.{path_uuid}')
+        self.uuid = path_uuid
 
-        uuid = self.get_uuid_from_path(subvol_mnt_path)
-        verify_uuid(uuid)
-        self.uuid = self.fetch_uuid()
+    def verify_pre_v3_removed(self, old_data_path):
+        """Auto-upgrade kept the uuid and removed the pre-v3 data directory."""
+        old_data_path = old_data_path.rstrip('/')
+        old_uuid = old_data_path.rsplit('/', 1)[1]
+        assert self.uuid == old_uuid, (
+            f'{self}: uuid changed {old_uuid} -> {self.uuid}')
+        rel = old_data_path.lstrip('/')
+        # payload runs as a script; with get_shell_stdout() "exec" would
+        # apply to "test" alone and the echos would never run.
+        out = self.mount.get_shell_payload_stdout(
+            f'test -e {rel} && echo yes || echo no', sudo=True).strip()
+        assert out == 'no', (
+            f'{self}: pre-v3 data dir {old_data_path} still exists')
+
+    def verify_subvol(self, v3_path=None, old_data_path=None):
+        """
+        v3 layout after create or auto-upgrade. old_data_path is the pre-v3
+        data directory, checked only when auto-upgrade should have removed it.
+
+        Returns the v3 path relative to the file system root.
+        """
+        if v3_path is None:
+            v3_path = self.getpath()
+        assert v3_path == self.gen_mnt_path(), (
+            f'{self}: getpath {v3_path} != {self.gen_mnt_path()}')
+        self.verify_uuid(v3_path)
+        self.verify_layout()
+        self.verify_meta_file()
+        self.verify_subvol_ls_cmd()
+        self.verify_subvol_getpath_cmd()
+        if old_data_path:
+            self.verify_pre_v3_removed(old_data_path)
+        return v3_path.lstrip('/')
 
     def verify_layout(self):
-        self.mount.verify_path_is_dir(self.gen_base_path())
-        self.mount.verify_path_is_symlink(self.gen_meta_symlink_path())
-        self.mount.verify_path_is_reg(self.gen_meta_path())
-        self.mount.verify_path_is_dir(self.gen_incar_base_path())
+        # sudo, for the same reason as in verify_uuid().
+        is_dir = partial(self.mount.verify_path_is_dir, sudo=True)
+        is_reg = partial(self.mount.verify_path_is_reg, sudo=True)
+        is_symlink = partial(self.mount.verify_path_is_symlink, sudo=True)
+
+        is_dir(self.gen_base_path())
+        is_symlink(self.gen_meta_symlink_path())
+        is_reg(self.gen_meta_path())
+        is_dir(self.gen_incar_base_path())
 
         for incar in self.incars:
-            self.mount.verify_path_is_reg(self.gen_meta_path(incar.uuid))
-            self.mount.verify_path_is_dir(self.gen_incar_path(incar.uuid))
+            is_reg(self.gen_meta_path(incar.uuid))
+            is_dir(self.gen_incar_path(incar.uuid))
             if incar.retained:
-                self.mount.verify_path_is_dir(
-                    self.gen_retained_path(incar.uuid))
+                is_dir(self.gen_retained_path(incar.uuid))
             else:
-                self.mount.verify_path_is_dir(self.gen_mnt_path(incar.uuid))
+                is_dir(self.gen_mnt_path(incar.uuid))
 
             if not incar.snap_names:
                 continue
@@ -1088,7 +1687,7 @@ class SubvolV3Helper(SubvolBase):
 
         for path in snap_data_paths:
             try:
-                self.mount.verify_path_is_dir(path)
+                self.mount.verify_path_is_dir(path, sudo=True)
             except:
                 continue
             else:
@@ -1123,7 +1722,10 @@ class SubvolV3Helper(SubvolBase):
         meta_content = meta_content.split('\n')
 
         assert 'version = 3' in meta_content
-        assert 'type = subvolume' in meta_content
+        # A finished clone keeps type = clone. A normal subvolume is
+        # type = subvolume.
+        assert ('type = subvolume' in meta_content or
+                'type = clone' in meta_content), meta_content
 
         if self.v2_uuid:
             self.verify_meta_file_for_v2(meta_content)
@@ -1168,6 +1770,7 @@ class SubvolV3Helper(SubvolBase):
         assert reported_snap_path == exp_snap_path, \
             (f'reported_snap_path = {reported_snap_path} '
              f'exp_snap_path = {exp_snap_path}')
+        return reported_snap_path
 
     def verify_snap_ls_for_all_incars(self):
         all_snap_names = str(self.snap_ls())
