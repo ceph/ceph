@@ -320,6 +320,10 @@ class IdentityDB : public rgw::store::POSIXUserDB {
   void invalidate_bucket_placement(const std::string& bucket_name,
 				   const std::string& tenant);
 
+  /* changed_elsewhere()'s last PRAGMA data_version, -1 before the first;
+   * only the user cache watcher's thread calls it */
+  int64_t seen_data_version = -1;
+
   /* the identity-override hint's overrides of the two I9 options:
    * -1 follows the option, 0 off, 1 on */
   std::atomic<int> user_override{-1};
@@ -334,6 +338,9 @@ class IdentityDB : public rgw::store::POSIXUserDB {
    * but the base one is what SQLiteDB itself opens and closes, so
    * that is the one to use. */
   sqlite3* handle() const { return reinterpret_cast<sqlite3*>(DB::db); }
+
+  /* Configure journaling before POSIXUserDB initializes the schema. */
+  void* openDB(const DoutPrefixProvider* dpp) override;
 
   int write_bucket_placement(const DoutPrefixProvider* dpp,
 			     const BucketPlacement& bp, bool repoint);
@@ -362,6 +369,12 @@ public:
       names(cct) {}
 
   int Initialize(std::string logfile, int loglevel);
+
+  /* True if another connection (radosgw-admin, another gateway) has
+   * committed since the previous call, on the first call, and when it
+   * cannot be told.  This gateway's own commits, such as each
+   * CreateBucket's placement row, do not count. */
+  bool changed_elsewhere(const DoutPrefixProvider* dpp);
 
   /* Bucket placement.  Write, read, and remove;  enumeration is P3's.
    *

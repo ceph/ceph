@@ -16562,8 +16562,18 @@ TEST_F(NSFSIdentityDBTest, NoTwoBucketsShareOrNestADirectory)
 
   y.owner = "RGW00000000000000001";
   y.bucket_name = "y";
+  /* The writer finds nesting in two halves, each tested more than one
+   * level deep, as neither is written in terms of parent and child:
+   * - y inside x:  x is among y's parent directories, listed one per '/'
+   *   and looked up in the path index;  x is the parent of ".../a/b/c"
+   *   and the grandparent of ".../a/b/c/d".
+   * - x inside y:  x is in the index range of paths under y;  y is x's
+   *   parent ".../a", its grandparent ".../fs1", and "/ibm", whose list of
+   *   parent directories is empty.
+   * x's own path is in neither half:  UNIQUE (Path) rejects it. */
   for (const char* clash : {"/ibm/gpfs/fs1/a/b", "/ibm/gpfs/fs1/a/b/c",
-			    "/ibm/gpfs/fs1/a"}) {
+			    "/ibm/gpfs/fs1/a", "/ibm/gpfs/fs1/a/b/c/d",
+			    "/ibm/gpfs/fs1", "/ibm"}) {
     y.path = clash;
     EXPECT_EQ(db->insert_bucket_placement(env->dpp, y), -EADDRINUSE)
 	<< clash;
@@ -16578,12 +16588,50 @@ TEST_F(NSFSIdentityDBTest, NoTwoBucketsShareOrNestADirectory)
   y.path = "/ibm/gpfs/fs1/a/bc";
   EXPECT_EQ(db->insert_bucket_placement(env->dpp, y), 0)
       << "a sibling sharing a prefix was taken for a nested path";
+  /* Paths inside x are the index range from "/ibm/gpfs/fs1/a/b/" up to,
+   * not including, "/ibm/gpfs/fs1/a/b0";  the siblings just outside it
+   * are not nested:  '-' sorts before '/', and "b0" is the excluded end. */
+  nsfs::BucketPlacement z = y;
+  z.bucket_name = "z1";
+  z.path = "/ibm/gpfs/fs1/a/b-";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, z), 0)
+      << "a sibling sorting before the range was taken for a nested path";
+  z.bucket_name = "z2";
+  z.path = "/ibm/gpfs/fs1/a/b0";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, z), 0)
+      << "the sibling at the range's end was taken for a nested path";
 
   /* insert is exclusive on the name;  put repoints the name's own row,
    * which is not a clash with itself */
   x.path = "/ibm/gpfs/fs1/elsewhere";
   EXPECT_EQ(db->insert_bucket_placement(env->dpp, x), -EEXIST);
   EXPECT_EQ(db->put_bucket_placement(env->dpp, x), 0);
+}
+
+TEST_F(NSFSIdentityDBTest, LongPlacementPathsCheckComponentBoundaries)
+{
+  nsfs::BucketPlacement parent;
+  parent.owner = "owner";
+  parent.bucket_name = "parent";
+  for (int i = 0; i < 15; ++i) {
+    parent.path += "/" + std::string(249, 'x');
+  }
+  parent.path += "/café's";
+  ASSERT_EQ(db->insert_bucket_placement(env->dpp, parent), 0);
+  auto child = parent;
+  child.bucket_name = "child";
+  child.path += "/part";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, child), -EADDRINUSE);
+  child.path = parent.path + "0";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, child), 0);
+
+  parent.path = "/deep";
+  ASSERT_EQ(db->put_bucket_placement(env->dpp, parent), 0);
+  child.path = parent.path;
+  for (int i = 0; i < 1500; ++i) {
+    child.path += "/a";
+  }
+  EXPECT_EQ(db->put_bucket_placement(env->dpp, child), -EADDRINUSE);
 }
 
 /* A path we will not accept is rejected where it is stored.
@@ -16648,6 +16696,233 @@ TEST_F(NSFSIdentityDBTest, AnUnacceptablePathIsRejectedWhereItIsStored)
 	    SQLITE_OK) << (err ? err : "");
   sqlite3_free(err);
 }
+
+/* The journal mode seen from outside:  a new connection reports wal only
+ * for a WAL database, as that is recorded in the file;  of the rollback
+ * modes, persist leaves its -journal after a commit and delete does not. */
+namespace {
+std::string journal_mode_of(const std::string& file)
+{
+  sqlite3* raw = nullptr;
+  std::string mode;
+  if (sqlite3_open(file.c_str(), &raw) == SQLITE_OK) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(raw, "PRAGMA journal_mode", -1, &stmt,
+			   nullptr) == SQLITE_OK &&
+	sqlite3_step(stmt) == SQLITE_ROW) {
+      mode = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(raw);
+  return mode;
+}
+
+/* A database file per case:  an IdentityDB leaves its connection open
+ * when destroyed, so a test cannot reopen a file as its only connection.
+ * A WAL database to start from is made with a plain connection, which
+ * closes. */
+/* `name`'s database and SQLite's files beside it, removed, so a repeated
+ * run starts clean */
+void remove_database(const std::string& name)
+{
+  for (const char* suffix : {".db", ".db-wal", ".db-shm", ".db-journal"}) {
+    std::filesystem::remove(name + suffix);
+  }
+}
+
+std::unique_ptr<nsfs::IdentityDB> open_identity_db(const std::string& name)
+{
+  auto d = std::make_unique<nsfs::IdentityDB>(name, env->cct.get());
+  if (d->Initialize("", -1) != 0) {
+    d.reset();
+  }
+  return d;
+}
+
+void make_wal_database(const std::string& name)
+{
+  remove_database(name);
+  const std::string file = name + ".db";
+  sqlite3* raw = nullptr;
+  ASSERT_EQ(sqlite3_open(file.c_str(), &raw), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(raw, "PRAGMA journal_mode=wal;"
+			 "CREATE TABLE before_the_gateway (x);"
+			 "INSERT INTO before_the_gateway VALUES (1);",
+			 nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(raw), SQLITE_OK);
+  ASSERT_EQ(journal_mode_of(file), "wal");
+}
+} // anonymous namespace
+
+TEST_F(NSFSIdentityDBTest, TheJournalModeIsTheConfiguredOne)
+{
+  /* the default */
+  const std::string file = (bp / "identity").string() + ".db";
+  ASSERT_EQ(db->put_identity(env->dpp, local_identity("first")), 0);
+  EXPECT_EQ(journal_mode_of(file), "delete");
+  EXPECT_FALSE(std::filesystem::exists(file + "-wal"));
+  EXPECT_EQ(env->cct->_conf.get_val<std::string>("rgw_nsfs_userdb_wal_sync"),
+            "full");
+
+  for (const std::string mode : {"wal", "persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    ConfSetting s("rgw_nsfs_userdb_wal_sync", "normal");
+    const std::string name = (bp / ("identity-" + mode)).string();
+    remove_database(name);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity(mode)), 0);
+
+    // PRAGMA synchronous is per connection. Check it on the writer.
+    const char* check_sync = mode == "wal"
+        ? "SELECT synchronous = 1 FROM pragma_synchronous"
+        : "SELECT synchronous = 2 FROM pragma_synchronous";
+    EXPECT_EQ(d->exec(env->dpp, check_sync, [](void*, int, char** values, char**) {
+      return std::string_view(values[0]) == "1" ? 0 : 1;
+    }), SQLITE_OK);
+    EXPECT_EQ(journal_mode_of(name + ".db"), mode == "wal" ? "wal" : "delete");
+    EXPECT_EQ(std::filesystem::exists(name + ".db-wal"), mode == "wal");
+    EXPECT_EQ(std::filesystem::exists(name + ".db-journal"),
+	      mode == "persist");
+  }
+}
+
+/* A database left in WAL mode -- by an earlier setting, or another
+ * process -- is taken out of it when nothing else has it open. */
+TEST_F(NSFSIdentityDBTest, AWALDatabaseLeavesWALForARollbackJournal)
+{
+  for (const std::string mode : {"persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    const std::string name = (bp / ("was-wal-" + mode)).string();
+    make_wal_database(name);
+
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity(mode)), 0);
+    EXPECT_EQ(journal_mode_of(name + ".db"), "delete");
+    EXPECT_FALSE(std::filesystem::exists(name + ".db-wal"));
+  }
+}
+
+/* Leaving WAL needs the database to itself.  With another connection
+ * open the mode stays WAL and the gateway must refuse to start. */
+TEST_F(NSFSIdentityDBTest, RollbackModeRefusesAnActiveWALDatabase)
+{
+  const std::string name = (bp / "held").string();
+  make_wal_database(name);
+
+  sqlite3* other = nullptr;
+  ASSERT_EQ(sqlite3_open((name + ".db").c_str(), &other), SQLITE_OK);
+  auto close_other = make_scope_guard([other] { sqlite3_close(other); });
+  ASSERT_EQ(sqlite3_exec(other, "SELECT count(*) FROM before_the_gateway",
+			 nullptr, nullptr, nullptr), SQLITE_OK);
+
+  ConfSetting m("rgw_nsfs_userdb_journal_mode", "delete");
+  EXPECT_FALSE(open_identity_db(name));
+  EXPECT_EQ(journal_mode_of(name + ".db"), "wal");
+}
+
+TEST_F(NSFSIdentityDBTest, InvalidationDiscardsAnOlderUserCacheFill)
+{
+  rgw::sal::UserCache cache;
+  rgw::sal::UserCacheEntry stale, out;
+  stale.info.user_id.id = "user";
+  stale.info.access_keys["old-key"].id = "old-key";
+  auto generation = cache.get_generation();
+  cache.invalidate_user(env->dpp, "user");  // delete during a cache miss
+  cache.insert_user(env->dpp, stale, generation);
+  EXPECT_FALSE(cache.lookup_user_by_uid(env->dpp, "user", out));
+
+  generation = cache.get_generation();
+  cache.invalidate_all(env->dpp);  // external commit during a read
+  cache.insert_user(env->dpp, stale, generation);
+  EXPECT_FALSE(cache.lookup_user_by_access_key(env->dpp, "old-key", out));
+  cache.insert_user(env->dpp, stale, cache.get_generation());
+  EXPECT_TRUE(cache.lookup_user_by_access_key(env->dpp, "old-key", out));
+}
+
+#ifdef __linux__
+TEST_F(NSFSIdentityDBTest, UserCacheWatcherChecksWithoutFileEvents)
+{
+  rgw::sal::UserCache cache;
+  rgw::sal::UserCacheEntry e, out;
+  e.info.user_id.id = "cached";
+  cache.insert_user(env->dpp, e);
+  std::atomic<bool> published{false};
+  rgw::sal::UserDBWatcher watcher(cache, env->cct.get(), db->getDBfile(),
+      [&](const DoutPrefixProvider*) { return published.exchange(false); });
+  ASSERT_EQ(watcher.start(env->dpp), 0);
+  published = true;  // model a WAL index update after the last notification
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline &&
+         cache.lookup_user_by_uid(env->dpp, "cached", out)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(cache.lookup_user_by_uid(env->dpp, "cached", out));
+}
+
+/* In every journal mode, a commit on the gateway's connection keeps the
+ * user cache and another process's empties it.  In wal the other commit,
+ * too small to be checkpointed, reaches only the -wal file and becomes
+ * visible just after inotify reports it:  the case for watching the -wal
+ * and for the re-checks. */
+TEST_F(NSFSIdentityDBTest, TheUserCacheWatcherSeesAnotherProcesssCommit)
+{
+  for (const std::string mode : {"wal", "persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    const std::string name = (bp / ("watched-" + mode)).string();
+    const std::string file = name + ".db";
+    const std::string table =
+      std::filesystem::path(name).filename().string() + "_nsfs_identity";
+    remove_database(name);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+
+    rgw::sal::UserCache cache;
+    cache.set_max_size(env->dpp, 10);
+    auto cached = [&] {
+      rgw::sal::UserCacheEntry out;
+      return cache.lookup_user_by_uid(env->dpp, "cached", out);
+    };
+    /* the first answer has nothing to compare with, and counts as a
+     * change;  taken here, before the watcher's thread exists */
+    d->changed_elsewhere(env->dpp);
+    rgw::sal::UserDBWatcher w(
+      cache, env->cct.get(), file,
+      [db = d.get()](const DoutPrefixProvider* dpp) {
+	return db->changed_elsewhere(dpp);
+      });
+    ASSERT_EQ(w.start(env->dpp), 0);
+
+    rgw::sal::UserCacheEntry e;
+    e.info.user_id.id = "cached";
+    cache.insert_user(env->dpp, e);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity("own-" + mode)), 0);
+    /* Give the watcher time to process the local write event. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_TRUE(cached()) << "the gateway's own commit emptied the cache";
+
+    {
+      sqlite3* other = nullptr;
+      ASSERT_EQ(sqlite3_open(file.c_str(), &other), SQLITE_OK);
+      auto close_other = make_scope_guard([other] { sqlite3_close(other); });
+      const std::string sql = "INSERT INTO '" + table + "' (Identity) "
+	"VALUES ('other-" + mode + "');";
+      ASSERT_EQ(sqlite3_exec(other, sql.c_str(), nullptr, nullptr, nullptr),
+		SQLITE_OK) << sqlite3_errmsg(other);
+    }
+    for (int i = 0; i < 300 && cached(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(cached()) << "another process's commit kept the cache";
+    w.stop();
+  }
+}
+#endif
 
 /* ------------------------------------------------------------------ *
  * I3 -- the mapping, and the collision gate.

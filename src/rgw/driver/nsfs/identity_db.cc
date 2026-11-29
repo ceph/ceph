@@ -227,6 +227,51 @@ bool placement_path_is_acceptable(std::string_view path)
   return true;
 }
 
+/* Set the connection's journal and durability policy before the base
+ * initializer creates tables or users. Switching out of WAL can require
+ * exclusive access even when the requested rollback mode is supported. */
+void* IdentityDB::openDB(const DoutPrefixProvider* dpp)
+{
+  auto* connection = SQLiteDB::openDB(dpp);
+  if (!connection) {
+    return nullptr;
+  }
+  const auto& conf = POSIXUserDB::cct->_conf;
+  const auto want = conf.get_val<std::string>("rgw_nsfs_userdb_journal_mode");
+
+  std::string mode;
+  sqlite3_stmt* stmt = nullptr;
+  const std::string sql = "PRAGMA journal_mode=" + want;
+  int rc = sqlite3_prepare_v2(handle(), sql.c_str(), -1, &stmt, nullptr);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      if (auto* t = sqlite3_column_text(stmt, 0); t) {
+	mode = reinterpret_cast<const char*>(t);
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  if (mode != want) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: nsfs: cannot open {} in journal_mode {}: {}",
+                  getDBfile(), want, mode.empty() ? sqlite3_errstr(rc) : mode);
+    closeDB(dpp);
+    return nullptr;
+  }
+
+  const std::string sync = (mode == "wal") ?
+    conf.get_val<std::string>("rgw_nsfs_userdb_wal_sync") : "full";
+  if (exec(dpp, ("PRAGMA synchronous=" + sync).c_str(), nullptr) != SQLITE_OK) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: nsfs: cannot set synchronous={} on {}",
+                  sync, getDBfile());
+    closeDB(dpp);
+    return nullptr;
+  }
+  ldpp_dout_fmt(dpp, 1, "nsfs: userdb {}: journal_mode {}, synchronous {}",
+                getDBfile(), mode, sync);
+  return connection;
+}
+
 int IdentityDB::Initialize(std::string logfile, int loglevel)
 {
   int ret = POSIXUserDB::Initialize(logfile, loglevel);
@@ -1314,17 +1359,37 @@ int IdentityDB::write_bucket_placement(const DoutPrefixProvider* dpp,
     invalidate_bucket_placement(bp.bucket_name, bp.tenant);
   });
 
-  /* One statement, so that the containment test and the write cannot
-   * be separated by another writer:  the row goes in only if no other
-   * bucket's path contains this one or lies inside it.  Equality is
-   * UNIQUE (Path)'s. */
+  /* Each slash gives the byte length of an ancestor. Bind prefixes of
+   * the same buffer for indexed equality lookups. Descendants occupy
+   * the binary index range [path || '/', path || '0'). Both checks and
+   * the insert run in one SQLite statement. */
+  std::vector<size_t> parents;
+  for (auto pos = bp.path.find('/', 1); pos != std::string::npos;
+       pos = bp.path.find('/', pos + 1)) {
+    parents.push_back(pos);
+  }
   std::string sql =
     "INSERT INTO '" + placement_table + "' (" + PLACEMENT_COLUMNS + ") "
     "SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS ("
     "  SELECT 1 FROM '" + placement_table + "'"
     "  WHERE NOT (BucketName = ?1 AND Tenant = ?2)"
-    "  AND (substr(?3, 1, length(Path) + 1) = Path || '/'"
-    "       OR substr(Path, 1, length(?3) + 1) = ?3 || '/'))";
+    "  AND ((Path >= ?3 || '/' AND Path < ?3 || '0')";
+  const int max_params = sqlite3_limit(handle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+  const size_t bound = std::min(parents.size(), size_t(std::max(0, max_params - 5)));
+  if (!parents.empty()) {
+    sql += " OR Path IN (";
+    for (size_t i = 0; i < parents.size(); ++i) {
+      if (i < bound) {
+        sql += "?,";
+      } else {
+        /* A deep path can exceed SQLite's host parameter limit. printf's
+         * precision is in UTF-8 bytes. Only the length goes into SQL. */
+        sql += fmt::format("printf('%.{}s', ?3),", parents[i]);
+      }
+    }
+    sql.back() = ')';
+  }
+  sql += "))";
   if (repoint) {
     sql += " ON CONFLICT (BucketName, Tenant) DO UPDATE SET Path = excluded.Path,"
 	   " Owner = excluded.Owner, DefaultLocation = excluded.DefaultLocation";
@@ -1344,6 +1409,12 @@ int IdentityDB::write_bucket_placement(const DoutPrefixProvider* dpp,
   sqlite3_bind_text(st, 3, bp.path.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(st, 4, bp.owner.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int(st, 5, bp.default_location ? 1 : 0);
+  for (size_t i = 0; i < bound; ++i) {
+    if (sqlite3_bind_text(st, 6 + i, bp.path.data(), parents[i],
+                          SQLITE_STATIC) != SQLITE_OK) {
+      return -EIO;
+    }
+  }
 
   ConnectionMutex conn{sqlite3_db_mutex(handle())};
   std::lock_guard held{conn};
@@ -1468,6 +1539,36 @@ void IdentityDB::invalidate_bucket_placement(const std::string& bucket_name,
   std::unique_lock l{sh.m};
   ++sh.gen;
   sh.map.erase(k);
+}
+
+/* PRAGMA data_version changes between two reads on a connection only if
+ * another connection committed in between, in every journal mode;  the
+ * gateway has one connection, so a change is another process's.  In a
+ * rollback mode a writer mid-commit holds the database exclusively, and
+ * the read fails with SQLITE_BUSY, which -- like any failure -- counts
+ * as a change.  In wal the read does not wait:  it sees the last commit
+ * completed before it; the watcher samples again on a periodic deadline. */
+bool IdentityDB::changed_elsewhere(const DoutPrefixProvider* dpp)
+{
+  sqlite3_stmt* stmt = nullptr;
+  int64_t version = -1;
+  int rc = sqlite3_prepare_v2(handle(), "PRAGMA data_version", -1, &stmt,
+			      nullptr);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      version = sqlite3_column_int64(stmt, 0);
+    }
+  }
+  sqlite3_finalize(stmt);
+  if (version < 0) {
+    ldpp_dout_fmt(dpp, 10, "nsfs: PRAGMA data_version: {}",
+		  sqlite3_errstr(rc));
+    return true;
+  }
+  const bool changed = (version != seen_data_version);
+  seen_data_version = version;
+  return changed;
 }
 
 int IdentityDB::get_bucket_placement_db(const DoutPrefixProvider* dpp,
