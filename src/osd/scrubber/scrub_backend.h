@@ -255,12 +255,39 @@ struct formatter<auth_selection_t> {
 
 
 /**
+ * The outcome of comparing the versions of the object held by the shards
+ * to the version selected as the authoritative one
+ * (see ScrubBackend::match_in_shards()).
+ */
+struct shards_comparison_t {
+  /// the shards on which the object is missing
+  std::set<pg_shard_t> missing;
+
+  /// the shards for which shard-specific errors were noted
+  std::set<pg_shard_t> inconsistent;
+
+  /// shards for which a discrepancy (compared to the auth version) was
+  /// found, but with no shard-specific error
+  std::set<pg_shard_t> object_errors;
+
+  /// the shards holding a version of the object that matches the
+  /// selected authoritative one (and, thus, can be used as a source
+  /// when repairing)
+  std::list<pg_shard_t> auth_list;
+
+  /// set if the data digest recorded in the object-info is to be fixed
+  /// (all versions of the object agree on the data, but not with the
+  /// recorded digest)
+  bool fix_digest{false};
+};
+
+/**
  * the back-end data that is per-object
  */
 struct object_scrub_data_t {
-  std::set<pg_shard_t> cur_missing;
-  std::set<pg_shard_t> cur_inconsistent;
-  bool fix_digest{false};
+  /// the outcome of comparing the versions held by the shards to the
+  /// selected one
+  shards_comparison_t comparison;
 };
 
 
@@ -393,15 +420,7 @@ class ScrubBackend {
   ConfigProxy& m_conf;
   LoggerSinkSet& clog;
 
-  struct auth_and_obj_errs_t {
-    std::list<pg_shard_t> auth_list;
-    std::set<pg_shard_t> object_errors;
-  };
-
   std::optional<scrub_chunk_t> this_chunk;
-
-  /// the data collected/processed re the specific object being scrubbed
-  object_scrub_data_t m_current_obj;
 
   /// Maps from objects with errors to missing peers
   HobjToShardSetMapping m_missing;  // used by scrub_process_inconsistent()
@@ -439,14 +458,15 @@ class ScrubBackend {
       const hobject_t& ho,
       const ScrubMap::object& auth_object);
 
-  std::optional<auth_and_obj_errs_t> for_empty_auth_list(
-    std::list<pg_shard_t>&& auths,
-    std::set<pg_shard_t>&& obj_errors,
+  /// returns 'false' if no auth shard can be named
+  bool for_empty_auth_list(
+    shards_comparison_t& comparison,
     shard_to_scrubmap_t::const_iterator auth,
     const hobject_t& ho,
     std::stringstream& errstream);
 
-  auth_and_obj_errs_t match_in_shards(const hobject_t& ho,
+  /// compares all shards to the selected version of the object
+  shards_comparison_t match_in_shards(const hobject_t& ho,
                                       auth_selection_t& auth_sel,
                                       inconsistent_obj_wrapper& obj_result,
                                       std::stringstream& errstream);
@@ -529,9 +549,9 @@ class ScrubBackend {
     std::stringstream& errstream);
 
   void inconsistents(const hobject_t& ho,
+                     const object_scrub_data_t& obj,
                      const ScrubMap::object& auth_object,
                      object_info_t& auth_oi,  // consider moving to object
-                     auth_and_obj_errs_t&& auth_n_errs,
                      std::stringstream& errstream);
 
   int process_clones_to(const std::optional<hobject_t>& head,
