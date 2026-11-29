@@ -180,19 +180,46 @@ int posix_direct_write(int fd, int64_t ofs, bufferlist& bl,
   return 0;
 }
 
-bool posix_io_engine_is_uring(CephContext* cct, const char* engine_opt)
+NSFSIOConf::NSFSIOConf(ConfigProxy& conf)
+  : conf(conf),
+    use_uring(conf.get_val<std::string>("rgw_nsfs_io_engine") == "io_uring"),
+    sync_policy(rgw::posix::parse_sync_policy(
+        conf.get_val<std::string>("rgw_posix_sync_policy")))
 {
-  return cct->_conf.get_val<std::string>(engine_opt) == "io_uring";
+  conf.add_observer(this);
+  refresh();
+}
+
+NSFSIOConf::~NSFSIOConf()
+{
+  conf.remove_observer(this);
+}
+
+void NSFSIOConf::refresh()
+{
+  // ConfigProxy can dispatch concurrent callbacks. Serialize the reads as
+  // well as the stores so an older callback cannot publish stale values.
+  std::lock_guard lock(refresh_mutex);
+  nsfs_direct_io = conf.get_val<bool>("rgw_nsfs_direct_io");
+  nsfs_read_fadvise = conf.get_val<int64_t>("rgw_nsfs_read_fadvise");
+  nsfs_write_fadvise = conf.get_val<int64_t>("rgw_nsfs_write_fadvise");
+  nsfs_get_iodepth = conf.get_val<uint64_t>("rgw_nsfs_get_iodepth");
+  nsfs_put_iodepth = conf.get_val<uint64_t>("rgw_nsfs_put_iodepth");
+  nsfs_read_chunk_size = conf.get_val<Option::size_t>("rgw_nsfs_read_chunk_size");
+  nsfs_write_chunk_size = conf.get_val<Option::size_t>("rgw_nsfs_write_chunk_size");
+}
+
+std::vector<std::string> NSFSIOConf::get_tracked_keys() const noexcept
+{
+  return {"rgw_nsfs_direct_io", "rgw_nsfs_read_fadvise", "rgw_nsfs_write_fadvise",
+          "rgw_nsfs_get_iodepth", "rgw_nsfs_put_iodepth",
+          "rgw_nsfs_read_chunk_size", "rgw_nsfs_write_chunk_size"};
 }
 
 bool posix_try_use_uring(const DoutPrefixProvider* dpp, optional_yield y,
-                         bool nsfs)
+                         bool nsfs, bool use_uring)
 {
-  if (!y) {
-    return false;
-  }
-  const char* engine_opt = nsfs ? "rgw_nsfs_io_engine" : "rgw_posix_io_engine";
-  if (!posix_io_engine_is_uring(dpp->get_cct(), engine_opt)) {
+  if (!y || !use_uring) {
     return false;
   }
   if (!posix_uring_ensure_ring(dpp, nsfs)) {
@@ -740,7 +767,7 @@ bool posix_uring_ensure_ring(const DoutPrefixProvider* dpp, bool nsfs)
    * waited on individually, so a handful of entries is the whole
    * requirement and the configured data depth is irrelevant. */
   unsigned entries;
-  if (posix_io_engine_is_uring(cct, (std::string(prefix) + "_io_engine").c_str())) {
+  if (cct->_conf.get_val<std::string>(std::string(prefix) + "_io_engine") == "io_uring") {
     entries = cct->_conf.get_val<uint64_t>(
 	std::string(prefix) + "_io_uring_queue_depth");
     if (entries < POSIX_URING_MAX_IODEPTH) {

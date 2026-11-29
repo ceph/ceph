@@ -22818,6 +22818,50 @@ TEST_F(NSFSPlacedEvictingTest, ATenantsPlacedBucketsEvictedPartsSurvive)
   evict_and_complete("t1");
 }
 
+TEST(NSFSIOConfig, StartupChoicesAreFixedAndRuntimeUpdatesStayInTheirContext)
+{
+  ConfigProxy first(false), second(false);
+  first->cluster = second->cluster = "ceph";
+  ASSERT_EQ(first.set_val("rgw_nsfs_io_engine", "io_uring"), 0);
+  ASSERT_EQ(first.set_val("rgw_nsfs_get_iodepth", "4"), 0);
+  ASSERT_EQ(second.set_val("rgw_posix_sync_policy", "relaxed"), 0);
+  NSFSIOConf a(first), b(second);
+  EXPECT_TRUE(a.use_uring);
+  EXPECT_FALSE(b.use_uring);
+  EXPECT_EQ(a.sync_policy, rgw::posix::SyncPolicy::COMPLETE);
+  EXPECT_EQ(b.sync_policy, rgw::posix::SyncPolicy::RELAXED);
+  EXPECT_EQ(a.nsfs_get_iodepth.load(), 4u);
+
+  first.set_safe_to_start_threads();
+  EXPECT_EQ(first.set_val("rgw_posix_sync_policy", "relaxed"), -EPERM);
+  EXPECT_EQ(first.set_val("rgw_nsfs_io_engine", "sync"), -EPERM);
+  EXPECT_EQ(first.set_val("rgw_posix_io_engine", "io_uring"), -EPERM);
+
+  ASSERT_EQ(second.set_val("rgw_nsfs_get_iodepth", "8"), 0);
+  second.apply_changes(nullptr);
+  EXPECT_EQ(b.nsfs_get_iodepth.load(), 8u);
+  EXPECT_EQ(a.nsfs_get_iodepth.load(), 4u);
+}
+
+TEST(NSFSIOConfig, ConcurrentNotificationsLeaveTheLatestValuePublished)
+{
+  ConfigProxy conf(false);
+  conf->cluster = "ceph";
+  NSFSIOConf io(conf);
+  auto update = [&](unsigned first) {
+    for (unsigned i = 0; i < 100; ++i) {
+      ASSERT_EQ(conf.set_val("rgw_nsfs_put_iodepth",
+                             std::to_string(first + i % 2)), 0);
+      conf.apply_changes(nullptr);
+    }
+  };
+  std::thread other(update, 1);
+  update(3);
+  other.join();
+  EXPECT_EQ(io.nsfs_put_iodepth.load(),
+            conf.get_val<uint64_t>("rgw_nsfs_put_iodepth"));
+}
+
 /* The relaxed sync policy syncs every filesystem that holds a bucket.
  * Under it a write is not fsync'd, and syncfs() flushes only the
  * filesystem its descriptor is on;  one descriptor on the base path
