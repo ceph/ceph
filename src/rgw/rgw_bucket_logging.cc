@@ -248,21 +248,19 @@ std::string full_bucket_name(const rgw::sal::Bucket* bucket) {
   return fmt::format("{}:{}", bucket->get_tenant(), bucket->get_name());
 }
 
-int new_logging_object(const configuration& conf,
-    const std::unique_ptr<rgw::sal::Bucket>& target_bucket,
-    std::string& obj_name,
+static std::string generate_logging_object_name(const configuration& conf,
     const DoutPrefixProvider *dpp,
     const std::string& region,
     rgw::sal::Bucket* source_bucket,
-    optional_yield y,
-    std::optional<std::string> old_name,
-    RGWObjVersionTracker* objv_tracker) {
+    std::optional<std::string> old_name) {
   const auto tt = ceph::coarse_real_time::clock::to_time_t(ceph::coarse_real_time::clock::now());
   std::tm t{};
   localtime_r(&tt, &t);
 
+  // when rolling over "old_name", the counter in the unique part of the name is incremented
   const auto unique = incremental_string<CounterStringLength, RandomStringLength>(dpp, old_name);
 
+  std::string obj_name;
   switch (conf.obj_key_format) {
     case KeyFormat::Simple:
       // [DestinationPrefix][YYYY]-[MM]-[DD]-[hh]-[mm]-[ss]-[UniqueString]
@@ -286,6 +284,19 @@ int new_logging_object(const configuration& conf,
       }
       break;
   }
+  return obj_name;
+}
+
+int new_logging_object(const configuration& conf,
+    const std::unique_ptr<rgw::sal::Bucket>& target_bucket,
+    std::string& obj_name,
+    const DoutPrefixProvider *dpp,
+    const std::string& region,
+    rgw::sal::Bucket* source_bucket,
+    optional_yield y,
+    std::optional<std::string> old_name,
+    RGWObjVersionTracker* objv_tracker) {
+  obj_name = generate_logging_object_name(conf, dpp, region, source_bucket, old_name);
   const auto& target_bucket_id = target_bucket->get_key();
   int ret = target_bucket->set_logging_object_name(obj_name, conf.target_prefix, y, dpp, (old_name == std::nullopt), objv_tracker);
   if (ret == -EEXIST || ret == -ECANCELED) {
