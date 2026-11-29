@@ -18,6 +18,7 @@
 
 #ifdef HAVE_SYS_PRCTL_H
 #include <sys/prctl.h>
+#include <cstdlib>
 #endif
 
 using namespace std;
@@ -66,6 +67,14 @@ static int usage()
 int main(int argc, char *argv[])
 { 
   int r{0};
+
+  /* With TZ unset, glibc's mktime() and localtime() check /etc/localtime
+   * on every call, under a lock that every thread shares.  Lifecycle calls
+   * mktime() for each object it checks, and bucket logging for each
+   * request it logs.  Named here, the file is read once;  a time zone
+   * change then needs a restart.  Set before any thread exists, since
+   * setenv() is not thread-safe, and only when TZ is unset. */
+  setenv("TZ", ":/etc/localtime", 0);
 
   // dout() messages will be sent to stderr, but FCGX wants messages on stdout
   // Redirect stderr to stdout.
