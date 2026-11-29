@@ -713,7 +713,6 @@ def test_concurrent_source_bucket_delete(s3_client, logging_type, delayed_delete
             list(executor.map(lambda bucket: s3_client.delete_bucket(Bucket=bucket), source_buckets))
 
         counts = count_standard_records(s3_client, log_bucket, 'REST.DELETE.BUCKET', prefix)
-        # without the fix, the records of concurrently deleted source buckets could be lost
         assert all(counts[bucket] == 1 for bucket in source_buckets), \
             f"REST.DELETE.BUCKET records per source bucket: {dict(counts)}"
     finally:

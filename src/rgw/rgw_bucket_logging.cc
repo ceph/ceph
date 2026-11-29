@@ -593,8 +593,11 @@ int log_record(rgw::sal::Driver* driver,
   const auto region = driver->get_zone()->get_zonegroup().get_api_name();
   std::string obj_name;
   RGWObjVersionTracker objv_tracker;
-  ret = target_bucket->get_logging_object_name(obj_name, conf.target_prefix, y, dpp, &objv_tracker);
-  if (ret == 0) {
+  if (bucket_deleted) {
+    // last record of the deleted bucket: write it to its own logging object and commit
+    // it below, instead of the pending logging object shared with other source buckets
+    obj_name = generate_logging_object_name(conf, dpp, region, input.bucket, std::nullopt);
+  } else if (ret = target_bucket->get_logging_object_name(obj_name, conf.target_prefix, y, dpp, &objv_tracker); ret == 0) {
     const auto time_to_commit = time_from_name(obj_name, dpp) + ceph::timespan{std::chrono::seconds{conf.obj_roll_time}};
     if (ceph::coarse_real_time::clock::now() > time_to_commit) {
       ldpp_dout(dpp, 20) << "INFO: logging object '" << obj_name << "' exceeded its time, will be committed to logging bucket '" <<
@@ -740,12 +743,15 @@ int log_record(rgw::sal::Driver* driver,
     }
   }
 
+  // the dedicated logging object of a deleted bucket holds a single record and is
+  // committed right after it is written, so it is written synchronously and never rolled over
+  const bool async_write = async_completion && !bucket_deleted;
   if (ret = target_bucket->write_logging_object(obj_name,
         record,
         conf.target_prefix,
         y,
         dpp,
-        async_completion); ret < 0 && ret != -EFBIG) {
+        async_write); ret < 0 && (ret != -EFBIG || bucket_deleted)) {
     ldpp_dout(dpp, 1) << "ERROR: failed to write record to logging object '" <<
       obj_name << "'. ret = " << ret << dendl;
     set_journal_err(fmt::format("Failed to write record to logging object of logging bucket {}", target_bucket->get_name()));
@@ -774,11 +780,10 @@ int log_record(rgw::sal::Driver* driver,
   ldpp_dout(dpp, 20) << "INFO: wrote logging record: '" << record << "' to '" << obj_name << "'" << dendl;
 
   if (bucket_deleted) {
-    // Commit the last log record in case the src bucket is being deleted or it will never be accessible
-    if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region,
-                                      input.bucket, y, true, &objv_tracker, false, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
-      ldpp_dout(dpp, 5) << "WARNING: could not commit pending logging object of bucket '" <<
-        input.src_bucket_name << ", ret = " << ret << dendl;
+    // commit the last record now, as the source bucket will never be accessed again
+    if (ret = target_bucket->commit_logging_object(obj_name, y, dpp, conf.target_prefix, nullptr, false); ret < 0) {
+      ldpp_dout(dpp, 5) << "WARNING: could not commit logging object '" << obj_name << "' of deleted bucket '" <<
+        input.bucket->get_key() << "'. ret = " << ret << dendl;
       return ret;
     }
   }
