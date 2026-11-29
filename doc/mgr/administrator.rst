@@ -214,7 +214,8 @@ are normal, since all modules start at the same time. Watch how fast
 ``gil_slow_waits`` grows rather than its value. To start again from zero, run
 ``ceph daemon mgr.${MGRNAME} perf reset all``.
 
-To find which module waited, raise the Manager debug level:
+To find which module waited and which one held the GIL, raise the Manager
+debug level:
 
 .. prompt:: bash #
 
@@ -222,9 +223,16 @@ To find which module waited, raise the Manager debug level:
 
 Slow waits are then logged in the Manager log, at most one line per second.
 Each line names the waiting module and, when Python code was running, the
-function and line where it waited::
+function and line where it waited. It also names a module that held the
+GIL during the wait, usually the one holding it when the wait started, and
+where that module's thread was when the line was logged::
 
     mgr log_slow_wait without_gil_t::acquire_gil: module 'progress' waited 0.007915636s for the GIL, python frame: config_notify (/usr/share/ceph/mgr/progress/module.py:502)
+    mgr log_slow_wait Gil::Gil: module 'balancer' waited 0.082760066s for the GIL, held by module 'selftest' at eval (/usr/share/ceph/mgr/selftest/module.py:505)
+
+Here ``balancer`` is the module being slowed down, and ``selftest`` is
+a likely cause. The per-module ``cpu_usage`` counters described above help
+confirm a busy module.
 
 ``Gil::Gil`` means the Manager was calling into the module, and
 ``without_gil_t::acquire_gil`` means the module was returning from a call

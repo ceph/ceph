@@ -25,7 +25,6 @@
 
 #include <fmt/format.h>
 
-#include <mutex>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -40,6 +39,11 @@
 
 using namespace std::literals;
 
+// gil_holder.c
+extern "C" PyThreadState *ceph_gil_holder(void);
+extern "C" int ceph_live_thread_frame(PyThreadState *ts,
+                                      PyFrameObject **frame);
+
 namespace {
 
 // The module the thread is tagged with, or nullptr. Points at a name that
@@ -52,21 +56,28 @@ std::string_view thread_tag()
   return thread_module_name ? *thread_module_name : std::string_view{};
 }
 
+// The thread state a tagged Gil last released the GIL from, and its
+// module: Gil deletes a new thread state as it releases the GIL, so a
+// waiter can't look it up anymore. Written by ~Gil before releasing and
+// read by a waiter after acquiring, so the GIL serializes them.
+struct {
+  PyThreadState *ts = nullptr;
+  std::string mgr_module;
+} last_tagged_release;
+
 // CPython's default sys.getswitchinterval(): how long a waiter lets the
 // holder run before asking it to drop the GIL.
 constexpr auto slow_wait_threshold = 5ms;
 constexpr auto slow_wait_log_interval = 1s;
 
 // At debug_mgr 5, at most one slow wait is logged per interval; the rest
-// are summed up in the next report.
+// are summed up in the next report. Only used with the GIL held.
 struct {
   ceph::mono_time next_report;
   uint64_t skipped = 0;
   ceph::timespan worst_skipped{};
   std::string worst_skipped_module;
 } slow_wait_log_limit;
-// Taken with the GIL held; a leaf lock, never held while logging.
-std::mutex slow_wait_log_limit_lock;
 
 // Read once: called with the GIL held, and get_val() takes a lock.
 std::string_view module_root()
@@ -151,9 +162,10 @@ python_context get_python_context(PyFrameObject *innermost)
 struct gil_wait {
   const char *caller; // "Gil::Gil" or "without_gil_t::acquire_gil"
   ceph::timespan wait;
+  PyThreadState *holder; // from ceph_gil_holder(), right before the wait
 };
 
-// Walks the Python stack, so only stream it once the line is gathered.
+// Walks Python stacks, so only stream it once the line is gathered.
 std::ostream &operator<<(std::ostream &out, const gil_wait &w)
 {
   // The waiter's tag is exact, so it wins over its stack.
@@ -167,9 +179,29 @@ std::ostream &operator<<(std::ostream &out, const gil_wait &w)
   if (!waiter_ctx.location.empty()) {
     out << ", python frame: " << waiter_ctx.location;
   }
+  if (w.holder == nullptr || w.holder == PyThreadState_Get()) {
+    return out;
+  }
+  // The release record is only for a deleted thread state; a live one at
+  // the same address is a newer thread state.
+  PyFrameObject *frame;
+  const bool alive = ceph_live_thread_frame(w.holder, &frame);
+  auto holder_ctx = get_python_context(frame);
+  Py_XDECREF(frame);
+  if (!alive && w.holder == last_tagged_release.ts) {
+    holder_ctx.mgr_module = last_tagged_release.mgr_module;
+  }
+  out << ", held by module '"
+      << (holder_ctx.mgr_module.empty() ? "(unknown)"
+                                        : holder_ctx.mgr_module)
+      << "'";
+  if (!holder_ctx.location.empty()) {
+    out << " at " << holder_ctx.location;
+  }
   return out;
 }
 
+// Called with the GIL held, right after a slow acquire.
 void log_slow_wait(const gil_wait &w)
 {
   if (g_conf()->subsys.should_gather<ceph_subsys_mgr, 20>()) {
@@ -179,7 +211,6 @@ void log_slow_wait(const gil_wait &w)
   if (!g_conf()->subsys.should_gather<ceph_subsys_mgr, 5>()) {
     return;
   }
-  std::unique_lock l{slow_wait_log_limit_lock};
   auto &limit = slow_wait_log_limit;
   const auto now = ceph::mono_clock::now();
   if (now < limit.next_report) {
@@ -192,7 +223,6 @@ void log_slow_wait(const gil_wait &w)
   }
   const auto ended =
     std::exchange(limit, {.next_report = now + slow_wait_log_interval});
-  l.unlock();
   dout(5) << w;
   if (ended.skipped > 0) {
     const auto &worst_module = ended.worst_skipped_module;
@@ -220,9 +250,10 @@ void record_gil_wait(int counter, const gil_wait &w)
 // Restores ts, taking the GIL. caller names the waiting code in the log.
 gil_wait timed_restore_thread(const char *caller, PyThreadState *ts)
 {
+  PyThreadState *holder = ceph_gil_holder();
   const auto start = ceph::mono_clock::now();
   PyEval_RestoreThread(ts);
-  return {caller, ceph::mono_clock::now() - start};
+  return {caller, ceph::mono_clock::now() - start, holder};
 }
 
 } // anonymous namespace
@@ -305,12 +336,17 @@ Gil::Gil(SafeThreadState &ts, bool new_thread, const std::string &module_name)
 
 Gil::~Gil()
 {
+  // A copy, not the pointer: it's read after the name's owner may be gone.
+  if (const auto tag = thread_tag(); !tag.empty()) {
+    last_tagged_release.ts = PyThreadState_Get();
+    last_tagged_release.mgr_module = tag;
+  }
   // Release the GIL, reset the thread state to NULL
   if (pNewThreadState != nullptr) {
     dout(20) << "Destroying new thread state " << pNewThreadState << dendl;
     PyThreadState_Clear(pNewThreadState);
-    PyEval_SaveThread();
-    PyThreadState_Delete(pNewThreadState);
+    // Deletes it with the GIL held, then releases the GIL.
+    PyThreadState_DeleteCurrent();
   } else {
     PyEval_SaveThread();
   }

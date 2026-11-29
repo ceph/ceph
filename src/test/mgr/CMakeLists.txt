@@ -77,6 +77,7 @@ target_link_libraries(unittest_mgr_servicemap
 add_executable(unittest_mgr_gil
   test_gil.cc
   ${CMAKE_SOURCE_DIR}/src/mgr/Gil.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/gil_holder.c
   ${CMAKE_SOURCE_DIR}/src/mgr/mgr_perf_counters.cc)
 add_ceph_unittest(unittest_mgr_gil)
 target_link_libraries(unittest_mgr_gil ceph-common global
