@@ -11,7 +11,15 @@
 #include "include/buffer.h"
 #include "include/function2.hpp"
 #include "common/async/yield_context.h"
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "common/config_obs.h"
 #include "common/dout.h"
+#include "sync_policy.h"
 
 namespace rgw::sal {
 
@@ -41,11 +49,33 @@ inline int64_t posix_align_up(int64_t x, int64_t a = POSIX_DIRECT_ALIGN) {
 int posix_direct_write(int fd, int64_t ofs, bufferlist& bl,
                        const DoutPrefixProvider* dpp);
 
-bool posix_io_engine_is_uring(CephContext* cct, const char* engine_opt);
+// Owned by the NSFS driver. Files inherit a reference from their root directory.
+class NSFSIOConf : public md_config_obs_t {
+  ConfigProxy& conf;
+  std::mutex refresh_mutex;
+  void refresh();
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy&, const std::set<std::string>&) override {
+    refresh();
+  }
+
+public:
+  explicit NSFSIOConf(ConfigProxy& conf);
+  ~NSFSIOConf() override;
+  const bool use_uring;
+  const rgw::posix::SyncPolicy sync_policy;
+  std::atomic<bool> nsfs_direct_io{false};
+  std::atomic<int64_t> nsfs_read_fadvise{0};
+  std::atomic<int64_t> nsfs_write_fadvise{0};
+  std::atomic<uint64_t> nsfs_get_iodepth{1};
+  std::atomic<uint64_t> nsfs_put_iodepth{1};
+  std::atomic<int64_t> nsfs_read_chunk_size{0};
+  std::atomic<int64_t> nsfs_write_chunk_size{0};
+};
 
 /* engine=io_uring, yield available, and the thread-local ring is ready. */
 bool posix_try_use_uring(const DoutPrefixProvider* dpp, optional_yield y,
-                         bool nsfs);
+                         bool nsfs, bool use_uring);
 
 /* Clamp QD to 2 for the sync engine; log if the configured value is higher. */
 unsigned posix_sync_clamp_iodepth(const DoutPrefixProvider* dpp, unsigned qd,
