@@ -312,8 +312,9 @@ void ScrubBackend::collect_omap_stats(
 /*
  * Handling one object of the chunk.
  *
- * If the object is found to be damaged, note_auth_peer() is called
- * (via compare_obj_in_maps()) to record the selected authoritative peer.
+ * If the object is found to be damaged, note_object_to_repair() is called
+ * (via compare_obj_in_maps()) to record the shards to repair, and the
+ * selected authoritative peer.
  */
 void ScrubBackend::scrub_object(const hobject_t& ho)
 {
@@ -332,21 +333,26 @@ void ScrubBackend::scrub_object(const hobject_t& ho)
 }
 
 /*
- * note_auth_peer() updates:
+ * note_object_to_repair() updates:
  *
- *  - m_auth_peer: adds the selected authoritative version of this damaged
- *    object.
+ *  - m_to_repair: adds an entry for this damaged object, naming the
+ *    shards to repair and the selected authoritative version.
  *
  *  - m_cleaned_meta_map: replaces the [ho] entry with the relevant object
  *    in the scrub-map of that selected peer
  */
-void ScrubBackend::note_auth_peer(const hobject_t& ho, pg_shard_t auth_peer)
+void ScrubBackend::note_object_to_repair(
+    const hobject_t& ho,
+    pg_shard_t auth_peer,
+    std::set<pg_shard_t>&& bad_shards)
 {
   const auto& auth_smap = this_chunk->received_maps.at(auth_peer);
   const auto obj_in_auth = auth_smap.objects.find(ho);
   ceph_assert(obj_in_auth != auth_smap.objects.end());
 
-  m_auth_peer.emplace(ho, std::make_pair(obj_in_auth->second, auth_peer));
+  m_to_repair.emplace(
+      ho,
+      obj_repair_t{auth_peer, obj_in_auth->second, std::move(bad_shards)});
 
   m_cleaned_meta_map.objects.erase(ho);
   m_cleaned_meta_map.objects.insert(*obj_in_auth);
@@ -355,18 +361,18 @@ void ScrubBackend::note_auth_peer(const hobject_t& ho, pg_shard_t auth_peer)
 int ScrubBackend::scrub_process_inconsistent()
 {
   dout(20) << fmt::format(
-		  "{}: {} (m_repair:{}) good peers tbl #: {}", __func__,
-		  m_mode_desc, m_repair, m_auth_peer.size())
+                  "{}: {} (m_repair:{}) objects to repair #: {}", __func__,
+                  m_mode_desc, m_repair, m_to_repair.size())
 	   << dendl;
 
-  ceph_assert(!m_auth_peer.empty());
-  // authoritative only store objects which are missing or inconsistent.
+  ceph_assert(!m_to_repair.empty());
+  // m_to_repair only holds objects with missing or inconsistent shards
 
   // some tests expect an error message that does not contain the __func__ and
   // PG:
   auto err_msg = fmt::format(
       "{} {} {} missing, {} inconsistent objects", m_formatted_id, m_mode_desc,
-      m_missing.size(), m_inconsistent.size());
+      m_missing.size(), m_inconsistent_count);
 
   dout(4) << err_msg << dendl;
   clog.error() << err_msg;
@@ -374,23 +380,13 @@ int ScrubBackend::scrub_process_inconsistent()
   ceph_assert(m_repair);
   int fixed_cnt{0};
 
-  for (const auto& [hobj, auth_peer] : m_auth_peer) {
-
-    auto missing_entry = m_missing.find(hobj);
-
-    if (missing_entry != m_missing.end()) {
-      repair_object(
-          hobj, auth_peer.second, auth_peer.first,
-          missing_entry->second);
-      fixed_cnt += missing_entry->second.size();
-    }
-
-    if (m_inconsistent.contains(hobj)) {
-      repair_object(
-          hobj, auth_peer.second, auth_peer.first,
-	  m_inconsistent[hobj]);
-      fixed_cnt += m_inconsistent[hobj].size();
-    }
+  // the missing shards and the inconsistent ones are repaired the same
+  // way: the object is marked as missing on all of them.
+  for (const auto& [hobj, to_repair] : m_to_repair) {
+    repair_object(
+        hobj, to_repair.auth_shard, to_repair.auth_object,
+        to_repair.bad_shards);
+    fixed_cnt += to_repair.bad_shards.size();
   }
   return fixed_cnt;
 }
@@ -944,7 +940,7 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
     m_missing[ho] = comparison.missing;
   }
   if (!inconsistent.empty()) {
-    m_inconsistent[ho] = inconsistent;
+    ++m_inconsistent_count;
   }
 
   if (comparison.fix_digest) {
@@ -962,10 +958,14 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
 
   if (!inconsistent.empty() ||
       !comparison.missing.empty()) {
-    // the object is damaged. Note the peer selected as the authoritative
-    // source (the auth list is never empty here - see for_empty_auth_list())
+    // the object is damaged. Note the shards to repair (whether missing
+    // or inconsistent), and the peer selected as the authoritative source
+    // (the auth list is never empty here - see for_empty_auth_list())
     ceph_assert(!comparison.auth_list.empty());
-    note_auth_peer(ho, comparison.auth_list.back());
+    std::set<pg_shard_t> bad_shards{comparison.missing};
+    bad_shards.insert(
+        inconsistent.begin(), inconsistent.end());
+    note_object_to_repair(ho, comparison.auth_list.back(), std::move(bad_shards));
 
   } else if (!comparison.fix_digest && m_is_replicated) {
 

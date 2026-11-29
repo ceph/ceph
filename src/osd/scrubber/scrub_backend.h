@@ -69,7 +69,17 @@ using digests_fixes_t = std::vector<std::pair<hobject_t, data_omap_digests_t>>;
 using shard_info_map_t = std::map<pg_shard_t, shard_info_wrapper>;
 using shard_to_scrubmap_t = std::map<pg_shard_t, ScrubMap>;
 
-using auth_peer_t = std::pair<ScrubMap::object, pg_shard_t>;
+/**
+ * a damaged object: the shards on which it should be repaired, and
+ * the version of the object selected as the authoritative one.
+ */
+struct obj_repair_t {
+  pg_shard_t auth_shard;
+  /// the object, as it appears in the scrub-map of the auth shard
+  ScrubMap::object auth_object;
+  /// the shards on which the object is either missing or inconsistent
+  std::set<pg_shard_t> bad_shards;
+};
 
 using wrapped_err_t =
   std::variant<inconsistent_obj_wrapper, inconsistent_snapset_wrapper>;
@@ -387,10 +397,13 @@ class ScrubBackend {
   const omap_stat_t& this_scrub_omapstats() const { return m_omap_stats; }
 
   /**
-   * the number of objects that have an authoritative peer selected for
-   * them (which equates with the number of damaged objects in this chunk)
+   * the number of damaged objects, found so far in this scrub session,
+   * that can be repaired: objects that are either missing or inconsistent
+   * on at least one of the shards, and for which a good version to repair
+   * from was selected.
+   * Note: damaged objects for which no such version exists are not counted.
    */
-  int authoritative_peers_count() const { return m_auth_peer.size(); }
+  int repairable_objects_count() const { return m_to_repair.size(); }
 
   std::ostream& logger_prefix(std::ostream* _dout, const ScrubBackend* t);
 
@@ -413,8 +426,9 @@ class ScrubBackend {
   /// collecting some scrub-session-wide omap stats
   omap_stat_t m_omap_stats;
 
-  /// Mapping: object with errors -> the selected good peer
-  std::map<hobject_t, auth_peer_t> m_auth_peer;
+  /// Mapping: object with errors -> the shards to repair & the selected
+  /// good peer
+  std::map<hobject_t, obj_repair_t> m_to_repair;
 
   // shorthands:
   ConfigProxy& m_conf;
@@ -422,11 +436,13 @@ class ScrubBackend {
 
   std::optional<scrub_chunk_t> this_chunk;
 
-  /// Maps from objects with errors to missing peers
-  HobjToShardSetMapping m_missing;  // used by scrub_process_inconsistent()
+  /// Maps from objects with errors to the peers on which they are missing.
+  /// Used for reporting only.
+  HobjToShardSetMapping m_missing;
 
-  /// Maps from objects with errors to inconsistent peers
-  HobjToShardSetMapping m_inconsistent;  // used by scrub_process_inconsistent()
+  /// the number of objects found to be inconsistent on at least one shard.
+  /// Used for reporting only.
+  int m_inconsistent_count{0};
 
   /// Cleaned std::map pending snap metadata scrub
   ScrubMap m_cleaned_meta_map{};
@@ -572,13 +588,17 @@ class ScrubBackend {
   void scrub_object(const hobject_t& ho);
 
   /**
-   * called for a damaged object: note the peer selected as the
-   * authoritative source for that object. Updates:
-   *   - m_auth_peer;
+   * called for a damaged object: note the shards on which the object
+   * should be repaired, and the peer selected as the authoritative
+   * source for that object. Updates:
+   *   - m_to_repair;
    *   - m_cleaned_meta_map: now holding the object's version from
    *     the selected shard.
    */
-  void note_auth_peer(const hobject_t& ho, pg_shard_t auth_peer);
+  void note_object_to_repair(
+      const hobject_t& ho,
+      pg_shard_t auth_peer,
+      std::set<pg_shard_t>&& bad_shards);
 
   void log_missing(int missing,
                    const std::optional<hobject_t>& head,
