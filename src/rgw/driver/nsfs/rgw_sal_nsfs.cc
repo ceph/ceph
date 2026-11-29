@@ -2984,8 +2984,9 @@ static int delete_directory(int parent_fd, const char* dname, bool delete_childr
 
 namespace nsfs {
 
-FSEnt::FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat)
-  : fname(_name), parent(_parent), ctx(_ctx),
+FSEnt::FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat, const NSFSIOConf* root_io)
+  : fname(std::move(_name)), parent(_parent), ctx(_ctx),
+    io_conf(_parent ? _parent->io_conf : root_io),
     fs_strategy(_strat ? _strat : (_parent ? _parent->fs_strategy : nullptr)),
     mpu_strategy(_parent ? _parent->mpu_strategy : nullptr),
     xattr_strategy(_parent ? _parent->xattr_strategy : nullptr),
@@ -2993,18 +2994,22 @@ FSEnt::FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrateg
     xattr_fallback(_parent ? _parent->xattr_fallback : nullptr),
     path_fallback(_parent ? _parent->path_fallback : nullptr),
     reserved_names(_parent ? _parent->reserved_names : nullptr)
-{}
+{
+  // Standalone roots have no driver to supply the settings their children inherit.
+  if (!io_conf && ctx) {
+    io_conf = &ctx->lookup_or_create_singleton_object<NSFSIOConf>(
+        "nsfs_file_io", false, ctx->_conf);
+  }
+}
 
-FSEnt::FSEnt(std::string _name, Directory* _parent, struct statx& _stx, CephContext* _ctx, FSStrategy* _strat)
-  : fname(_name), parent(_parent), exist(true), stx(_stx), stat_done(true), ctx(_ctx),
-    fs_strategy(_strat ? _strat : (_parent ? _parent->fs_strategy : nullptr)),
-    mpu_strategy(_parent ? _parent->mpu_strategy : nullptr),
-    xattr_strategy(_parent ? _parent->xattr_strategy : nullptr),
-    path_strategy(_parent ? _parent->path_strategy : nullptr),
-    xattr_fallback(_parent ? _parent->xattr_fallback : nullptr),
-    path_fallback(_parent ? _parent->path_fallback : nullptr),
-    reserved_names(_parent ? _parent->reserved_names : nullptr)
-{}
+FSEnt::FSEnt(std::string _name, Directory* _parent, struct statx& _stx,
+             CephContext* _ctx, FSStrategy* _strat)
+  : FSEnt(std::move(_name), _parent, _ctx, _strat)
+{
+  exist = true;
+  stx = _stx;
+  stat_done = true;
+}
 
 int FSEnt::stat(const DoutPrefixProvider* dpp, bool force)
 {
@@ -3399,7 +3404,7 @@ int File::create(const DoutPrefixProvider *dpp, optional_yield y,
     path = get_name();
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_nsfs_direct_io");
+  direct_io = io_conf->nsfs_direct_io;
   if (direct_io) {
     flags |= O_DIRECT;
   }
@@ -3471,7 +3476,7 @@ int File::open(const DoutPrefixProvider* dpp)
     return 0;
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_nsfs_direct_io");
+  direct_io = io_conf->nsfs_direct_io;
   bool ro = read_only;
   if (nsfs::impersonation_enabled() && !identity.active()) {
     /* No identity, so this is the gateway opening an object it does
@@ -3532,7 +3537,7 @@ int File::open(const DoutPrefixProvider* dpp)
   if (!direct_io) {
     /* fadvise only tunes buffered-read readahead; O_DIRECT bypasses the
      * page cache entirely, so the hint would be a no-op syscall. */
-    int read_fadvise = ctx->_conf.get_val<int64_t>("rgw_nsfs_read_fadvise");
+    int read_fadvise = io_conf->nsfs_read_fadvise;
     if (read_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, read_fadvise);
     }
@@ -3548,8 +3553,7 @@ int File::close()
   }
 
   if (need_fsync) {
-    auto policy = rgw::posix::parse_sync_policy(
-      ctx->_conf.get_val<std::string>("rgw_posix_sync_policy"));
+    auto policy = io_conf->sync_policy;
     if (policy == rgw::posix::SyncPolicy::ALWAYS ||
         policy == rgw::posix::SyncPolicy::COMPLETE) {
       int ret = ::fdatasync(fd);
@@ -3557,7 +3561,7 @@ int File::close()
         return ret;
       }
     }
-    int write_fadvise = ctx->_conf.get_val<int64_t>("rgw_nsfs_write_fadvise");
+    int write_fadvise = io_conf->nsfs_write_fadvise;
     if (write_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, write_fadvise);
     }
@@ -3603,8 +3607,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
 		       optional_yield y)
 {
   need_fsync = true;
-  int64_t write_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_nsfs_write_chunk_size");
+  int64_t write_chunk_size = io_conf->nsfs_write_chunk_size;
   int64_t left = bl.length();
   ssize_t ret;
 
@@ -3619,8 +3622,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
   }
 
   char* curp = bl.c_str();
-  const bool positioned =
-    ctx->_conf.get_val<uint64_t>("rgw_nsfs_put_iodepth") >= 2;
+  const bool positioned = io_conf->nsfs_put_iodepth >= 2;
   int64_t woff = ofs;
 
   if (!positioned) {
@@ -3677,8 +3679,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
   /* the caller's descriptor where it gave one */
   const int rfd = (use_fd >= 0) ? use_fd : fd;
 
-  int64_t read_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_nsfs_read_chunk_size");
+  int64_t read_chunk_size = io_conf->nsfs_read_chunk_size;
   if (read_chunk_size <= 0) {
     read_chunk_size = READ_SIZE;
   }
@@ -3712,7 +3713,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
   }
 
   bufferptr bp(len);
-  if (ctx->_conf.get_val<uint64_t>("rgw_nsfs_get_iodepth") >= 2) {
+  if (io_conf->nsfs_get_iodepth >= 2) {
     ret = ::pread(rfd, bp.c_str(), len, ofs);
   } else {
     ret = lseek(rfd, ofs, SEEK_SET);
@@ -5226,6 +5227,7 @@ int NSFSLuaManager::reload_packages(const DoutPrefixProvider* dpp, optional_yiel
 void NSFSDriver::init_strategies(const DoutPrefixProvider* dpp,
 				 std::optional<bool> shares_extents)
 {
+  io_config.emplace(cct->_conf);
   auto gpfs_lib = g_conf().get_val<std::string>("rgw_nsfs_gpfs_lib_path");
   bool gpfs_clone = g_conf().get_val<bool>("rgw_nsfs_gpfs_clone_files");
   bool gpfs_lwe = g_conf().get_val<bool>("rgw_nsfs_gpfs_lwe_locking");
@@ -5768,7 +5770,7 @@ int NSFSDriver::open_base_path(const DoutPrefixProvider* dpp)
    * gateway gives directories;  then held only as a descriptor, not as
    * a Directory, so that nothing can open a bucket relative to it. */
   {
-    nsfs::Directory d(base_path_, nullptr, ctx(), fs_strategy.get());
+    nsfs::Directory d(base_path_, nullptr, ctx(), fs_strategy.get(), &get_io_conf());
     int ret = d.open(dpp);
     if (ret == -ENOTDIR) {
       ldpp_dout_fmt(dpp, 0, " ERROR: base path ({}): was not a directory.",
@@ -5796,13 +5798,13 @@ int NSFSDriver::open_base_path(const DoutPrefixProvider* dpp)
 
 void NSFSDriver::init_sync_policy(const DoutPrefixProvider* dpp)
 {
-  const auto& name = g_conf().get_val<std::string>("rgw_posix_sync_policy");
-  if (rgw::posix::parse_sync_policy(name) != rgw::posix::SyncPolicy::RELAXED) {
-    ldpp_dout_fmt(dpp, 1, "sync policy: {}", name);
+  if (get_io_conf().sync_policy != rgw::posix::SyncPolicy::RELAXED) {
+    ldpp_dout_fmt(dpp, 1, "sync policy: {}",
+                  cct->_conf.get_val<std::string>("rgw_posix_sync_policy"));
     return;
   }
   const uint64_t interval_ms =
-    g_conf().get_val<uint64_t>("rgw_posix_sync_interval_ms");
+    cct->_conf.get_val<uint64_t>("rgw_posix_sync_interval_ms");
   sync_set = std::make_unique<nsfs::SyncFsSet>(interval_ms);
   /* the default location's filesystem, before any bucket is loaded */
   struct statx stx{};
@@ -6131,7 +6133,7 @@ NSFSDriver::make_placed_dir(const std::string& path)
    * explicitly for the same reason it is there:  a Directory built
    * without one leaves every File below it with a null strategy. */
   auto d = std::make_unique<nsfs::Directory>(path, nullptr, ctx(),
-					     fs_strategy.get());
+					     fs_strategy.get(), &get_io_conf());
   /* Seeded exactly as the base path is.
    *
    * A child inherits its strategies from its parent, and this has no
@@ -15906,13 +15908,13 @@ int NSFSObject::NSFSReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs,
   else
     left = end - ofs + 1;
 
-  if (posix_try_use_uring(dpp, y, /*nsfs=*/true)) {
+  const auto& io = source->driver->get_io_conf();
+  if (posix_try_use_uring(dpp, y, /*nsfs=*/true, io.use_uring)) {
     int fd = nsfs_data_file_fd(source->get_fsent());
     if (fd >= 0) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_get_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_nsfs_direct_io");
-      int64_t chunk = dpp->get_cct()->_conf.get_val<Option::size_t>(
-          "rgw_nsfs_read_chunk_size");
+      unsigned qd = io.nsfs_get_iodepth;
+      bool dio = io.nsfs_direct_io;
+      int64_t chunk = io.nsfs_read_chunk_size;
       if (chunk <= 0) {
         chunk = READ_SIZE;
       }
@@ -15944,7 +15946,7 @@ int NSFSObject::NSFSReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs,
    * nothing to overlap with, so the loop stays sequential. */
   std::optional<ceph::async::spawn_throttle> throttle;
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_get_iodepth"),
+      dpp, io.nsfs_get_iodepth,
       "rgw_nsfs_get_iodepth");
   if (y && iodepth >= 2) {
     throttle.emplace(y.get_yield_context(), 1);
@@ -18457,11 +18459,12 @@ int NSFSMultipartWriter::process(bufferlist&& data, uint64_t offset)
   offset += base_offset;
 
   nsfs::File* df = data_file();
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/true) && df &&
+  const auto& io = driver->get_io_conf();
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/true, io.use_uring) && df &&
       df->get_fd() >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_nsfs_direct_io");
+      unsigned qd = io.nsfs_put_iodepth;
+      bool dio = io.nsfs_direct_io;
       uring_write = std::make_unique<UringWriteWindow>(
           dpp, yield, df->get_fd(), qd, dio, /*nsfs=*/true,
           identity.active() ? &uring_identity : nullptr);
@@ -18475,7 +18478,7 @@ int NSFSMultipartWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_put_iodepth"),
+      dpp, io.nsfs_put_iodepth,
       "rgw_nsfs_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,
@@ -18594,7 +18597,7 @@ int NSFSMultipartWriter::complete(
      * returns no and nothing here fires. */
     auto tgt = mpu_strat->part_target(1, high_water);
     bool aligned = true;
-    if (dpp->get_cct()->_conf.get_val<bool>("rgw_nsfs_direct_io")) {
+    if (driver->get_io_conf().nsfs_direct_io) {
       /* an unaligned stride puts part K's end mid-block, sharing that
        * block with part K+1's start;  two parts doing a
        * read-modify-write on it would lose one of the two updates */
@@ -18774,10 +18777,11 @@ int NSFSAtomicWriter::prepare(optional_yield y)
 int NSFSAtomicWriter::process(bufferlist&& data, uint64_t offset)
 {
   int fd = nsfs_data_file_fd(obj->get_fsent());
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/true) && fd >= 0) {
+  const auto& io = driver->get_io_conf();
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/true, io.use_uring) && fd >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_nsfs_direct_io");
+      unsigned qd = io.nsfs_put_iodepth;
+      bool dio = io.nsfs_direct_io;
       uring_write = std::make_unique<UringWriteWindow>(
           dpp, yield, fd, qd, dio, /*nsfs=*/true,
           identity.active() ? &uring_identity : nullptr);
@@ -18793,7 +18797,7 @@ int NSFSAtomicWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_nsfs_put_iodepth"),
+      dpp, io.nsfs_put_iodepth,
       "rgw_nsfs_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,

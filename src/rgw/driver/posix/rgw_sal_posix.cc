@@ -229,6 +229,7 @@ void POSIXDriver::init_multipart_cache(const DoutPrefixProvider* dpp,
 int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 {
   int ret = -1;
+  use_uring = cct->_conf.get_val<std::string>("rgw_posix_io_engine") == "io_uring";
   base_path = g_conf().get_val<std::string>("rgw_posix_base_path");
 
   ldpp_dout(dpp, 20) << "Initializing POSIX driver: " << base_path << dendl;
@@ -3188,7 +3189,7 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
   else
     left = end - ofs + 1;
 
-  if (posix_try_use_uring(dpp, y, /*nsfs=*/false)) {
+  if (posix_try_use_uring(dpp, y, /*nsfs=*/false, source->driver->uses_uring())) {
     auto* ent = posix_data_ent(source->get_fsent());
     int fd = posix_data_file_fd(ent);
     UringReadWindow::ResolveRead resolve;
@@ -3973,7 +3974,7 @@ int POSIXMultipartWriter::prepare(optional_yield y)
 
 int POSIXMultipartWriter::process(bufferlist&& data, uint64_t offset)
 {
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && part_file &&
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && part_file &&
       part_file->get_fd() >= 0) {
     if (!uring_write) {
       unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
@@ -4102,7 +4103,7 @@ int POSIXAtomicWriter::prepare(optional_yield y)
 int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
 {
   int fd = posix_data_file_fd(obj->get_fsent());
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && fd >= 0) {
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && fd >= 0) {
     if (!uring_write) {
       unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
       bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
