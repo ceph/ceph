@@ -44,8 +44,7 @@ std::ostream& ScrubBackend::logger_prefix(std::ostream* out,
 
 // ////////////////////  scrub_chunk_t  ///////////////////////////////////// //
 
-scrub_chunk_t::scrub_chunk_t(pg_shard_t i_am, uint32_t ec_digest_sz)
-    : m_ec_digest_map{ec_digest_sz}
+scrub_chunk_t::scrub_chunk_t(pg_shard_t i_am)
 {
   received_maps[i_am] = ScrubMap{};
 }
@@ -80,12 +79,6 @@ ScrubBackend::ScrubBackend(ScrubBeListener& scrubber,
 
   m_is_replicated = m_pool.info.is_replicated();
   m_is_optimized_ec = m_pool.info.allows_ecoptimizations();
-
-  // EC-related:
-  if (!m_is_replicated && m_pg.get_ec_supports_crc_encode_decode()
-      && m_depth == scrub_level_t::deep) {
-    m_ec_digest_map_size = m_pg.get_ec_sinfo().get_k_plus_m();
-  }
 
   m_mode_desc =
     (m_repair ? "repair"sv
@@ -183,7 +176,7 @@ void ScrubBackend::update_repair_status(bool should_repair)
 void ScrubBackend::new_chunk()
 {
   dout(15) << __func__ << dendl;
-  this_chunk.emplace(m_pg_whoami, m_ec_digest_map_size);
+  this_chunk.emplace(m_pg_whoami);
 }
 
 ScrubMap& ScrubBackend::get_primary_scrubmap()
@@ -816,102 +809,6 @@ void ScrubBackend::compare_smaps()
                 });
 }
 
-void ScrubBackend::setup_ec_digest_map(auth_selection_t& auth_selection,
-                                       const hobject_t& ho) {
-  ceph_assert(!m_is_replicated);
-
-  this_chunk->m_ec_digest_map.clear();
-
-  if (auth_selection.auth_oi.version != eversion_t() &&
-      !m_is_replicated && m_pg.get_ec_supports_crc_encode_decode() &&
-      m_depth == scrub_level_t::deep) {
-    shard_id_set available_shards;
-
-    // find_corrupt_zone_copies() compares the copies of a relative shard in
-    // different zones; keep the first one.
-    for (const auto& digests : collect_ec_zone_digests(ho, auth_selection)) {
-      for (const auto& [rel_shard, bl] : digests) {
-        if (!this_chunk->m_ec_digest_map.contains(rel_shard)) {
-          available_shards.insert(rel_shard);
-          this_chunk->m_ec_digest_map[rel_shard] = bl;
-        }
-      }
-    }
-
-    if (available_shards.size() != 0) {
-      if (m_pg.ec_can_decode(available_shards)) {
-        if (!m_pg.get_ec_sinfo().can_check_crcs(available_shards)) {
-          dout(10) << fmt::format(
-                          "{}: {} - cannot check parity CRC, only received "
-                          "shards ({})",
-                          __func__, ho, available_shards)
-                   << dendl;
-          this_chunk->m_ec_digest_map.clear();
-          return;
-        }
-
-        // Create a crc for a zero buffer the size of the auth shard
-        // Which is the size which CRCs for all shards resemble after padding
-        bufferlist crc_bl;
-        uint32_t zero_data_crc = ceph_crc32c_zeros(
-            -1, logical_to_ondisk_size(auth_selection.auth_oi.size,
-                                       auth_selection.auth_shard.shard));
-
-        for (const auto& shard_id : m_pg.get_ec_sinfo().get_data_shards()) {
-          for (std::size_t i = 0; i < sizeof(zero_data_crc); i++) {
-            this_chunk->m_ec_digest_map.at(shard_id).c_str()[i] =
-                this_chunk->m_ec_digest_map.at(shard_id)[i] ^
-                retrieve_byte(zero_data_crc, i);
-          }
-          crc_bl.append(this_chunk->m_ec_digest_map.at(shard_id));
-        }
-
-        shard_id_map<bufferlist> encoded_crcs =
-            m_pg.ec_encode_acting_set(crc_bl);
-        size_t digest_length = sizeof(zero_data_crc);
-
-        for (std::size_t i = 0; i < digest_length; i++) {
-          this_chunk->m_ec_digest_map.at(shard_id_t(m_pg.get_ec_sinfo().get_k()))
-              .c_str()[i] = this_chunk->m_ec_digest_map.at(shard_id_t(
-                                m_pg.get_ec_sinfo().get_k()))[i] ^
-                            retrieve_byte(zero_data_crc, i);
-        }
-
-        if (!std::equal(
-                encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())].begin(),
-                std::next(encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())]
-                              .begin(),
-                          digest_length),
-                this_chunk
-                    ->m_ec_digest_map[shard_id_t(m_pg.get_ec_sinfo().get_k())]
-                    .begin())) {
-          auth_selection.digest_match = false;
-
-          dout(10)
-              << fmt::format(
-                     "{}: {} - Cannot re-encode shards. {} != {}."
-                     " CRC Encoding Result: {}. Actual CRCs: {}",
-                     __func__, ho,
-                     extract_crc_from_bufferlist(
-                         encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())]),
-                     extract_crc_from_bufferlist(
-                         this_chunk->m_ec_digest_map.at(shard_id_t(
-                             m_pg.get_ec_sinfo().get_k()))),
-                     extract_crcs_from_map(encoded_crcs),
-                     extract_crcs_from_map(this_chunk->m_ec_digest_map))
-              << dendl;
-        }
-      } else {
-        dout(10) << fmt::format(
-                        "{}: Cannot decode missing shards in pg {} "
-                        "when only shards {} were received. Ignoring.",
-                        __func__, m_pg_whoami, available_shards)
-                 << dendl;
-      }
-    }
-  }
-}
-
 std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   const hobject_t& ho)
 {
@@ -924,10 +821,6 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
     // a collection of shard-specific errors detected while
     // finding the best shard to serve as authoritative
     clog.error() << candidates_errors.str();
-  }
-
-  if (!m_is_replicated) {
-    setup_ec_digest_map(auth_res, ho);
   }
 
   inconsistent_obj_wrapper object_error{ho};

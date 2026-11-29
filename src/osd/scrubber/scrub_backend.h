@@ -272,7 +272,7 @@ struct object_scrub_data_t {
  */
 struct scrub_chunk_t {
 
-  explicit scrub_chunk_t(pg_shard_t i_am, uint32_t ec_digest_sz);
+  explicit scrub_chunk_t(pg_shard_t i_am);
 
   /// the working set of scrub maps: the received maps, plus
   /// Primary's own map.
@@ -292,9 +292,6 @@ struct scrub_chunk_t {
 
   /// shallow/deep error counters
   error_counters_t m_error_counts;
-
-  // EC-related:
-  shard_id_map<bufferlist> m_ec_digest_map;
 
   /// only one 'large OMAP' warning per chunk
   bool m_large_omap_warning_issued{false};
@@ -394,10 +391,6 @@ class ScrubBackend {
 
   /// Mapping: object with errors -> the selected good peer
   std::map<hobject_t, auth_peer_t> m_auth_peer;
-
-  // EC related:
-  /// size of the EC digest map, calculated based on the EC configuration
-  uint32_t m_ec_digest_map_size{0};
 
   // shorthands:
   ConfigProxy& m_conf;
@@ -527,9 +520,6 @@ class ScrubBackend {
 
   auth_selection_t select_auth_object(const hobject_t& ho,
                                       std::stringstream& errstream);
-
-  void setup_ec_digest_map(auth_selection_t& auth_selection,
-                           const hobject_t& ho);
 
   enum class digest_fixing_t { no, if_aged, force };
 
