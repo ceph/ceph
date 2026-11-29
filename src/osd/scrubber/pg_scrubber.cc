@@ -1930,14 +1930,14 @@ void PgScrubber::scrub_finish()
   // number of objects known to be damaged, we cancel the auto-repair
   if (m_is_repair && m_flags.auto_repair &&
       ScrubJob::is_repairs_count_limited(m_active_target->urgency()) &&
-      m_be->authoritative_peers_count() >
+      m_be->repairable_objects_count() >
 	  static_cast<int>(
 	      m_pg->cct->_conf->osd_scrub_auto_repair_num_errors)) {
 
     dout(5) << fmt::format(
 		   "{}: undoing the repair. Damaged objects count ({}) is "
 		   "above configured limit ({})",
-		   __func__, m_be->authoritative_peers_count(),
+                   __func__, m_be->repairable_objects_count(),
 		   m_pg->cct->_conf->osd_scrub_auto_repair_num_errors)
 	    << dendl;
     state_clear(PG_STATE_REPAIR);  // not expected to be set, anyway
@@ -1950,14 +1950,14 @@ void PgScrubber::scrub_finish()
   // if the count of damaged objects found in shallow-scrubbing is not
   // too high - do a deep scrub to auto repair
   bool do_auto_scrub = false;
-  if (m_flags.deep_scrub_on_error && m_be->authoritative_peers_count() &&
-      m_be->authoritative_peers_count() <=
+  if (m_flags.deep_scrub_on_error && m_be->repairable_objects_count() &&
+      m_be->repairable_objects_count() <=
 	static_cast<int>(m_pg->cct->_conf->osd_scrub_auto_repair_num_errors)) {
     ceph_assert(!m_is_deep);
     do_auto_scrub = true;
     dout(10) << fmt::format("{}: will initiate a deep scrub to fix {} errors",
                             __func__,
-                            m_be->authoritative_peers_count())
+                            m_be->repairable_objects_count())
              << dendl;
   }
 
@@ -1969,20 +1969,20 @@ void PgScrubber::scrub_finish()
   /// \todo fix the relevant scrub test so that we would not need the extra log
   /// line here (even if the following 'if' is false)
 
-  if (m_be->authoritative_peers_count()) {
+  if (m_be->repairable_objects_count()) {
 
     auto err_msg = fmt::format("{} {} {} missing, {} inconsistent objects",
 			       m_pg->info.pgid,
 			       m_mode_desc,
 			       m_be->m_missing.size(),
-			       m_be->m_inconsistent.size());
+                               m_be->m_inconsistent_count);
 
     dout(2) << err_msg << dendl;
     m_osds->clog->error() << fmt::to_string(err_msg);
   }
 
   // note that the PG_STATE_REPAIR might have changed above
-  if (m_be->authoritative_peers_count() && m_is_repair) {
+  if (m_be->repairable_objects_count() && m_is_repair) {
 
     state_clear(PG_STATE_CLEAN);
     // we know we have a problem, so it's OK to set the user-visible flag
@@ -1993,7 +1993,7 @@ void PgScrubber::scrub_finish()
     m_fixed_count += m_be->scrub_process_inconsistent();
   }
 
-  bool has_error = (m_be->authoritative_peers_count() > 0) && m_is_repair;
+  bool has_error = (m_be->repairable_objects_count() > 0) && m_is_repair;
 
   {
     stringstream oss;
