@@ -1146,7 +1146,7 @@ TEST_F(TestTScrubberBeECStretch3, corrupt_parity_copy_in_first_zone) {
 // Guards against phantom scrub errors from non-primary shards.
 //
 // When any shard has an inconsistency (e.g. wrong OI version from a
-// rollback bug), update_authoritative() replaces the m_cleaned_meta_map
+// rollback bug), note_auth_peer() replaces the m_cleaned_meta_map
 // entry with data from peers.back().  If peers.back() is a non-primary
 // shard, scrub_snapshot_metadata() can produce phantom errors because it
 // evaluates the replacement using the primary's shard_id:
