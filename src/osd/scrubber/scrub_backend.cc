@@ -804,8 +804,8 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
 std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   const hobject_t& ho)
 {
-  // clear per-object data:
-  m_current_obj = object_scrub_data_t{};
+  // the data collected re this specific object
+  object_scrub_data_t obj;
 
   stringstream candidates_errors;
   auto auth_res = select_auth_object(ho, candidates_errors);
@@ -848,27 +848,14 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   collect_omap_stats(ho, auth_object);
 
   object_error.set_version(auth_res.auth_oi.user_version);
-  ceph_assert(!m_current_obj.fix_digest);
+  obj.comparison = match_in_shards(
+      ho, auth_res, object_error, errstream);
 
-  auto [auths, objerrs] =
-    match_in_shards(ho, auth_res, object_error, errstream);
-
-  auto opt_ers =
-    for_empty_auth_list(std::move(auths),
-                        std::move(objerrs),
-                        auth,
-                        ho,
-                        errstream);
-
-  if (opt_ers.has_value()) {
+  if (for_empty_auth_list(obj.comparison, auth, ho, errstream)) {
 
     // At this point auth_list is populated, so we add the object error
     // shards as inconsistent.
-    inconsistents(ho,
-                  auth_object,
-                  auth_res.auth_oi,
-                  std::move(*opt_ers),
-                  errstream);
+    inconsistents(ho, obj, auth_object, auth_res.auth_oi, errstream);
   } else {
 
     // both the auth & errs containers are empty
@@ -893,67 +880,74 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
 }
 
 
-std::optional<ScrubBackend::auth_and_obj_errs_t>
-ScrubBackend::for_empty_auth_list(std::list<pg_shard_t>&& auths,
-                                  std::set<pg_shard_t>&& obj_errors,
-                                  shard_to_scrubmap_t::const_iterator auth,
-                                  const hobject_t& ho,
-                                  stringstream& errstream)
+/*
+ * Making sure there is at least one entry in the object's auth list.
+ * Returns 'false' if that is not possible, i.e. if both the auth list
+ * and the 'object errors' set are empty.
+ */
+bool ScrubBackend::for_empty_auth_list(
+    shards_comparison_t& comparison,
+    shard_to_scrubmap_t::const_iterator auth,
+    const hobject_t& ho,
+    stringstream& errstream)
 {
-  if (auths.empty()) {
-    if (obj_errors.empty()) {
+  if (comparison.auth_list.empty()) {
+    if (comparison.object_errors.empty()) {
       errstream << m_pg_id << " soid " << ho
                 << " : failed to pick suitable auth object\n";
-      return std::nullopt;
+      return false;
     }
     // Object errors exist and nothing in auth_list
     // Prefer the auth shard, otherwise take first from list.
     pg_shard_t shard;
-    if (obj_errors.count(auth->first)) {
+    if (comparison.object_errors.count(auth->first)) {
       shard = auth->first;
     } else {
-      shard = *(obj_errors.begin());
+      shard = *(comparison.object_errors.begin());
     }
 
-    auths.push_back(shard);
-    obj_errors.erase(shard);
+    comparison.auth_list.push_back(shard);
+    comparison.object_errors.erase(shard);
   }
 
-  return ScrubBackend::auth_and_obj_errs_t{std::move(auths),
-                                           std::move(obj_errors)};
+  return true;
 }
-
 
 /// \todo replace the errstream with a member of this_chunk. Better be a
 ///  fmt::buffer. Then - we can use it directly in should_fix_digest()
 void ScrubBackend::inconsistents(const hobject_t& ho,
+                                 const object_scrub_data_t& obj,
                                  const ScrubMap::object& auth_object,
                                  object_info_t& auth_oi,
-                                 auth_and_obj_errs_t&& auth_n_errs,
                                  stringstream& errstream)
 {
-  m_current_obj.cur_inconsistent.insert(auth_n_errs.object_errors.begin(),
-                                        auth_n_errs.object_errors.end());
+  const shards_comparison_t& comparison = obj.comparison;
+
+  // the shards for which shard-specific errors were noted, and those
+  // that just differ from the selected version, are all inconsistent
+  std::set<pg_shard_t> inconsistent{comparison.inconsistent};
+  inconsistent.insert(
+      comparison.object_errors.begin(), comparison.object_errors.end());
 
   dout(15) << fmt::format(
                 "{}: object errors #: {}  auth list #: {}  cur_missing #: {}  "
                 "cur_incon #: {}",
                 __func__,
-                auth_n_errs.object_errors.size(),
-                auth_n_errs.auth_list.size(),
-                m_current_obj.cur_missing.size(),
-                m_current_obj.cur_inconsistent.size())
+                comparison.object_errors.size(),
+                comparison.auth_list.size(),
+                comparison.missing.size(),
+                inconsistent.size())
            << dendl;
 
 
-  if (!m_current_obj.cur_missing.empty()) {
-    m_missing[ho] = m_current_obj.cur_missing;
+  if (!comparison.missing.empty()) {
+    m_missing[ho] = comparison.missing;
   }
-  if (!m_current_obj.cur_inconsistent.empty()) {
-    m_inconsistent[ho] = m_current_obj.cur_inconsistent;
+  if (!inconsistent.empty()) {
+    m_inconsistent[ho] = inconsistent;
   }
 
-  if (m_current_obj.fix_digest) {
+  if (comparison.fix_digest) {
 
     ceph_assert(auth_object.digest_present);
     std::optional<uint32_t> data_digest{auth_object.digest};
@@ -966,14 +960,14 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
       make_pair(ho, make_pair(data_digest, omap_digest)));
   }
 
-  if (!m_current_obj.cur_inconsistent.empty() ||
-      !m_current_obj.cur_missing.empty()) {
+  if (!inconsistent.empty() ||
+      !comparison.missing.empty()) {
     // the object is damaged. Note the peer selected as the authoritative
     // source (the auth list is never empty here - see for_empty_auth_list())
-    ceph_assert(!auth_n_errs.auth_list.empty());
-    note_auth_peer(ho, auth_n_errs.auth_list.back());
+    ceph_assert(!comparison.auth_list.empty());
+    note_auth_peer(ho, comparison.auth_list.back());
 
-  } else if (!m_current_obj.fix_digest && m_is_replicated) {
+  } else if (!comparison.fix_digest && m_is_replicated) {
 
     auto is_to_fix =
       should_fix_digest(ho, auth_object, auth_oi, m_repair, errstream);
@@ -1063,14 +1057,13 @@ ScrubBackend::digest_fixing_t ScrubBackend::should_fix_digest(
   return update;
 }
 
-ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
+shards_comparison_t ScrubBackend::match_in_shards(
   const hobject_t& ho,
   auth_selection_t& auth_sel,
   inconsistent_obj_wrapper& obj_result,
   stringstream& errstream)
 {
-  std::list<pg_shard_t> auth_list;     // out "param" to
-  std::set<pg_shard_t> object_errors;  // be returned
+  shards_comparison_t ret;
   std::vector<shard_id_map<bufferlist>> zone_digests;
   std::map<shard_id_t, shard_id_t> corrupt_copies;
   // the copies of a shard in different zones are compared whatever the
@@ -1144,7 +1137,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
           auth_sel.shard_map[srd].only_data_digest_mismatch_info() &&
           auth_object.digest_present) {
         // Set in missing_digests
-        m_current_obj.fix_digest = true;
+        ret.fix_digest = true;
         // Clear the error
         auth_sel.shard_map[srd].clear_data_digest_mismatch_info();
         errstream << m_pg_id << " soid " << ho
@@ -1155,7 +1148,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
       // Some errors might have already been set in select_auth_object()
       if (auth_sel.shard_map[srd].errors != 0) {
 
-        m_current_obj.cur_inconsistent.insert(srd);
+        ret.inconsistent.insert(srd);
         if (auth_sel.shard_map[srd].has_deep_errors()) {
           this_chunk->m_error_counts.deep_errors++;
         } else {
@@ -1174,19 +1167,19 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
         // Track possible shards to use as authoritative, if needed
 
         // There are errors, without identifying the shard
-        object_errors.insert(srd);
+        ret.object_errors.insert(srd);
         errstream << m_pg_id << " soid " << ho << " : " << ss.str() << "\n";
 
       } else if (!m_pg.get_is_nonprimary_shard(srd)) {
 
         // XXX: The auth shard might get here that we don't know
         // that it has the "correct" data.
-        auth_list.push_back(srd);
+        ret.auth_list.push_back(srd);
       }
 
     } else {
 
-      m_current_obj.cur_missing.insert(srd);
+      ret.missing.insert(srd);
       auth_sel.shard_map[srd].set_missing();
       auth_sel.shard_map[srd].primary = (srd == m_pg_whoami);
 
@@ -1208,11 +1201,11 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
 
   dout(15) << fmt::format("{}: auth_list: {} #: {}; obj-errs#: {}",
                           __func__,
-                          auth_list,
-                          auth_list.size(),
-                          object_errors.size())
+                          ret.auth_list,
+                          ret.auth_list.size(),
+                          ret.object_errors.size())
            << dendl;
-  return {auth_list, object_errors};
+  return ret;
 }
 
 std::vector<shard_id_map<bufferlist>> ScrubBackend::collect_ec_zone_digests(
