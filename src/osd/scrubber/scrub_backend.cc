@@ -638,10 +638,79 @@ shard_eval_t ScrubBackend::shard_sanity(const hobject_t& obj,
   verdict.shard = srd;
   if (verdict.possible_auth != shard_eval_t::usable_t::not_found) {
     verdict.smap_obj = &this_chunk->received_maps.at(srd).objects.at(obj);
+    verdict.keys = compute_vote_keys(obj, srd, *verdict.smap_obj);
   }
   dout(20) << fmt::format("{}: {} shard {}: {:D}", __func__, obj, srd, verdict)
            << dendl;
   return verdict;
+}
+
+/*
+ * The "vote keys" are compact representations of the object's attributes
+ * that are to be compared across shards. Computing them once per shard
+ * means that there is no need to compare the attributes themselves, as
+ * long as the shards agree on the keys.
+ */
+shard_vote_keys_t ScrubBackend::compute_vote_keys(
+    const hobject_t& ho,
+    pg_shard_t shard,
+    const ScrubMap::object& smap_obj)
+{
+  shard_vote_keys_t keys;
+  const auto crc_of = [](const bufferlist& bl) -> uint32_t {
+    return bl.crc32c(-1);
+  };
+
+  if (const auto k = smap_obj.attrs.find(OI_ATTR); k != smap_obj.attrs.end()) {
+    keys.oi_crc = crc_of(k->second);
+  }
+
+  if (m_pg.get_is_hinfo_required()) {
+    if (const auto k =
+            smap_obj.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
+        k != smap_obj.attrs.end()) {
+      keys.hinfo_crc = crc_of(k->second);
+    }
+  }
+
+  if (smap_obj.omap_digest_present) {
+    keys.omap_digest = smap_obj.omap_digest;
+  }
+
+  // the snap-set and the user attributes are not maintained on the
+  // non-primary shards (of an EC pool)
+  if (m_pg.get_is_nonprimary_shard(shard)) {
+    return keys;
+  }
+
+  if (ho.has_snapset()) {
+    if (const auto k = smap_obj.attrs.find(SS_ATTR);
+        k != smap_obj.attrs.end()) {
+      keys.ss_crc = crc_of(k->second);
+    }
+  }
+
+  // all the user attributes (the attributes are ordered by name, thus
+  // the result does not depend on the shard).
+  // Both the name and the value are length-prefixed, so that no two
+  // different sets of attributes are "flattened" into the same sequence
+  // of bytes.
+  uint32_t attrs_crc{static_cast<uint32_t>(-1)};
+  for (const auto& [k, bl] : smap_obj.attrs) {
+    if (k == OI_ATTR || k[0] != '_') {
+      continue;
+    }
+    const ceph_le32 lens[2]{
+        ceph_le32(static_cast<uint32_t>(k.size())),
+        ceph_le32(static_cast<uint32_t>(bl.length()))};
+    attrs_crc = ceph_crc32c(
+        attrs_crc, reinterpret_cast<const unsigned char*>(lens), sizeof(lens));
+    attrs_crc = ceph_crc32c(
+        attrs_crc, reinterpret_cast<const unsigned char*>(k.data()), k.size());
+    attrs_crc = bl.crc32c(attrs_crc);
+  }
+  keys.attrs_crc = attrs_crc;
+  return keys;
 }
 
 shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
