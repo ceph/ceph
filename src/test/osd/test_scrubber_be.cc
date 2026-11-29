@@ -66,6 +66,7 @@ class TestScrubBackend : public ScrubBackend {
   bool get_m_repair() const { return m_repair; }
   bool get_is_replicated() const { return m_is_replicated; }
   auto get_omap_stats() const { return m_omap_stats; }
+  const auto& get_to_repair() const { return m_to_repair; }
   using ScrubBackend::get_error_counts;
 
   const std::vector<pg_shard_t>& all_but_me() const { return m_acting_but_me; }
@@ -965,6 +966,121 @@ TEST_F(TestTScrubberBe_data_2, smaps_clone_size)
 
   EXPECT_EQ(incons.size(), 1);	// one inconsistency
 }
+
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// Selecting the authoritative version by voting.
+//
+// Three replicas. The clone-30 object held by one of them (the "odd one")
+// differs from the versions held by the other two. Whatever the role of
+// that odd OSD (and specifically - even if it is the Primary), the version
+// held by the other two should be selected as the authoritative one, and
+// the odd OSD is the one to be repaired.
+
+enum class odd_one_t {
+  newer_version,  ///< a higher object version in the object-info
+  size,           ///< both the object size, and the size noted in the o-info
+  data_digest,
+  user_attr
+};
+
+class TestTScrubberBeVote
+    : public TestTScrubberBe,
+      public ::testing::WithParamInterface<std::tuple<odd_one_t, int>> {
+ public:
+  TestTScrubberBeVote() : TestTScrubberBe() {}
+
+  pool_conf_t pl{3, 3, 3, 3, "rep_pool", pg_pool_t::TYPE_REPLICATED,
+                 std::nullopt};
+
+  CorruptFuncList odd_one_funcs;
+
+  static RealObj make_odd(const RealObj& s, odd_one_t what)
+  {
+    RealObj ret = s;
+    switch (what) {
+      case odd_one_t::newer_version:
+        ret.ghobj.generation = s.ghobj.generation + 1;
+        break;
+      case odd_one_t::size:
+        ret.data.size = s.data.size + 1;
+        break;
+      case odd_one_t::data_digest:
+        ret.data.hash = s.data.hash + 1;
+        break;
+      case odd_one_t::user_attr:
+        ret.data.attrs["_at1k"] = "modified";
+        break;
+    }
+    return ret;
+  }
+
+  TestTScrubberBeParams inject_params() override
+  {
+    const auto [what, odd_osd] = GetParam();
+    for (int osd = 0; osd < 3; ++osd) {
+      if (osd == odd_osd) {
+        odd_one_funcs[osd] = [what](const RealObj& s, int) {
+          return make_odd(s, what);
+        };
+      } else {
+        odd_one_funcs[osd] = &crpt_do_nothing;
+      }
+    }
+
+    TestTScrubberBeParams params{
+      /* pool_conf */ pl,
+      /* real_objs_conf */ ScrubDatasets::minimal_snaps_configuration,
+      /*num_osds */ 3};
+    params.objs_conf.objs[0].corrupt_funcs = &odd_one_funcs;
+    return params;
+  }
+};
+
+TEST_P(TestTScrubberBeVote, odd_replica_is_outvoted)
+{
+  const auto [what, odd_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  std::cout << fmt::format(
+                   "odd OSD: {} primary: {}", odd_osd, i_am.osd)
+            << std::endl;
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  EXPECT_EQ(fix_list.size(), 0);
+  ASSERT_EQ(incons.size(), 1);
+
+  // the odd OSD - and only that OSD - is the one to be repaired, using
+  // one of the other two as the source
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1);
+  const auto& obj_repair = to_repair.begin()->second;
+  EXPECT_NE(obj_repair.auth_shard.osd, odd_osd);
+  ASSERT_EQ(obj_repair.bad_shards.size(), 1);
+  EXPECT_EQ(obj_repair.bad_shards.begin()->osd, odd_osd);
+
+  // and the object-info reported as the selected one is not the odd one
+  ASSERT_TRUE(std::holds_alternative<inconsistent_obj_wrapper>(incons[0]));
+  const auto& obj_err = std::get<inconsistent_obj_wrapper>(incons[0]);
+  int selected_cnt{0};
+  for (const auto& [shard, shard_info] : obj_err.shards) {
+    if (shard_info.selected_oi) {
+      ++selected_cnt;
+      EXPECT_NE(shard.osd, odd_osd);
+    }
+  }
+  EXPECT_EQ(selected_cnt, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OddOneOut,
+    TestTScrubberBeVote,
+    ::testing::Combine(
+        ::testing::Values(
+            odd_one_t::newer_version, odd_one_t::size, odd_one_t::data_digest,
+            odd_one_t::user_attr),
+        ::testing::Values(0, 1, 2)));
 
 class TestTScrubberBeECCorruptShards : public TestTScrubberBe {
  private:

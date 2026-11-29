@@ -141,6 +141,20 @@ struct shard_vote_keys_t {
 };
 
 /**
+ * The grading of the problems found in a shard's version of an object
+ * (see ScrubBackend::grade_shard()).
+ */
+struct shard_grade_t {
+  /// cannot be read, or has no decodable object-info: never to be used
+  /// as an authoritative source
+  bool hard_failed{false};
+
+  /// the number of problems showing that this version of the object is
+  /// not self-consistent
+  int soft_findings{0};
+};
+
+/**
  * Our evaluation of the version of the object held by a specific shard.
  *
  * Created (by shard_sanity()) for each of the shards, before an
@@ -204,6 +218,24 @@ struct shard_eval_t {
 
   /// the "vote keys" of this shard's version of the object
   shard_vote_keys_t keys;
+
+  /// the grading of the problems found in this version of the object
+  shard_grade_t grade;
+
+  /// the object is there, it can be read, and its object-info can be
+  /// decoded. Note: 'false' for the non-primary shards of an EC pool.
+  bool is_candidate() const
+  {
+    return !grade.hard_failed &&
+           (possible_auth == usable_t::usable ||
+            possible_auth == usable_t::not_usable);
+  }
+
+  /// no problem was detected in this shard's version of the object
+  bool is_clean() const
+  {
+    return possible_auth == usable_t::usable && grade.soft_findings == 0;
+  }
 };
 
 namespace Scrub {
@@ -337,6 +369,9 @@ struct auth_selection_t {
   shard_info_map_t shard_map;
   bool is_auth_available{false};  ///< managed to select an auth' source?
   bool digest_match{true};        ///< do all (existing) digests match?
+  /// set if no "clean" version of the object was found, and the selected
+  /// version is only the least damaged one
+  bool is_soft{false};
 };
 
 namespace fmt {
@@ -655,6 +690,12 @@ class ScrubBackend {
   shard_eval_t shard_sanity(const hobject_t& ho,
                             const pg_shard_t& srd,
                             shard_info_map_t& shard_map);
+
+  /// grade the problems found in a shard's version of the object
+  shard_grade_t grade_shard(
+      const shard_info_wrapper& shard_info,
+      const ScrubMap::object& smap_obj,
+      const object_info_t& oi) const;
 
   /// compute the "vote keys" of a shard's version of the object
   shard_vote_keys_t compute_vote_keys(
