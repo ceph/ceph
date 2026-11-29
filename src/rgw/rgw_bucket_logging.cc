@@ -3,6 +3,8 @@
 
 #include <time.h>
 #include <random>
+#include <thread>
+#include <boost/asio/steady_timer.hpp>
 #include <fmt/chrono.h>
 #include "common/ceph_time.h"
 #include "rgw_bucket_logging.h"
@@ -722,6 +724,20 @@ int log_record(rgw::sal::Driver* driver,
       target_bucket_id << "' failed. ret = " << ret << dendl;
     set_journal_err(fmt::format("Quota check on logging bucket '{}' failed", target_bucket->get_name()));
     return ret;
+  }
+
+  // For integration testing purposes: inject an artificial delay before writing to the logging object if configured
+  if (bucket_deleted && dpp->get_cct()->_conf->rgw_inject_delay_sec > 0 &&
+      std::string_view(dpp->get_cct()->_conf->rgw_inject_delay_pattern) == "delay_bucket_logging_delete_record") {
+    const auto delay = ceph::make_timespan(dpp->get_cct()->_conf->rgw_inject_delay_sec);
+    ldpp_dout(dpp, 0) << "INFO: injecting a delay of " << delay << " before writing record to logging object '" << obj_name << "'" << dendl;
+    if (y) {
+      boost::asio::steady_timer timer{y.get_yield_context().get_executor(), delay};
+      boost::system::error_code ec;
+      timer.async_wait(y.get_yield_context()[ec]);
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
   }
 
   if (ret = target_bucket->write_logging_object(obj_name,
