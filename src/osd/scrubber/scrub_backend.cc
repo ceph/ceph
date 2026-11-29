@@ -439,11 +439,6 @@ void ScrubBackend::repair_object(
 using usable_t = shard_eval_t::usable_t;
 
 
-static inline int dcount(const object_info_t& oi)
-{
-  return (oi.is_data_digest() ? 1 : 0) + (oi.is_omap_digest() ? 1 : 0);
-}
-
 std::vector<shard_eval_t> ScrubBackend::evaluate_shards(
     const hobject_t& ho,
     shard_info_map_t& shard_map)
@@ -482,105 +477,182 @@ std::string ScrubBackend::shards_sanity_errors(
   return errstream.str();
 }
 
+/*
+ * Selecting the authoritative version of the object.
+ *
+ * Each of the shards was already evaluated on its own (see shard_sanity()).
+ * The candidates are:
+ * - the 'clean' shards: those that had no problem detected;
+ * - only if there is no clean shard: the least-damaged of the shards that
+ *   are readable, but are not self-consistent (the "soft-flagged" shards).
+ *
+ * We then go over the attributes of the object, one by one, by order of
+ * importance (starting with the object version). For each one - we find
+ * its mode, i.e. its most common value among the remaining candidates, and
+ * drop the candidates that do not agree with it.
+ * If there is no single most common value (always the case when only two
+ * candidates remain, and they do not agree):
+ * - for the object version: the newest of the tied versions is selected;
+ * - for all other attributes: the version held by the Primary is selected,
+ *   if the Primary is one of the tied candidates.
+ */
 auth_selection_t ScrubBackend::select_auth_object(
     const hobject_t& ho,
     const std::vector<shard_eval_t>& shards,
     shard_info_map_t&& shard_map)
 {
-  /// \todo: consider sorting the candidate shards by the conditions for
-  /// selecting best auth source below. Then - stopping on the first one
-  /// that is auth eligible.
-  /// This creates an issue with 'digest_match' that should be handled.
-
   auth_selection_t ret_auth;
   ret_auth.auth = this_chunk->received_maps.end();
   // the error flags noted when the shards were evaluated
   ret_auth.shard_map = std::move(shard_map);
-  eversion_t auth_version;
 
+  // the candidates. Note that the Primary, if there, is the first one.
+  std::vector<const shard_eval_t*> usable;
   for (const auto& shard_ret : shards) {
+    if (shard_ret.is_clean()) {
+      usable.push_back(&shard_ret);
+    }
+  }
 
-    const auto& l = shard_ret.shard;
+  if (usable.empty()) {
+    // no clean shard. Fall back to the least damaged of the shards that
+    // can still be read and decoded.
+    std::optional<int> least_findings;
+    for (const auto& shard_ret : shards) {
+      const int findings = shard_ret.grade.soft_findings;
+      if (shard_ret.is_candidate() &&
+          (!least_findings || findings < *least_findings)) {
+        least_findings = findings;
+      }
+    }
+    for (const auto& shard_ret : shards) {
+      if (shard_ret.is_candidate() &&
+          shard_ret.grade.soft_findings == *least_findings) {
+        usable.push_back(&shard_ret);
+      }
+    }
+    ret_auth.is_soft = !usable.empty();
+  }
 
-    // digest_match will only be true if computed digests are the same
-    if (auth_version != eversion_t() &&
-        ret_auth.auth->second.objects.at(ho).digest_present &&
-        shard_ret.digest.has_value() &&
-        ret_auth.auth->second.objects.at(ho).digest != *shard_ret.digest) {
+  if (usable.empty()) {
+    dout(10) << fmt::format("{}: {}: no usable shard", __func__, ho) << dendl;
+    return ret_auth;
+  }
 
-      ret_auth.digest_match = false;
-      dout(10) << fmt::format(
-                    "{}: digest_match = false, {} data_digest 0x{:x} != "
-                    "data_digest 0x{:x}",
-                    __func__,
-                    ho,
-                    ret_auth.auth->second.objects.at(ho).digest,
-                    *shard_ret.digest)
-               << dendl;
+  // voting on one attribute. The candidates not holding the selected value
+  // are removed from 'usable'.
+  // 'hasher': the hash function to use for the key.
+  const auto vote = [&](std::string_view item,
+                        auto&& key_of,
+                        auto hasher,
+                        bool newest_wins_ties) {
+    if (usable.size() < 2) {
+      return;
+    }
+    const auto res = Scrub::shards_vote<decltype(hasher)>(
+        std::span<const shard_eval_t* const>{usable}, key_of);
+    if (res.outcome == Scrub::vote_outcome_t::no_votes ||
+        res.outcome == Scrub::vote_outcome_t::unanimous) {
+      return;
     }
 
-    dout(20)
-      << fmt::format("{}: {} shard {} got:{:D}", __func__, ho, l, shard_ret)
-      << dendl;
+    auto selected = *res.value;
+    if (res.outcome == Scrub::vote_outcome_t::tie) {
+      // more than one "most common" value. Go over the candidates holding
+      // one of those (note: the Primary, if a candidate, is the first).
+      bool is_first{true};
+      for (const auto* cand : usable) {
+        const auto k = key_of(*cand);
+        if (!k) {
+          continue;
+        }
+        const auto same_as_cand = std::count_if(
+            usable.begin(), usable.end(),
+            [&](const auto* s) { return key_of(*s) == k; });
+        if (std::cmp_not_equal(same_as_cand, res.count)) {
+          continue;
+        }
+        if (is_first || (newest_wins_ties && selected < *k)) {
+          selected = *k;
+          is_first = false;
+        }
+        if (!newest_wins_ties) {
+          break;
+        }
+      }
+    }
 
-    if (shard_ret.possible_auth == shard_eval_t::usable_t::not_usable) {
+    const auto prev_size = usable.size();
+    std::erase_if(usable, [&](const auto* s) {
+      const auto k = key_of(*s);
+      return k && *k != selected;
+    });
+    dout(10) << fmt::format(
+                    "{}: {}: voting on {}: {} of {} votes for the leading "
+                    "value{}. Candidates: {} -> {}",
+                    __func__, ho, item, res.count, res.voters,
+                    (res.outcome == Scrub::vote_outcome_t::tie ? " (a tie)" : ""),
+                    prev_size, usable.size())
+             << dendl;
+  };
 
-      // Don't use this particular shard due to previous errors
-      // XXX: For now we can't pick one shard for repair and another's object
-      // info or snapset
+  vote(
+      "object version"sv,
+      [](const shard_eval_t& s) { return std::optional{s.oi.version}; },
+      std::hash<eversion_t>{}, true);
+  vote(
+      "object info"sv, [](const shard_eval_t& s) { return s.keys.oi_crc; },
+      std::identity{}, false);
+  vote(
+      "snapset"sv, [](const shard_eval_t& s) { return s.keys.ss_crc; },
+      std::identity{}, false);
+  if (m_is_replicated) {
+    // (for EC pools, each shard holds different data)
+    vote(
+        "data digest"sv, [](const shard_eval_t& s) { return s.digest; },
+        std::identity{}, false);
+    vote(
+        "omap digest"sv,
+        [](const shard_eval_t& s) { return s.keys.omap_digest; },
+        std::identity{}, false);
+  }
+  vote(
+      "user attributes"sv,
+      [](const shard_eval_t& s) { return s.keys.attrs_crc; },
+      std::identity{}, false);
+  vote(
+      "hinfo"sv, [](const shard_eval_t& s) { return s.keys.hinfo_crc; },
+      std::identity{}, false);
 
-      // (the errors noted for this shard are logged by the caller)
-      ceph_assert(shard_ret.error_text.length());
+  // all remaining candidates agree on all compared attributes. Prefer
+  // the Primary (which would be the first, if still there).
+  ceph_assert(!usable.empty());
+  const shard_eval_t& selected = *usable.front();
 
-    } else if (shard_ret.possible_auth ==
-               shard_eval_t::usable_t::not_found) {
+  ret_auth.auth = this_chunk->received_maps.find(selected.shard);
+  ret_auth.auth_shard = selected.shard;
+  ret_auth.auth_oi = selected.oi;
+  ret_auth.is_auth_available = true;
 
-      // do not emit the returned error message to the log
-      dout(15) << fmt::format("{}: {} not found on shard {}", __func__, ho, l)
-               << dendl;
-    } else if (shard_ret.possible_auth == shard_eval_t::usable_t::not_usable_no_err) {
-      dout(20) << fmt::format("{}: skipping not_usable_no_err {} {} {}",
-                        __func__,
-                        l,
-                        shard_ret.oi.version,
-                        shard_ret.oi.soid)
-               << dendl;
-    } else {
-
-      dout(30) << fmt::format("{}: consider using {} srv: {} oi soid: {}",
-                              __func__,
-                              l,
-                              shard_ret.oi.version,
-                              shard_ret.oi.soid)
-               << dendl;
-
-      // consider using this shard as authoritative. Is it more recent?
-
-      if (auth_version == eversion_t() || shard_ret.oi.version > auth_version ||
-          (shard_ret.oi.version == auth_version &&
-           dcount(shard_ret.oi) > dcount(ret_auth.auth_oi))) {
-
-        dout(20) << fmt::format("{}: using {} moved auth oi {:p} <-> {:p}",
-                                __func__,
-                                l,
-                                (void*)&ret_auth.auth_oi,
-                                (void*)&shard_ret.oi)
+  // digest_match will only be true if all computed data digests are the same
+  if (selected.digest) {
+    for (const auto& shard_ret : shards) {
+      if (shard_ret.digest && *shard_ret.digest != *selected.digest) {
+        ret_auth.digest_match = false;
+        dout(10) << fmt::format(
+                        "{}: digest_match = false, {} data_digest 0x{:x} != "
+                        "data_digest 0x{:x}",
+                        __func__, ho, *selected.digest, *shard_ret.digest)
                  << dendl;
-
-        ret_auth.auth = shard_ret.auth_iter;
-        ret_auth.auth_shard = ret_auth.auth->first;
-        ret_auth.auth_oi = shard_ret.oi;
-        auth_version = shard_ret.oi.version;
-        ret_auth.is_auth_available = true;
+        break;
       }
     }
   }
 
-  dout(10) << fmt::format("{}: selecting osd {} for obj {} with oi {}",
-                          __func__,
-                          ret_auth.auth_shard,
-                          ho,
-                          ret_auth.auth_oi)
+  dout(10) << fmt::format(
+                  "{}: selecting osd {} for obj {} with oi {}{}", __func__,
+                  ret_auth.auth_shard, ho, ret_auth.auth_oi,
+                  (ret_auth.is_soft ? " (not a clean version!)" : ""))
            << dendl;
 
   return ret_auth;
@@ -639,10 +711,58 @@ shard_eval_t ScrubBackend::shard_sanity(const hobject_t& obj,
   if (verdict.possible_auth != shard_eval_t::usable_t::not_found) {
     verdict.smap_obj = &this_chunk->received_maps.at(srd).objects.at(obj);
     verdict.keys = compute_vote_keys(obj, srd, *verdict.smap_obj);
+    verdict.grade =
+        grade_shard(shard_map.at(srd), *verdict.smap_obj, verdict.oi);
   }
   dout(20) << fmt::format("{}: {} shard {}: {:D}", __func__, obj, srd, verdict)
            << dendl;
   return verdict;
+}
+
+/*
+ * Grading the problems found in the shard's version of the object:
+ *
+ * - a shard that cannot be read, or one for which the object-info is
+ *   either missing or cannot be decoded, is of no use as an authoritative
+ *   source ('hard_failed');
+ *
+ * - other problems only show that the shard's version of the object is
+ *   not self-consistent. These are counted ('soft_findings'). Such a shard
+ *   might still be the best version of the object that we have.
+ *   Apart from the errors noted by shard_self_check(), a (replicated)
+ *   shard is not self-consistent if its data or omap digests do not match
+ *   those recorded in its own object-info.
+ */
+shard_grade_t ScrubBackend::grade_shard(
+    const shard_info_wrapper& shard_info,
+    const ScrubMap::object& smap_obj,
+    const object_info_t& oi) const
+{
+  shard_grade_t grade;
+  grade.hard_failed =
+      shard_info.has_read_error() || shard_info.has_stat_error() ||
+      shard_info.has_ec_hash_error() || shard_info.has_ec_size_error() ||
+      shard_info.has_info_missing() || shard_info.has_info_corrupted();
+  if (grade.hard_failed) {
+    return grade;
+  }
+
+  grade.soft_findings =
+      shard_info.has_snapset_missing() + shard_info.has_snapset_corrupted() +
+      shard_info.has_hinfo_missing() + shard_info.has_hinfo_corrupted() +
+      shard_info.has_obj_size_info_mismatch();
+
+  if (m_is_replicated) {
+    if (smap_obj.digest_present && oi.is_data_digest() &&
+        oi.data_digest != smap_obj.digest) {
+      ++grade.soft_findings;
+    }
+    if (smap_obj.omap_digest_present && oi.is_omap_digest() &&
+        oi.omap_digest != smap_obj.omap_digest) {
+      ++grade.soft_findings;
+    }
+  }
+  return grade;
 }
 
 /*
@@ -898,7 +1018,10 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
 
   if (shard_info.errors) {
     ceph_assert(err);
-    return shard_eval_t{errstream.str(), digest};
+    // note: the object-info was successfully decoded
+    shard_eval_t with_errors{errstream.str(), digest};
+    with_errors.oi = oi;
+    return with_errors;
   }
 
   ceph_assert(!err);
@@ -1697,11 +1820,12 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
       ceph_assert(can_attr != candidate.attrs.end());
       const bufferlist& can_bl = can_attr->second;
 
+      // note: the selected version might be lacking a snapset, if no
+      // "clean" version of the object was found
       auto auth_attr = auth.attrs.find(SS_ATTR);
-      ceph_assert(auth_attr != auth.attrs.end());
-      const bufferlist& auth_bl = auth_attr->second;
 
-      if (!can_bl.contents_equal(auth_bl)) {
+      if (auth_attr == auth.attrs.end() ||
+          !can_bl.contents_equal(auth_attr->second)) {
         fmt::format_to(std::back_inserter(out),
 		       "{}snapset inconsistent ",
 		       sep(error));
@@ -1722,11 +1846,12 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
       ceph_assert(can_hi != candidate.attrs.end());
       const bufferlist& can_bl = can_hi->second;
 
+      // (as with the snapset above: the selected version might not be a
+      // "clean" one)
       auto auth_hi = auth.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-      ceph_assert(auth_hi != auth.attrs.end());
-      const bufferlist& auth_bl = auth_hi->second;
 
-      if (!can_bl.contents_equal(auth_bl)) {
+      if (auth_hi == auth.attrs.end() ||
+          !can_bl.contents_equal(auth_hi->second)) {
         fmt::format_to(std::back_inserter(out),
 		       "{}hinfo inconsistent ",
 		       sep(error));
