@@ -44,10 +44,13 @@
 #include <fmt/core.h>
 #include <fmt/format.h>
 
+#include <functional>
 #include <iosfwd>
+#include <span>
 #include <string_view>
 
 #include "common/LogClient.h"
+#include "common/mode_collector.h"
 #include "osd/OSDMap.h"
 #include "osd/osd_types_fmt.h"
 #include "osd/scrubber_common.h"
@@ -119,6 +122,25 @@ struct objs_fix_list_t {
 };
 
 /**
+ * The "vote keys" of a shard's version of an object: compact representations
+ * of those attributes of the object that are compared across shards. All but
+ * the omap digest are CRCs of the encoded attributes, computed once per
+ * shard.
+ * An unset key means that the item is either not there, or not relevant for
+ * this shard.
+ * (The data digest, which is also compared across shards, is kept
+ * separately: see shard_eval_t::digest)
+ */
+struct shard_vote_keys_t {
+  std::optional<uint32_t> oi_crc;      ///< the object-info attribute
+  std::optional<uint32_t> ss_crc;      ///< the snap-set attribute (heads only)
+  std::optional<uint32_t> hinfo_crc;   ///< the EC hash-info, if required
+  /// the full set of the user xattrs (names and values)
+  std::optional<uint32_t> attrs_crc;
+  std::optional<uint32_t> omap_digest; ///< as computed by the shard
+};
+
+/**
  * Our evaluation of the version of the object held by a specific shard.
  *
  * Created (by shard_sanity()) for each of the shards, before an
@@ -179,7 +201,82 @@ struct shard_eval_t {
   object_info_t oi;
   shard_to_scrubmap_t::iterator auth_iter;
   std::optional<uint32_t> digest;
+
+  /// the "vote keys" of this shard's version of the object
+  shard_vote_keys_t keys;
 };
+
+namespace Scrub {
+
+/// how decisive was a vote held among the shards?
+enum class vote_outcome_t {
+  no_votes,   ///< none of the shards had a value for the item voted on
+  unanimous,  ///< all the voting shards agree
+  majority,   ///< the winning value was reported by more than half of them
+  plurality,  ///< there is a single most common value, but not a majority
+  tie         ///< more than one "most common" value
+};
+
+template <typename K>
+struct vote_result_t {
+  vote_outcome_t outcome{vote_outcome_t::no_votes};
+  /// the most common value (one of those, in case of a tie)
+  std::optional<K> value;
+  /// the number of shards that reported 'value'
+  size_t count{0};
+  /// the number of shards that took part in the vote
+  size_t voters{0};
+};
+
+/**
+ * Find the mode (the most common value) of a specific item, among the
+ * versions of the object held by the listed shards.
+ *
+ * @param shards  the shards taking part in the vote
+ * @param key_of  for a shard_eval_t, returns a std::optional<K> holding that
+ *                shard's value for the item. A shard for which nullopt is
+ *                returned abstains.
+ * HshT is the hash function to use for K. The default (std::identity) is
+ * only suitable for integral keys.
+ */
+template <typename HshT = std::identity, typename KeyFn>
+auto shards_vote(std::span<const shard_eval_t* const> shards, KeyFn&& key_of)
+{
+  using K =
+      typename std::invoke_result_t<KeyFn, const shard_eval_t&>::value_type;
+  vote_result_t<K> res;
+
+  // (the ModeCollector cannot be reused: a new one for each vote)
+  ModeCollector<pg_shard_t, K, HshT, 16> collector;
+  for (const auto* srd : shards) {
+    if (const auto k = key_of(*srd); k) {
+      collector.insert(srd->shard, *k);
+      ++res.voters;
+    }
+  }
+  if (!res.voters) {
+    return res;
+  }
+
+  const auto mode = collector.find_mode();
+  res.value = mode.key;
+  res.count = mode.count;
+  switch (mode.tag) {
+    case ModeFinder::mode_status_t::authorative_value:
+      res.outcome = (res.count == res.voters) ? vote_outcome_t::unanimous
+                                              : vote_outcome_t::majority;
+      break;
+    case ModeFinder::mode_status_t::mode_value:
+      res.outcome = vote_outcome_t::plurality;
+      break;
+    case ModeFinder::mode_status_t::no_mode_value:
+      res.outcome = vote_outcome_t::tie;
+      break;
+  }
+  return res;
+}
+
+}  // namespace Scrub
 
 namespace fmt {
 // the format specifier {D} is used to request debug output
@@ -558,6 +655,12 @@ class ScrubBackend {
   shard_eval_t shard_sanity(const hobject_t& ho,
                             const pg_shard_t& srd,
                             shard_info_map_t& shard_map);
+
+  /// compute the "vote keys" of a shard's version of the object
+  shard_vote_keys_t compute_vote_keys(
+      const hobject_t& ho,
+      pg_shard_t shard,
+      const ScrubMap::object& smap_obj);
 
   /// the checks performed by shard_sanity()
   shard_eval_t shard_self_check(const hobject_t& ho,

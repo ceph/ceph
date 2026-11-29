@@ -706,6 +706,128 @@ void TestScrubBackend::insert_faked_smap(pg_shard_t shard, const ScrubMap& smap)
 
 using namespace ScrubGenerator;
 
+// ///////////////////////////////////////////////////////////////////////////
+// Scrub::shards_vote(): selecting the mode of an item, among the shards
+
+namespace {
+
+struct VotingShards {
+  std::vector<shard_eval_t> evals;
+  std::vector<const shard_eval_t*> ptrs;
+
+  /// one shard per entry. A nullopt entry: that shard has no OI CRC.
+  explicit VotingShards(const std::vector<std::optional<uint32_t>>& oi_crcs)
+  {
+    int osd{0};
+    for (const auto& crc : oi_crcs) {
+      shard_eval_t ev;
+      ev.shard = pg_shard_t{osd++, shard_id_t::NO_SHARD};
+      ev.keys.oi_crc = crc;
+      evals.push_back(ev);
+    }
+    for (const auto& ev : evals) {
+      ptrs.push_back(&ev);
+    }
+  }
+
+  auto vote_on_oi() const
+  {
+    return Scrub::shards_vote(
+        std::span{ptrs}, [](const shard_eval_t& s) { return s.keys.oi_crc; });
+  }
+};
+
+}  // namespace
+
+TEST(ScrubShardsVote, unanimous)
+{
+  VotingShards shards{{7u, 7u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::unanimous);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 3u);
+  EXPECT_EQ(res.voters, 3u);
+}
+
+TEST(ScrubShardsVote, majority)
+{
+  VotingShards shards{{9u, 7u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::majority);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 2u);
+  EXPECT_EQ(res.voters, 3u);
+}
+
+TEST(ScrubShardsVote, plurality)
+{
+  VotingShards shards{{1u, 2u, 7u, 3u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::plurality);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 2u);
+  EXPECT_EQ(res.voters, 5u);
+}
+
+TEST(ScrubShardsVote, ties)
+{
+  {
+    // two shards
+    VotingShards shards{{1u, 2u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::tie);
+    EXPECT_EQ(res.count, 1u);
+    EXPECT_EQ(res.voters, 2u);
+  }
+  {
+    // 1:1:1
+    VotingShards shards{{1u, 2u, 3u}};
+    EXPECT_EQ(shards.vote_on_oi().outcome, Scrub::vote_outcome_t::tie);
+  }
+  {
+    // 2:2
+    VotingShards shards{{1u, 2u, 2u, 1u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::tie);
+    EXPECT_EQ(res.count, 2u);
+  }
+}
+
+// shards with no value for the item do not take part in the vote
+TEST(ScrubShardsVote, abstaining)
+{
+  {
+    VotingShards shards{{std::nullopt, 7u, std::nullopt, 7u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::unanimous);
+    EXPECT_EQ(res.value, 7u);
+    EXPECT_EQ(res.voters, 2u);
+  }
+  {
+    VotingShards shards{{std::nullopt, std::nullopt}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::no_votes);
+    EXPECT_FALSE(res.value.has_value());
+    EXPECT_EQ(res.voters, 0u);
+  }
+}
+
+// voting on the object version (a key that requires a hash function)
+TEST(ScrubShardsVote, object_version)
+{
+  VotingShards shards{{0u, 0u, 0u}};
+  shards.evals[0].oi.version = eversion_t{10, 21};      // the sole "newer" one
+  shards.evals[1].oi.version = eversion_t{10, 20};
+  shards.evals[2].oi.version = eversion_t{10, 20};
+
+  const auto res = Scrub::shards_vote<std::hash<eversion_t>>(
+      std::span{shards.ptrs},
+      [](const shard_eval_t& s) { return std::optional{s.oi.version}; });
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::majority);
+  EXPECT_EQ(res.value, (eversion_t{10, 20}));
+  EXPECT_EQ(res.count, 2u);
+}
+
 class TestTScrubberBe_data_1 : public TestTScrubberBe {
  public:
   TestTScrubberBe_data_1() : TestTScrubberBe() {}
