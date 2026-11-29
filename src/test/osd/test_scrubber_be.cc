@@ -996,6 +996,9 @@ class TestTScrubberBeVote
 
   CorruptFuncList odd_one_funcs;
 
+  /// the number of replicas (and of OSDs)
+  virtual int replicas() const { return 3; }
+
   static RealObj make_odd(const RealObj& s, odd_one_t what)
   {
     RealObj ret = s;
@@ -1019,7 +1022,9 @@ class TestTScrubberBeVote
   TestTScrubberBeParams inject_params() override
   {
     const auto [what, odd_osd] = GetParam();
-    for (int osd = 0; osd < 3; ++osd) {
+    pl.size = replicas();
+    pl.min_size = replicas();
+    for (int osd = 0; osd < replicas(); ++osd) {
       if (osd == odd_osd) {
         odd_one_funcs[osd] = [what](const RealObj& s, int) {
           return make_odd(s, what);
@@ -1032,7 +1037,7 @@ class TestTScrubberBeVote
     TestTScrubberBeParams params{
       /* pool_conf */ pl,
       /* real_objs_conf */ ScrubDatasets::minimal_snaps_configuration,
-      /*num_osds */ 3};
+      /*num_osds */ replicas()};
     params.objs_conf.objs[0].corrupt_funcs = &odd_one_funcs;
     return params;
   }
@@ -1081,6 +1086,64 @@ INSTANTIATE_TEST_SUITE_P(
             odd_one_t::newer_version, odd_one_t::size, odd_one_t::data_digest,
             odd_one_t::user_attr),
         ::testing::Values(0, 1, 2)));
+
+
+// Only two replicas, holding different versions of the clone-30 object.
+// No majority to be found. Thus:
+// - if the two differ in their object version: the newer one is selected;
+// - otherwise: the version held by the Primary is the one selected.
+
+class TestTScrubberBeTwoCopies : public TestTScrubberBeVote {
+ public:
+  int replicas() const override { return 2; }
+};
+
+TEST_P(TestTScrubberBeTwoCopies, newest_then_primary)
+{
+  const auto [what, odd_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  const int other_osd = 1 - odd_osd;
+  const int expected_auth =
+      (what == odd_one_t::newer_version) ? odd_osd : i_am.osd;
+  const int expected_bad = 1 - expected_auth;
+  std::cout << fmt::format(
+                   "odd OSD: {} other: {} primary: {} expected auth: {}",
+                   odd_osd, other_osd, i_am.osd, expected_auth)
+            << std::endl;
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  ASSERT_EQ(incons.size(), 1);
+
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1);
+  const auto& obj_repair = to_repair.begin()->second;
+  EXPECT_EQ(obj_repair.auth_shard.osd, expected_auth);
+  ASSERT_EQ(obj_repair.bad_shards.size(), 1);
+  EXPECT_EQ(obj_repair.bad_shards.begin()->osd, expected_bad);
+
+  ASSERT_TRUE(std::holds_alternative<inconsistent_obj_wrapper>(incons[0]));
+  const auto& obj_err = std::get<inconsistent_obj_wrapper>(incons[0]);
+  int selected_cnt{0};
+  for (const auto& [shard, shard_info] : obj_err.shards) {
+    if (shard_info.selected_oi) {
+      ++selected_cnt;
+      EXPECT_EQ(shard.osd, expected_auth);
+    }
+  }
+  EXPECT_EQ(selected_cnt, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TwoCopies,
+    TestTScrubberBeTwoCopies,
+    // (not testing odd_one_t::size here: a clone of the wrong size, if
+    // selected, is also reported as not matching the snapset)
+    ::testing::Combine(
+        ::testing::Values(
+            odd_one_t::newer_version, odd_one_t::data_digest,
+            odd_one_t::user_attr),
+        ::testing::Values(0, 1)));
 
 class TestTScrubberBeECCorruptShards : public TestTScrubberBe {
  private:
