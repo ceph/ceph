@@ -240,9 +240,13 @@ struct log_apache_time {
 };
 std::ostream& operator<<(std::ostream& out, const log_apache_time& a) {
   const auto t = ceph::coarse_real_clock::to_time_t(a.t);
-  const auto local = std::localtime(&t);
-  return out << std::put_time(local, "%d/%b/%Y:%T.") << log_ms_remainder{a.t}
-      << std::put_time(local, " %z");
+  /* localtime() returns one buffer shared by every thread, so a request
+   * finishing at the same moment could overwrite it before it was
+   * printed */
+  std::tm local;
+  localtime_r(&t, &local);
+  return out << std::put_time(&local, "%d/%b/%Y:%T.") << log_ms_remainder{a.t}
+      << std::put_time(&local, " %z");
 };
 
 using SharedMutex = ceph::async::SharedMutex<boost::asio::any_io_executor>;
