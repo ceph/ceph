@@ -119,17 +119,19 @@ struct objs_fix_list_t {
 };
 
 /**
- * A structure used internally by select_auth_object()
+ * Our evaluation of the version of the object held by a specific shard.
  *
- * Conveys the usability of a specific shard as an auth source.
+ * Created (by shard_sanity()) for each of the shards, before an
+ * authoritative version of the object is selected. Conveys the usability
+ * of that specific shard as an auth source.
  */
-struct shard_as_auth_t {
+struct shard_eval_t {
   // note: 'not_found' differs from 'not_usable' in that 'not_found'
   // does not carry an error message to be cluster-logged.
   enum class usable_t : uint8_t { not_usable, not_found, usable, not_usable_no_err };
 
   // the ctor used when the shard should not be considered as auth
-  explicit shard_as_auth_t(std::string err_msg)
+  explicit shard_eval_t(std::string err_msg)
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
@@ -138,7 +140,7 @@ struct shard_as_auth_t {
   {}
 
   // the object cannot be found on the shard
-  explicit shard_as_auth_t()
+  explicit shard_eval_t()
       : possible_auth{usable_t::not_found}
       , error_text{}
       , oi{}
@@ -146,7 +148,7 @@ struct shard_as_auth_t {
       , digest{std::nullopt}
   {}
 
-  shard_as_auth_t(std::string err_msg, std::optional<uint32_t> data_digest)
+  shard_eval_t(std::string err_msg, std::optional<uint32_t> data_digest)
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
@@ -155,7 +157,7 @@ struct shard_as_auth_t {
   {}
 
   // possible auth candidate
-  shard_as_auth_t(const object_info_t& anoi,
+  shard_eval_t(const object_info_t& anoi,
                   shard_to_scrubmap_t::iterator it,
                   std::string err_msg,
                   std::optional<uint32_t> data_digest,
@@ -168,6 +170,10 @@ struct shard_as_auth_t {
   {}
 
 
+  pg_shard_t shard;
+  /// the object, as listed in the scrub-map of this shard. Null if the
+  /// object is not there.
+  const ScrubMap::object* smap_obj{nullptr};
   usable_t possible_auth;
   std::string error_text;
   object_info_t oi;
@@ -178,7 +184,7 @@ struct shard_as_auth_t {
 namespace fmt {
 // the format specifier {D} is used to request debug output
 template <>
-struct formatter<shard_as_auth_t> {
+struct formatter<shard_eval_t> {
   template <typename ParseContext>
   constexpr auto parse(ParseContext& ctx)
   {
@@ -189,20 +195,20 @@ struct formatter<shard_as_auth_t> {
     return it;
   }
   template <typename FormatContext>
-  auto format(shard_as_auth_t const& as_auth, FormatContext& ctx) const
+  auto format(shard_eval_t const& as_auth, FormatContext& ctx) const
   {
     if (debug_log) {
       // note: 'if' chain, as hard to consistently (on all compilers) avoid some
       // warnings for a switch plus multiple return paths
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_usable) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_usable) {
         return fmt::format_to(ctx.out(),
                               "{{shard-not-usable:{}}}",
                               as_auth.error_text);
       }
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_found) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_found) {
         return fmt::format_to(ctx.out(), "{{shard-not-found}}");
       }
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_usable_no_err) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_usable_no_err) {
         return fmt::format_to(ctx.out(),
                               "{{shard-not-usable-no-err:{}}}",
                               as_auth.error_text);
@@ -216,7 +222,7 @@ struct formatter<shard_as_auth_t> {
       return fmt::format_to(
         ctx.out(),
         "usable:{} soid:{} {{txt:{}}}",
-        (as_auth.possible_auth == shard_as_auth_t::usable_t::usable) ? "yes"
+        (as_auth.possible_auth == shard_eval_t::usable_t::usable) ? "yes"
                                                                      : "no",
         as_auth.oi.soid,
         as_auth.error_text);
@@ -295,6 +301,10 @@ struct shards_comparison_t {
  * the back-end data that is per-object
  */
 struct object_scrub_data_t {
+  /// the evaluations of the object's versions held by each of the shards.
+  /// The Primary is listed first.
+  std::vector<shard_eval_t> shards;
+
   /// the outcome of comparing the versions held by the shards to the
   /// selected one
   shards_comparison_t comparison;
@@ -537,20 +547,39 @@ class ScrubBackend {
       const std::set<pg_shard_t>& bad_peers);
 
   /**
-   * An auxiliary used by select_auth_object() to test a specific shard
-   * as a possible auth candidate.
+   * Evaluating a specific shard's version of the object, mainly as a
+   * possible auth candidate.
    * @param ho        the hobject for which we are looking for an auth source
    * @param srd       the candidate shard
    * @param shard_map [out] a collection of shard_info-s per shard.
-   * possible_auth_shard() might set error flags in the relevant (this shard's)
+   * shard_sanity() might set error flags in the relevant (this shard's)
    * entry.
    */
-  shard_as_auth_t possible_auth_shard(const hobject_t& ho,
-                                      const pg_shard_t& srd,
-                                      shard_info_map_t& shard_map);
+  shard_eval_t shard_sanity(const hobject_t& ho,
+                            const pg_shard_t& srd,
+                            shard_info_map_t& shard_map);
 
-  auth_selection_t select_auth_object(const hobject_t& ho,
-                                      std::stringstream& errstream);
+  /// the checks performed by shard_sanity()
+  shard_eval_t shard_self_check(const hobject_t& ho,
+                                const pg_shard_t& srd,
+                                shard_info_map_t& shard_map);
+
+  /// evaluate all shards (see shard_sanity()). The Primary is listed first.
+  std::vector<shard_eval_t> evaluate_shards(const hobject_t& ho,
+                                            shard_info_map_t& shard_map);
+
+  /// the errors noted when the shards were evaluated, as text to be
+  /// cluster-logged
+  std::string shards_sanity_errors(
+      const hobject_t& ho,
+      const std::vector<shard_eval_t>& shards) const;
+
+  /// selects the authoritative version of the object, out of the
+  /// (already evaluated) versions held by the shards
+  auth_selection_t select_auth_object(
+      const hobject_t& ho,
+      const std::vector<shard_eval_t>& shards,
+      shard_info_map_t&& shard_map);
 
   enum class digest_fixing_t { no, if_aged, force };
 
