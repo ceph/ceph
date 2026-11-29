@@ -6,6 +6,8 @@ import json
 import time
 import random
 import string
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 import boto3
 from botocore.exceptions import ClientError
@@ -403,10 +405,51 @@ def abort_pending_mpus(s3_client, bucket):
             pass
 
 
+def count_standard_records(s3_client, log_bucket, operation, prefix=''):
+    """Count the Standard mode records of an operation in the log objects, per source bucket."""
+    counts = Counter()
+    resp = s3_client.list_objects_v2(Bucket=log_bucket, Prefix=prefix)
+    for obj in resp.get('Contents', []):
+        body = s3_client.get_object(Bucket=log_bucket, Key=obj['Key'])['Body'].read().decode('utf-8')
+        for line in body.splitlines():
+            # bucket owner, bucket name, time (2 fields), remote IP, requester, request ID, operation, ...
+            fields = line.split()
+            if len(fields) > 7 and fields[7] == operation:
+                counts[fields[1]] += 1
+    return counts
+
+
+def wait_for_delete_record_delay(s3_client, log_bucket, prefix, delay, timeout=60):
+    """Delete probe source buckets until a deletion takes the injected delay"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        probe = gen_bucket_name("delay-probe")
+        s3_client.create_bucket(Bucket=probe)
+        if not enable_bucket_logging(s3_client, probe, log_bucket, prefix=prefix):
+            return False
+        start = time.time()
+        s3_client.delete_bucket(Bucket=probe)
+        if time.time() - start >= delay:  # deletion took at least the injected delay
+            return True
+        time.sleep(1)
+    return False
+
+
 @pytest.fixture
 def lc_fast():
     set_lc_debug_interval(5)
     yield 5
+
+
+@pytest.fixture
+def delayed_delete_record():
+    """Delay the record of a deleted source bucket, after its logging object is selected."""
+    delay = 5
+    ceph(['config', 'set', 'client', 'rgw_inject_delay_pattern', 'delay_bucket_logging_delete_record'])
+    ceph(['config', 'set', 'client', 'rgw_inject_delay_sec', str(delay)])
+    yield delay
+    ceph(['config', 'rm', 'client', 'rgw_inject_delay_sec'])
+    ceph(['config', 'rm', 'client', 'rgw_inject_delay_pattern'])
 
 
 #####################
@@ -646,6 +689,36 @@ def test_cleanup_on_source_bucket_delete(s3_client, logging_type):
     except:
         cleanup_bucket(s3_client, source_bucket)
     finally:
+        cleanup_bucket(s3_client, log_bucket)
+
+
+@pytest.mark.basic_test
+def test_concurrent_source_bucket_delete(s3_client, logging_type, delayed_delete_record):
+    """Test that concurrently deleted source buckets logging to the same log bucket and prefix"""
+    if logging_type != 'Standard':
+        pytest.skip("bucket deletion is logged in Standard mode only")
+    log_bucket = gen_bucket_name("concurrent-delete-log")
+    source_buckets = [gen_bucket_name("concurrent-delete-src") for _ in range(5)]
+    prefix = 'log/'
+
+    try:
+        assert setup_logging_target(s3_client, log_bucket)
+        for source_bucket in source_buckets:
+            s3_client.create_bucket(Bucket=source_bucket)
+            assert enable_bucket_logging(s3_client, source_bucket, log_bucket, prefix=prefix)
+        assert wait_for_delete_record_delay(s3_client, log_bucket, prefix, delayed_delete_record), \
+            "injected delay did not take effect"
+
+        with ThreadPoolExecutor(max_workers=len(source_buckets)) as executor:
+            list(executor.map(lambda bucket: s3_client.delete_bucket(Bucket=bucket), source_buckets))
+
+        counts = count_standard_records(s3_client, log_bucket, 'REST.DELETE.BUCKET', prefix)
+        # without the fix, the records of concurrently deleted source buckets could be lost
+        assert all(counts[bucket] == 1 for bucket in source_buckets), \
+            f"REST.DELETE.BUCKET records per source bucket: {dict(counts)}"
+    finally:
+        for source_bucket in source_buckets:
+            cleanup_bucket(s3_client, source_bucket)
         cleanup_bucket(s3_client, log_bucket)
 
 
