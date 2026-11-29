@@ -175,66 +175,40 @@ WebTokenEngine::is_cert_valid(const vector<string>& thumbprints, const string& c
 
 template <typename T>
 void
-WebTokenEngine::recurse_and_insert(const string& key, const jwt::claim& c, T& t, bool is_root_tags) const
+WebTokenEngine::recurse_and_insert(std::optional<std::string_view> key,
+                                   const jwt::claim& c, T& t) const
 {
-  if (c.to_json().is<picojson::null>()) {
+  const picojson::value v = c.to_json();
+  if (v.is<picojson::null>()) {
     return;
   }
 
-  jwt::json::type c_type = c.get_type();
-
-  // Ignore root placeholder or namespace keys if passed on non-container types
-  //
-  if (!is_root_tags && key == princTagsNamespace &&
-    c_type != jwt::json::type::object && c_type != jwt::json::type::array) {
-  return;
-  }
-
-  switch (c_type) {
+  switch (c.get_type()) {
   case jwt::json::type::boolean:
   case jwt::json::type::number:
-  case jwt::json::type::integer: {
-    t.emplace(std::make_pair(key, c.to_json().serialize()));
+  case jwt::json::type::integer:
+    if (key) {
+      t.emplace(std::string(*key), v.serialize());
+    }
+    break;
+  case jwt::json::type::string:
+    if (key) {
+      t.emplace(std::string(*key), c.as_string());
+    }
+    break;
+  case jwt::json::type::array:
+    // Elements inherit the current key (std::nullopt at the tags root)
+    for (const auto& elem : c.as_array()) {
+      recurse_and_insert(key, jwt::claim(elem), t);
+    }
+    break;
+  case jwt::json::type::object:
+    // Members are keyed by their own name, including ""
+    for (const auto& [k, val] : v.get<picojson::object>()) {
+      recurse_and_insert(std::string_view(k), jwt::claim(val), t);
+    }
     break;
   }
-    case jwt::json::type::string:
-    {
-      t.emplace(std::make_pair(key, c.as_string()));
-      break;
-    }
-    case jwt::json::type::array:
-    {
-      const picojson::array& arr = c.as_array();
-      for (auto& a : arr) {
-        if (a.is<picojson::null>()) {
-          continue;
-        }
-        // Drop wrapper keys for child containers; preserve valid keys for array items
-        std::string next_key = (is_root_tags || key == princTagsNamespace) ? "" : key;
-        jwt::claim elem_claim(a);
-
-        if (elem_claim.get_type() == jwt::json::type::object || elem_claim.get_type() == jwt::json::type::array) {
-          recurse_and_insert(next_key, elem_claim, t, false);
-        } else if (!next_key.empty()) {
-          std::string s_val = (elem_claim.get_type() == jwt::json::type::string)
-                            ? elem_claim.as_string()
-                            : elem_claim.to_json().serialize();
-          t.emplace(std::make_pair(next_key, s_val));
-        }
-      }
-      break;
-    }
-    case jwt::json::type::object:
-    {
-      const auto json_val = c.to_json();
-      const picojson::object& obj = json_val.get<picojson::object>();
-      for (auto& m : obj) {
-        // Drop parent/wrapper keys and recurse using the object's internal key (m.first)
-        recurse_and_insert(m.first, jwt::claim(m.second), t, false);
-      }
-      break;
-    }
-    }
 }
 
 //Extract all token claims so that they can be later used in the Condition element of Role's trust policy
@@ -248,7 +222,7 @@ WebTokenEngine::get_token_claims(const rgw_decoded_jwt& decoded) const
     if (c.first == string(princTagsNamespace)) {
       continue;
     }
-    recurse_and_insert(c.first, jwt::claim(c.second), token, false);
+    recurse_and_insert(c.first, jwt::claim(c.second), token);
   }
   return token;
 }
@@ -261,7 +235,7 @@ WebTokenEngine::get_principal_tags(const DoutPrefixProvider* dpp,
   if (decoded.has_payload_claim(string(princTagsNamespace))) {
     const auto cl = decoded.get_payload_claim(string(princTagsNamespace));
     if (cl.get_type() == jwt::json::type::object || cl.get_type() == jwt::json::type::array) {
-      recurse_and_insert("dummy", cl, tags, /*is_root_tags=*/true);
+      recurse_and_insert(std::nullopt, cl, tags);
     } else {
       ldpp_dout(dpp, 0) << "Malformed principal tags" << cl.as_string() << dendl;
       throw std::system_error(EINVAL, std::system_category());

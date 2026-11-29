@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string_view>
+
 #include "rgw_auth.h"
 #include "rgw_auth_filters.h"
 #include "rgw_rest.h"
@@ -74,7 +77,7 @@ class WebTokenEngine : public rgw::auth::Engine {
                         const req_state* s, optional_yield y) const;
 
   template <typename T>
-  void recurse_and_insert(const string& key, const jwt::claim& c, T& t, bool is_root_tags = false) const;
+  void recurse_and_insert(std::optional<std::string_view> key, const jwt::claim& c, T& t) const;
 
   WebTokenEngine::token_t get_token_claims(const rgw_decoded_jwt& decoded) const;
 

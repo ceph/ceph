@@ -2,7 +2,10 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <algorithm>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "gtest/gtest.h"
@@ -10,6 +13,8 @@
 
 using std::string;
 
+#include "common/ceph_context.h"
+#include "common/dout.h"
 #include "rgw/rgw_rest_sts.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -19,7 +24,7 @@ namespace rgw::auth::sts {
 struct WebTokenEngineTestAccess {
   template <typename T>
   static void call_recurse_and_insert(const WebTokenEngine& engine,
-                                      const string& key,
+                                      std::optional<std::string_view> key,
                                       const jwt::claim& c,
                                       T& out) {
     engine.recurse_and_insert(key, c, out);
@@ -36,9 +41,33 @@ struct WebTokenEngineTestAccess {
                                       const rgw_decoded_jwt& decoded) {
     return engine.get_principal_tags(dpp, decoded);
   }
+
+  static bool call_validate_signature_using_n_e(const WebTokenEngine& engine,
+                                                const DoutPrefixProvider* dpp,
+                                                const rgw_decoded_jwt& decoded,
+                                                const std::string& algorithm,
+                                                const std::string& n,
+                                                const std::string& e) {
+    return engine.validate_signature_using_n_e(dpp, decoded, algorithm, n, e);
+  }
 };
 
 namespace {
+
+// validate_signature_using_n_e() logs through ldpp_dout(), which needs a real dpp
+auto cct = std::make_unique<CephContext>(CEPH_ENTITY_TYPE_ANY);
+NoDoutPrefix dpp(cct.get(), ceph_subsys_rgw);
+
+// RS256 token and matching JWKS RSA components (kid "rgw-ne-unit-test").
+// Payload: {"iss":"https://issuer.example.test","aud":"rgw-unit-test","sub":"jwks-fixture"}
+// No "exp" claim, so the fixture does not expire.
+constexpr std::string_view kRs256Jwt =
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6InJndy1uZS11bml0LXRlc3QiLCJ0eXAiOiJKV1QifQ"
+    ".eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLnRlc3QiLCJhdWQiOiJyZ3ctdW5pdC10ZXN0Iiwic3ViIjoiandrcy1maXh0dXJlIn0"
+    ".KEqRzk_Z8KXSe3k5_AfpORuHUbCpDxxrSL9rAVsqXZmBa7XTRVEd6-KNfnf7FGcQcVcYoCfPofV9osXtBFfxB6wph563I6NrZu80scrO6nLOyc0e6DS1TML4N58FTRVkmGUvkbtiTGHrMM6JofY6t7HSoMovJUM8nSioR5EG5tzisIVvJEwu9qx9SE_uSwibEI4UfWYD6nTGfoYqhbQDCAdJniRq2euREQWcMefkBcqJbyC17seWd1fBHFgTHgC0sEHgeywstmTyqJNkw5xjmaOOvLxTj-R-vUz6nxFRm33tNXIqi0C5oCSK91dV_BNW3D25Cu5nG5W1hDTJ7U5AZA";
+constexpr std::string_view kRs256N =
+    "oXX0SRv9u8FXUHmGPSZXpiKKRXUFJcz5837PVwETo8G3b6kPK6BkLRBdeG5wFQs5w7Sj8LrbI7k0pDH6d8jKoZM62g9QKZnpji9VJkgoVi1U63vQJbdkSlGaY3zsc09OPQnCsdRcOhpcSbAr1VvoMSXlJIiYww3_x9QgfxblTrHk1GSYPt7x5pISBa7TUtIySiaOVKlB-KsJSfCar_MJX_JHV4tJtqRIWf5oHWHnHj8sr2Lj93z9dG5QLuzy3AfgaubnZO6vuPzfW1g2zH5D4A6I-yfcEXuyjfOUG8U0wLU97Z31IGIUBGWugdg86MgaymBPx841Mh_oUI1Cb75L5Q";
+constexpr std::string_view kRs256E = "AQAB";
 
 std::string make_test_jwt(const std::string& payload_json) {
   const std::string header_json = R"({"alg":"none","typ":"JWT"})";
@@ -55,6 +84,8 @@ picojson::value parse_json(const std::string& json_str) {
   EXPECT_TRUE(err.empty()) << "Failed to parse JSON: " << err;
   return v;
 }
+
+// ---- recurse_and_insert ----
 
 TEST(WebTokenEngineTest, RecurseAndInsertScalarArrayAndObject) {
   WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
@@ -100,6 +131,38 @@ TEST(WebTokenEngineTest, RecurseAndInsertScalarArrayAndObject) {
   EXPECT_NE(std::find(groups.begin(), groups.end(), "s3-readers"), groups.end());
 
 }
+
+TEST(WebTokenEngineTest, RecurseAndInsertSkipsNullClaims) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  std::unordered_multimap<string, string> out;
+
+  const auto null_val = parse_json("null");
+  EXPECT_NO_THROW(WebTokenEngineTestAccess::call_recurse_and_insert(
+      engine, "null_claim", jwt::claim(null_val), out));
+  EXPECT_TRUE(out.empty());
+}
+
+TEST(WebTokenEngineTest, RecurseAndInsertSkipsNullFieldsInObjectAndArray) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  std::unordered_multimap<string, string> out;
+
+  const auto val = parse_json(R"({
+    "keep_str": "value",
+    "null_field": null,
+    "nested": {
+      "inner_keep": "ok",
+      "inner_null": null
+    },
+    "arr_with_null": ["first", null, "third"]
+  })");
+
+  EXPECT_NO_THROW(WebTokenEngineTestAccess::call_recurse_and_insert(
+      engine, "ignored_root_key", jwt::claim(val), out));
+  EXPECT_EQ(out.count("null_field"), 0u);
+  EXPECT_EQ(out.count("inner_null"), 0u);
+}
+
+// ---- get_token_claims ----
 
 TEST(WebTokenEngineTest, GetTokenClaimsSkipsPrincipalTagsNamespace) {
   WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
@@ -154,35 +217,37 @@ TEST(WebTokenEngineTest, GetTokenClaimsSkipsPrincipalTagsNamespace) {
 
 }
 
-TEST(WebTokenEngineTest, RecurseAndInsertSkipsNullClaims) {
+TEST(WebTokenEngineTest, GetTokenClaimsKeepsNestedNamespaceAndEmptyKeyScalars) {
   WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
-  std::unordered_multimap<string, string> out;
 
-  const auto null_val = parse_json("null");
-  EXPECT_NO_THROW(WebTokenEngineTestAccess::call_recurse_and_insert(
-      engine, "null_claim", jwt::claim(null_val), out));
-  EXPECT_TRUE(out.empty());
-}
-
-TEST(WebTokenEngineTest, RecurseAndInsertSkipsNullFieldsInObjectAndArray) {
-  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
-  std::unordered_multimap<string, string> out;
-
-  const auto val = parse_json(R"({
-    "keep_str": "value",
-    "null_field": null,
-    "nested": {
-      "inner_keep": "ok",
-      "inner_null": null
-    },
-    "arr_with_null": ["first", null, "third"]
+  const std::string jwt_str = make_test_jwt(R"({
+    "custom": {
+      "https://aws.amazon.com/tags": "eng",
+      "": "enabled",
+      "flag": true
+    }
   })");
 
-  EXPECT_NO_THROW(WebTokenEngineTestAccess::call_recurse_and_insert(
-      engine, "ignored_root_key", jwt::claim(val), out));
-  EXPECT_EQ(out.count("null_field"), 0u);
-  EXPECT_EQ(out.count("inner_null"), 0u);
+  const auto decoded = jwt::decode<jwt::traits::kazuho_picojson>(jwt_str);
+  const auto claims =
+      WebTokenEngineTestAccess::call_get_token_claims(engine, decoded);
+
+  const auto ns_it = claims.find("https://aws.amazon.com/tags");
+  ASSERT_NE(ns_it, claims.end());
+  EXPECT_EQ(ns_it->second, "eng");
+
+  const auto empty_it = claims.find("");
+  ASSERT_NE(empty_it, claims.end());
+  EXPECT_EQ(empty_it->second, "enabled");
+
+  const auto flag_it = claims.find("flag");
+  ASSERT_NE(flag_it, claims.end());
+  EXPECT_EQ(flag_it->second, "true");
+
+  EXPECT_EQ(claims.find("custom"), claims.end());
 }
+
+// ---- get_principal_tags ----
 
 TEST(WebTokenEngineTest, GetPrincipalTagsExtractsEnvProd) {
   WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
@@ -200,6 +265,87 @@ TEST(WebTokenEngineTest, GetPrincipalTagsExtractsEnvProd) {
       WebTokenEngineTestAccess::call_get_principal_tags(engine, nullptr, decoded);
 
   EXPECT_EQ(tags.count({"env", "prod"}), 1u);
+}
+
+TEST(WebTokenEngineTest, GetPrincipalTagsKeepsNestedNamespaceAndEmptyKeys) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+
+  const std::string jwt_str = make_test_jwt(R"({
+    "https://aws.amazon.com/tags": {
+      "custom": {
+        "https://aws.amazon.com/tags": ["engineering"],
+        "": ["enabled"],
+        "skipped": null
+      }
+    }
+  })");
+
+  const auto decoded = jwt::decode<jwt::traits::kazuho_picojson>(jwt_str);
+  const auto tags =
+      WebTokenEngineTestAccess::call_get_principal_tags(engine, nullptr, decoded);
+
+  EXPECT_EQ(tags.size(), 2u);
+  EXPECT_EQ(tags.count({"https://aws.amazon.com/tags", "engineering"}), 1u);
+  EXPECT_EQ(tags.count({"", "enabled"}), 1u);
+}
+
+TEST(WebTokenEngineTest, GetPrincipalTagsDropsUnkeyedRootScalars) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+
+  const std::string jwt_str = make_test_jwt(R"({
+    "https://aws.amazon.com/tags": ["engineering", null, 42]
+  })");
+
+  const auto decoded = jwt::decode<jwt::traits::kazuho_picojson>(jwt_str);
+  const auto tags =
+      WebTokenEngineTestAccess::call_get_principal_tags(engine, nullptr, decoded);
+
+  EXPECT_TRUE(tags.empty());
+}
+
+// ---- validate_signature_using_n_e ----
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingNEAcceptsMatchingKey) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  const auto decoded =
+      jwt::decode<jwt::traits::kazuho_picojson>(std::string(kRs256Jwt));
+
+  EXPECT_TRUE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
+      engine, &dpp, decoded, "RS256", std::string(kRs256N), std::string(kRs256E)));
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingNERejectsTamperedPayload) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+
+  // Keep the original header and signature, swap in a different payload
+  const std::string token(kRs256Jwt);
+  const auto first_dot = token.find('.');
+  const auto last_dot = token.rfind('.');
+  const std::string tampered_payload = jwt::base::trim<jwt::alphabet::base64url>(
+      jwt::base::encode<jwt::alphabet::base64url>(
+          R"({"iss":"https://issuer.example.test","aud":"rgw-unit-test","sub":"attacker"})"));
+  const std::string tampered = token.substr(0, first_dot + 1) + tampered_payload +
+                               token.substr(last_dot);
+
+  const auto decoded = jwt::decode<jwt::traits::kazuho_picojson>(tampered);
+  EXPECT_FALSE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
+      engine, &dpp, decoded, "RS256", std::string(kRs256N), std::string(kRs256E)));
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingNERejectsBadKeyOrAlgorithm) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  const auto decoded =
+      jwt::decode<jwt::traits::kazuho_picojson>(std::string(kRs256Jwt));
+
+  // Malformed modulus: key construction throws, must be caught
+  EXPECT_FALSE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
+      engine, &dpp, decoded, "RS256", "not-a-modulus!", std::string(kRs256E)));
+  // Supported algorithm that does not match the token's "alg" header
+  EXPECT_FALSE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
+      engine, &dpp, decoded, "RS384", std::string(kRs256N), std::string(kRs256E)));
+  // Algorithm not supported for bare n/e validation
+  EXPECT_FALSE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
+      engine, &dpp, decoded, "ES256", std::string(kRs256N), std::string(kRs256E)));
 }
 
 }  // namespace
