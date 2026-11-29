@@ -170,8 +170,23 @@ def parse_key(raw: bytes) -> str:
         ref_tag = raw[19:31].hex()
         return f"D:b{bid}:st{size_tier}:hp{hash_prefix}:mt{mtime}:rt={ref_tag}"
 
-    # S/P namespace: <ns 1B> <shard_count 2B> <shard_id 2B> <bucket_id 8B> <cat 1B> <body>
-    if ns in ("S", "P") and len(raw) >= 14:
+    # P namespace: <P 1B> <shard_count 2B> <shard_id 2B> <lane 1B> <ts 4B BE>
+    #   <type 1B> <body>   (shard fields are not shown, as for D:)
+    #   P:O / P:M body = bucket_id 8B + ref_tag 12B;  P:G body = ref_tag_0 12B
+    if ns == "P" and len(raw) >= 11:
+        lane = raw[5]
+        ts = struct.unpack(">I", raw[6:10])[0]
+        ptype = chr(raw[10])
+        body = raw[11:]
+        if ptype in ("O", "M") and len(body) == 20:
+            bid = struct.unpack(">Q", body[0:8])[0]
+            return f"P:{ptype}:l{lane}:ts{ts}:b{bid}:rt={body[8:].hex()}"
+        if ptype == "G" and len(body) == 12:
+            return f"P:G:l{lane}:ts{ts}:rt={body.hex()}"
+        return f"P:{ptype}:l{lane}:ts{ts}:{body.hex()}"
+
+    # S namespace: <ns 1B> <shard_count 2B> <shard_id 2B> <bucket_id 8B> <cat 1B> <body>
+    if ns == "S" and len(raw) >= 14:
         sc = struct.unpack(">H", raw[1:3])[0]
         si = struct.unpack(">H", raw[3:5])[0]
         bid = struct.unpack(">Q", raw[5:13])[0]
@@ -181,11 +196,6 @@ def parse_key(raw: bytes) -> str:
         if ns == "S" and cat == "O":
             obj_name = body.decode("utf-8", errors="replace")
             return f"S:O:b{bid}:{obj_name}"
-
-        if ns == "P" and cat == "O" and len(body) >= 12:
-            ref_tag = body[-12:].hex()
-            obj_name = body[:-12].decode("utf-8", errors="replace")
-            return f"P:O:b{bid}:{obj_name}:rt={ref_tag}"
 
         return f"{ns}:{cat}:b{bid}:{body.hex()}"
 
@@ -266,7 +276,7 @@ def parse_value(key_raw: bytes, val_raw: bytes) -> str:
         return f"chunk={chunk_type} object_size={obj_size} mtime={mtime}"
 
     # P:O value — PoValueHeader (12B)
-    if ns == "P" and len(val_raw) >= 12:
+    if ns == "P" and len(key_raw) >= 11 and chr(key_raw[10]) == "O" and len(val_raw) >= 12:
         est_size = struct.unpack(">Q", val_raw[0:8])[0]
         created = struct.unpack(">I", val_raw[8:12])[0]
         return f"estimated_size={est_size} created_at={created}"

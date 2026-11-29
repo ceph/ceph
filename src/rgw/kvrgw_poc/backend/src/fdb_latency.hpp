@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <string_view>
 #include <thread>
 
@@ -133,7 +134,26 @@ inline const char* op_type_name(OpType op) {
   }
 }
 
+inline int64_t thread_cpu_ns() noexcept {
+  timespec ts{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
 struct RequestLatency {
+  // Request start/end and the two PUT timesnaps (S1, S2): steady_clock ns and
+  // thread CPU ns. A snap is 0 when it was not taken.
+  int64_t start_wall_ns{};
+  int64_t start_cpu_ns{};
+  int64_t s1_wall_ns{};
+  int64_t s1_cpu_ns{};
+  int64_t s2_wall_ns{};
+  int64_t s2_cpu_ns{};
+  int64_t end_wall_ns{};
+  int64_t end_cpu_ns{};
+
+  bool has_segments() const { return s1_wall_ns != 0 && s2_wall_ns != 0; }
+
   int64_t fdb_get_us{};
   int64_t fdb_put_us{};
   int64_t fdb_del_us{};
@@ -177,6 +197,16 @@ inline void fdb_record_disk(int64_t us) {
   if (auto* r = tl_request_latency) { r->disk_us += us; ++r->disk_count; }
 }
 
+// Timesnap S1 (idx 1) or S2 (idx 2) of the request in flight on this thread.
+inline void req_snap(int idx) noexcept {
+  if (auto* r = tl_request_latency) {
+    const int64_t w = steady_now_ns();
+    const int64_t c = thread_cpu_ns();
+    if (idx == 1) { r->s1_wall_ns = w; r->s1_cpu_ns = c; }
+    else          { r->s2_wall_ns = w; r->s2_cpu_ns = c; }
+  }
+}
+
 struct OpStats {
   std::atomic<int64_t> count{};
   std::atomic<int64_t> total_us{};
@@ -188,7 +218,26 @@ struct OpStats {
   std::atomic<int64_t> fdb_scan_us{};
   std::atomic<int64_t> fdb_ops{};
   std::atomic<int64_t> disk_us{};
+  // PUT segments (only requests that took S1 and S2). A = start..S1,
+  // B = S1..S2, C = S2..end; wall and thread-CPU time, plus wall maxima.
+  std::atomic<int64_t> seg_n{};
+  std::atomic<int64_t> seg_a_us{};
+  std::atomic<int64_t> seg_b_us{};
+  std::atomic<int64_t> seg_c_us{};
+  std::atomic<int64_t> seg_a_cpu_us{};
+  std::atomic<int64_t> seg_b_cpu_us{};
+  std::atomic<int64_t> seg_c_cpu_us{};
+  std::atomic<int64_t> seg_a_max_us{};
+  std::atomic<int64_t> seg_b_max_us{};
+  std::atomic<int64_t> seg_c_max_us{};
 };
+
+inline void atomic_max(std::atomic<int64_t>& a, int64_t v) noexcept {
+  int64_t cur = a.load(std::memory_order_relaxed);
+  while (v > cur &&
+         !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+  }
+}
 
 struct LatencyStats {
   OpStats ops[static_cast<int>(OpType::kCount)];
@@ -245,6 +294,25 @@ struct LatencyStats {
     s.fdb_scan_us.fetch_add(fdb.fdb_scan_us, std::memory_order_relaxed);
     s.fdb_ops.fetch_add(fdb.fdb_total_ops(), std::memory_order_relaxed);
     s.disk_us.fetch_add(fdb.disk_us, std::memory_order_relaxed);
+
+    if (fdb.has_segments() && fdb.end_wall_ns != 0) {
+      const int64_t a = (fdb.s1_wall_ns - fdb.start_wall_ns) / 1000;
+      const int64_t b = (fdb.s2_wall_ns - fdb.s1_wall_ns) / 1000;
+      const int64_t c = (fdb.end_wall_ns - fdb.s2_wall_ns) / 1000;
+      s.seg_n.fetch_add(1, std::memory_order_relaxed);
+      s.seg_a_us.fetch_add(a, std::memory_order_relaxed);
+      s.seg_b_us.fetch_add(b, std::memory_order_relaxed);
+      s.seg_c_us.fetch_add(c, std::memory_order_relaxed);
+      s.seg_a_cpu_us.fetch_add((fdb.s1_cpu_ns - fdb.start_cpu_ns) / 1000,
+                               std::memory_order_relaxed);
+      s.seg_b_cpu_us.fetch_add((fdb.s2_cpu_ns - fdb.s1_cpu_ns) / 1000,
+                               std::memory_order_relaxed);
+      s.seg_c_cpu_us.fetch_add((fdb.end_cpu_ns - fdb.s2_cpu_ns) / 1000,
+                               std::memory_order_relaxed);
+      atomic_max(s.seg_a_max_us, a);
+      atomic_max(s.seg_b_max_us, b);
+      atomic_max(s.seg_c_max_us, c);
+    }
   }
 
   void dump(FILE* out = stderr) const {
@@ -286,6 +354,16 @@ struct LatencyStats {
       s.fdb_scan_us.store(0, std::memory_order_relaxed);
       s.fdb_ops.store(0, std::memory_order_relaxed);
       s.disk_us.store(0, std::memory_order_relaxed);
+      s.seg_n.store(0, std::memory_order_relaxed);
+      s.seg_a_us.store(0, std::memory_order_relaxed);
+      s.seg_b_us.store(0, std::memory_order_relaxed);
+      s.seg_c_us.store(0, std::memory_order_relaxed);
+      s.seg_a_cpu_us.store(0, std::memory_order_relaxed);
+      s.seg_b_cpu_us.store(0, std::memory_order_relaxed);
+      s.seg_c_cpu_us.store(0, std::memory_order_relaxed);
+      s.seg_a_max_us.store(0, std::memory_order_relaxed);
+      s.seg_b_max_us.store(0, std::memory_order_relaxed);
+      s.seg_c_max_us.store(0, std::memory_order_relaxed);
     }
     txn_retries.store(0, std::memory_order_relaxed);
     txn_hard_failures.store(0, std::memory_order_relaxed);
@@ -298,11 +376,15 @@ class ScopedRequestLatency {
  public:
   ScopedRequestLatency(LatencyStats& stats, OpType op)
       : stats_(stats), op_(op), start_(std::chrono::steady_clock::now()) {
+    req_.start_wall_ns = steady_now_ns();
+    req_.start_cpu_ns = thread_cpu_ns();
     tl_request_latency = &req_;
   }
 
   ~ScopedRequestLatency() {
     tl_request_latency = nullptr;
+    req_.end_wall_ns = steady_now_ns();
+    req_.end_cpu_ns = thread_cpu_ns();
     auto end = std::chrono::steady_clock::now();
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start_).count();
     stats_.record(op_, total_us, req_);

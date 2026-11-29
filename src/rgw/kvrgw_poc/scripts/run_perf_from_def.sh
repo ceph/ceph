@@ -57,6 +57,23 @@ sim_disk_read_us=$(get_md_field "sim_disk_read_us" "${PERF_MD}")
 sample_interval=$(get_md_field "sample_interval" "${PERF_MD}" | sed 's/s$//')
 fdb_stats=$(get_md_field "fdb_stats" "${PERF_MD}")
 kvrgw_stats=$(get_md_field "kvrgw_stats" "${PERF_MD}")
+# Optional (older perf md files lack it): lane placement sampling, full|none.
+lane_stats=$(get_md_field "lane_stats" "${PERF_MD}")
+[[ -n "$lane_stats" ]] || lane_stats=none
+# Required, no default: P: lane count of the FDB config (= KVRGW_LANE_COUNT).
+lane_count=$(get_md_field "lane_count" "${FDB_MD}")
+# Optional (older FDB md files lack it): pin kv-rgw-backend to cores, enable|disable.
+backend_pinning=$(get_md_field "backend_pinning" "${FDB_MD}")
+[[ -n "$backend_pinning" ]] || backend_pinning=enable
+if [[ "$backend_pinning" != "enable" && "$backend_pinning" != "disable" ]]; then
+  echo "ERROR: backend_pinning must be 'enable' or 'disable', got '${backend_pinning}'" >&2; exit 1
+fi
+if [[ "$backend_pinning" == "enable" ]]; then
+  BACKEND_PIN=(taskset -c "${KVRGW_BACKEND_CPUS:-33-55}")
+else
+  BACKEND_PIN=()
+fi
+echo "kv-rgw-backend pinning: ${backend_pinning}"
 version_state=$(get_md_field "version_state" "${PERF_MD}")
 max_inline=$(get_md_field "max_inline" "${PERF_MD}")
 max_kv_store=$(get_md_field "max_kv_store" "${PERF_MD}")
@@ -99,6 +116,13 @@ else
 fi
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "ERROR: missing fields in ${PERF_MD}: ${missing[*]}" >&2; exit 1
+fi
+
+if [[ "$lane_stats" != "full" && "$lane_stats" != "none" ]]; then
+  echo "ERROR: lane_stats must be 'full' or 'none', got '${lane_stats}'" >&2; exit 1
+fi
+if ! [[ "$lane_count" =~ ^[0-9]+$ ]] || (( lane_count < 1 || lane_count > 255 )); then
+  echo "ERROR: lane_count missing or not 1..255 in ${FDB_MD} (regenerate it from an FDB-Config txt with lane_count:), got '${lane_count}'" >&2; exit 1
 fi
 
 if [[ "$workload" != "put" && "$workload" != "put-overwrite" && "$workload" != "get" ]]; then
@@ -343,6 +367,8 @@ if [[ "${clean}" == "yes" ]]; then
 
   echo ">>> Reloading FDB (clean + perf)..."
   "${ROOT}/scripts/reload.sh" --clean --perf
+  # reload.sh --clean applies the P: lane rangeconfig; keep its log with the results
+  cp "${ROOT}/.logs/rangeconfig.log" "${OUTDIR}/" 2>/dev/null || true
 else
   echo ">>> clean=no: leaving FDB and binary as-is"
 fi
@@ -411,8 +437,9 @@ for i in $(seq 0 $((instances-1))); do
       KVRGW_MAX_INLINE="${max_inline}" \
       KVRGW_MAX_KV_STORE="${max_kv_store}" \
       KVRGW_BATCH_SIZE="${batch_size}" \
+      KVRGW_LANE_COUNT="${lane_count}" \
       KVRGW_ADMIN_SOCKET="/tmp/kvrgw-admin-perf-${i}.sock" \
-      taskset -c "${KVRGW_BACKEND_CPUS:-33-55}" \
+      "${BACKEND_PIN[@]}" \
       "${ROOT}/build/kv-rgw-backend" ${perf_flag} "/tmp/kvrgw-perf-${i}.sock" "${ROOT}/data-${i}" \
       < "${inst_fifo}" > "${inst_log}" 2>&1 &
   PIDS+=($!)
@@ -620,9 +647,69 @@ collect_host_stats() {
   done
 }
 
+# Lane placement: where the lane_count [P][sc][sid][lane] shards live. One
+# fdbcli call with every `getlocation \x50\x00\x01\x00\x00\xNN`, plus status
+# json for the full storage
+# server list (servers holding no lane are reported with lane_replicas=0).
+collect_lane_stats() {
+  local outfile="${OUTDIR}/lanes_${TIMESTAMP}.log"
+  local loc_file="${OUTDIR}/.lanes_loc_tmp" st_file="${OUTDIR}/.lanes_status_tmp"
+  local cmds="" l
+  for (( l = 0; l < lane_count; l++ )); do
+    cmds+="getlocation \\x50\\x00\\x01\\x00\\x00\\x$(printf '%02x' "${l}"); "
+  done
+
+  while true; do
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    timeout 20 "${FDB_CLI}" -C "${CLUSTER_FILE}" --exec "${cmds}" --timeout 15 > "${loc_file}" 2>/dev/null || true
+    timeout 5 "${FDB_CLI}" -C "${CLUSTER_FILE}" --exec "status json" --timeout 3 > "${st_file}" 2>/dev/null || true
+    python3 - "${ts}" "${lane_count}" "${loc_file}" "${st_file}" >> "${outfile}" 2>&1 <<'PY' || true
+import json, re, sys
+ts, n, loc_file, st_file = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+try:
+    lanes, cur = [], None
+    for line in open(loc_file, encoding="latin-1"):
+        if line.startswith(">>> getlocation"):
+            cur = []
+            lanes.append(cur)
+        elif cur is not None and re.match(r"^\s+\S+:\d+\s*$", line):
+            cur.append(line.strip())
+    if len(lanes) != n or any(not l for l in lanes):
+        raise ValueError("incomplete getlocation output")
+    raw = open(st_file, encoding="latin-1").read()
+    procs = json.loads(raw[raw.index("{"):])["cluster"]["processes"]
+    count = {}
+    for p in procs.values():
+        if any(r.get("role") == "storage" for r in p.get("roles", [])):
+            count[p.get("address", "?")] = 0
+    for l in lanes:
+        for a in l:
+            count[a] = count.get(a, 0) + 1
+    print("ts=" + ts)
+    print("lanes=%d replicas=%d storage_servers=%d" % (n, sum(count.values()), len(count)))
+    for a in sorted(count):
+        print("ss addr=%s lane_replicas=%d" % (a, count[a]))
+    for i, l in enumerate(lanes):
+        print("lane %d: %s" % (i, " ".join(sorted(l))))
+    print("---")
+except Exception:
+    print("=== SKIP ===")
+    print("---")
+PY
+    sleep "${sample_interval}"
+  done
+}
+
+
 if [[ "${fdb_stats}" == "full" ]]; then
   collect_fdb_stats &
   echo "  FDB stats collector started"
+fi
+
+if [[ "${lane_stats}" == "full" ]]; then
+  collect_lane_stats &
+  echo "  Lane stats collector started (${lane_count} lanes)"
 fi
 
 if [[ "${kvrgw_stats}" == "full" ]]; then
@@ -907,7 +994,7 @@ kill $(jobs -p) 2>/dev/null || true
 wait 2>/dev/null || true
 
 # #14: Clean up FIFO files and temp files
-rm -f "${OUTDIR}"/instance-*_fifo "${OUTDIR}/.fdb_json_tmp"
+rm -f "${OUTDIR}"/instance-*_fifo "${OUTDIR}/.fdb_json_tmp" "${OUTDIR}/.lanes_loc_tmp" "${OUTDIR}/.lanes_status_tmp"
 
 echo ""
 echo "=== Test complete ==="

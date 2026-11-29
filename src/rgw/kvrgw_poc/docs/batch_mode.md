@@ -33,7 +33,7 @@ Conflict pushbacks are tracked in `BatchStats::conflict_pushbacks`.
 **Phase 1 — Group P:O (Class B / storage tier only):**
 One group coordination entry covers all storage-tier entries in the batch. Single blocking `store_.set()`.
 ```
-Key:   P:<shard_count 2B><shard_id 2B><bucket_id 8B><G 1B><group_ref_tag 12B>
+Key:   [P][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][G 1B][ref_tag_0 12B]   (23B)
 Value: [count 2B BE][ref_tag 12B + size 8B BE]×N[created_at 4B BE]
        (per-entry = 20 bytes; stores estimated_size from PUT request)
 ```

@@ -1552,7 +1552,7 @@ KvrgwErrorCode KvRgwServiceImpl::complete_multipart_upload_step3(
   KeyBuf object_key, gm_key, pm_key;
   make_object_key(out->bucket_id, object_name, object_key);
   make_gm_key(out->bucket_id, rt_view, gm_key);
-  make_pm_key(out->bucket_id, rt_view, pm_key);
+  make_pm_key(out->bucket_id, rt_view, out->lane, out->ts, pm_key);
 
   auto tr_result = store_.begin_transaction();
   if (!tr_result) {
@@ -1716,7 +1716,7 @@ KvrgwErrorCode KvRgwServiceImpl::complete_multipart_upload_step3(
   tr->kv_del(head_key);
   // The :O: / S:C:M writes above already copied the FREE_PARTS blob into the
   // transaction, so the header can now be patched to the cleanup directive.
-  write_gm_header(manifest_buf.data(), GM_MODE_MIXED, static_cast<uint32_t>(now_unix()));
+  write_gm_header(manifest_buf.data(), GM_MODE_MIXED, out->ts);
   tr->kv_put(scan_result.has_pending ? pm_key.view() : gm_key.view(),
              std::string_view(reinterpret_cast<const char*>(manifest_buf.data()),
                               kGmHeaderSize + keep_len));
@@ -1867,6 +1867,8 @@ KvRgwServiceImpl::CompleteMultipartResult KvRgwServiceImpl::complete_multipart_u
   // ---- TXN 3 — write :O:, delete head, write the cleanup directive. ----
   Step3Result s3;
   s3.bucket_id = bucket_id;
+  s3.lane = next_lane();
+  s3.ts = static_cast<uint32_t>(now_unix());
   for (int attempt = 0; attempt < kMaxTxnRetries; ++attempt) {
     // Rebuild head_key if bucket_id was updated on a BUCKET_ID_MISMATCH retry.
     if (s3.bucket_id != bucket_id) {
@@ -2005,10 +2007,15 @@ KvrgwErrorCode KvRgwServiceImpl::abort_multipart_upload(tenant_id_t tenant_id,
     return KVRGW_ERR_MAX_RETRIES_EXCEEDED;
   }
 
+  // One lane and one timestamp per Abort, for both the P:M key and the
+  // G:M/P:M value's mtime; read before the key is built and reused by every
+  // TXN 3 attempt.
+  const uint8_t pm_lane = next_lane();
+  const uint32_t pm_ts = static_cast<uint32_t>(now_unix());
   KeyBuf gm_key;
   make_gm_key(bucket_id, rt_view, gm_key);
   KeyBuf pm_key;
-  make_pm_key(bucket_id, rt_view, pm_key);
+  make_pm_key(bucket_id, rt_view, pm_lane, pm_ts, pm_key);
 
   // ---- TXN 3 — delete head, write the cleanup directive. ----
   for (int attempt = 0; attempt < kMaxTxnRetries; ++attempt) {
@@ -2025,7 +2032,7 @@ KvrgwErrorCode KvRgwServiceImpl::abort_multipart_upload(tenant_id_t tenant_id,
 
     tr->kv_del(head_key.view());
     uint8_t deep[kGmHeaderSize];
-    write_gm_header(deep, GM_MODE_DEEP, static_cast<uint32_t>(now_unix()));
+    write_gm_header(deep, GM_MODE_DEEP, pm_ts);
     tr->kv_put(scan_result.has_pending ? pm_key.view() : gm_key.view(),
                std::string_view(reinterpret_cast<const char*>(deep), sizeof(deep)));
 

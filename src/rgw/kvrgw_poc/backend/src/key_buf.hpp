@@ -112,21 +112,68 @@ struct KeyHeaderGGroup {
 static_assert(sizeof(KeyHeaderGGroup) == 2);
 
 
-// Single P:M key — Sweeper-driven multipart cleanup entry (see
-// plans/fixing_agent_mess.md Section 4). Same layout convention as P:O.
-// Wire layout: [ns='P'][cat='M'][bucket_id 8B] — 10B, followed by ref_tag
-// (12B) → 22B total key.
-struct KeyHeaderPM {
+// P: (pending / crash-recovery) keys. All three types share one layout prefix
+// so that one bounded read per lane returns every type in age order:
+//   [ns='P'][shard_count 2B BE][shard_id 2B BE][lane 1B]
+//   [ts 4B big-endian seconds][cat 1B] — 11B header.
+// Offsets: shard_count 1, shard_id 3, lane 5, ts 6, type byte `cat` 10.
+// The POC always writes shard_count=kShardCount, shard_id=kShardId. `ts` is
+// plain big-endian (not reversed), so keys inside one lane sort oldest first.
+//
+// P:O  — single pending object:   header(cat='O') + bucket_id 8B + ref_tag 12B = 31B
+struct KeyHeaderPO {
   char ns{'P'};
-  char cat{'M'};
+  uint16_t shard_count;
+  uint16_t shard_id;
+  uint8_t lane;
+  uint32_t ts;
+  char cat{kOpTypeObject};
   bucket_id_t bucket_id;
 
-  KeyHeaderPM() = default;
-  explicit KeyHeaderPM(bucket_id_t bid) {
+  KeyHeaderPO(uint16_t sc, uint16_t si, uint8_t lane_, uint32_t ts_,
+              bucket_id_t bid)
+      : shard_count(htons(sc)), shard_id(htons(si)), lane(lane_),
+        ts(htonl(ts_)) {
     bucket_id = bid;
   }
 };
-static_assert(sizeof(KeyHeaderPM) == 10);
+static_assert(sizeof(KeyHeaderPO) == 19);
+
+// P:G  — group of pending objects: header(cat='G') + ref_tag_0 12B = 23B
+struct KeyHeaderPOGroup {
+  char ns{'P'};
+  uint16_t shard_count;
+  uint16_t shard_id;
+  uint8_t lane;
+  uint32_t ts;
+  char cat{kOpTypeGroup};
+
+  KeyHeaderPOGroup(uint16_t sc, uint16_t si, uint8_t lane_, uint32_t ts_)
+      : shard_count(htons(sc)), shard_id(htons(si)), lane(lane_),
+        ts(htonl(ts_)) {}
+};
+static_assert(sizeof(KeyHeaderPOGroup) == 11);
+
+// P:M  — Sweeper-driven multipart cleanup entry (see
+// plans/fixing_agent_mess.md Section 4): header(cat='M') + bucket_id 8B +
+// ref_tag 12B = 31B.
+struct KeyHeaderPM {
+  char ns{'P'};
+  uint16_t shard_count;
+  uint16_t shard_id;
+  uint8_t lane;
+  uint32_t ts;
+  char cat{kCategoryMultipart};
+  bucket_id_t bucket_id;
+
+  KeyHeaderPM(uint16_t sc, uint16_t si, uint8_t lane_, uint32_t ts_,
+              bucket_id_t bid)
+      : shard_count(htons(sc)), shard_id(htons(si)), lane(lane_),
+        ts(htonl(ts_)) {
+    bucket_id = bid;
+  }
+};
+static_assert(sizeof(KeyHeaderPM) == 19);
 
 struct KeyHeaderD {
   char ns;

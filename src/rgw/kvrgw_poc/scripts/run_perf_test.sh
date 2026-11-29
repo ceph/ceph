@@ -144,6 +144,7 @@ for i in $(seq 0 $((INSTANCES-1))); do
     echo "quit"
   } | FDB_CLUSTER_FILE="${CLUSTER_FILE}" \
       KVRGW_MAX_INLINE=256 \
+      KVRGW_LANE_COUNT="${KVRGW_LANE_COUNT:?set KVRGW_LANE_COUNT (lane_count of the FDB-Config)}" \
       KVRGW_MAX_KV_STORE=4096 \
       KVRGW_BATCH_SIZE="${BATCH_SIZE}" \
       KVRGW_ADMIN_SOCKET="/tmp/kvrgw-admin-perf-${i}.sock" \

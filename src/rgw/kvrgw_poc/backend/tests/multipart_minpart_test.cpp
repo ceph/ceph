@@ -187,6 +187,9 @@ int run(KvRgwRuntime &runtime, const std::string &admin_sock)
 
 int main()
 {
+  // The lane count has no default (plans/P_and_G_refactor.md, step 12).
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
   char admin_sock[64];
   std::snprintf(admin_sock, sizeof(admin_sock), "/tmp/kvrgw-minpart-%d.sock",
                 static_cast<int>(getpid()));

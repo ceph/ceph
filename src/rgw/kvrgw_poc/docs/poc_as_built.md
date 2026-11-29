@@ -268,7 +268,7 @@ Deviations from the base design docs and early milestone drafts appear in **bold
 | B bucket value | Rich metadata, policies, `shard_count` in value | **17 B header: `bucket_id` (8) + `created_at_unix` (8) + `access_flags` (1) + variable-length policy JSON; `shard_count` is global, not stored in B** |
 | ref_tag encoding | Mixed hex in JSON vs binary in keys (early drafts) | **12 B binary in all KV keys and `:O:` values; hex only at gRPC / FS filename boundary** |
 | DELETE / overwrite txn | Optimistic read-outside-txn in early M2 draft | **Single FDB txn move-to-G for DeleteObject and PutObject Phase 3 overwrite** |
-| DeleteBucket empty check | Some drafts scan `:O:` and `P:O` | **Pre-scan `:O:` (limit 1) + `:P:` count; txn force-aborts `:P:` → `G:O` before `delete(B)`** ([bucket_delete.md](bucket_delete.md)) |
+| DeleteBucket empty check | Some drafts scan `:O:` and `P:O` | **Txn scans `:O:` and version keys (limit 1 each), then `delete(B)`; `P:` keys are left to the periodic Sweeper** ([bucket_delete.md](bucket_delete.md)) |
 | G:O value | Stripped manifest, child flags, chunk refs | **Binary `[ChunkDescriptor 1B][object_size 4B BE][mtime 4B BE]` = 9 bytes; copied from O: at delete/overwrite** |
 | Storage tier | RADOS; ref_tag-conditional delete | **`DataStore` abstract interface; `FileDataStore` (local FS `<data_root>/<ref_tag_hex>`); `PerfDataStore` (no-op I/O, `--perf` mode); unconditional `remove(ref_tag)`** |
 | ListObjectsV2 | Multi-shard merge; fenced-entry filter for versions | **Single-shard range scan; delimiter `/` only; no `:V:` / delete markers** |
@@ -337,7 +337,7 @@ Process-local bucket cache with **3-second TTL** (`kBucketCacheTtl`). Cached ent
 
 ### Sweeper
 
-Scans `P:` prefix on an interval (`KVRGW_SWEEPER_INTERVAL_SEC`, default 2s). For each `P:O` older than `KVRGW_SWEEPER_MIN_AGE_SEC` (default 60s):
+`P:` keys are `[P][shard_count 2B][shard_id 2B][lane][ts 4B BE][type]...`, so each lane `[P][sc][sid][lane]` is ordered by age. On an interval (`KVRGW_SWEEPER_INTERVAL_SEC`, default 2s) it scans every lane from `[P][sc][sid][lane]` up to `[P][sc][sid][lane][now − min_age]` (paged), so only aged rows are read. For each `P:O` older than `KVRGW_SWEEPER_MIN_AGE_SEC` (default 60s):
 
 - If committed `:O:` exists with the **same ref_tag** → txn delete `P:O` only
 - Else → txn `put(G:O)` + `delete(P:O)` via `move_po_to_go()`; GcWorker frees blob
@@ -420,8 +420,11 @@ B   [B 1B][tenant_id 4B BE][bucket_name 1–63B]
 S:O [S 1B][shard_count 2B][shard_id 2B][bucket_id 8B][O 1B][object_name]
     value: JSON ObjectValue { ref_tag (12B binary), etag, size, last_modified_unix, content_type }
 
-P:O [P 1B][shard 4B][bucket_id 8B][O 1B][object_name][ref_tag 12B]
+P:O [P 1B][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][O 1B][bucket_id 8B][ref_tag 12B]   (31B)
     value: JSON { estimated_size, content_type_hint, created_at_unix }
+
+P:G [P 1B][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][G 1B][ref_tag_0 12B]   (23B, batch group)
+P:M [P 1B][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][M 1B][bucket_id 8B][ref_tag 12B]   (31B)
 
 G:O [G 1B][size_tier 1B][shard 4B][bucket_id 8B][O 1B][ref_tag 12B]
     value: [ChunkDescriptor 1B][flags 1B][object_size 8B BE][mtime 4B BE]
@@ -768,28 +771,23 @@ Deviations:
 ```
 S3 / RPC:  s3 rb  →  DeleteBucket(tenant_id, bucket_name)
 
-KV:        B, S:O (empty check), P:O (pre-scan + force-abort)
+KV:        B, S:O (empty check)
 Storage:   none
-P:O:       force-aborted in DeleteBucket txn → G:O
-
-Pre-scan (no txn):
-  state = read_bucket_state(tenant_id, bucket_name)  # fresh read
-  check_access(kDenyDeleteBucket) → PermissionDenied if set
-  range_scan(S:O prefix, limit=1) → BucketNotEmpty if hit
-  range_scan(P:O prefix for bucket, limit=1001) → BucketTooActive if >1000
+P:O:       not touched (P: keys have no bucket prefix)
 
 Transaction:
-  if read_bucket_state(B) missing → success (idempotent)
   txn:
-    range_scan(P:O for bucket, limit=1000) → move_po_to_go each entry
-    if range_scan(S:O prefix, limit=1) non-empty → BucketNotEmpty
-    if Get(B) missing → success
+    if Get(B) missing → success (idempotent)
+    check_access(kDenyDeleteBucket) → AccessDenied if set
+    range_scan(S:O prefix, limit=1) non-empty → BucketNotEmpty
+    range_scan(S:V prefix, limit=1) non-empty → BucketNotEmpty
     del(B)
     commit
   invalidate bucket cache
 
 Background / GC:
-  Force-aborted P:O → G:O drained by GcWorker
+  Leftover P:O of the bucket are promoted to G:O by the periodic Sweeper
+  after min_age_sec (default 60s); GcWorker then frees the blobs
 
 Deviations:
   **Does not scan :M: (multipart) — not implemented**

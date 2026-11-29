@@ -22,8 +22,11 @@
 #include "object_value.hpp"
 #include "ref_tag.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <thread>
 
 namespace kvrgw {
@@ -61,96 +64,113 @@ std::string Sweeper::compute_exclusive_end(std::string_view prefix)
   return std::string("\xFF", 1);
 }
 
+// One pass over the pending range of the (fixed) shard. Each lane
+// [P][sc][sid][lane] holds all three P: types ordered by age (timestamp right
+// after the lane byte), so only the aged rows [P][sc][sid][lane] ..
+// [P][sc][sid][lane][cutoff) are read; young rows are never touched and there
+// is no per-bucket scan.
 void Sweeper::sweep_once()
 {
-  const std::string b_prefix(1, kNamespaceBucket);
-  auto scan_tr = store_.begin_transaction();
-  if (scan_tr) {
+  // A row is aged when now - ts >= min_age_sec_, i.e. ts < cutoff.
+  const int64_t cutoff64 = now_unix() - min_age_sec_ + 1;
+  if (cutoff64 <= 0) {
+    return;  // nothing can be old enough yet
+  }
+  const uint32_t cutoff = static_cast<uint32_t>(
+      std::min<int64_t>(cutoff64, std::numeric_limits<uint32_t>::max()));
+
+  for (uint32_t lane = 0; lane < lanes_p() && !stop_flag_; ++lane) {
+    KeyBuf begin, end;
+    make_p_lane_range(static_cast<uint8_t>(lane), cutoff, begin, end);
+    sweep_range(begin.view(), end.view());
+  }
+}
+
+// Scans [begin, end) of one lane in pages and promotes aged-out entries to
+// the G: (GC) namespace. Dispatches each row on the type byte: P:G (group),
+// P:M (multipart cleanup) or P:O (single object).
+void Sweeper::sweep_range(std::string_view begin, std::string_view end)
+{
+  std::string pos(begin);
+  bool exclusive = false;
+  while (!stop_flag_) {
+    // A new transaction per page (a scan transaction is short-lived).
+    auto scan_tr = store_.begin_transaction();
+    if (!scan_tr) {
+      return;
+    }
+    // FdbRangeHolder owns the underlying FdbFuture (not scan_tr), so the
+    // key/value views below remain valid for the lifetime of `holder`,
+    // independent of scan_tr's state — safe to use across this entire loop
+    // even though each iteration opens its own separate transaction for the
+    // actual mutation/commit.
     FdbRangeHolder holder((*scan_tr)->kv_async_get_range_holder(
-        b_prefix, /*exclusive_begin=*/false, compute_exclusive_end(b_prefix), kSweeperMaxKeys));
-    if (!holder.wait()) {
-      for (const auto &[key, value] : holder) {
-        if (const auto *bvh = bvh_ptr(value)) {
-          process_bucket(bvh_bucket_id(bvh), /*force=*/false);
-        }
+        pos, exclusive, end, kSweeperMaxKeys));
+    if (holder.wait() || holder.count() == 0) {
+      return;
+    }
+    const bool more = holder.more();
+    std::string next_pos(holder.back().key);
+    const int64_t now = now_unix();
+
+    for (const auto &[key, value] : holder) {
+      // Type byte of [ns][sc 2B][sid 2B][lane][ts 4B][type] (offset 10).
+      if (key.size() <= offsetof(KeyHeaderPOGroup, cat)) {
+        continue;
+      }
+      switch (key[offsetof(KeyHeaderPOGroup, cat)]) {
+        case kOpTypeGroup:
+          process_group_po_entry(key, value, now);
+          break;
+        case kCategoryMultipart:
+          process_pm_entry(key, value, now);
+          break;
+        case kOpTypeObject:
+          process_po_entry(key, value, now);
+          break;
+        default:
+          break;
       }
     }
-  }
 
-  const auto prefix = make_p_prefix();
-  sweep_range(prefix.view(), compute_exclusive_end(prefix.view()), /*force=*/false);
+    if (!more) {
+      return;
+    }
+    // Rows left in place (still alive, failed commit, ...) are skipped by
+    // resuming after the last key of this page.
+    pos = std::move(next_pos);
+    exclusive = true;
+  }
 }
 
-void Sweeper::process_bucket(bucket_id_t bucket_id, bool force)
+// Handles one single P:O row. The value's mtime is checked as a backstop
+// (clock skew between RGWs shifts the key timestamp the same way). No-op if
+// `key` doesn't match the P:O pattern.
+void Sweeper::process_po_entry(std::string_view key, std::string_view value,
+                               int64_t now)
 {
-  const auto prefix = make_p_bucket_prefix(bucket_id);
-  sweep_range(prefix.view(), compute_exclusive_end(prefix.view()), force);
-
-  const auto pg_prefix = make_group_po_bucket_prefix(bucket_id);
-  sweep_range(pg_prefix.view(), compute_exclusive_end(pg_prefix.view()), force);
-
-  // P:M's key layout places `cat` right after `ns` (same convention as
-  // P:O), so it can't share a single contiguous per-bucket prefix scan
-  // with P:O above -- swept separately (see plans/fixing_agent_mess.md
-  // Section 4's "same pattern extends to P:M").
-  const auto pm_prefix = make_pm_bucket_prefix(bucket_id);
-  sweep_range(pm_prefix.view(), compute_exclusive_end(pm_prefix.view()), force);
-}
-
-// Scans [prefix, end) of the pending range and promotes aged-out entries to
-// the G: (GC) namespace. Handles single P:O (S:P) keys, Group P:O (S:G) keys,
-// and P:M keys.
-void Sweeper::sweep_range(std::string_view prefix, std::string_view end, bool force)
-{
-  auto scan_tr = store_.begin_transaction();
-  if (!scan_tr) {
+  const auto parts = parse_po_key(key);
+  if (!parts) {
     return;
   }
-  // FdbRangeHolder owns the underlying FdbFuture (not scan_tr), so the
-  // key/value views below remain valid for the lifetime of `holder`,
-  // independent of scan_tr's state — safe to use across this entire loop
-  // even though each iteration opens its own separate transaction for the
-  // actual mutation/commit.
-  FdbRangeHolder holder((*scan_tr)->kv_async_get_range_holder(
-      prefix, /*exclusive_begin=*/false, end, kSweeperMaxKeys));
-  if (holder.wait()) {
+  const auto po_entry = parse_po_value_view(value);
+  if (!po_entry) {
     return;
   }
-
-  const int64_t now = now_unix();
-
-  for (const auto &[key, value] : holder) {
-    // Single P:O (S:P) key: [ns='S'][shard_count 2B][shard_id 2B][bucket_id 8B][cat='P'][ref_tag 12B] = 26B
-    const auto parts = parse_po_key(key);
-    if (parts) {
-      const auto po_entry = parse_po_value_view(value);
-      if (!po_entry) {
-        continue;
-      }
-      if (!force && now - po_entry->gc.mtime < min_age_sec_) {
-        continue;
-      }
-      // TBD - move up-to kMaxBatchSize entries into a single Group GC
-      auto tr = store_.begin_transaction();
-      if (!tr) {
-        continue;
-      }
-      if (move_po_to_go(**tr, *parts, po_entry->gc, po_entry->object_name) != 0) {
-        continue;
-      }
-      if (fdb_error_t err = (*tr)->commit()) {
-        std::cerr << "sweeper: commit failed: "
-                  << fdb_get_error(err) << std::endl;
-      }
-      continue;
-    }
-
-    if (parse_pm_key(key)) {
-      process_pm_entry(key, value, force, now);
-      continue;
-    }
-
-    process_group_po_entry(key, value, now);
+  if (now - po_entry->gc.mtime < min_age_sec_) {
+    return;
+  }
+  // TBD - move up-to kMaxBatchSize entries into a single Group GC
+  auto tr = store_.begin_transaction();
+  if (!tr) {
+    return;
+  }
+  if (move_po_to_go(**tr, key, *parts, po_entry->gc, po_entry->object_name) != 0) {
+    return;
+  }
+  if (fdb_error_t err = (*tr)->commit()) {
+    std::cerr << "sweeper: commit failed: "
+              << fdb_get_error(err) << std::endl;
   }
 }
 
@@ -158,7 +178,7 @@ void Sweeper::sweep_range(std::string_view prefix, std::string_view end, bool fo
 // plans/fixing_agent_mess.md Section 4). No-op if `key` doesn't match the
 // P:M pattern.
 void Sweeper::process_pm_entry(std::string_view key, std::string_view value,
-                                bool force, int64_t now)
+                                int64_t now)
 {
   const auto parts = parse_pm_key(key);
   if (!parts) {
@@ -169,7 +189,7 @@ void Sweeper::process_pm_entry(std::string_view key, std::string_view value,
   if (!pm || pm->mode == GM_MODE_FREE_PARTS) {
     return;
   }
-  if (!force && now - static_cast<int64_t>(pm->mtime) < min_age_sec_) {
+  if (now - static_cast<int64_t>(pm->mtime) < min_age_sec_) {
     return;
   }
 
@@ -269,7 +289,8 @@ void Sweeper::process_pm_entry(std::string_view key, std::string_view value,
 void Sweeper::process_group_po_entry(std::string_view key, std::string_view value,
                                       int64_t now)
 {
-  // Group P:O key: [ns='P'][cat='G'][lane 1B][ref_tag_0 12B] = 15B (legacy 14B, no lane)
+  // Group P:O key: [ns='P'][sc 2B][sid 2B][lane 1B][ts 4B][cat='G']
+  // [ref_tag_0 12B] = 23B
   if (!parse_group_po_key(key)) {
     return;
   }

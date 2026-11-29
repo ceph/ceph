@@ -68,6 +68,7 @@ FDB_CLUSTER_FILE="${CLUSTER_FILE}" \
     KVRGW_KEY_SUFFIX="${SUFFIX}" \
     KVRGW_METADATA_FILE="${META}" \
     KVRGW_MAX_INLINE=256 \
+    KVRGW_LANE_COUNT="${KVRGW_LANE_COUNT:?set KVRGW_LANE_COUNT (lane_count of the FDB-Config)}" \
     KVRGW_MAX_KV_STORE=4096 \
     "${ROOT}/build/kv-rgw-backend" --perf "/tmp/kvrgw-list-test.sock" "${ROOT}/data-list-test" \
     < "${FIFO}" > "${LOG}" 2> >(tee -a "${LOG}" >&2) &

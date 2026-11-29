@@ -29,15 +29,17 @@ class Sweeper {
   Sweeper(KvStore& store, std::atomic<bool>& stop_flag, int interval_sec, int min_age_sec);
 
   void run();
-  void process_bucket(bucket_id_t bucket_id, bool force);
 
  private:
+  // One bounded, paged scan per lane
+  // ([P][sc][sid][lane] .. [P][sc][sid][lane][cutoff_ts]).
   void sweep_once();
-  void sweep_range(std::string_view prefix, std::string_view end, bool force);
+  void sweep_range(std::string_view begin, std::string_view end);
+  void process_po_entry(std::string_view key, std::string_view value, int64_t now);
   void process_group_po_entry(std::string_view key, std::string_view value, int64_t now);
   // P:M — multipart cleanup entry (see plans/fixing_agent_mess.md Section
   // 4). No-op if `key`/`value` don't parse as a P:M entry.
-  void process_pm_entry(std::string_view key, std::string_view value, bool force, int64_t now);
+  void process_pm_entry(std::string_view key, std::string_view value, int64_t now);
   static std::string compute_exclusive_end(std::string_view prefix);
 
   KvStore& store_;

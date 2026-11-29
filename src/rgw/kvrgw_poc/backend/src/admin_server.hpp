@@ -82,6 +82,10 @@ class AdminServer {
   std::chrono::steady_clock::time_point lat_last_time_{};
   int64_t lat_prev_count_[static_cast<int>(OpType::kCount)]{};
   int64_t lat_prev_total_us_[static_cast<int>(OpType::kCount)]{};
+  int64_t lat_prev_seg_n_[static_cast<int>(OpType::kCount)]{};
+  int64_t lat_prev_seg_a_us_[static_cast<int>(OpType::kCount)]{};
+  int64_t lat_prev_seg_b_us_[static_cast<int>(OpType::kCount)]{};
+  int64_t lat_prev_seg_c_us_[static_cast<int>(OpType::kCount)]{};
 
   std::chrono::steady_clock::time_point ops_last_time_{};
   uint64_t ops_prev_get_{};

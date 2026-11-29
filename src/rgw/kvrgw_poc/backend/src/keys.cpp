@@ -18,12 +18,16 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <endian.h>
 #include <functional>
+#include <iostream>
+#include <random>
 #include <thread>
 
 namespace kvrgw {
@@ -293,16 +297,75 @@ std::optional<ObjectKeyPartsView> parse_object_key_parts_view(std::string_view k
   return parts;
 }
 
-void make_po_key(bucket_id_t bucket_id, std::string_view ref_tag_bytes, KeyBuf& out)
+uint32_t parse_lane_count(const char *s)
 {
-  KeyHeaderS hdr('S', kShardCount, kShardId, bucket_id, kCategoryPending);
+  if (s == nullptr || s[0] < '0' || s[0] > '9') {
+    return 0;  // also rejects empty, sign and leading space
+  }
+  char *end = nullptr;
+  errno = 0;
+  const long v = std::strtol(s, &end, 10);
+  if (errno != 0 || end == s || *end != '\0' || v < 1 ||
+      v > static_cast<long>(kMaxLanesP)) {
+    return 0;
+  }
+  return static_cast<uint32_t>(v);
+}
+
+uint32_t lanes_p()
+{
+  static const uint32_t lanes = [] {
+    const char *env = std::getenv("KVRGW_LANE_COUNT");
+    const uint32_t n = parse_lane_count(env);
+    if (n == 0) {
+      std::cerr << "FATAL: KVRGW_LANE_COUNT must be set to 1.." << kMaxLanesP
+                << " (got " << (env ? env : "<unset>")
+                << "); it comes from lane_count in the FDB-Config" << std::endl;
+      std::abort();
+    }
+    return n;
+  }();
+  return lanes;
+}
+
+uint8_t next_lane()
+{
+  // Random seed per thread, so threads started together do not all begin on
+  // the same lane.
+  thread_local uint32_t counter = std::random_device{}();
+  return static_cast<uint8_t>(counter++ % lanes_p());
+}
+
+static uint32_t load_be32(const char* p)
+{
+  uint32_t net{};
+  std::memcpy(&net, p, sizeof(net));
+  return ntohl(net);
+}
+
+static uint16_t load_be16(const char* p)
+{
+  uint16_t net{};
+  std::memcpy(&net, p, sizeof(net));
+  return ntohs(net);
+}
+
+// P:O key: [ns='P'][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][cat='O']
+//          [bucket_id 8B][ref_tag 12B] = 31B
+void make_po_key(bucket_id_t bucket_id, std::string_view ref_tag_bytes,
+                 uint8_t lane, uint32_t ts, KeyBuf& out)
+{
+  KeyHeaderPO hdr(kShardCount, kShardId, lane, ts, bucket_id);
   out.set_header(hdr);
   out.append(ref_tag_bytes.data(), ref_tag_bytes.size());
 }
 
-void make_group_po_key(bucket_id_t bucket_id, std::string_view group_ref_tag, KeyBuf& out)
+// P:G key: [ns='P'][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][cat='G']
+//          [ref_tag_0 12B] = 23B
+void make_group_po_key(std::string_view group_ref_tag, uint8_t lane, uint32_t ts,
+                       KeyBuf& out)
 {
-  KeyHeaderS hdr('S', kShardCount, kShardId, bucket_id, kOpTypeGroup);
+  KeyHeaderPOGroup hdr(kShardCount, kShardId, lane, ts);
   out.set_header(hdr);
   out.append(group_ref_tag.data(), group_ref_tag.size());
 }
@@ -315,61 +378,66 @@ KeyBuf make_p_prefix()
   return key;
 }
 
-KeyBuf make_p_bucket_prefix(bucket_id_t bucket_id)
+void make_p_lane_range(uint8_t lane, uint32_t cutoff_ts, KeyBuf& begin, KeyBuf& end)
 {
-  KeyBuf key;
-  KeyHeaderS hdr('S', kShardCount, kShardId, bucket_id, kCategoryPending);
-  key.set_header(hdr);
-  return key;
+  // [P][shard_count 2B][shard_id 2B][lane 1B]
+  const uint16_t sc = htons(kShardCount);
+  const uint16_t si = htons(kShardId);
+  begin.data[0] = static_cast<uint8_t>(kNamespacePending);
+  begin.len = 1;
+  begin.append(&sc, sizeof(sc));
+  begin.append(&si, sizeof(si));
+  begin.append_byte(lane);
+
+  end = begin;
+  const uint32_t net = htonl(cutoff_ts);
+  end.append(&net, sizeof(net));
 }
 
-KeyBuf make_group_po_bucket_prefix(bucket_id_t bucket_id)
-{
-  KeyBuf key;
-  KeyHeaderS hdr('S', kShardCount, kShardId, bucket_id, kOpTypeGroup);
-  key.set_header(hdr);
-  return key;
-}
-
-// Single P:O key: [ns='S'][shard_count 2B][shard_id 2B][bucket_id 8B][cat='P'][ref_tag 12B] = 26B
 std::optional<PoKeyParts> parse_po_key(std::string_view key)
 {
-  constexpr size_t kPoKeySize = sizeof(KeyHeaderS) + kRefTagSize;
-  if (key.size() != kPoKeySize || key[0] != kNamespaceObject ||
-      key[offsetof(KeyHeaderS, cat)] != kCategoryPending) [[unlikely]] {
+  constexpr size_t kPoKeySize = sizeof(KeyHeaderPO) + kRefTagSize;
+  if (key.size() != kPoKeySize || key[0] != kNamespacePending ||
+      key[offsetof(KeyHeaderPO, cat)] != kOpTypeObject) [[unlikely]] {
     return std::nullopt;
   }
   PoKeyParts parts;
-  parts.bucket_id.load(key.data() + offsetof(KeyHeaderS, bucket_id));
-  parts.ref_tag.load(key.data() + sizeof(KeyHeaderS));
+  parts.shard_count = load_be16(key.data() + offsetof(KeyHeaderPO, shard_count));
+  parts.shard_id = load_be16(key.data() + offsetof(KeyHeaderPO, shard_id));
+  parts.lane = static_cast<uint8_t>(key[offsetof(KeyHeaderPO, lane)]);
+  parts.ts = load_be32(key.data() + offsetof(KeyHeaderPO, ts));
+  parts.bucket_id.load(key.data() + offsetof(KeyHeaderPO, bucket_id));
+  parts.ref_tag.load(key.data() + sizeof(KeyHeaderPO));
   return parts;
 }
 
-// Group P:O key: [ns='S'][shard_count 2B][shard_id 2B][bucket_id 8B][cat='G'][ref_tag_0 12B] = 26B.
-bool parse_group_po_key(std::string_view key)
+std::optional<PoGroupKeyParts> parse_group_po_key(std::string_view key)
 {
-  constexpr size_t kGroupPoKeySize = sizeof(KeyHeaderS) + kRefTagSize;
-  return key.size() == kGroupPoKeySize &&
-         key[0] == kNamespaceObject &&
-         key[offsetof(KeyHeaderS, cat)] == kOpTypeGroup;
+  constexpr size_t kGroupPoKeySize = sizeof(KeyHeaderPOGroup) + kRefTagSize;
+  if (key.size() != kGroupPoKeySize || key[0] != kNamespacePending ||
+      key[offsetof(KeyHeaderPOGroup, cat)] != kOpTypeGroup) [[unlikely]] {
+    return std::nullopt;
+  }
+  PoGroupKeyParts parts;
+  parts.shard_count =
+      load_be16(key.data() + offsetof(KeyHeaderPOGroup, shard_count));
+  parts.shard_id = load_be16(key.data() + offsetof(KeyHeaderPOGroup, shard_id));
+  parts.lane = static_cast<uint8_t>(key[offsetof(KeyHeaderPOGroup, lane)]);
+  parts.ts = load_be32(key.data() + offsetof(KeyHeaderPOGroup, ts));
+  parts.group_ref_tag.load(key.data() + sizeof(KeyHeaderPOGroup));
+  return parts;
 }
 
-void make_pm_key(bucket_id_t bucket_id, std::string_view ref_tag, KeyBuf& out)
+// P:M key: [ns='P'][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][cat='M']
+//          [bucket_id 8B][ref_tag 12B] = 31B
+void make_pm_key(bucket_id_t bucket_id, std::string_view ref_tag,
+                 uint8_t lane, uint32_t ts, KeyBuf& out)
 {
-  KeyHeaderPM hdr(bucket_id);
+  KeyHeaderPM hdr(kShardCount, kShardId, lane, ts, bucket_id);
   out.set_header(hdr);
   out.append(ref_tag.data(), ref_tag.size());
 }
 
-KeyBuf make_pm_bucket_prefix(bucket_id_t bucket_id)
-{
-  KeyBuf key;
-  KeyHeaderPM hdr(bucket_id);
-  key.set_header(hdr);
-  return key;
-}
-
-// Single P:M key: [ns='P'][cat='M'][bucket_id 8B][ref_tag 12B] = 22B
 std::optional<PmKeyParts> parse_pm_key(std::string_view key)
 {
   constexpr size_t kPmKeySize = sizeof(KeyHeaderPM) + kRefTagSize;
@@ -378,6 +446,10 @@ std::optional<PmKeyParts> parse_pm_key(std::string_view key)
     return std::nullopt;
   }
   PmKeyParts parts;
+  parts.shard_count = load_be16(key.data() + offsetof(KeyHeaderPM, shard_count));
+  parts.shard_id = load_be16(key.data() + offsetof(KeyHeaderPM, shard_id));
+  parts.lane = static_cast<uint8_t>(key[offsetof(KeyHeaderPM, lane)]);
+  parts.ts = load_be32(key.data() + offsetof(KeyHeaderPM, ts));
   parts.bucket_id.load(key.data() + offsetof(KeyHeaderPM, bucket_id));
   parts.ref_tag.load(key.data() + sizeof(KeyHeaderPM));
   return parts;

@@ -12,17 +12,45 @@
  *
  */
 
+// This test checks with assert(): keep it active in builds that define NDEBUG
+// (a no-op assert would make the test pass without checking anything).
+#undef NDEBUG
+
 #include "constants.hpp"
 #include "keys.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
 
 int main()
 {
   using namespace kvrgw;
+
+  // The lane count has no default; keep an explicit value if the caller set one.
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
+  // parse_lane_count: 1..kMaxLanesP only, no default.
+  {
+    assert(parse_lane_count(nullptr) == 0);
+    assert(parse_lane_count("") == 0);
+    assert(parse_lane_count("0") == 0);
+    assert(parse_lane_count("-1") == 0);
+    assert(parse_lane_count("256") == 0);
+    assert(parse_lane_count("abc") == 0);
+    assert(parse_lane_count("12x") == 0);
+    assert(parse_lane_count(" 12") == 0);
+    assert(parse_lane_count("+12") == 0);
+    assert(parse_lane_count("1") == 1);
+    assert(parse_lane_count("128") == 128);
+    assert(parse_lane_count("255") == 255);
+  }
 
   const auto tenant_counter =
       make_l_key(kLocalTypeNumeric, kLocalCounterTenantId);
@@ -85,7 +113,8 @@ int main()
     assert(vk_other.view() > vk1.view());
   }
 
-  // S:P (Pending Object) key tests
+  // P: (pending) key tests: P:O, P:G, P:M share
+  // [P][shard_count 2B][shard_id 2B][lane][ts 4B BE][type].
   {
     bucket_id_t bucket_id;
     const uint8_t bid_bytes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -95,101 +124,204 @@ int main()
     const uint8_t rt_bytes[12] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
     ref_tag.load(rt_bytes);
 
-    KeyBuf po_key;
-    make_po_key(bucket_id, ref_tag.view(), po_key);
+    constexpr uint8_t kLane = 0x5C;  // a lane byte fdbcli is likely to mishandle
+    constexpr uint32_t kTs = 0x01020304;
 
-    // Exact length check: KeyHeaderS (14B) + RefTag (12B) = 26B
-    assert(po_key.len == sizeof(KeyHeaderS) + kRefTagSize);
-    assert(po_key.len == 26);
-    assert(po_key.data[0] == static_cast<uint8_t>(kNamespaceObject));
-    assert(po_key.data[offsetof(KeyHeaderS, cat)] == static_cast<uint8_t>(kCategoryPending));
+    // The shard fields follow the namespace byte; the type byte sits at
+    // offset 10 for all three types.
+    static_assert(offsetof(KeyHeaderPO, shard_count) == 1);
+    static_assert(offsetof(KeyHeaderPO, shard_id) == 3);
+    static_assert(offsetof(KeyHeaderPO, lane) == 5);
+    static_assert(offsetof(KeyHeaderPO, ts) == 6);
+    static_assert(offsetof(KeyHeaderPO, cat) == 10);
+    static_assert(offsetof(KeyHeaderPOGroup, cat) == 10);
+    static_assert(offsetof(KeyHeaderPM, cat) == 10);
 
-    // Prefix check
-    KeyBuf p_prefix = make_p_bucket_prefix(bucket_id);
-    assert(p_prefix.len == sizeof(KeyHeaderS));
-    assert(po_key.view().substr(0, p_prefix.len) == p_prefix.view());
+    // Checks the common 11-byte prefix of a P: key.
+    auto check_p_prefix = [&](const KeyBuf& k, char cat) {
+      assert(k.data[0] == static_cast<uint8_t>(kNamespacePending));
+      // shard_count and shard_id are big-endian.
+      assert(k.data[1] == 0x00 && k.data[2] == static_cast<uint8_t>(kShardCount));
+      assert(kShardCount == 1);
+      assert(k.data[3] == 0x00 && k.data[4] == static_cast<uint8_t>(kShardId));
+      assert(kShardId == 0);
+      assert(k.data[5] == kLane);
+      // Timestamp is plain big-endian.
+      assert(k.data[6] == 0x01 && k.data[7] == 0x02 &&
+             k.data[8] == 0x03 && k.data[9] == 0x04);
+      assert(k.data[10] == static_cast<uint8_t>(cat));
+    };
 
-    bucket_id_t other_bid;
-    const uint8_t other_bid_bytes[8] = {9, 9, 9, 9, 9, 9, 9, 9};
-    other_bid.load(other_bid_bytes);
-    KeyBuf other_prefix = make_p_bucket_prefix(other_bid);
-    assert(po_key.view().substr(0, other_prefix.len) != other_prefix.view());
+    // ---- P:O: 31B ----
+    {
+      KeyBuf po_key;
+      make_po_key(bucket_id, ref_tag.view(), kLane, kTs, po_key);
+      assert(po_key.len == 31);
+      assert(po_key.len == sizeof(KeyHeaderPO) + kRefTagSize);
+      check_p_prefix(po_key, kOpTypeObject);
 
-    // Parse round-trip
-    auto parsed = parse_po_key(po_key.view());
-    assert(parsed.has_value());
-    assert(parsed->bucket_id == bucket_id);
-    assert(parsed->ref_tag == ref_tag);
+      auto parsed = parse_po_key(po_key.view());
+      assert(parsed.has_value());
+      assert(parsed->shard_count == kShardCount);
+      assert(parsed->shard_id == kShardId);
+      assert(parsed->lane == kLane);
+      assert(parsed->ts == kTs);
+      assert(parsed->bucket_id == bucket_id);
+      assert(parsed->ref_tag == ref_tag);
 
-    // Invalidation checks
-    // Wrong length
-    assert(!parse_po_key(po_key.view().substr(0, 22)));
-    assert(!parse_po_key(po_key.view().substr(0, 25)));
-    std::string too_long(po_key.view());
-    too_long.push_back('x');
-    assert(!parse_po_key(too_long));
+      // Wrong length
+      assert(!parse_po_key(po_key.view().substr(0, 26)));
+      assert(!parse_po_key(po_key.view().substr(0, 30)));
+      std::string too_long(po_key.view());
+      too_long.push_back('x');
+      assert(!parse_po_key(too_long));
 
-    // Wrong namespace
-    std::string wrong_ns(po_key.view());
-    wrong_ns[0] = 'P';
-    assert(!parse_po_key(wrong_ns));
+      // Wrong namespace
+      std::string wrong_ns(po_key.view());
+      wrong_ns[0] = 'S';
+      assert(!parse_po_key(wrong_ns));
 
-    // Wrong category
-    std::string wrong_cat(po_key.view());
-    wrong_cat[offsetof(KeyHeaderS, cat)] = kCategoryObject;
-    assert(!parse_po_key(wrong_cat));
+      // Other types are rejected
+      std::string wrong_cat(po_key.view());
+      wrong_cat[10] = kOpTypeGroup;
+      assert(!parse_po_key(wrong_cat));
+      wrong_cat[10] = kCategoryMultipart;
+      assert(!parse_po_key(wrong_cat));
+    }
+
+    // ---- P:G: 23B, no bucket_id ----
+    {
+      KeyBuf group_key;
+      make_group_po_key(ref_tag.view(), kLane, kTs, group_key);
+      assert(group_key.len == 23);
+      assert(group_key.len == sizeof(KeyHeaderPOGroup) + kRefTagSize);
+      check_p_prefix(group_key, kOpTypeGroup);
+
+      auto parsed = parse_group_po_key(group_key.view());
+      assert(parsed.has_value());
+      assert(parsed->shard_count == kShardCount);
+      assert(parsed->shard_id == kShardId);
+      assert(parsed->lane == kLane);
+      assert(parsed->ts == kTs);
+      assert(parsed->group_ref_tag == ref_tag);
+
+      assert(!parse_group_po_key(group_key.view().substr(0, 19)));
+      assert(!parse_group_po_key(group_key.view().substr(0, 22)));
+      std::string too_long(group_key.view());
+      too_long.push_back('x');
+      assert(!parse_group_po_key(too_long));
+
+      std::string wrong_ns(group_key.view());
+      wrong_ns[0] = 'S';
+      assert(!parse_group_po_key(wrong_ns));
+
+      std::string wrong_cat(group_key.view());
+      wrong_cat[10] = kOpTypeObject;
+      assert(!parse_group_po_key(wrong_cat));
+    }
+
+    // ---- P:M: 31B ----
+    {
+      KeyBuf pm_key;
+      make_pm_key(bucket_id, ref_tag.view(), kLane, kTs, pm_key);
+      assert(pm_key.len == 31);
+      assert(pm_key.len == sizeof(KeyHeaderPM) + kRefTagSize);
+      check_p_prefix(pm_key, kCategoryMultipart);
+
+      auto parsed = parse_pm_key(pm_key.view());
+      assert(parsed.has_value());
+      assert(parsed->shard_count == kShardCount);
+      assert(parsed->shard_id == kShardId);
+      assert(parsed->lane == kLane);
+      assert(parsed->ts == kTs);
+      assert(parsed->bucket_id == bucket_id);
+      assert(parsed->ref_tag == ref_tag);
+
+      assert(!parse_pm_key(pm_key.view().substr(0, 26)));
+      assert(!parse_pm_key(pm_key.view().substr(0, 30)));
+      std::string too_long(pm_key.view());
+      too_long.push_back('x');
+      assert(!parse_pm_key(too_long));
+
+      std::string wrong_ns(pm_key.view());
+      wrong_ns[0] = 'S';
+      assert(!parse_pm_key(wrong_ns));
+
+      std::string wrong_cat(pm_key.view());
+      wrong_cat[10] = kOpTypeObject;
+      assert(!parse_pm_key(wrong_cat));
+    }
+
+    // ---- Ordering inside one lane: smaller ts sorts first, any type ----
+    {
+      KeyBuf old_o, new_o, old_g, new_g, old_m, new_m;
+      make_po_key(bucket_id, ref_tag.view(), kLane, 100, old_o);
+      make_po_key(bucket_id, ref_tag.view(), kLane, 0x0100, new_o);
+      make_group_po_key(ref_tag.view(), kLane, 100, old_g);
+      make_group_po_key(ref_tag.view(), kLane, 0x0100, new_g);
+      make_pm_key(bucket_id, ref_tag.view(), kLane, 100, old_m);
+      make_pm_key(bucket_id, ref_tag.view(), kLane, 0x0100, new_m);
+      assert(old_o.view() < new_o.view());
+      assert(old_g.view() < new_g.view());
+      assert(old_m.view() < new_m.view());
+      // An old row of one type sorts before a young row of any other type.
+      assert(old_m.view() < new_g.view());
+      assert(old_g.view() < new_o.view());
+      assert(old_o.view() < new_m.view());
+      // Lanes do not interleave.
+      KeyBuf other_lane;
+      make_group_po_key(ref_tag.view(), kLane + 1, 1, other_lane);
+      assert(new_o.view() < other_lane.view());
+    }
+
+    // ---- Per-lane scan bounds ----
+    {
+      KeyBuf begin, end;
+      make_p_lane_range(kLane, kTs, begin, end);
+      assert(begin.len == 6);
+      assert(begin.data[0] == static_cast<uint8_t>(kNamespacePending));
+      assert(begin.data[1] == 0x00 && begin.data[2] == kShardCount &&
+             begin.data[3] == 0x00 && begin.data[4] == kShardId);
+      assert(begin.data[5] == kLane);
+      assert(end.len == 10);
+      assert(end.view().substr(0, 6) == begin.view());
+      assert(end.data[6] == 0x01 && end.data[7] == 0x02 &&
+             end.data[8] == 0x03 && end.data[9] == 0x04);
+
+      KeyBuf aged, young;
+      make_po_key(bucket_id, ref_tag.view(), kLane, kTs - 1, aged);
+      make_group_po_key(ref_tag.view(), kLane, kTs, young);
+      assert(aged.view() >= begin.view() && aged.view() < end.view());
+      assert(!(young.view() < end.view()));  // cutoff ts itself is too young
+    }
   }
 
-  // S:G (Group P:O) key tests
+  // next_lane(): one thread hits every lane equally; threads start on
+  // different lanes.
   {
-    bucket_id_t bucket_id;
-    const uint8_t bid_bytes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    bucket_id.load(bid_bytes);
+    constexpr uint32_t kRounds = 5;
+    const uint32_t lanes = lanes_p();
+    std::vector<uint32_t> hits(lanes, 0);
+    for (uint32_t i = 0; i < lanes * kRounds; ++i) {
+      const uint8_t lane = next_lane();
+      assert(lane < lanes);
+      ++hits[lane];
+    }
+    for (uint32_t l = 0; l < lanes; ++l) {
+      assert(hits[l] == kRounds);  // exact: the counter is consecutive
+    }
 
-    RefTag ref_tag;
-    const uint8_t rt_bytes[12] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-    ref_tag.load(rt_bytes);
-
-    KeyBuf group_po_key;
-    make_group_po_key(bucket_id, ref_tag.view(), group_po_key);
-
-    // Exact length check: KeyHeaderS (14B) + RefTag (12B) = 26B
-    assert(group_po_key.len == sizeof(KeyHeaderS) + kRefTagSize);
-    assert(group_po_key.len == 26);
-    assert(group_po_key.data[0] == static_cast<uint8_t>(kNamespaceObject));
-    assert(group_po_key.data[offsetof(KeyHeaderS, cat)] == static_cast<uint8_t>(kOpTypeGroup));
-
-    // Prefix check
-    KeyBuf pg_prefix = make_group_po_bucket_prefix(bucket_id);
-    assert(pg_prefix.len == sizeof(KeyHeaderS));
-    assert(group_po_key.view().substr(0, pg_prefix.len) == pg_prefix.view());
-
-    bucket_id_t other_bid;
-    const uint8_t other_bid_bytes[8] = {9, 9, 9, 9, 9, 9, 9, 9};
-    other_bid.load(other_bid_bytes);
-    KeyBuf other_prefix = make_group_po_bucket_prefix(other_bid);
-    assert(group_po_key.view().substr(0, other_prefix.len) != other_prefix.view());
-
-    // Parse check
-    assert(parse_group_po_key(group_po_key.view()));
-
-    // Invalidation checks
-    // Wrong length
-    assert(!parse_group_po_key(group_po_key.view().substr(0, 15)));
-    assert(!parse_group_po_key(group_po_key.view().substr(0, 25)));
-    std::string too_long(group_po_key.view());
-    too_long.push_back('x');
-    assert(!parse_group_po_key(too_long));
-
-    // Wrong namespace
-    std::string wrong_ns(group_po_key.view());
-    wrong_ns[0] = 'P';
-    assert(!parse_group_po_key(wrong_ns));
-
-    // Wrong category
-    std::string wrong_cat(group_po_key.view());
-    wrong_cat[offsetof(KeyHeaderS, cat)] = kCategoryPending;
-    assert(!parse_group_po_key(wrong_cat));
+    constexpr int kThreads = 16;
+    std::vector<uint8_t> first(kThreads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&first, t] { first[t] = next_lane(); });
+    }
+    for (auto& th : threads) {
+      th.join();
+    }
+    std::set<uint8_t> distinct(first.begin(), first.end());
+    assert(distinct.size() > 1);
   }
 
   std::cout << "l_key_test passed\n";

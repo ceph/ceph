@@ -216,6 +216,9 @@ int run(KvRgwRuntime& runtime)
 
 int main()
 {
+  // The lane count has no default (plans/P_and_G_refactor.md, step 12).
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
   kvrgw::KvRgwStartOptions opts;
   opts.perf_mode = false;
 

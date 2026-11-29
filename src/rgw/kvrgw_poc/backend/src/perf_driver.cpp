@@ -199,7 +199,24 @@ void print_results(const char *label, const BenchResult &result,
               << " avg_get_us="
               << s.fdb_get_us.load(std::memory_order_relaxed) / cnt
               << " avg_commit_us="
-              << s.fdb_commit_us.load(std::memory_order_relaxed) / cnt << "\n";
+              << s.fdb_commit_us.load(std::memory_order_relaxed) / cnt;
+    const auto seg_n = s.seg_n.load(std::memory_order_relaxed);
+    if (seg_n > 0) {
+      std::cout << " seg_n=" << seg_n
+                << " seg_a_us=" << s.seg_a_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_b_us=" << s.seg_b_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_c_us=" << s.seg_c_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_a_cpu_us="
+                << s.seg_a_cpu_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_b_cpu_us="
+                << s.seg_b_cpu_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_c_cpu_us="
+                << s.seg_c_cpu_us.load(std::memory_order_relaxed) / seg_n
+                << " seg_a_max_us=" << s.seg_a_max_us.load(std::memory_order_relaxed)
+                << " seg_b_max_us=" << s.seg_b_max_us.load(std::memory_order_relaxed)
+                << " seg_c_max_us=" << s.seg_c_max_us.load(std::memory_order_relaxed);
+    }
+    std::cout << "\n";
   }
 }
 

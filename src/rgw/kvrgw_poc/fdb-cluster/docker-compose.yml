@@ -1,4 +1,5 @@
 x-fdb-engine: ssd-redwood-1
+x-lane-count: 255
 x-fdb-configure: "logs=6 commit_proxies=2 resolvers=3"
 services:
   fdb-storage00:

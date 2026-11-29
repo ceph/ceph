@@ -49,9 +49,24 @@ struct ObjectKeyPartsView {
   std::string_view object_name;
 };
 
+// P: key parts. `shard_count`, `shard_id`, `lane` and `ts` (big-endian on the
+// wire) are filled by the parsers; handlers may ignore the fields they do not
+// need. The shard values are not validated: the key is accepted for any shard.
 struct PoKeyParts {
+  uint16_t shard_count{};
+  uint16_t shard_id{};
+  uint8_t lane{};
+  uint32_t ts{};
   bucket_id_t bucket_id{};
   RefTag ref_tag{};
+};
+
+struct PoGroupKeyParts {
+  uint16_t shard_count{};
+  uint16_t shard_id{};
+  uint8_t lane{};
+  uint32_t ts{};
+  RefTag group_ref_tag{};
 };
 
 struct GoKeyParts {
@@ -98,26 +113,53 @@ std::optional<ObjectKeyParts> parse_object_key(std::string_view key);
 std::optional<std::string_view> parse_object_key_view(std::string_view key);
 std::optional<ObjectKeyPartsView> parse_object_key_parts_view(std::string_view key);
 
+// P: keys: [P][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][type 1B][...]
+// (see key_buf.hpp). The POC always uses kShardCount / kShardId.
+// Parses a lane count: 1..kMaxLanesP, returns 0 for null, empty, non-numeric
+// (trailing junk included) or out-of-range input. No default.
+uint32_t parse_lane_count(const char *s);
+// Number of lanes, read once from KVRGW_LANE_COUNT. There is no default: an
+// unset or invalid value prints an error and aborts. Every instance of a
+// cluster must use the same value (the sweeper scans lanes 0..lanes_p()-1).
+uint32_t lanes_p();
+// Returns the lane for the next task (one batch, one single PUT, or one
+// multipart complete/abort). thread_local counter, randomly seeded, advanced
+// once per call: call it once per task, not once per key.
+uint8_t next_lane();
+
+// Keys are built once per task with the task's lane and timestamp and then
+// carried; nothing rebuilds a key after it was written.
+// P:O: 31B, P:G: 23B (no bucket_id), P:M: 31B.
 void   make_po_key(
     bucket_id_t bucket_id,
     std::string_view ref_tag_bytes,
+    uint8_t lane,
+    uint32_t ts,
     KeyBuf& out);
 void   make_group_po_key(
-    bucket_id_t bucket_id,
     std::string_view group_ref_tag,
+    uint8_t lane,
+    uint32_t ts,
     KeyBuf& out);
 KeyBuf make_p_prefix();
-KeyBuf make_p_bucket_prefix(bucket_id_t bucket_id);
-KeyBuf make_group_po_bucket_prefix(bucket_id_t bucket_id);
+// Per-lane sweeper scan bounds (shard = kShardCount / kShardId):
+// begin = [P][sc][sid][lane], end = [P][sc][sid][lane][cutoff_ts].
+// `cutoff_ts` is the first timestamp that is too young (exclusive end).
+void   make_p_lane_range(uint8_t lane, uint32_t cutoff_ts,
+                         KeyBuf& begin, KeyBuf& end);
 std::optional<PoKeyParts> parse_po_key(std::string_view key);
-bool   parse_group_po_key(std::string_view key);
+std::optional<PoGroupKeyParts> parse_group_po_key(std::string_view key);
 
 // P:M — Sweeper-driven multipart cleanup entry (see
 // plans/fixing_agent_mess.md Section 4). Key: KeyHeaderPM + ref_tag(12B).
-void   make_pm_key(bucket_id_t bucket_id, std::string_view ref_tag, KeyBuf& out);
-KeyBuf make_pm_bucket_prefix(bucket_id_t bucket_id);
+void   make_pm_key(bucket_id_t bucket_id, std::string_view ref_tag,
+                   uint8_t lane, uint32_t ts, KeyBuf& out);
 
 struct PmKeyParts {
+  uint16_t shard_count{};
+  uint16_t shard_id{};
+  uint8_t lane{};
+  uint32_t ts{};
   bucket_id_t bucket_id{};
   RefTag ref_tag{};
 };

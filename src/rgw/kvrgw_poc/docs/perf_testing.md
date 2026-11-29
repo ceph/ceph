@@ -376,6 +376,11 @@ When errors or retries are non-zero, a per-error-code breakdown is printed:
 - `fdb_pct` -- FDB time as percentage of total
 - `avg_disk_us` -- DataStore I/O time (STORAGE tier only)
 - `avg_get_us` / `avg_commit_us` -- FDB sub-operation breakdown
+- `seg_n` -- PUTs that went through the storage-tier path and recorded the two timesnaps S1/S2 (other fields below average over `seg_n`)
+- `seg_a_us` / `seg_b_us` / `seg_c_us` -- wall time of segment A (request start to S1: MD5, encoding, transaction A = `P:O` set + commit), B (S1 to S2: blob write + transaction B = phase 3) and C (S2 to end of request)
+- `seg_a_cpu_us` / `seg_b_cpu_us` / `seg_c_cpu_us` -- thread CPU time of the same segments; wall minus CPU is time blocked (FDB future or waiting for a CPU)
+- `seg_a_max_us` / `seg_b_max_us` / `seg_c_max_us` -- largest wall time seen per segment
+- `interval_seg_a_us` / `interval_seg_b_us` / `interval_seg_c_us` -- per-interval wall averages (admin `get-latency` only)
 
 Error classification: `BenchResult` uses `err_counts[KvrgwErrorCode_ARRAYSIZE]` with `record_error(KvrgwErrorCode)`. Each error is counted by its specific proto enum name. Retriable errors (200–206) increment both `retries` and their specific counter; non-retriable errors increment `errors`.
 
@@ -471,10 +476,12 @@ Storage-server count must be one of {1, 3, 6, 9, 12, 15, 18} — SS processes ar
 ```
 throttle: enable
 storage_hard_limit_mb: 500
+lane_count: 128
 ```
 
 - `throttle`: `enable` or `disable` (default: disable). Enables FDB automatic per-tag transaction throttling.
 - `storage_hard_limit_mb`: positive integer in MB (default: 1500). Sets `--knob_storage_hard_limit_bytes` on SS processes — the cluster stops accepting writes when any SS queue exceeds this. Lower values (e.g. 500) prevent deep queue buildup under heavy load.
+- `lane_count`: **required**, integer 1..255, no default. Number of `P:` lanes. `reload.sh --clean` pre-splits `[P][sc][sid][lane]` into this many rangeconfig ranges (`scripts/set_p_lanes.sh --lanes N`), and every backend gets it as `KVRGW_LANE_COUNT`. `gen_fdb_config.sh` rejects a missing or out-of-range value, and the md must be regenerated for older configs. It cannot change without a clean install.
 
 The runner applies `throttle enable` via fdbcli after cluster init when configured.
 
@@ -542,6 +549,7 @@ kvrgw_stats: full
 - `version_state`: `none`, `versioned`, or `suspended` (required) — bucket versioning mode passed to `create-buckets`
 - `duration` and `count` are mutually exclusive
 - `fdb_stats` / `kvrgw_stats`: `full` or `none`
+- `lane_stats`: `full` or `none` (optional, default `none`). `full` samples where the `lane_count` `P:` lane shards live and writes `lanes_<timestamp>.log`
 
 ### Stats Macros
 
@@ -561,6 +569,8 @@ kvrgw_stats: full
 - Transaction health: txn_retries, txn_hard_failures, txn_max_retries_exceeded
 - Error stats: per-error-code counters (non-zero only)
 - Host stats: per-process CPU/IO (pidstat), disk utilization (iostat), process memory
+
+**`lane_stats: full`** writes `lanes_<timestamp>.log`, one record per `sample_interval`: the lane replicas held by every storage server (0 for servers holding none), then one line per lane with the servers that hold it (`getlocation` of `[P][sc][sid][lane]`).
 
 ### gen_perf_test.sh
 

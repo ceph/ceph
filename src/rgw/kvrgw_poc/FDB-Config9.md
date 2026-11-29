@@ -54,5 +54,6 @@ Container mem_limit: SS=12g LOG=8g SL=8g
 |---------|-------|
 | throttle | disable |
 | storage_hard_limit_mb | 1500 |
+| lane_count | 128 |
 | engine | ssd-redwood-1 |
 | fdbcli_engine | ssd-redwood-1 |

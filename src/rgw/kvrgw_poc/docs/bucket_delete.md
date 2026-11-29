@@ -12,20 +12,14 @@ Object metadata is keyed by `bucket_id`, resolved once from `B <tenant_id> <buck
 
 ## DeleteBucket
 
-### Pre-scan (no transaction)
-
-1. RangeScan `:O:` for this bucket, limit 1 → if hit, `BucketNotEmpty`.
-2. RangeScan `:P:` for this bucket, limit 1001 → if count > 1000, refuse (`BucketTooActive`).
-
 ### FDB transaction
 
-1. RangeScan `:P:` for this bucket (limit 1000) → for each `P:O`: `put(G:O)` + `delete(P:O)` via `move_po_to_go()`.
-2. RangeScan `:O:` limit 1 → if hit, `BucketNotEmpty`.
-3. `Get(B)` → if missing, success (idempotent).
-4. Delete `B`. Commit.
-5. Invalidate local bucket cache.
+1. `Get(B)` → if missing, success (idempotent).
+2. RangeScan the bucket's `:O:` and version keys, limit 1 each → if hit, `BucketNotEmpty`.
+3. Delete `B`. Commit.
+4. Invalidate local bucket cache.
 
-In-flight PUT is force-aborted in step 1. PUT Phase 3 missing-`P:O` path returns NoSuchBucket or InternalFailure.
+DeleteBucket does not touch `P:` keys. `P:` keys are `[P][shard_count][shard_id][lane][ts][type]...` and carry no bucket prefix, so there is no per-bucket scan and no forced sweep. Leftover pending entries of the deleted bucket are promoted to `G:O` by the periodic sweeper once they are older than `min_age_sec_` (default 60 s, `KVRGW_SWEEPER_MIN_AGE_SEC`). The only effect is that blobs of failed PUTs are freed about 60–70 s after the delete.
 
 ---
 
@@ -56,13 +50,13 @@ Write blob to storage tier by `ref_tag`; compute etag.
 
 1. If `:O:` has this ref_tag → success (already committed).
 2. Else if `B` missing → `NoSuchBucket`.
-3. Else → `InternalFailure` (sweeper or bucket-delete aborted upload).
+3. Else → `InternalFailure` (sweeper aborted upload).
 
 ---
 
 ## Sweeper — stale P:O
 
-For each aged `P:O`:
+The sweeper reads each lane `[P][sc][sid][lane]` up to `[P][sc][sid][lane][now − min_age_sec_]` (paged), so only aged rows are read. For each aged `P:O`:
 
 - If committed `:O:` with same ref_tag → delete `P:O` only.
 - Else → txn `put(G:O)` + `delete(P:O)`; GcWorker frees blob from `G:O`.
@@ -71,4 +65,4 @@ For each aged `P:O`:
 
 ## Concurrent delete vs in-flight PUT
 
-DeleteBucket pre-scans empty `:O:`, then force-aborts all `:P:` in one txn. PUT Phase 3 missing-`P:O` path reports NoSuchBucket or InternalFailure — no orphan `:O:` committed after bucket delete begins.
+DeleteBucket verifies the bucket is empty and deletes `B`. A PUT that commits after the delete fails in Phase 3 because it verifies the bucket (`NoSuchBucket`), so no `:O:` is committed into a deleted bucket. The PUT's pending `P:O` is cleaned up by the periodic sweeper.

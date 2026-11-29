@@ -218,12 +218,14 @@ All keys are binary byte strings with no delimiters between fields. Fixed-length
 | size_tier | 1 B | uint8 | Logarithmic object size tier (0–34). **`G` namespace only** — `clamp(floor(log2(size)) - 10, 0, 34)` |
 | shard_count | 2 B | uint16 big-endian | Number of shards for this bucket (starts at 1, max 65535) |
 | shard_id | 2 B | uint16 big-endian | `hash(bucket_id + object_name) % shard_count`; zero-based, invariant: `shard_id < shard_count` |
-| bucket_id | 8 B | binary | Binary bucket identifier |
-| cat | 1 B | ASCII | Category tag: `O`, `V`, `M`, `C` (S/Z namespaces); `O`, `V`, `M`, `A`, `P`, `F` (G namespace); operation-specific (P namespace) |
-| op_type | 1 B | ASCII | **`P` namespace only** — operation type: `O` (PutObject), `A` (PutObjectAnnotation), `P` (CompleteMultipartUpload), `U` (UploadPart) |
+| bucket_id | 8 B | binary | Binary bucket identifier. It is the **bit-reversed** value of the sequential `L N bucket_id` counter (64-bit bit reversal, then big-endian), so consecutively created buckets sort far apart and their key ranges spread across the cluster. The counter itself stays sequential; the reversal is a bijection, so ids remain unique. |
+| cat | 1 B | ASCII | Category tag: `O`, `V`, `M`, `C` (S/Z namespaces); `O`, `V`, `M`, `A`, `P`, `F` (G namespace); the operation type `op_type` (P namespace) |
+| lane | 1 B | uint8 | **`P` namespace only** — pending-operation lane, `0 .. lane_count-1` (`lane_count` is 1–255, one value for the whole cluster). Chosen per operation task (round-robin); each lane is a separate key range, pre-split across storage servers so the pending traffic is spread over the cluster. |
+| ts | 4 B | uint32 big-endian | **`P` namespace only** — creation time in seconds, not reversed, so the entries of one lane sort oldest first. |
+| op_type | 1 B | ASCII | **`P` namespace only** — operation type: `O` (PutObject), `G` (group of PutObjects written by one batch), `A` (PutObjectAnnotation), `M` (multipart upload) |
 | object_name | 1–1024 B | raw bytes | S3 object key; preserves lexicographic ordering |
 | version_id | 4 B | uint32 big-endian | Descending; first value is `max_uint32`, then decreasing |
-| ref_tag | 12 B | binary | `rgw_id (4B, uint32 BE) + seq_id (8B, uint64 BE)` — unique write instance identifier |
+| ref_tag | 12 B | binary | `rgw_id (4B, uint32 BE) + bit_reverse64(seq_id) (8B, uint64 BE)` — unique write instance identifier. `seq_id` is the per-instance sequential counter; its 64 bits are reversed before it is stored, so consecutive ref_tags of one instance are spread over the key space (a bijection: uniqueness is unchanged). `rgw_id` is not reversed. Size and hex form are unchanged. |
 | child_type | 1 B | ASCII | `A` (annotation), `T` (tags), `E` (extended value) |
 | part_number | 2 B | uint16 big-endian | Multipart part number; 0 = upload metadata, 1–10000 = parts |
 | child_id | 0–512 B | raw bytes (UTF-8) | Annotation name for type `A`; empty for `T`, `E` |
@@ -284,16 +286,17 @@ offset 14   cat          1 B
             total      15 B
 ```
 
-Keys in the `P` (pending operations) namespace use the same 14-byte header as `S`/`Z`, but the `cat` byte is replaced by `op_type`:
+Keys in the `P` (pending operations) namespace have an 11-byte header. It starts with the same `shard_count` and `shard_id` as `S`/`Z`/`G`, followed by the lane, the timestamp and the `op_type`:
 
 ```
 offset  0   namespace    1 B   (= 'P')
 offset  1   shard_count  2 B
 offset  3   shard_id     2 B
-offset  5   bucket_id    8 B
-offset 13   op_type      1 B
+offset  5   lane         1 B
+offset  6   ts           4 B
+offset 10   op_type      1 B
             ─────────────────
-            total      14 B
+            total      11 B
 ```
 
 The parser must branch on `namespace` before parsing the rest of the key.
@@ -338,7 +341,7 @@ Type `N` — monotonic counters for ID allocation:
 | Key | Value | Usage |
 |---|---|---|
 | `L N tenant_id` | uint64 | Allocate new tenant_id (atomic-increment) |
-| `L N bucket_id` | uint64 | Allocate new bucket_id (atomic-increment) |
+| `L N bucket_id` | uint64 | Allocate new bucket_id (atomic-increment). The counter is sequential; the `bucket_id` stored in keys is its 64-bit bit-reversal (see `bucket_id` above) |
 | `L N rgw_id` | uint64 | Allocate new RGW instance ID (atomic-increment) |
 
 Type `I` — instance lookup (text name → assigned binary ID):
@@ -404,17 +407,24 @@ Each version has its own unique `ref_tag`, so `G:O` and `G:V` keys are naturally
 
 `size_tier = clamp(floor(log2(object_size)) - 10, 0, 34)` — entries sort by size within `G`, enabling prioritized background cleanup. For `G:A` entries, `size_tier` reflects the annotation data size (not the parent object size). See [S3 Operations — GC Namespace](S3-Operations-Over-KV.md#gc-namespace-and-background-cleanup).
 
-**`P` — pending operations (14-byte header):**
+**`P` — pending operations (11-byte header):**
 
 ```
-P:O  [header 14B] [object_name 1–1024B] [ref_tag 12B]             = 27–1049 B
-P:A  [header 14B] [object_name 1–1024B] [ref_tag 12B]             = 27–1049 B
-P:M  [header 14B] [object_name 1–1024B] [ref_tag 12B]             = 27–1049 B  (multipart upload)
+P:O  [header 11B] [bucket_id 8B] [ref_tag 12B]    = 31 B
+P:A  [header 11B] [bucket_id 8B] [ref_tag 12B]    = 31 B
+P:M  [header 11B] [bucket_id 8B] [ref_tag 12B]    = 31 B  (multipart upload)
+P:G  [header 11B] [ref_tag_0 12B]                 = 23 B  (group of PutObjects from one batch)
 ```
 
-**Parsing:** For `P:O`, `P:A`, `P:M`: `op_type = key[13]`, `object_name = key[14:-12]`, `ref_tag = key[-12:]`.
+The header is `[P][shard_count 2B][shard_id 2B][lane 1B][ts 4B][op_type 1B]`. The object name is not part of the key: it is stored in the value (the sweeper needs it only to clean up, never to locate the entry).
 
-The `P` entry inherits `shard_count` and `shard_id` from the target object — writing the `P` entry alongside the Phase 1 mutation is a single-shard transaction. The `ref_tag` ensures uniqueness (e.g., two concurrent multipart uploads for the same object have different ref_tags). The `shard_count` and `shard_id` fields at the start of the key enable per-shard prefix scans (`RangeScan(P + shard_count + shard_id)`), used by the resharding drain protocol. See [S3 Operations — Pending Operations Namespace](S3-Operations-Over-KV.md#pending-operations-namespace) and [Listing-During-Online-Migration.md — Resharding Impact](Listing-During-Online-Migration.md#resharding-impact-on-write-operations).
+**Parsing:** Fixed-length keys. `shard_count = key[1:3]`, `shard_id = key[3:5]`, `lane = key[5]`, `ts = key[6:10]`, `op_type = key[10]`. For `P:O`, `P:A`, `P:M`: `bucket_id = key[11:19]`, `ref_tag = key[19:31]`. For `P:G`: `ref_tag_0 = key[11:23]` (no `bucket_id` in the key: the value holds one descriptor per grouped entry, each with its own `bucket_id`, `ref_tag` and object name).
+
+**Lanes and ordering.** The `P` entries of a shard are partitioned into `lane_count` lanes. The lane is chosen once per operation task (one batch, one single PUT, or one multipart complete or abort) and every `P` key of that task uses it. `[P][shard_count][shard_id][lane]` is one contiguous key range per lane, and each lane is a separate range pre-split across storage servers, so the pending-entry traffic — short-lived keys that would otherwise stay in one range on a few servers — spreads over the cluster. Because `ts` follows the lane, the entries of a lane sort oldest first: the sweeper reads `[P][sc][sid][lane]` up to `[P][sc][sid][lane][now − min_age]` and never touches young entries. There is no scan keyed by `bucket_id`. The lane count is a cluster-wide configuration value and cannot change without a clean install, because the sweeper scans lanes `0 .. lane_count-1`.
+
+**Shards.** The `P` entry carries `shard_count` and `shard_id` like the other namespaces, so the layout is ready for a multi-shard cluster: all lanes of one shard form one contiguous range (`RangeScan(P + shard_count + shard_id)`), which the resharding drain protocol uses to verify that all coordination entries of the shard have completed. See [S3 Operations — Pending Operations Namespace](S3-Operations-Over-KV.md#pending-operations-namespace) and [Listing-During-Online-Migration.md — Resharding Impact](Listing-During-Online-Migration.md#resharding-impact-on-write-operations).
+
+The `ref_tag` ensures uniqueness (e.g., two concurrent multipart uploads for the same object have different ref_tags).
 
 **`D` — Tier 2 KV data (fixed 31-byte key):**
 
@@ -459,7 +469,7 @@ The encoding format is an implementation detail — the S3 API treats both as op
 ### Construction
 
 1. **Derive shard_id.** `shard_id = hash(bucket_id + object_name) % shard_count`. When `shard_count = 1`, this always yields `0`. For `:C:` keys, shard_id is inherited from the parent `:O:` entry.
-2. **Build header.** For `S`/`Z`/`P`: concatenate `namespace(1B) + shard_count(2B, big-endian) + shard_id(2B, big-endian) + bucket_id(8B) + cat(1B)` = 14 bytes (for `P`, the `cat` byte is `op_type`). For `G`: concatenate `namespace(1B) + size_tier(1B) + shard_count(2B, big-endian) + shard_id(2B, big-endian) + bucket_id(8B) + cat(1B)` = 15 bytes. For `B`: concatenate `namespace(1B) + tenant_id(4B, big-endian) + bucket_name`. For `T`: concatenate `namespace(1B) + tenant_name`. For `L`: concatenate `namespace(1B) + type(1B) + name`.
+2. **Build header.** For `S`/`Z`: concatenate `namespace(1B) + shard_count(2B, big-endian) + shard_id(2B, big-endian) + bucket_id(8B) + cat(1B)` = 14 bytes. For `P`: concatenate `namespace(1B) + shard_count(2B, big-endian) + shard_id(2B, big-endian) + lane(1B) + ts(4B, big-endian) + op_type(1B)` = 11 bytes. For `G`: concatenate `namespace(1B) + size_tier(1B) + shard_count(2B, big-endian) + shard_id(2B, big-endian) + bucket_id(8B) + cat(1B)` = 15 bytes. For `B`: concatenate `namespace(1B) + tenant_id(4B, big-endian) + bucket_name`. For `T`: concatenate `namespace(1B) + tenant_name`. For `L`: concatenate `namespace(1B) + type(1B) + name`.
 3. **Append type-specific fields.**
 
    For `S`/`Z` namespaces:
@@ -478,9 +488,9 @@ The encoding format is an implementation detail — the S3 API treats both as op
    - `P`: `+ object_name + ref_tag(12B)` — parts cleanup directive
    - `F`: `+ object_name + ref_tag(12B)` — full object delete directive
 
-   For `P` namespace:
-   - `O`, `A`, `P`: `+ object_name + ref_tag(12B)`
-   - `U`: `+ object_name + ref_tag(12B) + part_number(2B, big-endian)`
+   For `P` namespace (fixed-length keys; lane and ts are chosen once per operation task):
+   - `O`, `A`, `M`: `+ bucket_id(8B) + ref_tag(12B)` — 31 B
+   - `G`: `+ ref_tag_0(12B)` — 23 B
 
 ### Deconstruction
 
@@ -490,9 +500,9 @@ Position-based parsing. Branch on the namespace byte first, then read the approp
    - If `namespace` is `S`/`Z` (14-byte header):
      - `shard_count = key[1:3]`, `shard_id = key[3:5]`, `bucket_id = key[5:13]`, `cat = key[13]`.
      - Body starts at offset 14.
-   - If `namespace` is `P` (14-byte header):
-     - `shard_count = key[1:3]`, `shard_id = key[3:5]`, `bucket_id = key[5:13]`, `op_type = key[13]`.
-     - Body starts at offset 14.
+   - If `namespace` is `P` (11-byte header):
+     - `shard_count = key[1:3]`, `shard_id = key[3:5]`, `lane = key[5]`, `ts = key[6:10]`, `op_type = key[10]`.
+     - Body starts at offset 11.
    - If `namespace` is `G` (15-byte header):
      - `size_tier = key[1]`, `shard_count = key[2:4]`, `shard_id = key[4:6]`, `bucket_id = key[6:14]`, `cat = key[14]`.
      - Body starts at offset 15.
@@ -504,7 +514,7 @@ Position-based parsing. Branch on the namespace byte first, then read the approp
      - `type = key[1]`, `name = key[2:]`.
    - **Validate invariant (S/Z/G/P only):** `shard_id < shard_count`.
 
-2. **Validate cat / op_type.** For `S`/`Z`: must be one of `{O, V, M, C}`. For `G`: must be one of `{O, V, M, A, P, F}`. For `P` namespace: op_type must be one of `{O, A, P, U}`. For `L` namespace: type must be one of `{N, I}`. `B` and `T` namespaces have no cat/op_type/type field. Reject with error otherwise.
+2. **Validate cat / op_type.** For `S`/`Z`: must be one of `{O, V, M, C}`. For `G`: must be one of `{O, V, M, A, P, F}`. For `P` namespace: op_type must be one of `{O, G, A, M}`. For `L` namespace: type must be one of `{N, I}`. `B` and `T` namespaces have no cat/op_type/type field. Reject with error otherwise.
 
 3. **Parse body by cat** (offsets relative to body start).
 
@@ -525,9 +535,9 @@ Position-based parsing. Branch on the namespace byte first, then read the approp
    - `P` → `object_name = body[:-12]`, `ref_tag = body[-12:]`
    - `F` → `object_name = body[:-12]`, `ref_tag = body[-12:]`
 
-   For `P` namespace (branch on op_type):
-   - `O`, `A`, `P` → `object_name = body[:-12]`, `ref_tag = body[-12:]`
-   - `U` → `object_name = body[:-14]`, `ref_tag = body[-14:-2]`, `part_number = body[-2:]`
+   For `P` namespace (branch on op_type; fixed-length bodies):
+   - `O`, `A`, `M` → `bucket_id = body[:8]`, `ref_tag = body[8:20]` (body is exactly 20 B)
+   - `G` → `ref_tag_0 = body[:12]` (body is exactly 12 B)
 
 ### Key Size Summary
 
@@ -543,7 +553,8 @@ Position-based parsing. Branch on the namespace byte first, then read the approp
 | `G:A` | 39 B | 39 B | fixed (ref_tag + secondary_ref_tag) |
 | `G:M` | 28 B | 1051 B | object_name (1–1024 B) + ref_tag |
 | `G:F` | 28 B | 1051 B | object_name (1–1024 B) + ref_tag |
-| `P:O/A/M` | 27 B | 1049 B | object_name (1–1024 B) + ref_tag |
+| `P:O/A/M` | 31 B | 31 B | fixed (bucket_id + ref_tag) |
+| `P:G` | 23 B | 23 B | fixed (ref_tag_0) |
 
 ---
 

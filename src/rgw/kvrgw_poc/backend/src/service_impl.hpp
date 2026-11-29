@@ -634,6 +634,9 @@ class KvRgwServiceImpl final {
     bool skip_bucket_verify;
     bool is_storage_tier;
     std::span<const uint8_t> metadata{};
+    // Single-PUT storage tier only: the P:O key the PUT already wrote (built
+    // once, carried to Phase 3; never rebuilt). Null otherwise.
+    const KeyBuf* po_key{nullptr};
   };
 
   KvrgwErrorCode put_object_in_txn(KvTransaction& tr, PutInTxnParams& params, VersioningState* out_versioning_state);
@@ -936,6 +939,10 @@ class KvRgwServiceImpl final {
     std::string etag;
     version_id_t version_id{};
     bucket_id_t bucket_id{};  // may be updated on BUCKET_ID_MISMATCH retry
+    // P:M key lane + timestamp, chosen once per Complete (before the first
+    // attempt) so every retry builds the same key and the G:M/P:M mtime.
+    uint8_t lane{};
+    uint32_t ts{};
     std::string checksum;     // S3 rendering of the object checksum; empty if none
   };
 
@@ -1029,6 +1036,7 @@ class KvRgwServiceImpl final {
       std::string_view bucket_name,
       bucket_id_t bucket_id,
       std::string_view object_name,
+      const KeyBuf& po_key,
       ObjectValue& new_value,
       VersioningState* out_versioning_state = nullptr,
       const PutCondition* cond = nullptr,

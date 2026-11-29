@@ -403,7 +403,7 @@ Files: `backend/src/sweeper.{hpp,cpp}`, `backend/src/gc_worker.{hpp,cpp}`.
 
   - Reuses `data_store_.remove(filename)` and the existing rate-limiting (`rate_allow`) for all data-tier frees in both branches.
 
-- **Test-only on-demand activation**: extend the existing `Sweeper::process_bucket(bucket_id, force)` force-bypass pattern to `GcWorker` so tests can force-run a `G:U`/`G:M` cleanup pass immediately instead of waiting for the normal interval delay. **Note**: this only bypasses `GcWorker`'s own polling interval — it does **not** (and cannot) force-resolve an `Obsolete=true, pending` row, since `GcWorker` never touches those regardless of age (see "messy case" above); tests covering that scenario must instead drive the owning `UploadPart`'s Phase 2/3 to completion to resolve it.
+- **Test-only on-demand activation**: extend the former `Sweeper::process_bucket(bucket_id, force)` force-bypass pattern (removed by `plans/P_and_G_refactor.md`) to `GcWorker` so tests can force-run a `G:U`/`G:M` cleanup pass immediately instead of waiting for the normal interval delay. **Note**: this only bypasses `GcWorker`'s own polling interval — it does **not** (and cannot) force-resolve an `Obsolete=true, pending` row, since `GcWorker` never touches those regardless of age (see "messy case" above); tests covering that scenario must instead drive the owning `UploadPart`'s Phase 2/3 to completion to resolve it.
 
 ## Milestone boundary
 

@@ -170,7 +170,10 @@ std::optional<GroupPoValueView> parse_group_po_value_view(std::string_view data)
 void make_group_gc_value(GroupGcValueBuf& buf, const GcDescriptor* entries, uint16_t count);
 bool parse_group_gc_value(std::string_view data, GroupGcValue& val);
 
-fdb_error_t move_po_to_go(KvTransaction& tr, const PoKeyParts& parts,
+// `po_key` is the stored P:O key (the scanned key, or the key the PUT built);
+// it is never rebuilt here because its timestamp cannot be recomputed.
+fdb_error_t move_po_to_go(KvTransaction& tr, std::string_view po_key,
+                           const PoKeyParts& parts,
                            const GcDescriptor& gc, std::string_view object_name);
 
 }  // namespace kvrgw

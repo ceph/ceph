@@ -570,6 +570,9 @@ int run(KvRgwRuntime& runtime, const std::filesystem::path& data_root)
 
 int main()
 {
+  // The lane count has no default (plans/P_and_G_refactor.md, step 12).
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
   // Fast GC convergence: 1-second interval, no minimum age needed for G:M/G:U
   // entries (the head is already gone when they're written, so only
   // KVRGW_GC_INTERVAL_SEC matters — see plans/multipart_test_plan.md §"Key

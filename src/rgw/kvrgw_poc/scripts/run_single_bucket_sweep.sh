@@ -40,6 +40,7 @@ for BUCKETS in 1 3 9; do
     echo "quit"
   } | FDB_CLUSTER_FILE="${ROOT}/.fdb/fdb.cluster" \
       KVRGW_MAX_INLINE=256 \
+      KVRGW_LANE_COUNT="${KVRGW_LANE_COUNT:?set KVRGW_LANE_COUNT (lane_count of the FDB-Config)}" \
       KVRGW_MAX_KV_STORE=4096 \
       KVRGW_BATCH_SIZE=10 \
       "${ROOT}/build/kv-rgw-backend" --perf "/tmp/kvrgw-perf-0.sock" "${ROOT}/data-0" \

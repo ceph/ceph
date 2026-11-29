@@ -76,6 +76,13 @@ case "${fdbcli_engine}" in
   *) echo "ERROR: unknown fdbcli_engine '${fdbcli_engine}'" >&2; exit 1 ;;
 esac
 
+# P: lane count (required, 1..255; no default). Also the backend's KVRGW_LANE_COUNT.
+lane_count=$(grep -oP '^\| lane_count \| \K\S+' "${FDB_MD}" | head -1 || true)
+if ! [[ "${lane_count}" =~ ^[0-9]+$ ]] || (( lane_count < 1 || lane_count > 255 )); then
+  echo "ERROR: lane_count missing or not 1..255 in ${FDB_MD} (regenerate from FDB-Config txt with lane_count:)" >&2
+  exit 1
+fi
+
 # Optional role counts for "configure" at cluster init. Rows missing (older .md) or "auto" are skipped.
 fdb_configure=""
 for setting in logs commit_proxies grv_proxies resolvers; do
@@ -165,6 +172,7 @@ total=$((ss_count + log_count + sl_count))
 
 {
   echo "x-fdb-engine: ${fdbcli_engine}"
+  echo "x-lane-count: ${lane_count}"
   echo "x-fdb-configure: \"${fdb_configure}\""
   echo "services:"
   parse_table "${FDB_MD}" "Storage Servers" "storage" "${ss_fdb_mem}" "${ss_cache}"
@@ -181,6 +189,7 @@ fi
 echo "Generated: ${COMPOSE_OUT}"
 echo "  ${ss_count} SS + ${log_count} LOG + ${sl_count} SL = ${total} containers"
 echo "  Engine (fdbcli): ${fdbcli_engine}"
+echo "  P: lanes: ${lane_count}"
 echo "  Configure: ${fdb_configure:-<none>}"
 echo "  SS: -m ${ss_fdb_mem} --cache_memory ${ss_cache}"
 echo "  LOG: -m ${log_fdb_mem} --cache_memory ${log_cache}"

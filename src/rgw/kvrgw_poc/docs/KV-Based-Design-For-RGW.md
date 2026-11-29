@@ -269,6 +269,8 @@ PutObject (Tier 3) and PutObjectAnnotation (large annotations) use entries in th
 - written before data
 - verified and deleted in the commit transaction.
 
+`P` keys are `[P][shard_count][shard_id][lane][ts][op_type]...`: the lane (chosen per operation, `0 .. lane_count-1`, one range per lane pre-split across the cluster) spreads the short-lived entries over many storage servers, and the timestamp keeps each lane ordered by age so the sweeper reads only aged entries. See [Listing-and-Key-Scheme.md](Listing-and-Key-Scheme.md).
+
 CompleteMultipartUpload creates a `P:M` entry at completion Phase 1 as a crash-recovery anchor.\
 UploadPart uses `:M:` part entries directly as coordination records (no per-part `P` entries).\
 Tiers 1 and 2 need no coordination entries — data and metadata commit atomically in a single KV transaction.\
@@ -382,13 +384,13 @@ Child type values: `A` (annotation), `T` (tags), `E` (extended value).
 - `T` - tenant metadata
 - `Z` - zone/realm metadata
 - `G` - GC entries for background data cleanup
-- `P` - pending multi-phase operations — crash recovery coordination
+- `P` - pending multi-phase operations — crash recovery coordination (header: `shard_count`, `shard_id`, `lane`, `ts`, `op_type`; no `bucket_id` or `object_name` in the header)
 
 - **shard_count (2 B, uint16 big-endian)** — number of shards for this bucket.\
 `shard_id = hash(bucket_id + object_name) % shard_count`.
 - **shard_id (2 B, uint16 big-endian)** — zero-based shard index.\
 Invariant: `shard_id < shard_count`. When `shard_count = 1`, always `0`.
-- **bucket_id (8 B)** — binary bucket identifier.
+- **bucket_id (8 B)** — binary bucket identifier. It is the bit-reversed value (64-bit bit reversal, big-endian) of the sequential bucket-id counter, so consecutively created buckets sort far apart and spread across the key space.
 - **cat (1 B, ASCII)** — category tag: `O`, `V`, `M`, or `C`.
 - **object_name (1–1024 B)** — the S3 object key, stored as raw bytes. Preserves natural lexicographic ordering.
 - **version_id (4 B, uint32 big-endian)** — descending; first value is `max_uint32`, then decreasing. Latest version sorts first.
@@ -460,7 +462,7 @@ It also serves as the RADOS object name for tail objects — the fixed short nam
 
 In the KV model, this role generalizes to compact identity for all child KV entries under the `:C:` namespace (annotations, tags, extended value entries) — logically equivalent, applied to KV children instead of RADOS children.
 
-**ref_tag generation:** `<rgw_id (4B, uint32 BE)><seq_id (8B, uint64 BE)>`
+**ref_tag generation:** `<rgw_id (4B, uint32 BE)><bit_reverse64(seq_id) (8B, uint64 BE)>`
 
 - **rgw_id (32 bits)** — 
     - Allocated from a single global `atomic_inc()` counter in the KV store at RGW boot.
@@ -468,8 +470,9 @@ In the KV model, this role generalizes to compact identity for all child KV entr
 - **seq_id (64 bits)** —
     - In-memory counter starting at 0 on each boot.
     - Incremented per write.
+    - Stored with its 64 bits reversed, so consecutive writes of one instance do not produce adjacent ref_tags: the `P`, `G` and `:C:` entries keyed by ref_tag spread across the key space instead of appending at one tail. Only the sequence part is reversed; `rgw_id` is stored as is, and the ref_tag stays 12 bytes.
 
-Globally unique by construction — each `(rgw_id, seq_id)` pair appears exactly once. No per-shard state, no coordination between RGW instances, no cryptographic hash, no state to migrate during resharding. Compact enough to keep child `:C:` keys short.
+Globally unique by construction — each `(rgw_id, seq_id)` pair appears exactly once (bit reversal is a bijection). No per-shard state, no coordination between RGW instances, no cryptographic hash, no state to migrate during resharding. Compact enough to keep child `:C:` keys short.
 
 **User-visible attributes** (in the KV entry when they fit):
 
@@ -550,7 +553,7 @@ This is mitigated by the KV store's distributed cache serving hot entries from m
 
 Three-phase protocol coordinated through the `P` (pending) namespace:
 
-1. **Phase 1 — record intent:** Write `P:O` coordination entry with ref_tag. Single KV write, no transaction, using cached bucket_id.
+1. **Phase 1 — record intent:** Write `P:O` coordination entry (`[P][shard_count][shard_id][lane][ts][O][bucket_id][ref_tag]`; the object name is in the value). Single KV write, no transaction, using cached bucket_id. The lane and timestamp are chosen once per PUT and the writer keeps the exact key.
 2. **Phase 2 — write data:** Write blob to storage tier addressed by ref_tag. No KV operations.
 3. **Phase 3 — commit metadata:** In a single transaction: `get(P:O)` (verify not cleaned by sweeper) + `get(B)` (fresh bucket state) + write `:O:` + `delete(P:O)`. On overwrite: also move old `:O:` to `G` namespace.
 

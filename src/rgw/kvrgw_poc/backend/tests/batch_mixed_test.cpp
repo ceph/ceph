@@ -908,6 +908,9 @@ int run_batch_mixed_test(KvRgwRuntime &runtime)
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv)
 {
+  // The lane count has no default (plans/P_and_G_refactor.md, step 12).
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0 || std::strcmp(argv[i], "--verbose") == 0) {
       kvrgw::g_verbose = true;

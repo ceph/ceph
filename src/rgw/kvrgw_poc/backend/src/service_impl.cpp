@@ -29,6 +29,7 @@
 #include "tier_config_state.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -576,14 +577,18 @@ void BatchCommitQueue::start_batch(InFlightBatch &ib)
   // ---------------------------------------------------------------
   static constexpr size_t kMaxNameBytes = 2 * AWS_MaxObjectNameLen;
 
+  // One lane per batch: every P: key of this batch's Phase 1 shares it.
+  // Taken after the inline-only return above so such a batch uses no lane.
+  // A retry (start_batch runs again) builds all keys from scratch.
+  const uint8_t lane = next_lane();
+
   GroupPoValue accumulator{};
   uint16_t name_bytes{0};
 
   auto flush_as_group_po = [&](std::unique_ptr<KvTransaction>& tr) {
     const auto ref_view = accumulator.entries[0].gc.chunk.ref_tag_view();
-    const auto bid = accumulator.entries[0].gc.chunk.get_bucket_id();
     KeyBuf& key = ib.phase1_keys[ib.phase1_key_count];
-    make_group_po_key(bid, ref_view, key);
+    make_group_po_key(ref_view, lane, accumulator.created_at_unix, key);
     GroupPoValueBuf val_buf;
     make_group_po_value(val_buf, accumulator);
     tr->kv_put(key.view(), val_buf.view());
@@ -596,7 +601,8 @@ void BatchCommitQueue::start_batch(InFlightBatch &ib)
     const auto& gc = accumulator.entries[0].gc;
     const std::string_view object_name = accumulator.entries[0].object_name;
     KeyBuf& key = ib.phase1_keys[ib.phase1_key_count];
-    make_po_key(gc.chunk.get_bucket_id(), gc.chunk.ref_tag_view(), key);
+    make_po_key(gc.chunk.get_bucket_id(), gc.chunk.ref_tag_view(), lane,
+                accumulator.created_at_unix, key);
     PoValueBuf val_buf;
     make_po_value(val_buf, gc, object_name);
     tr->kv_put(key.view(), val_buf.view());
@@ -2196,6 +2202,7 @@ void clear_object_tags(ObjectValue &obj, KvTransaction &tr,
 KvrgwErrorCode KvRgwServiceImpl::put_object_phase3(
     tenant_id_t tenant_id, std::string_view bucket_name,
     bucket_id_t bucket_id, std::string_view object_name,
+    const KeyBuf &po_key,
     ObjectValue &new_value, VersioningState *out_versioning_state,
     const PutCondition *cond, std::span<const uint8_t> tags,
     std::span<const uint8_t> metadata)
@@ -2216,7 +2223,8 @@ KvrgwErrorCode KvRgwServiceImpl::put_object_phase3(
 
     PutInTxnParams params{tenant_id, bucket_name, bucket_id, object_name,
                           new_value, std::string_view{}, cond,
-                          tags,      false,       true,      metadata};
+                          tags,      false,       true,      metadata,
+                          &po_key};
     auto ec = put_object_in_txn(*tr, params, out_versioning_state);
     if (ec != KVRGW_ERR_OK) {
       if (ec == KVRGW_ERR_INTERNAL) {
@@ -2384,7 +2392,10 @@ KvRgwServiceImpl::put_prepare(KvTransaction &tr, PutInTxnParams &params,
   }
 
   if (params.is_storage_tier) {
-    make_po_key(params.bucket_id, params.value.hdr.ref_tag.view(), ctx.po_key);
+    // The key the PUT already built; it cannot be rebuilt (its timestamp
+    // is not recomputable).
+    assert(params.po_key);
+    ctx.po_key = *params.po_key;
     ctx.f_po = tr.kv_async_get(ctx.po_key.view());
   }
 
@@ -2539,7 +2550,7 @@ KvRgwServiceImpl::put_finalize(KvTransaction &tr, PutContext &ctx,
         po_parts.bucket_id = params.bucket_id;
         po_parts.ref_tag = params.value.hdr.ref_tag;
         [[maybe_unused]] const fdb_error_t gc_err =
-            move_po_to_go(tr, po_parts, gc, params.object_name);
+            move_po_to_go(tr, ctx.po_key.view(), po_parts, gc, params.object_name);
       }
       return ec;
     }
@@ -2691,19 +2702,24 @@ KvrgwErrorCode KvRgwServiceImpl::put_object_storage_tier(
   }
 
   const bucket_id_t bid = (**cached_bid).bucket_id;
+  // One lane and one timestamp per PUT, for both the key and the value's
+  // mtime. The key is built once and carried into Phase 3.
+  const uint8_t lane = next_lane();
+  const uint32_t ts = static_cast<uint32_t>(now_unix());
   KeyBuf po_key;
   const auto& ref_tag = object_value.hdr.ref_tag;
-  make_po_key(bid, ref_tag.view(), po_key);
+  make_po_key(bid, ref_tag.view(), lane, ts, po_key);
   GcDescriptor po_gc{};
   po_gc.chunk = ChunkDescriptor(CHUNK_STORAGE, ref_tag, bid);
   po_gc.object_size = estimated_size;
-  po_gc.mtime = static_cast<uint32_t>(now_unix());
+  po_gc.mtime = ts;
   PoValueBuf po_val_buf;
   make_po_value(po_val_buf, po_gc, object_name);
   fdb_error_t err = store_.set(po_key.view(), po_val_buf.view());
   if (err) {
     return fdb_to_error(err);
   }
+  req_snap(1);  // S1: end of transaction A (P:O set + commit)
 
   const Stopwatch ds_t0;
   auto write_ec = data_store_.write(ref_tag.filename(), data);
@@ -2718,9 +2734,12 @@ KvrgwErrorCode KvRgwServiceImpl::put_object_storage_tier(
     return KVRGW_ERR_INTERNAL;
   }
 
-  return put_object_phase3(tenant_id, bucket_name, bid, object_name,
-                           object_value, out_versioning_state, cond, tags,
-                           metadata);
+  const auto phase3_ec =
+      put_object_phase3(tenant_id, bucket_name, bid, object_name, po_key,
+                        object_value, out_versioning_state, cond, tags,
+                        metadata);
+  req_snap(2);  // S2: end of transaction B (phase 3)
+  return phase3_ec;
 }
 
 //--------------------------------------------------------------------------------
@@ -3644,7 +3663,9 @@ KvrgwErrorCode KvRgwServiceImpl::delete_bucket(tenant_id_t tenant_id,
     fdb_error_t err = tr->commit();
     if (!err) {
       invalidate_bucket_cache(tenant_id, bucket_name);
-      sweeper_.process_bucket(bucket_id, true);
+      // No forced sweep: P: keys have no bucket prefix. Leftover pending
+      // entries of this bucket are promoted by the periodic sweep once they
+      // are older than min_age_sec_.
       return KVRGW_ERR_OK;
     }
     auto ec = fdb_to_error(err);

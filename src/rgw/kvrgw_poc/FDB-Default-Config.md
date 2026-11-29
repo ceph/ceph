@@ -51,5 +51,6 @@ Container mem_limit: SS=2g LOG=2g SL=2g
 |---------|-------|
 | throttle | disable |
 | storage_hard_limit_mb | 1500 |
+| lane_count | 128 |
 | engine | ssd2 |
 | fdbcli_engine | ssd |

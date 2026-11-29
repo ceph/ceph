@@ -252,12 +252,12 @@ In `backend/src/service_impl.cpp`:
 ### Group P:O key format
 
 ```
-Key:   P:<shard_count 2B><shard_id 2B><bucket_id 8B><G 1B><group_ref_tag 12B>
+Key:   [P][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][G 1B][ref_tag_0 12B]   (23B)
        (category byte 'G' distinguishes from regular P:O which uses 'O')
 Value: [count 2B BE][ref_tag_0 12B][ref_tag_1 12B]...[ref_tag_N 12B][created_at 4B BE]
 ```
 
-Use existing `KeyHeaderS` with category `'G'` and variable tail = `group_ref_tag`. The `group_ref_tag` can be the first entry's ref_tag (arbitrary unique identifier for the group).
+Use `KeyHeaderPOGroup` (11B: `P`, `shard_count`, `shard_id`, `lane`, `ts`, `G`) with variable tail = `ref_tag_0`, the first entry's ref_tag (an arbitrary unique identifier for the group). The key carries no `bucket_id`, because grouped entries may belong to different buckets; each entry's descriptor in the value holds its own `bucket_id`. The value layout above is the original design sketch; see `gc_value.hpp` for the current one.
 
 ### Key helper
 

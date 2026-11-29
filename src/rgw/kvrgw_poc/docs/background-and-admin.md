@@ -22,15 +22,15 @@ All threads share a `std::atomic<bool> stop_flag` — set by SIGINT/SIGTERM for 
 
 **Algorithm:**
 
+`P:` keys are `[P][shard_count 2B][shard_id 2B][lane 1B][ts 4B BE][type 1B]...` (type `O`, `G` or `M`; an 11-byte header, then `[bucket_id 8B][ref_tag 12B]` for `O`/`M` or `[ref_tag_0 12B]` for `G`). The POC always uses `shard_count=1`, `shard_id=0`, so the 5-byte prefix is constant (`50 00 01 00 00`). Each task picks one lane (`next_lane()`, round-robin over `lanes_p()` lanes, i.e. `lane_count` of the FDB config, passed as `KVRGW_LANE_COUNT`; no default); the lanes are pre-split with `scripts/set_p_lanes.sh` so the load spreads over storage servers. `ts` is the creation time, so each lane is ordered by age.
+
 ```
 loop (every interval_sec):
-  range_scan(P: prefix for this shard) → all P:O entries
-  for each P:O entry:
-    parse PoValueHeader → get created_at_unix
-    if (now - created_at_unix < min_age_sec): skip (still in-flight)
-    txn {
-      move_po_to_go(P:O parts, po_value)
-    }
+  cutoff = now - min_age_sec + 1
+  for lane in 0 .. lanes_p()-1:
+    page range_scan([P][sc][sid][lane] .. [P][sc][sid][lane][cutoff])   # only aged rows
+    for each row, dispatch on type byte (offset 10):
+      O → process_po_entry, G → process_group_po_entry, M → process_pm_entry
 ```
 
 **`move_po_to_go`** (in `gc_value.cpp`):
@@ -46,7 +46,7 @@ txn {
 
 **Group P:O handling (batch mode):**
 
-`sweep_once()` detects group P:O entries by checking category `'G'` at key offset 13 (vs `'O'` for regular P:O). For group entries:
+`sweep_once()` detects group P:O entries by the type byte `'G'` at key offset 10 (vs `'O'` for regular P:O). For group entries:
 1. Parse group value (`parse_group_po_value`) to get per-entry ref_tags and sizes
 2. Check age against `min_age_sec`
 3. Create a single group G:O entry (`make_group_go_key` + `make_group_gc_value`) and delete the group P:O in one FDB transaction

@@ -341,7 +341,7 @@ PUT (Tier 3) is a multi-phase operation coordinated through the `P` namespace (s
 **Phase 1 — record intent (single KV write):**
 
 1. Generate a `ref_tag` for the new object instance.
-2. Write a `P:O` coordination entry with the object_name, ref_tag, and estimated size.
+2. Write a `P:O` coordination entry. The key is `[P][shard_count][shard_id][lane][ts]['O'][bucket_id][ref_tag]`; the value holds the object_name, ref_tag, and estimated size. The lane and `ts` are chosen once for this PUT, and the writer keeps the exact key for Phase 3.
    - Single KV write — no transaction, no reads.
    - Uses cached `bucket_id` to construct the key. Tenant, policies, and quotas are soft-checked from cache; hard enforcement happens in Phase 3. See [Bucket-State-Management.md — Caching Strategy](Bucket-State-Management.md#1-bucket-metadata-caching-strategy).
 
@@ -354,7 +354,7 @@ PUT (Tier 3) is a multi-phase operation coordinated through the `P` namespace (s
 Phase 3 reads B fresh and applies the **adapt-or-abort** rule: versioning state changed → adapt; bucket deleted, bucket_id mismatch, policy denied, or quota exceeded → abort and self-clean. See [Bucket-State-Management.md — PUT Phase 3](Bucket-State-Management.md#10-put-3-phase-protocol--full-detail) for the full protocol.
 
 4. In a single transaction:
-   - `get(P:O)` — if null → abort (sweeper or bucket-delete removed it).
+   - `get(P:O)` (the key written in Phase 1) — if null → abort (sweeper or bucket-delete removed it).
    - `get(B)` — fresh bucket metadata (bucket_id, versioning state, quotas, policies).
    - `get(O:)` — read existing entry (may be null for new objects).
    - If B not found → `put(G:S, {ref_tag}); delete(P:O); commit` → return HTTP 404 (NoSuchBucket).
@@ -1374,38 +1374,47 @@ Every operation that writes storage-tier data uses the `P` namespace for crash r
 
 ### P Namespace Key Format
 
-The `P` namespace uses the same 14-byte header as `S`/`B`/`Z`:
+The `P` namespace has an 11-byte header: the `shard_count` and `shard_id` fields of `S`/`B`/`Z`/`G`, followed by a lane, a timestamp and the operation type:
 
 ```
-P <shard_count 2B> <shard_id 2B> <bucket_id 8B> <op_type 1B> <body>
+P <shard_count 2B> <shard_id 2B> <lane 1B> <ts 4B> <op_type 1B> <body>
 ```
 
 | Field | Size | Encoding | Description |
 |---|---|---|---|
 | namespace | 1 B | ASCII `P` | Pending operations namespace |
-| shard_count | 2 B | uint16 BE | Same as the target object's shard_count |
-| shard_id | 2 B | uint16 BE | Same as the target object's shard_id |
-| bucket_id | 8 B | binary | Same as the target object's bucket_id |
-| op_type | 1 B | ASCII | Operation type: `O`, `A`, or `M` |
-| body | variable | — | Op-type-specific fields (see below) |
+| shard_count | 2 B | uint16 BE | Shard count of the shard that owns the entry (the POC runs one shard: 1) |
+| shard_id | 2 B | uint16 BE | Shard that owns the entry (the POC runs one shard: 0) |
+| lane | 1 B | uint8 | `0 .. lane_count-1`. Chosen once per operation task (one batch, one single PUT, one multipart complete or abort); every `P` key of the task uses it. |
+| ts | 4 B | uint32 BE | Creation time in seconds, not reversed: inside a lane, entries sort oldest first |
+| op_type | 1 B | ASCII | Operation type: `O`, `G`, `A`, or `M` |
+| body | fixed | — | Op-type-specific fields (see below) |
 
 **Key bodies by op_type:**
 
 | op_type | Body | Total key size |
 |---|---|---|
-| `O` (PutObject) | `<object_name 1–1024B><ref_tag 12B>` | 27–1049 B |
-| `A` (PutObjectAnnotation) | `<object_name 1–1024B><ref_tag 12B>` | 27–1049 B |
-| `M` (MultipartUpload) | `<object_name 1–1024B><ref_tag 12B>` | 27–1049 B |
+| `O` (PutObject) | `<bucket_id 8B><ref_tag 12B>` | 31 B |
+| `G` (group of PutObjects, one batch) | `<ref_tag_0 12B>` (first entry's ref_tag identifies the group) | 23 B |
+| `A` (PutObjectAnnotation) | `<bucket_id 8B><ref_tag 12B>` | 31 B |
+| `M` (MultipartUpload) | `<bucket_id 8B><ref_tag 12B>` | 31 B |
 
-**Parsing:** For `P:O`, `P:A`, `P:M`: `ref_tag = body[-12:]`, `object_name = body[:-12]`.
+The object name is not part of the key; it is stored in the entry's value (for `P:G`, one descriptor and object name per grouped entry, each with its own `bucket_id`).
 
-The `P` entry inherits `shard_count` and `shard_id` from the target object — both keys hash to the same shard, so writing the `P` entry alongside the Phase 1 mutation is a single-shard transaction. The `shard_count` and `shard_id` fields at the start of the key enable per-shard prefix scans (`RangeScan(P + shard_count + shard_id)`), used by the resharding drain protocol to verify all coordination entries have completed before starting BG migration. See [Listing-During-Online-Migration.md](Listing-During-Online-Migration.md#resharding-impact-on-write-operations).
+**Parsing:** Fixed-length keys. `lane = key[5]`, `ts = key[6:10]`, `op_type = key[10]`. For `P:O`, `P:A`, `P:M`: `bucket_id = key[11:19]`, `ref_tag = key[19:31]`. For `P:G`: `ref_tag_0 = key[11:23]`.
+
+**Lanes.** The entries of a shard are spread over `lane_count` lanes (1–255, one cluster-wide configuration value). `[P][shard_count][shard_id][lane]` is one contiguous key range per lane, and each lane is a separate range pre-split across storage servers, so the pending-entry traffic spreads over the cluster instead of landing in one range. The writer builds the key once, with the lane and timestamp of the task, and keeps it: Phase 3 and any retry delete or read exactly that key; nothing rebuilds it afterwards.
+
+**Shards.** The `P` key keeps the shard fields so the layout is ready for a multi-shard cluster. All lanes of one shard form one contiguous range, so the per-shard prefix scan `RangeScan(P + shard_count + shard_id)` covers every pending entry of that shard; the resharding drain protocol uses it to verify all coordination entries have completed before starting BG migration. See [Listing-During-Online-Migration.md](Listing-During-Online-Migration.md#resharding-impact-on-write-operations).
+
+`bucket_id` in these keys is the bit-reversed form described in [Listing-and-Key-Scheme.md](Listing-and-Key-Scheme.md#canonical-field-names), as are the sequence bits of `ref_tag`.
 
 ### Operation Types
 
 | op_type | Operation | Value payload |
 |---|---|---|
-| `O` | PutObject | Estimated size, content-type hint |
+| `O` | PutObject | Object descriptor (chunk, estimated size, creation time) and the object name |
+| `G` | Batch of PutObjects | One descriptor and object name per grouped entry, plus the group creation time |
 | `A` | PutObjectAnnotation | Parent ref_tag, annotation name |
 | `M` | MultipartUpload | Upload metadata (timestamp, owner, requested attributes); updated with completion state and client's part list during CompleteMultipartUpload Phase 1 |
 
@@ -1416,7 +1425,7 @@ Future multi-phase operations (server-side copy, dedup) will add their own op_ty
 <a id="sweeper-protocol"></a>
 ### Sweeper Protocol
 
-A background sweeper periodically scans the `P` namespace for entries older than a configurable threshold (e.g., 5 minutes):
+A background sweeper periodically scans the `P` namespace for entries older than a configurable threshold (e.g., 5 minutes). Because `ts` follows the lane in the key, each lane is ordered by age: for every lane `0 .. lane_count-1` of the shard, the sweeper reads (paged) only `[P][shard_count][shard_id][lane]` up to `[P][shard_count][shard_id][lane][now − threshold]`. Young entries are never read, and no scan is keyed by bucket, so the cost does not depend on the number of buckets. Each row is dispatched on its `op_type` byte (offset 10), and every handler re-checks the age in the value as a backstop (clock skew between instances).
 
 **For `P:O`, `P:A` entries (cleanup-only):**
 
@@ -1432,6 +1441,8 @@ txn {
 ```
 
 The atomic move ensures PUT Phase 3 will see `P:O` as null and abort — preventing writes of `:O:` pointing to data that will be freed. The GC worker later reads `G:S` entries and frees storage-tier data by ref_tag (idempotent delete). See [Bucket-State-Management.md](Bucket-State-Management.md) for the race-condition analysis between the sweeper and PUT Phase 3.
+
+**For `P:G` entries (batch group):** the sweeper checks, for each grouped entry, whether its PUT committed (the `:O:` entry carries the same `ref_tag`) or the data is shared (an `R:` entry exists). Entries that did not commit are moved to GC — one entry becomes an individual `G:O`, several become one grouped GC entry (`G:G`) — and the `P:G` key is deleted in the same transaction. If nothing needs GC, only the `P:G` key is deleted.
 
 **Storage-tier blob naming and sweeper cleanup.**
 

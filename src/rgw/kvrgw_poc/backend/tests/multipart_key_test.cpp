@@ -816,9 +816,11 @@ void test_pm_key()
   const RefTag ref_tag = make_ref_tag(0x66);
 
   KeyBuf pm_key;
-  make_pm_key(bucket_id, ref_tag.view(), pm_key);
+  make_pm_key(bucket_id, ref_tag.view(), /*lane=*/37, /*ts=*/1700000000, pm_key);
   auto parsed = parse_pm_key(pm_key.view());
   assert(parsed);
+  assert(parsed->lane == 37);
+  assert(parsed->ts == 1700000000);
   assert(parsed->bucket_id == bucket_id);
   assert(parsed->ref_tag == ref_tag);
 

@@ -194,14 +194,13 @@ bool parse_group_gc_value(std::string_view data, GroupGcValue &val)
 
 //--------------------------------------------------------------------------------
 fdb_error_t move_po_to_go(KvTransaction &tr,
+                           std::string_view po_key,
                            const PoKeyParts &parts,
                            const GcDescriptor &gc,
                            std::string_view object_name)
 {
   const auto rt_view = parts.ref_tag.view();
-  KeyBuf po_key;
-  make_po_key(parts.bucket_id, rt_view, po_key);
-  auto po_exists = tr.kv_get(po_key.view());
+  auto po_exists = tr.kv_get(po_key);
   if (!po_exists) {
     return po_exists.error();
   }
@@ -218,7 +217,7 @@ fdb_error_t move_po_to_go(KvTransaction &tr,
   if (*existing) {
     const auto object_value = parse_object_value(**existing);
     if (object_value && object_value->hdr.ref_tag == parts.ref_tag) {
-      tr.kv_del(po_key.view());
+      tr.kv_del(po_key);
       return 0;
     }
   }
@@ -231,7 +230,7 @@ fdb_error_t move_po_to_go(KvTransaction &tr,
   GcValueBuf gc_buf;
   make_gc_value(gc_buf, gc_hdr, gc);
   tr.kv_put(go_key.view(), gc_buf.view());
-  tr.kv_del(po_key.view());
+  tr.kv_del(po_key);
   return 0;
 }
 

@@ -27,6 +27,7 @@
 #                              CopyObject sharing                             (~4 min)
 #   put_condition_test         If-Match / If-None-Match on every storage tier;
 #                              run with KVRGW_BATCH_SIZE=1 and 10
+#   p_lane_test                P: key lanes: batch lane sharing, per-lane sweeper scan
 #   multipart_phase2_test      multipart Phase 2/3 functional test
 #   multipart_gc_test          multipart GC / sweeper integration test
 #   multipart_ref_copy_test    CopyObject of multipart objects, delete order
@@ -77,6 +78,7 @@ ALL_TESTS=(
   o_value_layout_test
   multipart_children_test
   put_condition_test
+  p_lane_test
   multipart_phase2_test
   multipart_gc_test
   multipart_ref_copy_test

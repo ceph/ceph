@@ -294,6 +294,22 @@ std::string AdminServer::handle_line(const std::string &line)
       lat_prev_count_[i] = cnt;
       lat_prev_total_us_[i] = total;
 
+      const int64_t seg_n = s.seg_n.load(std::memory_order_relaxed);
+      const int64_t seg_a = s.seg_a_us.load(std::memory_order_relaxed);
+      const int64_t seg_b = s.seg_b_us.load(std::memory_order_relaxed);
+      const int64_t seg_c = s.seg_c_us.load(std::memory_order_relaxed);
+      const int64_t dseg_n = seg_n - lat_prev_seg_n_[i];
+      const int64_t iseg_a =
+          dseg_n > 0 ? (seg_a - lat_prev_seg_a_us_[i]) / dseg_n : 0;
+      const int64_t iseg_b =
+          dseg_n > 0 ? (seg_b - lat_prev_seg_b_us_[i]) / dseg_n : 0;
+      const int64_t iseg_c =
+          dseg_n > 0 ? (seg_c - lat_prev_seg_c_us_[i]) / dseg_n : 0;
+      lat_prev_seg_n_[i] = seg_n;
+      lat_prev_seg_a_us_[i] = seg_a;
+      lat_prev_seg_b_us_[i] = seg_b;
+      lat_prev_seg_c_us_[i] = seg_c;
+
       out << op_type_name(static_cast<OpType>(i)) << " count=" << cnt
           << " avg_total_us=" << total / cnt
           << " interval_total_us=" << interval_total_us
@@ -305,7 +321,28 @@ std::string AdminServer::handle_line(const std::string &line)
           << s.fdb_commit_us.load(std::memory_order_relaxed) / cnt
           << " avg_scan_us="
           << s.fdb_scan_us.load(std::memory_order_relaxed) / cnt
-          << " avg_disk_us=" << disk / cnt << " disk_pct=" << disk_pct << "\n";
+          << " avg_disk_us=" << disk / cnt << " disk_pct=" << disk_pct;
+      if (seg_n > 0) {
+        // PUT segments (wall/CPU us): A = start..S1, B = S1..S2, C = S2..end
+        out << " seg_n=" << seg_n << " seg_a_us=" << seg_a / seg_n
+            << " seg_b_us=" << seg_b / seg_n << " seg_c_us=" << seg_c / seg_n
+            << " seg_a_cpu_us="
+            << s.seg_a_cpu_us.load(std::memory_order_relaxed) / seg_n
+            << " seg_b_cpu_us="
+            << s.seg_b_cpu_us.load(std::memory_order_relaxed) / seg_n
+            << " seg_c_cpu_us="
+            << s.seg_c_cpu_us.load(std::memory_order_relaxed) / seg_n
+            << " seg_a_max_us="
+            << s.seg_a_max_us.load(std::memory_order_relaxed)
+            << " seg_b_max_us="
+            << s.seg_b_max_us.load(std::memory_order_relaxed)
+            << " seg_c_max_us="
+            << s.seg_c_max_us.load(std::memory_order_relaxed)
+            << " interval_seg_a_us=" << iseg_a
+            << " interval_seg_b_us=" << iseg_b
+            << " interval_seg_c_us=" << iseg_c;
+      }
+      out << "\n";
     }
     return out.str();
   }
@@ -359,6 +396,10 @@ std::string AdminServer::handle_line(const std::string &line)
     for (int i = 0; i < static_cast<int>(OpType::kCount); ++i) {
       lat_prev_count_[i] = 0;
       lat_prev_total_us_[i] = 0;
+      lat_prev_seg_n_[i] = 0;
+      lat_prev_seg_a_us_[i] = 0;
+      lat_prev_seg_b_us_[i] = 0;
+      lat_prev_seg_c_us_[i] = 0;
     }
     lat_last_time_ = {};
     return "OK";

@@ -269,20 +269,56 @@ Snap snapshot(Env &env, const BucketInfo &b, const std::string &key)
   return s;
 }
 
+// Paged scan of the whole P: range (every lane). `fn(key, value)` is called
+// for each row. Returns false on a scan error.
+template <typename Fn>
+bool for_each_p_row(Env &env, Fn &&fn)
+{
+  constexpr uint32_t kPage = 1000;
+  const auto prefix = make_p_prefix();
+  const std::string end = prefix_range_end(prefix.view());
+  std::string pos(prefix.view());
+  for (;;) {
+    auto r = env.store->range_scan(pos, end, kPage);
+    if (!r) {
+      return false;
+    }
+    for (const auto &kvp : *r) {
+      fn(std::string_view(kvp.key), std::string_view(kvp.value));
+    }
+    if (r->size() < kPage) {
+      return true;
+    }
+    pos = r->back().key;
+    pos.push_back('\0');
+  }
+}
+
+// P:O rows of bucket `b` plus P:G rows (a P:G key carries no bucket id, so
+// groups of every bucket are counted). -1 on a scan error.
 int count_po(Env &env, const BucketInfo &b)
 {
-  const auto prefix = make_p_bucket_prefix(b.id);
-  const std::string end = prefix_range_end(prefix.view());
-  auto r = env.store->range_scan(prefix.view(), end, 1000);
-  int count = r ? static_cast<int>(r->size()) : -1;
+  int count = 0;
+  const bool ok = for_each_p_row(env, [&](std::string_view key, std::string_view) {
+    if (const auto po = parse_po_key(key)) {
+      if (po->bucket_id == b.id) ++count;
+    } else if (parse_group_po_key(key)) {
+      ++count;
+    }
+  });
+  return ok ? count : -1;
+}
 
-  const auto g_prefix = make_group_po_bucket_prefix(b.id);
-  const std::string g_end = prefix_range_end(g_prefix.view());
-  auto gr = env.store->range_scan(g_prefix.view(), g_end, 1000);
-  if (gr && count >= 0) {
-    count += static_cast<int>(gr->size());
-  }
-  return count;
+// True if a P:M row for (bucket `b`, ref_tag `raw`) exists in any lane.
+bool pm_present(Env &env, const BucketInfo &b, std::string_view raw)
+{
+  bool found = false;
+  for_each_p_row(env, [&](std::string_view key, std::string_view) {
+    if (const auto pm = parse_pm_key(key)) {
+      if (pm->bucket_id == b.id && pm->ref_tag.view() == raw) found = true;
+    }
+  });
+  return found;
 }
 
 bool kv_present(Env &env, const KeyBuf &k)
@@ -550,10 +586,9 @@ void run_case(Env &env, const BucketInfo &b, Tier new_tier, const ExState &ex,
         }
       }
       if (hex_ok) {
-        KeyBuf pm, gm;
-        make_pm_key(b.id, raw, pm);
+        KeyBuf gm;
         make_gm_key(b.id, raw, gm);
-        if (kv_present(env, pm)) problems.push_back("P:M written by failed complete");
+        if (pm_present(env, b, raw)) problems.push_back("P:M written by failed complete");
         if (kv_present(env, gm)) problems.push_back("G:M written by failed complete");
       }
       if (!std::filesystem::exists(env.data_root / (prep.uid + "-1-0"))) {
@@ -832,6 +867,9 @@ int run(KvRgwRuntime &rt, const std::filesystem::path &data_root,
 
 int main(int argc, char **argv)
 {
+  // The lane count has no default (plans/P_and_G_refactor.md, step 12).
+  setenv("KVRGW_LANE_COUNT", "128", 0);
+
   std::set<kvrgw::Tier> tiers = {kvrgw::Tier::Inline, kvrgw::Tier::ChildD,
                                  kvrgw::Tier::Storage, kvrgw::Tier::Multipart};
   for (int i = 1; i < argc; ++i) {

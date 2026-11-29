@@ -42,6 +42,7 @@ run_session() {
     echo "quit"
   } | FDB_CLUSTER_FILE="${ROOT}/.fdb/fdb.cluster" \
       KVRGW_MAX_INLINE=256 \
+      KVRGW_LANE_COUNT="${KVRGW_LANE_COUNT:?set KVRGW_LANE_COUNT (lane_count of the FDB-Config)}" \
       KVRGW_MAX_KV_STORE=4096 \
       KVRGW_BATCH_SIZE="${batch}" \
       "${BACKEND}" --perf /tmp/kvrgw-perf.sock "${ROOT}/data" 2>&1 | tee "${outfile}"

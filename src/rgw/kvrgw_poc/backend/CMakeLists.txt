@@ -308,6 +308,22 @@ set_target_properties(put_condition_test PROPERTIES
   INSTALL_RPATH "${FDB_LIB_DIR};$ORIGIN"
 )
 
+# P: key lanes: batch lane sharing + per-lane sweeper scan (needs live FDB).
+add_executable(p_lane_test
+  tests/p_lane_test.cpp
+)
+target_include_directories(p_lane_test PRIVATE
+  "${CMAKE_SOURCE_DIR}/src"
+  "${FDB_INCLUDE_DIR}"
+  ${YAML_CPP_INCLUDE_DIRS}
+)
+target_link_directories(p_lane_test PRIVATE "${FDB_LIB_DIR}")
+target_link_libraries(p_lane_test PRIVATE kvrgw)
+set_target_properties(p_lane_test PROPERTIES
+  BUILD_RPATH "${FDB_LIB_DIR};$ORIGIN"
+  INSTALL_RPATH "${FDB_LIB_DIR};$ORIGIN"
+)
+
 # Ad hoc Phase 2/3 (Initiate/UploadPart/List*/Complete/Abort) smoke test
 # against a live FDB cluster -- run manually.
 add_executable(multipart_phase2_test
@@ -458,3 +474,4 @@ add_test(NAME batch_mixed_test COMMAND batch_mixed_test)
 add_test(NAME d_write_test COMMAND d_write_test)
 add_test(NAME put_condition_test COMMAND put_condition_test)
 add_test(NAME create_bucket_test COMMAND create_bucket_test)
+add_test(NAME p_lane_test COMMAND p_lane_test)

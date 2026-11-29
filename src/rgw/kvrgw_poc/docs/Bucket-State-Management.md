@@ -119,9 +119,9 @@ We may trigger an early cache refresh before rejecting a request based on stale 
 
 This creates a crash-safety problem: if RGW writes data to the storage tier and then crashes before writing the `:O:` metadata entry, the storage-tier data is orphaned — no metadata references it, no client can access or delete it, and no background process knows it exists.
 
-The solution is the **`:P:` (pending) namespace** 
+The solution is the **`:P:` (pending) namespace**
 - A coordination entry written to the KV store *before* data is written to the storage tier.
-- The `P:O` entry records the intent to create an object (including its `ref_tag`).
+- The `P:O` entry records the intent to create an object (including its `ref_tag`). Its key is `[P][shard_count][shard_id][lane][ts]['O'][bucket_id][ref_tag]`: the lane spreads the entries over the cluster and `ts` keeps each lane ordered by age (see [Listing-and-Key-Scheme.md](Listing-and-Key-Scheme.md)).
 - If the process crashes after writing data but before committing metadata, the `P:O` entry remains.
 - A background **sweeper** finds stale `P:O` entries, uses the `ref_tag` to locate and free the orphaned storage-tier data, and removes the `P:O` entry.
 
@@ -134,7 +134,7 @@ PUTs use a 3-phase protocol to bridge the two-domain gap safely:
 **Phase 1 — Record intent.** 
 - Write a `P:O` coordination entry to the KV store.
 - Single KV write, no transaction, no reads.
-- Uses cached `bucket_id` to construct the key.
+- Uses cached `bucket_id` to construct the key. The lane and timestamp are chosen once for the PUT; the writer keeps the exact key and Phase 3 deletes that key.
 - This is the crash-recovery anchor — if the process dies after this point, the sweeper can find and clean up any orphaned data.
 
 **Phase 2 — Write data.**
@@ -165,7 +165,7 @@ Full protocol details with versioning branches and abort paths in [Section 10](#
 ## 5. Sweeper
 
 The sweeper is a background process that scans the `:P:` namespace for stale entries — `P:O` entries whose owning RGW process has crashed without completing Phase 3.
-The sweeper scans the entire P: namespace globally — not per-bucket.
+The sweeper scans the P: namespace globally — not per-bucket. Each lane of a shard is ordered by age (the timestamp follows the lane in the key), so for every lane the sweeper reads only the range `[P][shard_count][shard_id][lane]` up to `[P][shard_count][shard_id][lane][now − threshold]`. Young entries are never read.
 
 ### Sweeper action (for stale P:O)
 
@@ -245,18 +245,22 @@ After commit, P: and M: entries self-destruct through existing mechanisms:
 After DeleteBucket commits, an optional cleanup loop speeds up storage-tier reclamation using **RangeScan** and **RangeDelete** instead of processing one KV after another.\
 If the process crashes mid-loop, the sweeper handles remaining entries on its next pass.
 
+The `P:` keys carry no bucket prefix (they are ordered by lane and age), so the `P:` part of the loop scans every lane of the shard and acts only on the rows whose `bucket_id` matches. Its cost depends on the number of pending entries, not on the number of buckets. Skipping it is safe: the periodic sweeper promotes the leftover entries once they are older than the sweeper threshold.
+
 ```
 // Clean P: entries for deleted bucket
-cursor = start of :P:<shard><bucket_id>
-while true:
-  txn {
-    entries = RangeScan from cursor (limit 1000)
-    if empty → break
-    for each entry: put(G:S, {ref_tag, source=BUCKET_DELETE})
-    RangeDelete cursor ... last_key + 1
-    cursor = last_key + 1
-    commit
-  }
+for lane in 0 .. lane_count-1:
+  cursor = [P][shard_count][shard_id][lane]
+  end    = [P][shard_count][shard_id][lane + 1]
+  while cursor < end:
+    txn {
+      entries = RangeScan from cursor to end (limit 1000)
+      if empty → break
+      for each entry whose key bucket_id == deleted bucket_id:
+        put(G:S, {ref_tag, source=BUCKET_DELETE}); delete(entry)
+      cursor = last_key + 1
+      commit
+    }
 
 // Clean M: entries for deleted bucket
 cursor = start of :M:<shard><bucket_id>
@@ -271,7 +275,7 @@ while true:
   }
 ```
 
-Each batch: 1000 entries, ~1.4MB — well within FDB limits. Contiguous range scan + one range delete per batch.
+Each batch: up to 1000 entries, ~1.4MB — well within FDB limits. The `:M:` loop is a contiguous range scan + one range delete per batch; the `P:` loop deletes the matching entries it finds.
 
 ### FDB Safety
 

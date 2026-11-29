@@ -90,6 +90,19 @@ cfg_commit_proxies=$(grep -i '^commit_proxies:' "${CONFIG}" | awk '{print $2}' |
 cfg_grv_proxies=$(grep -i '^grv_proxies:' "${CONFIG}" | awk '{print $2}' || true)
 cfg_resolvers=$(grep -i '^resolvers:' "${CONFIG}" | awk '{print $2}' || true)
 engine=$(grep -i '^engine:' "${CONFIG}" | awk '{print $2}' || true)
+# Optional: pin kv-rgw-backend processes to a fixed core range (enable, default) or let them use any free core (disable)
+backend_pinning=$(grep -i '^backend_pinning:' "${CONFIG}" | awk '{print $2}' || true)
+backend_pinning="${backend_pinning:-enable}"
+if [[ "$backend_pinning" != "enable" && "$backend_pinning" != "disable" ]]; then
+  echo "ERROR: 'backend_pinning' must be 'enable' or 'disable', got '${backend_pinning}'" >&2; exit 1
+fi
+# Number of P: lanes: pre-split into rangeconfig ranges and also the backend's
+# KVRGW_LANE_COUNT. Required, 1..255 (no default).
+lane_count=$(grep -i '^lane_count:' "${CONFIG}" | awk '{print $2}' || true)
+if ! [[ "${lane_count}" =~ ^[0-9]+$ ]] || (( 10#${lane_count} < 1 || 10#${lane_count} > 255 )); then
+  echo "ERROR: lane_count: is required and must be an integer 1..255, got '${lane_count}'" >&2; exit 1
+fi
+lane_count=$(( 10#${lane_count} ))
 if [[ -z "${engine}" ]]; then
   echo "ERROR: engine: is required (ssd2, ssd-redwood-1, or rocksdb)" >&2; exit 1
 fi
@@ -324,12 +337,14 @@ Container mem_limit: SS=${ss_mem_limit} LOG=${log_mem_limit} SL=${sl_mem_limit}
 |---------|-------|
 | throttle | ${throttle} |
 | storage_hard_limit_mb | ${storage_hard_limit_mb} |
+| lane_count | ${lane_count} |
 | engine | ${engine} |
 | fdbcli_engine | ${fdbcli_engine} |
 | logs | ${cfg_logs} |
 | commit_proxies | ${cfg_commit_proxies} |
 | grv_proxies | ${cfg_grv_proxies} |
 | resolvers | ${cfg_resolvers} |
+| backend_pinning | ${backend_pinning} |
 EOF
 } > "${OUTPUT}"
 

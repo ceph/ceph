@@ -151,6 +151,28 @@ kvrgw_verify_count_after_sync() {
 KVRGW_TENANT_NAME="${KVRGW_TENANT_NAME:-kv-poc}"
 S3CMD_CFG="${ROOT}/s3cmd.cfg"
 FDB_CLI="${FDB_ROOT}/usr/bin/fdbcli"
+
+# P: lane count of the running cluster (lane_count of the FDB-Config, written
+# as x-lane-count by gen_docker_compose.sh). No default: prints the value and
+# returns 0, or prints an error and returns 1. Every backend instance must get
+# it as KVRGW_LANE_COUNT (see kvrgw_export_lane_count).
+kvrgw_lane_count() {
+  local compose_file="${ROOT}/fdb-cluster/docker-compose.yml" n
+  n=$(grep -oP '^x-lane-count: \K[0-9]+' "${compose_file}" 2>/dev/null | head -1 || true)
+  if [[ -z "${n}" ]] || (( n < 1 || n > 255 )); then
+    echo "ERROR: x-lane-count missing or not 1..255 in ${compose_file} (run gen_docker_compose.sh from an FDB-Config md with lane_count)" >&2
+    return 1
+  fi
+  echo "${n}"
+}
+
+# Exports KVRGW_LANE_COUNT for the backends started by this shell.
+kvrgw_export_lane_count() {
+  local n
+  n="$(kvrgw_lane_count)" || return 1
+  export KVRGW_LANE_COUNT="${n}"
+}
+
 RUN_DIR="${ROOT}/.run"
 KVRGW_INSTANCES_FILE="${RUN_DIR}/instances"
 NGINX_DIR="${RUN_DIR}/nginx"
@@ -598,7 +620,8 @@ kvrgw_read_rgw_id() {
 }
 
 kvrgw_start_instance() {
-  local i="$1" sock admin http_addr http_host frontend_log frontend_log_from=1
+  local i="$1" sock admin http_addr http_host frontend_log frontend_log_from=1 lane_count
+  lane_count="$(kvrgw_lane_count)" || return 1
   sock="$(kvrgw_instance_socket "${i}")"
   admin="$(kvrgw_instance_admin_socket "${i}")"
   http_addr="$(kvrgw_instance_http_addr "${i}")"
@@ -614,6 +637,7 @@ kvrgw_start_instance() {
     KVRGW_MAX_KV_STORE="${KVRGW_MAX_KV_STORE:-4096}" \
     KVRGW_KV_STORE_COALESCING="${KVRGW_KV_STORE_COALESCING:-0}" \
     KVRGW_ADMIN_SOCKET="${admin}" \
+    KVRGW_LANE_COUNT="${lane_count}" \
     "${ROOT}/build/kv-rgw-frontend" -addr "${http_addr}" >> "${frontend_log}" 2>&1 &
   local frontend_pid=$! ok=0
   for _ in $(seq 1 60); do

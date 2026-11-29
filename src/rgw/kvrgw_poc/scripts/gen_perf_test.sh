@@ -72,6 +72,9 @@ sim_disk_read_us=$(require_int "sim_disk_read_us")
 sample_interval=$(require_int_positive "sample_interval")
 fdb_stats=$(require_field "fdb_stats")
 kvrgw_stats=$(require_field "kvrgw_stats")
+# Optional: placement of the P: lane shards per storage server, full|none.
+lane_stats=$(get_field "lane_stats")
+[[ -n "$lane_stats" ]] || lane_stats=none
 version_state=$(require_field "version_state")
 workload=$(require_field "workload")
 
@@ -240,6 +243,9 @@ fi
 if [[ "$kvrgw_stats" != "full" && "$kvrgw_stats" != "none" ]]; then
   echo "ERROR: 'kvrgw_stats' must be 'full' or 'none', got '${kvrgw_stats}'" >&2; exit 1
 fi
+if [[ "$lane_stats" != "full" && "$lane_stats" != "none" ]]; then
+  echo "ERROR: 'lane_stats' must be 'full' or 'none', got '${lane_stats}'" >&2; exit 1
+fi
 
 {
 cat <<EOF
@@ -342,6 +348,7 @@ cat <<EOF
 | sample_interval | ${sample_interval}s |
 | fdb_stats | ${fdb_stats} |
 | kvrgw_stats | ${kvrgw_stats} |
+| lane_stats | ${lane_stats} |
 EOF
 
 if [[ "$fdb_stats" == "full" ]]; then
@@ -374,6 +381,10 @@ PutBucketPolicy, GetBucketPolicy, DelBucketPolicy, PutBucketVer, GetBucketVer
 Each with: count, avg_total_us, avg_fdb_us, fdb_pct, avg_get_us, avg_put_us,
 avg_del_us, avg_commit_us, avg_scan_us, avg_disk_us
 
+PutObject (storage tier) additionally: seg_n, seg_{a,b,c}_us (wall),
+seg_{a,b,c}_cpu_us (thread CPU), seg_{a,b,c}_max_us, interval_seg_{a,b,c}_us
+(A = start..S1 incl. txn A, B = S1..S2 incl. txn B, C = S2..end)
+
 **Batch stats:**
 batch_commits, entries_batched, conflict_pushbacks,
 avg/min/max batch_size, avg queue_size, avg/min/max wait_us
@@ -386,6 +397,18 @@ Per-error-code counters (all KvrgwErrorCode values, non-zero only)
 
 **Host stats:**
 Per-process CPU/IO (pidstat), disk utilization (iostat), process memory
+EOF
+fi
+
+if [[ "$lane_stats" == "full" ]]; then
+cat <<'EOF'
+
+### Lane Stats (full)
+
+File lanes_<timestamp>.log, one record per sample:
+- Placement of every [P][lane] shard (`getlocation`): the storage servers holding it
+- Lane replicas per storage server (servers holding none show 0)
+- The lane count is lane_count of the FDB config
 EOF
 fi
 

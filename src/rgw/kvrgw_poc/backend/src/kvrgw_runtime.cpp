@@ -17,6 +17,7 @@
 #include "error_codes.hpp"
 #include "fdb.hpp"
 #include "gc_policy.hpp"
+#include "keys.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -125,6 +126,9 @@ bool KvRgwRuntime::start(const KvRgwStartOptions &opts)
   if (const char *env_data = std::getenv("KVRGW_DATA")) {
     data_root = env_data;
   }
+
+  // No default: aborts at startup when KVRGW_LANE_COUNT is unset or invalid.
+  std::cout << "P: lanes = " << lanes_p() << " (KVRGW_LANE_COUNT)" << std::endl;
 
   const int sweeper_interval = env_int("KVRGW_SWEEPER_INTERVAL_SEC", 10);
   const int sweeper_min_age = env_int("KVRGW_SWEEPER_MIN_AGE_SEC", 60);

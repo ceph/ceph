@@ -36,7 +36,6 @@ inline constexpr char kCategoryObject = 'O';
 inline constexpr char kCategoryVersion = 'V';
 inline constexpr char kCategoryMultipart = 'M';      // S: namespace, multipart head row only
 inline constexpr char kCategoryMultipartPart = 'U';  // S: namespace, multipart part rows
-inline constexpr char kCategoryPending = 'P';        // S: namespace, pending object entry
 inline constexpr char kOpTypeObject = 'O';
 inline constexpr char kOpTypeGroup = 'G';
 inline constexpr char kOpTypeMultipart = 'M';    // G: namespace, G:M whole-upload directive
@@ -101,6 +100,12 @@ inline constexpr uint32_t AWS_MaxBuckets = 10000;
 inline constexpr int kListBucketsFdbPage = 1000;
 
 inline constexpr uint32_t kSweeperMaxKeys = 1000;
+// Maximum number of P: lanes ([P][sc][sid][lane] ranges, pre-split with FDB
+// rangeconfig; see scripts/ and plans/P_and_G_refactor.md). The actual count
+// is lanes_p() (keys.hpp), read from KVRGW_LANE_COUNT (1..kMaxLanesP, no
+// default). 255 keeps the last lane at 0xFE, so the end key
+// [P][sc][sid][lane+1] never overflows.
+inline constexpr uint32_t kMaxLanesP = 255;
 inline constexpr uint32_t kGcMaxKeys = 1000;
 inline constexpr uint32_t kFdbMaxKeys = 5000;
 
