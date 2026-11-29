@@ -20,8 +20,8 @@ Prepare sits between orchestrator drain and rollback **start**:
 Shared **scope and constraints** from the umbrella rollback design (abridged):
 
 - **Subvolume rollback** to a named snapshot only (not arbitrary paths without subvolume semantics).
-- **IO blocking:** From successful prepare until start consumes `freeze_epoch`, non-privileged clients must not acquire caps under the subtree. After start, COA rules in the main design govern client visibility until rollback completes.
-- **Atomicity / failover:** Prepare state (`preparing`, `frozen`, epoch, ttl) is journaled on the subvolume root and must survive MDS failover. Partial prepare must not leave a false `frozen`.
+- **IO blocking:** Prepare freezes the subtree before it recalls client state. No new cap and no new lookup into the subtree is allowed while that barrier holds. `ready: true` additionally requires that no session still holds any cap there, PIN included. After start, COA rules in the main design govern client visibility until rollback completes.
+- **Atomicity / failover:** The barrier (`preparing`), the committed freeze (`frozen`, epoch, ttl), and a not-ready result are journaled on the subvolume root and must survive MDS failover. A not-ready result keeps the barrier. It does not publish `freeze_epoch`.
 - **Hardlinks:** Same constraint as the main design—hardlinks only within the subvolume subtree; prepare does not change that model.
 
 ---
@@ -32,15 +32,15 @@ Shared **scope and constraints** from the umbrella rollback design (abridged):
 
 - After external drain (workload scale-down, CSI unpublish/unstage, optional NetworkFence), put **one subvolume** into a state where **rollback may start safely**.
 - Return a **binary** result: ready or not ready; if not ready, explain why (holders, blocking conditions).
-- Work on **multi-rank** clusters using the same cross-rank cap-recall pattern as **subvolume quarantine**.
-- Support **indirect access**: clients mounted at `/` or an ancestor path (mgr/volumes, NFS-Ganesha default `cmount_path`) that hold caps under the subvolume.
-- Use **MDS auth caps** (rollback privilege) so the rollback operator is not evicted or blocklisted during prepare.
+- Work on **multi-rank** clusters: each rank recalls client state for the dirfrags it is auth for.
+- Support **indirect access**: clients mounted at `/` or an ancestor path (mgr/volumes, NFS-Ganesha default `cmount_path`) that still have the subtree in use.
+- Use **MDS auth caps** (rollback privilege) so the rollback operator's session is not evicted. That session still has to hold zero caps, PIN included, before `ready: true`.
 
 ### Non-goals (this document)
 
 - Orchestrator implementation (Rook, ceph-csi, NFS export lifecycle automation).
 - Rollback execution (COA marker, lazy data rollback, start/status/cancel).
-- Replacing long-lived `ceph fs quiesce` sets for this operation.
+- A `ceph fs quiesce` set, or any quiesce operation, as the prepare barrier. Prepare freezes the subvolume root and recalls client state. It does not quiesce the tree.
 
 ### Assumption (outside Ceph)
 
@@ -54,7 +54,7 @@ The operator has already stopped consumers of the subvolume (Kubernetes scale-do
 |------|---------|
 | **Subvolume root** | Directory inode where `ceph.dir.subvolume` is set; mgr path `/volumes/<group>/<name>`. |
 | **Subtree** | All dentries and inodes under the subvolume root. |
-| **Freeze** | Journaled policy on the subvolume root: no new caps and no client data/metadata access under the subtree until released or consumed by start. |
+| **Freeze** | Journaled barrier on the subvolume root, taken at the start of prepare: no new caps and no lookups into the subtree. It stays up while holders remain. `freeze_epoch` is published only once no cap, PIN included, remains. |
 | **`freeze_epoch`** | Per-subvolume monotonic id identifying one freeze generation. Not an OSD or MDS map epoch. |
 | **`ttl`** | Seconds remaining until an **unused** freeze auto-expires (lease before rollback starts). |
 | **Rollback privilege** | MDS auth cap **`b`** (path) or **`B`** (filesystem-wide), modeled on quarantine **`q`** / **`Q`**. |
@@ -68,15 +68,26 @@ The operator has already stopped consumers of the subvolume (Kubernetes scale-do
 
 | ID | Condition |
 |----|-----------|
-| R1 | No **non-privileged** session has **non-PIN caps** on any inode in the subtree. |
-| R2 | No **non-privileged** in-flight client request targets a path under the subvolume root. |
-| R3 | **Freeze** is active on the subvolume root: journaled `freeze_epoch`, `frozen_at`, lease not expired. |
-| R4 | **All MDS ranks** that hold authoritative dirfrags in the subtree have completed the cap-recall walk for this prepare operation. |
+| R1 | No session has **any cap, PIN included**, on an inode in the subtree. |
+| R2 | No in-flight client request targets a path under the subvolume root. |
+| R3 | The freeze barrier is active, and `freeze_epoch` plus `ttl` are journaled because R1 and R2 already hold. |
+| R4 | Every MDS rank that is auth for a dirfrag in the subtree has finished recalling client state for this prepare. |
 | R5 | No **blocking** subvolume state (e.g. active quarantine without a defined ordering, incompatible async clone); see §10. |
 
-**Privileged session:** Cephx identity whose MDS auth caps include **`b`** or **`B`** covering this subvolume path (§6). Such sessions are **not** blocklisted and **not** evicted as a session; their **ordinary** caps under the subtree are still revoked during prepare. Privilege means the session may remain connected and may invoke rollback admin operations—not continued read/write IO to user data.
+Leaving a PIN cap is not a successful prepare. PIN is how a client remembers an open file, a working directory, or a mapping. After start, that client is issued caps again on an inode rollback may have mutated, replaced, or removed. POSIX does not define what the application then sees. The MDS cannot close the application's file. [#82124](https://tracker.ceph.com/issues/82124) states the same precondition: no client has the subvolume mounted or any part of it open.
 
-**Indirect access:** `client_metadata["root"]` may be `/` or `/volumes` while caps exist under `/volumes/.../subvol`. Readiness is **cap-based**, not “mount root under subvolume”.
+**What a recall drops, and what it cannot.** Recall asks clients to drop cached state under the subtree. A client drops caps it only had cached. A cap it still holds after the recall is in use: an open file, a working directory, or a mapping. That session is a **holder**.
+
+A holder goes away in one of two ways:
+
+- It closes and unmounts. That is the orchestrator's job (scale-down, `NodeUnpublishVolume` / `NodeUnstageVolume`, or removing an NFS export).
+- Its session is evicted (`--force`, or NetworkFence for a stuck node).
+
+`holders` is also how ceph-csi learns that a node has not finished `NodeUnstage`.
+
+**Privileged session:** A Cephx identity whose MDS auth caps include **`b`** or **`B`** for this subvolume (§5) is not blocklisted and is not evicted. It is not exempt from R1. If it still holds any cap under the subtree, including PIN, prepare returns `ready: false` and lists it. Privilege only means the session may stay connected and may run the rollback admin command.
+
+**Indirect access:** `client_metadata["root"]` may be `/` or `/volumes` while a cap still exists under `/volumes/.../subvol`. Readiness follows caps in the subtree, including PIN, not the mount root.
 
 ---
 
@@ -97,9 +108,9 @@ Default Ganesha config (`cmount_path = "/"`, export `path` = subvolume path) is 
 
 | Type | Detection | Prepare action |
 |------|-----------|----------------|
-| **Workload** | Mount root at subvolume or below; no `b`/`B` | Revoke caps; wait; blocklist on `--force` if caps persist |
-| **Ancestor, no privilege** | `root` above subvolume; no `b`/`B` (typical `nfs.*`, `client.admin` without `b`) | Revoke all caps under subtree; no blocklist unless narrow dedicated mount (see §4.3) |
-| **Rollback driver** | `b`/`B` on subvolume path | Do **not** blocklist or evict session; revoke normal caps under subtree; allow rollback admin path |
+| **Workload** | Mount root at subvolume or below; no `b`/`B` | Recall every cap, PIN included. A cap that remains is a holder (open file, cwd, or mapping). Evict on `--force`. |
+| **Ancestor, no privilege** | `root` above subvolume; no `b`/`B` (typical `nfs.*`, `client.admin` without `b`) | Same recall under the subtree. A remaining cap is a holder. Do not blocklist a shared root client (see §4.3); the orchestrator closes or unmounts it. |
+| **Rollback driver** | `b`/`B` on subvolume path | Do **not** evict the session. Recall still includes PIN. Any remaining cap makes it a holder. The admin path does not require a cap on user inodes. |
 | **Privileged but wrong path** | `B` or `b` on other path only | Treated as non-privileged for this subvolume |
 
 ### 4.3 Blocklist policy
@@ -159,29 +170,19 @@ Quarantine uses `CEPHFS_FEATURE_QUARANTINE` for client-aware behavior. Rollback 
 
 ## 6. MDS implementation
 
-### 6.1 Pattern: quarantine + internal `quiesce_path`
+### 6.1 Freeze first, then recall
 
-Prepare does **not** call `ceph fs quiesce` or create a QuiesceDb set. It uses the same **internal** entry point as subvolume quarantine: `MDCache::quiesce_path()` with a rollback-specific finisher flag (parallel to `quarantine=true` on `C_MDS_QuiescePath`).
+Prepare does **not** call `ceph fs quiesce`, create a QuiesceDb set, or hold `quiescelock` on the subtree. The barrier is the journaled freeze on the subvolume root. Recall is a separate step that asks clients to drop cached state, including PIN, for inodes under that root.
 
-Reference flow today (`start_quarantine_cap_revocation` → `quiesce_path`):
+Order:
 
-1. Set operational state on the subvolume root (quarantine journals its flag first; see phase order below for rollback).
-2. `MDCache::quiesce_path(filepath(subvolume_root), finisher)`.
-3. Auth rank starts `CEPH_MDS_OP_QUIESCE_PATH` → per-inode `CEPH_MDS_OP_QUIESCE_INODE` via `dispatch_quiesce_path` / `dispatch_quiesce_inode` on each rank (`MDCache.cc`).
-4. In rollback mode, quarantine branch of `dispatch_quiesce_inode` is reused or mirrored: `eval` / `issue_caps` with **rollback-freeze** mask, subtree walk for dentries, `QuarantineTracker`-style completion.
+1. **Freeze.** Auth rank journals `rollback_freeze_state = preparing` on the subvolume root and enables the rollback-freeze cap mask. From this moment the MDS issues no new caps under the subtree and rejects lookups into it. Nothing new can be opened while prepare is in progress. No `freeze_epoch` yet.
+2. **Recall.** Each rank that is auth for a dirfrag in the subtree recalls client state on the inodes it has cached. Caps that were only cached, including PIN, are dropped. Caps the client still needs — an open file, a working directory, or a mapping — stay, and that session is recorded as a holder. The walk follows auth dirfrags the way quarantine's cap revocation does, and it ends when the recall finishes. It does not leave a quiesce in place.
+3. **Decide.** If any cap remains, including PIN, return `ready: false` with `holders` and **leave the barrier up**. If none remain, journal `rollback_freeze_epoch`, `frozen_at`, `ttl`, and `state = frozen`, and return `ready: true`.
 
-After the walk succeeds, **release** the short-lived quiesce ops (same as quarantine: the walk ends; locks are not held for the whole `ttl`). Long-lived exclusion is **only** the journaled rollback-freeze on the subvolume root (§6.2).
+A later `prepare` while the barrier is still up and holders remain refreshes the barrier lease and recalls again. It does not open a window in which a new client can look up into the subtree.
 
-#### 6.1.1 Prepare: two explicit phases
-
-| Phase | What runs | Durable state after phase |
-|-------|-----------|---------------------------|
-| **1 — Cap recall** | `ROLLBACK_PREPARE_AUTH` on auth rank calls internal **`quiesce_path`** (rollback flag); all ranks run the quiesce subtree walk; optional blocklist for stubborn workload sessions (`--force`). | `rollback_freeze_state = preparing` may be journaled when prepare starts (so failover can resume or abort). **No `freeze_epoch` exposed yet.** |
-| **2 — Freeze commit** | Only if phase 1 meets R1–R4 (§3): auth rank **journals** `rollback_freeze_epoch++`, `frozen_at`, `ttl`, `state = frozen`, enables rollback-freeze cap mask on root. | `ready: true`, `freeze_epoch`, `ttl` returned to mgr. |
-
-**Ordering rule:** Phase 2 runs **only after** phase 1 completes successfully on all ranks. If the walk fails or caps remain, return `ready: false` and **do not** advance epoch or set `frozen` (or revert a tentative `preparing` journal).
-
-**Why not QuiesceDb for phase 1?** A single-root internal `quiesce_path` already coordinates multi-rank cap recall (same as quarantine). QuiesceDb adds leader routing, set IDs, and holding `QUIESCED`—none of which are needed for a one-shot recall before a journaled freeze.
+**Why the freeze comes first.** Recalling first and freezing only after the walk succeeds lets a new open arrive between the two steps. The freeze closes that window before the recall starts.
 
 ### 6.2 New rollback-freeze metadata (subvolume root)
 
@@ -201,10 +202,10 @@ Replay after MDS failover restores state; expired lease cleared before serving s
 | Op | Rank | Role |
 |----|------|------|
 | `ROLLBACK_PREPARE_AUTH` | Auth of subvolume root | Journal state, orchestrate walk, aggregate acks, reply |
-| `ROLLBACK_PREPARE_WORK` / quiesce variant | Each rank | Cap recall under subtree, apply rollback-freeze cap mask |
+| `ROLLBACK_PREPARE_WORK` | Each rank | Recall client state, including PIN, on auth inodes under the subtree |
 | `ROLLBACK_PREPARE_RELEASE` | Auth | Clear freeze if unused |
 
-**Rollback-freeze cap mask:** Like quarantine mask on `CInode::get_caps_*`—deny issue of read/write/file caps under frozen root; privileged sessions may still be authorized for admin rollback operations on path.
+**Rollback-freeze cap mask:** On `CInode::get_caps_*`, issue no caps, PIN included, under a frozen root. A `b`/`B` session may still run the rollback admin command. That command does not need a cap on a user inode in the subtree.
 
 ### 6.4 Multi-rank completion
 
@@ -324,7 +325,7 @@ Ganesha FSAL (out-of-tree): `ceph_daemon=nfs-ganesha` when upstream accepts a pa
       "mount_root": "/volumes/csi/pvc-4f2a",
       "privileged": false,
       "blocklist_eligible": true,
-      "reason": "caps not released"
+      "reason": "open file"
     }
   ],
   "blocking": []
@@ -333,7 +334,7 @@ Ganesha FSAL (out-of-tree): `ceph_daemon=nfs-ganesha` when upstream accepts a pa
 
 `blocking` examples: `quarantine`, `clone_in_progress`, `rank_unavailable`, `nfs_export_active` (if overlap hint supplied).
 
-No `freeze_epoch` or `ttl` on failure—the subvolume is not left frozen.
+No `freeze_epoch` or `ttl` on failure. The barrier stays up, so nothing new can be opened while the orchestrator clears holders and calls `prepare` again. `reason` is what the client still has in use: `open file`, `working directory`, or `mapping`.
 
 ### 8.3 Idempotency
 
@@ -350,9 +351,15 @@ No `freeze_epoch` or `ttl` on failure—the subvolume is not left frozen.
 
 ```text
 UNFROZEN
-  │ prepare (success)
+  │ prepare
   ▼
-FROZEN (ttl running)
+PREPARING (barrier up, no freeze_epoch)
+  │ caps remain, including PIN  ──► ready: false, holders; barrier stays
+  │ prepare again                ──► recall again, refresh barrier lease
+  │ --release or barrier lease expires ──► UNFROZEN
+  │ no caps remain
+  ▼
+FROZEN (freeze_epoch, ttl)
   │ ttl expires          ──► UNFROZEN
   │ --release            ──► UNFROZEN
   │ start(freeze_epoch)  ──► ROLLBACK_RUNNING (ttl pinned / ignored)
@@ -384,7 +391,7 @@ ROLLBACK_RUNNING
 1. Scale down workload using the volume.
 2. Wait for `NodeUnpublishVolume` and `NodeUnstageVolume` (and disable NFS exports overlapping the subvolume).
 3. Loop: `ceph fs subvolume snapshot rollback prepare …` until `ready: true`.
-4. On `holders`, fence stuck nodes (NetworkFence) or fix manual mounts; retry prepare—not start.
+4. On `holders`, the listed host has not finished unmount (`NodeUnstage` for ceph-csi, or an open file, working directory, or mapping). Fence a stuck node (NetworkFence) or close that use, then call `prepare` again. Do not call start.
 5. Call **start** with `freeze_epoch` before `ttl` expires.
 
 Bare metal: same prepare; use `--force` instead of NetworkFence when appropriate.
@@ -396,8 +403,8 @@ Bare metal: same prepare; use `--force` instead of NetworkFence when appropriate
 Prepare guarantees:
 
 - Subtree frozen at `freeze_epoch`.
-- No non-privileged caps under subtree.
-- Privileged rollback driver may still run tell/start.
+- No session holds any cap under the subtree, PIN included.
+- The rollback driver's session was not evicted, and it holds no cap under the subtree either.
 
 **Start** ([`cephfs_snapshot_rollback_design.md`](cephfs_snapshot_rollback_design.md) §3.2) must:
 
@@ -405,7 +412,7 @@ Prepare guarantees:
 - Apply COA marker and rollback machinery in one atomic step with freeze pin.
 - Not depend on orchestrator drain alone—prepare already enforced at cap level.
 
-After start, user-facing IO may resume under COA; cap recall during prepare is not the same as holding the tree fully quiesced for the entire rollback duration.
+After start, user-facing IO follows the COA rules in the main design. Prepare does not leave a quiesce in place for the duration of the rollback.
 
 ---
 
@@ -413,10 +420,11 @@ After start, user-facing IO may resume under COA; cap recall during prepare is n
 
 | Case | Expectation |
 |------|-------------|
-| Kernel fuse on subvolume path | `ready: false` until umount; optional `--force` blocklist |
-| mgr tell prepare without opening subvolume | Success |
-| libcephfs on `/` with caps under subvolume, no `b` | Caps revoked; `ready: true` when clear |
-| Session with `b` on path | Not blocklisted; caps under subtree still cleared |
+| Client with an open file under the subvolume, caps recalled to PIN | `ready: false`; holder reason `open file`; barrier stays |
+| Kernel fuse on subvolume path | `ready: false` until umount drops PIN; optional `--force` evicts the session |
+| mgr tell prepare without opening subvolume | Success when the mgr session holds no cap under the subtree |
+| libcephfs on `/` with only cached caps under the subvolume | Recall drops them, including PIN; `ready: true` |
+| Session with `b` that still has an open file in the subtree | Not evicted; `ready: false` until that cap is gone |
 | Multi-rank subvolume | All ranks ack before `ready: true` |
 | `ttl` expiry | Unfrozen; stale start rejected |
 | MDS failover during `preparing` | Resume or fail safe per journaled state |
@@ -432,7 +440,7 @@ After start, user-facing IO may resume under COA; cap recall during prepare is n
 - [ ] `MDSAuthCaps`: parse and check `b`/`B`
 - [ ] Subvolume root journal: freeze epoch and state
 - [ ] Rollback-freeze cap mask on inodes
-- [ ] Prepare auth/work ops: internal `MDCache::quiesce_path()` (extend quarantine / `C_MDS_QuiescePath` rollback flag)
+- [ ] Prepare: journal the barrier first, then recall client state including PIN on each auth rank; no quiesce set
 - [ ] Multi-rank ack + tracker
 - [ ] `rollback prepare` / `release` tell handlers
 - [ ] Optional `CEPHFS_FEATURE_ROLLBACK`
@@ -463,7 +471,6 @@ After start, user-facing IO may resume under COA; cap recall during prepare is n
 - [Tasks #82124](https://tracker.ceph.com/issues/82124) — orchestrator co-design
 - [Tasks #77216](https://tracker.ceph.com/issues/77216) / [PR #69327](https://github.com/ceph/ceph/pull/69327) — umbrella rollback design
 - [`cephfs_snapshot_rollback_design.md`](cephfs_snapshot_rollback_design.md) — COA, dentry cases, readdir options
-- `doc/dev/mds_internals/quiesce.rst` — quiesce mechanism
 - `doc/cephfs/fs-volumes.rst` — subvolume quarantine and `rwq` caps
 - `src/pybind/mgr/nfs/ganesha_conf.py` — default `cmount_path=/`
 - `src/mds/MDSRankQuarantine.cc`, `src/mds/QuarantineManager.h` — quarantine tell + tracker pattern

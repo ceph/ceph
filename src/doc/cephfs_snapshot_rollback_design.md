@@ -20,7 +20,7 @@ Rollback is an operator-driven operation. During rollback, all client IO is susp
 * **Concurrent rollback execution** across multiple independent CephFS subvolumes.
 
 ### Constraints
-* **IO Blocking:** Before rollback **start**, prepare revokes non-privileged caps and journals a subtree **freeze** (see prepare phase design). After start (COA marker), client IO rules follow COA semantics in §3.2 and §8; file caps may be withheld until per-inode data rollback completes.
+* **IO Blocking:** Before rollback **start**, prepare freezes the subtree and requires that no client still holds any cap there, PIN included (see prepare phase design). After start (COA marker), client IO rules follow COA semantics in §3.2 and §8; file caps may be withheld until per-inode data rollback completes.
 * **Atomicity:** The rollback must leave the filesystem in either the fully rolled-back state or a clean, recoverable intermediate state. Partial states must be systematically detectable and resumable following an MDS failover.
 * **Hardlinks:** The MDS enforces that hardlinks may only exist within the same directory subtree (under a subvolumes).
 
@@ -36,7 +36,9 @@ The rollback lifecycle is operator-driven: an external **drain** (workload, NFS 
                           v
           [ ceph fs subvolume snapshot rollback prepare ]
                           |
-            internal quiesce_path cap recall + journal freeze
+                 freeze subtree, then recall client state
+                          |
+            any cap left, PIN included?  holders, barrier stays
                           |
                     ready == true ?  (freeze_epoch, ttl)
                           |
@@ -49,11 +51,9 @@ The rollback lifecycle is operator-driven: an external **drain** (workload, NFS 
 
 ### Step 1: Prepare (separate design)
 
-Guarantee that no non-privileged client holds caps under the subvolume and that a **rollback freeze** is journaled on the subvolume root (`freeze_epoch`, `ttl`). Implementation uses internal `MDCache::quiesce_path()` (same family as subvolume quarantine), not `ceph fs quiesce` sets.
+Freeze the subvolume first, so nothing new can be opened, then recall client state under it. `ready: true` requires that no session still holds any cap in the subtree, PIN included. A cap that survives the recall is an open file, a working directory, or a mapping; that session is a holder until it unmounts or is evicted. There is no quiesce step. The `freeze_epoch` and `ttl` are published only when the subtree is clear. See [`cephfs_snapshot_rollback_prepare_phase_design.md`](cephfs_snapshot_rollback_prepare_phase_design.md).
 
-Sessions with indirect access (mount at `/`, including mgr/volumes and default NFS-Ganesha `cmount_path`) are handled by **cap recall under the subtree**, not by assuming mount root. Blocklist is a last resort for stubborn workload mounts (`--force`); rollback operator identities use MDS auth cap **`b`** / **`B`** (see prepare phase doc).
-
-Do not treat prepare as complete until `ready: true`. **Start** must verify `freeze_epoch`.
+**Start** must verify `freeze_epoch`.
 
 ### Step 2: Applying Copy-on-Access (COA) Semantics
 The MDS marks the root inode of the target subvolume with an internal operational marker. This marker indicates that the subtree has transitioned to **Copy-on-Access (COA)** semantics relative to the designated target `snap-id`.
