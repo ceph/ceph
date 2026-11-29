@@ -285,9 +285,6 @@ struct scrub_chunk_t {
 
   digests_fixes_t missing_digest;
 
-  /// Map from object with errors to good peers
-  std::map<hobject_t, std::list<pg_shard_t>> authoritative;
-
   inconsistent_objs_t m_inconsistent_objs;
 
   /// shallow/deep error counters
@@ -431,8 +428,6 @@ class ScrubBackend {
   // note: used by both Primary & replicas
   static ScrubMap clean_meta_map(ScrubMap& cleaned, bool max_reached);
 
-  void compare_smaps();
-
   /// might return error messages to be cluster-logged
   std::optional<std::string> compare_obj_in_maps(const hobject_t& ho);
 
@@ -551,13 +546,19 @@ class ScrubBackend {
   void scrub_snapshot_metadata(ScrubMap& map, const pg_shard_t &srd);
 
   /**
-   *  Updates the "global" (i.e. - not 'per-chunk') databases:
-   *   - in m_authoritative: a list of good peers for each "problem" object in
-   *     the current chunk;
-   *   - in m_cleaned_meta_map: a "cleaned" version of the object (the one from
-   *     the selected shard).
+   * handle one object of the chunk: compare its versions in the scrub
+   * maps collected from the acting set. Errors are cluster-logged.
    */
-  void update_authoritative();
+  void scrub_object(const hobject_t& ho);
+
+  /**
+   * called for a damaged object: note the peer selected as the
+   * authoritative source for that object. Updates:
+   *   - m_auth_peer;
+   *   - m_cleaned_meta_map: now holding the object's version from
+   *     the selected shard.
+   */
+  void note_auth_peer(const hobject_t& ho, pg_shard_t auth_peer);
 
   void log_missing(int missing,
                    const std::optional<hobject_t>& head,

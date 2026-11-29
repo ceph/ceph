@@ -262,7 +262,17 @@ objs_fix_list_t ScrubBackend::scrub_compare_maps(
   m_cleaned_meta_map.insert(my_map());
   merge_to_authoritative_set();
 
-  update_authoritative();
+  dout(10) << fmt::format(
+                  "{}: objects in chunk: {}", __func__,
+                  this_chunk->all_chunk_objects.size())
+           << dendl;
+
+  // handle the chunk's objects, one by one.
+  // Note: might cluster-log errors
+  for (const auto& ho : this_chunk->all_chunk_objects) {
+    scrub_object(ho);
+  }
+
   auto for_meta_scrub = clean_meta_map(m_cleaned_meta_map, max_reached);
 
   // ok, do the pg-type specific scrubbing
@@ -300,48 +310,47 @@ void ScrubBackend::collect_omap_stats(
 
 
 /*
- * update_authoritative() updates:
+ * Handling one object of the chunk.
  *
- *  - m_auth_peers: adds the selected authoritative version for each damaged
- *    object.
- *
- *  - m_cleaned_meta_map: replaces [obj] entry with:
- *     the relevant object in the scrub-map of that selected peer
+ * If the object is found to be damaged, note_auth_peer() is called
+ * (via compare_obj_in_maps()) to record the selected authoritative peer.
  */
-void ScrubBackend::update_authoritative()
+void ScrubBackend::scrub_object(const hobject_t& ho)
 {
-  dout(10) << __func__ << dendl;
-
   if (m_acting_but_me.empty()) {
-    // nothing to fix. Just count OMAP stats
-    // (temporary code - to be removed once scrub_compare_maps()
-    //  is modified to process object-by-object)
-    for (const auto& ho : this_chunk->all_chunk_objects) {
-      const auto it = my_map().objects.find(ho);
-      // all objects in the authoritative set should be there, in the
-      // map of the sole OSD
-      ceph_assert(it != my_map().objects.end());
-      collect_omap_stats(ho, it->second);
-    }
+    // a sole OSD: nothing to compare, nothing to fix. Just count OMAP stats.
+    const auto it = my_map().objects.find(ho);
+    // all the chunk's objects should be there, in the map of the sole OSD
+    ceph_assert(it != my_map().objects.end());
+    collect_omap_stats(ho, it->second);
     return;
   }
 
-  compare_smaps();  // note: might cluster-log errors
-
-  // for each object in this chunk's authoritative map:
-  // update the session-wide m_auth_peers with the selected auth peer
-  for (const auto& [obj, peers] : this_chunk->authoritative) {
-    m_auth_peer.emplace(
-	obj, std::make_pair(
-		 this_chunk->received_maps[peers.back()].objects.at(obj),
-		 peers.back()));
-
-    m_cleaned_meta_map.objects.erase(obj);
-    m_cleaned_meta_map.objects.insert(
-	*(this_chunk->received_maps[peers.back()].objects.find(obj)));
+  if (auto maybe_clust_err = compare_obj_in_maps(ho); maybe_clust_err) {
+    clog.error() << *maybe_clust_err;
   }
 }
 
+/*
+ * note_auth_peer() updates:
+ *
+ *  - m_auth_peer: adds the selected authoritative version of this damaged
+ *    object.
+ *
+ *  - m_cleaned_meta_map: replaces the [ho] entry with the relevant object
+ *    in the scrub-map of that selected peer
+ */
+void ScrubBackend::note_auth_peer(const hobject_t& ho, pg_shard_t auth_peer)
+{
+  const auto& auth_smap = this_chunk->received_maps.at(auth_peer);
+  const auto obj_in_auth = auth_smap.objects.find(ho);
+  ceph_assert(obj_in_auth != auth_smap.objects.end());
+
+  m_auth_peer.emplace(ho, std::make_pair(obj_in_auth->second, auth_peer));
+
+  m_cleaned_meta_map.objects.erase(ho);
+  m_cleaned_meta_map.objects.insert(*obj_in_auth);
+}
 
 int ScrubBackend::scrub_process_inconsistent()
 {
@@ -792,23 +801,6 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
                          m_pg.get_is_nonprimary_shard(j_shard)};
 }
 
-// re-implementation of PGBackend::be_compare_scrubmaps()
-void ScrubBackend::compare_smaps()
-{
-  dout(10) << __func__
-           << ": authoritative-set #: " << this_chunk->all_chunk_objects.size()
-           << dendl;
-
-  std::for_each(this_chunk->all_chunk_objects.begin(),
-                this_chunk->all_chunk_objects.end(),
-                [this](const auto& ho) {
-                  if (auto maybe_clust_err = compare_obj_in_maps(ho);
-                      maybe_clust_err) {
-                    clog.error() << *maybe_clust_err;
-                  }
-                });
-}
-
 std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   const hobject_t& ho)
 {
@@ -976,7 +968,10 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
 
   if (!m_current_obj.cur_inconsistent.empty() ||
       !m_current_obj.cur_missing.empty()) {
-    this_chunk->authoritative[ho] = std::move(auth_n_errs.auth_list);
+    // the object is damaged. Note the peer selected as the authoritative
+    // source (the auth list is never empty here - see for_empty_auth_list())
+    ceph_assert(!auth_n_errs.auth_list.empty());
+    note_auth_peer(ho, auth_n_errs.auth_list.back());
 
   } else if (!m_current_obj.fix_digest && m_is_replicated) {
 
