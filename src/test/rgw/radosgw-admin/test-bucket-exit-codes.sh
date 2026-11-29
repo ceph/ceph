@@ -1507,15 +1507,15 @@ echo "=== flags that eat command words, stray tokens ==="
 # words that remain.
 
 # --access-key: value consumed, command runs, user init fails on the key
-check_cluster "list: --access-key consumed" 22 -- bucket --access-key foo list
-check_cluster "list: --access-key twice" 22 -- bucket --access-key foo list --access-key foo2
+check_cluster "list: --access-key consumed" 2 -- bucket --access-key foo list
+check_cluster "list: --access-key twice" 2 -- bucket --access-key foo list --access-key foo2
 check "list: unknown flag after --access-key" 22 bucket --access-key foo --backet name list
-check_cluster "list: --access-key with misplaced --bucket" 22 -- bucket --access-key foo --bucket name list
+check_cluster "list: --access-key with misplaced --bucket" 2 -- bucket --access-key foo --bucket name list
 
 # eaten command word: whatever survives is parsed as the command
-check_cluster "stats: eaten 'list', sibling command survives" 22 -- bucket --access-key list stats
-check_cluster "stats: eaten 'list', underscore spelling" 22 -- bucket --access_key list stats
-check_cluster "list: eaten 'list', duplicate survives" 22 -- bucket --access-key list list
+check_cluster "stats: eaten 'list', sibling command survives" 2 -- bucket --access-key list stats
+check_cluster "stats: eaten 'list', underscore spelling" 2 -- bucket --access_key list stats
+check_cluster "list: eaten 'list', duplicate survives" 2 -- bucket --access-key list list
 check "bucket: eaten 'list', stray word survives" 1 bucket --access-key list banana
 # --format takes the next word as its value, so no command word is left
 check "bucket: --format eats the command word" 1 bucket --format list
@@ -1633,14 +1633,14 @@ check_cluster "list: --categories after the command" 0 -- bucket list --categori
 check "bucket: --categories takes the command word" 1 bucket --categories list
 check_cluster "stats: --categories takes 'list', 'stats' survives" 0 -- bucket --categories list stats
 
-# a flag the bucket commands do not use still takes the next token as its
-# value, even when that token is flag-shaped. --access-key is checked and
-# fails; nothing checks --secret-key, so the same line runs to completion.
-check_cluster "list: --access-key takes a bare word as its value" 22 -- bucket list --access-key banana
+# a value-taking flag consumes the next token, even when it is flag-shaped.
+# --access-key is checked and fails; nothing checks --secret-key, so the
+# same line runs to completion.
+check_cluster "list: --access-key takes a bare word as its value" 2 -- bucket list --access-key banana
 check_cluster "list: --secret-key takes a bare word as its value" 0 -- bucket list --secret-key banana
-check_cluster "list: --access-key takes --bucket as its value" 22 -- bucket list --access-key --bucket
+check_cluster "list: --access-key takes --bucket as its value" 2 -- bucket list --access-key --bucket
 check_cluster "list: --secret-key takes --bucket as its value" 0 -- bucket list --secret-key --bucket
-check_cluster "stats: --access-key takes --bucket as its value" 22 -- bucket stats --access-key --bucket
+check_cluster "stats: --access-key takes --bucket as its value" 2 -- bucket stats --access-key --bucket
 check_cluster "stats: --secret-key takes --bucket as its value" 0 -- bucket stats --secret-key --bucket
 check "list: --access-key takes --bucket, 'demo' is left as a command word" 1 bucket list --access-key --bucket demo
 check "list: --secret-key takes --bucket, 'demo' is left as a command word" 1 bucket list --secret-key --bucket demo
@@ -1702,8 +1702,8 @@ check_cluster "metadata list bucket.instance" 0 -- metadata list bucket.instance
 check_cluster "metadata list user" 0 -- metadata list user
 
 # 'bucket' as a flag's value, on commands outside the bucket family
-check_cluster "user info: --access-key bucket" 22 -- user info --access-key bucket
-check_cluster "user info: --access-key banana" 22 -- user info --access-key banana
+check_cluster "user info: --access-key bucket" 2 -- user info --access-key bucket
+check_cluster "user info: --access-key banana" 2 -- user info --access-key banana
 check_cluster "period get: --period bucket" 2 -- period get --period bucket
 check_cluster "period get: --period banana" 2 -- period get --period banana
 check_cluster "user create: --display-name bucket" 22 -- user create --display-name bucket
@@ -1715,10 +1715,10 @@ check_cluster "gc list: --period banana" 0 -- gc list --period banana
 
 # 'bucket' as a flag's value on the bucket commands themselves, before and
 # after the command words
-check_cluster "list: --access-key bucket" 22 -- bucket list --access-key bucket
-check_cluster "stats: --access-key bucket" 22 -- bucket stats --access-key bucket
-check_cluster "list: --access-key bucket before the command words" 22 -- --access-key bucket bucket list
-check_cluster "list: --access-key script before the command words" 22 -- --access-key script bucket list
+check_cluster "list: --access-key bucket" 2 -- bucket list --access-key bucket
+check_cluster "stats: --access-key bucket" 2 -- bucket stats --access-key bucket
+check_cluster "list: --access-key bucket before the command words" 2 -- --access-key bucket bucket list
+check_cluster "list: --access-key script before the command words" 2 -- --access-key script bucket list
 check "bucket: --access-key bucket, no subcommand" 1 bucket --access-key bucket
 
 # a flag the command does use takes the word as its value first
