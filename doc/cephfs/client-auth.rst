@@ -251,6 +251,11 @@ system. There is no ``fsname=*``: ``fsname`` takes the name of one file
 system, and ``ceph auth`` rejects a capability that contains ``fsname=*``.
 To grant access to every file system, omit ``fsname``.
 
+The ``ceph fs authorize`` command also accepts ``all`` in place of ``*``, and
+``all`` needs no quotes. An OSD capability with ``data=all`` matches the same
+data pools as one with ``data=*``. In an MDS or Monitor capability, however,
+``fsname=all`` is not a wildcard: it names a file system called ``all``.
+
 MDS communication restriction
 =============================
 
