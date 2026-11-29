@@ -4957,6 +4957,43 @@ options:
   default: /var/lib/ceph/radosgw
   services:
   - rgw
+- name: rgw_nsfs_userdb_journal_mode
+  type: str
+  level: advanced
+  desc: SQLite journal mode of the user database
+  long_desc: The default delete mode removes the rollback journal after each
+    commit. persist reuses that file. wal can improve bucket creation and
+    deletion throughput on a single host. All processes that open a WAL
+    database must share its memory-mapped -shm file. Use a rollback journal
+    for a user database shared across hosts. The gateway applies this option
+    on open and fails startup if SQLite cannot enter the requested mode.
+    Close other connections before switching an existing database out of WAL.
+  default: delete
+  services:
+  - rgw
+  enum_values:
+  - wal
+  - persist
+  - delete
+  see_also:
+  - rgw_nsfs_userdb_wal_sync
+  - rgw_nsfs_userdb_dir
+- name: rgw_nsfs_userdb_wal_sync
+  type: str
+  level: advanced
+  desc: How often the user database is synced to disk in WAL mode
+  long_desc: full syncs each WAL commit. normal syncs at checkpoints and
+    can improve throughput, but a power failure or OS crash can lose recent
+    acknowledged changes to users and bucket placements. Rollback journal
+    modes always use full.
+  default: full
+  services:
+  - rgw
+  enum_values:
+  - normal
+  - full
+  see_also:
+  - rgw_nsfs_userdb_journal_mode
 - name: rgw_nsfs_database_root
   type: str
   level: advanced
