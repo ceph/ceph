@@ -5699,13 +5699,25 @@ int NSFSDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
   user_cache.set_max_size(dpp, g_conf().get_val<uint64_t>("rgw_nsfs_cache_max_users"));
 
 #ifdef __linux__
-  /* watch userDB file for external modifications */
+  /* watch userDB file for external modifications.
+   *
+   * The placement table shares the file with the users, so each
+   * CreateBucket and DeleteBucket commit modifies it too.  Taken as
+   * external, each would empty the user cache and send every request
+   * back to the database, queued behind the next commit.  This
+   * gateway's own user writes update the cache directly (store_user(),
+   * remove_user()), so only other connections' commits empty it. */
   {
     auto db_file = userDB->getDBfile();
-    userdb_watcher = std::make_unique<UserDBWatcher>(user_cache, cct, db_file);
+    userdb_watcher = std::make_unique<UserDBWatcher>(
+      user_cache, cct, db_file,
+      [db = userDB.get()](const DoutPrefixProvider* dpp) {
+	return db->changed_elsewhere(dpp);
+      });
     int wr = userdb_watcher->start(dpp);
     if (wr < 0) {
-      ldpp_dout_fmt(dpp, 0, "WARNING: UserDBWatcher failed to start: {}",
+      user_cache.set_max_size(dpp, 0);
+      ldpp_dout_fmt(dpp, 0, "WARNING: user cache disabled, UserDBWatcher failed to start: {}",
 			    cpp_strerror(-wr));
     }
   }
@@ -5862,6 +5874,7 @@ int NSFSDriver::get_user_by_access_key(const DoutPrefixProvider* dpp, const std:
   rgw::sal::Attrs attrs;
   RGWObjVersionTracker objv_tracker;
 
+  const auto generation = user_cache.get_generation();
   int ret = userDB->get_user(dpp, std::string("access_key"), key, uinfo, &attrs,
       &objv_tracker);
 
@@ -5877,7 +5890,7 @@ int NSFSDriver::get_user_by_access_key(const DoutPrefixProvider* dpp, const std:
   u->get_version_tracker() = objv_tracker;
   user->reset(u);
 
-  user_cache.insert_user(dpp, {uinfo, u->get_attrs(), objv_tracker});
+  user_cache.insert_user(dpp, {uinfo, u->get_attrs(), objv_tracker}, generation);
   return 0;
 }
 
@@ -5888,6 +5901,7 @@ int NSFSDriver::get_user_by_email(const DoutPrefixProvider* dpp, const std::stri
   rgw::sal::Attrs attrs;
   RGWObjVersionTracker objv_tracker;
 
+  const auto generation = user_cache.get_generation();
   int ret = userDB->get_user(dpp, std::string("email"), email, uinfo, &attrs,
       &objv_tracker);
 
@@ -5903,7 +5917,7 @@ int NSFSDriver::get_user_by_email(const DoutPrefixProvider* dpp, const std::stri
   u->get_version_tracker() = objv_tracker;
   user->reset(u);
 
-  user_cache.insert_user(dpp, {uinfo, u->get_attrs(), objv_tracker});
+  user_cache.insert_user(dpp, {uinfo, u->get_attrs(), objv_tracker}, generation);
   return 0;
 }
 
@@ -7134,10 +7148,11 @@ int NSFSUser::load_user_from_cache_or_db(const DoutPrefixProvider* dpp, bool& ca
     return 0;
   }
 
+  const auto generation = driver->get_user_cache().get_generation();
   int ret = driver->get_user_db()->get_user(dpp, std::string("user_id"), this->get_id().id, this->get_info(), &(this->get_attrs()),
         &(this->get_version_tracker()));
   if (ret == 0) {
-    driver->get_user_cache().insert_user(dpp, {this->get_info(), this->get_attrs(), this->get_version_tracker()});
+    driver->get_user_cache().insert_user(dpp, {this->get_info(), this->get_attrs(), this->get_version_tracker()}, generation);
   }
   return ret;
 }
@@ -7195,8 +7210,9 @@ int NSFSUser::store_user(const DoutPrefixProvider* dpp, optional_yield y, bool e
   }
   int ret = driver->get_user_db()->store_user(dpp, this->get_info(), exclusive, &(this->get_attrs()), &(this->get_version_tracker()), old_info);
   if (ret == 0) {
+    /* Two writers can finish their cache updates in a different order
+     * than their commits. Let the next lookup fill from SQLite. */
     driver->get_user_cache().invalidate_user(dpp, this->get_id().id);
-    driver->get_user_cache().insert_user(dpp, {this->get_info(), this->get_attrs(), this->get_version_tracker()});
   }
   if ((ret == 0) && created) {
     ret = copy_account_identity(dpp);
