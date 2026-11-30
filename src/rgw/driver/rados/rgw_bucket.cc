@@ -1298,6 +1298,29 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
     }
   }
 
+  // link_bucket() below rewrites the name's entry point without an exclusive
+  // create or a version check. If the name currently holds another instance
+  // (a different bucket, or a live one when a stale instance of the same name
+  // is linked by --bucket-id), that bucket would lose its name
+  {
+    rgw_bucket name_key;
+    name_key.tenant = loc_bucket->get_key().tenant;
+    name_key.name = loc_bucket->get_key().name;
+    RGWBucketEntryPoint cur_ep;
+    ret = radosdriver->ctl()->bucket->read_bucket_entrypoint_info(
+        name_key, &cur_ep, y, dpp);
+    if (ret == 0 && cur_ep.bucket.bucket_id != loc_bucket->get_bucket_id()) {
+      set_err_msg(err, "bucket name " + name_key.get_key() +
+          " already names bucket id " + cur_ep.bucket.bucket_id);
+      return -EEXIST;
+    }
+    if (ret < 0 && ret != -ENOENT) {
+      set_err_msg(err, "failed to read the entry point of " +
+          name_key.get_key() + ": " + cpp_strerror(-ret));
+      return ret;
+    }
+  }
+
   RGWObjVersionTracker objv_tracker;
   RGWObjVersionTracker old_version = loc_bucket->get_info().objv_tracker;
 
