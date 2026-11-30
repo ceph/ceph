@@ -30,7 +30,8 @@ from .exception import VolumeException, ClusterError, ClusterTimeout, \
     EvictionError
 from .async_cloner import Cloner
 from .purge_queue import ThreadPoolPurgeQueueMixin
-from .operations.subvolume_spec import export_subvolume_spec
+from .operations.subvolume_spec import create_subvolume_from_template, \
+    decode_subvolume_spec, export_subvolume_spec
 from .operations.template import SubvolumeOpType
 from .stats_util import CloneProgressReporter
 
@@ -57,6 +58,23 @@ def name_to_json(names):
     for i in range(len(names)):
         namedict.append({'name': names[i].decode('utf-8')})
     return json.dumps(namedict, indent=4, sort_keys=True)
+
+
+# Options that choose a layout. --template already carries these, so passing
+# them again is rejected. --group_name and --pool_layout stay allowed.
+# --namespace-isolated is checked separately: the command handler passes
+# False when the flag was omitted.
+_TEMPLATE_CREATE_CONFLICTS = (
+    ('size', '--size'),
+    ('uid', '--uid'),
+    ('gid', '--gid'),
+    ('mode', '--mode'),
+    ('earmark', '--earmark'),
+    ('normalization', '--normalization'),
+    ('casesensitive', '--casesensitive'),
+    ('enctag', '--enctag'),
+    ('protocols', '--protocols'),
+)
 
 
 def _normalize_volume_create_options(kwargs):
@@ -288,7 +306,39 @@ class VolumeClient(CephfsClient["Module"]):
             self.purge_queue.queue_job(volname)
             raise ve
 
+    def _create_subvolume_from_template(self, **kwargs):
+        conflicts = [flag for key, flag in _TEMPLATE_CREATE_CONFLICTS
+                     if kwargs.get(key) is not None]
+        if kwargs.get('namespace_isolated'):
+            conflicts.append('--namespace-isolated')
+        if conflicts:
+            return (-errno.EINVAL, "",
+                    "cannot pass {0} with --template".format(", ".join(conflicts)))
+
+        ret        = 0, "", ""
+        volname    = kwargs['vol_name']
+        subvolname = kwargs['sub_name']
+        groupname  = kwargs.get('group_name', None)
+        pool       = kwargs.get('pool_layout', None)
+        try:
+            spec = decode_subvolume_spec(str(kwargs['template']).strip())
+            with open_volume(self, volname) as fs_handle:
+                with open_group(fs_handle, self.volspec, groupname) as group:
+                    try:
+                        create_subvolume_from_template(
+                            self.mgr, fs_handle, self.volspec, group, subvolname,
+                            spec, pool_layout=pool)
+                    except VolumeException:
+                        # a failed create moves the partial subvolume to trash
+                        self.purge_queue.queue_job(volname)
+                        raise
+        except VolumeException as ve:
+            ret = self.volume_exception_to_retval(ve)
+        return ret
+
     def create_subvolume(self, **kwargs):
+        if kwargs.get('template') is not None:
+            return self._create_subvolume_from_template(**kwargs)
         kwargs = _normalize_volume_create_options(kwargs)
         ret        = 0, "", ""
         volname    = kwargs['vol_name']
