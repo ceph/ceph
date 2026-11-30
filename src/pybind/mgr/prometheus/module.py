@@ -161,7 +161,8 @@ OSD_METADATA = ('back_iface', 'ceph_daemon', 'cluster_addr', 'device_class',
                 'front_iface', 'hostname', 'objectstore', 'public_addr',
                 'ceph_version', 'bluestore_min_alloc_size',
                 'bluefs_dedicated_db', 'bluefs_dedicated_wal',
-                'ceph_version_when_created', 'created_at')
+                'ceph_version_when_created', 'created_at',
+                'bluestore_db_sharded')
 
 
 OSD_NEARFULL_RATIO = ()
@@ -1585,6 +1586,7 @@ class Module(MgrModule, OrchestratorClientMixin):
             bs_dedicated_wal = osd_metadata.get('bluefs_dedicated_wal', '')
             c_version_created = osd_metadata.get('ceph_version_when_created', '')
             c_created_at = osd_metadata.get('created_at', '')
+            bs_db_sharded = osd_metadata.get('bluestore_db_sharded', '')
 
             self.metrics['osd_metadata'].set(1, (
                 b_iface,
@@ -1600,7 +1602,8 @@ class Module(MgrModule, OrchestratorClientMixin):
                 bs_dedicated_db,
                 bs_dedicated_wal,
                 c_version_created,
-                c_created_at
+                c_created_at,
+                bs_db_sharded
             ))
 
             # collect osd status

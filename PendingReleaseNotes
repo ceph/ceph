@@ -194,6 +194,16 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* Monitoring: ``ceph osd metadata`` now reports ``bluestore_db_sharded``,
+  which shows whether an OSD's RocksDB database uses column family sharding.
+  The ``ceph_osd_metadata`` Prometheus metric carries it as a label, along
+  with ``bluestore_min_alloc_size``, ``bluefs_dedicated_db``,
+  ``bluefs_dedicated_wal``, ``ceph_version_when_created``, and
+  ``created_at``, which were collected but not exported before. Use
+  ``ceph_osd_metadata{bluestore_db_sharded="0"}`` to find the OSDs that have
+  yet to be resharded. Recording rules and relabeling configurations that
+  list the labels of ``ceph_osd_metadata`` might need to be updated.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
