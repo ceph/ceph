@@ -3745,6 +3745,47 @@ void PeeringState::consider_rollback_pwlc(eversion_t last_complete)
   }
 }
 
+namespace {
+
+/**
+ * Copy into 'sum' the members of object_stat_sum_t that a scrub does not
+ * recompute and that peering does not recalculate either:
+ * - the cumulative I/O and recovery counters,
+ * - the scrub error and omap members, which are only maintained by
+ *   emit_scrub_result() on the primary (and only recomputed by a deep
+ *   scrub).
+ * The object and byte counts are left alone, the scrub fixes them.
+ */
+void keep_stats_scrub_does_not_fix(
+  object_stat_sum_t& sum,
+  const object_stat_sum_t& own)
+{
+  sum.num_rd = own.num_rd;
+  sum.num_rd_kb = own.num_rd_kb;
+  sum.num_wr = own.num_wr;
+  sum.num_wr_kb = own.num_wr_kb;
+  sum.num_objects_recovered = own.num_objects_recovered;
+  sum.num_bytes_recovered = own.num_bytes_recovered;
+  sum.num_keys_recovered = own.num_keys_recovered;
+  sum.num_flush = own.num_flush;
+  sum.num_flush_kb = own.num_flush_kb;
+  sum.num_evict = own.num_evict;
+  sum.num_evict_kb = own.num_evict_kb;
+  sum.num_promote = own.num_promote;
+  sum.num_objects_repaired = own.num_objects_repaired;
+  sum.num_objects_migrated = own.num_objects_migrated;
+  sum.num_bytes_migrated = own.num_bytes_migrated;
+
+  sum.num_scrub_errors = own.num_scrub_errors;
+  sum.num_shallow_scrub_errors = own.num_shallow_scrub_errors;
+  sum.num_deep_scrub_errors = own.num_deep_scrub_errors;
+  sum.num_large_omap_objects = own.num_large_omap_objects;
+  sum.num_omap_bytes = own.num_omap_bytes;
+  sum.num_omap_keys = own.num_omap_keys;
+}
+
+}  // namespace
+
 void PeeringState::proc_master_log(
   ObjectStore::Transaction& t, pg_info_t &oinfo,
   pg_log_t&& olog, pg_missing_t&& omissing, pg_shard_t from)
@@ -3921,6 +3962,10 @@ void PeeringState::proc_master_log(
     }
   }
 
+  // merge_log() replaces our stats with the stats of the shard we take the
+  // log from
+  const pg_stat_t own_stats = info.stats;
+
   // merge log into our own log to build master log.  no need to
   // make any adjustments to their missing map; we are taking their
   // log to be authoritative (i.e., their entries are by definitely
@@ -3932,6 +3977,20 @@ void PeeringState::proc_master_log(
       (!head_log_entry ||
        !head_log_entry->is_written_shard(pool.info.get_relative_shard(from.shard))))){
     invalidate_stats = true;
+  }
+
+  // The stats we have just taken are known to be stale (e.g. those of a
+  // nonprimary shard that partial writes skipped). The forced scrub that
+  // follows fixes the object and byte counts, but not the members only
+  // the primary maintains. Keep our own values of these if our stats are
+  // more recent.
+  if (invalidate_stats && info.last_backfill.is_max() &&
+      own_stats.version > info.stats.version) {
+    psdout(10) << "keeping own I/O counters, scrub errors and omap stats"
+	       << " (own stats version " << own_stats.version
+	       << ", taken stats version " << info.stats.version << ")"
+	       << dendl;
+    keep_stats_scrub_does_not_fix(info.stats.stats.sum, own_stats.stats.sum);
   }
 
   info.stats.stats_invalid |= invalidate_stats;
