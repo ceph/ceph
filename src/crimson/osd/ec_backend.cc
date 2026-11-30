@@ -393,7 +393,8 @@ ECBackend::handle_sub_write(
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  ceph::os::Transaction txn;
+  // txn.append(op.t) below requires matching data_features
+  ceph::os::Transaction txn{op.t.get_data_features()};
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
