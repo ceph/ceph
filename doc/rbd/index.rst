@@ -55,7 +55,7 @@ To use Ceph Block Devices, you must have access to a running Ceph cluster.
 - `OpenNebula`_: use images in an OpenNebula Ceph datastore through libvirt
   and QEMU, as described in the OpenNebula documentation.
 - :doc:`Kubernetes <rbd-kubernetes>`: use images as Kubernetes volumes, which
-  :ref:`Ceph CSI <ceph-csi>` creates and maps on the worker nodes.
+  :ref:`Ceph CSI <ceph-csi>` creates and maps on worker nodes.
 - :doc:`Nomad <rbd-nomad>`: use images for Nomad workloads, which Ceph CSI
   provisions or imports.
 
