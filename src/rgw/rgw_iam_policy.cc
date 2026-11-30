@@ -1318,7 +1318,8 @@ Statement::eval(
       eval_log.format("No match in Resource. Passing.");
       return Effect::Pass;
     }
-  } else if (!notresource.empty() && res) {
+  }
+  if (!notresource.empty() && res) {
     eval_log.format("Checking NotResource for {}:", res);
     if (std::any_of(
           notresource.begin(), notresource.end(),
