@@ -739,6 +739,7 @@ class ScrubBackend {
 
   void inconsistents(const hobject_t& ho,
                      const object_scrub_data_t& obj,
+                     pg_shard_t auth_shard,
                      const ScrubMap::object& auth_object,
                      object_info_t& auth_oi,  // consider moving to object
                      std::stringstream& errstream);
