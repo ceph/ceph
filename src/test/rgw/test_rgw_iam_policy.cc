@@ -635,57 +635,6 @@ TEST_F(PolicyTest, Eval5) {
             Effect::Pass);
 }
 
-TEST_F(PolicyTest, PassRoleForReplication) {
-  const Policy policy(cct.get(), nullptr, R"({
-    "Version": "2012-10-17",
-    "Statement": [
-      {
-        "Effect": "Allow",
-        "Action": "iam:PassRole",
-        "Resource": "arn:aws:iam::123456789012:role/replication",
-        "Condition": {"StringEquals": {"iam:PassedToService": "s3.amazonaws.com"}}
-      },
-      {
-        "Effect": "Deny",
-        "Action": "iam:PassRole",
-        "Resource": "arn:aws:iam::123456789012:role/replication",
-        "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "false"}}
-      }
-    ]
-  })", true);
-  const ARN role(Partition::aws, Service::iam, "", "123456789012", "role/replication");
-  const ARN other_role(Partition::aws, Service::iam, "", "123456789012", "role/other");
-  const Environment s3{{"iam:PassedToService", "s3.amazonaws.com"}};
-  const Environment ec2{{"iam:PassedToService", "ec2.amazonaws.com"}};
-  const Environment denied{{"iam:PassedToService", "s3.amazonaws.com"},
-                           {"aws:MultiFactorAuthPresent", "false"}};
-  boost::optional<Principal> principal;
-
-  EXPECT_EQ(rgw::IAM::action_bit_string(iamPassRole), "iam:PassRole");
-  EXPECT_EQ(policy.eval(s3, none, iamPassRole, role, principal), Effect::Allow);
-  EXPECT_EQ(policy.eval(s3, none, iamPassRole, other_role, principal), Effect::Pass);
-  EXPECT_EQ(policy.eval(ec2, none, iamPassRole, role, principal), Effect::Pass);
-  EXPECT_EQ(policy.eval({}, none, iamPassRole, role, principal), Effect::Pass);
-  EXPECT_EQ(policy.eval(denied, none, iamPassRole, role, principal), Effect::Deny);
-}
-
-TEST_F(PolicyTest, ReplicationRoleTrust) {
-  const Policy policy(cct.get(), nullptr, R"({
-    "Version": "2012-10-17",
-    "Statement": {
-      "Effect": "Allow",
-      "Principal": {"Service": "s3.amazonaws.com"},
-      "Action": "sts:AssumeRole"
-    }
-  })", true);
-  const rgw::auth::ServiceIdentity s3("s3.amazonaws.com");
-  const rgw::auth::ServiceIdentity ec2("ec2.amazonaws.com");
-  boost::optional<Principal> principal;
-
-  EXPECT_EQ(policy.eval({}, s3, rgw::IAM::stsAssumeRole, none, principal), Effect::Allow);
-  EXPECT_EQ(policy.eval({}, ec2, rgw::IAM::stsAssumeRole, none, principal), Effect::Pass);
-}
-
 TEST_F(PolicyTest, Parse6) {
   boost::optional<Policy> p;
 

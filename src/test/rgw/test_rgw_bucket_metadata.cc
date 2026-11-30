@@ -16,6 +16,7 @@
 #include "common/dout.h"
 #include "global/global_context.h"
 #include "rgw/driver/rados/rgw_bucket.h"
+#include "rgw/rgw_sync_policy.h"
 #include "rgw/driver/rados/rgw_sal_rados.h"
 #include "rgw/rgw_sal_filter.h"
 #include "rgw/services/svc_bi_rados.h"
@@ -23,6 +24,61 @@
 #include "rgw/services/svc_zone.h"
 
 namespace {
+
+TEST(BucketReplicationRole, PreservesRoleBinding) {
+  const rgw_s3_replication_role role{
+      "arn:aws:iam::123456789012:role/replication", "role-id"};
+  rgw_sync_policy_group group;
+  group.id = "s3-bucket-replication:enabled";
+  group.status = rgw_sync_policy_group::ENABLED;
+  group.s3_replication_role = role;
+
+  bufferlist encoded;
+  encode(group, encoded);
+  auto in = encoded.cbegin();
+  rgw_sync_policy_group decoded;
+  decode(decoded, in);
+
+  ASSERT_TRUE(decoded.s3_replication_role);
+  EXPECT_EQ(decoded.s3_replication_role->arn, role.arn);
+  EXPECT_EQ(decoded.s3_replication_role->id, role.id);
+
+  EXPECT_THROW({
+    auto legacy = encoded.cbegin();
+    DECODE_START(1, legacy);
+    DECODE_FINISH(legacy);
+  }, ceph::buffer::malformed_input);
+}
+
+TEST(BucketReplicationRole, CompatibleWithoutRole) {
+  rgw_sync_policy_group group;
+  group.id = "s3-bucket-replication:enabled";
+  group.status = rgw_sync_policy_group::ENABLED;
+
+  bufferlist legacy;
+  ENCODE_START(1, 1, legacy);
+  encode(group.id, legacy);
+  encode(group.data_flow, legacy);
+  encode(group.pipes, legacy);
+  encode(static_cast<uint32_t>(group.status), legacy);
+  ENCODE_FINISH(legacy);
+
+  bufferlist encoded;
+  encode(group, encoded);
+  {
+    auto in = encoded.cbegin();
+    DECODE_START(1, in);
+    std::string id;
+    decode(id, in);
+    EXPECT_EQ(id, group.id);
+    DECODE_FINISH(in);
+  }
+
+  auto in = legacy.cbegin();
+  group.s3_replication_role.emplace();
+  decode(group, in);
+  EXPECT_FALSE(group.s3_replication_role);
+}
 
 class BucketInstanceMetadata : public ::testing::TestWithParam<uint32_t> {
 protected:
