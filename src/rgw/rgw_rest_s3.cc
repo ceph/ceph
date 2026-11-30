@@ -6523,6 +6523,19 @@ null_completer_factory(const boost::optional<std::string>& secret_key)
   return nullptr;
 }
 
+/* RGWHTTPArgs::append() files rgwx- arguments apart from the others, and
+ * SysReqApplier acts on them for a system user. Only an AWS v4 header or
+ * query-string signature covers them: the v2 string to sign leaves them out,
+ * and a POST form signs its policy, not the query string. */
+static void refuse_unsigned_sys_params(const req_state* const s)
+{
+  if (!s->info.args.get_sys_params().empty()) {
+    ldpp_dout(s, 5) << "rgwx- arguments are not covered by this signature"
+                    << dendl;
+    throw -EPERM;
+  }
+}
+
 
 AWSEngine::VersionAbstractor::auth_data_t
 AWSGeneralAbstractor::get_auth_data(const req_state* const s) const
@@ -6995,6 +7008,8 @@ AWSGeneralBoto2Abstractor::get_v4_canonical_headers(
 AWSEngine::VersionAbstractor::auth_data_t
 AWSGeneralAbstractor::get_auth_data_v2(const req_state* const s) const
 {
+  refuse_unsigned_sys_params(s);
+
   std::string_view access_key_id;
   std::string_view signature;
   std::string_view session_token;
@@ -7122,6 +7137,8 @@ AWSBrowserUploadAbstractor::get_auth_data_v4(const req_state* const s) const
 AWSEngine::VersionAbstractor::auth_data_t
 AWSBrowserUploadAbstractor::get_auth_data(const req_state* const s) const
 {
+  refuse_unsigned_sys_params(s);
+
   if (s->auth.s3_postobj_creds.x_amz_algorithm == AWS4_HMAC_SHA256_STR) {
     ldpp_dout(s, 0) << "Signature verification algorithm AWS v4"
                      << " (AWS4-HMAC-SHA256)" << dendl;
