@@ -1085,7 +1085,7 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
 
   object_error.set_version(auth_res.auth_oi.user_version);
   obj.comparison = match_in_shards(
-      ho, auth_res, object_error, errstream);
+      ho, obj, auth_res, object_error, errstream);
 
   if (for_empty_auth_list(obj.comparison, auth, ho, errstream)) {
 
@@ -1316,6 +1316,7 @@ ScrubBackend::digest_fixing_t ScrubBackend::should_fix_digest(
 
 shards_comparison_t ScrubBackend::match_in_shards(
   const hobject_t& ho,
+  const object_scrub_data_t& obj,
   auth_selection_t& auth_sel,
   inconsistent_obj_wrapper& obj_result,
   stringstream& errstream)
@@ -1348,15 +1349,9 @@ shards_comparison_t ScrubBackend::match_in_shards(
       // Compare
       stringstream ss;
       const auto& auth_object = auth_sel.auth->second.objects.at(ho);
-      const bool discrep_found = compare_obj_details(auth_sel.auth_shard,
-                                                     auth_object,
-                                                     auth_sel.auth_oi,
-                                                     smap.objects.at(ho),
-                                                     auth_sel.shard_map[srd],
-                                                     obj_result,
-                                                     ss,
-                                                     ho.has_snapset(),
-                                                     srd);
+      const bool discrep_found = compare_obj_details(
+          obj.eval_of(auth_sel.auth_shard), obj.eval_of(srd),
+          auth_sel.shard_map[srd], obj_result, ss, ho.has_snapset());
 
       if (auto c = corrupt_copies.find(srd.shard); c != corrupt_copies.end()) {
         obj_result.set_data_digest_mismatch();
@@ -1707,16 +1702,31 @@ void ScrubBackend::check_ec_stripe_digests(const hobject_t& ho,
 }
 
 // == PGBackend::be_compare_scrub_objects()
-bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
-                                       const ScrubMap::object& auth,
-                                       const object_info_t& auth_oi,
-                                       const ScrubMap::object& candidate,
+/*
+ * Comparing a shard's version of the object to the version selected as the
+ * authoritative one.
+ *
+ * Note that the object-info, the snap-set, the hinfo and the user
+ * attributes are not compared directly. We compare their CRCs, which were
+ * computed once per shard (see compute_vote_keys()). Only if the CRCs of the
+ * sets of user attributes differ - the attributes are compared one by one,
+ * in order to name the offending ones.
+ */
+bool ScrubBackend::compare_obj_details(const shard_eval_t& auth_eval,
+                                       const shard_eval_t& cand_eval,
                                        shard_info_wrapper& shard_result,
                                        inconsistent_obj_wrapper& obj_result,
                                        stringstream& errstream,
-                                       bool has_snapset,
-                                       const pg_shard_t &shard)
+                                       bool has_snapset)
 {
+  // both versions of the object are there
+  ceph_assert(auth_eval.smap_obj && cand_eval.smap_obj);
+  const pg_shard_t auth_shard = auth_eval.shard;
+  const ScrubMap::object& auth = *auth_eval.smap_obj;
+  const object_info_t& auth_oi = auth_eval.oi;
+  const pg_shard_t shard = cand_eval.shard;
+  const ScrubMap::object& candidate = *cand_eval.smap_obj;
+
   fmt::memory_buffer out;
   bool error{false};
 
@@ -1784,9 +1794,9 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
 
   if (!shard_result.has_info_missing() && !shard_result.has_info_corrupted()) {
 
-    auto can_attr = candidate.attrs.find(OI_ATTR);
-    ceph_assert(can_attr != candidate.attrs.end());
-    const bufferlist& can_bl = can_attr->second;
+    // (note: the candidate's object-info was already decoded - see
+    // shard_self_check())
+    const object_info_t& oi = cand_eval.oi;
 
     shard_id_t rel_shard = m_is_optimized_ec
                                ? m_pg.get_ec_sinfo().get_rel_shard(shard.shard)
@@ -1794,25 +1804,19 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
 
     if (auth_oi.get_version_for_shard(rel_shard) == auth_oi.version) {
       // The expected version of the shard and the authoritative shard are the
-      // same, so we can do a simple memcmp of the OI attr.
-      auto auth_attr = auth.attrs.find(OI_ATTR);
-      ceph_assert(auth_attr != auth.attrs.end());
-      const bufferlist& auth_bl = auth_attr->second;
-
-      if (!can_bl.contents_equal(auth_bl)) {
-        object_info_t oi(can_bl);
+      // same: the two (encoded) object-infos should be identical.
+      if (cand_eval.keys.oi_crc != auth_eval.keys.oi_crc) {
         fmt::format_to(std::back_inserter(out),
                        "{}object info inconsistent auth_oi={} candidate_oi={}",
                        sep(error), auth_oi, oi);
         obj_result.set_object_info_inconsistency();
       }
-    } else try {
-      // This means that this shard is expected to have an old copy of the IO
-      // so the buffer comparison above will not work. The authoritative shard
+    } else {
+      // This means that this shard is expected to have an old copy of the OI,
+      // so the comparison above will not work. The authoritative shard
       // contains the correct version number, so we check that matches.  We
       // also check the size, as that is the only other piece of data that the
       // nonprimary OIs require.
-      object_info_t oi(can_bl);
       if (oi.version != auth_oi.get_version_for_shard(rel_shard) ||
             oi.size != auth_oi.size) {
         fmt::format_to(std::back_inserter(out),
@@ -1820,12 +1824,6 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
                        sep(error), auth_oi, oi);
         obj_result.set_object_info_inconsistency();
       }
-    } catch (ceph::buffer::error& e) {
-        // Can the above actually fail?  Out of paranoia, mark as inconsistent.
-        fmt::format_to(std::back_inserter(out),
-                "{}object info corrupt auth_oi={}",
-                sep(error), auth_oi);
-        obj_result.set_object_info_inconsistency();
     }
   }
 
@@ -1833,16 +1831,10 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
     if (!shard_result.has_snapset_missing() &&
         !shard_result.has_snapset_corrupted()) {
 
-      auto can_attr = candidate.attrs.find(SS_ATTR);
-      ceph_assert(can_attr != candidate.attrs.end());
-      const bufferlist& can_bl = can_attr->second;
-
       // note: the selected version might be lacking a snapset, if no
       // "clean" version of the object was found
-      auto auth_attr = auth.attrs.find(SS_ATTR);
-
-      if (auth_attr == auth.attrs.end() ||
-          !can_bl.contents_equal(auth_attr->second)) {
+      ceph_assert(cand_eval.keys.ss_crc);
+      if (cand_eval.keys.ss_crc != auth_eval.keys.ss_crc) {
         fmt::format_to(std::back_inserter(out),
 		       "{}snapset inconsistent ",
 		       sep(error));
@@ -1859,16 +1851,10 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
     if (!shard_result.has_hinfo_missing() &&
         !shard_result.has_hinfo_corrupted()) {
 
-      auto can_hi = candidate.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-      ceph_assert(can_hi != candidate.attrs.end());
-      const bufferlist& can_bl = can_hi->second;
-
       // (as with the snapset above: the selected version might not be a
       // "clean" one)
-      auto auth_hi = auth.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-
-      if (auth_hi == auth.attrs.end() ||
-          !can_bl.contents_equal(auth_hi->second)) {
+      ceph_assert(cand_eval.keys.hinfo_crc);
+      if (cand_eval.keys.hinfo_crc != auth_eval.keys.hinfo_crc) {
         fmt::format_to(std::back_inserter(out),
 		       "{}hinfo inconsistent ",
 		       sep(error));
@@ -1922,8 +1908,11 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
 
   // comparing the attributes:
   // Other than OI, Only potential primaries have the attribues.
+  // The attributes are only compared one by one if the two sets are known
+  // to differ.
 
-  if (!m_pg.get_is_nonprimary_shard(shard)) {
+  if (!m_pg.get_is_nonprimary_shard(shard) &&
+      cand_eval.keys.attrs_crc != auth_eval.keys.attrs_crc) {
     for (const auto& [k, v] : auth.attrs) {
       if (k == OI_ATTR || k[0] != '_') {
         // We check system keys separately
