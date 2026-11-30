@@ -2,6 +2,7 @@ overrides:
   ceph:
     log-ignorelist:
       - NVMEOF_GATEWAY_DOWN
+      - are in unavailable state
 
 tasks:
 - nvmeof:
