@@ -362,7 +362,7 @@ struct object_evaluation_t {
   // the actual data digest, but the OI's recorded data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
-  // Matches classic ScrubBackend::m_current_obj.fix_digest.
+  // Matches classic object_scrub_data_t::fix_digest (scrub_backend.h).
   bool fix_digest{false};
 };
 object_evaluation_t evaluate_object(
@@ -512,7 +512,7 @@ object_evaluation_t evaluate_object(
     // Compare all other shards against the authoritative one.
     // Track digest_match: true iff all shards agree on the actual data digest
     // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
-    // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
+    // Matches classic object_scrub_data_t::digest_match (scrub_backend.h).
     bool digest_match = true;
     std::for_each(
       shards.begin(), shards.end(),
