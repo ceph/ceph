@@ -440,18 +440,17 @@ using usable_t = shard_eval_t::usable_t;
 
 
 std::vector<shard_eval_t> ScrubBackend::evaluate_shards(
-    const hobject_t& ho,
-    shard_info_map_t& shard_map)
+    const hobject_t& ho)
 {
   // The shards are listed with the Primary first (so that it will be the
   // auth-copy, all other things being equal)
   std::vector<shard_eval_t> shards;
   shards.reserve(this_chunk->received_maps.size());
-  shards.push_back(shard_sanity(ho, m_pg_whoami, shard_map));
+  shards.push_back(shard_sanity(ho, m_pg_whoami));
 
   for (const auto& [srd, smap] : this_chunk->received_maps) {
     if (srd != m_pg_whoami) {
-      shards.push_back(shard_sanity(ho, srd, shard_map));
+      shards.push_back(shard_sanity(ho, srd));
     }
   }
   return shards;
@@ -695,16 +694,14 @@ static inline bool test_error_cond(bool error_pred,
 }
 
 shard_eval_t ScrubBackend::shard_sanity(const hobject_t& obj,
-                                        const pg_shard_t& srd,
-                                        shard_info_map_t& shard_map)
+                                        const pg_shard_t& srd)
 {
-  auto verdict = shard_self_check(obj, srd, shard_map);
+  auto verdict = shard_self_check(obj, srd);
   verdict.shard = srd;
   if (verdict.possible_auth != shard_eval_t::usable_t::not_found) {
     verdict.smap_obj = &this_chunk->received_maps.at(srd).objects.at(obj);
     verdict.keys = compute_vote_keys(obj, srd, *verdict.smap_obj);
-    verdict.grade =
-        grade_shard(shard_map.at(srd), *verdict.smap_obj, verdict.oi);
+    verdict.grade = grade_shard(verdict.info, *verdict.smap_obj, verdict.oi);
   }
   dout(20) << fmt::format("{}: {} shard {}: {:D}", __func__, obj, srd, verdict)
            << dendl;
@@ -826,15 +823,8 @@ shard_vote_keys_t ScrubBackend::compute_vote_keys(
 }
 
 shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
-                                            const pg_shard_t& srd,
-                                            shard_info_map_t& shard_map)
+                                            const pg_shard_t& srd)
 {
-  //  'maps' (originally called with this_chunk->maps): this_chunk->maps
-  //  'auth_oi' (called with 'auth_oi', which wasn't initialized at call site)
-  //     - create and return
-  //  'shard_map' - the one created in select_auth_object()
-  //     - used to access the 'shard_info'
-
   const auto j = this_chunk->received_maps.find(srd);
   const auto& j_shard = j->first;
   const auto& j_smap = j->second;
@@ -844,7 +834,14 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
   }
   const auto& smap_obj = i->second;
 
-  auto& shard_info = shard_map[j_shard];
+  // the error flags noted for this shard's version of the object. These
+  // are made part of the returned evaluation.
+  shard_info_wrapper shard_info;
+  const auto with_flags = [&shard_info](shard_eval_t&& eval) -> shard_eval_t {
+    eval.info = shard_info;
+    return std::move(eval);
+  };
+
   if (j_shard == m_pg_whoami) {
     shard_info.primary = true;
   }
@@ -883,7 +880,7 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
                       errstream)) {
     // With stat_error no further checking
     // We don't need to also see a missing_object_info_attr
-    return shard_eval_t{errstream.str()};
+    return with_flags(shard_eval_t{errstream.str()});
   }
 
   // We won't pick an auth copy if the snapset is missing or won't decode.
@@ -963,7 +960,7 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
                         "candidate had a missing info key"sv,
                         errstream)) {
       // no object info on object, probably corrupt
-      return shard_eval_t{errstream.str()};
+      return with_flags(shard_eval_t{errstream.str()});
     }
 
     try {
@@ -978,7 +975,7 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
                           &shard_info_wrapper::set_info_corrupted,
                           "candidate had a corrupt info"sv,
                           errstream)) {
-        return shard_eval_t{errstream.str()};
+        return with_flags(shard_eval_t{errstream.str()});
       }
     }
 
@@ -989,7 +986,7 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
                         &shard_info_wrapper::set_info_corrupted,
                         "candidate info oid mismatch"sv,
                         errstream)) {
-      return shard_eval_t{errstream.str()};
+      return with_flags(shard_eval_t{errstream.str()});
     }
   }
 
@@ -1013,6 +1010,7 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
     // note: the object-info was successfully decoded
     shard_eval_t with_errors{errstream.str(), digest};
     with_errors.oi = oi;
+    with_errors.info = shard_info;
     return with_errors;
   }
 
@@ -1021,8 +1019,8 @@ shard_eval_t ScrubBackend::shard_self_check(const hobject_t& obj,
   // for a successful shard selection.
   // Non-primary shards cannot be used as authoritative, but this is not
   // considered a failure.
-  return shard_eval_t{oi, errstream.str(), digest,
-                         m_pg.get_is_nonprimary_shard(j_shard)};
+  return with_flags(shard_eval_t{
+      oi, errstream.str(), digest, m_pg.get_is_nonprimary_shard(j_shard)});
 }
 
 std::optional<std::string> ScrubBackend::compare_obj_in_maps(
@@ -1033,7 +1031,7 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
 
   // each of the shards is first evaluated on its own: is its version of
   // the object fit to serve as the authoritative one?
-  obj.shards = evaluate_shards(ho, obj.shard_map);
+  obj.shards = evaluate_shards(ho);
   if (const auto sanity_errors = shards_sanity_errors(ho, obj.shards);
       !sanity_errors.empty()) {
     // the shard-specific errors noted when the shards were evaluated
@@ -1046,9 +1044,17 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   if (!obj.auth()) {
     // no auth selected
     object_error.set_version(0);
+    // set_auth_missing() expects a map of the per-shard error flags,
+    // holding entries for those shards that have the object
+    shard_info_map_t shard_map;
+    for (const auto& shard_eval : obj.shards) {
+      if (shard_eval.smap_obj) {
+        shard_map[shard_eval.shard] = shard_eval.info;
+      }
+    }
     object_error.set_auth_missing(ho,
                                   this_chunk->received_maps,
-                                  obj.shard_map,
+                                  shard_map,
                                   this_chunk->m_error_counts.shallow_errors,
                                   this_chunk->m_error_counts.deep_errors,
                                   m_pg_whoami);
@@ -1145,6 +1151,7 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
                                  stringstream& errstream)
 {
   const shards_comparison_t& comparison = obj.comparison;
+
   // the version of the object selected as the authoritative one
   const pg_shard_t auth_shard = obj.auth()->shard;
   const ScrubMap::object& auth_object = *obj.auth()->smap_obj;
@@ -1194,8 +1201,7 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
     // (the auth list is never empty here - see for_empty_auth_list())
     ceph_assert(!comparison.auth_list.empty());
     std::set<pg_shard_t> bad_shards{comparison.missing};
-    bad_shards.insert(
-        inconsistent.begin(), inconsistent.end());
+    bad_shards.insert(inconsistent.begin(), inconsistent.end());
 
     // The source is the shard that was selected as the authoritative one,
     // i.e. the same shard all others were compared against. The exception:
@@ -1303,9 +1309,20 @@ ScrubBackend::digest_fixing_t ScrubBackend::should_fix_digest(
   return update;
 }
 
+/*
+ * Comparing the versions of the object held by all the shards to the
+ * version selected as the authoritative one.
+ *
+ * The outcome - the returned shards_comparison_t - lists the shards on
+ * which the object is missing, those that are inconsistent, and those
+ * holding a good version of the object.
+ * The error flags of each shard (those noted when the shard was evaluated,
+ * and those found here) are added to 'obj_result', i.e. to what is reported
+ * for the object.
+ */
 shards_comparison_t ScrubBackend::match_in_shards(
   const hobject_t& ho,
-  object_scrub_data_t& obj,
+  const object_scrub_data_t& obj,
   inconsistent_obj_wrapper& obj_result,
   stringstream& errstream)
 {
@@ -1325,25 +1342,29 @@ shards_comparison_t ScrubBackend::match_in_shards(
 
   for (const auto& [srd, smap] : this_chunk->received_maps) {
 
+    // the error flags to be reported for this shard: starting with those
+    // noted when the shard was evaluated
+    shard_info_wrapper info = obj.eval_of(srd).info;
+
     if (srd == obj.auth()->shard) {
-      obj.shard_map[obj.auth()->shard].selected_oi = true;
+      info.selected_oi = true;
     }
 
     if (smap.objects.count(ho)) {
 
       // the scrub-map has our object
-      obj.shard_map[srd].set_object(smap.objects.at(ho));
+      info.set_object(smap.objects.at(ho));
 
       // Compare
       stringstream ss;
       const auto& auth_object = *obj.auth()->smap_obj;
       const bool discrep_found = compare_obj_details(
           *obj.auth(), obj.eval_of(srd),
-          obj.shard_map[srd], obj_result, ss, ho.has_snapset());
+          info, obj_result, ss, ho.has_snapset());
 
       if (auto c = corrupt_copies.find(srd.shard); c != corrupt_copies.end()) {
         obj_result.set_data_digest_mismatch();
-        obj.shard_map[srd].set_ec_hash_mismatch();
+        info.set_ec_hash_mismatch();
         errstream << fmt::format(
             "{} shard {} soid {} : data digest differs from shard {}\n",
             m_pg_id, srd, ho, c->second);
@@ -1354,9 +1375,9 @@ shards_comparison_t ScrubBackend::match_in_shards(
 		    (m_repair ? "repair " : ""),
 		    (m_is_replicated ? "replicated " : ""), srd,
                     (srd == obj.auth()->shard ? "auth" : "-"),
-                    obj.shard_map.size(),
+                    obj.shards.size(),
                     (obj.selection.digest_match ? " digest_match " : " "),
-                    (obj.shard_map[srd].only_data_digest_mismatch_info()
+                    (info.only_data_digest_mismatch_info()
 		       ? "'info mismatch info'"
 		       : ""))
 	       << dendl;
@@ -1374,7 +1395,7 @@ shards_comparison_t ScrubBackend::match_in_shards(
       // repair it by using missing_digest mechanism
       if (m_repair && m_is_replicated && (srd == obj.auth()->shard) &&
           obj.selection.digest_match &&
-          obj.shard_map[srd].only_data_digest_mismatch_info() &&
+          info.only_data_digest_mismatch_info() &&
           auth_object.digest_present) {
 
         // How many copies of the object (i.e. shards reporting a data
@@ -1391,7 +1412,7 @@ shards_comparison_t ScrubBackend::match_in_shards(
           // Set in missing_digests
           ret.fix_digest = true;
           // Clear the error
-          obj.shard_map[srd].clear_data_digest_mismatch_info();
+          info.clear_data_digest_mismatch_info();
           errstream << m_pg_id << " soid " << ho
                     << " : repairing object info data_digest"
                     << (sole_copy ? " (based on the only available copy)" : "")
@@ -1406,10 +1427,10 @@ shards_comparison_t ScrubBackend::match_in_shards(
       }
 
       // Some errors might have already been set in select_auth_object()
-      if (obj.shard_map[srd].errors != 0) {
+      if (info.errors != 0) {
 
         ret.inconsistent.insert(srd);
-        if (obj.shard_map[srd].has_deep_errors()) {
+        if (info.has_deep_errors()) {
           this_chunk->m_error_counts.deep_errors++;
         } else {
           this_chunk->m_error_counts.shallow_errors++;
@@ -1440,14 +1461,14 @@ shards_comparison_t ScrubBackend::match_in_shards(
     } else {
 
       ret.missing.insert(srd);
-      obj.shard_map[srd].set_missing();
-      obj.shard_map[srd].primary = (srd == m_pg_whoami);
+      info.set_missing();
+      info.primary = (srd == m_pg_whoami);
 
       // Can't have any other errors if there is no information available
       this_chunk->m_error_counts.shallow_errors++;
       errstream << m_pg_id << " shard " << srd << " " << ho << " : missing\n";
     }
-    obj_result.add_shard(srd, obj.shard_map[srd]);
+    obj_result.add_shard(srd, info);
 
     dout(20) << __func__ << ": (debug) soid " << ho << " : " << errstream.str()
              << dendl;
