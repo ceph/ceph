@@ -28,8 +28,8 @@ Cache Settings
 
 The kernel driver for Ceph block devices can use the Linux page cache to
 improve performance. ``librbd`` cannot, so it includes its own in-memory
-caching, called "RBD caching." The cache is enabled by default, and its policy
-decides when writes return and whether reads come from the cache:
+cache. This cache is enabled by default, and its policy decides when writes
+return and whether reads come from the cache:
 
 .. list-table::
    :header-rows: 1
@@ -73,6 +73,16 @@ behavior.
    The cache is in memory on the client, and each RBD image has its own, so
    there is no coherency if other clients access the image. Running GFS or
    OCFS on top of RBD does not work with caching enabled.
+
+.. note::
+   The cache is per open image, not per client. A client that attaches many
+   images, such as a hypervisor host with many virtual disks, can use
+   :confval:`rbd_cache_size` of memory for each image under the
+   ``writethrough`` policy, and :confval:`rbd_cache_size` plus
+   :confval:`rbd_cache_max_dirty` under ``writeback``. Under the default
+   policy, ``writearound``, it holds up to :confval:`rbd_cache_max_dirty` of
+   unwritten data for each image. Size these options with the number of
+   images in mind.
 
 .. confval:: rbd_cache
 .. confval:: rbd_cache_policy
