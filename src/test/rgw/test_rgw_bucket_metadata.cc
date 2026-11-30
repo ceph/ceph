@@ -16,6 +16,7 @@
 #include "common/dout.h"
 #include "global/global_context.h"
 #include "rgw/driver/rados/rgw_bucket.h"
+#include "rgw/rgw_sync_policy.h"
 #include "rgw/driver/rados/rgw_sal_rados.h"
 #include "rgw/rgw_sal_filter.h"
 #include "rgw/services/svc_bi_rados.h"
@@ -23,6 +24,60 @@
 #include "rgw/services/svc_zone.h"
 
 namespace {
+
+// a role pipe: MODE_USER with no user
+rgw_sync_pipe_params make_role_params()
+{
+  rgw_sync_pipe_params params;
+  params.priority = 7;
+  params.mode = rgw_sync_pipe_params::MODE_USER;
+  params.role_arn = "arn:aws:iam::RGW12345678901234567:role/replication";
+  params.role_id = "role-id";
+  return params;
+}
+
+TEST(SyncPipeParamsRole, RoundTrip)
+{
+  const auto params = make_role_params();
+  bufferlist bl;
+  encode(params, bl);
+
+  rgw_sync_pipe_params decoded;
+  auto it = bl.cbegin();
+  decode(decoded, it);
+
+  EXPECT_EQ(decoded.mode, rgw_sync_pipe_params::MODE_USER);
+  EXPECT_FALSE(decoded.user);
+  EXPECT_EQ(decoded.role_arn, params.role_arn);
+  EXPECT_EQ(decoded.role_id, params.role_id);
+}
+
+TEST(SyncPipeParamsRole, OlderReaderSkipsRole)
+{
+  bufferlist bl;
+  encode(make_role_params(), bl);
+
+  // decode the way a reader without role support does
+  using ceph::decode;
+  auto it = bl.cbegin();
+  rgw_sync_pipe_source_params source;
+  rgw_sync_pipe_dest_params dest;
+  int32_t priority = 0;
+  uint8_t mode = 0;
+  rgw_user user;
+  ASSERT_NO_THROW({
+    DECODE_START(1, it);
+    decode(source, it);
+    decode(dest, it);
+    decode(priority, it);
+    decode(mode, it);
+    decode(user, it);
+    DECODE_FINISH(it);
+  });
+  EXPECT_EQ(priority, 7);
+  EXPECT_EQ(mode, rgw_sync_pipe_params::MODE_USER);
+  EXPECT_TRUE(user.empty());
+}
 
 class BucketInstanceMetadata : public ::testing::TestWithParam<uint32_t> {
 protected:
