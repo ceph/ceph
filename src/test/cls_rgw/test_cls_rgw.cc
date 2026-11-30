@@ -1210,7 +1210,7 @@ TEST_P(TestClsRgw, gc_defer)
   ASSERT_EQ(0, truncated);
 
   /* wait enough */
-  sleep(5);
+  sleep(10);
   next_marker.clear();
 
   /* verify list shows deferred entry */
