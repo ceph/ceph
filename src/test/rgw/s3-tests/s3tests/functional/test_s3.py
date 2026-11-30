@@ -9372,6 +9372,20 @@ def test_lifecycle_id_too_long():
     assert error_code == 'InvalidArgument'
 
 @pytest.mark.lifecycle
+@pytest.mark.fails_on_aws
+def test_lifecycle_id_control_character():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    # the ID is sent back in x-amz-expiration, so it must not hold a line break
+    rules=[{'ID': 'rule1\nrule2', 'Expiration': {'Days': 2}, 'Prefix': 'test1/', 'Status':'Enabled'}]
+    lifecycle = {'Rules': rules}
+
+    e = assert_raises(ClientError, client.put_bucket_lifecycle_configuration, Bucket=bucket_name, LifecycleConfiguration=lifecycle)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+@pytest.mark.lifecycle
 def test_lifecycle_same_id():
     bucket_name = get_new_bucket()
     client = get_client()
