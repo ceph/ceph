@@ -761,6 +761,7 @@ class Module(MgrModule):
                 self.optimizing = True
                 self.last_optimize_started = time.asctime(time.localtime())
                 self.optimize_result = self.in_progress_string
+                self.no_optimization_needed = False
                 start = time.time()
                 r, detail = self.optimize(plan)
                 end = time.time()
