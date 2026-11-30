@@ -1067,3 +1067,91 @@ class TestRgwZoneIds(TestCase):
         self.assertEqual(
             Module.get_rgw_zone_ids(self.module),
             {'1': 'z1', 'a': 'z1', '2': 'z2', 'b': 'z2'})
+
+
+class TestOsdMetadata(TestCase):
+    VERSION = 'ceph version 22.0.0 (<sha1>) vampire (dev)'
+    CREATED = 'ceph version 16.2.15 (<sha1>) pacific (stable)'
+
+    def setUp(self):
+        from collections import defaultdict
+        from prometheus.module import Module, OSD_METADATA
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        self.module.metrics = defaultdict(mock.MagicMock)
+        self.module.metrics['osd_metadata'] = Metric(
+            'untyped', 'osd_metadata', 'OSD Metadata', OSD_METADATA)
+        maps = {
+            'osd_map': {
+                'flags': '',
+                'pools': [],
+                'osds': [{
+                    'osd': 0, 'up': 1, 'in': 1, 'weight': 1.0,
+                    'public_addr': '10.0.0.1:6800/1',
+                    'cluster_addr': '10.0.1.1:6801/1',
+                }],
+            },
+            'osd_map_crush': {'devices': [{'id': 0, 'class': 'hdd'}]},
+        }
+        self.module.get.side_effect = lambda what: maps[what]
+        self.module.get_service_list.return_value = {
+            ('0', 'osd'): ('host-a', self.VERSION, ''),
+        }
+        self.module.orch_is_available.return_value = False
+        self.metadata = {
+            'osd_objectstore': 'bluestore',
+            'front_iface': 'eth0',
+            'back_iface': 'eth1',
+            'hostname': 'host-a',
+            'bluestore_bdev_dev_node': '/dev/sdb',
+            'bluestore_min_alloc_size': '65536',
+            'bluefs_dedicated_db': '1',
+            'bluefs_dedicated_wal': '0',
+            'ceph_version_when_created': self.CREATED,
+            'created_at': '2021-06-10T14:03:27.311540Z',
+        }
+        self.module.get_metadata.side_effect = lambda *args: self.metadata
+
+    def _labels(self) -> Dict[str, str]:
+        from prometheus.module import Module
+        Module.get_metadata_and_osd_status(self.module)
+        metric = self.module.metrics['osd_metadata']
+        self.assertEqual(len(metric.value), 1)
+        labelvalues = next(iter(metric.value))
+        # zip() in str_expfmt() would silently drop values without a label
+        self.assertEqual(len(labelvalues), len(metric.labelnames))
+        return dict(zip(metric.labelnames, labelvalues))
+
+    def _expected(self, **changes: str) -> Dict[str, str]:
+        expected = {
+            'back_iface': 'eth1',
+            'ceph_daemon': 'osd.0',
+            'cluster_addr': '10.0.1.1',
+            'device_class': 'hdd',
+            'front_iface': 'eth0',
+            'hostname': 'host-a',
+            'objectstore': 'bluestore',
+            'public_addr': '10.0.0.1',
+            'ceph_version': self.VERSION,
+            'bluestore_min_alloc_size': '65536',
+            'bluefs_dedicated_db': '1',
+            'bluefs_dedicated_wal': '0',
+            'ceph_version_when_created': self.CREATED,
+            'created_at': '2021-06-10T14:03:27.311540Z',
+        }
+        expected.update(changes)
+        return expected
+
+    def test_labels(self):
+        self.assertEqual(self._labels(), self._expected())
+
+    def test_labels_flipped(self):
+        # the opposite values, so that a swapped or hardcoded value fails
+        # either this test or test_labels
+        changes = {
+            'bluestore_min_alloc_size': '4096',
+            'bluefs_dedicated_db': '0',
+            'bluefs_dedicated_wal': '1',
+        }
+        self.metadata.update(changes)
+        self.assertEqual(self._labels(), self._expected(**changes))
