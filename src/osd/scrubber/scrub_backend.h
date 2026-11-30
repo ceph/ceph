@@ -208,6 +208,10 @@ struct shard_eval_t {
   usable_t possible_auth;
   std::string error_text;
   object_info_t oi;
+
+  /// the error flags noted for this shard's version of the object. This
+  /// is what will be reported for the shard.
+  shard_info_wrapper info;
   std::optional<uint32_t> digest;
 
   /// the "vote keys" of this shard's version of the object
@@ -419,9 +423,6 @@ struct object_scrub_data_t {
     return *it;
   }
 
-  /// the per-shard error flags, as will be reported for this object
-  shard_info_map_t shard_map;
-
   /// the outcome of selecting the authoritative version of the object
   selected_auth_t selection;
 
@@ -621,7 +622,7 @@ class ScrubBackend {
 
   /// compares all shards to the selected version of the object
   shards_comparison_t match_in_shards(const hobject_t& ho,
-                                      object_scrub_data_t& obj,
+                                      const object_scrub_data_t& obj,
                                       inconsistent_obj_wrapper& obj_result,
                                       std::stringstream& errstream);
 
@@ -676,13 +677,10 @@ class ScrubBackend {
    * possible auth candidate.
    * @param ho        the hobject for which we are looking for an auth source
    * @param srd       the candidate shard
-   * @param shard_map [out] a collection of shard_info-s per shard.
-   * shard_sanity() might set error flags in the relevant (this shard's)
-   * entry.
+   * The error flags noted for the shard are part of the returned
+   * evaluation.
    */
-  shard_eval_t shard_sanity(const hobject_t& ho,
-                            const pg_shard_t& srd,
-                            shard_info_map_t& shard_map);
+  shard_eval_t shard_sanity(const hobject_t& ho, const pg_shard_t& srd);
 
   /// grade the problems found in a shard's version of the object
   shard_grade_t grade_shard(
@@ -697,13 +695,10 @@ class ScrubBackend {
       const ScrubMap::object& smap_obj);
 
   /// the checks performed by shard_sanity()
-  shard_eval_t shard_self_check(const hobject_t& ho,
-                                const pg_shard_t& srd,
-                                shard_info_map_t& shard_map);
+  shard_eval_t shard_self_check(const hobject_t& ho, const pg_shard_t& srd);
 
   /// evaluate all shards (see shard_sanity()). The Primary is listed first.
-  std::vector<shard_eval_t> evaluate_shards(const hobject_t& ho,
-                                            shard_info_map_t& shard_map);
+  std::vector<shard_eval_t> evaluate_shards(const hobject_t& ho);
 
   /// the errors noted when the shards were evaluated, as text to be
   /// cluster-logged
