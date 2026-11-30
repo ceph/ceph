@@ -219,15 +219,29 @@ class ErrorResult(ResourceResult, Exception):
         src: SMBResource,
         msg: str = '',
         status: Union[ResourceErrorStatus, Simplified, None] = None,
+        *,
+        warnings: Optional[List[str]] = None,
     ) -> None:
         super().__init__(
             src,
             success=False,
             msg=msg,
             status=cast(Union[Dict, None], status),
+            warnings=warnings,
         )
 
     _allowed_status: Any = ResourceErrorStatus
+
+    def replace_resource(self, resource: SMBResource) -> Self:
+        # an error result is never successful so the constructor takes no
+        # success argument; the base class version passes it and would raise
+        # a TypeError when an error result goes through convert_results
+        return self.__class__(
+            src=resource,
+            msg=self.msg,
+            status=cast(Union[Dict, None], self.status),
+            warnings=self.warnings,
+        )
 
 
 class InvalidResourceResult(BaseResult):

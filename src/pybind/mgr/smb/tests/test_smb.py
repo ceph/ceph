@@ -830,6 +830,38 @@ def test_apply_password_filter_in_out(tmodule):
     assert out['values']['users'][1]['password'] == 'xyzzy'
 
 
+def test_apply_password_filter_out_error(tmodule):
+    txt = json.dumps(
+        {
+            'resource_type': 'ceph.smb.usersgroups',
+            'users_groups_id': 'ug1',
+            'intent': 'present',
+            'values': {
+                'users': [{'username': 'foo', 'password': 'abracadabra'}],
+                'groups': [],
+            },
+            'linked_to_cluster': 'nope',
+        }
+    )
+
+    # a failed resource must still pass through the output password filter
+    # and be reported as an error result, not raise from the filtering
+    rg = tmodule.apply_resources(
+        txt,
+        password_filter_out=smb.enums.PasswordFilter.HIDDEN,
+    )
+    assert not rg.success
+    ts = rg.to_simplified()
+    assert len(ts['results']) == 1
+    res = ts['results'][0]
+    assert res['success'] is False
+    assert res['msg']
+    assert res['unknown_id'] == 'nope'
+    r = res['resource']
+    assert r['resource_type'] == 'ceph.smb.usersgroups'
+    assert r['values']['users'][0]['password'] == '****************'
+
+
 cert1 = """
 -----BEGIN CERTIFICATE-----
 MIIGFjCCA/6gAwIBAgIUZLL4QTx5ESBYQYS761DcZ7S1c24wDQYJKoZIhvcNAQEN
