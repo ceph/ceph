@@ -107,3 +107,40 @@ a cephadm-signed certificate, so redeploying the agents is enough:
 .. prompt:: bash #
 
    ceph orch redeploy agent
+
+Health Checks
+=============
+
+``CEPHADM_AGENT_METADATA_FAILED``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This applies only when the cephadm agent is enabled
+(``mgr/cephadm/use_agent``). One or more agents are running and reporting
+to the manager, but failed to gather part of the host metadata. Each agent
+collects metadata with several gatherers (for example ``Ls`` for the daemons
+running on the host and ``Volume`` for the device inventory). While a
+gatherer fails, the manager does not receive that part of the metadata. For
+example, a failing ``Volume`` gatherer leaves the host without a device
+inventory, so ``ceph orch device ls`` shows no devices for the host and no
+OSDs are created there.
+
+``ceph health detail`` lists each failing gatherer with its error, on a
+single line:
+
+.. code-block:: console
+
+  [WRN] CEPHADM_AGENT_METADATA_FAILED: 1 Cephadm agent(s) failed gathering host metadata
+      agent.host1 on host host1 failed gathering Volume metadata: Failed to extract uid/gid for path /var/lib/ceph: Failed command: /usr/bin/podman run --rm --ipc=host --stop-signal=SIGTERM --net=host --entrypoint stat --init -e CONTAINER_IMAGE=<image> -e NODE_NAME=host1 <image> -c %u %g /var/lib/ceph
+
+The agent shortens errors longer than 1 KB. The complete error is logged in
+the agent's journal on the affected host:
+
+.. prompt:: bash #
+
+  journalctl -u ceph-<fsid>@agent.<hostname>
+
+A common cause is that the host cannot pull the Ceph container image, for
+example because it is not logged in to an authenticated registry (see
+``ceph cephadm registry-login``). The warning clears automatically once the
+gatherer succeeds. Agents that are not reporting at all are covered by
+``CEPHADM_AGENT_DOWN`` instead.

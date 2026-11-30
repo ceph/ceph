@@ -1917,8 +1917,7 @@ class MgrListener(Thread):
                             conn.send(b'ACK')
                             if 'config' in data:
                                 self.agent.wakeup()
-                            self.agent.ls_gatherer.wakeup()
-                            self.agent.volume_gatherer.wakeup()
+                            self.agent.wakeup_gatherers()
                             logger.debug(f'Got mgr message {data}')
             except Exception as e:
                 if self.stop:
@@ -1997,8 +1996,11 @@ class CephadmAgent(DaemonForm):
         self.ack = 1
         self.event = Event()
         self.mgr_listener = MgrListener(self)
-        self.ls_gatherer = AgentGatherer(self, lambda: self._get_ls(), 'Ls')
-        self.volume_gatherer = AgentGatherer(self, lambda: self._ceph_volume(enhanced=False), 'Volume')
+        # filled by _add_gatherer(); start/shutdown/wakeup/join and failure
+        # reporting to the mgr iterate this list
+        self.gatherers: List[AgentGatherer] = []
+        self.ls_gatherer = self._add_gatherer(lambda: self._get_ls(), 'Ls')
+        self.volume_gatherer = self._add_gatherer(lambda: self._ceph_volume(enhanced=False), 'Volume')
         self.device_enhanced_scan = False
         # optional agent.json settings, overridden by pull_conf_settings()
         self.initial_startup_delay_max = 0
@@ -2011,6 +2013,29 @@ class CephadmAgent(DaemonForm):
         self.ssl_ctx = ssl.create_default_context()
         self.ssl_ctx.check_hostname = True
         self.ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+    def _add_gatherer(self, func: Callable, gatherer_type: str) -> 'AgentGatherer':
+        # create and register a gatherer in one step, so a new gatherer is
+        # automatically started, stopped, woken and has its failures reported
+        gatherer = AgentGatherer(self, func, gatherer_type)
+        self.gatherers.append(gatherer)
+        return gatherer
+
+    def _start_gatherers(self) -> None:
+        # The is_alive() guard only skips gatherers that are already running.
+        # A gatherer thread that has exited cannot be started again
+        for gatherer in self.gatherers:
+            if not gatherer.is_alive():
+                gatherer.start()
+
+    def _shutdown_gatherers(self) -> None:
+        # shutdown() only sets flags, so it is safe on a gatherer that is not running
+        for gatherer in self.gatherers:
+            gatherer.shutdown()
+
+    def wakeup_gatherers(self) -> None:
+        for gatherer in self.gatherers:
+            gatherer.wakeup()
 
     # files the agent can't work without: an empty listener cert or key
     # kills the listener, so the mgr can no longer reach the agent
@@ -2100,14 +2125,12 @@ class CephadmAgent(DaemonForm):
         self.stop = True
         if self.mgr_listener.is_alive():
             self.mgr_listener.shutdown()
-        if self.ls_gatherer.is_alive():
-            self.ls_gatherer.shutdown()
-        if self.volume_gatherer.is_alive():
-            self.volume_gatherer.shutdown()
+        self._shutdown_gatherers()
         self.wakeup()
 
     def join_threads(self, timeout: float = 2.0) -> None:
-        for t in (self.mgr_listener, self.ls_gatherer, self.volume_gatherer):
+        threads: List[Thread] = [self.mgr_listener, *self.gatherers]
+        for t in threads:
             if t.is_alive():
                 t.join(timeout=timeout)
 
@@ -2189,11 +2212,7 @@ class CephadmAgent(DaemonForm):
             self.mgr_listener.setup()
             self.mgr_listener.start()
 
-        if not self.ls_gatherer.is_alive():
-            self.ls_gatherer.start()
-
-        if not self.volume_gatherer.is_alive():
-            self.volume_gatherer.start()
+        self._start_gatherers()
 
         while not self.stop:
             if self.target_changed:
@@ -2229,7 +2248,9 @@ class CephadmAgent(DaemonForm):
                                           and self.volume_gatherer.data is not None else ''),
                                'ack': str(ack),
                                'keyring': self.keyring,
-                               'port': self.listener_port})
+                               'port': self.listener_port,
+                               'gatherer_errors': self._gatherer_errors(),
+                               })
             data = data.encode('ascii')
 
             try:
@@ -2271,6 +2292,11 @@ class CephadmAgent(DaemonForm):
             delay = max(self.loop_interval - int(run_time_average) + jitter, 0)
             self.event.wait(delay)
             self.event.clear()
+
+    def _gatherer_errors(self) -> Dict[str, str]:
+        # last known error per gatherer type, independent of the ack: this is
+        # the current state of each gatherer, not data tied to a counter
+        return {g.gatherer_type: g.error for g in self.gatherers if g.error}
 
     def _ceph_volume(self, enhanced: bool = False) -> Tuple[str, bool]:
         self.ctx.command = 'inventory --format=json'.split()
@@ -2419,6 +2445,11 @@ class CephadmAgent(DaemonForm):
 
 
 class AgentGatherer(Thread):
+    # cap the error reported to the mgr so a huge stderr (e.g. from a failed
+    # container run) does not bloat the metadata payload. The full error is
+    # still logged in the agent journal.
+    MAX_ERROR_LEN = 1024
+
     def __init__(self, agent: 'CephadmAgent', func: Callable, gatherer_type: str = 'Unnamed', initial_ack: int = 0) -> None:
         self.agent = agent
         self.func = func
@@ -2426,10 +2457,31 @@ class AgentGatherer(Thread):
         self.ack = initial_ack
         self.event = Event()
         self.data: Any = None
+        self.error: Optional[str] = None
         self.stop = False
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         super(AgentGatherer, self).__init__(target=self.run)
+
+    @classmethod
+    def _error_summary(cls, e: Exception) -> str:
+        """ str(e) is empty for exceptions raised without a message (e.g.
+        `raise TimeoutError()`). Fall back to the exception type so a failed
+        run always records a non-empty error, which is what reports it to
+        the mgr. Capped so a huge stderr does not bloat the payload
+        """
+        error = str(e) or type(e).__name__
+        if len(error) <= cls.MAX_ERROR_LEN:
+            return error
+        sep = ' ... '
+        half = (cls.MAX_ERROR_LEN - len(sep)) // 2
+        tail = cls.MAX_ERROR_LEN - len(sep) - half
+        return error[:half] + sep + error[-tail:]
+
+    @staticmethod
+    def _error_state_changed(prev_error: Optional[str], error: Optional[str]) -> bool:
+        # True when the gatherer went from succeeding to failing or back
+        return (prev_error is None) != (error is None)
 
     def run(self) -> None:
         while not self.stop:
@@ -2438,12 +2490,20 @@ class AgentGatherer(Thread):
 
                 ack = self.agent.ack
                 change = False
+                prev_error = self.error
                 try:
                     self.data, change = self.func()
+                    self.error = None
                 except Exception as e:
                     logger.error(f'{self.gatherer_type} Gatherer encountered exception gathering data: {e}')
                     self.data = None
-                if ack != self.ack or change:
+                    self.error = self._error_summary(e)
+                # also wake the agent when a failure starts or clears
+                if (
+                    ack != self.ack
+                    or change
+                    or self._error_state_changed(prev_error, self.error)
+                ):
                     self.ack = ack
                     self.agent.wakeup()
 

@@ -1076,6 +1076,9 @@ class HostData:
 
             # update timestamp of most recent agent update
             self.mgr.agent_cache.agent_timestamp[host] = datetime_now()
+            # before processing the gathered data, so a failure there cannot
+            # hide the gatherer failures reported in this payload
+            self._update_gatherer_errors(host, data)
 
             def host_error_daemons() -> Set[str]:
                 return {dd.name() for dd in self.mgr.cache.get_daemons_by_host(host)
@@ -1140,6 +1143,55 @@ class HostData:
             err_str = f'Failed to update metadata with metadata from agent on host {host}: {e}'
             self.mgr.log.warning(err_str)
             return err_str
+
+    def _update_gatherer_errors(self, host: str, data: Dict[str, Any]) -> None:
+        """Store the gatherer failures reported by an agent.
+
+        Agents report the last error of each failing gatherer as
+        {gatherer type: error}; an empty dict means all gatherers succeeded.
+        Older agents do not send the field and are treated as healthy.
+
+        Example, with both the Ls and Volume gatherers failing::
+
+            {
+                'Ls': "Failed command: /usr/bin/podman ps "
+                      "--format {{.ID}},{{.Names}} --no-trunc",
+                'Volume': "Failed to extract uid/gid for path /var/lib/ceph: "
+                          "Failed command: /usr/bin/podman run --rm "
+                          "--ipc=host ... -c %u %g /var/lib/ceph",
+            }
+        """
+        reported = data.get('gatherer_errors') or {}
+        if not isinstance(reported, dict):
+            self.mgr.log.warning(
+                f'Ignoring malformed gatherer_errors from agent on host {host}: {reported!r}')
+            return
+        new_errors = {
+            str(gatherer_type): str(error)
+            for gatherer_type, error in reported.items()
+            if error
+        }
+        old_errors = self.mgr.agent_cache.gatherer_errors.get(host, {})
+        if new_errors == old_errors:
+            return
+        if new_errors:
+            self.mgr.agent_cache.gatherer_errors[host] = new_errors
+        else:
+            self.mgr.agent_cache.gatherer_errors.pop(host, None)
+        # log only when the set of failing gatherers changes, not when the
+        # message of an ongoing failure varies between runs
+        failing_gatherers_changed = new_errors.keys() != old_errors.keys()
+        if failing_gatherers_changed and new_errors:
+            self.mgr.log.warning(
+                f'Agent on host {host} failed gathering {", ".join(sorted(new_errors))} '
+                f'metadata (see the agent journal on {host} for details): {new_errors}')
+        elif failing_gatherers_changed:
+            self.mgr.log.info(
+                f'Agent on host {host} recovered from gathering failures of '
+                f'{", ".join(sorted(old_errors))} metadata')
+
+        # CEPHADM_AGENT_METADATA_FAILED promptly.
+        self.mgr._kick_serve_loop()
 
 
 class AgentMessageThread(threading.Thread):
@@ -1301,6 +1353,56 @@ class CephadmAgentHelpers:
                 count=len(down_agent_hosts),
                 detail=detail,
             )
+
+    def _update_agent_metadata_failed_healthcheck(self, down_agent_hosts: List[str]) -> None:
+        """Raise CEPHADM_AGENT_METADATA_FAILED for agents reporting gatherer failures.
+
+        Called from the serve loop, which owns mgr.health_checks.
+        Failures of agents in down_agent_hosts are not reported
+        (CEPHADM_AGENT_DOWN covers them).
+        """
+        errors_cache = self.mgr.agent_cache.gatherer_errors
+        if not self.mgr.use_agent:
+            errors_cache.clear()
+            self.mgr.remove_health_warning('CEPHADM_AGENT_METADATA_FAILED')
+            return
+
+        detail: List[str] = []
+        failed_hosts = 0
+        # snapshot: handle_metadata() (http thread) updates the cache
+        # concurrently; dict.copy() is atomic under the GIL
+        for host, errors in sorted(errors_cache.copy().items()):
+            host_info = self.mgr.inventory._inventory.get(host)
+            if host_info is None:
+                # host was removed
+                errors_cache.pop(host, None)
+                continue
+            if host in down_agent_hosts:
+                # a down agent's failures are stale; CEPHADM_AGENT_DOWN covers it
+                continue
+            if host_info.get('status', '').lower() == 'maintenance':
+                continue
+            agents = self.mgr.cache.get_daemons_by_type(CephadmAgent.TYPE, host=host)
+            if not agents:
+                # agent was removed (e.g. host drained)
+                continue
+            failed_hosts += 1
+            agent_name = agents[0].name()
+            for gatherer_type in sorted(errors):
+                # full error, on one line; the agent already caps its length
+                reason = ' '.join(errors[gatherer_type].split())
+                detail.append(f'{agent_name} on host {host} failed gathering '
+                              f'{gatherer_type} metadata: {reason}')
+
+        if failed_hosts:
+            self.mgr.set_health_warning(
+                'CEPHADM_AGENT_METADATA_FAILED',
+                summary=f'{failed_hosts} Cephadm agent(s) failed gathering host metadata',
+                count=failed_hosts,
+                detail=detail,
+            )
+        else:
+            self.mgr.remove_health_warning('CEPHADM_AGENT_METADATA_FAILED')
 
     # this function probably seems very unnecessary, but it makes it considerably easier
     # to get the unit tests working. All unit tests that check which daemons were deployed

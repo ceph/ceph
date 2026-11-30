@@ -2241,8 +2241,8 @@ class AgentCache():
         self.agent_keys = {}  # type: Dict[str, str]
         self.agent_ports = {}  # type: Dict[str, int]
         self.sending_agent_message = {}  # type: Dict[str, bool]
-        # host -> value last written to the store for that agent
         self._persisted_agent = {}  # type: Dict[str, str]
+        self.gatherer_errors = {}  # type: Dict[str, Dict[str, str]]
 
     def load(self):
         # type: () -> None
