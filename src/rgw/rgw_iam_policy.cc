@@ -2172,11 +2172,99 @@ ostream& operator <<(ostream& m, const Policy& p) {
   return m << " }";
 }
 
-static const Environment iam_all_env = {
-					{"aws:SourceIp","1.1.1.1"},
-					{"aws:UserId","anonymous"},
-					{"s3:x-amz-server-side-encryption-aws-kms-key-id","secret"}
+namespace {
+// The condition keys that AWS's "The meaning of 'public'" lets limit a wildcard
+// principal to fixed values, plus the keystone: keys, whose values a Keystone
+// administrator assigns:
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+constexpr std::string_view fixed_value_keys[] = {
+  "aws:PrincipalOrgID", "aws:SourceIp", "aws:SourceArn", "aws:SourceVpc",
+  "aws:SourceVpce", "aws:SourceOwner", "aws:SourceAccount", "aws:userid",
+  "s3:DataAccessPointArn", "s3:DataAccessPointAccount", "keystone:userid",
+  "keystone:role",
 };
+
+bool has_wildcard_or_variable(std::string_view v)
+{
+  return v.find_first_of("*?") != v.npos || v.find("${") != v.npos;
+}
+
+// AWS calls source-IP blocks broader than IPv4 /8 or IPv6 /32 public.
+bool is_narrow_network(const std::string& v)
+{
+  const auto ip = Condition::as_network(v);
+  if (!ip) {
+    return false;
+  }
+  if (!ip->v6) {
+    return ip->prefix >= 8;
+  }
+  // MaskedIP equality matches an IPv4 source against an IPv6 block as
+  // ::a.b.c.d, and a forwarded source may arrive as ::ffff:a.b.c.d, so such a
+  // block must cover no more than an IPv4 /8.
+  static const MaskedIP v4_compatible{true, Address{}, 96};
+  static const MaskedIP v4_mapped{true, Address{0xffff} << 32, 96};
+  if (*ip == v4_compatible || *ip == v4_mapped) {
+    return ip->prefix >= 96 + 8;
+  }
+  return ip->prefix >= 32;
+}
+
+// AWS allows a wildcard in the access point name, and only there, when the
+// account is fixed.
+bool is_fixed_access_point_arn(std::string_view v)
+{
+  static constexpr std::string_view accesspoint = ":accesspoint/";
+  const auto pos = v.find(accesspoint);
+  if (pos == v.npos) {
+    return false;
+  }
+  const auto account_arn = v.substr(0, pos);
+  return !has_wildcard_or_variable(account_arn) &&
+         std::count(account_arn.begin(), account_arn.end(), ':') == 4 &&
+         !account_arn.ends_with(':') &&
+         v.find("${", pos) == v.npos;
+}
+
+bool is_fixed_value(const std::string& key, const std::string& v)
+{
+  // Every unauthenticated request carries this aws:userid.
+  if (boost::iequals(key, "aws:userid") && boost::iequals(v, RGW_USER_ANON_ID)) {
+    return false;
+  }
+  if (boost::iequals(key, "s3:DataAccessPointArn") &&
+      is_fixed_access_point_arn(v)) {
+    return true;
+  }
+  return !has_wildcard_or_variable(v);
+}
+
+bool limits_to_fixed_values(const Condition& c)
+{
+  if (c.ifexists ||
+      std::none_of(std::begin(fixed_value_keys), std::end(fixed_value_keys),
+                   [&c](std::string_view k) { return boost::iequals(c.key, k); })) {
+    return false;
+  }
+  switch (c.op) {
+  case TokenID::IpAddress:
+    return boost::iequals(c.key, "aws:SourceIp") &&
+           std::all_of(c.vals.begin(), c.vals.end(), is_narrow_network);
+  case TokenID::StringEquals:
+  case TokenID::StringEqualsIgnoreCase:
+  case TokenID::StringLike:
+  case TokenID::ForAnyValueStringEquals:
+  case TokenID::ForAnyValueStringEqualsIgnoreCase:
+  case TokenID::ForAnyValueStringLike:
+  case TokenID::ArnEquals:
+  case TokenID::ArnLike:
+    return std::all_of(c.vals.begin(), c.vals.end(),
+                       [&c](const std::string& v) { return is_fixed_value(c.key, v); });
+  default:
+    return false;
+  }
+}
+} // anonymous namespace
 
 struct IsPublicStatement
 {
@@ -2190,8 +2278,15 @@ struct IsPublicStatement
     if (s.effect == Effect::Allow) {
       for (const auto& p : s.princ) {
         if (p.is_wildcard()) {
-          eval_log.format("Evaluating conditions in statement `{}`:", s);
-          return s.eval_conditions(iam_all_env, eval_log) == Effect::Allow;
+          for (const auto& c : s.conditions) {
+            if (limits_to_fixed_values(c)) {
+              eval_log.format("Statement `{}` is not public: `{}` limits it "
+                              "to fixed values.", s, c);
+              return false;
+            }
+          }
+          eval_log.format("Statement `{}` is public.", s);
+          return true;
         }
       }
     }
