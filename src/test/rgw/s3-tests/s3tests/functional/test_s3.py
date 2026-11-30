@@ -6361,6 +6361,23 @@ def test_multipart_copy_improper_range():
         assert error_code == 'InvalidArgument'
 
 
+def test_multipart_copy_if_match():
+    client = get_client()
+    src_key = 'source'
+    src_bucket_name = _create_key_with_random_content(src_key, size=5)
+    etag = client.head_object(Bucket=src_bucket_name, Key=src_key)['ETag']
+
+    response = client.create_multipart_upload(Bucket=src_bucket_name, Key='dest')
+    upload_id = response['UploadId']
+    copy_source = {'Bucket': src_bucket_name, 'Key': src_key}
+
+    client.upload_part_copy(Bucket=src_bucket_name, Key='dest', UploadId=upload_id, PartNumber=1, CopySource=copy_source, CopySourceIfMatch=etag)
+
+    e = assert_raises(ClientError, client.upload_part_copy, Bucket=src_bucket_name, Key='dest', UploadId=upload_id, PartNumber=2, CopySource=copy_source, CopySourceIfMatch='ABCORZ')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 412
+    assert error_code == 'PreconditionFailed'
+
 def test_multipart_copy_without_range():
     client = get_client()
     src_key = 'source'
