@@ -3416,6 +3416,45 @@ osd_k2 = osd_v2
             assert err == 'Host test failed to login to all registries'
             check_registry_credentials('json-url', 'json-user', 'json-pass')
 
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_registry_login_requeue_on_failure(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        # https://tracker.ceph.com/issues/83206
+        creds = {'registry_credentials': [{'url': 'u', 'username': 'n', 'password': 'p'}]}
+        serve = CephadmServe(cephadm_module)
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.set_store('registry_credentials', json.dumps(creds))
+            cephadm_module.cache.registry_login_queue.add('test')
+            assert cephadm_module.cache.host_needs_registry_login('test')
+            # the check itself must not consume the queue entry
+            assert cephadm_module.cache.host_needs_registry_login('test')
+
+            # failed login keeps the host queued so it is retried
+            _run_cephadm.side_effect = async_side_effect(('', 'error', 1))
+            r = cephadm_module.wait_async(serve._registry_login('test', creds))
+            assert r == 'Host test failed to login to all registries'
+            assert cephadm_module.cache.host_needs_registry_login('test')
+
+            # login raising (e.g. timeout / ssh error) keeps the host queued
+            _run_cephadm.side_effect = OrchestratorError('ssh failure')
+            with pytest.raises(OrchestratorError):
+                cephadm_module.wait_async(serve._registry_login('test', creds))
+            assert cephadm_module.cache.host_needs_registry_login('test')
+
+            # successful login with credentials that were replaced while the
+            # login was in flight (registry-login ran concurrently) keeps the
+            # host queued so it is logged in again with the new credentials
+            _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+            old_creds = {'registry_credentials': [{'url': 'u', 'username': 'old', 'password': 'p'}]}
+            r = cephadm_module.wait_async(serve._registry_login('test', old_creds))
+            assert r is None
+            assert cephadm_module.cache.host_needs_registry_login('test')
+
+            # successful login with the stored credentials dequeues the host
+            r = cephadm_module.wait_async(serve._registry_login('test', creds))
+            assert r is None
+            assert not cephadm_module.cache.host_needs_registry_login('test')
+
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm(json.dumps({
         'image_id': 'image_id',
                     'repo_digests': ['image@repo_digest'],

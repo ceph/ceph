@@ -1839,13 +1839,21 @@ class HostCache():
         return self.osdspec_last_applied[host][spec.service_name()] < self.last_device_change[host]
 
     def host_needs_registry_login(self, host: str) -> bool:
+        # Pure check: the host stays queued until mark_registry_login_done() is
+        # called after a successful login, so failed or timed out attempts
+        # are retried on the next opportunity.
         host = normalize_hostname(host)
         if host in self.mgr.offline_hosts:
             return False
-        if host in self.registry_login_queue:
-            self.registry_login_queue.remove(host)
-            return True
-        return False
+        return host in self.registry_login_queue
+
+    def mark_registry_login_done(self, host: str, registry_json: Dict[str, Any]) -> None:
+        # Only dequeue if the credentials used are still the stored ones; if
+        # `ceph cephadm registry-login` replaced them mid-login, keep the host
+        # queued so it is logged in again with the new credentials.
+        stored = self.mgr.get_store('registry_credentials')
+        if stored and json.loads(stored) == registry_json:
+            self.registry_login_queue.discard(normalize_hostname(host))
 
     def host_metadata_up_to_date(self, host: str) -> bool:
         host = normalize_hostname(host)

@@ -2268,6 +2268,7 @@ class CephadmServe:
             ['--registry-json', '-'], stdin=json.dumps(registry_json), error_ok=True)
         if code:
             return f"Host {host} failed to login to all registries"
+        self.mgr.cache.mark_registry_login_done(host, registry_json)
         return None
 
     async def _deploy_file_via_cephadm(
