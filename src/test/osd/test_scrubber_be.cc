@@ -273,11 +273,16 @@ class TestScrubber : public ScrubBeListener, public Scrub::SnapMapReaderI {
   /// \todo implement the mock.
   void submit_digest_fixes(const digests_fixes_t& fixes) final
   {
+    m_submitted_digest_fixes.insert(
+        m_submitted_digest_fixes.end(), fixes.begin(), fixes.end());
     std::cout << fmt::format("{} submit_digest_fixes({})",
 			     __func__,
 			     fmt::join(fixes, ","))
 	      << std::endl;
   }
+
+  /// all the digest fixes submitted by the backend
+  digests_fixes_t m_submitted_digest_fixes;
 
   int get_snaps(const hobject_t& hoid,
 		std::set<snapid_t>* snaps_set) const;
@@ -987,6 +992,120 @@ TEST_F(TestTScrubberBeSplitSnapset, clones_with_no_head)
     EXPECT_TRUE(std::get<inconsistent_snapset_wrapper>(w).headless());
   }
 }
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// Repairing, when only one copy of an object exists, and the data of that
+// copy does not match the data digest recorded in its object-info.
+//
+// As nothing corroborates the data of that sole copy, the recorded digest
+// is only updated (allowing the object to be recovered onto the other
+// OSDs) if 'osd_scrub_repair_digest_from_single_copy' is set.
+//
+// Three replicas. The clone-30 object is removed from two of them.
+// Parameters: is the configuration option set, and the OSD holding the
+// sole copy (as the outcome must not depend on the order of the shards).
+
+class TestTScrubberBeSoleCopy
+    : public TestTScrubberBe_data_1,
+      public ::testing::WithParamInterface<std::tuple<bool, int>> {
+ public:
+  static constexpr const char* conf_name =
+      "osd_scrub_repair_digest_from_single_copy";
+
+  void set_option(bool allow)
+  {
+    g_ceph_context->_conf.set_val(conf_name, allow ? "true" : "false");
+    g_ceph_context->_conf.apply_changes(nullptr);
+  }
+
+  void TearDown() override
+  {
+    set_option(false);
+    TestTScrubberBe_data_1::TearDown();
+  }
+
+  hobject_t the_clone;
+
+  /// remove the clone-30 object from all but one OSD. For the remaining
+  /// copy: have the object-info record a data digest that does not match
+  /// the data.
+  void leave_a_sole_copy(int sole_osd)
+  {
+    for (const auto& shard : acting_shards) {
+      auto& smap = sbe->faked_smap(shard);
+      const auto it = std::find_if(
+          smap.objects.begin(), smap.objects.end(),
+          [](const auto& o) { return o.first.snap == 0x30; });
+      ASSERT_NE(it, smap.objects.end());
+      the_clone = it->first;
+      if (shard.osd != sole_osd) {
+        smap.objects.erase(it);
+        continue;
+      }
+      auto& smobj = it->second;
+      ASSERT_TRUE(smobj.digest_present);
+      object_info_t oi{smobj.attrs.at(OI_ATTR)};
+      oi.set_data_digest(smobj.digest + 1);
+      bufferlist bl;
+      oi.encode(bl, -1ull);
+      smobj.attrs[OI_ATTR] = bl;
+    }
+  }
+};
+
+TEST_P(TestTScrubberBeSoleCopy, data_digest_of_a_sole_copy)
+{
+  const auto [allowed, sole_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  set_option(allowed);
+  sbe->update_repair_status(true);
+  leave_a_sole_copy(sole_osd);
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  const auto& to_repair = sbe->get_to_repair();
+  const auto& fixes = test_scrubber->m_submitted_digest_fixes;
+  const auto clone_fixes = std::count_if(
+      fixes.begin(), fixes.end(),
+      [this](const auto& fx) { return fx.first == the_clone; });
+  std::cout << fmt::format(
+                   "allowed: {} sole osd: {} primary: {} to-repair: {} "
+                   "digest fixes for the clone: {} inconsistencies: {} "
+                   "errors logged: {}",
+                   allowed, sole_osd, i_am.osd, to_repair.size(), clone_fixes,
+                   incons.size(), logger.err_count)
+            << std::endl;
+
+  if (allowed) {
+    // the recorded digest is fixed, and the sole copy is the source for
+    // recovering the object onto the two other OSDs
+    EXPECT_EQ(clone_fixes, 1);
+    ASSERT_EQ(to_repair.size(), 1u);
+    ASSERT_EQ(to_repair.begin()->first, the_clone);
+    const auto& obj_repair = to_repair.begin()->second;
+    EXPECT_EQ(obj_repair.auth_shard.osd, sole_osd);
+    EXPECT_EQ(obj_repair.bad_shards.size(), 2u);
+    EXPECT_FALSE(obj_repair.bad_shards.contains(obj_repair.auth_shard));
+  } else {
+    // nothing is fixed, and there is no source to repair from
+    EXPECT_EQ(clone_fixes, 0);
+    EXPECT_EQ(to_repair.size(), 0u);
+  }
+
+  // The object itself is always reported. If nothing is to be repaired, and
+  // the Primary is one of the OSDs lacking the clone, the snap-set checks
+  // (which are then performed on the Primary's own version of the objects)
+  // report the missing clone, too.
+  const int expected_errs = (allowed || sole_osd == i_am.osd) ? 1 : 2;
+  EXPECT_EQ(incons.size(), expected_errs);
+  logger.set_expected_err_count(expected_errs);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SoleCopy,
+    TestTScrubberBeSoleCopy,
+    ::testing::Combine(::testing::Bool(), ::testing::Values(0, 1, 2)));
 
 TEST_F(TestTScrubberBe_data_1, snapmapper_1)
 {
