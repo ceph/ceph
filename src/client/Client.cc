@@ -11631,6 +11631,14 @@ void Client::C_Read_Sync_NonBlocking::retry()
                         std::scoped_lock l(clnt->client_lock);
                         clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
                       }
+                      // Only a short read (or ENOENT) can get to the getattr
+                      // in finish(): anything else completes here, and does
+                      // not wait behind a completion that waits for the MDS.
+                      if ((r >= 0 && tbl.length() >= (unsigned)wanted) ||
+                          (r < 0 && r != -ENOENT)) {
+                        complete(r);
+                        return;
+                      }
                       clnt->nonblocking_read_finisher.queue(
                         new LambdaContext([this](int r) { complete(r); }), r);
                     }));
