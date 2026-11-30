@@ -16625,7 +16625,7 @@ paths:
         required: true
         schema:
           type: string
-      - default: 'false'
+      - default: false
         description: Force delete
         in: query
         name: force
@@ -17858,12 +17858,12 @@ paths:
         required: true
         schema:
           type: string
-      - default: 'false'
+      - default: false
         description: Force remove the RBD image
         in: query
         name: force
         schema:
-          type: string
+          type: boolean
       - allowEmptyValue: true
         description: NVMeoF gateway group
         in: query
