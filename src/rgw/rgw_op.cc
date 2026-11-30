@@ -4588,6 +4588,12 @@ int RGWPutObj::init_processing(optional_yield y) {
       }
       copy_source_range_fst = strtoull(first.c_str(), NULL, 10);
       copy_source_range_lst = strtoull(last.c_str(), NULL, 10);
+      // a value of 2^63 or more does not fit in off_t and comes out negative
+      if (copy_source_range_fst < 0 || copy_source_range_lst < 0) {
+        ret = -ERANGE;
+        ldpp_dout(this, 5) << "x-amz-copy-source-range value out of range" << dendl;
+        return ret;
+      }
       if (copy_source_range_fst > copy_source_range_lst) {
         ret = -ERANGE;
         ldpp_dout(this, 5) << "x-amz-copy-source-range bad format first number bigger than second" << dendl;
