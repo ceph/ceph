@@ -425,8 +425,8 @@ stop_gw_daemon () {
         | jq -e --arg d "$dname" 'any(.[]; .daemon_name==$d)' >/dev/null 2>&1; then
         echo "    [WARN] derived daemon '$dname' not found in 'ceph orch ps' for gw-id $gw_id" >&2
     fi
-    echo "    ceph orch daemon stop $dname"
-    ceph orch daemon stop "$dname"
+    echo "    ceph orch daemon stop $dname --force"
+    ceph orch daemon stop "$dname" --force
     # Best-effort: the ANA-failover wait below is the real assertion.
     wait_daemon_state "$gw_id" stopped || true
 }
