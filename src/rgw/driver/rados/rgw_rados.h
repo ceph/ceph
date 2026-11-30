@@ -896,8 +896,9 @@ public:
 
       /* head_write_failed: an earlier attempt's head write failed.
        * retries_left, if an older head replaced the one it read: > 0, the
-       * write retries (*retry is set); 0, it is out of retries; < 0, it never
-       * retries. without a retry, the replaced head is a lost race */
+       * write retries (*retry is set); 0, it is out of retries and fails with
+       * ERR_SERVICE_UNAVAILABLE; < 0, it never retries, and the replaced head
+       * is a lost race */
       int _do_write_meta(uint64_t size, uint64_t accounted_size,
                      std::map<std::string, bufferlist>& attrs,
                      bool assume_noent, bool head_write_failed,
