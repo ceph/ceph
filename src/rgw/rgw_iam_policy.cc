@@ -1050,12 +1050,17 @@ bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
   }
 
   if (isruntime) {
-    string k = vals.back();
-    k.erase(0,2); //erase $, {
-    k.erase(k.length() - 1, 1); //erase }
-    const auto& it = env.equal_range(k);
-    for (auto itr = it.first; itr != it.second; itr++) {
-      runtime_vals.emplace_back(itr->second);
+    // any of the values may be the ${...} variable that made this a runtime
+    // condition, and the others are not variables
+    for (const auto& v : vals) {
+      if (v.size() < 3 || !v.starts_with("${") || !v.ends_with('}')) {
+        continue;
+      }
+      const string k = v.substr(2, v.size() - 3);
+      const auto& it = env.equal_range(k);
+      for (auto itr = it.first; itr != it.second; itr++) {
+        runtime_vals.emplace_back(itr->second);
+      }
     }
   }
   const auto& s = i->second;

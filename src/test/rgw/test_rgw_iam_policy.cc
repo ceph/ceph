@@ -215,6 +215,41 @@ TEST_F(PolicyTest, Eval1) {
 
 }
 
+TEST_F(PolicyTest, EvalVariableAmongConditionValues) {
+  // the variable need not be the last value of its condition
+  const string policy = R"(
+{
+  "Version": "2012-10-17",
+  "Statement": {
+    "Effect": "Allow",
+    "Action": "s3:ListBucket",
+    "Resource": "arn:aws:s3:::example_bucket",
+    "Condition": {
+      "StringEquals": {
+        "s3:prefix": ["${aws:username}", "x"]
+      }
+    }
+  }
+}
+)";
+  auto p = Policy(cct.get(), &arbitrary_tenant, policy, true);
+  boost::optional<Principal> principal;
+  ARN arn(Partition::aws, Service::s3,
+	  "", arbitrary_tenant, "example_bucket");
+
+  Environment own;
+  own.emplace("aws:username", "alice");
+  own.emplace("s3:prefix", "alice");
+  EXPECT_EQ(p.eval(own, none, s3ListBucket, arn, principal),
+            Effect::Allow);
+
+  Environment other;
+  other.emplace("aws:username", "alice");
+  other.emplace("s3:prefix", "bob");
+  EXPECT_EQ(p.eval(other, none, s3ListBucket, arn, principal),
+            Effect::Pass);
+}
+
 TEST_F(PolicyTest, Parse2) {
   boost::optional<Policy> p;
 
