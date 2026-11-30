@@ -49,30 +49,72 @@ loki.relabel "ceph_component" {
 	}
 }
 
-// Journald: Cephadm units only (not host-wide journal).
+// Journald: non-core Cephadm units + monitoring stack.
+// Core daemons (osd/mon/mgr/mds) are file-only via ceph_component — drop them here.
 // Unit form: ceph-<fsid>@<type>.<id>[.service] → component=<type>
-// Keep stream labels aligned with file path: job, host, component only.
 loki.relabel "ceph_journal" {
-	forward_to = [loki.process.remove_timestamp.receiver]
+	forward_to = []
 
+	// Keep cephadm-managed units only
 	rule {
 		source_labels = ["__journal__systemd_unit"]
 		regex         = "ceph-[^@]+@([^.]+)\\..*"
 		action        = "keep"
 	}
 
-	// Drop collectors / monitoring stack (cardinality + self-ingest)
+	// Core logs come from files — do not double-ingest from journal
 	rule {
 		source_labels = ["__journal__systemd_unit"]
-		regex         = "ceph-[^@]+@(alloy|loki|promtail|prometheus|grafana|alertmanager|node-exporter|pushgateway|snmp-gateway|mgmt-gateway|oauth2-proxy)\\..*"
+		regex         = "ceph-[^@]+@(osd|mon|mgr|mds)\\..*"
 		action        = "drop"
 	}
 
+	// Extract component (e.g. rgw, nfs, prometheus, alloy)
 	rule {
 		source_labels = ["__journal__systemd_unit"]
 		regex         = "ceph-[^@]+@([^.]+)\\..*"
 		target_label  = "component"
 		replacement   = "$1"
+	}
+
+	// Journal severity for monitoring warn/error filtering
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+
+	// Mark monitoring stack for noise / self-ingest filtering
+	rule {
+		source_labels = ["component"]
+		regex         = "(alloy|loki|promtail|prometheus|grafana|alertmanager|node-exporter|pushgateway|snmp-gateway|mgmt-gateway|oauth2-proxy)"
+		target_label  = "stack"
+		replacement   = "monitoring"
+		action        = "replace"
+	}
+}
+
+// Drop monitoring chatter + self-ingest; keep warn/error only for monitoring.
+// Non-monitoring journal lines (nfs, nvmeof, …) pass through unchanged.
+// Ceph API HTTP errors/warnings from mgr/etc. arrive via file path (ceph_component).
+loki.process "filter_monitoring_noise" {
+	forward_to = [loki.process.remove_timestamp.receiver]
+
+	// Monitoring: keep warning/err/crit/alert/emerg only
+	stage.match {
+		selector = "{stack=\"monitoring\", level=~\"debug|info|notice\"}"
+		stage.drop {
+			expression         = ".*"
+			drop_counter_reason = "monitoring_non_warning"
+		}
+	}
+
+	// Monitoring: drop scrape/health chatter and Loki/Alloy self-ingest
+	stage.match {
+		selector = "{stack=\"monitoring\"}"
+		stage.drop {
+			expression = "(?i).*(GET /metrics|GET /api/health|GET /ready|POST /loki/api/v1/push|msg=\"finished call\"|level=debug).*"
+			drop_counter_reason = "monitoring_noise"
+		}
 	}
 }
 
@@ -80,7 +122,7 @@ loki.source.journal "ceph_daemons" {
 	max_age       = "12h"
 	path          = "/var/log/journal"
 	relabel_rules = loki.relabel.ceph_journal.rules
-	forward_to    = [loki.process.remove_timestamp.receiver]
+	forward_to    = [loki.process.filter_monitoring_noise.receiver]
 	labels        = {
 		job  = "Cluster Logs",
 		host = constants.hostname,

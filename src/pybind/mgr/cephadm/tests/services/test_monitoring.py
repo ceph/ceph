@@ -1216,17 +1216,21 @@ class TestMonitoring:
                 assert r'.*/ceph\\.log$' in alloy_cfg
                 assert 'replacement   = "cluster"' in alloy_cfg
 
+    @staticmethod
+    def _alloy_config(cephadm_module: CephadmOrchestrator) -> str:
+        daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
+        config, _ = service_registry.get_service('alloy').generate_config(
+            DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
+        return config['files']['config.alloy']
+
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_alloy_journal_ceph_daemons_config(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
-        """Journald source must collect Cephadm units and label component from unit type."""
+        """Journald collects Cephadm units; core daemons are file-only."""
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
 
         with with_host(cephadm_module, 'test'):
             with with_service(cephadm_module, MonitoringSpec('alloy')):
-                daemon_spec = CephadmDaemonDeploySpec('test', 'daemon', 'alloy')
-                config, _ = service_registry.get_service('alloy').generate_config(
-                    DaemonDeployContext(daemon_spec, MonitoringSpec('alloy')))
-                alloy_cfg = config['files']['config.alloy']
+                alloy_cfg = self._alloy_config(cephadm_module)
 
                 assert 'loki.source.journal "ceph_daemons"' in alloy_cfg
                 assert 'loki.relabel "ceph_journal"' in alloy_cfg
@@ -1236,27 +1240,197 @@ class TestMonitoring:
                 generic = r'ceph-[^@]+@([^.]+)\\..*'
                 assert generic in alloy_cfg
                 assert 'action        = "keep"' in alloy_cfg
-                assert 'action        = "drop"' in alloy_cfg
                 assert 'target_label  = "component"' in alloy_cfg
                 assert 'replacement   = "$1"' in alloy_cfg
-                # Monitoring / collector units are dropped
+                # Core daemons come from files — drop from journal
+                assert r'ceph-[^@]+@(osd|mon|mgr|mds)\\..*' in alloy_cfg
+                assert 'action        = "drop"' in alloy_cfg
+                # Journal severity → level (used by monitoring filter)
+                assert 'source_labels = ["__journal_priority_keyword"]' in alloy_cfg
+                assert 'target_label  = "level"' in alloy_cfg
+                # Monitoring labeled stack=monitoring (not dropped at relabel)
+                assert 'replacement   = "monitoring"' in alloy_cfg
+                assert 'target_label  = "stack"' in alloy_cfg
                 assert (
-                    r'ceph-[^@]+@(alloy|loki|promtail|prometheus|grafana|'
-                    r'alertmanager|node-exporter|pushgateway|snmp-gateway|'
-                    r'mgmt-gateway|oauth2-proxy)\\..*'
+                    r'(alloy|loki|promtail|prometheus|grafana|alertmanager|'
+                    r'node-exporter|pushgateway|snmp-gateway|mgmt-gateway|'
+                    r'oauth2-proxy)'
                     in alloy_cfg
                 )
-                # Do not promote high-cardinality / journal-only labels
+                # Do not promote high-cardinality journal-only labels
                 assert 'target_label  = "unit"' not in alloy_cfg
                 assert 'target_label  = "comm"' not in alloy_cfg
                 assert 'target_label  = "syslog_id"' not in alloy_cfg
-                assert 'target_label  = "level"' not in alloy_cfg
                 assert 'replacement   = "journald"' not in alloy_cfg
-                # Journal feeds the shared process pipeline
+                # Journal → monitoring filter → timestamp strip → write
                 assert (
-                    'forward_to    = [loki.process.remove_timestamp.receiver]'
+                    'forward_to    = [loki.process.filter_monitoring_noise.receiver]'
                     in alloy_cfg
                 )
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_filter_monitoring_noise_config(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Monitoring journal lines are warn/error-only; self-ingest noise is dropped."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                alloy_cfg = self._alloy_config(cephadm_module)
+
+                assert 'loki.process "filter_monitoring_noise"' in alloy_cfg
+                assert (
+                    'forward_to = [loki.process.remove_timestamp.receiver]'
+                    in alloy_cfg
+                )
+                # Drop debug/info/notice for monitoring stack
+                assert 'stack=\\"monitoring\\"' in alloy_cfg or 'stack="monitoring"' in alloy_cfg
+                assert 'level=~\\"debug|info|notice\\"' in alloy_cfg or \
+                    'level=~"debug|info|notice"' in alloy_cfg
+                assert 'drop_counter_reason = "monitoring_non_warning"' in alloy_cfg
+                # Drop scrape / Loki push self-ingest chatter
+                assert 'drop_counter_reason = "monitoring_noise"' in alloy_cfg
+                assert 'GET /metrics' in alloy_cfg
+                assert 'GET /api/health' in alloy_cfg
+                assert 'GET /ready' in alloy_cfg
+                assert 'POST /loki/api/v1/push' in alloy_cfg
+                assert 'finished call' in alloy_cfg
+                # File path still bypasses this filter (mgr HTTP errors stay via files)
+                assert 'loki.relabel "ceph_component"' in alloy_cfg
+                assert 'forward_to = [loki.process.remove_timestamp.receiver]' in alloy_cfg
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_file_component_label_regex(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """File path component rules must map Ceph log filenames to component labels."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                alloy_cfg = self._alloy_config(cephadm_module)
+
+                daemon_pat = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if 'ceph-([^.]+)' in e and 'ceph-client' not in e
+                    )
+                )
+                client_pat = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if 'ceph-client' in e
+                    )
+                )
+                cluster_pat = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if r'ceph\\.log$' in e
+                    )
+                )
+
+                assert daemon_pat.search('/var/log/ceph/fsid/ceph-osd.0.log').group(1) == 'osd'
+                assert daemon_pat.search('/var/log/ceph/fsid/ceph-mon.a.log').group(1) == 'mon'
+                assert daemon_pat.search('/var/log/ceph/fsid/ceph-mgr.host1.log').group(1) == 'mgr'
+                assert daemon_pat.search('/var/log/ceph/fsid/ceph-mds.fs-a.log').group(1) == 'mds'
+                assert client_pat.search(
+                    '/var/log/ceph/fsid/ceph-client.rgw.realm.zone.host.log'
+                ).group(1) == 'rgw'
+                assert client_pat.search(
+                    '/var/log/ceph/fsid/ceph-client.nfs.foo.log'
+                ).group(1) == 'nfs'
+                assert cluster_pat.search('/var/log/ceph/fsid/ceph.log')
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_journal_unit_component_and_core_drop(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Journal unit regex extracts component; core units match the drop rule."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                alloy_cfg = self._alloy_config(cephadm_module)
+
+                unit_re = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if e.startswith('ceph-[^@]+@([^.]+)')
+                    )
+                )
+                core_drop_re = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if 'osd|mon|mgr|mds' in e
+                    )
+                )
+                monitoring_re = re.compile(
+                    next(
+                        e.encode('utf-8').decode('unicode_escape')
+                        for e in re.findall(r'regex\s*=\s*"([^"]+)"', alloy_cfg)
+                        if e.startswith('(alloy|loki|promtail')
+                    )
+                )
+
+                assert unit_re.match('ceph-abc123@rgw.realm.zone.service').group(1) == 'rgw'
+                assert unit_re.match('ceph-abc123@nfs.foo.service').group(1) == 'nfs'
+                assert unit_re.match('ceph-abc123@prometheus.a.service').group(1) == 'prometheus'
+
+                for core in ('osd', 'mon', 'mgr', 'mds'):
+                    assert core_drop_re.match(f'ceph-abc123@{core}.0.service')
+
+                assert not core_drop_re.match('ceph-abc123@rgw.zone.service')
+                assert not core_drop_re.match('ceph-abc123@prometheus.a.service')
+
+                for mon_comp in ('alloy', 'loki', 'prometheus', 'grafana', 'alertmanager'):
+                    assert monitoring_re.match(mon_comp)
+
+                assert not monitoring_re.match('rgw')
+                assert not monitoring_re.match('osd')
+
+    @staticmethod
+    def _alloy_quoted_string(alloy_cfg: str, key: str, containing: str) -> str:
+        """Extract a River double-quoted attribute value (handles \\ escapes)."""
+        for match in re.finditer(
+                rf'{re.escape(key)}\s*=\s*"((?:\\.|[^"\\])*)"', alloy_cfg):
+            raw = match.group(1)
+            if containing in raw:
+                return raw.encode('utf-8').decode('unicode_escape')
+        raise AssertionError(f'quoted {key} containing {containing!r} not found')
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_alloy_monitoring_noise_drop_expression(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """Self-ingest / scrape lines must match the monitoring noise drop regex."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, MonitoringSpec('alloy')):
+                alloy_cfg = self._alloy_config(cephadm_module)
+                noise = self._alloy_quoted_string(
+                    alloy_cfg, 'expression', 'POST /loki/api/v1/push')
+                noise_re = re.compile(noise)
+
+                should_drop = [
+                    'GET /metrics 200 OK',
+                    'GET /api/health success',
+                    'GET /ready',
+                    'ts=1 msg="POST /loki/api/v1/push" status=204',
+                    'msg="finished call" method=push',
+                    'level=debug scraping target',
+                    'LEVEL=DEBUG something',
+                ]
+                should_keep = [
+                    'level=error failed to scrape target',
+                    'level=warn datasource timeout',
+                    'HTTP 500 from dashboard API',
+                    'mgr: error handling REST request',
+                ]
+                for line in should_drop:
+                    assert noise_re.search(line), f'expected drop for: {line!r}'
+                for line in should_keep:
+                    assert noise_re.search(line) is None, f'unexpected drop for: {line!r}'
 
     @staticmethod
     def _alloy_timestamp_regex(alloy_cfg: str) -> Pattern:
