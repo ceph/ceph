@@ -482,20 +482,20 @@ option(WITH_CPUTRACE "Enable Cputrace support via the admin socket" OFF)
 # Lockstat defaults ON only for Linux x86 with a supported toolchain.
 set(_lockstat_default OFF)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-    AND CMAKE_SYSTEM_PROCESSOR MATCHES "i386|i686|amd64|x86_64|AMD64")
-  foreach(_lang IN ITEMS C CXX)
-    if(DEFINED CMAKE_${_lang}_COMPILER_ID AND DEFINED CMAKE_${_lang}_COMPILER_VERSION)
-      if(CMAKE_${_lang}_COMPILER_ID STREQUAL "GNU"
-              AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL "11")
-        set(_lockstat_default ON)
-      elseif(CMAKE_${_lang}_COMPILER_ID STREQUAL "Clang"
-              AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL "18")
-        set(_lockstat_default ON)
-      endif()
-    endif()
-  endforeach()
-endif()
+# if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+#     AND CMAKE_SYSTEM_PROCESSOR MATCHES "i386|i686|amd64|x86_64|AMD64")
+#   foreach(_lang IN ITEMS C CXX)
+#     if(DEFINED CMAKE_${_lang}_COMPILER_ID AND DEFINED CMAKE_${_lang}_COMPILER_VERSION)
+#       if(CMAKE_${_lang}_COMPILER_ID STREQUAL "GNU"
+#               AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL "11")
+#         set(_lockstat_default ON)
+#       elseif(CMAKE_${_lang}_COMPILER_ID STREQUAL "Clang"
+#               AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL "18")
+#         set(_lockstat_default ON)
+#       endif()
+#     endif()
+#   endforeach()
+# endif()
 
 option(WITH_CEPH_LOCKSTAT "Enable LockStat collection" ${_lockstat_default})
 
