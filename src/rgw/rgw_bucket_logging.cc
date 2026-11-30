@@ -1162,6 +1162,27 @@ static bool has_default_encryption(const bufferlist& bl) {
   return !conf.sse_algorithm().empty();
 }
 
+bool is_logging_target(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& attrs) {
+  const auto iter = attrs.find(RGW_ATTR_BUCKET_LOGGING_SOURCES);
+  if (iter == attrs.end()) {
+    return false;
+  }
+  // the attribute is kept when the last source is removed, so check that
+  // the list of sources is not empty
+  source_buckets sources;
+  try {
+    auto bl_iter = iter->second.cbegin();
+    ceph::decode(sources, bl_iter);
+  } catch (buffer::error& err) {
+    // the attribute exists but cannot be decoded: assume the bucket
+    // is a logging target
+    ldpp_dout(dpp, 5) << "WARNING: failed to decode logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
+      << "'. error: " << err.what() << dendl;
+    return true;
+  }
+  return !sources.empty();
+}
+
 int verify_target_bucket_attributes(const DoutPrefixProvider* dpp, rgw::sal::Bucket* target_bucket, std::string* err_message) {
   const auto& target_info = target_bucket->get_info();
   if (target_info.requester_pays) {

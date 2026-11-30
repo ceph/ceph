@@ -10478,6 +10478,18 @@ void RGWPutBucketEncryption::execute(optional_yield y)
     return;
   }
 
+  // a bucket logging target must not have default encryption: PutBucketLogging
+  // refuses such a target, and records for an encrypted target are dropped
+  if (!bucket_encryption_conf.sse_algorithm().empty() &&
+      rgw::bucketlogging::is_logging_target(this, s->bucket->get_attrs())) {
+    ldpp_dout(this, 1) << "ERROR: bucket '" << s->bucket->get_key()
+      << "' is a bucket logging target and cannot be configured with encryption" << dendl;
+    s->err.message = fmt::format("Bucket '{}' is a bucket logging target and cannot be configured with encryption",
+                                 s->bucket->get_name());
+    op_ret = -EINVAL;
+    return;
+  }
+
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                          &data, nullptr, s->info, s->err, y);
   if (op_ret < 0) {
