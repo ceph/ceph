@@ -1930,14 +1930,16 @@ void PGScrubber::emit_chunk_result(
     // Emitted once at end of scrub in emit_scrub_result (matches classic OSD).
     //
     // Classic OSD counts an object as inconsistent only when inconsistents()
-    // is called, which requires opt_ers.has_value() from for_empty_auth_list().
-    // Two cases cause opt_ers=nullopt (object NOT counted as inconsistent):
+    // is called, which requires an auth to be selected, and
+    // for_empty_auth_list() to succeed.
+    // Two cases in which the object is NOT counted as inconsistent:
     //   1. "failed to pick suitable object info": !is_auth_available — no shard
     //      has selected_oi=true (all shards have blocking errors on OI).
-    //      (scrub_backend.cc:982-1001 — m_missing/m_inconsistent not populated)
+    //      (ScrubBackend::compare_obj_in_maps() returns early: m_missing and
+    //      the count of inconsistent objects are not updated)
     //   2. "failed to pick suitable auth object": all shards have shard-level
-    //      errors (auth_list and obj_errors both empty → nullopt).
-    //      (scrub_backend.cc:1066-1070 — for_empty_auth_list returns nullopt)
+    //      errors (auth_list and obj_errors both empty).
+    //      (ScrubBackend::for_empty_auth_list() returns 'false')
     // In crimson these cases are detectable via:
     //   Case 1: no shard has selected_oi=true
     //   Case 2: selected_oi is set (auth chosen) but ALL shards have errors
@@ -2355,7 +2357,7 @@ void PGScrubber::emit_scrub_result(
       //                afterward to get the updated error counts.
       //                "has_error" = objects were marked missing for recovery
       //                (m_objects_repaired > 0), matching classic's
-      //                authoritative_peers_count() > 0.
+      //                repairable_objects_count() > 0.
       int total_errors = pg_stats.stats.sum.num_shallow_scrub_errors +
                          pg_stats.stats.sum.num_deep_scrub_errors;
 
