@@ -1,4 +1,5 @@
 import { IngressMode } from '../nfs.constant';
+import type { NFSBwIopConfig } from './nfs-cluster-config';
 
 export interface NFSBackend {
   hostname: string;
@@ -38,6 +39,43 @@ export interface NFSClusterOption {
 export interface NFSShare {
   cluster_id?: string;
   export_id?: number;
+}
+
+export interface NfsClient {
+  addresses: string | string[];
+  access_type: string;
+  squash: string;
+}
+
+export interface NfsFsal {
+  name: string;
+  user_id?: string;
+  fs_name?: string;
+  sec_label_xattr?: string | null;
+}
+
+export interface NfsFormModel {
+  cluster_id?: string;
+  export_id?: number;
+  path?: string;
+  pseudo?: string | null;
+  access_type?: string;
+  squash?: string;
+  security_label?: boolean;
+  clients: NfsClient[];
+  fsal: NfsFsal;
+  protocols?: number[];
+  transports?: string[];
+  protocolNfsv3?: boolean;
+  protocolNfsv4?: boolean;
+  transportTCP?: boolean;
+  transportUDP?: boolean;
+  transportRDMA?: boolean;
+  sec_label_xattr?: string;
+  rgw_export_type?: string;
+  subvolume?: string;
+  subvolume_group?: string;
+  rateLimit?: NFSBwIopConfig;
 }
 
 export interface NFSBindAddr {

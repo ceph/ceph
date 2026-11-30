@@ -8,6 +8,7 @@ import { NfsService } from '~/app/shared/api/nfs.service';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { CdValidators } from '~/app/shared/forms/cd-validators';
+import { NfsClient } from '../models/nfs.model';
 
 @Component({
   selector: 'cd-nfs-form-client',
@@ -20,7 +21,7 @@ export class NfsFormClientComponent implements OnInit {
   form: CdFormGroup;
 
   @Input()
-  clients: any[];
+  clients: NfsClient[];
 
   @ContentChild('squashHelper', { static: true }) squashHelperTpl: TemplateRef<any>;
 

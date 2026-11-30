@@ -123,7 +123,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerShare QoS type and remove for others', () => {
-      component.qosTypeVal = 'PerShare';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare');
       component.rateLimitForm.controls['enable_qos'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_export_read_bw'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_export_write_bw'], 'addValidators');
@@ -145,7 +145,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerClient QoS type and remove for others', () => {
-      component.qosTypeVal = 'PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.controls['enable_qos'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_client_read_bw'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_client_write_bw'], 'addValidators');
@@ -167,7 +167,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerShare_PerClient QoS type and remove for others', () => {
-      component.qosTypeVal = 'PerShare_PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare_PerClient');
       component.rateLimitForm.controls['enable_qos'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_export_read_bw'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_export_write_bw'], 'addValidators');
@@ -189,7 +189,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerShare QoS type for IOPS and remove for others', () => {
-      component.qosTypeVal = 'PerShare';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare');
       component.rateLimitForm.controls['enable_ops'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_export_iops'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_client_iops'], 'removeValidators');
@@ -203,7 +203,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerClient QoS type for IOPS and remove for others', () => {
-      component.qosTypeVal = 'PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.controls['enable_ops'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_client_iops'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_export_iops'], 'removeValidators');
@@ -217,7 +217,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should set validators for PerShare_PerClient QoS type for IOPS and remove for others', () => {
-      component.qosTypeVal = 'PerShare_PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare_PerClient');
       component.rateLimitForm.controls['enable_ops'].setValue(true);
       jest.spyOn(component.rateLimitForm.controls['max_export_iops'], 'addValidators');
       jest.spyOn(component.rateLimitForm.controls['max_client_iops'], 'addValidators');
@@ -238,9 +238,9 @@ describe('NfsRateLimitComponent', () => {
 
     it('should refresh validators via setValidation', () => {
       jest.spyOn(component, 'setValidation');
-      component.showMaxBwNote(true, 'bw');
+      component.showMaxBwNote();
       expect(component.setValidation).toHaveBeenCalled();
-      component.showMaxBwNote(false, 'iops');
+      component.showMaxBwNote();
       expect(component.setValidation).toHaveBeenCalledTimes(2);
     });
   });
@@ -326,7 +326,7 @@ describe('NfsRateLimitComponent', () => {
         combined_rw_bw_control: true,
         max_export_combined_bw: 1048576
       };
-      component.qosTypeVal = QOSType.PerShare;
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerShare);
       component.setFormData(data);
 
       expect(component.combinedBwCtrl).toBe(true);
@@ -340,6 +340,22 @@ describe('NfsRateLimitComponent', () => {
           max_client_combined_bw: 0
         })
       );
+    });
+
+    it('should clear combined bandwidth when split read/write fields are edited', () => {
+      component.setFormData({
+        enable_bw_control: true,
+        enable_iops_control: false,
+        qos_type: 'PerShare',
+        combined_rw_bw_control: true,
+        max_export_combined_bw: 1048576
+      });
+      expect(component.combinedBwCtrl).toBe(true);
+
+      component.onSplitBwEdit();
+
+      expect(component.combinedBwCtrl).toBe(false);
+      expect(component._getRateLimitArgs().combined_rw_bw_control).toBe(false);
     });
   });
 
@@ -387,7 +403,7 @@ describe('NfsRateLimitComponent', () => {
   describe('_getRateLimitArgs', () => {
     beforeEach(() => {
       component.createForm();
-      component.qosTypeVal = 'PerShare';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare');
     });
 
     it('should return the correct rate limit args for PerShare', () => {
@@ -405,7 +421,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should return the correct rate limit args for PerClient', () => {
-      component.qosTypeVal = 'PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.get('enable_qos')?.setValue(true);
       component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.get('max_client_read_bw')?.setValue(300);
@@ -420,7 +436,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should return the correct rate limit args for PerSharePerClient', () => {
-      component.qosTypeVal = 'PerShare_PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare_PerClient');
       component.rateLimitForm.get('enable_qos')?.setValue(true);
       component.rateLimitForm.get('qos_type')?.setValue('PerShare_PerClient');
       component.rateLimitForm.get('max_export_read_bw')?.setValue(100);
@@ -451,7 +467,7 @@ describe('NfsRateLimitComponent', () => {
   describe('_getRateLimitOpsArgs', () => {
     beforeEach(() => {
       component.createForm();
-      component.qosTypeVal = 'PerShare';
+      component.rateLimitForm.get('qos_type')?.setValue('PerShare');
     });
 
     it('should return IOPS args for PerShare using unified qos_type', () => {
@@ -465,7 +481,7 @@ describe('NfsRateLimitComponent', () => {
     });
 
     it('should return IOPS args for PerClient using unified qos_type', () => {
-      component.qosTypeVal = 'PerClient';
+      component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.get('enable_ops')?.setValue(true);
       component.rateLimitForm.get('qos_type')?.setValue('PerClient');
       component.rateLimitForm.get('max_client_iops')?.setValue(1000);

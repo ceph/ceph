@@ -1075,7 +1075,6 @@ class NFSCluster:
             elif bw_obj is not None:
                 if not qos_type:
                     raise Exception("qos_type is required when enabling bandwidth control")
-                bw_obj.qos_bandwidth_checks(qos_type)
                 final_bw = bw_obj
 
             if disable_ops:
@@ -1083,7 +1082,6 @@ class NFSCluster:
             elif ops_obj is not None:
                 if not qos_type:
                     raise Exception("qos_type is required when enabling IOPS control")
-                ops_obj.qos_ops_checks(qos_type)
                 final_ops = ops_obj
 
             bw_enabled = bool(final_bw and final_bw.enable_bw_ctrl)

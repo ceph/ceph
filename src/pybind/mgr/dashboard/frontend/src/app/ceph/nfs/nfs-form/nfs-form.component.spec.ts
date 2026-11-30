@@ -52,7 +52,7 @@ describe('NfsFormComponent', () => {
 
   const flushClusterQos = () => {
     httpTesting
-      .match((request) => request.url.startsWith('api/nfs-ganesha/cluster/qos/'))
+      .match((request) => request.url.startsWith('api/nfs-ganesha/cluster/qos'))
       .forEach((req) => req.flush({}));
   };
 
@@ -94,10 +94,10 @@ describe('NfsFormComponent', () => {
     // Cluster QoS is part of the edit forkJoin; flushing it completes getData and
     // may immediately trigger the export QoS request.
     httpTesting
-      .match((request) => request.url.startsWith('api/nfs-ganesha/cluster/qos/'))
+      .match((request) => request.url.startsWith('api/nfs-ganesha/cluster/qos'))
       .forEach((req) => req.flush({}));
     httpTesting
-      .match((request) => request.url.startsWith('api/nfs-ganesha/export/qos/'))
+      .match((request) => request.url.startsWith('api/nfs-ganesha/export/qos'))
       .forEach((req) => req.flush({}));
     httpTesting.verify();
     expect(component.nfsForm.value).toMatchObject({
