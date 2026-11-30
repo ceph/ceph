@@ -5,6 +5,8 @@
   ``mgr/balancer/warn_inactive_after`` (default one day). Clusters that keep
   the balancer off on purpose will see this warning after upgrade; disable it
   with ``ceph config set mgr mgr/balancer/warn_inactive_after 0``.
+  The Prometheus module exports the balancer state as ``ceph_balancer_active``
+  and ``ceph_balancer_info``.
 
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
