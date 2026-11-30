@@ -6330,6 +6330,25 @@ def test_multipart_copy_invalid_range():
     assert error_code == 'InvalidRange'
 
 
+def test_multipart_copy_range_bound_too_large():
+    client = get_client()
+    src_key = 'source'
+    src_bucket_name = _create_key_with_random_content(src_key, size=5)
+
+    response = client.create_multipart_upload(Bucket=src_bucket_name, Key='dest')
+    upload_id = response['UploadId']
+
+    copy_source = {'Bucket': src_bucket_name, 'Key': src_key}
+    # 2^63 does not fit in a signed 64-bit offset
+    for copy_source_range in ['bytes=9223372036854775808-9223372036854775809',
+                              'bytes=9223372036854775808-4',
+                              'bytes=0-18446744073709551616']:
+        e = assert_raises(ClientError, client.upload_part_copy, Bucket=src_bucket_name, Key='dest', UploadId=upload_id, CopySource=copy_source, CopySourceRange=copy_source_range, PartNumber=1)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status in [400, 416]
+        assert error_code == 'InvalidRange'
+
+
 # TODO: remove fails_on_rgw when https://tracker.ceph.com/issues/40795 is resolved
 @pytest.mark.fails_on_rgw
 def test_multipart_copy_improper_range():
