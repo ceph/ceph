@@ -1373,16 +1373,36 @@ shards_comparison_t ScrubBackend::match_in_shards(
       // If all replicas match, but they don't match object_info we can
       // repair it by using missing_digest mechanism
       if (m_repair && m_is_replicated && (srd == obj.auth()->shard) &&
-          obj.shard_map.size() > 1 && obj.selection.digest_match &&
+          obj.selection.digest_match &&
           obj.shard_map[srd].only_data_digest_mismatch_info() &&
           auth_object.digest_present) {
-        // Set in missing_digests
-        ret.fix_digest = true;
-        // Clear the error
-        obj.shard_map[srd].clear_data_digest_mismatch_info();
-        errstream << m_pg_id << " soid " << ho
-                  << " : repairing object info data_digest"
-                  << "\n";
+
+        // How many copies of the object (i.e. shards reporting a data
+        // digest) are there? If this is the only one - there is nothing to
+        // corroborate its data. Updating the recorded digest based on this
+        // single copy must be explicitly allowed.
+        const auto copies_cnt = std::count_if(
+            obj.shards.begin(), obj.shards.end(),
+            [](const shard_eval_t& s) { return s.digest.has_value(); });
+        const bool sole_copy = (copies_cnt < 2);
+
+        if (!sole_copy ||
+            m_conf.get_val<bool>("osd_scrub_repair_digest_from_single_copy")) {
+          // Set in missing_digests
+          ret.fix_digest = true;
+          // Clear the error
+          obj.shard_map[srd].clear_data_digest_mismatch_info();
+          errstream << m_pg_id << " soid " << ho
+                    << " : repairing object info data_digest"
+                    << (sole_copy ? " (based on the only available copy)" : "")
+                    << "\n";
+        } else {
+          dout(10) << fmt::format(
+                          "{}: {}: the only available copy does not match "
+                          "the recorded data digest. Not repaired.",
+                          __func__, ho)
+                   << dendl;
+        }
       }
 
       // Some errors might have already been set in select_auth_object()
