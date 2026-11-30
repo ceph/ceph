@@ -8190,6 +8190,12 @@ void RGWAbortMultipart::execute(optional_yield y)
   }
   op_ret = upload->abort(this, s->cct, y);
   upload->unlock(this, y);
+  if (op_ret == -ETIME) {
+    // lock renewal failed, it wasn't safe to abort the upload
+    op_ret = -ERR_INTERNAL_ERROR;
+    s->err.message = "This multipart operation is already in progress";
+    return;
+  }
 }
 
 int RGWListMultipart::verify_permission(optional_yield y)
