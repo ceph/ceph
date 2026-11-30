@@ -14,6 +14,7 @@ from ..security import Scope
 from ..services.cephfs import CephFS
 from ..services.exception import DashboardException, handle_cephfs_error, \
     serialize_dashboard_exception
+from ..services.orchestrator import OrchClient
 from ..tools import str_to_bool
 from . import APIDoc, APIRouter, BaseController, CreatePermission, \
     DeletePermission, Endpoint, EndpointDoc, ReadPermission, RESTController, \
@@ -438,6 +439,14 @@ class NFSGaneshaUi(BaseController):
     @ReadPermission
     def status(self):
         status = {'available': True, 'message': None}
+        # The nfs module looks up its clusters through the orchestrator, so
+        # without one cluster_ls fails and the only error we get back is the
+        # remote traceback. Report the orchestrator's own message instead.
+        orch_status = OrchClient.instance().status()
+        if not orch_status['available']:
+            status['available'] = False
+            status['message'] = orch_status['message']
+            return status
         try:
             mgr.remote('nfs', 'cluster_ls')
         except (ImportError, RuntimeError) as error:
