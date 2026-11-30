@@ -704,7 +704,7 @@
       <cd-nfs-rate-limit-form
         [isEdit]="isEdit"
         [type]="nfsType.export"
-        (emitErrors)="childCompErrorHandler($event)"
+        (rateLimitFormGroup)="childCompErrorHandler($event)"
         [clusterDataConfig]="clusterAllConfig"
         [exportDataConfig]="exportAllConfig"
       ></cd-nfs-rate-limit-form>

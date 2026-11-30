@@ -3,7 +3,7 @@ import { Injectable } from '@angular/core';
 
 import { Observable, of, throwError } from 'rxjs';
 import { catchError, map } from 'rxjs/operators';
-import { NFSCluster, NFSClusterPayload } from '~/app/ceph/nfs/models/nfs.model';
+import { NFSCluster, NFSClusterPayload, NfsFormModel } from '~/app/ceph/nfs/models/nfs.model';
 import { NFSBwIopConfig, QOSTypeItem } from '~/app/ceph/nfs/models/nfs-cluster-config';
 import { NfsFSAbstractionLayer, SUPPORTED_FSAL } from '~/app/ceph/nfs/models/nfs.fsal';
 import { ApiClient } from '~/app/shared/api/api-client';
@@ -80,8 +80,8 @@ export class NfsService extends ApiClient {
     });
   }
 
-  get(clusterId: string, exportId: string) {
-    return this.http.get(`${this.apiPath}/export/${clusterId}/${exportId}`);
+  get(clusterId: string, exportId: string): Observable<NfsFormModel> {
+    return this.http.get<NfsFormModel>(`${this.apiPath}/export/${clusterId}/${exportId}`);
   }
 
   create(nfs: any) {
@@ -173,8 +173,11 @@ export class NfsService extends ApiClient {
     });
   }
 
-  getClusterBandwidthOpsConfig(clusterId: string) {
-    return this.http.get(`${this.apiPath}/cluster/qos/${clusterId}`);
+  getClusterBandwidthOpsConfig(clusterId: string): Observable<NFSBwIopConfig> {
+    return this.http.get<NFSBwIopConfig>(`${this.apiPath}/cluster/qos`, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      params: { cluster_id: clusterId }
+    });
   }
 
   enableQosForExports(exportObj: NFSBwIopConfig) {
@@ -191,9 +194,10 @@ export class NfsService extends ApiClient {
     });
   }
 
-  getExportBandwidthOpsConfig(clusterId: string, pseudoPath: string) {
-    return this.http.get(
-      `${this.apiPath}/export/qos/${clusterId}/${encodeURIComponent(pseudoPath)}`
-    );
+  getExportBandwidthOpsConfig(clusterId: string, pseudoPath: string): Observable<NFSBwIopConfig> {
+    return this.http.get<NFSBwIopConfig>(`${this.apiPath}/export/qos`, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      params: { cluster_id: clusterId, pseudo_path: pseudoPath }
+    });
   }
 }

@@ -384,7 +384,7 @@ class NFSGaneshaCluster(RESTController):
         except Exception as e:
             raise NFSException(str(e)) from e
 
-    @Endpoint(method='GET', path='/qos')
+    @Endpoint(method='GET', path='/qos', query_params=['cluster_id'])
     @EndpointDoc("Get the cluster QoS configuration for bandwidth and iops",
                  parameters={
                      'cluster_id': (str, 'Cluster identifier')
@@ -561,6 +561,10 @@ class NFSGaneshaExports(RESTController):
                 raw_ex['fsal'].pop('cmount_path', None)
                 raw_ex['fsal'].pop('user_id', None)
 
+            # Preserve existing QoS on export update.
+            if existing_export.get('qos_block'):
+                raw_ex['qos_block'] = existing_export['qos_block']
+
         result = mgr.remote('nfs', 'export_apply', cluster_id, json.dumps(raw_ex))
         if result.has_error:
             raise NFSException(
@@ -587,7 +591,7 @@ class NFSGaneshaExports(RESTController):
                 component='nfs')
         mgr.remote('nfs', 'export_rm', cluster_id, export['pseudo'])
 
-    @Endpoint(method='GET', path='/qos')
+    @Endpoint(method='GET', path='/qos', query_params=['cluster_id', 'pseudo_path'])
     @EndpointDoc("Get the export QoS configuration for bandwidth and IOPS",
                  parameters={
                      'cluster_id': (str, 'Cluster identifier'),
