@@ -357,6 +357,16 @@ However, if Ceph has been upgraded to Pacific or a later version from a
 previous version, sharding is disabled on any OSDs that were created before
 Pacific.
 
+The ``bluestore_db_sharded`` key in the output of ``ceph osd metadata`` is
+``1`` for an OSD whose RocksDB database is sharded and ``0`` for an OSD whose
+database is not. The ``bluestore_db_sharding`` key shows the sharding
+definition of a sharded OSD. OSDs that run an older release might not report
+these keys. To list the OSDs that are not sharded, run the following command:
+
+    .. prompt:: bash #
+
+       ceph osd metadata | jq '.[] | select(.bluestore_db_sharded == "0").id'
+
 To enable sharding and apply the Pacific defaults to a specific OSD, stop the
 OSD and run the following command:
 

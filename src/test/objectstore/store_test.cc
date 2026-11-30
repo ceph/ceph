@@ -13185,6 +13185,42 @@ TEST_P(StoreTestSpecificAUSize, BluestoreDBShardingNoAlertTest) {
   ASSERT_EQ(alerts.count("BLUESTORE_NO_DB_SHARDING"), 0);
 }
 
+TEST_P(StoreTestSpecificAUSize, BluestoreNoDBShardingMetadataTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // a non-sharded RocksDB database, as created by OSDs deployed prior to
+  // Pacific
+  SetVal(g_conf(), "bluestore_rocksdb_cf", "false");
+  g_conf().apply_changes(nullptr);
+
+  StartDeferred(4096);
+
+  map<string, string> pm;
+  store->collect_metadata(&pm);
+  ASSERT_EQ(pm["bluestore_db_sharded"], "0");
+  ASSERT_EQ(pm.count("bluestore_db_sharding"), 0u);
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreDBShardingMetadataTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  const string sharding =
+    "m(3) p(3,0-12) O(3,0-13)=block_cache={type=binned_lru} "
+    "L=min_write_buffer_number_to_merge=32 "
+    "P=min_write_buffer_number_to_merge=32";
+  SetVal(g_conf(), "bluestore_rocksdb_cfs", sharding.c_str());
+  g_conf().apply_changes(nullptr);
+
+  StartDeferred(4096);
+
+  map<string, string> pm;
+  store->collect_metadata(&pm);
+  ASSERT_EQ(pm["bluestore_db_sharded"], "1");
+  ASSERT_EQ(pm["bluestore_db_sharding"], sharding);
+}
+
 TEST_P(StoreTestSpecificAUSize, BluestoreLegacyMinAllocSizeAlertTest) {
   if (string(GetParam()) != "bluestore")
     return;

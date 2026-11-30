@@ -8661,9 +8661,14 @@ void BlueStore::collect_metadata(map<string,string> *pm)
   (*pm)["bluestore_write_mode"] = use_write_v2 ? "new" : "classic";
   (*pm)["bluestore_elastic_shared_blobs"] = elastic_shared_blobs ? "on" : "off";
   (*pm)["bluestore_onode_segmentation"] = segment_size == 0 ? "inactive" : "active";
-  std::string sharding;
-  if (get_db_sharding(sharding)) {
-    (*pm)["bluestore_db_sharding"] = sharding;
+  if (dynamic_cast<RocksDBStore*>(db)) {
+    // the same test as the BLUESTORE_NO_DB_SHARDING health alert
+    std::string sharding;
+    bool sharded = get_db_sharding(sharding);
+    (*pm)["bluestore_db_sharded"] = sharded ? "1" : "0";
+    if (sharded) {
+      (*pm)["bluestore_db_sharding"] = sharding;
+    }
   }
 }
 
