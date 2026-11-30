@@ -1109,6 +1109,8 @@ class TestOsdMetadata(TestCase):
             'bluefs_dedicated_wal': '0',
             'ceph_version_when_created': self.CREATED,
             'created_at': '2021-06-10T14:03:27.311540Z',
+            'bluestore_db_sharded': '0',
+            'bluestore_db_sharding': 'not a label',
         }
         self.module.get_metadata.side_effect = lambda *args: self.metadata
 
@@ -1138,6 +1140,7 @@ class TestOsdMetadata(TestCase):
             'bluefs_dedicated_wal': '0',
             'ceph_version_when_created': self.CREATED,
             'created_at': '2021-06-10T14:03:27.311540Z',
+            'bluestore_db_sharded': '0',
         }
         expected.update(changes)
         return expected
@@ -1152,6 +1155,15 @@ class TestOsdMetadata(TestCase):
             'bluestore_min_alloc_size': '4096',
             'bluefs_dedicated_db': '0',
             'bluefs_dedicated_wal': '1',
+            'bluestore_db_sharded': '1',
         }
         self.metadata.update(changes)
         self.assertEqual(self._labels(), self._expected(**changes))
+
+    def test_rocksdb_label_missing(self):
+        # an OSD that runs an older release does not report the key
+        del self.metadata['bluestore_db_sharded']
+        labels = self._labels()
+        self.assertEqual(labels['bluestore_db_sharded'], '')
+        expfmt = self.module.metrics['osd_metadata'].str_expfmt()
+        self.assertIn('bluestore_db_sharded=""}', expfmt)
