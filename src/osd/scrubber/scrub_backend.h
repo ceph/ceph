@@ -437,6 +437,16 @@ struct object_scrub_data_t {
   /// The Primary is listed first.
   std::vector<shard_eval_t> shards;
 
+  /// the evaluation of a specific shard
+  const shard_eval_t& eval_of(pg_shard_t shard) const
+  {
+    const auto it = std::find_if(
+        shards.begin(), shards.end(),
+        [shard](const shard_eval_t& e) { return e.shard == shard; });
+    ceph_assert(it != shards.end());
+    return *it;
+  }
+
   /// the outcome of comparing the versions held by the shards to the
   /// selected one
   shards_comparison_t comparison;
@@ -625,6 +635,7 @@ class ScrubBackend {
 
   /// compares all shards to the selected version of the object
   shards_comparison_t match_in_shards(const hobject_t& ho,
+                                      const object_scrub_data_t& obj,
                                       auth_selection_t& auth_sel,
                                       inconsistent_obj_wrapper& obj_result,
                                       std::stringstream& errstream);
@@ -662,15 +673,12 @@ class ScrubBackend {
                                std::stringstream& errstream);
 
   // returns: true if a discrepancy was found
-  bool compare_obj_details(pg_shard_t auth_shard,
-                           const ScrubMap::object& auth,
-                           const object_info_t& auth_oi,
-                           const ScrubMap::object& candidate,
+  bool compare_obj_details(const shard_eval_t& auth_eval,
+                           const shard_eval_t& cand_eval,
                            shard_info_wrapper& shard_result,
                            inconsistent_obj_wrapper& obj_result,
                            std::stringstream& errorstream,
-                           bool has_snapset,
-                           const pg_shard_t &shard);
+                           bool has_snapset);
 
   void repair_object(
       const hobject_t& soid,
