@@ -335,6 +335,10 @@
   delete markers are removed; entries that still reference object data are reported and
   skipped to avoid orphaning RADOS data. This is the inverse of ``bucket check unlinked``,
   which finds instance entries that are missing their list entry.
+* RGW: ``radosgw-admin sync status`` honors ``--format=json`` (and other formatter
+  options) with a structured summary aligned with the default plaintext output,
+  instead of always printing human-readable text.
+
 * RGW: OpenSSL engine support is deprecated in favor of provider support.
 
   * Removed the ``openssl_engine_opts`` configuration option. OpenSSL engine configuration in string format is no longer supported.
