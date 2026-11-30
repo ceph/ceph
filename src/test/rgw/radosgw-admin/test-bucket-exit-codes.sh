@@ -1968,6 +1968,42 @@ check_bucket "integration: bucket unlink -b -i (short flags)" 0 -- bucket unlink
 # bucket link: re-link for remaining tests
 check_bucket "integration: bucket link" 0 -- bucket link --bucket "$_test_bucket" --uid "$_test_uid"
 
+# bucket link must not overwrite a name a different live bucket holds.
+# Create a second user who owns a second bucket, then try to link that
+# bucket onto the test bucket's name: it must be refused (EEXIST -> exit
+# 17), and the test bucket must still belong to its owner afterward.
+_link_uid="bucket_link_other_user"
+_link_bucket="bucket-link-other"
+if [ "$_have_bucket" = "1" ]; then
+  "$RGW_ADMIN" user create --uid "$_link_uid" --display-name "$_link_uid" \
+    >/dev/null 2>&1
+  _link_ak=$("$RGW_ADMIN" user info --uid "$_link_uid" 2>/dev/null | \
+    python3 -c "import sys,json; print(json.load(sys.stdin)['keys'][0]['access_key'])" 2>/dev/null)
+  _link_sk=$("$RGW_ADMIN" user info --uid "$_link_uid" 2>/dev/null | \
+    python3 -c "import sys,json; print(json.load(sys.stdin)['keys'][0]['secret_key'])" 2>/dev/null)
+  AWS_ACCESS_KEY_ID="$_link_ak" AWS_SECRET_ACCESS_KEY="$_link_sk" \
+    aws --endpoint-url "$_rgw_endpoint" s3 mb "s3://$_link_bucket" >/dev/null 2>&1 \
+    && _have_link_bucket=1
+fi
+check_link() {
+  if [ "$_have_link_bucket" != "1" ]; then
+    echo "SKIP [$1]: could not set up the second bucket"
+    SKIP=$((SKIP+1)); return
+  fi
+  check_cluster "$@"
+}
+# link the second bucket onto the test bucket's name: refused
+check_link "integration: link onto a held name is refused (EEXIST)" 17 -- \
+  bucket link --bucket "$_link_bucket" --uid "$_link_uid" --new-bucket-name "$_test_bucket"
+# the test bucket still resolves to its own owner
+check_bucket "integration: held bucket keeps its owner after a refused link" 0 -- \
+  bucket link --bucket "$_test_bucket" --uid "$_test_uid"
+if [ "$_have_link_bucket" = "1" ]; then
+  AWS_ACCESS_KEY_ID="$_link_ak" AWS_SECRET_ACCESS_KEY="$_link_sk" \
+    aws --endpoint-url "$_rgw_endpoint" s3 rb "s3://$_link_bucket" >/dev/null 2>&1
+  "$RGW_ADMIN" user rm --uid "$_link_uid" --purge-data >/dev/null 2>&1
+fi
+
 # bucket check: check the bucket index, with and without --fix
 check_bucket "integration: bucket check (named)" 0 -- bucket check --bucket "$_test_bucket"
 check_bucket "lifecycle: bucket check --fix" 0 -- bucket check --fix --bucket "$_test_bucket"
