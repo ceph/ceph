@@ -18807,10 +18807,15 @@ def test_put_bucket_logging_errors():
         assert e.response['Error']['Code'] == 'InvalidArgument'
 
     # log bucket is encrypted
-    _put_bucket_encryption_s3(client, log_bucket_name1)
+    # (use a fresh bucket: log_bucket_name1 is already a log target and
+    # cannot be encrypted)
+    log_bucket_name_enc = get_new_bucket_name()
+    log_bucket_enc = get_new_bucket_resource(name=log_bucket_name_enc)
+    _set_log_bucket_policy(client, log_bucket_name_enc, [src_bucket_name], [prefix])
+    _put_bucket_encryption_s3(client, log_bucket_name_enc)
     try:
         response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={
-            'LoggingEnabled': {'TargetBucket': log_bucket_name1, 'TargetPrefix': prefix},
+            'LoggingEnabled': {'TargetBucket': log_bucket_name_enc, 'TargetPrefix': prefix},
         })
         assert False, 'expected failure'
     except ClientError as e:
@@ -18865,6 +18870,34 @@ def test_put_bucket_logging_blocked_encryption_target():
         'LoggingEnabled': {'TargetBucket': log_bucket_name, 'TargetPrefix': prefix},
     })
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+
+@pytest.mark.bucket_logging
+def test_put_bucket_encryption_on_logging_target():
+    src_bucket_name = get_new_bucket_name()
+    src_bucket = get_new_bucket_resource(name=src_bucket_name)
+    log_bucket_name = get_new_bucket_name()
+    log_bucket = get_new_bucket_resource(name=log_bucket_name)
+    client = get_client()
+    prefix = 'log/'
+
+    _set_log_bucket_policy(client, log_bucket_name, [src_bucket_name], [prefix])
+    response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={
+        'LoggingEnabled': {'TargetBucket': log_bucket_name, 'TargetPrefix': prefix},
+    })
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # default encryption on a bucket that is already a log bucket is refused
+    try:
+        _put_bucket_encryption_s3(client, log_bucket_name)
+        assert False, 'expected failure'
+    except ClientError as e:
+        assert e.response['Error']['Code'] == 'InvalidArgument'
+
+    # once no bucket logs into it anymore, encryption is allowed again
+    response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={})
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    _put_bucket_encryption_s3(client, log_bucket_name)
 
 
 def _verify_access_denied(client, src_bucket_name, log_bucket_name, prefix):
