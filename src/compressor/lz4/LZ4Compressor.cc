@@ -14,6 +14,9 @@
  */
 
 #include "LZ4Compressor.h"
+
+#include <limits>
+
 #include "common/ceph_context.h"
 #ifdef HAVE_QATZIP
   #include "compressor/QatAccel.h"
@@ -109,14 +112,26 @@ int LZ4Compressor::decompress(ceph::buffer::list::const_iterator &p,
   using ceph::decode;
   uint32_t count;
   decode(count, p);
+
+  // the block starts with the chunk count and each chunk's original and
+  // compressed lengths; nothing below works unless they match the block
+  const uint64_t header_len =
+    sizeof(uint32_t) + sizeof(uint32_t) * 2 * uint64_t{count};
+  if (header_len > compressed_len) {
+    return -1;
+  }
+
   std::vector<std::pair<uint32_t, uint32_t> > compressed_pairs(count);
-  uint32_t total_origin = 0;
+  uint64_t total_origin = 0;
   for (auto& [dst_size, src_size] : compressed_pairs) {
     decode(dst_size, p);
     decode(src_size, p);
     total_origin += dst_size;
+    if (total_origin > std::numeric_limits<uint32_t>::max()) {
+      return -1;
+    }
   }
-  compressed_len -= (sizeof(uint32_t) + sizeof(uint32_t) * count * 2);
+  compressed_len -= header_len;
 
   ceph::buffer::ptr dstptr(total_origin);
   LZ4_streamDecode_t lz4_stream_decode;
@@ -129,12 +144,20 @@ int LZ4Compressor::decompress(ceph::buffer::list::const_iterator &p,
   // otherwise rectifying copy will be taken
   const char* c_in = indata.c_str();
   char *c_out = dstptr.c_str();
+  size_t remaining_in = compressed_len;
+  size_t remaining_out = total_origin;
   for (unsigned i = 0; i < count; ++i) {
+    if (compressed_pairs[i].second > remaining_in ||
+        compressed_pairs[i].first > remaining_out) {
+      return -1;
+    }
     int r = LZ4_decompress_safe_continue(
         &lz4_stream_decode, c_in, c_out, compressed_pairs[i].second, compressed_pairs[i].first);
     if (r == (int)compressed_pairs[i].first) {
       c_in += compressed_pairs[i].second;
       c_out += compressed_pairs[i].first;
+      remaining_in -= compressed_pairs[i].second;
+      remaining_out -= compressed_pairs[i].first;
     } else if (r < 0) {
       return -1;
     } else {

@@ -412,6 +412,43 @@ INSTANTIATE_TEST_SUITE_P(
 #endif
     "zstd"));
 
+#ifdef HAVE_LZ4
+// An lz4 block starts with its chunk count and each chunk's original and
+// compressed lengths. A table that does not match the block is an error.
+TEST(LZ4Compressor, decompress_inconsistent_block)
+{
+  using ceph::encode;
+
+  CompressorRef lz4 = Compressor::create(g_ceph_context, "lz4");
+  ASSERT_TRUE(lz4);
+
+  using chunk = std::pair<uint32_t, uint32_t>; // original, compressed
+  auto block = [](uint32_t count, const std::vector<chunk>& chunks,
+                  std::string_view payload) {
+    bufferlist bl;
+    encode(count, bl);
+    for (const auto& [original_len, compressed_len] : chunks) {
+      encode(original_len, bl);
+      encode(compressed_len, bl);
+    }
+    bl.append(payload);
+    return bl;
+  };
+  auto decompress = [&lz4](const bufferlist& in) {
+    bufferlist out;
+    return lz4->decompress(in, out, std::nullopt);
+  };
+
+  // more chunks than the block holds
+  EXPECT_LT(decompress(block(1 << 20, {}, "a")), 0);
+  // original lengths that add up to more than a uint32_t
+  EXPECT_LT(decompress(block(3, {{0x7fffffff, 1}, {0x7fffffff, 1}, {16, 1}},
+                             "abc")), 0);
+  // a chunk longer than what is left of the block
+  EXPECT_LT(decompress(block(1, {{16, 64}}, "abcd")), 0);
+}
+#endif
+
 #if defined(__x86_64__) || defined(__aarch64__) || defined(HAVE_RISCV_RVV)
 
 TEST(ZlibCompressor, zlib_isal_compatibility)
