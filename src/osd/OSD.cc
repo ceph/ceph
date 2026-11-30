@@ -9876,10 +9876,11 @@ bool OSDService::_recover_now(uint64_t *available_pushes)
 
 void OSD::scale_memory_target_defaults(CephContext *cct, bool startup)
 {
-  // The PG log is memory the cache autotuner cannot shrink, and its limits
-  // are sized for the default osd_memory_target (4 GiB): lower their
-  // defaults with a smaller target.  By the square root of the ratio only:
-  // a shorter log turns the log recovery of a restarted OSD into backfill.
+  // These limits bound memory the cache autotuner cannot shrink and are
+  // sized for the default osd_memory_target (4 GiB): lower their defaults
+  // with a smaller target.  The PG log by the square root of the ratio
+  // only: a shorter log turns the log recovery of a restarted OSD into
+  // backfill.
   // set_val_default() has no effect on an option that is set at a higher
   // level, so a value set explicitly is used as is.  It updates the config
   // fields in place; no apply_changes() here, as this also runs from
@@ -9898,12 +9899,37 @@ void OSD::scale_memory_target_defaults(CephContext *cct, bool startup)
     ceph_assert(err.empty());
     conf.set_val_default(key, std::to_string(uint64_t(def * scale)));
   }
+  {
+    const auto key = "osd_client_message_size_cap";
+    const uint64_t def = strict_iecstrtoll(*conf.get_val_default(key), &err);
+    ceph_assert(err.empty());
+    conf.set_val_default(key, std::to_string(uint64_t(def * ratio)));
+  }
+  if (startup) {
+    // The WAL bounds the memtables.  By the square root as well: a smaller
+    // WAL flushes memtables more often, which shows in the write tail
+    // latency.  BlueStore reads the option at mount, so this is done at
+    // startup only.
+    std::string opts = *conf.get_val_default("bluestore_rocksdb_options");
+    const std::string_view key = "max_total_wal_size=";
+    if (auto pos = opts.find(key); pos != std::string::npos) {
+      pos += key.size();
+      const auto end = opts.find(',', pos);
+      const auto len = end == std::string::npos ? std::string::npos : end - pos;
+      const uint64_t wal = strict_iecstrtoll(opts.substr(pos, len), &err);
+      ceph_assert(err.empty());
+      opts.replace(pos, len, std::to_string(uint64_t(wal * scale)));
+      conf.set_val_default("bluestore_rocksdb_options", opts);
+    }
+  }
   lgeneric_subdout(cct, osd, 1)
     << "osd " << __func__ << " osd_memory_target "
     << conf.get_val<Option::size_t>("osd_memory_target")
-    << ": osd_target_pg_log_entries_per_osd "
+    << ": osd_client_message_size_cap " << conf->osd_client_message_size_cap
+    << " osd_target_pg_log_entries_per_osd "
     << conf->osd_target_pg_log_entries_per_osd
     << " osd_pg_log_dups_tracked " << conf->osd_pg_log_dups_tracked
+    << " bluestore_rocksdb_options " << conf->bluestore_rocksdb_options
     << dendl;
 }
 
@@ -10411,7 +10437,8 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("osd_memory_target")) {
     scale_memory_target_defaults(cct, false);
   }
-  if (changed.count("osd_client_message_size_cap")) {
+  if (changed.count("osd_client_message_size_cap") ||
+      changed.count("osd_memory_target")) {
     uint64_t newval = cct->_conf->osd_client_message_size_cap;
     Messenger::Policy pol = client_messenger->get_policy(entity_name_t::TYPE_CLIENT);
     if (pol.throttler_bytes) {
