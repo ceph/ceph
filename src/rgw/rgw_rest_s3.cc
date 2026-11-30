@@ -1490,23 +1490,17 @@ struct ReplicationConfiguration {
     }
 
     int to_sync_policy_pipe(req_state *s, rgw::sal::Driver* driver,
+                            const rgw_user& replication_user,
                             rgw_sync_bucket_pipes *pipe,
                             bool *enabled) const {
       if (!is_valid(s->cct)) {
         return -EINVAL;
       }
 
-      if (!std::holds_alternative<rgw_user>(s->owner.id)) {
-        // Currently, replication configuration is only supported for rgw_user
-        ldpp_dout(s, 1) << "NOTICE: replication configuration is only supported for rgw_user" << dendl;
-        return -ERR_NOT_IMPLEMENTED;
-      }
-
       pipe->id = id;
       pipe->params.priority = priority;
 
-      // Here we are sure that s->owner.id is of type rgw_user
-      const auto& tenant_owner = std::get_if<rgw_user>(&s->owner.id)->tenant;
+      const auto& tenant = replication_user.tenant;
 
       auto dest_bk_arn = ARN::parse(destination.bucket);
       if (!dest_bk_arn || dest_bk_arn->service != rgw::Service::s3 || dest_bk_arn->resource.empty()) {
@@ -1514,8 +1508,7 @@ struct ReplicationConfiguration {
         return -EINVAL;
       }
 
-      rgw_bucket_key dest_bk(tenant_owner,
-                             dest_bk_arn->resource);
+      rgw_bucket_key dest_bk(tenant, dest_bk_arn->resource);
 
       if (source && !source->zone_names.empty()) {
         pipe->source.zones = get_zone_ids_from_names(driver, source->zone_names);
@@ -1536,19 +1529,15 @@ struct ReplicationConfiguration {
         }
       }
       if (destination.acl_translation) {
-        rgw_user u;
-        u.tenant = tenant_owner;
-        u.from_str(destination.acl_translation->owner); /* explicit tenant will override tenant,
-                                                           otherwise will inherit it from s->user */
         pipe->params.dest.acl_translation.emplace();
-        pipe->params.dest.acl_translation->owner = u;
+        pipe->params.dest.acl_translation->owner = rgw_user(destination.acl_translation->owner);
       }
       pipe->params.dest.storage_class = destination.storage_class;
 
       *enabled = (status == "Enabled");
 
       pipe->params.mode = rgw_sync_pipe_params::Mode::MODE_USER;
-      pipe->params.user = to_string(s->owner.id);
+      pipe->params.user = replication_user;
 
       return 0;
     }
@@ -1617,6 +1606,7 @@ struct ReplicationConfiguration {
   }
 
   int to_sync_policy_groups(req_state *s, rgw::sal::Driver* driver,
+                            const rgw_user& replication_user,
                             vector<rgw_sync_policy_group> *result) const {
     result->resize(2);
 
@@ -1637,7 +1627,7 @@ struct ReplicationConfiguration {
 
       rgw_sync_bucket_pipes pipe;
       bool enabled;
-      int r = rule.to_sync_policy_pipe(s, driver, &pipe, &enabled);
+      int r = rule.to_sync_policy_pipe(s, driver, replication_user, &pipe, &enabled);
       if (r < 0) {
         ldpp_dout(s, 5) << "NOTICE: failed to convert replication configuration into sync policy pipe (rule.id=" << rule.id << "): " << cpp_strerror(-r) << dendl;
         return r;
@@ -1727,7 +1717,24 @@ int RGWPutBucketReplication_ObjStore_S3::get_params(optional_yield y)
     return -ERR_MALFORMED_XML;
   }
 
-  r = conf.to_sync_policy_groups(s, driver, &sync_policy_groups);
+  if (const auto* uid = std::get_if<rgw_user>(&s->owner.id)) {
+    // for requests already carrying the caller's UID.
+    replication_user = *uid;
+  } else {
+    const auto identity_type = s->auth.identity->get_identity_type();
+    const auto& user_info = s->user->get_info();
+    const auto& account_id = std::get<rgw_account_id>(s->owner.id);
+    // account requests carry the account as their acl owner. MODE_USER needs the caller's UID.
+    // roles and web identities have no UID.
+    if (s->system_request || identity_type == TYPE_ROLE || identity_type == TYPE_WEB ||
+        user_info.account_id != account_id || user_info.user_id.empty()) {
+      s->err.message = "Replication configuration requires a user identity";
+      return -ERR_NOT_IMPLEMENTED;
+    }
+    replication_user = user_info.user_id;
+  }
+
+  r = conf.to_sync_policy_groups(s, driver, replication_user, &sync_policy_groups);
   if (r < 0) {
     return r;
   }

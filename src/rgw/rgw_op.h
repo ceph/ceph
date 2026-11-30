@@ -684,6 +684,7 @@ public:
 class RGWPutBucketReplication : public RGWOp {
 protected:
   bufferlist in_data;
+  rgw_user replication_user;
   std::vector<rgw_sync_policy_group> sync_policy_groups;
 public:
   int verify_permission(optional_yield y) override;

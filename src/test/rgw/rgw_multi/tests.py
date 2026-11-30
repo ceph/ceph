@@ -5085,6 +5085,61 @@ def test_bucket_replication_normal():
     assert_equal(res['Body'].read().decode('utf-8'), 'foo')
 
 @allow_bucket_replication
+def test_bucket_replication_account_user():
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    master = conns.master_zone
+    secondary = next((conn for conn in conns.rw_zones if conn != master), None)
+
+    source = master.create_bucket(gen_bucket_name()).name
+    dest = master.create_bucket(gen_bucket_name()).name
+    username = gen_bucket_name()
+    iam = master.iam_conn
+
+    policy = json.dumps({'Version': '2012-10-17', 'Statement': [
+        {'Effect': 'Allow', 'Action': 's3:PutReplicationConfiguration',
+         'Resource': f'arn:aws:s3:::{source}'},
+        {'Effect': 'Allow', 'Action': ['s3:GetObject', 's3:GetObjectAcl', 's3:GetObjectVersionForReplication'],
+         'Resource': f'arn:aws:s3:::{source}/*'},
+        {'Effect': 'Allow', 'Action': 's3:ReplicateObject',
+         'Resource': f'arn:aws:s3:::{dest}/*'},
+        {'Effect': 'Deny', 'Action': 's3:ReplicateObject',
+         'Resource': f'arn:aws:s3:::{dest}/denied'},
+    ]})
+
+    uid = iam.create_user(UserName=username)['User']['UserId']
+    iam.put_user_policy(UserName=username, PolicyName='Replication', PolicyDocument=policy)
+    key = iam.create_access_key(UserName=username)['AccessKey']
+    credentials = Credentials(key['AccessKeyId'], key['SecretAccessKey'])
+    zonegroup_meta_checkpoint(zonegroup)
+
+    for endpoint in (master, secondary):
+        client = endpoint.zone.get_conn(credentials).s3_client
+        client.put_bucket_replication(Bucket=source, ReplicationConfiguration={
+            'Role': '',
+            'Rules': [{
+                'ID': endpoint.name,
+                'Status': 'Enabled',
+                'Destination': {'Bucket': f'arn:aws:s3:::{dest}'},
+            }],
+        })
+        group = get_sync_policy_group(master.zone.cluster, 's3-bucket-replication:enabled', source)
+        assert_equal(len(group['pipes']), 1)
+        pipe = group['pipes'][0]
+        assert_equal(pipe['id'], endpoint.name)
+        assert_equal(pipe['params']['mode'], 'user')
+        assert_equal(pipe['params']['user'], uid)
+
+    zonegroup_meta_checkpoint(zonegroup)
+    master.s3_client.put_object(Bucket=source, Key='replicated', Body=b'account user')
+    master.s3_client.put_object(Bucket=source, Key='denied', Body=b'account user')
+    zone_data_checkpoint(secondary.zone, master.zone)
+    replica = secondary.s3_client.get_object(Bucket=dest, Key='replicated')
+    assert_equal(replica['Body'].read(), b'account user')
+    objects = secondary.s3_client.list_objects_v2(Bucket=dest)['Contents']
+    assert_equal([obj['Key'] for obj in objects], ['replicated'])
+
+@allow_bucket_replication
 def test_bucket_replication_normal_delete():
     zonegroup = realm.master_zonegroup()
     zonegroup_conns = ZonegroupConns(zonegroup)
