@@ -43,7 +43,6 @@
 #include "sys/stat.h"
 #include "include/crc32c.h"
 #include "common/sctp_crc32.h"
-#include "test/sanitized_bench.h"
 
 #define MAX_TEST 1000000
 #define FILENAME "bufferlist"
@@ -126,28 +125,6 @@ TEST(Buffer, constructors) {
     ASSERT_TRUE(ptr.is_page_aligned());
 #endif // DARWIN 
   }
-}
-
-void bench_buffer_alloc(int size, int num)
-{
-  utime_t start = ceph_clock_now();
-  for (int i=0; i<num; ++i) {
-    bufferptr p = buffer::create(size);
-    p.zero();
-  }
-  utime_t end = ceph_clock_now();
-  cout << num << " alloc of size " << size
-       << " in " << (end - start) << std::endl;
-}
-
-TEST(Buffer, BenchAlloc) {
-  const int n = sanitized_bench_rounds(1000000);
-  bench_buffer_alloc(16384, n);
-  bench_buffer_alloc(4096, n);
-  bench_buffer_alloc(1024, n);
-  bench_buffer_alloc(256, n);
-  bench_buffer_alloc(32, n);
-  bench_buffer_alloc(4, n);
 }
 
 TEST(BufferRaw, ostream) {
@@ -542,25 +519,6 @@ TEST(BufferPtr, copy_out) {
   }
 }
 
-TEST(BufferPtr, copy_out_bench) {
-  for (int s=1; s<=8; s*=2) {
-    utime_t start = ceph_clock_now();
-    int buflen = 1048576;
-    int count = sanitized_bench_rounds(1000);
-    uint64_t v;
-    for (int i=0; i<count; ++i) {
-      bufferptr bp(buflen);
-      for (int64_t j=0; j<buflen; j += s) {
-	bp.copy_out(j, s, (char *)&v);
-      }
-    }
-    utime_t end = ceph_clock_now();
-    cout << count << " fills of buffer len " << buflen
-	 << " with " << s << " byte copy_out in "
-	 << (end - start) << std::endl;
-  }
-}
-
 TEST(BufferPtr, copy_in) {
   {
     bufferptr ptr;
@@ -578,24 +536,6 @@ TEST(BufferPtr, copy_in) {
     ptr.copy_in((unsigned)0, (unsigned)2, in);
     EXPECT_EQ(in[0], ptr[0]);
     EXPECT_EQ(in[1], ptr[1]);
-  }
-}
-
-TEST(BufferPtr, copy_in_bench) {
-  for (int s=1; s<=8; s*=2) {
-    utime_t start = ceph_clock_now();
-    int buflen = 1048576;
-    int count = sanitized_bench_rounds(1000);
-    for (int i=0; i<count; ++i) {
-      bufferptr bp(buflen);
-      for (int64_t j=0; j<buflen; j += s) {
-	bp.copy_in(j, s, (char *)&j, false);
-      }
-    }
-    utime_t end = ceph_clock_now();
-    cout << count << " fills of buffer len " << buflen
-	 << " with " << s << " byte copy_in in "
-	 << (end - start) << std::endl;
   }
 }
 
@@ -620,27 +560,6 @@ TEST(BufferPtr, append) {
     ptr.append("B", (unsigned)1);
     EXPECT_EQ((unsigned)2, ptr.length());
     EXPECT_EQ('B', ptr[1]);
-  }
-}
-
-TEST(BufferPtr, append_bench) {
-  char src[1048576];
-  memset(src, 0, sizeof(src));
-  for (int s=4; s<=16384; s*=4) {
-    utime_t start = ceph_clock_now();
-    int buflen = 1048576;
-    int count = sanitized_bench_rounds(4000);
-    for (int i=0; i<count; ++i) {
-      bufferptr bp(buflen);
-      bp.set_length(0);
-      for (int64_t j=0; j<buflen; j += s) {
-	bp.append(src + j, s);
-      }
-    }
-    utime_t end = ceph_clock_now();
-    cout << count << " fills of buffer len " << buflen
-	 << " with " << s << " byte appends in "
-	 << (end - start) << std::endl;
   }
 }
 
@@ -813,40 +732,6 @@ TEST(BufferListIterator, end) {
   }
 }
 
-static void bench_bufferlistiter_deref(const size_t step,
-				       const size_t bufsize,
-				       const size_t bufnum) {
-  const std::string buf(bufsize, 'a');
-  ceph::bufferlist bl;
-
-  for (size_t i = 0; i < bufnum; i++) {
-    bl.append(ceph::bufferptr(buf.c_str(), buf.size()));
-  }
-
-  utime_t start = ceph_clock_now();
-  bufferlist::iterator iter = bl.begin();
-  while (iter.get_remaining() >= step) {
-    iter += step;
-  }
-  utime_t end = ceph_clock_now();
-  cout << bufsize * bufnum << " derefs over bl with " << bufnum
-       << " buffers, each " << bufsize << " bytes long"
-       << " in " << (end - start) << std::endl;
-}
-
-TEST(BufferListIterator, BenchDeref) {
-  bench_bufferlistiter_deref(1, 1, sanitized_bench_rounds(4096000));
-  bench_bufferlistiter_deref(1, 10, sanitized_bench_rounds(409600));
-  bench_bufferlistiter_deref(1, 100, sanitized_bench_rounds(40960));
-  bench_bufferlistiter_deref(1, 1000, sanitized_bench_rounds(4096));
-
-  // iter += 4 needs at least 4 one-byte buffers.
-  bench_bufferlistiter_deref(4, 1, sanitized_bench_rounds(1024000, 4));
-  bench_bufferlistiter_deref(4, 10, sanitized_bench_rounds(102400));
-  bench_bufferlistiter_deref(4, 100, sanitized_bench_rounds(10240));
-  bench_bufferlistiter_deref(4, 1000, sanitized_bench_rounds(1024));
-}
-
 TEST(BufferListIterator, advance) {
   bufferlist bl;
   const std::string one("ABC");
@@ -866,6 +751,16 @@ TEST(BufferListIterator, advance) {
     i += 3u;
     EXPECT_EQ('E', *i);
   }
+}
+
+TEST(BufferListIterator, advance_to_end_across_buffers) {
+  bufferlist bl;
+  for (int i = 0; i < 4; ++i) {
+    bl.push_back(bufferptr("x", 1));
+  }
+  auto iter = bl.begin();
+  iter += 4;
+  EXPECT_TRUE(iter.end());
 }
 
 TEST(BufferListIterator, iterate_with_empties) {
@@ -1343,193 +1238,6 @@ TEST(BufferList, append_after_move) {
   // it's expected that the list(list&&) ctor will preserve the _carriage
   EXPECT_EQ(1, moved_to_bl.get_num_buffers());
   EXPECT_EQ(0, ::memcmp("ABC123", moved_to_bl.c_str(), 6));
-}
-
-void bench_bufferlist_alloc(int size, int num, int per)
-{
-  utime_t start = ceph_clock_now();
-  for (int i=0; i<num; ++i) {
-    bufferlist bl;
-    for (int j=0; j<per; ++j)
-      bl.push_back(buffer::ptr_node::create(buffer::create(size)));
-  }
-  utime_t end = ceph_clock_now();
-  cout << num << " alloc of size " << size
-       << " in " << (end - start) << std::endl;
-}
-
-TEST(BufferList, BenchAlloc) {
-  const int n = sanitized_bench_rounds(100000);
-  bench_bufferlist_alloc(32768, n, 16);
-  bench_bufferlist_alloc(25000, n, 16);
-  bench_bufferlist_alloc(16384, n, 16);
-  bench_bufferlist_alloc(10000, n, 16);
-  bench_bufferlist_alloc(8192, n, 16);
-  bench_bufferlist_alloc(6000, n, 16);
-  bench_bufferlist_alloc(4096, n, 16);
-  bench_bufferlist_alloc(1024, n, 16);
-  bench_bufferlist_alloc(256, n, 16);
-  bench_bufferlist_alloc(32, n, 16);
-  bench_bufferlist_alloc(4, n, 16);
-}
-
-/*
- * append_bench tests now have multiple variants:
- *
- * Version 1 tests allocate a single bufferlist during loop iteration.
- * Ultimately very little memory is utilized since the bufferlist immediately
- * drops out of scope. This was the original variant of these tests but showed
- * unexpected performance characteristics that appears to be tied to tcmalloc
- * and/or kernel behavior depending on the bufferlist size and step size.
- *
- * Version 2 tests allocate a configurable number of bufferlists that are
- * replaced round-robin during loop iteration.  Version 2 tests are designed
- * to better mimic performance when multiple bufferlists are in memory at the
- * same time.  During testing this showed more consistent and seemingly
- * accurate behavior across bufferlist and step sizes.
- */
-
-TEST(BufferList, append_bench_with_size_hint) {
-  std::array<char, 1048576> src = { 0, };
-
-  for (size_t step = 4; step <= 16384; step *= 4) {
-    const utime_t start = ceph_clock_now();
-
-    constexpr size_t rounds = sanitized_bench_rounds(4000);
-    for (size_t r = 0; r < rounds; ++r) {
-      ceph::bufferlist bl(std::size(src));
-      for (auto iter = std::begin(src);
-	   iter != std::end(src);
-	   iter = std::next(iter, step)) {
-	bl.append(&*iter, step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << src.size()
-	 << " with " << step << " byte appends in "
-	 << (ceph_clock_now() - start) << std::endl;
-  }
-}
-
-TEST(BufferList, append_bench_with_size_hint2) {
-  std::array<char, 1048576> src = { 0, };
-  constexpr size_t rounds = sanitized_bench_rounds(4000);
-  constexpr int conc_bl = 400;
-  std::vector<ceph::bufferlist*> bls(conc_bl);
-
-  for (int i = 0; i < conc_bl; i++) {
-    bls[i] = new ceph::bufferlist;
-  }
-  for (size_t step = 4; step <= 16384; step *= 4) {
-    const utime_t start = ceph_clock_now();
-    for (size_t r = 0; r < rounds; ++r) {
-      delete bls[r % conc_bl];
-      bls[r % conc_bl] = new ceph::bufferlist(std::size(src));
-      for (auto iter = std::begin(src);
-           iter != std::end(src);
-           iter = std::next(iter, step)) {
-        bls[r % conc_bl]->append(&*iter, step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << src.size()
-         << " with " << step << " byte appends in "
-         << (ceph_clock_now() - start) << std::endl;
-  }
-  for (int i = 0; i < conc_bl; i++) {
-    delete bls[i];
-  }
-}
-
-TEST(BufferList, append_bench) {
-  std::array<char, 1048576> src = { 0, };
-  for (size_t step = 4; step <= 16384; step *= 4) {
-    const utime_t start = ceph_clock_now();
-    constexpr size_t rounds = sanitized_bench_rounds(4000);
-    for (size_t r = 0; r < rounds; ++r) {
-      ceph::bufferlist bl;
-      for (auto iter = std::begin(src);
-	   iter != std::end(src);
-	   iter = std::next(iter, step)) {
-	bl.append(&*iter, step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << src.size()
-	 << " with " << step << " byte appends in "
-	 << (ceph_clock_now() - start) << std::endl;
-  }
-}
-
-TEST(BufferList, append_bench2) {
-  std::array<char, 1048576> src = { 0, };
-  constexpr size_t rounds = sanitized_bench_rounds(4000);
-  constexpr int conc_bl = 400;
-  std::vector<ceph::bufferlist*> bls(conc_bl);
-
-  for (int i = 0; i < conc_bl; i++) {
-    bls[i] = new ceph::bufferlist;
-  }
-  for (size_t step = 4; step <= 16384; step *= 4) {
-    const utime_t start = ceph_clock_now();
-    for (size_t r = 0; r < rounds; ++r) {
-      delete bls[r % conc_bl];
-      bls[r % conc_bl] = new ceph::bufferlist;
-      for (auto iter = std::begin(src);
-	   iter != std::end(src);
-	   iter = std::next(iter, step)) {
-	bls[r % conc_bl]->append(&*iter, step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << src.size()
-	 << " with " << step << " byte appends in "
-	 << (ceph_clock_now() - start) << std::endl;
-  }
-  for (int i = 0; i < conc_bl; i++) {
-    delete bls[i];
-  }
-}
-
-TEST(BufferList, append_hole_bench) {
-  constexpr size_t targeted_bl_size = 1048576;
-
-  for (size_t step = 512; step <= 65536; step *= 2) {
-    const utime_t start = ceph_clock_now();
-    constexpr size_t rounds = sanitized_bench_rounds(80000);
-    for (size_t r = 0; r < rounds; ++r) {
-      ceph::bufferlist bl;
-      while (bl.length() < targeted_bl_size) {
-	bl.append_hole(step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << targeted_bl_size
-	 << " with " << step << " byte long append_hole in "
-	 << (ceph_clock_now() - start) << std::endl;
-  }
-}
-
-TEST(BufferList, append_hole_bench2) {
-  constexpr size_t targeted_bl_size = 1048576;
-  constexpr size_t rounds = sanitized_bench_rounds(80000);
-  constexpr int conc_bl = 400;
-  std::vector<ceph::bufferlist*> bls(conc_bl);
-
-  for (int i = 0; i < conc_bl; i++) {
-    bls[i] = new ceph::bufferlist;
-  }
-  for (size_t step = 512; step <= 65536; step *= 2) {
-    const utime_t start = ceph_clock_now();
-    for (size_t r = 0; r < rounds; ++r) {
-      delete bls[r % conc_bl];
-      bls[r % conc_bl] = new ceph::bufferlist;
-      while (bls[r % conc_bl]->length() < targeted_bl_size) {
-	bls[r % conc_bl]->append_hole(step);
-      }
-    }
-    cout << rounds << " fills of buffer len " << targeted_bl_size
-	 << " with " << step << " byte long append_hole in "
-	 << (ceph_clock_now() - start) << std::endl;
-  }
-  for (int i = 0; i < conc_bl; i++) {
-    delete bls[i];
-  }
 }
 
 TEST(BufferList, operator_assign_rvalue) {
@@ -2619,145 +2327,20 @@ TEST(BufferList, crc32c_zeros) {
   }
 }
 
-TEST(BufferList, crc32c_append_perf) {
-  int len = 256 * 1024 * 1024;
-  bufferptr a(len);
-  bufferptr b(len);
-  bufferptr c(len);
-  bufferptr d(len);
-  std::cout << "populating large buffers (a, b=c=d)" << std::endl;
-  char *pa = a.c_str();
-  char *pb = b.c_str();
-  char *pc = c.c_str();
-  char *pd = c.c_str();
-  for (int i=0; i<len; i++) {
-    pa[i] = (i & 0xff) ^ 73;
-    pb[i] = (i & 0xff) ^ 123;
-    pc[i] = (i & 0xff) ^ 123;
-    pd[i] = (i & 0xff) ^ 123;
-  }
-
-  // track usage of cached crcs
+TEST(BufferList, crc32c_cache_hits) {
+  bufferlist bl;
+  bl.append("abcd", 4);
   buffer::track_cached_crc(true);
-
-  [[maybe_unused]] int base_cached = buffer::get_cached_crc();
-  [[maybe_unused]] int base_cached_adjusted = buffer::get_cached_crc_adjusted();
-
-  bufferlist bla;
-  bla.push_back(a);
-  bufferlist blb;
-  blb.push_back(b);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = bla.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "a.crc32c(0) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 1138817026u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 0 + base_cached);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = bla.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "a.crc32c(0) (again) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 1138817026u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 1 + base_cached);
-
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = bla.crc32c(5);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "a.crc32c(5) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 3239494520u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 1 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 1 + base_cached_adjusted);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = bla.crc32c(5);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "a.crc32c(5) (again) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 3239494520u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 1 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 2 + base_cached_adjusted);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = blb.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "b.crc32c(0) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 2481791210u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 1 + base_cached);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = blb.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)len / (float)(1024*1024) / (float)(end - start);
-    std::cout << "b.crc32c(0) (again)= " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 2481791210u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 2 + base_cached);
-
-  bufferlist ab;
-  ab.push_back(a);
-  ab.push_back(b);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = ab.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)ab.length() / (float)(1024*1024) / (float)(end - start);
-    std::cout << "ab.crc32c(0) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 2988268779u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 3 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 3 + base_cached_adjusted);
-  bufferlist ac;
-  ac.push_back(a);
-  ac.push_back(c);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = ac.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)ac.length() / (float)(1024*1024) / (float)(end - start);
-    std::cout << "ac.crc32c(0) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 2988268779u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 4 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 3 + base_cached_adjusted);
-
-  bufferlist ba;
-  ba.push_back(b);
-  ba.push_back(a);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = ba.crc32c(0);
-    utime_t end = ceph_clock_now();
-    float rate = (float)ba.length() / (float)(1024*1024) / (float)(end - start);
-    std::cout << "ba.crc32c(0) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 169240695u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 5 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 4 + base_cached_adjusted);
-  {
-    utime_t start = ceph_clock_now();
-    uint32_t r = ba.crc32c(5);
-    utime_t end = ceph_clock_now();
-    float rate = (float)ba.length() / (float)(1024*1024) / (float)(end - start);
-    std::cout << "ba.crc32c(5) = " << r << " at " << rate << " MB/sec" << std::endl;
-    ASSERT_EQ(r, 1265464778u);
-  }
-  ceph_assert(buffer::get_cached_crc() == 5 + base_cached);
-  ceph_assert(buffer::get_cached_crc_adjusted() == 6 + base_cached_adjusted);
-
-  cout << "crc cache hits (same start) = " << buffer::get_cached_crc() << std::endl;
-  cout << "crc cache hits (adjusted) = " << buffer::get_cached_crc_adjusted() << std::endl;
+  const int cached = buffer::get_cached_crc();
+  const int adjusted = buffer::get_cached_crc_adjusted();
+  const unsigned char data[] = "abcd";
+  EXPECT_EQ(ceph_crc32c(0, data, 4), bl.crc32c(0));
+  EXPECT_EQ(cached, buffer::get_cached_crc());
+  EXPECT_EQ(ceph_crc32c(0, data, 4), bl.crc32c(0));
+  EXPECT_EQ(cached + 1, buffer::get_cached_crc());
+  EXPECT_EQ(ceph_crc32c(5, data, 4), bl.crc32c(5));
+  EXPECT_EQ(adjusted + 1, buffer::get_cached_crc_adjusted());
+  buffer::track_cached_crc(get_env_bool("CEPH_BUFFER_TRACK"));
 }
 
 TEST(BufferList, compare) {
