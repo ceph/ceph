@@ -107,7 +107,7 @@ __u64 fetch_var_member_addr(__u64 cur_addr, struct VarField *vf) {
   //__u64 cur_addr = fetch_register(ctx, vf->varloc.reg);
   if (cur_addr == 0) return 0;
   // special handling for the first member
-  __u64 tmpaddr;
+  __u64 tmpaddr = 0;
   if (vf->varloc.stack) {
     cur_addr += vf->varloc.offset;
     if (vf->fields[1].pointer) {
