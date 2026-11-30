@@ -14,6 +14,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/limits.h>
 #include <linux/openat2.h>
 #include <sys/resource.h>
 #include <sys/sysmacros.h>
@@ -21,6 +22,7 @@
 #include "rgw_sal_nsfs.h"
 #include "rgw_rest_user.h"
 #include "driver/posix/sync_policy.h"
+#include "driver/posix/xattr_names.h"
 #include "rgw_rest_driver_hint.h"
 #include "common/iso_8601.h"
 #include "common/version.h"
@@ -2206,17 +2208,29 @@ static int chown_raised_object(const DoutPrefixProvider* dpp, int fd,
 
 static int copy_xattrs_fd(const DoutPrefixProvider* dpp, int src_fd, int dst_fd)
 {
-  char namebuf[64 * 1024];
-  ssize_t buflen = ::flistxattr(src_fd, namebuf, sizeof(namebuf));
+  rgw::posix::XattrNames listed;
+  ssize_t buflen = listed.list(src_fd);
   if (buflen < 0) {
     return -errno;
   }
 
-  char valbuf[64 * 1024];
-  const char* p = namebuf;
+  /* the kernel allocates and zeroes a buffer the size offered, as for the
+   * names;  a value too long for the stack buffer is read again into the
+   * largest one Linux accepts */
+  char valbuf[4096];
+  std::unique_ptr<char[]> spill;
+  const char* p = listed.data();
   while (buflen > 0) {
     ssize_t keylen = strlen(p) + 1;
+    const char* vp = valbuf;
     ssize_t vallen = nsfs::fgetxattr(src_fd, p, valbuf, sizeof(valbuf));
+    if (vallen < 0 && errno == ERANGE) {
+      if (!spill) {
+	spill = std::make_unique_for_overwrite<char[]>(XATTR_SIZE_MAX);
+      }
+      vp = spill.get();
+      vallen = nsfs::fgetxattr(src_fd, p, spill.get(), XATTR_SIZE_MAX);
+    }
     if (vallen < 0) {
       if (errno == ENODATA) {
 	buflen -= keylen;
@@ -2225,7 +2239,7 @@ static int copy_xattrs_fd(const DoutPrefixProvider* dpp, int src_fd, int dst_fd)
       }
       return -errno;
     }
-    if (::fsetxattr(dst_fd, p, valbuf, vallen, 0) < 0) {
+    if (::fsetxattr(dst_fd, p, vp, vallen, 0) < 0) {
       return -errno;
     }
     buflen -= keylen;
@@ -2605,11 +2619,11 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
   /* large enough for every attribute an object carries in practice;  the
    * biggest is the encoded ACL at a couple of hundred bytes */
   enum { INLINE_VALUE_MAX = 1024 };
-  char namebuf[64 * 1024]; // Max list size supported on linux
+  rgw::posix::XattrNames listed;
   ssize_t buflen;
   int ret;
 
-  buflen = flistxattr(fd, namebuf, sizeof(namebuf));
+  buflen = listed.list(fd);
   if (buflen < 0) {
     ret = errno;
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list attributes for {}: {}",
@@ -2618,7 +2632,7 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
   }
 
   std::vector<std::string> unclaimed;
-  char *keyptr = namebuf;
+  const char* keyptr = listed.data();
   while (buflen > 0) {
     std::string value;
     ssize_t vallen, keylen;

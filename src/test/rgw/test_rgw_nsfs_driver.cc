@@ -23,6 +23,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <linux/limits.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
 #include <climits>
@@ -14254,6 +14255,84 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectMode)
   EXPECT_EQ(file_mode(published), nsfs::file_create_mode())
       << "the clone path left the object a different mode from an object "
 	 "written through S3";
+}
+
+namespace {
+
+/* Opens an object for write through FSIO, which creates it or, when it
+ * exists, clones it, then commits, publishes and closes it. */
+void fsio_write(rgw::sal::Bucket* bucket, const char* name)
+{
+  auto obj = bucket->get_object(rgw_obj_key(name));
+  auto [rc, hdl] = obj->get_fsio_handle(
+      env->dpp, rgw::sal::no_authenticated_user,
+      rgw::sal::Object::FSIOObject::OPEN_FLAG_CREATE |
+		rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
+  ASSERT_EQ(rc, 0);
+  ASSERT_NE(hdl.get(), nullptr);
+  ASSERT_EQ(hdl->commit(env->dpp,
+			rgw::sal::Object::FSIOObject::COMMIT_FLAG_NONE), 0);
+  ASSERT_EQ(hdl->publish(env->dpp,
+			 rgw::sal::Object::FSIOObject::PUBLISH_FLAG_NONE), 0);
+  hdl->close(env->dpp, rgw::sal::Object::FSIOObject::CLOSE_FLAG_NONE);
+}
+
+/* an attribute's value of any length, or why it could not be read */
+std::string long_xattr(const sf::path& p, const char* name)
+{
+  std::string value(XATTR_SIZE_MAX, '\0');
+  const ssize_t len = ::getxattr(p.c_str(), name, value.data(),
+				 value.size());
+  if (len < 0) {
+    return std::string("getxattr: ") + strerror(errno);
+  }
+  value.resize(len);
+  return value;
+}
+
+} // anonymous namespace
+
+/* The clone carries the object's extended attributes. */
+TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectsAttributes)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-attrs.bin";
+  const sf::path published{bucket_path() / name};
+  const std::string value = "a short value";
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  ASSERT_EQ(::setxattr(published.c_str(), "user.test.attr", value.data(),
+		       value.size(), 0), 0) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+
+  EXPECT_EQ(long_xattr(published, "user.test.attr"), value)
+      << "the attribute did not survive the clone";
+}
+
+/* Including a value too long for copy_xattrs_fd()'s stack buffer, which
+ * it reads again into a larger one. */
+TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesALongAttributeValue)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-long-attr.bin";
+  const sf::path published{bucket_path() / name};
+  const std::string value(6000, 'x');
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  if (::setxattr(published.c_str(), "user.test.long", value.data(),
+		 value.size(), 0) < 0) {
+    /* ext4 keeps all of a file's attributes in one block */
+    ASSERT_TRUE(errno == ENOSPC || errno == E2BIG) << strerror(errno);
+    GTEST_SKIP() << "this filesystem holds no attribute value over 4 KiB";
+  }
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+
+  EXPECT_EQ(long_xattr(published, "user.test.long"), value)
+      << "the long attribute did not survive the clone";
 }
 
 /* Re-issuing the same request resumes a stopped conversion.
