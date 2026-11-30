@@ -156,4 +156,8 @@ extern int rgw_process_authenticated(RGWHandler_REST* handler,
                                      rgw::sal::Driver* driver,
                                      bool skip_retarget = false);
 
+/* charge the request to its account, user and bucket rate limits;
+ * true when the request is to be refused */
+extern bool rate_limit(rgw::sal::Driver* driver, req_state* s);
+
 #undef dout_context
