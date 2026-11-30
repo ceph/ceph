@@ -4502,6 +4502,7 @@ void RGWDeleteBucket::execute(optional_yield y)
 int RGWPutObj::init_processing(optional_yield y) {
   copy_source = url_decode(s->info.env->get("HTTP_X_AMZ_COPY_SOURCE", ""));
   copy_source_range = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_RANGE");
+  copy_source_if_match = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH", "");
   size_t pos;
   int ret;
 
@@ -4732,9 +4733,28 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
                                             copy_source_version_id));
   auto read_op = obj->get_read_op();
 
+  if (!copy_source_if_match.empty()) {
+    read_op->params.if_match = copy_source_if_match.c_str();
+  }
+
   ret = read_op->prepare(s->yield, this);
   if (ret < 0)
     return ret;
+
+  // execute() calls this once for each chunk of the range, and each call
+  // resolves the source again. Hold the source to the ETag the first chunk
+  // read, so that a source overwritten during the copy fails the request
+  // instead of adding chunks of another version to the part.
+  if (auto i = obj->get_attrs().find(RGW_ATTR_ETAG);
+      i != obj->get_attrs().end()) {
+    if (!copy_source_etag) {
+      copy_source_etag = i->second.to_str();
+    } else if (*copy_source_etag != i->second.to_str()) {
+      ldpp_dout(this, 5) << "copy source " << obj->get_key()
+          << " was overwritten during the copy" << dendl;
+      return -ERR_CONCURRENT_MODIFICATION;
+    }
+  }
 
   obj_size = obj->get_size();
   uint64_t encrypted_size = obj_size; // capture before any mutation

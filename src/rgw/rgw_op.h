@@ -1319,6 +1319,9 @@ protected:
   std::string copy_source_bucket_name;
   std::string copy_source_object_name;
   std::string copy_source_version_id;
+  std::string copy_source_if_match;
+  // the source's ETag as the first chunk of a part copy read it
+  std::optional<std::string> copy_source_etag;
   off_t copy_source_range_fst;
   off_t copy_source_range_lst;
   std::string etag;
