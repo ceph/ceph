@@ -3722,13 +3722,14 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
       target->invalidate_state();
       return r;
     }
-    if (r == -ECANCELED && set_attr_id_tag && retries_left > 0) {
+    if (r == -ECANCELED && set_attr_id_tag && retries_left >= 0) {
       /* the head we read was replaced under us. that is a lost race only if
        * the new head is stamped at or after our write. an lc transition or
        * object rewrite keeps the mtime of the head it replaced, a metadata
        * update (tagging, acl) keeps it or adds 1ns, and a concurrent write
        * stamped before ours is older: retry then, so the newest stamp wins,
-       * instead of reporting success for data that was never written */
+       * instead of reporting success for data that was never written. out
+       * of retries, fail with a retryable error rather than that success */
       target->invalidate_state();
       RGWObjState *cur_state = nullptr;
       RGWObjManifest *cur_manifest = nullptr;
@@ -3746,10 +3747,20 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
       target->state = cur_state;
       target->manifest = cur_manifest;
       if (cur_state->exists && cur_state->mtime < meta.set_mtime) {
-        ldpp_dout(rctx.dpp, 5) << __func__ << ": head of " << obj
-                               << " was replaced by an older one, retrying" << dendl;
-        *retry = true;
-        return r;
+        if (retries_left > 0) {
+          ldpp_dout(rctx.dpp, 5) << __func__ << ": head of " << obj
+                                 << " was replaced by an older one, retrying" << dendl;
+          *retry = true;
+          return r;
+        }
+        ldpp_dout(rctx.dpp, 1) << "WARNING: " << __func__ << ": head of " << obj
+                               << " was replaced by an older one, out of retries;"
+                               << " failing this write" << dendl;
+        /* fail with a retryable error instead of turning ECANCELED into
+         * success, so the client can resend. skip done_cancel, which would
+         * consume remove_objs: keep them, so a multipart upload stays live
+         * with its parts. an atomic writer drops the tail it wrote */
+        return cancel_prepared(-ERR_SERVICE_UNAVAILABLE);
       }
     }
     goto done_cancel;
