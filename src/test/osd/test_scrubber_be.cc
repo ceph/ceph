@@ -1678,6 +1678,15 @@ TEST_F(TestPhantomScrubErrors, nonprimary_version_error_causes_phantom_size_and_
   EXPECT_FALSE(found_size_phantom)
     << "Phantom size mismatch: non-primary shard's on-disk size evaluated "
        "against primary shard's expected size in scrub_snapshot_metadata";
+
+  // the version held by the Primary is the one all others are compared
+  // to, and the one handed to the snapshot-metadata scrub. Only the
+  // shard with the wrong object-info version is to be repaired.
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  EXPECT_EQ(to_repair.begin()->second.auth_shard, i_am);
+  EXPECT_EQ(
+      to_repair.begin()->second.bad_shards, (std::set<pg_shard_t>{PS(5, 1)}));
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,6 +1734,59 @@ TEST_F(TestPhantomScrubErrors, stripe_aligned_no_phantom_size_but_phantom_snapse
   EXPECT_FALSE(found_size_phantom)
     << "No size phantom expected: all shards have the same on-disk size "
        "for a stripe-aligned object";
+
+  // the version held by the Primary is the one all others are compared
+  // to, and the one handed to the snapshot-metadata scrub. Only the
+  // shard with the wrong object-info version is to be repaired.
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  EXPECT_EQ(to_repair.begin()->second.auth_shard, i_am);
+  EXPECT_EQ(
+      to_repair.begin()->second.bad_shards, (std::set<pg_shard_t>{PS(5, 1)}));
+}
+
+// ---------------------------------------------------------------------------
+// The Primary is the damaged one: its object-info differs from the one held
+// by the two other primary-capable shards (the parity shards).
+//
+// The two parity shards outvote the Primary. One of them - never one of the
+// non-primary shards, and not the Primary - is the source for the repair
+// (and for the snapshot-metadata scrub). The Primary is the shard to be
+// repaired.
+// ---------------------------------------------------------------------------
+TEST_F(TestPhantomScrubErrors, primary_outvoted_by_the_parity_shards)
+{
+  // no "bug shard": all non-primary shards hold their expected versions.
+  // A stripe-aligned object: all shards are of the same size.
+  build_scenario(/*bug_shard=*/0, /*oi_size=*/65536);
+  ASSERT_TRUE(sbe);
+
+  // the Primary: an older version of the object-info
+  sbe->faked_smap(i_am).objects[head_hobj].attrs[OI_ATTR] =
+      ScrubGenerator::encode_object_info(
+          head_hobj, eversion_t{10, 99}, 65536, eversion_t{10, 98}, {});
+
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  EXPECT_EQ(fix_list.size(), 0u);
+
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  const auto& obj_repair = to_repair.begin()->second;
+  std::cout << fmt::format(
+                   "source: {} to repair: {} inconsistencies: {}",
+                   obj_repair.auth_shard, obj_repair.bad_shards, incons.size())
+            << std::endl;
+  EXPECT_TRUE(
+      obj_repair.auth_shard == PS(3, 4) || obj_repair.auth_shard == PS(2, 5));
+  EXPECT_EQ(obj_repair.bad_shards, (std::set<pg_shard_t>{i_am}));
+
+  for (const auto& w : incons) {
+    if (auto* s = std::get_if<inconsistent_snapset_wrapper>(&w)) {
+      EXPECT_FALSE(s->snapset_missing());
+      EXPECT_FALSE(s->size_mismatch());
+    }
+  }
 }
 
 // Local Variables:

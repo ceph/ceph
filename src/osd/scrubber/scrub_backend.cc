@@ -1091,7 +1091,8 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
 
     // At this point auth_list is populated, so we add the object error
     // shards as inconsistent.
-    inconsistents(ho, obj, auth_object, auth_res.auth_oi, errstream);
+    inconsistents(
+        ho, obj, auth_res.auth_shard, auth_object, auth_res.auth_oi, errstream);
   } else {
 
     // both the auth & errs containers are empty
@@ -1153,6 +1154,7 @@ bool ScrubBackend::for_empty_auth_list(
 ///  fmt::buffer. Then - we can use it directly in should_fix_digest()
 void ScrubBackend::inconsistents(const hobject_t& ho,
                                  const object_scrub_data_t& obj,
+                                 pg_shard_t auth_shard,
                                  const ScrubMap::object& auth_object,
                                  object_info_t& auth_oi,
                                  stringstream& errstream)
@@ -1199,13 +1201,28 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
   if (!inconsistent.empty() ||
       !comparison.missing.empty()) {
     // the object is damaged. Note the shards to repair (whether missing
-    // or inconsistent), and the peer selected as the authoritative source
+    // or inconsistent), and the peer to be used as the authoritative source
     // (the auth list is never empty here - see for_empty_auth_list())
     ceph_assert(!comparison.auth_list.empty());
     std::set<pg_shard_t> bad_shards{comparison.missing};
     bad_shards.insert(
         inconsistent.begin(), inconsistent.end());
-    note_object_to_repair(ho, comparison.auth_list.back(), std::move(bad_shards));
+
+    // The source is the shard that was selected as the authoritative one,
+    // i.e. the same shard all others were compared against. The exception:
+    // a selected shard for which errors were found. Such a shard is never
+    // used as a source. In that case - one of the shards that were found to
+    // be error-free is used.
+    const bool auth_is_good =
+        std::find(comparison.auth_list.begin(), comparison.auth_list.end(), auth_shard) !=
+        comparison.auth_list.end();
+    const pg_shard_t source = auth_is_good ? auth_shard : comparison.auth_list.back();
+    dout(10) << fmt::format(
+                    "{}: {}: to repair: {} source: {}{}", __func__, ho,
+                    bad_shards, source,
+                    (auth_is_good ? "" : " (not the selected auth)"))
+             << dendl;
+    note_object_to_repair(ho, source, std::move(bad_shards));
 
   } else if (!comparison.fix_digest && m_is_replicated) {
 
