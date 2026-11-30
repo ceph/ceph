@@ -268,6 +268,45 @@ def test_agent_wakeup():
         assert agent.event.is_set() == True
 
 
+@mock.patch('threading.Thread.is_alive')
+def test_agent_shutdown_gatherers_not_running(_is_alive):
+    # gatherers are told to stop even if they are not running
+    with with_cephadm_ctx([]) as ctx:
+        agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+        _is_alive.return_value = False
+        agent.shutdown()
+        assert all(g.stop for g in agent.gatherers)
+
+
+def test_agent_gatherers_registered():
+    with with_cephadm_ctx([]) as ctx:
+        agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+        assert agent.gatherers == [agent.ls_gatherer, agent.volume_gatherer]
+        assert [g.gatherer_type for g in agent.gatherers] == ['Ls', 'Volume']
+
+        # a gatherer created with _add_gatherer() is registered automatically
+        extra = agent._add_gatherer(lambda: ('data', False), 'Extra')
+        assert agent.gatherers[-1] is extra
+
+        assert not any(g.event.is_set() for g in agent.gatherers)
+        agent.wakeup_gatherers()
+        assert all(g.event.is_set() for g in agent.gatherers)
+
+
+def test_agent_all_gatherer_attributes_registered():
+    # every AgentGatherer held by the agent must be in agent.gatherers, i.e.
+    # created with _add_gatherer(), or it is never started, stopped, woken
+    # or has its failures reported to the mgr
+    with with_cephadm_ctx([]) as ctx:
+        agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+        held = [v for v in vars(agent).values()
+                if isinstance(v, _cephadm.AgentGatherer)]
+        assert held
+        for gatherer in held:
+            assert any(g is gatherer for g in agent.gatherers), \
+                f'{gatherer.gatherer_type} gatherer was not created with _add_gatherer()'
+
+
 @mock.patch("cephadm.CephadmAgent.shutdown")
 @mock.patch("cephadm.AgentGatherer.update_func")
 def test_pull_conf_settings(_update_func, _shutdown, cephadm_fs):
@@ -699,7 +738,8 @@ def test_agent_run(_time, _pull_conf_settings, _port_in_use, _gatherer_start,
            'volume': 'ceph-volume inventory data',
            'ack': str(7),
            'keyring': 'agent keyring',
-           'port': str(open_listener_port)
+           'port': str(open_listener_port),
+           'gatherer_errors': {},
         }
         _RQ_init.assert_called_with(
             f'https://{target_ip}:{target_port}/data',
@@ -711,10 +751,30 @@ def test_agent_run(_time, _pull_conf_settings, _port_in_use, _gatherer_start,
         )
         _listener_setup.assert_called()
         _listener_start.assert_called()
-        _gatherer_start.assert_called()
+        assert _gatherer_start.call_count == len(agent.gatherers)
         _urlopen.assert_called()
         assert agent.loop_interval == 60
         assert agent.jitter_seconds == 15
+
+        # a failing gatherer is reported in gatherer_errors, keyed by its type
+        agent.volume_gatherer.data = None
+        agent.volume_gatherer.error = 'Failed to extract uid/gid for path /var/lib/ceph'
+        with pytest.raises(EventCleared, match='SUCCESS'):
+            agent.run()
+        expected_data['volume'] = ''
+        expected_data['gatherer_errors'] = {
+            'Volume': 'Failed to extract uid/gid for path /var/lib/ceph'
+        }
+        _RQ_init.assert_called_with(
+            f'https://{target_ip}:{target_port}/data',
+            json.dumps(expected_data).encode('ascii'),
+            {
+                'X-Cephadm-Agent-Sent-At': '1234.5',
+                'Content-Type': 'application/json',
+            }
+        )
+        agent.volume_gatherer.data = 'ceph-volume inventory data'
+        agent.volume_gatherer.error = None
 
         # agent should not go down if connections fail
         _urlopen.side_effect = Exception()
@@ -1075,6 +1135,7 @@ def test_gatherer_run(_wait, _time, _agent_wakeup, cephadm_fs):
             _wait.assert_called_with(10)  # agent loop_interval - run time
             assert agent.ls_gatherer.data == 'sample out'
             assert agent.ls_gatherer.ack == 23
+            assert agent.ls_gatherer.error is None
             _agent_wakeup.assert_called_once()
             _clear.assert_called_once()
 
@@ -1088,8 +1149,67 @@ def test_gatherer_run(_wait, _time, _agent_wakeup, cephadm_fs):
             agent.ls_gatherer.run()
             assert agent.ls_gatherer.data is None
             assert agent.ls_gatherer.ack == agent.ack
+            assert agent.ls_gatherer.error
             # should have run full loop despite exception
             _clear.assert_called_once()
+
+        max_len = _cephadm.AgentGatherer.MAX_ERROR_LEN
+        long_error = 'Failed command: ' + 'x' * (2 * max_len) + ': the cause'
+
+        def _raise_func(*args, **kwargs):
+            raise Exception(long_error)
+
+        # failure starting (error state flips) wakes the agent even with no
+        # ack change, so the mgr health check is raised promptly
+        agent.ls_gatherer.update_func(_raise_func)
+        agent.ls_gatherer.error = None
+        agent.ls_gatherer.stop = False
+        _agent_wakeup.reset_mock()
+        _time.side_effect = [0, 20]
+        with mock.patch("threading.Event.clear") as _clear:
+            _clear.side_effect = _fake_clear
+            agent.ls_gatherer.run()
+            # capped, keeping both the start and the cause at the end
+            assert len(agent.ls_gatherer.error) == max_len
+            assert agent.ls_gatherer.error.startswith('Failed command: xxx')
+            assert ' ... ' in agent.ls_gatherer.error
+            assert agent.ls_gatherer.error.endswith('xxx: the cause')
+            assert agent._gatherer_errors() == {'Ls': agent.ls_gatherer.error}
+            _agent_wakeup.assert_called_once()
+
+        # an exception raised without a message is still reported, by type
+        def _raise_no_msg(*args, **kwargs):
+            raise TimeoutError()
+
+        agent.ls_gatherer.update_func(_raise_no_msg)
+        agent.ls_gatherer.stop = False
+        _time.side_effect = [0, 20]
+        with mock.patch("threading.Event.clear") as _clear:
+            _clear.side_effect = _fake_clear
+            agent.ls_gatherer.run()
+            assert agent.ls_gatherer.error == 'TimeoutError'
+            assert agent._gatherer_errors() == {'Ls': 'TimeoutError'}
+
+        # repeated failure with no ack change does not wake the agent
+        agent.ls_gatherer.stop = False
+        _agent_wakeup.reset_mock()
+        _time.side_effect = [0, 20]
+        with mock.patch("threading.Event.clear") as _clear:
+            _clear.side_effect = _fake_clear
+            agent.ls_gatherer.run()
+            _agent_wakeup.assert_not_called()
+
+        # recovery clears the error and wakes the agent
+        agent.ls_gatherer.update_func(lambda *args, **kwargs: ('sample out', False))
+        agent.ls_gatherer.stop = False
+        _agent_wakeup.reset_mock()
+        _time.side_effect = [0, 20]
+        with mock.patch("threading.Event.clear") as _clear:
+            _clear.side_effect = _fake_clear
+            agent.ls_gatherer.run()
+            assert agent.ls_gatherer.error is None
+            assert agent._gatherer_errors() == {}
+            _agent_wakeup.assert_called_once()
 
         # test general exception for full coverage
         _agent_wakeup.side_effect = [Exception()]
