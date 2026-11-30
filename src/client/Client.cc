@@ -14098,6 +14098,12 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
   // respect that one instead.
   InodeRef qr_bytes = in->quota.is_enabled(QUOTA_MAX_BYTES) ? in : get_quota_root(in, perms, QUOTA_MAX_BYTES);
   InodeRef qr_files = in->quota.is_enabled(QUOTA_MAX_FILES) ? in : get_quota_root(in, perms, QUOTA_MAX_FILES);
+  // get_quota_root() returns nullptr when client_quota is disabled, so
+  // count the files from the root ancestor, just as it does when no
+  // quota is set.
+  if (!qr_files)
+    qr_files = root_ancestor;
+  ceph_assert(qr_files);
 
   total_files_on_fs = qr_files->rstat.rfiles + qr_files->rstat.rsubdirs;
 
