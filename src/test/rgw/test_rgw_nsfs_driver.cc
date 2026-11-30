@@ -7319,14 +7319,14 @@ TEST(NooBaaXattr, NamesRoundTrip)
 {
   nsfs::NooBaaXattrStrategy nb;
 
-  for (const std::string k : {std::string(RGW_ATTR_ETAG),
-			      std::string(RGW_ATTR_CONTENT_TYPE),
-			      std::string(RGW_ATTR_CONTENT_ENC),
-			      std::string("version_id"),
-			      std::string("delete_marker"),
-			      std::string("non_current_timestamp"),
-			      std::string(RGW_ATTR_META_PREFIX) + "colour",
-			      std::string("bucket_info")}) {
+  for (const std::string& k : {std::string(RGW_ATTR_ETAG),
+                               std::string(RGW_ATTR_CONTENT_TYPE),
+                               std::string(RGW_ATTR_CONTENT_ENC),
+                               std::string("version_id"),
+                               std::string("delete_marker"),
+                               std::string("non_current_timestamp"),
+                               std::string(RGW_ATTR_META_PREFIX) + "colour",
+                               std::string("bucket_info")}) {
     const std::string disk = nb.disk_name(k);
     ASSERT_FALSE(disk.empty()) << k;
     std::string back;
