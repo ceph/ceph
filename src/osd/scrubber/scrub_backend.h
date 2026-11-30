@@ -171,7 +171,6 @@ struct shard_eval_t {
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
-      , auth_iter{}
       , digest{std::nullopt}
   {}
 
@@ -180,7 +179,6 @@ struct shard_eval_t {
       : possible_auth{usable_t::not_found}
       , error_text{}
       , oi{}
-      , auth_iter{}
       , digest{std::nullopt}
   {}
 
@@ -188,20 +186,17 @@ struct shard_eval_t {
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
-      , auth_iter{}
       , digest{data_digest}
   {}
 
   // possible auth candidate
   shard_eval_t(const object_info_t& anoi,
-                  shard_to_scrubmap_t::iterator it,
                   std::string err_msg,
                   std::optional<uint32_t> data_digest,
                   bool nonprimary_ec)
       : possible_auth{nonprimary_ec?usable_t::not_usable_no_err:usable_t::usable}
       , error_text{err_msg}
       , oi{anoi}
-      , auth_iter{it}
       , digest{data_digest}
   {}
 
@@ -213,7 +208,6 @@ struct shard_eval_t {
   usable_t possible_auth;
   std::string error_text;
   object_info_t oi;
-  shard_to_scrubmap_t::iterator auth_iter;
   std::optional<uint32_t> digest;
 
   /// the "vote keys" of this shard's version of the object
@@ -362,45 +356,23 @@ struct formatter<shard_eval_t> {
 };
 } // namespace fmt
 
-struct auth_selection_t {
-  shard_to_scrubmap_t::const_iterator auth;  ///< an iter into one of this_chunk->maps
-  pg_shard_t auth_shard;               // set to auth->first
-  object_info_t auth_oi;
-  shard_info_map_t shard_map;
-  bool is_auth_available{false};  ///< managed to select an auth' source?
-  bool digest_match{true};        ///< do all (existing) digests match?
+/**
+ * The outcome of selecting the authoritative version of an object
+ * (see ScrubBackend::select_auth_object()).
+ */
+struct selected_auth_t {
+  /// the selected shard: an index into the collection of the evaluations
+  /// of the shards (object_scrub_data_t::shards). Not set if no shard
+  /// could be selected.
+  std::optional<size_t> index;
+
   /// set if no "clean" version of the object was found, and the selected
   /// version is only the least damaged one
   bool is_soft{false};
+
+  /// do all the data digests that were reported by the shards match?
+  bool digest_match{true};
 };
-
-namespace fmt {
-
-// note: some scrub tests are sensitive to the specific format of
-// auth_selection_t listing in the logs
-template <>
-struct formatter<auth_selection_t> {
-  template <typename ParseContext>
-  constexpr auto parse(ParseContext& ctx)
-  {
-    return ctx.begin();
-  }
-
-  template <typename FormatContext>
-  auto format(auth_selection_t const& aus, FormatContext& ctx) const
-  {
-    return fmt::format_to(ctx.out(),
-                          " {{AU-S: {}->{:x} OI({:x}:{}) {} dm:{}}} ",
-                          aus.auth->first,
-                          (uint64_t)(&aus.auth->second),
-                          (uint64_t)(&aus.auth_oi),
-                          aus.auth_oi,
-                          aus.shard_map.size(),
-                          aus.digest_match);
-  }
-};
-} // namespace fmt
-
 
 /**
  * The outcome of comparing the versions of the object held by the shards
@@ -445,6 +417,20 @@ struct object_scrub_data_t {
         [shard](const shard_eval_t& e) { return e.shard == shard; });
     ceph_assert(it != shards.end());
     return *it;
+  }
+
+  /// the per-shard error flags, as will be reported for this object
+  shard_info_map_t shard_map;
+
+  /// the outcome of selecting the authoritative version of the object
+  selected_auth_t selection;
+
+  /// the evaluation of the shard holding the version of the object that
+  /// was selected as the authoritative one. Null if no shard could be
+  /// selected.
+  const shard_eval_t* auth() const
+  {
+    return selection.index ? &shards[*selection.index] : nullptr;
   }
 
   /// the outcome of comparing the versions held by the shards to the
@@ -629,14 +615,13 @@ class ScrubBackend {
   /// returns 'false' if no auth shard can be named
   bool for_empty_auth_list(
     shards_comparison_t& comparison,
-    shard_to_scrubmap_t::const_iterator auth,
+    pg_shard_t auth_shard,
     const hobject_t& ho,
     std::stringstream& errstream);
 
   /// compares all shards to the selected version of the object
   shards_comparison_t match_in_shards(const hobject_t& ho,
-                                      const object_scrub_data_t& obj,
-                                      auth_selection_t& auth_sel,
+                                      object_scrub_data_t& obj,
                                       inconsistent_obj_wrapper& obj_result,
                                       std::stringstream& errstream);
 
@@ -644,7 +629,7 @@ class ScrubBackend {
   /// shard.
   std::vector<shard_id_map<bufferlist>> collect_ec_zone_digests(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel);
+      const shard_eval_t& auth);
 
   /// Copies of a relative shard whose CRC differs from the copy in the first
   /// zone whose stripe decodes consistently, mapped to that copy's absolute
@@ -652,7 +637,7 @@ class ScrubBackend {
   /// crc_decode no stripe is checked, so the CRC that most zones hold wins.
   std::map<shard_id_t, shard_id_t> find_corrupt_zone_copies(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel,
+      const shard_eval_t& auth,
       std::vector<shard_id_map<bufferlist>>& zone_digests,
       bool crc_decode);
 
@@ -660,13 +645,13 @@ class ScrubBackend {
   /// stripe, or nullopt if it cannot be decoded. Unseeds the digests.
   std::optional<std::set<shard_id_t>> ec_stripe_mismatches(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel,
+      const shard_eval_t& auth,
       shard_id_map<bufferlist>& digests);
 
   /// Coding CRC check of one zone's stripe; digests are keyed by relative
   /// shard.
   void check_ec_stripe_digests(const hobject_t& ho,
-                               const auth_selection_t& auth_sel,
+                               const shard_eval_t& auth,
                                int zone,
                                shard_id_map<bufferlist>& digests,
                                inconsistent_obj_wrapper& obj_result,
@@ -728,10 +713,9 @@ class ScrubBackend {
 
   /// selects the authoritative version of the object, out of the
   /// (already evaluated) versions held by the shards
-  auth_selection_t select_auth_object(
+  selected_auth_t select_auth_object(
       const hobject_t& ho,
-      const std::vector<shard_eval_t>& shards,
-      shard_info_map_t&& shard_map);
+      const std::vector<shard_eval_t>& shards);
 
   enum class digest_fixing_t { no, if_aged, force };
 
@@ -747,9 +731,6 @@ class ScrubBackend {
 
   void inconsistents(const hobject_t& ho,
                      const object_scrub_data_t& obj,
-                     pg_shard_t auth_shard,
-                     const ScrubMap::object& auth_object,
-                     object_info_t& auth_oi,  // consider moving to object
                      std::stringstream& errstream);
 
   int process_clones_to(const std::optional<hobject_t>& head,
