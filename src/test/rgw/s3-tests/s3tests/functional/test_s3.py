@@ -2037,6 +2037,38 @@ def test_object_metadata_replaced_on_put():
     got = response['Metadata']
     assert got == {}
 
+def _put_object_with_query_params(bucket_name, key, params):
+    client = get_client()
+    def add_params(request, **kwargs):
+        request.params.update(params)
+    client.meta.events.register('request-created.s3.PutObject', add_params)
+    return client.put_object(Bucket=bucket_name, Key=key, Body='bar')
+
+@pytest.mark.fails_on_aws
+def test_object_create_query_string_metadata():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_object_with_query_params(bucket_name, 'foo', {'x-amz-meta-meta1': 'bar'})
+
+    response = client.head_object(Bucket=bucket_name, Key='foo')
+    assert response['Metadata'] == {'meta1': 'bar'}
+
+@pytest.mark.fails_on_aws
+def test_object_create_bad_query_string_metadata_name_crlf():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    # the name arrives url-encoded and radosgw decodes it, so a stored name
+    # would put a raw CR LF into the response headers of every later GET
+    name = 'x-amz-meta-meta1\r\nx-amz-meta-other:bar'
+    e = assert_raises(ClientError, _put_object_with_query_params,
+                      bucket_name, 'foo', {name: 'baz'})
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='foo')
+    assert _get_status(e.response) == 404
+
 def test_object_write_file():
     bucket_name = get_new_bucket()
     client = get_client()
