@@ -753,7 +753,12 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
   bool is_action = false;
   bool is_valid_action = false;
   Statement* t = p.statements.empty() ? nullptr : &(p.statements.back());
-  ceph_assert(t || w->id == TokenID::Version || w->id == TokenID::Id);
+  if (!t && w->id != TokenID::Version && w->id != TokenID::Id) {
+    // only Version and Id take a string before any statement exists
+    annotate(fmt::format("`{}` is not valid in the context of `{}`.",
+			 std::string_view{s, l}, w->name));
+    return false;
+  }
 
   // Top level!
   if (w->id == TokenID::Version) {
