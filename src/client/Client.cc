@@ -11696,10 +11696,18 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
         goto error;
     }
 
-    // eof: a short read. pos has reached the size known before the
-    // getattr (the zero fill above stops there, or at the end of the
-    // request), so there is nothing to read on from here. Reading on
-    // would need the Fr caps back through get_caps(), which may wait.
+    // The size may have grown: read on, as _read() does.  Only while Fr
+    // is still issued: getting it back through get_caps() may wait.
+    if ((uint64_t)pos < in->effective_size() && have_caps &&
+        in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
+      in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
+      wanted = left;
+      retry();
+      clnt->client_lock.unlock();
+      return;
+    }
+
+    // eof, or Fr was revoked meanwhile: a short read.
   }
 
 success:
