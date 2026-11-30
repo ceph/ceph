@@ -15,6 +15,7 @@
 
 #include "fsent.h"
 #include "driver/posix/sync_policy.h"
+#include "driver/posix/xattr_names.h"
 #include "posix_io_uring.h"
 #include <dirent.h>
 #include "include/random.h"
@@ -119,11 +120,11 @@ std::string posix_version_id_from_statx(const struct statx& stx)
 static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
 		       Attrs& attrs, const std::string& display)
 {
-  char namebuf[64 * 1024]; // Max list size supported on linux
+  rgw::posix::XattrNames listed;
   ssize_t buflen;
   int ret;
 
-  buflen = flistxattr(fd, namebuf, sizeof(namebuf));
+  buflen = listed.list(fd);
   if (buflen < 0) {
     ret = errno;
     ldpp_dout(dpp, 0) << "ERROR: could not list attributes for " << display << ": "
@@ -131,7 +132,7 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     return -ret;
   }
 
-  char *keyptr = namebuf;
+  const char* keyptr = listed.data();
   while (buflen > 0) {
     std::string value;
     ssize_t vallen, keylen;
