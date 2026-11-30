@@ -235,7 +235,8 @@ data pool. ``cephfs-data-scan`` calls it the *main* data pool:
 - ``scan_extents`` reads every data pool, because each file's data objects are
   in the pool that its layout names. If you name the pools yourself, name all
   of them, the main data pool first. A file whose data is in a pool that you
-  leave out doesn't get its size and modification time recovered correctly.
+  leave out is recovered as an empty file whose layout names the main data
+  pool, and running the scans again doesn't correct it.
 - ``scan_inodes`` and ``cleanup`` read only the main data pool, where the
   backtraces are. If you name a different pool, the tool stops with a warning
   unless you pass ``--force-pool``.
@@ -247,6 +248,9 @@ commands need only the main data pool.
 
 If the cluster has more than one file system, pass ``--filesystem <fs_name>``
 to every ``cephfs-data-scan`` command.
+
+Running the data scan
+~~~~~~~~~~~~~~~~~~~~~
 
 Note the data scan tool can be time consuming. To enable progress updates
 during its operation, enable the cli_api tool.

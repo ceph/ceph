@@ -25,8 +25,9 @@ values other than their defaults, run either of the following commands:
    ceph config show mds.<name>
    ceph tell mds.<name> config diff
 
-Here ``<name>`` is the name of the MDS daemon, as shown by ``ceph fs status``
-or ``ceph orch ps --daemon-type mds``. For more on these commands, see
+Here ``<name>`` is the name of the MDS daemon, as shown by ``ceph fs status``,
+or in the ``NAME`` column of ``ceph orch ps --daemon-type mds`` without its
+leading ``mds.``. For more on these commands, see
 :ref:`configuring-ceph-api` and :ref:`configuring_ceph_runtime_view`. For
 everything else about setting options, see :ref:`configuring-ceph`.
 
