@@ -185,7 +185,7 @@ int uprobe_send_op(struct pt_regs *ctx) {
   
   // read acting _M_start
   ++varid;
-  __u64 M_start;
+  __u64 M_start = 0;
   vf = bpf_map_lookup_elem(&hprobes, &varid);
   if (NULL != vf) {
     __u64 v = 0;
@@ -200,7 +200,7 @@ int uprobe_send_op(struct pt_regs *ctx) {
 
   // read acting _M_finish
   ++varid;
-  __u64 m_finish;
+  __u64 m_finish = 0;
   vf = bpf_map_lookup_elem(&hprobes, &varid);
   if (NULL != vf) {
     __u64 v = 0;
@@ -225,7 +225,7 @@ int uprobe_send_op(struct pt_regs *ctx) {
 
   //read op->ops->m_holder->m_start
   ++varid;
-  __u64 m_start;
+  __u64 m_start = 0;
   vf = bpf_map_lookup_elem(&hprobes, &varid);
   if (NULL != vf) {
     __u64 v = 0;
@@ -343,11 +343,10 @@ int uprobe_finish_op(struct pt_regs *ctx) {
   opv->pid = get_pid();
   // submit to ringbuf
   struct client_op_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct client_op_v), 0);
-  if (NULL == e) {
-    return 0;
+  if (NULL != e) {
+    *e = *opv;
+    bpf_ringbuf_submit(e, 0);
   }
-  *e = *opv;
-  bpf_ringbuf_submit(e, 0);
 
   bpf_map_delete_elem(&ops, &key);
   

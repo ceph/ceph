@@ -31,6 +31,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -100,6 +101,7 @@ DwarfParser::probes_t rados_probes = {
 };
 
 volatile sig_atomic_t timeout_occurred = 0;
+volatile sig_atomic_t stop_requested = 0;
 
 const char *ceph_osd_op_str(int opc) {
   const char *op_str = "???";
@@ -150,7 +152,7 @@ void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct b
     string funcname = x.first;
     int key_idx = func_id[funcname];
     for (auto vf : x.second) {
-      struct VarField_Kernel vfk;
+      struct VarField_Kernel vfk = {};
       vfk.varloc = vf.varloc;
       debug_print("fill_map_hprobes: ",
            "function ", funcname, " var location : register ",
@@ -168,11 +170,9 @@ void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct b
 }
 
 void signal_handler(int signum) {
-  clog << "Caught signal " << signum << std::endl;
   if (signum == SIGINT) {
-    clog << "process killed" << std::endl;
+    stop_requested = 1;
   }
-  exit(signum);
 }
 
 void timeout_handler(int signum) {
@@ -241,16 +241,16 @@ string find_library_path(const string& lib_name, int pid) {
     }
 
     if (handle) {
-        struct link_map* link_map;
-        if (dlinfo(handle, RTLD_DI_LINKMAP, &link_map) == 0 && link_map) {
-            string path = link_map->l_name;
-            dlclose(handle);
-            if (!path.empty() && path != lib_name) {
-                debug_print("Found library ", lib_name, " via dlopen at: ", path, "\n");
-                return path;
-            }
+        struct link_map* link_map = nullptr;
+        string path;
+        if (dlinfo(handle, RTLD_DI_LINKMAP, &link_map) == 0 && link_map && link_map->l_name) {
+            path = link_map->l_name;
         }
         dlclose(handle);
+        if (!path.empty() && path != lib_name) {
+            debug_print("Found library ", lib_name, " via dlopen at: ", path, "\n");
+            return path;
+        }
     }
 
     // Fallback: search in common library directories
@@ -356,6 +356,7 @@ int attach_uprobe(struct radostrace_bpf *skel,
                   DwarfParser &dp,
                   const string& path,
                   const string& funcname,
+                  vector<struct bpf_link *> &links,
                   int process_id = -1,
                   int v = 0) {
 
@@ -382,6 +383,7 @@ int attach_uprobe(struct radostrace_bpf *skel,
     cerr << "Failed to attach uprobe to " << prog_name << std::endl;
     return -errno;
   }
+  links.push_back(ulink);
 
   if (process_id > 0) {
     debug_print("uprobe ", prog_name, " attached to process ", process_id, "\n");
@@ -428,7 +430,7 @@ int attach_retuprobe(struct radostrace_bpf *skel,
 
 static int handle_event(void *ctx, void *data, size_t size) {
     (void)ctx;
-    (void)size;
+    if (size < sizeof(struct client_op_v)) return 0;
     struct client_op_v * op_v = (struct client_op_v *)data;
     string pgid = fmt::format("{:x}", op_v->m_seed);
 
@@ -457,14 +459,18 @@ static int handle_event(void *ctx, void *data, size_t size) {
     stringstream ops_list;
     bool print_offset_length = false;
     ops_list << "[";
-    for (__u32 i = 0; i < op_v->ops_size; ++i) {
+    const __u32 ops_count = std::min<__u32>(op_v->ops_size, MAX_OPS);
+    for (__u32 i = 0; i < ops_count; ++i) {
         if (i) ops_list << " ";
         if (ceph_osd_op_uses_extent(op_v->ops[i])) {
             ops_list << ceph_osd_op_str(op_v->ops[i]);
             print_offset_length = true;
         } else if (CEPH_OSD_OP_CALL == op_v->ops[i]) {
-            ops_list << "call(" << op_v->cls_ops[i].cls_name
-                   << "." << op_v->cls_ops[i].method_name << ")";
+            string_view cls_name(op_v->cls_ops[i].cls_name,
+                                 strnlen(op_v->cls_ops[i].cls_name, sizeof(op_v->cls_ops[i].cls_name)));
+            string_view method_name(op_v->cls_ops[i].method_name,
+                                    strnlen(op_v->cls_ops[i].method_name, sizeof(op_v->cls_ops[i].method_name)));
+            ops_list << "call(" << cls_name << "." << method_name << ")";
         } else {
             ops_list << ceph_osd_op_str(op_v->ops[i]);
         }
@@ -520,7 +526,8 @@ static int handle_event(void *ctx, void *data, size_t size) {
            widths.latency, latency_us);
 
     // Object name and operations (no fixed width needed)
-    printf("     %s ", op_v->object_name);
+    int obj_name_len = static_cast<int>(strnlen(op_v->object_name, sizeof(op_v->object_name)));
+    printf("     %.*s ", obj_name_len, op_v->object_name);
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
@@ -650,8 +657,15 @@ int main(int argc, char **argv) {
 
   debug_print("BPF prog loaded\n");
 
-  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_send_op", process_id);
-  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_finish_op", process_id);
+  vector<struct bpf_link *> links;
+  auto destroy_links = make_scope_guard([&links] {
+    for (auto *link : links) {
+      bpf_link__destroy(link);
+    }
+  });
+
+  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_send_op", links, process_id);
+  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_finish_op", links, process_id);
 
   debug_print("Creating a new ring buffer\n");
 
@@ -673,7 +687,7 @@ int main(int argc, char **argv) {
       cout << "No execution timeout set (unlimited).\n";
   }
 
-  while (!timeout_occurred) {
+  while (!timeout_occurred && !stop_requested) {
       if (ring_buffer__poll(rb, 1000) < 0) {
         break;
       }
@@ -683,6 +697,7 @@ int main(int argc, char **argv) {
       cout << "Timeout occurred. Exiting." << std::endl;
       return EXIT_SUCCESS;
   }
+  if (stop_requested) return EXIT_SUCCESS;
   cerr << "Failed to poll ring buffer: " << strerror(errno) << std::endl;
   return EXIT_FAILURE;
 }

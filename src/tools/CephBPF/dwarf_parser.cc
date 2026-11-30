@@ -209,12 +209,9 @@ void DwarfParser::traverse_module(Dwfl_Module *mod, Dwarf *dw, bool want_type) {
   }
 }
 
-Dwarf_Die DwarfParser::find_param(Dwarf_Die *func, const string &symbol) {
-  Dwarf_Die vardie;
-
-  dwarf_getscopevar(func, 1, symbol.c_str(), 0, nullptr, 0, 0, &vardie);
-
-  return vardie;
+bool DwarfParser::find_param(Dwarf_Die *func, const string &symbol,
+                             Dwarf_Die *vardie) {
+  return dwarf_getscopevar(func, 1, symbol.c_str(), 0, nullptr, 0, 0, vardie) >= 0;
 }
 
 Dwarf_Attribute *DwarfParser::find_func_frame_base(
@@ -229,13 +226,19 @@ Dwarf_Attribute *DwarfParser::find_func_frame_base(
 VarLocation DwarfParser::translate_param_location(Dwarf_Die *func,
                                                   const string &symbol, Dwarf_Addr pc,
                                                   Dwarf_Die &vardie) {
-  vardie = find_param(func, symbol);
+  if (!find_param(func, symbol, &vardie)) {
+    cerr << "Failed to find param " << symbol << endl;
+    abort();
+  }
   Dwarf_Attribute fb_attr_mem;
   Dwarf_Attribute *fb_attr = find_func_frame_base(func, &fb_attr_mem);
 
   // Assume the vardie must has a DW_AT_location
   Dwarf_Attribute loc_attr;
-  dwarf_attr_integrate(&vardie, DW_AT_location, &loc_attr);
+  if (dwarf_attr_integrate(&vardie, DW_AT_location, &loc_attr) == nullptr) {
+    cerr << "Get param location attr failed for symbol " << symbol << endl;
+    abort();
+  }
 
   Dwarf_Op *expr;
   size_t len;
@@ -252,7 +255,8 @@ VarLocation DwarfParser::translate_param_location(Dwarf_Die *func,
 
 bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
   Dwarf_Addr entrypc;
-  string funcname = dwarf_diename(func);
+  const char *raw_name = dwarf_diename(func);
+  string funcname = raw_name ? raw_name : "<unknown>";
   if (func_entrypc(func, &entrypc) == false) {
     // Expected for LTO abstract instances, which carry no pc range;
     // the caller skips them and picks up the concrete instance.
@@ -285,15 +289,18 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
   return true;
 }
 
-void DwarfParser::dwarf_die_type(Dwarf_Die *die, Dwarf_Die *typedie_mem) const {
+bool DwarfParser::dwarf_die_type(Dwarf_Die *die, Dwarf_Die *typedie_mem) const {
   Dwarf_Attribute attr_mem, *attr;
   attr = dwarf_attr_integrate(die, DW_AT_type, &attr_mem);
   Dwarf_Die *tmpdie = dwarf_formref_die(attr, typedie_mem);
   if (tmpdie != nullptr && dwarf_tag(tmpdie) == DW_TAG_unspecified_type) {
     debug_print("detects unspecified type\n");
+    return false;
   } else if (tmpdie == nullptr) {
     debug_print("no type detected\n");
+    return false;
   }
+  return true;
 }
 
 Dwarf_Die * DwarfParser::dwarf_attr_die(Dwarf_Die *die, unsigned int attr_flag, Dwarf_Die *result)
@@ -320,20 +327,20 @@ Dwarf_Die * DwarfParser::dwarf_attr_die(Dwarf_Die *die, unsigned int attr_flag, 
   return nullptr;
 }
 
-void DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
+bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
                                     const string &member, Dwarf_Attribute *attr) {
   // TODO deal with inheritance later
 
   std::queue<Dwarf_Die> die_queue;
   die_queue.push(*typedie);
+  bool found = false;
   while (!die_queue.empty()) {
-    bool found = false;
     Dwarf_Die die;
     int r = dwarf_child(&die_queue.front(), &die);
     if (r != 0) {
-      cerr << "the class " << dwarf_diename(typedie)
+      cerr << "the class " << (dwarf_diename(typedie) ?: "<anonymous>")
            << " has no children, unexpected and exit" << endl;
-      return;
+      return false;
     }
     do {
       int tag = dwarf_tag(&die);
@@ -363,11 +370,14 @@ void DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
     }
   }
 
+  if (!found) return false;
+
   if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
-    dwarf_attr_integrate(vardie, DW_AT_data_member_location, attr);
+    return dwarf_attr_integrate(vardie, DW_AT_data_member_location, attr) != nullptr;
   } else if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset)) {
     // TODO deal with bit member
   }
+  return false;
 }
 
 void DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
@@ -418,7 +428,10 @@ void DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
           *typedie = *tmpdie;
         }
         Dwarf_Attribute attr;
-        find_class_member(vardie, typedie, fields[i], &attr);
+        if (!find_class_member(vardie, typedie, fields[i], &attr)) {
+          debug_print("failed to find class member ", fields[i], "\n");
+          return;
+        }
         Dwarf_Op *expr;
         size_t len;
         if (dwarf_getlocation_addr(&attr, pc, &expr, &len, 1) != 1) {
@@ -484,7 +497,7 @@ int handle_function(Dwarf_Die *die, void *data) {
   assert(data != nullptr);
   DwarfParser *dp = static_cast<DwarfParser *>(data);
   const char *funcname = dwarf_diename(die);
-  if (!dp->filter_func(funcname)) return 0;
+  if (!funcname || !dp->filter_func(funcname)) return 0;
   Dwarf_Die func_abstract = *die;
   // in case of compiler's lto optimization, need to find the abstract function die 
   // in the source code module
@@ -492,7 +505,8 @@ int handle_function(Dwarf_Die *die, void *data) {
     Dwarf_Attribute attr_mem;
     Dwarf_Attribute *tmpattr =
         dwarf_attr_integrate(die, DW_AT_abstract_origin, &attr_mem);
-    dwarf_formref_die(tmpattr, &func_abstract);
+    Dwarf_Die tmp;
+    if (dwarf_formref_die(tmpattr, &tmp) != nullptr) func_abstract = tmp;
   }
 
   Dwarf_Die func_spec = func_abstract;
@@ -500,23 +514,25 @@ int handle_function(Dwarf_Die *die, void *data) {
     Dwarf_Attribute attr_mem;
     Dwarf_Attribute *tmpattr =
         dwarf_attr_integrate(&func_abstract, DW_AT_specification, &attr_mem);
-    dwarf_formref_die(tmpattr, &func_spec);
+    Dwarf_Die tmp;
+    if (dwarf_formref_die(tmpattr, &tmp) != nullptr) func_spec = tmp;
   }
-  Dwarf_Die *scopes;
+  Dwarf_Die *scopes = nullptr;
   int nscopes = dwarf_getscopes_die(&func_spec, &scopes);
   
   string fullname = funcname;
 
-  if (nscopes > 1) {
+  if (nscopes > 1 && scopes != nullptr) {
     string scopename = dp->special_inlined_function_scope(funcname);
     if (dwarf_tag(&scopes[1]) == DW_TAG_class_type ||
                     dwarf_tag(&scopes[1]) == DW_TAG_structure_type) {
-      scopename = dwarf_diename(&scopes[1]);
+      if (const char *name = dwarf_diename(&scopes[1])) scopename = name;
     }
     if (!scopename.empty()) {
       fullname = scopename + "::" + fullname;
     }
   }
+  free(scopes);
 
   if (dp->probes.find(fullname) == dp->probes.end()) {
     return 0;
@@ -554,9 +570,10 @@ int handle_function(Dwarf_Die *die, void *data) {
     vf[i].varloc = varloc;
 
     // translate fileds
-    dp->dwarf_die_type(&vardie, &typedie);
-    vf[i].fields.resize(arr[i].size());
-    dp->translate_fields(&vardie, &typedie, pc, arr[i], vf[i].fields);
+    if (dp->dwarf_die_type(&vardie, &typedie)) {
+      vf[i].fields.resize(arr[i].size());
+      dp->translate_fields(&vardie, &typedie, pc, arr[i], vf[i].fields);
+    }
   }
   return 0;
 }
@@ -641,7 +658,9 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
         }
       }
 
-      if (cfa_ops == nullptr) {
+      if (cfa_ops == nullptr && cfi_eh != nullptr) {
+        free(frame);
+        frame = nullptr;
         if (dwarf_cfi_addrframe(cfi_eh, pc, &frame) == 0) {
           dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops);
         } else {
@@ -650,10 +669,12 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
       }
 
       if (cfa_ops == nullptr) {
+        free(frame);
         cerr << "failed to resolve CFA for DW_OP_call_frame_cfa" << endl;
         abort();
       }
       translate_expr(fb_attr, cfa_ops, pc, varloc);
+      free(frame);
     } break;
   case DW_OP_reg0 ... DW_OP_reg31:
       varloc.reg = expr->atom - DW_OP_reg0;
@@ -668,13 +689,7 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
   }
 }
 
-Dwfl *DwarfParser::create_dwfl(int fd, const char *fname) {
-  int dwfl_fd = dup(fd);
-  if (dwfl_fd < 0) {
-    cerr << "create_dwfl dup failed" << endl;
-    return nullptr;
-  }
-
+Dwfl *DwarfParser::create_dwfl(const char *fname) {
   static const Dwfl_Callbacks callbacks = {
       .find_elf = dwfl_linux_proc_find_elf,
       .find_debuginfo = dwfl_standard_find_debuginfo,
@@ -682,14 +697,14 @@ Dwfl *DwarfParser::create_dwfl(int fd, const char *fname) {
       .debuginfo_path = nullptr};
 
   Dwfl *dwfl = dwfl_begin(&callbacks);
+  if (!dwfl) return nullptr;
 
-  if (dwfl_report_offline(dwfl, fname, fname, dwfl_fd) == nullptr) {
+  if (dwfl_report_offline(dwfl, fname, fname, -1) == nullptr) {
     cerr << "dwfl_report_offline open dwfl failed" << endl;
-    close(dwfl_fd);
-    dwfl = nullptr;
-  } else {
-    dwfl_report_end(dwfl, nullptr, nullptr);
+    dwfl_end(dwfl);
+    return nullptr;
   }
+  dwfl_report_end(dwfl, nullptr, nullptr);
 
   return dwfl;
 }
@@ -706,6 +721,7 @@ int preprocess_module(Dwfl_Module *dwflmod, void **userdata,
 
   dp->cur_mod = dwflmod;
   const char* mod_path = dwfl_module_info(dwflmod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  if (!mod_path) return EXIT_FAILURE;
   dp->cur_mod_name = get_basename(mod_path);
   Dwarf_Addr modbias;
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
@@ -732,6 +748,7 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
 
   dp->cur_mod = dwflmod;
   const char* mod_path = dwfl_module_info(dwflmod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  if (!mod_path) return EXIT_FAILURE;
   dp->cur_mod_name = get_basename(mod_path);
   Dwarf_Addr modbias;
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
@@ -764,6 +781,7 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
     }
     offset = next_offset;
   }
+  dp->cur_cu = nullptr;
   int end_process_funcs_time = clock();
   double elapsed_sec = (double)(end_process_funcs_time - start_time) / CLOCKS_PER_SEC;
   debug_print("handle_module ", dp->cur_mod_name, " processing time: ", elapsed_sec, " seconds\n");
@@ -782,14 +800,13 @@ void DwarfParser::parse() {
 
 void DwarfParser::add_module(const string &path) {
   const char *fname = path.c_str();
-  int fd = open(fname, O_RDONLY);
-  if (fd == -1) {
+  if (access(fname, R_OK) != 0) {
     cerr << "cannot open input file " << fname << endl;
     return;
   }
-  
-  Dwfl *dwfl = create_dwfl(fd, fname);
-  dwfls.push_back(dwfl);
+
+  Dwfl *dwfl = create_dwfl(fname);
+  if (dwfl != nullptr) dwfls.push_back(dwfl);
 }
 
 DwarfParser::DwarfParser(probes_t ps, vector<string> pus)
@@ -797,7 +814,11 @@ DwarfParser::DwarfParser(probes_t ps, vector<string> pus)
       probes(std::move(ps)) {
 }
 
-DwarfParser::~DwarfParser() {}
+DwarfParser::~DwarfParser() {
+  for (auto *dwfl : dwfls) {
+    dwfl_end(dwfl);
+  }
+}
 
 const char* DwarfParser::dwarf_attr_string(unsigned int attrnum) {
   switch (attrnum) {
