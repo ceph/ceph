@@ -44,7 +44,12 @@ import { CephfsSubvolumeGroup } from '~/app/shared/models/cephfs-subvolume-group
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { RgwExportType } from '../nfs-list/nfs-list.component';
 import { DEFAULT_SUBVOLUME_GROUP } from '~/app/shared/constants/cephfs.constant';
-import { NFSCluster, NFSClusterOption } from '../models/nfs.model';
+import {
+  NFSCluster,
+  NFSClusterOption,
+  NfsClient,
+  NfsFormModel
+} from '../models/nfs.model';
 import { NfsRateLimitComponent } from '../nfs-rate-limit/nfs-rate-limit.component';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { NotificationService } from '~/app/shared/services/notification.service';
@@ -67,7 +72,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
 
   @ViewChild(NfsRateLimitComponent, { static: false })
   nfsRateLimitComponent!: NfsRateLimitComponent;
-  clients: any[] = [];
+  clients: NfsClient[] = [];
 
   permission: Permission;
   nfsForm: CdFormGroup;
@@ -92,8 +97,6 @@ export class NfsFormComponent extends CdForm implements OnInit {
 
   action: string;
   resource: string;
-  bandwidthObj: NFSBwIopConfig;
-  bandwidthIopsObj: NFSBwIopConfig;
   nfsType = NfsType;
   allsubvolgrps: CephfsSubvolumeGroup[] = [];
   allsubvols: CephfsSubvolume[] = [];
@@ -149,13 +152,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.nfsAccessType = this.nfsService.nfsAccessType;
     this.nfsSquash = Object.keys(this.nfsService.nfsSquash);
     this.createForm();
-    const promises: Observable<any>[] = [this.nfsService.listClusters(true)];
 
-    if (this.storageBackend === SUPPORTED_FSAL.RGW) {
-      promises.push(this.rgwSiteService.get('realms'));
-    } else {
-      promises.push(this.nfsService.filesystems());
-    }
+    const clusters$ = this.nfsService.listClusters(true) as Observable<NFSCluster[]>;
+    const fsals$ =
+      this.storageBackend === SUPPORTED_FSAL.RGW
+        ? this.rgwSiteService.get('realms')
+        : this.nfsService.filesystems();
 
     if (this.router.url.startsWith(`/${getPathfromFsal(this.storageBackend)}/nfs/edit`)) {
       this.isEdit = true;
@@ -175,9 +177,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
               this.setUsers();
             }
           }
-          promises.push(this.nfsService.get(this.cluster_id, this.export_id));
-          promises.push(this.nfsService.getClusterBandwidthOpsConfig(this.cluster_id));
-          this.getData(promises);
+          this.getData(
+            clusters$,
+            fsals$,
+            this.nfsService.get(this.cluster_id, this.export_id),
+            this.nfsService.getClusterBandwidthOpsConfig(this.cluster_id)
+          );
         }
       );
       this.nfsForm.get('cluster_id').disable();
@@ -204,28 +209,38 @@ export class NfsFormComponent extends CdForm implements OnInit {
         this.nfsForm.get('rgw_export_type').setValue(RgwExportType.BUCKET);
         this.setBucket();
       }
-      this.getData(promises);
+      this.getData(clusters$, fsals$);
     }
   }
 
-  getData(promises: Observable<any>[]) {
-    forkJoin(promises).subscribe((data: any[]) => {
-      this.resolveClusters(data[0]);
-      this.resolveFsals(data[1]);
-      if (this.isEdit) {
-        data[2] ? this.resolveModel(data[2]) : '';
-        data[3] ? (this.clusterAllConfig = data[3]) : '';
-        this.getExportData(data[2].pseudo);
-      } else {
-        this.cluster_id ? (data[2] ? (this.clusterAllConfig = data[2]) : '') : '';
+  getData(
+    clusters: Observable<NFSCluster[]>,
+    fsals: Observable<any>,
+    exportData: Observable<NfsFormModel | null> = of(null),
+    clusterConfig: Observable<NFSBwIopConfig | null> = of(null)
+  ) {
+    forkJoin([clusters, fsals, exportData, clusterConfig]).subscribe(
+      ([clusterList, fsalList, exportModel, qosConfig]) => {
+        this.resolveClusters(clusterList);
+        this.resolveFsals(fsalList);
+        if (exportModel) {
+          this.resolveModel(exportModel);
+          if (exportModel.pseudo) {
+            this.getExportData(exportModel.pseudo);
+          }
+        }
+        if (qosConfig) {
+          this.clusterAllConfig = qosConfig;
+        }
+        this.loadingReady();
       }
-      this.loadingReady();
-    });
+    );
   }
+
   getExportData(pseudoPath: string) {
     this.nfsService
       .getExportBandwidthOpsConfig(this.cluster_id, pseudoPath)
-      .subscribe((obj: {}) => {
+      .subscribe((obj) => {
         this.exportAllConfig = obj;
       });
   }
@@ -441,35 +456,34 @@ export class NfsFormComponent extends CdForm implements OnInit {
     });
   }
 
-  resolveModel(res: any) {
+  resolveModel(res: NfsFormModel) {
     if (res.fsal.name === 'CEPH') {
       res.sec_label_xattr = res.fsal.sec_label_xattr;
     }
 
-    res.protocolNfsv4 = res.protocols.indexOf(4) !== -1;
-    res.protocolNfsv3 = res.protocols.indexOf(3) !== -1;
+    const protocols = res.protocols ?? [];
+    const transports = res.transports ?? [];
+
+    res.protocolNfsv4 = protocols.indexOf(4) !== -1;
+    res.protocolNfsv3 = protocols.indexOf(3) !== -1;
     delete res.protocols;
 
-    res.transportTCP = res.transports.indexOf('TCP') !== -1;
-    res.transportUDP = res.transports.indexOf('UDP') !== -1;
-    res.transportRDMA = res.transports.indexOf('RDMA') !== -1;
+    res.transportTCP = transports.indexOf('TCP') !== -1;
+    res.transportUDP = transports.indexOf('UDP') !== -1;
+    res.transportRDMA = transports.indexOf('RDMA') !== -1;
     delete res.transports;
 
     Object.entries(this.nfsService.nfsSquash).forEach(([key, value]) => {
-      if (value.includes(res.squash)) {
+      if (res.squash && value.includes(res.squash)) {
         res.squash = key;
       }
     });
 
-    res.clients.forEach((client: any) => {
-      let addressStr = '';
-      client.addresses.forEach((address: string) => {
-        addressStr += address + ', ';
-      });
-      if (addressStr.length >= 2) {
-        addressStr = addressStr.substring(0, addressStr.length - 2);
-      }
-      client.addresses = addressStr;
+    res.clients.forEach((client: NfsClient) => {
+      const addresses = Array.isArray(client.addresses)
+        ? client.addresses
+        : [client.addresses];
+      client.addresses = addresses.join(', ');
     });
 
     this.nfsForm.patchValue(res);
@@ -477,7 +491,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.clients = res.clients;
 
     if (this.isEdit) {
-      if (res?.fsal?.name === SUPPORTED_FSAL.CEPH && res?.path) {
+      if (res?.fsal?.name === SUPPORTED_FSAL.CEPH && res?.path && res.fsal.fs_name) {
         this.getSubVolGrp(res.fsal.fs_name);
         this.resolveCephfsPath(res.path, res.fsal.fs_name);
       }
@@ -669,7 +683,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     );
   }
 
-  private getBucketTypeahead(path: string): Observable<any> {
+  private getBucketTypeahead(path: string): Observable<string[]> {
     if (_.isString(path) && path !== '/' && path !== '') {
       return this.rgwBucketService.list().pipe(
         map((bucketList) =>
@@ -689,6 +703,10 @@ export class NfsFormComponent extends CdForm implements OnInit {
 
   submitAction() {
     const requestModel = this.buildRequest();
+    const clusterId = requestModel.cluster_id;
+    const pseudoPath = requestModel.pseudo;
+    const bandwidth = this.nfsRateLimitComponent?.getRateLimitFormValue();
+    const iops = this.nfsRateLimitComponent?.getRateLimitOpsFormValue();
     const task = this.isEdit
       ? new FinishedTask('nfs/edit', {
           cluster_id: this.cluster_id,
@@ -715,35 +733,42 @@ export class NfsFormComponent extends CdForm implements OnInit {
         if (resp?.status === 202) {
           this.taskManagerService.subscribe(task.name, task.metadata, (finished: FinishedTask) => {
             if (finished.success) {
-              this.applyRateLimitsAfterExport(requestModel.cluster_id);
+              this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
             } else {
               this.handleSubmitError();
             }
           });
         } else {
-          this.applyRateLimitsAfterExport(requestModel.cluster_id);
+          this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
         }
       }
     });
   }
 
-  private applyRateLimitsAfterExport(clusterId: string): void {
-    const rateLimitCalls: Observable<any>[] = [];
-    this.bandwidthObj = this.nfsRateLimitComponent?.getRateLimitFormValue();
-    this.bandwidthIopsObj = this.nfsRateLimitComponent?.getRateLimitOpsFormValue();
+  private applyRateLimitsAfterExport(
+    clusterId: string,
+    pseudoPath: string,
+    bandwidth: NFSBwIopConfig,
+    iops: NFSBwIopConfig
+  ): void {
+    const rateLimitCalls: Observable<unknown>[] = [];
     if (
-      this.bandwidthObj &&
-      ((this.bandwidthObj.enable_qos && this.clusterAllConfig?.enable_bw_control) ||
-        (!this.bandwidthObj.enable_qos && this.exportAllConfig?.enable_bw_control))
+      bandwidth &&
+      ((bandwidth.enable_qos && this.clusterAllConfig?.enable_bw_control) ||
+        (!bandwidth.enable_qos && this.exportAllConfig?.enable_bw_control))
     ) {
-      rateLimitCalls.push(this.buildRateLimitCall(RateLimitType.Bandwidth));
+      rateLimitCalls.push(
+        this.buildRateLimitCall(RateLimitType.Bandwidth, clusterId, pseudoPath, bandwidth)
+      );
     }
     if (
-      this.bandwidthIopsObj &&
-      ((this.bandwidthIopsObj.enable_ops && this.clusterAllConfig?.enable_iops_control) ||
-        (!this.bandwidthIopsObj.enable_ops && this.exportAllConfig?.enable_iops_control))
+      iops &&
+      ((iops.enable_ops && this.clusterAllConfig?.enable_iops_control) ||
+        (!iops.enable_ops && this.exportAllConfig?.enable_iops_control))
     ) {
-      rateLimitCalls.push(this.buildRateLimitCall(RateLimitType.Iops));
+      rateLimitCalls.push(
+        this.buildRateLimitCall(RateLimitType.Iops, clusterId, pseudoPath, iops)
+      );
     }
     if (rateLimitCalls.length > 0) {
       concat(...rateLimitCalls)
@@ -772,15 +797,17 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.router.navigate(id ? [`${base}/cluster`, id] : [base]);
   }
 
-  private buildRateLimitCall(type: RateLimitType): Observable<any> {
-    const cluster_id = this.nfsForm.getValue('cluster_id');
-    const pseudo_path = this.nfsForm.getValue('pseudo');
-
+  private buildRateLimitCall(
+    type: RateLimitType,
+    cluster_id: string,
+    pseudo_path: string,
+    rateLimit: NFSBwIopConfig
+  ): Observable<unknown> {
     if (type === RateLimitType.Bandwidth) {
       const rateLimitObj: NFSBwIopConfig = {
-        ...this.bandwidthObj,
+        ...rateLimit,
         pseudo_path,
-        disable_qos: !this.bandwidthObj.enable_qos,
+        disable_qos: !rateLimit.enable_qos,
         cluster_id
       };
       delete rateLimitObj.enable_qos;
@@ -788,9 +815,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
       return this.nfsService.enableQosForExports(rateLimitObj);
     } else {
       const rateLimitObj: NFSBwIopConfig = {
-        ...this.bandwidthIopsObj,
+        ...rateLimit,
         pseudo_path,
-        disable_ops: !this.bandwidthIopsObj.enable_ops,
+        disable_ops: !rateLimit.enable_ops,
         cluster_id
       };
       delete rateLimitObj.enable_ops;
@@ -819,8 +846,8 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.nfsForm.setErrors({ cdSubmitButton: true });
   }
 
-  private buildRequest() {
-    const requestModel: any = _.cloneDeep(this.nfsForm.getRawValue());
+  private buildRequest(): NfsFormModel {
+    const requestModel = _.cloneDeep(this.nfsForm.getRawValue()) as NfsFormModel;
     if (this.isEdit) {
       requestModel.export_id = _.parseInt(this.export_id);
       requestModel.path = this.nfsForm.get('path').value;
@@ -870,7 +897,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     }
     delete requestModel.transportRDMA;
 
-    requestModel.clients.forEach((client: any) => {
+    requestModel.clients.forEach((client: NfsClient) => {
       if (_.isString(client.addresses)) {
         client.addresses = _(client.addresses)
           .split(/[ ,]+/)

@@ -58,6 +58,15 @@
         ></cds-toggle>
       </div>
 
+      @if (bwEnabled && combinedBwCtrl) {
+        <cd-alert-panel
+          type="info"
+          i18n
+          >Combined read/write bandwidth limits are configured. Editing the fields below will
+          replace them with separate read and write limits.</cd-alert-panel
+        >
+      }
+
       <!-- Bandwidth Settings: Shares -->
       @if (
         bwEnabled &&
@@ -69,102 +78,61 @@
         >
           Shares
         </div>
-        <div class="form-item cds-mt-3">
-          <div class="form-item-append">
-            <div class="form-col">
-              <cds-number
-                formControlName="max_export_write_bw"
-                cdValidate
-                #exportWriteBwRef="cdValidate"
-                label="Maximum write bandwidth"
-                i18n-label
-                [min]="1"
-                [invalid]="exportWriteBwRef.isInvalid"
-              ></cds-number>
+        @for (field of shareBwFields; track field.name) {
+          <div
+            class="form-item"
+            [class.cds-mt-3]="$first"
+          >
+            <div class="form-item-append">
+              <div class="form-col">
+                <cds-number
+                  [formControlName]="field.name"
+                  cdValidate
+                  #bwRef="cdValidate"
+                  [label]="field.label"
+                  [min]="1"
+                  [invalid]="bwRef.isInvalid"
+                  (valueChange)="onSplitBwEdit()"
+                ></cds-number>
+              </div>
+              <div class="form-col-unit">
+                <cds-select
+                  [formControlName]="field.name + '_unit'"
+                  label=" "
+                  [id]="field.name + '_unit'"
+                  (change)="
+                    onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()
+                  "
+                >
+                  @for (unit of bwUnits; track unit) {
+                    <option [value]="unit">{{ unit }}</option>
+                  }
+                </cds-select>
+              </div>
             </div>
-            <div class="form-col-unit">
-              <cds-select
-                formControlName="max_export_write_bw_unit"
-                label=" "
-                id="max_export_write_bw_unit"
-                (change)="rateLimitForm.get('max_export_write_bw').updateValueAndValidity()"
+            @if (rateLimitForm.showError(field.name, formDir, 'required')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >This field is required.</span
               >
-                @for (unit of bwUnits; track unit) {
-                  <option [value]="unit">{{ unit }}</option>
-                }
-              </cds-select>
-            </div>
-          </div>
-          @if (rateLimitForm.showError('max_export_write_bw', formDir, 'required')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >This field is required.</span
-            >
-          }
-          @if (rateLimitForm.get('max_export_write_bw').hasError('bwMinSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Minimum bandwidth is 128 KiB/s.</span
-            >
-          }
-          @if (rateLimitForm.get('max_export_write_bw').hasError('bwMaxSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Maximum bandwidth is 100 GiB/s.</span
-            >
-          }
-        </div>
-        <div class="form-item">
-          <div class="form-item-append">
-            <div class="form-col">
-              <cds-number
-                formControlName="max_export_read_bw"
-                cdValidate
-                #exportReadBwRef="cdValidate"
-                label="Maximum read bandwidth"
-                i18n-label
-                [min]="1"
-                [invalid]="exportReadBwRef.isInvalid"
-              ></cds-number>
-            </div>
-            <div class="form-col-unit">
-              <cds-select
-                formControlName="max_export_read_bw_unit"
-                label=" "
-                id="max_export_read_bw_unit"
-                (change)="rateLimitForm.get('max_export_read_bw').updateValueAndValidity()"
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMinSize')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >Minimum bandwidth is 128 KiB/s.</span
               >
-                @for (unit of bwUnits; track unit) {
-                  <option [value]="unit">{{ unit }}</option>
-                }
-              </cds-select>
-            </div>
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMaxSize')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >Maximum bandwidth is 100 GiB/s.</span
+              >
+            }
           </div>
-          @if (rateLimitForm.showError('max_export_read_bw', formDir, 'required')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >This field is required.</span
-            >
-          }
-          @if (rateLimitForm.get('max_export_read_bw').hasError('bwMinSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Minimum bandwidth is 128 KiB/s.</span
-            >
-          }
-          @if (rateLimitForm.get('max_export_read_bw').hasError('bwMaxSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Maximum bandwidth is 100 GiB/s.</span
-            >
-          }
-        </div>
+        }
       }
 
       <!-- Bandwidth Settings: Clients -->
@@ -183,102 +151,58 @@
         >
           Clients
         </div>
-        <div class="form-item">
-          <div class="form-item-append">
-            <div class="form-col">
-              <cds-number
-                formControlName="max_client_write_bw"
-                cdValidate
-                #clientWriteBwRef="cdValidate"
-                label="Maximum write bandwidth"
-                i18n-label
-                [min]="1"
-                [invalid]="clientWriteBwRef.isInvalid"
-              ></cds-number>
+        @for (field of clientBwFields; track field.name) {
+          <div class="form-item">
+            <div class="form-item-append">
+              <div class="form-col">
+                <cds-number
+                  [formControlName]="field.name"
+                  cdValidate
+                  #bwRef="cdValidate"
+                  [label]="field.label"
+                  [min]="1"
+                  [invalid]="bwRef.isInvalid"
+                  (valueChange)="onSplitBwEdit()"
+                ></cds-number>
+              </div>
+              <div class="form-col-unit">
+                <cds-select
+                  [formControlName]="field.name + '_unit'"
+                  label=" "
+                  [id]="field.name + '_unit'"
+                  (change)="
+                    onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()
+                  "
+                >
+                  @for (unit of bwUnits; track unit) {
+                    <option [value]="unit">{{ unit }}</option>
+                  }
+                </cds-select>
+              </div>
             </div>
-            <div class="form-col-unit">
-              <cds-select
-                formControlName="max_client_write_bw_unit"
-                label=" "
-                id="max_client_write_bw_unit"
-                (change)="rateLimitForm.get('max_client_write_bw').updateValueAndValidity()"
+            @if (rateLimitForm.showError(field.name, formDir, 'required')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >This field is required.</span
               >
-                @for (unit of bwUnits; track unit) {
-                  <option [value]="unit">{{ unit }}</option>
-                }
-              </cds-select>
-            </div>
-          </div>
-          @if (rateLimitForm.showError('max_client_write_bw', formDir, 'required')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >This field is required.</span
-            >
-          }
-          @if (rateLimitForm.get('max_client_write_bw').hasError('bwMinSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Minimum bandwidth is 128 KiB/s.</span
-            >
-          }
-          @if (rateLimitForm.get('max_client_write_bw').hasError('bwMaxSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Maximum bandwidth is 100 GiB/s.</span
-            >
-          }
-        </div>
-        <div class="form-item">
-          <div class="form-item-append">
-            <div class="form-col">
-              <cds-number
-                formControlName="max_client_read_bw"
-                cdValidate
-                #clientReadBwRef="cdValidate"
-                label="Maximum read bandwidth"
-                i18n-label
-                [min]="1"
-                [invalid]="clientReadBwRef.isInvalid"
-              ></cds-number>
-            </div>
-            <div class="form-col-unit">
-              <cds-select
-                formControlName="max_client_read_bw_unit"
-                label=" "
-                id="max_client_read_bw_unit"
-                (change)="rateLimitForm.get('max_client_read_bw').updateValueAndValidity()"
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMinSize')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >Minimum bandwidth is 128 KiB/s.</span
               >
-                @for (unit of bwUnits; track unit) {
-                  <option [value]="unit">{{ unit }}</option>
-                }
-              </cds-select>
-            </div>
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMaxSize')) {
+              <span
+                class="invalid-feedback"
+                i18n
+                >Maximum bandwidth is 100 GiB/s.</span
+              >
+            }
           </div>
-          @if (rateLimitForm.showError('max_client_read_bw', formDir, 'required')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >This field is required.</span
-            >
-          }
-          @if (rateLimitForm.get('max_client_read_bw').hasError('bwMinSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Minimum bandwidth is 128 KiB/s.</span
-            >
-          }
-          @if (rateLimitForm.get('max_client_read_bw').hasError('bwMaxSize')) {
-            <span
-              class="invalid-feedback"
-              i18n
-              >Maximum bandwidth is 100 GiB/s.</span
-            >
-          }
-        </div>
+        }
       }
     }
 
@@ -325,56 +249,40 @@
           Shares
         </div>
         <div class="form-item cds-mt-3">
-          <cds-text-label
-            for="max_export_iops"
-            i18n
-            i18n-helperText
-            helperText="Enter a value from 10 to 1,638,400."
+          <cds-number
+            formControlName="max_export_iops"
+            cdValidate
+            #exportIopsRef="cdValidate"
+            label="Maximum IOPS per share"
+            i18n-label
             cdRequiredField="Maximum IOPS per share"
-            [invalid]="
-              rateLimitForm.controls.max_export_iops.invalid &&
-              rateLimitForm.controls.max_export_iops.dirty
-            "
-            [invalidText]="Export_iops_Error"
-            >Maximum IOPS per share
-            <input
-              cdsText
-              type="number"
-              placeholder="Maximum IOPS per share"
-              i18n-placeholder
-              id="max_export_iops"
-              name="max_export_iops"
-              formControlName="max_export_iops"
-              [invalid]="
-                rateLimitForm.controls.max_export_iops.invalid &&
-                rateLimitForm.controls.max_export_iops.dirty
-              "
-              [invalidText]="Export_iops_Error"
-            />
-          </cds-text-label>
-          <ng-template #Export_iops_Error>
-            @if (rateLimitForm.showError('max_export_iops', formDir, 'required')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >This field is required.</span
-              >
-            }
-            @if (rateLimitForm.get('max_export_iops').hasError('min')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >Minimum value is 10 IOPS.</span
-              >
-            }
-            @if (rateLimitForm.get('max_export_iops').hasError('max')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >Maximum value is 1,638,400 IOPS.</span
-              >
-            }
-          </ng-template>
+            [min]="10"
+            [max]="1638400"
+            helperText="Enter a value from 10 to 1,638,400."
+            i18n-helperText
+            [invalid]="exportIopsRef.isInvalid"
+          ></cds-number>
+          @if (rateLimitForm.showError('max_export_iops', formDir, 'required')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >This field is required.</span
+            >
+          }
+          @if (rateLimitForm.get('max_export_iops').hasError('min')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >Minimum value is 10 IOPS.</span
+            >
+          }
+          @if (rateLimitForm.get('max_export_iops').hasError('max')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >Maximum value is 1,638,400 IOPS.</span
+            >
+          }
         </div>
       }
 
@@ -395,55 +303,40 @@
           Clients
         </div>
         <div class="form-item cds-mt-3">
-          <cds-text-label
-            for="max_client_iops"
-            i18n
-            i18n-helperText
-            helperText="Enter a value from 10 to 1,638,400."
+          <cds-number
+            formControlName="max_client_iops"
+            cdValidate
+            #clientIopsRef="cdValidate"
+            label="Maximum IOPS per client"
+            i18n-label
             cdRequiredField="Maximum IOPS per client"
-            [invalid]="
-              rateLimitForm.controls.max_client_iops.invalid &&
-              rateLimitForm.controls.max_client_iops.dirty
-            "
-            [invalidText]="Client_iops_Error"
-          >
-            Maximum IOPS per client
-            <input
-              cdsText
-              type="number"
-              placeholder="Maximum IOPS per client"
-              i18n-placeholder
-              name="max_client_iops"
-              formControlName="max_client_iops"
-              [invalid]="
-                rateLimitForm.controls.max_client_iops.invalid &&
-                rateLimitForm.controls.max_client_iops.dirty
-              "
-            />
-          </cds-text-label>
-          <ng-template #Client_iops_Error>
-            @if (rateLimitForm.showError('max_client_iops', formDir, 'required')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >This field is required.</span
-              >
-            }
-            @if (rateLimitForm.get('max_client_iops').hasError('min')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >Minimum value is 10 IOPS.</span
-              >
-            }
-            @if (rateLimitForm.get('max_client_iops').hasError('max')) {
-              <span
-                class="invalid-feedback"
-                i18n
-                >Maximum value is 1,638,400 IOPS.</span
-              >
-            }
-          </ng-template>
+            [min]="10"
+            [max]="1638400"
+            helperText="Enter a value from 10 to 1,638,400."
+            i18n-helperText
+            [invalid]="clientIopsRef.isInvalid"
+          ></cds-number>
+          @if (rateLimitForm.showError('max_client_iops', formDir, 'required')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >This field is required.</span
+            >
+          }
+          @if (rateLimitForm.get('max_client_iops').hasError('min')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >Minimum value is 10 IOPS.</span
+            >
+          }
+          @if (rateLimitForm.get('max_client_iops').hasError('max')) {
+            <span
+              class="invalid-feedback"
+              i18n
+              >Maximum value is 1,638,400 IOPS.</span
+            >
+          }
         </div>
       }
     }
