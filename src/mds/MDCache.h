@@ -129,6 +129,12 @@ enum {
 
   l_mdc_cache_trim_throttle,
 
+  // dentry leases held, and given or renewed, per lease pool
+  l_mdc_dentry_leases,
+  l_mdc_long_null_dentry_leases,
+  l_mdc_dentry_leases_given,
+  l_mdc_long_null_dentry_leases_given,
+
   l_mdc_last,
 };
 
@@ -298,10 +304,7 @@ class MDCache {
 
   void register_perfcounters();
 
-  void touch_client_lease(ClientLease *r, int pool, utime_t ttl) {
-    client_leases[pool].push_back(&r->item_lease);
-    r->ttl = ttl;
-  }
+  void touch_client_lease(ClientLease *r, int pool, utime_t ttl);
 
   void notify_stray_removed()
   {
