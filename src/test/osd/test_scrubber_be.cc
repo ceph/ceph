@@ -67,6 +67,11 @@ class TestScrubBackend : public ScrubBackend {
   bool get_is_replicated() const { return m_is_replicated; }
   auto get_omap_stats() const { return m_omap_stats; }
   const auto& get_to_repair() const { return m_to_repair; }
+  /// the number of objects waiting for their snap-set to be complete
+  auto get_pending_meta_objects() const
+  {
+    return m_cleaned_meta_map.objects.size();
+  }
   using ScrubBackend::get_error_counts;
 
   const std::vector<pg_shard_t>& all_but_me() const { return m_acting_but_me; }
@@ -895,6 +900,94 @@ TEST_F(TestTScrubberBe_data_1, smaps_creation_1)
 
 
 /// corrupt the snap_mapper data
+// ///////////////////////////////////////////////////////////////////////////
+//
+// A snap-set (a head object and its clones) split between two chunks.
+//
+// The snap-set related checks can only be performed once all the objects of
+// the set were collected. Thus, although the objects are handled one by one,
+// the objects of a set that is not yet complete must be carried over to the
+// next chunk.
+//
+// 'minimal_snaps_configuration' holds one snap-set: two clones and a head.
+// Here, the first chunk holds the two clones, and the second - the head.
+
+class TestTScrubberBeSplitSnapset : public TestTScrubberBe_data_1 {
+ public:
+  /// the head object, removed from the maps of all shards
+  std::map<pg_shard_t, ScrubMap> head_only_maps;
+
+  /// leave only the clones in the scrub-maps of the (first) chunk
+  void remove_head_from_chunk()
+  {
+    for (const auto& shard : acting_shards) {
+      auto& smap = sbe->faked_smap(shard);
+      ScrubMap head_only;
+      head_only.valid_through = smap.valid_through;
+      head_only.incr_since = smap.incr_since;
+      for (auto it = smap.objects.begin(); it != smap.objects.end();) {
+        if (it->first.is_head()) {
+          head_only.objects.insert(*it);
+          it = smap.objects.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      ASSERT_EQ(head_only.objects.size(), 1u);
+      ASSERT_EQ(smap.objects.size(), 2u);
+      head_only_maps[shard] = head_only;
+    }
+  }
+};
+
+TEST_F(TestTScrubberBeSplitSnapset, set_completed_by_the_next_chunk)
+{
+  ASSERT_TRUE(sbe);
+  remove_head_from_chunk();
+
+  // the first chunk: only the two clones. Not the last chunk of the scrub.
+  // The clones cannot be checked yet: nothing should be reported, and the
+  // two objects are to be carried over.
+  {
+    auto [incons, fix_list] = sbe->scrub_compare_maps(false, *test_scrubber);
+    EXPECT_EQ(fix_list.size(), 0);
+    EXPECT_EQ(incons.size(), 0);
+    EXPECT_EQ(sbe->get_pending_meta_objects(), 2u);
+  }
+
+  // the second (and last) chunk: only the head object
+  sbe->new_chunk();
+  for (const auto& [shard, smap] : head_only_maps) {
+    sbe->insert_faked_smap(shard, smap);
+  }
+  {
+    auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+    // the snap-set is now complete, and is a healthy one
+    EXPECT_EQ(fix_list.size(), 0);
+    EXPECT_EQ(incons.size(), 0);
+    EXPECT_EQ(sbe->get_pending_meta_objects(), 0u);
+  }
+  // (no cluster-log errors are expected. Verified by TearDown())
+}
+
+// The "control" for the previous test: if the scrub ends with the first
+// chunk (i.e. the head object is truly missing), the two clones are
+// checked on their own - and are reported as lacking a head.
+TEST_F(TestTScrubberBeSplitSnapset, clones_with_no_head)
+{
+  ASSERT_TRUE(sbe);
+  remove_head_from_chunk();
+  logger.set_expected_err_count(2);
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  EXPECT_EQ(sbe->get_pending_meta_objects(), 0u);
+  EXPECT_EQ(incons.size(), 2);
+  for (const auto& w : incons) {
+    ASSERT_TRUE(std::holds_alternative<inconsistent_snapset_wrapper>(w));
+    EXPECT_TRUE(std::get<inconsistent_snapset_wrapper>(w).headless());
+  }
+}
+
 TEST_F(TestTScrubberBe_data_1, snapmapper_1)
 {
   using snap_mapper_op_t = Scrub::snap_mapper_op_t;
