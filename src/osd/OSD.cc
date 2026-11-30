@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -56,6 +57,7 @@
 #include "osdc/Objecter.h"
 
 #include "common/errno.h"
+#include "common/strtol.h"
 #include "common/ceph_argparse.h"
 #include "common/ceph_releases.h"
 #include "common/ceph_time.h"
@@ -9872,6 +9874,39 @@ bool OSDService::_recover_now(uint64_t *available_pushes)
   return true;
 }
 
+void OSD::scale_memory_target_defaults(CephContext *cct, bool startup)
+{
+  // The PG log is memory the cache autotuner cannot shrink, and its limits
+  // are sized for the default osd_memory_target (4 GiB): lower their
+  // defaults with a smaller target.  By the square root of the ratio only:
+  // a shorter log turns the log recovery of a restarted OSD into backfill.
+  // set_val_default() has no effect on an option that is set at a higher
+  // level, so a value set explicitly is used as is.  It updates the config
+  // fields in place; no apply_changes() here, as this also runs from
+  // handle_conf_change(), which must not re-enter itself.
+  auto& conf = cct->_conf;
+  const double ratio = std::min(1.0,
+    double(conf.get_val<Option::size_t>("osd_memory_target")) / (4ull << 30));
+  const double scale = std::sqrt(ratio);
+  if (startup && ratio >= 1.0) {
+    return;
+  }
+  std::string err;
+  for (const auto key : {"osd_target_pg_log_entries_per_osd",
+                         "osd_pg_log_dups_tracked"}) {
+    const uint64_t def = strict_iecstrtoll(*conf.get_val_default(key), &err);
+    ceph_assert(err.empty());
+    conf.set_val_default(key, std::to_string(uint64_t(def * scale)));
+  }
+  lgeneric_subdout(cct, osd, 1)
+    << "osd " << __func__ << " osd_memory_target "
+    << conf.get_val<Option::size_t>("osd_memory_target")
+    << ": osd_target_pg_log_entries_per_osd "
+    << conf->osd_target_pg_log_entries_per_osd
+    << " osd_pg_log_dups_tracked " << conf->osd_pg_log_dups_tracked
+    << dendl;
+}
+
 unsigned OSDService::get_target_pg_log_entries() const
 {
   auto num_pgs = osd->get_num_pgs();
@@ -10249,6 +10284,7 @@ std::vector<std::string> OSD::get_tracked_keys() const noexcept
     "fsid"s,
     "osd_recovery_delay_start"s,
     "osd_client_message_size_cap"s,
+    "osd_memory_target"s,
     "osd_client_message_cap"s,
     "osd_heartbeat_min_size"s,
     "osd_heartbeat_interval"s,
@@ -10371,6 +10407,9 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
     if (pol.throttler_messages) {
       pol.throttler_messages->reset_max(newval);
     }
+  }
+  if (changed.count("osd_memory_target")) {
+    scale_memory_target_defaults(cct, false);
   }
   if (changed.count("osd_client_message_size_cap")) {
     uint64_t newval = cct->_conf->osd_client_message_size_cap;

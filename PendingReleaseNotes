@@ -4,6 +4,17 @@
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
+* OSD: When ``osd_memory_target`` is below its 4 GiB default, OSDs now scale
+  down the PG log limits, which the cache autotuner cannot shrink, by the
+  square root of ``osd_memory_target`` / 4 GiB, as long as each is still at
+  its default:
+  ``osd_target_pg_log_entries_per_osd`` and ``osd_pg_log_dups_tracked``.
+  Clusters whose OSDs run below 4 GiB, including those sized by
+  ``osd_memory_target_autotune``, therefore keep shorter PG logs (a short
+  outage under writes is more likely to need backfill rather than log-based
+  recovery) and detect duplicate client ops over a shorter window. To keep
+  the previous behaviour for a limit, set it explicitly; explicitly set
+  values are used as is.
 
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and

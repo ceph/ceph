@@ -302,6 +302,38 @@ bluestore_cache_meta_ratio - bluestore_cache_kv_ratio)``.
 .. confval:: bluestore_cache_meta_ratio
 .. confval:: bluestore_cache_kv_ratio
 
+Limits Scaled with the Memory Target
+====================================
+
+The BlueStore caches are not the only memory an OSD uses. Other consumers are
+bounded by limits that are sized for the default :confval:`osd_memory_target`
+of 4 GiB, and nothing shrinks them when the target is lower. When
+``osd_memory_target`` is set below 4 GiB, the OSD therefore scales the defaults
+of these limits down. It does so whether the caches are sized automatically or
+manually, and again whenever ``osd_memory_target`` changes.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Limit
+     - Default
+     - Scaled by
+     - At a 1 GiB target
+   * - ``osd_target_pg_log_entries_per_osd``
+     - 300000
+     - square root of ``osd_memory_target`` / 4 GiB
+     - 150000
+   * - ``osd_pg_log_dups_tracked``
+     - 3000
+     - square root of ``osd_memory_target`` / 4 GiB
+     - 1500
+
+A limit that is set explicitly is used as is, even when it is set to its
+default. That is also how to keep the default for one of them.
+
+With a shorter PG log, an OSD that was down for a short time while its PGs
+were written to is more likely to need backfill instead of log-based recovery.
+
 Checksums
 =========
 
