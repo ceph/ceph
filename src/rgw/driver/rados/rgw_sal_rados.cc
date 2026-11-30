@@ -4893,6 +4893,11 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
         cct->_conf.get_val<int64_t>("rgw_mp_lock_max_skew"));
     const auto end = *expires_at - skew;
     const auto dur = serializer.get_duration();
+    if (skew >= dur) {
+      ldpp_dout(dpp, 1) << "WARNING: rgw_mp_lock_max_skew ("
+          << skew << ") should be significantly smaller than "
+          "rgw_mp_lock_max_time (" << dur << ')' << dendl;
+    }
     obj_op.meta.time_range.emplace(end - dur, end);
   }
 
