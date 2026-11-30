@@ -39,3 +39,13 @@ datasources:
     basicAuth: false
     isDefault: false
     editable: false
+{% if security_enabled %}
+    jsonData:
+       tlsAuth: {{ 'true' if mgmt_gw_enabled else 'false' }}
+       tlsAuthWithCACert: true
+       tlsSkipVerify: false
+    secureJsonData:
+      tlsCACert: "{{ cephadm_root_ca }}"
+      tlsClientCert: "{{ cert }}"
+      tlsClientKey: "{{ key }}"
+{% endif %}

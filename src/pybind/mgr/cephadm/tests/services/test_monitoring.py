@@ -1626,7 +1626,16 @@ class TestMonitoring:
                  url: ''
                  basicAuth: false
                  isDefault: false
-                 editable: false""").lstrip()
+                 editable: false
+                 jsonData:
+                    tlsAuth: true
+                    tlsAuthWithCACert: true
+                    tlsSkipVerify: false
+                 secureJsonData:
+                   tlsCACert: "{oneline_cephadm_root_ca}"
+                   tlsClientCert: "{oneline_ceph_generated_cert}"
+                   tlsClientKey: "{oneline_ceph_generated_key}"
+""").lstrip()
 
         oauth2_spec = OAuth2ProxySpec(provider_display_name='my_idp_provider',
                                       client_id='my_client_id',
@@ -1794,7 +1803,16 @@ class TestMonitoring:
                  url: ''
                  basicAuth: false
                  isDefault: false
-                 editable: false""").lstrip()
+                 editable: false
+                 jsonData:
+                    tlsAuth: true
+                    tlsAuthWithCACert: true
+                    tlsSkipVerify: false
+                 secureJsonData:
+                   tlsCACert: "{oneline_cephadm_root_ca}"
+                   tlsClientCert: "{oneline_ceph_generated_cert}"
+                   tlsClientKey: "{oneline_ceph_generated_key}"
+""").lstrip()
 
         with with_host(cephadm_module, "test"):
             with with_service(
@@ -2635,7 +2653,24 @@ def test_alloy_get_dependencies():
     mgr = _dependency_test_mgr()
     mgr.cache.get_daemons_by_types.return_value = ['loki.b', 'loki.a']
 
-    assert AlloyService.get_dependencies(mgr) == ['loki.a', 'loki.b']
+    assert AlloyService.get_dependencies(mgr) == [
+        'loki.a',
+        'loki.b',
+        'secure_monitoring_stack:False',
+    ]
+
+
+def test_loki_get_dependencies():
+    from cephadm.services.monitoring import LokiService
+
+    mgr = _dependency_test_mgr()
+    mgr.secure_monitoring_stack = True
+    mgr.cache.get_daemons_by_types.return_value = ['mgmt-gateway.a']
+
+    assert LokiService.get_dependencies(mgr) == [
+        'mgmt-gateway.a',
+        'secure_monitoring_stack:True',
+    ]
 
 
 def test_promtail_get_dependencies():

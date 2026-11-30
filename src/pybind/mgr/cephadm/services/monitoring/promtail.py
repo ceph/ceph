@@ -39,8 +39,11 @@ class PromtailService(CephadmService):
             if i == 0:
                 loki_host = dd.ip if dd.ip else self.mgr.get_fqdn(dd.hostname)
 
+        security_enabled, _, _ = self.mgr._get_security_config()
+        protocol = 'https' if security_enabled else 'http'
         context = {
             'client_hostname': loki_host,
+            'loki_protocol': protocol,
         }
 
         yml = self.mgr.template.render('services/promtail.yml.j2', context)

@@ -21,7 +21,9 @@ class AlloyService(CephadmService):
         spec: Optional[ServiceSpec] = None,
         daemon_type: Optional[str] = None,
     ) -> List[str]:
-        return sorted(mgr.cache.get_daemons_by_types(['loki']))
+        deps = list(mgr.cache.get_daemons_by_types(['loki']))
+        deps.append(f'secure_monitoring_stack:{mgr.secure_monitoring_stack}')
+        return sorted(deps)
 
     def prepare_create(
             self,
@@ -46,13 +48,26 @@ class AlloyService(CephadmService):
             if i == 0:
                 loki_host = dd.ip if dd.ip else self.mgr.get_fqdn(dd.hostname)
 
+        security_enabled, mgmt_gw_enabled, _ = self.mgr._get_security_config()
+        protocol = 'https' if security_enabled else 'http'
         context = {
             'client_hostname': loki_host,
+            'loki_protocol': protocol,
+            'enable_tls': security_enabled,
+            'enable_mtls': mgmt_gw_enabled,
         }
 
-        alloy_config = self.mgr.template.render('services/alloy.j2', context)
+        files: Dict[str, Any] = {
+            'config.alloy': self.mgr.template.render('services/alloy.j2', context)
+        }
+        if security_enabled:
+            tls_pair = self.get_certificates(daemon_spec)
+            files.update({
+                'root_cert.pem': self.mgr.cert_mgr.get_root_ca(),
+                'alloy.crt': tls_pair.cert,
+                'alloy.key': tls_pair.key,
+            })
+
         return {
-            "files": {
-                "config.alloy": alloy_config
-            }
+            "files": files
         }, self.get_dependencies(self.mgr, spec, daemon_spec.daemon_type)

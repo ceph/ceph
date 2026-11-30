@@ -4306,6 +4306,14 @@ Then run the following:
                 'certificate': self.cert_mgr.get_root_ca()}
 
     @handle_orch_error
+    def get_loki_access_info(self) -> Dict[str, str]:
+        security_enabled, _, _ = self._get_security_config()
+        if not security_enabled:
+            return {}
+        # Loki has no built-in basic auth; return the root CA for TLS/mTLS clients.
+        return {'certificate': self.cert_mgr.get_root_ca()}
+
+    @handle_orch_error
     def cert_store_cert_ls(self,
                            filter_by: str = '',
                            show_details: bool = False,

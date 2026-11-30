@@ -900,6 +900,10 @@ class Orchestrator(object):
         """get alertmanager access information"""
         raise NotImplementedError()
 
+    def get_loki_access_info(self) -> OrchResult[Dict[str, str]]:
+        """get loki access information"""
+        raise NotImplementedError()
+
     def apply_node_exporter(self, spec: ServiceSpec) -> OrchResult[str]:
         """Update existing a Node-Exporter daemon(s)"""
         raise NotImplementedError()
