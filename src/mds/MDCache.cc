@@ -8194,6 +8194,16 @@ void MDCache::dentry_remove_replica(CDentry *dn, mds_rank_t from, set<SimpleLock
   }
 }
 
+void MDCache::touch_client_lease(ClientLease *r, int pool, utime_t ttl)
+{
+  client_leases[pool].push_back(&r->item_lease);
+  r->ttl = ttl;
+  if (logger) {
+    logger->inc(pool == LEASE_POOL_NULL_DENTRY ?
+                l_mdc_long_null_dentry_leases_given : l_mdc_dentry_leases_given);
+  }
+}
+
 void MDCache::trim_client_leases()
 {
   utime_t now = ceph_clock_now();
@@ -8217,6 +8227,12 @@ void MDCache::trim_client_leases()
     auto after = list.size();
     dout(10) << "trim_client_leases pool " << pool << " trimmed "
 	     << (before-after) << " leases, " << after << " left" << dendl;
+  }
+
+  if (logger) {
+    logger->set(l_mdc_dentry_leases, client_leases[LEASE_POOL_DENTRY].size());
+    logger->set(l_mdc_long_null_dentry_leases,
+                client_leases[LEASE_POOL_NULL_DENTRY].size());
   }
 }
 
@@ -14246,6 +14262,17 @@ void MDCache::register_perfcounters()
     pcb.add_u64_counter(l_mdc_cache_trim_throttle, "cache_trim_throttle",
                         "Cache trim throttle counter", "ctt",
                         PerfCountersBuilder::PRIO_INTERESTING);
+
+    // dentry leases (mds_null_dentry_lease_duration)
+    pcb.add_u64(l_mdc_dentry_leases, "dentry_leases",
+                "Dentry leases held by clients, 30 s each");
+    pcb.add_u64(l_mdc_long_null_dentry_leases, "long_null_dentry_leases",
+                "Long leases on null dentries held by clients");
+    pcb.add_u64_counter(l_mdc_dentry_leases_given, "dentry_leases_given",
+                        "Dentry leases given or renewed, 30 s each");
+    pcb.add_u64_counter(l_mdc_long_null_dentry_leases_given,
+                        "long_null_dentry_leases_given",
+                        "Long leases on null dentries given or renewed");
 
     logger.reset(pcb.create_perf_counters());
     g_ceph_context->get_perfcounters_collection()->add(logger.get());
