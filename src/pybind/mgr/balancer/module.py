@@ -744,6 +744,11 @@ class Module(MgrModule):
         """True when the balancer is on and has a mode that balances."""
         return self.active and self.get_module_option('mode') != 'none'
 
+    def get_balancer_state(self) -> Dict[str, Any]:
+        """Balancer state for other modules, e.g. prometheus."""
+        return {'active': self.get_balancer_active(),
+                'mode': self.get_module_option('mode')}
+
     def update_inactive_health(self, effective_active: bool) -> None:
         since = self.get_store('inactive_since')
         if effective_active:

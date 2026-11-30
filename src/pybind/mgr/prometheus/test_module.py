@@ -1067,3 +1067,28 @@ class TestRgwZoneIds(TestCase):
         self.assertEqual(
             Module.get_rgw_zone_ids(self.module),
             {'1': 'z1', 'a': 'z1', '2': 'z2', 'b': 'z2'})
+
+
+class BalancerStatusTest(TestCase):
+    def setUp(self):
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        self.module.metrics = {
+            'balancer_active': Metric('gauge', 'balancer_active', ''),
+            'balancer_info': Metric('gauge', 'balancer_info', '', ('mode',)),
+        }
+
+    def _value(self, name):
+        return self.module.metrics[name].value
+
+    def test_active(self):
+        self.module.remote.return_value = {'active': True, 'mode': 'upmap'}
+        Module.get_balancer_status(self.module)
+        self.assertEqual(self._value('balancer_active'), {('',): 1})
+        self.assertEqual(self._value('balancer_info'), {('upmap',): 1})
+
+    def test_remote_error(self):
+        self.module.remote.side_effect = RuntimeError('not loaded')
+        Module.get_balancer_status(self.module)
+        self.assertEqual(self._value('balancer_active'), {})
+        self.assertEqual(self._value('balancer_info'), {})
