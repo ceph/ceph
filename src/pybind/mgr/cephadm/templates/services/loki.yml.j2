@@ -4,6 +4,15 @@ auth_enabled: false
 server:
   http_listen_port: 3100
   grpc_listen_port: 8080
+{% if enable_tls | default(false) %}
+  http_tls_config:
+    cert_file: /etc/loki/loki.crt
+    key_file: /etc/loki/loki.key
+{% if enable_mtls | default(false) %}
+    client_auth_type: RequireAndVerifyClientCert
+    client_ca_file: /etc/loki/root_cert.pem
+{% endif %}
+{% endif %}
 
 common:
   path_prefix: /loki

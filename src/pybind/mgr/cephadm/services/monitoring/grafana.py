@@ -133,11 +133,13 @@ class GrafanaService(CephadmService):
 
     def get_loki_host(self) -> str:
         daemons = self.mgr.cache.get_daemons_by_service('loki')
+        security_enabled, _, _ = self.mgr._get_security_config()
+        protocol = 'https' if security_enabled else 'http'
         for i, dd in enumerate(daemons):
             assert dd.hostname is not None
             if i == 0:
                 addr = dd.ip if dd.ip else self.mgr.get_fqdn(dd.hostname)
-                return build_url(scheme='http', host=addr, port=3100)
+                return build_url(scheme=protocol, host=addr, port=3100)
 
         return ''
 

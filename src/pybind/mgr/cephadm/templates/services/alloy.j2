@@ -76,7 +76,16 @@ loki.process "remove_timestamp" {
 
 loki.write "default" {
 	endpoint {
-		url = "http://{{ client_hostname }}:3100/loki/api/v1/push"
+		url = "{{ loki_protocol | default('http') }}://{{ client_hostname }}:3100/loki/api/v1/push"
+{% if enable_tls | default(false) %}
+		tls {
+			ca_file   = "/etc/alloy/root_cert.pem"
+{% if enable_mtls | default(false) %}
+			cert_file = "/etc/alloy/alloy.crt"
+			key_file  = "/etc/alloy/alloy.key"
+{% endif %}
+		}
+{% endif %}
 	}
 	external_labels = {}
 }

@@ -1505,6 +1505,12 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
         access_info = raise_if_exception(completion)
         return HandleCommandResult(stdout=json.dumps(access_info))
 
+    @OrchestratorCLICommand.Write('orch loki get-credentials')
+    def _get_loki_access_info(self) -> HandleCommandResult:
+        completion = self.get_loki_access_info()
+        access_info = raise_if_exception(completion)
+        return HandleCommandResult(stdout=json.dumps(access_info))
+
     @OrchestratorCLICommand.Write('orch prometheus set-custom-alerts')
     def _set_custom_prometheus_alerts(self, inbuf: Optional[str] = None) -> HandleCommandResult:
         if not inbuf:
