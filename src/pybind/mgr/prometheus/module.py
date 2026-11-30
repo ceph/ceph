@@ -159,7 +159,9 @@ MGR_MODULE_CAN_RUN = ('name',)
 
 OSD_METADATA = ('back_iface', 'ceph_daemon', 'cluster_addr', 'device_class',
                 'front_iface', 'hostname', 'objectstore', 'public_addr',
-                'ceph_version')
+                'ceph_version', 'bluestore_min_alloc_size',
+                'bluefs_dedicated_db', 'bluefs_dedicated_wal',
+                'ceph_version_when_created', 'created_at')
 
 
 OSD_NEARFULL_RATIO = ()
@@ -1579,8 +1581,8 @@ class Module(MgrModule, OrchestratorClientMixin):
             f_iface = osd_metadata.get('front_iface', '')
             b_iface = osd_metadata.get('back_iface', '')
             bs_min_alloc = osd_metadata.get('bluestore_min_alloc_size', '')
-            bs_dedicated_db = osd_metadata.get('bluestore_dedicated_db', '')
-            bs_dedicated_wal = osd_metadata.get('bluestore_dedicated_wal', '')
+            bs_dedicated_db = osd_metadata.get('bluefs_dedicated_db', '')
+            bs_dedicated_wal = osd_metadata.get('bluefs_dedicated_wal', '')
             c_version_created = osd_metadata.get('ceph_version_when_created', '')
             c_created_at = osd_metadata.get('created_at', '')
 

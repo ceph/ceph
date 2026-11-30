@@ -402,7 +402,13 @@ OSDs have a ``ceph_osd_metadata`` metric of the following form:
 
 ::
 
-    ceph_osd_metadata{back_iface="eth1",ceph_daemon="osd.0",cluster_addr="172.21.9.34",device_class="ssd",front_iface="eth0",hostname="senta04",objectstore="bluestore",public_addr="172.21.9.34",ceph_version="ceph version 20.2.4 (<sha1>) tentacle (stable)"} 1.0
+    ceph_osd_metadata{back_iface="eth1",ceph_daemon="osd.0",cluster_addr="172.21.9.34",device_class="ssd",front_iface="eth0",hostname="senta04",objectstore="bluestore",public_addr="172.21.9.34",ceph_version="ceph version 21.2.x (<sha1>) umbrella (stable)",bluestore_min_alloc_size="4096",bluefs_dedicated_db="1",bluefs_dedicated_wal="0",ceph_version_when_created="ceph version 15.2.17 (<sha1>) octopus (stable)",created_at="2022-09-14T19:41:05.553164Z"} 1.0
+
+The ``bluestore_min_alloc_size``, ``bluefs_dedicated_db``,
+``bluefs_dedicated_wal``, ``ceph_version_when_created``, and ``created_at``
+labels carry the OSD metadata keys of the same names, as shown by
+``ceph osd metadata``. A label is empty when the OSD does not report its key,
+for example when the OSD does not use BlueStore.
 
 
 Correlating drive statistics with node_exporter
