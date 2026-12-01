@@ -1,6 +1,9 @@
 import boto3
 import botocore.session
 import botocore.config
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 from botocore.exceptions import ParamValidationError
 from botocore.handlers import validate_bucket_name
@@ -24,6 +27,8 @@ import os
 import string
 import random
 import socket
+import http.client
+import urllib.parse
 import dateutil.parser
 import ssl
 import pdb
@@ -12344,6 +12349,95 @@ def test_bucket_policy():
     response = alt_client.list_objects(Bucket=bucket_name)
     assert len(response['Contents']) == 1
 
+def _held_body_request(method, bucket_name, query, body):
+    """
+    Send a request signed by the main user without its body, as a slow
+    client does: radosgw loads the bucket, checks the request and waits in
+    the op for the body.
+    Returns a function that sends the body and returns (status, error code).
+    """
+    url = '{}/{}?{}'.format(get_config_endpoint(), bucket_name, query)
+    split = urllib.parse.urlsplit(url)
+    request = AWSRequest(method=method, url=url, data=body,
+                         headers={'Host': split.netloc, 'Content-Length': str(len(body))})
+    credentials = Credentials(get_main_aws_access_key(), get_main_aws_secret_key())
+    region = get_client().meta.region_name or 'us-east-1'
+    S3SigV4Auth(credentials, 's3', region).add_auth(request)
+
+    use_tls = split.scheme == 'https'
+    sock = socket.create_connection((split.hostname, split.port or (443 if use_tls else 80)), timeout=60)
+    if use_tls:
+        ctx = ssl.create_default_context()
+        if get_config_ssl_verify() is False:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname=split.hostname)
+    head = '{} {}?{} HTTP/1.1\r\n'.format(method, split.path, split.query)
+    head += ''.join('{}: {}\r\n'.format(k, v) for k, v in request.headers.items())
+    sock.sendall((head + '\r\n').encode())
+    # give radosgw time to load the bucket and check the request
+    time.sleep(1)
+
+    def send_body():
+        sock.sendall(body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        data = response.read()
+        sock.close()
+        code = re.search(rb'<Code>([^<]*)</Code>', data)
+        return response.status, code.group(1).decode() if code else None
+    return send_body
+
+def _main_user_full_access_policy(bucket_name):
+    return json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": "arn:aws:iam:::user/" + get_main_user_id()},
+            "Action": "s3:*",
+            "Resource": ["arn:aws:s3:::" + bucket_name, "arn:aws:s3:::" + bucket_name + "/*"]
+        }]
+    })
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_put_slow_body():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    policy = _main_user_full_access_policy(bucket_name)
+
+    send_body = _held_body_request('PUT', bucket_name, 'policy', policy.encode())
+    status, error_code = send_body()
+    assert status == 204
+
+    response = client.get_bucket_policy(Bucket=bucket_name)
+    assert json.loads(response['Policy']) == json.loads(policy)
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_put_slow_body_bucket_recreated():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    policy = _main_user_full_access_policy(bucket_name)
+
+    send_body = _held_body_request('PUT', bucket_name, 'policy', policy.encode())
+    client.delete_bucket(Bucket=bucket_name)
+    alt_client.create_bucket(Bucket=bucket_name)
+    alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+    # the request was sent for the deleted bucket, not for alt's new one
+    status, error_code = send_body()
+    assert status == 404
+    assert error_code == 'NoSuchBucket'
+
+    e = assert_raises(ClientError, alt_client.get_bucket_policy, Bucket=bucket_name)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'NoSuchBucketPolicy'
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo')
+    status = _get_status(e.response)
+    assert status == 403
+
 @pytest.mark.bucket_policy
 @pytest.mark.list_objects_v2
 def test_bucketv2_policy():
@@ -14163,6 +14257,57 @@ def test_object_lock_put_obj_lock_enable_after_create():
     check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
     response = client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_lock_slow_body_bucket_deleted():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    body = ('<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            '<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>'
+            '<Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule>'
+            '</ObjectLockConfiguration>')
+
+    send_body = _held_body_request('PUT', bucket_name, 'object-lock', body.encode())
+    client.delete_bucket(Bucket=bucket_name)
+    status, error_code = send_body()
+    assert status == 404
+    assert error_code == 'NoSuchBucket'
+
+    e = assert_raises(ClientError, client.head_bucket, Bucket=bucket_name)
+    status = _get_status(e.response)
+    assert status == 404
+
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_lock_slow_body_bucket_recreated():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    body = ('<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            '<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>'
+            '<Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule>'
+            '</ObjectLockConfiguration>')
+
+    send_body = _held_body_request('PUT', bucket_name, 'object-lock', body.encode())
+    client.delete_bucket(Bucket=bucket_name)
+    alt_client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    conf = {'ObjectLockEnabled':'Enabled',
+            'Rule': {
+                'DefaultRetention':{
+                    'Mode':'GOVERNANCE',
+                    'Days':1
+                }
+            }}
+    alt_client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
+
+    # the request was sent for the deleted bucket, not for alt's new one
+    status, error_code = send_body()
+    assert status == 404
+    assert error_code == 'NoSuchBucket'
+
+    response = alt_client.get_object_lock_configuration(Bucket=bucket_name)
+    assert response['ObjectLockConfiguration'] == conf
 
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_with_days_and_years():
