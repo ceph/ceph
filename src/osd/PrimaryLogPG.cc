@@ -142,15 +142,8 @@ static force_allocated_extents_t detect_zero_blocks(
     bufferlist block_bl;
     block_bl.substr_of(bl, in_bl_offset, FAE_BLOCK_SIZE);
 
-    // Stage 1: cheap check — if the first word of the first bufferptr is
-    // non-zero the block cannot be all-zero; skip the full scan.
-    const auto& first_ptr = block_bl.front();
-    if (first_ptr.length() >= sizeof(uint64_t) &&
-        !mem_is_zero(first_ptr.c_str(), sizeof(uint64_t))) {
-      continue;
-    }
-
-    // Stage 2: full scan using mem_is_zero across all bufferptrs.
+    // is_zero() short-circuits on the first non-zero word, so a write of
+    // random data is rejected after reading only its first bytes.
     if (block_bl.is_zero()) {
       zero_blocks.insert_exact(block_offset, FAE_BLOCK_SIZE);
     }
