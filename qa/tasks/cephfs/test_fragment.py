@@ -469,6 +469,62 @@ class TestFragmentation(CephFSTestCase):
         self._wait_subtrees([('/p', 1)], status=status, rank=1, timeout=60)
         self.assertEqual(new_rank0['gid'], self.fs.get_rank(rank=0)['gid'])
 
+    def test_fragment_notify_after_expire(self):
+        """
+        That an MDS handles a fragment notification for a directory it has
+        already expired from its cache.
+
+        rank 0 is auth for the inode of /d, rank 1 for its dirfrag (a subtree
+        root) and rank 2 holds replicas of both.  When rank 2 trims them, the
+        inode expire goes to rank 0 and the dirfrag expire to rank 1, which
+        delays it.  Rank 1 then still counts rank 2 as a replica and sends it
+        a notification that wants an ack, and rank 2 used to ceph_abort() on
+        it.
+        """
+        self.fs.set_max_mds(3)
+        status = self.fs.wait_for_daemons()
+        self._configure(mds_bal_split_size=100000, mds_bal_merge_size=0)
+
+        self.mount_a.run_shell(["mkdir", "-p", "d/e"])
+        self.mount_a.create_n_files("d/e/f", 10)
+        # entries in /d itself keep both halves of the split non-empty, so
+        # the new dirfrags are not handed back to rank 0 as empty imports
+        self.mount_a.create_n_files("d/g", 40)
+        self.mount_a.setfattr("d", "ceph.dir.pin", "1")
+        self.mount_a.setfattr("d/e", "ceph.dir.pin", "2")
+        self._wait_subtrees([('/d', 1), ('/d/e', 2)], status=status,
+                            rank="all", timeout=60)
+        # rank 2 now has replicas of /d; bring /d/e to rank 1 so that rank 2
+        # can expire them
+        self.mount_a.setfattr("d/e", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/d', 1), ('/d/e', 1)], status=status,
+                            rank="all", timeout=60)
+        d_ino = self.mount_a.path_to_ino("d")
+        self.mount_a.umount_wait()
+
+        rank2 = self.fs.get_rank(rank=2, status=status)
+        self.fs.rank_asok(['config', 'set', 'mds_inject_cache_expire_delay', '30'],
+                          rank=1, status=status)
+        # the first pass trims the /d dirfrag (a non-auth subtree root), a
+        # later one the /d inode
+        for _ in range(3):
+            self.fs.rank_tell(["cache", "drop"], rank=2, status=status)
+            time.sleep(1)
+        # "dump inode" prints {} for an inode that is not cached
+        self.assertEqual(
+            self.fs.rank_tell(["dump", "inode", str(d_ino)], rank=2, status=status), {})
+
+        self.fs.rank_tell(["dirfrag", "split", "/d", "0/0", "1"], rank=1,
+                          status=status)
+        time.sleep(40)
+        self.fs.rank_asok(['config', 'set', 'mds_inject_cache_expire_delay', '0'],
+                          rank=1, status=status)
+        rank1 = self.fs.get_rank(rank=1, status=status)
+        self.assertTrue(self.fs.mds_is_running(rank2['name']))
+        self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
+        self.assertEqual(rank2['gid'], self.fs.get_rank(rank=2)['gid'])
+        self.assertEqual(len(self.fs.rank_tell(["dirfrag", "ls", "/d"], rank=1)), 2)
+
 def make_test_killpoints(killpoint):
     def test_export_killpoints(self):
         self.init = False
