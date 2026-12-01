@@ -233,6 +233,85 @@ class ECBackend : public ECCommon {
       const shard_id_map<bufferlist> &shard_map, int chunk_size) const;
   ECUtil::stripe_info_t ec_get_sinfo() const;
 
+  struct SparseReadCompleter final : ECCommon::ReadCompleter {
+    SparseReadCompleter(ECCommon::ReadPipeline &read_pipeline,
+                        const ECUtil::stripe_info_t &sinfo,
+                        uint64_t offset,
+                        uint64_t length,
+                        std::map<uint64_t, uint64_t> *out_map,
+                        ceph::buffer::list *out_bl,
+                        Context *on_complete,
+                        interval_set<uint64_t> force_allocated_extents,
+                        bool needs_reconstruct)
+      : read_pipeline(read_pipeline),
+        sinfo(sinfo),
+        offset(offset),
+        length(length),
+        out_map(out_map),
+        out_bl(out_bl),
+        on_complete(on_complete),
+        force_allocated_extents(std::move(force_allocated_extents)),
+        needs_reconstruct(needs_reconstruct) {}
+
+    void finish_single_request(
+        const hobject_t &hoid,
+        ECCommon::read_result_t &&res,
+        ECCommon::read_request_t &req) override;
+
+    void finish(int priority) && override {
+      on_complete.release()->complete(result);
+    }
+
+    ECCommon::ReadPipeline &read_pipeline;
+    const ECUtil::stripe_info_t &sinfo;
+    uint64_t offset;
+    uint64_t length;
+    std::map<uint64_t, uint64_t> *out_map;
+    ceph::buffer::list *out_bl;
+    std::unique_ptr<Context> on_complete;
+    interval_set<uint64_t> force_allocated_extents;
+    bool needs_reconstruct;
+    int result = 0;
+  };
+
+  struct ECMapextCompleter final : ECCommon::ReadCompleter {
+    ECMapextCompleter(ECCommon::ReadPipeline &read_pipeline,
+                      const ECUtil::stripe_info_t &sinfo,
+                      uint64_t offset,
+                      uint64_t length,
+                      std::map<uint64_t, uint64_t> *out_map,
+                      Context *on_complete,
+                      interval_set<uint64_t> force_allocated_extents,
+                      bool needs_reconstruct)
+      : read_pipeline(read_pipeline),
+        sinfo(sinfo),
+        offset(offset),
+        length(length),
+        out_map(out_map),
+        on_complete(on_complete),
+        force_allocated_extents(std::move(force_allocated_extents)),
+        needs_reconstruct(needs_reconstruct) {}
+
+    void finish_single_request(
+        const hobject_t &hoid,
+        ECCommon::read_result_t &&res,
+        ECCommon::read_request_t &req) override;
+
+    void finish(int priority) && override {
+      on_complete.release()->complete(result);
+    }
+
+    ECCommon::ReadPipeline &read_pipeline;
+    const ECUtil::stripe_info_t &sinfo;
+    uint64_t offset;
+    uint64_t length;
+    std::map<uint64_t, uint64_t> *out_map;
+    std::unique_ptr<Context> on_complete;
+    interval_set<uint64_t> force_allocated_extents;
+    bool needs_reconstruct;
+    int result = 0;
+  };
+
  private:
   friend struct ECRecoveryHandle;
 

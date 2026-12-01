@@ -359,6 +359,52 @@ TEST_F(ECSparseReadTest, DeleteAndWriteInOneOpClearsStaleExtent) {
 
   ASSERT_FALSE(get_force_allocated_extents(oid).has_value());
 }
+
+// Multiple sparse reads can be in flight against the same object at once (reads
+// take a shared ondisk_read_lock).  On Fast EC each sparse read is dispatched
+// as its own read op via start_read_op() and completes independently when its
+// shards reply, so completions may land out of submission order.  This exercises
+// that concurrency and asserts every read still returns the correct extents and
+// data for its own range -- i.e. out-of-order completion is handled correctly
+// (PrimaryLogPG::OpContext::finish_read must match the completing op by identity
+// rather than assuming it is at the front of in_progress_async_reads).
+TEST_F(ECSparseReadTest, ConcurrentSparseReadsCompleteCorrectly) {
+  std::string oid = "concurrent_sparse_reads";
+
+  // Lay out distinct, non-zero data in four separate 4K blocks so each read has
+  // a verifiable, unique result.
+  const int nblocks = 4;
+  const uint64_t blk = 4096;
+  std::vector<bufferlist> blocks;
+  for (int i = 0; i < nblocks; i++) {
+    bufferlist bl = create_pattern_buffer(blk, char('A' + i));
+    ASSERT_EQ(0, ioctx.write(oid, bl, bl.length(), i * blk));
+    blocks.push_back(bl);
+  }
+
+  // Fire all reads before waiting on any, so they are concurrently in flight.
+  std::vector<librados::AioCompletion*> comps(nblocks);
+  std::vector<std::map<uint64_t, uint64_t>> exts(nblocks);
+  std::vector<bufferlist> datas(nblocks);
+  for (int i = 0; i < nblocks; i++) {
+    comps[i] = librados::Rados::aio_create_completion();
+    ASSERT_EQ(0, ioctx.aio_sparse_read(oid, comps[i], &exts[i], &datas[i],
+                                       blk, i * blk));
+  }
+
+  for (int i = 0; i < nblocks; i++) {
+    ASSERT_EQ(0, comps[i]->wait_for_complete());
+    ASSERT_GE(comps[i]->get_return_value(), 0)
+        << "read " << i << " failed";
+    std::map<uint64_t, uint64_t> expected = {{uint64_t(i) * blk, blk}};
+    ASSERT_EQ(expected, exts[i])
+        << "read " << i << " extent map mismatch";
+    ASSERT_TRUE(datas[i].contents_equal(blocks[i]))
+        << "read " << i << " data mismatch";
+    comps[i]->release();
+  }
+}
+
 // Test WRITEFULL operation
 TEST_P(SparseReadTest, WritefullOperation) {
   std::string oid = "writefull_op";
