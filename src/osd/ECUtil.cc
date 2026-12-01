@@ -1280,24 +1280,28 @@ int ec_sparse_decode(
   return r;
 }
 
-std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
-    const shard_extent_map_t &buffers_read,
+// Walk a shard's read extents in scan_stride-sized blocks and invoke on_kept()
+// for every block that must be kept: either FAE-covered or non-zero. A block's
+// zero-ness is a single is_zero() call, which short-circuits on the first
+// non-zero word, so a block of random data is accepted after reading only its
+// first bytes.
+template <typename F>
+static void ec_for_each_kept_block(
+    const shard_extent_map_t &sem,
     shard_id_t shard,
-    const interval_set<uint64_t> &shard_fae,
-    const interval_set<uint64_t> &shard_scan_window,
-    DoutPrefixProvider *dpp)
+    uint64_t chunk_size,
+    const interval_set<uint64_t> *shard_fae,          // nullptr => none
+    const interval_set<uint64_t> *shard_scan_window,  // nullptr => no gating
+    F &&on_kept)
 {
-  const uint64_t chunk_size = buffers_read.sinfo->get_chunk_size();
   const uint64_t scan_stride = std::min(chunk_size, FAE_BLOCK_SIZE);
 
-  std::map<uint64_t, uint64_t> result;
-
-  if (!buffers_read.extent_maps.contains(shard)) {
-    return result;
+  if (!sem.extent_maps.contains(shard)) {
+    return;
   }
 
-  for (auto iter = buffers_read.extent_maps.at(shard).begin();
-       iter != buffers_read.extent_maps.at(shard).end(); ++iter) {
+  for (auto iter = sem.extent_maps.at(shard).begin();
+       iter != sem.extent_maps.at(shard).end(); ++iter) {
     const uint64_t ext_off = iter.get_off();
     const uint64_t ext_len = iter.get_len();
     const bufferlist &ext_bl = iter.get_val();
@@ -1307,45 +1311,56 @@ std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
     while (block < ext_end) {
       const uint64_t block_len = std::min(scan_stride, ext_end - block);
 
-      if (!shard_scan_window.intersects(block, block_len)) {
+      if (shard_scan_window &&
+          !shard_scan_window->intersects(block, block_len)) {
         block += block_len;
         continue;
       }
 
-      bool allocated;
-      if (shard_fae.intersects(block, block_len)) {
-        allocated = true;
+      const uint64_t in_ext = block - ext_off;
+      bool kept;
+      if (shard_fae && shard_fae->intersects(block, block_len)) {
+        kept = true;
       } else {
-        const uint64_t in_ext = block - ext_off;
         bufferlist block_bl;
         block_bl.substr_of(ext_bl, in_ext, block_len);
-        const auto &first_ptr = block_bl.front();
-        if (first_ptr.length() >= sizeof(uint64_t) &&
-            !mem_is_zero(first_ptr.c_str(), sizeof(uint64_t))) {
-          // Stage 1: first word non-zero.
-          allocated = true;
-        } else {
-          // Stage 2: full scan.
-          allocated = !block_bl.is_zero();
-        }
+        kept = !block_bl.is_zero();
       }
 
-      if (allocated) {
+      if (kept) {
+        on_kept(block, block_len, ext_bl, in_ext);
+      }
+      block += block_len;
+    }
+  }
+}
+
+std::map<uint64_t, uint64_t> ec_sparse_scan_shard_extents(
+    const shard_extent_map_t &buffers_read,
+    shard_id_t shard,
+    const interval_set<uint64_t> &shard_fae,
+    const interval_set<uint64_t> &shard_scan_window,
+    DoutPrefixProvider *dpp)
+{
+  const uint64_t chunk_size = buffers_read.sinfo->get_chunk_size();
+
+  std::map<uint64_t, uint64_t> result;
+
+  ec_for_each_kept_block(
+      buffers_read, shard, chunk_size, &shard_fae, &shard_scan_window,
+      [&result](uint64_t block, uint64_t block_len,
+                const bufferlist &ext_bl, uint64_t in_ext) {
         // Merge with the immediately preceding entry if contiguous.
         auto it = result.end();
         if (it != result.begin()) {
           --it;
           if (it->first + it->second == block) {
             it->second += block_len;
-            block += block_len;
-            continue;
+            return;
           }
         }
         result.emplace(block, block_len);
-      }
-      block += block_len;
-    }
-  }
+      });
 
   return result;
 }
@@ -1359,52 +1374,17 @@ void ec_recovery_compute_shard_push(
     interval_set<uint64_t> &out_data_included)
 {
   ceph_assert(chunk_size > 0);
-  const uint64_t scan_stride = std::min(chunk_size, FAE_BLOCK_SIZE);
 
-  if (!returned_data.extent_maps.contains(shard)) {
-    return;
-  }
-
-  for (auto iter = returned_data.extent_maps.at(shard).begin();
-       iter != returned_data.extent_maps.at(shard).end(); ++iter) {
-    const uint64_t ext_off = iter.get_off();
-    const uint64_t ext_len = iter.get_len();
-    bufferlist &ext_bl = iter.get_val();
-
-    uint64_t block = ext_off;
-    const uint64_t ext_end = ext_off + ext_len;
-
-    while (block < ext_end) {
-      const uint64_t block_len = std::min(scan_stride, ext_end - block);
-      const uint64_t in_ext = block - ext_off;
-
-      bool allocated;
-      if (shard_fae && shard_fae->intersects(block, block_len)) {
-        // FAE covers this block: push it regardless of content.
-        allocated = true;
-      } else {
-        // Stage 1: test first word for a quick non-zero check.
-        bufferlist block_bl;
-        block_bl.substr_of(ext_bl, in_ext, block_len);
-        const auto &first_ptr = block_bl.front();
-        if (first_ptr.length() >= sizeof(uint64_t) &&
-            !mem_is_zero(first_ptr.c_str(), sizeof(uint64_t))) {
-          allocated = true;
-        } else {
-          // Stage 2: full scan.
-          allocated = !block_bl.is_zero();
-        }
-      }
-
-      if (allocated) {
+  ec_for_each_kept_block(
+      returned_data, shard, chunk_size, shard_fae, /*scan_window=*/nullptr,
+      [&out_data, &out_data_included](uint64_t block, uint64_t block_len,
+                                      const bufferlist &ext_bl,
+                                      uint64_t in_ext) {
         out_data_included.insert(block, block_len);
         bufferlist tmp;
         tmp.substr_of(ext_bl, in_ext, block_len);
         out_data.append(tmp);
-      }
-      block += block_len;
-    }
-  }
+      });
 
   ceph_assert(out_data.length() == out_data_included.size());
 }
