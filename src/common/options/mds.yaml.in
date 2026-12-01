@@ -1605,6 +1605,25 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_rename_peer_freeze_hold
+  type: float
+  level: dev
+  desc: hold the freeze of the renamed inode on the peer for this many seconds
+  long_desc: Testing only. Before the peer of a cross-MDS rename freezes the
+    source inode, take an extra auth pin on it and drop it after this
+    delay, so that the rename prepare stays pending on the peer.
+  default: 0
+  services:
+  - mds
+- name: mds_inject_rename_peer_logged_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the peer rename prepare ack once
+  long_desc: Testing only. After the peer of a cross-MDS rename journals the
+    prepare, delay its completion and the ack to the leader.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
