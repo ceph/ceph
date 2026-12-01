@@ -537,6 +537,13 @@ add_executable(unittest_rgw_asio_frontend_connection test_rgw_asio_frontend_conn
 add_ceph_unittest(unittest_rgw_asio_frontend_connection)
 target_link_libraries(unittest_rgw_asio_frontend_connection ${rgw_libs} ${UNITTEST_LIBS})
 
+# unittest_rgw_auth_signature
+add_executable(unittest_rgw_auth_signature test_rgw_auth_signature.cc)
+add_ceph_unittest(unittest_rgw_auth_signature)
+target_include_directories(unittest_rgw_auth_signature
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_auth_signature OpenSSL::Crypto)
+
 add_executable(unittest_rgw_tag test_rgw_tag.cc)
 add_ceph_unittest(unittest_rgw_tag)
 target_link_libraries(unittest_rgw_tag ${rgw_libs} ${UNITTEST_LIBS})
