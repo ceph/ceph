@@ -6758,7 +6758,7 @@ AWSSignerV4::prepare(const DoutPrefixProvider *dpp,
   } else {
     /* Get the expected hash. */
     if (content_hash.empty()) {
-      exp_payload_hash = rgw::auth::s3::get_v4_exp_payload_hash(info);
+      exp_payload_hash = rgw::auth::s3::get_v4_exp_payload_hash(info, true);
     } else {
       exp_payload_hash = content_hash.c_str();
     }
@@ -6858,15 +6858,11 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
   std::string_view client_signature;
   std::string_view session_token;
 
-  int ret = rgw::auth::s3::parse_v4_credentials(s->info,
-						access_key_id,
-						credential_scope,
-						signed_hdrs,
-						client_signature,
-						date,
-						session_token,
-						using_qs,
-                                                s);
+  const bool is_non_s3_op = rgw::auth::s3::is_non_s3_op(s->op_type);
+
+  int ret = rgw::auth::s3::parse_v4_credentials(
+      s->info, access_key_id, credential_scope, signed_hdrs, client_signature,
+      date, session_token, using_qs, !is_non_s3_op, s);
   if (ret < 0) {
     throw ret;
   }
@@ -6882,8 +6878,6 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
     throw -EPERM;
   }
 
-  bool is_non_s3_op = rgw::auth::s3::is_non_s3_op(s->op_type);
-
   const char* exp_payload_hash = nullptr;
   string payload_hash;
   if (is_non_s3_op) {
@@ -6891,8 +6885,12 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
     payload_hash = s->info.args.get("PayloadHash");
     exp_payload_hash = payload_hash.c_str();
   } else {
-    /* Get the expected hash. */
-    exp_payload_hash = rgw::auth::s3::get_v4_exp_payload_hash(s->info);
+    /* Get the expected hash. Header-signed requests must send it. */
+    exp_payload_hash = rgw::auth::s3::get_v4_exp_payload_hash(s->info, using_qs);
+    if (!exp_payload_hash) {
+      ldpp_dout(s, 4) << "ERROR: missing x-amz-content-sha256 header" << dendl;
+      throw -ERR_INVALID_REQUEST;
+    }
   }
 
   /* Craft canonical URI. Using std::move later so let it be non-const. */

@@ -561,6 +561,28 @@ bool is_non_s3_op(RGWOpType op_type)
   }
 }
 
+static inline std::tuple<std::string_view,            /* date */
+                         std::string_view,            /* region */
+                         std::string_view>            /* service */
+parse_cred_scope(std::string_view credential_scope)
+{
+  /* date cred */
+  size_t pos = credential_scope.find("/");
+  const auto date_cs = credential_scope.substr(0, pos);
+  credential_scope = credential_scope.substr(pos + 1);
+
+  /* region cred */
+  pos = credential_scope.find("/");
+  const auto region_cs = credential_scope.substr(0, pos);
+  credential_scope = credential_scope.substr(pos + 1);
+
+  /* service cred */
+  pos = credential_scope.find("/");
+  const auto service_cs = credential_scope.substr(0, pos);
+
+  return std::make_tuple(date_cs, region_cs, service_cs);
+}
+
 int parse_v4_credentials(const req_info& info,                     /* in */
 			 std::string_view& access_key_id,        /* out */
 			 std::string_view& credential_scope,     /* out */
@@ -569,6 +591,7 @@ int parse_v4_credentials(const req_info& info,                     /* in */
 			 std::string_view& date,                 /* out */
 			 std::string_view& session_token,        /* out */
 			 const bool using_qs,                    /* in */
+			 const bool is_s3_op,                    /* in */
                          const DoutPrefixProvider *dpp)
 {
   std::string_view credential;
@@ -592,8 +615,8 @@ int parse_v4_credentials(const req_info& info,                     /* in */
     return -EINVAL;
   }
 
-  /* credential must end with 'aws4_request' */
-  if (credential.find("aws4_request") == std::string::npos) {
+  /* credential must end with the exact terminator */
+  if (!credential.ends_with("/aws4_request")) {
     return -EINVAL;
   }
 
@@ -605,6 +628,26 @@ int parse_v4_credentials(const req_info& info,                     /* in */
   /* grab credential scope */
   credential_scope = credential.substr(pos + 1);
   ldpp_dout(dpp, 10) << "credential scope = " << credential_scope << dendl;
+
+  std::string_view scope_date, region, service;
+  std::tie(scope_date, region, service) = parse_cred_scope(credential_scope);
+
+  /* the scope date must match the request date */
+  if (date.size() < 8 || scope_date != date.substr(0, 8)) {
+    ldpp_dout(dpp, 10) << "credential scope date " << scope_date
+                       << " does not match request date " << date << dendl;
+    return -EACCES;
+  }
+
+  /* the region is not checked: RGW accepts clients signing for any region,
+   * and its own REST client falls back to an empty one when rgw_zonegroup
+   * is not set. */
+
+  if (is_s3_op && service != "s3") {
+    ldpp_dout(dpp, 10) << "credential scope service " << service << " is not s3"
+                       << dendl;
+    return -EACCES;
+  }
 
   return 0;
 }
@@ -977,28 +1020,6 @@ get_v4_string_to_sign(CephContext* const cct,
   return string_to_sign;
 }
 
-
-static inline std::tuple<std::string_view,            /* date */
-                         std::string_view,            /* region */
-                         std::string_view>            /* service */
-parse_cred_scope(std::string_view credential_scope)
-{
-  /* date cred */
-  size_t pos = credential_scope.find("/");
-  const auto date_cs = credential_scope.substr(0, pos);
-  credential_scope = credential_scope.substr(pos + 1);
-
-  /* region cred */
-  pos = credential_scope.find("/");
-  const auto region_cs = credential_scope.substr(0, pos);
-  credential_scope = credential_scope.substr(pos + 1);
-
-  /* service cred */
-  pos = credential_scope.find("/");
-  const auto service_cs = credential_scope.substr(0, pos);
-
-  return std::make_tuple(date_cs, region_cs, service_cs);
-}
 
 static inline std::vector<unsigned char>
 transform_secret_key(const std::string_view& secret_access_key)
@@ -1776,7 +1797,7 @@ bool AWSv4ComplSingle::complete()
 AWSv4ComplSingle::AWSv4ComplSingle(const req_state* const s)
   : io_base_t(nullptr),
     cct(s->cct),
-    expected_request_payload_hash(get_v4_exp_payload_hash(s->info)),
+    expected_request_payload_hash(get_v4_exp_payload_hash(s->info, false)),
     sha256_hash(calc_hash_sha256_open_stream()) {
 }
 
