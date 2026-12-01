@@ -405,6 +405,7 @@ public:
 
 private:
   friend class MDSContinuation;
+  std::set<metareqid_t> inject_replay_delayed; // mds_inject_clientreplay_delay
   friend class ServerContext;
   friend class ServerLogContext;
   friend class Batch_Getattr_Lookup;

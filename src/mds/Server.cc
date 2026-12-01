@@ -2641,6 +2641,16 @@ void Server::handle_client_request(const cref_t<MClientRequest> &req)
     return;
   }
 
+  if (req->is_queued_for_replay()) {
+    auto delay = g_conf().get_val<double>("mds_inject_clientreplay_delay");
+    if (unlikely(delay > 0) && inject_replay_delayed.insert(req->get_reqid()).second) {
+      dout(0) << __func__ << " delaying replayed request " << req->get_reqid()
+	      << " by " << delay << "s (injected)" << dendl;
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, req));
+      return;
+    }
+  }
+
   bool sessionclosed_isok = replay_unsafe_with_closed_session;
   // active session?
   Session *session = 0;
