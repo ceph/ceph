@@ -1,6 +1,8 @@
 import json
 import datetime
+import hashlib
 import time
+from urllib.parse import urlencode
 
 from botocore.exceptions import ClientError
 import pytest
@@ -1008,6 +1010,58 @@ def test_account_user_list_path_prefix(iam_root):
             user_list_names(iam_root, PathPrefix=path+'a/x',
                             PaginationConfig={'PageSize': 1})
     assert [] == user_list_names(iam_root, PathPrefix=path+'a/x/d')
+
+def _send_other_body(client, operation, make_body):
+    """After the client signs an <operation> request, send make_body(<the
+    signed body>) in its place under the same headers."""
+    def replace_body(request, **kwargs):
+        signed_body = request.body
+        if isinstance(signed_body, str):
+            signed_body = signed_body.encode('utf-8')
+        body = make_body(signed_body)
+        request.body = body
+        request.headers['Content-Length'] = str(len(body))
+    client.meta.events.register(f'before-send.iam.{operation}', replace_body)
+
+@pytest.mark.iam_account
+@pytest.mark.iam_user
+def test_account_user_list_signed_body_resent(iam_root):
+    # a control for the next test: resending the signed body itself works
+    client = get_iam_root_client()
+    _send_other_body(client, 'ListUsers', lambda signed_body: signed_body)
+    response = client.list_users(PathPrefix=get_iam_path_prefix())
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.iam_account
+@pytest.mark.iam_user
+@pytest.mark.parametrize('field', ['token', 'attributes'])
+def test_account_user_payload_hash_from_body(iam_root, field):
+    # the hashed payload of an IAM request is the SHA-256 of the body it was
+    # sent with, also when that body has a PayloadHash field holding the
+    # SHA-256 of the body that was signed
+    name = make_iam_name('U1')
+    def make_body(signed_body):
+        signed_hash = hashlib.sha256(signed_body).hexdigest()
+        params = [('Action', 'CreateUser'), ('UserName', name),
+                  ('Path', get_iam_path_prefix()), ('Version', '2010-05-08')]
+        if field == 'token':
+            params.append(('PayloadHash', signed_hash))
+        else:
+            params += [('Attributes.entry.1.key', 'PayloadHash'),
+                       ('Attributes.entry.1.value', signed_hash)]
+        return urlencode(params).encode('utf-8')
+
+    client = get_iam_root_client()
+    _send_other_body(client, 'ListUsers', make_body)
+    def check_status(response_dict, **kwargs):
+        # checked before botocore parses the reply as a ListUsers result: a
+        # 2xx reply means the CreateUser body was accepted
+        assert response_dict['status_code'] == 403
+    client.meta.events.register('before-parse.iam.ListUsers', check_status)
+    e = assert_raises(ClientError, client.list_users)
+    assert _get_status(e.response) == 403
+    with pytest.raises(iam_root.exceptions.NoSuchEntityException):
+        iam_root.get_user(UserName=name)
 
 @pytest.mark.iam_account
 @pytest.mark.iam_user
