@@ -62,7 +62,7 @@ sudo yum -y install s3cmd
 sudo yum -y install python3-setuptools
 sudo yum -y install python3-pip
 sudo pip3 install --upgrade setuptools
-sudo pip3 install python-swiftclient
+sudo pip3 install python-swiftclient boto3
 
 # get ready for transition from s3cmd to awscli
 if false ;then
@@ -262,10 +262,42 @@ mys3uploadkill $huge_obj $bkt incomplete-mp-obj-c $fifo 20
 # generate an incomplete multipart with more than 1,000 parts
 mys3uploadkill $huge_obj $bkt incomplete-mp-obj-b $fifo 1005
 
-# generate more than 1000 incomplet multiparts
-for c in $(seq 1005) ;do
-    mys3uploadkill $huge_obj $bkt incomplete-mp-obj-c-$c $fifo 3
-done
+# Keep one upload with a shadow tail, then cross the 5,000-upload boundary
+# using one-byte parts to keep the data footprint small.
+mys3uploadkill "$huge_obj" "$bkt" incomplete-mp-obj-c-1 "$fifo" 3
+AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
+    python3 - "$s3config" "http://${rgw_host}:${rgw_port}" "$bkt" <<'PYTHON'
+import configparser
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import boto3
+from botocore.config import Config
+
+config_path, endpoint, bucket = sys.argv[1:]
+config = configparser.ConfigParser()
+config.read(config_path)
+s3 = boto3.client(
+    "s3",
+    endpoint_url=endpoint,
+    region_name="us-east-1",
+    aws_access_key_id=config["default"]["access_key"],
+    aws_secret_access_key=config["default"]["secret_key"],
+    config=Config(max_pool_connections=16, s3={"addressing_style": "path"}),
+)
+
+
+def make_upload(number):
+    key = f"incomplete-mp-obj-c-{number}"
+    upload = s3.create_multipart_upload(Bucket=bucket, Key=key)
+    s3.upload_part(Bucket=bucket, Key=key, UploadId=upload["UploadId"],
+                   PartNumber=1, Body=b"x")
+
+
+with ThreadPoolExecutor(max_workers=16) as executor:
+    for _ in executor.map(make_upload, range(2, 5006)):
+        pass
+PYTHON
 
 # Compare serial and concurrent lookups, including repeated oids and the
 # tail objects of the parts of open uploads.
@@ -283,8 +315,8 @@ if ! diff <(sort <<<"$plain_out") <(cut -d, -f1 <<<"$fs_out" | sort) ;then
     echo "ERROR: serial and concurrent radoslist output differs"
     exit 1
 fi
-if ! grep -Eq "__multipart_incomplete-mp-obj-c-1\..*\.meta,${bkt}," <<<"$fs_out" ;then
-    echo "ERROR: radoslist --rgw-obj-fs left out the metadata of an open upload"
+if [[ $(grep -cE "__multipart_incomplete-mp-obj-c-[0-9]+\..*\.meta,${bkt}," <<<"$fs_out") -ne 5005 ]] ;then
+    echo "ERROR: radoslist --rgw-obj-fs did not list all upload metadata"
     exit 1
 fi
 if ! grep -q "__shadow_incomplete-mp-obj-c-1\..*,${bkt},incomplete-mp-obj-c-1\." <<<"$fs_out" ;then

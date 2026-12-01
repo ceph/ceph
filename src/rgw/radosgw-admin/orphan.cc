@@ -1224,7 +1224,7 @@ int RGWRadosList::process_bucket(
 
   do {
     std::vector<rgw_bucket_dir_entry> result;
-    constexpr int64_t LIST_OBJS_MAX_ENTRIES = 1000;
+    constexpr int64_t LIST_OBJS_MAX_ENTRIES = 5000;
     ret = list_op.list_objects(dpp, LIST_OBJS_MAX_ENTRIES, &result,
 			       NULL, &truncated, null_yield);
     if (ret == -ENOENT) {
@@ -1562,7 +1562,7 @@ int RGWRadosList::process_incomplete_upload(const DoutPrefixProvider *dpp,
 int RGWRadosList::do_incomplete_multipart(const DoutPrefixProvider *dpp,
                                          rgw::sal::Bucket* bucket)
 {
-  constexpr int max_uploads = 1000;
+  constexpr int max_uploads = 5000;
   constexpr bool allow_unordered = true;
   const std::string bucket_name = bucket->get_key().get_namespaced_name();
   std::string marker;
