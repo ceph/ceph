@@ -14259,6 +14259,23 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectMode)
 	 "written through S3";
 }
 
+/* fsetxattr(2), failing with EPERM for the one attribute named here, as
+ * a filesystem refuses a security.* attribute to an identity.  Defined
+ * in this binary, it takes the place of libc's for the driver too;
+ * every other call goes to the kernel. */
+static std::atomic<const char*> denied_fsetxattr{nullptr};
+
+extern "C" int fsetxattr(int fd, const char* name, const void* value,
+			 size_t size, int flags) noexcept
+{
+  const char* denied = denied_fsetxattr.load();
+  if (denied && (::strcmp(name, denied) == 0)) {
+    errno = EPERM;
+    return -1;
+  }
+  return ::syscall(SYS_fsetxattr, fd, name, value, size, flags);
+}
+
 namespace {
 
 /* Opens an object for write through FSIO, which creates it or, when it
@@ -14335,6 +14352,184 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesALongAttributeValue)
 
   EXPECT_EQ(long_xattr(published, "user.test.long"), value)
       << "the long attribute did not survive the clone";
+}
+
+/* An attribute the clone cannot take costs only itself:  those listed
+ * after it are still copied.  Each filesystem lists attributes in an
+ * order of its own, so the one refused is whichever of the two the
+ * object lists first. */
+TEST_F(NSFSStrongBucketTest, AnFSIOCloneCopiesTheAttributesAfterARefusedOne)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-refused-attr.bin";
+  const sf::path published{bucket_path() / name};
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  for (const char* xname : {"user.test.a", "user.test.b"}) {
+    ASSERT_EQ(::setxattr(published.c_str(), xname, "v", 1, 0), 0)
+	<< xname << ": " << strerror(errno);
+  }
+  std::array<char, 4096> names;
+  const ssize_t len = ::listxattr(published.c_str(), names.data(),
+				  names.size());
+  ASSERT_GT(len, 0) << strerror(errno);
+  std::string refused, copied;
+  for (const char* n = names.data(); n < names.data() + len;
+       n += strlen(n) + 1) {
+    if ((strcmp(n, "user.test.a") == 0) || (strcmp(n, "user.test.b") == 0)) {
+      (refused.empty() ? refused : copied) = n;
+    }
+  }
+  ASSERT_FALSE(copied.empty()) << "the object lists the attributes it holds";
+
+  denied_fsetxattr = refused.c_str();
+  {
+    auto allow = make_scope_guard([] { denied_fsetxattr = nullptr; });
+    ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  }
+
+  EXPECT_EQ(long_xattr(published, copied.c_str()), "v")
+      << copied << ", listed after the refused " << refused
+      << ", did not survive the clone";
+  EXPECT_NE(long_xattr(published, refused.c_str()), "v")
+      << "the refusal was not applied, so this tested nothing";
+}
+
+/* Attribute values of the sizes a request can ask for:  a bucket policy
+ * or lifecycle configuration may be up to rgw_max_put_param_size (1 MiB).
+ * What a filesystem stores differs -- GPFS takes at most 16 KiB of value
+ * (EINVAL past it), and gpfs_fcntl carries at most 16 KiB in one 64 KiB
+ * argument;  ext4 takes no more than fits a block (ENOSPC);  the kernel
+ * refuses a value over 64 KiB everywhere (E2BIG, which the driver returns
+ * as ERR_TOO_LARGE, a 400 EntityTooLarge) --
+ * so each value is either stored and read back whole, or refused by the
+ * write, leaving the value stored before.  Never the gateway's stack. */
+static const size_t attr_sizes[] = {
+  1024, 4096, 4097, 4104, 4120, 16384, 16385, 20 * 1024, 65536, 65537,
+  70 * 1024,
+};
+
+TEST_F(NSFSBucketTest, ABucketAttributeIsStoredWholeOrRefused)
+{
+  auto load = [&]() {
+    std::unique_ptr<rgw::sal::Bucket> h;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &h,
+				  null_yield), 0);
+    return h;
+  };
+  const std::string key = RGW_ATTR_IAM_POLICY;
+  std::string stored;
+  for (const size_t n : attr_sizes) {
+    bufferlist bl;
+    bl.append(std::string(n, 'a' + (n % 26)));
+    rgw::sal::Attrs a{{key, bl}};
+    const int r = load()->merge_and_store_attrs(env->dpp, a, null_yield);
+    if (n > 65536) {
+      EXPECT_EQ(r, -ERR_TOO_LARGE)
+	  << "a value of " << n << " bytes was not refused as too large";
+    }
+    if (n <= 1024) {
+      ASSERT_EQ(r, 0) << "a value of " << n << " bytes was refused";
+    }
+    const auto got = load()->get_attrs();
+    ASSERT_TRUE(got.contains(key)) << "after a value of " << n << " bytes";
+    if (r == 0) {
+      EXPECT_EQ(got.at(key).to_str(), bl.to_str())
+	  << "a value of " << n << " bytes did not read back whole";
+      stored = bl.to_str();
+    } else {
+      EXPECT_EQ(got.at(key).to_str(), stored)
+	  << "a refused value of " << n << " bytes changed the stored one";
+    }
+  }
+}
+
+/* The same through the filesystem strategy, on a file of the bucket,
+ * with no caches between the write and the read. */
+TEST_F(NSFSBucketTest, TheStrategyStoresAnAttributeWholeOrRefusesIt)
+{
+  auto* fs = static_cast<rgw::sal::NSFSDriver*>(driver.get())
+      ->get_fs_strategy();
+  sideload(bucket_path(), "xattr-sizes", "body");
+  const sf::path p = bucket_path() / "xattr-sizes";
+  const int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(fd, 0) << p;
+  auto close_fd = make_scope_guard([fd] { ::close(fd); });
+
+  const std::string name = "user.test.sized";
+  std::string stored;
+  for (const size_t n : attr_sizes) {
+    const std::string v(n, 'a' + (n % 26));
+    const int r = fs->set_xattrs(env->dpp, fd, {{name, v}}, null_yield);
+    if (n > 65536) {
+      EXPECT_LT(r, 0) << "a value of " << n << " bytes was taken";
+    }
+    if (n <= 1024) {
+      ASSERT_EQ(r, 0) << "a value of " << n << " bytes was refused";
+    }
+    nsfs::xattr_map_t got;
+    ASSERT_EQ(fs->get_xattrs(env->dpp, fd, got, null_yield), 0)
+	<< "after a value of " << n << " bytes";
+    ASSERT_TRUE(got.contains(name)) << "after a value of " << n << " bytes";
+    if (r == 0) {
+      EXPECT_EQ(got.at(name).size(), n)
+	  << "a value of " << n << " bytes did not read back whole";
+      EXPECT_EQ(got.at(name), v);
+      stored = v;
+    } else {
+      EXPECT_EQ(got.at(name), stored)
+	  << "a refused value of " << n << " bytes changed the stored one";
+    }
+  }
+
+  /* A refused value's error is what the call returns.  Under the gpfs
+   * strategy it does not keep the rest of its set from being written,
+   * those after it as well;  the posix one stops at it, as before. */
+  const nsfs::xattr_map_t set{{"user.test.a", "first"},
+			      {"user.test.m", std::string(70 * 1024, 'm')},
+			      {"user.test.z", "last"}};
+  EXPECT_LT(fs->set_xattrs(env->dpp, fd, set, null_yield), 0);
+  nsfs::xattr_map_t got;
+  ASSERT_EQ(fs->get_xattrs(env->dpp, fd, got, null_yield), 0);
+  EXPECT_EQ(got["user.test.a"], "first");
+  if (std::string_view(fs->name()) == "gpfs") {
+    EXPECT_EQ(got["user.test.z"], "last")
+	<< "an attribute after the refused one was not written";
+  }
+  EXPECT_FALSE(got.contains("user.test.m"));
+}
+
+/* A removal of more names than one gpfs_fcntl argument holds removes
+ * them all, the last as well as the first. */
+TEST_F(NSFSBucketTest, TheStrategyRemovesEveryNameItIsGiven)
+{
+  auto* fs = static_cast<rgw::sal::NSFSDriver*>(driver.get())
+      ->get_fs_strategy();
+  sideload(bucket_path(), "xattr-many", "body");
+  const sf::path p = bucket_path() / "xattr-many";
+  const int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(fd, 0) << p;
+  auto close_fd = make_scope_guard([fd] { ::close(fd); });
+
+  ASSERT_EQ(fs->set_xattrs(env->dpp, fd, {{"user.test.first", "1"},
+					  {"user.test.last", "2"}},
+			   null_yield), 0);
+  /* about 250 bytes an entry, so 400 of them fill a 64 KiB argument
+   * one and a half times;  only the first and the last are there */
+  std::vector<std::string> names{"user.test.first"};
+  for (int i = 0; i < 400; ++i) {
+    names.push_back(fmt::format("user.test.absent-{:0>200}", i));
+  }
+  names.push_back("user.test.last");
+  EXPECT_EQ(fs->remove_xattrs(env->dpp, fd, names, null_yield), 0);
+
+  nsfs::xattr_map_t got;
+  ASSERT_EQ(fs->get_xattrs(env->dpp, fd, got, null_yield), 0);
+  EXPECT_FALSE(got.contains("user.test.first"));
+  EXPECT_FALSE(got.contains("user.test.last"))
+      << "a name past the first 64 KiB of the removal was left";
 }
 
 /* Re-issuing the same request resumes a stopped conversion.
