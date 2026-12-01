@@ -1624,6 +1624,16 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_export_snaplock_lock
+  type: bool
+  level: dev
+  desc: export directory inodes with their snaplock in LOCK
+  long_desc: Testing only. Put the snaplock of an exported directory inode from
+    SYNC into LOCK, as a snapshot operation that finishes while the
+    subtree is freezing for export leaves it.
+  default: false
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced

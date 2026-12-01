@@ -1784,6 +1784,12 @@ void Migrator::encode_export_inode(CInode *in, bufferlist& enc_state,
   dout(7) << *in << dendl;
   ceph_assert(!in->is_replica(mds->get_nodeid()));
 
+  if (unlikely(g_conf().get_val<bool>("mds_inject_export_snaplock_lock")) &&
+      in->is_dir() && in->snaplock.get_state() == LOCK_SYNC) {
+    dout(0) << "exporting " << *in << " with snaplock in LOCK (injected)" << dendl;
+    in->snaplock.set_state(LOCK_LOCK);
+  }
+
   encode(in->ino(), enc_state);
   encode(in->last, enc_state);
   in->encode_export(enc_state);
