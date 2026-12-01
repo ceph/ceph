@@ -10,6 +10,7 @@
 
 #include "rgw_common.h"
 #include "rgw_crypt_sanitize.h"
+#include "rgw_url.h"
 #include "boost/algorithm/string/predicate.hpp"
 
 namespace rgw {
@@ -45,6 +46,14 @@ std::ostream& operator<<(std::ostream& out, const env& e) {
       out << suppression_message;
       return out;
     }
+  }
+  if (boost::algorithm::iequals(e.name, "QUERY_STRING")) {
+    out << rgw::redact_query(e.value);
+    return out;
+  }
+  if (boost::algorithm::iequals(e.name, "REQUEST_URI")) {
+    out << rgw::redacted_target{e.value};
+    return out;
   }
   out << e.value;
   return out;

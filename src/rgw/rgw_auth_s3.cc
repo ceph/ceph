@@ -20,6 +20,7 @@
 #include "rgw_client_io.h"
 #include "rgw_rest.h"
 #include "rgw_crypt_sanitize.h"
+#include "rgw_url.h"
 
 #include <boost/container/small_vector.hpp>
 #include <boost/algorithm/string.hpp>
@@ -941,7 +942,15 @@ get_v4_canon_req_hash(CephContext* cct,
   const auto canonical_req_hash = calc_hash_sha256(canonical_req);
 
   using sanitize = rgw::crypt_sanitize::log_content;
-  ldpp_dout(dpp, 10) << "canonical request = " << sanitize{canonical_req} << dendl;
+  ldpp_dout(dpp, 10) << "canonical request = "
+                     << sanitize{string_join_reserve("\n",
+                                                     http_verb,
+                                                     canonical_uri,
+                                                     rgw::redact_query(canonical_qs),
+                                                     rgw::redact_canonical_headers(canonical_hdrs),
+                                                     signed_hdrs,
+                                                     request_payload_hash)}
+                     << dendl;
   ldpp_dout(dpp, 10) << "canonical request hash = "
                  << canonical_req_hash << dendl;
 

@@ -48,6 +48,7 @@
 #include "rgw_asio_frontend_connection.h"
 #include "rgw_asio_frontend_timer.h"
 #include "rgw_dmclock_async_scheduler.h"
+#include "rgw_url.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -362,7 +363,8 @@ void handle_connection(boost::asio::io_context& context,
         // access log line elements begin per Apache Combined Log Format with additions following
         lsubdout(cct, rgw_access, 1) << "beast: " << std::hex << &req << std::dec << ": "
             << remote_endpoint.address() << " - " << user << " [" << log_apache_time{started} << "] \""
-            << message.method_string() << ' ' << message.target() << ' '
+            << message.method_string() << ' '
+            << rgw::redacted_target{message.target()} << ' '
             << http_version{message.version()} << "\" " << http_ret << ' '
             << client.get_bytes_sent() + client.get_bytes_received() + rdma_bytes << ' '
             << log_header{message, http::field::referer, "\""} << ' '
