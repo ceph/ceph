@@ -517,3 +517,135 @@ TEST_F(TestReplicaLocalizedSplitRead, ReadsOnlyLocalZoneReplicas)
   EXPECT_TRUE(cons[2]->sent.empty()) << "osd.2 is in dc1";
   EXPECT_TRUE(cons[3]->sent.empty()) << "osd.3 is in dc1";
 }
+
+// A split read that also carries an object class call. The call goes to the
+// primary, which a localized read never picks as its reference replica, so
+// the two parts of the reply are collected from different sub-reads.
+class TestReplicaSplitReadWithCall : public TestReplicaLocalizedSplitRead {
+protected:
+  /// Fill character of the chunk each sub-read was asked for, by offset.
+  std::map<uint64_t, std::string> read_chunks;
+
+  void SetUp() override
+  {
+    // Without the opt-in, SplitOp::create() keeps an op holding a call on
+    // the primary and does not split it at all.
+    g_ceph_context->_conf.set_val_or_die(
+      "rados_replica_read_policy_on_objclass", "true");
+    TestReplicaLocalizedSplitRead::SetUp();
+  }
+
+  void TearDown() override
+  {
+    TestReplicaLocalizedSplitRead::TearDown();
+    g_ceph_context->_conf.set_val_or_die(
+      "rados_replica_read_policy_on_objclass", "false");
+  }
+
+  void poll()
+  {
+    ioc.restart();
+    ioc.poll();
+  }
+
+  ceph::ref_t<_mosdop::MOSDOp<osdc_opvec>> only_sent_to(int osd)
+  {
+    EXPECT_EQ(1u, cons[osd]->sent.size());
+    if (cons[osd]->sent.size() != 1) {
+      return nullptr;
+    }
+    return boost::static_pointer_cast<_mosdop::MOSDOp<osdc_opvec>>(
+      cons[osd]->sent.front());
+  }
+
+  /// Reply to one sub-op with what an OSD would return for each of its ops:
+  /// the class output for a call, matching versions for the torn read check,
+  /// and a chunk of recognisable data for a read.
+  void reply_to(int osd, const std::string& call_out)
+  {
+    auto m = only_sent_to(osd);
+    ASSERT_TRUE(m);
+
+    std::vector<pg_log_op_return_item_t> returns(m->ops.size());
+    for (unsigned i = 0; i < m->ops.size(); i++) {
+      auto& r = returns[i];
+      r.rval = 0;
+      switch (m->ops[i].op.op) {
+      case CEPH_OSD_OP_CALL:
+        r.bl.append(call_out);
+        break;
+      case CEPH_OSD_OP_GET_INTERNAL_VERSIONS: {
+        std::map<shard_id_t, eversion_t> versions{
+          {shard_id_t::NO_SHARD, eversion_t()}};
+        encode(versions, r.bl);
+        break;
+      }
+      case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2: {
+        internal_versions_v2_response_t versions;
+        versions.shard_versions[shard_id_t::NO_SHARD] = eversion_t();
+        encode(versions, r.bl);
+        break;
+      }
+      default: {
+        auto offset = m->ops[i].op.extent.offset;
+        std::string chunk(m->ops[i].op.extent.length,
+                          static_cast<char>('a' + read_chunks.size()));
+        read_chunks[offset] = chunk;
+        r.bl.append(chunk);
+        break;
+      }
+      }
+    }
+
+    auto reply = ceph::make_message<MOSDOpReply>();
+    reply->set_tid(m->get_tid());
+    reply->set_result(0);
+    reply->set_op_returns(returns);
+    reply->set_connection(cons[osd]);
+    objecter->ms_fast_dispatch2(reply);
+    poll();
+  }
+
+  /// The whole object, in offset order, as the sub-reads returned it.
+  std::string expected_read() const
+  {
+    std::string expected;
+    for (const auto& [offset, chunk] : read_chunks) {
+      expected += chunk;
+    }
+    return expected;
+  }
+};
+
+TEST_F(TestReplicaSplitReadWithCall, CallReplyComesFromThePrimary)
+{
+  bufferlist in, call_out, read_out;
+  int call_rval = -1;
+  ::ObjectOperation op;
+  op.call("cls_hello", "say_hello", in, &call_out, nullptr, &call_rval);
+  op.read(0, 4 * 4096, &read_out, nullptr, nullptr);
+
+  C_SaferCond onack;
+  objecter->read(object_t("obj"), object_locator_t(pool_id), op, CEPH_NOSNAP,
+                 nullptr, CEPH_OSD_FLAG_LOCALIZE_READS, &onack);
+  poll();
+
+  // The read is split between the two replicas in the client's zone, and the
+  // call goes to the primary on its own, outside that zone.
+  ASSERT_TRUE(only_sent_to(0));
+  ASSERT_TRUE(only_sent_to(1));
+  ASSERT_TRUE(only_sent_to(2));
+  EXPECT_TRUE(cons[3]->sent.empty()) << "osd.3 is in dc1";
+  EXPECT_EQ(CEPH_OSD_OP_CALL, only_sent_to(2)->ops.at(0).op.op)
+    << "osd.2 is the primary and should have been sent the call";
+
+  const std::string hello = "Hello, world!";
+  for (int osd : {0, 1, 2}) {
+    ASSERT_NO_FATAL_FAILURE(reply_to(osd, hello));
+  }
+
+  EXPECT_EQ(0, onack.wait_for(0));
+  EXPECT_EQ(hello, call_out.to_str());
+  EXPECT_EQ(0, call_rval);
+  EXPECT_EQ(expected_read(), read_out.to_str());
+}

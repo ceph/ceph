@@ -553,7 +553,7 @@ int SplitOp::assemble_rc() const {
       return sub_read.rc;
     }
 
-    // The non-reference indices only get reads, which only ever have zero RCs.
+    // Only the reference's rc is needed as errors are handled above
     if (index == reference_sub_read_key) {
       rc = sub_read.rc;
     }
@@ -811,6 +811,12 @@ void SplitOp::complete() {
           if (read_bl) {
             read_bl->append(out_osd_op.outdata);
           }
+          break;
+        }
+        case CEPH_OSD_OP_CALL: {
+          auto &d = sub_reads.at(primary_sub_read_key).details[ops_index];
+          out_osd_op.outdata = std::move(d.bl);
+          out_osd_op.rval = d.rval;
           break;
         }
         default: {
