@@ -4117,6 +4117,18 @@ int Directory::stat(const DoutPrefixProvider* dpp, bool force)
   return 0;
 }
 
+int Directory::stat_open(const DoutPrefixProvider* dpp)
+{
+  if (nsfs::statx(fd, "", AT_EMPTY_PATH, STATX_ALL, &stx) < 0) {
+    stat_done = false;
+    exist = false;
+    return -errno;
+  }
+  exist = stat_done = true;
+  /* MPDirectory also accounts for its parts in stat(). */
+  return stat(dpp);
+}
+
 int Directory::remove(const DoutPrefixProvider* dpp, optional_yield y, bool delete_children)
 {
   /* AT_FDCWD with no parent, as FSEnt::stat() has it:  a parentless
@@ -8922,7 +8934,14 @@ int NSFSBucket::resolve_profile(const DoutPrefixProvider* dpp)
     char cbuf[32];
     ssize_t clen = nsfs::fgetxattr(dir->get_fd(), nsfs::CONVERTING_XATTR,
 			       cbuf, sizeof(cbuf) - 1);
-    if (clen > 0) {
+    if (clen < 0 && errno != ENODATA) {
+      const int err = errno;
+      profile = nullptr;
+      ldpp_dout_fmt(dpp, 0, "ERROR: reading {} on bucket {}: {}",
+                    nsfs::CONVERTING_XATTR, get_name(), cpp_strerror(err));
+      return -err;
+    }
+    if (clen >= 0) {
       std::string from(cbuf, clen);
       if (from == nsfs::CONVERTING_FROM_NOOBAA) {
 	converting = true;
@@ -11164,7 +11183,30 @@ int NSFSBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     /* Skip dotfiles */
     return -ERR_INVALID_OBJECT_NAME;
   }
-  ret = dir->stat(dpp);
+  /* The profile and the attributes, as an earlier load read them while
+   * the directory is as that load found it.  Only for a handle that has
+   * resolved nothing yet:  a reload keeps the profile it has, and what
+   * it reads beside that is not what its markers would say.  Read as
+   * the gateway, as a bucket's directory always is here;  a bucket
+   * mid-conversion reads through a second format and is not kept. */
+  const bool keepable = !profile && !dir->get_identity().active();
+  const auto stat_time = nsfs::BucketDirCache::now();
+  if (keepable) {
+    ret = dir->open(dpp);
+    if (ret == -ENOTDIR) {
+      /* Preserve the path stat's error for a non-directory bucket. */
+      const int sret = dir->stat(dpp, /*force=*/true);
+      return sret < 0 ? sret : ret;
+    }
+    if (ret == 0) {
+      ret = dir->stat_open(dpp);
+    }
+  } else {
+    ret = dir->stat(dpp);
+    if (ret == 0) {
+      ret = dir->open(dpp);
+    }
+  }
   if (ret < 0) {
     return ret;
   }
@@ -11182,26 +11224,38 @@ int NSFSBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     (bstx.stx_mask & STATX_BTIME) ? bstx.stx_btime.tv_sec
 				  : bstx.stx_mtime.tv_sec);
 
-  ret = dir->open(dpp);
-  if (ret < 0) {
-    return ret;
-  }
   /* a write reaches a bucket only after it is loaded, so its filesystem
    * is in the relaxed policy's set before the write is */
   if (!is_internal()) {
     driver->note_bucket_filesystem(dpp, dir->get_stx(), dir->get_fd());
   }
 
-  /* before the attributes, because which names are nsfs's to read is
-   * decided by the profile */
-  ret = resolve_profile(dpp);
-  if (ret < 0) {
-    return ret;
-  }
+  const std::string cache_key = keepable
+    ? fmt::format("{}/{}/{}", get_tenant(), get_name(), ns.value_or(""))
+    : std::string{};
+  auto& dcache = driver->bucket_dir_cache;
+  const nsfs::BucketProfile* cached_profile = nullptr;
+  if (keepable &&
+      dcache.find(cache_key, dir->get_stx(), &cached_profile, &attrs)) {
+    profile = cached_profile;
+    converting = false;
+    apply_format();
+  } else {
+    /* before the attributes, because which names are nsfs's to read is
+     * decided by the profile */
+    ret = resolve_profile(dpp);
+    if (ret < 0) {
+      return ret;
+    }
 
-  ret = dir->read_attrs(dpp, y, attrs);
-  if (ret < 0) {
-    return ret;
+    ret = dir->read_attrs(dpp, y, attrs);
+    if (ret < 0) {
+      return ret;
+    }
+    if (keepable && !converting &&
+	dcache.settled(dir->get_stx(), stat_time)) {
+      dcache.put(cache_key, dir->get_stx(), profile, attrs);
+    }
   }
 
   /* Bucket state, from wherever this bucket's format keeps it.  The
@@ -21130,6 +21184,34 @@ int NSFSDriver::driver_hint(const DoutPrefixProvider* dpp,
       (*out)["attr_read"] =
 	std::to_string(hops[size_t(nsfs::HopKind::attr_read)]);
       (*out)["other"] = std::to_string(hops[size_t(nsfs::HopKind::other)]);
+    }
+    return 0;
+  }
+
+  if (hint == "bucket-dir-cache") {
+    /* BucketDirCache:  how many loads took a bucket directory's
+     * attributes from it, and how many it kept.  `settle_ms` sets how
+     * much older than its stat a directory's ctime must be to be kept,
+     * so a test need not wait out the default;  `clear=true` empties it. */
+    auto& c = bucket_dir_cache;
+    if (auto it = params.find("settle_ms"); it != params.end()) {
+      int64_t v = 0;
+      const auto [p, ec] = std::from_chars(
+	it->second.data(), it->second.data() + it->second.size(), v);
+      if ((ec != std::errc{}) || (p != it->second.data() + it->second.size()) ||
+	  (v < 0)) {
+	return -EINVAL;
+      }
+      c.settle_ms = v;
+    }
+    if (auto it = params.find("clear");
+	(it != params.end()) && (it->second == "true")) {
+      c.clear();
+    }
+    if (out) {
+      (*out)["hits"] = std::to_string(c.hits.load());
+      (*out)["stores"] = std::to_string(c.stores.load());
+      (*out)["settle_ms"] = std::to_string(c.settle_ms.load());
     }
     return 0;
   }
