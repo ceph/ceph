@@ -10,6 +10,11 @@ from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 from email.utils import formatdate
+import time
+from urllib.parse import urlencode
+from urllib.parse import urlsplit
+from botocore.auth import HmacV1Auth
+from botocore.auth import HmacV1QueryAuth
 
 from .utils import assert_raises
 from .utils import _get_status_and_error_code
@@ -796,3 +801,119 @@ def test_sigv4_presigned_good():
     signer.add_auth(req)
     resp = requests.get(req.url)
     assert(resp.status_code == 200)
+
+
+@pytest.mark.auth_aws2
+def test_sigv2_presigned_meta_lines_packed_into_one_query_value():
+    # The SigV2 string to sign writes each query x-amz-meta-* line as
+    # name:value and a newline, unescaped, after url-decoding it, so one
+    # parameter whose value holds %0A signs as the several lines it spells:
+    # x-amz-meta-a=1%0Ax-amz-meta-b:2 signs as the two lines a presigned PUT
+    # with both names signs, yet stores one attr. It has to be refused.
+    bucket = get_new_bucket()
+    client = get_client()
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+    req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/key',
+                     headers={'X-Amz-Meta-A': '1', 'X-Amz-Meta-B': '2'})
+    HmacV1QueryAuth(credentials=creds, expires=3600).add_auth(req)
+    parts = urlsplit(req.url)
+    params = parts.query.split('&')
+    assert('x-amz-meta-a=1' in params and 'x-amz-meta-b=2' in params)
+    packed = ['x-amz-meta-a=1%0Ax-amz-meta-b%3A2' if p == 'x-amz-meta-a=1' else p
+              for p in params if p != 'x-amz-meta-b=2']
+    resp = requests.put(parts._replace(query='&'.join(packed)).geturl(), data=b'packed',
+                        verify=get_config_ssl_verify())
+    assert(resp.status_code == 403)
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='key')
+    assert(_get_status(e.response) == 404)
+
+    # the URL as signed stores both attrs
+    resp = requests.put(req.url, data=b'signed', verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(client.head_object(Bucket=bucket, Key='key')['Metadata'] == {'a': '1', 'b': '2'})
+
+
+@pytest.mark.auth_aws2
+def test_sigv2_presigned_meta_name_with_colon():
+    # A query x-amz-meta-* line is name:value, so a colon in the name moves
+    # the boundary: the name x-amz-meta-a:x with the value y signs as
+    # x-amz-meta-a with the value x:y, yet names another attr. No header name
+    # holds a colon. It has to be refused.
+    bucket = get_new_bucket()
+    client = get_client()
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+    req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/key',
+                     headers={'X-Amz-Meta-A': 'x:y'})
+    HmacV1QueryAuth(credentials=creds, expires=3600).add_auth(req)
+    parts = urlsplit(req.url)
+    params = parts.query.split('&')
+    assert('x-amz-meta-a=x%3Ay' in params)
+    moved = ['x-amz-meta-a%3Ax=y' if p == 'x-amz-meta-a=x%3Ay' else p for p in params]
+    resp = requests.put(parts._replace(query='&'.join(moved)).geturl(), data=b'moved',
+                        verify=get_config_ssl_verify())
+    assert(resp.status_code == 403)
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='key')
+    assert(_get_status(e.response) == 404)
+
+    # the URL as signed stores the value with its colon
+    resp = requests.put(req.url, data=b'signed', verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(client.head_object(Bucket=bucket, Key='key')['Metadata'] == {'a': 'x:y'})
+
+
+@pytest.mark.auth_aws2
+def test_sigv2_presigned_copy_source_moved_to_expires():
+    # A presigned URL's Expires is the SigV2 date line, written as sent, and
+    # its expiry is read with atoll, which stops at the first non-digit. So a
+    # signed X-Amz-Copy-Source line resent inside Expires, after %0A, keeps
+    # the signature and drops the copy, turning the CopyObject into a
+    # PutObject of the request's body. It has to be refused.
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket, Key='src', Body=b'source')
+    signer = HmacV1Auth(credentials=Credentials(access_key=get_main_aws_access_key(),
+                                                secret_key=get_main_aws_secret_key()))
+    expires = str(int(time.time()) + 3600)
+    signature = signer.sign_string('PUT\n\n\n' + expires + '\nx-amz-copy-source:' + bucket + '/src\n/' + bucket + '/dst')
+    url = get_config_endpoint() + '/' + bucket + '/dst?AWSAccessKeyId=' + get_main_aws_access_key()
+    sig = '&' + urlencode({'Signature': signature})
+    resp = requests.put(url + '&Expires=' + expires + '%0Ax-amz-copy-source%3A' + bucket + '%2Fsrc' + sig,
+                        verify=get_config_ssl_verify())
+    assert(resp.status_code == 403)
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='dst')
+    assert(_get_status(e.response) == 404)
+
+    # the same signature with the header as signed copies the source
+    resp = requests.put(url + '&Expires=' + expires + sig, headers={'X-Amz-Copy-Source': bucket + '/src'},
+                        verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(client.get_object(Bucket=bucket, Key='dst')['Body'].read() == b'source')
+
+
+@pytest.mark.auth_aws2
+def test_sigv2_presigned_get_with_version_id_packed_into_content_disposition():
+    # The SigV2 canonical resource joins the signed sub-resources with '&'
+    # and writes each url-decoded value unescaped, so the one parameter
+    # response-content-disposition=attachment%26versionId%3DV signs as
+    # response-content-disposition=attachment&versionId=V, yet names no
+    # version, and the GET would serve the current one. It has to be refused.
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+    version_id = client.put_object(Bucket=bucket, Key='key', Body=b'version 1')['VersionId']
+    client.put_object(Bucket=bucket, Key='key', Body=b'version 2')
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+    pair = urlencode({'response-content-disposition': 'attachment', 'versionId': version_id})
+    req = AWSRequest(method='GET', url=get_config_endpoint() + '/' + bucket + '/key?' + pair)
+    HmacV1QueryAuth(credentials=creds, expires=3600).add_auth(req)
+    parts = urlsplit(req.url)
+    assert(parts.query.startswith(pair + '&'))
+    packed = (urlencode({'response-content-disposition': 'attachment&versionId=' + version_id}) +
+              parts.query[len(pair):])
+    resp = requests.get(parts._replace(query=packed).geturl(), verify=get_config_ssl_verify())
+    assert(resp.status_code == 403)
+
+    # the URL as signed serves the signed version
+    resp = requests.get(req.url, verify=get_config_ssl_verify())
+    assert(resp.status_code == 200)
+    assert(resp.content == b'version 1')
