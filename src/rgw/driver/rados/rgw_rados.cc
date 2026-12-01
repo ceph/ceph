@@ -10927,15 +10927,41 @@ int RGWRados::try_refresh_bucket_info(RGWBucketInfo& info,
                                       RGWBucketCtl* bucket_ctl)
 {
   rgw_bucket bucket = info.bucket;
+  const std::string bucket_id = bucket.bucket_id;
   bucket.bucket_id.clear();
 
   auto rv = info.objv_tracker.read_version;
 
-  return bucket_ctl->read_bucket_info(bucket, &info, y, dpp,
-				      RGWBucketCtl::BucketInstance::GetParams()
-				      .set_mtime(pmtime)
-				      .set_attrs(pattrs)
-				      .set_refresh_version(rv));
+  RGWBucketInfo new_info;
+  ceph::real_time mtime;
+  map<string, bufferlist> attrs;
+  int r = bucket_ctl->read_bucket_info(bucket, &new_info, y, dpp,
+				       RGWBucketCtl::BucketInstance::GetParams()
+				       .set_mtime(&mtime)
+				       .set_attrs(&attrs)
+				       .set_refresh_version(rv));
+  if (r == -ENOENT) {
+    return -ERR_NO_SUCH_BUCKET; // deleted meanwhile
+  }
+  if (r < 0) {
+    return r;
+  }
+  // the bucket is re-read by name, and the name may now belong to a bucket
+  // created after this one was deleted: the caller's request was checked
+  // against this instance, so don't hand it another one
+  if (new_info.bucket.bucket_id != bucket_id) {
+    ldpp_dout(dpp, 5) << "bucket " << bucket << " was replaced by instance "
+        << new_info.bucket.bucket_id << " (was " << bucket_id << ")" << dendl;
+    return -ERR_NO_SUCH_BUCKET;
+  }
+  info = std::move(new_info);
+  if (pmtime) {
+    *pmtime = mtime;
+  }
+  if (pattrs) {
+    *pattrs = std::move(attrs);
+  }
+  return 0;
 }
 
 int RGWRados::put_bucket_instance_info(RGWBucketInfo& info, bool exclusive,
