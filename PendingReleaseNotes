@@ -137,6 +137,14 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* Dashboard: The URL of each Ceph Object Gateway that the dashboard connects to
+  can now be set explicitly, with
+  ``ceph dashboard set-rgw-endpoint <gateway_id> <url>`` (setting
+  ``RGW_API_ENDPOINTS``). While any URL is set, the dashboard connects only to
+  the gateways it names, at those URLs. Otherwise it uses the address, port
+  and scheme that each gateway registers in the manager's service map, as
+  before.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,

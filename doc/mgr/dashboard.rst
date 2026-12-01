@@ -445,6 +445,27 @@ The setting can be unset using:
 
    ceph dashboard unset-rgw-hostname <gateway_name>
 
+By default the dashboard takes the address, port and scheme of each gateway
+from what that gateway registers in the manager's service map. To set them
+explicitly instead, configure a URL for each gateway the dashboard is to use,
+under the gateway ID that the dashboard lists:
+
+.. prompt:: bash #
+
+   ceph dashboard set-rgw-endpoint <gateway_id> <url>
+
+The URL has the form ``http://<host>[:<port>]`` or ``https://<host>[:<port>]``.
+The URLs are kept in the ``RGW_API_ENDPOINTS`` setting. While it holds at
+least one URL, the dashboard connects only to the gateways it names, at those
+URLs, and takes only their realm, zonegroup and zone from the service map;
+``RGW_HOSTNAME_PER_DAEMON`` is not used. Gateways that share one ID, such as
+the instances of one Rook object store, are reached through one URL, for
+example that of a load balancer in front of them. A URL can be removed with:
+
+.. prompt:: bash #
+
+   ceph dashboard unset-rgw-endpoint <gateway_id>
+
 The dashboard only talks to gateways whose frontend accepts a connection from
 the active manager. When no gateway is selected it prefers the default
 zonegroup and keeps its pick until it stops responding or a setting changes.
