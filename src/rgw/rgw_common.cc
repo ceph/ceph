@@ -5,6 +5,7 @@
 #include <vector>
 #include <algorithm>
 #include <iomanip>  // for std::setprecision, std::fixed
+#include <iterator>
 #include <string>
 #include <boost/tokenizer.hpp>
 
@@ -41,6 +42,7 @@ using rgw::ARN;
 using rgw::IAM::Effect;
 using rgw::IAM::op_to_perm;
 using rgw::IAM::Policy;
+using rgw::IAM::Statement;
 
 const uint32_t RGWBucketInfo::NUM_SHARDS_BLIND_BUCKET(UINT32_MAX);
 
@@ -1123,7 +1125,11 @@ struct perm_state_from_req_state : public perm_state_base {
 		      _s->perm_mask,
 		      _s->defer_to_bucket_acls,
 		      _s->public_access_block),
-      s(_s) {}
+      s(_s) {
+    platform_policy = _s->platform_policy;
+    platform_policy_exempt =
+      _s->system_request || _s->auth.identity->is_admin();
+  }
 
   std::optional<bool> get_request_payer() const override {
     const char *request_payer = s->info.env->get("HTTP_X_AMZ_REQUEST_PAYER");
@@ -1184,6 +1190,21 @@ Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
 }
 
 } // anonymous namespace
+
+bool platform_policy_denies(const DoutPrefixProvider* dpp,
+                            const perm_state_base* ps,
+                            uint64_t op,
+                            const rgw::ARN& arn)
+{
+  if (ps->platform_policy_exempt || !ps->platform_policy) {
+    return false;
+  }
+  boost::optional<rgw::auth::Principal> principal;
+  return ps->platform_policy->eval(
+      dpp, ps->env,
+      boost::optional<const rgw::auth::Identity&>(*ps->identity),
+      op, boost::optional<const ARN&>(arn), principal) == Effect::Deny;
+}
 
 // determine whether a request is allowed or denied within an account
 // identity_arn is used to match Resource/NotResource arns for identity policy,
@@ -1490,6 +1511,11 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
   if (!verify_requester_payer_permission(s))
     return false;
 
+  if (platform_policy_denies(dpp, s, op, arn)) {
+    ldpp_dout(dpp, 10) << __func__ << ": denied by platform bucket policy" << dendl;
+    return false;
+  }
+
   if (bucket_policy) {
     ldpp_dout(dpp, 16) << __func__ << ": policy: " << bucket_policy.get()
 		       << " resource: " << arn << dendl;
@@ -1526,9 +1552,13 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
 			      const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& user_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op)
+                              const uint64_t op,
+                              const boost::optional<Policy>& resource_platform_policy)
 {
   perm_state_from_req_state ps(s);
+  if (resource_platform_policy) {
+    ps.platform_policy = resource_platform_policy;
+  }
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
   if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
@@ -1669,6 +1699,12 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
   if (!verify_requester_payer_permission(ps))
     return false;
 
+  const auto arn = rgw::ARN(obj);
+  if (platform_policy_denies(dpp, ps, op, arn)) {
+    ldpp_dout(dpp, 10) << __func__ << ": denied by platform bucket policy" << dendl;
+    return false;
+  }
+
   // If RestrictPublicBuckets is enabled and the bucket policy allows public access,
   // deny the request if the requester is not in the bucket owner account
   if (ps->public_access_block.RestrictPublicBuckets &&
@@ -1677,8 +1713,6 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
     ldpp_dout(dpp, 10) << __func__ << ": public policies are blocked by the RestrictPublicBuckets block public access setting" << dendl;
     return false;
   }
-
-  const auto arn = rgw::ARN(obj);
   const auto effect = evaluate_iam_policies(
       dpp, ps->env, *ps->identity, account_root, op, arn, arn,
       bucket_policy, identity_policies, session_policies, cross_account);
@@ -1702,9 +1736,13 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state * const s
                               const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& identity_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op)
+                              const uint64_t op,
+                              const boost::optional<Policy>& resource_platform_policy)
 {
   perm_state_from_req_state ps(s);
+  if (resource_platform_policy) {
+    ps.platform_policy = resource_platform_policy;
+  }
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
   if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
@@ -3389,9 +3427,43 @@ get_iam_policy_from_attr(CephContext* cct,
                          const std::map<std::string, bufferlist>& attrs,
                          const std::string& tenant)
 {
+  boost::optional<Policy> policy;
   if (auto i = attrs.find(RGW_ATTR_IAM_POLICY); i != attrs.end()) {
-    return Policy(cct, &tenant, i->second.to_str(), false);
-  } else {
+    policy.emplace(cct, &tenant, i->second.to_str(), false);
+  }
+  return policy;
+}
+
+boost::optional<rgw::IAM::Policy>
+get_platform_iam_policy_from_attr(CephContext* cct,
+                                  const std::map<std::string, bufferlist>& attrs,
+                                  const std::string& tenant)
+{
+  const auto iter = attrs.find(RGW_ATTR_PLATFORM_IAM_POLICY);
+  if (iter == attrs.end()) {
     return boost::none;
   }
+  Policy platform(cct, &tenant, iter->second.to_str(), false);
+  std::erase_if(platform.statements, [] (const Statement& s) {
+    return s.effect != Effect::Deny;
+  });
+  if (platform.statements.empty()) {
+    return boost::none;
+  }
+  return platform;
+}
+
+int rgw_validate_platform_policy(const Policy& policy, std::string* err)
+{
+  if (policy.statements.empty()) {
+    *err = "platform policy must contain at least one statement";
+    return -EINVAL;
+  }
+  for (const auto& s : policy.statements) {
+    if (s.effect != Effect::Deny) {
+      *err = "platform policy supports only Deny statements";
+      return -EINVAL;
+    }
+  }
+  return 0;
 }

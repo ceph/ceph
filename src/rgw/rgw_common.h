@@ -180,6 +180,8 @@ using ceph::crypto::MD5;
 #define RGW_ATTR_MANAGED_POLICY                RGW_ATTR_PREFIX "managed-policy"
 #define RGW_ATTR_PUBLIC_ACCESS                 RGW_ATTR_PREFIX "public-access"
 #define RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS RGW_ATTR_PREFIX "iam-policy-remove-self-access"
+/* Operator-managed bucket policy; not exposed through the S3 policy APIs */
+#define RGW_ATTR_PLATFORM_IAM_POLICY           RGW_ATTR_PREFIX "platform-iam-policy"
 
 /* RGW File Attributes */
 #define RGW_ATTR_UNIX_KEY1      RGW_ATTR_PREFIX "unix-key1"
@@ -1419,6 +1421,7 @@ struct req_state : DoutPrefixProvider {
 
   rgw::IAM::Environment env;
   boost::optional<rgw::IAM::Policy> iam_policy;
+  boost::optional<rgw::IAM::Policy> platform_policy;
   // PublicAccessBlock configuration that applies to this request
   PublicAccessBlockConfiguration public_access_block;
   rgw::s3::ObjectOwnership bucket_object_ownership = rgw::s3::ObjectOwnership::ObjectWriter;
@@ -1741,6 +1744,8 @@ struct perm_state_base {
   int perm_mask;
   bool defer_to_bucket_acls;
   PublicAccessBlockConfiguration public_access_block;
+  boost::optional<rgw::IAM::Policy> platform_policy;
+  bool platform_policy_exempt{false};
 
   perm_state_base(CephContext *_cct,
                   const rgw::IAM::Environment& _env,
@@ -1912,7 +1917,8 @@ bool verify_bucket_permission(
   const boost::optional<rgw::IAM::Policy>& bucket_policy,
   const std::vector<rgw::IAM::Policy>& identity_policies,
   const std::vector<rgw::IAM::Policy>& session_policies,
-  const uint64_t op);
+  const uint64_t op,
+  const boost::optional<rgw::IAM::Policy>& resource_platform_policy = boost::none);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
                               const rgw::ARN& arn, uint64_t op);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp,
@@ -1936,7 +1942,8 @@ extern bool verify_object_permission(
   const boost::optional<rgw::IAM::Policy>& bucket_policy,
   const std::vector<rgw::IAM::Policy>& identity_policies,
   const std::vector<rgw::IAM::Policy>& session_policies,
-  const uint64_t op);
+  const uint64_t op,
+  const boost::optional<rgw::IAM::Policy>& resource_platform_policy = boost::none);
 extern bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint64_t op);
 extern bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp, req_state *s,
 					       int perm);
@@ -2336,6 +2343,21 @@ extern boost::optional<rgw::IAM::Policy>
 get_iam_policy_from_attr(CephContext* cct,
                          const std::map<std::string, bufferlist>& attrs,
                          const std::string& tenant);
+
+extern boost::optional<rgw::IAM::Policy>
+get_platform_iam_policy_from_attr(CephContext* cct,
+                                  const std::map<std::string, bufferlist>& attrs,
+                                  const std::string& tenant);
+
+/* A platform policy must contain at least one statement, and every
+ * statement must have Effect Deny. Returns -EINVAL and sets @err otherwise. */
+extern int rgw_validate_platform_policy(const rgw::IAM::Policy& policy,
+                                        std::string* err);
+
+bool platform_policy_denies(const DoutPrefixProvider* dpp,
+                            const perm_state_base* ps,
+                            uint64_t op,
+                            const rgw::ARN& arn);
 
 static inline void prepend_bucket_marker(const rgw_bucket& bucket, const std::string& orig_oid, std::string& oid)
 {

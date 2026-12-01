@@ -1098,35 +1098,12 @@ int verify_target_bucket_policy(const DoutPrefixProvider* dpp,
   // https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-server-access-logging.html#grant-log-delivery-permissions-general
   const auto& target_bucket_id = target_bucket->get_key();
   const auto& target_attrs = target_bucket->get_attrs();
-  const auto policy_it = target_attrs.find(RGW_ATTR_IAM_POLICY);
-  if (policy_it == target_attrs.end()) {
-    ldpp_dout(dpp, 1) << "ERROR: logging bucket '" << target_bucket_id << "' must have bucket policy to allow logging" << dendl;
-    if (err_message) {
-      *err_message = fmt::format("Logging bucket '{}' must have policy to allow logging", target_bucket->get_name());
-    }
-    return -EACCES;
-  }
+  boost::optional<rgw::IAM::Policy> policy_opt;
+  boost::optional<rgw::IAM::Policy> platform_policy_opt;
   try {
-    const rgw::IAM::Policy policy{cct, &target_bucket_id.tenant, policy_it->second.to_str(), false};
-    ldpp_dout(dpp, 20) << "INFO: logging bucket '" << target_bucket_id <<
-      "' policy: " << policy << dendl;
-    rgw::auth::ServiceIdentity ident(rgw::bucketlogging::service_principal);
-    // The AWS-spec policy for the logging service principal references only
-    // aws:SourceArn and aws:SourceAccount. Build a minimal env to match.
-    rgw::IAM::Environment env;
-    const auto arn_it = env.emplace("aws:SourceArn", std::move(source_bucket_arn));
-    const auto acct_it = env.emplace("aws:SourceAccount", std::move(source_account));
-    boost::optional<rgw::auth::Principal> principal; // ignored
-    if (policy.eval(dpp, env, ident, rgw::IAM::s3PutObject, target_resource_arn, principal) != rgw::IAM::Effect::Allow) {
-      ldpp_dout(dpp, 1) << "ERROR: logging bucket: '" << target_bucket_id <<
-        "' must have a bucket policy that allows logging service principal to put objects in the following resource ARN: '" <<
-        target_resource_arn.to_string() << "' from source bucket ARN: '" << arn_it->second <<
-        "' and source account: '" << acct_it->second << "'" <<  dendl;
-      if (err_message) {
-        *err_message = fmt::format("Logging bucket '{}' policy does not allow logging", target_bucket->get_name());
-      }
-      return -EACCES;
-    }
+    policy_opt = get_iam_policy_from_attr(cct, target_attrs, target_bucket_id.tenant);
+    platform_policy_opt = get_platform_iam_policy_from_attr(
+      cct, target_attrs, target_bucket_id.tenant);
   } catch (const rgw::IAM::PolicyParseException& err) {
     ldpp_dout(dpp, 1) << "ERROR: failed to parse logging bucket '" << target_bucket_id <<
       "' policy. error: " << err.what() << dendl;
@@ -1134,6 +1111,45 @@ int verify_target_bucket_policy(const DoutPrefixProvider* dpp,
       *err_message = fmt::format("Logging bucket '{}' has invalid policy", target_bucket->get_name());
     }
     return -EACCES;
+  }
+  if (!policy_opt) {
+    ldpp_dout(dpp, 1) << "ERROR: logging bucket '" << target_bucket_id << "' must have bucket policy to allow logging" << dendl;
+    if (err_message) {
+      *err_message = fmt::format("Logging bucket '{}' must have policy to allow logging", target_bucket->get_name());
+    }
+    return -EACCES;
+  }
+  const auto& policy = *policy_opt;
+  ldpp_dout(dpp, 20) << "INFO: logging bucket '" << target_bucket_id <<
+    "' policy: " << policy << dendl;
+  rgw::auth::ServiceIdentity ident(rgw::bucketlogging::service_principal);
+  // The AWS-spec policy for the logging service principal references only
+  // aws:SourceArn and aws:SourceAccount. Build a minimal env to match.
+  rgw::IAM::Environment env;
+  const auto arn_it = env.emplace("aws:SourceArn", std::move(source_bucket_arn));
+  const auto acct_it = env.emplace("aws:SourceAccount", std::move(source_account));
+  boost::optional<rgw::auth::Principal> principal; // ignored
+  if (policy.eval(dpp, env, ident, rgw::IAM::s3PutObject, target_resource_arn, principal) != rgw::IAM::Effect::Allow) {
+    ldpp_dout(dpp, 1) << "ERROR: logging bucket: '" << target_bucket_id <<
+      "' must have a bucket policy that allows logging service principal to put objects in the following resource ARN: '" <<
+      target_resource_arn.to_string() << "' from source bucket ARN: '" << arn_it->second <<
+      "' and source account: '" << acct_it->second << "'" <<  dendl;
+    if (err_message) {
+      *err_message = fmt::format("Logging bucket '{}' policy does not allow logging", target_bucket->get_name());
+    }
+    return -EACCES;
+  }
+  if (platform_policy_opt) {
+    if (platform_policy_opt->eval(dpp, env, ident, rgw::IAM::s3PutObject,
+                                  target_resource_arn, principal) == rgw::IAM::Effect::Deny) {
+      ldpp_dout(dpp, 1) << "ERROR: logging bucket: '" << target_bucket_id <<
+        "' platform policy denies logging service PutObject on '" <<
+        target_resource_arn.to_string() << "'" << dendl;
+      if (err_message) {
+        *err_message = fmt::format("Logging bucket '{}' platform policy denies logging", target_bucket->get_name());
+      }
+      return -EACCES;
+    }
   }
   return 0;
 }

@@ -546,9 +546,12 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
 
     s->env.emplace("s3:prefix", object->get_name());
 
+    const auto platform_policy = get_platform_iam_policy_from_attr(
+      s->cct, bucket_attrs, bucket_info.bucket.tenant);
     if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
                                  bucket_policy, policy, s->iam_identity_policies,
-                                 s->session_policies, rgw::IAM::s3ListBucket)) {
+                                 s->session_policies, rgw::IAM::s3ListBucket,
+                                 platform_policy)) {
       return -ENOENT;
     } else {
       return -EACCES;
@@ -736,6 +739,8 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 
   try {
     s->iam_policy = get_iam_policy_from_attr(s->cct, s->bucket_attrs, s->bucket_tenant);
+    s->platform_policy =
+      get_platform_iam_policy_from_attr(s->cct, s->bucket_attrs, s->bucket_tenant);
   } catch (const std::exception& e) {
     ldpp_dout(dpp, 0) << "Error reading IAM Policy: " << e.what() << dendl;
 
@@ -4669,10 +4674,13 @@ int RGWPutObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
+    const auto cs_platform_policy = get_platform_iam_policy_from_attr(
+      s->cct, copy_source_bucket_attrs, copy_source_bucket_info.bucket.tenant);
     if (!verify_object_permission(this, s, cs_object->get_obj(),
                                   s->user_acl, cs_bucket_acl, cs_acl,
                                   policy, s->iam_identity_policies,
-                                  s->session_policies, action)) {
+                                  s->session_policies, action,
+                                  cs_platform_policy)) {
       return -EACCES;
     }
 
@@ -6572,10 +6580,13 @@ int RGWCopyObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
+    const auto src_platform_policy = get_platform_iam_policy_from_attr(
+      s->cct, src_bucket->get_attrs(), src_bucket->get_key().tenant);
     if (!verify_bucket_permission(this, s, ARN(s->src_object->get_obj()),
                                   s->user_acl, src_bucket_acl,
                                   src_policy, s->iam_identity_policies,
-                                  s->session_policies, action)) {
+                                  s->session_policies, action,
+                                  src_platform_policy)) {
       return -EACCES;
     }
 
@@ -8737,13 +8748,16 @@ bool RGWBulkDelete::Deleter::verify_permission(RGWBucketInfo& binfo,
   }
 
   auto policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  const auto platform_policy =
+    get_platform_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
 
   bucket_owner = bacl.get_owner();
 
   /* We can use global user_acl because each BulkDelete request is allowed
    * to work on entities from a single account only. */
   return verify_bucket_permission(dpp, s, binfo.bucket, s->user_acl,
-				  bacl, policy, s->iam_identity_policies, s->session_policies, rgw::IAM::s3DeleteBucket);
+				  bacl, policy, s->iam_identity_policies, s->session_policies, rgw::IAM::s3DeleteBucket,
+				  platform_policy);
 }
 
 bool RGWBulkDelete::Deleter::delete_single(const acct_path_t& path, optional_yield y)
@@ -9080,10 +9094,12 @@ bool RGWBulkUploadOp::handle_file_verify_permission(RGWBucketInfo& binfo,
   }
 
   auto policy = get_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
+  const auto platform_policy =
+    get_platform_iam_policy_from_attr(s->cct, battrs, binfo.bucket.tenant);
 
   return verify_bucket_permission(this, s, ARN(obj), s->user_acl, bacl, policy,
                                   s->iam_identity_policies, s->session_policies,
-                                  rgw::IAM::s3PutObject);
+                                  rgw::IAM::s3PutObject, platform_policy);
 }
 
 int RGWBulkUploadOp::handle_file(const std::string_view path,

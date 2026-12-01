@@ -55,6 +55,7 @@ extern "C" {
 #include "radosgw-admin/orphan.h"
 #include "radosgw-admin/sync_checkpoint.h"
 #endif
+#include "radosgw-admin/bucket_platform_policy.h"
 #include "radosgw-admin/radosgw-admin.h"
 
 #include "rgw/async_utils.h"
@@ -202,6 +203,9 @@ void usage()
   cout << "  bucket logging flush             flush pending log records object of source bucket to the log bucket\n";
   cout << "  bucket logging info              get info on bucket logging configuration on source bucket or list of sources in log bucket\n";
   cout << "  bucket logging list              list the log objects pending commit for the source bucket\n";
+  cout << "  bucket platform-policy get       get the operator-managed Deny policy of a bucket\n";
+  cout << "  bucket platform-policy set       set the operator-managed Deny policy of a bucket\n";
+  cout << "  bucket platform-policy rm        remove the operator-managed Deny policy of a bucket\n";
   cout << "  bi get                           retrieve bucket index object entries\n";
   cout << "  bi put                           store bucket index object entries\n";
   cout << "  bi list                          list raw bucket index entries\n";
@@ -656,6 +660,9 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket logging flush", OPT::BUCKET_LOGGING_FLUSH },
   { "bucket logging info", OPT::BUCKET_LOGGING_INFO },
   { "bucket logging list", OPT::BUCKET_LOGGING_LIST },
+  { "bucket platform-policy get", OPT::BUCKET_PLATFORM_POLICY_GET },
+  { "bucket platform-policy set", OPT::BUCKET_PLATFORM_POLICY_SET },
+  { "bucket platform-policy rm", OPT::BUCKET_PLATFORM_POLICY_RM },
   { "policy", OPT::POLICY },
 #ifdef WITH_RADOSGW_RADOS
   { "log list", OPT::LOG_LIST },
@@ -6726,6 +6733,8 @@ int main(int argc, const char **argv)
                                         OPT::BUCKET_CHOWN,
                                         OPT::BUCKET_SUSPEND,
                                         OPT::BUCKET_UNSUSPEND,
+                                        OPT::BUCKET_PLATFORM_POLICY_SET,
+                                        OPT::BUCKET_PLATFORM_POLICY_RM,
 #ifdef WITH_RADOSGW_RADOS
                                         OPT::METADATA_PUT,
                                         OPT::METADATA_RM,
@@ -8120,6 +8129,19 @@ int main(int argc, const char **argv)
     }
 
     return 0;
+  }
+
+  if (opt_cmd == OPT::BUCKET_PLATFORM_POLICY_GET ||
+      opt_cmd == OPT::BUCKET_PLATFORM_POLICY_SET ||
+      opt_cmd == OPT::BUCKET_PLATFORM_POLICY_RM) {
+    rgw_admin_bucket_platform_policy_options ppopts;
+    ppopts.command = opt_cmd;
+    ppopts.tenant = tenant;
+    ppopts.bucket_name = bucket_name;
+    ppopts.bucket_id = bucket_id;
+    ppopts.policy_doc = perm_policy_doc;
+    ppopts.infile = infile;
+    return rgw_admin_bucket_platform_policy(dpp(), driver, ppopts);
   }
 
 #ifdef WITH_RADOSGW_RADOS

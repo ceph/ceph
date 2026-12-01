@@ -47,6 +47,71 @@ account must be allowed both by the requester's identity policies and by the
 bucket policy or ACLs. See :ref:`radosgw-account-principals`.
 
 
+.. _radosgw-platform-bucket-policy:
+
+Platform Bucket Policy
+======================
+
+A storage operator can attach a second policy document to a bucket, the
+*platform policy*. It works as a guardrail that the bucket owner cannot see
+or change:
+
+- It is managed only with ``radosgw-admin``. The S3 ``GetBucketPolicy``,
+  ``PutBucketPolicy`` and ``DeleteBucketPolicy`` operations read and write
+  only the user's bucket policy and never return or remove the platform
+  policy.
+- It may contain only ``Deny`` statements. ``radosgw-admin`` rejects a
+  document that has an ``Allow`` statement or no statements.
+- The gateway evaluates the platform policy **before** the user's bucket
+  policy, identity policies, session policies and (when needed) ACLs. A
+  matching platform ``Deny`` refuses the request even when a later policy
+  layer would allow it. The platform policy never grants access.
+
+For example, to stop the users of a bucket from changing who pays for
+requests, and from deleting objects::
+
+  $ cat > platform.json
+  {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutBucketRequestPayment",
+      "Resource": "arn:aws:s3:::happybucket"
+    }, {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::happybucket/*"
+    }]
+  }
+
+  $ radosgw-admin bucket platform-policy set --bucket=happybucket --infile=platform.json
+  $ radosgw-admin bucket platform-policy get --bucket=happybucket
+  $ radosgw-admin bucket platform-policy rm --bucket=happybucket
+
+The policy document may also be passed inline with ``--policy-doc``. Use
+``--tenant`` for a bucket that belongs to a tenant.
+
+Notes:
+
+- Requests from users with the ``admin`` flag and internal multisite/system
+  requests skip the platform policy check so operators can repair buckets and
+  metadata sync can proceed.
+- The platform policy is stored with the bucket instance metadata
+  (attribute ``user.rgw.platform-iam-policy``). In a multisite
+  configuration, set it on the metadata master zone so that it replicates
+  to the other zones.
+- Lua scripts that read ``Request.Policy`` see only the user's bucket policy,
+  not the platform policy.
+- Server access logging grants access from the user bucket policy, then
+  applies the platform policy. A platform ``Deny`` on ``s3:PutObject`` can
+  block the logging service from writing log objects even when the user
+  policy allows it.
+- Operations that rely on ACL checks without calling the IAM policy
+  evaluation path are not restricted by the platform policy.
+
+
 Limitations
 ===========
 
