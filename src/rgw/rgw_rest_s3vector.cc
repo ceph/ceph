@@ -282,6 +282,13 @@ protected:
     set_req_state_err(s, op_ret);
     dump_errno(s);
 
+    const auto body = validation_error_body();
+    end_header(s, this, "application/json", body.size(), false, true);
+    dump_body(s, body);
+  }
+
+  // the body of the reply to a request that has validation errors
+  std::string validation_error_body() const {
     JSONFormatter f;
     f.open_object_section("");
     ::encode_json("code", std::string("ValidationException"), &f);
@@ -297,9 +304,7 @@ protected:
     f.close_section(); // root
     std::stringstream ss;
     f.flush(ss);
-    const auto body = ss.str();
-    end_header(s, this, "application/json", body.size(), false, true);
-    dump_body(s, body);
+    return ss.str();
   }
 };
 
@@ -720,14 +725,30 @@ private:
       ldpp_dout(this, 1) << "ERROR: JSON s3vector payload missing" << dendl;
       return -EINVAL;
     }
+    // an invalid vector fails the request here, with a validation error.
+    // see error_handler() for the reply
     if (const int ret = rgw::s3vector::parse_put_vectors(this,
-          std::string_view(in_data.c_str(), in_data.length()), rest_config); ret < 0) {
+          std::string_view(in_data.c_str(), in_data.length()), rest_config, validation_errors); ret < 0) {
       return ret;
     }
     // the vectors were converted, the payload is not needed anymore
     in_data.clear();
 
     return init_backend(backend_config, rest_config.index_arn, rest_config.vector_bucket_name, y);
+  }
+
+  // called when the request fails before it is executed. when the payload has an invalid
+  // vector, the reply holds the validation error. the parsing of the payload stops at the
+  // invalid vector, possibly before the names of the vector bucket and index were read.
+  // so, this reply is sent before the permissions of the request are verified
+  int error_handler(int err_no, std::string* error_content, optional_yield y) override {
+    err_no = RGWS3VectorBase::error_handler(err_no, error_content, y);
+    if (err_no < 0 && !validation_errors.empty()) {
+      s->err.http_ret = 400;
+      s->err.err_code = "ValidationException";
+      *error_content = validation_error_body();
+    }
+    return err_no;
   }
 
   void execute(optional_yield y) override {

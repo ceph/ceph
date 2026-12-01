@@ -301,8 +301,7 @@ inline constexpr size_t max_metadata_keys = 50;
 // - the values of all the vectors are held in one flat array, that is turned
 //   into a list of vectors (without copying) once the dimension is known
 // - the filterable metadata columns are extracted from the metadata array
-// an invalid vector stops the conversion: the vectors that follow it are not
-// added to the arrays, and the errors are reported when the request is executed
+// the vectors that follow a vector of a different dimension are not added to the arrays
 struct put_vectors_data_t {
   std::shared_ptr<arrow::Array> keys;     // strings
   std::shared_ptr<arrow::Array> values;   // floats, "dimension" values per vector
@@ -315,7 +314,6 @@ struct put_vectors_data_t {
   size_t dimension = 0;
   // the index and dimension of the first vector that does not match
   std::optional<std::pair<size_t, size_t>> dimension_mismatch;
-  std::vector<validation_error_t> errors;
 };
 
 /*
@@ -341,8 +339,11 @@ struct put_vectors_t {
 
 // parse the JSON payload of a PutVectors request (implemented in rgw_s3vector_parse.cc).
 // the payload has a fixed structure, anything else is rejected with -EINVAL.
-// invalid vectors do not fail the parsing, they are reported by put_vectors()
-int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, put_vectors_t& request);
+// the parsing stops at the first invalid vector, with -EINVAL and a validation error.
+// in this case, fields of the request that follow the vectors are not read.
+// the number of vectors, and their dimension, are verified by put_vectors()
+int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, put_vectors_t& request,
+    std::vector<validation_error_t>& errors);
 
 // set the names of the index and its vector bucket from the fields of a
 // request: either the ARN of the index, or the names of both.

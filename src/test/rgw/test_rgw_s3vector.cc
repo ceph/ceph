@@ -189,9 +189,9 @@ TEST_F(S3VectorConnectionTest, CreateVectorBucketUsesResolvedBackend) {
 TEST_F(S3VectorConnectionTest, PutVectorsUsesResolvedBackend) {
   auto configuration = config<put_vectors_t>();
   configuration.backend_config = BackendConfig{BackendType::LOCAL, StorageMode::VECTOR_BUCKET};
-  ASSERT_EQ(0, parse_put_vectors(&dpp, R"({"vectorBucketName": "bucket", "indexName": "index",
-    "vectors": [{"key": "k1", "data": {"float32": [1]}}]})", configuration.rest_config));
   std::vector<validation_error_t> errors;
+  ASSERT_EQ(0, parse_put_vectors(&dpp, R"({"vectorBucketName": "bucket", "indexName": "index",
+    "vectors": [{"key": "k1", "data": {"float32": [1]}}]})", configuration.rest_config, errors));
   EXPECT_EQ(-EIO, put_vectors(configuration, &driver, ns, &dpp, null_yield, errors));
   EXPECT_EQ(0, driver.reads);
 }
@@ -302,9 +302,12 @@ TYPED_TEST(S3VectorConfigurationTest, BackendSettingsAreSeparateFromRequest) {
 class S3VectorPutVectorsParseTest : public ::testing::Test {
 protected:
   NoDoutPrefix dpp{g_ceph_context, dout_subsys};
+  // the validation errors of the last payload that was parsed
+  std::vector<validation_error_t> errors;
 
   int parse(const std::string& json, put_vectors_t& request) {
-    return parse_put_vectors(&dpp, json, request);
+    errors.clear();
+    return parse_put_vectors(&dpp, json, request, errors);
   }
 
   int parse(const std::string& json) {
@@ -320,11 +323,13 @@ protected:
     return request.data;
   }
 
-  void expect_error(const std::string& vectors, size_t num_rows, const std::string& path) {
-    const auto result = info(vectors);
-    EXPECT_EQ(num_rows, result.num_rows) << vectors;
-    ASSERT_EQ(1U, result.errors.size()) << vectors;
-    EXPECT_EQ(path, result.errors[0].path) << vectors;
+  // the parsing stops at the first invalid vector, with a validation error
+  void expect_error(const std::string& vectors, const std::string& path) {
+    put_vectors_t request;
+    const auto json = R"({"vectorBucketName": "bucket", "indexName": "index", "vectors": )" + vectors + "}";
+    EXPECT_EQ(-EINVAL, parse(json, request)) << vectors;
+    ASSERT_EQ(1U, errors.size()) << vectors;
+    EXPECT_EQ(path, errors[0].path) << vectors;
   }
 };
 
@@ -378,7 +383,7 @@ TEST_F(S3VectorPutVectorsParseTest, Vectors) {
   EXPECT_EQ(4U, result.num_rows);
   EXPECT_EQ(3U, result.dimension);
   EXPECT_FALSE(result.dimension_mismatch);
-  EXPECT_TRUE(result.errors.empty());
+  EXPECT_TRUE(errors.empty());
   // the arrays that are written to the index
   const auto& keys = static_cast<const arrow::StringArray&>(*result.keys);
   ASSERT_EQ(4, keys.length());
@@ -396,7 +401,7 @@ TEST_F(S3VectorPutVectorsParseTest, Vectors) {
   // when a field is repeated, the last one is used
   result = info(R"([{"key": "k1", "key": "k2", "data": {"float32": [1]}, "data": {"float32": [2, 3], "float32": [4, 5, 6]},
     "metadata": {"a": 1}, "metadata": {"b": 2}}])");
-  EXPECT_TRUE(result.errors.empty());
+  EXPECT_TRUE(errors.empty());
   EXPECT_EQ(1U, result.num_rows);
   EXPECT_EQ(3U, result.dimension);
   EXPECT_EQ("k2", static_cast<const arrow::StringArray&>(*result.keys).GetView(0));
@@ -429,16 +434,16 @@ TEST_F(S3VectorPutVectorsParseTest, NoVectors) {
   put_vectors_t request;
   EXPECT_EQ(0, parse(names + "}", request));
   EXPECT_EQ(0U, request.data.num_vectors);
-  EXPECT_TRUE(request.data.errors.empty());
+  EXPECT_TRUE(errors.empty());
   EXPECT_EQ(0, parse(names + R"(, "vectors": [])" + "}", request));
   EXPECT_EQ(0U, request.data.num_vectors);
-  EXPECT_TRUE(request.data.errors.empty());
+  EXPECT_TRUE(errors.empty());
   // when the vectors are repeated, all of them are used
   const std::string vectors = R"(, "vectors": [{"key": "k1", "data": {"float32": [1]}}])";
   EXPECT_EQ(0, parse(names + vectors + vectors + "}", request));
   EXPECT_EQ(2U, request.data.num_vectors);
   EXPECT_EQ(2U, request.data.num_rows);
-  EXPECT_TRUE(request.data.errors.empty());
+  EXPECT_TRUE(errors.empty());
 }
 
 TEST_F(S3VectorPutVectorsParseTest, MaxVectors) {
@@ -456,41 +461,41 @@ TEST_F(S3VectorPutVectorsParseTest, MaxVectors) {
 
 TEST_F(S3VectorPutVectorsParseTest, InvalidVectors) {
   const std::string valid = R"({"key": "k1", "data": {"float32": [1, 2]}},)";
-  expect_error("[" + valid + R"({"key": "", "data": {"float32": [1, 2]}}])", 1, "vectors[1].key");
+  expect_error("[" + valid + R"({"key": "", "data": {"float32": [1, 2]}}])", "vectors[1].key");
   // missing fields
-  expect_error(R"([{}])", 0, "vectors[0].key");
-  expect_error("[" + valid + R"({"data": {"float32": [1, 2]}}])", 1, "vectors[1].key");
-  expect_error("[" + valid + R"({"key": "k2"}])", 1, "vectors[1].data");
-  expect_error("[" + valid + R"({"key": "k2", "data": {}}])", 1, "vectors[1].data");
-  expect_error(R"([{"key": "k1", "data": {"float32": []}}])", 0, "vectors[0].data");
+  expect_error(R"([{}])", "vectors[0].key");
+  expect_error("[" + valid + R"({"data": {"float32": [1, 2]}}])", "vectors[1].key");
+  expect_error("[" + valid + R"({"key": "k2"}])", "vectors[1].data");
+  expect_error("[" + valid + R"({"key": "k2", "data": {}}])", "vectors[1].data");
+  expect_error(R"([{"key": "k1", "data": {"float32": []}}])", "vectors[0].data");
   // only the first error is reported
-  expect_error(R"([{"key": "", "data": {"float32": []}}, {}])", 0, "vectors[0].key");
+  expect_error(R"([{"key": "", "data": {"float32": []}}, {}])", "vectors[0].key");
   // malformed metadata that is passed as a string
   expect_error("[" + valid + R"({"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"info\": {\"value\": \"missing end quote}}"}])",
-      1, "vectors[1].metadata");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{} trailing"}])", 0, "vectors[0].metadata");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"a\": tru}"}])", 0, "vectors[0].metadata");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"a\": {\"b\": [1 2]}}"}])", 0, "vectors[0].metadata");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "[1]"}])", 0, "vectors[0].metadata");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": 5}])", 0, "vectors[0].metadata");
+      "vectors[1].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{} trailing"}])", "vectors[0].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"a\": tru}"}])", "vectors[0].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"a\": {\"b\": [1 2]}}"}])", "vectors[0].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "[1]"}])", "vectors[0].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": 5}])", "vectors[0].metadata");
   // null values, in both forms of the metadata. the vectors after the invalid one are skipped
   expect_error("[" + valid + R"({"key": "k2", "metadata": {"genre": "rock", "year": null}, "data": {"float32": [1, 2]}},)" + valid.substr(0, valid.size() - 1) + "]",
-      1, "vectors[1].metadata.year");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"color\": null}"}])", 0, "vectors[0].metadata.color");
+      "vectors[1].metadata.year");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"color\": null}"}])", "vectors[0].metadata.color");
   // duplicate fields
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"color": "red", "color": "blue"}}])", 0, "vectors[0].metadata.color");
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"color\": \"red\", \"color\": \"blue\"}"}])", 0, "vectors[0].metadata.color");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"color": "red", "color": "blue"}}])", "vectors[0].metadata.color");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": "{\"color\": \"red\", \"color\": \"blue\"}"}])", "vectors[0].metadata.color");
   // invalid field name
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"": 1}}])", 0, "vectors[0].metadata.");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"": 1}}])", "vectors[0].metadata.");
   // too many fields. nested fields are not counted
   std::string fields;
   for (int i = 0; i < 50; ++i) {
     fields += fmt::format(R"({}"key-{}": {{"a": 1, "b": [1, 2]}})", i ? "," : "", i);
   }
-  EXPECT_TRUE(info(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {)" + fields + "}}]").errors.empty());
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {)" + fields + R"(, "one-more": 1}}])", 0, "vectors[0].metadata");
+  info(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {)" + fields + "}}]");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {)" + fields + R"(, "one-more": 1}}])", "vectors[0].metadata");
   // metadata is too large
-  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"big": ")" + std::string(40*1024, 'x') + R"("}}])", 0, "vectors[0].metadata");
+  expect_error(R"([{"key": "k2", "data": {"float32": [1, 2]}, "metadata": {"big": ")" + std::string(40*1024, 'x') + R"("}}])", "vectors[0].metadata");
 }
 
 TEST_F(S3VectorPutVectorsParseTest, InvalidStructure) {
@@ -512,8 +517,6 @@ TEST_F(S3VectorPutVectorsParseTest, InvalidStructure) {
       // unknown fields
       R"([{"key": "k1", "data": {"float64": [1]}}])",
       R"([{"key": "k1", "data": {"float32": [1]}, "other": 1}])",
-      // also after an invalid vector, and over the maximum number of vectors
-      R"([{"key": "", "data": {"float32": [1]}}, {"key": "k1", "data": {"float32": [1]}, "other": 1}])",
       // malformed JSON
       R"([{"key": "k1", "data": {"float32": [1,]}}])",
       R"([{"key": "k1", "data": {"float32": [1 2]}}])",
@@ -528,12 +531,22 @@ TEST_F(S3VectorPutVectorsParseTest, InvalidStructure) {
       R"([{"key": "k1", "data": {"float32": [1]}},])",
       R"([{"key": "k1", "data": {"float32": [1]}})",
       R"([{"key": "k1", "data": {"float32": [1]})",
-      // also after an invalid vector, when the vectors are skipped
-      R"([{"key": "", "data": {"float32": [1]}}, {"key": "k1", "data": {"float32": [1})",
+      // a vector that is cut is not reported as an invalid one
+      R"([{"key": "k1", "data": {"float32": [1]}}, {"key": "k2", "data": {"float32": [1, 2})",
+      R"([{"key": "k1", "data": {"float32": [1]}}, {"data": {"float32": [1]}, "key": )",
     }) {
     EXPECT_EQ(-EINVAL, parse(prefix + vectors + "}")) << vectors;
   }
+  // when the parsing fails after an invalid vector was found, the invalid vector is reported
+  expect_error(R"([{"key": "", "data": {"float32": [1]}}, {"key": "k1", "data": {"float32": [1]}, "other": 1}])", "vectors[0].key");
+  expect_error(R"([{"key": "", "data": {"float32": [1]}}, {"key": "k1", "data": {"float32": [1})", "vectors[0].key");
+  expect_error(R"([{"key": "", "data": {"float32": [1]}})", "vectors[0].key");
+  // the invalid vector is reported also when the names of the vector bucket and index follow the vectors
+  EXPECT_EQ(-EINVAL, parse(R"({"vectors": [{"key": "", "data": {"float32": [1]}}], "vectorBucketName": "bucket", "indexName": "index"})"));
+  ASSERT_EQ(1U, errors.size());
+  EXPECT_EQ("vectors[0].key", errors[0].path);
   EXPECT_EQ(-EINVAL, parse(""));
+  EXPECT_TRUE(errors.empty());
   // also outside of the vectors
   EXPECT_EQ(-EINVAL, parse(R"({"vectorBucketName": "bucket", "indexName": "index", "vectors": {"a": })"));
   EXPECT_EQ(-EINVAL, parse(R"({"vectorBucketName": "bucket", "indexName": "index", "other": [1,]})"));
@@ -548,9 +561,9 @@ TEST_F(S3VectorPutVectorsParseTest, InvalidStructure) {
   const std::string payload = valid + "}";
   const std::string padded = payload + R"(, "other": 1})";
   put_vectors_t request;
-  EXPECT_EQ(0, parse_put_vectors(&dpp, std::string_view(padded).substr(0, payload.size()), request));
+  EXPECT_EQ(0, parse_put_vectors(&dpp, std::string_view(padded).substr(0, payload.size()), request, errors));
   EXPECT_EQ(1U, request.data.num_rows);
-  EXPECT_EQ(-EINVAL, parse_put_vectors(&dpp, std::string_view(padded).substr(0, payload.size() - 1), request));
+  EXPECT_EQ(-EINVAL, parse_put_vectors(&dpp, std::string_view(padded).substr(0, payload.size() - 1), request, errors));
 }
 
 // write the parsed vectors to an index of the local backend, and read them back
@@ -603,7 +616,9 @@ protected:
   int put(const std::string& vectors, std::vector<validation_error_t>& errors) {
     VectorBucketConfig<put_vectors_t> configuration{};
     const auto json = R"({"vectorBucketName": "bucket", "indexName": "index", "vectors": )" + vectors + "}";
-    EXPECT_EQ(0, parse_put_vectors(&dpp, json, configuration.rest_config));
+    if (const int ret = parse_put_vectors(&dpp, json, configuration.rest_config, errors); ret < 0) {
+      return ret;
+    }
     configuration.backend_config = backend;
     return put_vectors(configuration, &driver, ns, &dpp, null_yield, errors);
   }

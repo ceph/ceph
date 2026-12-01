@@ -57,15 +57,8 @@ namespace {
 
   // reads a vector, and adds it to the arrays. a single one is used for all of the vectors
   struct vector_reader_t {
-    vector_reader_t(put_vectors_data_t& _data, size_t _max_vectors) :
-      data(_data), max_vectors(_max_vectors) {}
-    // clear the vector that was read, before reading the next one
-    void clear() {
-      vector.key.clear();
-      vector.data.float32.clear();
-      vector.metadata.str = {};
-    }
-
+    vector_reader_t(put_vectors_data_t& _data, std::vector<validation_error_t>& _errors, size_t _max_vectors) :
+      data(_data), errors(_errors), max_vectors(_max_vectors) {}
     // set the arrays in the result of the parsing. returns false on failure
     bool finish() {
       return keys.Finish(&data.keys).ok() &&
@@ -76,54 +69,53 @@ namespace {
   private:
     // the result of the parsing, other than the arrays
     put_vectors_data_t& data;
+    // the validation error of the first invalid vector
+    std::vector<validation_error_t>& errors;
     const size_t max_vectors;
     // the builders of the arrays that are filled while parsing
     arrow::StringBuilder keys;
     arrow::FloatBuilder values;
     arrow::StringBuilder metadata;
-    // objects that are reused between the vectors, to avoid allocations
+    // the vector that was read
     vector_t vector;
+    // objects that are reused between the vectors, to avoid allocations
     std::string metadata_str;
     metadata_fields_t metadata_fields;
 
-    // called by glaze after a vector was read. vectors that follow an invalid one, or are
-    // over the maximum, are only counted. returning false fails the parsing
-    bool vector_read() {
-      const bool added = is_invalid() || data.num_vectors >= max_vectors || add_vector();
+    // called by glaze with a vector that it read, and only if reading it did not fail.
+    // vectors that are over the maximum, or follow a vector of a different dimension,
+    // are only counted. returning false stops the parsing
+    bool vector_read(vector_t&& _vector) {
+      vector = std::move(_vector);
+      const bool added = data.num_vectors >= max_vectors || data.dimension_mismatch || add_vector();
       ++data.num_vectors;
       return added;
     }
 
-    // once a vector is found to be invalid, the vectors are not added to the arrays anymore
-    bool is_invalid() const {
-      return !data.errors.empty() || data.dimension_mismatch;
-    }
-
-    // add a validation error. only the first one is kept
+    // add a validation error
     void add_error(std::string path, std::string message) {
-      if (!is_invalid()) {
-        data.errors.push_back({std::move(path), std::move(message)});
-      }
+      errors.push_back({std::move(path), std::move(message)});
     }
 
     // verify the vector that was read, and add it to the arrays.
     // the first vector sets the dimension, the other vectors must match it.
-    // an invalid vector adds a validation error. returns false on failure to add to the arrays
+    // returns false if the vector is invalid, after adding a validation error,
+    // or on failure to add to the arrays
     bool add_vector() {
       const auto vi = data.num_vectors;
       const auto& vector_values = vector.data.float32;
       if (vector.key.empty()) {
         add_error(fmt::format("vectors[{}].key", vi), "must not be empty");
-        return true;
+        return false;
       }
       if (vector_values.empty()) {
         add_error(fmt::format("vectors[{}].data", vi), "missing data");
-        return true;
+        return false;
       }
       if (data.dimension == 0) {
         data.dimension = vector_values.size();
       } else if (vector_values.size() != data.dimension) {
-        // reported once the dimension of the index is known
+        // reported once the dimension of the index is known, so the parsing goes on
         data.dimension_mismatch.emplace(vi, vector_values.size());
         return true;
       }
@@ -132,24 +124,27 @@ namespace {
           !add_vector_metadata()) {
         return false;
       }
-      if (!is_invalid()) {
-        ++data.num_rows;
-      }
+      ++data.num_rows;
       return true;
     }
 
     // verify the metadata of the vector that was read, and add it to the array of metadata.
-    // an invalid metadata adds a validation error. returns false on failure to add to the array
+    // returns false if the metadata is invalid, after adding a validation error,
+    // or on failure to add to the array
     bool add_vector_metadata() {
       const auto path = [this] { return fmt::format("vectors[{}].metadata", data.num_vectors); };
       std::string_view value = vector.metadata.str;
       if (value.empty()) {
         return metadata.AppendNull().ok();
       }
+      if (value.size() > max_metadata_size) {
+        add_error(path(), fmt::format("size ({}) must not exceed {} bytes", value.size(), max_metadata_size));
+        return false;
+      }
       if (value.front() == '"') {
         if (glz::read<json_opts>(metadata_str, value)) {
           add_error(path(), "invalid JSON");
-          return true;
+          return false;
         }
         value = metadata_str;
         if (value.empty()) {
@@ -159,38 +154,42 @@ namespace {
       const auto& fields = metadata_fields;
       if (glz::read<json_opts>(metadata_fields, value)) {
         add_error(path(), "invalid JSON");
-        return true;
+        return false;
       }
       for (auto field = fields.begin(); field != fields.end(); ++field) {
         const auto& name = field->first;
         if (std::any_of(fields.begin(), field, [&name](const auto& other) { return other.first == name; })) {
           add_error(fmt::format("{}.{}", path(), name), "field name must not be duplicated");
-          return true;
+          return false;
         }
         if (size_t(field - fields.begin()) >= max_metadata_keys) {
           add_error(path(), fmt::format("must not have more than {} fields", max_metadata_keys));
-          return true;
+          return false;
         }
         if (const auto result = validate_metadata_key_name(name); !result) {
           add_error(fmt::format("{}.{}", path(), name), fmt::format("field name {}", result.error()));
-          return true;
+          return false;
         }
         if (field->second.str == "null") {
           add_error(fmt::format("{}.{}", path(), name), "null values are not supported");
-          return true;
+          return false;
         }
-      }
-      if (value.size() > max_metadata_size) {
-        add_error(path(), fmt::format("size ({}) must not exceed {} bytes", value.size(), max_metadata_size));
-        return true;
       }
       return metadata.Append(value).ok();
     }
 
   public:
-    // glaze reads the vector, and then calls vector_read()
+    // glaze reads a vector, and then calls this with it. setting an error stops the parsing
+    struct vector_read_t {
+      void operator()(vector_reader_t& reader, vector_t&& vector, glz::context& ctx) const {
+        if (!reader.vector_read(std::move(vector))) {
+          ctx.error = glz::error_code::syntax_error;
+        }
+      }
+    };
+
     struct glaze {
-      [[maybe_unused]] static constexpr auto value = glz::manage<&vector_reader_t::vector, &vector_reader_t::vector_read, nullptr>;
+      [[maybe_unused]] static constexpr auto value = glz::custom<vector_read_t{}, nullptr>;
     };
   };
 
@@ -198,8 +197,8 @@ namespace {
   // glaze reads a JSON array into any container that has the interface of a standard one.
   // it has a single element that is used for all of the vectors
   struct vectors_t {
-    vectors_t(put_vectors_data_t& data, size_t max_vectors) :
-      reader{data, max_vectors} {}
+    vectors_t(put_vectors_data_t& data, std::vector<validation_error_t>& errors, size_t max_vectors) :
+      reader{data, errors, max_vectors} {}
 
     // what glaze needs in order to read into it as a container. it always looks empty
     using value_type = vector_reader_t;
@@ -210,7 +209,6 @@ namespace {
     iterator end() { return nullptr; }
 
     reference emplace_back() {
-      reader.clear();
       return reader;
     }
     vector_reader_t reader;
@@ -218,7 +216,8 @@ namespace {
 
   // the request: {"indexName": "string", "vectorBucketName": "string", "indexArn": "string", "vectors": [...]}
   struct request_t {
-    request_t(put_vectors_data_t& data, size_t max_vectors) : vectors{data, max_vectors} {}
+    request_t(put_vectors_data_t& data, std::vector<validation_error_t>& errors, size_t max_vectors) :
+      vectors{data, errors, max_vectors} {}
     std::string index_name;
     std::string vector_bucket_name;
     std::string index_arn;
@@ -240,16 +239,23 @@ namespace {
 
 } // anonymous namespace
 
-int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, put_vectors_t& request) {
+int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, put_vectors_t& request,
+    std::vector<validation_error_t>& errors) {
   auto& data = request.data;
   data = {};
   request.index_arn = boost::none;
 
-  request_t parsed(data, dpp->get_cct()->_conf->rgw_s3vector_max_put_vectors);
+  request_t parsed(data, errors, dpp->get_cct()->_conf->rgw_s3vector_max_put_vectors);
 
   if (const auto error = glz::read<json_opts>(parsed, payload); error) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to parse JSON s3vector PutVectors payload: "
-      << glz::format_error(error, payload) << dendl;
+    if (errors.empty()) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to parse JSON s3vector PutVectors payload: "
+        << glz::format_error(error, payload) << dendl;
+    } else {
+      // the parsing was stopped at an invalid vector
+      ldpp_dout(dpp, 1) << "ERROR: s3vector invalid vector in PutVectors payload. "
+        << errors.front().path << ": " << errors.front().message << dendl;
+    }
     data = {};
     return -EINVAL;
   }

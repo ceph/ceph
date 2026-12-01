@@ -1805,8 +1805,6 @@ namespace rgw::s3vector {
     if (data.dimension != 0 && data.dimension != dimension) {
       errors.push_back({"vectors[0].data",
         fmt::format("expected dimension {} but got {}", dimension, data.dimension)});
-    } else if (!data.errors.empty()) {
-      errors.insert(errors.end(), data.errors.begin(), data.errors.end());
     } else if (data.dimension_mismatch) {
       errors.push_back({fmt::format("vectors[{}].data", data.dimension_mismatch->first),
         fmt::format("expected dimension {} but got {}", dimension, data.dimension_mismatch->second)});
@@ -2105,14 +2103,6 @@ namespace rgw::s3vector {
     const auto& data = operation.rest_config.data;
     const size_t num_vectors = data.num_vectors;
     const size_t max_vectors = dpp->get_cct()->_conf->rgw_s3vector_max_put_vectors;
-    if (num_vectors == 0 && !data.errors.empty()) {
-      // the request is invalid, regardless of its vectors
-      for (const auto& error : data.errors) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector invalid request. " << error.path << ": " << error.message << dendl;
-      }
-      errors.insert(errors.end(), data.errors.begin(), data.errors.end());
-      return -EINVAL;
-    }
     if (num_vectors == 0 || num_vectors > max_vectors) {
       ldpp_dout(dpp, 1) << "ERROR: s3vector invalid number of vectors in request, got "
         << num_vectors << " maximum is " << max_vectors << dendl;
