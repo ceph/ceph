@@ -50,6 +50,47 @@ class TestExports(CephFSTestCase):
         new_rank1 = self.fs.get_rank(rank=1)
         self.assertEqual(rank1['gid'], new_rank1['gid'])
 
+    def _forwards(self):
+        return sum(self.fs.rank_asok(['perf', 'dump', 'mds'], rank=r)['mds']['forward']
+                   for r in (0, 1))
+
+    def test_lookup_not_sent_to_bound_replica(self):
+        """
+        A pinned directory's dirfrag is replicated on the rank of its parent
+        as a subtree bound, but that replica has none of its dentries.  The
+        MDS must not list such a replica in the DirStat dist it sends to
+        clients, or the clients send lookups to it and every one of them is
+        forwarded to the auth.
+
+        See: https://tracker.ceph.com/issues/83838
+        """
+
+        nfiles = 200
+
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # an empty directory is not exported, so fill it before pinning it
+        self.mount_a.run_shell(["mkdir", "-p", "a/sub"])
+        self.mount_a.run_shell_payload(
+            f"for i in $(seq 0 {nfiles - 1}); do touch a/sub/f$i; done")
+        self.mount_a.setfattr("a/sub", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/a/sub', 1)], status=status, rank=1)
+
+        # start from an empty client cache, so every stat is a lookup
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+
+        before = self._forwards()
+        self.mount_a.run_shell_payload(
+            f"for i in $(seq 0 {nfiles - 1}); do stat a/sub/f$i > /dev/null; done")
+        forwarded = self._forwards() - before
+        log.info(f"{forwarded} of {nfiles} lookups were forwarded")
+
+        # The client may need one forward to learn the auth of the dirfrag;
+        # with the replica listed in dist about half of them are forwarded.
+        self.assertLess(forwarded, nfiles // 20)
+
 class TestRenameWitnessDiscover(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
