@@ -1,6 +1,9 @@
 import boto3
 import botocore.session
 import botocore.config
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 from botocore.exceptions import ParamValidationError
 from botocore.handlers import validate_bucket_name
@@ -24,6 +27,8 @@ import os
 import string
 import random
 import socket
+import http.client
+import urllib.parse
 import dateutil.parser
 import ssl
 import pdb
@@ -14276,6 +14281,75 @@ def test_object_lock_suspend_versioning():
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 409
     assert error_code == 'InvalidBucketState'
+
+def _held_body_request(method, bucket_name, query, body):
+    """
+    Send a request signed by the main user without its body, as a slow client
+    does: radosgw authorizes it and waits in the op for the body. Returns a
+    function that sends the body and returns (status, error code).
+    """
+    url = '{}/{}?{}'.format(get_config_endpoint(), bucket_name, query)
+    split = urllib.parse.urlsplit(url)
+    request = AWSRequest(method=method, url=url, data=body,
+                         headers={'Host': split.netloc, 'Content-Length': str(len(body))})
+    credentials = Credentials(get_main_aws_access_key(), get_main_aws_secret_key())
+    region = get_client().meta.region_name or 'us-east-1'
+    S3SigV4Auth(credentials, 's3', region).add_auth(request)
+
+    use_tls = split.scheme == 'https'
+    sock = socket.create_connection((split.hostname, split.port or (443 if use_tls else 80)), timeout=60)
+    if use_tls:
+        ctx = ssl.create_default_context()
+        if get_config_ssl_verify() is False:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname=split.hostname)
+    head = '{} {}?{} HTTP/1.1\r\n'.format(method, split.path, split.query)
+    head += ''.join('{}: {}\r\n'.format(k, v) for k, v in request.headers.items())
+    sock.sendall((head + '\r\n').encode())
+    # give radosgw time to load the bucket and authorize the request
+    time.sleep(1)
+
+    def send_body():
+        sock.sendall(body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        data = response.read()
+        sock.close()
+        c = re.search(rb'<Code>([^<]*)</Code>', data)
+        return response.status, c.group(1).decode() if c else None
+    return send_body
+
+@pytest.mark.object_lock
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+def test_versioning_suspend_slow_body_object_lock_enabled_race():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name)
+    client.put_bucket_versioning(Bucket=bucket_name,
+                                 VersioningConfiguration={'Status': 'Enabled'})
+    body = ('<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            '<Status>Suspended</Status></VersioningConfiguration>')
+
+    # a PutBucketVersioning Suspended that stalls its body holds the bucket info
+    # loaded before object lock was enabled; the write loses the version race and
+    # the retry re-reads the bucket, now object-lock enabled
+    send_body = _held_body_request('PUT', bucket_name, 'versioning', body.encode())
+    conf = {'ObjectLockEnabled': 'Enabled',
+            'Rule': {'DefaultRetention': {'Mode': 'COMPLIANCE', 'Days': 1}}}
+    client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
+
+    # the stalled suspend must be refused against the refreshed, now-locked bucket
+    status, error_code = send_body()
+    assert status == 409
+    assert error_code == 'InvalidBucketState'
+
+    # the bucket must not be left object-lock enabled with versioning suspended
+    response = client.get_bucket_versioning(Bucket=bucket_name)
+    assert response['Status'] == 'Enabled'
+    response = client.get_object_lock_configuration(Bucket=bucket_name)
+    assert response['ObjectLockConfiguration']['ObjectLockEnabled'] == 'Enabled'
 
 
 @pytest.mark.fails_on_dbstore
