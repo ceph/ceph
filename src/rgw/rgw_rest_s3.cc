@@ -98,11 +98,15 @@ void list_all_buckets_end(req_state *s)
   s->formatter->close_section();
 }
 
-void dump_bucket(req_state *s, const RGWBucketEnt& ent)
+void dump_bucket(req_state *s, const RGWBucketEnt& ent,
+                 const std::string& region)
 {
   s->formatter->open_object_section("Bucket");
   s->formatter->dump_string("Name", ent.bucket.name);
   dump_time(s, "CreationDate", ent.creation_time);
+  if (!region.empty()) {
+    s->formatter->dump_string("BucketRegion", region);
+  }
   s->formatter->close_section();
 }
 
@@ -1791,6 +1795,8 @@ int RGWListBuckets_ObjStore_S3::get_params(optional_yield y)
   // either "max-buckets" or "continuation-token"
   if (!continuation_token && !max_buckets) {
     limit = -1; /* no limit */
+  } else {
+    paginated = true;
   }
 
   return 0;
@@ -1819,8 +1825,12 @@ void RGWListBuckets_ObjStore_S3::send_response_data(std::span<const RGWBucketEnt
   if (!sent_data)
     return;
 
+  std::string region;
+  if (paginated) {
+    region = driver->get_zone()->get_zonegroup().get_api_name();
+  }
   for (const auto& ent : buckets) {
-    dump_bucket(s, ent);
+    dump_bucket(s, ent, region);
   }
   rgw_flush_formatter(s, s->formatter);
 }
