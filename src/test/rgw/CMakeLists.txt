@@ -546,6 +546,11 @@ add_executable(unittest_rgw_auth_sigv4 test_rgw_auth_sigv4.cc)
 add_ceph_unittest(unittest_rgw_auth_sigv4)
 target_link_libraries(unittest_rgw_auth_sigv4 ${rgw_libs} ${UNITTEST_LIBS})
 
+# unittest_rgw_swift_token_log
+add_executable(unittest_rgw_swift_token_log test_rgw_swift_token_log.cc)
+add_ceph_unittest(unittest_rgw_swift_token_log)
+target_link_libraries(unittest_rgw_swift_token_log ${rgw_libs} ${UNITTEST_LIBS})
+
 # unittest_rgw_http_client
 add_executable(unittest_rgw_http_client test_rgw_http_client.cc)
 add_ceph_unittest(unittest_rgw_http_client)
