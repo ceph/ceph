@@ -1322,6 +1322,9 @@ class Module(MgrModule):
 
             services: DefaultDict[str, int] = defaultdict(int)
             for key, value in service_map['services'].items():
+                # only a summary, no daemons: a mgr module status line
+                if set(value.get('daemons', {})) <= {'summary'}:
+                    continue
                 services[key] += 1
                 if key == 'rgw':
                     rgw = {}

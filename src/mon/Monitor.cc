@@ -4281,7 +4281,9 @@ void Monitor::handle_command(MonOpRequestRef op)
 
     for (auto& p : mgrstatmon()->get_service_map().services) {
       auto &service = p.first;
-      if (ServiceMap::is_normal_ceph_entity(service) || service == "nvmeof") {
+      // no daemons: a mgr module status line, which has no versions
+      if (ServiceMap::is_normal_ceph_entity(service) || service == "nvmeof" ||
+          p.second.daemons.empty()) {
         continue;
       }
       f->open_object_section(service.c_str());
