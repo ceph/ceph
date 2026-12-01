@@ -753,6 +753,54 @@ ln dir_1/original dir_2/linkto
         # See that the stray reached rank 0
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
 
+    def test_migration_on_shutdown_leader_fails_peer_freezing(self):
+        """
+        That when mds.0, the leader of the rename that migrates a stray off a
+        stopping rank, fails while the stopping rank (the peer) still waits
+        to freeze the stray inode, the peer rolls the rename back and
+        finishes stopping.  The rollback used to dereference a null
+        pointer on the peer.
+        """
+
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        self.mount_a.run_shell_payload("""
+mkdir dir_1 dir_2
+touch dir_1/original
+ln dir_1/original dir_2/linkto
+""")
+
+        self._force_migrate("dir_1")
+        self._force_migrate("dir_2", rank=0)
+
+        # empty mds cache. otherwise mds reintegrates stray when unlink finishes
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(['flush', 'journal'], mds_id=rank_1_id)
+        self.fs.mds_asok(['cache', 'drop'], mds_id=rank_1_id)
+
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["rm", "-f", "dir_1/original"])
+        self.mount_a.umount_wait()
+
+        self._wait_for_counter("mds_cache", "strays_created", 1,
+                               mds_id=rank_1_id)
+
+        # keep the rename prepare pending on rank 1 while mds.0 restarts
+        self.fs.mds_asok(['config', 'set', 'mds_inject_rename_peer_freeze_hold',
+                          "60"], mds_id=rank_1_id)
+
+        # Shut down rank 1; it migrates the stray to rank 0
+        self.fs.set_max_mds(1)
+        self._wait_for_counter("mds_cache", "strays_migrated", 1,
+                               mds_id=rank_1_id)
+        time.sleep(5)
+
+        self.fs.mds_fail_restart(rank_0_id)
+        self.fs.wait_for_daemons(timeout=180)
+
+        self.assertTrue(self.fs.mds_is_running(rank_1_id))
+        self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
+
     def test_migration_target_stops_and_restarts(self):
         """
         That when the rank a stray is migrated to stops and starts again
