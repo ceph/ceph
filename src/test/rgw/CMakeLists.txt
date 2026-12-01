@@ -546,6 +546,15 @@ add_executable(unittest_rgw_auth_sigv4 test_rgw_auth_sigv4.cc)
 add_ceph_unittest(unittest_rgw_auth_sigv4)
 target_link_libraries(unittest_rgw_auth_sigv4 ${rgw_libs} ${UNITTEST_LIBS})
 
+# unittest_rgw_post_action
+if(WITH_RADOSGW_RADOS)
+add_executable(unittest_rgw_post_action test_rgw_post_action.cc)
+add_ceph_unittest(unittest_rgw_post_action)
+target_include_directories(unittest_rgw_post_action
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_post_action ${rgw_libs} ${UNITTEST_LIBS})
+endif()
+
 # unittest_rgw_http_client
 add_executable(unittest_rgw_http_client test_rgw_http_client.cc)
 add_ceph_unittest(unittest_rgw_http_client)
