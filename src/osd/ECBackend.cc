@@ -525,6 +525,21 @@ void ECBackend::handle_sub_read(
   const ZTracer::Trace &trace) {
   trace.event("handle sub read");
   shard_id_t shard = get_parent()->whoami_shard().shard;
+  // Shared error/clog reporting for a failed shard read.  verb is the gerund
+  // of the operation ("fiemapping", "readving", "reading").  An -ENOENT during
+  // a fast read can happen when a shard read crosses paths with another update;
+  // that case is harmless and only logged at debug level, not the cluster log.
+  auto log_read_error = [this](int r, const char *verb, const hobject_t &h) {
+    if (r == -ENOENT && get_parent()->get_pool().fast_read) {
+      dout(5) << "handle_sub_read: Error " << r << " " << verb << " "
+              << h << ", fast read, probably ok" << dendl;
+    } else {
+      get_parent()->clog_error() << "Error " << r << " " << verb
+        << " object " << h;
+      dout(5) << "handle_sub_read: Error " << r << " " << verb << " "
+              << h << dendl;
+    }
+  };
   for (auto &&[hoid, to_read]: op.to_read) {
     int r = 0;
     if (op.want_sparse_read.count(hoid)) {
@@ -540,16 +555,7 @@ void ECBackend::handle_sub_read(
           ghobject_t(hoid, ghobject_t::NO_GEN, shard),
           offset, len, shard_map);
         if (r < 0) {
-          if (r == -ENOENT && get_parent()->get_pool().fast_read) {
-            dout(5) << __func__ << ": Error " << r
-                    << " fiemapping " << hoid << ", fast read, probably ok"
-                    << dendl;
-          } else {
-            get_parent()->clog_error() << "Error " << r
-              << " fiemapping object " << hoid;
-            dout(5) << __func__ << ": Error " << r
-                    << " fiemapping " << hoid << dendl;
-          }
+          log_read_error(r, "fiemapping", hoid);
           goto error;
         }
         dout(20) << __func__ << ": sparse fiemap result hoid=" << hoid
@@ -575,16 +581,7 @@ void ECBackend::handle_sub_read(
           ghobject_t(hoid, ghobject_t::NO_GEN, shard),
           fiemap_intervals, bl);
         if (r < 0) {
-          if (r == -ENOENT && get_parent()->get_pool().fast_read) {
-            dout(5) << __func__ << ": Error " << r
-                    << " readving " << hoid << ", fast read, probably ok"
-                    << dendl;
-          } else {
-            get_parent()->clog_error() << "Error " << r
-              << " readving object " << hoid;
-            dout(5) << __func__ << ": Error " << r
-                    << " readving " << hoid << dendl;
-          }
+          log_read_error(r, "readving", hoid);
           goto error;
         }
         // slice the contiguous bl into per-extent (offset, data) pairs
@@ -606,19 +603,7 @@ void ECBackend::handle_sub_read(
             offset, len, bl, flags); // Allow EIO return
 
         if (r < 0) {
-          // if we are doing fast reads, it's possible for one of the shard
-          // reads to cross paths with another update and get a (harmless)
-          // ENOENT.  Suppress the message to the cluster log in that case.
-          if (r == -ENOENT && get_parent()->get_pool().fast_read) {
-            dout(5) << __func__ << ": Error " << r
-                    << " reading " << hoid << ", fast read, probably ok"
-                    << dendl;
-          } else {
-            get_parent()->clog_error() << "Error " << r
-              << " reading object " << hoid;
-            dout(5) << __func__ << ": Error " << r
-                    << " reading " << hoid << dendl;
-          }
+          log_read_error(r, "reading", hoid);
           goto error;
         } else {
           dout(20) << __func__ << " read request=" << len << " r=" << r << " len="
@@ -1607,16 +1592,17 @@ shard_id_map<bufferlist> ECBackend::ec_decode_acting_set(
 
 ECUtil::stripe_info_t ECBackend::ec_get_sinfo() const { return sinfo; }
 
-// SparseReadCompleter / ECMapextCompleter are declared in ECBackend.h so they
-// can be unit-tested; only finish_single_request() carries non-trivial logic
-// and is defined out-of-line here.
+// SparseReadCompleter is declared in ECBackend.h so it can be unit-tested; only
+// finish_single_request() carries non-trivial logic and is defined out-of-line
+// here.  A null out_bl means mapext (extent map only); a non-null out_bl also
+// receives the read data -- ec_sparse_finish_read() accepts either.
 void ECBackend::SparseReadCompleter::finish_single_request(
     const hobject_t &hoid,
     ECCommon::read_result_t &&res,
     ECCommon::read_request_t &req) {
   auto *dpp = read_pipeline.get_parent()->get_dpp();
   ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-    << " ro_read=[" << offset << "~" << length << "]"
+    << " ro_range=[" << offset << "~" << length << "]"
     << " needs_reconstruct=" << needs_reconstruct
     << " sparse_extents_read (per shard, shard-space)="
     << res.sparse_extents_read << dendl;
@@ -1628,28 +1614,6 @@ void ECBackend::SparseReadCompleter::finish_single_request(
       sinfo, res, req, offset, length, needs_reconstruct,
       read_pipeline.ec_impl, force_allocated_extents,
       *out_map, out_bl, dpp);
-  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-    << " final RO extent map=" << *out_map << dendl;
-}
-
-void ECBackend::ECMapextCompleter::finish_single_request(
-    const hobject_t &hoid,
-    ECCommon::read_result_t &&res,
-    ECCommon::read_request_t &req) {
-  auto *dpp = read_pipeline.get_parent()->get_dpp();
-  if (res.r < 0) {
-    result = res.r;
-    return;
-  }
-  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-    << " ro_range=[" << offset << "~" << length << "]"
-    << " needs_reconstruct=" << needs_reconstruct
-    << " sparse_extents_read (per shard, shard-space)="
-    << res.sparse_extents_read << dendl;
-  result = ECUtil::ec_sparse_finish_read(
-      sinfo, res, req, offset, length, needs_reconstruct,
-      read_pipeline.ec_impl, force_allocated_extents,
-      *out_map, nullptr, dpp);
   ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
     << " final RO extent map=" << *out_map << dendl;
 }
@@ -1674,15 +1638,19 @@ int ECBackend::objects_sparse_read_async(
   // ceph_assert(reads_sent) in the read pipeline.
   ceph_assert(length > 0);
 
+  // A null out_bl means mapext: read only the extent map, drop the data.
+  const bool for_mapext = (out_bl == nullptr);
+
   dout(20) << __func__ << ": hoid=" << hoid
            << " ro_range=[" << offset << "~" << length << "]"
-           << " object_size=" << object_size << dendl;
+           << " object_size=" << object_size
+           << " for_mapext=" << for_mapext << dendl;
 
   std::list<ec_align_t> to_read = {{offset, length, op_flags}};
   bool needs_reconstruct = false;
   int r = 0;
   auto req_opt = ECUtil::prepare_sparse_read_request(
-      hoid, to_read, object_size, /*for_mapext=*/false,
+      hoid, to_read, object_size, for_mapext,
       read_pipeline, needs_reconstruct, r);
   if (!req_opt) {
     return r;
@@ -1701,55 +1669,6 @@ int ECBackend::objects_sparse_read_async(
     false,
     std::make_unique<SparseReadCompleter>(
       read_pipeline, sinfo, offset, length, out_map, out_bl, on_complete,
-      force_allocated_extents, needs_reconstruct));
-
-  return 0;
-}
-
-int ECBackend::objects_mapext_async(
-  const hobject_t &hoid,
-  uint64_t offset,
-  uint64_t length,
-  uint64_t object_size,
-  uint32_t op_flags,
-  std::map<uint64_t, uint64_t> *out_map,
-  Context *on_complete,
-  const interval_set<uint64_t> &force_allocated_extents)
-{
-  if (!sinfo.supports_direct_reads()) {
-    return -EOPNOTSUPP;
-  }
-
-  // Callers must clamp the range to the object size and short-circuit an empty
-  // range themselves; an empty range produces no shard reads and trips
-  // ceph_assert(reads_sent) in the read pipeline.
-  ceph_assert(length > 0);
-
-  std::list<ec_align_t> to_read = {{offset, length, op_flags}};
-  bool needs_reconstruct = false;
-  int r = 0;
-  auto req_opt = ECUtil::prepare_sparse_read_request(
-      hoid, to_read, object_size, /*for_mapext=*/true,
-      read_pipeline, needs_reconstruct, r);
-  if (!req_opt) {
-    return r;
-  }
-
-  dout(20) << __func__ << ": hoid=" << hoid
-           << " ro_range=[" << offset << "~" << length << "]"
-           << " needs_reconstruct=" << needs_reconstruct
-           << " shard_reads=" << req_opt->shard_reads << dendl;
-
-  map<hobject_t, read_request_t> for_read_op;
-  for_read_op.emplace(hoid, std::move(*req_opt));
-
-  read_pipeline.start_read_op(
-    CEPH_MSG_PRIO_DEFAULT,
-    for_read_op,
-    false,
-    false,
-    std::make_unique<ECMapextCompleter>(
-      read_pipeline, sinfo, offset, length, out_map, on_complete,
       force_allocated_extents, needs_reconstruct));
 
   return 0;
