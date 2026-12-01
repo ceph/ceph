@@ -4102,6 +4102,10 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     if (!attrs[RGW_ATTR_ETAG].length()) {
       attrs[RGW_ATTR_ETAG] = src_attrs[RGW_ATTR_ETAG];
     }
+    // the checksum describes the data, which the copy does not change
+    if (auto citer = src_attrs.find(RGW_ATTR_CKSUM); citer != src_attrs.end()) {
+      attrs[RGW_ATTR_CKSUM] = citer->second;
+    }
     if (!attrs[RGW_ATTR_TAIL_TAG].length()) {
       auto ttiter = src_attrs.find(RGW_ATTR_TAIL_TAG);
       if (ttiter != src_attrs.end()) {
@@ -5268,6 +5272,13 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   if (remote_src && remote_dest) {
     ldpp_dout(dpp, 0) << "ERROR: can't copy object when both src and dest buckets are remote" << dendl;
     return -EINVAL;
+  }
+
+  if (dp_factory && dp_factory->need_cksum() &&
+      (remote_src || remote_dest || !source_zone.empty())) {
+    ldpp_dout(dpp, 0) << "ERROR: recomputing a checksum is not supported "
+                         "for a remote copy" << dendl;
+    return -ERR_NOT_IMPLEMENTED;
   }
 
   // XXX: destination conditionals are not forwarded to a remote zonegroup yet
