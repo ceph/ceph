@@ -78,12 +78,21 @@ export class PoolFormComponent extends CdForm implements OnInit {
     ['c', { label: $localize`Durability estimator (c)`, plugins: ['shec'] }],
     ['d', { label: $localize`Helper chunks (d)`, plugins: ['clay'] }],
     ['l', { label: $localize`Locality (l)`, plugins: ['lrc'] }],
-    ['crush-failure-domain', { label: $localize`Crush failure domain` }],
-    ['crush-num-failure-domains', { label: $localize`Crush num failure domain` }],
-    ['crush-osds-per-failure-domain', { label: $localize`Crush osds per failure domain` }],
-    ['crush-locality', { label: $localize`Crush locality`, plugins: ['lrc'] }],
+    ['technique', { label: $localize`Technique` }],
+    ['packetsize', { label: $localize`Packet size`, plugins: ['jerasure'] }],
+    ['w', { label: $localize`Word size (w)`, plugins: ['jerasure', 'shec'] }],
+    [
+      'jerasure-per-chunk-alignment',
+      { label: $localize`Jerasure per-chunk alignment`, plugins: ['jerasure'] }
+    ],
+    ['crush-root', { label: $localize`CRUSH root` }],
+    ['crush-failure-domain', { label: $localize`CRUSH failure domain` }],
+    ['crush-zone-failure-domain', { label: $localize`CRUSH zone failure domain` }],
+    ['crush-num-failure-domains', { label: $localize`CRUSH num failure domain` }],
+    ['crush-osds-per-failure-domain', { label: $localize`CRUSH osds per failure domain` }],
+    ['crush-locality', { label: $localize`CRUSH locality`, plugins: ['lrc'] }],
     ['scalar_mds', { label: $localize`Scalar mds`, plugins: ['clay'] }],
-    ['crush-device-class', { label: $localize`Crush device class` }]
+    ['crush-device-class', { label: $localize`CRUSH device class` }]
   ]);
 
   @ViewChild('crushInfoTabs') crushInfoTabs: NgbNav;
