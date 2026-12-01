@@ -4187,6 +4187,8 @@ void RGWCopyObj_ObjStore_S3::send_partial_response(off_t ofs)
     // known even when headers go out early with a progress update
     if (op_ret == 0) {
       dump_header_if_nonempty(s, "x-amz-version-id", version_id);
+      dump_header_if_nonempty(s, "x-amz-copy-source-version-id",
+                              copy_source_version_id);
     }
 
     // Explicitly use chunked transfer encoding so that we can stream the result

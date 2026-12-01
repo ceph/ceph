@@ -6110,6 +6110,60 @@ def test_object_copy_unversioned_bucket_no_version_id():
 
 @pytest.mark.fails_on_dbstore
 @pytest.mark.versioning
+def test_object_copy_returns_copy_source_version_id():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    # written before versioning is enabled: the null version
+    client.put_object(Bucket=bucket_name, Key='src', Body='null')
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    v1 = client.put_object(Bucket=bucket_name, Key='src', Body='v1')['VersionId']
+    v2 = client.put_object(Bucket=bucket_name, Key='src', Body='v2')['VersionId']
+
+    # no versionId: the current version is copied and named
+    response = client.copy_object(Bucket=bucket_name, Key='dst1',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src'})
+    assert response['CopySourceVersionId'] == v2
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='dst1')) == 'v2'
+
+    # a named version
+    response = client.copy_object(Bucket=bucket_name, Key='dst2',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src', 'VersionId': v1})
+    assert response['CopySourceVersionId'] == v1
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='dst2')) == 'v1'
+
+    # the null version
+    response = client.copy_object(Bucket=bucket_name, Key='dst3',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src', 'VersionId': 'null'})
+    assert response['CopySourceVersionId'] == 'null'
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='dst3')) == 'null'
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_object_copy_current_null_version_returns_copy_source_version_id():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='src', Body='null')
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    # no versionId and the current version is the null version
+    response = client.copy_object(Bucket=bucket_name, Key='dst',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src'})
+    assert response['CopySourceVersionId'] == 'null'
+
+def test_object_copy_unversioned_source_no_copy_source_version_id():
+    src_bucket_name = get_new_bucket()
+    dst_bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(dst_bucket_name, "Enabled", "Enabled")
+    client.put_object(Bucket=src_bucket_name, Key='src', Body='foo')
+
+    response = client.copy_object(Bucket=dst_bucket_name, Key='dst',
+                                  CopySource={'Bucket': src_bucket_name, 'Key': 'src'})
+    assert 'CopySourceVersionId' not in response
+    assert response.get('VersionId')
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
 def test_object_copy_versioned_url_encoding():
     bucket = get_new_bucket_resource()
     check_configure_versioning_retry(bucket.name, "Enabled", "Enabled")
