@@ -1832,6 +1832,172 @@ TEST_F(ECSparseReadTest, CopyFromCrossPoolFAEBehaviour) {
   destroy_ec_pool_pp(classic_pool_name, rados);
 }
 
+// Non-regression guard for issue 1 (removing the dead fiemap() in do_copy_get
+// on the replicated-source path).  That removal is behaviour-preserving: the
+// destination ignores the extent map unless FLAG_SPARSE_READ is set, which a
+// replicated source never sets, so a replicated-source copy_from is always a
+// dense copy.  This test confirms that a replicated source with a real on-disk
+// hole still copies to a correct, dense destination.  It passes both before and
+// after the fix (issue 1 has no black-box-observable behaviour change).
+TEST_F(ECSparseReadTest, CopyFromReplicatedSourceProducesDenseCopy) {
+  const std::string rep_pool = get_temp_pool_name("cf_rep_src_");
+  ASSERT_EQ("", create_pool_pp(rep_pool, rados));
+  librados::IoCtx rep_ioctx;
+  ASSERT_EQ(0, rados.ioctx_create(rep_pool.c_str(), rep_ioctx));
+  auto guard = make_scope_guard([&] {
+    rep_ioctx.close();
+    destroy_pool_pp(rep_pool, rados);
+  });
+
+  const std::string src = "cf_rep_src_obj";
+  const std::string dst = "cf_rep_dst_obj";
+
+  // Replicated source with a real on-disk hole: data [0, 4096) and [8192, 12288).
+  bufferlist bl_a = create_pattern_buffer(4096, 'A');
+  bufferlist bl_b = create_pattern_buffer(4096, 'B');
+  ASSERT_EQ(0, rep_ioctx.write(src, bl_a, bl_a.length(), 0));
+  ASSERT_EQ(0, rep_ioctx.write(src, bl_b, bl_b.length(), 8192));
+
+  // Copy into the Fast EC fixture pool (ioctx).
+  ObjectWriteOperation op;
+  op.copy_from(src, rep_ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate(dst, &op));
+
+  bufferlist expected;
+  expected.append(bl_a);                 // [0, 4096)
+  expected.append_zero(8192 - 4096);     // [4096, 8192)
+  expected.append(bl_b);                 // [8192, 12288)
+
+  bufferlist read_bl;
+  ASSERT_EQ((int)expected.length(),
+            ioctx.read(dst, read_bl, expected.length(), 0));
+  ASSERT_TRUE(read_bl.contents_equal(expected))
+      << "replicated-source copy_from produced wrong destination data";
+}
+
+// ---------------------------------------------------------------------------
+// copy_from from a sparse (Fast EC) source into an append-only EC destination.
+//
+// An append-only EC pool (erasure, no ec_overwrites) cannot store holes: every
+// write must be a stripe-aligned append at the object's current size (see
+// pg_pool_t::requires_aligned_append()).  A Fast EC source sends its data
+// sparse (FLAG_SPARSE_READ + an extent map), so the destination's sparse write
+// path emits one write per non-contiguous extent at its object-space offset —
+// which an append-only pool cannot accept.  The first write at a non-zero or
+// unaligned offset makes ECTransaction assert (crashing the destination OSD) or
+// the copy op fail.
+//
+// The destination must instead fall back to a dense, zero-filled copy when it
+// requires aligned append.  Before that fix these tests fail (the copy_from op
+// errors out or the OSD asserts); after it the destination is a dense,
+// byte-identical copy of the source, with holes materialised as zeros.
+// ---------------------------------------------------------------------------
+
+// Single-chunk sparse source with a leading hole: the very first extent is at a
+// non-zero offset, so the pre-fix sparse write path tries to write past the end
+// of a freshly created append-only object.
+TEST_F(ECSparseReadTest, CopyFromSparseSourceToAppendOnlyECLeadingHole) {
+  // Append-only EC destination: an erasure pool WITHOUT ec_overwrites.  We
+  // deliberately do NOT call set_allow_ec_overwrites_pp(), so the pool keeps
+  // requires_aligned_append() == true.
+  const std::string ao_pool = get_temp_pool_name("cf_append_only_ec_");
+  ASSERT_EQ("", create_ec_pool_pp(ao_pool, rados, /*fast_ec=*/false));
+  rados.wait_for_latest_osdmap();
+  librados::IoCtx ao_ioctx;
+  ASSERT_EQ(0, rados.ioctx_create(ao_pool.c_str(), ao_ioctx));
+  auto guard = make_scope_guard([&] {
+    ao_ioctx.close();
+    destroy_ec_pool_pp(ao_pool, rados);
+  });
+
+  const std::string src = "cf_ao_lead_src";
+  const std::string dst = "cf_ao_lead_dst";
+
+  // Fast EC source with holes so the copy_get reply is sparse:
+  //   hole [0, 8192), data [8192, 12288), hole [12288, 20480),
+  //   data [20480, 24576), trailing hole up to a non-stripe-aligned size.
+  bufferlist bl_a = create_pattern_buffer(4096, 'A');
+  bufferlist bl_b = create_pattern_buffer(4096, 'B');
+  ASSERT_EQ(0, ioctx.write(src, bl_a, bl_a.length(), 8192));
+  ASSERT_EQ(0, ioctx.write(src, bl_b, bl_b.length(), 20480));
+  // End the object off a stripe boundary.
+  ASSERT_EQ(0, ioctx.trunc(src, 30000));
+
+  ObjectWriteOperation op;
+  op.copy_from(src, ioctx, 0, 0);
+  ASSERT_EQ(0, ao_ioctx.operate(dst, &op))
+      << "copy_from from a sparse Fast EC source into an append-only EC pool "
+         "failed (expected a dense fallback)";
+
+  // The destination must be a dense copy: holes materialise as zeros.
+  bufferlist expected;
+  expected.append_zero(8192);
+  expected.append(bl_a);                   // [8192, 12288)
+  expected.append_zero(20480 - 12288);     // [12288, 20480)
+  expected.append(bl_b);                   // [20480, 24576)
+  expected.append_zero(30000 - 24576);     // [24576, 30000)
+
+  bufferlist read_bl;
+  ASSERT_EQ((int)expected.length(),
+            ao_ioctx.read(dst, read_bl, expected.length(), 0));
+  ASSERT_TRUE(read_bl.contents_equal(expected))
+      << "append-only EC destination data mismatch after copy_from";
+}
+
+// Multi-chunk sparse source: the copy spans more than one copy_get chunk, so the
+// destination also exercises the per-chunk cursor/alignment handling on the
+// append-only (dense fallback) path.
+TEST_F(ECSparseReadTest, CopyFromSparseSourceToAppendOnlyECMultiChunk) {
+  const std::string ao_pool = get_temp_pool_name("cf_append_only_ec_mc_");
+  ASSERT_EQ("", create_ec_pool_pp(ao_pool, rados, /*fast_ec=*/false));
+  rados.wait_for_latest_osdmap();
+  librados::IoCtx ao_ioctx;
+  ASSERT_EQ(0, rados.ioctx_create(ao_pool.c_str(), ao_ioctx));
+  auto guard = make_scope_guard([&] {
+    ao_ioctx.close();
+    destroy_ec_pool_pp(ao_pool, rados);
+  });
+
+  // Matches the default osd_copyfrom_max_chunk (8 MiB); hardcoded because
+  // g_conf() is not initialised in this test binary.
+  static constexpr uint64_t chunk_size = 8 * 1024 * 1024;  // 8 MiB
+
+  const std::string src = "cf_ao_mc_src";
+  const std::string dst = "cf_ao_mc_dst";
+
+  // Holes spanning two copy chunks:
+  //   data [0, 4096), hole, data [chunk_size - 4096, chunk_size)  (chunk 1)
+  //   data [chunk_size, chunk_size + 4096), trailing hole         (chunk 2)
+  bufferlist bl_1a = create_pattern_buffer(4096, 'A');
+  bufferlist bl_1b = create_pattern_buffer(4096, 'B');
+  bufferlist bl_2a = create_pattern_buffer(4096, 'C');
+  ASSERT_EQ(0, ioctx.write(src, bl_1a, bl_1a.length(), 0));
+  ASSERT_EQ(0, ioctx.write(src, bl_1b, bl_1b.length(), chunk_size - 4096));
+  ASSERT_EQ(0, ioctx.write(src, bl_2a, bl_2a.length(), chunk_size));
+  ASSERT_EQ(0, ioctx.trunc(src, 2 * chunk_size));
+
+  ObjectWriteOperation op;
+  op.copy_from(src, ioctx, 0, 0);
+  ASSERT_EQ(0, ao_ioctx.operate(dst, &op))
+      << "multi-chunk copy_from from a sparse Fast EC source into an "
+         "append-only EC pool failed (expected a dense fallback)";
+
+  // Dense destination: spot-check the data extents and that a hole reads zero.
+  bufferlist got;
+  ASSERT_EQ(4096, ao_ioctx.read(dst, got, 4096, 0));
+  ASSERT_TRUE(got.contents_equal(bl_1a)) << "chunk1 head mismatch";
+  got.clear();
+  ASSERT_EQ(4096, ao_ioctx.read(dst, got, 4096, chunk_size - 4096));
+  ASSERT_TRUE(got.contents_equal(bl_1b)) << "chunk1 tail mismatch";
+  got.clear();
+  ASSERT_EQ(4096, ao_ioctx.read(dst, got, 4096, chunk_size));
+  ASSERT_TRUE(got.contents_equal(bl_2a)) << "chunk2 head mismatch";
+  got.clear();
+  ASSERT_EQ(4096, ao_ioctx.read(dst, got, 4096, 4096));
+  ASSERT_TRUE(got.contents_equal(create_zero_buffer(4096)))
+      << "hole did not read back as zeros on append-only destination";
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot/clone sparsity-preservation tests — EC only.
 // When a selfmanaged snapshot is armed and the head object is written, the OSD

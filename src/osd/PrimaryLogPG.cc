@@ -10263,10 +10263,6 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
           oi.size, ctx->op->coro_handles);
         if (result < 0)
           return result;
-        // Replicated pool: get extent map via synchronous fiemap.
-        osd->store->fiemap(ch,
-          ghobject_t(oi.soid, ghobject_t::NO_GEN, whoami_shard().shard),
-          cursor.data_offset, max_read, reply_obj.extent_map);
       }
       left -= max_read;
       cursor.data_offset += max_read;
@@ -11045,6 +11041,36 @@ void PrimaryLogPG::_write_copy_chunk(CopyOpRef cop, PGTransaction *t)
     t->create(cop->results.temp_oid);
   }
   if (!cop->temp_cursor.data_complete) {
+    if (cop->is_sparse_read && pool.info.requires_aligned_append()) {
+      /**
+       * Append-only EC destinations cannot store holes: every write must be a
+       * stripe-aligned append at the object's current size. Rebuild this chunk
+       * as dense, zero-filling the holes, and write it through the dense /
+       * aligned-append path below (which keeps the required_alignment() trim).
+       */
+      const uint64_t chunk_start = cop->temp_cursor.data_offset;
+      const uint64_t chunk_end = cop->cursor.data_offset;
+      bufferlist dense;
+      uint64_t bl_pos = 0;      // cursor into the packed, non-hole bytes
+      uint64_t pos = chunk_start;
+      for (auto& [ext_off, ext_len] : cop->extent_map) {
+        ceph_assert(ext_off >= pos);
+        if (ext_off > pos) {
+          dense.append_zero(ext_off - pos);
+        }
+        bufferlist slice;
+        slice.substr_of(cop->data, bl_pos, ext_len);
+        dense.append(slice);
+        bl_pos += ext_len;
+        pos = ext_off + ext_len;
+      }
+      if (pos < chunk_end) {
+        dense.append_zero(chunk_end - pos);
+      }
+      cop->data.swap(dense);
+      cop->extent_map.clear();
+      cop->is_sparse_read = false;
+    }
     ceph_assert(cop->is_sparse_read ||
     cop->data.length() + cop->temp_cursor.data_offset ==
     cop->cursor.data_offset);
