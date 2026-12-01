@@ -17331,6 +17331,7 @@ def multipart_checksum_3parts_helper(key=None, checksum_algo=None, checksum_type
 
     response = client.create_multipart_upload(Bucket=bucket, Key=key, ChecksumAlgorithm=checksum_algo, ChecksumType=checksum_type)
     assert checksum_algo == response['ChecksumAlgorithm']
+    assert checksum_type == response['ChecksumType']
     upload_id = response['UploadId']
 
     cksum_arg_name = "Checksum" + checksum_algo
