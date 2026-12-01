@@ -634,6 +634,39 @@ struct seastore_test_t :
         std::move(t)).get();
     }
 
+    void set_omap_header(
+      SeaStoreShard &sharded_seastore,
+      const bufferlist &header) {
+      CTransaction t;
+      t.omap_setheader(cid, oid, header);
+      sharded_seastore.do_transaction(
+        coll,
+        std::move(t)).get();
+    }
+
+    void omap_clear(
+      SeaStoreShard &sharded_seastore) {
+      CTransaction t;
+      t.omap_clear(cid, oid);
+      sharded_seastore.do_transaction(
+        coll,
+        std::move(t)).get();
+    }
+
+    // std::nullopt if the object has no omap header
+    std::optional<bufferlist> get_omap_header(
+      SeaStoreShard &sharded_seastore) {
+      return sharded_seastore.omap_get_header(coll, oid
+      ).safe_then([](auto bl) {
+        return std::make_optional(std::move(bl));
+      }).handle_error(
+        crimson::ct_error::enodata::handle([] {
+          return std::optional<bufferlist>();
+        }),
+        SeaStoreShard::get_attr_errorator::assert_all("unexpected error")
+      ).get();
+    }
+
     SeaStoreShard::attrs_t get_attrs(
       SeaStoreShard &sharded_seastore) {
       return sharded_seastore.get_attrs(coll, oid)
@@ -1545,6 +1578,56 @@ TEST_P(seastore_test_t, attr)
     EXPECT_EQ(oi, oi2);
     EXPECT_EQ(ss, ss2);
   }
+  });
+}
+
+// The omap header is stored in the XATTR tree, but it is not an xattr:
+// RMATTRS must keep it and OMAP_CLEAR must remove it.
+TEST_P(seastore_test_t, rmattrs_keeps_omap_header)
+{
+  run_async([this] {
+    auto& test_obj = get_object(make_oid(0));
+    test_obj.touch(*sharded_seastore);
+
+    bufferlist val = make_bufferlist(16);
+
+    // RMATTRS on an object without a header does not create one
+    test_obj.set_attr(*sharded_seastore, "test_key", val);
+    test_obj.rm_attrs(*sharded_seastore);
+    EXPECT_FALSE(test_obj.get_omap_header(*sharded_seastore));
+
+    bufferlist header = make_bufferlist(128);
+    test_obj.set_omap_header(*sharded_seastore, header);
+    test_obj.set_attr(*sharded_seastore, OI_ATTR, val);
+    test_obj.set_attr(*sharded_seastore, SS_ATTR, val);
+    test_obj.set_attr(*sharded_seastore, "test_key", val);
+
+    test_obj.rm_attrs(*sharded_seastore);
+
+    auto attrs = test_obj.get_attrs(*sharded_seastore);
+    EXPECT_EQ(attrs.find(OI_ATTR), attrs.end());
+    EXPECT_EQ(attrs.find(SS_ATTR), attrs.end());
+    EXPECT_EQ(attrs.find("test_key"), attrs.end());
+    auto header2 = test_obj.get_omap_header(*sharded_seastore);
+    ASSERT_TRUE(header2);
+    EXPECT_TRUE(header2->contents_equal(header));
+
+    // a second RMATTRS (only the header is in the tree) keeps it too
+    test_obj.rm_attrs(*sharded_seastore);
+    header2 = test_obj.get_omap_header(*sharded_seastore);
+    ASSERT_TRUE(header2);
+    EXPECT_TRUE(header2->contents_equal(header));
+
+    // an empty header is kept too
+    test_obj.set_omap_header(*sharded_seastore, bufferlist());
+    test_obj.set_attr(*sharded_seastore, "test_key", val);
+    test_obj.rm_attrs(*sharded_seastore);
+    header2 = test_obj.get_omap_header(*sharded_seastore);
+    ASSERT_TRUE(header2);
+    EXPECT_EQ(header2->length(), 0u);
+
+    test_obj.omap_clear(*sharded_seastore);
+    EXPECT_FALSE(test_obj.get_omap_header(*sharded_seastore));
   });
 }
 
