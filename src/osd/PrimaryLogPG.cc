@@ -9172,7 +9172,6 @@ inline int PrimaryLogPG::_delete_oid(
   if (whiteout) {
     dout(20) << __func__ << " setting whiteout on " << soid << dendl;
     oi.set_flag(object_info_t::FLAG_WHITEOUT);
-    oi.force_allocated_extents.clear();
     ctx->delta_stats.num_whiteouts++;
     t->create(soid);
     ctx->use_replace_op = true;

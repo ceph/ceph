@@ -6346,6 +6346,7 @@ struct object_info_t {
   void new_object() {
     clear_data_digest();
     clear_omap_digest();
+    force_allocated_extents.clear();
   }
 
   eversion_t get_version_for_shard(shard_id_t shard) const {

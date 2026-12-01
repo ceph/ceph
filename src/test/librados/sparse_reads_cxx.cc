@@ -311,6 +311,54 @@ TEST_F(ECSparseReadTest, WriteClearsTrackedExtentWithNonZeroOverwrite) {
   ASSERT_FALSE(get_force_allocated_extents(oid).has_value());
 }
 
+// A plain (non-whiteout) delete must not leave a stale force-allocated extent
+// behind.  If it does, the next write that re-creates the object persists the
+// old extent, so a degraded sparse read or recovery would treat on-disk holes
+// as allocated zeros.
+//
+// Sequence: write zeros (FAE={0,4096}), remove, then write *non-zero* data at a
+// different offset.  The re-created object must have no FAE, since the only
+// extent that was ever tracked belonged to the now-deleted object and the new
+// write contains no zero blocks of its own.
+//
+// Note: with the remove and re-create in separate ops the object context may be
+// reloaded fresh (empty FAE) between them, so this case does not always trigger
+// the bug on its own; it is a regression guard.  The deterministic reproducer is
+// DeleteAndWriteInOneOpClearsStaleExtent below, which shares one OpContext.
+TEST_F(ECSparseReadTest, DeleteClearsTrackedExtentAcrossRecreate) {
+  std::string oid = "delete_clears_tracked_extent_recreate";
+
+  bufferlist zero_bl = create_zero_buffer(4096);
+  ASSERT_EQ(0, ioctx.write(oid, zero_bl, zero_bl.length(), 0));
+  ASSERT_TRUE(get_force_allocated_extents(oid).has_value());
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+
+  bufferlist data_bl = create_pattern_buffer(4096, 'Z');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 8192));
+
+  ASSERT_FALSE(get_force_allocated_extents(oid).has_value());
+}
+
+// Deterministic variant: a DELETE+WRITE in a single op shares one OpContext, so
+// the stale FAE is carried through to the re-created object regardless of object
+// context caching behaviour.  The write targets a different offset with non-zero
+// data, so the only way FAE could be non-empty is the un-cleared delete extent.
+TEST_F(ECSparseReadTest, DeleteAndWriteInOneOpClearsStaleExtent) {
+  std::string oid = "delete_write_one_op_clears_extent";
+
+  bufferlist zero_bl = create_zero_buffer(4096);
+  ASSERT_EQ(0, ioctx.write(oid, zero_bl, zero_bl.length(), 0));
+  ASSERT_TRUE(get_force_allocated_extents(oid).has_value());
+
+  bufferlist data_bl = create_pattern_buffer(4096, 'Z');
+  ObjectWriteOperation op;
+  op.remove();
+  op.write(8192, data_bl);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+
+  ASSERT_FALSE(get_force_allocated_extents(oid).has_value());
+}
 // Test WRITEFULL operation
 TEST_P(SparseReadTest, WritefullOperation) {
   std::string oid = "writefull_op";
