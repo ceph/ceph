@@ -19,5 +19,6 @@
 #include "interface.h"
 #include "scan.h"
 #include "content.h"
+#include "checked.h"
 
 #endif
