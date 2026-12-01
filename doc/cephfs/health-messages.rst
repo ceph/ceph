@@ -350,9 +350,11 @@ The warning clears after the next deep scrub of the placement group that the
 message names. To clear it sooner, run ``ceph pg deep-scrub <pgid>``.
 
 The MDS never fragments the root directory, whose object is
-``1.00000000``, or directories inside stray directories, and it does not
-split stray directories on its own. The stray directories' objects are
-``600.00000000`` through ``609.00000000`` for rank 0.
+``1.00000000``, or directories inside stray directories. The MDS splits a
+stray directory fragment on its own when it has more than
+:confval:`mds_bal_split_size` entries, but not when it is too large only in
+bytes. For rank 0, the names of the stray directories' objects start with
+``600.`` through ``609.``, for example ``600.00000000``.
 For the root directory, move its entries into subdirectories. For stray
 directories, evaluate the strays with a recursive scrub of ``~mdsdir`` (see
 :ref:`mds-scrub`).
