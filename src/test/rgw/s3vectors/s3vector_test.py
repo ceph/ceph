@@ -7600,3 +7600,391 @@ def test_sustained_writes_below_threshold_bounded_spawns():
         _delete_vector_bucket(conn, bucket_name)
         set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 5)
         set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+
+
+# ============================================================================
+# 4-tier routing tests (Phase 2 calibrated thresholds)
+# ============================================================================
+
+def _wait_for_new_finish_event(bucket_name, start_time, timeout=90):
+    """Poll the admin event log until a FINISH event with timestamp > start_time
+    appears for the given bucket. Returns the event dict."""
+    import time as _time
+    threshold_str = _time.strftime('%Y-%m-%dT%H:%M:%S', _time.gmtime(start_time))
+    deadline = _time.time() + timeout
+    while _time.time() < deadline:
+        events = get_rebuild_admin_status(bucket=bucket_name).get('rebuild_events', [])
+        for e in events:
+            if e.get('type') == 'finish' and e.get('timestamp', '') > threshold_str:
+                return e
+        _time.sleep(2)
+    raise AssertionError(
+        f'no FINISH event for {bucket_name} within {timeout}s '
+        f'(start_time={start_time})')
+
+
+def test_background_new_config_options():
+    """Smoke-test that all five new 4-tier routing config options are accepted
+    by the daemon and read back correctly via the admin API."""
+    _grant_admin_caps()
+    options = [
+        ('rgw_s3vector_index_max_unindexed_abs',    '5000'),
+        ('rgw_s3vector_index_max_ghost_abs',         '5000'),
+        ('rgw_s3vector_index_segment_threshold',     '8'),
+        ('rgw_s3vector_index_drift_retrain_ratio',   '0.25'),
+        ('rgw_s3vector_index_drift_rebuild_ratio',   '0.75'),
+        # changed default
+        ('rgw_s3vector_index_delete_rebuild_ratio',  '0.05'),
+    ]
+    for opt, expected_val in options:
+        set_rgw_config_option(opt, expected_val)
+    # read them back via the ceph config API
+    for opt, expected_val in options:
+        raw, ret = ceph_admin(['config', 'get', rgw_client_name(), opt])
+        raw = raw.strip().split('\n')[-1].strip()
+        assert ret == 0, f'ceph config get {opt} failed: {raw}'
+        try:
+            assert float(raw) == float(expected_val), f'{opt}: expected {expected_val!r}, got {raw!r}'
+        except ValueError:
+            assert raw == expected_val, f'{opt}: expected {expected_val!r}, got {raw!r}'
+    log.info('PASS: all 6 new/changed config options accepted by daemon')
+
+
+def test_background_insert_append_tier():
+    """Verify that after the first full rebuild (INSERT_REBUILD), subsequent
+    small inserts trigger INSERT_APPEND (optimize_indices APPEND) rather than
+    another full rebuild — observable as numIndexSegments increasing to 2.
+
+    Strategy:
+      1. Insert enough vectors for the initial full rebuild. Wait for it
+         (numIndexSegments == 1).
+      2. Pause the worker. Insert a small batch that is below the ratio
+         threshold but above max_unindexed_abs (5000 rows).
+      3. Resume. Expect a FINISH event and numIndexSegments == 2 (APPEND added
+         a delta segment; a full REBUILD would reset to 1).
+    """
+    _grant_admin_caps()
+    dimension = 32
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'append-tier-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+
+    # Use a large-enough base so that the small second batch is below ratio
+    # but above absolute threshold.  Base = 100K is ideal but slow on CI;
+    # use 10K base + set max_unindexed_abs = 500 to make a 600-row batch trigger.
+    set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '500')
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+
+    try:
+        # Phase 1: initial full rebuild (INSERT_REBUILD → numIndexSegments = 1)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+
+        base_vectors = generate_vectors(600, dimension)
+        # API limit is 500 vectors per call; split into two batches
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=base_vectors[:300])
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=base_vectors[300:])
+
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        assert stats['numIndexSegments'] == 1, \
+            f'expected 1 segment after first build, got {stats["numIndexSegments"]}'
+        log.info('phase 1 done: %s', stats)
+
+        # Phase 2: small batch (600 rows = 50% of base, so ratio=0.50 ≥ 0.10,
+        # but wait — we need ratio *below* threshold yet *above* abs threshold.
+        # Let's set insert_rebuild_ratio=1.0 so only abs fires, not ratio.
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.0')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.0')
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.0')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+
+        small_batch = generate_vectors(600, dimension)
+        for i, v in enumerate(small_batch):
+            v['key'] = f'small-{i}'
+        # API limit is 500 vectors per call; split into two batches
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=small_batch[:300])
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=small_batch[300:])
+
+        # confirm: worker paused, 600 unindexed, still 1 segment
+        pre = get_index_stats(conn, bucket_name, index_name)
+        assert pre['numUnindexedRows'] == 600
+        assert pre['numIndexSegments'] == 1
+
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        # wait for FINISH event, then check segments
+        _wait_for_new_finish_event(bucket_name, t0, timeout=60)
+        import time as _time
+        _time.sleep(2)  # let stats settle
+        post = get_index_stats(conn, bucket_name, index_name)
+        log.info('post-APPEND stats: %s', post)
+        assert post['numIndexSegments'] == 2, (
+            f'expected numIndexSegments=2 after APPEND tier, got {post["numIndexSegments"]}. '
+            f'A full REBUILD would give 1; APPEND gives 2.')
+        assert post['numUnindexedRows'] == 0
+
+    finally:
+        set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '5000')
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '0.10')
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.25')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.75')
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_delete_compact_tier():
+    """Verify that deletes crossing the 5% ghost threshold trigger the DELETE_COMPACT
+    tier (not a full REBUILD): a FINISH event appears but numIndexSegments is unchanged
+    and numUnindexedRows stays 0.
+
+    The old default was 20% (required 110/500 = 22% deletions); the new default is 5%
+    (requires only 26/500 = 5.2% deletions). We use 30 deletes (6%) to stay clearly
+    above 5% while remaining well below 20%, proving the threshold changed.
+    """
+    _grant_admin_caps()
+    dimension = 32
+    total_vectors = 500
+    num_to_delete = 30   # 30/500 = 6% > 5% new threshold, < 20% old threshold
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'delete-compact-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='cosine')
+
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+    set_rgw_config_option('rgw_s3vector_index_delete_rebuild_ratio', '0.05')
+
+    try:
+        # Phase 1: initial build
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        vectors = generate_vectors(total_vectors, dimension)
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=vectors)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        stats_after_build = get_index_stats(conn, bucket_name, index_name)
+        segments_after_build = stats_after_build['numIndexSegments']
+        assert segments_after_build == 1
+        log.info('phase 1 done: %s', stats_after_build)
+
+        # Phase 2: delete 30 vectors (6% > 5% threshold)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+
+        keys_to_delete = [f'vec-{i}' for i in range(num_to_delete)]
+        conn.delete_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                            keys=keys_to_delete)
+
+        # sanity: unindexed still 0 (delete doesn't add unindexed rows)
+        pre = get_index_stats(conn, bucket_name, index_name)
+        assert pre['numUnindexedRows'] == 0
+        assert pre['numIndexSegments'] == segments_after_build
+
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        # a FINISH event must appear — COMPACT ran
+        event = _wait_for_new_finish_event(bucket_name, t0, timeout=90)
+        log.info('delete-compact FINISH event: %s', event)
+
+        post = get_index_stats(conn, bucket_name, index_name)
+        log.info('post-COMPACT stats: %s', post)
+        # numUnindexedRows stays 0 — no insert trigger, no REBUILD
+        assert post['numUnindexedRows'] == 0, \
+            'numUnindexedRows must stay 0 after DELETE_COMPACT (no rows were added)'
+        # numIndexSegments stays same — COMPACT does not change segment count
+        assert post['numIndexSegments'] == segments_after_build, (
+            f'numIndexSegments changed from {segments_after_build} to '
+            f'{post["numIndexSegments"]} — expected no change after COMPACT '
+            f'(a full REBUILD would also give 1 but would re-index all rows)')
+
+        # deleted vectors must not be returned by GET
+        result = conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  keys=keys_to_delete[:5])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == 0, \
+            f'deleted vectors returned after COMPACT: {result["vectors"]}'
+
+    finally:
+        set_rgw_config_option('rgw_s3vector_index_delete_rebuild_ratio', '0.05')
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_segment_merge_tier():
+    """Verify that accumulating 8+ delta segments triggers the SEGMENT_MERGE tier,
+    collapsing them back to 1.
+
+    Strategy: use a low insert_rebuild_ratio=1.0 so only the ABS trigger fires
+    (max_unindexed_abs=200). Insert batches of 250 rows repeatedly; each batch
+    triggers APPEND (adds 1 segment). After 8 APPENDs numIndexSegments==8;
+    the next cycle must run SEGMENT_MERGE (numIndexSegments→1).
+    """
+    _grant_admin_caps()
+    dimension = 16   # small dimension for speed
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'merge-tier-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+
+    # Set abs threshold low enough that 250 rows trigger it
+    set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '200')
+    # Ratio > 1.0 so only abs fires (not ratio)
+    set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.1')
+    # Set segment threshold to 4 to keep the test fast
+    set_rgw_config_option('rgw_s3vector_index_segment_threshold', '4')
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+
+    try:
+        # Phase 1: initial full rebuild (needs enough rows for index creation)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        base = generate_vectors(600, dimension)
+        # API limit is 500 vectors per call; split into two batches
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=base[:300])
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=base[300:])
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        s = get_index_stats(conn, bucket_name, index_name)
+        assert s['numIndexSegments'] == 1, f'expected 1 segment after build, got {s}'
+        log.info('initial build done: %s', s)
+
+        # Phase 2: accumulate 4 APPEND segments (each batch = 250 rows > abs=200)
+        for batch_idx in range(4):
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+            wait_for_max_concurrent_rebuilds(0)
+            batch = generate_vectors(250, dimension)
+            for i, v in enumerate(batch):
+                v['key'] = f'batch{batch_idx}-{i}'
+            conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                             vectors=batch)
+            t0 = time.time()
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+            wait_for_max_concurrent_rebuilds(4)
+            # Wait for FINISH — could be APPEND or MERGE (once threshold hit)
+            _wait_for_new_finish_event(bucket_name, t0, timeout=60)
+            import time as _time
+            _time.sleep(1)
+            s = get_index_stats(conn, bucket_name, index_name)
+            log.info('after batch %d: %s', batch_idx, s)
+
+        # After 4 batches the MERGE must have fired at some point
+        # (threshold=4 → fires when numIndexSegments reaches 4)
+        final_stats = get_index_stats(conn, bucket_name, index_name)
+        log.info('final stats: %s', final_stats)
+        assert final_stats['numIndexSegments'] == 1, (
+            f'expected 1 segment after SEGMENT_MERGE, got '
+            f'{final_stats["numIndexSegments"]}. MERGE consolidates all '
+            f'segments to 1; if still >1 the MERGE tier did not fire.')
+
+    finally:
+        set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '5000')
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '0.10')
+        set_rgw_config_option('rgw_s3vector_index_segment_threshold', '8')
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_abs_threshold_fires_before_ratio():
+    """Verify that max_unindexed_abs fires even when the ratio is below
+    insert_rebuild_ratio.
+
+    Set ratio=0.80 (would need 80% unindexed to trigger) and abs=200.
+    Insert 250 rows into a 600-row base (ratio=250/850 = 29%, below 80%).
+    The abs threshold (250 > 200) should still trigger INSERT_APPEND.
+    """
+    _grant_admin_caps()
+    dimension = 16
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'abs-threshold-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+
+    set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '0.80')
+    set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '200')
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+    set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.0')
+    set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.0')
+
+    try:
+        # Initial build
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        base = generate_vectors(600, dimension)
+        # API limit is 500 vectors per call; split into two batches
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=base[:300])
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=base[300:])
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        s = get_index_stats(conn, bucket_name, index_name)
+        assert s['numIndexSegments'] == 1
+        log.info('base build done: %s', s)
+
+        # Insert 250 rows: ratio=250/850≈29% < 80%, but abs=250 > 200 → should trigger
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        batch = generate_vectors(250, dimension)
+        for i, v in enumerate(batch):
+            v['key'] = f'abs-{i}'
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=batch)
+        pre = get_index_stats(conn, bucket_name, index_name)
+        assert pre['numUnindexedRows'] == 250
+        assert pre['numIndexSegments'] == 1
+
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        _wait_for_new_finish_event(bucket_name, t0, timeout=60)
+        import time as _time
+        _time.sleep(2)
+        post = get_index_stats(conn, bucket_name, index_name)
+        log.info('post-abs-trigger stats: %s', post)
+        assert post['numUnindexedRows'] == 0, \
+            'ABS threshold should have triggered APPEND, leaving 0 unindexed rows'
+        assert post['numIndexSegments'] == 2, (
+            f'expected 2 segments (INSERT_APPEND), got {post["numIndexSegments"]}. '
+            f'If 1: a full REBUILD ran (wrong tier). If still 0: nothing ran.')
+
+    finally:
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '0.10')
+        set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '5000')
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.25')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.75')
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)

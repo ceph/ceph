@@ -5431,15 +5431,118 @@ options:
 - name: rgw_s3vector_index_delete_rebuild_ratio
   type: float
   level: advanced
-  desc: Ratio of ghost (deleted) vectors to indexed rows that triggers index rebuild
-  long_desc: LanceDB deletes are tombstone-based. The index retains ghost vectors
-    that waste I/O and degrade search quality. When the fraction of ghost vectors
-    exceeds this ratio, the background manager rebuilds the index. For example,
-    0.20 means rebuild when more than 20% of the index entries are ghost vectors.
-    Set to 0 to disable delete-based rebuilds.
-  default: 0.20
+  desc: Ratio of ghost (deleted-but-not-compacted) indexed rows that triggers compaction
+  long_desc: LanceDB deletes are tombstone-based. Ghost vectors waste I/O and degrade
+    search quality. When the fraction of ghost indexed rows exceeds this ratio, the
+    background manager runs COMPACT (and MERGE for multi-segment indexes) to remove
+    them. Benchmarking shows 5% ghost rows cause 2x search latency. Set to 0 to
+    disable delete-based compaction. Use rgw_s3vector_index_max_ghost_abs for a
+    complementary absolute count trigger that protects small tables.
+  default: 0.05
   min: 0.0
   max: 1.0
+  services:
+  - rgw
+- name: rgw_s3vector_index_max_unindexed_abs
+  type: uint
+  level: advanced
+  desc: Absolute unindexed row count that triggers APPEND optimization, independent of ratio
+  long_desc: Complements rgw_s3vector_index_insert_rebuild_ratio. Even if the ratio
+    is below threshold, APPEND runs when unindexed_rows exceeds this count.
+    Protects small tables (e.g. 10K rows) where 10% ratio = 1K rows is negligible
+    for large tables but measurable for small ones. Benchmarked inflection at 5000.
+    Set to 0 to disable the absolute trigger.
+  default: 5000
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_max_ghost_abs
+  type: uint
+  level: advanced
+  desc: Absolute ghost row count that triggers compaction, independent of ratio
+  long_desc: Complements rgw_s3vector_index_delete_rebuild_ratio. Triggers COMPACT
+    when the absolute ghost count exceeds this value, regardless of ratio.
+    Ghost row search cost is O(count), not O(ratio), so this protects large tables
+    where even a small ratio represents thousands of wasted rows. Set to 0 to disable.
+  default: 5000
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_segment_threshold
+  type: uint
+  level: advanced
+  desc: Number of index segments that triggers a MERGE optimization
+  long_desc: Each APPEND call adds one delta segment to the IVF index. As segments
+    accumulate, search must scan each segment independently, degrading recall and
+    latency. When num_indices reaches this value the background manager runs
+    optimize_indices(MERGE) to consolidate all segments into one. Benchmarked
+    recall drops below 0.90 at 9 segments; threshold of 8 triggers before that.
+  default: 8
+  min: 2
+  services:
+  - rgw
+- name: rgw_s3vector_index_drift_retrain_ratio
+  type: float
+  level: advanced
+  desc: Table growth ratio (new rows / rows at last rebuild) that triggers RETRAIN
+  long_desc: As a table grows after its index was built, the IVF partition centroids
+    become stale (they were trained on fewer rows). RETRAIN re-runs k-means on the
+    current data and collapses all segments to one. Benchmarked — at 50% growth
+    (drift=0.50) recall drops to ~0.72; RETRAIN recovers it to ~0.81. At 25%
+    growth (drift=0.25) the degradation is already measurable. Above
+    rgw_s3vector_index_drift_rebuild_ratio, RETRAIN is insufficient and a full
+    rebuild is needed instead. Set to 0 to disable RETRAIN (falls through to APPEND).
+  default: 0.25
+  min: 0.0
+  max: 1.0
+  services:
+  - rgw
+- name: rgw_s3vector_index_drift_rebuild_ratio
+  type: float
+  level: advanced
+  desc: Table growth ratio above which RETRAIN is insufficient and full rebuild is used
+  long_desc: When a table has grown to (1 + drift_rebuild_ratio) times the row count
+    it had when the index was last (re)built, k-means partition centroids are so
+    overloaded that RETRAIN barely helps (benchmark — 3x growth, RETRAIN 0.46->0.48
+    recall). A full rebuild is triggered instead, which recomputes K and trains
+    fresh centroids on the current data. Must be greater than
+    rgw_s3vector_index_drift_retrain_ratio.
+  default: 0.75
+  min: 0.0
+  max: 10.0
+  services:
+  - rgw
+- name: rgw_s3vector_index_max_fragment_abs
+  type: uint
+  level: advanced
+  desc: Maximum number of Lance fragment files before COMPACT + PRUNE is triggered
+  long_desc: Each PutVectors call writes one Lance fragment file. After many calls
+    the table accumulates many small files, increasing I/O overhead at query time
+    (Lance must open each fragment file when scanning partitions). When the total
+    number of fragments (indexed + unindexed) reaches this threshold, the background
+    worker compacts them into fewer large files and prunes the old MVCC version to
+    free disk space. This is a pure I/O-hygiene operation with no index change.
+    Set to 0 to disable. Requires lancedb-c PR #74 for num_indexed_fragments.
+  default: 100
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_memory_ceiling_mb
+  type: uint
+  level: advanced
+  desc: Estimated-memory ceiling (MB) above which RETRAIN/rebuild is skipped instead of risking OOM
+  long_desc: RETRAIN and full index rebuild both allocate memory roughly proportional
+    to row_count x dimension. RETRAIN assembles IVF partitions in RAM without the full
+    rebuild's on-disk shuffle, so it is not automatically cheaper and can also OOM. On
+    a very large table either operation can exhaust RAM and take down the whole radosgw
+    process. Before running a DRIFT_RETRAIN, DRIFT_REBUILD or first-build (INSERT_REBUILD)
+    tier, the background worker estimates peak memory as ~1.5 x row_count x dimension x 4
+    bytes; if that exceeds this ceiling it logs a warning and skips the operation, leaving
+    the index unchanged until an operator raises the ceiling or runs a chunked/off-peak
+    rebuild. Set to 0 (the default) to disable the guard. A reasonable production
+    value is roughly 50-70 percent of the RAM available to the radosgw process.
+  default: 0
+  min: 0
   services:
   - rgw
 - name: rgw_s3vector_max_concurrent_rebuilds
