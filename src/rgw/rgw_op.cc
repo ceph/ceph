@@ -3452,6 +3452,29 @@ void RGWSetBucketVersioning::execute(optional_yield y)
   bool modified = mfa_set_status;
 
   op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&] {
+      // the checks above ran against the bucket info loaded with the request;
+      // after a raced write, retry_raced_bucket_write() reloads it, and the
+      // change must be checked again against the info it is applied to
+      {
+        const auto& cur_info = s->bucket->get_info();
+        if (cur_info.obj_lock_enabled() && versioning_status != VersioningEnabled) {
+          s->err.message = "bucket versioning cannot be disabled on buckets with object lock enabled";
+          ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+          return -ERR_INVALID_BUCKET_STATE;
+        }
+        if (cur_info.mfa_enabled() && !s->mfa_verified) {
+          bool changes_versioning = false;
+          if (versioning_status == VersioningEnabled) {
+            changes_versioning = (cur_info.flags & BUCKET_VERSIONS_SUSPENDED) != 0;
+          } else if (versioning_status == VersioningSuspended) {
+            changes_versioning = (cur_info.flags & BUCKET_VERSIONS_SUSPENDED) == 0;
+          }
+          if (changes_versioning) {
+            return -ERR_MFA_REQUIRED;
+          }
+        }
+      }
+
       if (mfa_set_status) {
         if (mfa_status) {
           s->bucket->get_info().flags |= BUCKET_MFA_ENABLED;
