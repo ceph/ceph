@@ -21757,6 +21757,34 @@ def test_upload_part_copy_percent_encoded_key():
     content = final_obj['Body'].read()
     assert content == b"foo"
 
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_upload_part_copy_reports_checksum():
+    client = get_client()
+    bucket = get_new_bucket()
+    body = b'upload part copy checksum'
+    client.put_object(Bucket=bucket, Key='src', Body=body)
+
+    response = client.create_multipart_upload(Bucket=bucket, Key='dst',
+                                              ChecksumAlgorithm='SHA256')
+    upload_id = response['UploadId']
+
+    response = client.upload_part_copy(Bucket=bucket, Key='dst', PartNumber=1,
+                                       UploadId=upload_id,
+                                       CopySource={'Bucket': bucket, 'Key': 'src'})
+    expected = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    assert expected == response['CopyPartResult']['ChecksumSHA256']
+
+    part = b'upload part'
+    part_sha256 = base64.b64encode(hashlib.sha256(part).digest()).decode()
+    response = client.upload_part(Bucket=bucket, Key='dst', PartNumber=2,
+                                  UploadId=upload_id, Body=part,
+                                  ChecksumAlgorithm='SHA256',
+                                  ChecksumSHA256=part_sha256)
+    assert 'x-amz-checksum-type' not in response['ResponseMetadata']['HTTPHeaders']
+
+    client.abort_multipart_upload(Bucket=bucket, Key='dst', UploadId=upload_id)
+
 def check_delete_marker(client, bucket, key, status):
     dm_header_val = 'none'
 
