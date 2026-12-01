@@ -2179,7 +2179,6 @@ protected:
   RGWAccessControlPolicy policy;
   bool truncated;
   rgw_placement_rule* placement;
-  std::optional<rgw::cksum::Cksum> cksum;
 
 public:
   RGWListMultipart() {

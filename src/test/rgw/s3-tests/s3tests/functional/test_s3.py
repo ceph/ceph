@@ -17350,6 +17350,14 @@ def multipart_checksum_3parts_helper(key=None, checksum_algo=None, checksum_type
     etag3 = response['ETag'].strip('"')
     cksum3 = response[cksum_arg_name]
 
+    response = client.list_parts(Bucket=bucket, Key=key, UploadId=upload_id)
+    assert checksum_algo == response['ChecksumAlgorithm']
+    assert checksum_type == response['ChecksumType']
+    part_checksums = [cksum1, cksum2, cksum3]
+    for part in response['Parts']:
+        part_number = part['PartNumber']
+        assert part[cksum_arg_name] == part_checksums[part_number - 1]
+
     upload_args = {cksum_arg_name : kwargs['composite_cksum']}
     response = client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={'Parts': [
         {'ETag': etag1, cksum_arg_name: cksum1, 'PartNumber': 1},
