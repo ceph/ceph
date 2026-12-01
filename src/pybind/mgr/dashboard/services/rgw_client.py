@@ -60,6 +60,44 @@ DEFAULT_USER_RATELIMIT = {
     }
 }
 
+# Match userinfo from AMQP/Kafka URLs. Greedy [^/]+ backtracks to the last '@'
+# before the path so passwords may themselves contain '@'.
+_NOTIFICATION_ENDPOINT_USERINFO_RE = re.compile(
+    r'^(?:amqp|amqps|kafka)://([^/]+)@', re.IGNORECASE)
+# Hyphen, underscore and period are URL-safe in userinfo and must stay valid.
+_NOTIFICATION_PASSWORD_SPECIAL_RE = re.compile(r'[^A-Za-z0-9._-]')
+NOTIFICATION_PASSWORD_SPECIAL_CHAR_MSG = (
+    'Special characters are not allowed in the password')
+
+
+def _notification_endpoint_password(push_endpoint: str) -> Optional[str]:
+    """Return the password from an AMQP or Kafka push endpoint userinfo."""
+    match = _NOTIFICATION_ENDPOINT_USERINFO_RE.match(push_endpoint)
+    if not match:
+        return None
+    userinfo = match.group(1)
+    if ':' not in userinfo:
+        return None
+    return userinfo.split(':', 1)[1]
+
+
+def validate_notification_endpoint_password(push_endpoint: Optional[str]) -> None:
+    """Reject AMQP/Kafka passwords that contain special characters.
+
+    These passwords are copied into the push endpoint URL. Characters such as
+    @, #, %, ^, & and * make that URL invalid, which previously caused a 500
+    instead of a validation error.
+    """
+    if not push_endpoint:
+        return
+    password = _notification_endpoint_password(push_endpoint)
+    if password and _NOTIFICATION_PASSWORD_SPECIAL_RE.search(password):
+        raise DashboardException(
+            msg=NOTIFICATION_PASSWORD_SPECIAL_CHAR_MSG,
+            component='rgw',
+            http_status_code=400,
+            code='invalid_password')
+
 
 class NoRgwDaemonsException(Exception):
     def __init__(self):
@@ -1334,6 +1372,7 @@ class RgwClient(RestClient):
                      use_ssl: Optional[bool] = False,
                      kafka_brokers: Optional[str] = None, mechanism: Optional[str] = None,
                      ):
+        validate_notification_endpoint_password(push_endpoint)
         params = {'Name': name}
 
         if push_endpoint:

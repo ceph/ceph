@@ -321,7 +321,7 @@
             <div cdsCol>
               <cds-password-label
                 labelInputID="password"
-                [invalid]="!topicForm.controls.password.valid && topicForm.controls.password.dirty"
+                [invalid]="topicForm.controls.password.hasError('specialCharacters')"
                 [invalidText]="passwordError"
                 i18n
                 helperText="Enter the password for the push endpoint"
@@ -337,18 +337,11 @@
                 />
               </cds-password-label>
               <ng-template #passwordError>
-                @if (userForm.showError('password', formDir, 'required')) {
-                  <span
-                    class="invalid-feedback"
-                    i18n
-                    >This field is required</span
-                  >
-                }
-                @if (userForm.showError('password', formDir, 'passwordPolicy')) {
-                  <span class="invalid-feedback">
-                    {{ passwordValuation }}
-                  </span>
-                }
+                <span
+                  class="invalid-feedback"
+                  i18n
+                  >Special characters are not allowed in the password</span
+                >
               </ng-template>
             </div>
           }

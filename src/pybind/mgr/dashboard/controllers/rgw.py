@@ -18,7 +18,7 @@ from ..services.auth import AuthManager, JwtManager
 from ..services.ceph_service import CephService
 from ..services.rgw_client import _SYNC_GROUP_ID, NoRgwDaemonsException, \
     RgwClient, RgwMultisite, RgwMultisiteAutomation, RgwRateLimit, \
-    RgwTopicmanagement
+    RgwTopicmanagement, validate_notification_endpoint_password
 from ..services.rgw_iam import RgwAccounts
 from ..services.service import RgwServiceManager, wait_for_daemon_to_start
 from ..tools import json_str_to_object, str_to_bool
@@ -1806,6 +1806,7 @@ class RgwTopic(RESTController):
         kafka_brokers: Optional[str] = None,
         mechanism: Optional[str] = None
     ):
+        validate_notification_endpoint_password(push_endpoint)
         owner = _get_owner(owner)
         rgw_topic_instance = RgwClient.instance(owner, daemon_name=daemon_name)
         return rgw_topic_instance.create_topic(
