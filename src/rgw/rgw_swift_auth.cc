@@ -424,19 +424,18 @@ TempURLEngine::authenticate(const DoutPrefixProvider* dpp, const req_state* cons
 
     for (const auto& path : allowed_paths) {
       for (const auto& method : allowed_methods) {
-        const char* const local_sig = sig_helper.calc(temp_url_key, method,
-                                                      path, temp_url_expires);
-
-        ldpp_dout(dpp, 20) << "temp url signature [" << temp_url_key_num
-                          << "] (calculated): " << local_sig
-                          << dendl;
+        sig_helper.calc(temp_url_key, method, path, temp_url_expires);
 
         if (sig_helper.is_equal_to(temp_url_sig)) {
+          ldpp_dout(dpp, 20) << "temp url signature match: key ["
+                             << temp_url_key_num << "] method " << method
+                             << " path " << path << dendl;
           auto apl = apl_factory->create_apl_turl(cct, s, owner_info);
           return result_t::grant(std::move(apl));
         } else {
-          ldpp_dout(dpp,  5) << "temp url signature mismatch: " << local_sig
-                            << " != " << temp_url_sig  << dendl;
+          ldpp_dout(dpp, 5) << "temp url signature mismatch: key ["
+                            << temp_url_key_num << "] method " << method
+                            << " path " << path << dendl;
         }
       }
     }
