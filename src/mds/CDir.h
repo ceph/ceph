@@ -434,7 +434,15 @@ public:
 
   // for giving to clients
   void get_dist_spec(std::set<mds_rank_t>& ls, mds_rank_t auth) {
-    if (is_auth()) {
+    /*
+     * Only a dirfrag that is replicated for reads (dir_rep != REP_NONE)
+     * may be served by its replicas.  A dirfrag also has replicas when
+     * it is the bound of another rank's subtree, or because another
+     * rank traversed it, and those replicas lack its dentries: a client
+     * that sends a lookup to one of them is forwarded to the auth.  The
+     * client still learns the auth of the dirfrag from DirStat::auth.
+     */
+    if (is_auth() && is_rep()) {
       list_replicas(ls);
       if (!ls.empty()) 
 	ls.insert(auth);
