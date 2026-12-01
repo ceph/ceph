@@ -1569,8 +1569,8 @@ void PeerReplayer::prune_old_synced_checkpoints(
     return;
   }
 
-  size_t to_remove = std::min(already_complete.size(),
-                              total_complete - keep_count);
+  size_t to_remove = std::min<size_t>(already_complete.size(),
+                                      total_complete - keep_count);
   dout(5) << ": pruning " << to_remove << " old COMPLETE checkpoint(s) under "
           << dir_root << " (already_complete=" << already_complete.size()
           << " newly_complete=" << newly_complete
