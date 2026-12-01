@@ -576,6 +576,45 @@ WebTokenEngine::validate_signature_using_n_e(const DoutPrefixProvider* dpp, cons
   return true;
 }
 
+bool
+WebTokenEngine::validate_signature_using_ec(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& crv, const std::string& x, const std::string& y) const
+{
+  try {
+    std::string pem_key = jwt::helper::create_public_key_from_ec_components(crv, x, y);
+    auto verifier = jwt::verify();
+    // The signature is R || S, each as long as the curve's order (RFC 7518
+    // section 3.4). jwt-cpp (as of v0.7.3) splits it in half without checking
+    // its length.
+    size_t signature_length;
+
+    if (algorithm == "ES256") {
+      verifier.allow_algorithm(jwt::algorithm::es256(pem_key));
+      signature_length = 64;
+    } else if (algorithm == "ES384") {
+      verifier.allow_algorithm(jwt::algorithm::es384(pem_key));
+      signature_length = 96;
+    } else if (algorithm == "ES512") {
+      verifier.allow_algorithm(jwt::algorithm::es512(pem_key));
+      signature_length = 132;
+    } else {
+      ldpp_dout(dpp, 5) << "Unsupported algorithm for bare EC key validation: " << algorithm << dendl;
+      return false;
+    }
+
+    if (decoded.get_signature().size() != signature_length) {
+      ldpp_dout(dpp, 10) << "Signature of " << decoded.get_signature().size()
+                         << " bytes is the wrong length for " << algorithm << dendl;
+      return false;
+    }
+    verifier.verify(decoded);
+  } catch (const std::exception& err) {
+    ldpp_dout(dpp, 10) << "Signature validation using EC crv, x and y failed: " << err.what() << dendl;
+    return false;
+  }
+  ldpp_dout(dpp, 10) << "Verified signature using EC crv, x and y" << dendl;
+  return true;
+}
+
 bool WebTokenEngine::verify_oidc_thumbprint(const DoutPrefixProvider* dpp, const std::string& cert_url,
     const std::vector<std::string>& thumbprints) const
 {
@@ -746,8 +785,26 @@ WebTokenEngine::validate_signature(const DoutPrefixProvider* dpp, const rgw_deco
               // Try bare key validation
               ldpp_dout(dpp, 20) << "Trying bare key validation" << dendl;
               std::string kty;
-              if (JSONDecoder::decode_json("kty", kty, &k_parser) && kty != "RSA") {
-                ldpp_dout(dpp, 10) << "Only RSA bare key validation is currently supported" << dendl;
+              const bool has_kty = JSONDecoder::decode_json("kty", kty, &k_parser);
+              if (kty == "EC") {
+                std::string alg, crv, x, y;
+                if (algorithm != "ES256" && algorithm != "ES384" && algorithm != "ES512") {
+                  ldpp_dout(dpp, 10) << "EC key can't verify a token signed with " << algorithm << dendl;
+                } else if (JSONDecoder::decode_json("alg", alg, &k_parser) && alg != algorithm) {
+                  ldpp_dout(dpp, 10) << "EC key alg " << alg << " doesn't match token alg " << algorithm << dendl;
+                } else if (JSONDecoder::decode_json("crv", crv, &k_parser) &&
+                           JSONDecoder::decode_json("x", x, &k_parser) &&
+                           JSONDecoder::decode_json("y", y, &k_parser)) {
+                  if (validate_signature_using_ec(dpp, decoded, algorithm, crv, x, y)) {
+                    return;
+                  }
+                } else {
+                  ldpp_dout(dpp, 10) << "Bare key parameters (crv, x&y) are not present for key" << dendl;
+                }
+                continue;
+              }
+              if (has_kty && kty != "RSA") {
+                ldpp_dout(dpp, 10) << "Only RSA and EC bare key validation is currently supported" << dendl;
                 continue;
               }
 
