@@ -738,6 +738,11 @@ public:
       boost::statechart::custom_reaction< NullEvt >,
       boost::statechart::custom_reaction< PgCreateEvt >,
       boost::statechart::custom_reaction< IntervalFlush >,
+      boost::statechart::custom_reaction< SetForceRecovery >,
+      boost::statechart::custom_reaction< UnsetForceRecovery >,
+      boost::statechart::custom_reaction< SetForceBackfill >,
+      boost::statechart::custom_reaction< UnsetForceBackfill >,
+      boost::statechart::custom_reaction< RequestScrub >,
       boost::statechart::transition< boost::statechart::event_base, Crashed >
       > reactions;
     boost::statechart::result react(const QueryState& q);
