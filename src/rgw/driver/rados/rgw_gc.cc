@@ -14,7 +14,6 @@
 #include "rgw_perf_counters.h"
 #include "cls/lock/cls_lock_client.h"
 #include "include/random.h"
-#include "rgw_gc_log.h"
 #include "rgw_sal_rados.h"
 #include "yield_completion.h"
 
@@ -58,12 +57,6 @@ int RGWGC::initialize(CephContext *_cct, RGWRados *_store, optional_yield y) {
     char buf[32];
     snprintf(buf, 32, ".%d", i);
     obj_names[i].append(buf);
-
-    librados::ObjectWriteOperation op;
-    op.create(false);
-    const uint64_t queue_size = cct->_conf->rgw_gc_max_queue_size;
-    gc_log_init2(op, queue_size, 0);
-    store->gc_operate(this, obj_names[i], std::move(op), y);
 
     try {
       auto fifo_tmp = neorados::cls::fifo::FIFO::create(
@@ -308,9 +301,11 @@ int RGWGC::list(int& index, string& marker, uint32_t max, bool expired_only,
       if (ret < 0) {
         // leftover queue listing failure: skip it so fifo still
         // shows. the next gc list will retry.
-        ldpp_dout(this, 0) << "WARNING: failed to list legacy gc queue "
-                           << obj_names[index] << " ret=" << ret
-                           << ", continuing with fifo" << dendl;
+        if (ret != -ENOENT) {
+          ldpp_dout(this, 0) << "WARNING: failed to list legacy gc queue "
+                             << obj_names[index] << " ret=" << ret
+                             << ", continuing with fifo" << dendl;
+        }
         marker.clear();
         processing_fifo = true;
       } else {
@@ -547,10 +542,20 @@ int RGWGC::process(int index, int max_secs, bool expired_only,
   utime_t time(max_secs, 0);
   l.set_duration(time);
 
-  int ret = l.lock_exclusive(&store->gc_pool_ctx, obj_names[index]);
+  // assert_exists, cls_lock would otherwise create an empty gc.N
+  std::string lock_oid = obj_names[index];
+  librados::ObjectWriteOperation op;
+  op.assert_exists();
+  l.lock_exclusive(&op);
+  int ret = store->gc_pool_ctx.operate(lock_oid, &op);
+  if (ret == -ENOENT) {
+    // no leftover queue object. lock the fifo head
+    lock_oid = fifo_oid(index);
+    ret = l.lock_exclusive(&store->gc_pool_ctx, lock_oid);
+  }
   if (ret == -EBUSY) { /* already locked by another gc processor */
     ldpp_dout(this, 10) << "RGWGC::process failed to acquire lock on " <<
-      obj_names[index] << dendl;
+      lock_oid << dendl;
     return 0;
   }
   if (ret < 0)
@@ -588,9 +593,11 @@ int RGWGC::process(int index, int max_secs, bool expired_only,
         if (!use_fifo) {
           // leftover queue listing failure: skip it so fifo still
           // drains. the next process() will retry.
-          ldpp_dout(this, 0) << "WARNING: failed to list legacy gc queue "
-                             << obj_names[index] << " ret=" << ret
-                             << ", continuing with fifo" << dendl;
+          if (ret != -ENOENT) {
+            ldpp_dout(this, 0) << "WARNING: failed to list legacy gc queue "
+                               << obj_names[index] << " ret=" << ret
+                               << ", continuing with fifo" << dendl;
+          }
           break;
         }
         goto done;
@@ -636,7 +643,7 @@ done:
   /* we don't drain here, because if we're going down we don't want to
    * hold the system if backend is unresponsive
    */
-  l.unlock(&store->gc_pool_ctx, obj_names[index]);
+  l.unlock(&store->gc_pool_ctx, lock_oid);
   delete ctx;
 
   return 0;
