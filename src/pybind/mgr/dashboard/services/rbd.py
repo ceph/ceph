@@ -330,38 +330,10 @@ class RbdService(object):
                 stat['mirror_mode'] = 'journal'
             elif mirror_mode == rbd.RBD_MIRROR_IMAGE_MODE_SNAPSHOT:
                 stat['mirror_mode'] = 'snapshot'
-                image_schedule_spec = get_image_spec(pool_name, namespace, image_name)
-                image_schedule_info = RbdMirroringService.get_snapshot_schedule_info(
-                    image_schedule_spec)
-
-                if image_schedule_info and len(image_schedule_info) > 0:
-                    schedule = image_schedule_info[0]
-                    schedule['inherited'] = None
-                    stat['schedule_info'] = schedule
-                else:
-                    image_schedule_time = RbdMirroringService.get_schedule_time_for_image(
-                        image_schedule_spec)
-
-                    pool_schedule_spec = f"{pool_name}/"
-                    pool_interval = RbdMirroringService.get_schedule_interval(
-                        pool_schedule_spec)
-
-                    if pool_interval:
-                        stat['schedule_info'] = {
-                            'name': pool_schedule_spec,
-                            'schedule_interval': pool_interval,
-                            'schedule_time': image_schedule_time,
-                            'inherited': 'pool'
-                        }
-                    else:
-                        cluster_interval = RbdMirroringService.get_schedule_interval('')
-                        if cluster_interval:
-                            stat['schedule_info'] = {
-                                'name': '',
-                                'schedule_interval': cluster_interval,
-                                'schedule_time': image_schedule_time,
-                                'inherited': 'cluster'
-                            }
+                schedule_info = RbdMirroringService.get_image_schedule_info(
+                    get_image_spec(pool_name, namespace, image_name), pool_name)
+                if schedule_info:
+                    stat['schedule_info'] = schedule_info
 
             stat['name'] = image_name
 
@@ -902,6 +874,36 @@ class RbdMirroringService:
             schedule_info.append(merged)
 
         return schedule_info if schedule_info else None
+
+    @classmethod
+    def get_image_schedule_info(cls, image_spec: str, pool_name: str):
+        """
+        Return the snapshot schedule that applies to an image, falling back
+        to the pool and then the cluster schedule when the image has none.
+
+        ``name`` is always the queried image, so callers can match the result
+        to the image regardless of where the schedule is defined;
+        ``schedule_source`` is the level spec the schedule actually comes
+        from ("<pool>/" for a pool schedule, "" for the cluster schedule).
+        """
+        image_schedule_info = cls.get_snapshot_schedule_info(image_spec)
+        if image_schedule_info:
+            schedule = image_schedule_info[0]
+            schedule['schedule_source'] = schedule['name']
+            schedule['inherited'] = None
+            return schedule
+
+        for schedule_source, inherited in ((f'{pool_name}/', 'pool'), ('', 'cluster')):
+            interval = cls.get_schedule_interval(schedule_source)
+            if interval:
+                return {
+                    'name': image_spec,
+                    'schedule_source': schedule_source,
+                    'schedule_interval': interval,
+                    'schedule_time': cls.get_schedule_time_for_image(image_spec),
+                    'inherited': inherited
+                }
+        return None
 
     @classmethod
     def get_schedule_time_for_image(cls, image_spec: str):
