@@ -50,6 +50,16 @@ struct WebTokenEngineTestAccess {
                                                 const std::string& e) {
     return engine.validate_signature_using_n_e(dpp, decoded, algorithm, n, e);
   }
+
+  static bool call_validate_signature_using_ec(const WebTokenEngine& engine,
+                                               const DoutPrefixProvider* dpp,
+                                               const rgw_decoded_jwt& decoded,
+                                               const std::string& algorithm,
+                                               const std::string& crv,
+                                               const std::string& x,
+                                               const std::string& y) {
+    return engine.validate_signature_using_ec(dpp, decoded, algorithm, crv, x, y);
+  }
 };
 
 namespace {
@@ -68,6 +78,66 @@ constexpr std::string_view kRs256Jwt =
 constexpr std::string_view kRs256N =
     "oXX0SRv9u8FXUHmGPSZXpiKKRXUFJcz5837PVwETo8G3b6kPK6BkLRBdeG5wFQs5w7Sj8LrbI7k0pDH6d8jKoZM62g9QKZnpji9VJkgoVi1U63vQJbdkSlGaY3zsc09OPQnCsdRcOhpcSbAr1VvoMSXlJIiYww3_x9QgfxblTrHk1GSYPt7x5pISBa7TUtIySiaOVKlB-KsJSfCar_MJX_JHV4tJtqRIWf5oHWHnHj8sr2Lj93z9dG5QLuzy3AfgaubnZO6vuPzfW1g2zH5D4A6I-yfcEXuyjfOUG8U0wLU97Z31IGIUBGWugdg86MgaymBPx841Mh_oUI1Cb75L5Q";
 constexpr std::string_view kRs256E = "AQAB";
+
+// ES256, ES384 and ES512 tokens from issuers that publish bare EC JWKs, with
+// the crv, x and y of the JWK that signed each one. They expire in 2094 or later.
+struct EcJwkFixture {
+  std::string_view issuer;
+  std::string_view alg;
+  std::string_view crv;
+  std::string_view x;
+  std::string_view y;
+  std::string_view jwt;
+};
+
+const EcJwkFixture kEcJwkFixtures[] = {
+  // Kubernetes v1.34.1 (k3s) with a P-256 service account signing key: the
+  // issuer's /openid/v1/jwks, and "kubectl create token app --audience sts".
+  {"Kubernetes", "ES256", "P-256",
+   "n5I0W0iFpnRppOwB45eI7f7mb1O4_0pAbLg_RokDYT8",
+   "oHtxbJg8X2REKV6hfLM7Hf1xMAxg3JAzFIse9JWSKzw",
+   "eyJhbGciOiJFUzI1NiIsImtpZCI6IlU0eWZqSTRQRjNLcmRZdTBtanJIYjJlTlNfeTlxMGlYYjcweXVsT0pqOWcifQ"
+   ".eyJhdWQiOlsic3RzIl0sImV4cCI6NDEzNjAwMTk5NSwiaWF0IjoxNzk2MDAxOTk1LCJpc3MiOiJodHRwczovL2t1YmVybmV0ZXMuZGVmYXVsdC5zdmMuY2x1c3Rlci5sb2NhbCIsImp0aSI6IjE4YzBlMzI0LTgzNDgtNDc3OC05Y2RlLTdlYjgwZmRiMjExMSIsImt1YmVybmV0ZXMuaW8iOnsibmFtZXNwYWNlIjoiZGVmYXVsdCIsInNlcnZpY2VhY2NvdW50Ijp7Im5hbWUiOiJhcHAiLCJ1aWQiOiI5YmYxN2Q0Yy05ZTcxLTRmNzktOTIxNy04NTM2OWE1NjkxMTIifX0sIm5iZiI6MTc5NjAwMTk5NSwic3ViIjoic3lzdGVtOnNlcnZpY2VhY2NvdW50OmRlZmF1bHQ6YXBwIn0"
+   ".6Rn6FT-dQU5LGfN1_EuiLxuaZvAigwJKn2wxp_Iu9xGmUm5ZBL2CE8QTTeln1DBvR1pkyQ3huUX3XFtlriCwZA"},
+  // SPIRE 1.16.0 with jwt_key_type "ec-p384": the OIDC discovery provider's
+  // /keys, and a JWT-SVID.
+  {"SPIRE", "ES384", "P-384",
+   "Wa_A7I-MV19qD6sPW6KXv-MiwIL3PdvdxrsnKxeLFpoO_MQYvRBFFEy3QnCgp8nn",
+   "pqD-lOBvwBwlwkHOVdw61zAqCxBYRDkVIHywVL6bVsD-ucTHIioCPHaYniEpWlIN",
+   "eyJhbGciOiJFUzM4NCIsImtpZCI6IkxTSWdmQ1NPRmVQSmFTUDdDQmt1SlFkQk9nRGQ5akF4IiwidHlwIjoiSldUIn0"
+   ".eyJhdWQiOlsic3RzIl0sImV4cCI6Mzk0MTYwMjExNSwiaWF0IjoxNzk2MDAyMTE1LCJpc3MiOiJodHRwczovL29pZGMtZGlzY292ZXJ5LmV4YW1wbGUub3JnIiwic3ViIjoic3BpZmZlOi8vZXhhbXBsZS5vcmcvbnMvZGVmYXVsdC9zYS9hcHAifQ"
+   ".eGkjqotcQrDdZmvGosEkSnC5Mr70OOhCUg2VBRPHdOWCxIkXwIE1uZgHLLkqnxBcQC9GaX1DuqgYiyVuaPbSEypACFRIsLVBSZmNtK0zbHAp-u0ckccTDI9NHU-xV3Bg"},
+  // Vault 2.2.2 with an ES512 named key: /v1/identity/oidc/.well-known/keys,
+  // and an identity token.
+  {"Vault", "ES512", "P-521",
+   "ATgKf5Pf2kFtH-WgQCPtbnqNLPRKJy6a-iikFql-_TDq6y8kRbUowct_HDCfqVjP4gkfI172aN3aZhTHKN-ZAFga",
+   "AIgVW-iU7o94V6pZr2d2WkpAOojqU9Zy6dwA3ot2a7IrggiChryRVsBJLwmHiabVvUr9denKTFJtMUIHS9yEWzRk",
+   "eyJhbGciOiJFUzUxMiIsImtpZCI6ImZhMmU3NTg5LWMxNjctNGU0OC1hNWM3LTA3ODg4YzlmMjk1ZCJ9"
+   ".eyJhdWQiOiI0M1hhRjZjRHB6MlF2YTZsYnUwQzQzSTE3biIsImV4cCI6NDEzNjAwMTk2MCwiaWF0IjoxNzk2MDAxOTYwLCJpc3MiOiJodHRwczovL3ZhdWx0LmV4YW1wbGUub3JnOjgyMDAvdjEvaWRlbnRpdHkvb2lkYyIsIm5hbWVzcGFjZSI6InJvb3QiLCJzdWIiOiJiMDQ0ODNmMi1iOGRiLTJlZDMtNzcyMS02ODhjODkzNDg0NDAifQ"
+   ".AfL41Lj-RaTRhcUR0JPBvTEi6r3bQxfUdEfMVLzqUSG3UuWk1aYi-d9wWoFPpvjFDyFQoUJrJC08JSmpmfL2x1_iAVYpmrLCVv7zcAlMr-XDcWXZrIsB7a-MGkHU7IDwzXe966YuV4EM_UIKyj3659if8Rsztutx9nBTqJhDPnBGPHBf"},
+};
+
+// The other P-384 key in the SPIRE JWKS, which didn't sign its token.
+constexpr std::string_view kSpireOtherX =
+    "zYA47ExQiaL2hafWNgeXq2nIT-7hgI7yWGnBAX6smtK67jv63dK2nqJROj0grrMu";
+constexpr std::string_view kSpireOtherY =
+    "OoLXW3WOn7Sc-NxjpWiOQjxWxgGG-SV6HDq46NW_aWyyW6mrI4MOFLjtpmnWG_cD";
+
+bool validate_using_ec(std::string_view token, std::string_view alg,
+                       std::string_view crv, std::string_view x,
+                       std::string_view y) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  const auto decoded =
+      jwt::decode<jwt::traits::kazuho_picojson>(std::string(token));
+  return WebTokenEngineTestAccess::call_validate_signature_using_ec(
+      engine, &dpp, decoded, std::string(alg), std::string(crv),
+      std::string(x), std::string(y));
+}
+
+std::string b64url(const std::string& s) {
+  return jwt::base::trim<jwt::alphabet::base64url>(
+      jwt::base::encode<jwt::alphabet::base64url>(s));
+}
 
 std::string make_test_jwt(const std::string& payload_json) {
   const std::string header_json = R"({"alg":"none","typ":"JWT"})";
@@ -346,6 +416,65 @@ TEST(WebTokenEngineTest, ValidateSignatureUsingNERejectsBadKeyOrAlgorithm) {
   // Algorithm not supported for bare n/e validation
   EXPECT_FALSE(WebTokenEngineTestAccess::call_validate_signature_using_n_e(
       engine, &dpp, decoded, "ES256", std::string(kRs256N), std::string(kRs256E)));
+}
+
+// ---- validate_signature_using_ec ----
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingECAcceptsMatchingKey) {
+  for (const auto& f : kEcJwkFixtures) {
+    SCOPED_TRACE(f.issuer);
+    EXPECT_TRUE(validate_using_ec(f.jwt, f.alg, f.crv, f.x, f.y));
+  }
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingECRejectsTamperedPayload) {
+  for (const auto& f : kEcJwkFixtures) {
+    SCOPED_TRACE(f.issuer);
+    // Keep the original header and signature, swap in a different payload
+    const std::string token(f.jwt);
+    const std::string tampered = token.substr(0, token.find('.') + 1) +
+                                 b64url(R"({"sub":"attacker"})") +
+                                 token.substr(token.rfind('.'));
+    EXPECT_FALSE(validate_using_ec(tampered, f.alg, f.crv, f.x, f.y));
+  }
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingECRejectsSignatureOfWrongLength) {
+  for (const auto& f : kEcJwkFixtures) {
+    SCOPED_TRACE(f.issuer);
+    // Prefix R and S each with a zero byte. They keep their values, so
+    // jwt-cpp alone would accept the signature.
+    const std::string token(f.jwt);
+    const auto decoded = jwt::decode<jwt::traits::kazuho_picojson>(token);
+    const std::string& signature = decoded.get_signature();
+    const size_t half = signature.size() / 2;
+    const std::string padded = std::string(1, '\0') + signature.substr(0, half) +
+                               std::string(1, '\0') + signature.substr(half);
+    const std::string padded_token =
+        token.substr(0, token.rfind('.') + 1) + b64url(padded);
+    EXPECT_FALSE(validate_using_ec(padded_token, f.alg, f.crv, f.x, f.y));
+  }
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingECRejectsBadKeyOrAlgorithm) {
+  const auto& k8s = kEcJwkFixtures[0];
+  const auto& spire = kEcJwkFixtures[1];
+
+  // Another key on the same curve, which didn't sign the token
+  EXPECT_FALSE(validate_using_ec(spire.jwt, spire.alg, spire.crv,
+                                 kSpireOtherX, kSpireOtherY));
+  // A key on a curve that doesn't go with the token's algorithm
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, k8s.alg, spire.crv, spire.x, spire.y));
+  // Unsupported curve
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, k8s.alg, "secp256k1", k8s.x, k8s.y));
+  // Malformed coordinate: key construction throws, must be caught
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, k8s.alg, k8s.crv, "not-a-coordinate!", k8s.y));
+  // Coordinates of a point that isn't on the curve
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, k8s.alg, k8s.crv, k8s.y, k8s.x));
+  // Supported algorithm that does not match the token's "alg" header
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, "ES384", k8s.crv, k8s.x, k8s.y));
+  // Algorithm not supported for bare EC validation
+  EXPECT_FALSE(validate_using_ec(k8s.jwt, "RS256", k8s.crv, k8s.x, k8s.y));
 }
 
 }  // namespace
