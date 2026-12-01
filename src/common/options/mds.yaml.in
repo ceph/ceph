@@ -1677,6 +1677,15 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_inject_session_renewcaps_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the handling of each client renewcaps message once
+  long_desc: Testing only. A delayed message can be handled after its session
+    was killed and the client opened a new one on another connection.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
