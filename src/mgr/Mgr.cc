@@ -745,7 +745,9 @@ Dispatcher::dispatch_result_t Mgr::ms_dispatch2(const ref_t<Message>& m)
 	auto msg = ref_cast<MKVData>(m);
 	monc->sub_got("kv:"s + msg->prefix, msg->version);
 	if (!msg->data.empty()) {
-	  if (initialized) {
+	  // Hand off as soon as ActivePyModules exists. `initialized` is too
+	  // late: pre_init_store is dead once active_start() has copied it.
+	  if (py_module_registry->is_active_running()) {
 	    py_module_registry->update_kv_data(
 	      msg->prefix,
 	      msg->incremental,
