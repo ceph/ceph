@@ -992,11 +992,13 @@ std::optional<raw_shard_id_t> containing_shard(const pg_pool_t *pi, uint64_t off
  * @param cct CephContext for logging
  * @param[out] has_primary_ops Set to true if primary-only ops are found
  * @param[out] single_direct_op Set to true if op can be sent directly to single OSD
+ * @param[out] has_call Set to true if an object class call is found
  * @return true if a suitable read operation was found, false otherwise
  */
 bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
                         uint64_t replica_min_read_size, CephContext *cct,
-                        bool &has_primary_ops, bool &single_direct_op) {
+                        bool &has_primary_ops, bool &single_direct_op,
+                        bool &has_call) {
   bool suitable_read_found = false;
   bool rejected = false;
 
@@ -1038,6 +1040,7 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
       }
       case CEPH_OSD_OP_CALL: {
         has_primary_ops = true;
+        has_call = true;
         break; // Do not block validate.
       }
       default: {
@@ -1069,24 +1072,28 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
  * @param pi Pool information
  * @param cct CephContext for logging
  * @return A tuple of bools: {suitable_read_found, single_direct_op,
- *         has_primary_ops}
+ *         has_primary_ops, has_call}
  *         - suitable_read_found: true if operation contains valid read(s)
  *         - single_direct_op: true if operation can be sent to single OSD
  *         - has_primary_ops: true if operation contains ops that must be
  *           sent to the primary
+ *         - has_call: true if operation contains an object class call
  */
-std::tuple<bool, bool, bool> validate(Objecter::Op* op, Objecter& objecter,
-                                      const pg_pool_t* pi, CephContext* cct)
+std::tuple<bool, bool, bool, bool> validate(Objecter::Op* op,
+                                            Objecter& objecter,
+                                            const pg_pool_t* pi,
+                                            CephContext* cct)
 {
   if (!(op->target.flags &
         (CEPH_OSD_FLAG_BALANCE_READS | CEPH_OSD_FLAG_LOCALIZE_READS))) {
-    return {false, false, false};
+    return {false, false, false, false};
   }
 
   bool is_erasure = pi->is_erasure();
 
   bool has_primary_ops = is_erasure && (nullptr != op->objver);
   bool single_direct_op = is_erasure;
+  bool has_call = false;
 
   uint64_t replica_min_shard_read_size = objecter.get_min_split_replica_read_size();
   uint64_t replica_min_read_size = replica_min_shard_read_size * kReplicaMinShardReads;
@@ -1097,7 +1104,8 @@ std::tuple<bool, bool, bool> validate(Objecter::Op* op, Objecter& objecter,
   // Validate operations and read sizes
   bool suitable_read_found = validate_operations(op, pi, is_erasure,
                                                  replica_min_read_size, cct,
-                                                 has_primary_ops, single_direct_op);
+                                                 has_primary_ops, single_direct_op,
+                                                 has_call);
 
   // Reject if the pool has the EIO flag set, so that the op reaches
   // _op_submit() and is failed there.  Splitting would send sub-ops that
@@ -1125,7 +1133,7 @@ std::tuple<bool, bool, bool> validate(Objecter::Op* op, Objecter& objecter,
     suitable_read_found = false;
   }
 
-  return {suitable_read_found, single_direct_op, has_primary_ops};
+  return {suitable_read_found, single_direct_op, has_primary_ops, has_call};
 }
 
 void debug_op_summary(const std::string &str, Objecter::Op *op, CephContext *cct) {
@@ -1163,8 +1171,9 @@ bool test_validate_operations(Objecter::Op *op, const pg_pool_t *pi,
                               bool is_erasure, uint64_t replica_min_read_size,
                               CephContext *cct, bool &has_primary_ops,
                               bool &single_direct_op) {
+  bool has_call = false;
   return validate_operations(op, pi, is_erasure, replica_min_read_size, cct,
-                             has_primary_ops, single_direct_op);
+                             has_primary_ops, single_direct_op, has_call);
 }
 #endif
 
@@ -1267,17 +1276,19 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
 
   debug_op_summary("orig_op:", op, cct);
 
-  auto [validated, single_op, has_primary_ops] = validate(op, objecter, pi, cct);
+  auto [validated, single_op, has_primary_ops, has_call] =
+      validate(op, objecter, pi, cct);
+
+  if (has_call && !objecter.get_replica_read_policy_on_objclass()) {
+    ldout(cct, DBG_LVL) << __func__ << " REJECT: object class call with "
+                        << "rados_replica_read_policy_on_objclass disabled"
+                        << dendl;
+    op->target.flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
+                          CEPH_OSD_FLAG_LOCALIZE_READS);
+    return false;
+  }
 
   if (!validated) {
-    if (has_primary_ops && !pi->is_erasure() &&
-        objecter.get_min_split_replica_read_size() == 0) {
-      ldout(cct, DBG_LVL) << __func__ << " primary ops present, clearing "
-                          << "balance/localize reads from non-splitable"
-                          << " replica op" << dendl;
-      op->target.flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
-                            CEPH_OSD_FLAG_LOCALIZE_READS);
-    }
     return false;
   }
 
