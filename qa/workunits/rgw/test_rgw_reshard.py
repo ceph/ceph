@@ -5,6 +5,8 @@ import time
 import logging as log
 import json
 import os
+import threading
+from botocore.exceptions import ClientError
 from common import exec_cmd, boto_connect, create_user, put_objects, create_unlinked_objects
 
 """
@@ -148,6 +150,40 @@ def test_bucket_reshard(conn, name, **fault):
         # cleanup on resharded bucket must succeed
         bucket.delete_objects(Delete={'Objects':[{'Key':o.key} for o in objs]})
         bucket.delete()
+
+def test_put_during_reshard_bucket_recreated(conn):
+    """
+    a PUT waiting out a reshard re-reads its bucket by name; if the bucket was
+    deleted and a bucket of the same name created meanwhile, the PUT must
+    fail instead of adding its entry to the new bucket's index
+    """
+    name = 'recreated-during-reshard'
+    conn.create_bucket(Bucket=name)
+    exec_cmd('radosgw-admin --inject-delay-at=commit_target_layout --inject-delay-ms=10000 '
+             f'bucket reshard --bucket {name} --num-shards 13 --yes-i-really-mean-it', wait=False)
+    time.sleep(2) # let the reshard block writes
+
+    result = {}
+    def put():
+        try:
+            conn.Object(name, 'put_during_reshard').put(Body=b"some_data")
+            result['status'] = 200
+        except ClientError as e:
+            result['status'] = e.response['ResponseMetadata']['HTTPStatusCode']
+            result['code'] = e.response['Error']['Code']
+    t = threading.Thread(target=put)
+    t.start()
+    time.sleep(1) # the PUT is now waiting out the reshard
+    conn.Bucket(name).delete()
+    conn.create_bucket(Bucket=name)
+    t.join()
+    log.debug('put during reshard after the bucket was re-created: {}'.format(result))
+    assert result.get('code') == 'NoSuchBucket'
+    assert get_bucket_stats(name).num_objs == 0
+    assert len(list(conn.Bucket(name).objects.all())) == 0
+
+    time.sleep(10) # the reshard of the deleted bucket fails after its delay
+    conn.Bucket(name).delete()
 
 def calc_reshardlog_count(json_op):
     cnt = 0
@@ -414,6 +450,10 @@ def main():
     assert json_out['usage']['rgw.main']['size_kb'] == 0
     assert json_out['usage']['rgw.main']['size_kb_actual'] == 0
     assert json_out['usage']['rgw.main']['size_kb_utilized'] == 0
+
+    # TESTCASE 'a PUT waiting out a reshard does not land in a bucket re-created under the same name'
+    log.debug('TEST: PUT waiting out a reshard fails when its bucket is deleted and re-created\n')
+    test_put_during_reshard_bucket_recreated(connection)
 
     # Clean up
     log.debug("Deleting bucket {}".format(BUCKET_NAME))
