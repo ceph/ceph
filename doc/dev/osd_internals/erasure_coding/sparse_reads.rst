@@ -178,9 +178,9 @@ allocated-zeros and unallocated regions.
 **Object Info Extension**
 
 Force-allocated extents are stored in ``object_info_t`` as a
-``force_allocated_extents_t``, a custom type that holds an adaptive
-representation (interval set or bitmap — see section 6.1) with deferred
-decode semantics (see section 6.2):
+``force_allocated_extents_t``, a custom type that holds a map of per-run
+bitmaps kept locally optimal (see section 6.1) with a zero-copy re-encode
+cache (see section 6.2):
 
 .. code-block:: cpp
 
@@ -193,111 +193,83 @@ decode semantics (see section 6.2):
 **Note:** ``force_allocated_extents`` is only populated and consulted for fast
 EC pools. It is never set or read for replicated pools.
 
-6.1. Adaptive Representation
+6.1. In-memory Representation
 -----------------------------
 
-The representation used for ``force_allocated_extents`` is chosen dynamically
-on each encode: whichever of the two representations is smaller is used. No
-fixed threshold or hysteresis is applied — the decision is made purely on
-encoded size at the time of writing. Both directions of conversion must be
-supported (interval_set → bitmap and bitmap → interval_set) since the optimal
-choice can change as extents are added or removed.
+``force_allocated_extents_t`` holds a single representation: a
+``std::map<uint64_t, fae_bitmap_t>`` (``bitmaps_``).  Each map key is a
+4K-block-aligned byte offset, and each value is a compact bitmap covering one
+or more contiguous blocks starting at that offset (one bit per block, set when
+the block is force-allocated).  A single set block uses an empty ``words``
+vector as a fast path.
 
-**interval_set<uint32_t> (sparse representation)**
+The map is kept *locally optimal* as extents are added and removed:
 
-Each interval stores a start block index and a length in units of 4K blocks,
-using 32-bit values. Encoded size is proportional to the number of intervals.
-This is the smaller representation when extents are few and clustered.
+- Adjacent bitmaps are **merged** (``try_merge_with_right``) when a single
+  merged bitmap, including the zero bits spanning any gap between them, costs
+  fewer bytes than two separate map nodes.
+- A bitmap is **split** (``try_split_at``) when a run of clear bits inside it is
+  wide enough that the zero words spanning the gap cost more than an extra map
+  node.
 
-**Bitmap (dense representation)**
+Both heuristics compare against ``FAE_MAP_NODE_BYTES`` (the approximate byte
+cost of one ``std::map`` node).  This keeps a clustered extent set compact as a
+few wide bitmaps, while a fragmented set is stored as many small bitmaps rather
+than one bitmap full of holes — so the structure stays close to the smaller of
+"interval list" and "dense bitmap" at all times without maintaining two
+separate representations.
 
-A bit-count field is stored at the beginning of the bitmap, followed by one
-bit per 4K block of the object. Bit ``n`` is set if block ``n`` is
-force-allocated. The bitmap size is fixed by the object size rounded up to a
-4K boundary, regardless of how many bits are set. This is the smaller
-representation when extents are numerous and fragmented.
+**Encoding**
 
-The leading bit-count field allows the decoder to distinguish a bitmap from an
-interval_set encoding and to allocate the correct buffer without needing a
-separate tag byte.
-
-**Storage Characteristics**
-
-- For encrypted workloads, the probability of a 4K block encrypting to all
-  zeros is pathologically low (theoretically 1 in 2^(4096×8)), so the
-  interval_set will almost always be empty and the bitmap will never be chosen.
-- For other workloads, force-allocated extents are relatively rare; the
-  interval_set will be smaller in almost all realistic cases.
-- The bitmap is a safety net for adversarial or highly fragmented patterns.
-  The dynamic selection means there is no sharp cliff — as fragmentation
-  increases, the representation transitions smoothly to bitmap at exactly the
-  point it becomes beneficial.
+``encode()`` serialises ``bitmaps_`` directly: a count followed by, for each
+entry, the key, the span in blocks, and the bitmap words.  There is a single
+on-disk form (there is *no* separate interval_set encoding and no per-encode
+choice between representations).
 
 **OBC Cache Memory Requirement**
 
 ``object_info_t`` is cached in the Object Context (OBC) cache in memory for
-each open object. The encoded ``force_allocated_extents`` field contributes to
-the in-memory size of every cached OBC. The representation must therefore
-remain small: an unbounded or linearly-growing structure would cause memory
-pressure proportional to the number of concurrently cached objects. The bitmap
-representation imposes a hard upper bound of ``object_size / 4K / 8`` bytes
-per object (e.g. 512 bytes for a 4 MiB RBD object), which is acceptable. The
-adaptive selection between interval_set and bitmap ensures this bound is
-respected regardless of access pattern.
+each open object, so the FAE field contributes to the in-memory size of every
+cached OBC.  The per-run-bitmap representation keeps this small: for the common
+clustered case the whole set is a handful of map nodes, and the merge/split
+heuristics bound the overhead of fragmented patterns by never storing a bitmap
+whose internal holes cost more than splitting into separate nodes.  For
+encrypted workloads the probability of a 4K block encrypting to all zeros is
+pathologically low, so the set is almost always empty.
 
-6.2. Deferred Decode and Zero-Copy Re-encode
---------------------------------------------
+6.2. Zero-Copy Re-encode (encode cache)
+---------------------------------------
 
-``force_allocated_extents_t`` uses a lazy decode strategy to avoid paying
-decode and re-encode costs on operations that never touch the FAE field.
+``bitmaps_`` is always authoritative.  To avoid re-encoding the field on the
+common path — an OI read followed by a write that never modifies FAE —
+``force_allocated_extents_t`` caches the encoded bytes.
 
 **Storage layout**
 
-The object holds two representations simultaneously:
+- ``bitmaps_`` — the live in-memory ``map<uint64_t, fae_bitmap_t>``, used for
+  all queries and mutations, and always authoritative.
+- ``raw_`` — a ``bufferlist`` cache of the encoded form of ``bitmaps_``.  Valid
+  only while ``dirty_`` is ``false``.
+- ``dirty_`` — ``true`` when the ``raw_`` cache is stale (the set has been
+  mutated, or never encoded).  Every mutating method sets ``dirty_ = true`` and
+  clears ``raw_``.
 
-- ``raw_`` — a ``bufferlist`` containing the encoded bytes exactly as they
-  were read from the OI xattr.  This is the authoritative copy while the field
-  has not been accessed.
-- ``bitmaps_`` — the live in-memory ``map<uint64_t, fae_bitmap_t>`` used for
-  all queries and mutations.  This is populated on first access and becomes
-  authoritative after any mutation.
-- ``dirty_`` — a flag that tracks which representation is authoritative.
-  When ``dirty_`` is ``false`` and ``raw_`` is non-empty, the encoded bytes
-  in ``raw_`` are authoritative and ``bitmaps_`` has not yet been populated.
-  Once ``materialise()`` runs (populating ``bitmaps_`` from ``raw_``), or once
-  any mutation is applied, ``dirty_`` is set to ``true`` to indicate that
-  ``bitmaps_`` is now authoritative.
+**Decode**
 
-**Decode path (materialise)**
-
-On first access to any query or mutation method, ``materialise()`` is called.
-If ``dirty_`` is already ``true``, ``bitmaps_`` is already authoritative and
-the call returns immediately with no work done.  Otherwise it parses ``raw_``
-into ``bitmaps_``, clears ``raw_``, and sets ``dirty_ = true``.
-
-**OI decode fast path**
-
-When ``object_info_t`` is decoded from an xattr, the FAE field bytes are
-consumed from the stream and stored in ``raw_`` verbatim.  ``bitmaps_`` is left
-empty and ``dirty_`` is set to ``false``.  No bitmap parsing takes place at
-this point.  Operations that read or modify other OI fields (e.g. size, mtime)
-pay zero cost for the FAE field.
+When the field is decoded from an xattr, the bytes are parsed into ``bitmaps_``
+and the exact bytes consumed are also captured into ``raw_``, with
+``dirty_`` set to ``false``.  A read accessor does **not** invalidate this
+cache, so a decode-then-reencode cycle (with no mutation) reuses the cached
+bytes even after the extents have been read.
 
 **Encode fast path**
 
 When ``object_info_t`` is serialised back to an xattr:
 
-- If ``dirty_`` is ``false`` and ``raw_`` is non-empty, the original bytes are
-  appended directly to the output ``bufferlist`` with no re-encoding.  This
-  path is taken whenever the FAE field was decoded from storage but never
-  modified.
-- If ``dirty_`` is ``true``, the live ``bitmaps_`` are encoded into ``raw_``
-  and then appended.  The result is cached in ``raw_`` so that subsequent
-  encodes of the same object also take the fast path.
-
-The net effect is that the common case — an OI read followed by a write that
-does not touch FAE — touches the FAE bytes only twice: once to copy them into
-``raw_`` on decode, and once to copy them back out on encode.
+- If ``dirty_`` is ``false`` and ``raw_`` is non-empty, the cached bytes are
+  appended directly with no re-encoding.
+- Otherwise ``bitmaps_`` is encoded, the result is cached in ``raw_``, and
+  ``dirty_`` is cleared so subsequent encodes take the fast path.
 
 7. Recovery Rules
 =================
