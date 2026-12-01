@@ -9207,53 +9207,9 @@ static void bitmap_clear_bit(fae_bitmap_t& c, uint64_t bit)
   }
 }
 
-void force_allocated_extents_t::add(const uint64_t offset, const uint64_t length)
-{
-  if (length == 0) return;
-  materialise(); dirty_ = true; raw_.clear();
-  const uint64_t first_block =
-    round_down_to(offset, FAE_BLOCK_SIZE) / FAE_BLOCK_SIZE;
-  const uint64_t last_block =
-    div_round_up(offset + length, FAE_BLOCK_SIZE);  // exclusive
-
-  for (uint64_t block = first_block; block < last_block; ) {
-    const uint64_t key = block * FAE_BLOCK_SIZE;
-
-    // Find the bitmap that could own this block.
-    auto it = bitmaps_.upper_bound(key);
-    if (it != bitmaps_.begin()) {
-      --it;
-      // Check if `block` falls inside this existing bitmap.
-      const uint64_t bitmap_first = it->first / FAE_BLOCK_SIZE;
-      const uint64_t bitmap_last  = bitmap_first + it->second.span_blocks;
-      if (block >= bitmap_first && block < bitmap_last) {
-        // Block is inside an existing bitmap — set the bit.
-        bitmap_set_bit(it->second, block - bitmap_first);
-        ++block;
-        continue;
-      }
-    }
-
-    // No existing bitmap owns this block; create a new single-block entry.
-    fae_bitmap_t nc;
-    nc.span_blocks = 1;
-    // words stays empty (single-block fast-path)
-    auto [new_it, ok] = bitmaps_.emplace(key, std::move(nc));
-    (void)ok;
-
-    // Try to merge with the right neighbour, then with the left neighbour.
-    new_it = try_merge_with_right(new_it);
-    if (new_it != bitmaps_.begin()) {
-      auto left = std::prev(new_it);
-      try_merge_with_right(left);
-    }
-    ++block;
-  }
-}
-
 void force_allocated_extents_t::remove(const uint64_t offset, const uint64_t length)
 {
-  materialise(); dirty_ = true; raw_.clear();
+  dirty_ = true; raw_.clear();
   if (length == 0 || bitmaps_.empty()) return;
   const uint64_t first_block =
     round_down_to(offset, FAE_BLOCK_SIZE) / FAE_BLOCK_SIZE;
@@ -9311,7 +9267,7 @@ void force_allocated_extents_t::remove(const uint64_t offset, const uint64_t len
 
 void force_allocated_extents_t::truncate(const uint64_t new_size)
 {
-  materialise(); dirty_ = true; raw_.clear();
+  dirty_ = true; raw_.clear();
   if (bitmaps_.empty()) return;
   const uint64_t aligned = round_up_to(new_size, FAE_BLOCK_SIZE);
   const uint64_t cut_block = aligned / FAE_BLOCK_SIZE;
@@ -9357,7 +9313,7 @@ void force_allocated_extents_t::truncate(const uint64_t new_size)
 void force_allocated_extents_t::insert_exact(const uint64_t offset, const uint64_t length)
 {
   if (length == 0) return;
-  materialise(); dirty_ = true; raw_.clear();
+  dirty_ = true; raw_.clear();
   // Walk block by block so merge/split heuristics apply naturally.
   const uint64_t first_block = offset / FAE_BLOCK_SIZE;
   const uint64_t last_block  = div_round_up(offset + length, FAE_BLOCK_SIZE);
@@ -9388,8 +9344,7 @@ void force_allocated_extents_t::insert_exact(const uint64_t offset, const uint64
 
 void force_allocated_extents_t::union_of(const force_allocated_extents_t& o)
 {
-  materialise(); dirty_ = true; raw_.clear();
-  o.materialise();
+  dirty_ = true; raw_.clear();
   for (auto& [key, bitmap] : o.bitmaps_) {
     const uint64_t base = key / FAE_BLOCK_SIZE;
     if (bitmap.words.empty()) {
@@ -9419,7 +9374,6 @@ bool force_allocated_extents_t::operator==(
 bool force_allocated_extents_t::intersects(
   const uint64_t offset, const uint64_t length) const
 {
-  materialise();
   if (bitmaps_.empty() || length == 0) return false;
   const uint64_t first_block = offset / FAE_BLOCK_SIZE;
   const uint64_t last_block  = div_round_up(offset + length, FAE_BLOCK_SIZE);
@@ -9448,7 +9402,6 @@ uint32_t force_allocated_extents_t::num_intervals() const
 
 uint64_t force_allocated_extents_t::size() const
 {
-  materialise();
   uint64_t total = 0;
   for (const auto& [key, c] : bitmaps_) {
     total += uint64_t{c.popcount()} * FAE_BLOCK_SIZE;
@@ -9458,7 +9411,6 @@ uint64_t force_allocated_extents_t::size() const
 
 bool force_allocated_extents_t::contains(const uint64_t pos) const
 {
-  materialise();
   if (bitmaps_.empty()) return false;
   auto it = bitmaps_.upper_bound(pos);
   if (it == bitmaps_.begin()) return false;
@@ -9533,51 +9485,22 @@ force_allocated_extents_t::const_iterator::operator++()
 force_allocated_extents_t::const_iterator
 force_allocated_extents_t::begin() const
 {
-  materialise();
   return const_iterator(bitmaps_.begin(), bitmaps_.end());
 }
 
 force_allocated_extents_t::const_iterator
 force_allocated_extents_t::end() const
 {
-  materialise();
   return const_iterator(bitmaps_.end(), bitmaps_.end());
 }
 
 interval_set<uint64_t> force_allocated_extents_t::get_intervals() const
 {
-  materialise();
   interval_set<uint64_t> result;
   for (auto [start, len] : *this) {
     result.union_insert(start, len);
   }
   return result;
-}
-
-void force_allocated_extents_t::materialise() const
-{
-  if (dirty_ || raw_.length() == 0) return;
-  // Parse raw_ into bitmaps_.
-  auto p = raw_.cbegin();
-  DECODE_START(2, p);
-  uint32_t bitmap_count = 0;
-  ::decode(bitmap_count, p);
-  for (uint32_t i = 0; i < bitmap_count; ++i) {
-    uint64_t key = 0;
-    ::decode(key, p);
-    fae_bitmap_t c;
-    ::decode(c.span_blocks, p);
-    uint32_t word_count = 0;
-    ::decode(word_count, p);
-    c.words.resize(word_count);
-    for (uint32_t wi = 0; wi < word_count; ++wi) {
-      ::decode(c.words[wi], p);
-    }
-    bitmaps_.emplace_hint(bitmaps_.end(), key, std::move(c));
-  }
-  DECODE_FINISH(p);
-  raw_.clear();
-  dirty_ = true;  // bitmaps_ is now authoritative
 }
 
 void force_allocated_extents_t::encode(ceph::buffer::list& bl) const
@@ -9611,33 +9534,33 @@ void force_allocated_extents_t::decode(ceph::buffer::list::const_iterator& p)
 {
   bitmaps_.clear();
   raw_.clear();
-  dirty_ = false;
+  dirty_ = true;
   if (p.end()) {
-    dirty_ = true;  // empty, bitmaps_ is authoritative
-    return;
+    return;  // empty set; nothing to cache
   }
-  // Capture the bytes we are about to consume so we can re-encode them
-  // without reparsing (deferred decode / lazy materialise).
-  size_t start_off = p.get_off();
+  // Parse the bytes into bitmaps_, and capture the exact bytes consumed so
+  // encode() can reuse them verbatim while the set stays unmodified.
+  const size_t start_off = p.get_off();
   DECODE_START(2, p);
-  // Skip over the bitmap data without parsing — just advance p.
   uint32_t bitmap_count = 0;
   ::decode(bitmap_count, p);
   for (uint32_t i = 0; i < bitmap_count; ++i) {
     uint64_t key = 0;
     ::decode(key, p);
-    uint64_t span_blocks = 0;
-    ::decode(span_blocks, p);
+    fae_bitmap_t c;
+    ::decode(c.span_blocks, p);
     uint32_t word_count = 0;
     ::decode(word_count, p);
+    c.words.resize(word_count);
     for (uint32_t wi = 0; wi < word_count; ++wi) {
-      uint64_t w = 0;
-      ::decode(w, p);
+      ::decode(c.words[wi], p);
     }
+    bitmaps_.emplace_hint(bitmaps_.end(), key, std::move(c));
   }
   DECODE_FINISH(p);
-  // Copy the consumed bytes into raw_ for the fast-path encode.
+  // Cache the consumed bytes for the fast-path encode.
   raw_.substr_of(p.get_bl(), start_off, p.get_off() - start_off);
+  dirty_ = false;  // raw_ matches bitmaps_
 }
 
 void force_allocated_extents_t::dump(Formatter *f) const
@@ -9658,8 +9581,8 @@ force_allocated_extents_t::generate_test_instances()
   std::list<force_allocated_extents_t> o;
   o.push_back(force_allocated_extents_t());
   force_allocated_extents_t fae;
-  fae.add(0, FAE_BLOCK_SIZE);
-  fae.add(FAE_BLOCK_SIZE * 4, FAE_BLOCK_SIZE * 2);
+  fae.insert_exact(0, FAE_BLOCK_SIZE);
+  fae.insert_exact(FAE_BLOCK_SIZE * 4, FAE_BLOCK_SIZE * 2);
   o.push_back(fae);
   return o;
 }

@@ -3480,47 +3480,47 @@ TEST(ForceAllocatedExtents, EncodeDecodeContiguousBlocksMerged)
 
 // --- add ---
 
-TEST(ForceAllocatedExtents, AddAligned)
+TEST(ForceAllocatedExtents, InsertExactAligned)
 {
   force_allocated_extents_t fae;
-  fae.add(0, FAE_BLOCK_SIZE);
+  fae.insert_exact(0, FAE_BLOCK_SIZE);
   EXPECT_EQ(1u, fae.num_intervals());
   EXPECT_TRUE(fae.contains(0));
   EXPECT_TRUE(fae.contains(FAE_BLOCK_SIZE - 1));
 }
 
-TEST(ForceAllocatedExtents, AddUnalignedRoundsOut)
+TEST(ForceAllocatedExtents, InsertExactUnalignedRoundsOut)
 {
   force_allocated_extents_t fae;
   // Unaligned: should round down to 0 and up to 4K
-  fae.add(100, 200);
+  fae.insert_exact(100, 200);
   EXPECT_EQ(1u, fae.num_intervals());
   auto [start, len] = *fae.begin();
   EXPECT_EQ(0u, start);
   EXPECT_EQ(FAE_BLOCK_SIZE, len);
 }
 
-TEST(ForceAllocatedExtents, AddAdjacentMerges)
+TEST(ForceAllocatedExtents, InsertExactAdjacentMerges)
 {
   force_allocated_extents_t fae;
-  fae.add(0, FAE_BLOCK_SIZE);
-  fae.add(FAE_BLOCK_SIZE, FAE_BLOCK_SIZE);
+  fae.insert_exact(0, FAE_BLOCK_SIZE);
+  fae.insert_exact(FAE_BLOCK_SIZE, FAE_BLOCK_SIZE);
   EXPECT_EQ(1u, fae.num_intervals());
   EXPECT_EQ(2 * FAE_BLOCK_SIZE, fae.size());
 }
 
-TEST(ForceAllocatedExtents, AddNonAdjacentKeepsSeparate)
+TEST(ForceAllocatedExtents, InsertExactNonAdjacentKeepsSeparate)
 {
   force_allocated_extents_t fae;
-  fae.add(0, FAE_BLOCK_SIZE);
-  fae.add(2 * FAE_BLOCK_SIZE, FAE_BLOCK_SIZE);
+  fae.insert_exact(0, FAE_BLOCK_SIZE);
+  fae.insert_exact(2 * FAE_BLOCK_SIZE, FAE_BLOCK_SIZE);
   EXPECT_EQ(2u, fae.num_intervals());
 }
 
-TEST(ForceAllocatedExtents, AddZeroLengthNoOp)
+TEST(ForceAllocatedExtents, InsertExactZeroLengthNoOp)
 {
   force_allocated_extents_t fae;
-  fae.add(0, 0);
+  fae.insert_exact(0, 0);
   EXPECT_TRUE(fae.empty());
 }
 
@@ -3618,14 +3618,14 @@ TEST(ForceAllocatedExtents, TruncateUnalignedSizeRoundsUp)
   EXPECT_FALSE(fae.contains(FAE_BLOCK_SIZE));
 }
 
-TEST(ForceAllocatedExtents, ZeroDecodeFastPath)
+TEST(ForceAllocatedExtents, EncodeCacheFastPath)
 {
-  // Encode an FAE, decode it into a new instance, then immediately re-encode
-  // without calling any read accessor.  The output bytes must equal the input
-  // bytes and chunks_ must never have been populated (deferred decode).
+  // Encode an FAE, decode it into a new instance, then re-encode.  decode()
+  // caches the raw bytes (dirty_=false) so encode() reuses them verbatim; the
+  // output bytes must equal the input bytes.
   force_allocated_extents_t src;
-  src.add(0, FAE_BLOCK_SIZE);
-  src.add(8 * FAE_BLOCK_SIZE, 3 * FAE_BLOCK_SIZE);
+  src.insert_exact(0, FAE_BLOCK_SIZE);
+  src.insert_exact(8 * FAE_BLOCK_SIZE, 3 * FAE_BLOCK_SIZE);
 
   ceph::buffer::list encoded;
   src.encode(encoded);
@@ -3634,15 +3634,22 @@ TEST(ForceAllocatedExtents, ZeroDecodeFastPath)
   auto p = encoded.cbegin();
   decoded.decode(p);
 
-  // Re-encode without touching any accessor — must return identical bytes.
+  // Re-encode — the cached bytes must come back identical.
   ceph::buffer::list re_encoded;
   decoded.encode(re_encoded);
 
   EXPECT_EQ(encoded.length(), re_encoded.length());
   EXPECT_EQ(0, memcmp(encoded.c_str(), re_encoded.c_str(), encoded.length()));
 
-  // Now verify the data is still correct after materialisation.
+  // The decoded set must hold the same extents.
   EXPECT_EQ(src.get_intervals(), decoded.get_intervals());
+
+  // A read accessor must not invalidate the encode cache: re-encoding after a
+  // read still returns the identical bytes.
+  ceph::buffer::list re_encoded2;
+  decoded.encode(re_encoded2);
+  EXPECT_EQ(encoded.length(), re_encoded2.length());
+  EXPECT_EQ(0, memcmp(encoded.c_str(), re_encoded2.c_str(), encoded.length()));
 }
 
 // ---------------------------------------------------------------------------

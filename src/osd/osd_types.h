@@ -5538,21 +5538,21 @@ struct fae_bitmap_t {
 // and a bitmap is split when a gap inside it is large enough to justify the
 // extra map node.
 //
-// Deferred decode: decode() stores raw bytes and sets dirty_=false; bitmaps_
-// is populated lazily on first access via materialise().  encode() skips
-// re-encoding when !dirty_ and raw_ is non-empty (zero-copy fast path).
+// Encode cache: decode() parses the bytes into bitmaps_ and also keeps the raw
+// encoded bytes with dirty_=false, so encode() can reuse them verbatim while
+// the set is unmodified (zero-copy fast path).  Any mutation sets dirty_=true
+// and drops the cache.  bitmaps_ is always authoritative.
 //
 // All byte offsets/lengths accepted by the mutating methods are rounded
 // outward to FAE_BLOCK_SIZE boundaries internally.
 struct force_allocated_extents_t {
-  void add(const uint64_t offset, const uint64_t length);
   void remove(const uint64_t offset, const uint64_t length);
   void truncate(const uint64_t new_size);
-  void clear() { materialise(); dirty_ = true; raw_.clear(); bitmaps_.clear(); }
+  void clear() { dirty_ = true; raw_.clear(); bitmaps_.clear(); }
   void insert_exact(const uint64_t offset, const uint64_t length);
   void union_of(const force_allocated_extents_t& o);
 
-  bool empty() const { materialise(); return bitmaps_.empty(); }
+  bool empty() const { return bitmaps_.empty(); }
   bool operator==(const force_allocated_extents_t& o) const;
   bool operator!=(const force_allocated_extents_t& o) const {
     return !(*this == o);
@@ -5603,12 +5603,9 @@ struct force_allocated_extents_t {
   static std::list<force_allocated_extents_t> generate_test_instances();
 
 private:
-  mutable std::map<uint64_t, fae_bitmap_t> bitmaps_;
-  mutable ceph::buffer::list raw_;   ///< cached encoded bytes (deferred decode)
-  mutable bool dirty_ = true;        ///< true when bitmaps_ is authoritative
-
-  // Parse raw_ into bitmaps_ on first access, then clear raw_.
-  void materialise() const;
+  std::map<uint64_t, fae_bitmap_t> bitmaps_;  ///< always authoritative
+  mutable ceph::buffer::list raw_;   ///< cached encoded bytes (encode fast path)
+  mutable bool dirty_ = true;        ///< true when raw_ cache is stale
 
   static uint32_t bitmap_cost(const fae_bitmap_t& c);
   std::map<uint64_t, fae_bitmap_t>::iterator
