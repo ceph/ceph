@@ -1191,6 +1191,181 @@ TEST_F(NSFSBucketRaceTest, TheMetaLockIsScaffolding)
 	      ->check_empty(env->dpp, null_yield), 0);
 }
 
+/* BucketDirCache:  a load takes its bucket directory's profile and
+ * attributes from an earlier load while the directory is as that load
+ * found it, and reads them again once anything has changed it.  The
+ * fixture's directory was made a moment ago, so a test that wants an
+ * entry kept sets `settle_ms` to 0 and lets a clock tick pass. */
+class NSFSBucketDirCacheTest : public NSFSBucketRaceTest {
+protected:
+  static constexpr const char* mark_key = RGW_ATTR_META_PREFIX "dircache";
+  static constexpr const char* mark_disk = "user.nsfs:rgw.x-amz-meta-dircache";
+
+  std::map<std::string, std::string> cache_hint(
+      const std::map<std::string, std::string>& params = {}) {
+    std::map<std::string, std::string> out;
+    EXPECT_EQ(driver->driver_hint(env->dpp, "bucket-dir-cache", params, &out),
+	      0);
+    return out;
+  }
+  uint64_t hits() { return std::stoull(cache_hint()["hits"]); }
+  uint64_t stores() { return std::stoull(cache_hint()["stores"]); }
+
+  /* longer than a tick of the clock a ctime is taken from */
+  static void settle() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  static std::string mark(const std::unique_ptr<rgw::sal::Bucket>& b) {
+    const auto it = b->get_attrs().find(mark_key);
+    if (it == b->get_attrs().end()) {
+      return {};
+    }
+    /* user metadata is read back with the NUL RGW stores it with */
+    std::string v = it->second.to_str();
+    if (v.ends_with('\0')) {
+      v.pop_back();
+    }
+    return v;
+  }
+
+  void set_mark_outside(const std::string& v) {
+    ASSERT_EQ(::setxattr(bucket_path().c_str(), mark_disk, v.data(), v.size(),
+			 0), 0);
+  }
+
+  void TearDown() override {
+    cache_hint({{"settle_ms", "2000"}, {"clear", "true"}});
+    NSFSBucketRaceTest::TearDown();
+  }
+};
+
+TEST_F(NSFSBucketDirCacheTest, ALoadTakesWhatAnEarlierLoadReadOfAnUnchangedDirectory)
+{
+  cache_hint({{"settle_ms", "0"}});
+  settle();
+  const uint64_t s0 = stores(), h0 = hits();
+  auto first = handle();
+  EXPECT_EQ(stores(), s0 + 1) << "a settled directory's attributes were not kept";
+  EXPECT_EQ(hits(), h0);
+
+  auto second = handle();
+  EXPECT_EQ(hits(), h0 + 1) << "an unchanged directory's attributes were read again";
+  EXPECT_EQ(second->get_attrs(), first->get_attrs());
+  EXPECT_EQ(second->get_info().owner, first->get_info().owner);
+  EXPECT_EQ(second->get_info().bucket, first->get_info().bucket);
+  EXPECT_STREQ(static_cast<rgw::sal::NSFSBucket*>(second.get())->profile_name(),
+	       static_cast<rgw::sal::NSFSBucket*>(first.get())->profile_name());
+}
+
+TEST_F(NSFSBucketDirCacheTest, ALoadSeesWhatChangedTheDirectoryWhoeverChangedIt)
+{
+  cache_hint({{"settle_ms", "0"}});
+  settle();
+  (void) handle();
+  ASSERT_EQ(mark(handle()), "") << "the test's attribute was already there";
+
+  /* the gateway's own write */
+  auto w = handle();
+  auto attrs = one(mark_key, "gateway");
+  ASSERT_EQ(w->merge_and_store_attrs(env->dpp, attrs, null_yield), 0);
+  EXPECT_EQ(mark(handle()), "gateway") << "a load missed the gateway's write";
+
+  /* and a write outside it:  an operator, or another node */
+  settle();
+  (void) handle();
+  const uint64_t h0 = hits();
+  ASSERT_EQ(mark(handle()), "gateway");
+  ASSERT_EQ(hits(), h0 + 1) << "the control:  this load did not take the kept entry";
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("outside"));
+  EXPECT_EQ(mark(handle()), "outside") << "a load missed a write made outside";
+}
+
+TEST_F(NSFSBucketDirCacheTest, LookupAndInsertionUseTheOpenedDirectory)
+{
+  cache_hint({{"settle_ms", "0"}});
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("old"));
+  auto old = driver->get_bucket(bucket->get_info());
+  auto old_miss = driver->get_bucket(bucket->get_info());
+  for (auto* b : {old.get(), old_miss.get()}) {
+    ASSERT_EQ(static_cast<NSFSBucket*>(b)->get_dir()->open(env->dpp), 0);
+  }
+
+  sf::rename(bucket_path(), bp / "moved");
+  ASSERT_TRUE(sf::create_directory(bucket_path()));
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("replacement"));
+  settle();
+  const auto replacement = [&] {
+    auto b = driver->get_bucket(bucket->get_info());
+    EXPECT_EQ(b->load_bucket(env->dpp, null_yield), 0);
+    return mark(b);
+  };
+
+  ASSERT_EQ(replacement(), "replacement");
+  const auto h0 = hits();
+  ASSERT_EQ(replacement(), "replacement");
+  ASSERT_EQ(hits(), h0 + 1);
+  ASSERT_EQ(old->load_bucket(env->dpp, null_yield), 0);
+  EXPECT_EQ(mark(old), "old") << "a hit used the inode currently at the path";
+
+  cache_hint({{"clear", "true"}});
+  const auto s0 = stores();
+  ASSERT_EQ(old_miss->load_bucket(env->dpp, null_yield), 0);
+  ASSERT_EQ(mark(old_miss), "old");
+  ASSERT_EQ(stores(), s0 + 1);
+  EXPECT_EQ(replacement(), "replacement")
+      << "a miss stored the old descriptor's values under the replacement inode";
+}
+
+TEST_F(NSFSBucketDirCacheTest, ConversionMarkerReadFailuresAreRetried)
+{
+  cache_hint({{"settle_ms", "0"}});
+  // Too large for the marker buffer, so fgetxattr returns ERANGE.
+  const std::string oversized(64, 'x');
+  ASSERT_EQ(::setxattr(bucket_path().c_str(), nsfs::CONVERTING_XATTR,
+                       oversized.data(), oversized.size(), 0), 0);
+  settle();
+  const auto s0 = stores();
+  auto b = driver->get_bucket(bucket->get_info());
+  ASSERT_EQ(b->load_bucket(env->dpp, null_yield), -ERANGE);
+  EXPECT_EQ(b->load_bucket(env->dpp, null_yield), -ERANGE);
+  EXPECT_EQ(stores(), s0);
+
+  const std::string from{nsfs::CONVERTING_FROM_NOOBAA};
+  ASSERT_EQ(::setxattr(bucket_path().c_str(), nsfs::CONVERTING_XATTR,
+                       from.data(), from.size(), 0), 0);
+  ASSERT_EQ(b->load_bucket(env->dpp, null_yield), 0);
+  EXPECT_TRUE(static_cast<NSFSBucket*>(b.get())->is_converting());
+  EXPECT_EQ(stores(), s0);
+}
+
+TEST_F(NSFSBucketDirCacheTest, HitsReturnIndependentWritableAttributes)
+{
+  cache_hint({{"settle_ms", "0"}});
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("disk"));
+  settle();
+  auto first = handle();
+  ASSERT_EQ(mark(first), "disk");
+  first->get_attrs().at(mark_key).c_str()[0] = 'X';
+  const auto h0 = hits();
+  auto second = handle();
+  ASSERT_EQ(mark(second), "disk");
+  second->get_attrs().at(mark_key).c_str()[0] = 'Y';
+  EXPECT_EQ(mark(handle()), "disk");
+  EXPECT_EQ(hits(), h0 + 2);
+}
+
+TEST_F(NSFSBucketDirCacheTest, ARecentlyChangedDirectoryIsReadEachTime)
+{
+  ASSERT_EQ(cache_hint()["settle_ms"], "2000");
+  const uint64_t s0 = stores(), h0 = hits();
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("one"));
+  EXPECT_EQ(mark(handle()), "one");
+  EXPECT_EQ(mark(handle()), "one");
+  EXPECT_EQ(stores(), s0) << "a directory changed a moment ago was kept";
+  EXPECT_EQ(hits(), h0);
+}
+
 /* A File is opened O_NOFOLLOW (the symlink policy, DECISIONS.md 2026-10-22).
  * A File stands only for a regular file -- get_ent() and stat() refuse
  * anything else -- so the case is the race:  the entry stat'ed as a

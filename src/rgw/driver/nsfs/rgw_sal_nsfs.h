@@ -44,6 +44,7 @@
 #include "identity_db.h"
 #include "impersonate.h"
 #include "bucket_profile.h"
+#include "bucket_dir_cache.h"
 #include "sync_fs_set.h"
 #include "adopt/adoption_queue.h"
 #include "adopt/adoption_report.h"
@@ -530,6 +531,7 @@ public:
   virtual int open(const DoutPrefixProvider *dpp) override;
   virtual int close() override;
   virtual int stat(const DoutPrefixProvider *dpp, bool force = false) override;
+  int stat_open(const DoutPrefixProvider* dpp);
   virtual int remove(const DoutPrefixProvider* dpp, optional_yield y, bool delete_children) override;
   template <typename F>
     int for_each(const DoutPrefixProvider* dpp, const F& func);
@@ -2097,6 +2099,10 @@ public:
    * (NSFSObject::link_temp_file) -- so this counts what the gateway
    * did and not what the filesystem said. */
   std::atomic<uint64_t> publishes_as_gateway{0};
+
+  /* each bucket directory's profile and attributes, as a load last read
+   * them, for the next load to take while the directory is unchanged */
+  nsfs::BucketDirCache bucket_dir_cache;
 
   /* The POSIX credentials `who` is served as, by the same resolution
    * every operation for it uses:  a user's own row under the user
