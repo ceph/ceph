@@ -8564,7 +8564,7 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
     r = del_op->delete_obj(dpp, y,
                           rgw::sal::FLAG_LOG_OP | (skip_olh_obj_update ? rgw::sal::FLAG_SKIP_UPDATE_OLH : 0));
     if (r == -ENOENT) {
-      r = 0;
+      r = o.instance.empty() ? 0 : -ERR_NO_SUCH_VERSION;
     }
   }
   std::ignore = run_lua_script(rgw::lua::context::postRequest, obj.get(), y);

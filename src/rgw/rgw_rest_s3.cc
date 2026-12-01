@@ -5846,6 +5846,16 @@ RGWOp *RGWHandler_REST_Obj_S3::op_options()
   return new RGWOptionsCORS_ObjStore_S3;
 }
 
+int RGWHandler_REST_Obj_S3::error_handler(int err_no,
+                                          std::string* error_content,
+                                          optional_yield y)
+{
+  if (err_no == -ENOENT && !s->object_key.instance.empty()) {
+    return -ERR_NO_SUCH_VERSION;
+  }
+  return err_no;
+}
+
 int RGWHandler_REST_S3::init_from_header(rgw::sal::Driver* driver,
 					 req_state* s,
 					 RGWFormat default_formatter,
