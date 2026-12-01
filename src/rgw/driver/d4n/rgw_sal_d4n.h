@@ -277,7 +277,8 @@ public:
 
 private:
   void spawn_worker(const DoutPrefixProvider *dpp, size_t worker_id) {
-    auto context = on_strand ? strand : executor;
+    // Each worker gets its own strand: its handlers never run concurrently, and workers stay parallel.
+    auto context = on_strand ? strand : boost::asio::make_strand(executor);
     boost::asio::spawn(
       context,
       [this, dpp, worker_id](boost::asio::yield_context yield) {
@@ -822,7 +823,10 @@ class D4NFilterObject : public FilterObject {
     int put_delete_marker_head(const DoutPrefixProvider* dpp, optional_yield y, const DeleteMarkerSpec& spec);
     void remove_delete_marker_head(const DoutPrefixProvider* dpp, optional_yield y, const DeleteMarkerSpec& spec);
     int stage_delete_marker_dir(const DoutPrefixProvider* dpp, optional_yield y, const DeleteMarkerSpec& spec,
-                                rgw::d4n::Transaction& txn);
+                                rgw::d4n::Transaction& txn, std::string& replaced_version);
+    int replace_null_version(const DoutPrefixProvider* dpp, optional_yield y, rgw::d4n::Transaction& txn,
+                             const std::string& version, const char* component, std::string& old_version,
+                             bool& old_dirty);
     void track_delete_marker(const DoutPrefixProvider* dpp, optional_yield y, const DeleteMarkerSpec& spec);
     // Returns 1 if the delete marker's version-specific head is in the directory, 0 if not, < 0 on error.
     int delete_marker_in_directory(const DoutPrefixProvider* dpp, optional_yield y, const DeleteMarkerSpec& spec);

@@ -582,11 +582,9 @@ rgw_obj_key SSDDriver::build_obj_key(const std::string& object_name,
     rgw_obj_key obj_key;
     obj_key.name = object_name;
 
+    // Keep a "null" instance, as at runtime: write-back handles the null version through it.
     if (attrs.contains(RGW_CACHE_ATTR_VERSION_ID)) {
-        std::string instance = attrs.at(RGW_CACHE_ATTR_VERSION_ID).to_str();
-        if (instance != "null") {
-            obj_key.instance = instance;
-        }
+        obj_key.instance = attrs.at(RGW_CACHE_ATTR_VERSION_ID).to_str();
     }
 
     if (attrs.contains(RGW_CACHE_ATTR_OBJECT_NS)) {

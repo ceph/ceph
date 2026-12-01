@@ -1422,6 +1422,7 @@ int D4NFilterObject::copy_object(const ACLOwner& owner,
   baseAttrs.erase(RGW_CACHE_ATTR_MULTIPART);
   baseAttrs.erase(RGW_CACHE_ATTR_OBJECT_NS);
   baseAttrs.erase(RGW_CACHE_ATTR_BUCKET_NAME);
+  baseAttrs.erase(RGW_CACHE_ATTR_BUCKET_TENANT);
   baseAttrs.erase(RGW_CACHE_ATTR_DIRTY);
 
   if (dirty) {
@@ -1628,6 +1629,7 @@ int D4NFilterObject::load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::C
   attrs.erase(RGW_CACHE_ATTR_MULTIPART);
   attrs.erase(RGW_CACHE_ATTR_OBJECT_NS);
   attrs.erase(RGW_CACHE_ATTR_BUCKET_NAME);
+  attrs.erase(RGW_CACHE_ATTR_BUCKET_TENANT);
   if (const int ret = set_attrs(std::move(attrs)); ret < 0) {
     rgw::d4n::detail::log_message(dpp, std::source_location::current(), "set_attrs failed: {}", ret);
     return ret;
@@ -1702,6 +1704,10 @@ void D4NFilterObject::set_attrs_from_obj_state(const DoutPrefixProvider* dpp, op
 
   bl_val.append(this->get_bucket()->get_name());
   attrs[RGW_CACHE_ATTR_BUCKET_NAME] = std::move(bl_val);
+
+  // Restore loads the bucket for write-back by tenant, name and id.
+  bl_val.append(this->get_bucket()->get_tenant());
+  attrs[RGW_CACHE_ATTR_BUCKET_TENANT] = std::move(bl_val);
   
   if (dirty) {
     bl_val.append("1"); // only set xattr if dirty
@@ -2194,6 +2200,57 @@ int D4NFilterObject::update_data_block_dir_entries(const DoutPrefixProvider* dpp
   }
 }
 
+// A null write (PUT, copy, delete marker) replaces the version "_:null_<name>" names: tombstone its HEAD if dirty.
+int D4NFilterObject::replace_null_version(const DoutPrefixProvider* dpp, optional_yield y, rgw::d4n::Transaction& txn,
+                                          const std::string& version, const char* component, std::string& old_version,
+                                          bool& old_dirty)
+{
+  old_version.clear();
+  old_dirty = false;
+  rgw::d4n::BlockDirectory* blockDir = driver->get_block_dir();
+  const std::string bucket_id = this->get_bucket()->get_bucket_id();
+  rgw::d4n::CacheBlock null_head{
+    .cacheObj = { .objName = get_versioned_head_block_name("null", this->get_name()), .bucketName = bucket_id },
+    .blockID = 0,
+    .size = 0,
+  };
+  int r = blockDir->get(dpp, y, &null_head, std::ref(txn));
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << component << "::" << __func__ << "(): failed to read null HEAD, ret=" << r << dendl;
+    return r;
+  }
+  if (null_head.invalid || null_head.deleteMarker || null_head.version == version) {
+    return 0;
+  }
+  old_version = null_head.version;
+  if (!null_head.cacheObj.dirty) {
+    return 0;
+  }
+  old_dirty = true;
+  rgw::d4n::CacheBlock old_head{
+    .cacheObj = { .objName = get_versioned_head_block_name(old_version, this->get_name()), .bucketName = bucket_id },
+    .blockID = 0,
+    .size = 0,
+  };
+  r = blockDir->get(dpp, y, &old_head, std::ref(txn));
+  if (r == 0 && !old_head.invalid) {
+    old_head.invalid = true;
+    if (r = blockDir->set(dpp, y, &old_head, std::ref(txn)); r < 0) {
+      ldpp_dout(dpp, 0) << component << "::" << __func__ << "(): failed to tombstone replaced version "
+                        << old_version << ", ret=" << r << dendl;
+      return r;
+    }
+  } else if (r < 0 && r != -ENOENT) {
+    ldpp_dout(dpp, 0) << component << "::" << __func__ << "(): failed to read replaced version "
+                      << old_version << ", ret=" << r << dendl;
+    return r;
+  }
+  return 0;
+}
+
 int D4NFilterObject::commit_head_block_dir_entry(const DoutPrefixProvider* dpp, optional_yield y, Attrs& attrs, bool dirty,
                                                  bool read_current, const char* if_match, const char* if_nomatch,
                                                  const char* component, std::string& old_version)
@@ -2279,51 +2336,22 @@ int D4NFilterObject::commit_head_block_dir_entry(const DoutPrefixProvider* dpp, 
       }
 
       if (replaces_null) {
-        rgw::d4n::CacheBlock null_head{
-          .cacheObj = { .objName = get_versioned_head_block_name("null", this->get_name()), .bucketName = bucket_id },
-          .blockID = 0,
-          .size = 0,
-        };
-        r = blockDir->get(dpp, y, &null_head, std::ref(txn));
-        if (r < 0 && r != -ENOENT) {
-          ldpp_dout(dpp, 0) << component << "::commit_head_block_dir_entry(): failed to read null HEAD, ret=" << r << dendl;
+        bool old_dirty = false;
+        if (r = replace_null_version(dpp, y, txn, version, component, old_version, old_dirty); r < 0) {
           return r;
         }
-        if (r == 0 && !null_head.invalid && !null_head.deleteMarker && null_head.version != version) {
-          old_version = null_head.version;
-          if (null_head.cacheObj.dirty) {
-            rgw::d4n::CacheBlock old_head{
-              .cacheObj = { .objName = get_versioned_head_block_name(old_version, this->get_name()), .bucketName = bucket_id },
-              .blockID = 0,
-              .size = 0,
-            };
-            r = blockDir->get(dpp, y, &old_head, std::ref(txn));
-            if (r == 0 && !old_head.invalid) {
-              old_head.invalid = true;
-              if (r = blockDir->set(dpp, y, &old_head, std::ref(txn)); r < 0) {
-                ldpp_dout(dpp, 0) << component << "::commit_head_block_dir_entry(): failed to tombstone replaced version "
-                                  << old_version << ", ret=" << r << dendl;
-                return r;
-              }
-            } else if (r < 0 && r != -ENOENT) {
-              ldpp_dout(dpp, 0) << component << "::commit_head_block_dir_entry(): failed to read replaced version "
-                                << old_version << ", ret=" << r << dendl;
-              return r;
-            }
-            /* A clean write (multipart upload, copy made by the backend, PUT with the write cache off)
-               replacing a dirty version in a non-versioned bucket: the object is now in the backend,
-               so the bucket listing entry added for the dirty version must go. merge_results() prefers
-               a cache entry over the backend's, so a stale one would list the replaced version, and,
-               after the clean object is deleted, the deleted object. Not in versioned buckets: there
-               the entry also lists the object's other (dirty) versions. */
-            if (!dirty && !versioned) {
-              if (r = driver->get_bucket_dir()->remove_object(dpp, y, bucket_id, this->get_name(), std::ref(txn));
-                  r < 0 && r != -ENOENT) {
-                ldpp_dout(dpp, 0) << component << "::commit_head_block_dir_entry(): failed to remove the bucket listing entry of replaced version "
-                                  << old_version << ", ret=" << r << dendl;
-                return r;
-              }
-            }
+        /* A clean write (multipart upload, copy made by the backend, PUT with the write cache off)
+           replacing a dirty version in a non-versioned bucket: the object is now in the backend,
+           so the bucket listing entry added for the dirty version must go. merge_results() prefers
+           a cache entry over the backend's, so a stale one would list the replaced version, and,
+           after the clean object is deleted, the deleted object. Not in versioned buckets: there
+           the entry also lists the object's other (dirty) versions. */
+        if (old_dirty && !dirty && !versioned) {
+          if (r = driver->get_bucket_dir()->remove_object(dpp, y, bucket_id, this->get_name(), std::ref(txn));
+              r < 0 && r != -ENOENT) {
+            ldpp_dout(dpp, 0) << component << "::commit_head_block_dir_entry(): failed to remove the bucket listing entry of replaced version "
+                              << old_version << ", ret=" << r << dendl;
+            return r;
           }
         }
       }
@@ -4421,8 +4449,21 @@ void D4NFilterObject::remove_delete_marker_head(const DoutPrefixProvider* dpp, o
 }
 
 int D4NFilterObject::stage_delete_marker_dir(const DoutPrefixProvider* dpp, optional_yield y,
-                                             const DeleteMarkerSpec& spec, rgw::d4n::Transaction& txn)
+                                             const DeleteMarkerSpec& spec, rgw::d4n::Transaction& txn,
+                                             std::string& replaced_version)
 {
+  replaced_version.clear();
+  // A null delete marker (versioning suspended) replaces the null version, as a null PUT does.
+  if ("null" == spec.instance) {
+    std::string old_version;
+    bool old_dirty = false;
+    if (int ret = replace_null_version(dpp, y, txn, spec.version, "D4NFilterObject", old_version, old_dirty); ret < 0) {
+      return ret;
+    }
+    if (old_dirty) {
+      replaced_version = std::move(old_version);
+    }
+  }
   // set_head_block_dir_entry() reads the object's instance, version and mtime. The caller restores the original
   // state at the start of every attempt, so this has no effect on a replay.
   apply_delete_marker_state(spec);
@@ -4519,6 +4560,8 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
   // Version of the head found by the last attempt; update_directory_entries() modifies `block`.
   std::string head_version;
   bool head_is_delete_marker = false;
+  // The dirty null version a null delete marker replaces (versioning suspended), set by the last attempt.
+  std::string replaced_null_version;
 
   /* Delete marker creation must be safe to retry:
      - every attempt starts from the object state the request arrived with (orig_snapshot), because
@@ -4544,7 +4587,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
     }
   });
 
-  auto attempt = [this, dpp, y, cache_request, remote_cache_request, &orig_snapshot, &dm_spec, &need_dm_stage, &attrs, &head_oid_in_cache, &block, &objDirty, &version, &objName, &delete_marker_created, &head_missing, &remote_delete_marker_requested, &head_version, &head_is_delete_marker](rgw::d4n::Transaction& txn) -> int {
+  auto attempt = [this, dpp, y, cache_request, remote_cache_request, &orig_snapshot, &dm_spec, &need_dm_stage, &attrs, &head_oid_in_cache, &block, &objDirty, &version, &objName, &delete_marker_created, &head_missing, &remote_delete_marker_requested, &head_version, &head_is_delete_marker, &replaced_null_version](rgw::d4n::Transaction& txn) -> int {
         source->restore_object(orig_snapshot);
         attrs.clear();
         head_oid_in_cache.clear();
@@ -4557,6 +4600,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
         need_dm_stage = false;
         head_version.clear();
         head_is_delete_marker = false;
+        replaced_null_version.clear();
 
         const int head_ret = source->check_head_exists_in_cache_get_oid(
             dpp, head_oid_in_cache, block, y, txn);
@@ -4641,7 +4685,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
               need_dm_stage = true;
               return STAGE_DELETE_MARKER;
             }
-            int dm_ret = source->stage_delete_marker_dir(dpp, y, *dm_spec, txn);
+            int dm_ret = source->stage_delete_marker_dir(dpp, y, *dm_spec, txn, replaced_null_version);
             if (dm_ret < 0) {
               ldpp_dout(dpp, 0) << "D4NFilterObject::" << __func__ << "(): Failed to create delete marker, ret=" << dm_ret << dendl;
               return dm_ret;
@@ -4778,6 +4822,11 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
     source->apply_delete_marker_state(*dm_spec);
     source->set_delete_marker_version(dm_spec->version);
     source->track_delete_marker(dpp, y, *dm_spec);
+    if (!replaced_null_version.empty()) {
+      // The replaced null version is removed by cleaning (do_delete()), never written back.
+      source->driver->get_policy_driver()->get_cache_policy()->invalidate_dirty_object(dpp,
+          get_cache_block_prefix(source, replaced_null_version));
+    }
     result.delete_marker = true;
     // Suspended versioning exposes the null instance, rather than D4N's internal version.
     result.version_id = source->get_instance();
@@ -5225,6 +5274,7 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
     attrs.erase(RGW_CACHE_ATTR_MULTIPART);
     attrs.erase(RGW_CACHE_ATTR_OBJECT_NS);
     attrs.erase(RGW_CACHE_ATTR_BUCKET_NAME);
+    attrs.erase(RGW_CACHE_ATTR_BUCKET_TENANT);
   }
   if (dirty) {
     auto creationTime = object->get_mtime();

@@ -105,6 +105,7 @@ class CachePolicy {
       std::string bucket_name;
       std::string bucket_id;
       rgw_obj_key obj_key;
+      std::string bucket_tenant; // set only by restore: runtime write-back takes the owner's tenant
       ObjEntry() = default;
       ObjEntry(const std::string& key, const std::string& version, bool delete_marker, uint64_t size,
 		ceph::real_time creationTime, const rgw_owner& user, const std::string& etag,
@@ -289,7 +290,8 @@ class LFUDAPolicy : public CachePolicy {
                                               bool deleteMarker, uint64_t size, ceph::real_time creationTime,
                                               const rgw_owner& user, const std::string& etag,
                                               const std::string& bucket_name, const std::string& bucket_id,
-                                              const rgw_obj_key& obj_key, State state);
+                                              const rgw_obj_key& obj_key, State state,
+                                              const std::string& bucket_tenant = {});
 
   protected:
     asio::awaitable<void> directory_sync(const DoutPrefixProvider* dpp, optional_yield y);
