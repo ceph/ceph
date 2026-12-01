@@ -1042,10 +1042,8 @@ get_v4_signing_key(CephContext* const cct,
   const auto signing_key = calc_hmac_sha256(service_k,
                                             std::string_view("aws4_request"));
 
-  ldpp_dout(dpp, 10) << "date_k    = " << date_k << dendl;
-  ldpp_dout(dpp, 10) << "region_k  = " << region_k << dendl;
-  ldpp_dout(dpp, 10) << "service_k = " << service_k << dendl;
-  ldpp_dout(dpp, 10) << "signing_k = " << signing_key << dendl;
+  /* date_k, region_k, service_k and signing_k are not logged: each one, with
+   * the rest of the credential scope, gives the signing key. */
 
   return signing_key;
 }
@@ -1078,7 +1076,7 @@ get_v4_signature(const std::string_view& credential_scope,
                             digest.SIZE * 2);
   buf_to_hex(std::span{digest.v, digest.SIZE}, signature.begin());
 
-  ldpp_dout(dpp, 10) << "generated signature = " << signature << dendl;
+  /* The signature is not logged: a request that carries it is accepted. */
 
   return signature;
 }
@@ -1263,15 +1261,6 @@ bool AWSv4ComplMulti::is_signature_mismatched()
   const auto payload_hash = calc_hash_sha256_restart_stream(&sha256_hash);
   const auto calc_signature = calc_chunk_signature(payload_hash);
 
-  if (cct()->_conf->subsys.should_gather(ceph_subsys_rgw, 16)) [[unlikely]] {
-    ldout(cct(), 16) << "AWSv4ComplMulti: declared signature="
-		     << chunk_meta.get_signature()
-		     << "\nAWSv4ComplMulti: calculated signature="
-		     << calc_signature << dendl;
-    ldout(cct(), 16) << "AWSv4ComplMulti: prev_chunk_signature="
-		     << prev_chunk_signature << dendl;
-  }
-
   auto match_signatures = [&]() -> bool {
     /* sentinel case: 0-length chunk, likely chunk 0 */
     if (chunk_meta.get_offset() == 0) [[unlikely]] {
@@ -1424,14 +1413,11 @@ AWSv4ComplMulti::calc_v4_trailer_signature(const trailer_map_t& trailer_map,
   const auto trailer_signature =
     calc_hmac_sha256(signing_key, string_to_sign).to_str();
 
-  ldout(cct(), 10) << "trailer headers = " << headers
-		 << "\ntrailers string to sign = "
-                 << rgw::crypt_sanitize::log_content{string_to_sign}
-		 << "\ncalc trailer signature = "
-		 << trailer_signature
-		 << "\nexpected last-chunk-sig = "
-		 << last_chunk_sig
-		 << dendl;
+  /* Neither the signature nor the string to sign is logged: a request that
+   * carries the signature is accepted, and the string to sign holds
+   * last_chunk_sig, the final chunk signature computed with the signing
+   * key. */
+  ldout(cct(), 10) << "trailer headers = " << headers << dendl;
 
   return trailer_signature;
 } /* calc_v4_trailer_signature */
@@ -1591,12 +1577,6 @@ bool AWSv4ComplMulti::complete()
     const auto final_chunk_signature =
       calc_hmac_sha256(signing_key, string_to_sign).to_str();
 
-    ldout(cct(), 10) << "final chunk signature = "
-		     << final_chunk_signature
-		     << "\nprev_chunk_signature was "
-		     << prev_chunk_signature
-		     << dendl;
-
     /* in the last-chunk case, parsing_buf potentially holds unconsumed
      * data, including the final chunk boundary */
     std::string_view last_frag(parsing_buf.begin().get_ptr(), lf_bytes);
@@ -1659,17 +1639,8 @@ bool AWSv4ComplMulti::complete()
 
       std::string_view mut_sv_trailer(sv_trailer);
 
-      auto chunk_signature =
-          mut_extract_helper<"chunk-signature=", "\r\n">(mut_sv_trailer);
-
-      std::string_view sig_sv;
-      if (get<0>(chunk_signature)) {
-        sig_sv = get<1>(chunk_signature);
-        sig_sv.remove_prefix(sarrlen("chunk-signature="));
-
-        ldout(cct(), 10) << "expected last chunk signature: " << sig_sv
-                         << " remaining: " << mut_sv_trailer << dendl;
-      }
+      /* skip the final chunk's chunk-signature= line */
+      (void) mut_extract_helper<"chunk-signature=", "\r\n">(mut_sv_trailer);
 
       trailer_map_t trailer_map;
 
@@ -1690,13 +1661,6 @@ bool AWSv4ComplMulti::complete()
 
         calculated_trailer_signature =
             calc_v4_trailer_signature(trailer_map, final_chunk_signature);
-
-        ldout(cct(), 10) << "expected trailer signature="
-                         << expected_trailer_signature
-                         << "\n calculated trailer signature="
-                         << calculated_trailer_signature
-                         << "\n trailer bytes remaining/not consumed: "
-                         << mut_sv_trailer << dendl;
       } /* matched trailer signature */
     } /* have trailer */
 

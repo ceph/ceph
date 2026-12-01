@@ -7329,9 +7329,8 @@ rgw::auth::s3::LocalEngine::authenticate(
   ldpp_dout(dpp, 15) << "string_to_sign="
                  << rgw::crypt_sanitize::log_content{string_to_sign}
                  << dendl;
-  ldpp_dout(dpp, 15) << "server signature=" << server_signature << dendl;
-  ldpp_dout(dpp, 15) << "client signature=" << signature << dendl;
-  ldpp_dout(dpp, 15) << "compare=" << compare << dendl;
+  ldpp_dout(dpp, 15) << "signature "
+                     << (compare == 0 ? "match" : "mismatch") << dendl;
 
   if (compare != 0) {
     return result_t::deny(-ERR_SIGNATURE_NO_MATCH);
@@ -7523,9 +7522,8 @@ rgw::auth::s3::STSEngine::authenticate(
   ldpp_dout(dpp, 15) << "string_to_sign="
                  << rgw::crypt_sanitize::log_content{string_to_sign}
                  << dendl;
-  ldpp_dout(dpp, 15) << "server signature=" << server_signature << dendl;
-  ldpp_dout(dpp, 15) << "client signature=" << signature << dendl;
-  ldpp_dout(dpp, 15) << "compare=" << compare << dendl;
+  ldpp_dout(dpp, 15) << "signature "
+                     << (compare == 0 ? "match" : "mismatch") << dendl;
 
   if (compare != 0) {
     return result_t::reject(-ERR_SIGNATURE_NO_MATCH);
