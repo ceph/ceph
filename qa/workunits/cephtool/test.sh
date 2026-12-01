@@ -2994,6 +2994,36 @@ function test_mgr_devices()
   ceph device ls
   expect_false ceph device info doesnotexist
   expect_false ceph device get-health-metrics doesnotexist
+
+  # osd.0 may have no devices with a usable devid (e.g. file or loop
+  # backed), so only check that the lookup works, not what it returns
+  ceph device ls-by-daemon osd.0
+  ceph device ls-by-daemon osd.0 --format=json | jq -e 'type == "array"'
+  expect_false ceph device ls-by-daemon osd.12345
+  expect_false ceph device ls-by-daemon notadaemon
+
+  # an unknown host has no devices, which is not an error
+  ceph device ls-by-host $(hostname)
+  ceph device ls-by-host doesnotexist --format=json | jq -e 'length == 0'
+
+  # set-life-expectancy creates the device entry if the mgr has not seen
+  # it yet, and persists the prediction under config-key device/<devid>
+  local devid=TEST_DEVICE_LIFE_EXPECTANCY
+  expect_false ceph device set-life-expectancy $devid notadate
+  expect_false ceph device set-life-expectancy $devid 2030-01-01 notadate
+  ceph device set-life-expectancy $devid 2030-01-01 2030-06-01
+  ceph device info $devid --format=json | \
+    jq -e '.life_expectancy_min | startswith("2030-01-01")'
+  ceph device info $devid --format=json | \
+    jq -e '.life_expectancy_max | startswith("2030-06-01")'
+  ceph config-key get device/$devid | jq -e '.life_expectancy_min != null'
+
+  # with no daemons and no metadata left, the mgr forgets the device
+  ceph device rm-life-expectancy $devid
+  expect_false ceph device info $devid
+  expect_false ceph config-key get device/$devid
+  # removing it again is a no-op, not an error
+  ceph device rm-life-expectancy $devid
 }
 
 function test_per_pool_scrub_status()
