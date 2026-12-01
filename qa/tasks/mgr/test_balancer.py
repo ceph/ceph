@@ -1,3 +1,4 @@
+import json
 import logging
 
 from .mgr_test_case import MgrTestCase
@@ -33,6 +34,18 @@ class TestBalancerInactive(MgrTestCase):
     def _health_summary(self):
         check = self._checks().get(CHECK)
         return check['summary']['message'] if check else None
+
+    def _summary(self):
+        status = json.loads(self._cmd('status', '--format=json'))
+        svc = status['servicemap']['services'].get('balancer', {})
+        return svc.get('daemons', {}).get('summary')
+
+    def test_status_line(self):
+        self._cmd('balancer', 'on')
+        self.wait_until_true(lambda: self._summary() == 'active (upmap)', timeout=60)
+        self._cmd('balancer', 'off')
+        self.wait_until_true(lambda: self._summary() == 'inactive (off)', timeout=60)
+        self.assertRegex(self._cmd('status'), r'balancer:\s+inactive \(off\)')
 
     def test_off_and_on(self):
         self._cmd('balancer', 'off')
