@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET  # noqa: N814
 from collections import defaultdict
 from enum import Enum
 from subprocess import SubprocessError
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 from xml.sax.saxutils import escape
 
 import requests
@@ -61,6 +61,78 @@ DEFAULT_USER_RATELIMIT = {
         "enabled": False
     }
 }
+
+# Match userinfo from AMQP/Kafka URLs. Greedy [^/]+ backtracks to the last '@'
+# before the path so passwords may themselves contain '@'.
+_NOTIFICATION_ENDPOINT_USERINFO_RE = re.compile(
+    r'^(?:amqp|amqps|kafka)://([^/]+)@', re.IGNORECASE)
+_NOTIFICATION_ENDPOINT_SCHEMES = frozenset(('amqp', 'amqps', 'kafka'))
+# Hyphen, underscore and period are URL-safe in userinfo and must stay valid.
+_NOTIFICATION_PASSWORD_SPECIAL_RE = re.compile(r'[^A-Za-z0-9._-]')
+NOTIFICATION_PASSWORD_SPECIAL_CHAR_MSG = (
+    'Special characters are not allowed in the password')
+
+
+def _raise_invalid_notification_password() -> None:
+    raise DashboardException(
+        msg=NOTIFICATION_PASSWORD_SPECIAL_CHAR_MSG,
+        component='rgw',
+        http_status_code=400,
+        code='invalid_password')
+
+
+def _userinfo_contains_unescaped_slash(push_endpoint: str) -> bool:
+    """True when a raw '/' splits the userinfo before its '@'.
+
+    ``amqp://host:5672/my@vhost`` keeps '@' in the vhost: the authority is
+    host[:port]. ``amqps://guest:p/ss@mq.example.com:5671/`` is a password
+    containing '/', so the text before the first '/' is ``guest:p`` and the
+    last ':' segment is not a port.
+    """
+    parsed = urlparse(push_endpoint)
+    if (parsed.scheme or '').lower() not in _NOTIFICATION_ENDPOINT_SCHEMES:
+        return False
+    rest = push_endpoint.split('://', 1)[1]
+    slash = rest.find('/')
+    at_sign = rest.find('@')
+    if slash == -1 or at_sign == -1 or slash > at_sign:
+        return False
+    _host, separator, port = rest[:slash].rpartition(':')
+    return bool(separator) and not port.isdigit()
+
+
+def _notification_endpoint_password(push_endpoint: str) -> Optional[str]:
+    """Return the decoded password from an AMQP or Kafka push endpoint.
+
+    Raises when the authority is malformed by an unescaped slash. Percent
+    escapes of otherwise allowed characters are decoded first, matching RGW.
+    A missing userinfo match on a well-formed authority means there is no
+    password.
+    """
+    if _userinfo_contains_unescaped_slash(push_endpoint):
+        _raise_invalid_notification_password()
+    match = _NOTIFICATION_ENDPOINT_USERINFO_RE.match(push_endpoint)
+    if not match:
+        return None
+    userinfo = match.group(1)
+    if ':' not in userinfo:
+        return None
+    return unquote(userinfo.split(':', 1)[1])
+
+
+def validate_notification_endpoint_password(push_endpoint: Optional[str]) -> None:
+    """Reject AMQP/Kafka passwords that contain special characters.
+
+    These passwords are copied into the push endpoint URL. Characters such as
+    @, #, %, ^, &, * and / make that URL invalid, which previously caused a
+    500 instead of a validation error. Valid percent-encoding of an allowed
+    character, such as ``%2D`` for ``-``, is accepted.
+    """
+    if not push_endpoint:
+        return
+    password = _notification_endpoint_password(push_endpoint)
+    if password and _NOTIFICATION_PASSWORD_SPECIAL_RE.search(password):
+        _raise_invalid_notification_password()
 
 
 class NoRgwDaemonsException(Exception):
@@ -1342,6 +1414,7 @@ class RgwClient(RestClient):
                      use_ssl: Optional[bool] = False,
                      kafka_brokers: Optional[str] = None, mechanism: Optional[str] = None,
                      ):
+        validate_notification_endpoint_password(push_endpoint)
         params = {'Name': name}
 
         if push_endpoint:

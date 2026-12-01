@@ -11,6 +11,7 @@ import { SharedModule } from '~/app/shared/shared.module';
 
 import { GridModule, InputModule, SelectModule } from 'carbon-components-angular';
 import { NO_ERRORS_SCHEMA } from '@angular/compiler';
+import { of } from 'rxjs';
 
 describe('RgwTopicFormComponent', () => {
   let component: RgwTopicFormComponent;
@@ -129,6 +130,109 @@ describe('RgwTopicFormComponent', () => {
 
     component.generatePushEndpoint();
     expect(component.topicForm.get('push_endpoint')?.value).toBe('http://example.com:8080');
+  });
+
+  it('should reject AMQP and Kafka passwords that contain special characters', () => {
+    const password = component.topicForm.get('password');
+    component.topicForm.get('endpointType').setValue('AMQP');
+    for (const value of ['p@ss', 'p#ss', 'p%ss', 'p^ss', 'p&ss', 'p*ss', 'p/ss', '%ZZ', 'p%2Fss']) {
+      password.setValue(value);
+      expect(password.hasError('specialCharacters')).toBe(true);
+    }
+
+    component.topicForm.get('endpointType').setValue('KAFKA');
+    password.setValue('p@ss');
+    expect(password.hasError('specialCharacters')).toBe(true);
+  });
+
+  it('should allow an alphanumeric AMQP or Kafka password', () => {
+    const password = component.topicForm.get('password');
+    component.topicForm.get('endpointType').setValue('KAFKA');
+    for (const value of [
+      'Secret123',
+      'Secret-123',
+      'Secret_123',
+      'Secret.123',
+      'Secret%2D123',
+      ''
+    ]) {
+      password.setValue(value);
+      expect(password.valid).toBe(true);
+    }
+  });
+
+  it('should not apply the password rule to HTTP endpoints', () => {
+    const password = component.topicForm.get('password');
+    component.topicForm.get('endpointType').setValue('HTTP');
+    password.setValue('p@ss');
+    expect(password.valid).toBe(true);
+  });
+
+  it('should not submit when the password contains special characters', () => {
+    const createSpy = jest.spyOn(component.rgwTopicService, 'create');
+    const name = component.topicForm.get('name');
+    name.clearAsyncValidators();
+    name.updateValueAndValidity();
+    component.selectedOption = 'AMQP';
+    component.topicForm.patchValue({
+      owner: 'dashboard',
+      name: 'notify1',
+      endpointType: 'AMQP',
+      fqdn: 'mq.example.com',
+      port: '5671',
+      user: 'guest',
+      password: 'p@ss'
+    });
+    const password = component.topicForm.get('password');
+    expect(password.hasError('specialCharacters')).toBe(true);
+    expect(component.topicForm.invalid).toBe(true);
+    component.submitAction();
+    expect(createSpy).not.toHaveBeenCalled();
+
+    password.setValue('Secret123');
+    expect(password.valid).toBe(true);
+    expect(component.topicForm.valid).toBe(true);
+  });
+
+  it('should keep a percent-encoded password valid while editing a topic', () => {
+    const createSpy = jest.spyOn(component.rgwTopicService, 'create').mockReturnValue(of({}));
+    const name = component.topicForm.get('name');
+    name.clearAsyncValidators();
+    name.updateValueAndValidity();
+    component.owners = [];
+    component.editing = true;
+    component.getPushUrlQueryValues({
+      owner: 'dashboard',
+      name: 'notify1',
+      arn: 'arn:aws:sns:zg1::notify1',
+      opaqueData: 'original',
+      policy: '{}',
+      key: 'dashboard:notify1',
+      subscribed_buckets: [],
+      dest: {
+        push_endpoint: 'kafka://user:Secret%2D123@broker:9092',
+        push_endpoint_args: '',
+        push_endpoint_topic: 'notify1',
+        stored_secret: false,
+        persistent: false,
+        persistent_queue: '',
+        time_to_live: 0,
+        max_retries: 0,
+        retry_sleep_duration: 0
+      }
+    });
+
+    const password = component.topicForm.get('password');
+    expect(password.value).toBe('Secret%2D123');
+    expect(password.hasError('specialCharacters')).toBe(false);
+    expect(password.valid).toBe(true);
+
+    component.topicForm.get('OpaqueData').setValue('updated');
+    name.clearAsyncValidators();
+    name.updateValueAndValidity();
+    expect(component.topicForm.valid).toBe(true);
+    component.submitAction();
+    expect(createSpy).toHaveBeenCalled();
   });
 
   it('should generate AMQP push endpoint with auth', () => {
