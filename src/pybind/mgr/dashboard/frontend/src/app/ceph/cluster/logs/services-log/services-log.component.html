@@ -1,0 +1,17 @@
+<cd-table
+  [data]="data"
+  [columns]="columns"
+  columnMode="flex"
+  [autoReload]="false"
+  [hasDetails]="true"
+  (setExpandedRow)="setExpandedRow($event)"
+>
+  @if (expandedRow) {
+    <div
+      *cdTableDetail
+      class="cds--type-code-01 services-log__message"
+    >
+      {{ expandedRow.message }}
+    </div>
+  }
+</cd-table>
