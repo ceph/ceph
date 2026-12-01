@@ -166,6 +166,22 @@ class TestRenamePeerFailover(CephFSTestCase):
             'mds_inject_rename_peer_freeze_hold', 30)
         self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
 
+    def test_leader_fails_peer_freezing_unfreeze(self):
+        """
+        That when the leader fails while the peer still waits to freeze
+        the source inode, the peer thaws the inode once the aborted
+        request finishes.  The inode used to stay frozen, so the resent
+        rename and every later update of the inode hung.
+        """
+        p, rank1 = self._rename_and_fail_leader(
+            'mds_inject_rename_peer_freeze_hold', 30)
+        # past the injected hold
+        self.wait_until_true(lambda: p.finished, timeout=120)
+        p.wait()
+        self.mount_a.run_shell(["timeout", "30", "chmod", "600", "a/x"])
+        ops = self.fs.rank_tell(["dump_ops_in_flight"], rank=1)
+        self.assertEqual(len(ops["ops"]), 0)
+
 class TestExportPin(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
