@@ -15204,8 +15204,14 @@ int NSFSObject::stat(const DoutPrefixProvider* dpp)
   return 0;
 }
 
-int NSFSObject::make_ent(ObjectType type)
+int NSFSObject::make_ent(ObjectType type, bool use_version)
 {
+  if (!use_version && !get_instance().empty()) {
+    /* The handle may already point into .versions. A versioned PUT
+     * publishes its new inode at the live name. */
+    ent.reset();
+    dir_chain.clear();
+  }
   /* A NooBaaDirectoryObject is for reading:  a writer needs the sentinel
    * itself, and no client writes to a bucket until its adoption has
    * converted every directory object (reject_unadopted()), so by the time
@@ -15224,7 +15230,7 @@ int NSFSObject::make_ent(ObjectType type)
   int ret = resolve_key_path(&dp,
       static_cast<NSFSBucket *>(bucket)->get_dir(),
       state.obj.key,
-      get_fname(/*use_version=*/true),
+      get_fname(use_version),
       driver->get_reserved_names(),
       static_cast<NSFSBucket *>(bucket)->is_internal(),
       /*create_dirs=*/true,
@@ -18802,7 +18808,7 @@ int NSFSAtomicWriter::prepare(optional_yield y)
   }
   /* a key under a file is refused by resolve_key_path(), which
    * make_ent() calls */
-  ret = obj->make_ent(ObjectType::FILE);
+  ret = obj->make_ent(ObjectType::FILE, !obj->get_bucket()->versioned());
   if (ret < 0) {
     return ret;
   }
@@ -18820,7 +18826,8 @@ int NSFSAtomicWriter::prepare(optional_yield y)
   if (identity.active() && obj->get_fsent()) {
     obj->get_fsent()->set_identity(identity);
   }
-  obj->get_obj_attrs(y, dpp);
+  /* the write is into a temp file of its own:  a descriptor an earlier
+   * read left open on this entry is closed rather than replaced */
   obj->close();
   return obj->open(dpp, y, true, true);
 }
@@ -18896,44 +18903,40 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
     orig_size = obj->get_size();
   }
 
-  if (if_match) {
-    if (strcmp(if_match, "*") == 0) {
-      if (!exists) {
-	return -ENOENT;
-      }
-    } else {
-      if (!exists) {
-	return -ENOENT;
-      }
-      bufferlist bl;
-      if (!get_attr(obj->get_attrs(), RGW_ATTR_ETAG, bl)) {
-        return -ERR_PRECONDITION_FAILED;
-      }
-      std::string if_match_str = rgw_string_unquote(if_match);
-      if (if_match_str.compare(0, bl.length(), bl.c_str(), bl.length()) != 0) {
-        return -ERR_PRECONDITION_FAILED;
-      }
-    }
+  const bool match_any = if_match && strcmp(if_match, "*") == 0;
+  const bool excl_publish = if_nomatch && strcmp(if_nomatch, "*") == 0;
+  if (match_any && !exists) {
+    return -ENOENT;
   }
-  /* If-None-Match: * is decided by the publish, not here.  `exists` came
-   * from a stat taken before the attributes were written, so two writers
-   * can both see the name free;  the exclusive link below is what makes
-   * exactly one of them win.  This early check is kept only so the
-   * uncontended case fails before doing the work. */
-  const bool excl_publish = if_nomatch && (strcmp(if_nomatch, "*") == 0);
+  /* The exclusive publish below also checks the name atomically. */
+  if (excl_publish && exists) {
+    return -ERR_PRECONDITION_FAILED;
+  }
 
-  if (if_nomatch) {
-    if (strcmp(if_nomatch, "*") == 0) {
-      if (exists) {
-	return -ERR_PRECONDITION_FAILED;
+  if ((if_match && !match_any) || (if_nomatch && !excl_publish)) {
+    /* The writer addresses the incoming version and holds its temporary
+     * file. Both conditions compare against the live head. */
+    auto key = obj->get_key();
+    key.instance.clear();
+    auto head = obj->get_bucket()->get_object(key);
+    static_cast<NSFSObject*>(head.get())->set_access(identity, /*ro=*/true);
+    ret = head->get_obj_attrs(rctx.y, rctx.dpp);
+    if (ret < 0) {
+      if (ret != -ENOENT || if_match) {
+        return ret;
       }
     } else {
       bufferlist bl;
-      if (get_attr(obj->get_attrs(), RGW_ATTR_ETAG, bl)) {
-        std::string if_nomatch_str = rgw_string_unquote(if_nomatch);
-        if (if_nomatch_str.compare(0, bl.length(), bl.c_str(), bl.length()) == 0) {
-          return -ERR_PRECONDITION_FAILED;
-        }
+      if (!head->get_attr(RGW_ATTR_ETAG, bl)) {
+        return -EIO;
+      }
+      std::string_view current(bl.c_str(), bl.length());
+      if (current.ends_with('\0')) {
+        current.remove_suffix(1);
+      }
+      if ((if_match && !match_any && rgw_string_unquote(if_match) != current) ||
+          (if_nomatch && !excl_publish && rgw_string_unquote(if_nomatch) == current)) {
+        return -ERR_PRECONDITION_FAILED;
       }
     }
   }
