@@ -409,6 +409,11 @@ target_include_directories(unittest_rgw_url
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_url ${rgw_libs})
 
+# unittest_rgw_meta_info
+add_executable(unittest_rgw_meta_info test_rgw_meta_info.cc)
+add_ceph_unittest(unittest_rgw_meta_info)
+target_link_libraries(unittest_rgw_meta_info ${rgw_libs} ${UNITTEST_LIBS})
+
 # unittest_rgw_sync_trace
 add_executable(unittest_rgw_sync_trace test_rgw_sync_trace.cc)
 add_ceph_unittest(unittest_rgw_sync_trace)
