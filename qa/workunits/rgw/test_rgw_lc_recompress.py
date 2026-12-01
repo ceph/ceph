@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from common import exec_cmd, create_user, boto_connect, object_stat, \
     get_compression_type, get_storage_class, get_crypt_mode, \
     get_crypt_attr_raw, make_compressible_body, upload_object, \
@@ -34,8 +35,9 @@ Test plan:
   5. GET object and verify data integrity
 
 Also checks that a transition canceled by a concurrent overwrite is
-not reported as transitioned, and that a write racing a transition or
-an object rewrite retries instead of being lost.
+not reported as transitioned, that a write racing a transition or an
+object rewrite retries instead of being lost, and that a write that runs
+out of retries fails instead of being lost.
 
 With --encrypt, objects are uploaded with SSE-KMS and the test
 verifies encryption is preserved across each transition. This
@@ -587,6 +589,58 @@ def run_test_write_racing_head_change(name, changer, writer='put',
     log.info(f'A {label} test passed')
 
 
+def run_test_write_retries_exhausted():
+    """
+    Replace the head with an older one, by a tagging update, during every
+    guarded attempt of a plain PUT. Out of retries, the PUT must fail with
+    503, not be reported as a success and dropped, leave the object as the
+    last tagging update left it, and leave no pending bucket index entry.
+    """
+    label = 'put out of retries'
+    log.info(f'=== Testing a {label} ===')
+    bucket_name = f'{BUCKET_NAME}-race-exhausted'
+    object_key = 'test-object-write-race'
+    old_body = b'old data'
+
+    conn = boto_connect(ACCESS_KEY, SECRET_KEY)
+    client = conn.meta.client
+    put_client = write_client()
+
+    def tag_set(n):
+        return [{'Key': 'race', 'Value': str(n)}]
+
+    try:
+        bucket = conn.create_bucket(Bucket=bucket_name)
+        bucket.put_object(Key=object_key, Body=old_body)
+
+        with hold_guarded_writes() as holds:
+            t, result = start_write(lambda: put_client.put_object(
+                Bucket=bucket_name, Key=object_key, Body=b'new data'))
+            for n in range(WRITE_MAX_ATTEMPTS):
+                # guarded attempt n has read the head, and is held
+                holds.wait(bucket_name, t)
+                client.put_object_tagging(Bucket=bucket_name, Key=object_key,
+                                          Tagging={'TagSet': tag_set(n)})
+            t.join(timeout=WRITE_JOIN_TIMEOUT)
+            assert not t.is_alive(), 'put did not finish'
+
+        error = result.get('error')
+        assert isinstance(error, ClientError) and \
+            error.response['ResponseMetadata']['HTTPStatusCode'] == 503, \
+            f'put out of retries returned {error!r}, not a 503'
+        assert result['elapsed'] >= (WRITE_MAX_ATTEMPTS - 0.5) * INJECT_DELAY, \
+            f'put took {result["elapsed"]:.1f}s, so it was not held {WRITE_MAX_ATTEMPTS} times'
+        assert bucket.Object(object_key).get()['Body'].read() == old_body, \
+            'put failed but its data was written'
+        tags = client.get_object_tagging(Bucket=bucket_name, Key=object_key)['TagSet']
+        assert tags == tag_set(WRITE_MAX_ATTEMPTS - 1), f'unexpected tags {tags}'
+        assert not has_pending_write(bucket_name, object_key), \
+            'the failed put left its bucket index entry pending'
+    finally:
+        cleanup_bucket(conn, bucket_name)
+    log.info(f'A {label} test passed')
+
+
 RACE_CASES = {
     'transition': lambda: run_test_write_racing_head_change('transition', 'transition'),
     # a plain PUT without If-Match, the write that was acknowledged and lost
@@ -599,6 +653,8 @@ RACE_CASES = {
         'suspended', 'transition', versioning='Suspended', if_match=False),
     'multipart': lambda: run_test_write_racing_head_change(
         'multipart', 'rewrite', writer='multipart'),
+    # a plain PUT that runs out of retries
+    'exhausted': run_test_write_retries_exhausted,
 }
 
 
