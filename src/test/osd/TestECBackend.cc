@@ -2404,3 +2404,181 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
   ASSERT_TRUE(read_request.shard_reads.contains(shard_id_t(1)));
   EXPECT_EQ(read_request.shard_reads.at(shard_id_t(1)).pg_shard, local_backfill);
 }
+
+// ---------------------------------------------------------------------------
+// Direct-read completer lifecycle on interval change.
+//
+// Normal EC client reads go through objects_read_and_reconstruct(), whose
+// callback is owned by in_progress_client_reads and freed by
+// in_progress_client_reads.clear() in ReadPipeline::on_change().
+//
+// The Fast-EC sparse-read / mapext / copy-get reads instead build an
+// ECBackend::SparseReadCompleter / ECBackend::ECMapextCompleter and call
+// start_read_op() directly.  That completer is owned by the ReadOp in
+// tid_to_read_map, and ReadPipeline::on_change() tears those down with
+// tid_to_read_map.clear() *without* calling complete_read_op(), so the completer
+// is destroyed without its finish() ever running.
+//
+// These tests pin down the resulting contract on the real completers: a
+// direct-read completer MUST free the client Context it carries (here a
+// TrackedContext standing in for ECSparseReadResult / ECMapextResult /
+// C_CopyFrom_AsyncReadCb) when it is destroyed on an interval change, otherwise
+// that Context is leaked.
+// ---------------------------------------------------------------------------
+namespace {
+
+// A client callback whose live count we can observe, standing in for the
+// ECSparseReadResult / ECMapextResult / C_CopyFrom_AsyncReadCb that the real
+// completers carry.  Context::complete() runs finish() then deletes this, so a
+// correctly-handled callback ends with live == 0.
+struct TrackedContext : public Context {
+  static int live;
+  bool *completed;
+  explicit TrackedContext(bool *completed) : completed(completed) { ++live; }
+  ~TrackedContext() override { --live; }
+  void finish(int) override {
+    if (completed) {
+      *completed = true;
+    }
+  }
+};
+int TrackedContext::live = 0;
+
+// Build a populated read_request and dispatch it through start_read_op(), the
+// same low-level entry the sparse-read / mapext / copy-get paths use.  Leaves
+// one ReadOp (plus its completer) live in the pipeline's tid_to_read_map.
+void start_one_direct_read(ECCommon::ReadPipeline &pipeline,
+                           const ECUtil::stripe_info_t &s,
+                           unsigned k,
+                           uint64_t align_size,
+                           uint64_t object_size,
+                           std::unique_ptr<ECCommon::ReadCompleter> completer) {
+  hobject_t hoid;
+  ECUtil::shard_extent_set_t to_read_list(s.get_k_plus_m());
+  for (shard_id_t i; i < k; ++i) {
+    to_read_list[i].insert(0, align_size);
+  }
+  ECCommon::read_request_t read_request(
+      to_read_list, ECCommon::WantAttrs::No, ECCommon::WantOmapHeader::No,
+      ECCommon::WantOmapKeys::No, "", 0, object_size);
+  ASSERT_EQ(
+      pipeline.get_min_avail_to_read_shards(hoid, false, false, read_request),
+      0);
+  std::map<hobject_t, ECCommon::read_request_t> for_read_op;
+  for_read_op.emplace(hoid, std::move(read_request));
+  pipeline.start_read_op(CEPH_MSG_PRIO_DEFAULT, for_read_op, false, false,
+                         std::move(completer));
+}
+
+} // namespace
+
+// An in-flight SparseReadCompleter must not leak its client callback when an
+// interval change tears the read op down.  Dispatch a real
+// ECBackend::SparseReadCompleter through start_read_op(), then call on_change():
+// it destroys the owning ReadOp without running finish(), so the only thing that
+// can free the callback is the completer's own (unique_ptr) ownership.
+//
+// Before the fix the completer held on_complete as a raw Context* with no
+// destructor, so TrackedContext::live stayed at 1 here (leak).
+TEST(ECCommon, on_change_frees_sparse_read_completer_callback)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t object_size = swidth * 1024;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+  for (int i = 0; i < int(k + m); i++) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+  }
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  bufferlist out_bl;
+  ASSERT_EQ(TrackedContext::live, 1);
+
+  start_one_direct_read(
+      pipeline, s, k, align_size, object_size,
+      std::make_unique<ECBackend::SparseReadCompleter>(
+          pipeline, s, 0, align_size, &out_map, &out_bl, cb,
+          interval_set<uint64_t>{}, false));
+
+  pipeline.on_change();
+
+  // Freed by the completer's destructor (no leak), and not "completed" because
+  // on_change() does not run finish() -- the OpContext it belonged to is torn
+  // down separately by PrimaryLogPG::on_change().
+  EXPECT_FALSE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
+}
+
+// Same contract for the mapext completer.
+TEST(ECCommon, on_change_frees_mapext_completer_callback)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t object_size = swidth * 1024;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+  for (int i = 0; i < int(k + m); i++) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+  }
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  ASSERT_EQ(TrackedContext::live, 1);
+
+  start_one_direct_read(
+      pipeline, s, k, align_size, object_size,
+      std::make_unique<ECBackend::ECMapextCompleter>(
+          pipeline, s, 0, align_size, &out_map, cb,
+          interval_set<uint64_t>{}, false));
+
+  pipeline.on_change();
+
+  EXPECT_FALSE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
+}
+
+// On the normal (success) path finish() must still run the callback and free it
+// exactly once -- i.e. owning the callback by unique_ptr does not double-free or
+// drop the completion.
+TEST(ECCommon, sparse_read_completer_runs_and_frees_callback_on_finish)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  bufferlist out_bl;
+
+  auto completer = std::make_unique<ECBackend::SparseReadCompleter>(
+      pipeline, s, 0, align_size, &out_map, &out_bl, cb,
+      interval_set<uint64_t>{}, false);
+  std::move(*completer).finish(CEPH_MSG_PRIO_DEFAULT);
+
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
+}

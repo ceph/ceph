@@ -1607,120 +1607,52 @@ shard_id_map<bufferlist> ECBackend::ec_decode_acting_set(
 
 ECUtil::stripe_info_t ECBackend::ec_get_sinfo() const { return sinfo; }
 
-namespace {
-struct SparseReadCompleter final : ECCommon::ReadCompleter {
-  SparseReadCompleter(ECCommon::ReadPipeline &read_pipeline,
-                      const ECUtil::stripe_info_t &sinfo,
-                      uint64_t offset,
-                      uint64_t length,
-                      std::map<uint64_t, uint64_t> *out_map,
-                      ceph::buffer::list *out_bl,
-                      Context *on_complete,
-                      interval_set<uint64_t> force_allocated_extents,
-                      bool needs_reconstruct)
-    : read_pipeline(read_pipeline),
-      sinfo(sinfo),
-      offset(offset),
-      length(length),
-      out_map(out_map),
-      out_bl(out_bl),
-      on_complete(on_complete),
-      force_allocated_extents(std::move(force_allocated_extents)),
-      needs_reconstruct(needs_reconstruct) {}
-
-  void finish_single_request(
-      const hobject_t &hoid,
-      ECCommon::read_result_t &&res,
-      ECCommon::read_request_t &req) override {
-    auto *dpp = read_pipeline.get_parent()->get_dpp();
-    ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-      << " ro_read=[" << offset << "~" << length << "]"
-      << " needs_reconstruct=" << needs_reconstruct
-      << " sparse_extents_read (per shard, shard-space)="
-      << res.sparse_extents_read << dendl;
-    if (res.r < 0) {
-      result = res.r;
-      return;
-    }
-    result = ECUtil::ec_sparse_finish_read(
-        sinfo, res, req, offset, length, needs_reconstruct,
-        read_pipeline.ec_impl, force_allocated_extents,
-        *out_map, out_bl, dpp);
-    ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-      << " final RO extent map=" << *out_map << dendl;
+// SparseReadCompleter / ECMapextCompleter are declared in ECBackend.h so they
+// can be unit-tested; only finish_single_request() carries non-trivial logic
+// and is defined out-of-line here.
+void ECBackend::SparseReadCompleter::finish_single_request(
+    const hobject_t &hoid,
+    ECCommon::read_result_t &&res,
+    ECCommon::read_request_t &req) {
+  auto *dpp = read_pipeline.get_parent()->get_dpp();
+  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
+    << " ro_read=[" << offset << "~" << length << "]"
+    << " needs_reconstruct=" << needs_reconstruct
+    << " sparse_extents_read (per shard, shard-space)="
+    << res.sparse_extents_read << dendl;
+  if (res.r < 0) {
+    result = res.r;
+    return;
   }
+  result = ECUtil::ec_sparse_finish_read(
+      sinfo, res, req, offset, length, needs_reconstruct,
+      read_pipeline.ec_impl, force_allocated_extents,
+      *out_map, out_bl, dpp);
+  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
+    << " final RO extent map=" << *out_map << dendl;
+}
 
-  void finish(int priority) && override {
-    on_complete->complete(result);
+void ECBackend::ECMapextCompleter::finish_single_request(
+    const hobject_t &hoid,
+    ECCommon::read_result_t &&res,
+    ECCommon::read_request_t &req) {
+  auto *dpp = read_pipeline.get_parent()->get_dpp();
+  if (res.r < 0) {
+    result = res.r;
+    return;
   }
-
-  ECCommon::ReadPipeline &read_pipeline;
-  const ECUtil::stripe_info_t &sinfo;
-  uint64_t offset;
-  uint64_t length;
-  std::map<uint64_t, uint64_t> *out_map;
-  ceph::buffer::list *out_bl;
-  Context *on_complete;
-  interval_set<uint64_t> force_allocated_extents;
-  bool needs_reconstruct;
-  int result = 0;
-};
-
-struct ECMapextCompleter final : ECCommon::ReadCompleter {
-  ECMapextCompleter(ECCommon::ReadPipeline &read_pipeline,
-                    const ECUtil::stripe_info_t &sinfo,
-                    uint64_t offset,
-                    uint64_t length,
-                    std::map<uint64_t, uint64_t> *out_map,
-                    Context *on_complete,
-                    interval_set<uint64_t> force_allocated_extents,
-                    bool needs_reconstruct)
-    : read_pipeline(read_pipeline),
-      sinfo(sinfo),
-      offset(offset),
-      length(length),
-      out_map(out_map),
-      on_complete(on_complete),
-      force_allocated_extents(std::move(force_allocated_extents)),
-      needs_reconstruct(needs_reconstruct) {}
-
-  void finish_single_request(
-      const hobject_t &hoid,
-      ECCommon::read_result_t &&res,
-      ECCommon::read_request_t &req) override {
-    auto *dpp = read_pipeline.get_parent()->get_dpp();
-    if (res.r < 0) {
-      result = res.r;
-      return;
-    }
-    ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-      << " ro_range=[" << offset << "~" << length << "]"
-      << " needs_reconstruct=" << needs_reconstruct
-      << " sparse_extents_read (per shard, shard-space)="
-      << res.sparse_extents_read << dendl;
-    result = ECUtil::ec_sparse_finish_read(
-        sinfo, res, req, offset, length, needs_reconstruct,
-        read_pipeline.ec_impl, force_allocated_extents,
-        *out_map, nullptr, dpp);
-    ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
-      << " final RO extent map=" << *out_map << dendl;
-  }
-
-  void finish(int priority) && override {
-    on_complete->complete(result);
-  }
-
-  ECCommon::ReadPipeline &read_pipeline;
-  const ECUtil::stripe_info_t &sinfo;
-  uint64_t offset;
-  uint64_t length;
-  std::map<uint64_t, uint64_t> *out_map;
-  Context *on_complete;
-  interval_set<uint64_t> force_allocated_extents;
-  bool needs_reconstruct;
-  int result = 0;
-};
-} // anonymous namespace
+  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
+    << " ro_range=[" << offset << "~" << length << "]"
+    << " needs_reconstruct=" << needs_reconstruct
+    << " sparse_extents_read (per shard, shard-space)="
+    << res.sparse_extents_read << dendl;
+  result = ECUtil::ec_sparse_finish_read(
+      sinfo, res, req, offset, length, needs_reconstruct,
+      read_pipeline.ec_impl, force_allocated_extents,
+      *out_map, nullptr, dpp);
+  ldpp_dout(dpp, 20) << __func__ << ": hoid=" << hoid
+    << " final RO extent map=" << *out_map << dendl;
+}
 
 int ECBackend::objects_sparse_read_async(
   const hobject_t &hoid,
