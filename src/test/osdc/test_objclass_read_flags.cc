@@ -20,149 +20,27 @@
 #include "test/osdc/RecordingConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
 
-class ObjclassReadFlags : public ::testing::Test {
-protected:
-  static constexpr int num_osds = 3;
-  static constexpr int64_t pool_id = 1;
-  const pg_t pgid{0, pool_id};
-  const std::vector<int> acting = {0, 1, 2};
+struct ObjclassReadParam {
+  const char *read_policy;
+  bool on_objclass;
+  const char *min_split_size;
 
-  boost::asio::io_context ioc;
-  MonClient monc{g_ceph_context, ioc};
-  std::unique_ptr<Messenger> msgr{
-    Messenger::create_client_messenger(g_ceph_context, "client")};
-  std::unique_ptr<Objecter> objecter;
-  std::unique_ptr<librados::RadosClient> rados;
-  std::map<int, ceph::ref_t<RecordingConnection>> cons;
-
-  void SetUp() override
+  int policy_flag() const
   {
-    set_conf("rados_replica_read_policy", "balance");
-    set_conf("rados_replica_read_policy_on_objclass", "false");
-
-    rados = std::make_unique<librados::RadosClient>(g_ceph_context);
-    objecter =
-      std::make_unique<Objecter>(g_ceph_context, msgr.get(), &monc, ioc);
-    objecter->init();
-
-    OSDMap map;
-    uuid_d fsid;
-    fsid.generate_random();
-    ceph_assert(map.build_simple(g_ceph_context, 1, fsid, num_osds) == 0);
-    for (int i = 0; i < num_osds; i++) {
-      map.set_state(i, CEPH_OSD_EXISTS | CEPH_OSD_UP);
-    }
-
-    pg_pool_t pool;
-    pool.type = pg_pool_t::TYPE_REPLICATED;
-    pool.size = num_osds;
-    pool.min_size = 2;
-    pool.set_pg_num(1);
-    pool.set_pgp_num(1);
-    OSDMapTestHelpers::add_pool(map, pool_id, pool);
-    OSDMapTestHelpers::set_pg_acting(map, pgid, acting);
-
-    objecter->start(&map);
-
-    for (int osd = 0; osd < num_osds; osd++) {
-      auto s = new Objecter::OSDSession(g_ceph_context, osd, ioc.get_executor());
-      cons[osd] = ceph::make_ref<RecordingConnection>(osd);
-      s->con = cons[osd];
-      s->con->set_priv(RefCountedPtr{s});
-      objecter->osd_sessions[osd] = s;
-    }
-  }
-
-  void TearDown() override
-  {
-    objecter->shutdown();
-    objecter.reset();
-    rados.reset();
-  }
-
-  static void set_conf(const char *key, const char *value)
-  {
-    ceph_assert(g_ceph_context->_conf.set_val(key, value) == 0);
-    g_ceph_context->_conf.apply_changes(nullptr);
-  }
-
-  void poll()
-  {
-    ioc.restart();
-    ioc.poll();
-  }
-
-  librados::IoCtxImpl make_ioctx()
-  {
-    return librados::IoCtxImpl(rados.get(), objecter.get(), pool_id,
-                               CEPH_NOSNAP);
-  }
-
-  static void add_call(::ObjectOperation *op)
-  {
-    bufferlist in;
-    op->call("cls_hello", "say_hello", in);
-  }
-
-  int sent_flags()
-  {
-    std::vector<int> flags;
-    for (auto& [osd, con] : cons) {
-      for (auto& m : con->sent) {
-        ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
-        flags.push_back(
-          boost::static_pointer_cast<_mosdop::MOSDOp<osdc_opvec>>(m)
-            ->get_flags());
-      }
-    }
-    EXPECT_EQ(1u, flags.size()) << "expected exactly one op to be sent";
-    return flags.empty() ? 0 : flags.front();
+    return std::string_view(read_policy) == "localize"
+             ? CEPH_OSD_FLAG_LOCALIZE_READS
+             : CEPH_OSD_FLAG_BALANCE_READS;
   }
 };
 
-TEST_F(ObjclassReadFlags, ExecHonoursRadosReplicaReadPolicyOnObjclass)
+std::ostream& operator<<(std::ostream& os, const ObjclassReadParam& p)
 {
-  auto io = make_ioctx();
-  librados::AioCompletionImpl c;
-  bufferlist in, out;
-  ASSERT_EQ(0, io.aio_exec(object_t("obj"), &c, "cls_hello", "say_hello", in,
-                           &out));
-  poll();
-
-  int flags = sent_flags();
-  EXPECT_TRUE(flags & CEPH_OSD_FLAG_READ);
-  EXPECT_FALSE(flags & CEPH_OSD_FLAG_BALANCE_READS);
+  return os << p.read_policy << "/on_objclass=" << p.on_objclass
+            << "/min_split_size=" << p.min_split_size;
 }
 
-TEST_F(ObjclassReadFlags, ReadOperationHonoursRadosReplicaReadPolicyOnObjclass)
-{
-  auto io = make_ioctx();
-  librados::AioCompletionImpl c;
-  bufferlist out;
-  ::ObjectOperation op;
-  add_call(&op);
-  ASSERT_EQ(0, io.aio_operate_read(object_t("obj"), &op, &c, 0, &out));
-  poll();
-
-  EXPECT_FALSE(sent_flags() & CEPH_OSD_FLAG_BALANCE_READS);
-}
-
-TEST_F(ObjclassReadFlags, ObjecterReadHonoursRadosReplicaReadPolicyOnObjclass)
-{
-  bufferlist out;
-  ::ObjectOperation op;
-  add_call(&op);
-  C_SaferCond onack;
-  objecter->read(object_t("obj"), object_locator_t(pool_id), op, CEPH_NOSNAP,
-                 &out, 0, &onack);
-  poll();
-
-  EXPECT_FALSE(sent_flags() & CEPH_OSD_FLAG_BALANCE_READS);
-
-  objecter->op_cancel_writes(-ECANCELED);
-}
-
-class ObjclassReplicaRead : public ::testing::Test {
+class ObjclassReadFlags
+  : public ::testing::TestWithParam<ObjclassReadParam> {
 protected:
   static constexpr int num_osds = 3;
   static constexpr int64_t pool_id = 1;
@@ -182,11 +60,10 @@ protected:
 
   void SetUp() override
   {
-    ceph_assert(g_ceph_context->_conf.set_val(
-      "rados_replica_read_policy", "localize") == 0);
-    ceph_assert(g_ceph_context->_conf.set_val(
-      "rados_replica_read_policy_on_objclass", "false") == 0);
-    g_ceph_context->_conf.apply_changes(nullptr);
+    set_conf("rados_replica_read_policy", GetParam().read_policy);
+    set_conf("rados_replica_read_policy_on_objclass",
+             GetParam().on_objclass ? "true" : "false");
+    set_conf("osd_min_split_replica_read_size", GetParam().min_split_size);
 
     rados = std::make_unique<librados::RadosClient>(g_ceph_context);
     objecter =
@@ -201,6 +78,7 @@ protected:
       map.set_state(i, CEPH_OSD_EXISTS | CEPH_OSD_UP);
     }
 
+    // One host per OSD, so that a localized read has somewhere to go.
     CrushWrapper crush;
     crush.create();
     OSDMap::_build_crush_types(crush);
@@ -226,6 +104,7 @@ protected:
     pool.type = pg_pool_t::TYPE_REPLICATED;
     pool.size = num_osds;
     pool.min_size = 1;
+    pool.set_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS);
     pool.set_pg_num(1);
     pool.set_pgp_num(1);
     OSDMapTestHelpers::add_pool(map, pool_id, pool);
@@ -257,8 +136,14 @@ protected:
     objecter->shutdown();
     objecter.reset();
     rados.reset();
-    ceph_assert(g_ceph_context->_conf.set_val(
-      "rados_replica_read_policy", "default") == 0);
+    set_conf("rados_replica_read_policy", "default");
+    set_conf("rados_replica_read_policy_on_objclass", "false");
+    set_conf("osd_min_split_replica_read_size", "0");
+  }
+
+  static void set_conf(const char *key, const char *value)
+  {
+    ceph_assert(g_ceph_context->_conf.set_val(key, value) == 0);
     g_ceph_context->_conf.apply_changes(nullptr);
   }
 
@@ -279,6 +164,25 @@ protected:
     return ops;
   }
 
+  ceph::ref_t<_mosdop::MOSDOp<osdc_opvec>>
+  get_single_sent_op(int *osd_out = nullptr)
+  {
+    std::vector<std::pair<int, ceph::ref_t<_mosdop::MOSDOp<osdc_opvec>>>> sent;
+    for (int osd = 0; osd < num_osds; osd++) {
+      for (auto& m : sent_to(osd)) {
+        sent.emplace_back(osd, m);
+      }
+    }
+    EXPECT_EQ(1u, sent.size()) << "expected exactly one op to be sent";
+    if (sent.size() != 1) {
+      return nullptr;
+    }
+    if (osd_out) {
+      *osd_out = sent.front().first;
+    }
+    return sent.front().second;
+  }
+
   void reply(int osd, int rc)
   {
     auto op = sent_to(osd).back();
@@ -291,53 +195,116 @@ protected:
     poll();
   }
 
-  int submit_via_read_operation(librados::AioCompletion *c, bufferlist *out)
+  static void add_call(librados::ObjectReadOperation *op)
   {
-    librados::ObjectReadOperation op;
-    rados::cls::lock::get_lock_info_start(&op, "testlock");
-    return io.aio_operate("obj", c, &op, out);
+    rados::cls::lock::get_lock_info_start(op, "testlock");
   }
 
-  int submit_via_exec(librados::AioCompletion *c, bufferlist *out)
+  int expect_call_followed_policy()
   {
-    bufferlist in;
-    cls_lock_get_info_op call;
-    call.name = "testlock";
-    encode(call, in);
-    return io.aio_exec("obj", c, rados::cls::lock::method::get_info, in, out);
+    int osd = -1;
+    auto op = get_single_sent_op(&osd);
+    if (!op) {
+      return -1;
+    }
+
+    const int policy_flags =
+      CEPH_OSD_FLAG_BALANCE_READS | CEPH_OSD_FLAG_LOCALIZE_READS;
+    if (GetParam().on_objclass) {
+      EXPECT_EQ(GetParam().policy_flag(), op->get_flags() & policy_flags);
+      if (GetParam().policy_flag() == CEPH_OSD_FLAG_LOCALIZE_READS) {
+        EXPECT_EQ(local_replica, osd);
+      }
+    } else {
+      EXPECT_EQ(0, op->get_flags() & policy_flags);
+      EXPECT_EQ(primary, osd);
+    }
+    return osd;
   }
 };
 
-TEST_F(ObjclassReplicaRead, ExecKeepsAClsCallOnThePrimary)
+INSTANTIATE_TEST_SUITE_P(
+  ReadPolicies, ObjclassReadFlags,
+  ::testing::Values(
+    // Splitting off, which is the default.
+    ObjclassReadParam{"balance", false, "0"},
+    ObjclassReadParam{"localize", false, "0"},
+    // Splitting on.  A call must not reach a replica through the split path
+    // either, whether or not the op holds a read large enough to split.
+    ObjclassReadParam{"balance", false, "65536"},
+    ObjclassReadParam{"localize", false, "65536"},
+    // Opted in, so the call follows the policy like any other read.
+    ObjclassReadParam{"balance", true, "0"},
+    ObjclassReadParam{"localize", true, "0"}));
+
+TEST_P(ObjclassReadFlags, ExecFollowsTheObjclassPolicy)
 {
-  bufferlist out;
+  bufferlist in, out;
+  cls_lock_get_info_op call;
+  call.name = "testlock";
+  encode(call, in);
   auto *c = librados::Rados::aio_create_completion();
-  ASSERT_EQ(0, submit_via_exec(c, &out));
+  ASSERT_EQ(0, io.aio_exec("obj", c, rados::cls::lock::method::get_info, in,
+                           &out));
   poll();
 
-  EXPECT_EQ(1u, sent_to(primary).size());
-  EXPECT_EQ(0u, sent_to(local_replica).size());
+  int osd = expect_call_followed_policy();
+  ASSERT_NE(-1, osd);
 
-  reply(primary, 0);
+  reply(osd, 0);
   ASSERT_EQ(0, c->wait_for_complete());
   c->release();
 }
 
-TEST_F(ObjclassReplicaRead, ReadOperationKeepsAClsCallOnThePrimary)
+TEST_P(ObjclassReadFlags, ReadOperationFollowsTheObjclassPolicy)
 {
   bufferlist out;
+  librados::ObjectReadOperation op;
+  add_call(&op);
   auto *c = librados::Rados::aio_create_completion();
-  ASSERT_EQ(0, submit_via_read_operation(c, &out));
+  ASSERT_EQ(0, io.aio_operate("obj", c, &op, &out));
   poll();
 
-  ASSERT_EQ(1u, sent_to(primary).size());
-  ASSERT_EQ(0u, sent_to(local_replica).size());
-  EXPECT_FALSE(sent_to(primary).back()->get_flags() &
-               CEPH_OSD_FLAG_LOCALIZE_READS);
+  int osd = expect_call_followed_policy();
+  ASSERT_NE(-1, osd);
 
-  reply(primary, 0);
+  reply(osd, 0);
   ASSERT_EQ(0, c->wait_for_complete());
   c->release();
+}
 
-  EXPECT_EQ(1u, sent_to(primary).size());
+// A call next to a read that is long enough to split is the case that reaches
+// SplitOp::create() with splitting enabled.
+TEST_P(ObjclassReadFlags, SplittableReadOperationFollowsTheObjclassPolicy)
+{
+  bufferlist out, read_out;
+  librados::ObjectReadOperation op;
+  add_call(&op);
+  op.read(0, 4 * 65536, &read_out, nullptr);
+  auto *c = librados::Rados::aio_create_completion();
+  ASSERT_EQ(0, io.aio_operate("obj", c, &op, &out));
+  poll();
+
+  int osd = expect_call_followed_policy();
+  ASSERT_NE(-1, osd);
+
+  reply(osd, 0);
+  ASSERT_EQ(0, c->wait_for_complete());
+  c->release();
+}
+
+TEST_P(ObjclassReadFlags, ObjecterReadFollowsTheObjclassPolicy)
+{
+  bufferlist out;
+  ::ObjectOperation op;
+  bufferlist in;
+  op.call("cls_hello", "say_hello", in);
+  C_SaferCond onack;
+  objecter->read(object_t("obj"), object_locator_t(pool_id), op, CEPH_NOSNAP,
+                 &out, 0, &onack);
+  poll();
+
+  expect_call_followed_policy();
+
+  objecter->op_cancel_writes(-ECANCELED);
 }
