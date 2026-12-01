@@ -30,6 +30,7 @@ Choose the interface according to transaction ownership:
 |---|---|
 | A simple operation | Free functions taking a database handle |
 | A logical transaction with managed recovery | A transactor |
+| Managed recovery with restricted data authority | `checked(make_transactor(dbh))` |
 | A composed operation within an existing transaction | `txr(txn, body, args...)` |
 | Explicit transaction boundaries and recovery | Free functions taking a transaction handle |
 
@@ -56,7 +57,8 @@ make -B -C examples/libfdb -j8 CEPH_BUILD="$PWD/build" \
 ```
 
 The program demonstrates ordinary manual completion, owned and borrowed Transactor
-calls, `and_then`/`transform` composition, staged publication after confirmed commit,
+calls, checked/read-only views, prepared writes with an encoded-byte limit check,
+grouped typed reads, `and_then`/`transform` composition, staged publication after confirmed commit,
 central failure reporting, explicit uncertain replay
 of an idempotent replacement, typed application rejection, a verified round trip,
 and range and interval-set assignment:
@@ -64,6 +66,7 @@ and range and interval-set assignment:
 ```text
 manual commit: confirmed
 managed transaction: stored 2 people
+checked transaction: prepared write and grouped read of 2 people
 borrowed transaction: prepared 2 people before commit
 caller commit: confirmed
 composed transaction: stored 2 people
@@ -497,6 +500,107 @@ treated as read-only: mutations otherwise survive replay. Borrowing with
 The body and its helpers leave completion and replay to this owner. Do not
 commit or reset the supplied handle inside a Transactor body; pass that same
 handle to dependent operations and return their result to the outer owner.
+
+### Checked Transactions And Read-Only Views
+
+`checked(txr)` transforms an ordinary synchronous Transactor into an owning
+runner whose callback receives `checked_transaction&`, rather than an
+unrestricted `transaction_handle&`. The default `make_transactor` interface is
+unchanged. Configuration already stored in `txr`, including native transaction
+options and uncertain-replay policy, is preserved. `checked(checked_txr)` is
+idempotent.
+
+~~~cpp
+const auto run = lfdb::checked(lfdb::make_transactor(dbh));
+
+const auto result = run([](auto& txn) {
+  lfdb::set(txn, "person/frances-allen/name", std::string {"Frances Allen"});
+
+  const auto read = lfdb::read_only(txn);
+  std::string name;
+  lfdb::get(read, "person/frances-allen/name", name);
+
+  return name;
+});
+
+if (result) {
+  std::cout << result->value << '\n';
+}
+~~~
+
+`read_only(txn)` transforms the view's authority while retaining the same
+transaction and attempt. Both views share its configured read-your-writes behavior. It does not
+create a transaction, choose a database, commit, or select snapshot isolation.
+Pass `read_mode::snapshot` explicitly when wanted; the default remains
+serializable. Applying `read_only` again retains the read-only type.
+
+The checked data surface reuses the ordinary codecs, selectors, and interval
+algebra:
+
+| Operation | Read/write view | Read-only view |
+|---|---|---|
+| `get(txn, key, output[, mode])` | Yes | Yes |
+| Eager `get` with a selection, output range/iterator, or one/two-endpoint initializer list | Yes | Yes |
+| `get_all<Values...>(txn, keys[, mode])` | Yes | Yes |
+| `key_exists` and `get_key` | Yes | Yes |
+| `set` with a scalar, prepared/versioned bytes, range, or iterator pair | Yes | Compile-time rejection |
+| `erase` with a key or selection | Yes | Compile-time rejection |
+| `commit`, `reset_for_replay`, or a `commit_after_op` argument | Compile-time rejection | Compile-time rejection |
+| Native handle access or conversion to `transaction_handle` | Unavailable | Unavailable |
+
+Use eager `get` to materialize ranges during the callback. Lazy `scan`, watches,
+async execution, metadata operations, and atomics do not yet have checked-view
+facades. Use the existing unrestricted interface when those operations are
+needed. A checked runner cannot adopt an existing shared `transaction_handle` or
+perform a borrowed invocation: unknown aliases would retain unrestricted
+completion authority.
+
+The owning runner keeps the ordinary result and replay contract. A successful
+value or `std::expected<T, E>` value authorizes commit; application rejection or
+an exception skips commit and staged publication. `staged(output)` publishes
+only after confirmed success, and per-call `retry_if(policy)` is accepted before
+the callback. Mutable/noncopyable synchronous bodies are borrowed; ordinary
+bound arguments are retained for replay, with the same `std::ref` lifetime
+obligations as an ordinary Transactor. Helpers can take `checked_transaction&`,
+`read_only_transaction`, or a constrained generic view parameter:
+
+~~~cpp
+auto read_name(lfdb::read_only_transaction txn, const std::string& key)
+{
+  std::string name;
+  lfdb::get(txn, key, name);
+  return name;
+}
+
+const auto named = run([](auto& txn) {
+  return read_name(lfdb::read_only(txn), "person/frances-allen/name");
+});
+~~~
+
+These types make invalid operations uncallable in `requires` expressions as
+well as ordinary code. Deleted overloads carry explanations such as
+"cannot modify a read-only view", "the transactor owns commit", and
+"callback must accept auto& or checked_transaction&". Omit `commit_after_op`
+entirely, including `no_commit` and implicitly convertible flag wrappers; the
+runner owns completion. Callback results
+must be non-reference application data with the ordinary nothrow-move contract.
+Direct view, view-pointer, and view-reference-wrapper results are rejected,
+including their `std::expected` value/error forms.
+
+A view is copyable but borrows one callback attempt. It expires as soon as that
+body returns or throws, before commit or recovery. Each replay receives a fresh
+attempt identity. Using a retained copy, a copy from an older attempt, or a view
+from another thread throws `libfdb_exception` with `std::errc::invalid_argument`
+before native dispatch. This synchronous interface confines each attempt to
+its callback's thread. Runner copies can be invoked independently on different
+threads; each invocation creates its own transaction and attempt. Copy views when storing them; references and pointers to
+callback-local objects retain normal C++ lifetime obligations.
+
+The compiler cannot inspect arbitrary application aggregates or captures for
+retained views. A copied view nested in such an aggregate still expires and is
+checked dynamically. Callbacks can also perform application side effects; keep
+those replay-safe just as with ordinary Transactors. Each attempt allocates one
+shared lifetime control block; this interface makes no zero-allocation promise.
 
 ### Return Values And Application Failures
 
@@ -2610,8 +2714,20 @@ From the build directory, run the libfdb tests with:
 
 ```sh
 ./bin/unittest_fdb
+./bin/unittest_fdb_checked
 ./bin/unittest_fdb_ceph
 ```
+
+The checked suite covers data operations, read-only authority, application
+failures, staging, native conflict replay, configuration, and attempt/thread
+lifetimes. Run its independently compiled misuse cases with:
+
+```sh
+ctest -R '^fdb_checked_compile_' --output-on-failure -j1
+```
+
+The control case must compile; each negative case must fail with its intended
+explanation. These tests build one small object at a time and run serially.
 
 Benchmarks are hidden from default test runs. Run all libfdb benchmarks with:
 
@@ -2648,6 +2764,7 @@ into `libfdb_exception`.
 | zpp_bits returns an encoding or decoding failure | `lfdb::libfdb_exception` with the original standard error code and category |
 | A user serializer, converter, or callback throws | Original exception at leaf boundaries; captured exception_ptr in a Transactor result, with identity preserved |
 | Invalid result at the FoundationDB boundary | `lfdb::libfdb_exception` |
+| Expired or foreign-thread checked view | `libfdb_exception` with `std::errc::invalid_argument` |
 | Caller uses libfdb after shutdown | `lfdb::libfdb_exception` |
 | Caller passes an impossible selector prefix or invalid versionstamp bytes | `lfdb::libfdb_exception` with `std::errc::invalid_argument` |
 | Caller accesses a pending stamp, reuses a stamp holding bytes, registers an output with two transactions, overwrites immutable bytes, or asks for a committed version before commit | `lfdb::libfdb_exception` with `std::errc::invalid_argument` |
@@ -2746,6 +2863,12 @@ lfdb::set(dbh, "prepared/numbers", lfdb::preencoded(encoded));
 std::vector<int> numbers;
 lfdb::get(dbh, "prepared/numbers", numbers);
 ```
+
+The runnable `examples/libfdb/mini_example.cc` combines these operations with
+`checked(txr)`: it encodes the records once, checks `maximum_value_bytes`, transfers
+the prepared input into the runner for replay, and reads both records and count
+through `get_all` on the same attempt's read-only view. The check covers one
+encoded value; it is not a complete transaction-size calculation.
 
 An empty span writes an empty value, rather than clearing the key. Embedded zero
 bytes are copied unchanged. Scalar and batch writes use the same encoding boundary,
