@@ -1395,6 +1395,12 @@ protected:
 
   int prepare_transaction(OpContext *ctx);
   std::list<std::pair<OpRequestRef, OpContext*> > in_progress_async_reads;
+  // Register one outstanding async-read completion for ctx. The
+  // in_progress_async_reads entry is added only on the first in-flight read, so
+  // a ctx with several concurrent async reads (e.g. a deferred batch plus an
+  // eagerly dispatched fast-EC sparse read) holds exactly one entry while
+  // inflightreads counts every outstanding completion.
+  void register_async_read(OpContext *ctx);
   void complete_read_ctx(int result, OpContext *ctx);
 
   // pg on-disk content

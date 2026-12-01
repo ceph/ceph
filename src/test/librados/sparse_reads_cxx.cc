@@ -405,6 +405,113 @@ TEST_F(ECSparseReadTest, ConcurrentSparseReadsCompleteCorrectly) {
   }
 }
 
+// A single client op whose plain READ precedes a SPARSE_READ on a fast-EC pool
+// used to double-dispatch the async reads.  do_read() queues the READ in
+// ctx->pending_async_reads and returns 0, so the op loop keeps going; the later
+// do_sparse_read() dispatches the sparse read eagerly and *also* sets
+// ctx->inflightreads = 1 and pushes the ctx onto in_progress_async_reads, then
+// returns -EINPROGRESS.  execute_ctx() then sees the pending READ and registers
+// the ctx a second time (second in_progress_async_reads entry, inflightreads
+// reset to 1 in start_async_reads).  Two reads are then in flight while the
+// count is 1, so when both complete finish_read() either trips
+// ceph_assert(inflightreads > 0), replies with empty READ data and then
+// use-after-frees the ctx, or (on an interval change) close_op_ctx()s the ctx
+// twice.  Pre-fix this manifests as an OSD assert/crash/UAF; post-fix both
+// sub-reads return correct data.  librbd generates exactly this op shape
+// (ObjectReadRequest::read_object() mixes read() and sparse_read() per extent).
+TEST_F(ECSparseReadTest, ReadThenSparseReadInOneOp) {
+  std::string oid = "read_then_sparse_read_one_op";
+
+  // Layout: [0,4K)=A (plain-read target), [4K,8K)=hole, [8K,12K)=B (sparse
+  // target).  The hole makes the sparse extent map verifiable.
+  bufferlist a = create_pattern_buffer(4096, 'A');
+  bufferlist b = create_pattern_buffer(4096, 'B');
+  ASSERT_EQ(0, ioctx.write(oid, a, a.length(), 0));
+  ASSERT_EQ(0, ioctx.write(oid, b, b.length(), 8192));
+
+  ObjectReadOperation op;
+  bufferlist read_bl, sparse_bl;
+  int read_rval = 0, sparse_rval = 0;
+  std::map<uint64_t, uint64_t> extents;
+  // READ must come FIRST (it queues to pending_async_reads without breaking the
+  // op loop); the SPARSE_READ after it is the eagerly dispatched read.
+  op.read(0, 4096, &read_bl, &read_rval);
+  op.sparse_read(4096, 8192, &extents, &sparse_bl, &sparse_rval);
+
+  bufferlist out;
+  ASSERT_EQ(0, ioctx.operate(oid, &op, &out));
+
+  EXPECT_EQ(0, read_rval);
+  EXPECT_EQ(0, sparse_rval);
+  // Plain READ returns the leading block verbatim.
+  ASSERT_TRUE(read_bl.contents_equal(a))
+      << "plain READ portion of a mixed read+sparse_read op returned wrong data";
+  // SPARSE_READ reports only the allocated tail block and its data.
+  std::map<uint64_t, uint64_t> expected = {{8192, 4096}};
+  ASSERT_EQ(expected, extents)
+      << "sparse_read extent map mismatch: " << format_extents(extents);
+  ASSERT_TRUE(sparse_bl.contents_equal(b));
+}
+
+// As above, but the eagerly dispatched op is a MAPEXT (the fast-EC MAPEXT
+// dispatch site in do_osd_ops has the same inflightreads=1 + unconditional
+// in_progress_async_reads.push_back bug as do_sparse_read()).
+TEST_F(ECSparseReadTest, ReadThenMapextInOneOp) {
+  std::string oid = "read_then_mapext_one_op";
+
+  bufferlist a = create_pattern_buffer(4096, 'A');
+  bufferlist b = create_pattern_buffer(4096, 'B');
+  ASSERT_EQ(0, ioctx.write(oid, a, a.length(), 0));
+  ASSERT_EQ(0, ioctx.write(oid, b, b.length(), 8192));
+
+  ObjectReadOperation op;
+  bufferlist read_bl;
+  int read_rval = 0, mapext_rval = 0;
+  std::map<uint64_t, uint64_t> extents;
+  op.read(0, 4096, &read_bl, &read_rval);
+  op.mapext(4096, 8192, &extents, &mapext_rval);
+
+  bufferlist out;
+  ASSERT_EQ(0, ioctx.operate(oid, &op, &out));
+
+  EXPECT_EQ(0, read_rval);
+  EXPECT_EQ(0, mapext_rval);
+  ASSERT_TRUE(read_bl.contents_equal(a))
+      << "plain READ portion of a mixed read+mapext op returned wrong data";
+  std::map<uint64_t, uint64_t> expected = {{8192, 4096}};
+  ASSERT_EQ(expected, extents)
+      << "mapext extent map mismatch: " << format_extents(extents);
+}
+
+// Control: the SPARSE_READ-before-READ ordering is safe both before and after
+// the fix (the sparse read breaks the op loop and completes before the plain
+// READ is ever queued).  Included so the fix is not allowed to regress it.
+TEST_F(ECSparseReadTest, SparseReadThenReadInOneOp) {
+  std::string oid = "sparse_read_then_read_one_op";
+
+  bufferlist a = create_pattern_buffer(4096, 'A');
+  bufferlist b = create_pattern_buffer(4096, 'B');
+  ASSERT_EQ(0, ioctx.write(oid, a, a.length(), 0));
+  ASSERT_EQ(0, ioctx.write(oid, b, b.length(), 8192));
+
+  ObjectReadOperation op;
+  bufferlist read_bl, sparse_bl;
+  int read_rval = 0, sparse_rval = 0;
+  std::map<uint64_t, uint64_t> extents;
+  op.sparse_read(4096, 8192, &extents, &sparse_bl, &sparse_rval);
+  op.read(0, 4096, &read_bl, &read_rval);
+
+  bufferlist out;
+  ASSERT_EQ(0, ioctx.operate(oid, &op, &out));
+
+  EXPECT_EQ(0, read_rval);
+  EXPECT_EQ(0, sparse_rval);
+  ASSERT_TRUE(read_bl.contents_equal(a));
+  std::map<uint64_t, uint64_t> expected = {{8192, 4096}};
+  ASSERT_EQ(expected, extents);
+  ASSERT_TRUE(sparse_bl.contents_equal(b));
+}
+
 // Test WRITEFULL operation
 TEST_P(SparseReadTest, WritefullOperation) {
   std::string oid = "writefull_op";
