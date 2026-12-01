@@ -257,6 +257,83 @@ int read_xattrs_as(const DoutPrefixProvider* dpp, int fd,
   return 0;
 }
 
+/* The names on a file and the bytes of their values, as far as they can
+ * be read;  false if they cannot be listed. */
+static bool xattr_usage(int fd, size_t& count, size_t& bytes)
+{
+  count = bytes = 0;
+  ssize_t n = ::flistxattr(fd, nullptr, 0);
+  if (n <= 0) {
+    return (n == 0);
+  }
+  std::string list(n, '\0');
+  n = ::flistxattr(fd, list.data(), list.size());
+  if (n < 0) {
+    return false;
+  }
+  for (size_t at = 0; at < static_cast<size_t>(n);) {
+    const char* nm = list.data() + at;
+    const ssize_t v = nsfs::fgetxattr(fd, nm, nullptr, 0);
+    if (v >= 0) {
+      ++count;
+      bytes += v;
+    }
+    at += strlen(nm) + 1;
+  }
+  return true;
+}
+
+/* A failed fsetxattr(2), logged with what an operator needs to see why.
+ * The error alone misleads:  a file's extended-attribute space can fill
+ * while the filesystem has terabytes free -- GPFS holds about 50 KB of
+ * them per file -- and the write then fails with "No space left on
+ * device".  So the line names the file, the value's size and, for
+ * ENOSPC, what the file's attributes already take and what the
+ * filesystem has free.  Run only on a failure:  a write that succeeds
+ * costs nothing more. */
+static void log_fsetxattr_failure(const DoutPrefixProvider* dpp, int fd,
+				  const std::string& name, size_t len, int err)
+{
+  /* off the stack:  this may run on a coroutine's */
+  std::string path(PATH_MAX, '\0');
+  const ssize_t tl = ::readlink(fmt::format("/proc/self/fd/{}", fd).c_str(),
+				path.data(), path.size());
+  if ((tl > 0) && (static_cast<size_t>(tl) < path.size())) {
+    path.resize(tl);
+  } else {
+    path = fmt::format("fd {}", fd);
+  }
+
+  struct statfs sfs;
+  const bool have_fs = (::fstatfs(fd, &sfs) == 0);
+  const bool gpfs = have_fs && (sfs.f_type == GPFS_SUPER_MAGIC);
+
+  std::string why;
+  if (err == ENOSPC) {
+    size_t count = 0;
+    size_t bytes = 0;
+    why = ":  the file's extended attributes have no room for it";
+    if (xattr_usage(fd, count, bytes)) {
+      why += fmt::format(" ({} attributes already take {} bytes)", count,
+			 bytes);
+    }
+    if (gpfs) {
+      why += ", GPFS holds about 50 KB of them per file";
+    }
+    if (have_fs) {
+      why += fmt::format(";  the filesystem has {:.1f} GiB free",
+			 (double)sfs.f_bavail * sfs.f_bsize / (1ull << 30));
+    }
+  } else if (err == E2BIG) {
+    why = ":  over the kernel's 64 KiB limit for one extended attribute";
+  } else if ((err == EINVAL) && gpfs &&
+	     (len > GPFS_FCNTL_XATTR_MAX_VALUELEN)) {
+    why = ":  GPFS takes at most 16 KiB in one extended attribute";
+  }
+  ldpp_dout_fmt(dpp, 0, "ERROR: fsetxattr {} ({} bytes) on {} failed: {}{}",
+		name, len, path, cpp_strerror(err), why);
+}
+
 int set_xattrs_as(const DoutPrefixProvider* dpp, int fd,
 		  const xattr_map_t& attrs, optional_yield y,
 		  const FSIdentity& id)
@@ -307,8 +384,7 @@ int set_xattrs_as(const DoutPrefixProvider* dpp, int fd,
 	  ldpp_dout_fmt(dpp, 10, "fsetxattr {} denied: {}", *names[i],
 			cpp_strerror(-r));
 	} else {
-	  ldpp_dout_fmt(dpp, 0, "ERROR: fsetxattr {} failed: {}", *names[i],
-			cpp_strerror(-r));
+	  log_fsetxattr_failure(dpp, fd, *names[i], ops[i].len, -r);
 	}
 	if (first == 0) {
 	  first = r;
@@ -332,8 +408,7 @@ int set_xattrs_as(const DoutPrefixProvider* dpp, int fd,
         ldpp_dout_fmt(dpp, 10, "fsetxattr {} denied: {}", name,
                                cpp_strerror(err));
       } else {
-        ldpp_dout_fmt(dpp, 0, "ERROR: fsetxattr {} failed: {}", name,
-                              cpp_strerror(err));
+        log_fsetxattr_failure(dpp, fd, name, value.size(), err);
       }
       return -err;
     }
@@ -1730,9 +1805,49 @@ void GPFSStrategy::cleanup_clone(const DoutPrefixProvider* dpp,
  * For SET_XATTR:
  *   [header][getset1 + name\0 + padding + value + padding]...
  *
- * Name and value are each rounded up to 8-byte alignment. */
+ * Name and value are each rounded up to 8-byte alignment.
+ *
+ * gpfs_fcntl carries a value of at most GPFS_FCNTL_XATTR_MAX_VALUELEN
+ * (16 KiB) and a name of at most GPFS_FCNTL_XATTR_MAX_NAMELEN, in one
+ * GPFS_MAX_FCNTL_LENGTH argument.  An entry outside those limits, an entry
+ * gpfs_fcntl reports a reason code for, and every entry of a call that
+ * fails go through the POSIX calls instead, one by one, so each gets the
+ * filesystem's own answer:  GPFS refuses a value over 16 KiB with EINVAL,
+ * and the kernel one over 64 KiB with E2BIG, on any filesystem. */
 
 static size_t align8(size_t n) { return (n + 7) & ~7; }
+
+/* whether one gpfs_fcntl argument can carry this attribute */
+static bool fits_gpfs_fcntl(const std::string& name, size_t value_len)
+{
+  const size_t namelen = name.size() + 1;
+  return (namelen <= GPFS_FCNTL_XATTR_MAX_NAMELEN) &&
+         (value_len <= GPFS_FCNTL_XATTR_MAX_VALUELEN) &&
+         (sizeof(gpfsFcntlHeader_t) + sizeof(gpfsGetSetXAttr_t) +
+          align8(namelen) + align8(value_len) <= GPFS_MAX_FCNTL_LENGTH);
+}
+
+/* one attribute through fgetxattr(2):  0 with its value, or -errno */
+static int posix_get_xattr(int fd, const std::string& name, std::string& out)
+{
+  for (int tries = 0; tries < 2; ++tries) {
+    ssize_t len = nsfs::fgetxattr(fd, name.c_str(), nullptr, 0);
+    if (len < 0) {
+      return -errno;
+    }
+    out.resize(len);
+    len = nsfs::fgetxattr(fd, name.c_str(), out.data(), out.size());
+    if (len >= 0) {
+      out.resize(len);
+      return 0;
+    }
+    if (errno != ERANGE) {
+      return -errno;
+    }
+    /* it grew between the sizing and the read:  size it again */
+  }
+  return -ERANGE;
+}
 
 int GPFSStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
                              xattr_map_t& attrs,
@@ -1767,10 +1882,11 @@ int GPFSStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
   list_arg.list.bufferLen = sizeof(list_arg.buf);
 
   int ret = fn_fcntl(fd, &list_arg);
-  if (ret < 0) {
-    int err = errno;
-    ldpp_dout_fmt(dpp, 5, "gpfs get_xattrs: LIST_XATTR failed: {}, falling "
-                          "back to POSIX", cpp_strerror(err));
+  if ((ret < 0) || (list_arg.list.errReasonCode != GPFS_FCNTL_ERR_NONE)) {
+    int err = (ret < 0) ? errno : 0;
+    ldpp_dout_fmt(dpp, 5, "gpfs get_xattrs: LIST_XATTR failed: {} (reason "
+                          "{}), falling back to POSIX", cpp_strerror(err),
+                          list_arg.list.errReasonCode);
     return POSIXStrategy().get_xattrs(dpp, fd, attrs, null_yield);
   }
 
@@ -1855,7 +1971,29 @@ int GPFSStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
 
     for (auto& slot : slots) {
       auto* ea = reinterpret_cast<gpfsGetSetXAttr_t*>(get_buf + slot.struct_off);
-      if (ea->errReasonCode == GPFS_FCNTL_ERR_BUFFER_TOO_SMALL) {
+      auto& name = names[slot.name_idx];
+      /* GPFS can report a value longer than the space it was given, with
+       * no reason code, having copied only what fit (measured on GPFS
+       * 2026-12-17:  a 4097-byte value read back with its last byte from
+       * past the entry).  Such a length is taken as too small, never read. */
+      int code = ea->errReasonCode;
+      if ((code == GPFS_FCNTL_ERR_NONE) &&
+          ((ea->bufferLen < 0) ||
+           (static_cast<size_t>(ea->bufferLen) > align8(DEFAULT_VAL_SPACE)))) {
+        code = GPFS_FCNTL_ERR_BUFFER_TOO_SMALL;
+      }
+      if (code == GPFS_FCNTL_ERR_NONE) {
+        if (ea->bufferLen > 0) {
+          size_t padded_name = align8(ea->nameLen);
+          char* valp = ea->buffer + padded_name;
+          attrs.try_emplace(name, std::string(valp, ea->bufferLen));
+        }
+        continue;
+      }
+      if (code == GPFS_FCNTL_ERR_NO_ATTR) {
+        continue;		/* removed since the listing */
+      }
+      if (code == GPFS_FCNTL_ERR_BUFFER_TOO_SMALL) {
         /* retry this name alone with full buffer */
         char retry_buf[GPFS_MAX_FCNTL_LENGTH];
         auto* rh = reinterpret_cast<gpfsFcntlHeader_t*>(retry_buf);
@@ -1879,15 +2017,33 @@ int GPFSStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
 
         rh->totalLength = sizeof(gpfsFcntlHeader_t) + rentry_size;
         int rret = fn_fcntl(fd, retry_buf);
-        if (rret == 0 && rea->errReasonCode == 0 && rea->bufferLen > 0) {
-          char* valp = rea->buffer + rpadded_name;
-          attrs.try_emplace(rname, std::string(valp, rea->bufferLen));
+        if (rret == 0 && rea->errReasonCode == GPFS_FCNTL_ERR_NONE &&
+            rea->bufferLen >= 0 &&
+            static_cast<size_t>(rea->bufferLen) <= rval_space) {
+          if (rea->bufferLen > 0) {
+            char* valp = rea->buffer + rpadded_name;
+            attrs.try_emplace(rname, std::string(valp, rea->bufferLen));
+          }
+          continue;
         }
-      } else if (ea->errReasonCode == 0 && ea->bufferLen > 0) {
-        size_t padded_name = align8(ea->nameLen);
-        char* valp = ea->buffer + padded_name;
-        attrs.try_emplace(names[slot.name_idx],
-                          std::string(valp, ea->bufferLen));
+        if (rret == 0 && rea->errReasonCode == GPFS_FCNTL_ERR_NO_ATTR) {
+          continue;
+        }
+      }
+      /* gpfs_fcntl did not read it (a value over its 16 KiB, or another
+       * reason):  fgetxattr(2) reads it, or says why it cannot, as
+       * POSIXStrategy::get_xattrs() would.  A name of GPFS's own that
+       * fgetxattr(2) cannot address (EOPNOTSUPP) is one flistxattr(2) would
+       * not have listed, so it is skipped as well. */
+      std::string value;
+      const int r = posix_get_xattr(fd, name, value);
+      if (r == 0) {
+        attrs.try_emplace(name, std::move(value));
+      } else if ((r != -ENODATA) && (r != -EACCES) && (r != -ERANGE) &&
+                 (r != -EOPNOTSUPP)) {
+        ldpp_dout_fmt(dpp, 0, "ERROR: fgetxattr {} failed: {}", name,
+                              cpp_strerror(-r));
+        return r;
       }
     }
   }
@@ -1910,30 +2066,59 @@ int GPFSStrategy::set_xattrs(const DoutPrefixProvider* dpp, int fd,
 
   char buf[GPFS_MAX_FCNTL_LENGTH];
   auto* hdr = reinterpret_cast<gpfsFcntlHeader_t*>(buf);
-  memset(hdr, 0, sizeof(*hdr));
-  hdr->fcntlVersion = GPFS_FCNTL_CURRENT_VERSION;
+  size_t off = 0;
+  /* the entries in `buf`, by their offset, and those for fsetxattr(2) */
+  std::vector<std::pair<size_t, xattr_map_t::const_iterator>> packed;
+  std::vector<xattr_map_t::const_iterator> direct;
+  packed.reserve(attrs.size());
 
-  size_t off = sizeof(gpfsFcntlHeader_t);
+  auto reset = [&]() {
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->fcntlVersion = GPFS_FCNTL_CURRENT_VERSION;
+    off = sizeof(gpfsFcntlHeader_t);
+    packed.clear();
+  };
+  auto flush = [&]() {
+    if (packed.empty()) {
+      return;
+    }
+    hdr->totalLength = off;
+    if (fn_fcntl(fd, buf) < 0) {
+      int err = errno;
+      ldpp_dout_fmt(dpp, 5, "gpfs set_xattrs: batch SET_XATTR failed: {}, "
+                            "writing its {} xattrs through POSIX",
+                            cpp_strerror(err), packed.size());
+      for (auto& [o, it] : packed) {
+        direct.push_back(it);
+      }
+    } else {
+      for (auto& [o, it] : packed) {
+        auto* ea = reinterpret_cast<const gpfsGetSetXAttr_t*>(buf + o);
+        if (ea->errReasonCode != GPFS_FCNTL_ERR_NONE) {
+          ldpp_dout_fmt(dpp, 5, "gpfs set_xattrs: SET_XATTR {} reason {}, "
+                                "writing it through POSIX", it->first,
+                                ea->errReasonCode);
+          direct.push_back(it);
+        }
+      }
+    }
+    reset();
+  };
 
-  for (auto& [name, value] : attrs) {
+  reset();
+  for (auto it = attrs.begin(); it != attrs.end(); ++it) {
+    const auto& [name, value] = *it;
+    if (!fits_gpfs_fcntl(name, value.size())) {
+      direct.push_back(it);
+      continue;
+    }
     size_t namelen = name.size() + 1;
     size_t padded_name = align8(namelen);
     size_t padded_value = align8(value.size());
     size_t entry_size = sizeof(gpfsGetSetXAttr_t) + padded_name + padded_value;
 
     if (off + entry_size > sizeof(buf)) {
-      /* flush what we have so far */
-      hdr->totalLength = off;
-      int ret = fn_fcntl(fd, buf);
-      if (ret < 0) {
-        int err = errno;
-        ldpp_dout_fmt(dpp, 5, "gpfs set_xattrs: batch SET_XATTR failed: {}, "
-                              "falling back to POSIX", cpp_strerror(err));
-        return POSIXStrategy().set_xattrs(dpp, fd, attrs, null_yield);
-      }
-      off = sizeof(gpfsFcntlHeader_t);
-      memset(hdr, 0, sizeof(*hdr));
-      hdr->fcntlVersion = GPFS_FCNTL_CURRENT_VERSION;
+      flush();		/* it fits an empty argument (fits_gpfs_fcntl()) */
     }
 
     auto* ea = reinterpret_cast<gpfsGetSetXAttr_t*>(buf + off);
@@ -1946,21 +2131,26 @@ int GPFSStrategy::set_xattrs(const DoutPrefixProvider* dpp, int fd,
     memcpy(ea->buffer, name.c_str(), namelen);
     memcpy(ea->buffer + padded_name, value.data(), value.size());
 
+    packed.emplace_back(off, it);
     off += entry_size;
   }
+  flush();
 
-  hdr->totalLength = off;
-  int ret = fn_fcntl(fd, buf);
-  if (ret < 0) {
-    int err = errno;
-    ldpp_dout_fmt(dpp, 5, "gpfs set_xattrs: batch SET_XATTR failed: {}, "
-                          "falling back to POSIX", cpp_strerror(err));
-    return POSIXStrategy().set_xattrs(dpp, fd, attrs, null_yield);
+  /* Each through POSIX alone:  every entry is written that can be, and
+   * the first error is returned, as set_xattrs_as() does on the ring. */
+  int first = 0;
+  for (auto it : direct) {
+    xattr_map_t one;
+    one.emplace(it->first, it->second);
+    const int r = POSIXStrategy().set_xattrs(dpp, fd, one, null_yield);
+    if ((r < 0) && (first == 0)) {
+      first = r;
+    }
   }
 
-  ldpp_dout_fmt(dpp, 20, "gpfs set_xattrs: batch wrote {} xattrs",
-                         attrs.size());
-  return 0;
+  ldpp_dout_fmt(dpp, 20, "gpfs set_xattrs: wrote {} xattrs, {} through POSIX",
+                         attrs.size(), direct.size());
+  return first;
   }, y);
 }
 
@@ -1977,17 +2167,56 @@ int GPFSStrategy::remove_xattrs(const DoutPrefixProvider* dpp, int fd,
 
   char buf[GPFS_MAX_FCNTL_LENGTH];
   auto* hdr = reinterpret_cast<gpfsFcntlHeader_t*>(buf);
-  memset(hdr, 0, sizeof(*hdr));
-  hdr->fcntlVersion = GPFS_FCNTL_CURRENT_VERSION;
+  size_t off = 0;
+  /* as in set_xattrs */
+  std::vector<std::pair<size_t, const std::string*>> packed;
+  std::vector<const std::string*> direct;
 
-  size_t off = sizeof(gpfsFcntlHeader_t);
+  auto reset = [&]() {
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->fcntlVersion = GPFS_FCNTL_CURRENT_VERSION;
+    off = sizeof(gpfsFcntlHeader_t);
+    packed.clear();
+  };
+  auto flush = [&]() {
+    if (packed.empty()) {
+      return;
+    }
+    hdr->totalLength = off;
+    if (fn_fcntl(fd, buf) < 0) {
+      int err = errno;
+      ldpp_dout_fmt(dpp, 5, "gpfs remove_xattrs: batch delete failed: {}, "
+                            "removing its {} xattrs through POSIX",
+                            cpp_strerror(err), packed.size());
+      for (auto& [o, n] : packed) {
+        direct.push_back(n);
+      }
+    } else {
+      for (auto& [o, n] : packed) {
+        auto* ea = reinterpret_cast<const gpfsGetSetXAttr_t*>(buf + o);
+        /* one that is not there is removed, as fremovexattr's ENODATA is */
+        if ((ea->errReasonCode != GPFS_FCNTL_ERR_NONE) &&
+            (ea->errReasonCode != GPFS_FCNTL_ERR_NO_ATTR)) {
+          direct.push_back(n);
+        }
+      }
+    }
+    reset();
+  };
 
+  reset();
   for (auto& name : names) {
     size_t namelen = name.size() + 1;
+    if (!fits_gpfs_fcntl(name, 0)) {
+      direct.push_back(&name);
+      continue;
+    }
     size_t padded_name = align8(namelen);
     size_t entry_size = sizeof(gpfsGetSetXAttr_t) + padded_name;
 
-    if (off + entry_size > sizeof(buf)) break;
+    if (off + entry_size > sizeof(buf)) {
+      flush();		/* and go on with the rest */
+    }
 
     auto* ea = reinterpret_cast<gpfsGetSetXAttr_t*>(buf + off);
     memset(ea, 0, entry_size);
@@ -1998,21 +2227,23 @@ int GPFSStrategy::remove_xattrs(const DoutPrefixProvider* dpp, int fd,
     ea->flags = GPFS_FCNTL_XATTRFLAG_NONE;
     memcpy(ea->buffer, name.c_str(), namelen);
 
+    packed.emplace_back(off, &name);
     off += entry_size;
   }
+  flush();
 
-  hdr->totalLength = off;
-  int ret = fn_fcntl(fd, buf);
-  if (ret < 0) {
-    int err = errno;
-    ldpp_dout_fmt(dpp, 5, "gpfs remove_xattrs: batch delete failed: {}, "
-                          "falling back to POSIX", cpp_strerror(err));
-    return POSIXStrategy().remove_xattrs(dpp, fd, names, null_yield);
+  /* each alone, as in set_xattrs */
+  int first = 0;
+  for (auto* n : direct) {
+    const int r = POSIXStrategy().remove_xattrs(dpp, fd, {*n}, null_yield);
+    if ((r < 0) && (first == 0)) {
+      first = r;
+    }
   }
 
-  ldpp_dout_fmt(dpp, 20, "gpfs remove_xattrs: batch deleted {} xattrs",
-                         names.size());
-  return 0;
+  ldpp_dout_fmt(dpp, 20, "gpfs remove_xattrs: removed {} xattrs, {} through "
+                         "POSIX", names.size(), direct.size());
+  return first;
   }, y);
 }
 
