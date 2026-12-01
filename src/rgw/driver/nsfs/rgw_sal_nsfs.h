@@ -2727,6 +2727,31 @@ private:
   /* the last stat() opened the key's directories in one openat2, so
    * dir_chain holds one directory for all of them (resolve_key_path()) */
   bool dir_chain_one_open{false};
+  /* state.attrset is what get_obj_attrs() last read from `ent`, and
+   * neither has been replaced since:  stat() clears it when it resolves
+   * a new entry, make_ent() when it makes one, and set_attrs() when the
+   * caller supplies the set.  A GET prepares one read op for its ACL
+   * check and another for its data, and each read every attribute
+   * again;  read_op_attrs() lets the second take the set in hand. */
+  bool attrs_read{false};
+  /* state.attrset holds a set the caller supplied with set_attrs(), and
+   * get_obj_attrs() has not read since.  That read adds the entry's
+   * attributes to the set instead of replacing it:  the caller may have
+   * supplied values the entry does not store.  An upload's meta object
+   * is one.  get_meta_obj() supplies the upload's retention and legal
+   * hold, which are kept in its record, and CompleteMultipartUpload
+   * reads the meta object's attributes and gives the result to the new
+   * object.  A read that started from an empty set dropped both, and a
+   * locked object could be deleted. */
+  bool attrs_supplied{false};
+
+  /* get_obj_attrs(), unless the set in hand is what it would read */
+  int read_op_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
+    if (attrs_read && state.has_attrs) {
+      return 0;
+    }
+    return get_obj_attrs(y, dpp);
+  }
 
   /* How this object's entry is to be reached, held until an entry
    * exists to apply it to.
@@ -2765,6 +2790,17 @@ public:
    * object readable through a supplementary group and the open failing
    * with EACCES. */
   void set_access(const nsfs::FSIdentity& id, bool ro) {
+    if (pending_identity.key != id.key || pending_identity.gen != id.gen ||
+        pending_identity.cred.uid != id.cred.uid ||
+        pending_identity.cred.gid != id.cred.gid ||
+        pending_identity.cred.groups != id.cred.groups) {
+      /* The leaf and its parent directories were opened as the previous
+       * identity. Resolve the path again before using the new credentials. */
+      ent.reset();
+      dir_chain.clear();
+      attrs_read = false;
+      state.has_attrs = false;
+    }
     pending_identity = id;
     pending_read_only = ro;
     apply_pending_access();
@@ -2921,6 +2957,12 @@ public:
 			    Attrs* delattrs, optional_yield y, uint32_t flags,
 			    const rgw_owner& authenticated_user) override;
   virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+  /* a set the caller supplies, not one read (attrs_read) */
+  virtual int set_attrs(Attrs a) override {
+    attrs_read = false;
+    attrs_supplied = true;
+    return StoreObject::set_attrs(std::move(a));
+  }
   virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
 			       optional_yield y, const DoutPrefixProvider* dpp,
 			       const rgw_owner& authenticated_user,
