@@ -5,7 +5,7 @@ from unittest.mock import Mock, call, patch
 from .. import mgr
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
 from ..rest_client import RequestException
-from ..services.rgw_client import RgwClient, RgwMultisite
+from ..services.rgw_client import RgwClient, RgwMultisite, RgwTopicmanagement
 from ..tests import ControllerTestCase, RgwStub
 
 
@@ -834,6 +834,79 @@ class TestRgwTopicController(ControllerTestCase):
         result = controller.get('HttpTest', None)
         mock_get_topic.assert_called_with('HttpTest', None)
         self.assertEqual(result, mock_return_value)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_get_topic_includes_subscribed_buckets(self, send_rgwadmin_command):
+        metadata = {
+            'data': {
+                'owner': 'user1',
+                'name': 'topic1',
+                'dest': {'push_endpoint': 'https://user:secret@127.0.0.1:443'},
+                'arn': 'arn:aws:sns:shared::topic1',
+                'opaqueData': '',
+                'policy': '{}',
+            }
+        }
+        send_rgwadmin_command.side_effect = [
+            (0, metadata, ''),
+            (0, {
+                'owner': 'user1',
+                'name': 'topic1',
+                'dest': {'push_endpoint': 'https://user:secret@127.0.0.1:443'},
+                'subscribed_buckets': ['bucket-1'],
+            }, ''),
+        ]
+
+        result = RgwTopicmanagement().get_topic(':topic1')
+
+        self.assertEqual(result['subscribed_buckets'], ['bucket-1'])
+        self.assertEqual(result['key'], ':topic1')
+        self.assertNotIn('secret', result['dest']['push_endpoint'])
+        send_rgwadmin_command.assert_has_calls([
+            call(['metadata', 'get', 'topic::topic1']),
+            call(['topic', 'get', '--topic', 'topic1']),
+        ])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_get_topic_passes_tenant_to_topic_get(self, send_rgwadmin_command):
+        send_rgwadmin_command.side_effect = [
+            (0, {'data': {'name': 'HttpTest', 'dest': {}}}, ''),
+            (0, {'subscribed_buckets': ['bucket-1']}, ''),
+        ]
+
+        result = RgwTopicmanagement().get_topic('RGW22222222222222222:HttpTest')
+
+        self.assertEqual(result['subscribed_buckets'], ['bucket-1'])
+        send_rgwadmin_command.assert_has_calls([
+            call(['metadata', 'get', 'topic:RGW22222222222222222:HttpTest']),
+            call(['topic', 'get', '--topic', 'HttpTest', '--tenant',
+                  'RGW22222222222222222']),
+        ])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_get_topic_without_subscribed_buckets(self, send_rgwadmin_command):
+        send_rgwadmin_command.side_effect = [
+            (0, {'data': {'name': 'topic1', 'dest': {}}}, ''),
+            (1, {}, 'topic get failed'),
+        ]
+
+        result = RgwTopicmanagement().get_topic(':topic1')
+
+        self.assertEqual(result['name'], 'topic1')
+        self.assertEqual(result['subscribed_buckets'], [])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_list_topics_includes_subscribed_buckets(self, send_rgwadmin_command):
+        send_rgwadmin_command.side_effect = [
+            (0, [':topic1'], ''),
+            (0, {'data': {'name': 'topic1', 'dest': {}}}, ''),
+            (0, {'name': 'topic1', 'subscribed_buckets': ['bucket-1']}, ''),
+        ]
+
+        result = RgwTopicmanagement().list_topics()
+
+        self.assertEqual(result[0]['subscribed_buckets'], ['bucket-1'])
+        self.assertEqual(result[0]['key'], ':topic1')
 
     @patch('dashboard.controllers.rgw.RgwTopic.delete')
     def test_delete_topic(self, mock_delete_topic):

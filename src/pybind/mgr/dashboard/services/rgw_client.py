@@ -3339,6 +3339,54 @@ class RgwMultisite:
 class RgwTopicmanagement:
 
     @staticmethod
+    def _topic_get_command(key: str) -> List[str]:
+        """Build ``topic get`` from a topic metadata key.
+
+        Keys are ``tenant:name``. An empty tenant is stored as ``:name``.
+        ``metadata get`` does not include ``subscribed_buckets``;
+        ``topic get`` does, and it addresses the topic by the same key.
+        """
+        tenant, sep, name = key.partition(':')
+        if not sep:
+            name = key
+            tenant = ''
+        cmd = ['topic', 'get', '--topic', name]
+        if tenant:
+            cmd.extend(['--tenant', tenant])
+        return cmd
+
+    @staticmethod
+    def _subscribed_buckets(payload: Any) -> List[str]:
+        """Read subscribed buckets from a ``topic get`` response.
+
+        notification v2 returns the topic fields at the top level. v1 wraps
+        them under ``topic`` and has no bucket list.
+        """
+        if not isinstance(payload, dict):
+            return []
+        topic = payload
+        if 'subscribed_buckets' not in payload and isinstance(payload.get('topic'), dict):
+            topic = payload['topic']
+        buckets = topic.get('subscribed_buckets', [])
+        if not isinstance(buckets, list):
+            return []
+        return buckets
+
+    def _load_subscribed_buckets(self, key: str) -> List[str]:
+        try:
+            exit_code, payload, err = mgr.send_rgwadmin_command(
+                self._topic_get_command(key))
+        except (SubprocessError, ValueError, TypeError) as error:
+            logger.warning('Unable to read subscribed buckets for topic %s: %s',
+                           key, error)
+            return []
+        if exit_code > 0:
+            logger.warning('Unable to read subscribed buckets for topic %s: %s',
+                           key, err)
+            return []
+        return self._subscribed_buckets(payload)
+
+    @staticmethod
     def push_endpoint_password(push_endpoint: str) -> str:
         parsed = urlparse(push_endpoint)
         if parsed.username and parsed.password:
@@ -3378,6 +3426,7 @@ class RgwTopicmanagement:
                             push_endpoint
                         )
 
+                    modified_data['subscribed_buckets'] = self._load_subscribed_buckets(key)
                     topics_info.append(modified_data)
 
             return topics_info
@@ -3402,6 +3451,7 @@ class RgwTopicmanagement:
             if push_endpoint:
                 topic_info.setdefault('dest', {})
                 topic_info['dest']['push_endpoint'] = self.push_endpoint_password(push_endpoint)
+            topic_info['subscribed_buckets'] = self._load_subscribed_buckets(key)
 
             return topic_info
         except SubprocessError as error:
