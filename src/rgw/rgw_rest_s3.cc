@@ -18,6 +18,7 @@
 #include "common/safe_io.h"
 #include "common/errno.h"
 #include "auth/Crypto.h"
+#include "rgw_auth_signature.h"
 #include "rgw_cksum.h"
 #include "rgw_common.h"
 #include <boost/algorithm/string.hpp>
@@ -7324,7 +7325,8 @@ rgw::auth::s3::LocalEngine::authenticate(
 
   const VersionAbstractor::server_signature_t server_signature = \
     signature_factory(cct, k.key, string_to_sign);
-  auto compare = signature.compare(server_signature);
+  const int compare =
+    rgw_signature_equal(signature, server_signature) ? 0 : 1;
 
   ldpp_dout(dpp, 15) << "string_to_sign="
                  << rgw::crypt_sanitize::log_content{string_to_sign}
@@ -7518,7 +7520,8 @@ rgw::auth::s3::STSEngine::authenticate(
   //Check for signature mismatch
   const VersionAbstractor::server_signature_t server_signature = \
     signature_factory(cct, secret_access_key, string_to_sign);
-  auto compare = signature.compare(server_signature);
+  const int compare =
+    rgw_signature_equal(signature, server_signature) ? 0 : 1;
 
   ldpp_dout(dpp, 15) << "string_to_sign="
                  << rgw::crypt_sanitize::log_content{string_to_sign}
