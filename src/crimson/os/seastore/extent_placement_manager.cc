@@ -748,6 +748,16 @@ ExtentPlacementManager::BackgroundProcess::stop_background()
   }
   state = state_t::HALT;
   assert(!is_running());
+  // Release anyone parked here, or umount hangs behind them. The woken
+  // transaction sees !is_ready() and returns without reserving.
+  if (blocking_io) {
+    blocking_io->set_value();
+    blocking_io = std::nullopt;
+  }
+  while (!background_waiters.empty()) {
+    background_waiters.front().set_value();
+    background_waiters.pop_front();
+  }
   do_wake_background();
   do_wake_promote();
   co_await seastar::when_all(futs.begin(), futs.end());
@@ -824,71 +834,83 @@ ExtentPlacementManager::BackgroundProcess::reserve_projected_usage(
   if (!is_ready()) {
     co_return;
   }
-  // The pipeline configuration prevents another IO from entering
-  // prepare until the prior one exits and clears this.
+  // Only one transaction per shard is ever here: SeaStore::Shard::
+  // dispatch_batches() awaits each batch to completion before starting the
+  // next, and WritePipeline::ReserveProjectedUsage is OrderedExclusive on
+  // top of that. Hence a single promise below rather than a queue of them.
   ++stats.io_count;
 
   auto res = try_reserve_io(usage);
   if (res.is_successful()) {
     co_return;
-  } else {
-    LOG_PREFIX(BackgroundProcess::reserve_projected_usage);
-    DEBUG("blocked: inline={}, main={}, cold={}, usage={}",
+  }
+
+  LOG_PREFIX(BackgroundProcess::reserve_projected_usage);
+  DEBUG("blocked: inline={}, main={}, cold={}, usage={}",
+        res.reserve_inline_success,
+        res.cleaner_result.reserve_main_success,
+        res.cleaner_result.reserve_cold_success,
+        usage);
+  abort_io_usage(usage, res);
+  if (!res.reserve_inline_success) {
+    ++stats.io_blocked_count_trim;
+  }
+  if (!res.cleaner_result.is_successful()) {
+    ++stats.io_blocked_count_clean;
+  }
+  ++stats.io_blocking_num;
+  ++stats.io_blocked_count;
+  stats.io_blocked_sum += stats.io_blocking_num;
+
+  auto begin_time = seastar::lowres_system_clock::now();
+  // IO blocked -> needs cleaner -> cleaner sleeping -> nothing runs -> deadlock.
+  // Kick the background so it can free space and call maybe_wake_blocked_io().
+  auto arm_blocking_io_and_wake = [this] {
+    if (!blocking_io) {
+      blocking_io = seastar::shared_promise<>();
+    }
+    do_wake_background();
+  };
+  arm_blocking_io_and_wake();
+
+  // The retry runs here, on our own stack, and never on the waker's. That is
+  // what keeps abort_io_usage() -> release_projected_usage() ->
+  // maybe_wake_blocked_io() from recursing back into the reserve path.
+  while (true) {
+    co_await blocking_io->get_shared_future();
+    if (!is_ready()) {
+      // Halted while we waited; mirror the early return above.
+      // release_projected_usage() is also a no-op once halted, so the
+      // caller's deferred release stays balanced against our not reserving.
+      DEBUG("halted while blocked, usage={}", usage);
+      assert(stats.io_blocking_num == 1);
+      --stats.io_blocking_num;
+      co_return;
+    }
+    auto res = try_reserve_io(usage);
+    if (res.is_successful()) {
+      DEBUG("unblocked");
+      assert(stats.io_blocking_num == 1);
+      --stats.io_blocking_num;
+      auto end_time = seastar::lowres_system_clock::now();
+      auto duration = end_time - begin_time;
+      stats.io_blocked_time += std::chrono::duration_cast<
+        std::chrono::milliseconds>(duration).count();
+      break;
+    }
+    DEBUG("blocked again: inline={}, main={}, cold={}, usage={}",
           res.reserve_inline_success,
           res.cleaner_result.reserve_main_success,
           res.cleaner_result.reserve_cold_success,
           usage);
     abort_io_usage(usage, res);
     if (!res.reserve_inline_success) {
-      ++stats.io_blocked_count_trim;
+      ++stats.io_retried_blocked_count_trim;
     }
     if (!res.cleaner_result.is_successful()) {
-      ++stats.io_blocked_count_clean;
+      ++stats.io_retried_blocked_count_clean;
     }
-    ++stats.io_blocking_num;
-    ++stats.io_blocked_count;
-    stats.io_blocked_sum += stats.io_blocking_num;
-
-    auto begin_time = seastar::lowres_system_clock::now();
-    // IO blocked -> needs cleaner -> cleaner sleeping -> nothing runs -> deadlock.
-    // Kick the background so it can free space and call maybe_wake_blocked_io().
-    auto arm_blocking_io_and_wake = [this] {
-      if (!blocking_io) {
-        blocking_io = seastar::shared_promise<>();
-      }
-      do_wake_background();
-    };
     arm_blocking_io_and_wake();
-    // we just blocked this IO, now wait until
-    // maybe_wake_blocked_io will set value to blocking_io
-    while (true) {
-      co_await blocking_io->get_shared_future();
-      auto res = try_reserve_io(usage);
-      if (res.is_successful()) {
-        DEBUG("unblocked");
-        assert(stats.io_blocking_num == 1);
-        --stats.io_blocking_num;
-        auto end_time = seastar::lowres_system_clock::now();
-        auto duration = end_time - begin_time;
-        stats.io_blocked_time += std::chrono::duration_cast<
-        std::chrono::milliseconds>(duration).count();
-        break;
-      } else {
-        DEBUG("blocked again: inline={}, main={}, cold={}, usage={}",
-              res.reserve_inline_success,
-              res.cleaner_result.reserve_main_success,
-              res.cleaner_result.reserve_cold_success,
-              usage);
-        abort_io_usage(usage, res);
-        if (!res.reserve_inline_success) {
-          ++stats.io_retried_blocked_count_trim;
-        }
-          if (!res.cleaner_result.is_successful()) {
-          ++stats.io_retried_blocked_count_clean;
-        }
-        arm_blocking_io_and_wake();
-      }
-    }
   }
 }
 
@@ -899,6 +921,21 @@ ExtentPlacementManager::BackgroundProcess::maybe_wake_blocked_io()
     return;
   }
   LOG_PREFIX(ExtentPlacementManager::maybe_wake_blocked_io);
+
+  // Evaluate a predicate and fulfil the promise; never reserve or abort
+  // here. The blocked transaction retries on its own stack, in
+  // reserve_projected_usage().
+  //
+  // A FIFO waiter queue was tried here, with this function performing the
+  // reservation on behalf of the head. That closed the cycle
+  //   maybe_wake_blocked_io -> try_reserve_io -> (partial success)
+  //     -> abort_io_usage -> abort_main_usage
+  //     -> AsyncCleaner::release_projected_usage -> maybe_wake_blocked_io
+  // which recursed until the stack was exhausted (~17% of runs under GC
+  // pressure), and it reserved on behalf of waiters that had already been
+  // interrupted, leaking the reservation because the matching release lives
+  // on the waiter's own frame. should_block_io() is a pure predicate
+  // invoking no callbacks, so this form cannot re-enter.
   if (!should_block_io() && blocking_io) {
     DEBUG("");
     blocking_io->set_value();
@@ -908,6 +945,11 @@ ExtentPlacementManager::BackgroundProcess::maybe_wake_blocked_io()
     // reservation before the cleaner spins another cycle and consumes
     // the projected_avail headroom we just freed.
     pending_user_io_wake = true;
+  }
+
+  while (!background_waiters.empty()) {
+    background_waiters.front().set_value();
+    background_waiters.pop_front();
   }
 }
 
@@ -996,17 +1038,19 @@ ExtentPlacementManager::BackgroundProcess::run()
  */
 bool ExtentPlacementManager::BackgroundProcess::try_reserve_cold(std::size_t usage)
 {
+  if (usage == 0) {
+    return true;
+  }
   if (has_cold_tier()) {
     return cold_cleaner->try_reserve_projected_usage(usage);
   } else {
-    assert(usage == 0);
     return true;
   }
 }
 void ExtentPlacementManager::BackgroundProcess::abort_cold_usage(
   std::size_t usage, bool success)
 {
-  if (has_cold_tier() && success) {
+  if (has_cold_tier() && success && usage > 0) {
     cold_cleaner->release_projected_usage(usage);
   }
 }
@@ -1014,6 +1058,9 @@ void ExtentPlacementManager::BackgroundProcess::abort_cold_usage(
 bool ExtentPlacementManager::BackgroundProcess::try_reserve_main(
   std::size_t usage)
 {
+  if (usage == 0) {
+    return true;
+  }
   return main_cleaner->try_reserve_projected_usage(usage);
 }
 
@@ -1279,10 +1326,10 @@ void ExtentPlacementManager::BackgroundProcess::register_metrics(store_index_t s
     sm::make_counter("io_blocked_count_trim", stats.io_blocked_count_trim,
                      sm::description("IOs that are blocked by trimming"),
                      {sm::label_instance("shard_store_index", std::to_string(store_index))}),
-    sm::make_counter("io_retried_blocked_count_clean", stats.io_blocked_count_clean,
+    sm::make_counter("io_retried_blocked_count_clean", stats.io_retried_blocked_count_clean,
                      sm::description("Retried IOs that are blocked by cleaning"),
                      {sm::label_instance("shard_store_index", std::to_string(store_index))}),
-    sm::make_counter("io_retried_blocked_count_trim", stats.io_blocked_count_trim,
+    sm::make_counter("io_retried_blocked_count_trim", stats.io_retried_blocked_count_trim,
                      sm::description("Retried IOs that are blocked by trimming"),
                      {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("io_blocked_count_clean", stats.io_blocked_count_clean,

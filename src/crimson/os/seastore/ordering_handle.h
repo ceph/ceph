@@ -14,6 +14,11 @@
 namespace crimson::os::seastore {
 
 struct WritePipeline {
+  // Left OrderedExclusive deliberately. Making it unordered was tried, to
+  // let several transactions reserve at once; it changed nothing measurable,
+  // because SeaStore::Shard::dispatch_batches() already runs one batch at a
+  // time to completion, so only one transaction is ever in this stage
+  // regardless. Relaxing it only removes a barrier for no gain.
   struct ReserveProjectedUsage : OrderedExclusivePhaseT<ReserveProjectedUsage> {
     constexpr static auto type_name = "WritePipeline::reserve_projected_usage";
   } reserve_projected_usage;
