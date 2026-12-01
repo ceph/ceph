@@ -199,11 +199,23 @@ concept value_callback =
  std::is_void_v<std::invoke_result_t<FnT&, std::span<const std::uint8_t>>>;
 
 template <typename T>
+concept read_only_borrowed_range =
+ std::ranges::borrowed_range<std::remove_cvref_t<T>> and
+ std::is_const_v<std::remove_reference_t<
+                  std::ranges::range_reference_t<std::remove_cvref_t<T>>>>;
+
+// Read-only borrowed ranges would retain bytes owned by a released FDB result.
+// Writable spans remain valid sinks into caller-owned storage.
+template <typename T>
+concept decoded_value =
+ std::is_object_v<T> and not read_only_borrowed_range<T>;
+
+template <typename T>
 concept decoded_value_sink =
  not value_invocable<std::remove_reference_t<T>> and
  std::is_lvalue_reference_v<T> and
  not std::is_const_v<std::remove_reference_t<T>> and
- std::is_object_v<std::remove_reference_t<T>>;
+ decoded_value<std::remove_reference_t<T>>;
 
 } // namespace ceph::libfdb::concepts
 
