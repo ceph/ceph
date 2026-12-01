@@ -494,6 +494,35 @@ def test_orphaned_list_entries(connection, bucket):
     log.info('  bucket check orphan --fix: Did NOT remove orphaned data objects (as expected)')
 
 
+def test_bucket_check_orphan_null_resume(connection):
+    # TESTCASE 'bucket check orphan resumes past a null version at a listing page boundary'
+    log.debug('TEST: bucket check orphan resumes past a null version at a listing page boundary\n')
+    null_bucket_name = BUCKET_NAME + '-orphan-null-resume'
+    null_bucket = connection.create_bucket(Bucket=null_bucket_name)
+    try:
+        connection.BucketVersioning(null_bucket_name).enable()
+        null_bucket.Object('null-version').put(Body=b'old')
+        connection.BucketVersioning(null_bucket_name).suspend()
+        null_bucket.Object('null-version').put(Body=b'null')
+        connection.BucketVersioning(null_bucket_name).enable()
+        # The 1000-entry CLS page ends on the null version, with the older
+        # version still to scan on the next page.
+        for _ in range(999):
+            null_bucket.Object('null-version').put(Body=b'new')
+        command = ['radosgw-admin', 'bucket', 'check', 'orphan',
+                   '--bucket', null_bucket_name, '--dump-keys']
+        result = subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                                timeout=60)
+        found = json.loads(result.stdout)
+        assert found == [], f'bucket check orphan reported sane entries: {found}'
+    finally:
+        # Restart after each batch: its last version may have been deleted.
+        while list(null_bucket.object_versions.limit(1)):
+            for response in null_bucket.object_versions.limit(1000).delete():
+                assert not response.get('Errors'), response
+        null_bucket.delete()
+
+
 def main():
     """
     Execute bucket check command tests.
@@ -534,6 +563,8 @@ def main():
 
     # Test orphaned list entries (the opposite of unlinked entries)
     test_orphaned_list_entries(connection, bucket)
+
+    test_bucket_check_orphan_null_resume(connection)
 
     # Final cleanup - use bucket rm to force-delete even corrupted entries
     log.debug("Deleting bucket {}".format(BUCKET_NAME))
