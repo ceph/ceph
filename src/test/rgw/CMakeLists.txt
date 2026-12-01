@@ -552,6 +552,13 @@ add_ceph_unittest(unittest_rgw_http_client)
 target_link_libraries(unittest_rgw_http_client
   rgw_common ${rgw_libs} ${UNITTEST_LIBS})
 
+if(WITH_RADOSGW_RADOS)
+# unittest_rgw_swift_formpost
+add_executable(unittest_rgw_swift_formpost test_rgw_swift_formpost.cc)
+add_ceph_unittest(unittest_rgw_swift_formpost)
+target_link_libraries(unittest_rgw_swift_formpost ${rgw_libs} ${UNITTEST_LIBS})
+endif()
+
 
 # unittest_rgw_rest_conn
 add_executable(unittest_rgw_rest_conn test_rgw_rest_conn.cc)
