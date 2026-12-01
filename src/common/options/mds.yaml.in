@@ -1677,6 +1677,16 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_inject_cache_expire_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the handling of each cache expire message once
+  long_desc: Testing only. The MDS keeps counting the expiring MDS as a replica
+    until the delayed message is handled, so its notifications can
+    reach an MDS that has already dropped the object.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
