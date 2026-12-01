@@ -2256,8 +2256,6 @@ int RGWFormPost::get_params(optional_yield y)
     return ret;
   }
 
-  policy.create_default(s->owner.id, s->owner.display_name);
-
   /* Let's start parsing the HTTP body by parsing each form part step-
    * by-step till encountering the first part with file data. */
   do {
@@ -2332,6 +2330,12 @@ int RGWFormPost::get_params(optional_yield y)
     err_msg = "FormPost: Invalid Signature";
     return -EPERM;
   }
+
+  /* The auth strategy set s->owner from the anonymous identity. The files
+   * are written as, and owned by, the bucket owner whose key signed the
+   * form. */
+  s->owner = s->auth.identity->get_aclowner();
+  policy.create_default(s->owner.id, s->owner.display_name);
 
   return 0;
 }
