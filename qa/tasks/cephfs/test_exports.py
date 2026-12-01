@@ -116,6 +116,66 @@ class TestRenameWitnessDiscover(CephFSTestCase):
         self.assertEqual(self.mount_a.path_to_ino("d/B/f1"), ino_u)
         self.assertEqual(self.mount_a.path_to_nlink("d/B/f1"), 2)
 
+class TestImportAbortCapsWanted(CephFSTestCase):
+    MDSS_REQUIRED = 4   # three ranks and a standby
+    CLIENTS_REQUIRED = 1
+
+    def test_import_reverse_clears_mds_caps_wanted(self):
+        """
+        That an aborted import drops the caps other ranks wanted on the
+        imported inodes.  The inode stayed non-auth with mds_caps_wanted
+        set, and trimming it later failed ceph_assert(num_caps_notable == 0).
+        """
+        self.fs.set_max_mds(3)
+        status = self.fs.wait_for_daemons()
+
+        # rank 2 serves a hard link to a/f, so it replicates a/f and asks
+        # rank 0 for the caps its client wants
+        # /c needs an entry, an empty directory has no dirfrag to export
+        self.mount_a.run_shell_payload("mkdir a c && echo data > a/f && touch c/keep")
+        self.mount_a.setfattr("c", "ceph.dir.pin", "2")
+        self._wait_subtrees([('/c', 2)], status=status, rank=2, timeout=60)
+        self.mount_a.run_shell(["ln", "a/f", "c/l"])
+        ino = self.mount_a.path_to_ino("a/f")
+        # lazyio makes the client want Fl, which the replica on rank 2 cannot
+        # issue, so rank 2 asks rank 0 for it.  Don't touch a/ from now on.
+        self.fs.set_var("balance_automate", "false")
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait(mntargs=['--client_force_lazyio=true'])
+        self.mount_a.run_shell(["stat", "c/l"])
+        reader = self.mount_a.open_background("c/l", write=False)
+
+        def rank2_wants():
+            inode = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=0)
+            return any(w['rank'] == 2 for w in inode.get('mds_caps_wanted', []))
+        self.wait_until_true(rank2_wants, timeout=30)
+
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        rank1 = self.fs.get_rank(rank=1, status=status)
+        # die after the importer acked, before the export is journaled
+        self.fs.rank_asok(['config', 'set', 'mds_kill_export_at', '9'], rank=0,
+                          status=status)
+        try:
+            self.fs.rank_asok(['export', 'dir', '/a', '1'], rank=0, status=status)
+        except CommandFailedError:
+            pass
+        self.wait_until_true(lambda: self.fs.status().hadfailover(status),
+                             timeout=self.fs.beacon_timeout)
+        self.delete_mds_coredump(rank0['name'])
+        status = self.fs.wait_for_daemons()
+
+        # "dump inode" prints {} for an inode that is not cached
+        inode = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=1)
+        self.assertFalse(inode.get('is_auth', False))
+        self.assertEqual(inode.get('mds_caps_wanted', []), [])
+
+        self.mount_a.kill_background(reader)
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(['cache', 'drop'], rank=1)
+        time.sleep(10)
+        self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
+
+
 class TestExportPin(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
