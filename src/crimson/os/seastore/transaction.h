@@ -399,21 +399,6 @@ public:
     }
   }
 
-  bool remove_from_retired_set(CachedExtent &ext) {
-    auto it = retired_set.find(ext.get_paddr());
-    if (it == retired_set.end()) {
-      return false;
-    }
-    auto &extent = it->extent;
-    if (extent->get_paddr() != ext.get_paddr()) {
-      return false;
-    } else {
-      assert(ext.get_length() == extent->get_length());
-      retired_set.erase(it);
-      return true;
-    }
-  }
-
   void maybe_update_pending_paddr(
     const paddr_t &old_paddr,
     const paddr_t &new_paddr,
@@ -453,25 +438,6 @@ public:
       write_set.insert(mextent);
     }
   }
-  void remove_shadow_from_write_set(
-    const paddr_t &shadow_paddr, extent_len_t len) {
-    std::vector<CachedExtent*> exts;
-    for (auto [bottom, top] = write_set.get_overlap(shadow_paddr, len);
-         bottom != top;
-         bottom++) {
-      auto &mextent = *bottom;
-      if (mextent.is_initial_pending()) {
-        assert(!mextent.is_shadow_extent());
-        continue;
-      }
-      assert(mextent.is_shadow_extent() && mextent.is_exist_clean());
-      exts.emplace_back(&mextent);
-    }
-    for (auto i :exts) {
-      write_set.erase(*i);
-    }
-  }
-
   template <typename F>
   auto for_each_finalized_fresh_block(F &&f) const {
     std::for_each(ool_block_list.begin(), ool_block_list.end(), f);
@@ -705,10 +671,6 @@ public:
   }
 
   btree_cursor_stats_t cursor_stats;
-
-  /// Set by a background rewrite that changes the LBA tree's shape: its
-  /// commit invalidates the priors so that readers holding one restart.
-  bool force_rewrite_invalidate = false;
 
   struct lmapping_t {
     laddr_t dest = L_ADDR_NULL;
@@ -954,28 +916,6 @@ inline TransactionRef make_test_transaction() {
     CACHE_HINT_TOUCH)
   );
 }
-/**
- * should_use_no_conflict_publish()
- *
- * Returns true when this (transaction source, extent type) pair should take
- * the no-conflict publish path (i.e avoid invalidate-and-retry and use the
- * committer + visibility hand-off).
- *
- * Currently true for:
- *  - rewrite (background) transactions, for any non-root extent
- *
- *  To be expanded to:
- *  - user (txn_manager) transactions that mutate LBA nodes
- *  - Onode/Omap nodes
- */
-constexpr bool should_use_no_conflict_publish(const Transaction &t,
-                                              extent_types_t ext_type) {
-  if (is_root_type(ext_type)) {
-    return false;
-  }
-  return !t.force_rewrite_invalidate && is_rewrite_transaction(t.get_src());
-}
-
 }
 
 #if FMT_VERSION >= 90000

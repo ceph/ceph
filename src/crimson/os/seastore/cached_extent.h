@@ -26,7 +26,6 @@ struct cache_test_t;
 
 namespace crimson::os::seastore {
 
-class ExtentCommitter;
 class Transaction;
 class CachedExtent;
 using CachedExtentRef = boost::intrusive_ptr<CachedExtent>;
@@ -195,44 +194,6 @@ enum class extent_pin_state_t : uint8_t {
   Max
 };
 std::ostream &operator<<(std::ostream &, const extent_pin_state_t &);
-
-class ExtentCommitter : public boost::intrusive_ref_counter<
-  ExtentCommitter, boost::thread_unsafe_counter> {
-public:
-  ExtentCommitter(CachedExtent &extent, Transaction &t)
-    : extent(extent), t(t) {}
-
-  // commit all extent states to the prior instance,
-  // except poffset and extent content
-  void commit_state();
-
-  void commit_data();
-
-  // synchronize last_committed_crc among mutation pending extents
-  void sync_checksum();
-
-  void sync_dirty_from();
-
-  void sync_version();
-
-  void commit_and_share_paddr();
-
-  void commit_shadow_demote(Transaction&);
-  void commit_shadow_promote(Transaction&);
-private:
-  // the rewritten extent
-  CachedExtent &extent;
-  Transaction &t;
-
-  void _share_prior_data_to_mutations();
-  void _share_prior_data_to_pending_versions();
-
-  template <typename T>
-  void _set_invalidaters(Transaction &t);
-
-  friend class Cache;
-};
-using ExtentCommitterRef = boost::intrusive_ptr<ExtentCommitter>;
 
 class ExtentIndex;
 class CachedExtent
@@ -555,7 +516,7 @@ public:
 
   /// Returns true iff extent is stable and not io-pending
   bool is_stable_ready() const {
-    return is_stable() && (!is_pending_io() || io_wait->stable_view);
+    return is_stable() && !is_pending_io();
   }
 
   /// Returns true if extent can not be mutated,
@@ -846,7 +807,6 @@ private:
   using index = boost::intrusive::set<CachedExtent, index_member_options>;
   friend class ExtentIndex;
   friend class Transaction;
-  friend class ExtentCommitter;
 
   bool is_linked_to_index() {
     return extent_index_hook.is_linked();
@@ -898,20 +858,13 @@ private:
   struct io_wait_t {
     seastar::shared_promise<> pr;  /// completes when the I/O finishes
     extent_state_t from_state;     /// state before entering the wait
-
-    /**
-      * If true, treat the extent as "stable-ready" for visibility checks
-      * even while I/O is pending. Used by:
-      *  See: stage_visibility_handoff()
-      */
-    bool stable_view = false;
   };
 
   std::optional<io_wait_t> io_wait;
 
-  void set_io_wait(extent_state_t new_state, bool stable_view) {
+  void set_io_wait(extent_state_t new_state) {
     ceph_assert(!io_wait);
-    io_wait.emplace(seastar::shared_promise<>(), state, stable_view);
+    io_wait.emplace(seastar::shared_promise<>(), state);
     state = new_state;
     assert(is_data_stable());
   }
@@ -946,10 +899,6 @@ private:
 
   // This field is used by ExtentPinboard
   extent_pin_state_t pin_state = extent_pin_state_t::Fresh;
-
-  ExtentCommitterRef committer;
-
-  void new_committer(Transaction &t);
 
   bool is_shadow = false;
 
@@ -1046,16 +995,6 @@ protected:
   static TCachedExtentRef<T> make_cached_extent_ref() {
     return new T();
   }
-
-  /**
-   * on_state_commit
-   *
-   * Called when the current extent's common states
-   * are copied to its prior instance, this should
-   * only be used in the context of rewriting transactions,
-   * e.g. TRIM_DIRTY and CLEANER
-   */
-  virtual void on_state_commit() {}
 
   /**
    * on_data_commit
@@ -1532,14 +1471,6 @@ protected:
   void on_delta_write(paddr_t record_block_offset) final {
     logical_on_delta_write();
   }
-
-  void on_state_commit() final {
-    auto &prior = static_cast<LogicalCachedExtent&>(*get_prior_instance());
-    prior.laddr = laddr;
-    do_on_state_commit();
-  }
-
-  virtual void do_on_state_commit() {}
 
 private:
   friend class Cache;

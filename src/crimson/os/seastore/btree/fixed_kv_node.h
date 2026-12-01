@@ -49,10 +49,6 @@ struct FixedKVNode : CachedExtent {
   virtual ~FixedKVNode() = default;
   virtual void do_on_rewrite(Transaction &t, CachedExtent &extent) = 0;
 
-  virtual void on_state_commit() override {
-    auto &prior = static_cast<FixedKVNode&>(*get_prior_instance());
-    prior.range = std::move(range);
-  }
   bool is_in_range(const node_key_t key) const {
     return get_node_meta().is_in_range(key);
   }
@@ -186,8 +182,14 @@ struct FixedKVInternalNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    // a rewritten node replaces its prior in the cache, so it takes over the
+    // prior's children and root link
+    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
       parent_node_t::prepare_commit();
+    }
+    if (is_rewrite_transaction(t.get_src()) &&
+        this->is_rewrite() && this->is_btree_root()) {
+      this->root_node_t::set_root_parent_from_rewritten_prior();
     }
   }
 
@@ -249,13 +251,11 @@ struct FixedKVInternalNode
   }
 
   void on_replace_prior(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
-      this->parent_node_t::on_replace_prior();
-      if (this->is_btree_root()) {
-        this->root_node_t::on_replace_prior();
-      } else {
-        this->child_node_t::on_replace_prior();
-      }
+    this->parent_node_t::on_replace_prior();
+    if (this->is_btree_root()) {
+      this->root_node_t::on_replace_prior();
+    } else {
+      this->child_node_t::on_replace_prior();
     }
   }
 
@@ -623,17 +623,6 @@ struct FixedKVLeafNode
   // modifications can be detected (see BtreeLBAMapping.parent_modifications)
   uint64_t modifications = 0;
 
-  void on_state_commit() override {
-    base_t::on_state_commit();
-    auto &prior = static_cast<this_type_t&>(*this->get_prior_instance());
-    // We don't touch the prior's modifications field here, because there maybe
-    // other transactions accessing the prior, and the modifications field is
-    // not to be tainted.
-    if (!prior.is_mutation_pending()) {
-      assert(!prior.modifications);
-    }
-  }
-
   void on_data_commit() final {
     this->set_layout_buf(this->get_bptr().c_str());
   }
@@ -683,8 +672,12 @@ struct FixedKVLeafNode
 
   virtual void do_prepare_commit() = 0;
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
       do_prepare_commit();
+    }
+    if (is_rewrite_transaction(t.get_src()) &&
+        this->is_rewrite() && this->is_btree_root()) {
+      this->root_node_t::set_root_parent_from_rewritten_prior();
     }
     modifications = 0;
   }
@@ -692,13 +685,11 @@ struct FixedKVLeafNode
   virtual void do_on_replace_prior() = 0;
   void on_replace_prior(Transaction &t) final {
     ceph_assert(!this->is_rewrite());
-    if (!is_rewrite_transaction(t.get_src())) {
-      do_on_replace_prior();
-      if (this->is_btree_root()) {
-        this->root_node_t::on_replace_prior();
-      } else {
-        this->child_node_t::on_replace_prior();
-      }
+    do_on_replace_prior();
+    if (this->is_btree_root()) {
+      this->root_node_t::on_replace_prior();
+    } else {
+      this->child_node_t::on_replace_prior();
     }
     modifications = 0;
   }

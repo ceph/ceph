@@ -879,9 +879,12 @@ public:
   // On retire commit: the extent is no longer reachable by laddr.
   // Shadow copies are never indexed (see laddr_index_insert). Anything
   // reachable by laddr is linked (read, fresh commit, or absent placeholder),
-  // so a retired indexed extent should be linked; assert it, but guard the
-  // unlink so release builds stay safe.
-  void laddr_index_erase(CachedExtentRef ref) {
+  // so a retired indexed extent should be linked. The exception is the prior
+  // of a rewrite, which is retired without having been read by laddr, e.g.
+  // a dirty extent added by replay; the rewritten extent is indexed by
+  // complete_commit().
+  void laddr_index_erase(
+      [[maybe_unused]] const Transaction &t, CachedExtentRef ref) {
     if (!LogicalCachedExtent::can_be_laddr_indexed(ref->get_type()) ||
         ref->is_shadow_extent()) {
       return;
@@ -891,9 +894,12 @@ public:
       assert(!lref.laddr_index_hook.is_linked());
       return;
     }
-    assert(lref.laddr_index_hook.is_linked());
-    // O(1), no laddr re-hash
-    lref.laddr_index_hook.unlink();
+    assert(lref.laddr_index_hook.is_linked() ||
+           is_rewrite_transaction(t.get_src()));
+    if (lref.laddr_index_hook.is_linked()) {
+      // O(1), no laddr re-hash
+      lref.laddr_index_hook.unlink();
+    }
   }
 
   // For tests. O(n): the auto_unlink hooks do not allow a constant-time size.
@@ -2228,19 +2234,6 @@ private:
   */
   void commit_replace_extent(Transaction& t, CachedExtentRef next, CachedExtentRef prev);
 
-  /**
-   * stage_visibility_handoff()
-   * pre-commit staging: publish state to prior (No conflict path).
-   *
-   * Used for should_use_no_conflict_publish transactions.
-   *
-   * Sets up committer + readers of `prev` (the shared prior) so that publish (state/data + paddr share)
-   * can be applied atomically later in complete_commit(). Avoiding readers invalidatation.
- */
-void stage_visibility_handoff(Transaction& t,
-                              CachedExtentRef next,
-                              CachedExtentRef prev);
-
   /// Invalidate extent and mark affected transactions
   void invalidate_extent(Transaction& t, CachedExtent& extent);
 
@@ -2269,7 +2262,7 @@ void stage_visibility_handoff(Transaction& t,
     assert(is_aligned(offset, get_block_size()));
     assert(is_aligned(length, get_block_size()));
     assert(extent->get_paddr().is_absolute());
-    extent->set_io_wait(extent->state, false);
+    extent->set_io_wait(extent->state);
     auto old_length = extent->get_loaded_length();
     load_ranges_t to_read = extent->load_ranges(offset, length);
     auto new_length = extent->get_loaded_length();
@@ -2404,7 +2397,7 @@ void stage_visibility_handoff(Transaction& t,
         continue;
       }
       if (!extent->is_pending_io()) {
-        extent->set_io_wait(extent->state, false);
+        extent->set_io_wait(extent->state);
       }
       auto old_length = extent->get_loaded_length();
       load_ranges_t to_read = extent->load_ranges(ext.offset, ext.length);
