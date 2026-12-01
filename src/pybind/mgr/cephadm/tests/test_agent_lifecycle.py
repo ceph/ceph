@@ -145,6 +145,31 @@ class TestAgentStateReset:
             cephadm_module.agent_cache.rm_agent('host1')
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    def test_save_after_rm_agent_is_written(self, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'host1'):
+            ac = cephadm_module.agent_cache
+            key = AGENT_CACHE_PREFIX + 'host1'
+            stamp = datetime_now()
+
+            def _save_same_state() -> None:
+                ac.agent_counter['host1'] = 7
+                ac.agent_keys['host1'] = 'key-host1'
+                ac.agent_ports['host1'] = 4721
+                ac.update_agent_config_deps('host1', ['dep'], stamp)
+                ac.save_agent('host1')
+
+            _save_same_state()
+            assert cephadm_module.get_store(key) is not None
+
+            ac.rm_agent('host1')
+            assert cephadm_module.get_store(key) is None
+
+            # the same state saved again must reach the store, not be
+            # skipped as unchanged from what was written before rm_agent()
+            _save_same_state()
+            assert cephadm_module.get_store(key) is not None
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
     def test_agent_post_remove_resets_host_state(self, cephadm_module: CephadmOrchestrator):
         with with_host(cephadm_module, 'host1'), with_host(cephadm_module, 'host2'):
             _seed_agent_state(cephadm_module, 'host1')

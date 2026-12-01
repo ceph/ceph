@@ -2311,6 +2311,9 @@ class AgentCache():
         for d in self._per_host_maps():
             d.pop(host, None)
         self.mgr.set_store(AGENT_CACHE_PREFIX + host, None)
+        # The stored entry is gone: forget what was last written, so the
+        # next save_agent() for this host is not skipped as unchanged.
+        self._persisted_agent.pop(host, None)
 
     def rm_all_agents(self) -> None:
         hosts: Set[str] = set()
