@@ -341,10 +341,20 @@ class PrimaryLogPG::C_OSD_AppliedRecoveredObjectReplica : public Context {
   }
 };
 
+void PrimaryLogPG::register_async_read(OpContext *ctx)
+{
+  if (ctx->inflightreads == 0) {
+    in_progress_async_reads.push_back(make_pair(ctx->op, ctx));
+  }
+  ++ctx->inflightreads;
+}
+
 // OpContext
 void PrimaryLogPG::OpContext::start_async_reads(PrimaryLogPG *pg)
 {
-  inflightreads = 1;
+  // The whole pending_async_reads batch completes under a single OnReadComplete,
+  // so it counts as one outstanding read.
+  pg->register_async_read(this);
   list<pair<boost::tuple<uint64_t, uint64_t, unsigned>,
 	    pair<bufferlist*, Context*> > > in;
   in.swap(pending_async_reads);
@@ -369,11 +379,10 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
   ceph_assert(inflightreads > 0);
   --inflightreads;
   if (async_reads_complete()) {
-    // Fast-EC direct async reads (ECSparseReadResult, used for both sparse read
-    // and mapext) are dispatched inside do_osd_op and push onto
-    // in_progress_async_reads immediately, so multiple concurrent fast-EC reads
-    // can be present in the list and may complete out of order.  Find our entry
-    // by identity rather than assuming we are always at front().
+    // Each ctx holds exactly one in_progress_async_reads entry (registered by
+    // register_async_read() on its first in-flight read), but several ops/ctxs
+    // can be waiting on async reads concurrently and may complete out of order.
+    // Find our entry by identity rather than assuming we are always at front().
     auto it = pg->in_progress_async_reads.begin();
     while (it != pg->in_progress_async_reads.end() && it->second != this)
       ++it;
@@ -4741,7 +4750,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
     // come back later.
     if (pending_async_reads) {
       ceph_assert(pool.info.is_erasure());
-      in_progress_async_reads.push_back(make_pair(op, ctx));
+      // start_async_reads() registers the batch in in_progress_async_reads.
       ctx->start_async_reads(this);
     }
     return;
@@ -6570,8 +6579,7 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
         dout(10) << " ec sparse_read async noted for " << soid << dendl;
         ctx->op_finishers[ctx->current_osd_subop_num].reset(
           new ReadFinisher(osd_op));
-        ctx->inflightreads = 1;
-        in_progress_async_reads.push_back(make_pair(ctx->op, ctx));
+        register_async_read(ctx);
         ctx->delta_stats.num_rd_kb += shift_round_up(length, 10);
         ctx->delta_stats.num_rd++;
         return -EINPROGRESS;
@@ -6844,8 +6852,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
           dout(10) << " ec mapext async noted for " << soid << dendl;
           ctx->op_finishers[ctx->current_osd_subop_num].reset(
             new ReadFinisher(osd_op));
-          ctx->inflightreads = 1;
-          in_progress_async_reads.push_back(make_pair(ctx->op, ctx));
+          register_async_read(ctx);
           ctx->delta_stats.num_rd++;
           return -EINPROGRESS;
         } else {
@@ -10238,8 +10245,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
           cb->data_offset_end = cursor.data_offset + max_read;
           ctx->op_finishers[ctx->current_osd_subop_num].reset(
             new ReadFinisher(osd_op));
-          ctx->inflightreads = 1;
-          in_progress_async_reads.push_back(make_pair(ctx->op, ctx));
+          register_async_read(ctx);
           result = -EINPROGRESS;
           dout(10) << __func__ << ": ec sparse_read async noted for " << soid << dendl;
         } else if (sparse_r == -EOPNOTSUPP) {
