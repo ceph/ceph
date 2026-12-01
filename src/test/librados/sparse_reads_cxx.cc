@@ -2468,3 +2468,136 @@ TEST_F(SparseReadFlagTest, FlagOnReplicatedPoolNoFAE) {
   rep_ioctx.close();
   destroy_pool_pp(rep_pool, rados);
 }
+
+// ---------------------------------------------------------------------------
+// Tests for gating the per-request flag on FLAG_SUPPORTS_SPARSE_READS.
+//
+// The per-op flag CEPH_OSD_FLAG_PRESERVE_ALLOCATION must only cause FAE to be
+// written once the pool carries FLAG_SUPPORTS_SPARSE_READS (set by the mon at
+// the sparse-reads upgrade commit, once every OSD understands the v19
+// object_info_t encoding).  Before that commit, an older OSD that becomes
+// primary mid-upgrade would re-encode the OI at v18 and silently drop the FAE,
+// so the client's request must be ignored rather than recording FAE that could
+// be lost.
+//
+// These tests use a FastEC pool with FLAG_SUPPORTS_SPARSE_READS explicitly
+// cleared to emulate the pre-commit / mid-upgrade state.  They FAIL against the
+// ungated code (where the per-op flag records FAE regardless of the pool flag)
+// and pass once should_track_zero_blocks() also requires
+// pool_info.supports_sparse_reads().
+// ---------------------------------------------------------------------------
+
+class SparseReadFlagUnsupportedTest : public ::testing::Test {
+protected:
+  static librados::Rados rados;
+  static std::string pool_name;
+  librados::IoCtx ioctx;
+
+  static void SetUpTestSuite() {
+    ASSERT_EQ("", connect_cluster_pp(rados));
+    pool_name = get_temp_pool_name("sparse_read_flag_unsupported_test_");
+    // FastEC pool, EC overwrites on, pool-level track flag off.
+    ASSERT_EQ("", create_ec_pool_pp(pool_name, rados, /*ec_optimizations=*/true));
+    ASSERT_EQ("", set_allow_ec_overwrites_pp(pool_name, rados, true));
+    ASSERT_EQ("", set_pool_flags_pp(
+      pool_name, rados, pg_pool_t::FLAG_PRESERVE_ALLOCATION, false));
+    // Emulate the pre-upgrade-commit state: clear FLAG_SUPPORTS_SPARSE_READS,
+    // which the mon would otherwise auto-set on a FastEC pool once every OSD
+    // supports sparse reads.  The unset path of the dev-only set_pool_flags
+    // command is ungated, and the flag is only (re)derived at the one-time
+    // sparse-reads commit epoch, so this clear persists for the suite.
+    ASSERT_EQ("", set_pool_flags_pp(
+      pool_name, rados, pg_pool_t::FLAG_SUPPORTS_SPARSE_READS, false));
+    rados.wait_for_latest_osdmap();
+  }
+
+  static void TearDownTestSuite() {
+    destroy_ec_pool_pp(pool_name, rados);
+    rados.shutdown();
+  }
+
+  void SetUp() override {
+    SKIP_IF_CRIMSON();
+    ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
+  }
+
+  void TearDown() override {
+    SKIP_IF_CRIMSON();
+    ioctx.close();
+  }
+
+  // Returns the force_allocated_extents from the object's OI xattr, or
+  // nullopt if the FAE is empty or cannot be read.
+  std::optional<force_allocated_extents_t> get_force_allocated_extents(
+      const std::string& oid) {
+    bufferlist bl;
+    static_assert(OI_ATTR[0] == '_', "OI_ATTR must start with '_'");
+    int ret = ioctx.getxattr(oid, &OI_ATTR[1], bl);
+    if (ret < 0) {
+      ADD_FAILURE() << "getxattr OI failed: " << ret;
+      return std::nullopt;
+    }
+    object_info_t oi(bl);
+    if (oi.force_allocated_extents.empty()) {
+      return std::nullopt;
+    }
+    return oi.force_allocated_extents;
+  }
+
+  bufferlist create_zero_buffer(size_t size) {
+    bufferlist bl;
+    bl.append(std::string(size, '\0'));
+    return bl;
+  }
+
+  int write_with_flag(const std::string& oid,
+                      const bufferlist& bl,
+                      uint64_t offset) {
+    ObjectWriteOperation op;
+    op.write(offset, bl);
+    return ioctx.operate(oid, &op,
+                         librados::OPERATION_PRESERVE_ALLOCATION);
+  }
+};
+
+librados::Rados SparseReadFlagUnsupportedTest::rados;
+std::string SparseReadFlagUnsupportedTest::pool_name;
+
+// WRITE of an all-zero block with the per-op flag, on a pool that does NOT
+// carry FLAG_SUPPORTS_SPARSE_READS, must NOT record FAE.
+TEST_F(SparseReadFlagUnsupportedTest, FlagWriteDoesNotTrackWhenUnsupported) {
+  const std::string oid = "unsupported_flag_write_zero";
+  bufferlist zero_bl = create_zero_buffer(4096);
+  ASSERT_EQ(0, write_with_flag(oid, zero_bl, 0));
+
+  ASSERT_FALSE(get_force_allocated_extents(oid).has_value())
+      << "per-op PRESERVE_ALLOCATION must be a no-op until the pool carries "
+         "FLAG_SUPPORTS_SPARSE_READS";
+}
+
+// WRITEFULL of all-zero data with the per-op flag, on a pool that does NOT
+// carry FLAG_SUPPORTS_SPARSE_READS, must NOT record FAE.
+TEST_F(SparseReadFlagUnsupportedTest, FlagWritefullDoesNotTrackWhenUnsupported) {
+  const std::string oid = "unsupported_flag_writefull_zero";
+  bufferlist zero_bl = create_zero_buffer(8192);
+  ObjectWriteOperation op;
+  op.write_full(zero_bl);
+  ASSERT_EQ(0, ioctx.operate(oid, &op,
+                              librados::OPERATION_PRESERVE_ALLOCATION));
+
+  ASSERT_FALSE(get_force_allocated_extents(oid).has_value())
+      << "per-op PRESERVE_ALLOCATION must be a no-op until the pool carries "
+         "FLAG_SUPPORTS_SPARSE_READS";
+}
+
+// Writing multiple all-zero blocks with the per-op flag on an unsupported pool
+// must record no FAE for any block.
+TEST_F(SparseReadFlagUnsupportedTest, FlagWriteMultipleZeroNoTrackWhenUnsupported) {
+  const std::string oid = "unsupported_flag_write_multi_zero";
+  bufferlist zero_bl = create_zero_buffer(16384);  // 4 x 4 KiB blocks
+  ASSERT_EQ(0, write_with_flag(oid, zero_bl, 0));
+
+  ASSERT_FALSE(get_force_allocated_extents(oid).has_value())
+      << "per-op PRESERVE_ALLOCATION must be a no-op until the pool carries "
+         "FLAG_SUPPORTS_SPARSE_READS";
+}
