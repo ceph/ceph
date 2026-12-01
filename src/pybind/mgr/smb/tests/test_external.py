@@ -1,3 +1,5 @@
+import pytest
+
 import smb.config_store
 import smb.external
 
@@ -18,3 +20,11 @@ def test_stored_cluster_ids_includes_alt_stores():
         'cfg1',
         'cfg2',
     }
+
+
+def test_rm_cluster_raises_exception_on_leftover_objects():
+    store = smb.config_store.MemConfigStore()
+    store.overwrite({('c1', 'config.smb'): {}})
+    store.remove = lambda key: False  # simulate a store that fails to delete
+    with pytest.raises(RuntimeError, match='config.smb'):
+        smb.external.rm_cluster(store, 'c1')
