@@ -1087,10 +1087,12 @@ TEST_P(TestTScrubberBeSoleCopy, data_digest_of_a_sole_copy)
     EXPECT_EQ(obj_repair.auth_shard.osd, sole_osd);
     EXPECT_EQ(obj_repair.bad_shards.size(), 2u);
     EXPECT_FALSE(obj_repair.bad_shards.contains(obj_repair.auth_shard));
+    EXPECT_EQ(sbe->unrecoverable_objects_count(), 0);
   } else {
     // nothing is fixed, and there is no source to repair from
     EXPECT_EQ(clone_fixes, 0);
     EXPECT_EQ(to_repair.size(), 0u);
+    EXPECT_EQ(sbe->unrecoverable_objects_count(), 1);
   }
 
   // The object itself is always reported. If nothing is to be repaired, and
@@ -1573,6 +1575,7 @@ TEST_P(TestTScrubberBeTiers, clean_version_beats_a_damaged_majority)
   EXPECT_EQ(obj_repair.auth_shard.osd, clean_osd);
   EXPECT_EQ(obj_repair.bad_shards.size(), 2u);
   EXPECT_FALSE(obj_repair.bad_shards.contains(obj_repair.auth_shard));
+  EXPECT_EQ(sbe->unrecoverable_objects_count(), 0);
   // one inconsistent object, and two cluster-log errors (the same
   // outcome, whichever OSD holds the clean version)
   EXPECT_EQ(incons.size(), 1);
@@ -1605,6 +1608,7 @@ TEST_P(TestTScrubberBeTiers, least_damaged_version_is_reported_not_used)
 
   EXPECT_EQ(selected_osd(incons), least_damaged_osd);
   EXPECT_EQ(sbe->get_to_repair().size(), 0u);
+  EXPECT_EQ(sbe->unrecoverable_objects_count(), 1);
   // (the same outcome, whichever OSD holds the least damaged version)
   EXPECT_EQ(incons.size(), 3);
   logger.set_expected_err_count(3);

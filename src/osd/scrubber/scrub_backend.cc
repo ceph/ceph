@@ -371,8 +371,9 @@ int ScrubBackend::scrub_process_inconsistent()
   // some tests expect an error message that does not contain the __func__ and
   // PG:
   auto err_msg = fmt::format(
-      "{} {} {} missing, {} inconsistent objects", m_formatted_id, m_mode_desc,
-      m_missing.size(), m_inconsistent_count);
+      "{} {} {} missing, {} inconsistent objects, {} unrecoverable objects",
+      m_formatted_id, m_mode_desc, m_missing.size(), m_inconsistent_count,
+      m_unrecoverable_count);
 
   dout(4) << err_msg << dendl;
   clog.error() << err_msg;
@@ -1066,6 +1067,8 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
     }
 
     this_chunk->m_inconsistent_objs.push_back(std::move(object_error));
+    // a damaged object, with no version to repair from
+    ++m_unrecoverable_count;
     return fmt::format("{} soid {} : failed to pick suitable object info\n",
                        m_scrubber.get_pgid().pgid,
                        ho);
@@ -1089,7 +1092,9 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
     inconsistents(ho, obj, errstream);
   } else {
 
-    // both the auth & errs containers are empty
+    // both the auth & errs containers are empty: errors were found for
+    // all the shards holding the object. No version to repair from.
+    ++m_unrecoverable_count;
     errstream << m_pg_id << " soid " << ho << " : empty auth list\n";
   }
 
