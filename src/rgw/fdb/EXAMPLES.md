@@ -1,3 +1,14 @@
+<!--
+Ceph - scalable distributed file system
+
+Copyright (C) 2026 International Business Machines Corp. (IBM)
+
+This is free software; you can redistribute it and/or
+modify it under the terms of the GNU Lesser General Public
+License version 2.1, as published by the Free Software
+Foundation. See file COPYING.
+-->
+
 # libfdb Examples
 
 > "Take a thousand days of practice for forging, and ten thousand days of practice for refining."
@@ -8,13 +19,22 @@ Welcome, traveller. This is a cookbook-style tour of libfdb. It starts with
 ordinary key/value operations and then moves toward transactions, selectors,
 query algebra, content keys, watches, and system utilities.
 
-That gives us three natural usage patterns:
+For a complete Ceph-specific use of these pieces, see
+[bounded metadata archiving](../CEPH_FDB_EXAMPLES.md): Ceph buffer-list payloads,
+composed key selection, borrowed typed helpers, and staged publication after
+one confirmed batch commit.
+
+Choose the interface according to transaction ownership:
 
 | Need | Usual interface |
 |---|---|
 | A simple operation | Free functions taking a database handle |
 | A logical transaction with managed recovery | A transactor |
+| A composed operation within an existing transaction | `txr(txn, body, args...)` |
 | Explicit transaction boundaries and recovery | Free functions taking a transaction handle |
+
+For independent typed reads and values encoded before a write, see
+[grouped point reads and prepared values](#grouped-point-reads-and-prepared-values).
 
 Errata: Please report errata, or contact with examples you would like to see.
 
@@ -26,16 +46,59 @@ make -C examples/libfdb -j8 CEPH_BUILD="$PWD/build"
 ./examples/libfdb/mini_example
 ```
 
-The program writes and reads `example/people` and verifies the round trip.
+If Ceph uses an external zpp_bits checkout, pass the same source directory that
+its CMake configuration uses for `zpp_bits_SOURCE_DIR`. Force a rebuild when
+changing dependency paths:
+
+```sh
+make -B -C examples/libfdb -j8 CEPH_BUILD="$PWD/build" \
+  ZPP_BITS_SOURCE_DIR=/path/to/zpp_bits
+```
+
+The program demonstrates ordinary manual completion, owned and borrowed Transactor
+calls, `and_then`/`transform` composition, staged publication after confirmed commit,
+central failure reporting, explicit uncertain replay
+of an idempotent replacement, typed application rejection, a verified round trip,
+and range and interval-set assignment:
+
+```text
+manual commit: confirmed
+managed transaction: stored 2 people
+borrowed transaction: prepared 2 people before commit
+caller commit: confirmed
+composed transaction: stored 2 people
+staged publication: loaded 2 people after commit
+explicit replay_unknown: replaced 2 people
+application rejection: empty name, no commit submitted
+read 2 people, some of them are likely nifty
+intersection assignment: selected 1 key
+set operators: selected 1 key
+```
+
 It releases its handles and stops the client network before exiting, including
 when an operation fails.
 
 **Breaking API changes:**
 
-- `commit(txn)` returns `void` on success, and `commit(with_result, txn)` reports
-  commit-future errors through `std::expected<void, std::error_code>`. Both submit
-  once. Callers using the former commit/transactor result records must migrate;
-  see [Transactions](#transactions) for commit and recovery examples.
+- Ordinary `commit(txn)` and `commit(txn, stamp)` return
+  `transaction_result<void>`. An owning libfdb Transactor call returns
+  `transaction_result<T, E>`; no `with_result` selector or throwing completion
+  overload remains. Both retain structured failure and commit knowledge.
+- An unexpected application `std::expected<T, E>` body result rejects the attempt without
+  commit or staged publication. Ordinary values, including false and negative
+  integers, authorize commit.
+- `txr(txn, body, args...)` borrows the supplied transaction and returns
+  `std::expected<T, transaction_failure<E>>` with working data. Returning an expected
+  with that library failure type preserves its classification for the outer owner;
+  native failures remain eligible for recovery instead of becoming application data.
+- Managed execution now defaults to `retry_policy::no_replay_unknown`. Choose
+  `retry_policy::replay_unknown` explicitly when repeated database effects are
+  tolerated or deduplicated. These replace the old policy enumerators
+  `retryable_not_committed` and `retryable`, respectively; native error predicates
+  retain their existing names.
+- Owning result values and application errors must have nonthrowing moves and
+  destruction. References and staged proxies cannot be transaction results.
+  See [Transactions](#transactions) for migration and recovery examples.
 - `libfdb_exception` derives from `std::system_error`. Use `code()` for the
   authoritative error; the constructor taking a bare integer and the mutable
   `fdb_error_value` field are removed. See
@@ -47,6 +110,7 @@ The examples use aliases to keep the code readable:
 #include "rgw/fdb/fdb.h"
 
 #include <iostream>
+#include <iterator>
 #include <map>
 
 namespace lfdb = ceph::libfdb;
@@ -69,22 +133,35 @@ The snippets share the database opened in Setup. Application record types and
 functions such as `use_name()` stand for the application's own data and work.
 The recovery examples below contain their entire transaction bodies.
 
-Choose the failure interface at the operation boundary:
+Choose the boundary that owns the transaction:
 
 | Operation | Success | Failure |
 | --- | --- | --- |
-| Database-handle write helper or transactor | The logical operation committed, after any managed replay | An exception; an earlier attempt may have committed if its outcome was uncertain |
-| `commit(txn)` | The one submitted attempt committed | Native failure throws `libfdb_exception`; recovery remains with the caller |
-| `commit(with_result, txn)` | A successful `std::expected<void, std::error_code>` confirms commit | Commit-future errors are returned as values; waiting, local, contract, and allocation failures may throw |
+| Database-handle read/write helpers | Existing value or void contract; writes commit with native replay | Existing exception contract |
+| `commit(txn)` and versionstamp form | One confirmed commit, with status | Structured cause, phase and status; no automatic recovery |
+| `txr(body, args...)` | The final attempt's owning value and status | Application rejection, native failure/recovery data or a captured exception |
+| `txr(txn, body, args...)` | Working value; commit remains with the caller | The same failure family, without local recovery or commit |
 | `stamp.resolved_bytes(with_result)` | Borrowed stamp bytes | A recorded stamp error, independent of commit success; pending access is a contract error |
 
-An exception is not a general rollback guarantee. Managed replay includes
-`commit_unknown_result` (1021) by default. Use an idempotent transaction design,
-or select a policy that stops on uncertain outcomes. Ordinary C++ exceptions
-from application code propagate unchanged. See [Transactions](#transactions),
-[Versioned Data](#versioned-data), and the [exception summary](#appendix-exception-summary).
+A returned failure or exception is not a rollback guarantee. Managed replay
+defaults to stopping when commit effects are uncertain. Inspect the returned
+status; explicit `replay_unknown` permits eligible recovery after uncertainty.
+Design replayable database effects deliberately.
+Leaf operations can throw before manual commit is called. An owning Transactor call
+catches failures across creation, binding, the body, and completion; a borrowed call
+captures handle validation and body failures without taking over transaction cleanup.
+
+The shorter examples outside the transaction chapter use
+`lfdb::commit(txn).value()` when they choose to stop by throwing on failure.
+That is the standard `std::expected` accessor: its
+`std::bad_expected_access<transaction_failure<>>` retains the complete error.
+It is caller work after result delivery, not another libfdb completion mode.
 
 ## Setup
+
+Choose one setup form before the first FoundationDB network initialization;
+the snippets below are alternatives. Network options take effect only during
+that first initialization.
 
 ```cpp
 // Open the default FoundationDB database.
@@ -101,6 +178,21 @@ non-empty inputs. See the
 FoundationDB [cluster file documentation](https://apple.github.io/foundationdb/administration.html#cluster-files)
 and the C API database-opening documentation:
 <https://apple.github.io/foundationdb/api-c.html#database>.
+
+Pass a `network_options` object when only the client network needs configuration.
+This keeps default cluster-file resolution and supplies empty database options:
+
+```cpp
+const lfdb::network_options netopts{
+  { FDB_NET_OPTION_TRACE_FORMAT, std::string{"json"} }
+};
+
+auto dbh = lfdb::create_database(netopts);
+```
+
+`lfdb::create_database(lfdb::network_options{})` accepts an explicitly typed temporary.
+`create_database({})` retains its existing meaning of empty database options;
+`create_database()` is the simplest form when neither set of options is needed.
 
 ```cpp
 // Open a database with explicit database and network options. Flag-only options
@@ -135,6 +227,84 @@ The source type makes the distinction explicit: a string is a FoundationDB
 connection string, while a cluster-file name must be passed as a
 `std::filesystem::path`.
 
+## Options
+
+`network_options`, `database_options`, and `transaction_options` are owning
+`option_list<CodeT>` sequences. Entries apply in written order, including repeated
+codes and identical flags. This supports additive transaction tags and settings
+whose order matters.
+
+Option values compare by alternative and payload; two `option_flag` values are
+equal. Option entries can therefore be compared directly or with range algorithms.
+
+**Migration from `option_map`:** the sorted, unique-key container and its alias
+are removed. Replace map-specific `find()`, `insert_or_assign()`, and `operator[]`
+calls with sequence operations. Braced initializers still work, but now retain
+duplicates and apply in written order. Review their ordering as well as explicit
+map-style edits; `size()` counts applications rather than distinct codes.
+
+```cpp
+lfdb::transaction_options options;
+options.reserve(4);
+options.emplace_back(FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3});
+options.append({
+  {FDB_TR_OPTION_TAG, "a"},
+  {FDB_TR_OPTION_AUTO_THROTTLE_TAG, "b"},
+  {FDB_TR_OPTION_TAG, "c"}
+});
+
+const std::array more {
+  lfdb::transaction_options::value_type {FDB_TR_OPTION_MAX_RETRY_DELAY, std::int64_t {1}}
+};
+
+options.append_range(more);
+
+// Change both TAG entries without moving their positions:
+const auto replaced = options.replace_all(FDB_TR_OPTION_TAG, "batch"); // 2
+
+// Replace a former options[FDB_TR_OPTION_TIMEOUT] = 5000 assignment:
+options.erase(FDB_TR_OPTION_TIMEOUT);
+options.emplace_back(FDB_TR_OPTION_TIMEOUT, std::int64_t {5000});
+```
+
+`push_back(pair)` and `emplace_back(code, value)` append one entry;
+`std::back_inserter()` works with range algorithms. `append_range()` accepts
+single-pass ranges and preserves their order. Initializer-list elements are
+copied; move iterators transfer owned values. Merely passing an rvalue container
+does not move its elements. An appended range must not overlap its destination.
+
+`replace_all()` returns the number of matching entries, including unchanged
+matches. It inserts nothing when the code is absent. `erase(code)` removes every
+matching entry and returns the count; `clear()` removes everything. Iteration is
+mutable for non-const lists: `begin()` and `end()` return `iterator`, allowing
+edits to both option codes and values. Const lists and `cbegin()`/`cend()` return
+`const_iterator`. Mutating range algorithms can reorder entries, changing their
+application order. Insertion and erasure follow vector invalidation rules.
+
+Transactions, Transactors, and lazy database scans own their option snapshots.
+Changing the original list affects later construction. A consumed list can
+transfer its storage to `make_transaction()`. Validation happens when options
+are applied; native failures retain their error code and category.
+Transaction construction rejects both null handles and handles containing a
+moved-from database before calling the native client.
+
+On replay, libfdb reapplies nonpersistent entries in recorded order. FoundationDB
+retains timeout, retry limit, maximum retry delay, and authorization-token options.
+The library's ordinary recovery machinery remains responsible for these rules.
+
+Database-handle helpers accept options immediately after the handle:
+
+```cpp
+lfdb::set(dbh, options, "person/example/name", "Example");
+const auto rows = lfdb::collect(dbh, options, q::prefix("person/"));
+const auto partitions = lfdb::partitions(dbh, options, q::prefix("person/"), 1024 * 1024);
+```
+
+The same argument order applies to point and range reads, scans, paged reads,
+watches, atomic mutations, transformations, and erasure. Helpers without an
+options argument use an empty list. Use an explicit transaction when several
+operations must share one configured transaction and read version.
+
 ## Basic Operations
 
 Use a `database_handle` when you want libfdb to create, commit, and retry a
@@ -157,6 +327,14 @@ if (lfdb::get(dbh, "person/konrad-zuse/name", name)) {
 
 Use a void callback when the raw serialized bytes must be copied or decoded
 immediately. The span is only valid during the callback.
+
+Typed reads and scans reject read-only borrowed ranges such as `std::string_view`
+and `std::span<const std::uint8_t>`: their data would expire with the native result.
+Use owning values or a writable span backed by caller-owned storage. Custom
+serialized types must also own any nested decoded data; a container of views
+does not extend the native result's lifetime. This rule applies to `from::convert()`
+as well; perform deliberate borrowed decoding inside a raw callback with the
+serializer directly.
 
 ```cpp
 lfdb::get(dbh, "person/konrad-zuse/name",
@@ -248,276 +426,279 @@ lfdb::get(dbh, "person/edsger-dijkstra/profile", out_profile);
 
 ## Transactions
 
-Pass a transaction handle when several operations must be grouped in the same
-transaction. After a confirmed commit, do not reuse the transaction for more
-operations. Ordinary `commit()` returns `void` on success and throws
-`libfdb_exception` on a FoundationDB failure:
+A transaction handle groups operations; ordinary completion submits once:
 
-```cpp
+~~~cpp
 auto txn = lfdb::make_transaction(dbh);
 
-lfdb::set(txn, "person/barbara-moo/name", "Barbara Moo");
-lfdb::set(txn, "person/barbara-moo/book", "Accelerated C++");
+lfdb::set(txn, "person/frances-allen/name", "Frances Allen");
 
-lfdb::commit(txn);
-```
+const auto committed = lfdb::commit(txn);
 
-Both `commit(txn)` and `commit(with_result, txn)` submit exactly once. Neither
-prepares a retry, resets the transaction, or backs off. The tagged overload
-returns `std::expected<void, std::error_code>`: success confirms the commit;
-failure carries the native error, including terminal errors and
-`commit_unknown_result` (1021). That error means the write may have committed.
-Failure to wait for the commit result throws without managed replay; the native
-commit outcome remains unknown. Local failures, allocation failures, and contract
-violations may also throw.
-The ordinary overload explicitly throws `libfdb_exception` for a failed result.
+if (not committed) {
+  const auto& failure = committed.error();
 
-An error before commit submission leaves manual transaction boundaries with the
-caller. For example, if encoding one record fails, earlier valid writes and
-registered stamp outputs remain pending; the caller may finish those writes or
-discard the transaction. A managed transactor instead abandons the failed body.
-
-This synchronous key/value example writes a name, retries only errors classified
-as definitely uncommitted, and reads the value back after confirmed success.
-It uses the `dbh` opened in Setup and the includes and aliases above. Timeout
-and retry limits apply across attempts on the same transaction:
-
-```cpp
-const std::string key = "example/sync-commit/name";
-const std::string expected = "Frances Allen";
-const lfdb::transaction_options options {
-  {FDB_TR_OPTION_TIMEOUT, std::int64_t {5000}},
-  {FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3}}
-};
-
-auto txn = lfdb::make_transaction(dbh, options);
-
-try {
-  for (;;) {
-    // Rebuild the entire transaction body after each reset.
-    lfdb::set(txn, key, expected);
-
-    const auto result = lfdb::commit(lfdb::with_result, txn);
-
-    if (result) {
-      break;
-    }
-
-    if (not lfdb::retryable_not_committed(result.error())) {
-      // Includes 1021: preserve the error and stop instead of blindly replaying.
-      throw lfdb::libfdb_exception {result.error()};
-    }
-
-    // Prepare explicitly, then rebuild the body using the same native budgets.
-    lfdb::reset_for_replay(txn, result.error());
-  }
+  std::cerr << "Commit confirmed: " << false
+            << ", may finish later: " << failure.status.may_commit_later() << '\n';
 }
-catch (const lfdb::libfdb_exception& error) {
-  if (lfdb::maybe_committed(error.code())) {
-    std::cerr << "The write may have committed; resolve its outcome before replay.\n";
+~~~
+
+Inspect the cause as well as commit knowledge. Native/library codes retain their
+`std::error_code` category; arbitrary C++ exceptions retain their identity:
+
+~~~cpp
+if (not committed) {
+  const auto& failure = committed.error();
+
+  if (const auto *native = std::get_if<lfdb::fdb_error>(&failure.cause)) {
+    std::cerr << native->code.category().name() << ": " << native->code.message() << '\n';
   }
 
-  std::cerr << "Commit/retry error: " << error.what() << '\n';
-  throw;
-}
-
-// Use a separate read transaction, not the transaction that just committed.
-std::string actual;
-if (not lfdb::get(dbh, key, actual) or expected != actual) {
-  throw std::runtime_error {"committed key/value did not round-trip"};
-}
-
-std::cout << key << " = " << actual << '\n';
-```
-
-Only `retryable_not_committed()` permits another attempt in this example;
-`retryable()` also accepts 1021. `reset_for_replay()` runs native `on_error()`,
-including its backoff and retry budget, then restores managed options. If
-preparation fails, it throws the actual preparation error, which can differ
-from the commit error. The application owns any history it needs to retain.
-
-The catch reports uncertain results converted to exceptions above, and failures
-from retry preparation, then rethrows. It does not start a fresh transaction to
-bypass exhausted budgets. Other exceptions propagate too. An exception after
-submission is not proof that the write did not commit. A stamp error is reported
-separately after a confirmed commit; it never requests replay of that commit.
-
-The final readback assumes no other writer changes this example key. A missing
-or different value, or a read error, fails that check after the commit has
-already succeeded; it does not undo the write. Reading the expected value after
-an uncertain commit would not, by itself, prove that this particular attempt
-performed the write. Resolving an uncertain outcome requires application
-knowledge, such as a durable operation identifier, or a deliberate decision
-that replaying the whole operation is safe.
-
-`committed_version()` is available after a successful commit. `set_read_version()`
-pins another transaction to that version, and `read_version()` reports the
-version an active transaction reads from. This is a consistency tool, not
-durable historical storage.
-
-```cpp
-auto write_txn = lfdb::make_transaction(dbh);
-
-lfdb::set(write_txn, "person/grace-hopper/name", "Grace Hopper");
-
-lfdb::commit(write_txn);
-const auto version = lfdb::committed_version(write_txn);
-
-auto read_txn = lfdb::make_transaction(dbh);
-lfdb::set_read_version(read_txn, version);
-
-std::string name;
-if (lfdb::get(read_txn, "person/grace-hopper/name", name)) {
-  record_observation(name, lfdb::read_version(read_txn));
-}
-```
-
-`approximate_commit_bytes()` asks FoundationDB to estimate the transaction's
-size as if it were committed now. Use it as a batching signal instead of trying
-to recreate FoundationDB's accounting for mutations, range clears, and conflict
-ranges.
-
-```cpp
-auto txn = lfdb::make_transaction(dbh);
-
-for (const auto& object : objects_to_index) {
-  lfdb::set(txn, object.index_key, object.index_record);
-
-  if (soft_limit < lfdb::approximate_commit_bytes(txn)) {
-    lfdb::commit(txn);
-    txn = lfdb::make_transaction(dbh);
+  if (const auto *exception = std::get_if<std::exception_ptr>(&failure.cause)) {
+    // Explicit caller choice; completion itself has already returned.
+    std::rethrow_exception(*exception);
   }
 }
+~~~
 
-lfdb::commit(txn);
-```
+`commit(txn, stamp)` has exactly the same result contract. Neither form resets
+the transaction, calls native `on_error`, or replays its body. If the caller
+chooses manual replay, it must rerun the entire dependent read/write sequence
+after `reset_for_replay(txn, native.code)` succeeds. Reusing the same transaction
+preserves FoundationDB's retry/timeout budgets. Do not blindly retry just the
+commit, replace an exhausted transaction, or treat a terminal code as a rollback
+guarantee. Prefer a libfdb Transactor for whole-body replay.
 
-Each commit submits once. If a later batch fails, earlier batches remain
-committed; the application owns progress and resumption across those boundaries.
-Use a transactor per batch when managed replay is appropriate.
+A reusable Transactor keeps configuration. An ordinary call creates its own
+transaction; an explicit transaction argument selects borrowed execution, described
+below. The owning call borrows its synchronous body and owns bound arguments once
+for reuse across attempts:
 
-Pass transaction options when constructing a transaction or transactor. Each
-transaction owns an option snapshot. Managed replay reapplies the options that
-FoundationDB resets after a successful `on_error()`:
+~~~cpp
+const auto txr = lfdb::make_transactor(dbh);
 
-```cpp
-lfdb::transaction_options opts{
-  { FDB_TR_OPTION_READ_YOUR_WRITES_DISABLE, lfdb::option_flag },
-};
+const auto updated = txr([](auto& txn, const std::string& name) {
+  lfdb::set(txn, "person/frances-allen/name", name);
 
-auto update = lfdb::make_transactor(dbh, opts);
-update([](auto txn) {
-  lfdb::set(txn, "person/hypatia/name", "Hypatia");
-});
-```
+  return std::size(name);
+}, std::string {"Frances Allen"});
 
-`reset_for_replay()` is the lower-level hook for application-managed replay. Most
-callers should use a transactor instead; use this when the application needs to
-keep its own progress marker before re-running part of a larger operation.
-Call `reset_for_replay()` after deciding that the entire transaction body may
-be replayed, for a failure from either the body or commit. A successful reset
-prepares another attempt; a failed reset throws and ends this recovery loop.
-Pass the complete error code: its category must identify a nonzero native FDB
-error. A libfdb or application error is rejected before changing the transaction.
-
-```cpp
-const lfdb::transaction_options options {
-  {FDB_TR_OPTION_TIMEOUT, std::int64_t {5000}},
-  {FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3}}
-};
-auto txn = lfdb::make_transaction(dbh, options);
-
-for (;;) {
-  try {
-    std::uint64_t count = 0;
-    lfdb::get(txn, "example/manual/count", count);
-    lfdb::set(txn, "example/manual/count", count + 1);
-    lfdb::commit(txn);
-    break;
-  }
-  catch (const lfdb::libfdb_exception& e) {
-    if (not lfdb::retryable_not_committed(e.code())) {
-      throw;
-    }
-    lfdb::reset_for_replay(txn, e.code());
-  }
+if (updated) {
+  std::cout << "Committed " << updated->value << " characters in "
+            << updated->status.attempts << " attempt(s)\n";
 }
-```
+~~~
 
-The catch covers both the read and commit. It permits replay only when the
-current attempt is definitely uncommitted; it propagates 1021 so the application
-can resolve whether the increment happened. The reset runs in the handler, so
-a preparation failure escapes without starting another attempt. This example
-assumes the stored unsigned count has room for one more increment.
+`const txr` fixes configuration; it does not make its new transaction immutable.
+Mutable and noncopyable lvalue bodies work. Ordinary bound inputs should be
+treated as read-only: mutations otherwise survive replay. Borrowing with
+`std::ref` retains the caller's lifetime obligations.
 
-Transactors are function objects created with `make_transactor()`. Creating a
-transactor does not start a transaction; calling `operator()` creates the
-transaction, invokes the body, and commits it. The body may be called more than
-once after retryable FoundationDB errors. Keep it deterministic and free of
-non-idempotent external side effects.
-
-Synchronous transactors borrow the body for the duration of the call, including
-when additional arguments are bound. Noncopyable lvalue bodies work directly,
-and mutations of their state remain visible to the caller. Bound arguments
-retain their existing owned/staged semantics for replay. Asynchronous
-`transact()` operations own their bodies because execution may start later.
-
-```cpp
-auto txr = lfdb::make_transactor(dbh);
-
-txr([](auto& txn) {
-  lfdb::set(txn, "person/eleanor-of-aquitaine/name", "Eleanor of Aquitaine");
-  lfdb::set(txn, "person/eleanor-of-aquitaine/title", "Duchess of Aquitaine");
-});
-```
+The body and its helpers leave completion and replay to this owner. Do not
+commit or reset the supplied handle inside a Transactor body; pass that same
+handle to dependent operations and return their result to the outer owner.
 
 ### Return Values And Application Failures
 
-A normal return from the transaction body tells libfdb to attempt a commit.
-A negative status such as `-EINVAL` is only an application return value; it does
-not abort the transaction. The transactor returns that value after a confirmed
-commit, including any writes made before the return:
+A void or ordinary value return authorizes commit. In
+`std::expected<T, E>`, a value authorizes commit and `std::unexpected(E)`
+rejects the attempt. The error is application data even when E is
+`std::error_code`; its category does not turn a rejection into a native retry.
+The explicit `transaction_failure<E>` error type instead propagates a library
+failure with its existing classification, as shown below.
 
-```cpp
-#include <cerrno>
+Give the body an explicit expected return type, or return a typed expected local so
+the function or lambda can infer its result. A bare unexpected<E> return is rejected
+at compile time rather than silently committed as an ordinary payload.
 
-auto txr = lfdb::make_transactor(dbh);
+~~~cpp
+enum struct update_error { empty_name };
 
-const auto status = txr([](auto& txn) {
-  lfdb::set(txn, "example/transactor-status", "committed");
-  return -EINVAL;
+auto update_name(lfdb::transaction_handle& txn, const std::string& name)
+  -> std::expected<std::size_t, update_error>
+{
+  if (std::empty(name)) {
+    return std::unexpected(update_error::empty_name);
+  }
+
+  lfdb::set(txn, "person/frances-allen/name", name);
+
+  return std::size(name);
+}
+
+const auto txr = lfdb::make_transactor(dbh);
+
+if (const auto result = txr(update_name, std::string {"Frances Allen"}); not result) {
+  if (const auto *rejection =
+        std::get_if<lfdb::application_error<update_error>>(&result.error().cause)) {
+    std::cerr << "Update rejected: " << static_cast<int>(rejection->error) << '\n';
+  }
+}
+~~~
+
+A negative domain outcome may still be a successful committed value when the
+body deliberately performs cleanup. Return that outcome as T; use unexpected
+only when the entire attempt must be rejected. Native operations still use
+their existing leaf exception contract. User serializer/decoder exceptions
+never become replay requests merely because they carry a native-looking code.
+
+An owning call's `transaction_result<T, E>` is
+`std::expected<committed_value<T>, transaction_failure<E>>`.
+Void bodies omit the payload; bodies without an application error channel omit
+`application_error<E>` from the failure variant. Success and failure both carry
+`transaction_status`. Invocation and final delivery are nonthrowing once caller
+arguments have been constructed. Factory/options construction and subsequent
+caller processing can still throw.
+
+T and E need nonthrowing moves and destruction. An explicit owning pointer can
+carry an otherwise immovable object. A movable view or generator is not
+automatically safe: consume transaction-bound rows before commit and return
+owning data. Staged publication likewise cannot throw after confirmed commit.
+
+### Reusing A Transaction And Composing Results
+
+An explicit handle selects one borrowed invocation:
+
+| Body result | Owning call | Borrowed call |
+| --- | --- | --- |
+| `T` or `void` | `transaction_result<T>` | `std::expected<T, transaction_failure<>>` |
+| `std::expected<T, E>` | `transaction_result<T, E>` | `std::expected<T, transaction_failure<E>>` |
+| `std::expected<T, transaction_failure<E>>` | `transaction_result<T, E>` | The same expected type |
+
+The borrowed call does not commit, reset, replay, finish versionstamps, or apply
+the Transactor's creation options. It borrows the body and arguments directly,
+including mutable noncopyable bodies and immovable lvalue inputs. Its failure
+describes validation or body execution; successful working data has no commit status.
+Caller argument construction still occurs before the invocation's exception boundary.
+A null borrowed handle returns a setup failure with zero body attempts; its body
+is not invoked. A valid borrowed invocation records one body attempt.
+
+`and_then()` propagates the common error type and can change the success type.
+The following complete operation reuses one body under both ownership forms:
+
+~~~cpp
+enum struct profile_error { missing, empty };
+
+auto read_profile(lfdb::transaction_handle& txn, const std::string& key)
+{
+  std::expected<std::map<std::string, std::string>, profile_error> fields {std::in_place};
+
+  if (not lfdb::get(txn, key, *fields)) {
+    fields = std::unexpected(profile_error::missing);
+  }
+
+  return fields;
+}
+
+auto write_profile(lfdb::transaction_handle& txn, const std::string& key,
+                   const std::map<std::string, std::string>& fields)
+  -> std::expected<std::size_t, profile_error>
+{
+  if (std::empty(fields)) {
+    return std::unexpected(profile_error::empty);
+  }
+
+  lfdb::set(txn, key, fields);
+
+  return std::size(fields);
+}
+
+void reuse_profile(const lfdb::database_handle& dbh)
+{
+  const std::string key = "example/reuse/profile";
+
+  lfdb::set(dbh, key, std::map<std::string, std::string> {{"name", "Frances"}});
+
+  const auto txr = lfdb::make_transactor(dbh);
+
+  auto update_profile = [&txr, &key](auto& txn) {
+    return txr(txn, read_profile, key).and_then([&txr, &txn, &key](auto&& fields) {
+      fields["name"] = "Frances Allen";
+
+      return txr(txn, write_profile, key, fields);
+    });
+  };
+
+  auto report_status = [](const auto& failure) {
+    std::cerr << "Failure after " << failure.status.attempts
+              << " attempt(s); uncertain: " << failure.status.has_unknown_commit() << '\n';
+  };
+
+  auto caller_txn = lfdb::make_transaction(dbh);
+
+  const auto working = txr(caller_txn, update_profile);
+
+  if (not working) {
+    report_status(working.error());
+
+    return;
+  }
+
+  std::cout << "Prepared " << *working << " fields before commit\n";
+
+  if (const auto committed = lfdb::commit(caller_txn); not committed) {
+    report_status(committed.error());
+
+    return;
+  }
+
+  const auto completed = txr(update_profile);
+
+  if (not completed) {
+    report_status(completed.error());
+
+    return;
+  }
+
+  std::cout << "Committed " << completed->value << " fields in "
+            << completed->status.attempts << " attempt(s)\n";
+}
+
+reuse_profile(dbh);
+~~~
+
+The [standalone program](../../../examples/libfdb/mini_example.cc) includes a central
+reporter for application errors, native codes, original exceptions, recovery errors,
+and earlier commit uncertainty. The same reporter accepts ordinary commit failures
+and both Transactor failure forms. Apply application error translation after the
+owning invocation finishes; translating an intermediate native failure would hide
+it from the owner's recovery path.
+
+A returned `transaction_failure<E>` is already classified. Native causes use the
+existing owner's recovery path; `application_error<E>` remains rejection even when
+its payload contains a native-looking error code. The owner retains its logical
+attempt count and earlier uncertainty. A returned failed recovery remains terminal.
+Propagate failures from operations participating in this transaction; separately
+committing transactions need their own application protocol.
+
+Standard `and_then()` requires identical error types. `transform()` is concise when
+the next step is a native operation without an application rejection channel:
+
+~~~cpp
+const auto txr = lfdb::make_transactor(dbh);
+
+const auto completed = txr([&txr](auto& txn) {
+  return txr(txn, read_profile, std::string {"example/reuse/profile"})
+    .transform([&txn](auto&& fields) {
+      fields["name"] = "Frances Allen";
+      lfdb::set(txn, "example/reuse/profile", fields);
+    });
 });
 
-// status == -EINVAL, but the key now holds "committed".
-```
-
-To reject an update before commit, throw an application exception and let it
-escape the body. Catch or translate it into an error code outside the
-transactor. Catching it inside the body and returning a negative status still
-leads to a commit attempt:
-
-```cpp
-try {
-  txr([](auto& txn) {
-    lfdb::set(txn, "example/transactor-status", "rejected");
-    throw std::invalid_argument {"invalid update"};
-  });
+if (not completed) {
+  std::cerr << "Profile update failed; uncertain: "
+            << completed.error().status.has_unknown_commit() << '\n';
 }
-catch (const std::invalid_argument& e) {
-  handle_contract_error(e);
-}
+~~~
 
-// This attempt did not commit; the key still holds "committed".
-```
-
-Retryable `lfdb::libfdb_exception` errors request recovery and replay instead;
-use an application exception for application rejection. Throwing stops the
-current attempt, but does not undo an earlier attempt whose commit outcome was
-unknown.
+Neither standard monadic operation catches exceptions thrown by its callback.
+Keep the whole chain inside an owning or borrowed Transactor invocation so those
+exceptions become structured failures. Put staged arguments on the owning call;
+borrowed calls return working values and reject explicit staged bindings.
 
 ### Staged Proxies
 
-A transactor may run its body more than once. Mutating a captured output
+An owning Transactor call may run its body more than once. Mutating a captured output
 variable directly can therefore append or count the same result several times.
 Staged Proxies give each attempt a private value and publish only the attempt
 whose commit is confirmed.
@@ -526,9 +707,9 @@ Choose the parameter form according to its role:
 
 | Parameter | Use it for | Replay behavior |
 | --- | --- | --- |
-| `input` | An input that the transaction reads but does not modify. | The transactor copies it once and presents the same value to every attempt. |
+| `input` | An input that the transaction reads but does not modify. | The transactor stores it once and presents the same value to every attempt. |
 | `lfdb::staged(output)` | An output that modifies or extends its existing value. | Each attempt lazily copies the existing value before its first mutation. |
-| `lfdb::staged(output, std::in_place)` | An output rebuilt entirely from transaction results. | Each attempt starts with a fresh value; the previous contents are never copied. |
+| `lfdb::staged(std::in_place, output)` | An output rebuilt entirely from transaction results. | Each attempt starts with a fresh value; the previous contents are never copied. |
 
 Treat ordinary bound parameters as read-only. Mutating one changes only the
 transactor's private argument and that mutation carries into later attempts;
@@ -537,11 +718,14 @@ it does not update the caller's object.
 In-place construction happens before each attempt, so a successful query that
 finds no values still replaces stale output with an empty value.
 
-Prefer an ordinary return value when the callback produces one new value.
+Prefer an owning return value when the transaction body produces one new value.
 Staging is useful for output parameters or several existing local values.
+The standalone example composes a borrowed read with `transform()` inside an
+owning call and publishes its vector through `staged(std::in_place, output)`
+only after that call confirms commit.
 
 ```cpp
-// Recompute a D4N bucket's cached-byte count without counting a replay twice.
+// Recompute a bucket's cached-byte count without counting a replay twice:
 std::uint64_t cached_bytes = 0;
 auto txr = lfdb::make_transactor(dbh);
 
@@ -549,27 +733,27 @@ txr([](auto& txn, auto& bytes, std::string_view bucket_id) {
   bytes = 0;
 
   for (const auto& block :
-       lfdb::scan<CacheBlock>(txn, object_range(bucket_id)) |
+       lfdb::scan<block_info>(txn, object_range(bucket_id)) |
          std::views::values) {
     bytes += block.size;
   }
-}, lfdb::staged(cached_bytes), bucket_id);
+}, lfdb::staged(cached_bytes), bucket_id).value();
 ```
 
 If you declare a proxy ahead of time, move it into the transactor because it
 represents exactly one invocation's staging state:
 
 ```cpp
-// Rebuild a D4N block listing without copying its previous contents.
-std::vector<CacheBlock> blocks;
-auto blocks_prx = lfdb::staged(blocks, std::in_place);
+// Rebuild a block listing without copying its previous contents:
+std::vector<block_info> blocks;
+auto blocks_prx = lfdb::staged(std::in_place, blocks);
 auto txr = lfdb::make_transactor(dbh);
 
 txr([](auto& txn, auto& blocks, std::string_view bucket_id) {
   for (auto block : read_blocks(txn, bucket_id)) {
     blocks.push_back(std::move(block));
   }
-}, std::move(blocks_prx), bucket_id);
+}, std::move(blocks_prx), bucket_id).value();
 ```
 
 The proxy covers assignment, `+=`, common sequence updates, and
@@ -582,7 +766,7 @@ Gotchas:
 - An ordinarily staged target must be copy-constructible; an in-place target
   must be default-initializable. Both must be nothrow move-assignable, alive for
   the call, and not accessed concurrently. Binding the same target more than
-  once is rejected with an exception; overlapping targets are also invalid.
+  once is rejected as a setup failure; overlapping targets are also invalid.
 
 - Accept the proxy by lvalue reference (`auto& output`, as above). Do not
   capture and mutate the original target or retain the proxy after the callback.
@@ -594,120 +778,164 @@ Gotchas:
   their own replay-safe design.
 
 Any outcome without a confirmed commit leaves the staged target unchanged.
-Transactors return the body's value after a confirmed commit and throw when
-recovery fails or retry limits are exhausted.
+Inspect the Transactor result before using a successful publication. Duplicate
+target binding is a setup failure in that result, before any body attempt.
 
-Automatic replay uses FoundationDB's transaction retry limit and timeout, with
-no additional libfdb attempt limit. Configure these options when an operation
-must finish within a budget; unlimited native settings can allow indefinite
-replay. A retry limit of zero permits the initial attempt without replay.
+### Completion Status And Retry Decisions
 
-Pass `retry_if(callable)` when the application needs to choose replay. The
-callable receives `transaction_failure {code, phase}`; `phase` is
-`transaction_phase::body` or `transaction_phase::commit`. It sees the original
-native error before preparation, including terminal errors for observation.
-For example, stop rather than replay an uncertain commit:
+`transaction_failure.phase` distinguishes setup, body, observed commit failure
+and commit observation failure. Status describes the latest attempt and retains
+earlier uncertainty:
 
-```cpp
-auto update = lfdb::make_transactor(dbh);
-update(lfdb::retry_if([](const lfdb::transaction_failure& failure) {
-  return lfdb::retryable_not_committed(failure.code);
-}), [](auto txn) {
-  lfdb::set(txn, "person/frances-allen/name", "Frances Allen");
-});
-```
+| Status/query | Meaning |
+| --- | --- |
+| `not_submitted` | This attempt did not submit a commit |
+| `not_committed` | The observed native error establishes noncommit |
+| `committed` | This attempt's commit was confirmed |
+| `unknown_result` | The observed 1021 is uncertain but quiescent under the transaction's normal options |
+| `unconfirmed` | Commit was submitted; it may still finish |
+| `has_unknown_commit()` | Current or earlier commit effects remain uncertain |
+| `may_commit_later()` | Current or earlier submission may still finish |
 
-Returning false propagates the original error without preparation. Returning
-true requests native preparation and replay; it cannot override native
-eligibility, budgets, cancellation, or a confirmed commit. Ordinary calls keep
-automatic replay of native-eligible failures, including 1021. Stamp failure
-after a confirmed commit never invokes this policy.
+Success of a later attempt does not erase an earlier unknown commit.
+`first_unknown_commit_error` retains the first available error code;
+`prior_unknown_commit` preserves earlier knowledge. Timeout/cancellation and
+failure to wait can leave an in-flight commit even when the native
+`MAYBE_COMMITTED` predicate is false. The expert option CAUSAL_WRITE_RISKY
+also weakens normal 1021 quiescence. Native completion reads the actual
+transaction options when classifying the outcome.
 
-The selector owns one callable for the logical invocation and reuses it across
-attempts. Mutable and move-only callables work; use `std::ref` to borrow an
-application-owned callable explicitly. Keep counters, metrics, and any history
-you need there. Local and ordinary user errors bypass native policy. Exceptions
-from the policy propagate unchanged and never invoke it recursively. A failed
-preparation reports its actual error without calling the policy again.
+Risky causal writes can also permit a duplicate after a reported success.
+`duplicate_commit_possible` records that conservative possibility, including
+when INITIALIZE_NEW_DATABASE enables risky writes implicitly. Both status
+queries remain true in that case even though the observed attempt committed.
+The flag is evidence about the chosen guarantees, not an observed duplicate.
+It can be true without a first error code because no failure was observed.
+See the pinned [native commit implementation](https://github.com/apple/foundationdb/blob/341404ebaa376c5247929cc8543dfd4bc3cf9e1a/fdbclient/NativeAPI.actor.cpp#L6734)
+and [option definitions](https://github.com/apple/foundationdb/blob/341404ebaa376c5247929cc8543dfd4bc3cf9e1a/fdbclient/vexillographer/fdb.options).
+
+Both policies use native `on_error` for eligibility, backoff, retry limit, and
+timeout. They add no libfdb attempt budget. A zero native retry limit allows the
+initial attempt only. The default, `retry_policy::no_replay_unknown`, stops when
+this owner has uncertain commit effects:
+
+~~~cpp
+const lfdb::transaction_options options {
+  {FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3}},
+  {FDB_TR_OPTION_TIMEOUT, std::int64_t {5000}}
+};
+const auto txr = lfdb::make_transactor(dbh, options);
+
+if (const auto result = txr(update_name, std::string {"Frances Allen"}); not result) {
+  const auto& failure = result.error();
+
+  std::cerr << "Update failed after " << failure.status.attempts
+            << " attempt(s); uncertain: " << failure.status.has_unknown_commit() << '\n';
+}
+~~~
+
+The same default applies to managed database-handle convenience operations. Native
+read-only recovery has no commit effects. Both policies leave an unsubmitted body
+failure eligible for native recovery. "Unknown" includes `unknown_result`,
+`unconfirmed`, and uncertainty retained from earlier attempts, as reported by
+`has_unknown_commit()`. It does not mean merely an unrecognized error code.
+A commit observation failure always stops without automatic replay. Versionstamp
+retrieval failure after confirmed commit does not reverse success or invoke retry
+policy. To permit recovery after an uncertain native commit result, choose
+`retry_policy::replay_unknown`, as in the durable-marker example below.
+
+For an additional application decision, pass `retry_if(callable)`:
+
+~~~cpp
+const auto result = txr(lfdb::retry_if([](const lfdb::transaction_failure<>& failure) {
+  const auto& native = std::get<lfdb::fdb_error>(failure.cause);
+
+  return lfdb::fdb_error_code::database_locked != native.code;
+}), update_name, std::string {"Frances Allen"});
+~~~
+
+The callable sees native failures permitted by the uncertainty policy, with their phase/status,
+before recovery.
+False returns the original failure. True requests native preparation; it cannot
+override eligibility, budgets, or the configured uncertainty policy. One mutable,
+possibly move-only callable is reused for the invocation. Policy exceptions
+are captured in `fdb_error.retry_error` without replacing the original trigger.
+Native recovery failure retains its separate code there. Recovery does not call
+the decision callable recursively. Application rejection and user-origin
+exceptions bypass native policy.
+
+When a library failure was originally thrown, `fdb_error.exception` retains the
+original exception and its diagnostic context alongside the authoritative code.
+An observed native commit-future error need not have an exception object.
 
 ### Resolving An Uncertain Commit
 
-For an operation that must be applied once, store a durable operation identifier
-in the same transaction as its effects. This example uses the default replay
-policy, including 1021, and increments the count only when its marker is absent:
+For database effects that must be applied once, store a durable operation marker
+in the same transaction as those effects. Keep its identifier stable across
+attempts, later reconciliation, and process restarts:
 
-```cpp
-const std::string operation_id = "job-42";
-const std::string marker = "example/once/applied/" + operation_id;
-const lfdb::transaction_options options {
-  {FDB_TR_OPTION_TIMEOUT, std::int64_t {5000}},
-  {FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3}}
-};
-auto update = lfdb::make_transactor(dbh, options);
-
-update([&marker](auto& txn) {
+~~~cpp
+void apply_once(lfdb::transaction_handle& txn, const std::string& marker)
+{
   if (lfdb::key_exists(txn, marker)) {
     return;
   }
 
   std::uint64_t count = 0;
+
   lfdb::get(txn, "example/once/count", count);
   lfdb::set(txn, "example/once/count", count + 1);
   lfdb::set(txn, marker, true);
-});
-```
+}
 
-Generate a distinct identifier for each logical operation and retain it across
-attempts, later reconciliation, and process restarts. Never reuse one identifier
-for different work. Serializable marker reads prevent concurrent attempts with
-the same identifier from both applying the increment. Keep the marker as long
-as the operation may be retried, and assume the count has room to increment.
+const std::string marker = "example/once/applied/job-42";
+const auto txr = lfdb::make_transactor(dbh, options, lfdb::retry_policy::replay_unknown);
+const auto result = txr(apply_once, marker);
 
-If this call throws after an uncertain attempt, retrying the same logical
-operation with the same identifier remains safe. FoundationDB guarantees that
-an attempt reporting 1021 is no longer in flight. Other errors, such as timeout
-after submission, can leave a commit in flight; an absent marker in a separate
-read then does not prove that the commit cannot still finish. See the pinned
-[FoundationDB failure guarantees](https://github.com/apple/foundationdb/blob/7.3.79/documentation/sphinx/source/developer-guide.rst#L824-L843).
+if (const auto& status = result ? result->status : result.error().status; status.has_unknown_commit()) {
+  std::cerr << "Reconciliation required; may finish later: "
+            << status.may_commit_later() << '\n';
+}
+~~~
 
-This design covers database effects; external messages or payments need their
-own deduplication or a transactional outbox. The library does not retain attempt
-counts, cumulative uncertainty, or reconciliation history for you.
+Use a distinct identifier for each logical operation and never reuse it for
+different work. Serializable marker reads prevent two attempts with that
+identifier from both applying the increment. Keep the marker as long as retry
+remains possible and ensure the count has room to increment.
+The explicit policy permits recovery; FoundationDB still decides whether recovery
+can proceed. A returned failure retains the original cause, phase, and commit
+history even when that recovery fails.
+
+An absent marker in a separate read does not prove that a submitted commit
+cannot still finish. Normal observed 1021 is quiescent; timeout, cancellation
+and risky options need greater care. A later successful result still reports
+earlier uncertainty. The result supplies evidence, not a reconciliation policy.
+External messages or payments need their own deduplication or a transactional
+outbox.
 
 ### Transaction Options And Failure Boundaries
 
-Options are applied to each transaction the transactor creates:
+The existing brace-list option syntax and simple defaults remain:
 
-```cpp
-lfdb::transaction_options opts{
-  { FDB_TR_OPTION_READ_YOUR_WRITES_DISABLE, lfdb::option_flag },
-};
-
-auto txr = lfdb::make_transactor(dbh, opts);
-
-txr([](auto& txn) {
-  lfdb::set(txn, "person/zenobia/name", "Zenobia");
+~~~cpp
+const auto defaults = lfdb::make_transactor(dbh);
+const auto configured = lfdb::make_transactor(dbh, {
+  {FDB_TR_OPTION_RETRY_LIMIT, std::int64_t {3}},
+  {FDB_TR_OPTION_TIMEOUT, std::int64_t {5000}}
 });
-```
+~~~
 
-```cpp
-auto txr = lfdb::make_transactor(dbh);
-
-try {
-  txr([](auto& txn) {
-    validate_profile_update();
-
-    lfdb::set(txn, "person/jose-capablanca/title",
-              std::vector{ "Original Grandmaster"s, "World Chess Champion"s });
-  });
-}
-catch (const lfdb::libfdb_exception& e) {
-  handle_libfdb_error(e);
-}
-catch (const std::exception& e) {
-  handle_application_error(e);
-}
-```
+Options apply to every transaction created by that Transactor; native recovery
+preserves persistent options and restores nonpersistent ones on the same
+transaction. Do not recreate transactions to bypass exhausted native budgets.
+Borrowed calls retain the supplied transaction's options; the configured replay
+policy and per-invocation retry_if control owning execution only.
+Set replay-sensitive and causal-write options through libfdb configuration.
+Changes made directly on raw native handles are not tracked for restoration or
+outcome classification.
+A failure constructing configuration occurs before invocation. Failures creating
+a transaction or binding arguments are reported with phase setup and zero body
+attempts. A manual precondition failure reports that no commit was submitted.
 
 ## Reads, Selectors, And Queries
 
@@ -1424,6 +1652,28 @@ read version. Existing map values remain authoritative on key collisions. A
 publication failure can still leave partial output; materializing first protects
 against publishing rows from a failed database attempt.
 
+Use raw callbacks to inspect or copy encoded records without decoding them:
+
+```cpp
+std::size_t encoded_bytes = 0;
+
+lfdb::for_each(lfdb::raw, dbh, q::prefix("person/"),
+  [&encoded_bytes](std::span<const std::uint8_t> key,
+                   std::span<const std::uint8_t> value) {
+    encoded_bytes += std::size(key) + std::size(value);
+  });
+```
+
+Both spans expire when the callback returns. Values contain the stored encoding,
+including any serialization framing. Raw traversal borrows noncopyable consumers,
+retains the transaction during callbacks, and returns the number of rows delivered.
+An explicit read mode precedes the callback; options follow a database handle:
+`for_each(raw, dbh, options, selection, read_mode::snapshot, callback)`.
+The transaction-handle form shares its caller's transaction. The database form
+uses bounded, independently retried windows; callbacks run after recovery and are
+never replayed, while later windows can observe newer read versions. Exceptions
+from callbacks propagate immediately, including native-looking libfdb exceptions.
+
 Use `for_each()` when the operation is naturally callback-shaped and you do not
 need a composable generator. The callback is a row consumer and must return
 `void`; traversal returns the number of rows delivered. Use `transform()` when
@@ -1442,7 +1692,7 @@ lfdb::for_each(txn, q::prefix("person/"), [](auto&& row) {
 The database-handle overload consumes the same independently retried windows as
 `scan(dbh, ...)`. A delivered callback is never replayed by the helper. Callback
 exceptions propagate unchanged, including native-category `libfdb_exception`
-objects. If the caller puts the traversal inside a transactor, an outer replay
+objects. If the caller puts the traversal inside an owning Transactor call, an outer replay
 can still invoke the whole traversal again:
 
 ```cpp
@@ -1509,6 +1759,8 @@ const auto removed = lfdb::erase_if<person_record>(
 Selector-shaped scans can ask for a bounded page. The returned page contains
 only rows the caller requested; the extra sentinel row used to detect
 continuation is not decoded or returned.
+The native page limit is checked when the page is constructed and when a scan
+uses it, including after direct edits to `page::size`.
 
 ```cpp
 auto people = lfdb::select{ "person/" };
@@ -1517,6 +1769,46 @@ const auto page = lfdb::scan<person_record>(dbh, people, lfdb::page{100});
 if (page.has_more) {
   resume_after(page.rows.back().first);
 }
+```
+
+For a generic range or a logical page that can span native windows, use
+`collect(rows, page)`. The source remains in its caller's transaction when it
+comes from `scan(txn, ...)`:
+
+```cpp
+const auto page = lfdb::collect(
+  lfdb::scan(txn, people) | std::views::values,
+  lfdb::page{100});
+
+for (const auto& value : page.rows) {
+  fmt::println("{}", value);
+}
+```
+
+The page limit bounds returned rows; it is not a reservation request. Exact-sized
+sources reserve up to their actual size, capped by the page limit. Unknown-size
+streams grow as values arrive. Reservation waits for the first value, so an empty
+generic range allocates no output-vector storage. The single-window scan above
+reserves from its actual native row count and does not decode the sentinel.
+
+When `__cpp_lib_ranges_reserve_hint` advertises C++26 library support, bounded
+pages can also use `std::ranges::reserve_hint` for approximately sized sources.
+The feature macro gates library availability; range concepts check applicability.
+Libraries without this feature use exact `sized_range` information only. An
+approximate hint is advice and may overestimate; unlimited unsized pages ignore
+it, because an adaptor such as `views::take(n)` can advertise its cap as a hint.
+Querying metadata does not traverse the source. Metadata/iteration/allocation
+exceptions propagate, and vectors may round capacity above a reservation request.
+
+Generic collection is `constexpr` for suitable sources and values. Allocation
+must be released within the constant evaluation; database reads remain runtime:
+
+```cpp
+static_assert([] {
+  const auto page = lfdb::collect(std::array{10, 20, 30}, lfdb::page{2});
+
+  return page.has_more and 2 == page.size() and 10 == page.rows.front();
+}());
 ```
 
 `blocks()` is for truly large scans. Given a database handle, libfdb internally
@@ -1864,7 +2156,7 @@ lfdb::versionstamp stamp;
 
 lfdb::set(txn, "person/alonzo-church/name", "Alonzo Church");
 
-lfdb::commit(txn, stamp);
+lfdb::commit(txn, stamp).value();
 const auto& version_stamp_bytes = stamp.resolved_bytes();
 ```
 
@@ -1877,9 +2169,10 @@ lfdb::versionstamp stamp;
 std::string name;
 lfdb::get(txn, "person/alonzo-church/name", name);
 
-lfdb::commit(txn, stamp);
+lfdb::commit(txn, stamp).value();
 // Commit succeeded. Any error below concerns only the requested stamp.
 const auto bytes = stamp.resolved_bytes(lfdb::with_result);
+
 if (not bytes) {
   std::cerr << "Committed, but no stamp: " << bytes.error().message() << '\n';
 }
@@ -1908,7 +2201,7 @@ lfdb::set(txn,
           "person/grace-hopper/version",
           lfdb::versioned("", stamp));
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 const auto& version_stamp_bytes = stamp.resolved_bytes();
 ```
 
@@ -1935,7 +2228,7 @@ lfdb::set(txn, "person/grace-hopper/name", "Grace Hopper");
 lfdb::atomic::add(txn, "stats/person-count", std::uint64_t{1});
 lfdb::atomic::bit_or(txn, "stats/person-flags", std::uint64_t{0x01});
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 ```
 
 Numeric atomic mutations use FoundationDB's little-endian integer parameter
@@ -1947,7 +2240,10 @@ lfdb::atomic::max(dbh, "stats/high-watermark", std::uint64_t{128});
 lfdb::atomic::min(dbh, "stats/low-watermark", std::uint64_t{4});
 ```
 
-Byte-wise atomic mutations operate on raw byte strings:
+Byte-wise atomic mutations operate on raw byte strings. Their operands must be
+string-view-convertible or contiguous `std::uint8_t` storage, such as byte vectors,
+arrays, or spans. Other element types and noncontiguous ranges are rejected by
+the overload constraints:
 
 ```cpp
 const std::string_view zero_bytes("\0\0\0\0\0\0\0\0", 8);
@@ -1996,7 +2292,7 @@ version. Commit the transaction before waiting on the watch:
 auto txn = lfdb::make_transaction(dbh);
 auto watch = lfdb::make_watch(txn, "person/jose-capablanca/title");
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 watch.wait();
 ```
 
@@ -2155,7 +2451,7 @@ struct object_block
 };
 
 auto object_root = [](std::string_view bucket_id, std::string_view object_name) {
-  return fdbc::keyspace("d4n") / "object" / bucket_id / object_name;
+  return fdbc::keyspace("example") / "object" / bucket_id / object_name;
 };
 
 const auto object = object_root(bucket_id, object_name);
@@ -2178,20 +2474,21 @@ const auto object = object_root(bucket_id, object_name);
 lfdb::set(txn, object / "head", metadata);
 lfdb::set(txn, object / "block" / fmt::format("{:020}", block.offset), block);
 lfdb::set(txn,
-          lfdb::versioned("d4n/event/" + std::string(bucket_id) + "/",
+          lfdb::versioned("example/event/" + std::string(bucket_id) + "/",
                           "/" + std::string(object_name) + "/put",
                           event_version),
           "put");
-lfdb::atomic::add(txn, "d4n/stats/object-writes", std::uint64_t{1});
+lfdb::atomic::add(txn, "example/stats/object-writes", std::uint64_t{1});
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 publish_ordered_event(event_version.resolved_bytes());
 ```
 
 The explicit transaction keeps the state update, event append, and counter
 mutation atomic. The versionstamped event key is commit ordered without an
-application sequence counter. If commit throws, propagate its outcome to the
-application's recovery boundary. Stamp access and publication happen after
+application sequence counter. Propagate a failed commit result, including its
+status, to the application's recovery boundary. This recipe's explicit value()
+accessor throws bad_expected_access carrying that result's complete failure. Stamp access and publication happen after
 confirmed commit; their failure does not permit replaying these mutations.
 In particular, blindly replaying 1021 can append another event and increment
 the counter again. Use a durable operation marker when automatic replay is needed.
@@ -2200,10 +2497,10 @@ the counter again. Use a durable operation marker when automatic replay is neede
 
 ```cpp
 auto listing_key = [](std::string_view bucket_id, std::string_view object_name) {
-  return fdbc::keyspace("d4n") / "listing" / bucket_id / object_name;
+  return fdbc::keyspace("example") / "listing" / bucket_id / object_name;
 };
 
-const auto listing = fdbc::keyspace("d4n") / "listing" / bucket_id;
+const auto listing = fdbc::keyspace("example") / "listing" / bucket_id;
 
 auto read_page = [&](auto&& selection) {
   auto rows = lfdb::scan<object_summary>(
@@ -2232,7 +2529,7 @@ helper keeps the continuation check out of the application loop.
 ### Snapshot Audit Read
 
 ```cpp
-const auto objects = fdbc::keyspace("d4n") / "object" / bucket_id;
+const auto objects = fdbc::keyspace("example") / "object" / bucket_id;
 
 auto txn = lfdb::make_transaction(dbh);
 
@@ -2263,7 +2560,7 @@ const auto previous = lfdb::collect<object_version>(txn,
 lfdb::mark_conflict_read(txn, head);
 lfdb::set(txn, head, choose_new_head(previous));
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 ```
 
 The snapshot scan avoids broad read conflicts, while the explicit conflict range
@@ -2274,7 +2571,7 @@ read those records serializably or mark their range as a conflict dependency.
 ### Maintenance Pass
 
 ```cpp
-const auto cache = fdbc::keyspace("d4n") / "cache" / bucket_id;
+const auto cache = fdbc::keyspace("example") / "cache" / bucket_id;
 const auto reserved = cache / ".internal";
 const auto tombstones = cache / ".tombstone";
 
@@ -2292,10 +2589,10 @@ auto txr = lfdb::make_transactor(dbh);
 for (const auto& block : lfdb::blocks<cache_metadata>(dbh, old_visible_cache)) {
   txr([&](auto& txn) {
     for (const auto& [key, metadata] : block) {
-      lfdb::set(txn, "d4n/archive/" + key, metadata);
+      lfdb::set(txn, "example/archive/" + key, metadata);
       lfdb::erase(txn, key);
     }
-  });
+  }).value();
 }
 ```
 
@@ -2324,8 +2621,10 @@ Benchmarks are hidden from default test runs. Run all libfdb benchmarks with:
 
 ## Appendix: Exception Summary
 
-Library-generated failures, including rejected arguments and invalid operation
-states, use `lfdb::libfdb_exception`. Its error code distinguishes native errors,
+At leaf-operation boundaries, library-generated failures, including rejected
+arguments and invalid operation states, use `lfdb::libfdb_exception`. Manual
+commit and Transactor invocation instead return their structured completion
+results; their error records retain native category/code and commit knowledge. Its error code distinguishes native errors,
 library-specific failures, and standard conditions such as
 `std::errc::invalid_argument` or `std::errc::value_too_large`; callers need one
 exception handler while retaining the failure's category, code, and context.
@@ -2336,17 +2635,18 @@ when it needs that distinction.
 
 Exceptions thrown by application serializers, converters, callbacks, or native
 continuations retain their original type and identity. Standard allocation
-failures also propagate normally. The generic interval core remains independent
+failures also propagate normally at leaf boundaries; a Transactor captures them
+in its result. The generic interval core remains independent
 of FoundationDB; the libfdb query boundary translates its fixed-capacity failure
 into `libfdb_exception`.
 
 | Condition | Exception |
 | --- | --- |
-| FoundationDB C API reports an operational failure | `lfdb::libfdb_exception`; tagged commit returns commit-future errors as values |
+| FoundationDB C API reports an operational failure | Leaf operations throw `libfdb_exception`; transaction completion returns structured native failure |
 | FoundationDB option setup fails | `lfdb::libfdb_exception` |
-| Retry recovery fails or retry limit is exceeded | `lfdb::libfdb_exception` |
+| Retry recovery fails or retry limit is exceeded | Transactor result retains the original failure and separate recovery code |
 | zpp_bits returns an encoding or decoding failure | `lfdb::libfdb_exception` with the original standard error code and category |
-| A user serializer, converter, or callback throws | The original exception, with its type and contents preserved |
+| A user serializer, converter, or callback throws | Original exception at leaf boundaries; captured exception_ptr in a Transactor result, with identity preserved |
 | Invalid result at the FoundationDB boundary | `lfdb::libfdb_exception` |
 | Caller uses libfdb after shutdown | `lfdb::libfdb_exception` |
 | Caller passes an impossible selector prefix or invalid versionstamp bytes | `lfdb::libfdb_exception` with `std::errc::invalid_argument` |
@@ -2392,12 +2692,73 @@ standard `std::system_error` base type also handles these library exceptions.
 
 Database-handle read and write helpers propagate a thrown serializer, converter,
 or callback exception at the operation boundary. A native code on that user
-exception does not make it an internal retry request. A transactor applies its
-policy to native `libfdb_exception` errors escaping its body; use an application
-exception type to reject application work.
+exception does not make it an internal retry request. An owning Transactor applies
+its policy to native `libfdb_exception` errors escaping its body and to native
+causes propagated in `transaction_failure<E>`. Ordinary expected body errors reject
+application work; returned library failures preserve their existing classification.
+Other user exceptions are captured with identity in owning and borrowed results.
+Exceptions from leaf helpers still propagate to their own caller.
 
 The conversion boundary inspects the archive's returned status directly.
 It does not catch and reconstruct exceptions from `what()`. Exceptions thrown
 by user code retain their identity even when they derive from
 `std::system_error`. Serializer status codes retain their standard category;
 FoundationDB retry predicates apply only to codes in the native category.
+
+## Grouped point reads and prepared values
+
+`get_all<ValueTs...>(txn, keys[, mode])` submits every independent point read before
+waiting for any result. The keys are an equally sized `std::array<std::string_view>`;
+the result is a tuple of owning optionals in the same order. Absent keys do not
+construct their values. Reads retain the transaction's snapshot and read-your-writes
+behavior. The default mode is `read_mode::serializable`; pass
+`read_mode::snapshot` explicitly to omit these reads' read-conflict ranges.
+Snapshot reads still follow the transaction's read-your-writes options; see
+[snapshot reads](#snapshot-reads). The transaction must be active. This is not an
+owning transaction or a
+replacement for the optional asynchronous backend.
+Custom decoded types and callbacks must own any data they retain after extraction.
+Result types must be default-initializable and transferable in `std::optional`;
+move-only and copy-only codecs retain their state. Codec exceptions keep their
+application origin inside an owning Transactor and never request native retry.
+Direct calls retain the original codec exception's type and identity too.
+
+```cpp
+auto txn = lfdb::make_transaction(dbh);
+const std::array<std::string_view, 2> keys {"user/name", "user/count"};
+auto [name, count] = lfdb::get_all<std::string, int>(txn, keys);
+auto [snapshot_name, snapshot_count] =
+  lfdb::get_all<std::string, int>(txn, keys, lfdb::read_mode::snapshot);
+```
+
+`preencoded(bytes)` marks bytes that already passed through the selected
+serializer. `set(txn, key, preencoded(bytes))` writes that exact representation;
+it does not encode a byte container a second time. The span is borrowed only
+through the synchronous call. A database-handle overload owns the transaction
+and its ordinary replay. Callers must retain the bytes through that call and
+must choose an encoding compatible with their readers.
+For example, encode a collection once before an owning write; an ordinary typed
+reader decodes the same representation:
+
+```cpp
+const auto encoded = lfdb::to::convert(std::vector<int> {1, 2, 3});
+lfdb::set(dbh, "prepared/numbers", lfdb::preencoded(encoded));
+std::vector<int> numbers;
+lfdb::get(dbh, "prepared/numbers", numbers);
+```
+
+An empty span writes an empty value, rather than clearing the key. Embedded zero
+bytes are copied unchanged. Scalar and batch writes use the same encoding boundary,
+including configured
+database calls and explicit commit-after operations. The view adds no ownership
+and does not enforce size limits. The published constants are byte counts:
+
+| Constant | Bytes | Applies to |
+|---|---:|---|
+| `lfdb::limits::maximum_key_bytes` | 10,000 | One encoded key |
+| `lfdb::limits::maximum_value_bytes` | 100,000 | One encoded value |
+| `lfdb::limits::maximum_transaction_bytes` | 10,000,000 | Transaction affected data |
+
+These constants do not override server configuration or validate a write.
+Transaction affected data also includes reads and conflict ranges; adding written
+value lengths alone cannot establish that a transaction fits.
