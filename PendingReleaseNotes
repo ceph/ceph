@@ -30,6 +30,15 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: A request signed with AWS signature version 2 is now refused with
+  AccessDenied when its string to sign would read the same for a different
+  request: a presigned URL whose ``Expires`` is not a decimal number; a
+  presigned URL with an ``x-amz-meta-*`` or session token query parameter whose
+  name holds a colon or a line break, or whose value holds a line break; and
+  any version 2 request in which the value of a signed sub-resource, such as
+  ``response-content-disposition`` or ``partNumber``, holds ``&`` followed by
+  the name of a signed sub-resource, such as ``versionId``.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a

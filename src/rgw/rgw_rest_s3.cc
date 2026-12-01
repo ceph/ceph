@@ -7047,6 +7047,10 @@ AWSGeneralAbstractor::get_auth_data_v2(const req_state* const s) const
     }
   }
 
+  if (is_v2_string_to_sign_ambiguous(s, s->info, qsr)) {
+    throw -EPERM;
+  }
+
   /* Let's canonize the HTTP headers that are covered by the AWS auth v2. */
   std::string string_to_sign;
   utime_t header_time;
