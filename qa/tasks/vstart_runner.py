@@ -679,12 +679,12 @@ class LocalCephFSMount():
 
     def setup_netns(self):
         if opt_use_ns:
-            super(type(self), self).setup_netns()
+            super(LocalCephFSMount, self).setup_netns()
 
     @property
     def _nsenter_args(self):
             if opt_use_ns:
-                return super(type(self), self)._nsenter_args
+                return super(LocalCephFSMount, self)._nsenter_args
             else:
                 return []
 
@@ -772,7 +772,14 @@ class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
             # XXX: Passing ceph-fuse option above makes using sudo command
             # redunant. Plus, we prefer that vstart_runner.py doesn't use sudo
             # command as far as possbile.
-            mount_cmd.remove('sudo')
+            if opt_use_ns:
+                # nsenter needs root; switch back to this user inside the
+                # netns so that ceph-fuse and its admin socket stay ours
+                i = mount_cmd.index('nsenter') + 2
+                mount_cmd[i:i] = ['setpriv', f'--reuid={os.getuid()}',
+                                  f'--regid={os.getgid()}', '--init-groups']
+            else:
+                mount_cmd.remove('sudo')
 
         return mount_cmd
 
