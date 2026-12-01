@@ -15221,32 +15221,45 @@ def _post_object_with_lock_fields(bucket_name, key, lock_fields):
     payload['file'] = 'bar'
     return requests.post(url, files=payload, verify=get_config_ssl_verify())
 
+def _release_legal_hold(client, bucket_name, key):
+    # nuke_bucket() deletes with BypassGovernanceRetention, but can't delete a
+    # version under legal hold. release the hold a failed test left on the
+    # key's version
+    try:
+        client.put_object_legal_hold(Bucket=bucket_name, Key=key,
+                                     LegalHold={'Status': 'OFF'})
+    except ClientError:
+        pass
+
 @pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_post_object_retention_and_legal_hold():
     bucket_name = get_new_bucket_name()
     client = get_client()
     client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
-    key = 'file1'
-    r = _post_object_with_lock_fields(bucket_name, key, {
-        'x-amz-object-lock-mode': 'GOVERNANCE',
-        'x-amz-object-lock-retain-until-date': '2140-01-01T00:00:00Z',
-        'x-amz-object-lock-legal-hold': 'ON'})
-    assert r.status_code == 204
+    try:
+        key = 'file1'
+        r = _post_object_with_lock_fields(bucket_name, key, {
+            'x-amz-object-lock-mode': 'GOVERNANCE',
+            'x-amz-object-lock-retain-until-date': '2140-01-01T00:00:00Z',
+            'x-amz-object-lock-legal-hold': 'ON'})
+        assert r.status_code == 204
 
-    response = client.head_object(Bucket=bucket_name, Key=key)
-    assert response['ObjectLockMode'] == 'GOVERNANCE'
-    assert response['ObjectLockRetainUntilDate'] == datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
-    assert response['ObjectLockLegalHoldStatus'] == 'ON'
-    version_id = response['VersionId']
+        response = client.head_object(Bucket=bucket_name, Key=key)
+        assert response['ObjectLockMode'] == 'GOVERNANCE'
+        assert response['ObjectLockRetainUntilDate'] == datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
+        assert response['ObjectLockLegalHoldStatus'] == 'ON'
+        version_id = response['VersionId']
 
-    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key, VersionId=version_id)
-    status, error_code = _get_status_and_error_code(e.response)
-    assert status == 403
-    assert error_code == 'AccessDenied'
+        e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key, VersionId=version_id)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
 
-    client.put_object_legal_hold(Bucket=bucket_name, Key=key, VersionId=version_id, LegalHold={'Status':'OFF'})
-    client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+        client.put_object_legal_hold(Bucket=bucket_name, Key=key, VersionId=version_id, LegalHold={'Status':'OFF'})
+        client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+    finally:
+        _release_legal_hold(client, bucket_name, 'file1')
 
 @pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
@@ -15320,21 +15333,24 @@ def test_object_lock_copy_object_with_lock_headers():
     bucket_name = get_new_bucket_name()
     client = get_client()
     client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
-    client.put_object(Bucket=bucket_name, Key='src', Body='abc')
+    try:
+        client.put_object(Bucket=bucket_name, Key='src', Body='abc')
 
-    client.copy_object(Bucket=bucket_name, Key='dst',
-                       CopySource={'Bucket': bucket_name, 'Key': 'src'},
-                       ObjectLockMode='GOVERNANCE',
-                       ObjectLockRetainUntilDate=datetime.datetime(2140,1,1,tzinfo=pytz.UTC),
-                       ObjectLockLegalHoldStatus='ON')
-    response = client.head_object(Bucket=bucket_name, Key='dst')
-    assert response['ObjectLockMode'] == 'GOVERNANCE'
-    assert response['ObjectLockRetainUntilDate'] == datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
-    assert response['ObjectLockLegalHoldStatus'] == 'ON'
+        client.copy_object(Bucket=bucket_name, Key='dst',
+                           CopySource={'Bucket': bucket_name, 'Key': 'src'},
+                           ObjectLockMode='GOVERNANCE',
+                           ObjectLockRetainUntilDate=datetime.datetime(2140,1,1,tzinfo=pytz.UTC),
+                           ObjectLockLegalHoldStatus='ON')
+        response = client.head_object(Bucket=bucket_name, Key='dst')
+        assert response['ObjectLockMode'] == 'GOVERNANCE'
+        assert response['ObjectLockRetainUntilDate'] == datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
+        assert response['ObjectLockLegalHoldStatus'] == 'ON'
 
-    version_id = response['VersionId']
-    client.put_object_legal_hold(Bucket=bucket_name, Key='dst', VersionId=version_id, LegalHold={'Status':'OFF'})
-    client.delete_object(Bucket=bucket_name, Key='dst', VersionId=version_id, BypassGovernanceRetention=True)
+        version_id = response['VersionId']
+        client.put_object_legal_hold(Bucket=bucket_name, Key='dst', VersionId=version_id, LegalHold={'Status':'OFF'})
+        client.delete_object(Bucket=bucket_name, Key='dst', VersionId=version_id, BypassGovernanceRetention=True)
+    finally:
+        _release_legal_hold(client, bucket_name, 'dst')
 
 @pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
@@ -15363,38 +15379,41 @@ def test_object_lock_copy_object_from_locked_to_bucket_without_lock():
     client = get_client()
     src_bucket = get_new_bucket_name()
     client.create_bucket(Bucket=src_bucket, ObjectLockEnabledForBucket=True)
-    retain_until = datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
-    response = client.put_object(Bucket=src_bucket, Key='src', Body='abc',
-                                 ObjectLockMode='GOVERNANCE',
-                                 ObjectLockRetainUntilDate=retain_until,
-                                 ObjectLockLegalHoldStatus='ON')
-    src_version_id = response['VersionId']
-    dst_bucket = get_new_bucket()
-    copy_source = {'Bucket': src_bucket, 'Key': 'src', 'VersionId': src_version_id}
+    try:
+        retain_until = datetime.datetime(2140,1,1,tzinfo=pytz.UTC)
+        response = client.put_object(Bucket=src_bucket, Key='src', Body='abc',
+                                     ObjectLockMode='GOVERNANCE',
+                                     ObjectLockRetainUntilDate=retain_until,
+                                     ObjectLockLegalHoldStatus='ON')
+        src_version_id = response['VersionId']
+        dst_bucket = get_new_bucket()
+        copy_source = {'Bucket': src_bucket, 'Key': 'src', 'VersionId': src_version_id}
 
-    # lock headers are rejected for a destination bucket without object lock
-    e = assert_raises(ClientError, client.copy_object, Bucket=dst_bucket, Key='dst',
-                      CopySource=copy_source, ObjectLockMode='GOVERNANCE',
-                      ObjectLockRetainUntilDate=retain_until, ObjectLockLegalHoldStatus='ON')
-    status, error_code = _get_status_and_error_code(e.response)
-    assert status == 400
-    assert error_code == 'InvalidRequest'
-    e = assert_raises(ClientError, client.head_object, Bucket=dst_bucket, Key='dst')
-    status, error_code = _get_status_and_error_code(e.response)
-    assert status == 404
+        # lock headers are rejected for a destination bucket without object lock
+        e = assert_raises(ClientError, client.copy_object, Bucket=dst_bucket, Key='dst',
+                          CopySource=copy_source, ObjectLockMode='GOVERNANCE',
+                          ObjectLockRetainUntilDate=retain_until, ObjectLockLegalHoldStatus='ON')
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 400
+        assert error_code == 'InvalidRequest'
+        e = assert_raises(ClientError, client.head_object, Bucket=dst_bucket, Key='dst')
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 404
 
-    # without them the copy succeeds and doesn't inherit the source's lock
-    client.copy_object(Bucket=dst_bucket, Key='dst', CopySource=copy_source)
-    response = client.head_object(Bucket=dst_bucket, Key='dst')
-    assert 'ObjectLockMode' not in response
-    assert 'ObjectLockRetainUntilDate' not in response
-    assert 'ObjectLockLegalHoldStatus' not in response
-    client.delete_object(Bucket=dst_bucket, Key='dst')
+        # without them the copy succeeds and doesn't inherit the source's lock
+        client.copy_object(Bucket=dst_bucket, Key='dst', CopySource=copy_source)
+        response = client.head_object(Bucket=dst_bucket, Key='dst')
+        assert 'ObjectLockMode' not in response
+        assert 'ObjectLockRetainUntilDate' not in response
+        assert 'ObjectLockLegalHoldStatus' not in response
+        client.delete_object(Bucket=dst_bucket, Key='dst')
 
-    client.put_object_legal_hold(Bucket=src_bucket, Key='src', VersionId=src_version_id,
-                                 LegalHold={'Status':'OFF'})
-    client.delete_object(Bucket=src_bucket, Key='src', VersionId=src_version_id,
-                         BypassGovernanceRetention=True)
+        client.put_object_legal_hold(Bucket=src_bucket, Key='src', VersionId=src_version_id,
+                                     LegalHold={'Status':'OFF'})
+        client.delete_object(Bucket=src_bucket, Key='src', VersionId=src_version_id,
+                             BypassGovernanceRetention=True)
+    finally:
+        _release_legal_hold(client, src_bucket, 'src')
 
 @pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
