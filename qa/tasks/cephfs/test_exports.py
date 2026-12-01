@@ -213,6 +213,56 @@ class TestImportAbortCapsWanted(CephFSTestCase):
         self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
 
 
+class TestExportFrozenBound(CephFSTestCase):
+    MDSS_REQUIRED = 3
+    CLIENTS_REQUIRED = 1
+
+    def test_export_does_not_kick_lock_on_frozen_bound(self):
+        """
+        That an export does not change the lock state of a frozen inode
+        when it rdlocks the dirfragtree locks of its bounds.  It used to
+        kick the lock from MIX to SYNC while the inode was frozen.
+        """
+        self.fs.set_max_mds(3)
+        status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_scatter_nudge_interval', 600)
+        self.addCleanup(self.cluster_cmd, "config rm mds mds_scatter_nudge_interval")
+
+        # x needs an entry, an empty directory has no dirfrag to export
+        self.mount_a.run_shell_payload("mkdir -p top/a/b x && touch x/keep")
+        self.mount_a.create_n_files("top/a/b/f", 20)
+        self.mount_a.setfattr("top/a/b", "ceph.dir.pin", "1")
+        self.mount_a.setfattr("x", "ceph.dir.pin", "2")
+        self._wait_subtrees([('/top/a/b', 1), ('/x', 2)], status=status,
+                            rank="all", timeout=60)
+        ino = self.mount_a.path_to_ino("top/a/b")
+
+        # the split on rank 1 puts the dirfragtree lock on rank 0 into MIX
+        self.fs.rank_tell(['dirfrag', 'split', '/top/a/b', '0/0', '1'], rank=1)
+        def dft_state():
+            inode = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=0)
+            return inode['dirfragtreelock']['state'], inode.get('is_frozen', False)
+        self.wait_until_true(lambda: dft_state()[0] == 'mix', timeout=30)
+
+        # rank 0 is the peer of the rename and keeps the inode frozen
+        self.fs.rank_asok(['config', 'set', 'mds_inject_rename_peer_logged_delay', '30'],
+                          rank=0, status=status)
+        p = self.mount_a.run_shell(["mv", "top/a/b", "x/b"], wait=False)
+        self.wait_until_true(lambda: dft_state()[1], timeout=30)
+
+        self.fs.rank_asok(['export', 'dir', '/top', '1'], rank=0, status=status)
+        time.sleep(3)
+        state, frozen = dft_state()
+        self.assertTrue(frozen)
+        self.assertEqual(state, 'mix')
+
+        p.wait()
+        self.fs.rank_asok(['config', 'set', 'mds_inject_rename_peer_logged_delay', '0'],
+                          rank=0, status=status)
+        self.fs.wait_for_daemons()
+        self.assertEqual(len(self.mount_a.ls("x/b")), 20)
+
+
 class TestExportPin(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
