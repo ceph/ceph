@@ -12974,8 +12974,9 @@ int NSFSObject::copy_object(const ACLOwner& owner,
     }
   }
   vlock.reset();
+  const auto source_type = ent->get_type();
   dobj->set_access(identity, /*ro=*/false);
-  dobj->make_ent(ent->get_type());
+  dobj->make_ent(source_type);
   /* the copy is the authenticated user's, so its attributes are
    * written as it */
   if (identity.active() && dobj->get_fsent()) {
@@ -14432,13 +14433,7 @@ int NSFSObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs,
   std::vector<std::string> rmattrs;
   if (delattrs) {
     for (auto& it : *delattrs) {
-      state.attrset.erase(it.first);
       rmattrs.push_back(it.first);
-    }
-  }
-  if (setattrs) {
-    for (auto& it : *setattrs) {
-      state.attrset[it.first] = it.second;
     }
   }
 
@@ -14452,11 +14447,31 @@ int NSFSObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs,
    * (DECISIONS.md 2026-11-05).  Each attribute is its own xattr, so no
    * lock is needed. */
   const Attrs none;
-  return with_cross_account_retry(dpp, nsfs::AccessClass::object_attrs,
+  ret = with_cross_account_retry(dpp, nsfs::AccessClass::object_attrs,
 				  [&](int use_fd) -> int {
     return write_attrs(dpp, y, &rmattrs, use_fd,
 		       setattrs ? setattrs : &none);
   });
+  /* Even a failed batch may have changed some xattrs. A subsequent
+   * read must reload the complete set from the filesystem. */
+  attrs_read = false;
+  if (ret < 0) {
+    state.has_attrs = false;
+    return ret;
+  }
+  for (const auto& name : rmattrs) {
+    if (!setattrs || !setattrs->contains(name) || !setattrs->at(name).length()) {
+      state.attrset.erase(name);
+    }
+  }
+  if (setattrs) {
+    for (const auto& [name, value] : *setattrs) {
+      if (value.length()) {
+        state.attrset[name] = value;
+      }
+    }
+  }
+  return 0;
 }
 
 int NSFSObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
@@ -14488,8 +14503,14 @@ int NSFSObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
    * into a 0, the caller saw an object with no etag and returned 400,
    * "could not open ... Permission denied" followed by "has no etag
    * after get_obj_attrs()".  Thirteen acl tests, measured 2026-10-16. */
+  /* Each attempt starts from the set the caller supplied, if there is
+   * one (attrs_supplied), and otherwise from an empty set:  never from
+   * an earlier read's values, nor from a failed attempt's. */
+  const Attrs supplied = attrs_supplied ? state.attrset : Attrs{};
+  attrs_supplied = false;
   int ret = with_cross_account_retry(dpp, nsfs::AccessClass::object_attrs,
 				     [&](int use_fd) -> int {
+    state.attrset = supplied;
     if (use_fd < 0) {
       const int oret = open(dpp, y, false);
       if (oret < 0) {
@@ -14514,25 +14535,27 @@ int NSFSObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
 			    "release of NooBaa writes;  not read", get_name(),
 			    unknown.front(),
 			    (unknown.size() > 1 ? " and others" : ""));
-      state.attrset.clear();
       return -ERR_INVALID_OBJECT_STATE;
     }
     return rret;
   });
   state.has_attrs = (ret == 0);
-
-  if (state.has_attrs) {
-    stored_values_in_force(ent->get_stx(), state.attrset);
+  attrs_read = state.has_attrs;
+  if (ret < 0) {
+    state.attrset.clear();
+    return ret;
   }
 
-  if (state.has_attrs && state.attrset.find(RGW_ATTR_ETAG) == state.attrset.end()) {
+  stored_values_in_force(ent->get_stx(), state.attrset);
+
+  if (!state.attrset.contains(RGW_ATTR_ETAG)) {
     bufferlist bl;
     std::string etag = synthesize_etag(ent->get_stx());
     bl.append(etag);
     state.attrset[RGW_ATTR_ETAG] = std::move(bl);
   }
 
-  if (state.has_attrs && state.attrset.find(RGW_ATTR_CONTENT_TYPE) == state.attrset.end()) {
+  if (!state.attrset.contains(RGW_ATTR_CONTENT_TYPE)) {
     std::string name = ent->get_name();
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot < name.size() - 1) {
@@ -14552,25 +14575,8 @@ int NSFSObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
                                optional_yield y, const DoutPrefixProvider* dpp,
                                const rgw_owner& authenticated_user, uint32_t flags)
 {
-  /* held off while this bucket's tree is being rewritten, as the other
-   * attribute writes are;  see NSFSDriver::mutation_enter() */
-  NSFSMutationGuard mg(dpp, driver, static_cast<NSFSBucket*>(get_bucket()));
-  if (mg.result() < 0) {
-    return mg.result();
-  }
-  state.attrset[attr_name] = attr_val;
-  {
-    const int pret = pin_identity_for_attrs(dpp, authenticated_user, y);
-    if (pret < 0) {
-      return pret;
-    }
-  }
-  /* the one attribute, for the reason set_obj_attrs() gives */
-  const Attrs one{{attr_name, attr_val}};
-  return with_cross_account_retry(dpp, nsfs::AccessClass::object_attrs,
-				  [&](int use_fd) -> int {
-    return write_attrs(dpp, y, nullptr, use_fd, &one);
-  });
+  Attrs one{{attr_name, attr_val}};
+  return set_obj_attrs(dpp, &one, nullptr, y, flags, authenticated_user);
 }
 
 /* What a cross-account attribute operation raises:  DAC_OVERRIDE for
@@ -14670,7 +14676,6 @@ int NSFSObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr
     return mg.result();
   }
   int ret;
-  state.attrset.erase(attr_name);
 
   /* No open here.  One outside the retry fails as the authenticated user and
    * returns before the cross-account path is reached -- which it did,
@@ -14705,12 +14710,15 @@ int NSFSObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr
 			 (use_fd >= 0) ? nsfs::FSIdentity::none()
 				       : ent->get_identity());
   });
+  attrs_read = false;
   if (ret < 0) {
+    state.has_attrs = false;
     ldpp_dout_fmt(dpp, 0, "ERROR: could not remover attribute {} for {}: {}",
 			  attr_name, get_name(), cpp_strerror(-ret));
     return ret;
   }
 
+  state.attrset.erase(attr_name);
   return 0;
 }
 
@@ -14935,6 +14943,7 @@ int NSFSObject::stat(const DoutPrefixProvider* dpp)
     state.is_dm = false;
     dm_version_id.clear();
     names_directory = false;
+    attrs_read = false;
     Directory* leaf_dir;
     std::string leaf_name;
     ret = resolve_key_path(dpp,
@@ -15205,6 +15214,7 @@ int NSFSObject::make_ent(ObjectType type)
     return 0;
   }
   ent.reset();
+  attrs_read = false;
 
   Directory* leaf_dir;
   std::string leaf_name;
@@ -15625,7 +15635,7 @@ int NSFSObject::NSFSReadOp::prepare(optional_yield y, const DoutPrefixProvider* 
 		 : nsfs_version_id_from_statx(fe->get_stx()));
   }
 
-  ret = source->get_obj_attrs(y, dpp);
+  ret = source->read_op_attrs(y, dpp);
   if (ret < 0)
     return ret;
 
@@ -16062,19 +16072,21 @@ int NSFSObject::NSFSReadOp::get_attr(const DoutPrefixProvider* dpp, const char* 
 {
   /* a caller that skips prepare() -- lifecycle's tag read -- still reads
    * as whom it is for */
-  if (nsfs::impersonation_enabled() && !identity.active()) {
-    const int pret = pin_personality(dpp, y);
-    if ((pret < 0) && (pret != -ENODATA) &&
-	!((pret == -EACCES) && source->driver->unresolved_as_gateway_injected(
-	    acting_for(auth_user, params.on_behalf_of)))) {
-      return pret;
+  if (nsfs::impersonation_enabled()) {
+    if (!identity.active()) {
+      const int pret = pin_personality(dpp, y);
+      if ((pret < 0) && (pret != -ENODATA) &&
+          !((pret == -EACCES) && source->driver->unresolved_as_gateway_injected(
+              acting_for(auth_user, params.on_behalf_of)))) {
+        return pret;
+      }
     }
     source->set_access(identity, /*read_only=*/true);
   }
   if (!source->check_exists(dpp)) {
     return -ENOENT;
   }
-  if (source->get_obj_attrs(y, dpp) < 0) {
+  if (source->read_op_attrs(y, dpp) < 0) {
     return -ENODATA;
   }
   if (!source->get_attr(name, dest)) {
