@@ -744,6 +744,7 @@ singleton keys, and explicit open/closed boundaries.
 | Select everything under one key prefix | `q::prefix(prefix)` | `lfdb::select` | Handles FDB prefix successor rules without hand-built byte bounds. |
 | Select an explicit half-open key interval | `q::between(lower, upper)` | `lfdb::select` | Matches the usual FoundationDB `[lower, upper)` range shape. |
 | Combine or subtract selections | `q::intersection()`, `q::set_union()`, `q::difference()` | query expression or selector | Lets the query compiler normalize intervals before execution. |
+| Tighten an existing single interval | `q::assign_intersection(range, bound)` or `range &= bound` | `lfdb::select&` | Updates the range while retaining unchanged endpoint storage. |
 | Add an explicit conflict check | `lfdb::mark_conflict_read(txn, query)` | `void` | Records transaction correctness dependencies that ordinary operations did not express. |
 | Run several dependent operations atomically | `lfdb::make_transactor(dbh)` | callable transaction runner | Replays retryable transactions while keeping user code explicit. |
 | Publish local output after a replayable transaction | `lfdb::staged(output)` | callback proxy | Prevents retries from applying the same local mutation more than once. |
@@ -821,13 +822,119 @@ at most `N` intervals without allocating container storage and throws
 Interval keys still own strings.
 Geometric predicates such as `is_universal()` ignore execution options.
 
-Union and intersection preserve matching options. When only one operand has
+Union, intersection, and symmetric difference preserve matching options. When only one operand has
 non-default options, those options apply to the result. Conflicting non-default
 options throw `libfdb_exception` with `std::errc::invalid_argument`. Configure the
 operands consistently, or combine unconfigured geometry and apply
 `with_options()` to the result.
 Difference retains its left operand's options; complement retains its operand's
 options.
+
+Use `assign_intersection()` to modify one concrete interval. `operator&=` delegates
+to that same operation; `intersection()` produces a value and `intersects()` tests
+whether the common range is nonempty. These operations describe ranges independently
+of which keys are stored in the database:
+
+```cpp
+namespace q = ceph::libfdb::query;
+
+auto people = q::prefix("person/");
+q::assign_intersection(people, q::at_or_after("person/m"));
+people &= q::before("person/z");
+
+for (const auto& [key, value] : lfdb::scan(txn, people)) {
+  fmt::println("{}: {}", key, value);
+}
+```
+
+Both mutating forms return the first interval by reference and support constant
+evaluation. Lvalue bounds remain unchanged; temporary bounds can donate tighter
+endpoint strings. Unchanged endpoints retain their storage. Aliasing the first
+interval, including `range &= std::move(range)`, is supported. On an exception the
+first interval remains unchanged; an rvalue second operand may have been consumed.
+The usual option-conflict and ordinary-keyspace rules still apply, including empty
+results. Concrete value-producing intersection uses the same mutator on its local
+first operand. This overload accepts concrete intervals; intersections involving
+composite query expressions retain their existing lazy expression interface.
+
+Selection construction can include `rgw/fdb/query.h` directly. Its shared key
+concepts and key adaptation live in `rgw/fdb/key.h`, which uses only standard
+headers. Scalar emptiness and interval-count checks borrow endpoint bytes.
+Selector materialization moves rvalue intervals and copies borrowed intervals.
+
+The full set-operator family delegates to the corresponding named functions:
+
+| Operation | Value function | Value operator | Named mutator | Compound operator |
+|---|---|---|---|---|
+| Intersection | `intersection(a, b)` | `a & b` | `assign_intersection(a, b)` | `a &= b` |
+| Union | `set_union(a, b)` | `a \| b` | `assign_set_union(a, b)` | `a \|= b` |
+| Difference | `difference(a, b)` | `a - b` | `assign_difference(a, b)` | `a -= b` |
+| Symmetric difference | `symmetric_difference(a, b)` | `a ^ b` | `assign_symmetric_difference(a, b)` | `a ^= b` |
+| Complement | `complement(a)` | `~a` | `assign_complement(a)` | C++ has no `~=` |
+
+A single interval cannot hold disconnected results. Use an explicit `interval_set`
+for general mutation; it owns canonical, ordered, nonoverlapping core intervals and
+one set of execution options, including when it is empty:
+
+```cpp
+q::interval_set visible {
+  (q::prefix("object/") | q::prefix("archive/")) - q::prefix("object/private/")};
+visible |= q::prefix("shared/");
+visible -= q::prefix("archive/obsolete/");
+visible &= q::before("shared/z");
+visible ^= q::prefix("shared/temporary/");
+
+for (const auto& [key, value] : lfdb::scan(txn, visible)) {
+  fmt::println("{}: {}", key, value);
+}
+
+auto outside = ~visible;                 // An owning expression for the complement.
+q::assign_complement(visible);           // Replace visible with its complement.
+visible = ~visible;                      // Assign an arbitrary expression back to the set.
+```
+
+The named mutators and compound operators return the destination by reference.
+General set mutation borrows its operands, builds a complete canonical replacement,
+and publishes it by swapping after all throwing work succeeds. On failure the
+destination and borrowed operands stay unchanged. Self-aliasing, including
+`selected ^= std::move(selected)`, is supported. The single-interval `&=` overload
+retains its endpoint-storage reuse; general sets materialize owned endpoint ranges
+for the replacement. These operations support constant evaluation when their
+domain and storage permit it. `with_options(interval_set, options)` retains the
+mutable set type. `compile_intervals()` still exports the existing vector or
+fixed-capacity collection. Core storage exposes const iteration to preserve its
+canonical order; exported collections are independent values with mutable iteration
+and indexed access. Const exports retain const access.
+Geometric predicates borrow their operands and ignore execution-option conflicts.
+The dynamic pure-core algebra accepts immutable, copy-constructible keys. Fixed-
+capacity export uses preconstructed assignable slots and therefore additionally
+requires assignable interval values; this requirement is checked by its constraints.
+Supplying an initial value for unused fixed-capacity slots also requires copying
+that value, unless capacity is zero. Default slot construction does not require
+copyable interval adapters.
+
+Owning boundaries and borrowed boundaries compare endpoint kind, inclusivity, and
+finite keys using `Domain::compare()`. Keys need no separate equality operator.
+Borrowed boundaries refer to lvalue keys that must outlive them; both mutable and
+const temporary keys are rejected.
+
+As with existing expressions, options apply to each emitted native interval;
+`result_limit` does not become a whole-query row limit. Conflicting options for
+union, intersection, and symmetric difference fail before mutation. Difference
+retains the left options and complement retains the operand's options. Symmetric
+difference selects keys present in exactly one operand. Complement is relative
+to ordinary FDB keyspace, while `selection ^= window` toggles membership inside
+the window and retains selected keys outside it. These meanings differ whenever
+the original selection contains keys outside the window.
+
+Value operators retain the named functions' eager single-interval intersection
+and otherwise lazy, owning expression behavior. An rvalue operand transfers its
+owned state; an lvalue must be copied when constructing an owning expression.
+Prefer compound assignment when a mutable result is what the caller needs.
+The pure algebra has the same operators and `interval::interval_set<Domain>`;
+its complement uses the domain's algebraic universe. Mixed core/FDB operators
+select the FDB adapter when either operand is an FDB interval or configured selection, and
+emission clips to ordinary keyspace and discards empty clipped ranges.
 
 Underneath the friendly selection helpers, libfdb queries are a compiled
 interval algebra. A query expression emits zero or more canonical `lfdb::select`
@@ -943,6 +1050,166 @@ is needed. These predicates are `constexpr` and can participate in constant
 evaluation when the expression's value types permit it. Complements and
 unbounded expressions are still interpreted relative to FoundationDB's
 ordinary keyspace.
+
+#### Preparing bounded interval lists
+
+When an expression's shape supplies a finite bound, let the library infer fixed
+storage rather than guessing a capacity or counting first:
+
+```cpp
+const auto selected = q::difference(q::prefix("tenant/"), q::prefix("tenant/private/"));
+
+static_assert(2 == q::interval_capacity_v<decltype(selected)>);
+
+const auto prepared = q::compile_intervals(std::in_place, selected);
+
+for (const auto& interval : prepared) {
+  // Execute or inspect each prepared interval:
+  inspect(interval);
+}
+```
+
+`interval_capacity_v<Expression>` is an upper bound on emitted components, not
+their actual count or the number of selected keys. If two operands have bounds
+`p` and `q`, their union, intersection, difference, and symmetric difference need
+at most `p + q` components. Complement is difference from one universal interval,
+so a bound of `p` becomes at most `p + 1`. Empty or coalescing results can be much
+smaller. Overflow and expressions whose size is known only at runtime yield
+`std::dynamic_extent`; use ordinary `compile_intervals(expression)` for those.
+
+The same inferred overload is available in the pure interval namespace and can
+be used during constant evaluation. Fixed storage requires assignable interval
+values. Dynamic algebra continues to support immutable, non-default-constructible
+keys. Fixed interval-list storage does not remove allocations inside owned keys,
+such as long strings. `compile_intervals<Capacity>()` remains available when the
+caller deliberately supplies a bound, and rejects insufficient capacity.
+
+Reuse an `interval_set` for repeated geometric work. Predicates and expression evaluation
+borrow its existing canonical storage. Difference prepares a compound right
+operand once, only if the left operand emits anything. Small expression trees
+use bounded inline scratch internally; larger or unsuitable value types retain
+dynamic storage.
+
+#### Interval mathematics for reconciliation
+
+Think of a selection as a set of eligible keys or positions. For `a <= b`, a
+half-open byte extent `[a, b)` contains offsets `a` through `b - 1`, so its length is `b - a`.
+Adjacent extents `[0, 5)` and `[5, 8)` have empty intersection and unite to
+`[0, 8)`. This convention avoids counting their boundary twice. `[a, a)` is
+empty; the closed singleton `[a, a]` contains one position.
+
+Let the old byte coverage be `A = [0, 8)` and the desired coverage be
+`B = [5, 12)`:
+
+| Question | Algebra | Result |
+| --- | --- | --- |
+| What remains covered? | `A & B` | `[5, 8)` |
+| What must be added? | `B - A` | `[8, 12)` |
+| What must be removed? | `A - B` | `[0, 5)` |
+| What changes in either direction? | `A ^ B` | `[0, 5)` union `[8, 12)` |
+| What is covered by either plan? | `A \| B` | `[0, 12)` |
+
+The pure algebra expresses this without a database or Ceph payload dependency:
+
+```cpp
+#include "rgw/fdb/interval.h"
+
+#include <cassert>
+#include <compare>
+#include <cstdint>
+
+namespace algebra = ceph::libfdb::interval;
+
+struct byte_offset_domain final
+{
+  using value_type = std::uint64_t;
+
+  static constexpr std::strong_ordering compare(const value_type lhs, const value_type rhs)
+  {
+    return lhs <=> rhs;
+  }
+
+};
+
+void reconcile_byte_extents()
+{
+  using extent = algebra::query<byte_offset_domain>;
+
+  const auto previous = extent::closed_open(0, 8);
+  const auto desired = extent::closed_open(5, 12);
+
+  const auto additions = desired - previous;
+  const auto removals = previous - desired;
+  const auto changed = previous ^ desired;
+
+  assert(algebra::is_disjoint(additions, removals));
+  assert(algebra::contains(additions, 8));
+  assert(not algebra::contains(additions, 12));
+  assert(algebra::contains(changed, 0));
+  assert(not algebra::contains(additions, 0));
+
+  // Apply only the edits needed to reach the desired coverage:
+  algebra::interval_set<byte_offset_domain> applied {previous};
+  applied -= removals;
+  applied |= additions;
+
+  assert(algebra::encloses(applied, desired));
+  assert(algebra::encloses(desired, applied));
+}
+```
+
+Additions and removals are disjoint, and
+`(A - (A - B)) | (B - A)` restores `B`. The same calculation can drive extent
+repair, coverage reconciliation, or changes between two key-selection policies.
+Geometry only identifies the ranges; the application still performs its reads,
+writes, or byte movement. Prefix operations additionally need a domain successor;
+the byte-offset example needs only the strong ordering above. Keep unbounded
+endpoints as bounds rather than overflowing a numeric endpoint to invent one.
+
+Symmetric difference is a toggle, with the membership rule
+`x in A ^ B` exactly when `x` is in one operand but not both:
+
+```text
+A ^ B = (A - B) | (B - A) = (A | B) - (A & B)
+A ^ A = empty
+(S ^ delta) ^ delta = S
+```
+
+Repeated XOR keeps positions present in an odd number of operands. Operand order
+does not change that geometry, and applying the same toggle twice cancels it.
+
+This makes XOR useful for a complete change set. It differs from finding holes
+inside a window. For `S = [2, 8)` and `W = [5, 10)`, `W - S` is `[8, 10)`,
+whereas `S ^ W` also retains `[2, 5)` outside `W`. A complement restricted to a
+window is `W - S`, equivalently `W & ~S`. In the FDB adapter, bare `~S` ranges
+over the entire ordinary keyspace `["", "\xFF")`; intersect with the intended
+tenant/bucket scope when expressing a local exclusion.
+
+Set identities help simplify and check a selection before issuing reads:
+
+```text
+A & (B | C) = (A & B) | (A & C)
+~(A | B) = (~A) & (~B)
+~(A & B) = (~A) | (~B)
+A - B = A & ~B
+```
+
+These equalities describe membership in one common universe and ordered domain,
+not C++ expression-object equality or execution-option equality. They apply to
+unconfigured geometry or compatible options. Option conflicts can still throw,
+and per-interval read limits can change the records a query actually returns.
+Ask `encloses(A, B)` whether `B` is a subset of `A`, or check enclosure in both
+directions for equal geometry; these predicates ignore execution options.
+
+For finite byte coverage, `|A ^ B| = |A| + |B| - 2 * |A & B|`, where the bars
+count byte positions. Here that is `8 + 7 - 2 * 3 = 9`. Summing lengths over
+canonical disjoint extents avoids counting overlapping bytes twice.
+
+`algebra::interval_count(changed)` is two in the pure example; use
+`q::interval_count()` for FDB selections. These count canonical components, not
+covered bytes, possible keys, or stored database rows. The changed coverage above
+has two components and nine byte positions. Database record counts require reading the selected records;
+an empty result set does not make its selection geometrically empty.
 
 ### Prefix Cursors
 
@@ -1069,7 +1336,7 @@ auto txn = lfdb::make_transaction(dbh);
 lfdb::mark_conflict_read(txn, "object/index/marker");
 lfdb::set(txn, "object/index/update", "pending");
 
-lfdb::commit(txn);
+lfdb::commit(txn).value();
 ```
 
 The same functions accept exact keys, begin/end ranges, selectors, and query
