@@ -7945,6 +7945,17 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
     return;
   }
 
+  if (auto delay = g_conf().get_val<double>("mds_inject_cache_expire_delay");
+      unlikely(delay > 0)) {
+    if (inject_delayed_expires.insert(m.get()).second) {
+      dout(0) << __func__ << " delaying cache_expire from mds." << from
+	      << " by " << delay << "s (injected)" << dendl;
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, m));
+      return;
+    }
+    inject_delayed_expires.erase(m.get());
+  }
+
   set<SimpleLock *> gather_locks;
   // loop over realms
   for (const auto &p : m->realms) {
