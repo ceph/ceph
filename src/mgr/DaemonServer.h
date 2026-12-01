@@ -344,6 +344,8 @@ public:
   bool _handle_command(std::shared_ptr<CommandContext>& cmdctx);
   void send_report();
   void got_service_map();
+  void set_service_summary(const std::string& service,
+			   const std::string& summary);
   void got_mgr_map();
   void adjust_pgs();
 
