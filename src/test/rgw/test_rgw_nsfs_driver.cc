@@ -14257,6 +14257,23 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectMode)
 	 "written through S3";
 }
 
+/* fsetxattr(2), failing with EPERM for the one attribute named here, as
+ * a filesystem refuses a security.* attribute to an identity.  Defined
+ * in this binary, it takes the place of libc's for the driver too;
+ * every other call goes to the kernel. */
+static std::atomic<const char*> denied_fsetxattr{nullptr};
+
+extern "C" int fsetxattr(int fd, const char* name, const void* value,
+			 size_t size, int flags) noexcept
+{
+  const char* denied = denied_fsetxattr.load();
+  if (denied && (::strcmp(name, denied) == 0)) {
+    errno = EPERM;
+    return -1;
+  }
+  return ::syscall(SYS_fsetxattr, fd, name, value, size, flags);
+}
+
 namespace {
 
 /* Opens an object for write through FSIO, which creates it or, when it
@@ -14333,6 +14350,49 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesALongAttributeValue)
 
   EXPECT_EQ(long_xattr(published, "user.test.long"), value)
       << "the long attribute did not survive the clone";
+}
+
+/* An attribute the clone cannot take costs only itself:  those listed
+ * after it are still copied.  Each filesystem lists attributes in an
+ * order of its own, so the one refused is whichever of the two the
+ * object lists first. */
+TEST_F(NSFSStrongBucketTest, AnFSIOCloneCopiesTheAttributesAfterARefusedOne)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-refused-attr.bin";
+  const sf::path published{bucket_path() / name};
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  for (const char* xname : {"user.test.a", "user.test.b"}) {
+    ASSERT_EQ(::setxattr(published.c_str(), xname, "v", 1, 0), 0)
+	<< xname << ": " << strerror(errno);
+  }
+  std::array<char, 4096> names;
+  const ssize_t len = ::listxattr(published.c_str(), names.data(),
+				  names.size());
+  ASSERT_GT(len, 0) << strerror(errno);
+  std::string refused, copied;
+  for (const char* n = names.data(); n < names.data() + len;
+       n += strlen(n) + 1) {
+    if ((strcmp(n, "user.test.a") == 0) || (strcmp(n, "user.test.b") == 0)) {
+      (refused.empty() ? refused : copied) = n;
+    }
+  }
+  ASSERT_FALSE(copied.empty()) << "the object lists the attributes it holds";
+
+  denied_fsetxattr = refused.c_str();
+  {
+    auto allow = make_scope_guard([] { denied_fsetxattr = nullptr; });
+    ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  }
+
+  EXPECT_EQ(long_xattr(published, copied.c_str()), "v")
+      << copied << ", listed after the refused " << refused
+      << ", did not survive the clone";
+  EXPECT_NE(long_xattr(published, refused.c_str()), "v")
+      << "the refusal was not applied, so this tested nothing";
 }
 
 /* Re-issuing the same request resumes a stopped conversion.
