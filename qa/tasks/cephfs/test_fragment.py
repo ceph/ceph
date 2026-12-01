@@ -2,6 +2,7 @@ from io import StringIO
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.orchestra import run
+from teuthology.exceptions import CommandFailedError
 
 import logging
 import os
@@ -416,6 +417,57 @@ class TestFragmentation(CephFSTestCase):
 
     def _run_dir_frag(self, killpoint):
         self._test_oversize(killpoint=killpoint)
+
+    def _wait_rank_replaced(self, rank, old_gid, timeout=120):
+        def replaced():
+            info = self.fs.get_rank(rank=rank)
+            return info['gid'] != old_gid and info['state'] == 'up:active'
+        self.wait_until_true(replaced, timeout=timeout)
+
+    def test_export_after_merge_rollback(self):
+        """
+        That a subtree can be exported after a dirfrag merge in it was
+        rolled back during journal replay.  The rollback left the
+        projected version of the restored dirfrags behind their version,
+        and the export failed ceph_assert(get_projected_version() ==
+        get_version()).
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self._configure(mds_bal_split_size=100000, mds_bal_merge_size=0)
+
+        self.mount_a.run_shell(["mkdir", "-p", "p/d"])
+        self.mount_a.setfattr("p", "ceph.dir.pin", "0")
+        time.sleep(5)
+        self.mount_a.create_n_files("p/d/f", 200)
+        def split():
+            if len(self.fs.rank_tell(["dirfrag", "ls", "/p/d"], rank=0)) == 2:
+                return True
+            self.fs.rank_tell(["dirfrag", "split", "/p/d", "0/0", "1"], rank=0)
+            return False
+        self.wait_until_true(split, timeout=60)
+        # dirty both dirfrags again
+        self.mount_a.create_n_files("p/d/g", 60, sync=True)
+        self.mount_a.umount_wait()
+
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        # die after the merge is journaled, before it is committed
+        self.fs.rank_asok(['config', 'set', 'mds_kill_dirfrag_at', '8'], rank=0,
+                          status=status)
+        try:
+            self.fs.rank_tell(["dirfrag", "merge", "/p/d", "0/0"], rank=0,
+                              status=status)
+        except CommandFailedError:
+            pass
+        self._wait_rank_replaced(0, rank0['gid'])
+        self.delete_mds_coredump(rank0['name'])
+
+        status = self.fs.status()
+        new_rank0 = self.fs.get_rank(rank=0, status=status)
+        self.mount_a.mount_wait()
+        self.mount_a.setfattr("p", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/p', 1)], status=status, rank=1, timeout=60)
+        self.assertEqual(new_rank0['gid'], self.fs.get_rank(rank=0)['gid'])
 
 def make_test_killpoints(killpoint):
     def test_export_killpoints(self):
