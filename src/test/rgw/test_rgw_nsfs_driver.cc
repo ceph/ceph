@@ -6398,6 +6398,35 @@ TEST_F(NSFSImpersonatedRenameTest, TheRenameRecordsTheIdentityItChose)
       << "the row moved and the rename's choice did not follow it";
 }
 
+TEST_F(NSFSImpersonatedRenameTest, ASharedReadHandleChecksTheCurrentCredentials)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "private/k", "alice's"));
+  auto obj = bucket->get_object(rgw_obj_key("private/k"));
+  /* On a thread of its own, as put_as() is:  the read holds read-search
+   * for the life of the thread it runs on, and this binary's main thread
+   * runs the other tests' controls. */
+  const auto prepare = [&](const rgw_user& who) {
+    int r = 0;
+    std::thread reader([&] {
+      r = obj->get_read_op(who)->prepare(null_yield, env->dpp);
+    });
+    reader.join();
+    return r;
+  };
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_LT(prepare(bob), 0);
+  ASSERT_EQ(prepare(alice), 0);
+
+  nsfs::Identity row;
+  row.key = to_string(rgw_owner{alice});
+  row.uid = other_uid;
+  row.gid = other_uid;
+  ASSERT_EQ(driver->get_identity_db()->put_identity(env->dpp, row), 0);
+  nsfs::note_identity_changed(alice);
+  EXPECT_LT(prepare(alice), 0);
+}
+
 /* The identity's open refuses a link swapped in after the stat, as the
  * gateway's does (AFileSwappedForALinkAfterItsStatIsNotOpened):
  * open_as() adds O_NOFOLLOW for every caller.  The entry is alice's
@@ -8461,6 +8490,121 @@ TEST_F(NSFSBucketTest, AFileRemovedOutsideAfterAListingIsNotListed)
   const auto keys = listed(bucket.get(), env->dpp);
   EXPECT_FALSE(keys.contains("seen"));
   EXPECT_TRUE(keys.contains("kept"));
+}
+
+/* A read op takes the attributes an earlier read op on the same object
+ * read, as a GET's data read takes those its ACL check read, and reads
+ * them again once the caller has supplied a set or invalidated the
+ * object.  With attribute reads failing, a read op that reads again
+ * fails too, which shows which ones read. */
+TEST_F(NSFSBucketTest, AReadOpTakesTheAttributesAnEarlierOneRead)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body",
+	     "text/plain");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  const auto prepare = [&obj]() {
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    return rop->prepare(null_yield, env->dpp);
+  };
+  const auto fail_attr_reads = [this](bool on) {
+    std::map<std::string, std::string> out;
+    return driver->driver_hint(env->dpp, "inject-attr-read-fail",
+			       {{"enable", on ? "true" : "false"},
+				{"bucket", bucket->get_name()}}, &out);
+  };
+  auto restore = make_scope_guard([&] { (void) fail_attr_reads(false); });
+
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  EXPECT_EQ(prepare(), 0) << "a second read op read the attributes again";
+  {
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    bufferlist etag;
+    EXPECT_EQ(rop->get_attr(env->dpp, RGW_ATTR_ETAG, etag, null_yield), 0)
+	<< "get_attr() read the attributes again";
+  }
+
+  auto* nsobj = static_cast<NSFSObject*>(obj.get());
+  const nsfs::FSIdentity other{rgw_user{"", "other"}, creds_for(1001)};
+  nsobj->set_access(other, true);
+  EXPECT_FALSE(nsobj->has_attrs());
+  EXPECT_EQ(nsobj->get_fsent(), nullptr);
+  nsobj->set_access(nsfs::FSIdentity::none(), true);
+  EXPECT_EQ(prepare(), -EIO) << "attributes survived an identity change";
+
+  ASSERT_EQ(fail_attr_reads(false), 0);
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  obj->set_attrs(obj->get_attrs());
+  EXPECT_EQ(prepare(), -EIO) << "a set the caller supplied was taken as read";
+
+  ASSERT_EQ(fail_attr_reads(false), 0);
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  obj->invalidate();
+  EXPECT_EQ(prepare(), -EIO) << "an invalidated object's attributes were taken";
+}
+
+/* A set the caller supplies can hold values the entry does not store.
+ * An upload's meta object gets its retention and legal hold from the
+ * upload's record (get_meta_obj()), and CompleteMultipartUpload gives
+ * the new object what get_obj_attrs() then returns.  So the first read
+ * adds the entry's attributes to the supplied set;  the read after it
+ * starts from an empty set. */
+TEST_F(NSFSBucketTest, AReadAddsToTheSetACallerSupplied)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body",
+	     "text/plain");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  bufferlist hold;
+  hold.append("held");
+  obj->set_attrs(Attrs{{RGW_ATTR_OBJECT_LEGAL_HOLD, hold}});
+  ASSERT_EQ(obj->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_TRUE(obj->get_attrs().contains(RGW_ATTR_OBJECT_LEGAL_HOLD))
+      << "the read dropped a supplied value the entry does not store";
+  EXPECT_TRUE(obj->get_attrs().contains(RGW_ATTR_CONTENT_TYPE))
+      << "the read did not add the entry's attributes";
+
+  ASSERT_EQ(obj->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_FALSE(obj->get_attrs().contains(RGW_ATTR_OBJECT_LEGAL_HOLD))
+      << "a later read kept a value the entry does not store";
+}
+
+TEST_F(NSFSBucketTest, ReadAfterFailedAttributeMutationReloadsTheDiskValues)
+{
+  sideload(bucket_path(), "k", "body");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  const auto etag = obj->get_attrs().at(RGW_ATTR_ETAG).to_str();
+
+  bufferlist oversized;
+  oversized.append(std::string(65537, 'x'));
+  ASSERT_LT(obj->modify_obj_attrs(RGW_ATTR_ETAG, oversized, null_yield,
+                                  env->dpp, rgw_user()), 0);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().at(RGW_ATTR_ETAG).to_str(), etag);
+
+  const auto good = RGW_ATTR_META_PREFIX "a";
+  const auto bad = RGW_ATTR_META_PREFIX "z";
+  Attrs batch;
+  batch[good].append("valid");
+  batch[bad] = oversized;
+  ASSERT_LT(obj->set_obj_attrs(env->dpp, &batch, nullptr, null_yield, 0,
+                               rgw_user()), 0);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  auto fresh = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(fresh->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().contains(good), fresh->get_attrs().contains(good));
+  EXPECT_FALSE(obj->get_attrs().contains(bad));
+
+  // A failed removal must discard the previous snapshot as well.
+  std::string invalid_name(300, 'x');
+  ASSERT_LT(obj->delete_obj_attrs(env->dpp, invalid_name.c_str(),
+                                  null_yield, rgw_user()), 0);
+  EXPECT_FALSE(obj->has_attrs());
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().at(RGW_ATTR_ETAG).to_str(), etag);
 }
 
 /* A file under directories made outside:  found by reading the bucket's
