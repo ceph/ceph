@@ -1969,13 +1969,15 @@ void PgScrubber::scrub_finish()
   /// \todo fix the relevant scrub test so that we would not need the extra log
   /// line here (even if the following 'if' is false)
 
-  if (m_be->repairable_objects_count()) {
+  // (note: also logged if all the damaged objects are of the
+  // 'unrecoverable' kind)
+  if (m_be->repairable_objects_count() ||
+      m_be->unrecoverable_objects_count()) {
 
-    auto err_msg = fmt::format("{} {} {} missing, {} inconsistent objects",
-			       m_pg->info.pgid,
-			       m_mode_desc,
-			       m_be->m_missing.size(),
-                               m_be->m_inconsistent_count);
+    auto err_msg = fmt::format(
+        "{} {} {} missing, {} inconsistent objects, {} unrecoverable objects",
+        m_pg->info.pgid, m_mode_desc, m_be->m_missing.size(),
+        m_be->m_inconsistent_count, m_be->unrecoverable_objects_count());
 
     dout(2) << err_msg << dendl;
     m_osds->clog->error() << fmt::to_string(err_msg);

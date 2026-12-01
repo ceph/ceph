@@ -544,6 +544,13 @@ class ScrubBackend {
    */
   int repairable_objects_count() const { return m_to_repair.size(); }
 
+  /**
+   * the number of damaged objects, found so far in this scrub session,
+   * that cannot be repaired: no version of the object was found fit to
+   * serve as the source for a repair.
+   */
+  int unrecoverable_objects_count() const { return m_unrecoverable_count; }
+
   std::ostream& logger_prefix(std::ostream* _dout, const ScrubBackend* t);
 
  private:
@@ -582,6 +589,10 @@ class ScrubBackend {
   /// the number of objects found to be inconsistent on at least one shard.
   /// Used for reporting only.
   int m_inconsistent_count{0};
+
+  /// the number of damaged objects for which no version to repair from
+  /// was found. Used for reporting only.
+  int m_unrecoverable_count{0};
 
   /// Cleaned std::map pending snap metadata scrub
   ScrubMap m_cleaned_meta_map{};
