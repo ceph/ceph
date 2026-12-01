@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boost/container/small_vector.hpp>
 #include <seastar/core/gate.hh>
 #include <seastar/core/lowres_clock.hh>
 
@@ -112,9 +113,44 @@ using TokenBucketRef = std::unique_ptr<TokenBucket>;
  * Write the extents as out-of-line and allocate the physical addresses.
  * Different writers write extents to different locations.
  */
+/**
+ * Inline capacities for boost::container::small_vector in EPM dispatching:
+ *
+ * 1. DEFAULT_OOL_WRITER_EXTENTS_CAPACITY (16):
+ *    - Typical client I/O transactions produce 1 to 8 delayed/OOL extents, so 16
+ *      covers the vast majority (>99%) of commit cycles entirely on the stack
+ *      without dynamic heap allocations (malloc/free).
+ *    - 16 intrusive pointers (16 * 8B = 128B) align cleanly to two 64-byte L1 CPU
+ *      cache lines while keeping Seastar fiber stack usage minimal.
+ *
+ * 2. DEFAULT_OOL_WRITERS_CAPACITY (16):
+ *    - Covers all named writers (journal, data/metadata writers across hot/cold tiers
+ *      and rewrite generations) in an alloc_map without heap allocation.
+ *
+ * If the number of extents or writers exceeds 16:
+ *    - boost::container::small_vector automatically and transparently falls back to
+ *      dynamic heap allocation. There is NO data loss, overflow, or functional failure;
+ *      the only penalty is the standard dynamic allocation overhead for that batch.
+ */
+static constexpr std::size_t DEFAULT_OOL_WRITER_EXTENTS_CAPACITY = 16;
+static constexpr std::size_t DEFAULT_OOL_WRITERS_CAPACITY = 16;
+using ool_extents_vec_t = boost::container::small_vector<CachedExtentRef, DEFAULT_OOL_WRITER_EXTENTS_CAPACITY>;
+using ool_extents_vec_base_t = boost::container::small_vector_base<CachedExtentRef>;
+using ool_logical_extents_vec_t = boost::container::small_vector<LogicalCachedExtentRef, DEFAULT_OOL_WRITER_EXTENTS_CAPACITY>;
+using ool_logical_extents_vec_base_t = boost::container::small_vector_base<LogicalCachedExtentRef>;
+
 class ExtentOolWriter {
+  uint8_t writer_id = 0;
 public:
   virtual ~ExtentOolWriter() {}
+
+  void set_writer_id(uint8_t id) {
+    writer_id = id;
+  }
+
+  uint8_t get_writer_id() const {
+    return writer_id;
+  }
 
   virtual backend_type_t get_type() const = 0;
 
@@ -134,7 +170,7 @@ public:
   using alloc_write_iertr = trans_iertr<alloc_write_ertr>;
   virtual alloc_write_iertr::future<> alloc_write_ool_extents(
     Transaction &t,
-    std::list<CachedExtentRef> &extents) = 0;
+    ool_extents_vec_base_t &extents) = 0;
 
   using close_ertr = base_ertr;
   virtual close_ertr::future<> close() = 0;
@@ -177,7 +213,7 @@ public:
 
   alloc_write_iertr::future<> alloc_write_ool_extents(
     Transaction &t,
-    std::list<CachedExtentRef> &extents) final;
+    ool_extents_vec_base_t &extents) final;
 
   close_ertr::future<> close() final {
     return write_guard.close().then([this] {
@@ -203,12 +239,13 @@ public:
 private:
   alloc_write_iertr::future<> do_write(
     Transaction& t,
-    std::list<CachedExtentRef> &extent);
+    ool_extents_vec_base_t &extents,
+    std::size_t extent_idx = 0);
 
   alloc_write_ertr::future<> write_record(
     Transaction& t,
     record_t&& record,
-    std::list<LogicalCachedExtentRef> &&extents,
+    ool_logical_extents_vec_t &&extents,
     bool with_atomic_roll_segment=false);
 
   store_index_t store_index;
@@ -244,7 +281,7 @@ public:
 
   alloc_write_iertr::future<> alloc_write_ool_extents(
     Transaction &t,
-    std::list<CachedExtentRef> &extents) final;
+    ool_extents_vec_base_t &extents) final;
 
   close_ertr::future<> close() final {
     return write_guard.close().then([this] {
@@ -264,17 +301,55 @@ public:
     return rb_cleaner->alloc_paddrs(length, hint);
   }
 
+  /**
+   * can_inplace_rewrite
+   *
+   * Whether the extent can be rewritten at its current location, instead of
+   * being reallocated, which saves the new address and the update of its
+   * LBA leaf entry.
+   *
+   * The in-place write is crash-safe because the content is already durable
+   * in the journal as deltas, which are plain byte range overwrites for the
+   * data types and thus idempotent on replay, see Cache::replay_delta().
+   *
+   * Any stable dirty non-root data extent can be rewritten in place by any
+   * of the rewrite transactions (TRIM_DIRTY, DEMOTE, PROMOTE, RECLAIM, etc.),
+   * except when constrained by tier migration:
+   * - clones are never mutated in the first place, see
+   *   ObjectDataHandler::get_edge_handle_policy(), but a shadow extent
+   *   is a copy that must be kept in sync by the rewrite which owns it;
+   * - an extent that is about to be promoted (or being promoted) will be
+   *   copied to the other tier, so don't move the source underneath it
+   *   unless the rewrite is the promotion itself.
+   */
   bool can_inplace_rewrite(Transaction& t,
     CachedExtentRef extent) final {
     if (!extent->is_stable_dirty()) {
       return false;
     }
-    assert((t.get_src() == transaction_type_t::TRIM_DIRTY) ||
-           (t.get_src() == transaction_type_t::DEMOTE) ||
-           (t.get_src() == transaction_type_t::PROMOTE));
-    ceph_assert_always(is_root_type(extent->get_type()) ||
-	extent->get_paddr().is_absolute());
-    return crimson::os::seastore::can_inplace_rewrite(extent->get_type());
+    assert(is_rewrite_transaction(t.get_src()));
+    if (is_root_type(extent->get_type())) {
+      return false;
+    }
+    ceph_assert_always(extent->get_paddr().is_absolute());
+    if (!crimson::os::seastore::can_inplace_rewrite(extent->get_type())) {
+      return false;
+    }
+    if (extent->is_shadow_extent()) {
+      return false;
+    }
+    // Stable dirty extents are eligible for in-place rewrite for all
+    // rewrite transaction types, except when pinned by tier migration
+    // (TRIM_DIRTY, DEMOTE only check promotion state).
+    if (t.get_src() == transaction_type_t::TRIM_DIRTY ||
+        t.get_src() == transaction_type_t::DEMOTE) {
+      auto pin_state = extent->get_pin_state();
+      if (pin_state == extent_pin_state_t::PendingPromote ||
+          pin_state == extent_pin_state_t::Promoting) {
+        return false;
+      }
+    }
+    return true;
   }
 
 #ifdef UNIT_TESTS_BUILT
@@ -304,7 +379,7 @@ private:
   };
   alloc_write_iertr::future<> do_write(
     Transaction& t,
-    std::list<CachedExtentRef> &extent);
+    ool_extents_vec_base_t &extents);
 
   RBMCleaner* rb_cleaner;
   seastar::gate write_guard;
@@ -522,7 +597,7 @@ public:
     return alloc_result_t{addr, std::move(bp), opt.gen};
   }
 
-  std::list<alloc_result_t> alloc_new_data_extents(
+  std::vector<alloc_result_t> alloc_new_data_extents(
     Transaction& t,
     extent_types_t type,
     extent_len_t length,
@@ -542,7 +617,7 @@ public:
 
     // XXX: bp might be extended to point to different memory (e.g. PMem)
     // according to the allocator.
-    std::list<alloc_result_t> allocs;
+    std::vector<alloc_result_t> allocs;
 #ifdef UNIT_TESTS_BUILT
     if (unlikely(opt.external_paddr.has_value())) {
       assert(opt.external_paddr->is_fake());
@@ -554,6 +629,11 @@ public:
       assert(category == data_category_t::DATA);
       auto addrs = get_writer(opt.hint, category, opt.gen)->alloc_paddrs(
         length, opt.paddr_hint);
+      if (max_data_allocation_size && max_data_allocation_size < length) {
+        allocs.reserve((length + max_data_allocation_size - 1) / max_data_allocation_size);
+      } else {
+        allocs.reserve(addrs.size());
+      }
       for (auto &ext : addrs) {
         auto left = ext.len;
         while (left > 0) {
@@ -615,11 +695,13 @@ public:
    * delayed_extents is used to update lba mapping.
    * usage is used to reserve projected space
    */
-  using extents_by_writer_t =
-    std::map<ExtentOolWriter*, std::list<CachedExtentRef>>;
+  struct writer_extents_t {
+    ExtentOolWriter* writer = nullptr;
+    ool_extents_vec_t extents;
+  };
+  using extents_by_writer_t = boost::container::small_vector<writer_extents_t, DEFAULT_OOL_WRITERS_CAPACITY>;
   struct dispatch_result_t {
     extents_by_writer_t alloc_map;
-    std::vector<CachedExtentRef> delayed_extents;
     io_usage_t usage;
   };
 

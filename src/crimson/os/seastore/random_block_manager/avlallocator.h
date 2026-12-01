@@ -13,6 +13,8 @@
 #include "include/buffer.h"
 
 #include <boost/intrusive/avl_set.hpp>
+#include <array>
+#include <bit>
 #include <optional>
 #include <vector>
 
@@ -53,6 +55,100 @@ struct extent_range_t {
     return end - start;
   }
   boost::intrusive::avl_set_member_hook<> size_hook;
+};
+
+/*
+ * Free extents indexed by length, segregated into power-of-two size classes.
+ *
+ * An extent of length L lives in bin floor(log2(L)); a bitmap records which
+ * bins are non-empty.  Within a bin extents are ordered by (length, start),
+ * so the global order is identical to a single size-ordered tree and
+ * best-fit results are unchanged.  Because every extent in bin b+1 or above
+ * is strictly larger than any request that maps to bin b, a lookup is:
+ *  - request is a power of two: the head of its bin (or of the next
+ *    non-empty bin) -- no tree descent;
+ *  - otherwise: a lower_bound in one (small) bin, falling back to the head
+ *    of the next non-empty bin found via a bit scan.
+ */
+class extent_size_bins_t {
+  using bin_t =
+    boost::intrusive::avl_set<
+      extent_range_t,
+      boost::intrusive::compare<extent_range_t::shorter_t>,
+      boost::intrusive::member_hook<
+	extent_range_t,
+	boost::intrusive::avl_set_member_hook<>,
+	&extent_range_t::size_hook>>;
+
+  static constexpr unsigned NUM_BINS = 64;
+
+  static unsigned bin_of(size_t len) {
+    ceph_assert(len > 0);
+    return NUM_BINS - 1 - std::countl_zero(static_cast<uint64_t>(len));
+  }
+
+  std::array<bin_t, NUM_BINS> bins;
+  uint64_t non_empty = 0; // bit i set <=> bins[i] is non-empty
+
+public:
+  bool empty() const {
+    return non_empty == 0;
+  }
+
+  void insert(extent_range_t& r) {
+    auto b = bin_of(r.length());
+    bins[b].insert(r);
+    non_empty |= (uint64_t(1) << b);
+  }
+
+  void erase(extent_range_t& r) {
+    auto b = bin_of(r.length());
+    bins[b].erase(bins[b].iterator_to(r));
+    if (bins[b].empty()) {
+      non_empty &= ~(uint64_t(1) << b);
+    }
+  }
+
+  void clear() {
+    for (auto& bin : bins) {
+      bin.clear();
+    }
+    non_empty = 0;
+  }
+
+  // smallest extent (ties broken by lowest start) with length >= size
+  extent_range_t* find_best_fit(size_t size) {
+    ceph_assert(size > 0);
+    auto b = bin_of(size);
+    if (non_empty & (uint64_t(1) << b)) {
+      auto& bin = bins[b];
+      if (std::has_single_bit(static_cast<uint64_t>(size))) {
+	// every extent in this bin has length >= 2^b == size
+	return &*bin.begin();
+      }
+      extent_range_t key{0, size};
+      auto it = bin.lower_bound(key, extent_range_t::shorter_t());
+      if (it != bin.end()) {
+	return &*it;
+      }
+    }
+    if (b + 1 >= NUM_BINS) {
+      return nullptr;
+    }
+    uint64_t higher = non_empty & (~uint64_t(0) << (b + 1));
+    if (!higher) {
+      return nullptr;
+    }
+    return &*bins[std::countr_zero(higher)].begin();
+  }
+
+  // largest extent, or nullptr if empty
+  extent_range_t* find_largest() {
+    if (!non_empty) {
+      return nullptr;
+    }
+    return &*bins[NUM_BINS - 1 - std::countl_zero(non_empty)].rbegin();
+  }
 };
 
 /*
@@ -146,6 +242,7 @@ private:
   }
 
   void _remove_from_tree(rbm_abs_addr start, rbm_abs_addr size);
+  rbm_abs_addr _alloc_from_range(extent_range_t& r, size_t size);
   rbm_abs_addr find_block(size_t size);
   extent_len_t find_block(size_t size, rbm_abs_addr &start);
 
@@ -159,15 +256,7 @@ private:
 	&extent_range_t::offset_hook>>;
   extent_tree_t extent_tree;    
 
-  using extent_size_tree_t = 
-    boost::intrusive::avl_set<
-      extent_range_t,
-      boost::intrusive::compare<extent_range_t::shorter_t>,
-      boost::intrusive::member_hook<
-	extent_range_t,
-	boost::intrusive::avl_set_member_hook<>,
-	&extent_range_t::size_hook>>;
-  extent_size_tree_t extent_size_tree;
+  extent_size_bins_t extent_size_tree;
 
   uint64_t block_size = 0;
   uint64_t available_size = 0;
