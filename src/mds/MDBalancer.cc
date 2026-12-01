@@ -1482,50 +1482,110 @@ void MDBalancer::handle_mds_failure(mds_rank_t who)
   }
 }
 
+namespace {
+// What "dump loads" prints of one dirfrag, copied under mds_lock so that
+// it can be formatted without it.
+struct dirfrag_load_snap_t {
+  std::string path;
+  dirfrag_t dirfrag;
+  dirfrag_load_vec_t pop_me;
+  dirfrag_load_vec_t pop_nested;
+  dirfrag_load_vec_t pop_auth_subtree;
+  dirfrag_load_vec_t pop_auth_subtree_nested;
+};
+} // anonymous namespace
+
+/*
+ * Called without mds_lock.  The walk of the cache takes mds_lock and
+ * only copies the loads; the output, which runs to tens of MB on a busy
+ * MDS with a large cache, is formatted after mds_lock is dropped, so
+ * that client requests are not held up for the whole dump.
+ */
 int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
 {
-  std::deque<pair<CDir*, int>> dfs;
-  std::deque<CDir*> dfs_root;
-  if (mds->mdcache->get_root()) {
-    mds->mdcache->get_root()->get_dirfrags(dfs_root);
-    while (!dfs_root.empty()) {
-        CDir *dir = dfs_root.front();
-        dfs_root.pop_front();
+  std::vector<dirfrag_load_snap_t> dirfrags;
+  std::map<mds_rank_t, mds_load_t> loads;
+  std::map<mds_rank_t, double> meta_loads;
+  std::map<mds_rank_t, std::map<mds_rank_t, float>> import_map;
+  int64_t mode;
+
+  {
+    std::lock_guard l(mds->mds_lock);
+    auto start = ceph::mono_clock::now();
+
+    std::deque<pair<CDir*, int>> dfs;
+    if (mds->mdcache->get_root()) {
+      std::deque<CDir*> dfs_root;
+      mds->mdcache->get_root()->get_dirfrags(dfs_root);
+      for (CDir *dir : dfs_root) {
         dfs.push_back(make_pair(dir, 0));
+      }
+    } else {
+      dout(10) << "no root" << dendl;
     }
-  } else {
-    dout(10) << "no root" << dendl;
+
+    while (!dfs.empty()) {
+      auto [dir, cur_depth] = dfs.front();
+      dfs.pop_front();
+
+      dirfrags.push_back({dir->get_path(), dir->dirfrag(), dir->pop_me,
+                          dir->pop_nested, dir->pop_auth_subtree,
+                          dir->pop_auth_subtree_nested});
+
+      //limit output dirfrags depth
+      if (depth >= 0 && (cur_depth + 1) > depth) {
+        continue;
+      }
+
+      for (auto it = dir->begin(); it != dir->end(); ++it) {
+        CInode *in = it->second->get_linkage()->get_inode();
+        if (!in || !in->is_dir())
+          continue;
+
+        auto&& ls = in->get_dirfrags();
+        for (const auto& subdir : ls) {
+          if (subdir->pop_nested.meta_load() < .001)
+            continue;
+          dfs.push_back(make_pair(subdir, cur_depth+1));
+        }
+      }
+    }
+
+    loads = mds_load;
+    meta_loads = mds_meta_load;
+    import_map = mds_import_map;
+    mode = bal_mode;
+
+    dout(10) << __func__ << " copied " << dirfrags.size() << " dirfrags in "
+             << ceph::to_seconds<double>(ceph::mono_clock::now() - start)
+             << "s under mds_lock" << dendl;
   }
 
   f->open_object_section("loads");
 
   f->open_array_section("dirfrags");
-  while (!dfs.empty()) {
-    auto [dir, cur_depth] = dfs.front();
-    dfs.pop_front();
-
+  for (const auto& d : dirfrags) {
     f->open_object_section("dir");
-    dir->dump_load(f);
+    f->dump_string("path", d.path);
+    f->dump_stream("dirfrag") << d.dirfrag;
+
+    f->open_object_section("pop_me");
+    d.pop_me.dump(f);
     f->close_section();
 
-    //limit output dirfrags depth
-    if (depth >= 0 && (cur_depth + 1) > depth) {
-        continue;
-    }
+    f->open_object_section("pop_nested");
+    d.pop_nested.dump(f);
+    f->close_section();
 
-    for (auto it = dir->begin(); it != dir->end(); ++it) {
-      CInode *in = it->second->get_linkage()->get_inode();
-      if (!in || !in->is_dir())
-	continue;
+    f->open_object_section("pop_auth_subtree");
+    d.pop_auth_subtree.dump(f);
+    f->close_section();
 
-      auto&& ls = in->get_dirfrags();
-      for (const auto& subdir : ls) {
+    f->open_object_section("pop_auth_subtree_nested");
+    d.pop_auth_subtree_nested.dump(f);
+    f->close_section();
 
-	if (subdir->pop_nested.meta_load() < .001)
-	  continue;
-	dfs.push_back(make_pair(subdir, cur_depth+1));
-      }
-    }
+    f->close_section(); // dir
   }
   f->close_section();  // dirfrags array
 
@@ -1547,18 +1607,18 @@ int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
       f->close_section();
     };
 
-    for (const auto& [rank, load] : mds_load) {
+    for (const auto& [rank, load] : loads) {
       CachedStackStringStream css;
       *css << "mds." << rank;
       f->open_object_section(css->strv());
-      dump_mds_load(load, bal_mode);
+      dump_mds_load(load, mode);
       f->close_section();
     }
   }
   f->close_section(); // mds_load
 
   f->open_object_section("mds_meta_load");
-  for (auto& [rank, mload] : mds_meta_load) {
+  for (auto& [rank, mload] : meta_loads) {
     CachedStackStringStream css;
     *css << "mds." << rank;
     f->dump_float(css->strv(), mload);
@@ -1566,7 +1626,7 @@ int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
   f->close_section(); // mds_meta_load
 
   f->open_object_section("mds_import_map");
-  for (auto& [rank, imports] : mds_import_map) {
+  for (auto& [rank, imports] : import_map) {
     {
       CachedStackStringStream css;
       *css << "mds." << rank;

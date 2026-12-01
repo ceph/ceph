@@ -81,6 +81,7 @@ public:
 
   void handle_mds_failure(mds_rank_t who);
 
+  // called without mds_lock; takes it while it walks the cache
   int dump_loads(Formatter *f, int64_t depth = -1) const;
 
   bool get_bal_export_pin() const {
