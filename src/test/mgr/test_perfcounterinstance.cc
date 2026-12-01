@@ -213,3 +213,35 @@ TEST(PerfCounterInstance, TimeOrdering) {
     prev_t = point.t;
   }
 }
+
+// get_latest_data() on an empty buffer must return a zero sentinel rather than
+// dereference an invalid iterator (UB).
+TEST(PerfCounterInstance, GetLatestDataEmptyBuffer) {
+  PerfCounterInstance counter(PERFCOUNTER_U64);
+  ASSERT_EQ(counter.get_data().size(), 0);
+
+  const auto& dp = counter.get_latest_data();
+  ASSERT_EQ(dp.v, 0);
+  ASSERT_EQ(dp.t, utime_t());
+}
+
+// An avg-type instance sizes only avg_buffer; buffer has capacity 0 and is
+// always empty, so get_latest_data() must still be safe.
+TEST(PerfCounterInstance, GetLatestDataZeroCapacityBuffer) {
+  PerfCounterInstance counter(PERFCOUNTER_LONGRUNAVG);
+  ASSERT_EQ(counter.get_data().size(), 0);
+
+  const auto& dp = counter.get_latest_data();
+  ASSERT_EQ(dp.v, 0);
+  ASSERT_EQ(dp.t, utime_t());
+}
+
+TEST(PerfCounterInstance, GetLatestDataAfterPushReturnsSample) {
+  PerfCounterInstance counter(PERFCOUNTER_U64);
+  utime_t t(100, 0);
+  counter.push(t, 42);
+
+  const auto& dp = counter.get_latest_data();
+  ASSERT_EQ(dp.v, 42);
+  ASSERT_EQ(dp.t, t);
+}
