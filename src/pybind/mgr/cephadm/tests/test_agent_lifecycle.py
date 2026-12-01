@@ -215,6 +215,54 @@ class TestAgentApplyAndRemove:
             _assert_canonical_agent_spec(cephadm_module.spec_store.active_specs['agent'])
             cephadm_module.use_agent = False
 
+    @pytest.mark.parametrize('applied,warned', [
+        (CephadmAgentHelpers.agent_spec(), False),
+        # normalized to the stored spec: still nothing to save
+        (ServiceSpec('agent', placement=PlacementSpec(label='foo')), True),
+    ])
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.module.CephadmOrchestrator._kick_serve_loop")
+    def test_apply_unchanged_spec_is_noop(self, _kick, cephadm_module: CephadmOrchestrator,
+                                          applied, warned):
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.use_agent = True
+            store = cephadm_module.spec_store
+            store.save(CephadmAgentHelpers.agent_spec())
+            created = store.spec_created['agent']
+            _kick.reset_mock()
+
+            with mock.patch.object(store, 'save') as save:
+                msg = cephadm_module._apply_service_spec(applied)
+
+            assert 'nothing to do' in msg
+            assert 'ceph orch redeploy agent' in msg
+            assert 'Scheduled' not in msg
+            assert ('WARNING: the agent service is managed by' in msg) == warned
+            save.assert_not_called()
+            _kick.assert_not_called()
+            assert store.spec_created['agent'] == created
+            _assert_canonical_agent_spec(store.active_specs['agent'])
+            cephadm_module.use_agent = False
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.module.CephadmOrchestrator._kick_serve_loop")
+    def test_apply_unchanged_spec_pending_removal_is_revived(
+            self, _kick, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.use_agent = True
+            store = cephadm_module.spec_store
+            store.save(CephadmAgentHelpers.agent_spec())
+            store.rm('agent')
+            assert 'agent' in store.spec_deleted
+
+            msg = cephadm_module._apply_service_spec(CephadmAgentHelpers.agent_spec())
+
+            assert 'Scheduled agent update' in msg
+            assert 'removal has been cancelled' in msg
+            assert 'agent' not in store.spec_deleted
+            _assert_canonical_agent_spec(store.active_specs['agent'])
+            cephadm_module.use_agent = False
+
     @mock.patch("cephadm.module.CephadmOrchestrator._kick_serve_loop")
     def test_rm_agent_service(self, _kick, cephadm_module: CephadmOrchestrator):
         store = cephadm_module.spec_store

@@ -45,7 +45,9 @@ settings in the specification that can be changed:
   ``use_agent`` is ``false``. While ``use_agent`` is ``true``, the applied
   specification is replaced by the default one, and the command prints a
   warning if they differ. This can be used to restore the default
-  specification.
+  specification. If the default specification is already in place, nothing
+  is saved and no agent is redeployed: the command says so. To redeploy the
+  agents, run ``ceph orch redeploy agent``.
 - ``ceph orch rm agent`` is refused while ``use_agent`` is ``true``.
 
 The usual commands to inspect and manage daemons still work for the agent

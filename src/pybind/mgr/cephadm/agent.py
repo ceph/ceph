@@ -1297,6 +1297,20 @@ class CephadmAgentHelpers:
             '(all hosts, cephadm-signed TLS); other settings are ignored.'
         )
 
+    def agent_spec_unchanged(self, spec: ServiceSpec) -> bool:
+        """
+        True if saving this (normalized) agent spec would change nothing:
+        the same spec is already stored and is not pending removal.
+
+        Saving it again would only reset the service's creation time and
+        log a save, while reporting an update that never happens. An
+        unchanged spec does not make the serve loop redeploy agents.
+        """
+        if spec.preview_only:
+            return False
+        stored = self.mgr.spec_store.active_specs.get(spec.service_name())
+        return stored is not None and stored.to_json() == spec.to_json()
+
     def use_agent_waiting_reason(self) -> Optional[str]:
         """
         With use_agent=true, the serve loop applies only the agent spec until

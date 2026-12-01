@@ -5015,6 +5015,13 @@ Then run the following:
         agent_note = ''
         if spec.service_type == 'agent':
             spec, agent_note = self.agent_helpers.check_agent_spec_apply(spec)
+            if self.agent_helpers.agent_spec_unchanged(spec):
+                return (
+                    'The agent service is managed by the mgr/cephadm/use_agent setting'
+                    ' and is already up to date; nothing to do.\n'
+                    f'To redeploy the agents, run: ceph orch redeploy {spec.service_name()}'
+                    f'{agent_note}'
+                )
 
         if spec.placement.is_empty():
             # fill in default placement
