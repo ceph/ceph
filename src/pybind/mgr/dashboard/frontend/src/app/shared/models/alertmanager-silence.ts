@@ -2,6 +2,7 @@ export class AlertmanagerSilenceMatcher {
   name: string;
   value: any;
   isRegex: boolean;
+  isEqual?: boolean;
 }
 
 export class AlertmanagerSilenceMatcherMatch {

@@ -143,6 +143,33 @@ describe('SilenceListComponent', () => {
     });
   });
 
+  it('should show the matchers of the expanded silence in matcher syntax', () => {
+    const silence = {
+      id: 'someId',
+      matchers: [
+        { name: 'alertname', value: 'CephHealthError', isRegex: false },
+        { name: 'severity', value: 'critical|warning', isRegex: true, isEqual: true },
+        { name: 'instance', value: 'node-1', isRegex: false, isEqual: false },
+        { name: 'job', value: 'node.*', isRegex: true, isEqual: false }
+      ],
+      startsAt: '2026-01-01T00:00:00Z',
+      endsAt: '2026-01-02T00:00:00Z',
+      createdBy: 'admin',
+      comment: ''
+    };
+    component.setExpandedRow(silence);
+    expect(component.expandedRow).toBe(silence);
+    expect(component.expandedRowDetails).toEqual({
+      ...silence,
+      matchers: [
+        'alertname="CephHealthError"',
+        'severity=~"critical|warning"',
+        'instance!="node-1"',
+        'job!~"node.*"'
+      ]
+    });
+  });
+
   describe('expire silence', () => {
     const setSelectedSilence = (silenceName: string) =>
       (component.selection.selected = [{ id: silenceName }]);
