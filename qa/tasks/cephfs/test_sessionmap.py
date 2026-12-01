@@ -1,3 +1,4 @@
+from io import BytesIO
 import time
 import json
 import logging
@@ -273,3 +274,79 @@ class TestSessionMap(CephFSTestCase):
 
         self.mount_a.kill_cleanup()
         self.mount_a.mount_wait()
+
+    def _read_sessionmap(self):
+        """
+        Return the omap header and the omap values of mds0_sessionmap.
+        """
+        def read(*args):
+            return self.fs.radosmo(list(args), stdout=BytesIO())
+        header = read("getomapheader", "mds0_sessionmap", "-")
+        keys = read("listomapkeys", "mds0_sessionmap").decode().splitlines()
+        return header, {k: read("getomapval", "mds0_sessionmap", k, "-")
+                        for k in keys}
+
+    def _write_sessionmap(self, header, vals):
+        """
+        Replace mds0_sessionmap. Not with "rados cp" of a saved object, which
+        needs the copy-from op that crimson OSDs do not have.
+        """
+        self.fs.radosm(["rm", "mds0_sessionmap"])
+        remote = self.fs.mon_manager.controller
+        path = remote.sh("mktemp").strip()
+        try:
+            remote.write_file(path, BytesIO(header))
+            self.fs.radosm(["setomapheader", "mds0_sessionmap",
+                            "--input-file", path])
+            for key, val in vals.items():
+                remote.write_file(path, BytesIO(val))
+                self.fs.radosm(["setomapval", "mds0_sessionmap", key,
+                                "--input-file", path])
+        finally:
+            remote.run(args=["rm", "-f", path])
+
+    def test_replay_with_old_sessionmap(self):
+        """
+        That an MDS replays its journal when the sessionmap object is
+        older than the journal and mds_wipe_sessions is set, e.g. after
+        the sessionmap was reset or restored during disaster recovery.
+
+        The journal then uses preallocated inodes that the old sessionmap
+        does not have, and replay used to fail
+        ceph_assert(ino == used_preallocated_ino).
+        """
+        self.config_set('mds', 'mds_client_prealloc_inos', 10)
+        self.addCleanup(self.cluster_cmd, "config rm mds mds_client_prealloc_inos")
+        self.mount_b.umount_wait()
+        self.mount_a.remount()
+        self.fs.set_max_mds(1)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(["mkdir", "d"])
+        self.mount_a.create_n_files("d/a", 5, sync=True)
+        self.fs.rank_asok(["flush", "journal"], status=status)
+        old_sessionmap = self._read_sessionmap()
+
+        # use up the preallocated inodes, and refill them, so that the
+        # journal has inodes the old sessionmap does not know about
+        self.mount_a.create_n_files("d/b", 40, sync=True)
+        self.fs.rank_asok(["flush", "journal"], status=status)
+        self.mount_a.create_n_files("d/c", 40, sync=True)
+
+        self.mount_a.kill()
+        self.mount_a.kill_cleanup()
+        self.fs.mds_stop()
+        self.fs.mds_fail()
+
+        self._write_sessionmap(*old_sessionmap)
+        self.assertEqual(self._read_sessionmap(), old_sessionmap)
+        self.config_set('mds', 'mds_wipe_sessions', True)
+        self.addCleanup(self.cluster_cmd, "config rm mds mds_wipe_sessions")
+
+        self.fs.mds_restart()
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        self.assertTrue(self.fs.mds_is_running(rank0['name']))
+
+        self.mount_a.mount_wait()
+        self.assertEqual(len(self.mount_a.ls("d")), 85)
