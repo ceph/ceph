@@ -375,11 +375,11 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
   ceph_assert(inflightreads > 0);
   --inflightreads;
   if (async_reads_complete()) {
-    // Fast-EC direct async reads (ECSparseReadResult, ECMapextResult) are
-    // dispatched inside do_osd_op and push onto in_progress_async_reads
-    // immediately, so multiple concurrent fast-EC reads can be present in
-    // the list and may complete out of order.  Find our entry by identity
-    // rather than assuming we are always at front().
+    // Fast-EC direct async reads (ECSparseReadResult, used for both sparse read
+    // and mapext) are dispatched inside do_osd_op and push onto
+    // in_progress_async_reads immediately, so multiple concurrent fast-EC reads
+    // can be present in the list and may complete out of order.  Find our entry
+    // by identity rather than assuming we are always at front().
     auto it = pg->in_progress_async_reads.begin();
     while (it != pg->in_progress_async_reads.end() && it->second != this)
       ++it;
@@ -5969,6 +5969,10 @@ struct ToSparseReadResult : public Context {
   }
 };
 
+// Completion for Fast EC sparse-read and mapext ops. On success the
+// encoded extent map is written to *out_bl, followed by the read data (empty for
+// mapext). len is written with the total number of data bytes for sparse reads;
+// it is null for mapext, where no byte count is reported and data_bl stays empty.
 struct ECSparseReadResult : public Context {
   PrimaryLogPG *pg;
   PrimaryLogPG::OpContext *opctx;
@@ -5978,42 +5982,22 @@ struct ECSparseReadResult : public Context {
   std::map<uint64_t, uint64_t> ext_map;
   bufferlist data_bl;
   ECSparseReadResult(PrimaryLogPG *pg, PrimaryLogPG::OpContext *opctx,
-                     int* result, bufferlist* out_bl, ceph_le64* len)
+                     int* result, bufferlist* out_bl, ceph_le64* len = nullptr)
     : pg(pg), opctx(opctx), result(result), out_bl(out_bl), len(len) {}
   void finish(int r) override {
     if (r < 0) {
       *result = r;
     } else {
-      uint64_t bytes = 0;
-      for (auto& [off, l] : ext_map) bytes += l;
       *result = 0;
-      *len = bytes;
+      if (len) {
+        uint64_t bytes = 0;
+        for (auto& [off, l] : ext_map) bytes += l;
+        *len = bytes;
+      }
       bufferlist outdata;
       encode(ext_map, outdata);
       ::encode_destructively(data_bl, outdata);
       out_bl->swap(outdata);
-    }
-    opctx->finish_read(pg);
-  }
-};
-
-struct ECMapextResult : public Context {
-  PrimaryLogPG *pg;
-  PrimaryLogPG::OpContext *opctx;
-  int* result;
-  bufferlist* out_bl;
-  std::map<uint64_t, uint64_t> ext_map;
-  ECMapextResult(PrimaryLogPG *pg, PrimaryLogPG::OpContext *opctx,
-                 int* result, bufferlist* out_bl)
-    : pg(pg), opctx(opctx), result(result), out_bl(out_bl) {}
-  void finish(int r) override {
-    if (r < 0) {
-      *result = r;
-    } else {
-      *result = 0;
-      bufferlist bl;
-      encode(ext_map, bl);
-      out_bl->swap(bl);
     }
     opctx->finish_read(pg);
   }
@@ -6851,11 +6835,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
             ctx->delta_stats.num_rd++;
             break;
           }
-          auto *mapext_ctx = new ECMapextResult(
+          // mapext: no data buffer (null out_bl) and no byte count (null len).
+          auto *mapext_ctx = new ECSparseReadResult(
             this, ctx, &osd_op.rval, &osd_op.outdata);
-          int r = pgbackend->objects_mapext_async(
+          int r = pgbackend->objects_sparse_read_async(
             soid, offset, length, oi.size, op.flags,
-            &mapext_ctx->ext_map, mapext_ctx,
+            &mapext_ctx->ext_map, nullptr, mapext_ctx,
             oi.force_allocated_extents.get_intervals());
          if (r < 0) {
             delete mapext_ctx;

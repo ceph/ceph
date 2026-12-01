@@ -2413,24 +2413,23 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
 // in_progress_client_reads.clear() in ReadPipeline::on_change().
 //
 // The Fast-EC sparse-read / mapext / copy-get reads instead build an
-// ECBackend::SparseReadCompleter / ECBackend::ECMapextCompleter and call
-// start_read_op() directly.  That completer is owned by the ReadOp in
-// tid_to_read_map, and ReadPipeline::on_change() tears those down with
+// ECBackend::SparseReadCompleter (mapext uses the same completer with a null
+// out_bl) and call start_read_op() directly.  That completer is owned by the
+// ReadOp in tid_to_read_map, and ReadPipeline::on_change() tears those down with
 // tid_to_read_map.clear() *without* calling complete_read_op(), so the completer
 // is destroyed without its finish() ever running.
 //
-// These tests pin down the resulting contract on the real completers: a
+// These tests pin down the resulting contract on the real completer: a
 // direct-read completer MUST free the client Context it carries (here a
-// TrackedContext standing in for ECSparseReadResult / ECMapextResult /
-// C_CopyFrom_AsyncReadCb) when it is destroyed on an interval change, otherwise
-// that Context is leaked.
+// TrackedContext standing in for ECSparseReadResult / C_CopyFrom_AsyncReadCb)
+// when it is destroyed on an interval change, otherwise that Context is leaked.
 // ---------------------------------------------------------------------------
 namespace {
 
 // A client callback whose live count we can observe, standing in for the
-// ECSparseReadResult / ECMapextResult / C_CopyFrom_AsyncReadCb that the real
-// completers carry.  Context::complete() runs finish() then deletes this, so a
-// correctly-handled callback ends with live == 0.
+// ECSparseReadResult / C_CopyFrom_AsyncReadCb that the real completer carries.
+// Context::complete() runs finish() then deletes this, so a correctly-handled
+// callback ends with live == 0.
 struct TrackedContext : public Context {
   static int live;
   bool *completed;
@@ -2518,7 +2517,8 @@ TEST(ECCommon, on_change_frees_sparse_read_completer_callback)
   EXPECT_EQ(TrackedContext::live, 0);
 }
 
-// Same contract for the mapext completer.
+// Same contract for the mapext variant (a SparseReadCompleter with a null
+// out_bl).
 TEST(ECCommon, on_change_frees_mapext_completer_callback)
 {
   const uint64_t align_size = EC_ALIGN_SIZE;
@@ -2543,8 +2543,8 @@ TEST(ECCommon, on_change_frees_mapext_completer_callback)
 
   start_one_direct_read(
       pipeline, s, k, align_size, object_size,
-      std::make_unique<ECBackend::ECMapextCompleter>(
-          pipeline, s, 0, align_size, &out_map, cb,
+      std::make_unique<ECBackend::SparseReadCompleter>(
+          pipeline, s, 0, align_size, &out_map, /*out_bl=*/nullptr, cb,
           interval_set<uint64_t>{}, false));
 
   pipeline.on_change();
