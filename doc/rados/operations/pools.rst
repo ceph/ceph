@@ -491,8 +491,9 @@ release that can follow one (see :ref:`require_min_compat_client`):
 
    ceph osd set-require-min-compat-client vampire
 
-The command is refused while a connected client, MDS or Manager lacks a
-feature of that release.
+The command is refused until the upgrade to that release is finished
+(``ceph osd require-osd-release vampire``), and while a connected client, MDS
+or Manager lacks a feature of that release.
 
 ``ceph osd pool migrate`` is refused while any client, MDS or Manager that
 can't follow a migration is connected, and names them.

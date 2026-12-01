@@ -14717,6 +14717,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    if (vno >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
+        !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION) &&
+        newmap.require_osd_release < OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT) {
+      // monitors and OSDs of an earlier release would still admit the
+      // clients this turns away
+      ss << "cannot require clients that can follow a pool migration before "
+         << "require_osd_release is "
+         << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
+         << "; finish the upgrade first";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
     if (!sure) {
