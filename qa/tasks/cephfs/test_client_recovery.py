@@ -888,3 +888,61 @@ class TestClientOnLaggyOSD(CephFSTestCase):
             self.mount_a.mount_wait()
             self.mount_a.create_destroy()
             self.clear_laggy_params(osd)
+
+
+class TestClientReplay(CephFSTestCase):
+    MDSS_REQUIRED = 2   # rank 0 and a standby to take it over
+    CLIENTS_REQUIRED = 1
+
+    def _set_mds_config(self, key, value):
+        self.config_set('mds', key, value)
+        self.addCleanup(self.cluster_cmd, f"config rm mds {key}")
+
+    def _fail_with_completed_request(self, delay):
+        """
+        Make rank 0 journal a request and die before replying to it, so
+        that the client replays the request to the standby that takes
+        over, and the request is already completed there.  The new rank 0
+        handles the replayed request only after `delay` seconds.
+        """
+        self.fs.set_max_mds(1)
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+
+        self.mount_a.run_shell(["mkdir", "d"])
+        self._set_mds_config('mds_inject_clientreplay_delay', delay)
+        self.fs.rank_asok(['config', 'set', 'mds_kill_after_journal_logs_flushed',
+                           'true'], rank=0, status=status)
+        p = self.mount_a.run_shell(["touch", "d/f"], wait=False)
+
+        def in_clientreplay():
+            info = self.fs.get_rank(rank=0)
+            return info['gid'] != rank0['gid'] and info['state'] == 'up:clientreplay'
+        self.wait_until_true(in_clientreplay, timeout=MDS_RESTART_GRACE * 2)
+        self.delete_mds_coredump(rank0['name'])
+        return p
+
+    def test_replay_completed_request_stale_session(self):
+        """
+        That a replayed request that is already completed is answered when
+        the session of the client has gone stale meanwhile, and that the
+        MDS goes on to the active state.  The request used to be dropped
+        silently, and the next replayed request was never queued, so the
+        rank stayed in up:clientreplay forever.
+        """
+        session_timeout = 30
+        delay = session_timeout + 30
+        self.fs.set_session_timeout(session_timeout)
+        self._set_mds_config('mds_defer_session_stale', False)
+
+        p = self._fail_with_completed_request(delay)
+
+        # stop the client renewing its caps so its session goes stale
+        # before the replayed request is handled
+        self.mount_a.suspend_netns()
+        try:
+            self.fs.wait_for_state('up:active', rank=0, timeout=delay + 60)
+        finally:
+            self.mount_a.resume_netns()
+        p.wait()
+        self.assertIn("f", self.mount_a.ls("d"))
