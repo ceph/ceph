@@ -8607,6 +8607,132 @@ TEST_F(NSFSBucketTest, ReadAfterFailedAttributeMutationReloadsTheDiskValues)
   EXPECT_EQ(obj->get_attrs().at(RGW_ATTR_ETAG).to_str(), etag);
 }
 
+/* A PUT of `body` to `key` with If-Match or If-None-Match, recording
+ * `etag` as RGWPutObj records the one it computed:  what each step
+ * returns, the first that fails. */
+static int put_if(rgw::sal::Driver* driver, rgw::sal::Bucket* bucket,
+		  const DoutPrefixProvider* dpp, const ACLOwner& owner,
+		  const std::string& key, const std::string& body,
+		  const std::string& etag, const char* if_match,
+		  const char* if_nomatch, const std::string& instance = {})
+{
+  auto obj = bucket->get_object(rgw_obj_key(key, instance));
+  auto writer = driver->get_atomic_writer(dpp, null_yield, obj.get(), owner,
+					  nullptr, 0, "put",
+					  rgw::sal::no_authenticated_user);
+  int ret = writer->prepare(null_yield);
+  if (ret < 0) {
+    return ret;
+  }
+  bufferlist bl;
+  bl.append(body);
+  if (((ret = writer->process(std::move(bl), 0)) < 0) ||
+      ((ret = writer->process({}, body.size())) < 0)) {
+    return ret;
+  }
+  Attrs attrs;
+  attrs[RGW_ATTR_ETAG].append(etag);
+  ceph::real_time mtime;
+  std::string out_etag;
+  req_context rctx{dpp, null_yield, nullptr};
+  return writer->complete(body.size(), out_etag, &mtime, real_time(), attrs,
+			  std::nullopt, real_time(), if_match, if_nomatch,
+			  nullptr, nullptr, nullptr, rctx, 0);
+}
+
+/* If-Match and If-None-Match with an etag are decided on the etag of the
+ * object the PUT replaces:  the one it records, or for a file written
+ * outside the gateway, the one derived from its stat. */
+TEST_F(NSFSBucketTest, AConditionalPutComparesTheCurrentEtag)
+{
+  const auto etag_of = [this](const char* key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    bufferlist bl;
+    EXPECT_EQ(rop->prepare(null_yield, env->dpp), 0) << key;
+    EXPECT_EQ(rop->get_attr(env->dpp, RGW_ATTR_ETAG, bl, null_yield), 0)
+	<< key;
+    return bl.to_str();
+  };
+  const auto put = [this](const char* key, const std::string& body,
+			  const char* if_match, const char* if_nomatch) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, key, body,
+		  "etag-" + body, if_match, if_nomatch);
+  };
+
+  ASSERT_EQ(put("k", "first", nullptr, nullptr), 0);
+  ASSERT_EQ(etag_of("k"), "etag-first");
+  EXPECT_EQ(put("k", "second", "etag-other", nullptr),
+	    -ERR_PRECONDITION_FAILED) << "If-Match with another etag";
+  EXPECT_EQ(put("k", "second", nullptr, "etag-first"),
+	    -ERR_PRECONDITION_FAILED) << "If-None-Match with the object's etag";
+  ASSERT_EQ(etag_of("k"), "etag-first") << "a refused PUT replaced the object";
+  EXPECT_EQ(put("k", "second", "etag-first", nullptr), 0)
+      << "If-Match with the object's etag";
+  EXPECT_EQ(etag_of("k"), "etag-second");
+  EXPECT_EQ(put("k", "third", nullptr, "etag-first"), 0)
+      << "If-None-Match with an etag the object no longer has";
+
+  sideload(bucket_path(), "side", "written outside");
+  const std::string derived = etag_of("side");
+  ASSERT_FALSE(derived.empty());
+  EXPECT_EQ(put("side", "second", nullptr, derived.c_str()),
+	    -ERR_PRECONDITION_FAILED)
+      << "If-None-Match with the etag derived from the file";
+  EXPECT_EQ(put("side", "second", derived.c_str(), nullptr), 0)
+      << "If-Match with the etag derived from the file";
+}
+
+TEST_F(NSFSBucketTest, ConditionalPutPropagatesHeadReadErrors)
+{
+  const auto put = [&](const char* key, const char* match, const char* nomatch) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, key,
+                  "new", "new-etag", match, nomatch);
+  };
+  ASSERT_EQ(put("missing", "old-etag", nullptr), -ENOENT);
+  ASSERT_EQ(put("missing", nullptr, "old-etag"), 0);
+  ASSERT_EQ(put_if(driver.get(), bucket.get(), env->dpp, acl_owner,
+                   "k", "old", "old-etag", nullptr, nullptr), 0);
+  const auto inject = [&](const char* enable) {
+    std::map<std::string, std::string> out;
+    return driver->driver_hint(env->dpp, "inject-attr-read-fail",
+                               {{"enable", enable}, {"bucket", bucket->get_name()}}, &out);
+  };
+  auto restore = make_scope_guard([&] { (void)inject("false"); });
+  ASSERT_EQ(inject("true"), 0);
+  EXPECT_EQ(put("k", "old-etag", nullptr), -EIO);
+  EXPECT_EQ(put("k", nullptr, "new-etag"), -EIO);
+  ASSERT_EQ(inject("false"), 0);
+  EXPECT_EQ(put("k", "old-etag", nullptr), 0);
+}
+
+TEST_F(NSFSBucketTest, ConditionalPutComparesTheLiveVersion)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  const auto put = [&](const char* value, const char* match,
+                       const char* nomatch, const std::string& instance = {}) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, "k",
+                  value, value, match, nomatch, instance);
+  };
+  ASSERT_EQ(put("old", nullptr, nullptr), 0);
+  auto old = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(old->get_read_op(rgw::sal::no_authenticated_user)->prepare(
+                null_yield, env->dpp), 0);
+  const auto instance = old->get_instance();
+  ASSERT_FALSE(instance.empty());
+  ASSERT_EQ(put("live", nullptr, nullptr), 0);
+  EXPECT_EQ(put("next", "old", nullptr, instance), -ERR_PRECONDITION_FAILED);
+  EXPECT_EQ(put("next", nullptr, "live", instance), -ERR_PRECONDITION_FAILED);
+  ASSERT_EQ(put("next", "live", nullptr, instance), 0);
+  auto head = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(head->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(head->get_attrs().at(RGW_ATTR_ETAG).to_str(), "next");
+  auto history = bucket->get_object(rgw_obj_key("k", instance));
+  ASSERT_EQ(history->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(history->get_attrs().at(RGW_ATTR_ETAG).to_str(), "old");
+}
+
 /* A file under directories made outside:  found by reading the bucket's
  * own directory, which the walk enters first, and the new subtree built
  * whole.  A delimited listing shows the new top directory. */

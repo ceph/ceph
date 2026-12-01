@@ -3042,7 +3042,7 @@ public:
   bool copy_source_as_gateway() const;
   int fill_cache(const DoutPrefixProvider *dpp, optional_yield y, nsfs::fill_cache_cb_t& cb);
   int stat(const DoutPrefixProvider *dpp);
-  int make_ent(nsfs::ObjectType type);
+  int make_ent(nsfs::ObjectType type, bool use_version = true);
 
   /* Put the authenticated user on the entry, so the open and the
    * attribute write that follow are that user's rather than the
