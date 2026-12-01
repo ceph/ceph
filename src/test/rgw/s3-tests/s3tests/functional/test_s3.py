@@ -8504,6 +8504,27 @@ def test_versioning_copy_obj_version():
     body = _get_body(response)
     assert body == contents[-1]
 
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_versioning_copy_obj_version_id():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    src_version = client.put_object(Bucket=bucket_name, Key='src',
+                                    Body=b'data')['VersionId']
+
+    response = client.copy_object(Bucket=bucket_name, Key='dst',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src'})
+    assert response['CopySourceVersionId'] == src_version
+    assert response['VersionId']
+
+    response = client.copy_object(Bucket=bucket_name, Key='dst2',
+                                  CopySource={'Bucket': bucket_name, 'Key': 'src',
+                                              'VersionId': src_version})
+    assert response['CopySourceVersionId'] == src_version
+    assert response['VersionId']
+
 @pytest.mark.versioning
 def test_versioning_multi_object_delete():
     bucket_name = get_new_bucket()
