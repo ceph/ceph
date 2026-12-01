@@ -192,3 +192,9 @@ completion contracts. See [interval mathematics](fdb/EXAMPLES.md#interval-mathem
 for deriving additions/removals and scoped exclusions, and
 [transaction composition](fdb/EXAMPLES.md#reusing-a-transaction-and-composing-results)
 for the full ownership and error contract.
+
+The recipe uses an unrestricted transaction because its lazy scan and borrowed
+helpers take that interface. For synchronous eager data operations, the core
+[checked transaction examples](fdb/EXAMPLES.md#checked-transactions-and-read-only-views)
+show `checked(txr)` and `read_only(txn)`, which restrict completion and write
+authority while retaining the same attempt.

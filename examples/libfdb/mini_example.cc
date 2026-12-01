@@ -15,7 +15,8 @@
  *
  * Store a vector of user-defined records under one FoundationDB key, then read
  * it back. Compare manual commit with owning and borrowed transactor calls,
- * compose reusable transaction bodies, and publish output after confirmed commit.
+ * compose reusable transaction bodies, reuse prepared values, group typed reads,
+ * restrict a checked body to data operations, and publish output after confirmed commit.
  *
  * The final examples use interval algebra to describe which keys to read. They
  * narrow a namespace to one key, combine and exclude namespaces, and turn an
@@ -26,15 +27,20 @@
 
 #include "rgw/fdb/fdb.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstdio>
+#include <cstdint>
 #include <exception>
 #include <expected>
 #include <iterator>
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -194,6 +200,43 @@ try
  }
 
  println("managed transaction: stored {} people", stored->value);
+
+ // Encode once before replay and explicitly check the encoded value's byte ceiling:
+ auto encoded_people = lfdb::to::convert(nifty_people);
+
+ if (lfdb::limits::maximum_value_bytes < size(encoded_people)) {
+  throw length_error("prepared people exceed the FoundationDB value limit");
+ }
+
+ // Prepared writes and grouped reads share the checked callback's transaction:
+ const auto checked_run = lfdb::checked(txr);
+ const auto checked_read = checked_run([](auto& current, const vector<uint8_t>& encoded)
+   -> expected<size_t, people_error> {
+  lfdb::set(current, "example/people", lfdb::preencoded(encoded));
+  lfdb::set(current, "example/people-count", static_cast<uint64_t>(size(nifty_people)));
+
+  const auto read_view = lfdb::read_only(current);
+  const array<string_view, 2> keys {"example/people", "example/people-count"};
+  auto [people, count] = lfdb::get_all<vector<person>, uint64_t>(read_view, keys);
+
+  if (not people or not count) {
+   return unexpected(people_error::missing_people);
+  }
+
+  if (*count != size(*people) or *people != nifty_people) {
+   throw runtime_error("prepared value and grouped reads did not round-trip");
+  }
+
+  return size(*people);
+ }, std::move(encoded_people));
+
+ if (not checked_read) {
+  report_failure(checked_read.error());
+
+  return 1;
+ }
+
+ fmt::println("checked transaction: prepared write and grouped read of {} people", checked_read->value);
 
  // Compose a read followed by a validated rewrite in the supplied transaction.
  // and_then skips the write if the read fails; neither borrowed call commits.
