@@ -195,15 +195,24 @@ int RGWBucket::init(rgw::sal::Driver* _driver, RGWBucketAdminOpState& op_state,
     return -EINVAL;
 
   user = driver->get_user(op_state.get_user_id());
-  rgw_bucket key(user->get_tenant(), bucket_name, bucket_id);
-  rgw_bucket_parse_tenant(key);
 
   // a vector bucket lives in a separate metadata namespace, so it must be loaded
   // through load_vector_bucket()
   int r;
   if (op_state.is_vector_bucket()) {
+    // An account-owned vector bucket is namespaced by the account ID; a
+    // user-owned one by the tenant (from the user or a qualified bucket name).
+    rgw_bucket key;
+    if (!op_state.get_account_id().empty()) {
+      key = rgw_bucket(op_state.get_account_id(), bucket_name, bucket_id);
+    } else {
+      key = rgw_bucket(user->get_tenant(), bucket_name, bucket_id);
+      rgw_bucket_parse_tenant(key);
+    }
     r = driver->load_vector_bucket(dpp, key, &bucket, y);
   } else {
+    rgw_bucket key(user->get_tenant(), bucket_name, bucket_id);
+    rgw_bucket_parse_tenant(key);
     r = driver->load_bucket(dpp, key, &bucket, y);
   }
   if (r < 0) {
@@ -1510,13 +1519,21 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
 
   const bool is_vector = op_state.is_vector_bucket();
   if (is_vector && (bypass_gc || !keep_index_consistent)) {
-    ldpp_dout(dpp, 0) << "ERROR: vector bucket removal does not support "
-                        "--bypass-gc or --inconsistent-index" << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: Cannot remove a vector bucket with garbage collection "
+                        "bypassed or bucket index consistency checks disabled." << dendl;
+
     return -ENOTSUP;
   }
 
-  rgw_bucket key(op_state.get_tenant(), op_state.get_bucket_name());
-  rgw_bucket_parse_tenant(key);
+  // An account-owned vector bucket is namespaced by the account ID; otherwise
+  // the namespace comes from the tenant or a qualified bucket name.
+  rgw_bucket key;
+  if (is_vector && !op_state.get_account_id().empty()) {
+    key = rgw_bucket(op_state.get_account_id(), op_state.get_bucket_name());
+  } else {
+    key = rgw_bucket(op_state.get_tenant(), op_state.get_bucket_name());
+    rgw_bucket_parse_tenant(key);
+  }
   int ret = is_vector ? driver->load_vector_bucket(dpp, key, &bucket, y)
                       : driver->load_bucket(dpp, key, &bucket, y);
   if (ret < 0) {

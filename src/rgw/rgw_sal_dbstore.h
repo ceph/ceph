@@ -809,6 +809,12 @@ public:
                      RGWStorageStats& stats,
                      ceph::real_time& last_synced,
                      ceph::real_time& last_updated) override;
+      int load_vector_stats(const DoutPrefixProvider* dpp,
+                            optional_yield y,
+                            const rgw_owner& owner,
+                            RGWStorageStats& stats,
+                            ceph::real_time& last_synced,
+                            ceph::real_time& last_updated) override;
       int load_stats_async(const DoutPrefixProvider* dpp,
                            const rgw_owner& owner,
                            boost::intrusive_ptr<ReadStatsCB> cb) override;
@@ -818,6 +824,9 @@ public:
       int complete_flush_stats(const DoutPrefixProvider* dpp,
                                optional_yield y,
                                const rgw_owner& owner) override;
+      int complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                      optional_yield y,
+                                      const rgw_owner& owner) override;
 
       int load_owner_by_email(const DoutPrefixProvider* dpp,
                               optional_yield y,

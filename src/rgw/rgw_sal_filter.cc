@@ -214,6 +214,16 @@ int FilterDriver::load_stats(const DoutPrefixProvider* dpp,
   return next->load_stats(dpp, y, owner, stats, last_synced, last_updated);
 }
 
+int FilterDriver::load_vector_stats(const DoutPrefixProvider* dpp,
+                                    optional_yield y,
+                                    const rgw_owner& owner,
+                                    RGWStorageStats& stats,
+                                    ceph::real_time& last_synced,
+                                    ceph::real_time& last_updated)
+{
+  return next->load_vector_stats(dpp, y, owner, stats, last_synced, last_updated);
+}
+
 int FilterDriver::load_stats_async(const DoutPrefixProvider* dpp,
                                    const rgw_owner& owner,
                                    boost::intrusive_ptr<ReadStatsCB> cb)
@@ -233,6 +243,13 @@ int FilterDriver::complete_flush_stats(const DoutPrefixProvider* dpp,
                                        const rgw_owner& owner)
 {
   return next->complete_flush_stats(dpp, y, owner);
+}
+
+int FilterDriver::complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                              optional_yield y,
+                                              const rgw_owner& owner)
+{
+  return next->complete_flush_vector_stats(dpp, y, owner);
 }
 
 int FilterDriver::load_owner_by_email(const DoutPrefixProvider* dpp,

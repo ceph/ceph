@@ -1678,6 +1678,15 @@ namespace rgw::sal {
   {
     return 0;
   }
+  int DBStore::load_vector_stats(const DoutPrefixProvider* dpp,
+                                 optional_yield y,
+                                 const rgw_owner& owner,
+                                 RGWStorageStats& stats,
+                                 ceph::real_time& last_synced,
+                                 ceph::real_time& last_updated)
+  {
+    return 0;
+  }
   int DBStore::load_stats_async(const DoutPrefixProvider* dpp,
                                 const rgw_owner& owner,
                                 boost::intrusive_ptr<ReadStatsCB> cb)
@@ -1693,6 +1702,12 @@ namespace rgw::sal {
   int DBStore::complete_flush_stats(const DoutPrefixProvider* dpp,
                                     optional_yield y,
                                     const rgw_owner& owner)
+  {
+    return 0;
+  }
+  int DBStore::complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                           optional_yield y,
+                                           const rgw_owner& owner)
   {
     return 0;
   }

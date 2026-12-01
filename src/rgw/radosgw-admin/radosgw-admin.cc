@@ -1023,10 +1023,17 @@ static int init_selected_bucket(const string& tenant_name,
                                  const string& bucket_name,
                                  const string& bucket_id,
                                  bool is_vector,
+                                 const rgw_account_id& account_id,
                                  std::unique_ptr<rgw::sal::Bucket>* bucket)
 {
-  rgw_bucket key(tenant_name, bucket_name, bucket_id);
-  rgw_bucket_parse_tenant(key);
+  rgw_bucket key;
+  if (is_vector && !account_id.empty()) {
+    // An account-owned vector bucket is namespaced by the account ID.
+    key = rgw_bucket(account_id, bucket_name, bucket_id);
+  } else {
+    key = rgw_bucket(tenant_name, bucket_name, bucket_id);
+    rgw_bucket_parse_tenant(key);
+  }
   int ret = is_vector ? driver->load_vector_bucket(dpp(), key, bucket, null_yield)
                       : init_bucket(key, bucket);
   if (ret == 0) {
@@ -1247,10 +1254,11 @@ void set_quota_info(RGWQuotaInfo& quota, OPT opt_cmd, int64_t max_size, int64_t 
 int set_bucket_quota(rgw::sal::Driver* driver, OPT opt_cmd,
                      const string& tenant_name, const string& bucket_name,
                      int64_t max_size, int64_t max_objects,
-                     bool have_max_size, bool have_max_objects, bool is_vector)
+                     bool have_max_size, bool have_max_objects, bool is_vector,
+                     const rgw_account_id& account_id)
 {
   std::unique_ptr<rgw::sal::Bucket> bucket;
-  int r = init_selected_bucket(tenant_name, bucket_name, "", is_vector, &bucket);
+  int r = init_selected_bucket(tenant_name, bucket_name, "", is_vector, account_id, &bucket);
   if (r < 0) {
     cerr << "could not get bucket info for bucket=" << bucket_name << ": " << cpp_strerror(-r) << std::endl;
     return -r;
@@ -7772,7 +7780,7 @@ int main(int argc, const char **argv)
         bucket_op.max_entries = 0; /* for backward compatibility */
       RGWBucketAdminOp::info(driver, *site, bucket_op, stream_flusher, null_yield, dpp());
     } else {
-      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, &bucket);
+      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, account_id, &bucket);
       if (ret < 0) {
         cerr << "ERROR: could not init bucket: " << cpp_strerror(-ret) << std::endl;
         return -ret;
@@ -8353,7 +8361,7 @@ next:
 
 
     if (!bucket_name.empty()) {
-      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, &bucket);
+      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, account_id, &bucket);
       if (ret < 0) {
 	return -ret;
       }
@@ -8396,7 +8404,7 @@ next:
     }
 
     if (!bucket_name.empty()) {
-      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, &bucket);
+      int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, account_id, &bucket);
       if (ret < 0) {
 	return -ret;
       }
@@ -9975,7 +9983,7 @@ next:
 
     if (sync_stats) {
       if (!bucket_name.empty()) {
-        int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, &bucket);
+        int ret = init_selected_bucket(tenant, bucket_name, bucket_id, bucket_vector, account_id, &bucket);
         if (ret < 0) {
           cerr << "ERROR: could not init bucket: " << cpp_strerror(-ret) << std::endl;
           return -ret;
@@ -10014,8 +10022,8 @@ next:
     RGWStorageStats stats(omit_utilized_stats);
     ceph::real_time last_stats_sync;
     ceph::real_time last_stats_update;
-    ret = driver->load_stats(dpp(), null_yield, owner, stats,
-                             last_stats_sync, last_stats_update);
+    ret = rgw_load_owner_stats(dpp(), null_yield, driver, owner, stats,
+                               last_stats_sync, last_stats_update);
     if (ret < 0) {
       if (ret == -ENOENT) { /* in case of ENOENT */
         cerr << "User has not been initialized or user does not exist" << std::endl;
@@ -11731,7 +11739,7 @@ next:
       }
       return set_bucket_quota(driver, opt_cmd, tenant, bucket_name,
                               max_size, max_objects, have_max_size, have_max_objects,
-                              bucket_vector);
+                              bucket_vector, account_id);
     } else if (!rgw::sal::User::empty(user)) {
       if (quota_scope == "bucket") {
         return set_user_bucket_quota(opt_cmd, ruser, user_op, max_size, max_objects, have_max_size, have_max_objects);

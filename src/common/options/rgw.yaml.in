@@ -5255,9 +5255,8 @@ options:
   type: uint
   level: advanced
   desc: Maximum number of vectors a single vector index may hold
-  long_desc: A PutVectors request is rejected when the target index already holds
-    more than this many vectors. Set to 0 to disable the limit. The default limit is
-    2 billion vectors per index.
+  long_desc: PutVectors rejects the request when the target index already holds
+    more than this many vectors. Set to 0 to disable the limit.
   default: 2000000000
   services:
   - rgw

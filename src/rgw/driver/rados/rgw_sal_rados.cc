@@ -2107,34 +2107,21 @@ int RadosStore::load_stats(const DoutPrefixProvider* dpp,
 {
   librados::Rados& rados = *getRados()->get_rados_handle();
   const rgw_raw_obj& obj = get_owner_buckets_obj(svc()->user, svc()->zone, owner);
-  int r = rgwrados::buckets::read_stats(dpp, y, rados, obj, stats,
-                                        &last_synced, &last_updated);
-  if (r < 0) {
-    return r;
-  }
+  return rgwrados::buckets::read_stats(dpp, y, rados, obj, stats,
+                                       &last_synced, &last_updated);
+}
 
-  // Owner quotas cover both namespaces. Missing stats objects contribute zero.
-  const rgw_raw_obj& vobj = get_owner_vector_buckets_obj(svc()->user, svc()->zone, owner);
-  RGWStorageStats vstats;
-  ceph::real_time vsynced, vupdated;
-  r = rgwrados::buckets::read_stats(dpp, y, rados, vobj, vstats,
-                                    &vsynced, &vupdated);
-  if (r < 0) {
-    return r;
-  }
-  stats.size += vstats.size;
-  stats.size_rounded += vstats.size_rounded;
-  stats.num_objects += vstats.num_objects;
-  stats.size_utilized += vstats.size_utilized;
-  if (vsynced != ceph::real_time{} || vupdated != ceph::real_time{}) {
-    if (last_synced == ceph::real_time{} && last_updated == ceph::real_time{}) {
-      last_synced = vsynced;
-    } else {
-      last_synced = std::min(last_synced, vsynced);
-    }
-    last_updated = std::max(last_updated, vupdated);
-  }
-  return 0;
+int RadosStore::load_vector_stats(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  const rgw_owner& owner,
+                                  RGWStorageStats& stats,
+                                  ceph::real_time& last_synced,
+                                  ceph::real_time& last_updated)
+{
+  librados::Rados& rados = *getRados()->get_rados_handle();
+  const rgw_raw_obj& obj = get_owner_vector_buckets_obj(svc()->user, svc()->zone, owner);
+  return rgwrados::buckets::read_stats(dpp, y, rados, obj, stats,
+                                       &last_synced, &last_updated);
 }
 
 namespace {
@@ -2214,14 +2201,19 @@ int RadosStore::complete_flush_stats(const DoutPrefixProvider* dpp,
                                      const rgw_owner& owner)
 {
   librados::Rados& rados = *getRados()->get_rados_handle();
-  for (const auto& obj : {get_owner_buckets_obj(svc()->user, svc()->zone, owner),
-                          get_owner_vector_buckets_obj(svc()->user, svc()->zone, owner)}) {
-    int r = rgwrados::buckets::complete_flush_stats(dpp, y, rados, obj);
-    if (r < 0 && r != -ENOENT) {
-      return r;
-    }
-  }
-  return 0;
+  const rgw_raw_obj& obj = get_owner_buckets_obj(svc()->user, svc()->zone, owner);
+  int r = rgwrados::buckets::complete_flush_stats(dpp, y, rados, obj);
+  return (r == -ENOENT) ? 0 : r;
+}
+
+int RadosStore::complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                            optional_yield y,
+                                            const rgw_owner& owner)
+{
+  librados::Rados& rados = *getRados()->get_rados_handle();
+  const rgw_raw_obj& obj = get_owner_vector_buckets_obj(svc()->user, svc()->zone, owner);
+  int r = rgwrados::buckets::complete_flush_stats(dpp, y, rados, obj);
+  return (r == -ENOENT) ? 0 : r;
 }
 
 int RadosStore::load_owner_by_email(const DoutPrefixProvider* dpp,

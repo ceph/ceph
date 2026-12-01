@@ -5778,9 +5778,15 @@ def test_admin_remove_native_vector_bucket_preserves_s3(owner_type):
     tenant = gen_tenant_name() if owner_type == 'tenant' else None
     conn = another_account_user() if owner_type == 'account' else another_user(tenant)
     bucket_name = gen_bucket_name()
-    namespace = conn.account_id if owner_type == 'account' else tenant
-    qualified = f'{namespace}/{bucket_name}' if namespace else bucket_name
-    args = ['bucket', 'rm', '--bucket', qualified, '--vector'] + backend_admin_args()
+    # Account-owned vector buckets are selected with --account-id; user-owned ones
+    # in a named tenant use the tenant/<name> prefix (bare --tenant needs --uid).
+    if owner_type == 'account':
+        bucket_sel = ['--bucket', bucket_name, '--account-id', conn.account_id]
+    elif tenant:
+        bucket_sel = ['--bucket', f'{tenant}/{bucket_name}']
+    else:
+        bucket_sel = ['--bucket', bucket_name]
+    args = ['bucket', 'rm'] + bucket_sel + ['--vector'] + backend_admin_args()
     regular_created = False
 
     def assert_s3_survives():
@@ -5996,9 +6002,10 @@ def test_vector_storage_in_owner_stats(owner_type):
         assert ret == 0, out
         assert bucket_name in json.loads(out[out.index('['):])
         if not has_backing_bucket():
-            qualified = (f'{conn.account_id}/{bucket_name}'
-                         if owner_type == 'account' else bucket_name)
-            out, ret = admin(['bucket', 'stats', '--bucket', qualified, '--vector'])
+            ns_args = (['--account-id', conn.account_id]
+                       if owner_type == 'account' else [])
+            out, ret = admin(['bucket', 'stats', '--bucket', bucket_name,
+                              '--vector'] + ns_args)
             assert ret == 0, out
             bucket_stats = json.loads(out[out.index('{'):])
             assert sum(item['size'] for item in bucket_stats['usage'].values()) > 0
@@ -6019,19 +6026,23 @@ def test_vector_storage_in_owner_stats(owner_type):
 
 @pytest.mark.vector_bucket_test
 def test_put_vectors_rejected_when_bucket_over_quota():
-    if get_s3vector_backend() != 'rgw' or has_backing_bucket():
-        pytest.skip('requires native vector bucket storage')
+    if get_s3vector_backend() != 'rgw':
+        pytest.skip('local backend data is not accounted in RGW storage quotas')
     conn = another_user()
     bucket_name = gen_bucket_name()
     index_name = 'quota-index'
-    quota_args = ['--quota-scope', 'bucket', '--bucket', bucket_name, '--vector']
+    # Quota is enforced on the bucket that stores the data: the native vector
+    # bucket (--vector), or the separate S3 backing bucket (a regular bucket of
+    # the same name, so no --vector) when one is configured.
+    vector_flag = [] if has_backing_bucket() else ['--vector']
+    quota_args = ['--quota-scope', 'bucket', '--bucket', bucket_name] + vector_flag
     try:
         _create_vector_bucket(conn, bucket_name, conn.s3)
         conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
                           dataType='float32', dimension=4, distanceMetric='euclidean')
         conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
                          vectors=generate_vectors(1, 4))
-        out, ret = admin(['bucket', 'stats', '--bucket', bucket_name, '--vector'])
+        out, ret = admin(['bucket', 'stats', '--bucket', bucket_name] + vector_flag)
         assert ret == 0, out
         stats = json.loads(out[out.index('{'):])
         assert sum(item['size'] for item in stats['usage'].values()) > 0, stats

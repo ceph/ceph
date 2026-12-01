@@ -582,8 +582,8 @@ int stats(const DoutPrefixProvider* dpp,
   RGWStorageStats stats;
   ceph::real_time last_synced;
   ceph::real_time last_updated;
-  ret = driver->load_stats(dpp, y, owner, stats,
-                           last_synced, last_updated);
+  ret = rgw_load_owner_stats(dpp, y, driver, owner, stats,
+                             last_synced, last_updated);
   if (ret < 0) {
     return ret;
   }

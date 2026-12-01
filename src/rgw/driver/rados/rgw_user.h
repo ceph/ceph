@@ -78,9 +78,25 @@ struct bucket_meta_entry {
   uint64_t count;
 };
 
+// Sync the owner's regular (S3) bucket stats
+int rgw_sync_bucket_stats(const DoutPrefixProvider *dpp,
+                          optional_yield y, rgw::sal::Driver* driver,
+                          const rgw_owner& owner, const std::string& tenant);
+// Sync the owner's native vector bucket stats
+int rgw_sync_vector_bucket_stats(const DoutPrefixProvider *dpp,
+                                 optional_yield y, rgw::sal::Driver* driver,
+                                 const rgw_owner& owner, const std::string& tenant);
+// Sync both namespaces (regular then vector).
 int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
                        optional_yield y, rgw::sal::Driver* driver,
                        const rgw_owner& owner, const std::string& tenant);
+// Load the owner's combined storage stats across the regular and vector
+// namespaces.
+int rgw_load_owner_stats(const DoutPrefixProvider *dpp, optional_yield y,
+                         rgw::sal::Driver* driver, const rgw_owner& owner,
+                         RGWStorageStats& stats,
+                         ceph::real_time& last_synced,
+                         ceph::real_time& last_updated);
 extern int rgw_user_get_all_buckets_stats(const DoutPrefixProvider *dpp,
   rgw::sal::Driver* driver, rgw::sal::User* user,
   std::map<std::string, bucket_meta_entry>& buckets_usage_map, optional_yield y);

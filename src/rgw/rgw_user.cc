@@ -13,9 +13,9 @@
 
 using namespace std;
 
-int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
-                       optional_yield y, rgw::sal::Driver* driver,
-                       const rgw_owner& owner, const std::string& tenant)
+int rgw_sync_bucket_stats(const DoutPrefixProvider *dpp,
+                          optional_yield y, rgw::sal::Driver* driver,
+                          const rgw_owner& owner, const std::string& tenant)
 {
   size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
@@ -48,17 +48,34 @@ int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
     }
   } while (!listing.next_marker.empty());
 
+  ret = driver->complete_flush_stats(dpp, y, owner);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to complete syncing owner stats: ret=" << ret << dendl;
+    return ret;
+  }
+
+  return 0;
+}
+
+int rgw_sync_vector_bucket_stats(const DoutPrefixProvider *dpp,
+                                 optional_yield y, rgw::sal::Driver* driver,
+                                 const rgw_owner& owner, const std::string& tenant)
+{
+  size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
+
   // Vector buckets live in a separate metadata namespace and keep their per-owner
-  // stats in a separate owner-stats object
+  // stats in a separate owner-stats object. The namespace is the account ID for
+  // account owners and the tenant otherwise.
   const auto* account_id = std::get_if<rgw_account_id>(&owner);
   const auto& vector_ns = account_id ? *account_id : tenant;
   rgw::sal::BucketList vlisting;
+  int ret = 0;
   do {
     ret = driver->list_vector_buckets(dpp, owner, vector_ns, vlisting.next_marker,
                                       string(), max_entries, false, vlisting, y);
     if (ret == -ENOTSUP) {
-      ret = 0;
-      break;
+      // backend has no vector-bucket support (ex: dbstore)
+      return 0;
     }
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "failed to list vector buckets: " << cpp_strerror(ret) << dendl;
@@ -80,12 +97,60 @@ int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
     }
   } while (!vlisting.next_marker.empty());
 
-  ret = driver->complete_flush_stats(dpp, y, owner);
+  ret = driver->complete_flush_vector_stats(dpp, y, owner);
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to complete syncing owner stats: ret=" << ret << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed to complete syncing vector owner stats: ret=" << ret << dendl;
     return ret;
   }
 
+  return 0;
+}
+
+int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
+                       optional_yield y, rgw::sal::Driver* driver,
+                       const rgw_owner& owner, const std::string& tenant)
+{
+  int ret = rgw_sync_bucket_stats(dpp, y, driver, owner, tenant);
+  if (ret < 0) {
+    return ret;
+  }
+  return rgw_sync_vector_bucket_stats(dpp, y, driver, owner, tenant);
+}
+
+int rgw_load_owner_stats(const DoutPrefixProvider *dpp, optional_yield y,
+                         rgw::sal::Driver* driver, const rgw_owner& owner,
+                         RGWStorageStats& stats,
+                         ceph::real_time& last_synced,
+                         ceph::real_time& last_updated)
+{
+  int ret = driver->load_stats(dpp, y, owner, stats, last_synced, last_updated);
+  if (ret < 0) {
+    return ret;
+  }
+
+  // Add the vector namespace so the owner's total usage covers both. A backend
+  // without vector support reports regular stats only.
+  RGWStorageStats vstats;
+  ceph::real_time vsynced, vupdated;
+  ret = driver->load_vector_stats(dpp, y, owner, vstats, vsynced, vupdated);
+  if (ret == -ENOTSUP) {
+    return 0;
+  }
+  if (ret < 0) {
+    return ret;
+  }
+  stats.size += vstats.size;
+  stats.size_rounded += vstats.size_rounded;
+  stats.num_objects += vstats.num_objects;
+  stats.size_utilized += vstats.size_utilized;
+  if (vsynced != ceph::real_time{} || vupdated != ceph::real_time{}) {
+    if (last_synced == ceph::real_time{} && last_updated == ceph::real_time{}) {
+      last_synced = vsynced;
+    } else {
+      last_synced = std::min(last_synced, vsynced);
+    }
+    last_updated = std::max(last_updated, vupdated);
+  }
   return 0;
 }
 

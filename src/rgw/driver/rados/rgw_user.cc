@@ -2371,8 +2371,8 @@ int RGWUserAdminOp_User::info(const DoutPrefixProvider *dpp,
   if (op_state.fetch_stats) {
     ceph::real_time last_synced; // ignored
     ceph::real_time last_updated; // ignored
-    int ret = driver->load_stats(dpp, y, owner, stats,
-                                 last_synced, last_updated);
+    int ret = rgw_load_owner_stats(dpp, y, driver, owner, stats,
+                                   last_synced, last_updated);
     if (ret < 0 && ret != -ENOENT) {
       return ret;
     }

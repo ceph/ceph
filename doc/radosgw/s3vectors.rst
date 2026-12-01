@@ -160,14 +160,12 @@ its owner over its byte quota. RGW rejects subsequent writes while usage exceeds
 either byte limit.
 
 Two RGW configuration options set service-wide limits on index and vector counts
-for every backend.
+for every backend. ``rgw_s3vector_max_indexes_per_bucket`` is checked by
+``CreateIndex`` and ``rgw_s3vector_max_vectors_per_index`` by ``PutVectors``.
+Set either to ``0`` to disable that limit.
 
-* ``rgw_s3vector_max_indexes_per_bucket`` limits how many indexes a single vector
-  bucket may hold and is checked by ``CreateIndex``. The default is ``10000``,
-  matching the AWS S3 Vectors limit.
-* ``rgw_s3vector_max_vectors_per_index`` limits how many vectors a single index
-  may hold and is checked by ``PutVectors``. The default is ``2000000000``
-  (2 billion), matching the AWS S3 Vectors limit.
+.. confval:: rgw_s3vector_max_indexes_per_bucket
+.. confval:: rgw_s3vector_max_vectors_per_index
 
 Storage quotas and service limits are checked only for the S3 Vectors operations
 described above. Background tasks such as reindexing, compaction, and index
@@ -175,12 +173,6 @@ maintenance do not perform these checks and are not stopped or aborted for
 exceeding a quota or limit. These tasks may increase or decrease storage usage,
 which affects quota checks on subsequent ``CreateIndex`` and ``PutVectors``
 requests.
-
-Set either option to ``0`` to disable that limit. Both are runtime-tunable, for
-example::
-
-   ceph config set client.rgw rgw_s3vector_max_indexes_per_bucket 100
-   ceph config set client.rgw rgw_s3vector_max_vectors_per_index 1000000
 
 Use ``--vector`` to select vector buckets for listing, statistics,
 quotas, ownership changes, and usage commands. For example::
@@ -193,19 +185,24 @@ quotas, ownership changes, and usage commands. For example::
 User and account statistics include both S3 and native vector storage.
 ``--sync-stats`` refreshes both.
 
+A vector bucket is identified by its name within a namespace: the owning
+account for an account-owned bucket, or the owner's tenant otherwise. (Regular
+S3 buckets are always namespaced by tenant, including when an account owns
+them.) Select the namespace of a vector bucket as follows:
+
+* account-owned: ``--account-id=ACCOUNT_ID``
+* user-owned in a named tenant: the ``TENANT/my-vectors`` prefix (or
+  ``--tenant=TENANT`` together with ``--uid``)
+* user-owned in the default tenant: just the bucket name
+
+For example, to get statistics for the vector bucket ``my-vectors``::
+
+   radosgw-admin bucket stats --bucket=my-vectors --account-id=ACCOUNT_ID --vector
+   radosgw-admin bucket stats --bucket=TENANT/my-vectors --vector
+   radosgw-admin bucket stats --bucket=my-vectors --vector
+
 To list an account's vector buckets, run
 ``radosgw-admin bucket list --account-id=ACCOUNT_ID --vector``.
-
-To look up one vector bucket owned by that account, prefix the bucket name
-with the account ID. For example, to get statistics for ``my-vectors``, run::
-
-   radosgw-admin bucket stats --bucket=ACCOUNT_ID/my-vectors --vector
-
-For a vector bucket owned by a user outside an account, use
-``--bucket=TENANT/my-vectors`` for a named tenant or ``--bucket=my-vectors`` for
-the default tenant. If you also supply ``--tenant`` with a prefixed bucket name,
-its value must match the prefix. For a regular S3 bucket in a named tenant,
-use the tenant prefix even when an account owns the bucket.
 
 ``bucket chown --bucket=my-vectors --uid=new-owner --vector`` changes ownership
 within the same tenant. Moving a vector bucket into another tenant or account
@@ -215,11 +212,10 @@ Use ``usage show`` or ``usage trim`` with
 ``--bucket=my-vectors --vector`` for user-owned vector buckets usage.
 
 Use ``bucket rm --bucket=my-vectors --vector`` to remove an empty vector bucket.
-Add ``--purge-objects`` to remove its indexes and data as well. For a named
-tenant or account, use ``--bucket=TENANT/my-vectors`` or
-``--bucket=ACCOUNT_ID/my-vectors``. Removal applies only to the local zone
-and does not delete a separate S3 backing bucket. Vector removal does not support
-``--bypass-gc`` or ``--inconsistent-index``.
+Add ``--purge-objects`` to remove its indexes and data as well. Select the
+namespace with ``--account-id`` or ``--tenant`` as above. Removal applies only
+to the local zone and does not delete a separate S3 backing bucket. Vector
+removal does not support ``--bypass-gc`` or ``--inconsistent-index``.
 
 Multisite
 ---------
