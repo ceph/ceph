@@ -17,6 +17,7 @@ import json
 import base64
 import hmac
 import hashlib
+import zlib
 import xml.etree.ElementTree as ET
 import time
 import operator
@@ -17079,6 +17080,72 @@ def test_object_checksum_sha256():
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 400
     assert error_code == 'BadDigest'
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_copy_object_preserves_checksum():
+    bucket = get_new_bucket()
+    client = get_client()
+
+    body = b'checksum'
+    sha256sum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    client.put_object(Bucket=bucket, Key='src', Body=body,
+                      ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256sum)
+
+    response = client.copy_object(Bucket=bucket, Key='dst',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'})
+    result = response['CopyObjectResult']
+    assert result['ChecksumSHA256'] == sha256sum
+    assert result['ChecksumType'] in ('COMPOSITE', 'FULL_OBJECT')
+
+    response = client.get_object_attributes(Bucket=bucket, Key='dst',
+                                            ObjectAttributes=['Checksum'])
+    assert response['Checksum']['ChecksumSHA256'] == sha256sum
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_copy_object_preserves_checksum_with_metadata_replace():
+    bucket = get_new_bucket()
+    client = get_client()
+
+    body = b'checksum'
+    sha256sum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    client.put_object(Bucket=bucket, Key='src', Body=body,
+                      ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256sum)
+
+    response = client.copy_object(Bucket=bucket, Key='dst',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'},
+                                  MetadataDirective='REPLACE',
+                                  Metadata={'replaced': 'yes'})
+    assert response['CopyObjectResult']['ChecksumSHA256'] == sha256sum
+
+    response = client.get_object_attributes(Bucket=bucket, Key='dst',
+                                            ObjectAttributes=['Checksum'])
+    assert response['Checksum']['ChecksumSHA256'] == sha256sum
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_copy_object_recomputes_checksum_algorithm():
+    bucket = get_new_bucket()
+    client = get_client()
+
+    body = b'checksum'
+    sha256sum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    client.put_object(Bucket=bucket, Key='src', Body=body,
+                      ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256sum)
+
+    crc32sum = base64.b64encode(zlib.crc32(body).to_bytes(4, 'big')).decode()
+    response = client.copy_object(Bucket=bucket, Key='dst',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'},
+                                  ChecksumAlgorithm='CRC32')
+    result = response['CopyObjectResult']
+    assert result['ChecksumCRC32'] == crc32sum
+    assert result['ChecksumType'] == 'FULL_OBJECT'
+
+    response = client.get_object_attributes(Bucket=bucket, Key='dst',
+                                            ObjectAttributes=['Checksum'])
+    assert response['Checksum']['ChecksumCRC32'] == crc32sum
+    assert response['Checksum']['ChecksumType'] == 'FULL_OBJECT'
 
 @pytest.mark.checksum
 def test_object_checksum_sha512():
