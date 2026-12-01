@@ -1553,6 +1553,98 @@ touch pin/placeholder
         self.mount_a.run_shell(["rm", "-rf", "kill_unlink_hl_recovery"])
 
 
+class TestStrayFragmentRollback(CephFSTestCase):
+    MDSS_REQUIRED = 3   # rank 0 and two standbys to take it over twice
+    CLIENTS_REQUIRED = 1
+
+    def _set_mds_config(self, key, value):
+        self.config_set('mds', key, value)
+        self.addCleanup(self.cluster_cmd, f"config rm mds {key}")
+
+    def _stray_entries(self, i):
+        try:
+            dirs = self.fs.rank_asok(['dump', 'dir', f'~mdsdir/stray{i}', 'true'])
+        except CommandFailedError:
+            return 0
+        return sum(len(d.get('dentries', [])) for d in dirs)
+
+    def _wait_rank0_replaced(self, old):
+        def replaced():
+            info = self.fs.get_rank(rank=0)
+            return info['gid'] != old['gid'] and info['state'] == 'up:active'
+        self.wait_until_true(replaced, timeout=120)
+        return self.fs.get_rank(rank=0)
+
+    def test_purge_after_stray_fragment_rollback(self):
+        """
+        That purging strays keeps the accounting of a stray dirfrag right
+        after a fragmentation of the stray directory was rolled back.
+
+        A scatter gather while the stray dirfrag is frozen for a split
+        leaves its accounted stats behind the inode, and rolling the split
+        back at replay keeps them so.  Purging a stray used to change the
+        fragstat of such a dirfrag without resyncing it first, and the next
+        scatter gather found "unmatched fragstat".
+        """
+        self.fs.set_max_mds(1)
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        # no scatter gather on the stray directory except the injected one
+        self._set_mds_config('mds_scatter_nudge_interval', 600)
+        # one log segment for all the unlinks below, so that the strays all go
+        # to one stray directory (mds_debug_subtrees starts a new segment
+        # for nearly every event), and keep the purges in the journal for
+        # the replay after the failover below
+        self._set_mds_config('mds_debug_subtrees', False)
+        self._set_mds_config('mds_log_max_segments', 1000)
+
+        p = self.mount_a.open_n_background("d", 20)
+        def opened():
+            try:
+                return len(self.mount_a.ls("d"))
+            except CommandFailedError:
+                return 0
+        self.wait_until_equal(opened, 20, timeout=30)
+        self.mount_a.run_shell_payload("rm -f d/file_*")
+        strays = [(self._stray_entries(i), i) for i in range(10)]
+        n, stray = max(strays)
+        self.assertGreater(n, 0)
+
+        self.fs.rank_asok(['config', 'set', 'mds_inject_fragment_frozen_gather',
+                           'true'], rank=0, status=status)
+        self.fs.rank_asok(['config', 'set', 'mds_kill_dirfrag_at', '8'], rank=0,
+                          status=status)
+        try:
+            self.fs.rank_tell(['dirfrag', 'split', f'~mdsdir/stray{stray}', '0/0', '1'],
+                              rank=0, status=status)
+        except CommandFailedError:
+            pass
+        rank0_b = self._wait_rank0_replaced(rank0)
+        self.delete_mds_coredump(rank0['name'])
+
+        # purge the strays on the rolled back dirfrag
+        self._set_mds_config('mds_verify_scatter', True)
+        self.mount_a.kill_background(p)
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(['perf', 'dump', 'mds_cache'])['mds_cache']['num_strays'] == 0,
+            timeout=60)
+
+        # replaying the purges dirties the stray directory's filelock, the
+        # next writebehind gathers the dirfrag stats
+        self.fs.rank_fail(rank=0)
+        rank0_c = self._wait_rank0_replaced(rank0_b)
+        self._set_mds_config('mds_scatter_nudge_interval', 5)
+        for _ in range(3):
+            self.fs.rank_asok(['flush', 'journal'])
+            time.sleep(5)
+        time.sleep(10)
+        self.assertTrue(self.fs.mds_is_running(rank0_c['name']))
+        self.assertEqual(rank0_c['gid'], self.fs.get_rank(rank=0)['gid'])
+        clog = self.get_ceph_cmd_stdout('log', 'last', '200')
+        self.assertNotIn('unmatched fragstat', clog)
+        self.assertNotIn('unmatched rstat', clog)
+
+
 class TestStrayRenameRace(CephFSTestCase):
     CLIENTS_REQUIRED = 4
     MDSS_REQUIRED = 3
