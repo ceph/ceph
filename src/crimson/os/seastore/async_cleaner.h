@@ -762,6 +762,16 @@ public:
     return should_trim_alloc() || should_start_trim_dirty();
   }
 
+  /**
+   * Whether the next trim() only merges the cached backrefs into the backref
+   * tree (TRIM_ALLOC) without rewriting any dirty extents.  Such a trim can
+   * run concurrently with the cleaner, which reads the backref tree through
+   * its own transaction and is retried if the tree is updated under it.
+   */
+  bool should_trim_alloc_only() const {
+    return should_trim_alloc() && !should_start_trim_dirty();
+  }
+
   bool should_block_io_on_trim() const {
     return get_tail_limit() >
       get_journal_tail().add_offset(

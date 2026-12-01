@@ -1118,13 +1118,41 @@ ExtentPlacementManager::BackgroundProcess::do_background_cycle()
 
   if (proceed_trim) {
     DEBUG("started trimming...");
-    return trimmer->trim(force_trim
+    // Merging the cached backrefs into the backref tree doesn't rewrite any
+    // extents and doesn't conflict with the segment reclaim, which reads the
+    // backref tree through its own (retriable) transaction, so don't let the
+    // trim stall the reclaim and vice versa.
+    const bool clean_with_trim =
+      !force_trim &&
+      !has_cold_tier() &&
+      trimmer->should_trim_alloc_only() &&
+      main_cleaner_should_run() &&
+      main_cleaner->can_clean_space();
+    auto trim_fut = trimmer->trim(force_trim
     ).finally([this, trim_usage, should_abort_cleaner_usage, FNAME] {
       DEBUG("finished trimming");
       if (should_abort_cleaner_usage) {
         abort_cleaner_usage(trim_usage, {true, true});
       }
     });
+    if (clean_with_trim) {
+      DEBUG("started clean main concurrently with trim_alloc... "
+            "should_clean={}, for_fast_evict={}",
+            main_cleaner->should_clean_space(),
+            main_cleaner_should_fast_evict());
+      return seastar::when_all(
+        std::move(trim_fut),
+        main_cleaner->clean_space(
+        ).handle_error(
+          crimson::ct_error::assert_all(
+            "do_background_cycle encountered invalid error in main clean_space"
+          )
+        ).finally([FNAME] {
+          DEBUG("finished clean main concurrently with trim_alloc");
+        })
+      ).discard_result();
+    }
+    return trim_fut;
   } else {
     assert(!proceed_trim);
     bool should_clean_main_for_trim =
