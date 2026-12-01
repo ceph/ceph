@@ -1871,6 +1871,16 @@ class RgwTopic(RESTController):
         result = rgw_topic_instance.get_topic(key)
         return result
 
+    @RESTController.Resource('GET', path='/subscribed_buckets')
+    @EndpointDoc(
+        "Get buckets subscribed to an RGW topic",
+        parameters={
+            "key": (str, "The metadata object key of the topic e.g owner:topic_name"),
+        },
+    )
+    def get_subscribed_buckets(self, key: str):
+        return RgwTopicmanagement().get_subscribed_buckets(key)
+
     @EndpointDoc(
         "Delete RGW Topic",
         parameters={

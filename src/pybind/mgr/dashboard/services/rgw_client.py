@@ -41,7 +41,7 @@ from .orchestrator import OrchClient
 from .service import RgwServiceManager
 
 try:
-    from typing import Any, Dict, List, Optional, Tuple, Union
+    from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 except ImportError:
     pass  # For typing only
 
@@ -3614,7 +3614,87 @@ class RgwMultisite:
             return False
 
 
+class _TopicBody(TypedDict, total=False):  # pylint: disable=inherit-non-class
+    subscribed_buckets: List[str]
+
+
+class _TopicGetPayload(_TopicBody, total=False):  # pylint: disable=inherit-non-class
+    """``topic get`` JSON. v2 is flat; v1 nests the same fields under ``topic``."""
+
+    topic: _TopicBody
+
+
+def _topic_get_lacks_mapping(err: str) -> bool:
+    """True when this ``radosgw-admin`` build has no ``topic get`` command."""
+    text = (err or '').lower()
+    return (
+        'command not found' in text
+        or 'expected one of the following' in text
+    )
+
+
 class RgwTopicmanagement:
+
+    @staticmethod
+    def _topic_get_command(key: str) -> List[str]:
+        """Build ``topic get`` from a topic metadata key.
+
+        Keys are ``tenant:name``. An empty tenant is stored as ``:name``.
+        ``metadata get`` does not include ``subscribed_buckets``;
+        ``topic get`` does, and it addresses the topic by the same key.
+        """
+        tenant, sep, name = key.partition(':')
+        if not sep:
+            name = key
+            tenant = ''
+        cmd = ['topic', 'get', '--topic', name]
+        if tenant:
+            cmd.extend(['--tenant', tenant])
+        return cmd
+
+    @staticmethod
+    def _subscribed_buckets(payload: _TopicGetPayload) -> List[str]:
+        """Read subscribed buckets from a ``topic get`` response.
+
+        notification v2 returns the topic fields at the top level. v1 wraps
+        them under ``topic`` and has no bucket list.
+        """
+        if not isinstance(payload, dict):
+            return []
+        topic: _TopicBody = payload
+        wrapped = payload.get('topic')
+        if 'subscribed_buckets' not in payload and isinstance(wrapped, dict):
+            topic = wrapped
+        buckets = topic.get('subscribed_buckets', [])
+        if not isinstance(buckets, list):
+            return []
+        return [bucket for bucket in buckets if isinstance(bucket, str)]
+
+    def _load_subscribed_buckets(self, key: str) -> Optional[List[str]]:
+        """Return subscribed buckets, or None when the read failed.
+
+        An empty list means the topic has no subscriptions. That includes
+        notification v1, which has no bucket-topic mapping, and builds that
+        do not implement ``topic get``. None means a timeout or command
+        failure, which the UI shows as unavailable.
+        """
+        try:
+            exit_code, payload, err = mgr.send_rgwadmin_command(
+                self._topic_get_command(key))
+        except (SubprocessError, ValueError, TypeError) as error:
+            logger.warning('Unable to read subscribed buckets for topic %s: %s',
+                           key, error)
+            return None
+        if exit_code > 0:
+            message = err if isinstance(err, str) else ''
+            if _topic_get_lacks_mapping(message):
+                logger.debug('Topic %s has no bucket mapping on this RGW: %s',
+                             key, message)
+                return []
+            logger.warning('Unable to read subscribed buckets for topic %s: %s',
+                           key, err)
+            return None
+        return self._subscribed_buckets(payload)
 
     @staticmethod
     def push_endpoint_password(push_endpoint: str) -> str:
@@ -3684,6 +3764,15 @@ class RgwTopicmanagement:
             return topic_info
         except SubprocessError as error:
             raise DashboardException(str(error), http_status_code=500, component='rgw')
+
+    def get_subscribed_buckets(self, key: str) -> Optional[List[str]]:
+        """Return buckets subscribed to ``key``.
+
+        ``topic get`` reads the notification mapping, so metadata callers
+        such as topic edit and existence checks use ``get_topic`` instead.
+        ``None`` means the list could not be read.
+        """
+        return self._load_subscribed_buckets(key)
 
     def delete_topic(self, key: str):
         rgw_delete_metadata_cmd = ['metadata', 'rm', f'topic:{key}']
