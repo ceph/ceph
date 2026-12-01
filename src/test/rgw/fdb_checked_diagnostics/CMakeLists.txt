@@ -1,0 +1,52 @@
+# Build each misuse independently so success cannot be hidden by another error.
+# A successful control build verifies that headers/dependencies are available.
+function(add_fdb_checked_diagnostic case_number expected)
+  set(target fdb_checked_compile_${case_number})
+  add_library(${target} OBJECT EXCLUDE_FROM_ALL compile.cc)
+  target_compile_features(${target} PRIVATE cxx_std_23)
+  target_compile_definitions(${target} PRIVATE BAD_CASE=${case_number})
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+  target_link_libraries(${target} PRIVATE rgw_fdb)
+  add_test(NAME ${target}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+      "-DBUILD_CONFIG=$<CONFIG>"
+      "-DTARGET=${target}"
+      "-DEXPECTED=${expected}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/check.cmake")
+  set_tests_properties(${target} PROPERTIES RUN_SERIAL TRUE TIMEOUT 90 LABELS "libfdb;compile")
+  if(case_number EQUAL 0)
+    set_tests_properties(${target} PROPERTIES FIXTURES_SETUP fdb_checked_compiler)
+  else()
+    set_tests_properties(${target} PROPERTIES FIXTURES_REQUIRED fdb_checked_compiler)
+  endif()
+endfunction()
+
+add_fdb_checked_diagnostic(0 "")
+add_fdb_checked_diagnostic(1 "cannot modify a read-only view")
+add_fdb_checked_diagnostic(2 "cannot modify a read-only view")
+add_fdb_checked_diagnostic(3 "the transactor owns commit")
+add_fdb_checked_diagnostic(4 "the transactor owns recovery")
+add_fdb_checked_diagnostic(5 "omit commit_after_op")
+add_fdb_checked_diagnostic(6 "omit commit_after_op")
+add_fdb_checked_diagnostic(7 "omit commit_after_op")
+add_fdb_checked_diagnostic(8 "does not expose a native handle")
+add_fdb_checked_diagnostic(9 "views do not expose a transaction handle")
+add_fdb_checked_diagnostic(10 "callback must accept auto& or checked_transaction&")
+add_fdb_checked_diagnostic(11 "callback cannot return a transaction view")
+add_fdb_checked_diagnostic(12 "return non-reference data")
+add_fdb_checked_diagnostic(13 "a shared handle may have aliases")
+add_fdb_checked_diagnostic(14 "cannot borrow an unchecked shared handle")
+add_fdb_checked_diagnostic(15 "callback cannot return a transaction view")
+add_fdb_checked_diagnostic(16 "bare unexpected is not a complete result")
+add_fdb_checked_diagnostic(17 "with nothrow moves")
+add_fdb_checked_diagnostic(18 "callback cannot return a transaction view")
+add_fdb_checked_diagnostic(19 "callback cannot return a transaction view")
+add_fdb_checked_diagnostic(20 "omit commit_after_op")
+add_fdb_checked_diagnostic(21 "the transactor owns commit")
+add_fdb_checked_diagnostic(22 "callback cannot return a transaction view")
+add_fdb_checked_diagnostic(23 "omit commit_after_op")
+add_fdb_checked_diagnostic(24 "omit commit_after_op")
+add_fdb_checked_diagnostic(25 "omit commit_after_op")
+add_fdb_checked_diagnostic(26 "omit commit_after_op")
+add_fdb_checked_diagnostic(27 "omit commit_after_op")
