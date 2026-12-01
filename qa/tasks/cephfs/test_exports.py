@@ -116,6 +116,56 @@ class TestRenameWitnessDiscover(CephFSTestCase):
         self.assertEqual(self.mount_a.path_to_ino("d/B/f1"), ino_u)
         self.assertEqual(self.mount_a.path_to_nlink("d/B/f1"), 2)
 
+class TestRenamePeerFailover(CephFSTestCase):
+    """
+    Fail the leader of a cross-MDS rename while the peer (the auth of the
+    source dentry) is at a given point of the rename prepare.
+    """
+    MDSS_REQUIRED = 3   # two ranks and a standby
+    CLIENTS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+
+        # the source dentry is on rank 1, the destination dentry (and so
+        # the leader of the rename) on rank 0
+        self.mount_a.run_shell_payload("mkdir a b && echo x > b/x && "
+                                       "touch a/keep b/keep")
+        self.mount_a.setfattr("a", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("b", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/a', 0), ('/b', 1)], status=self.status,
+                            rank="all", timeout=60)
+
+    def _rename_and_fail_leader(self, inject, value):
+        rank0 = self.fs.get_rank(rank=0, status=self.status)
+        rank1 = self.fs.get_rank(rank=1, status=self.status)
+        self.fs.rank_asok(['config', 'set', inject, str(value)], rank=1,
+                          status=self.status)
+        p = self.mount_a.run_shell(["mv", "b/x", "a/x"], wait=False)
+        time.sleep(5)
+        self.assertFalse(p.finished)
+        self.fs.rank_fail(rank=0)
+
+        def replaced():
+            info = self.fs.get_rank(rank=0)
+            return info['gid'] != rank0['gid'] and info['state'] == 'up:active'
+        self.wait_until_true(replaced, timeout=90)
+        return p, rank1
+
+    def test_leader_fails_peer_freezing(self):
+        """
+        That when the leader fails while the peer still waits to freeze
+        the source inode, the peer knows it has nothing to roll back, and
+        the new rank 0 gets through the resolve state.  The peer used to
+        claim an uncommitted rename prepare, and the new rank 0 waited in
+        up:resolve forever.
+        """
+        p, rank1 = self._rename_and_fail_leader(
+            'mds_inject_rename_peer_freeze_hold', 30)
+        self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
+
 class TestExportPin(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
