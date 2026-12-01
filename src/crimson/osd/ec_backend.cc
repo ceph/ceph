@@ -1,3 +1,4 @@
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
@@ -447,16 +448,26 @@ ECBackend::handle_sub_write(
   });
 }
 
+ECBackend::ll_read_ierrorator::future<>
+ECBackend::local_sub_read(ECSubRead op)
+{
+  auto read = handle_rep_read_op(op);
+  const bool ready = read.available();
+  auto reply = co_await std::move(read);
+  if (ready) {
+    // Don't reply on the caller's stack: ECExtentCache may still be
+    // iterating its ops.
+    co_await interruptor::make_interruptible(seastar::yield());
+  }
+  co_await handle_rep_read_reply(reply);
+}
+
 void ECBackend::handle_sub_read_n_reply(
   pg_shard_t from,
   ECSubRead &op,
   const ZTracer::Trace &)
 {
-  std::ignore = seastar::do_with(std::move(op), [this](auto&& op) {
-    return handle_rep_read_op(op).si_then([this](auto&& reply) {
-      return this->handle_rep_read_reply(reply);
-    });
-  });
+  std::ignore = local_sub_read(std::move(op));
 }
 
 void ECBackend::handle_sub_write(
