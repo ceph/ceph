@@ -1101,6 +1101,48 @@ describe('PoolFormComponent', () => {
       ]);
     });
 
+    it('should show additional profile attributes alongside the stored chunk counts', () => {
+      component.selectedEcp = {
+        name: 'ecp1',
+        plugin: 'jerasure',
+        k: 4,
+        m: 2,
+        technique: 'reed_sol_van',
+        packetsize: 2048,
+        w: '8',
+        'jerasure-per-chunk-alignment': 'false',
+        'crush-root': 'default',
+        'crush-failure-domain': 'host',
+        'crush-zone-failure-domain': 'datacenter'
+      };
+
+      expect(component.getEcpProfileDetails()).toEqual([
+        ['Plugin', 'jerasure'],
+        ['Data chunks (k)', 4],
+        ['Coding chunks (m)', 2],
+        ['Technique', 'reed_sol_van'],
+        ['Packet size', 2048],
+        ['Word size (w)', '8'],
+        ['Jerasure per-chunk alignment', 'false'],
+        ['CRUSH root', 'default'],
+        ['Crush failure domain', 'host'],
+        ['CRUSH zone failure domain', 'datacenter']
+      ]);
+    });
+
+    it('should show disabled Jerasure per-chunk alignment when returned as a boolean', () => {
+      component.selectedEcp = {
+        name: 'ecp1',
+        plugin: 'jerasure',
+        'jerasure-per-chunk-alignment': false
+      };
+
+      expect(component.getEcpProfileDetails()).toContainEqual([
+        'Jerasure per-chunk alignment',
+        false
+      ]);
+    });
+
     it('should only show plugin-eligible fields with values in profile details', () => {
       component.selectedEcp = {
         name: 'ecp1',
@@ -1111,6 +1153,8 @@ describe('PoolFormComponent', () => {
         l: 3,
         d: 5,
         scalar_mds: 'jerasure',
+        w: 8,
+        'jerasure-per-chunk-alignment': false,
         'crush-failure-domain': 'host',
         'crush-num-failure-domains': 0,
         'crush-osds-per-failure-domain': 0
