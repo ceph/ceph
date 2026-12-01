@@ -62,6 +62,69 @@ class TestRaw:
             self.raw_bs.safe_prepare()
         assert m_rollback_osd.mock_calls == [call('1')]
 
+    @patch('ceph_volume.objectstore.raw.zap_bluestore')
+    @patch('ceph_volume.objectstore.raw.disk.has_bluestore_label')
+    @patch('ceph_volume.objectstore.raw.rollback_osd')
+    @patch('ceph_volume.objectstore.raw.Raw.osd_mkfs')
+    @patch('ceph_volume.objectstore.raw.Raw.prepare_osd_req', Mock())
+    @patch('ceph_volume.objectstore.raw.Raw.precondition_block_device', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id', Mock(return_value='1'))
+    def test_safe_prepare_mkfs_failure_wipes_label(self,
+                                                   m_osd_mkfs,
+                                                   m_rollback_osd,
+                                                   m_has_bluestore_label,
+                                                   m_zap_bluestore,
+                                                   is_root,
+                                                   factory):
+        m_osd_mkfs.side_effect = RuntimeError('mkfs failed')
+        # only the block and db devices got a label before mkfs failed
+        m_has_bluestore_label.side_effect = lambda dev: dev != '/dev/foo2'
+        args = factory(osd_id='1', crush_device_class=None, no_tmpfs=False)
+        self.raw_bs.args = args
+        self.raw_bs.block_device_path = '/dev/foo0'
+        self.raw_bs.db_device_path = '/dev/foo1'
+        self.raw_bs.wal_device_path = '/dev/foo2'
+        with pytest.raises(RuntimeError):
+            self.raw_bs.safe_prepare()
+        assert m_rollback_osd.mock_calls == [call('1')]
+        assert m_zap_bluestore.mock_calls == [call('/dev/foo0'), call('/dev/foo1')]
+
+    @patch('ceph_volume.objectstore.raw.zap_bluestore')
+    @patch('ceph_volume.objectstore.raw.disk.has_bluestore_label', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.rollback_osd', Mock())
+    @patch('ceph_volume.objectstore.raw.Raw.osd_mkfs')
+    @patch('ceph_volume.objectstore.raw.Raw.prepare_osd_req', Mock())
+    @patch('ceph_volume.objectstore.raw.Raw.precondition_block_device', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id', Mock(return_value='1'))
+    def test_safe_prepare_wipe_failure_keeps_original_error(self,
+                                                            m_osd_mkfs,
+                                                            m_zap_bluestore,
+                                                            is_root,
+                                                            factory):
+        m_osd_mkfs.side_effect = RuntimeError('mkfs failed')
+        m_zap_bluestore.side_effect = RuntimeError('zap failed')
+        args = factory(osd_id='1', crush_device_class=None, no_tmpfs=False)
+        self.raw_bs.args = args
+        self.raw_bs.block_device_path = '/dev/foo0'
+        with pytest.raises(RuntimeError, match='mkfs failed'):
+            self.raw_bs.safe_prepare()
+
+    @patch('ceph_volume.objectstore.raw.zap_bluestore')
+    @patch('ceph_volume.objectstore.raw.rollback_osd', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
+    def test_safe_prepare_failure_before_mkfs_leaves_device(self,
+                                                            m_create_id,
+                                                            m_zap_bluestore,
+                                                            is_root,
+                                                            factory):
+        m_create_id.side_effect = RuntimeError('no mon')
+        args = factory(osd_id='1', crush_device_class=None, no_tmpfs=False)
+        self.raw_bs.args = args
+        self.raw_bs.block_device_path = '/dev/foo0'
+        with pytest.raises(RuntimeError):
+            self.raw_bs.safe_prepare()
+        assert m_zap_bluestore.mock_calls == []
+
     @patch('ceph_volume.objectstore.raw.Raw.prepare', MagicMock())
     def test_safe_prepare(self,
                           factory,
