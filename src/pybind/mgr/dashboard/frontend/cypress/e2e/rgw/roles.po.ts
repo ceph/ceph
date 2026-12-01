@@ -17,7 +17,7 @@ export class RolesPageHelper extends PageHelper {
     cy.get('cd-rgw-account-roles-list cd-table-actions button[aria-label="Create"]')
       .should('exist')
       .click();
-    cy.get('cd-tearsheet').should('be.visible');
+    cy.get('cd-tearsheet .cds--modal-container').should('be.visible');
     cy.get('cd-tearsheet form').should('exist');
 
     cy.get('#role_name')
@@ -65,7 +65,7 @@ export class RolesPageHelper extends PageHelper {
     cy.intercept('PUT', '**/api/rgw/accounts/*/roles').as('updateRole');
 
     this.openRowAction(name, 'edit');
-    cy.get('cd-tearsheet').should('be.visible');
+    cy.get('cd-tearsheet .cds--modal-container').should('be.visible');
 
     // cds-number clear()+type() is flaky and can leave a leftover digit (e.g. 1 + 3 -> 13).
     cy.get('cds-number[formControlName="max_session_duration"] input')
@@ -94,7 +94,7 @@ export class RolesPageHelper extends PageHelper {
 
   deleteRole(name: string) {
     this.openRowAction(name, 'delete');
-    cy.get('cds-modal').should('be.visible');
+    cy.get('cds-modal .cds--modal-container').should('be.visible');
     cy.get('cds-modal [aria-label="confirmation"]').click({ force: true });
     cy.get('cds-modal')
       .contains('button', /Delete Role|Delete/)
