@@ -29,6 +29,9 @@ To disable the balancer, run the following command:
 
       ceph balancer off
 
+The balancer state is shown under ``services:`` in the output of ``ceph -s``,
+for example ``balancer: active (upmap)`` or ``balancer: inactive (off)``.
+
 The Prometheus module exports the balancer state as ``ceph_balancer_active``
 (1 or 0) and ``ceph_balancer_info{mode="..."}``.
 

@@ -788,6 +788,11 @@ class Module(MgrModule):
                            time.strftime(TIME_FORMAT, time.localtime()))
             effective_active = self.get_balancer_active()
             self.update_inactive_health(effective_active)
+            if effective_active:
+                self.set_service_summary('active (%s)' % self.get_module_option('mode'))
+            else:
+                self.set_service_summary('inactive (%s)' % (
+                    'mode none' if self.active else 'off'))
             if self.active and self.time_permit():
                 self.log.debug('Running')
                 name = 'auto_%s' % time.strftime(TIME_FORMAT, time.gmtime())
