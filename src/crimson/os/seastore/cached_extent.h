@@ -26,7 +26,6 @@ struct cache_test_t;
 
 namespace crimson::os::seastore {
 
-class ExtentCommitter;
 class Transaction;
 class CachedExtent;
 using CachedExtentRef = boost::intrusive_ptr<CachedExtent>;
@@ -195,44 +194,6 @@ enum class extent_pin_state_t : uint8_t {
   Max
 };
 std::ostream &operator<<(std::ostream &, const extent_pin_state_t &);
-
-class ExtentCommitter : public boost::intrusive_ref_counter<
-  ExtentCommitter, boost::thread_unsafe_counter> {
-public:
-  ExtentCommitter(CachedExtent &extent, Transaction &t)
-    : extent(extent), t(t) {}
-
-  // commit all extent states to the prior instance,
-  // except poffset and extent content
-  void commit_state();
-
-  void commit_data();
-
-  // synchronize last_committed_crc among mutation pending extents
-  void sync_checksum();
-
-  void sync_dirty_from();
-
-  void sync_version();
-
-  void commit_and_share_paddr();
-
-  void commit_shadow_demote(Transaction&);
-  void commit_shadow_promote(Transaction&);
-private:
-  // the rewritten extent
-  CachedExtent &extent;
-  Transaction &t;
-
-  void _share_prior_data_to_mutations();
-  void _share_prior_data_to_pending_versions();
-
-  template <typename T>
-  void _set_invalidaters(Transaction &t);
-
-  friend class Cache;
-};
-using ExtentCommitterRef = boost::intrusive_ptr<ExtentCommitter>;
 
 class ExtentIndex;
 class CachedExtent
@@ -846,7 +807,6 @@ private:
   using index = boost::intrusive::set<CachedExtent, index_member_options>;
   friend class ExtentIndex;
   friend class Transaction;
-  friend class ExtentCommitter;
 
   bool is_linked_to_index() {
     return extent_index_hook.is_linked();
@@ -946,10 +906,6 @@ private:
 
   // This field is used by ExtentPinboard
   extent_pin_state_t pin_state = extent_pin_state_t::Fresh;
-
-  ExtentCommitterRef committer;
-
-  void new_committer(Transaction &t);
 
   bool is_shadow = false;
 
