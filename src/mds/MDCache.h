@@ -1632,6 +1632,7 @@ private:
   // Stores the symlink target on the file object's head
   bool symlink_recovery;
   enum dirfrag_killpoint kill_dirfrag_at;
+  std::set<const Message*> inject_delayed_expires; // mds_inject_cache_expire_delay
 
   // File size recovery
   RecoveryQueue recovery_queue;
