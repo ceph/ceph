@@ -676,14 +676,8 @@ SignedTokenEngine::authenticate(const DoutPrefixProvider* dpp,
 
   if (memcmp(local_tok_bl.c_str(), tok_bl.c_str(),
              local_tok_bl.length()) != 0) {
-    std::string buf;
-    buf.reserve(local_tok_bl.length() * 2);
-
-    buf_to_hex(
-        std::span{local_tok_bl.c_str(), local_tok_bl.length()},
-        std::back_inserter(buf));
-
-    ldpp_dout(dpp, 0) << "NOTICE: tokens mismatch tok=" << buf << dendl;
+    ldpp_dout(dpp, 0) << "NOTICE: tokens mismatch for swift user "
+                      << swift_user << dendl;
     return result_t::deny(-EPERM);
   }
 
