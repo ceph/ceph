@@ -1,49 +1,43 @@
-import { Directive, ElementRef, HostListener, Input, OnInit, Renderer2 } from '@angular/core';
+import { Directive, Host, Input, OnDestroy, OnInit } from '@angular/core';
+import { IconButton } from 'carbon-components-angular';
+import { Subject } from 'rxjs';
+import { takeUntil } from 'rxjs/operators';
 
 @Directive({
   selector: '[cdPasswordButton]',
+  exportAs: 'cdPasswordButton',
   standalone: false
 })
-export class PasswordButtonDirective implements OnInit {
-  private iElement: HTMLElement;
-
+export class PasswordButtonDirective implements OnInit, OnDestroy {
   @Input()
   private cdPasswordButton: string;
 
-  constructor(
-    private elementRef: ElementRef,
-    private renderer: Renderer2
-  ) {}
+  passwordVisible = false;
+
+  private destroy$ = new Subject<void>();
+
+  constructor(@Host() private iconButton: IconButton) {}
 
   ngOnInit() {
-    this.renderer.setAttribute(this.elementRef.nativeElement, 'tabindex', '-1');
-    this.iElement = this.renderer.createElement('i');
-    this.renderer.addClass(this.iElement, 'fa');
-    this.renderer.appendChild(this.elementRef.nativeElement, this.iElement);
-    this.update();
+    this.iconButton.click.pipe(takeUntil(this.destroy$)).subscribe(() => this.toggle());
+  }
+
+  ngOnDestroy() {
+    this.destroy$.next();
+    this.destroy$.complete();
   }
 
   private getInputElement() {
     return document.getElementById(this.cdPasswordButton) as HTMLInputElement;
   }
 
-  private update() {
+  private toggle() {
     const inputElement = this.getInputElement();
-    if (inputElement && inputElement.type === 'text') {
-      this.renderer.removeClass(this.iElement, 'fa-eye');
-      this.renderer.addClass(this.iElement, 'fa-eye-slash');
-    } else {
-      this.renderer.removeClass(this.iElement, 'fa-eye-slash');
-      this.renderer.addClass(this.iElement, 'fa-eye');
+    if (!inputElement) {
+      return;
     }
-  }
-
-  @HostListener('click')
-  onClick() {
-    const inputElement = this.getInputElement();
     // Modify the type of the input field.
     inputElement.type = inputElement.type === 'password' ? 'text' : 'password';
-    // Update the button icon/tooltip.
-    this.update();
+    this.passwordVisible = inputElement.type === 'text';
   }
 }
