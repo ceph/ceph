@@ -1039,6 +1039,83 @@ TEST_F(ECSparseReadTest, MapextFromOffsetInsideZeroHole) {
   verify_mapext(oid, 4096, 4096, expected_extents);
 }
 
+// ---------------------------------------------------------------------------
+// MAPEXT ranges at / past the end of the object.
+//
+// do_sparse_read() clamps the read range to the object size before issuing the
+// backend read (empty result when offset >= size, shortened length when the
+// range runs past the end).  MAPEXT must behave the same way.  On a Fast EC
+// pool an unclamped MAPEXT whose range lies entirely at or past the end of the
+// object produces no shard reads and trips ceph_assert(reads_sent) in
+// ECCommon::do_read_op(), crashing the primary OSD.  On a replicated pool the
+// same call simply returns an empty map.  These are parametrised so both pool
+// types are exercised with identical expectations.
+// ---------------------------------------------------------------------------
+
+// mapext starting exactly at the object size: nothing is allocated at or past
+// the end, so the result must be an empty map (and must not crash the OSD).
+TEST_P(SparseReadTest, MapextAtObjectSize) {
+  std::string oid = "mapext_at_object_size";
+
+  // 8 KiB object == exactly one EC stripe (k=2, 4K chunks) for the Fast EC
+  // pool, so the range lands on a stripe boundary with no padding.
+  bufferlist data_bl = create_pattern_buffer(8192, 'A');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 0));
+
+  std::map<uint64_t, uint64_t> expected_extents;
+  verify_mapext(oid, 8192, 4096, expected_extents);
+}
+
+// mapext starting past the object size: this is the reported crash case.
+// mapext(size + 4096, 4096) on an 8 KiB object maps entirely to shard 1 at a
+// shard offset beyond the object, producing no shard reads.
+TEST_P(SparseReadTest, MapextPastObjectEnd) {
+  std::string oid = "mapext_past_object_end";
+
+  bufferlist data_bl = create_pattern_buffer(8192, 'B');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 0));
+
+  std::map<uint64_t, uint64_t> expected_extents;
+  verify_mapext(oid, 8192 + 4096, 4096, expected_extents);
+}
+
+// mapext with length 0 wants nothing from any shard and must return an empty
+// map rather than reaching the no-shard-reads assert.
+TEST_P(SparseReadTest, MapextZeroLength) {
+  std::string oid = "mapext_zero_length";
+
+  bufferlist data_bl = create_pattern_buffer(8192, 'C');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 0));
+
+  std::map<uint64_t, uint64_t> expected_extents;
+  verify_mapext(oid, 0, 0, expected_extents);
+}
+
+// mapext with length 0 at a non-zero offset: also an empty map.
+TEST_P(SparseReadTest, MapextZeroLengthNonZeroOffset) {
+  std::string oid = "mapext_zero_length_offset";
+
+  bufferlist data_bl = create_pattern_buffer(8192, 'D');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 0));
+
+  std::map<uint64_t, uint64_t> expected_extents;
+  verify_mapext(oid, 4096, 0, expected_extents);
+}
+
+// mapext starting inside the object but running past its end: the length must
+// be clamped to the object size, returning only the in-bounds portion.
+// mapext(4096, 8192) on an 8 KiB object returns just [4096, 8192).
+TEST_P(SparseReadTest, MapextRangeRunsPastObjectEnd) {
+  std::string oid = "mapext_range_runs_past_end";
+
+  bufferlist data_bl = create_pattern_buffer(8192, 'E');
+  ASSERT_EQ(0, ioctx.write(oid, data_bl, data_bl.length(), 0));
+
+  // Only [4096, 8192) is within the object.
+  std::map<uint64_t, uint64_t> expected_extents = {{4096, 4096}};
+  verify_mapext(oid, 4096, 8192, expected_extents);
+}
+
 // Test multiple sequential writes building up an object
 TEST_P(SparseReadTest, SequentialWrites) {
   std::string oid = "sequential_writes";

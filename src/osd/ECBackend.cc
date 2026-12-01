@@ -1737,6 +1737,11 @@ int ECBackend::objects_sparse_read_async(
     return -EOPNOTSUPP;
   }
 
+  // Callers must clamp the range to the object size and short-circuit an empty
+  // range themselves; an empty range produces no shard reads and trips
+  // ceph_assert(reads_sent) in the read pipeline.
+  ceph_assert(length > 0);
+
   dout(20) << __func__ << ": hoid=" << hoid
            << " ro_range=[" << offset << "~" << length << "]"
            << " object_size=" << object_size << dendl;
@@ -1782,6 +1787,11 @@ int ECBackend::objects_mapext_async(
   if (!sinfo.supports_direct_reads()) {
     return -EOPNOTSUPP;
   }
+
+  // Callers must clamp the range to the object size and short-circuit an empty
+  // range themselves; an empty range produces no shard reads and trips
+  // ceph_assert(reads_sent) in the read pipeline.
+  ceph_assert(length > 0);
 
   std::list<ec_align_t> to_read = {{offset, length, op_flags}};
   bool needs_reconstruct = false;
