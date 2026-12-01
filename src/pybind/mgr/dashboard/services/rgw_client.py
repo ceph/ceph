@@ -38,7 +38,7 @@ from ..settings import Settings
 from ..tools import dict_contains_path, dict_get, json_str_to_object, str_to_bool
 from .ceph_service import CephService
 from .orchestrator import OrchClient
-from .service import RgwServiceManager
+from .service import RgwServiceManager, parse_rgw_endpoint
 
 try:
     from typing import Any, Dict, List, Optional, Tuple, Union
@@ -111,6 +111,8 @@ def _get_daemons() -> Dict[str, RgwDaemon]:
     Retrieve RGW daemon info from MGR.
     """
     service_map = mgr.get('service_map')
+    if Settings.RGW_API_ENDPOINTS:
+        return _get_configured_daemons(service_map)
     if not dict_contains_path(service_map, ['services', 'rgw', 'daemons']):
         raise NoRgwDaemonsException
 
@@ -130,6 +132,43 @@ def _get_daemons() -> Dict[str, RgwDaemon]:
     if not daemons:
         raise NoRgwDaemonsException
 
+    return daemons
+
+
+def _get_configured_daemons(service_map: Dict[str, Any]) -> Dict[str, RgwDaemon]:
+    """
+    Build the daemons named in RGW_API_ENDPOINTS. Their host, port and scheme
+    come only from that setting; the service map supplies the realm, zonegroup
+    and zone of an entry reporting the same daemon name.
+    """
+    endpoints = Settings.RGW_API_ENDPOINTS
+    if not isinstance(endpoints, dict):
+        raise DashboardException(msg='RGW_API_ENDPOINTS must map RGW daemon names to URLs',
+                                 http_status_code=500, component='rgw')
+
+    metadata_by_name: Dict[str, Dict[str, Any]] = {}
+    if dict_contains_path(service_map, ['services', 'rgw', 'daemons']):
+        for daemon_info in service_map['services']['rgw']['daemons'].values():
+            metadata = daemon_info.get('metadata', {})
+            if 'id' in metadata:
+                metadata_by_name[metadata['id']] = metadata
+
+    daemons: Dict[str, RgwDaemon] = {}
+    for name, url in endpoints.items():
+        daemon = RgwDaemon()
+        try:
+            daemon.host, daemon.port, daemon.ssl = parse_rgw_endpoint(url)
+        except ValueError as error:
+            raise DashboardException(msg=str(error), http_status_code=500, component='rgw')
+        metadata = metadata_by_name.get(name, {})
+        daemon.name = name
+        daemon.realm_name = metadata.get('realm_name', '')
+        daemon.zonegroup_name = metadata.get('zonegroup_name', '')
+        daemon.zonegroup_id = metadata.get('zonegroup_id', '')
+        daemon.zone_name = metadata.get('zone_name', '')
+        daemons[name] = daemon
+        logger.info('Using configured RGW endpoint for daemon %s: host=%s, port=%d, ssl=%s',
+                    name, daemon.host, daemon.port, str(daemon.ssl))
     return daemons
 
 
@@ -333,7 +372,8 @@ class RgwClient(RestClient):
                 Settings.RGW_API_SECRET_KEY,
                 Settings.RGW_API_ADMIN_RESOURCE,
                 Settings.RGW_API_SSL_VERIFY,
-                Settings.RGW_HOSTNAME_PER_DAEMON
+                Settings.RGW_HOSTNAME_PER_DAEMON,
+                Settings.RGW_API_ENDPOINTS
                 )
 
     @staticmethod

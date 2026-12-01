@@ -11,7 +11,7 @@ from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
     append_rgw_realm_zone
 from ..services.service import NoCredentialsException
 from ..settings import Settings
-from ..tests import CLICommandTestMixin, RgwStub
+from ..tests import CLICommandTestMixin, CmdException, RgwStub
 
 
 @patch('dashboard.services.rgw_client.RgwClient._get_user_id', Mock(
@@ -374,6 +374,103 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
             instance = RgwClient.admin_instance()
         is_reachable.assert_not_called()
         self.assertEqual(instance.daemon.name, 'daemon1')
+
+    def _set_endpoints(self, endpoints):
+        self.CONFIG_KEY_DICT['RGW_API_ENDPOINTS'] = str(endpoints)
+
+    def test_configured_endpoint_is_used(self):
+        Settings.RGW_API_SSL_VERIFY = False
+        self._set_endpoints({'daemon1': 'https://rgw1.example.com:8443'})
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon1')
+        self.assertEqual(instance.base_url, 'https://rgw1.example.com:8443')
+        self.assertEqual(instance.daemon.realm_name, 'realm1')
+        self.assertEqual(instance.daemon.zone_name, 'zone1')
+
+    def test_configured_endpoint_kept_for_other_entry_with_same_name(self):
+        daemons = mgr.get('service_map')['services']['rgw']['daemons']
+        daemons['9999'] = {
+            'addr': '192.0.2.99:6800/1',
+            'metadata': dict(daemons['5297']['metadata'], **{
+                'frontend_config#0': 'beast port=9999',
+                'hostname': 'other.example.com'})
+        }
+        self._set_endpoints({'daemon1': 'http://rgw1.example.com:8000'})
+        instance = RgwClient.admin_instance(daemon_name='daemon1')
+        self.assertEqual(instance.base_url, 'http://rgw1.example.com:8000')
+
+    def test_configured_endpoint_kept_when_entry_is_replaced(self):
+        entry = mgr.get('service_map')['services']['rgw']['daemons']['5297']
+        entry['addr'] = '192.0.2.99:6800/1'
+        entry['metadata']['frontend_config#0'] = 'beast port=9999'
+        entry['metadata']['hostname'] = 'other.example.com'
+        self._set_endpoints({'daemon1': 'http://rgw1.example.com:8000'})
+        instance = RgwClient.admin_instance(daemon_name='daemon1')
+        self.assertEqual(instance.base_url, 'http://rgw1.example.com:8000')
+
+    @patch.object(RgwMultisite, 'get_all_zonegroups_info',
+                  Mock(return_value={'default_zonegroup': 'zonegroup1-id'}))
+    def test_daemon_without_configured_endpoint_is_not_used(self):
+        self._set_endpoints({'daemon2': 'http://rgw2.example.com:8002'})
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon2')
+        self.assertEqual(instance.base_url, 'http://rgw2.example.com:8002')
+
+        with patch.object(mgr, 'send_rgwadmin_command',
+                          return_value=self._radosgw_admin_result_user_realm1), \
+                self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance(daemon_name='daemon1')
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_configured_endpoint_without_service_map_entry(self):
+        RgwStub.get_mgr_no_services()
+        self._set_endpoints({'gateway': 'http://[2001:db8::1]:8080'})
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.base_url, 'http://[2001:db8::1]:8080')
+        self.assertEqual(instance.daemon.realm_name, '')
+
+    def test_invalid_configured_endpoint_raises(self):
+        for value in ['http://rgw1.example.com:8000',
+                      {'daemon1': 'rgw1.example.com:8000'},
+                      {'daemon1': 'ftp://rgw1.example.com'},
+                      {'daemon1': 'http://rgw1.example.com:8000/admin'},
+                      {'daemon1': 'http://rgw1.example.com:99999'},
+                      {'daemon1': 'http://user@rgw1.example.com'}]:
+            with self.subTest(value=value):
+                RgwClient.drop_instance()
+                self._set_endpoints(value)
+                with self.assertRaises(DashboardException) as cm:
+                    RgwClient.admin_instance()
+                self.assertEqual(cm.exception.status, 500)
+
+    def test_changed_endpoint_setting_replaces_cached_client(self):
+        self._set_endpoints({'daemon1': 'http://rgw1.example.com:8000'})
+        RgwClient.admin_instance()
+        self._set_endpoints({'daemon1': 'http://rgw1b.example.com:8000'})
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.base_url, 'http://rgw1b.example.com:8000')
+
+    def test_set_rgw_endpoint_command(self):
+        result = self.exec_cmd('set-rgw-endpoint', daemon_name='daemon1',
+                               url='https://rgw1.example.com:8443')
+        self.assertEqual(result, 'RGW endpoint for daemon daemon1 configured')
+        self.exec_cmd('set-rgw-endpoint', daemon_name='daemon2', url='http://rgw2.example.com')
+        self.assertEqual(Settings.RGW_API_ENDPOINTS, {
+            'daemon1': 'https://rgw1.example.com:8443',
+            'daemon2': 'http://rgw2.example.com'
+        })
+
+        result = self.exec_cmd('unset-rgw-endpoint', daemon_name='daemon1')
+        self.assertEqual(result, 'RGW endpoint for daemon daemon1 removed')
+        self.assertEqual(Settings.RGW_API_ENDPOINTS, {'daemon2': 'http://rgw2.example.com'})
+
+    def test_set_rgw_endpoint_command_refuses_invalid_url(self):
+        with self.assertRaises(CmdException) as cm:
+            self.exec_cmd('set-rgw-endpoint', daemon_name='daemon1',
+                          url='rgw1.example.com:8443')
+        self.assertEqual(cm.exception.retcode, -errno.EINVAL)
+        self.assertIn('Invalid RGW endpoint', str(cm.exception))
+        self.assertNotIn('RGW_API_ENDPOINTS', self.CONFIG_KEY_DICT)
 
 
 class RgwClientHelperTest(TestCase):
