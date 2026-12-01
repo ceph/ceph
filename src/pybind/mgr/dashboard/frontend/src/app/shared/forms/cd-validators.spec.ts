@@ -940,7 +940,7 @@ describe('CdValidators', () => {
     });
 
     describe('bucketExistence', () => {
-      const rgwBucketService = new RgwBucketService(undefined, undefined);
+      const rgwBucketService = new RgwBucketService(undefined, undefined, undefined);
 
       beforeEach(() => {
         form = new CdFormGroup({
