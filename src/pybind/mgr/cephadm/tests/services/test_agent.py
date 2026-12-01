@@ -3,10 +3,8 @@ from unittest.mock import patch
 
 import pytest
 
-from ceph.deployment.service_spec import (
-    PlacementSpec,
-    ServiceSpec,
-)
+from ceph.deployment.service_spec import ServiceSpec
+from cephadm.agent import CephadmAgentHelpers
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.services.service_registry import service_registry
 from cephadm.tlsobject_types import TLSCredentials, EMPTY_TLS_CREDENTIALS
@@ -33,7 +31,10 @@ class TestAgent:
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_deploy_cephadm_agent(self, _run_cephadm, _get_ceph_volume_image, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
-        agent_spec = ServiceSpec(service_type="agent", placement=PlacementSpec(count=1))
+        # the agent service is owned by use_agent: 'orch apply' accepts only
+        # the default spec, and 'orch rm' is refused while use_agent is true
+        cephadm_module.use_agent = True
+        agent_spec = CephadmAgentHelpers.agent_spec()
         agent_config = {
             "agent.json": json.dumps({
                 "target_ip": "::1",
@@ -54,7 +55,8 @@ class TestAgent:
             "listener.key": f"{ceph_generated_key}",
         }
 
-        with with_host(cephadm_module, 'test'):
+        with with_host(cephadm_module, 'test'), \
+                patch('cephadm.agent.CephadmAgentHelpers.check_agent_service_remove'):
             with with_service(cephadm_module, agent_spec):
                 _run_cephadm.assert_called_with(
                     "test",
@@ -99,7 +101,11 @@ class TestAgent:
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         agent_spec = ServiceSpec.from_json({'service_type': 'agent',
                                             'placement': {'host_pattern': '*'}})
-        with with_host(cephadm_module, 'test'):
+        # the agent service is owned by use_agent: 'orch apply' is refused
+        # while it is false, and 'orch rm' while it is true
+        cephadm_module.use_agent = True
+        with with_host(cephadm_module, 'test'), \
+                patch('cephadm.agent.CephadmAgentHelpers.check_agent_service_remove'):
             with with_service(cephadm_module, agent_spec):
                 deploys = [c for c in _run_cephadm.call_args_list
                            if c.args[1] == 'agent.test' and c.args[2] == ['_orch', 'deploy']]
