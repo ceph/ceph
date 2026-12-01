@@ -1523,6 +1523,7 @@ private:
     MDRequestRef mdr;
     std::set<mds_rank_t> notify_ack_waiting;
     bool finishing = false;
+    bool inject_gather_done = false;	// mds_inject_fragment_frozen_gather
 
     // for deadlock detection
     bool all_frozen = false;

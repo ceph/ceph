@@ -12601,6 +12601,24 @@ void MDCache::dispatch_fragment_dir(const MDRequestRef& mdr, bool abort_if_freez
       mdr->aborted = true;
     }
 
+    if (!mdr->aborted && info.all_frozen && diri->is_auth() &&
+        !info.inject_gather_done &&
+        g_conf().get_val<bool>("mds_inject_fragment_frozen_gather")) {
+      // testing only: flush the scattered stats into the inode while the
+      // dirfrags are frozen, so that the frozen dirfrags miss the update of
+      // their accounted stats
+      info.inject_gather_done = true;
+      dout(0) << __func__ << ": forcing a scatter gather on " << *diri
+              << " (injected)" << dendl;
+      auto ls = mds->mdlog->get_current_segment();
+      mds->locker->mark_updated_scatterlock(&diri->filelock);
+      ls->dirty_dirfrag_dir.push_back(&diri->item_dirty_dirfrag_dir);
+      mds->locker->mark_updated_scatterlock(&diri->nestlock);
+      ls->dirty_dirfrag_nest.push_back(&diri->item_dirty_dirfrag_nest);
+      mds->locker->scatter_nudge(&diri->filelock, nullptr, true);
+      mds->locker->scatter_nudge(&diri->nestlock, nullptr, true);
+    }
+
     if (!mdr->aborted) {
       MutationImpl::LockOpVec lov;
       lov.add_wrlock(&diri->dirfragtreelock);
