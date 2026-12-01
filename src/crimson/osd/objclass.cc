@@ -557,6 +557,11 @@ uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
 // the classical OSD, it's different b/c of how the dout macro expands.
 int cls_log(int level, const char *format, ...)
 {
+   // Do not format a message that dout() would drop. This is the same
+   // check that the crimson dout_impl does.
+   if (!crimson::common::local_conf()->subsys.should_gather(dout_subsys, level)) {
+     return 0;
+   }
    size_t size = 256;
    va_list ap;
    while (1) {
