@@ -1706,6 +1706,24 @@ options:
   default: false
   services:
   - mds
+- name: mds_inject_lock_cache_skip_cap_check
+  type: bool
+  level: dev
+  desc: create lock caches even if the client lacks the cap for the operation
+  long_desc: Testing only. Lets a client that does not do asynchronous directory
+    operations (e.g. ceph-fuse) exercise the lock cache paths.
+  default: false
+  services:
+  - mds
+- name: mds_inject_fragment_freeze_hold
+  type: float
+  level: dev
+  desc: keep dirfrags that are about to be fragmented freezing for this many seconds
+  long_desc: Testing only. Takes an extra auth pin on each dirfrag that starts
+    freezing for a split or merge and drops it after this delay.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
