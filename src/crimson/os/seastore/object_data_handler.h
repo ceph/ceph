@@ -525,6 +525,15 @@ private:
       return edge_handle_policy_t::REMAP;
     }
 
+    // The delta based overwrite mutates the extent (and eventually writes it
+    // in place), which would be visible through all of its aliases, so only
+    // unaliased mappings are eligible: the mappings referenced by clones
+    // and the ones having a shadow copy on the other tier need to be remapped.
+    if (edge_mapping.is_clone() ||
+	edge_mapping.has_shadow_val()) {
+      return edge_handle_policy_t::REMAP;
+    }
+
     return edge_handle_policy_t::DELTA_BASED_PUNCH;
   }
 

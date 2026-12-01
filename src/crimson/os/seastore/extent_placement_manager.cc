@@ -1152,6 +1152,13 @@ ExtentPlacementManager::BackgroundProcess::do_background_cycle()
 
   if (proceed_trim) {
     DEBUG("started trimming...");
+    // Embedding the backref lookups in the reclaim transaction (see
+    // do_reclaim_space()) makes it safe to run the TRIM_ALLOC backref merge
+    // concurrently with a reclaim, but doing so is not a win: measured over
+    // 8 runs at 75% utilization it left throughput unchanged while doubling
+    // the transaction invalidation rate (1.85% -> 2.71%) and making write
+    // amplification bimodal (sd 0.08 -> 0.41) by reclaiming victims earlier,
+    // while they still held more live data. Kept sequential.
     return trimmer->trim(force_trim
     ).finally([this, trim_usage, should_abort_cleaner_usage, FNAME] {
       DEBUG("finished trimming");
