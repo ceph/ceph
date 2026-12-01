@@ -2164,6 +2164,39 @@ class CephadmUpgrade:
         self.upgrade_state.has_set_cephx_allowed_ciphers = True
         self._save_upgrade_state()
 
+    def _insecure_service_key_entities(self) -> Set[str]:
+        """
+        Return the auth entities (e.g. "osd.0", "mgr.x", "mon.") that the mons
+        report as still holding a service key of an insecure type.
+        """
+        entities: Set[str] = set()
+        # this could be done in less lines but I like keeping a note
+        # of what we expect the types to be at each level since it comes
+        # in as an unstructured dict we have minimal control over
+        health_checks: Dict[str, Any] = json.loads(self.mgr.get('health')['json']).get('checks', {})
+        insecure_service_key_warnings: Dict[str, Union[Dict[str, str], List[Dict[str, str]]]] = \
+            health_checks.get('AUTH_INSECURE_SERVICE_KEY_TYPE', {})
+        # ignoring type on this next line as mypy will complain that
+        # List[Dict[str, str]] != Union[Dict[str, str], List[Dict[str, str]]]
+        # but we're expecting this entry in the dict to be List[Dict[str, str]]
+        insecure_key_details: List[Dict[str, str]] = insecure_service_key_warnings.get('detail', [])  # type: ignore
+        for detail in insecure_key_details:
+            msg: str = detail.get('message', '')
+            # expected format of this error message is
+            # "entity <entity-name> using insecure key type: <key-type>"
+            # for example: "entity osd.0 using insecure key type: aes"
+            # If this format changes in the future this will need to
+            # be updated
+            if msg and 'using insecure key' in msg:
+                try:
+                    entities.add(msg.split(' ')[1])
+                except Exception as e:
+                    logger.error(
+                        'Failed to get entity name from insecure key warning %s: %s',
+                        msg, str(e)
+                    )
+        return entities
+
     def _rotate_mgr_mon_auth_keys(self, target_image: str, target_digests: Optional[List[str]] = None) -> None:
         if self.upgrade_state:
             if self.upgrade_state.rotated_mgr_mon_auth_key_daemons is None:
@@ -2187,8 +2220,16 @@ class CephadmUpgrade:
                     # If the cluster already allows only aes256k, skip so we do
                     # not re-enable the weaker aes cipher.
                     self._maybe_set_cephx_allowed_ciphers()
+                # The list of rotated daemons only lives as long as this
+                # upgrade, so a later staggered upgrade would rotate (and
+                # redeploy) every mgr and mon again. Only rotate keys the
+                # mons still report as insecure, like we do for OSD/MDS.
+                insecure_entities = self._insecure_service_key_entities()
                 for dd in self.mgr.cache.get_daemons_by_service('mgr'):
                     if dd.name() in self.upgrade_state.rotated_mgr_mon_auth_key_daemons:
+                        continue
+                    if dd.name() not in insecure_entities:
+                        self.mgr.log.debug(f'Skipping key rotation of {dd.name()}, key is already secure')
                         continue
                     assert dd.daemon_type is not None
                     assert dd.daemon_id is not None
@@ -2213,7 +2254,10 @@ class CephadmUpgrade:
                     self._save_upgrade_state()
                 # mon daemons share a key, only do one key rotation
                 # but still trigger redeploy for each mon
-                if 'mon' not in self.upgrade_state.rotated_mgr_mon_auth_key_daemons:
+                if (
+                    'mon' not in self.upgrade_state.rotated_mgr_mon_auth_key_daemons
+                    and 'mon.' in insecure_entities
+                ):
                     logger.info('Rotating mon keyring')
                     self.mgr.key_rotate(
                         CephadmDaemonDeploySpec.from_daemon_description(
@@ -2223,6 +2267,9 @@ class CephadmUpgrade:
                     self.upgrade_state.rotated_mgr_mon_auth_key_daemons.append('mon')
                     self._save_upgrade_state()
                 for dd in mon_daemons:
+                    # only redeploy the mons if this upgrade rotated their key
+                    if 'mon' not in self.upgrade_state.rotated_mgr_mon_auth_key_daemons:
+                        break
                     if dd.name() in self.upgrade_state.rotated_mgr_mon_auth_key_daemons:
                         continue
                     assert dd.daemon_type is not None
@@ -2329,38 +2376,13 @@ class CephadmUpgrade:
                 return False
             return True
 
-        insecure_key_daemons: List[str] = []
+        insecure_key_daemons: Set[str] = set()
         if to_upgrade and to_upgrade[0][0].daemon_type in ['osd', 'mds']:
-            # for tracking if we need to rotate the keyring of an OSD/MDS daemon
             # Since https://github.com/ceph/ceph/commit/63839dc9960fdf069c2032eb1a0df9c9540005b2
-            # this can be done at upgrade time. Check if the health warning mentions the
-            # OSD/MDS we're upgrading should also get a key rotation first
-            # this could be done in less lines but I like keeping a note
-            # of what we expect the types to be at each level since it comes
-            # in as an unstructured dict we have minimal control over
-            health_checks: Dict[str, Any] = json.loads(self.mgr.get('health')['json']).get('checks')
-            insecure_service_key_warnings: Dict[str, Union[Dict[str, str], List[Dict[str, str]]]] = \
-                health_checks.get('AUTH_INSECURE_SERVICE_KEY_TYPE', {})
-            # ignoring type on this next line as mypy will complain that
-            # List[Dict[str, str]] != Union[Dict[str, str], List[Dict[str, str]]]
-            # but we're expecting this entry in the dict to be List[Dict[str, str]]
-            insecure_key_details: List[Dict[str, str]] = insecure_service_key_warnings.get('detail', [])  # type: ignore
-            for detail in insecure_key_details:
-                msg: str = detail.get('message', '')
-                # expected format of this error message is
-                # "entity <daemon-name> using insecure key type: <key-type>"
-                # for example: "entity osd.0 using insecure key type: aes"
-                # If this format changes in the future this will need to
-                # be updated
-                if msg and 'using insecure key' in msg:
-                    try:
-                        dname = msg.split(' ')[1]
-                        insecure_key_daemons.append(dname)
-                    except Exception as e:
-                        logger.error(
-                            'Failed to get daemon name from insecure key warning %s: %s',
-                            msg, str(e)
-                        )
+            # the keyring of an OSD/MDS daemon can be rotated at upgrade time.
+            # The OSD/MDS we're upgrading should also get a key rotation first
+            # if the health warning mentions it
+            insecure_key_daemons = self._insecure_service_key_entities()
 
         for d_entry in to_upgrade:
             if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:

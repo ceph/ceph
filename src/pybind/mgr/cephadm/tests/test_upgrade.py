@@ -2829,11 +2829,68 @@ def test_rotate_mgr_mon_auth_keys_goes_through_cipher_check(
     get_daemons_by_service.side_effect = \
         lambda service_name: [mon] if service_name == 'mon' else []
     _detect_need_upgrade.return_value = ([], [], 0, 0)  # no mons still need upgrading
+    _set_insecure_service_keys(cephadm_module, [])
     cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 0)
 
     cephadm_module.upgrade._rotate_mgr_mon_auth_keys('target_image', ['digest1'])
 
     _maybe_set_cephx_allowed_ciphers.assert_called_once_with()
+
+
+def _set_insecure_service_keys(cephadm_module: CephadmOrchestrator, entities: List[str]) -> None:
+    """Report entities in AUTH_INSECURE_SERVICE_KEY_TYPE the way the mons do."""
+    checks = {}
+    if entities:
+        checks['AUTH_INSECURE_SERVICE_KEY_TYPE'] = {
+            'detail': [{'message': f'entity {e} using insecure key type: aes'} for e in entities]
+        }
+    cephadm_module.mock_store_set('_ceph_get', 'health', {'json': json.dumps({'checks': checks})})
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.upgrade.CephadmUpgrade._maybe_set_cephx_allowed_ciphers")
+@mock.patch("cephadm.upgrade.CephadmUpgrade._detect_need_upgrade")
+@mock.patch("cephadm.module.CephadmOrchestrator._daemon_action")
+@mock.patch("cephadm.module.CephadmOrchestrator._daemon_action_set_image")
+@mock.patch("cephadm.module.CephadmOrchestrator.key_rotate")
+@mock.patch("cephadm.module.HostCache.get_daemons_by_service")
+@pytest.mark.parametrize(
+    "insecure,rotated,redeployed",
+    [
+        # a later staggered upgrade: every key was rotated already
+        pytest.param([], [], [], id='all-secure'),
+        pytest.param(['mgr.y', 'mon.'], ['mgr.y', 'mon.'], ['mgr.y', 'mon.a', 'mon.b'],
+                     id='all-insecure'),
+        # mons share one key, they are only redeployed if it was rotated
+        pytest.param(['mgr.y'], ['mgr.y'], ['mgr.y'], id='only-mgr-insecure'),
+        pytest.param(['mon.'], ['mon.'], ['mon.a', 'mon.b'], id='only-mon-insecure'),
+    ],
+)
+def test_rotate_mgr_mon_auth_keys_only_insecure(
+    get_daemons_by_service,
+    key_rotate,
+    _daemon_action_set_image,
+    _daemon_action,
+    _detect_need_upgrade,
+    _maybe_set_cephx_allowed_ciphers,
+    insecure,
+    rotated,
+    redeployed,
+    cephadm_module: CephadmOrchestrator,
+):
+    mons = [DaemonDescription(daemon_type='mon', daemon_id=i, hostname='test') for i in ['a', 'b']]
+    mgr = DaemonDescription(daemon_type='mgr', daemon_id='y', hostname='test')
+    get_daemons_by_service.side_effect = \
+        lambda service_name: {'mon': mons, 'mgr': [mgr]}.get(service_name, [])
+    _detect_need_upgrade.return_value = ([], [], 0, 0)  # no mons still need upgrading
+    _set_insecure_service_keys(cephadm_module, insecure)
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 0)
+
+    with mock.patch.object(cephadm_module, 'daemon_is_self', return_value=False):
+        cephadm_module.upgrade._rotate_mgr_mon_auth_keys('target_image', ['digest1'])
+
+    assert [c.args[0].entity_name() for c in key_rotate.call_args_list] == rotated
+    assert [c.args[0].name() for c in _daemon_action.call_args_list] == redeployed
 
 
 def _set_cephx_health_state(
