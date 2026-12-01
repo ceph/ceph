@@ -111,16 +111,38 @@ protected:
     return (bool)parent_of_root;
   }
 
-  void set_root_parent_from_prior_instance() {
+  void take_root_parent_from_prior() {
     auto &me = down_cast();
-    assert(me.is_mutation_pending());
     auto pi = me.get_prior_instance();
     auto &prior = *pi->template cast<T>();
     ceph_assert(prior.parent_of_root);
     ceph_assert(me.t != nullptr);
     parent_of_root = prior.parent_of_root;
     TreeRootLinker<ParentT, T>::link_root(parent_of_root, &me);
-    return;
+    // the pending root may have linked our superseded prior, relink to us
+    auto pending_root = me.t->peek_root();
+    if (pending_root &&
+        pending_root->is_mutation_pending() &&
+        pending_root.get() != parent_of_root.get()) {
+      TreeRootLinker<ParentT, T>::link_root(pending_root, &me);
+      parent_of_root = pending_root;
+    }
+  }
+
+  void set_root_parent_from_prior_instance() {
+    assert(down_cast().is_mutation_pending());
+    take_root_parent_from_prior();
+  }
+
+  /*
+   * A rewrite replaces a tree root with a fresh extent that nothing else
+   * relinks: RootBlock::on_replace_prior() links the prior root node for
+   * rewrite transactions. Called from prepare_commit(), which runs after it,
+   * to overwrite that link.
+   */
+  void set_root_parent_from_rewritten_prior() {
+    assert(down_cast().is_rewrite());
+    take_root_parent_from_prior();
   }
 
   void on_replace_prior() {

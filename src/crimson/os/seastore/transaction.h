@@ -708,10 +708,6 @@ public:
 
   btree_cursor_stats_t cursor_stats;
 
-  /// Set by a background rewrite that changes the LBA tree's shape: its
-  /// commit invalidates the priors so that readers holding one restart.
-  bool force_rewrite_invalidate = false;
-
   struct lmapping_t {
     laddr_t dest = L_ADDR_NULL;
     extent_len_t len = 0;
@@ -916,28 +912,6 @@ inline TransactionRef make_test_transaction() {
     CACHE_HINT_TOUCH)
   );
 }
-/**
- * should_use_no_conflict_publish()
- *
- * Returns true when this (transaction source, extent type) pair should take
- * the no-conflict publish path (i.e avoid invalidate-and-retry and use the
- * committer + visibility hand-off).
- *
- * Currently true for:
- *  - rewrite (background) transactions, for any non-root extent
- *
- *  To be expanded to:
- *  - user (txn_manager) transactions that mutate LBA nodes
- *  - Onode/Omap nodes
- */
-constexpr bool should_use_no_conflict_publish(const Transaction &t,
-                                              extent_types_t ext_type) {
-  if (is_root_type(ext_type)) {
-    return false;
-  }
-  return !t.force_rewrite_invalidate && is_rewrite_transaction(t.get_src());
-}
-
 }
 
 #if FMT_VERSION >= 90000

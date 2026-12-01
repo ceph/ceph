@@ -186,8 +186,14 @@ struct FixedKVInternalNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    // a rewritten node replaces its prior in the cache, so it takes over the
+    // prior's children and root link
+    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
       parent_node_t::prepare_commit();
+    }
+    if (is_rewrite_transaction(t.get_src()) &&
+        this->is_rewrite() && this->is_btree_root()) {
+      this->root_node_t::set_root_parent_from_rewritten_prior();
     }
   }
 
@@ -249,13 +255,11 @@ struct FixedKVInternalNode
   }
 
   void on_replace_prior(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
-      this->parent_node_t::on_replace_prior();
-      if (this->is_btree_root()) {
-        this->root_node_t::on_replace_prior();
-      } else {
-        this->child_node_t::on_replace_prior();
-      }
+    this->parent_node_t::on_replace_prior();
+    if (this->is_btree_root()) {
+      this->root_node_t::on_replace_prior();
+    } else {
+      this->child_node_t::on_replace_prior();
     }
   }
 
@@ -683,8 +687,12 @@ struct FixedKVLeafNode
 
   virtual void do_prepare_commit() = 0;
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
       do_prepare_commit();
+    }
+    if (is_rewrite_transaction(t.get_src()) &&
+        this->is_rewrite() && this->is_btree_root()) {
+      this->root_node_t::set_root_parent_from_rewritten_prior();
     }
     modifications = 0;
   }
@@ -692,13 +700,11 @@ struct FixedKVLeafNode
   virtual void do_on_replace_prior() = 0;
   void on_replace_prior(Transaction &t) final {
     ceph_assert(!this->is_rewrite());
-    if (!is_rewrite_transaction(t.get_src())) {
-      do_on_replace_prior();
-      if (this->is_btree_root()) {
-        this->root_node_t::on_replace_prior();
-      } else {
-        this->child_node_t::on_replace_prior();
-      }
+    do_on_replace_prior();
+    if (this->is_btree_root()) {
+      this->root_node_t::on_replace_prior();
+    } else {
+      this->child_node_t::on_replace_prior();
     }
     modifications = 0;
   }

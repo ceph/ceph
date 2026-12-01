@@ -1037,44 +1037,8 @@ void Cache::commit_retire_extent(
   remove_extent(ref, &t_src);
 
   ref->dirty_from = JOURNAL_SEQ_NULL;
-  laddr_index_erase(ref);
+  laddr_index_erase(t, ref);
   invalidate_extent(t, *ref);
-}
-
-void Cache::stage_visibility_handoff(
-    Transaction& t,
-    CachedExtentRef next,
-    CachedExtentRef prev)
-{
-  LOG_PREFIX(Cache::stage_visibility_handoff);
-  SUBDEBUGT(seastore_t, "", t);
-  assert(next->get_paddr() == prev->get_paddr() ||
-         // prev is being rewritten by a trim_dirty
-         // or cleaner transaction
-         prev->get_paddr().is_record_relative());
-  assert(next->get_paddr().is_absolute() || next->get_paddr().is_root());
-  assert(next->version == prev->version + 1);
-  const auto t_src = t.get_src();
-  ceph_assert(should_use_no_conflict_publish(t, next->get_type()));
-
-  bool was_stable_dirty = prev->is_stable_dirty();
-  if (!was_stable_dirty) {
-    pinboard->remove(*prev);
-  }
-
-  // Block prev/prior into an io-wait state so anyone waiting on
-  // it will not proceed while we are preparing/publishing the new view.
-  prev->set_io_wait(CachedExtent::extent_state_t::DIRTY, true);
-  ceph_assert(next->committer);
-  ceph_assert(prev->committer);
-  ceph_assert(next->committer == prev->committer);
-
-  // commit_state() is called afer commit, a CLEAN prior may still have NULL_TIME.
-  prev->set_modify_time(next->get_modify_time());
-
-  if (!was_stable_dirty) {
-    add_to_dirty(prev, &t_src);
-  }
 }
 
 void Cache::commit_replace_extent(
@@ -1082,13 +1046,14 @@ void Cache::commit_replace_extent(
     CachedExtentRef next,
     CachedExtentRef prev)
 {
-  assert(next->get_paddr() == prev->get_paddr());
+  // paddrs differ when a rewrite relocates the extent
   assert(next->get_paddr().is_absolute() || next->get_paddr().is_root());
   assert(next->version == prev->version + 1);
   const auto t_src = t.get_src();
 
   if (booting) {
-    extents_index.replace(*next, *prev);
+    extents_index.erase(*prev);
+    extents_index.insert(*next);
   }
 
   if (is_root_type(prev->get_type())) {
@@ -1438,11 +1403,8 @@ record_t Cache::prepare_record(
       DEBUGT("invalid mutated extent -- {}", t, *i);
       continue;
     }
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      i->new_committer(t);
-    }
     assert(i->is_exist_mutation_pending() ||
-	   i->prior_instance);
+    i->prior_instance);
     get_by_ext(efforts.mutate_by_ext,
                i->get_type()).increment(i->get_length());
 
@@ -1558,21 +1520,14 @@ record_t Cache::prepare_record(
     }
 
     if (i->is_mutation_pending()) {
-      const bool use_no_conflict =
-        should_use_no_conflict_publish(t, i->get_type());
       // Block the new extent readers until the journal commit completes.
-      i->set_io_wait(CachedExtent::extent_state_t::DIRTY, use_no_conflict);
-
-      if (use_no_conflict) {
-        stage_visibility_handoff(t, i, i->prior_instance);
-      } else {
-        commit_replace_extent(t, i, i->prior_instance);
-      }
+      i->set_io_wait(CachedExtent::extent_state_t::DIRTY, false);
+      commit_replace_extent(t, i, i->prior_instance);
       // else, is_exist_mutation_pending():
       // - it doesn't have prior_instance to replace
       // - handled by add_extent() atomically below
-      }
     }
+  }
 
   // Transaction is now a go, set up in-memory cache state
   // invalidate now invalid blocks
@@ -1588,20 +1543,7 @@ record_t Cache::prepare_record(
     retire_stat.increment(extent->get_length());
     DEBUGT("retired and remove extent {}~0x{:x} -- {}",
 	   t, extent->get_paddr(), extent->get_length(), *extent);
-    if (should_use_no_conflict_publish(t, extent->get_type())) {
-      // avoid extent invalidation on retirement
-      // only adjust dirty bookkeeping
-      // we would invalidate them in complete_commit final stage
-      assert(extent->is_stable());
-      if (extent->is_stable_dirty()) {
-        remove_from_dirty(extent, &trans_src);
-        // set the version to zero because the extent state is now clean
-        // in order to handle this transparently
-        extent->version = 0;
-      }
-    } else {
-      commit_retire_extent(t, extent);
-    }
+    commit_retire_extent(t, extent);
 
     // Note: commit extents and backref allocations in the same place
     if (is_backref_mapped_type(extent->get_type())) {
@@ -1710,20 +1652,9 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
-    i->set_io_wait(CachedExtent::extent_state_t::CLEAN,
-                   should_use_no_conflict_publish(t, i->get_type()));
+    i->set_io_wait(CachedExtent::extent_state_t::CLEAN, false);
     // Note, paddr is known until complete_commit(),
     // so add_extent() later.
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      assert(i->get_prior_instance());
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->set_io_wait(
-        CachedExtent::extent_state_t::CLEAN,
-        should_use_no_conflict_publish(t, i->get_type()));
-    }
   }
 
   for (auto &i: t.ool_block_list) {
@@ -1747,18 +1678,7 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      assert(i->get_prior_instance());
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->committer = i->committer;
-      i->get_prior_instance()->set_io_wait(
-        CachedExtent::extent_state_t::CLEAN, true);
-    }
-    i->set_io_wait(CachedExtent::extent_state_t::CLEAN,
-                   should_use_no_conflict_publish(t, i->get_type()));
+    i->set_io_wait(CachedExtent::extent_state_t::CLEAN, false);
     // Note, paddr is (can be) known until complete_commit(),
     // so add_extent() later.
   }
@@ -1806,18 +1726,11 @@ record_t Cache::prepare_record(
       i->state = CachedExtent::extent_state_t::CLEAN;
     } else {
       assert(i->is_exist_mutation_pending());
-      i->set_io_wait(CachedExtent::extent_state_t::DIRTY,
-                     should_use_no_conflict_publish(t, i->get_type()));
+      i->set_io_wait(CachedExtent::extent_state_t::DIRTY, false);
     }
 
     assert(i->is_logical());
-    if (t.get_src() == transaction_type_t::DEMOTE) {
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->committer = i->committer;
-    } else {
+    if (t.get_src() != transaction_type_t::DEMOTE) {
       // exist mutation pending extents must be in t.mutated_block_list
       add_extent(i);
       const auto t_src = t.get_src();
@@ -2053,11 +1966,6 @@ void Cache::complete_commit(
             t, final_block_start, start_seq);
   for (auto &i: t.retired_set) {
     auto &extent = i.extent;
-    if (should_use_no_conflict_publish(t, extent->get_type())) {
-     // retired extents should remain valid through complete_commit().
-     // We only free space post-commit *AFTER* handoff.
-      assert(extent->is_valid());
-    }
     epm.mark_space_free(extent->get_paddr(), extent->get_length());
   }
 
@@ -2083,43 +1991,25 @@ void Cache::complete_commit(
     i->t = nullptr;
     i->on_initial_write();
     const auto t_src = t.get_src();
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      ceph_assert(i->committer);
-      auto &committer = *i->committer;
-      auto &prior = *i->get_prior_instance();
-      ceph_assert(prior.is_valid());
-      TRACET("committing rewritten extent into "
-             "existing, inline={} -- {}, prior={}",
-             t, is_inline, *i, prior);
-      prior.t = nullptr;
-      committer.commit_state();
-      committer.sync_checksum();
-      committer.commit_and_share_paddr();
-      if (is_lba_backref_node(i->get_type())) {
-        committer.commit_data();
-      }
-      if (i->is_logical()) {
-        if (t.get_src() == transaction_type_t::PROMOTE) {
-          committer.commit_shadow_promote(t);
-        }
-      }
-      touch_extent_fully(prior, &t_src, t.get_cache_hint());
-      committer.sync_version();
-      prior.complete_io();
-      i->committer.reset();
-      prior.committer.reset();
-    } else {
-      TRACET("add extent as fresh, inline={} -- {}",
-             t, is_inline, *i);
-      i->invalidate_hints();
-      add_extent(i);
-      touch_extent_fully(*i, &t_src, t.get_cache_hint());
-      // index newly created onode/coll/log nodes so the first read by
-      // laddr can skip the LBA walk
-      if (is_laddr_indexed(i->get_type())) {
-        laddr_index_insert(
-          i->cast<LogicalCachedExtent>()->get_laddr(), i);
-      }
+    if (i->is_logical() && t.get_src() == transaction_type_t::PROMOTE) {
+      // the prior keeps the shadow set up by PROMOTE
+      auto &lprior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
+      ceph_assert(lprior.get_pin_state() == extent_pin_state_t::Promoting);
+      auto &lext = static_cast<LogicalChildNode&>(*i);
+      auto shadow = lext.get_shadow();
+      assert(shadow && shadow->is_shadow_extent());
+      lprior.set_shadow(shadow);
+      lprior.set_pin_state(extent_pin_state_t::Fresh);
+    }
+    TRACET("add extent as fresh, inline={} -- {}", t, is_inline, *i);
+    i->invalidate_hints();
+    add_extent(i);
+    touch_extent_fully(*i, &t_src, t.get_cache_hint());
+    // index newly created onode/coll/log nodes so the first read by
+    // laddr can skip the LBA walk
+    if (is_laddr_indexed(i->get_type())) {
+      laddr_index_insert(
+        i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
     i->reset_prior_instance();
     i->complete_io();
@@ -2173,36 +2063,10 @@ void Cache::complete_commit(
     if (i->version == 1 || is_root_type(i->get_type())) {
       i->dirty_from = start_seq;
       DEBUGT("commit extent done, become dirty -- {}", t, *i);
-      if (should_use_no_conflict_publish(t, i->get_type())) {
-        auto &prior = *i->get_prior_instance();
-        prior.dirty_from = start_seq;
-        ceph_assert(i->committer);
-        auto &committer = *i->committer;
-        committer.sync_dirty_from();
-      }
     } else {
       DEBUGT("commit extent done -- {}", t, *i);
     }
     i->on_delta_write(final_block_start);
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      TRACET("committing paddr to prior for {}, prior={}",
-        t, *i, *i->prior_instance);
-      assert(i->committer);
-      auto &committer = *i->committer;
-      committer.commit_state();
-      committer.sync_checksum();
-      auto &prior = *i->prior_instance;
-      prior.t = nullptr;
-      ceph_assert(prior.is_valid());
-      if (is_lba_backref_node(i->get_type())) {
-        committer.commit_data();
-      }
-      committer.sync_version();
-      prior.complete_io();
-      prior.clear_delta();
-      i->committer.reset();
-      prior.committer.reset();
-    }
 
     i->t = nullptr;
     i->reset_prior_instance();
@@ -2217,28 +2081,21 @@ void Cache::complete_commit(
     }
     epm.mark_space_used(i->get_paddr(), i->get_length());
     assert(i->is_logical());
-    auto t_src = t.get_src();
     if (t.get_src() == transaction_type_t::DEMOTE) {
-      assert(i->committer);
-      auto &committer = *i->committer;
-      auto &prior = static_cast<LogicalChildNode&>(
-        *i->get_prior_instance());
-      ceph_assert(prior.is_valid());
-      TRACET("committing rewritten extent into "
-             "existing -- {}, prior={}",
-             t, *i, prior);
-      prior.t = nullptr;
+      // drop the shadow from other transactions' retired_sets first
+      auto &prior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
       if (auto shadow = prior.get_shadow(); shadow) {
-        committer.commit_shadow_demote(t);
+        for (auto &trans_view : prior.retired_transactions) {
+          if (trans_view.t && trans_view.t->get_trans_id() != t.get_trans_id()) {
+            [[maybe_unused]] bool removed =
+              trans_view.t->remove_from_retired_set(*shadow);
+            assert(removed);
+            trans_view.t->remove_shadow_from_write_set(
+              shadow->get_paddr(), shadow->get_length());
+          }
+        }
         prior.reset_shadow();
       }
-      committer.commit_state();
-      committer.sync_checksum();
-      committer.commit_and_share_paddr();
-      touch_extent_fully(prior, &t_src, t.get_cache_hint());
-      committer.sync_version();
-      i->committer.reset();
-      prior.committer.reset();
     }
   }
   for (auto &i: t.pre_alloc_list) {
@@ -2250,18 +2107,6 @@ void Cache::complete_commit(
   if (!can_drop_backref()) {
     apply_backref_byseq(t.move_backref_entries(), start_seq);
     commit_backref_entries(std::move(backref_entries), start_seq);
-  }
-
-  t.for_each_finalized_fresh_block([&t](const CachedExtentRef &i) {
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      i->set_invalid(t);
-    }
-  });
-
-  for (auto &i: t.mutated_block_list) {
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-        i->set_invalid(t);
-    }
   }
 
   stats.write_hit_hot += t.write_hit_hot;
