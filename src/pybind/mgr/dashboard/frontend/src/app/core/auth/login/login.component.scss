@@ -16,8 +16,6 @@ $dark-secondary: color.adjust(vv.$secondary, $lightness: -4%);
     }
   }
 
-  .btn-password,
-  .btn-password:focus,
   .form-control,
   .form-control:focus {
     background-color: $dark-secondary;
@@ -30,10 +28,6 @@ $dark-secondary: color.adjust(vv.$secondary, $lightness: -4%);
 
   label {
     color: vv.$gray-500;
-  }
-
-  .btn-password:focus {
-    outline-color: vv.$primary;
   }
 }
 

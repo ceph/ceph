@@ -4,6 +4,8 @@ import { ReactiveFormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
+import { ButtonModule, IconModule } from 'carbon-components-angular';
+
 import { AuthService } from '~/app/shared/api/auth.service';
 import { ComponentsModule } from '~/app/shared/components/components.module';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -27,6 +29,8 @@ describe('LoginPasswordFormComponent', () => {
       HttpClientTestingModule,
       RouterTestingModule,
       ReactiveFormsModule,
+      ButtonModule,
+      IconModule,
       ComponentsModule,
       SharedModule
     ],
