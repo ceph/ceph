@@ -2186,6 +2186,7 @@ public:
     max_parts = 1000;
     marker = 0;
     truncated = false;
+    placement = nullptr;
   }
 
   int verify_permission(optional_yield y) override;
