@@ -101,12 +101,16 @@ char *resolve_addrs(const char *orig_str)
     hint.ai_protocol = IPPROTO_TCP;
 
     r = getaddrinfo(tok, port_str, &hint, &res);
-    if (r < 0) {
+    if (r != 0) {
+      /*
+       * Skip names that fail to resolve rather than giving up on the
+       * whole list: one stale entry (e.g. a mon that was replaced) must
+       * not prevent us from reaching the remaining ones.
+       */
       printf("server name not found: %s (%s)\n", tok,
 	     gai_strerror(r));
-      free(new_str);
-      free(buf);
-      return 0;
+      tok = strtok_r(NULL, delim, &saveptr);
+      continue;
     }
 
     /* build resolved addr list */
@@ -123,6 +127,8 @@ char *resolve_addrs(const char *orig_str)
 	res->ai_canonname);*/
       if (res->ai_family == AF_INET6)
 	brackets = 1;  /* always surround ipv6 addrs with brackets */
+      if (pos > 0)
+	pos = safe_cat(&new_str, &len, pos, ",");
       if (brackets)
 	pos = safe_cat(&new_str, &len, pos, "[");
       pos = safe_cat(&new_str, &len, pos, host);
@@ -133,18 +139,18 @@ char *resolve_addrs(const char *orig_str)
 	pos = safe_cat(&new_str, &len, pos, port);
       }
       res = res->ai_next;
-      if (res)
-	pos = safe_cat(&new_str, &len, pos, ",");
     }
     freeaddrinfo(ores);
 
     tok = strtok_r(NULL, delim, &saveptr);
-    if (tok)
-      pos = safe_cat(&new_str, &len, pos, ",");
-
   }
 
   //printf("new_str is '%s'\n", new_str);
   free(buf);
+  if (pos == 0) {
+    /* nothing could be resolved */
+    free(new_str);
+    return NULL;
+  }
   return new_str;
 }
