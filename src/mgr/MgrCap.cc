@@ -534,6 +534,32 @@ struct MgrCapParser : qi::grammar<Iterator, MgrCap()> {
   qi::rule<Iterator, MgrCap()> mgrcap;
 };
 
+bool MgrCap::validate_networks(std::ostream *err) const {
+  for (auto& g : grants) {
+    if (g.network.empty()) {
+      continue;
+    }
+    unsigned max_prefix = 0;
+    if (g.network_valid) {
+      switch (g.network_parsed.get_family()) {
+      case AF_INET:
+        max_prefix = 32;
+        break;
+      case AF_INET6:
+        max_prefix = 128;
+        break;
+      }
+    }
+    if (!g.network_valid || g.network_prefix > max_prefix) {
+      if (err != nullptr) {
+        *err << "mgr capability has an invalid network '" << g.network << "'";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 bool MgrCap::parse(const std::string& str, std::ostream *err) {
   auto iter = str.begin();
   auto end = str.end();

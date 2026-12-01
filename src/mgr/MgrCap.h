@@ -169,6 +169,19 @@ struct MgrCap {
   bool parse(const std::string& str, std::ostream *err=NULL);
 
   /**
+   * check that every network restriction is usable
+   *
+   * parse() only checks that a network looks like one: it accepts an
+   * address it cannot parse (the grant then never matches) and a prefix
+   * longer than the address. It stays lenient so that caps already in the
+   * auth database keep working; the mon uses this to refuse new ones.
+   *
+   * @param err where to report the first bad network (may be null)
+   * @return true if all networks are valid
+   */
+  bool validate_networks(std::ostream *err=nullptr) const;
+
+  /**
    * check if we are capable of something
    *
    * This method actually checks a description of a particular operation against
