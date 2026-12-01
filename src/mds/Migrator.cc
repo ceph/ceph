@@ -338,6 +338,9 @@ void Migrator::export_try_cancel(CDir *dir, bool notify_peer)
   map<CDir*,export_state_t>::iterator it = export_state.find(dir);
   ceph_assert(it != export_state.end());
 
+  if (mds->logger)
+    mds->logger->inc(l_mds_export_cancel);
+
   int state = it->second.state;
   switch (state) {
   case EXPORT_LOCKING:
@@ -1499,6 +1502,10 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
   ceph_assert(it->second.state == EXPORT_FREEZING);
   ceph_assert(dir->is_frozen_tree_root());
 
+  if (mds->logger)
+    mds->logger->tinc(l_mds_export_freeze_lat,
+                      ceph_clock_now() - it->second.get_start_time(EXPORT_FREEZING));
+
   it->second.mut = new MutationImpl();
 
   // ok, try to grab all my locks.
@@ -1507,6 +1514,8 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
       !export_try_grab_locks(dir, it->second.mut)) {
     dout(7) << "export_dir couldn't acquire all needed locks, failing. "
 	    << *dir << dendl;
+    if (mds->logger)
+      mds->logger->inc(l_mds_export_trylock_fail);
     export_try_cancel(dir);
     return;
   }
@@ -2805,8 +2814,11 @@ void Migrator::handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assi
     success = false;
   }
 
-  if (!success)
+  if (!success) {
+    if (mds->logger)
+      mds->logger->inc(l_mds_import_prep_fail);
     import_reverse_prepping(dir, it->second);
+  }
 
   // ok!
   dout(7) << " sending export_prep_ack on " << *dir << dendl;

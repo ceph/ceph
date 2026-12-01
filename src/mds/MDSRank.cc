@@ -3850,6 +3850,14 @@ void MDSRank::create_logger()
     mds_plb.add_u64(l_mds_dispatch_queue_len, "q", "Dispatch queue length");
     mds_plb.add_u64_counter(l_mds_exported, "exported", "Exports");
     mds_plb.add_u64_counter(l_mds_imported, "imported", "Imports");
+    mds_plb.add_u64_counter(l_mds_export_cancel, "export_cancel",
+                            "Exports cancelled");
+    mds_plb.add_u64_counter(l_mds_export_trylock_fail, "export_trylock_fail",
+                            "Exports cancelled for failing to take locks after freezing");
+    mds_plb.add_time_avg(l_mds_export_freeze_lat, "export_freeze_lat",
+                         "Time to freeze the subtree of an export");
+    mds_plb.add_u64_counter(l_mds_import_prep_fail, "import_prep_fail",
+                            "Imports failed in the prep stage");
     mds_plb.add_u64_counter(l_mds_openino_backtrace_fetch, "openino_backtrace_fetch",
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",
