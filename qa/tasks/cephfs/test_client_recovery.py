@@ -888,3 +888,50 @@ class TestClientOnLaggyOSD(CephFSTestCase):
             self.mount_a.mount_wait()
             self.mount_a.create_destroy()
             self.clear_laggy_params(osd)
+
+
+class TestKilledSession(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def _set_config(self, section, key, value):
+        self.config_set(section, key, value)
+        self.addCleanup(self.cluster_cmd, f"config rm {section} {key}")
+
+    def test_session_msg_after_session_killed(self):
+        """
+        That a session message that arrives on the connection of a killed
+        session is ignored when the client has opened a new session since.
+        The MDS used to move the null connection of the killed session to
+        the new session and crash on it.
+        """
+        self._set_config('mds', 'mds_session_blocklist_on_evict', False)
+        self._set_config('client', 'client_reconnect_stale', True)
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.fs.set_session_timeout(60)
+
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        client_id = self.mount_a.get_global_id()
+
+        # the client renews its caps every session_timeout/4 seconds, so a
+        # renewcaps message is pending on the MDS after this
+        self._set_config('mds', 'mds_inject_session_renewcaps_delay', 30)
+        time.sleep(25)
+
+        self.fs.rank_tell(['client', 'evict', f'id={client_id}'], status=status)
+
+        # the client finds its session reset and opens a new one on a new
+        # connection
+        self.mount_a.run_shell(["touch", "f2"])
+        def session_open():
+            sessions = self._session_by_id(self._session_list(rank=0))
+            return client_id in sessions and sessions[client_id]['state'] == 'open'
+        self.wait_until_true(session_open, timeout=60)
+
+        # the delayed renewcaps of the killed session is handled now
+        time.sleep(40)
+        self.assertTrue(self.fs.mds_is_running(rank0['name']))
+        self.assertEqual(rank0['gid'], self.fs.get_rank(rank=0)['gid'])
+        self.mount_a.run_shell(["touch", "f3"])
