@@ -9512,21 +9512,35 @@ int RGWRados::block_while_resharding(RGWRados::BucketShard *bs,
   // clear_resharding
   std::map<std::string, bufferlist> bucket_attrs;
 
+  // fetch_new_bucket_info re-reads the bucket by name, and the name may
+  // belong to a bucket created after this one was deleted
+  const std::string orig_bucket_id = bucket_info.bucket.bucket_id;
+
   // since we want to run this recovery code from two distinct places,
   // let's just put it in a lambda so we can easily re-use; if the
   // lambda successfully fetches a new bucket id, it sets
   // new_bucket_id and returns 0, otherwise it returns a negative
   // error code
   auto fetch_new_bucket_info =
-    [this, bs, &obj_instance, &bucket_info, &bucket_attrs, &y, dpp](const std::string& log_tag) -> int {
+    [this, bs, &obj_instance, &bucket_info, &bucket_attrs, &orig_bucket_id, &y, dpp](const std::string& log_tag) -> int {
+    RGWBucketInfo new_info;
+    std::map<std::string, bufferlist> new_attrs;
     int ret = get_bucket_info(&svc, bs->bucket.tenant, bs->bucket.name,
-			      bucket_info, nullptr, y, dpp, ctl.bucket, &bucket_attrs);
+			      new_info, nullptr, y, dpp, ctl.bucket, &new_attrs);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << __func__ <<
 	" ERROR: failed to refresh bucket info after reshard at " <<
 	log_tag << ": " << cpp_strerror(-ret) << dendl;
       return ret;
     }
+    if (new_info.bucket.bucket_id != orig_bucket_id) {
+      ldpp_dout(dpp, 5) << __func__ << " bucket " << bs->bucket.name <<
+	" was replaced by instance " << new_info.bucket.bucket_id << " (was " <<
+	orig_bucket_id << ") at " << log_tag << dendl;
+      return -ERR_NO_SUCH_BUCKET;
+    }
+    bucket_info = std::move(new_info);
+    bucket_attrs = std::move(new_attrs);
 
     ret = bs->init(dpp, bucket_info, obj_instance, y);
     if (ret < 0) {
@@ -9622,6 +9636,9 @@ int RGWRados::block_while_resharding(RGWRados::BucketShard *bs,
 	  ldpp_dout(dpp, 0) << __func__ <<
 	    " ERROR: failed to update bucket info before clear resharding for bucket " <<
 	    bucket_id << dendl;
+          if (ret == -ERR_NO_SUCH_BUCKET) {
+            return ret;
+          }
           continue; // try again
         }
 
