@@ -6830,8 +6830,22 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       if (pool.info.is_erasure()) {
        // Fast EC: issue async fiemap-only sub-read with drop_data=true
         if (op_finisher == nullptr) {
-          // A zero-size object has no data extents, so return an empty map
-          if (oi.size == 0) {
+          // Clamp the requested range to the object size before dispatching to
+          // the backend, mirroring do_sparse_read().  An unclamped range at or
+          // past the end of the object produces no shard reads and trips
+          // ceph_assert(reads_sent) deep in the EC read pipeline, crashing the
+          // primary OSD.
+          uint64_t offset = op.extent.offset;
+          uint64_t length = op.extent.length;
+          if (offset >= oi.size) {
+            length = 0;
+          } else if (offset + length > oi.size) {
+            length = oi.size - offset;
+          }
+          // A clamped length of 0 wants nothing from any shard (this also
+          // covers offset >= size, a length-0 request, and a zero-size
+          // object), so return an empty map without calling the backend.
+          if (length == 0) {
             std::map<uint64_t, uint64_t> empty_map;
             encode(empty_map, osd_op.outdata);
             ctx->delta_stats.num_rd++;
@@ -6840,7 +6854,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
           auto *mapext_ctx = new ECMapextResult(
             this, ctx, &osd_op.rval, &osd_op.outdata);
           int r = pgbackend->objects_mapext_async(
-            soid, op.extent.offset, op.extent.length, oi.size, op.flags,
+            soid, offset, length, oi.size, op.flags,
             &mapext_ctx->ext_map, mapext_ctx,
             oi.force_allocated_extents.get_intervals());
          if (r < 0) {
