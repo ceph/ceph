@@ -3127,6 +3127,56 @@ def test_post_object_empty_conditions():
     r = requests.post(url, files=payload, verify=get_config_ssl_verify())
     assert r.status_code == 400
 
+def _post_object_with_nested_policy(bucket_name, key, depth):
+    url = _get_post_url(bucket_name)
+    utc = pytz.utc
+    expires = datetime.datetime.now(utc) + datetime.timedelta(seconds=+6000)
+
+    nested = []
+    for _ in range(depth - 1):
+        nested = [nested]
+
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),\
+    "conditions": [\
+    {"bucket": bucket_name},\
+    ["starts-with", "$key", key],\
+    {"acl": "private"},\
+    ["starts-with", "$Content-Type", "text/plain"],\
+    ["content-length-range", 0, 1024]\
+    ],\
+    "nested": nested\
+    }
+
+    json_policy_document = json.JSONEncoder().encode(policy_document)
+    bytes_json_policy_document = bytes(json_policy_document, 'utf-8')
+    policy = base64.b64encode(bytes_json_policy_document)
+    aws_secret_access_key = get_main_aws_secret_key()
+    aws_access_key_id = get_main_aws_access_key()
+
+    signature = base64.b64encode(hmac.new(bytes(aws_secret_access_key, 'utf-8'), policy, hashlib.sha1).digest())
+
+    payload = OrderedDict([ ("key" , key),("AWSAccessKeyId" , aws_access_key_id),\
+    ("acl" , "private"),("signature" , signature),("policy" , policy),\
+    ("Content-Type" , "text/plain"),('file', ('bar'))])
+
+    return requests.post(url, files=payload, verify=get_config_ssl_verify())
+
+def test_post_object_policy_nesting_depth():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # a policy with a member nested 10 arrays deep is accepted
+    r = _post_object_with_nested_policy(bucket_name, 'shallow.txt', 10)
+    assert r.status_code == 204
+
+    # nested 500 arrays deep, past the JSON parser's depth limit, it is refused
+    r = _post_object_with_nested_policy(bucket_name, 'deep.txt', 500)
+    assert r.status_code == 400
+
+    response = client.get_object(Bucket=bucket_name, Key='shallow.txt')
+    body = _get_body(response)
+    assert body == 'bar'
+
 def test_get_object_ifmatch_good():
     bucket_name = get_new_bucket()
     client = get_client()
