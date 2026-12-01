@@ -28,6 +28,14 @@ if TYPE_CHECKING:
 
 CEPHADM_AGENT_CERT_DURATION = (365 * 5)
 
+# Timeout in seconds for each step of a mgr->agent message (TCP connect, TLS
+# handshake, send, reply). A host that drops packets can't hold a message
+# thread longer than a few multiples of this.
+AGENT_MESSAGE_TIMEOUT = 10.0
+# Pause before the single retry of a refused connection, which covers an
+# agent whose listener is still starting after a deploy.
+AGENT_MESSAGE_RETRY_WAIT = 2.0
+
 
 def _agent_stats_request_start(mgr: "CephadmOrchestrator", endpoint: str) -> None:
     """Start lightweight diagnostics for requests sharing the agent HTTP pool."""
@@ -80,6 +88,12 @@ class AgentEndpoint:
         self.server_addr = self.mgr.get_mgr_ip()
         self.key_file: IO[bytes]
         self.cert_file: IO[bytes]
+        # Client TLS context used by the mgr to connect to the agents. It is
+        # shared by all the agent message threads and rebuilt only when the
+        # root CA or the mgr agent credentials change.
+        self._client_ssl_lock = threading.Lock()
+        self._client_ssl_ctx: Optional[ssl.SSLContext] = None
+        self._client_ssl_ctx_key: Optional[Tuple[str, str, str]] = None
 
     def get_cherrypy_config(self) -> Dict:
         config = {
@@ -132,6 +146,40 @@ class AgentEndpoint:
             tls_creds = self.mgr.cert_mgr.generate_cert(host, self.mgr.get_mgr_ip(), duration_in_days=CEPHADM_AGENT_CERT_DURATION)
             self.mgr.cert_mgr.save_self_signed_cert_key_pair(CephadmAgent.TYPE, tls_creds, host=host)
         return tls_creds
+
+    def get_client_ssl_context(self) -> ssl.SSLContext:
+        """Return the TLS context the mgr uses to connect to the agents.
+
+        The agent listener only checks that the client certificate is signed
+        by the cephadm root CA, so the mgr presents its agent endpoint
+        credentials, which are generated once and stored by the cert manager.
+        The context is cached and rebuilt only when the root CA or those
+        credentials change.
+        """
+        with self._client_ssl_lock:
+            # Registering is idempotent; configure_tls() normally did it already.
+            self.mgr.cert_mgr.register_self_signed_cert_key_pair(CephadmAgent.TYPE)
+            root_ca = self.mgr.cert_mgr.get_root_ca()
+            tls_creds = self._get_agent_certificates()
+            ctx_key = (root_ca, tls_creds.cert, tls_creds.key)
+            if self._client_ssl_ctx is not None and self._client_ssl_ctx_key == ctx_key:
+                return self._client_ssl_ctx
+
+            ssl_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=root_ca)
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+            ssl_ctx.check_hostname = True
+            # load_cert_chain() only accepts file paths; the files are only
+            # needed while the chain is loaded into the context.
+            with tempfile.NamedTemporaryFile() as cert_tmp, tempfile.NamedTemporaryFile() as key_tmp:
+                cert_tmp.write(tls_creds.cert.encode('utf-8'))
+                cert_tmp.flush()
+                key_tmp.write(tls_creds.key.encode('utf-8'))
+                key_tmp.flush()
+                ssl_ctx.load_cert_chain(cert_tmp.name, key_tmp.name)
+
+            self._client_ssl_ctx = ssl_ctx
+            self._client_ssl_ctx_key = ctx_key
+            return ssl_ctx
 
     def find_free_port(self) -> None:
         max_port = self.server_port + 150
@@ -890,32 +938,17 @@ class AgentMessageThread(threading.Thread):
         super().__init__(target=self.run)
 
     def run(self) -> None:
+        """Send the message and wait for the agent's reply.
+
+        A refused or reset connection is retried once after
+        AGENT_MESSAGE_RETRY_WAIT seconds. A timeout or any other error is
+        not retried.
+        """
         self.mgr.log.debug(f'Sending message to agent on host {self.host}')
         self.mgr.agent_cache.sending_agent_message[self.host] = True
         try:
             assert self.agent
-            root_cert = self.mgr.cert_mgr.get_root_ca()
-            root_cert_tmp = tempfile.NamedTemporaryFile()
-            root_cert_tmp.write(root_cert.encode('utf-8'))
-            root_cert_tmp.flush()
-            root_cert_fname = root_cert_tmp.name
-
-            tls_pair = self.mgr.cert_mgr.generate_cert(self.mgr.get_hostname(), self.mgr.get_mgr_ip(), duration_in_days=CEPHADM_AGENT_CERT_DURATION)
-
-            cert_tmp = tempfile.NamedTemporaryFile()
-            cert_tmp.write(tls_pair.cert.encode('utf-8'))
-            cert_tmp.flush()
-            cert_fname = cert_tmp.name
-
-            key_tmp = tempfile.NamedTemporaryFile()
-            key_tmp.write(tls_pair.key.encode('utf-8'))
-            key_tmp.flush()
-            key_fname = key_tmp.name
-
-            ssl_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=root_cert_fname)
-            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
-            ssl_ctx.check_hostname = True
-            ssl_ctx.load_cert_chain(cert_fname, key_fname)
+            ssl_ctx = self.agent.get_client_ssl_context()
         except Exception as e:
             self.mgr.log.error(f'Failed to get certs for connecting to agent: {e}')
             self.mgr.agent_cache.sending_agent_message[self.host] = False
@@ -931,14 +964,15 @@ class AgentMessageThread(threading.Thread):
             self.mgr.log.error(f'Failed to get length of json payload: {e}')
             self.mgr.agent_cache.sending_agent_message[self.host] = False
             return
-        for retry_wait in [3, 5]:
+        for attempt in (1, 2):
             try:
-                agent_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                secure_agent_socket = ssl_ctx.wrap_socket(agent_socket, server_hostname=self.addr)
-                secure_agent_socket.connect((self.addr, self.port))
-                msg = (bytes_len + self.data)
-                secure_agent_socket.sendall(msg.encode('utf-8'))
-                self.agent_response = secure_agent_socket.recv(1024).decode()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as agent_socket:
+                    agent_socket.settimeout(AGENT_MESSAGE_TIMEOUT)
+                    with ssl_ctx.wrap_socket(agent_socket, server_hostname=self.addr) as secure_agent_socket:
+                        secure_agent_socket.connect((self.addr, self.port))
+                        msg = (bytes_len + self.data)
+                        secure_agent_socket.sendall(msg.encode('utf-8'))
+                        self.agent_response = secure_agent_socket.recv(1024).decode()
                 self.mgr.log.debug(f'Received "{self.agent_response}" from agent on host {self.host}')
                 if self.daemon_spec:
                     self.mgr.agent_cache.agent_config_successfully_delivered(self.daemon_spec)
@@ -948,25 +982,27 @@ class AgentMessageThread(threading.Thread):
                 self.mgr.agent_cache.sending_agent_message[self.host] = False
                 return
             except ConnectionError as e:
-                # if it's a connection error, possibly try to connect again.
-                # We could have just deployed agent and it might not be ready
-                self.mgr.log.debug(
-                    f'Retrying connection to agent on {self.host} in {str(retry_wait)} seconds. Connection failed with: {e}')
-                time.sleep(retry_wait)
+                # The agent may have just been deployed and its listener may
+                # not be up yet: retry a refused or reset connection once.
+                if attempt == 1:
+                    self.mgr.log.debug(
+                        f'Retrying connection to agent on {self.host} in {AGENT_MESSAGE_RETRY_WAIT} seconds. Connection failed with: {e}')
+                    time.sleep(AGENT_MESSAGE_RETRY_WAIT)
+                    continue
+                # Leave agent config deps unchanged so _check_agent can retry next cycle.
+                self.mgr.log.error(
+                    f'Could not connect to agent on host {self.host}: {e}. '
+                    f'Agent config deps left unchanged for retry')
+                self.mgr.agent_cache.sending_agent_message[self.host] = False
+                return
             except Exception as e:
-                # if it's not a connection error, something has gone wrong. Give up.
+                # A timeout, TLS or other error: give up on this message.
                 # Leave agent config deps unchanged so _check_agent can retry.
                 self.mgr.log.error(
                     f'Failed to contact agent on host {self.host}: {e}. '
                     f'Agent config deps left unchanged for retry')
                 self.mgr.agent_cache.sending_agent_message[self.host] = False
                 return
-        # Leave agent config deps unchanged so _check_agent can retry next cycle.
-        self.mgr.log.error(
-            f'Could not connect to agent on host {self.host}. '
-            f'Agent config deps left unchanged for retry')
-        self.mgr.agent_cache.sending_agent_message[self.host] = False
-        return
 
     def get_agent_response(self) -> str:
         return self.agent_response
