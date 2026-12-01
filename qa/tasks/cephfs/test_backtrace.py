@@ -1,4 +1,6 @@
 
+import time
+
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.filesystem import ObjectNotFound
 
@@ -126,3 +128,126 @@ class TestBacktrace(CephFSTestCase):
         # quick test to check if the mds has handled backtrace update failure
         # on the deleted data pool without going read-only.
         self.mount_a.run_shell(["mkdir", "dir_y"])
+
+    def test_backtrace_in_default_pool_after_failover(self):
+        """
+        That a file in another data pool than the default one has its
+        backtrace in the default pool too after the MDS failed between two
+        updates of the backtrace.
+
+        An inode is looked up by number through the backtrace in the default
+        pool, which names the pool that the file is in. Only the journal
+        event of the create says that this copy is due. Remove the file's
+        primary link while it has others, in a later log segment than the
+        create, let the journal be trimmed past the create but not past the
+        unlink, and fail the MDS.
+        """
+        nfiles = 5
+        default_pool = self.fs.get_data_pool_name()
+        pool = default_pool + '_second'
+        pool_id = self.fs.add_data_pool(pool)
+
+        # Small log segments, so that a few hundred requests take the journal
+        # from the create to where it is trimmed. A major segment, which is
+        # where the journal can be trimmed to, starts every fifth segment.
+        # That setting is read when an MDS takes the rank.
+        self.config_set('mds', 'mds_log_events_per_segment', 32)
+        self.config_set('mds', 'mds_log_max_segments', 16)
+        self.config_set('mds', 'mds_log_minor_segments_per_major_segment', 4)
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+
+        def journal():
+            return self.fs.rank_asok(['perf', 'dump', 'mds_log'])['mds_log']
+
+        def in_default_pool(inos):
+            found = 0
+            for ino in inos:
+                try:
+                    self.fs.read_backtrace(ino, pool=default_pool)
+                    found += 1
+                except ObjectNotFound:
+                    pass
+            return found
+
+        filled = [0]
+
+        def fill(count):
+            # one journal event each
+            first = filled[0]
+            filled[0] += count
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq {first} {filled[0] - 1}); do mkdir fill/$i; done")
+
+        self.mount_a.run_shell_payload("mkdir fill pooled")
+        self.mount_a.setfattr("pooled", "ceph.dir.layout.pool", pool)
+        self.mount_a.run_shell_payload(f"""
+mkdir pooled/tree pooled/one pooled/two
+for i in $(seq 1 {nfiles}); do
+    echo data$i > pooled/tree/$i
+    ln pooled/tree/$i pooled/one/$i
+    ln pooled/tree/$i pooled/two/$i
+done
+""")
+        inos = [self.mount_a.path_to_ino(f"pooled/tree/{i}")
+                for i in range(1, nfiles + 1)]
+        time.sleep(1)
+        created = journal()
+
+        # Go on until a major segment has started since the create, and stop
+        # well before the create's segment expires, which is when there are
+        # 16 newer ones.
+        while journal()['segadd'] - created['segadd'] < 11:
+            fill(16)
+        if in_default_pool(inos):
+            self.skipTest("the backtraces were stored before the unlinks")
+        self.mount_a.run_shell_payload("rm pooled/tree/*")
+        time.sleep(1)
+        unlinked = journal()
+        self.assertLess(unlinked['segadd'] - created['segadd'], 16)
+
+        # Trimmed past the creates. The segment of the unlinks is the one
+        # that the inodes are in now, and it expires a good 200 events
+        # later.
+        for _ in range(60):
+            if journal()['expos'] >= created['wrpos']:
+                break
+            fill(16)
+            time.sleep(1)
+        trimmed = journal()
+        self.assertGreaterEqual(trimmed['expos'], created['wrpos'])
+        if trimmed['expos'] > unlinked['wrpos'] or in_default_pool(inos):
+            self.skipTest("the backtraces were stored before the MDS failed")
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+
+        # The next MDS replays the unlinks and not the creates. It stores the
+        # backtraces when the segment of the unlinks expires.
+        self.fs.rank_asok(["flush", "journal"])
+
+        # One of the other two links is the primary link by now. The other
+        # is found through the backtrace in the default pool when the inode
+        # is not in cache, so read one directory at a time, each with an
+        # empty cache.
+        unreadable = []
+        for d in ("one", "two"):
+            self.mount_a.umount_wait()
+            self.fs.rank_tell(["cache", "drop"])
+            self.mount_a.mount_wait()
+            for i in range(1, nfiles + 1):
+                path = f"pooled/{d}/{i}"
+                p = self.mount_a.run_shell(["cat", path], check_status=False)
+                if p.returncode != 0:
+                    unreadable.append(f"{path}: {p.stderr.getvalue().strip()}")
+                else:
+                    self.assertEqual(p.stdout.getvalue(), f"data{i}\n")
+        damage = self.fs.rank_tell(["damage", "ls"])
+        self.assertEqual(unreadable, [], f"damage ls: {damage}")
+        self.assertEqual(damage, [])
+
+        for ino in inos:
+            backtrace = self.fs.read_backtrace(ino, pool=pool)
+            self.assertEqual(backtrace['pool'], pool_id)
+            backtrace = self.fs.read_backtrace(ino, pool=default_pool)
+            self.assertEqual(backtrace['pool'], pool_id)
