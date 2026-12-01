@@ -29,6 +29,11 @@ To disable the balancer, run the following command:
 
       ceph balancer off
 
+If the balancer stays off, or in ``none`` mode, for longer than
+``mgr/balancer/warn_inactive_after`` (default one day), the
+``BALANCER_INACTIVE`` health warning is raised. Set it to ``0`` to disable the
+warning. See :ref:`health-checks`.
+
 The balancer mode can be changed from ``upmap`` mode to ``crush-compat`` mode.
 ``crush-compat`` mode is backward compatible with older clients.  In
 ``crush-compat`` mode, the balancer automatically makes small changes to the
