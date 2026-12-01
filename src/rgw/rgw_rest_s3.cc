@@ -2886,6 +2886,55 @@ static inline void map_qs_metadata(req_state* s, bool crypto_too)
   }
 }
 
+/* The ops whose get_params() calls map_qs_metadata(). */
+static bool op_applies_query_meta(const RGWOpType op_type)
+{
+  return op_type == RGW_OP_PUT_OBJ ||
+         op_type == RGW_OP_COMPLETE_MULTIPART ||
+         op_type == RGW_OP_POST_OBJ;
+}
+
+/* The ops whose get_params() calls map_qs_metadata() with crypto_too. */
+static bool op_applies_query_crypt(const RGWOpType op_type)
+{
+  return op_type == RGW_OP_PUT_OBJ ||
+         op_type == RGW_OP_COMPLETE_MULTIPART;
+}
+
+/* A SigV2 signature never covers query x-amz-server-side-encryption*
+ * parameters, and covers query x-amz-meta-* parameters only on a presigned
+ * request. There the string to sign puts the x-amz- header lines and the
+ * query metadata lines one after the other, so a signed x-amz-meta- header
+ * reads the same sent as a query parameter, which most ops do not apply. */
+static bool v2_query_attrs_differ_from_signed(const req_state* s,
+                                              const bool qsr)
+{
+  const auto& params = const_cast<RGWHTTPArgs&>(s->info.args).get_params();
+  for (const auto& elt : params) {
+    const std::string k = boost::algorithm::to_lower_copy(elt.first);
+    if (k.find("x-amz-server-side-encryption") == /* offset */ 0 &&
+        op_applies_query_crypt(s->op_type)) {
+      ldpp_dout(s, 5) << "SigV2: query encryption parameter would be applied "
+                      << "unsigned" << dendl;
+      return true;
+    }
+    if (k.find("x-amz-meta-") == /* offset */ 0) {
+      const bool applied = op_applies_query_meta(s->op_type);
+      if (!qsr && applied) {
+        ldpp_dout(s, 5) << "SigV2: query metadata would be applied unsigned"
+                        << dendl;
+        return true;
+      }
+      if (qsr && !applied) {
+        ldpp_dout(s, 5) << "SigV2: signed query metadata would be dropped"
+                        << dendl;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
 {
   if (!s->length) {
@@ -7062,6 +7111,10 @@ AWSGeneralAbstractor::get_auth_data_v2(const req_state* const s) const
 
   if (!qsr && !is_time_skew_ok(header_time)) {
     throw -ERR_REQUEST_TIME_SKEWED;
+  }
+
+  if (v2_query_attrs_differ_from_signed(s, qsr)) {
+    throw -EPERM;
   }
 
   return {

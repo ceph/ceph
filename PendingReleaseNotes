@@ -71,6 +71,16 @@
   This means that account users will now require an Allow from identity policy
   to assume roles in other accounts.
 
+* RGW: A request signed with AWS signature version 2 is now refused with
+  AccessDenied when it carries a query parameter that its operation applies
+  but the signature does not cover, or that the signature covers but its
+  operation drops: an ``x-amz-server-side-encryption*`` query parameter on
+  PutObject, UploadPart, UploadPartCopy or CompleteMultipartUpload; an
+  ``x-amz-meta-*`` query parameter on those operations or a POST object
+  request when the request is signed in the ``Authorization`` header; and an
+  ``x-amz-meta-*`` query parameter on a presigned request for any other
+  operation, such as CreateMultipartUpload or CopyObject.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
