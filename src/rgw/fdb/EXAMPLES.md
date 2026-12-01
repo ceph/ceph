@@ -1363,7 +1363,7 @@ need delimiter escaping by hand; the Content layer treats bucket, object, block
 id, and size as separate key segments.
 
 ```cpp
-fdbc::compiled_key block_index_key(const CacheBlock *block)
+fdbc::compiled_key block_index_key(const block_info *block)
 {
   return fdbc::keyspace("object-cache") / "block" / block->bucket_name /
          block->object_name / fmt::format("{:020}", block->block_id) /
@@ -1377,7 +1377,7 @@ Scan all cached blocks for one object by selecting the object-block prefix:
 const auto object_blocks =
   fdbc::keyspace("object-cache") / "block" / bucket_id / object_name;
 
-for (const auto& [key, block] : lfdb::scan<CacheBlock>(dbh, fdbc::prefix(object_blocks))) {
+for (const auto& [key, block] : lfdb::scan<block_info>(dbh, fdbc::prefix(object_blocks))) {
   consume_block(key, block);
 }
 ```
@@ -1429,6 +1429,34 @@ This is not raw string concatenation. `/` is segment composition with escaping,
 so each segment remains unambiguous in the compiled key. Separating key assembly
 from key use is also performance-oriented: once a key or key prefix is compiled,
 it can be reused without rebuilding those bytes each time.
+
+Pass a compiled prefix to `key()` when generating several children:
+
+```cpp
+const auto objects = fdbc::key("tenant", bucket_id);
+const auto first = fdbc::key(objects, "objects", "first");
+const auto second = objects / "second";
+
+auto owned = objects;
+owned.append("objects", "third");
+owned /= "metadata";
+const auto final = fdbc::key(std::move(owned), "version");
+```
+
+An lvalue prefix is preserved and copied directly into the new key. A consumed
+prefix can reuse its storage; `append()` and `/=` extend an exclusively owned
+key in place. Segment arguments to these mutating operations must not refer to
+the key's own encoded bytes, because growing its storage can invalidate those
+views. All forms retain the same segment escaping and ordering.
+
+Zero-free segments, including ordinary UTF-8 paths, URLs, and textual IDs, take a
+bulk-copy path. Only inputs with embedded NULs need escape sizing: a raw segment
+of `n` bytes with `z` zero bytes occupies `n + z + 2` encoded bytes. Assembly writes
+into the allocated buffer and finalizes its length once. Existing compiled-prefix
+bytes already include their escapes and separators and are copied unchanged.
+Consuming extensions retain geometric storage growth across successive appends.
+The aliasing restriction also applies to consuming `key(std::move(prefix), ...)`
+and `/`.
 
 For prefix scans, the compiled prefix can come from either spelling:
 
