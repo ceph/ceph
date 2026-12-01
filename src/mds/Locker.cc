@@ -1113,7 +1113,8 @@ void Locker::create_lock_cache(const MDRequestRef& mdr, CInode *diri, file_layou
   }
 
   int cap_bit = MDLockCache::get_cap_bit_for_lock_cache(opcode);
-  if (!(cap->issued() & cap_bit)) {
+  if (!(cap->issued() & cap_bit) &&
+      !g_conf().get_val<bool>("mds_inject_lock_cache_skip_cap_check")) {
     dout(10) << " client cap lacks rights for lock cache: " << ccap_string(cap_bit) << dendl;
     return;
   }
