@@ -1615,6 +1615,18 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_fragment_frozen_gather
+  type: bool
+  level: dev
+  default: false
+  desc: force a scatter gather of a directory's stats while its dirfrags are frozen for fragmenting
+  long_desc: Testing only.  When the dirfrags of a directory are frozen for
+    splitting or merging, mark the file and nest scatterlocks of the
+    directory inode dirty and nudge them once, so that the stats are flushed
+    into the inode while the frozen dirfrags cannot update their accounted
+    stats.
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
