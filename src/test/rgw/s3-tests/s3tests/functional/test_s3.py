@@ -6850,6 +6850,24 @@ def test_multipart_upload_missing_part():
     assert status == 400
     assert error_code == 'InvalidPart'
 
+def test_put_obj_part_number_without_upload_id():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'part-number'
+    client.put_object(Bucket=bucket_name, Key=key, Body='original')
+
+    def add_part_number(**kwargs):
+        kwargs['params']['url'] += "?partNumber=1"
+    client.meta.events.register('before-call.s3.PutObject', add_part_number)
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key=key, Body='replacement')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+    response = client.get_object(Bucket=bucket_name, Key=key)
+    assert response['Body'].read() == b'original'
+
 def test_multipart_upload_incorrect_etag():
     bucket_name = get_new_bucket()
     client = get_client()

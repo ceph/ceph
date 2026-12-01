@@ -3087,6 +3087,10 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
   multipart_upload_id = s->info.args.get("uploadId");
   multipart_part_str = s->info.args.get("partNumber");
   if (!multipart_part_str.empty()) {
+    if (multipart_upload_id.empty()) {
+      ldpp_dout(s, 10) << "part number with no multipart upload id" << dendl;
+      return -EINVAL;
+    }
     string err;
     multipart_part_num = strict_strtol(multipart_part_str.c_str(), 10, &err);
     if (!err.empty()) {
@@ -3098,7 +3102,7 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
       return -EINVAL;
     }
   } else if (!multipart_upload_id.empty()) {
-    ldpp_dout(s, 10) << "part number with no multipart upload id" << dendl;
+    ldpp_dout(s, 10) << "multipart upload id with no part number" << dendl;
     return -EINVAL;
   }
 
