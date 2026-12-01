@@ -116,6 +116,43 @@ class TestRenameWitnessDiscover(CephFSTestCase):
         self.assertEqual(self.mount_a.path_to_ino("d/B/f1"), ino_u)
         self.assertEqual(self.mount_a.path_to_nlink("d/B/f1"), 2)
 
+class TestImportSnaplock(CephFSTestCase):
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def test_import_evals_snaplock(self):
+        """
+        That the importer evaluates the snaplock of imported inodes.  An
+        inode exported with its snaplock in LOCK used to keep it there, so
+        lookups and snapshot operations under it waited for an unrelated
+        lock change.
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.fs.set_allow_new_snaps(True)
+
+        self.mount_a.run_shell(["mkdir", "-p", "p/q"])
+        self.mount_a.create_n_files("p/q/f", 10, sync=True)
+        q_ino = self.mount_a.path_to_ino("p/q")
+        self.mount_a.umount_wait()
+
+        self.fs.rank_asok(['config', 'set', 'mds_inject_export_snaplock_lock',
+                           'true'], rank=0, status=status)
+        self.fs.rank_asok(['export', 'dir', '/p', '1'], rank=0, status=status)
+        self._wait_subtrees([('/p', 1)], status=status, rank=1, timeout=60)
+        self.fs.rank_asok(['config', 'set', 'mds_inject_export_snaplock_lock',
+                           'false'], rank=0, status=status)
+
+        inode = self.fs.rank_tell(['dump', 'inode', str(q_ino)], rank=1,
+                                  status=status)
+        self.assertTrue(inode)
+        # a lock in SYNC with no holders dumps as {}
+        self.assertEqual(inode['snaplock'].get('state', 'sync'), 'sync')
+
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["mkdir", "p/q/.snap/s1"], timeout=30)
+
+
 class TestImportAbortCapsWanted(CephFSTestCase):
     MDSS_REQUIRED = 4   # three ranks and a standby
     CLIENTS_REQUIRED = 1
