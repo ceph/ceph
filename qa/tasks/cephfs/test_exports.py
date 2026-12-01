@@ -182,6 +182,23 @@ class TestRenamePeerFailover(CephFSTestCase):
         ops = self.fs.rank_tell(["dump_ops_in_flight"], rank=1)
         self.assertEqual(len(ops["ops"]), 0)
 
+    def test_leader_fails_peer_journaling(self):
+        """
+        That when the leader fails while the peer is journaling the rename
+        prepare, the peer, which has not exported the source inode yet,
+        does not try to take the inode back on rollback.  It used to fail
+        ceph_assert(ref_map[by] > 0) in CInode::put().
+        """
+        p, rank1 = self._rename_and_fail_leader(
+            'mds_inject_rename_peer_logged_delay', 15)
+        p.wait()
+        time.sleep(20)
+        self.assertTrue(self.fs.mds_is_running(rank1['name']))
+        self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
+        self.mount_a.run_shell(["timeout", "30", "sh", "-c",
+                                "echo y >> a/x"])
+
+
 class TestExportPin(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
