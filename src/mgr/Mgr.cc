@@ -240,7 +240,6 @@ void Mgr::background_init(Context *completion)
   ceph_assert(!initializing);
   ceph_assert(!initialized);
   initializing = true;
-  initialization_start_time = ceph::coarse_mono_clock::now();
 
   finisher.start();
 
@@ -455,6 +454,9 @@ void Mgr::init()
     pre_init_store, mon_allows_kv_sub,
     *monc, clog, audit_clog, *objecter,
     finisher, server);
+
+  // start clock only after `active_modules` is created
+  initialization_start_time = ceph::coarse_mono_clock::now();
 
   cluster_state.final_init();
 
@@ -877,15 +879,15 @@ bool Mgr::got_mgr_map(const MgrMap& m)
 
 bool Mgr::exceeded_initialization_expiration()
 {
-  // initialization_start_time=0 when initialization hasn't started yet,
-  // so know we can't have exceeded the time expiration.
+  // initialization_start_time=0 when module loading hasn't started yet,
+  // so we know we can't have exceeded the time expiration.
   if (ceph::coarse_mono_clock::is_zero(initialization_start_time)) {
     return false;
   }
 
   // Save the amount of time elapsed
   auto time_elapsed = ceph::coarse_mono_clock::now() - initialization_start_time;
-  dout(20) << "time elapsed since mgr initialization: " << time_elapsed << dendl;
+  dout(20) << "time elapsed since mgr module loading began: " << time_elapsed << dendl;
 
   // Reset start time if the expiration time has been exceeded.
   // Signal initialization=true so the mgr forcibly sends an "active" beacon
