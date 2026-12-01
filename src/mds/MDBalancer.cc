@@ -1507,26 +1507,43 @@ int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
   std::map<mds_rank_t, mds_load_t> loads;
   std::map<mds_rank_t, double> meta_loads;
   std::map<mds_rank_t, std::map<mds_rank_t, float>> import_map;
-  int64_t mode;
+  int64_t mode = 0;
 
-  {
+  /*
+   * Walk the cache in batches and drop mds_lock between them, so that a
+   * large cache does not block the dispatcher for the whole walk.  The
+   * queue holds dirfrag_t, not CDir pointers: a dirfrag can be trimmed,
+   * split or merged while the lock is dropped, and is then skipped.
+   */
+  static constexpr unsigned BATCH = 256;
+  std::deque<std::pair<dirfrag_t, int>> dfs;
+  double held = 0;
+  unsigned batches = 0;
+  bool first = true;
+  while (first || !dfs.empty()) {
     std::lock_guard l(mds->mds_lock);
     auto start = ceph::mono_clock::now();
 
-    std::deque<pair<CDir*, int>> dfs;
-    if (mds->mdcache->get_root()) {
-      std::deque<CDir*> dfs_root;
-      mds->mdcache->get_root()->get_dirfrags(dfs_root);
-      for (CDir *dir : dfs_root) {
-        dfs.push_back(make_pair(dir, 0));
+    if (first) {
+      first = false;
+      if (CInode *root = mds->mdcache->get_root()) {
+        std::deque<CDir*> dfs_root;
+        root->get_dirfrags(dfs_root);
+        for (CDir *dir : dfs_root) {
+          dfs.emplace_back(dir->dirfrag(), 0);
+        }
+      } else {
+        dout(10) << "no root" << dendl;
       }
-    } else {
-      dout(10) << "no root" << dendl;
     }
 
-    while (!dfs.empty()) {
-      auto [dir, cur_depth] = dfs.front();
+    for (unsigned n = 0; n < BATCH && !dfs.empty(); ++n) {
+      auto [df, cur_depth] = dfs.front();
       dfs.pop_front();
+
+      CDir *dir = mds->mdcache->get_dirfrag(df);
+      if (!dir)
+        continue;
 
       dirfrags.push_back({dir->get_path(), dir->dirfrag(), dir->pop_me,
                           dir->pop_nested, dir->pop_auth_subtree,
@@ -1546,20 +1563,23 @@ int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
         for (const auto& subdir : ls) {
           if (subdir->pop_nested.meta_load() < .001)
             continue;
-          dfs.push_back(make_pair(subdir, cur_depth+1));
+          dfs.emplace_back(subdir->dirfrag(), cur_depth + 1);
         }
       }
     }
 
-    loads = mds_load;
-    meta_loads = mds_meta_load;
-    import_map = mds_import_map;
-    mode = bal_mode;
+    if (dfs.empty()) {
+      loads = mds_load;
+      meta_loads = mds_meta_load;
+      import_map = mds_import_map;
+      mode = bal_mode;
+    }
 
-    dout(10) << __func__ << " copied " << dirfrags.size() << " dirfrags in "
-             << ceph::to_seconds<double>(ceph::mono_clock::now() - start)
-             << "s under mds_lock" << dendl;
+    held += ceph::to_seconds<double>(ceph::mono_clock::now() - start);
+    ++batches;
   }
+  dout(10) << __func__ << " copied " << dirfrags.size() << " dirfrags in "
+           << batches << " batches, " << held << "s under mds_lock" << dendl;
 
   f->open_object_section("loads");
 

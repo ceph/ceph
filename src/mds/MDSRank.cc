@@ -3097,7 +3097,7 @@ void MDSRankDispatcher::handle_asok_command(
   } else if (command == "dump tree") {
     command_dump_tree(cmdmap, *css, f);
   } else if (command == "dump loads") {
-    // takes mds_lock only while it walks the cache
+    // takes mds_lock in batches while it walks the cache
     int64_t depth = -1;
     bool got = cmd_getval(cmdmap, "depth", depth);
     if (!got || depth < 0) {
