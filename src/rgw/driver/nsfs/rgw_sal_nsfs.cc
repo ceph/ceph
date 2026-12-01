@@ -2206,6 +2206,12 @@ static int chown_raised_object(const DoutPrefixProvider* dpp, int fd,
   return chown_raised(dpp, fd, "", id.cred.uid, id.cred.gid);
 }
 
+/* Copies each of the source's extended attributes that it can.  One it
+ * cannot read or set, such as a security.* attribute the identity may
+ * not set, is skipped, and the rest are still copied.  0, or the first
+ * denial (-EACCES, -EPERM) where there was one, so that
+ * with_identity_or_raise() copies again raised, else the first other
+ * failure. */
 static int copy_xattrs_fd(const DoutPrefixProvider* dpp, int src_fd, int dst_fd)
 {
   rgw::posix::XattrNames listed;
@@ -2213,6 +2219,18 @@ static int copy_xattrs_fd(const DoutPrefixProvider* dpp, int src_fd, int dst_fd)
   if (buflen < 0) {
     return -errno;
   }
+
+  int denied = 0;
+  int other = 0;
+  const auto failed = [&](const char* call, const char* name) {
+    const int err = -errno;
+    ldpp_dout_fmt(dpp, 10, "nsfs: copying attributes: {} {}: {}", call,
+		  name, cpp_strerror(-err));
+    int& first = ((err == -EACCES) || (err == -EPERM)) ? denied : other;
+    if (first == 0) {
+      first = err;
+    }
+  };
 
   /* the kernel allocates and zeroes a buffer the size offered, as for the
    * names;  a value too long for the stack buffer is read again into the
@@ -2232,20 +2250,16 @@ static int copy_xattrs_fd(const DoutPrefixProvider* dpp, int src_fd, int dst_fd)
       vallen = nsfs::fgetxattr(src_fd, p, spill.get(), XATTR_SIZE_MAX);
     }
     if (vallen < 0) {
-      if (errno == ENODATA) {
-	buflen -= keylen;
-	p += keylen;
-	continue;
+      if (errno != ENODATA) {  /* ENODATA: removed since the listing */
+	failed("fgetxattr", p);
       }
-      return -errno;
-    }
-    if (::fsetxattr(dst_fd, p, vp, vallen, 0) < 0) {
-      return -errno;
+    } else if (::fsetxattr(dst_fd, p, vp, vallen, 0) < 0) {
+      failed("fsetxattr", p);
     }
     buflen -= keylen;
     p += keylen;
   }
-  return 0;
+  return denied ? denied : other;
 }
 
 namespace nsfs {
@@ -13679,11 +13693,16 @@ Object::FSIOResult NSFSObject::get_fsio_handle(const DoutPrefixProvider* dpp,
     int src_fd = openat_as(dpp, identity, model, parent_fd, leaf.c_str(),
 			   O_RDONLY);
     if (src_fd >= 0) {
-      (void) nsfs::with_identity_or_raise(dpp, identity, model,
-					  nsfs::AccessClass::data,
-					  RAISED_KEYDIR_CAPS, [&]() -> int {
+      const int xret = nsfs::with_identity_or_raise(dpp, identity, model,
+						    nsfs::AccessClass::data,
+						    RAISED_KEYDIR_CAPS,
+						    [&]() -> int {
 	return copy_xattrs_fd(dpp, src_fd, build_fd);
       }, null_yield);
+      if (xret < 0) {
+	ldpp_dout_fmt(dpp, 1, "WARNING: {}: the clone lacks attributes that "
+		      "could not be copied: {}", leaf, cpp_strerror(-xret));
+      }
       ::close(src_fd);
     }
   } else {
@@ -14161,11 +14180,17 @@ int NSFSObject::NSFSFSIOObject::reclone(const DoutPrefixProvider* dpp, uint32_t 
     int src_fd = openat_as(dpp, identity, model, parent_fd,
 			   leaf_name.c_str(), O_RDONLY);
     if (src_fd >= 0) {
-      (void) nsfs::with_identity_or_raise(dpp, identity, model,
-					  nsfs::AccessClass::data,
-					  RAISED_KEYDIR_CAPS, [&]() -> int {
+      const int xret = nsfs::with_identity_or_raise(dpp, identity, model,
+						    nsfs::AccessClass::data,
+						    RAISED_KEYDIR_CAPS,
+						    [&]() -> int {
 	return copy_xattrs_fd(dpp, src_fd, new_fd);
       }, null_yield);
+      if (xret < 0) {
+	ldpp_dout_fmt(dpp, 1, "WARNING: {}: the shadow lacks attributes that "
+		      "could not be copied: {}", leaf_name,
+		      cpp_strerror(-xret));
+      }
       ::close(src_fd);
     }
   }
