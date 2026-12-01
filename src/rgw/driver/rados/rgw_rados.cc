@@ -4102,6 +4102,10 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     if (!attrs[RGW_ATTR_ETAG].length()) {
       attrs[RGW_ATTR_ETAG] = src_attrs[RGW_ATTR_ETAG];
     }
+    // the checksum describes the data, which the copy does not change
+    if (auto citer = src_attrs.find(RGW_ATTR_CKSUM); citer != src_attrs.end()) {
+      attrs[RGW_ATTR_CKSUM] = citer->second;
+    }
     if (!attrs[RGW_ATTR_TAIL_TAG].length()) {
       auto ttiter = src_attrs.find(RGW_ATTR_TAIL_TAG);
       if (ttiter != src_attrs.end()) {
