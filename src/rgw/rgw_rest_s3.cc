@@ -6056,6 +6056,13 @@ void update_attribute_map(const std::string& input, AttributeMap& map) {
 
 void parse_post_action(const std::string& post_body, req_state* s)
 {
+  // A request forwarded from another zone can carry PayloadHash in its query
+  // string, which the signature covers. Note it before the body's tokens are
+  // added to the same arguments.
+  bool hash_in_query = false;
+  const std::string query_payload_hash =
+      s->info.args.get("PayloadHash", &hash_in_query);
+
   if (post_body.size() > 0) {
     if (post_body.find("Action") != string::npos) {
       const boost::char_separator<char> sep("&");
@@ -6080,11 +6087,14 @@ void parse_post_action(const std::string& post_body, req_state* s)
       }
     }
   }
-  // PayloadHash is present if request is fwd from secondary site in multisite
-  // environment, so then do not calculate and append.
-  if (!s->info.args.exists("PayloadHash")) {
-    const auto payload_hash = rgw::auth::s3::calc_v4_payload_hash(post_body);
-    s->info.args.append("PayloadHash", payload_hash);
+  // The SigV4 verifier takes PayloadHash as the hashed payload of a non-S3
+  // request, so it is the hash of the body unless the query string carried
+  // one. A value set by a body token or an Attributes entry is replaced.
+  if (hash_in_query) {
+    s->info.args.append("PayloadHash", query_payload_hash);
+  } else {
+    s->info.args.append("PayloadHash",
+                        rgw::auth::s3::calc_v4_payload_hash(post_body));
   }
 }
 
