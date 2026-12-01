@@ -47,6 +47,19 @@ std::ostream& operator<<(std::ostream& out, const env& e) {
       return out;
     }
   }
+  // request headers whose value is a credential: swift tokens (X-Storage-*
+  // are swift's aliases, which some clients send), the keystone service
+  // token, the swift v1 auth key, and the sts session token
+  static constexpr std::string_view credential_headers[] = {
+    "HTTP_X_AUTH_TOKEN", "HTTP_X_STORAGE_TOKEN", "HTTP_X_SERVICE_TOKEN",
+    "HTTP_X_AUTH_KEY", "HTTP_X_STORAGE_PASS", "HTTP_X_AMZ_SECURITY_TOKEN",
+  };
+  for (const auto& h : credential_headers) {
+    if (boost::algorithm::iequals(e.name, h)) {
+      out << "****";
+      return out;
+    }
+  }
   if (boost::algorithm::iequals(e.name, "QUERY_STRING")) {
     out << rgw::redact_query(e.value);
     return out;
