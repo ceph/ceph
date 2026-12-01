@@ -9673,6 +9673,13 @@ int OSDMonitor::prepare_new_pool(string& name,
     }
   }
 
+  // virtual pools share the name space of pools
+  if (osdmap.lookup_vpool_name(name) >= 0) {
+    // not EEXIST: the callers take that as "this pool is already there"
+    *ss << "the name '" << name << "' is used by a virtual pool";
+    return -EINVAL;
+  }
+
   for (map<int64_t,string>::iterator p = pending_inc.new_pool_names.begin();
        p != pending_inc.new_pool_names.end();
        ++p) {
@@ -18577,6 +18584,14 @@ int OSDMonitor::_check_remove_pool(int64_t pool_id, const pg_pool_t& pool,
     return -EBUSY;
   }
 
+  for (auto& [id, vp] : osdmap.get_vpools()) {
+    if (vp.first == pool_id) {
+      *ss << "pool '" << poolstr << "' has virtual pools; remove them first"
+	  << " (e.g. '" << vp.second << "')";
+      return -EBUSY;
+    }
+  }
+
   if (!g_conf()->mon_allow_pool_delete) {
     *ss << "pool deletion is disabled; you must first set the mon_allow_pool_delete config option to true before you can destroy a pool";
     return -EPERM;
@@ -19062,6 +19077,9 @@ int OSDMonitor::_prepare_rename_pool(int64_t pool, string newname)
     if (p->second == newname && p->first != pool) {
       return -EEXIST;
     }
+  }
+  if (osdmap.lookup_vpool_name(newname) >= 0) {
+    return -EEXIST;
   }
 
   pending_inc.new_pool_names[pool] = newname;
