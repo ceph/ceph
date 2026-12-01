@@ -405,6 +405,7 @@ public:
 
 private:
   friend class MDSContinuation;
+  std::set<const Message*> inject_delayed_session_msgs; // mds_inject_session_renewcaps_delay
   friend class ServerContext;
   friend class ServerLogContext;
   friend class Batch_Getattr_Lookup;
