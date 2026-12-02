@@ -16,6 +16,15 @@ To mount a block device image, first return a list of the images. ::
 Map a Block Device
 ==================
 
+.. note:: From Tentacle, ``rbd device map`` uses msgr2 by default and always
+   passes the ``ms_mode`` option to the kernel. The client kernel must accept
+   that option: Linux 5.11 or later, or a distribution kernel that has it.
+   With an older kernel, the map fails with
+   ``rbd: map failed: (22) Invalid argument``. The Monitors must also have v2
+   addresses. If no Monitor has one, the map fails with
+   ``rbd: failed to get mon address (possible ms_mode mismatch)``. See
+   :ref:`msgr2`.
+
 Use ``rbd`` to map an image. You must specify the
 image name. The pool name defaults to ``rbd`` and the user to ``client.admin``.
 ``rbd`` will load the RBD kernel module on your behalf if it's not already
@@ -105,10 +114,10 @@ The kernel log names the missing feature bits:
 
 ::
 
-  libceph: mon0 (1)192.168.1.1:40101 feature set mismatch, my 2f018fb86aa42ada < server's 2f018fb8faa42ada, missing 90000000
-  libceph: mon0 (1)192.168.1.1:40101 missing required protocol features
+  libceph: RADOS feature set mismatch: server's required > my supported 0x2f018fb87aa4aafe, missing 0x80000000
+  libceph: mon0 (2)192.168.1.1:3300 missing required protocol features
 
-In this example, ``missing 90000000`` is bits 31 and 28, the part of the
+In this example, ``missing 0x80000000`` is bit 31, the part of the
 ``SERVER_REEF`` feature mask that the kernel lacks (see
 ``src/include/ceph_features.h``). The cluster requires ``SERVER_REEF`` of its
 clients while the OSD map holds ``pg-upmap-primary`` mappings. No kernel client
