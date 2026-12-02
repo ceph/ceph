@@ -1,3 +1,8 @@
+if(TARGET FoundationDB::FoundationDB)
+ set(FoundationDB_FOUND TRUE)
+ return()
+endif()
+
 find_path(FoundationDB_INCLUDE_DIR NAMES foundationdb/fdb_c.h)
 find_library(FoundationDB_LIBRARY NAMES fdb_c)
 
