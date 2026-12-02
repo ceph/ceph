@@ -592,6 +592,26 @@ static int get_swift_owner_account_acl(const DoutPrefixProvider* dpp,
   return ret;
 }
 
+// the Swift account ACL of a bucket's owner: s->user_acl for the owner of
+// s->bucket, otherwise read as rgw_build_bucket_policies() reads s->user_acl
+static int get_bucket_owner_account_acl(const DoutPrefixProvider* dpp,
+                                        optional_yield y,
+                                        rgw::sal::Driver* driver,
+                                        req_state* s,
+                                        const rgw_owner& owner,
+                                        RGWAccessControlPolicy& acl)
+{
+  if (owner == s->bucket_owner.id) {
+    acl = s->user_acl;
+    return 0;
+  }
+  if (s->dialect == "swift" && !s->user->get_id().empty()) {
+    return get_swift_owner_account_acl(dpp, y, driver,
+                                       ACLOwner{owner, ""}, acl);
+  }
+  return 0;
+}
+
 /**
  * Get the AccessControlPolicy for an user, bucket or object off of disk.
  * s: The req_state to draw information from.
@@ -4617,6 +4637,14 @@ int RGWPutObj::verify_permission(optional_yield y)
 {
   if (! copy_source.empty()) {
 
+    RGWAccessControlPolicy cs_owner_acl;
+    int r = get_bucket_owner_account_acl(this, y, driver, s,
+                                         copy_source_bucket_info.owner,
+                                         cs_owner_acl);
+    if (r < 0) {
+      return r;
+    }
+
     RGWAccessControlPolicy cs_acl;
     boost::optional<Policy> policy;
     auto cs_bucket = driver->get_bucket(copy_source_bucket_info);
@@ -4650,7 +4678,7 @@ int RGWPutObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObjectVersion;
 
     if (!verify_object_permission(this, s, cs_object->get_obj(),
-                                  s->user_acl, cs_bucket_acl, cs_acl,
+                                  cs_owner_acl, cs_bucket_acl, cs_acl,
                                   policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
@@ -6390,6 +6418,14 @@ int RGWCopyObj::verify_permission(optional_yield y)
 
   /* get buckets info (source and dest) */
   if (s->local_source &&  source_zone.empty()) {
+    RGWAccessControlPolicy src_owner_acl;
+    op_ret = get_bucket_owner_account_acl(this, y, driver, s,
+                                          src_bucket->get_owner(),
+                                          src_owner_acl);
+    if (op_ret < 0) {
+      return op_ret;
+    }
+
     s->src_object->set_atomic(true);
     s->src_object->set_prefetch_data();
 
@@ -6431,7 +6467,7 @@ int RGWCopyObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObjectVersion;
 
     if (!verify_bucket_permission(this, s, ARN(s->src_object->get_obj()),
-                                  s->user_acl, src_bucket_acl,
+                                  src_owner_acl, src_bucket_acl,
                                   src_policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
