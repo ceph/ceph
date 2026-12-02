@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IoOp.h"
 #include "ObjectModel.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "erasure-code/consistency/ConsistencyChecker.h"
@@ -75,6 +76,22 @@ class RadosIo : public Model {
     ~AsyncOpInfo() = default;
   };
 
+  // Keeps the per-sub-op buffers/output maps alive until the single async
+  // callback for a COMPOSE op fires. Written-data bufferlists (for write/append/
+  // create sub-ops) and read outputs (data + extent map for read/sparse_read/
+  // mapext sub-ops) share one owner.
+  struct ComposeSubState {
+    SubOpKind kind;
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    ceph::bufferlist bufferlist;             // write data, or read/sparse data
+    std::map<uint64_t, uint64_t> extent_map; // sparse_read / mapext output
+    int prval = 0;                           // mapext output
+  };
+  struct AsyncComposeInfo {
+    std::vector<ComposeSubState> subops;
+  };
+
   // Must be called with lock held
   bool readyForIoOp(IoOp& op);
   void applyIoOp(IoOp& op);
@@ -83,6 +100,8 @@ class RadosIo : public Model {
   void applyReadWriteOp(IoOp& op);
   void applyTruncateWriteOp(IoOp& op);
   void applyWriteTruncateOp(IoOp& op);
+  void applyComposeReadOp(IoOp& op);
+  void applyComposeWriteOp(IoOp& op);
   void applyInjectOp(IoOp& op);
 };
 }  // namespace io_exerciser

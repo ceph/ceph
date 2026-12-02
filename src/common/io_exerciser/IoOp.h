@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "OpType.h"
 
@@ -248,6 +249,63 @@ class MapextOp : public ReadWriteOp<OpType::Mapext, 1> {
  public:
   MapextOp(uint64_t offset, uint64_t length);
   static std::unique_ptr<MapextOp> generate(uint64_t offset, uint64_t length);
+};
+
+// Building block for the generic COMPOSE ops. Each sub-op is one primitive
+// verb that is appended, in order, to a single librados Object{Read,Write}
+// Operation so that the whole list is applied in a single RADOS transaction.
+// All offsets/lengths/sizes are in block units, as elsewhere in the harness.
+enum class SubOpKind {
+  // write-family (ComposeWriteOp)
+  Write,
+  Zero,
+  Truncate,
+  Append,
+  Create,
+  Remove,
+  // read-family (ComposeReadOp)
+  Read,
+  SparseRead,
+  Mapext,
+};
+
+struct ComposeSubOp {
+  SubOpKind kind;
+  uint64_t offset = 0;
+  uint64_t length = 0;
+  uint64_t size = 0;  // truncate / create
+};
+
+// An ordered list of write-family sub-ops applied in a single transaction via
+// one librados::ObjectWriteOperation. Subsumes the hand-written combo ops
+// (TruncateWrite*, WriteTruncate*, WriteAndZero, ZeroAndTruncate, Zero2,
+// FailedWrite*, ...). expect_failure folds in the Failed* variants: failure is
+// a property of the whole transaction, not of individual sub-ops.
+class ComposeWriteOp : public TestOp<OpType::ComposeWrite> {
+ public:
+  ComposeWriteOp(std::vector<ComposeSubOp>&& subops, bool expect_failure);
+  static std::unique_ptr<ComposeWriteOp> generate(
+      std::vector<ComposeSubOp>&& subops, bool expect_failure);
+  std::string to_string(uint64_t block_size) const override;
+
+  std::vector<ComposeSubOp> subops;
+  bool expect_failure;
+};
+
+// An ordered list of read-family sub-ops applied in a single transaction via
+// one librados::ObjectReadOperation. Lets the harness build heterogeneous
+// read/sparse_read/mapext transactions (and any order permutation) that the
+// single-verb ops cannot express.
+class ComposeReadOp : public TestOp<OpType::ComposeRead> {
+ public:
+  ComposeReadOp(std::vector<ComposeSubOp>&& subops,
+                std::optional<bool> balanced_read);
+  static std::unique_ptr<ComposeReadOp> generate(
+      std::vector<ComposeSubOp>&& subops, std::optional<bool> balanced_read);
+  std::string to_string(uint64_t block_size) const override;
+
+  std::vector<ComposeSubOp> subops;
+  std::optional<bool> balanced_read;
 };
 
 class DoubleZeroOp : public ReadWriteOp<OpType::Zero2, 2> {

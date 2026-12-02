@@ -273,6 +273,12 @@ void RadosIo::applyIoOp(IoOp& op) {
     case OpType::FailedWriteTruncate2:
       applyWriteTruncateOp(op);
       break;
+    case OpType::ComposeRead:
+      applyComposeReadOp(op);
+      break;
+    case OpType::ComposeWrite:
+      applyComposeWriteOp(op);
+      break;
     case OpType::WriteAndZero: {
       start_io();
       WriteAndZeroOp& wzOp = static_cast<WriteAndZeroOp&>(op);
@@ -787,6 +793,146 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
           fmt::format("Unsupported WriteTruncate operation ({})", op.getOpType()));
       break;
   }
+}
+
+void RadosIo::applyComposeWriteOp(IoOp& op) {
+  // The ObjectModel pass (run before this in applyIoOp) has already resolved
+  // any Append sub-op's offset to the object size at that point in the
+  // transaction, and seeded write_seeds so db->generate_data() below produces
+  // data matching the model.
+  ComposeWriteOp& composeOp = static_cast<ComposeWriteOp&>(op);
+  start_io();
+  auto state = std::make_shared<AsyncComposeInfo>();
+  // Reserve so element addresses stay stable (see ComposeRead rationale).
+  state->subops.reserve(composeOp.subops.size());
+  librados::ObjectWriteOperation wop;
+
+  for (const auto& s : composeOp.subops) {
+    state->subops.push_back(ComposeSubState{s.kind, s.offset, s.length});
+    ComposeSubState& st = state->subops.back();
+    switch (s.kind) {
+      case SubOpKind::Write:
+        [[fallthrough]];
+      case SubOpKind::Append:
+        st.bufferlist = db->generate_data(s.offset, s.length);
+        wop.write(s.offset * block_size, st.bufferlist);
+        break;
+      case SubOpKind::Zero:
+        wop.zero(s.offset * block_size, s.length * block_size);
+        break;
+      case SubOpKind::Truncate:
+        wop.truncate(s.size * block_size);
+        break;
+      case SubOpKind::Create:
+        st.bufferlist = db->generate_data(0, s.size);
+        wop.write_full(st.bufferlist);
+        break;
+      case SubOpKind::Remove:
+        wop.remove();
+        break;
+      default:
+        ceph_abort_msg(
+            fmt::format("Unsupported sub-op in ComposeWrite ({})",
+                        static_cast<int>(s.kind)));
+        break;
+    }
+  }
+
+  const bool expect_failure = composeOp.expect_failure;
+  auto write_cb = [this, expect_failure, state](boost::system::error_code ec,
+                                                version_t ver) {
+    if (expect_failure) {
+      ceph_assert(ec != boost::system::errc::success);
+    } else {
+      ceph_assert(ec == boost::system::errc::success);
+    }
+    finish_io();
+  };
+  librados::async_operate(asio.get_executor(), io, primary_oid, std::move(wop),
+                          0, nullptr, write_cb);
+  num_io++;
+}
+
+void RadosIo::applyComposeReadOp(IoOp& op) {
+  ComposeReadOp& composeOp = static_cast<ComposeReadOp&>(op);
+  start_io();
+  auto state = std::make_shared<AsyncComposeInfo>();
+  // IMPORTANT: reserve up front. We pass &st.bufferlist / &st.extent_map /
+  // &st.prval to rop as async output targets; a vector reallocation from a
+  // later push_back would dangle those pointers before the read completes.
+  state->subops.reserve(composeOp.subops.size());
+  librados::ObjectReadOperation rop;
+
+  // Sub-ops are appended in order, so the on-wire op preserves the user's
+  // ordering (e.g. read-before-sparseread vs. the reverse) - this is the knob
+  // that exercises the mixed-read dispatch paths in the OSD.
+  for (const auto& s : composeOp.subops) {
+    state->subops.push_back(ComposeSubState{s.kind, s.offset, s.length});
+    ComposeSubState& st = state->subops.back();
+    switch (s.kind) {
+      case SubOpKind::Read:
+        rop.read(s.offset * block_size, s.length * block_size, &st.bufferlist,
+                 nullptr);
+        break;
+      case SubOpKind::SparseRead:
+        rop.sparse_read(s.offset * block_size, s.length * block_size,
+                        &st.extent_map, &st.bufferlist, nullptr);
+        break;
+      case SubOpKind::Mapext:
+        rop.mapext(s.offset * block_size, s.length * block_size,
+                   &st.extent_map, &st.prval);
+        break;
+      default:
+        ceph_abort_msg(
+            fmt::format("Unsupported sub-op in ComposeRead ({})",
+                        static_cast<int>(s.kind)));
+        break;
+    }
+  }
+
+  // balanced_read is a whole-op flag in librados; mirror applyReadOp's logic.
+  int flags = 0;
+  if (composeOp.balanced_read.has_value()) {
+    if (*composeOp.balanced_read) {
+      flags = librados::OPERATION_BALANCE_READS;
+    }
+  } else {
+    ceph_assert(balanced_read_percentage >= 0);
+    ceph_assert(balanced_read_percentage <= 100);
+    uint64_t rand_value = rng();
+    if (static_cast<int>(rand_value % 100) < balanced_read_percentage) {
+      flags = librados::OPERATION_BALANCE_READS;
+    }
+  }
+
+  auto read_cb = [this, state](boost::system::error_code ec, version_t ver,
+                               bufferlist bl) {
+    ceph_assert(ec == boost::system::errc::success);
+    for (auto& st : state->subops) {
+      switch (st.kind) {
+        case SubOpKind::Read:
+          ceph_assert(db->validate(
+              st.bufferlist, st.offset, st.length, pool,
+              seq ? seq->get_id() : Sequence::SEQUENCE_END,
+              seq ? seq->get_step() : -1));
+          break;
+        case SubOpKind::SparseRead:
+          // TODO(compose-validation follow-up): validate returned data and the
+          // extent map against the model (separate work item).
+          break;
+        case SubOpKind::Mapext:
+          // TODO(compose-validation follow-up): validate the extent map against
+          // om->get_expected_extent_map() (separate work item).
+          break;
+        default:
+          break;
+      }
+    }
+    finish_io();
+  };
+  librados::async_operate(asio.get_executor(), io, primary_oid, std::move(rop),
+                          flags, nullptr, read_cb);
+  num_io++;
 }
 
 void RadosIo::applyInjectOp(IoOp& op) {

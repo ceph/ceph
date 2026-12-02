@@ -1,5 +1,7 @@
 #include "ceph_test_rados_io_sequence.h"
 
+#include <unistd.h>
+
 #include <boost/asio/io_context.hpp>
 #include <iostream>
 #include <random>
@@ -45,6 +47,10 @@ using CreateOp = ceph::io_exerciser::CreateOp;
 using RemoveOp = ceph::io_exerciser::RemoveOp;
 using SingleReadOp = ceph::io_exerciser::SingleReadOp;
 using SingleSparseReadOp = ceph::io_exerciser::SingleSparseReadOp;
+using ComposeReadOp = ceph::io_exerciser::ComposeReadOp;
+using ComposeWriteOp = ceph::io_exerciser::ComposeWriteOp;
+using ComposeSubOp = ceph::io_exerciser::ComposeSubOp;
+using SubOpKind = ceph::io_exerciser::SubOpKind;
 using DoubleReadOp = ceph::io_exerciser::DoubleReadOp;
 using TripleReadOp = ceph::io_exerciser::TripleReadOp;
 using SingleWriteOp = ceph::io_exerciser::SingleWriteOp;
@@ -197,6 +203,10 @@ constexpr std::string_view usage[] = {
     "\t\t writeandzero <write_off> <write_len> <zero_off> <zero_len>",
     "\t\t zeroandtruncate <zero_off> <zero_len> <truncate_size>",
     "\t\t mapext <off> <len>",
+    "\t\t compose [fail] <write <off> <len>|zero <off> <len>|truncate <size>|"
+    "append <len>|create <size>|remove> ... end",
+    "\t\t composeread [balanced] <read <off> <len>|sparseread <off> <len>|"
+    "mapext <off> <len>> ... end",
     "\t\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
     "\t\t clearinject <io_type> <shard> <type>",
     "\t\t sleep",
@@ -1328,6 +1338,12 @@ void ceph::io_sequence::tester::TestRunner::clear_tokens() {
 
 std::string ceph::io_sequence::tester::TestRunner::get_token(bool allow_eof) {
   while (line.empty() || tokens == split.end()) {
+    if (isatty(STDIN_FILENO)) {
+      // Flush the (async) ceph log first so any dout output from the previous
+      // op is written before the prompt, keeping the REPL output ordered.
+      g_ceph_context->_log->flush();
+      std::cout << "> " << std::flush;
+    }
     if (!std::getline(std::cin, line)) {
       if (allow_eof) {
         return "done";
@@ -1376,6 +1392,53 @@ ceph::io_sequence::tester::TestRunner::get_optional_numeric_token() {
   }
 
   return std::optional<uint64_t>(std::nullopt);
+}
+
+std::optional<ceph::io_exerciser::ComposeSubOp>
+ceph::io_sequence::tester::TestRunner::parse_compose_subop(
+    const std::string& token, bool is_read) {
+  ComposeSubOp sub{};
+
+  if (is_read) {
+    // All read-family sub-ops take <offset> <length>.
+    if (token == "read") {
+      sub.kind = SubOpKind::Read;
+    } else if (token == "sparseread") {
+      sub.kind = SubOpKind::SparseRead;
+    } else if (token == "mapext") {
+      sub.kind = SubOpKind::Mapext;
+    } else {
+      return std::nullopt;
+    }
+    sub.offset = get_numeric_token();
+    sub.length = get_numeric_token();
+    return sub;
+  }
+
+  // Write-family sub-ops.
+  if (token == "write") {
+    sub.kind = SubOpKind::Write;
+    sub.offset = get_numeric_token();
+    sub.length = get_numeric_token();
+  } else if (token == "zero") {
+    sub.kind = SubOpKind::Zero;
+    sub.offset = get_numeric_token();
+    sub.length = get_numeric_token();
+  } else if (token == "append") {
+    sub.kind = SubOpKind::Append;
+    sub.length = get_numeric_token();
+  } else if (token == "truncate") {
+    sub.kind = SubOpKind::Truncate;
+    sub.size = get_numeric_token();
+  } else if (token == "create") {
+    sub.kind = SubOpKind::Create;
+    sub.size = get_numeric_token();
+  } else if (token == "remove") {
+    sub.kind = SubOpKind::Remove;
+  } else {
+    return std::nullopt;
+  }
+  return sub;
 }
 
 bool ceph::io_sequence::tester::TestRunner::run_test() {
@@ -1446,6 +1509,55 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
         ioop = ceph::io_exerciser::SingleSparseReadOp::generate(offset, length, true);
       } else {
         ioop = ceph::io_exerciser::SingleSparseReadOp::generate(offset, length, false);
+      }
+    } else if (op == "compose" || op == "composeread") {
+      // Generic combo ops: an ordered list of primitive sub-ops applied in a
+      // single RADOS transaction, terminated by "end".
+      //   compose [fail] <write|zero|truncate|append|create|remove> <args> ... end
+      //   composeread [balanced] <read|sparseread|mapext> <args> ... end
+      const bool is_read = (op == "composeread");
+      std::vector<ComposeSubOp> subops;
+      bool expect_failure = false;
+      std::optional<bool> balanced_read = std::nullopt;
+      bool valid = true;
+
+      // Optional leading modifier.
+      std::string tok = get_token();
+      if (is_read && (tok == "-b" || tok == "balanced")) {
+        balanced_read = true;
+        tok = get_token();
+      } else if (!is_read && tok == "fail") {
+        expect_failure = true;
+        tok = get_token();
+      }
+
+      while (tok != "end") {
+        std::optional<ComposeSubOp> sub = parse_compose_subop(tok, is_read);
+        if (!sub) {
+          dout(0) << fmt::format("Invalid {} sub-op {}. No action performed.",
+                                 op, tok)
+                  << dendl;
+          valid = false;
+          break;
+        }
+        subops.push_back(*sub);
+        tok = get_token();
+      }
+
+      if (valid && subops.empty()) {
+        dout(0) << fmt::format("{} requires at least one sub-op. "
+                               "No action performed.", op)
+                << dendl;
+        valid = false;
+      }
+
+      if (!valid) {
+        clear_tokens();
+        ioop.reset();
+      } else if (is_read) {
+        ioop = ComposeReadOp::generate(std::move(subops), balanced_read);
+      } else {
+        ioop = ComposeWriteOp::generate(std::move(subops), expect_failure);
       }
     } else if (op == "read2") {
       uint64_t offset1 = get_numeric_token();

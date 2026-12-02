@@ -98,6 +98,9 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
           case OpType::FailedWriteTruncate:
           case OpType::FailedWriteTruncate2:
           case OpType::ZeroAndTruncate:
+          // A write-compose may contain truncate/append sub-ops, so treat it as
+          // a whole-object write: a following read needs an intervening barrier.
+          case OpType::ComposeWrite:
             in_flight[primary] = true;
             break;
           case OpType::Read:
@@ -105,6 +108,7 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
           case OpType::Read3:
           case OpType::SparseRead:
           case OpType::Mapext:
+          case OpType::ComposeRead:
           case OpType::Consistency:
             EXPECT_FALSE(in_flight[primary])
                 << seq << " seed " << seed << " step " << step;

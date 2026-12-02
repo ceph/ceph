@@ -38,6 +38,10 @@ using DoubleZeroOp = ceph::io_exerciser::DoubleZeroOp;
 using MapextOp = ceph::io_exerciser::MapextOp;
 using WriteAndZeroOp = ceph::io_exerciser::WriteAndZeroOp;
 using ZeroAndTruncateOp = ceph::io_exerciser::ZeroAndTruncateOp;
+using ComposeReadOp = ceph::io_exerciser::ComposeReadOp;
+using ComposeWriteOp = ceph::io_exerciser::ComposeWriteOp;
+using ComposeSubOp = ceph::io_exerciser::ComposeSubOp;
+using SubOpKind = ceph::io_exerciser::SubOpKind;
 
 namespace {
 std::string value_to_string(uint64_t v) {
@@ -463,6 +467,95 @@ std::string ZeroAndTruncateOp::to_string(uint64_t block_size) const {
       value_to_string(zero_offset * block_size),
       value_to_string(zero_length * block_size),
       value_to_string(truncate_size * block_size));
+}
+
+namespace {
+std::string subop_to_string(const ComposeSubOp& s, uint64_t block_size) {
+  switch (s.kind) {
+    case SubOpKind::Write:
+      return fmt::format("write(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Zero:
+      return fmt::format("zero(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Truncate:
+      return fmt::format("truncate(size={})",
+                         value_to_string(s.size * block_size));
+    case SubOpKind::Append:
+      return fmt::format("append(length={})",
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Create:
+      return fmt::format("create(size={})",
+                         value_to_string(s.size * block_size));
+    case SubOpKind::Remove:
+      return "remove()";
+    case SubOpKind::Read:
+      return fmt::format("read(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::SparseRead:
+      return fmt::format("sparseread(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Mapext:
+      return fmt::format("mapext(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    default:
+      ceph_abort_msg("Unknown ComposeSubOp kind");
+      return "";
+  }
+}
+
+std::string subops_to_string(const std::vector<ComposeSubOp>& subops,
+                             uint64_t block_size) {
+  std::string s;
+  for (const auto& subop : subops) {
+    if (!s.empty()) {
+      s += ",";
+    }
+    s += subop_to_string(subop, block_size);
+  }
+  return s;
+}
+}  // namespace
+
+ComposeWriteOp::ComposeWriteOp(std::vector<ComposeSubOp>&& subops,
+                               bool expect_failure)
+    : TestOp<OpType::ComposeWrite>(),
+      subops(std::move(subops)),
+      expect_failure(expect_failure) {}
+
+std::unique_ptr<ComposeWriteOp> ComposeWriteOp::generate(
+    std::vector<ComposeSubOp>&& subops, bool expect_failure) {
+  return std::make_unique<ComposeWriteOp>(std::move(subops), expect_failure);
+}
+
+std::string ComposeWriteOp::to_string(uint64_t block_size) const {
+  return fmt::format("ComposeWrite{} [{}]", expect_failure ? " (fail)" : "",
+                     subops_to_string(subops, block_size));
+}
+
+ComposeReadOp::ComposeReadOp(std::vector<ComposeSubOp>&& subops,
+                             std::optional<bool> balanced_read)
+    : TestOp<OpType::ComposeRead>(),
+      subops(std::move(subops)),
+      balanced_read(balanced_read) {}
+
+std::unique_ptr<ComposeReadOp> ComposeReadOp::generate(
+    std::vector<ComposeSubOp>&& subops, std::optional<bool> balanced_read) {
+  return std::make_unique<ComposeReadOp>(std::move(subops), balanced_read);
+}
+
+std::string ComposeReadOp::to_string(uint64_t block_size) const {
+  std::string balanced;
+  if (balanced_read.has_value()) {
+    balanced = *balanced_read ? " (balanced)" : " (unbalanced)";
+  }
+  return fmt::format("ComposeRead{} [{}]", balanced,
+                     subops_to_string(subops, block_size));
 }
 
 SingleFailedWriteOp::SingleFailedWriteOp(uint64_t offset, uint64_t length)

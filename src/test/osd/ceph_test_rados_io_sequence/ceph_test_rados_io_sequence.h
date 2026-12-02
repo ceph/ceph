@@ -561,6 +561,12 @@ class TestRunner {
   uint64_t get_numeric_token();
   std::optional<uint64_t> get_optional_numeric_token();
 
+  // Parse a single compose sub-op given its leading keyword, consuming its
+  // numeric arguments. Returns std::nullopt if the keyword is not a valid
+  // sub-op of the requested family (read vs write).
+  std::optional<ceph::io_exerciser::ComposeSubOp> parse_compose_subop(
+      const std::string& token, bool is_read);
+
   bool run_automated_test();
 
   bool run_interactive_test();

@@ -174,6 +174,219 @@ void ObjectModel::applyIoOp(IoOp& op) {
                   false);
       };
 
+  // Resize semantics of a truncate, including the EC tail-allocation handling.
+  // Shared by the standalone Truncate op and the Truncate sub-op of a compose
+  // write so the two stay in parity. Does not touch reads/writes/write_seeds -
+  // callers handle those preconditions.
+  auto apply_truncate = [&primary_contents = primary_contents,
+                         &primary_allocated = primary_allocated,
+                         allocation_mode = allocation_mode,
+                         ec_alloc_unit](uint64_t new_size) {
+    if (allocation_mode == AllocationMode::ErasureCoded &&
+        new_size < primary_allocated.size()) {
+      const uint64_t alloc_end =
+          std::min(p2roundup(new_size, ec_alloc_unit), primary_allocated.size());
+      std::vector<bool> tail_alloc;
+      if (new_size < alloc_end) {
+        tail_alloc.assign(primary_allocated.begin() + new_size,
+                          primary_allocated.begin() + alloc_end);
+      }
+      primary_contents.resize(new_size);
+      primary_allocated.resize(new_size, false);
+      if (!tail_alloc.empty()) {
+        primary_contents.resize(alloc_end, 0);
+        primary_allocated.resize(alloc_end, false);
+        for (size_t i = 0; i < tail_alloc.size(); ++i) {
+          primary_allocated[new_size + i] = tail_alloc[i];
+        }
+      }
+    } else {
+      primary_contents.resize(new_size);
+      primary_allocated.resize(new_size, false);
+    }
+  };
+
+  // --- COMPOSE op model helpers --------------------------------------------
+  // Record a read sub-op's range for concurrent-io conflict detection.
+  auto record_read = [&](uint64_t offset, uint64_t length,
+                         bool assert_in_range) {
+    if (assert_in_range) {
+      ceph_assert(offset + length <= primary_contents.size());
+    }
+    ceph_assert(!writes.intersects(offset, length));
+    reads.union_insert(offset, length);
+  };
+
+  // Record a write/zero sub-op's range (no overlap with a parallel read/write).
+  auto record_write = [&](uint64_t offset, uint64_t length) {
+    ceph_assert(!reads.intersects(offset, length));
+    ceph_assert(!writes.intersects(offset, length));
+    writes.union_insert(offset, length);
+  };
+
+  // Read-family sub-ops only record ranges and assert validity; they do not
+  // mutate object state. Data/extent-map validation against the model is a
+  // separate follow-up.
+  auto apply_compose_read = [&](ComposeReadOp& composeOp) {
+    write_seeds.clear();
+    for (auto& s : composeOp.subops) {
+      switch (s.kind) {
+        case SubOpKind::Read:
+          ceph_assert(primary_created);
+          record_read(s.offset, s.length, /*assert_in_range=*/true);
+          break;
+        case SubOpKind::SparseRead:
+          // Mirrors standalone SparseRead: skip created/size asserts so it can
+          // target a pre-existing object of unknown size (interactive mode).
+          record_read(s.offset, s.length, /*assert_in_range=*/false);
+          break;
+        case SubOpKind::Mapext:
+          ceph_assert(primary_created);
+          if (s.length > 0) {
+            record_read(s.offset, s.length, /*assert_in_range=*/true);
+          }
+          break;
+        default:
+          ceph_abort_msg("Read sub-op in ComposeRead");
+          break;
+      }
+    }
+    num_io++;
+  };
+
+  auto apply_compose_write = [&](ComposeWriteOp& composeOp) {
+    write_seeds.clear();
+
+    // Truncate/Create/Remove require exclusive access to the object, matching
+    // the standalone ops and the hand-written combos (TruncateWrite etc.).
+    bool needs_exclusive = false;
+    bool has_create = false;
+    bool has_mutating_write = false;
+    for (auto& s : composeOp.subops) {
+      switch (s.kind) {
+        case SubOpKind::Truncate:
+        case SubOpKind::Remove:
+          needs_exclusive = true;
+          has_mutating_write = true;
+          break;
+        case SubOpKind::Create:
+          needs_exclusive = true;
+          has_create = true;
+          break;
+        case SubOpKind::Write:
+        case SubOpKind::Append:
+        case SubOpKind::Zero:
+          has_mutating_write = true;
+          break;
+        default:
+          ceph_abort_msg("Read sub-op in ComposeWrite");
+          break;
+      }
+    }
+    if (needs_exclusive) {
+      ceph_assert(reads.empty());
+      ceph_assert(writes.empty());
+    }
+
+    const bool expect_failure = composeOp.expect_failure;
+
+    // Auto-create on first mutating write, mirroring librados, unless the
+    // compose explicitly creates the object. A failed transaction rolls back,
+    // so it must not create the object (matches FailedWrite requiring the
+    // object to already exist).
+    if (!expect_failure && !has_create && !primary_created &&
+        has_mutating_write) {
+      primary_created = true;
+    }
+
+    for (auto& s : composeOp.subops) {
+      switch (s.kind) {
+        case SubOpKind::Append:
+          // Resolve the append offset to the current object size now, so the
+          // RadosIo pass (which runs after this) writes at the same offset.
+          s.offset = primary_contents.size();
+          [[fallthrough]];
+        case SubOpKind::Write:
+          record_write(s.offset, s.length);
+          // A failed transaction rolls back - leave object state unchanged.
+          // The write itself is a valid librados write (it may legitimately
+          // extend the object), so do not assert it lies within the object.
+          if (expect_failure) {
+            // Still seed write_seeds so the RadosIo pass can generate the
+            // (ultimately discarded) write data without get_seed() running off
+            // the end of a not-yet-resized object. Do NOT touch
+            // primary_contents / allocation: the transaction rolls back, and
+            // write_seeds is cleared at the start of the next op.
+            for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
+              write_seeds[b] = generate_random();
+            }
+            break;
+          }
+          {
+            uint64_t alloc_end =
+                (allocation_mode == AllocationMode::ErasureCoded)
+                    ? p2roundup(s.offset + s.length, ec_alloc_unit)
+                    : s.offset + s.length;
+            ensure_size(alloc_end);
+            for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
+              int seed = generate_random();
+              primary_contents[b] = seed;
+              write_seeds[b] = seed;
+            }
+            mark_allocated(s.offset, s.length);
+          }
+          break;
+        case SubOpKind::Zero:
+          record_write(s.offset, s.length);
+          if (expect_failure) {
+            break;
+          }
+          zero_with_allocation(s.offset, s.offset + s.length);
+          if (s.offset + s.length >= primary_contents.size()) {
+            primary_contents.resize(s.offset);
+            primary_allocated.resize(s.offset);
+          }
+          break;
+        case SubOpKind::Truncate:
+          if (expect_failure) {
+            break;
+          }
+          apply_truncate(s.size);
+          break;
+        case SubOpKind::Create:
+          ceph_assert(!primary_created);
+          primary_created = true;
+          if (expect_failure) {
+            // Seed write_seeds so the RadosIo pass can generate the (discarded)
+            // create data without get_seed() running off the end of the
+            // rolled-back object. See the Write sub-op above.
+            for (uint64_t b = 0; b < s.size; b++) {
+              write_seeds[b] = generate_random();
+            }
+            break;
+          }
+          primary_contents.resize(s.size);
+          primary_allocated.resize(s.size, true);
+          for (uint64_t b = 0; b < s.size; b++) {
+            primary_contents[b] = generate_random();
+          }
+          break;
+        case SubOpKind::Remove:
+          if (expect_failure) {
+            break;
+          }
+          primary_created = false;
+          primary_contents.resize(0);
+          primary_allocated.resize(0);
+          break;
+        default:
+          ceph_abort_msg("Read sub-op in ComposeWrite");
+          break;
+      }
+    }
+    num_io++;
+  };
+
   auto verify_write_and_record_and_generate_seed =
       [&generate_random, &primary_contents = primary_contents,
        &write_seeds = write_seeds,
@@ -303,29 +516,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
       ceph_assert(writes.empty());
       write_seeds.clear();
       auto new_size = static_cast<TruncateOp&>(op).size;
-      if (allocation_mode == AllocationMode::ErasureCoded && new_size < primary_allocated.size()) {
-        const uint64_t alloc_end = std::min(
-            p2roundup(new_size, ec_alloc_unit),
-            primary_allocated.size());
-        std::vector<bool> tail_alloc;
-        if (new_size < alloc_end) {
-          tail_alloc.assign(
-              primary_allocated.begin() + new_size,
-              primary_allocated.begin() + alloc_end);
-        }
-        primary_contents.resize(new_size);
-        primary_allocated.resize(new_size, false);
-        if (!tail_alloc.empty()) {
-          primary_contents.resize(alloc_end, 0);
-          primary_allocated.resize(alloc_end, false);
-          for (size_t i = 0; i < tail_alloc.size(); ++i) {
-            primary_allocated[new_size + i] = tail_alloc[i];
-          }
-        }
-      } else {
-        primary_contents.resize(new_size);
-        primary_allocated.resize(new_size, false);
-      }
+      apply_truncate(new_size);
     } break;
 
     case OpType::Remove: {
@@ -643,6 +834,15 @@ void ObjectModel::applyIoOp(IoOp& op) {
       }
       num_io++;
     } break;
+
+    case OpType::ComposeRead:
+      apply_compose_read(static_cast<ComposeReadOp&>(op));
+      break;
+
+    case OpType::ComposeWrite:
+      apply_compose_write(static_cast<ComposeWriteOp&>(op));
+      break;
+
     default:
       break;
   }
