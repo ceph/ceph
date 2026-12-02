@@ -49,8 +49,13 @@
 
 namespace ceph::libfdb {
 
-struct raw_t final {};
-inline constexpr raw_t raw;
+// Keep transaction-dependent selector ranks separate from interval algebra:
+struct selector_range final
+{
+ key_selector lower;
+ key_selector upper;
+ query::query_options options {};
+};
 
 namespace concepts {
 
@@ -182,6 +187,28 @@ inline split_point_result extract_split_points(future_value result_owner)
  * selectors and iteration number between requests. See
  * validate_and_update_parameters() in FoundationDB's fdb_c.cpp for the exact
  * selector interpretation: */
+struct selector_view final
+{
+ std::string_view key;
+ bool or_equal;
+ int offset;
+};
+
+inline future_value get_range_future(transaction& txn, const selector_view lower,
+                                      const selector_view upper,
+                                      const query::query_options& options,
+                                      const int iteration, const read_mode mode)
+{
+ const auto bytes_begin = as_fdb_bytes(lower.key);
+ const auto bytes_end = as_fdb_bytes(upper.key);
+
+ return future_value(fdb_transaction_get_range(
+   txn.raw_handle(), bytes_begin.data, bytes_begin.length, lower.or_equal, lower.offset,
+   bytes_end.data, bytes_end.length, upper.or_equal, upper.offset,
+   options.result_limit, options.target_bytes, options.streaming_mode, iteration,
+   read_mode::snapshot == mode, options.reverse_order));
+}
+
 inline future_value get_range_future_from_transaction(
   transaction& txn,
   const select& selection,
@@ -189,8 +216,6 @@ inline future_value get_range_future_from_transaction(
   const read_mode mode = read_mode::serializable)
 {
  const auto& options = selection.options;
- const auto bytes_begin = as_fdb_bytes(selection.begin_key);
- const auto bytes_end = as_fdb_bytes(selection.end_key);
 
  const bool continuing_forward = !options.reverse_order && 1 < iteration;
  const bool continuing_reverse = options.reverse_order && 1 < iteration;
@@ -199,26 +224,9 @@ inline future_value get_range_future_from_transaction(
  const int begin_offset = 1;
  const fdb_bool_t end_or_eq = !continuing_reverse && selection.end_inclusive;
  const int end_offset = 1;
- const fdb_bool_t is_snapshot = read_mode::snapshot == mode;
 
- // Hold your breath-- this call is a bit of a Swiss army knife!
- // It really helps to see the fdb_c reference, some of these are gnarly.
- return future_value(fdb_transaction_get_range(
-   txn.raw_handle(),
-   bytes_begin.data,
-   bytes_begin.length,
-   begin_or_eq,
-   begin_offset,
-   bytes_end.data,
-   bytes_end.length,
-   end_or_eq,
-   end_offset,
-   options.result_limit,
-   options.target_bytes,
-   options.streaming_mode,
-   iteration,
-   is_snapshot,
-   options.reverse_order));
+ return get_range_future(txn, {selection.begin_key, bool(begin_or_eq), begin_offset},
+                          {selection.end_key, bool(end_or_eq), end_offset}, options, iteration, mode);
 }
 
 inline query_window read_query_window(transaction& txn,
@@ -266,7 +274,7 @@ template <typename FnT>
 auto raw_row_callback(FnT& fn)
 {
  return [&fn](const FDBKeyValue& pair) -> decltype(auto) {
-  return std::invoke(fn, key_bytes(pair), value_bytes(pair));
+  return invoke_user_callback(fn, key_bytes(pair), value_bytes(pair));
  };
 }
 
@@ -1235,6 +1243,62 @@ inline AssocT collect(::ceph::libfdb::database_handle dbh,
 {
  return ::ceph::util::collect_as<AssocT>(
   scan<ValueT>(std::move(dbh), std::move(selection), mode));
+}
+
+template <concepts::raw_key_value_callback FnT>
+inline std::size_t for_each(raw_t, transaction_handle txn, selector_range selection,
+                            const read_mode mode, FnT&& fn)
+{
+ if (not txn or not *txn) {
+  throw libfdb_exception(std::errc::invalid_argument, "selector traversal requires a transaction");
+ }
+
+ std::size_t nread = 0;
+ int iteration = 1;
+ auto consume = detail::raw_row_callback(fn);
+
+ for (;;) {
+  const auto& lower = selection.lower;
+  const auto& upper = selection.upper;
+  auto window = detail::extract_result_pairs(detail::block_until_ready(
+    detail::get_range_future(*txn, {lower.key(), lower.or_equal(), lower.offset()},
+                              {upper.key(), upper.or_equal(), upper.offset()},
+                              selection.options, iteration, mode)));
+
+  std::ranges::for_each(window.result_pairs, consume);
+  nread += std::size(window.result_pairs);
+
+  if (0 < selection.options.result_limit) {
+   selection.options.result_limit -= static_cast<int>(std::size(window.result_pairs));
+
+   if (0 >= selection.options.result_limit) {
+    return nread;
+   }
+  }
+
+  if (not window.more_available or std::empty(window.result_pairs)) {
+   return nread;
+  }
+
+  const auto key = detail::key_view(window.result_pairs.back());
+
+  if (selection.options.reverse_order) {
+   selection.upper = ceiling(key);
+  }
+
+  if (not selection.options.reverse_order) {
+   selection.lower = higher(key);
+  }
+
+  ++iteration;
+ }
+}
+
+template <concepts::raw_key_value_callback FnT>
+inline std::size_t for_each(raw_t tag, transaction_handle txn, selector_range selection, FnT&& fn)
+{
+ return for_each(tag, std::move(txn), std::move(selection), read_mode::serializable,
+                   std::forward<FnT>(fn));
 }
 
 /* Apply a callback to each selected key/value pair without decoding or copying.

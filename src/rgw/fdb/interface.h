@@ -621,19 +621,31 @@ inline constexpr auto byte_param =
   return byte_span(value);
  };
 
+inline void apply_atomic(transaction_handle txn, const concepts::libfdb_key auto& k,
+                          const std::span<const std::uint8_t> operand,
+                          const FDBMutationType kind, const commit_after_op commit_after)
+{
+ if (not txn or not *txn) {
+  throw libfdb_exception(std::errc::invalid_argument, "atomic mutation requires a transaction");
+ }
+
+ return ceph::libfdb::detail::commit_noreplay(txn, commit_after,
+          [key = ceph::libfdb::detail::as_byte_view(k), operand, kind]
+          (const transaction_handle& active_txn) {
+            return ceph::libfdb::detail::transaction_atomic_op(
+             active_txn, key, operand, kind);
+          });
+}
+
 template <FDBMutationType MutationKind, auto MaterializeParam, typename ParamT>
 requires requires(const ParamT& value) { MaterializeParam(value); }
-inline void atomic_op(transaction_handle txn,
-                      const concepts::libfdb_key auto& k,
-                      const ParamT& param,
-                      const commit_after_op commit_after)
+inline void atomic_op(transaction_handle txn, const concepts::libfdb_key auto& k,
+                      const ParamT& param, const commit_after_op commit_after)
 {
- return ::ceph::libfdb::detail::commit_noreplay(txn, commit_after,
-          [key = ::ceph::libfdb::detail::as_byte_view(k),
-           value = MaterializeParam(param)](const transaction_handle& active_txn) {
-            return ::ceph::libfdb::detail::transaction_atomic_op(
-             active_txn, key, std::span<const std::uint8_t>(value), MutationKind);
-          });
+ const auto operand = MaterializeParam(param);
+
+ return apply_atomic(std::move(txn), k, std::span<const std::uint8_t>(operand),
+                       MutationKind, commit_after);
 }
 
 template <FDBMutationType MutationKind, auto MaterializeParam, typename ParamT>
@@ -660,6 +672,16 @@ inline void atomic_op(database_handle dbh,
 }
 
 } // namespace detail
+
+// Preserve exact byte widths and native mutation semantics without decoding or read/modify/write:
+template <typename OperandT>
+requires requires(const OperandT& bytes) { detail::byte_span(bytes); }
+inline void apply(raw_t, transaction_handle txn, const FDBMutationType kind,
+                   const concepts::libfdb_key auto& key, const OperandT& operand,
+                   const commit_after_op commit_after = commit_after_op::no_commit)
+{
+ return detail::apply_atomic(std::move(txn), key, detail::byte_span(operand), kind, commit_after);
+}
 
 template <typename ValueT>
 requires ::ceph::libfdb::detail::fdb_integer_value<ValueT>
@@ -1044,12 +1066,13 @@ namespace detail {
 
 inline void mark_conflict(transaction_handle txn,
                           const query::expression auto& selection,
-                          const FDBConflictRangeType type)
+                          const FDBConflictRangeType type,
+                          const read_conflict_mode mode = read_conflict_mode::anchored)
 {
  bool marked = false;
 
- query::for_each_interval(selection, [&txn, &marked, type](const ::ceph::libfdb::select& interval) {
-  transaction_mark_conflict_range(txn, interval, type);
+ query::for_each_interval(selection, [&txn, &marked, type, mode](const ::ceph::libfdb::select& interval) {
+  transaction_mark_conflict_range(txn, interval, type, mode);
   marked = true;
  });
 
@@ -1063,6 +1086,13 @@ inline void mark_conflict(transaction_handle txn,
 
 // Mark explicit conflict ranges when transaction correctness depends on data
 // that was not read or written through the ordinary libfdb operation path:
+inline void mark_conflict_read(transaction_handle txn,
+                                const query::expression auto& selection,
+                                const read_conflict_mode mode)
+{
+ return detail::mark_conflict(std::move(txn), selection, FDB_CONFLICT_RANGE_TYPE_READ, mode);
+}
+
 inline void mark_conflict_read(transaction_handle txn,
                                const query::expression auto& selection)
 {
