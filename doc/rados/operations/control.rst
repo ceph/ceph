@@ -361,6 +361,11 @@ per OSD. The command takes a JSON object that maps OSD IDs to weights:
 
    ceph osd reweightn '{"{osd-num}": "{weight}", ...}'
 
+.. note:: ``ceph osd reweightn`` is intended mainly for internal use by Ceph.
+   Most administrators should use ``ceph osd reweight-by-utilization``, ``ceph
+   osd reweight-by-pg``, or ``ceph osd reweight`` instead of running ``ceph osd
+   reweightn`` directly.
+
 .. important:: Unlike ``ceph osd reweight``, ``ceph osd reweightn`` does not
    accept floating-point weights. Each weight must be an integer in 16.16
    fixed-point form, where ``65536`` (``0x10000``) represents ``1.0``. To
