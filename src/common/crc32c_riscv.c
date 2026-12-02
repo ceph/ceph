@@ -48,9 +48,9 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
 
     __asm__ __volatile__(
         ".option push\n\t"
-        ".option arch, +v, +zvbc, +zbc, +zbb\n\t"
+        ".option arch, +v, +zvbc, +zbc\n\t"
 
-	"addi   sp, sp, -112\n\t"
+        "addi   sp, sp, -112\n\t"
         "sd     ra, 104(sp)\n\t"
         "sd     s0, 96(sp)\n\t"
         "sd     s1, 88(sp)\n\t"
@@ -66,10 +66,6 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
         "sd     s11, 8(sp)\n\t"
 
         "sd     a5, 0(sp)\n\t"
-        "slli   a1, a1, 32\n\t"
-        "srli   a1, a1, 32\n\t"
-        "li     a3, 0\n\t"
-        "li     t1, 128\n\t"
         "vsetivli zero, 2, e64, m1, ta, ma\n\t"
 
         "vle64.v v0, (t0)\n\t"
@@ -94,9 +90,6 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
         "vle64.v v4, (t3)\n\t"
 
         "addi   a0, a0, 128\n\t"
-        "andi   a3, a2, ~127\n\t"
-        "addi   t0, a3, -128\n\t"
-        "sub    a2, a2, a3\n\t"
         "xor    s0, s0, a1\n\t"
 
         "ld     a3, 0(a5)\n\t"
@@ -255,7 +248,7 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
 
         "bne    sp, t6, 3b\n\t"
 
-	"ld     ra, 104(sp)\n\t"
+        "ld     ra, 104(sp)\n\t"
         "ld     s0, 96(sp)\n\t"
         "ld     s1, 88(sp)\n\t"
         "ld     s2, 80(sp)\n\t"
@@ -268,7 +261,7 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
         "ld     s9, 24(sp)\n\t"
         "ld     s10, 16(sp)\n\t"
         "ld     s11, 8(sp)\n\t"
-	"addi   sp, sp, 112\n\t"
+        "addi   sp, sp, 112\n\t"
 
         // 128bit -> 64bit Folding & Barrett Reduction
         "mv     t2, %[const_low]\n\t"
@@ -296,10 +289,6 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
         "xor    t4, t3, t4\n\t"
         "srli   a1, t4, 32\n\t"
 
-
-        "not    a1, a1\n\t"
-        "sext.w a1, a1\n\t"
-        "xori   a1, a1, -1\n\t"
         ".option pop\n\t"
 
         : "+r" (r_buf), "+r" (r_crc), "+r" (r_len), "+r" (r_consts), "+r" (r_mask)
@@ -311,7 +300,8 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
         : "t1", "t2", "t3", "t4", "t5", "t6",
           "a3", "a4", "a7",
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
-          "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17"
+          "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17",
+	  "memory"
     );
 
     uint32_t result = (uint32_t)r_crc;
