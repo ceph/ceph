@@ -2848,6 +2848,12 @@ int RadosStore::meta_remove(const DoutPrefixProvider* dpp, std::string& metadata
 
 void RadosStore::shutdown(void) {
   svc()->datalog_rados->blocking_shutdown();
+  // Stop the restore worker before the caller finishes the io_context: its
+  // neorados calls complete there, and RGWRados::finalize() would otherwise
+  // join() a worker blocked on a completion that can never be delivered.
+  if (rados) {
+    rados->stop_restore_processor();
+  }
   return;
 }
 

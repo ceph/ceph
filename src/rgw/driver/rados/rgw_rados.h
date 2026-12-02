@@ -531,6 +531,15 @@ public:
     return restore.get();
   }
 
+  /// The restore worker makes blocking neorados calls whose completions run
+  /// on the io_context, so it must be stopped while that io_context is still
+  /// running (see RadosStore::shutdown()). Safe to call more than once.
+  void stop_restore_processor() {
+    if (use_restore_thread && restore) {
+      restore->stop_processor();
+    }
+  }
+
   RGWRados& set_run_gc_thread(bool _use_gc_thread) {
     use_gc_thread = _use_gc_thread;
     return *this;
