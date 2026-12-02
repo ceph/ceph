@@ -23,7 +23,7 @@ cephadm / Orchestrator
 - v21.2.0 shipped with ``ceph_release`` set to ``dev`` and ``cephadm`` defaulting to the ``ceph-ci`` main image. This is fixed.
 - ``cephadm`` now applies OSD spec config to newly created OSDs.
 - Fixed an error during image inference when a legacy service is detected.
-- ``cephadm`` now keeps mgr ports in sync when modules are enabled or disabled.
+- ``cephadm`` now keeps Manager ports in sync when modules are enabled or disabled.
 - ``mgr/cephadm`` no longer forces a zap on ``osd rm --replace``.
 - ``mgr/cephadm`` now requires a node-proxy keyring on agent GET endpoints.
 - ``mgr/cephadm`` now reschedules SMB daemons from offline hosts.
@@ -44,8 +44,8 @@ RADOS / OSD / Erasure Coding
 - Fixed a race in ``mgr/crash`` ``do_post()``.
 - Fixed a leak of erased ``MgrMapCache`` Python objects.
 - ``ceph config show`` output now includes mgr module options.
-- Active mgr details are now included in the structured status output.
-- ``mgr/MgrClient`` now sends keepalives on the mgr session.
+- Active Manager details are now included in the structured status output.
+- ``mgr/MgrClient`` now sends keepalives on the Manager session.
 - The read balancer no longer aborts on float rounding.
 - Fixed ``PrimaryLogPG`` not marking omap dirty when ``copy_from`` replaces an object.
 - Fixed ``append_delete`` not being called before ``add_entry`` in ``generate_transactions``.
@@ -79,7 +79,7 @@ RGW (RADOS Gateway)
 - Added ``radosgw-admin bucket suspend`` and ``unsuspend`` commands.
 - Added support for ``BlockedEncryptionTypes`` in the bucket encryption configuration.
 - ``radosgw-admin`` warns before changing quota metadata on secondary zones.
-- Multisite: the period id is now kept when pulling a period from the master.
+- Multisite: the period ID is now kept when pulling a period from the master.
 - Multisite: fixed the period ``sync_status`` during failover and failback.
 - Skipped OLH updates are now applied after a multi-object delete.
 - The OLH head is now reread after replaying its log.
