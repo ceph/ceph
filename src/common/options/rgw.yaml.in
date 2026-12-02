@@ -2090,9 +2090,8 @@ options:
     stores its data; read once at daemon startup. More shards spread the GC queue more
     widely and let garbage collection proceed with more parallelism, so this bounds GC
     throughput rather than the number of objects GC can ever reclaim. The effective
-    value is capped by the maximum shard count RGW supports. It may be increased after
-    initial deployment, but must not be decreased without first ensuring all GC data
-    shards are completely empty.
+    value is capped by the maximum shard count RGW supports. It must not be changed
+    without first ensuring all GC data shards are completely empty.
   default: 32
   min: 1
   services:
