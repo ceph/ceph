@@ -560,7 +560,7 @@ class RadosObject : public StoreObject {
 	rados_ctx(new RGWObjectCtx(dynamic_cast<Driver*>(store))) ,
 	rados_ctx_owned(true) {
     }
-    RadosObject(RadosObject& _o) : StoreObject(_o) {
+    RadosObject(const RadosObject& _o) : StoreObject(_o) {
       store = _o.store;
       acls = _o.acls;
       manifest = _o.manifest;
@@ -925,7 +925,7 @@ public:
   void clear_locked() { locked = false; }
 
   int write_meta(const DoutPrefixProvider* dpp, optional_yield y,
-                 meta_write_func auto& func);
+                 const meta_write_func auto& func);
 };
 
 class RadosMultipartUpload : public StoreMultipartUpload {
@@ -991,20 +991,25 @@ public:
   bool is_locked() override;
   void clear_locked() override;
 
+  // garbage collect all parts and delete the multipart meta object,
+  // but without the RGW_ATTR_MP_COMPLETION_TAG guard
+  int do_abort(const DoutPrefixProvider* dpp,
+               CephContext* cct,
+               optional_yield y);
 protected:
   int cleanup_part_history(const DoutPrefixProvider* dpp,
                            optional_yield y,
                            RadosMultipartPart* part,
                            std::list<rgw_obj_index_key>& remove_objs,
                            boost::container::flat_set<std::string>& processed_prefixes);
-  // the completion record: the tag a completion writes into the meta
-  // object before its head write, which is the ID tag its head carries,
-  // and the version instance of that head
-  int set_completion_record(const DoutPrefixProvider* dpp, optional_yield y,
-                            const bufferlist& tag, const std::string& instance);
-  int clear_completion_record(const DoutPrefixProvider* dpp, optional_yield y,
-                              const bufferlist& tag);
-  std::unique_ptr<rgw::sal::Object> recorded_head(const rgw::sal::Attrs& meta_attrs);
+
+  // check for evidence that the first part was garbage collected.
+  // this either means the upload aborted, or that it did complete
+  // but was deleted after. returns 0 if there is no evidence
+  int check_deleted(const DoutPrefixProvider* dpp,
+                    optional_yield y,
+                    const rgw_placement_rule& placement,
+                    const rgw_obj& first_part);
 };
 
 class LCRadosSerializer : public StoreLCSerializer {
