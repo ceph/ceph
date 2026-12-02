@@ -4445,7 +4445,7 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
       auto p = s->backoffs_by_id.find(m->id);
       if (p != s->backoffs_by_id.end()) {
 	OSDBackoff *b = p->second;
-	if (b->begin != m->begin &&
+	if (b->begin != m->begin ||
 	    b->end != m->end) {
 	  lderr(cct) << __func__ << " got " << m->pgid << " id " << m->id
 		     << " unblock on ["
