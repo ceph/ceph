@@ -2346,11 +2346,14 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
   if (op_ret < 0)
     return op_ret;
 
+  /* A segment is read as its current version, whatever version of the
+   * manifest the request names. */
   if (s->auth.identity->is_admin()) {
     ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
   } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
 				       sb->owner_acl, bucket_acl, obj_policy, bucket_policy,
-				       s->iam_identity_policies, s->session_policies, action)) {
+				       s->iam_identity_policies, s->session_policies,
+				       rgw::IAM::s3GetObject)) {
     return -EPERM;
   }
   if (ent.meta.size == 0) {
