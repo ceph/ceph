@@ -353,6 +353,10 @@ if(WITH_RADOSGW_STANDALONE)
   )
 endif()
 
+add_library(jwt-cpp INTERFACE)
+target_include_directories(jwt-cpp INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/jwt-cpp/include")
+
 add_library(rgw_common STATIC
   ${librgw_common_srcs}
   ${librgw_driver_srcs})
@@ -389,6 +393,7 @@ target_link_libraries(rgw_common
     ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
   PUBLIC
+    jwt-cpp
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
@@ -503,6 +508,7 @@ if(WITH_RADOSGW_STANDALONE)
     ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
     PUBLIC
+    jwt-cpp
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
