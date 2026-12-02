@@ -613,7 +613,7 @@ else:
         )
         @convert_to_model(model.RequestStatus)
         @handle_nvmeof_error
-        def delete(self, nqn: str, force: Optional[str] = "false", gw_group: Optional[str] = None,
+        def delete(self, nqn: str, force: Optional[bool] = False, gw_group: Optional[str] = None,
                    server_address: Optional[str] = None,
                    traddr: Optional[str] = None):
             server_address = resolve_nvmeof_server_address(
@@ -1792,7 +1792,7 @@ else:
             self,
             nqn: str,
             nsid: str,
-            auto_visible: str,
+            auto_visible: bool,
             force: Optional[bool] = False,
             gw_group: Optional[str] = None,
             server_address: Optional[str] = None,
@@ -2075,7 +2075,7 @@ else:
             self,
             nqn: str,
             nsid: str,
-            rbd_trash_image_on_delete: str,
+            rbd_trash_image_on_delete: bool,
             gw_group: Optional[str] = None,
             server_address: Optional[str] = None,
             traddr: Optional[str] = None
@@ -2324,7 +2324,7 @@ else:
             parameters={
                 "nqn": Param(str, "NVMeoF subsystem NQN"),
                 "nsid": Param(str, "NVMeoF Namespace ID"),
-                "force": Param(str, "Force remove the RBD image", True, False),
+                "force": Param(bool, "Force remove the RBD image", True, False),
                 "gw_group": Param(str, "NVMeoF gateway group", True, None),
                 "server_address": Param(str, "NVMeoF gateway address", True, None),
                 "traddr": Param(str, "NVMeoF gateway address (deprecated)", True, None),
@@ -2336,7 +2336,7 @@ else:
             self,
             nqn: str,
             nsid: str,
-            force: Optional[str] = "false",
+            force: Optional[bool] = False,
             gw_group: Optional[str] = None,
             server_address: Optional[str] = None,
             traddr: Optional[str] = None,
