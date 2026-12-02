@@ -6,7 +6,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
+#include <vector>
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include "gtest/gtest.h"
 #include <jwt-cpp/base.h>
@@ -59,6 +64,14 @@ struct WebTokenEngineTestAccess {
                                                const std::string& x,
                                                const std::string& y) {
     return engine.validate_signature_using_ec(dpp, decoded, algorithm, crv, x, y);
+  }
+
+  static void call_validate_signature_using_jwks(const WebTokenEngine& engine,
+                                                 const DoutPrefixProvider* dpp,
+                                                 const rgw_decoded_jwt& decoded,
+                                                 const std::string& algorithm,
+                                                 std::string_view jwks) {
+    engine.validate_signature_using_jwks(dpp, decoded, algorithm, {}, jwks);
   }
 };
 
@@ -132,6 +145,35 @@ bool validate_using_ec(std::string_view token, std::string_view alg,
   return WebTokenEngineTestAccess::call_validate_signature_using_ec(
       engine, &dpp, decoded, std::string(alg), std::string(crv),
       std::string(x), std::string(y));
+}
+
+std::string ec_jwk(std::string_view alg, std::string_view crv,
+                   std::string_view x, std::string_view y) {
+  return fmt::format(R"({{"kty":"EC","use":"sig","alg":"{}","crv":"{}","x":"{}","y":"{}"}})",
+                     alg, crv, x, y);
+}
+
+const std::string kRs256Jwk = fmt::format(
+    R"({{"kty":"RSA","use":"sig","alg":"RS256","n":"{}","e":"{}"}})", kRs256N, kRs256E);
+
+std::string jwks_of(const std::vector<std::string>& keys) {
+  return fmt::format(R"({{"keys":[{}]}})", fmt::join(keys, ","));
+}
+
+// Keys that didn't sign any of the tokens: an Ed25519 key (RFC 8037 appendix
+// A.2) and the other SPIRE key
+std::vector<std::string> unused_jwks() {
+  return {R"({"kty":"OKP","use":"sig","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"})",
+          ec_jwk("ES384", "P-384", kSpireOtherX, kSpireOtherY)};
+}
+
+void validate_using_jwks(std::string_view token, std::string_view alg,
+                         const std::string& jwks) {
+  WebTokenEngine engine(nullptr, nullptr, nullptr, nullptr);
+  const auto decoded =
+      jwt::decode<jwt::traits::kazuho_picojson>(std::string(token));
+  WebTokenEngineTestAccess::call_validate_signature_using_jwks(
+      engine, &dpp, decoded, std::string(alg), jwks);
 }
 
 std::string b64url(const std::string& s) {
@@ -475,6 +517,40 @@ TEST(WebTokenEngineTest, ValidateSignatureUsingECRejectsBadKeyOrAlgorithm) {
   EXPECT_FALSE(validate_using_ec(k8s.jwt, "ES384", k8s.crv, k8s.x, k8s.y));
   // Algorithm not supported for bare EC validation
   EXPECT_FALSE(validate_using_ec(k8s.jwt, "RS256", k8s.crv, k8s.x, k8s.y));
+}
+
+// ---- validate_signature_using_jwks ----
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingJWKSFindsKeyInMixedSet) {
+  // The unused keys go first, so each signing key comes after keys of
+  // another type
+  std::vector<std::string> keys = unused_jwks();
+  keys.push_back(kRs256Jwk);
+  for (const auto& f : kEcJwkFixtures) {
+    keys.push_back(ec_jwk(f.alg, f.crv, f.x, f.y));
+  }
+  const std::string jwks = jwks_of(keys);
+
+  EXPECT_NO_THROW(validate_using_jwks(kRs256Jwt, "RS256", jwks));
+  for (const auto& f : kEcJwkFixtures) {
+    SCOPED_TRACE(f.issuer);
+    EXPECT_NO_THROW(validate_using_jwks(f.jwt, f.alg, jwks));
+  }
+}
+
+TEST(WebTokenEngineTest, ValidateSignatureUsingJWKSRejectsMixedSetWithoutSigningKey) {
+  // Ed25519 and P-384 keys, without the RSA key
+  EXPECT_THROW(validate_using_jwks(kRs256Jwt, "RS256", jwks_of(unused_jwks())),
+               std::system_error);
+
+  // The same keys plus the RSA key, without the EC keys that signed the tokens
+  std::vector<std::string> keys = unused_jwks();
+  keys.push_back(kRs256Jwk);
+  const std::string jwks = jwks_of(keys);
+  for (const auto& f : kEcJwkFixtures) {
+    SCOPED_TRACE(f.issuer);
+    EXPECT_THROW(validate_using_jwks(f.jwt, f.alg, jwks), std::system_error);
+  }
 }
 
 }  // namespace
