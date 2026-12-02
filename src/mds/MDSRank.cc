@@ -4207,6 +4207,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_cap_acquisition_throttle_retry_request_time",
     "mds_cap_revoke_eviction_timeout",
     "mds_debug_subtrees",
+    "mds_defer_rejoin_send_for_testing",
     "mds_dir_max_entries",
     "mds_dir_prefetch",
     "mds_dir_prefetch_backend",
