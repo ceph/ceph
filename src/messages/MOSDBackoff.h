@@ -28,7 +28,8 @@ public:
   spg_t pgid;
   epoch_t map_epoch = 0;
   uint8_t op = 0;           ///< CEPH_OSD_BACKOFF_OP_*
-  uint64_t id = 0;          ///< unique id within this session
+  uint64_t id = 0;          ///< unique id within the OSD instance (older OSDs:
+                            ///< within the session only)
   hobject_t begin, end;     ///< [) range to block, unless ==, block single obj
 
   spg_t get_spg() const override {
