@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 
 from ceph.deployment.service_spec import RGWGapListSpec, ServiceSpec, SpecValidationError
@@ -213,3 +215,107 @@ def test_name_to_config_section():
 def test_allow_colo():
     from cephadm.services.rgw_gap_list import RgwGapListService
     assert RgwGapListService.allow_colo(None) is True
+
+
+def _service():
+    from cephadm.services.rgw_gap_list import RgwGapListService
+    mgr = MagicMock()
+    mgr._get_security_config.return_value = (False, False, None)
+    mgr.cache.get_daemons_by_type.return_value = []
+    return RgwGapListService(mgr), mgr
+
+
+def test_pushgateway_url_from_daemon():
+    svc, mgr = _service()
+    daemon = MagicMock()
+    daemon.hostname = 'host1'
+    daemon.ip = '192.168.100.101'
+    daemon.ports = [9091]
+    daemon.name.return_value = 'pushgateway.host1'
+    mgr.cache.get_daemons_by_type.return_value = [daemon]
+    assert svc._get_pushgateway_url() == 'http://192.168.100.101:9091'
+
+    mgr._get_security_config.return_value = (True, False, None)
+    assert svc._get_pushgateway_url() == 'https://192.168.100.101:9091'
+
+
+def test_prepare_create_records_pushgateway():
+    from cephadm.services.cephadmservice import (
+        CephadmDaemonDeploySpec, DaemonDeployContext)
+    svc, _ = _service()
+    svc.get_keyring_with_caps = MagicMock(return_value='keyring')
+    svc.generate_config = MagicMock(return_value=({}, []))
+    svc._get_pushgateway_url = MagicMock(return_value='http://host1:9091')
+    spec = _spec(pool='data', sync_pool='index')
+    daemon_spec = CephadmDaemonDeploySpec(
+        host='host1',
+        daemon_id='host1.abc',
+        service_name='rgw-gap-list',
+        daemon_type='rgw-gap-list',
+    )
+    out = svc.prepare_create(DaemonDeployContext(daemon_spec, spec))
+    gap_list = out.final_config['gap_list']
+    assert gap_list['pushgateway_url'] == 'http://host1:9091'
+    assert gap_list['pool'] == 'data'
+    assert 'root_cert' not in gap_list
+
+
+def test_prepare_create_omits_pushgateway_when_absent():
+    from cephadm.services.cephadmservice import (
+        CephadmDaemonDeploySpec, DaemonDeployContext)
+    svc, _ = _service()
+    svc.get_keyring_with_caps = MagicMock(return_value='keyring')
+    svc.generate_config = MagicMock(return_value=({}, []))
+    svc._get_pushgateway_url = MagicMock(return_value='')
+    spec = _spec()
+    daemon_spec = CephadmDaemonDeploySpec(
+        host='host1',
+        daemon_id='host1.abc',
+        service_name='rgw-gap-list',
+        daemon_type='rgw-gap-list',
+    )
+    out = svc.prepare_create(DaemonDeployContext(daemon_spec, spec))
+    assert 'pushgateway_url' not in out.final_config['gap_list']
+
+
+def test_prepare_create_includes_tls_material():
+    from cephadm.services.cephadmservice import (
+        CephadmDaemonDeploySpec, DaemonDeployContext)
+    svc, mgr = _service()
+    mgr._get_security_config.return_value = (True, False, None)
+    mgr.cert_mgr.get_root_ca.return_value = 'CA'
+    tls = MagicMock()
+    tls.cert = 'CERT'
+    tls.key = 'KEY'
+    svc.get_keyring_with_caps = MagicMock(return_value='keyring')
+    svc.generate_config = MagicMock(return_value=({}, []))
+    svc.get_self_signed_certificates_with_label = MagicMock(return_value=tls)
+    svc._get_pushgateway_url = MagicMock(return_value='https://host1:9091')
+    spec = _spec()
+    daemon_spec = CephadmDaemonDeploySpec(
+        host='host1',
+        daemon_id='host1.abc',
+        service_name='rgw-gap-list',
+        daemon_type='rgw-gap-list',
+    )
+    out = svc.prepare_create(DaemonDeployContext(daemon_spec, spec))
+    gap_list = out.final_config['gap_list']
+    assert gap_list['root_cert'] == 'CA'
+    assert gap_list['client_cert'] == 'CERT'
+    assert gap_list['client_key'] == 'KEY'
+    mgr.cert_mgr.register_self_signed_cert_key_pair.assert_called_once_with(
+        'rgw-gap-list', 'gap_list_push')
+
+
+def test_dependencies_track_pushgateway():
+    from cephadm.services.rgw_gap_list import RgwGapListService
+    svc, mgr = _service()
+    daemon = MagicMock()
+    daemon.hostname = 'host1'
+    daemon.ip = '10.0.0.8'
+    daemon.ports = [9091]
+    daemon.name.return_value = 'pushgateway.host1'
+    mgr.cache.get_daemons_by_type.return_value = [daemon]
+    deps = RgwGapListService._get_service_dependencies(mgr, _spec())
+    assert 'security_enabled:False' in deps
+    assert 'pushgateway:pushgateway.host1:10.0.0.8:9091' in deps

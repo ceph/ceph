@@ -91,6 +91,18 @@ Service specification
 ``extra_opts``
     Extra arguments passed to ``rgw-gap-list``, for example ``-vv``.
 
+Metrics
+=======
+
+When a Pushgateway service is deployed, each successful scan runs
+``rgw-gap-list --promexport`` and posts the text to
+``/metrics/job/rgw-gap-list``. Prometheus scrapes that job from
+Pushgateway. The post replaces the previous group.
+
+The scan still finishes when Pushgateway is absent or the post fails.
+``--promexport`` is not part of the scan command: that flag prints the
+gauges and does not scan.
+
 Scan status
 ===========
 
@@ -110,7 +122,10 @@ daemon id is the part after ``rgw-gap-list.``.
 
 ``ok``
     The scanner process exited 0. This does not mean that zero gaps
-    were found. Gaps are stored in RADOS.
+    were found. Gaps are stored in RADOS. When a Pushgateway is
+    deployed, ``export`` is ``ok`` or ``error``. ``error`` means the
+    scan finished and the metrics post did not. ``export_rc`` or
+    ``export_http`` says why.
 
 ``error``
     The scanner process exited non-zero. ``rc`` is the exit code.

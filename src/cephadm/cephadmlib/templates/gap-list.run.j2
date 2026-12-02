@@ -24,7 +24,29 @@ if ! {{ engine }} exec "$CONTAINER" /bin/sh -c 'command -v /usr/bin/rgw-gap-list
     exit 0
 fi
 if {{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-after={{ kill_after }}s {{ timeout }}s /usr/bin/rgw-gap-list {{ opts }}; then
+{% if pushgateway_endpoint %}
+    # --promexport prints the gauges and does not scan. Post that text as
+    # its own job. A failed post leaves the scan status ok.
+    METRICS=$({{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-after={{ export_kill_after }}s {{ export_timeout }}s /usr/bin/rgw-gap-list {{ export_opts }} --promexport)
+    EXPORT_RC=$?
+    if [ "$EXPORT_RC" -ne 0 ]; then
+        echo "rgw-gap-list --promexport failed (rc=$EXPORT_RC)"
+        echo "{\"status\": \"ok\", \"export\": \"error\", \"export_rc\": $EXPORT_RC, \"ts\": $(date +%s)}" > "$STATUS_FILE"
+    else
+        HTTP=$(printf '%s\n' "$METRICS" | {{ engine }} exec -i "$CONTAINER" curl -sS --fail -o /dev/null -w '%{http_code}' {% if pushgateway_args %}{{ pushgateway_args }} {% endif %}--data-binary @- -X POST {{ pushgateway_endpoint | shellquote }} || true)
+        case "$HTTP" in
+            200|202)
+                echo "{\"status\": \"ok\", \"export\": \"ok\", \"ts\": $(date +%s)}" > "$STATUS_FILE"
+                ;;
+            *)
+                echo "pushgateway rejected rgw-gap-list metrics (http=$HTTP)"
+                echo "{\"status\": \"ok\", \"export\": \"error\", \"export_http\": \"$HTTP\", \"ts\": $(date +%s)}" > "$STATUS_FILE"
+                ;;
+        esac
+    fi
+{% else %}
     echo "{\"status\": \"ok\", \"ts\": $(date +%s)}" > "$STATUS_FILE"
+{% endif %}
 else
     RC=$?
     echo "{\"status\": \"error\", \"rc\": $RC, \"ts\": $(date +%s)}" > "$STATUS_FILE"

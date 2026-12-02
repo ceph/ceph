@@ -4368,6 +4368,67 @@ class TestGapListTimer:
         assert 'rgw-gap-list.py' not in script
         assert '"reason\\": \\"script_missing' in script
 
+    def test_no_promexport_without_pushgateway(self, tmp_path):
+        script, timer = self._deploy(
+            tmp_path, {'scan_interval': 900, 'scan_timeout': 200}
+        )
+        assert '--promexport' not in script
+        assert 'metrics/job' not in script
+        assert timer.call_args.kwargs['timeout_sec'] == 290
+
+    def test_promexport_posts_after_a_successful_scan(self, tmp_path):
+        script, timer = self._deploy(
+            tmp_path,
+            {
+                'scan_interval': 900,
+                'scan_timeout': 200,
+                'pushgateway_url': 'http://push.example:9091',
+            },
+        )
+        scan_lines = [
+            line for line in script.splitlines()
+            if 'timeout --kill-after=30s 200s /usr/bin/rgw-gap-list' in line
+        ]
+        assert len(scan_lines) == 1
+        assert '--promexport' not in scan_lines[0]
+        export_lines = [
+            line for line in script.splitlines()
+            if '/usr/bin/rgw-gap-list' in line and '--promexport' in line
+        ]
+        assert len(export_lines) == 1
+        assert '-a ' not in export_lines[0]
+        assert 'http://push.example:9091/metrics/job/rgw-gap-list' in script
+        assert '"export\\": \\"ok\\"' in script
+        assert '"export\\": \\"error\\"' in script
+        # 200 scan + 30 grace + 60 slack + 300 export + 30 export grace
+        assert timer.call_args.kwargs['timeout_sec'] == 620
+        import shutil
+        bash = shutil.which('bash')
+        if bash:
+            p = tmp_path / 'fsid' / 'rgw-gap-list.host.abc' / 'gap-list.run'
+            rc = subprocess.run([bash, '-n', str(p)])
+            assert rc.returncode == 0
+
+    def test_push_uses_tls_material(self, tmp_path):
+        script, _ = self._deploy(
+            tmp_path,
+            {
+                'pushgateway_url': 'https://push.example:9091/',
+                'root_cert': 'CA',
+                'client_cert': 'CERT',
+                'client_key': 'KEY',
+            },
+        )
+        cdata = '/var/lib/ceph/rgw-gap-list/ceph-host.abc'
+        assert f'--cacert {cdata}/gap-list-push-ca.pem' in script
+        assert f'--cert {cdata}/gap-list-push.crt' in script
+        assert f'--key {cdata}/gap-list-push.key' in script
+        assert 'https://push.example:9091/metrics/job/rgw-gap-list' in script
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        assert (data / 'gap-list-push-ca.pem').read_text() == 'CA'
+        assert (data / 'gap-list-push.crt').read_text() == 'CERT'
+        assert (data / 'gap-list-push.key').read_text() == 'KEY'
+
     def test_extra_opts_with_hash_produces_valid_bash(self, tmp_path):
         # A stray '#' in extra_opts must not comment out the rest of the
         # generated command line; each token is shell-quoted.
