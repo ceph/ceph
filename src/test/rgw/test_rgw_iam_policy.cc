@@ -2100,3 +2100,87 @@ TEST(SegmentIamEnvironment, SetsTheObjectsTags)
   bad[RGW_ATTR_TAGS];
   EXPECT_EQ(-EIO, rgw_segment_iam_environment(request_env, bad, true, false, env));
 }
+
+TEST_F(PermBucketStateTest, BucketListUsesItsBucketAndTheGivenEnvironment)
+{
+  const NoDoutPrefix dpp(cct.get(), ceph_subsys_rgw);
+  const ARN arn(obj.bucket);
+  auto list = [&] (const perm_bucket_state* b, const Environment& env,
+                   const RGWAccessControlPolicy& bucket_acl,
+                   const boost::optional<Policy>& bucket_policy) {
+    if (b) {
+      return verify_bucket_permission(&dpp, s.get(), *b, env, arn, {},
+                                      bucket_acl, bucket_policy, {}, {},
+                                      s3ListBucket);
+    }
+    return verify_bucket_permission(&dpp, s.get(), arn, {}, bucket_acl,
+                                    bucket_policy, {}, {}, s3ListBucket);
+  };
+  perm_bucket_state b = segment_bucket();
+  const Environment pub{{"s3:prefix", "pub/"}};
+  const Environment secret{{"s3:prefix", "secret/"}};
+
+  // the bucket's public access block, not s->bucket's
+  b.public_access_block.IgnorePublicAcls = true;
+  EXPECT_TRUE(list(nullptr, no_env, public_read, none));
+  EXPECT_FALSE(list(&b, no_env, public_read, none));
+  b.public_access_block.IgnorePublicAcls = false;
+
+  // a listing denied outside a prefix
+  const auto deny_outside = policy(R"({"Version": "2012-10-17", "Statement": [{
+      "Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::segments",
+      "Condition": {"StringNotLike": {"s3:prefix": "pub/*"}}}]})");
+  EXPECT_TRUE(list(&b, pub, public_read, deny_outside));
+  EXPECT_FALSE(list(&b, secret, public_read, deny_outside));
+
+  // a listing allowed inside a prefix only
+  const auto allow_inside = policy(R"({"Version": "2012-10-17", "Statement": [{
+      "Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::segments",
+      "Condition": {"StringLike": {"s3:prefix": "pub/*"}}}]})");
+  EXPECT_TRUE(list(&b, pub, owner_only, allow_inside));
+  EXPECT_FALSE(list(&b, secret, owner_only, allow_inside));
+  EXPECT_FALSE(list(&b, no_env, owner_only, allow_inside));
+  s->env.emplace("s3:prefix", "pub/");
+  EXPECT_TRUE(list(nullptr, no_env, owner_only, allow_inside));
+  EXPECT_FALSE(list(&b, no_env, owner_only, allow_inside));
+
+  // a listing of secret/, or of no prefix, in a request that names pub/
+  Environment env;
+  ASSERT_EQ(0, rgw_listing_iam_environment(s->env, {}, false, "secret/", 100, env));
+  EXPECT_FALSE(list(&b, env, owner_only, allow_inside));
+  EXPECT_FALSE(list(&b, env, public_read, deny_outside));
+  ASSERT_EQ(0, rgw_listing_iam_environment(s->env, {}, false, "", 100, env));
+  EXPECT_FALSE(list(&b, env, owner_only, allow_inside));
+}
+
+TEST(ListingIamEnvironment, SetsItsOwnKeys)
+{
+  const Environment request_env{{"aws:SourceIp", "192.0.2.1"},
+                                {"s3:prefix", "pub/zz"},
+                                {"s3:delimiter", "/"},
+                                {"s3:max-keys", "10"},
+                                {"rgw:allow-unordered", "true"},
+                                {"s3:ExistingObjectTag/share", "yes"},
+                                {"s3:ResourceTag/share", "yes"}};
+  RGWObjTags tags;
+  tags.add_tag("share", "no");
+  rgw::sal::Attrs bucket_attrs;
+  tags.encode(bucket_attrs[RGW_ATTR_TAGS]);
+
+  Environment env;
+  ASSERT_EQ(0, rgw_listing_iam_environment(request_env, bucket_attrs, true,
+                                           "secret/", 100, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"},
+                         {"rgw:allow-unordered", "false"},
+                         {"s3:ResourceTag/share", "no"},
+                         {"s3:max-keys", "100"},
+                         {"s3:prefix", "secret/"}}), sorted(env));
+
+  ASSERT_EQ(0, rgw_listing_iam_environment(request_env, bucket_attrs, false,
+                                           "", 100, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"},
+                         {"rgw:allow-unordered", "false"},
+                         {"s3:max-keys", "100"}}), sorted(env));
+}
