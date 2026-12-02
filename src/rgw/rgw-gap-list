@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 
 """
-Last Revision: 2026-11-05
-Version: 5.5
+Last Revision: 2026-12-02
+Version: 5.5.1
 
 ## Major version change log
 v5.3: Add client name/keyring support
@@ -274,7 +274,8 @@ class CephClusterConnection:
         Returns:
             Union[Dict, str]: The decoded JSON data or raw string if not valid JSON
         """
-        data = self.sync_ioctl.read(object_name).decode("utf-8")
+        size, _ = self.sync_ioctl.stat(object_name)
+        data = self.sync_ioctl.read(object_name, size).decode("utf-8")
         try:
             return json.loads(data)
         except json.JSONDecodeError:
