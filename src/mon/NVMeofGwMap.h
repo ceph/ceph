@@ -118,6 +118,9 @@ public:
     bool &propose_pending);
   void update_active_timers(bool &propose_pending);
   void handle_abandoned_ana_groups(bool &propose_pending);
+  // true (once) if "allow_failovers_ts" of some GW has expired; expired
+  // timestamps are cleared so the same expiration is reported only once
+  bool consume_expired_skip_failovers();
   void handle_removed_subsystems(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     const std::vector<NvmeNqnId> &current_subsystems, bool &propose_pending);
@@ -130,8 +133,9 @@ public:
        const NvmeGroupKey& group_key, bool &propose_pending);
   void set_addr_vect(const NvmeGwId &gw_id,
       const NvmeGroupKey& group_key, const entity_addr_t &addr_vect);
+  // interval == 0 means "use mon_nvmeofgw_skip_failovers_interval"
   void skip_failovers_for_group(const NvmeGroupKey& group_key,
-      int interval_sec = 0);
+      std::chrono::seconds interval = std::chrono::seconds(0));
   bool put_gw_beacon_sequence_number(const NvmeGwId &gw_id, int gw_version,
       const NvmeGroupKey& group_key, uint64_t beacon_sequence,
       uint64_t& old_sequence);
