@@ -23,6 +23,8 @@ Generic I/O Settings
 .. confval:: rbd_read_from_replica_policy
 .. confval:: rbd_default_order
 
+.. _rbd-cache-settings:
+
 Cache Settings
 ==============
 
@@ -105,6 +107,8 @@ is off when the cache is disabled, and under the default policy,
 .. confval:: rbd_readahead_trigger_requests
 .. confval:: rbd_readahead_max_bytes
 .. confval:: rbd_readahead_disable_after_bytes
+
+.. _rbd-image-features:
 
 Image Features
 ==============

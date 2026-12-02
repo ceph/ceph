@@ -31,12 +31,12 @@ Capture and replay takes three steps:
     # run RBD workload here
     lttng stop
 
-#. Process the trace with `rbd-replay-prep`_::
+#. Process the trace with :doc:`rbd-replay-prep </man/8/rbd-replay-prep>`::
 
     rbd-replay-prep traces/ust/uid/*/* replay.bin
 
-#. Replay the trace with `rbd-replay`_. Use read-only until you know 
-   it's doing what you want::
+#. Replay the trace with :doc:`rbd-replay </man/8/rbd-replay>`. Use read-only
+   until you know it's doing what you want::
 
     rbd-replay --read-only replay.bin
 
@@ -46,6 +46,3 @@ Capture and replay takes three steps:
 The replayed workload does not have to be against the same RBD image or even the
 same cluster as the captured workload. To account for differences, you may need
 to use the ``--pool`` and ``--map-image`` options of ``rbd-replay``.
-
-.. _rbd-replay: ../../man/8/rbd-replay
-.. _rbd-replay-prep: ../../man/8/rbd-replay-prep

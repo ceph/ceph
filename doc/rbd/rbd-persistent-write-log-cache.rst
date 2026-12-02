@@ -63,7 +63,7 @@ Here are some cache configuration settings:
 The above configurations can be set per-host, per-pool, per-image etc. Eg, to
 set per-host, add the overrides to the appropriate :ref:`section <ceph-conf-file>` in the host's
 ``ceph.conf`` file. To set per-pool, per-image, etc, please refer to the
-``rbd config`` `commands`_.
+``rbd config`` :ref:`commands <man-rbd-commands>`.
 
 Cache Status
 ------------
@@ -134,5 +134,3 @@ the cache feature and deletes the local cache file if it exists.
 For example::
 
         $ rbd persistent-cache invalidate rbd/foo
-
-.. _commands: ../../man/8/rbd#commands

@@ -8,10 +8,10 @@ The most frequent Ceph Block Device use case involves providing block device
 images to virtual machines. For example, a user may create  a "golden" image
 with an OS and any relevant software in an ideal configuration. Then the user
 takes a snapshot of the image. Finally the user clones the snapshot (potentially
-many times). See `Snapshots`_ for details. The ability to make copy-on-write
-clones of a snapshot means that Ceph can provision block device images to
-virtual machines quickly, because the client doesn't have to download the entire
-image each time it spins up a new virtual machine.
+many times). See :doc:`Snapshots <rbd-snapshot>` for details. The ability to
+make copy-on-write clones of a snapshot means that Ceph can provision block
+device images to virtual machines quickly, because the client doesn't have to
+download the entire image each time it spins up a new virtual machine.
 
 
 .. ditaa::
@@ -45,14 +45,14 @@ QEMU will assume that Ceph configuration resides in the default
 location (e.g., ``/etc/ceph/$cluster.conf``) and that you are executing
 commands as the default ``client.admin`` user unless you expressly specify
 another Ceph configuration file path or another user. When specifying a user,
-QEMU uses the ``ID`` rather than the full ``TYPE.ID``. See `User Management -
-User`_ for details. Do not prepend the client type (i.e., ``client.``) to the
-beginning of the user  ``ID``, or you will receive an authentication error. You
-should have the key for the ``admin`` user or the key of another user you
-specify with the ``:id={user}`` option in a keyring file stored in a default
-path, such as ``/etc/ceph/$cluster.$name.keyring`` (for example,
-``/etc/ceph/ceph.client.admin.keyring``), with appropriate file ownership and
-permissions. Usage takes the following form::
+QEMU uses the ``ID`` rather than the full ``TYPE.ID``. See :ref:`User
+Management - User <rados-ops-user>` for details. Do not prepend the client type
+(i.e., ``client.``) to the beginning of the user  ``ID``, or you will receive an
+authentication error. You should have the key for the ``admin`` user or the key
+of another user you specify with the ``:id={user}`` option in a keyring file
+stored in a default path, such as ``/etc/ceph/$cluster.$name.keyring`` (for
+example, ``/etc/ceph/ceph.client.admin.keyring``), with appropriate file
+ownership and permissions. Usage takes the following form::
 
 	qemu-img {command} [options] rbd:{pool-name}/{image-name}[@snapshot-name][:option1=value1][:option2=value2...]
 
@@ -63,6 +63,8 @@ For example, specifying the ``id`` and ``conf`` options might look like the foll
 .. tip:: Configuration values containing ``:``, ``@``, or ``=`` can be escaped with a
          leading ``\`` character.
 
+
+.. _qemu-rbd-creating-images:
 
 Creating Images with QEMU
 =========================
@@ -112,6 +114,8 @@ For example::
 	qemu-img info rbd:data/foo
 
 
+.. _qemu-rbd-running-qemu:
+
 Running QEMU with RBD
 =====================
 
@@ -119,7 +123,8 @@ QEMU can pass a block device from the host through to a guest, but
 there's no need to map an image as a block device on
 the host. Instead, QEMU attaches an image as a virtual block
 device directly via ``librbd``. This strategy increases performance
-by avoiding context switches and taking advantage of `RBD caching`_.
+by avoiding context switches and taking advantage of :ref:`RBD
+caching <rbd-cache-settings>`.
 
 You can use ``qemu-img`` to convert existing virtual machine images to Ceph
 block device images. For example, if you have a qcow2 image, you could run::
@@ -130,7 +135,7 @@ To run a virtual machine booting from that image, you could run::
 
     qemu-system-x86_64 -m 1024 -drive format=raw,file=rbd:data/squeeze
 
-`RBD caching`_ can significantly improve performance.
+:ref:`RBD caching <rbd-cache-settings>` can significantly improve performance.
 Since QEMU 1.2, QEMU's cache options control ``librbd`` caching::
 
     qemu-system-x86_64 -m 1024 -drive format=rbd,file=rbd:data/squeeze,cache=writeback
@@ -146,10 +151,10 @@ configuration (like any Ceph configuration option) as part of the
    versions will not send flush requests to librbd. If QEMU exits uncleanly
    in this configuration, file systems on top of rbd can be corrupted.
 
-.. _RBD caching: ../rbd-config-ref/#cache-settings
-
 
 .. index:: Ceph Block Device; discard trim and libvirt
+
+.. _qemu-rbd-discard-trim:
 
 Enabling Discard/TRIM
 =====================
@@ -180,10 +185,13 @@ edit`` and add ``discard='unmap'`` to the ``<driver>`` element of the disk:
 
 .. index:: Ceph Block Device; cache options
 
+.. _qemu-rbd-cache-options:
+
 QEMU Cache Options
 ==================
 
-QEMU's cache options correspond to the following Ceph `RBD Cache`_ settings.
+QEMU's cache options correspond to the following Ceph :doc:`RBD
+Cache <rbd-config-ref>` settings.
 
 Writeback::
 
@@ -200,11 +208,9 @@ None::
 QEMU's cache settings override Ceph's ``rbd_cache`` setting (including a value
 that is explicitly set in the Ceph configuration file), but not a pool or image
 override set with ``rbd config``. With writethrough, QEMU also flushes after
-every write. The other `RBD Cache`_ settings, such as ``rbd_cache_policy`` and
-``rbd_cache_max_dirty``, still come from the Ceph configuration.
+every write. The other :doc:`RBD Cache <rbd-config-ref>` settings, such as
+``rbd_cache_policy`` and ``rbd_cache_max_dirty``, still come from the Ceph
+configuration.
 
 .. _QEMU Open Source Processor Emulator: https://wiki.qemu.org/Main_Page
 .. _QEMU Manual: https://wiki.qemu.org/Manual
-.. _RBD Cache: ../rbd-config-ref/
-.. _Snapshots: ../rbd-snapshot/
-.. _User Management - User: ../../rados/operations/user-management#user

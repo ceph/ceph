@@ -87,9 +87,10 @@ Cinder and a pool for Glance. Ensure your Ceph cluster is running, then create t
     ceph osd pool create backups
     ceph osd pool create vms
 
-See `Create a Pool`_ for detail on specifying the number of placement groups for
-your pools, and `Placement Groups`_ for details on the number of placement
-groups you should set for your pools.
+See :ref:`Create a Pool <createpool>` for detail on specifying the number of
+placement groups for your pools, and :doc:`Placement
+Groups </rados/operations/placement-groups>` for details on the number of
+placement groups you should set for your pools.
 
 Newly created pools must be initialized prior to use. Use the ``rbd`` tool
 to initialize the pools::
@@ -98,9 +99,6 @@ to initialize the pools::
         rbd pool init images
         rbd pool init backups
         rbd pool init vms
-
-.. _Create a Pool: ../../rados/operations/pools#createpool
-.. _Placement Groups: ../../rados/operations/placement-groups
 
 
 Configure OpenStack Ceph Clients
@@ -151,8 +149,8 @@ Linux (EL) distribution:
 Setup Ceph Client Authentication
 --------------------------------
 
-If you have `CephX authentication`_ enabled, create a new user for Nova/Cinder
-and Glance. Execute the following::
+If you have :ref:`CephX authentication <cephx-enable-disable>` enabled, create a
+new user for Nova/Cinder and Glance. Execute the following::
 
     ceph auth get-or-create client.glance mon 'profile rbd' osd 'profile rbd pool=images' mgr 'profile rbd pool=images'
     ceph auth get-or-create client.cinder mon 'profile rbd' osd 'profile rbd pool=volumes, profile rbd pool=vms, profile rbd-read-only pool=images' mgr 'profile rbd pool=volumes, profile rbd pool=vms'
@@ -216,8 +214,6 @@ Save the UUID of the secret for configuring ``nova-compute`` later.
    ``rbd_secret_uuid`` from ``cinder.conf`` to whichever compute node attaches
    a volume, so a node whose secret has another UUID cannot attach Cinder
    volumes.
-
-.. _CephX authentication: ../../rados/configuration/auth-config-ref/#enabling-disabling-cephx
 
 
 Configure OpenStack to use Ceph
@@ -299,8 +295,9 @@ specify the pool name for the block device. On your OpenStack node, edit
     rbd_store_chunk_size = 4
     rados_connect_timeout = -1
 
-If you are using `CephX authentication`_, also configure the user and UUID of
-the secret you added to ``libvirt`` as documented earlier::
+If you are using :ref:`CephX authentication <cephx-enable-disable>`, also
+configure the user and UUID of the secret you added to ``libvirt`` as documented
+earlier::
 
     [ceph]
     ...
@@ -367,10 +364,11 @@ On every compute node, edit the ``[libvirt]`` section of
   attach Cinder volumes, as described in the previous section.
 - ``disk_cachemodes = network=writeback`` sets the QEMU cache mode for network
   disks to writeback, which enables the RBD cache. QEMU's cache mode overrides
-  ``rbd_cache`` in the Ceph configuration file. See `QEMU cache options`_.
+  ``rbd_cache`` in the Ceph configuration file. See :ref:`QEMU cache
+  options <qemu-rbd-cache-options>`.
 - ``hw_disk_discard = unmap`` passes discard (TRIM) requests from guests to
   Ceph, so that space freed inside a guest is freed in the pool. Discard can
-  cost some performance. See `Discard/TRIM`_.
+  cost some performance. See :ref:`Discard/TRIM <qemu-rbd-discard-trim>`.
 
 It is recommended to enable the RBD cache in your Ceph configuration file; this
 is enabled by default. Moreover, enabling the
@@ -439,7 +437,8 @@ You can create a volume from an image using the Cinder command line tool::
 
     cinder create --image-id {id of image} --display-name {name of volume} {size of volume}
 
-You can use `qemu-img`_ to convert from one format to another. For example::
+You can use :ref:`qemu-img <qemu-rbd-running-qemu>` to convert from one format
+to another. For example::
 
     qemu-img convert -f {source-format} -O {output-format} {source-filename} {output-filename}
     qemu-img convert -f qcow2 -O raw precise-cloudimg.img precise-cloudimg.raw
@@ -452,7 +451,3 @@ dashboard, you can boot from that volume by performing the following steps:
 #. Choose the image associated to the copy-on-write clone.
 #. Select 'boot from volume'.
 #. Select the volume you created.
-
-.. _qemu-img: ../qemu-rbd/#running-qemu-with-rbd
-.. _QEMU cache options: ../qemu-rbd/#qemu-cache-options
-.. _Discard/TRIM: ../qemu-rbd/#enabling-discard-trim

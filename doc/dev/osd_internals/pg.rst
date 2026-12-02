@@ -19,7 +19,7 @@ Concepts
 
 Peering Details and Gotchas
 ---------------------------
-For an overview of peering, see `Peering <../../peering>`_.
+For an overview of peering, see :doc:`Peering </dev/peering>`.
 
   * PG::flushed defaults to false and is set to false in
     PG::start_peering_interval.  Upon transitioning to PG::PeeringState::Started

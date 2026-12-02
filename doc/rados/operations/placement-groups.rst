@@ -513,7 +513,7 @@ objects to efficiently track placement on a per-object basis.
 The Ceph client calculates which PG a RADOS object should be in. As part of
 this calculation, the client hashes the object ID and performs an operation
 involving both the number of PGs in the specified pool and the pool ID. For
-details, see `Mapping PGs to OSDs`_.
+details, see :ref:`Mapping PGs to OSDs <arch-mapping-pgs-to-osds>`.
 
 The contents of a RADOS object belonging to a PG are stored in a set of OSDs.
 For example, in a replicated pool of size two, each PG will store objects on
@@ -1048,6 +1048,3 @@ about it entirely (if it is too new to have a previous version). To mark the
 
         pg-states
         pg-concepts
-
-
-.. _Mapping PGs to OSDs: ../../../architecture/dynamic-cluster-management#mapping-pgs-to-osds

@@ -60,13 +60,14 @@ Monitor OSD Interaction
 Ceph OSD Daemons check each other's heartbeats and report to monitors
 periodically. Ceph can use default values in many cases. However, if your
 network has latency issues, you may need to adopt longer intervals. See
-`Configuring Monitor/OSD Interaction`_ for a detailed discussion of heartbeats.
+:doc:`Configuring Monitor/OSD Interaction <mon-osd-interaction>` for a detailed
+discussion of heartbeats.
 
 
 Data Placement
 ==============
 
-See `Pool & PG Config Reference`_ for details.
+See :doc:`Pool & PG Config Reference <pool-pg-config-ref>` for details.
 
 
 .. index:: OSD; scrubbing
@@ -154,7 +155,7 @@ QoS Based on mClock
 -------------------
 
 Ceph's use of mClock is now more refined and can be used by following the
-steps as described in `mClock Config Reference`_.
+steps as described in :doc:`mClock Config Reference <mclock-config-ref>`.
 
 Core Concepts
 `````````````
@@ -307,8 +308,9 @@ considerably. To maintain operational performance, Ceph performs this migration
 with 'backfilling', which allows Ceph to set backfill operations to a lower
 priority than requests to read or write data.
 
-.. note:: Some of these settings are automatically reset if the `mClock`_
- 		    scheduler is active, see `mClock backfill`_.
+.. note:: Some of these settings are automatically reset if the
+          :doc:`mClock <mclock-config-ref>` scheduler is active, see
+          :ref:`mClock backfill <mclock-recovery-backfill-options>`.
 
 .. confval:: osd_max_backfills
 .. confval:: osd_backfill_scan_min
@@ -335,7 +337,7 @@ Recovery
 
 When the cluster starts or when a Ceph OSD Daemon crashes and restarts, the OSD
 begins peering with other Ceph OSD Daemons before writes can occur.  See
-`Monitoring OSDs and PGs`_ for details.
+:ref:`Monitoring OSDs and PGs <monitoring-osd-pg-peering>` for details.
 
 If a Ceph OSD Daemon crashes and comes back online, usually it will be out of
 sync with other Ceph OSD Daemons containing more recent versions of objects in
@@ -351,8 +353,9 @@ To maintain operational performance, Ceph performs recovery with limitations on
 the number of recovery requests, threads and object chunk sizes which allows Ceph
 to perform well in a degraded state.
 
-.. note:: Some of these settings are automatically reset if the `mClock`_
-          scheduler is active, see `mClock backfill`_.
+.. note:: Some of these settings are automatically reset if the
+          :doc:`mClock <mclock-config-ref>` scheduler is active, see
+          :ref:`mClock backfill <mclock-recovery-backfill-options>`.
 
 .. confval:: osd_recovery_delay_start
 .. confval:: osd_recovery_max_active
@@ -377,8 +380,8 @@ Tiering
 .. confval:: osd_agent_max_ops
 .. confval:: osd_agent_max_low_ops
 
-See `cache target dirty high ratio`_ for when the tiering agent flushes dirty
-objects within the high speed mode.
+See :ref:`cache target dirty high ratio <cache-tiering-relative-sizing>` for
+when the tiering agent flushes dirty objects within the high speed mode.
 
 Miscellaneous
 =============
@@ -393,10 +396,3 @@ Miscellaneous
 .. confval:: osd_fast_fail_on_connection_refused
 
 .. _pool: ../../operations/pools
-.. _Configuring Monitor/OSD Interaction: ../mon-osd-interaction
-.. _Monitoring OSDs and PGs: ../../operations/monitoring-osd-pg#peering
-.. _mClock: ../mclock-config-ref
-.. _mClock backfill: ../mclock-config-ref#recovery-backfill-options
-.. _Pool & PG Config Reference: ../pool-pg-config-ref
-.. _cache target dirty high ratio: ../../operations/pools#cache-target-dirty-high-ratio
-.. _mClock Config Reference: ../mclock-config-ref

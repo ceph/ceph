@@ -53,6 +53,8 @@ See :ref:`setpoolvalues` for details.
 
 .. index:: architecture; placement group mapping
 
+.. _arch-mapping-pgs-to-osds:
+
 Mapping PGs to OSDs
 ~~~~~~~~~~~~~~~~~~~
 
@@ -103,6 +105,8 @@ precisely which OSD it will use when reading or writing a particular object.
 
 .. index:: architecture; calculating PG IDs
 
+.. _arch-calculating-pg-ids:
+
 Calculating PG IDs
 ~~~~~~~~~~~~~~~~~~
 
@@ -147,9 +151,10 @@ In previous sections, we noted that Ceph OSD Daemons check each other's
 heartbeats and report back to Ceph Monitors. Ceph OSD daemons also 'peer',
 which is the process of bringing all of the OSDs that store a Placement Group
 (PG) into agreement about the state of all of the RADOS objects (and their
-metadata) in that PG. Ceph OSD Daemons `Report Peering Failure`_ to the Ceph
-Monitors. Peering issues usually resolve themselves; however, if the problem
-persists, you may need to refer to the :ref:`Troubleshooting Peering Failure <failures-osd-peering>`
+metadata) in that PG. Ceph OSD Daemons :ref:`Report Peering
+Failure <mon-osd-report-peering-failure>` to the Ceph Monitors. Peering issues
+usually resolve themselves; however, if the problem persists, you may need to
+refer to the :ref:`Troubleshooting Peering Failure <failures-osd-peering>`
 section.
 
 .. Note:: PGs that agree on the state of the cluster do not necessarily have
@@ -252,6 +257,3 @@ Additional Resources
 - :ref:`Pools <rados_pools>`
 - :ref:`Placement Groups <placement groups>`
 - :ref:`CRUSH Maps <rados-crush-map>`
-
-
-.. _Report Peering Failure: ../../rados/configuration/mon-osd-interaction#osds-report-peering-failure

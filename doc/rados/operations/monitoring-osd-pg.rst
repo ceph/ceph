@@ -23,6 +23,8 @@ Ceph is self-repairing. However, when problems persist, monitoring OSDs and
 placement groups will help you identify the problem.
 
 
+.. _monitoring-osds:
+
 Monitoring OSDs
 ===============
 
@@ -177,6 +179,8 @@ The output provides the following information: the osdmap epoch (eNNN), the PG n
    that the cluster is rebalancing itself or that there is a problem with 
    the cluster.
 
+
+.. _monitoring-osd-pg-peering:
 
 Peering
 =======
@@ -437,7 +441,7 @@ setting specifies the maximum number of concurrent backfills to and from an OSD
 (default: 1; note you cannot change this if the
 :doc:`mClock </rados/configuration/mclock-config-ref>` scheduler is active,
 unless you set ``osd_mclock_override_recovery_settings = true``, see
-`mClock backfill`_).
+:ref:`mClock backfill <mclock-recovery-backfill-options>`).
 The ``backfillfull_ratio`` setting allows an OSD to refuse a
 backfill request if the OSD is approaching its full ratio (default: 90%). This
 setting can be changed with the ``ceph osd set-backfillfull-ratio`` command. If
@@ -666,8 +670,8 @@ To identify stuck PGs, run the following command:
 
     ceph pg dump_stuck [unclean|inactive|stale|undersized|degraded]
 
-For more detail, see `Placement Group Subsystem`_. To troubleshoot stuck PGs,
-see :ref:`failures-pg-stuck`.
+For more detail, see :ref:`Placement Group Subsystem <pg-subsystem>`. To
+troubleshoot stuck PGs, see :ref:`failures-pg-stuck`.
 
 
 Finding an Object Location
@@ -734,6 +738,3 @@ the object name and the pool name, run a command of the following form:
 As the cluster evolves, the object location may change dynamically. One benefit
 of Ceph's dynamic rebalancing is that Ceph spares you the burden of manually
 performing the migration. For details, see the :ref:`architecture` section.
-
-.. _mClock backfill: ../../configuration/mclock-config-ref/#recovery-backfill-options
-.. _Placement Group Subsystem: ../control/#placement-group-subsystem

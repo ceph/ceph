@@ -16,7 +16,7 @@ it across the distributed system.
 BASIC ARCHITECTURE AND TERMINOLOGY
 ----------------------------------
 
-refer to the `Ceph Tracing documentation <../../../jaegertracing/#basic-architecture-and-terminology>`_
+refer to the :ref:`Ceph Tracing documentation <jaegertracing-architecture>`
 
 
 HOW TO GET STARTED USING TRACING?

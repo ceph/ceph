@@ -357,8 +357,9 @@ the greater cluster provides several benefits:
    then they mark the OSD ``down``. This mechanism is a failsafe, however.
    Normally, Ceph OSD Daemons determine if a neighboring OSD is ``down`` and
    report it to the Ceph Monitors. This contributes to making Ceph Monitors
-   lightweight processes. See `Monitoring OSDs`_ and `Heartbeats`_ for
-   additional details.
+   lightweight processes. See :ref:`Monitoring OSDs <monitoring-osds>` and
+   :doc:`Heartbeats </rados/configuration/mon-osd-interaction>` for additional
+   details.
 
 #. **Data Scrubbing:** To maintain data consistency, Ceph OSD Daemons scrub
    RADOS objects. Ceph OSD Daemons compare the metadata of their own local
@@ -422,7 +423,5 @@ Additional Resources
 
 
 .. _Paxos: https://en.wikipedia.org/wiki/Paxos_(computer_science)
-.. _Heartbeats: ../../rados/configuration/mon-osd-interaction
-.. _Monitoring OSDs: ../../rados/operations/monitoring-osd-pg/#monitoring-osds
 .. _Kerberos: https://en.wikipedia.org/wiki/Kerberos_(protocol)
 .. _CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data: https://ceph.io/assets/pdfs/weil-crush-sc06.pdf

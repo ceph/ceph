@@ -100,6 +100,8 @@ best practice wherever possible.
    the user space associated with the Ceph File System is not the same as the
    user space associated with a Ceph Storage Cluster user.
 
+.. _user-management-capabilities:
+
 Authorization (Capabilities)
 ----------------------------
 
@@ -848,6 +850,8 @@ To rotate the secret for an entity, use:
 This avoids the need to delete and recreate the entity when its key is
 compromised, lost, or scheduled for rotation.
 
+
+.. _user-management-cli:
 
 Command Line Usage
 ==================

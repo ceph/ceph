@@ -8,11 +8,12 @@ Mount CephFS on Windows
 Dokany, a Windows driver that allows implementing file systems in userspace in
 a manner similar to FUSE.
 
-See the `installation guide`_ to get started.
+See the :doc:`installation guide </install/windows-install>` to get started.
 
 .. note::
 
-   See the `OS recommendations`_ for information about client package support.
+   See the :doc:`OS recommendations </start/os-recommendations>` for information
+   about client package support.
 
 Usage
 =====
@@ -98,8 +99,4 @@ ensure that a CephFS mount survives reboots of its host, use ``NSSM``.
 Troubleshooting
 ===============
 
-See the `Windows troubleshooting`_ page.
-
-.. _Windows troubleshooting: ../../install/windows-troubleshooting
-.. _installation guide: ../../install/windows-install
-.. _OS recommendations: ../../start/os-recommendations
+See the :doc:`Windows troubleshooting </install/windows-troubleshooting>` page.

@@ -7,10 +7,10 @@
 Shared, Read-only Parent Image Cache
 ====================================
 
-`Cloned RBD images`_ usually modify only a small fraction of the parent
-image. For example, in a VDI use-case, VMs are cloned from the same
-base image and initially differ only by hostname and IP address. During
-booting, all of these VMs read portions of the same parent
+:ref:`Cloned RBD images <rbd-snapshot-layering>` usually modify only a small
+fraction of the parent image. For example, in a VDI use-case, VMs are cloned
+from the same base image and initially differ only by hostname and IP address.
+During booting, all of these VMs read portions of the same parent
 image data. If we have a local cache of the parent
 image, this speeds up reads on the caching host.  We also achieve
 reduction of client-to-cluster network traffic.
@@ -193,6 +193,4 @@ The immutable object cache supports throttling, controlled by the following sett
 :Type: Seconds
 :Required: No
 :Default: ``1``
-
-.. _Cloned RBD Images: ../rbd-snapshot/#layering
 

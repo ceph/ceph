@@ -44,20 +44,16 @@ For most deployments of Ceph, setting up your first CephFS file system is as sim
     # Create a CephFS volume named (for example) "cephfs":
     ceph fs volume create cephfs
 
-The Ceph `Orchestrator`_ will automatically create and configure MDS for
-your file system. Without an orchestrator, please `deploy MDS manually as
-needed`_. You can also `create other CephFS volumes`_.
+The Ceph :doc:`Orchestrator </mgr/orchestrator>` will automatically create and
+configure MDS for your file system. Without an orchestrator, please :doc:`deploy
+MDS manually as needed <add-remove-mds>`. You can also :doc:`create other CephFS
+volumes <fs-volumes>`.
 
-Finally, to mount CephFS on your client nodes, see `Mount CephFS:
-Prerequisites`_ page. Additionally, a command-line shell utility is available
-for interactive access or scripting via the :ref:`cephfs-shell <cephfs-shell>`.
-To provision CephFS volumes for Kubernetes and other container platforms,
-see :ref:`csi-cephfs`.
-
-.. _Orchestrator: ../mgr/orchestrator
-.. _deploy MDS manually as needed: add-remove-mds
-.. _create other CephFS volumes: fs-volumes
-.. _Mount CephFS\: Prerequisites: mount-prerequisites
+Finally, to mount CephFS on your client nodes, see :doc:`Mount CephFS:
+Prerequisites <mount-prerequisites>` page. Additionally, a command-line shell
+utility is available for interactive access or scripting via the
+:ref:`cephfs-shell <cephfs-shell>`. To provision CephFS volumes for Kubernetes
+and other container platforms, see :ref:`csi-cephfs`.
 
 
 .. raw:: html

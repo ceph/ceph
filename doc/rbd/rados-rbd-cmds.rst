@@ -7,11 +7,13 @@
 The ``rbd`` command enables you to create, list, inspect and remove block
 device images. You can also use it to clone images, create snapshots,
 rollback an image to a snapshot, view a snapshot, etc. For details on using
-the ``rbd`` command, see `RBD – Manage RADOS Block Device (RBD) Images`_ for
-details. 
+the ``rbd`` command, see :doc:`RBD – Manage RADOS Block Device (RBD)
+Images </man/8/rbd>` for details.
 
 .. important:: To use Ceph Block Device commands, you must have access to 
    a running Ceph cluster.
+
+.. _rbd-create-pool:
 
 Create a Block Device Pool
 ==========================
@@ -62,6 +64,8 @@ specified Ceph user ID, which can be written to
 .. note:: Specify the Ceph user ID by providing the ``--id {id}`` argument when
    using the ``rbd`` command. This argument is optional. 
 
+.. _rbd-create-image:
+
 Creating a Block Device Image
 =============================
 
@@ -89,7 +93,7 @@ would create a 1GB image named ``foo`` that is stored in the default pool
    rbd create --size 1024 foo
 
 .. note:: You must create a pool before you can specify it as a source. See
-   `Storage Pools`_ for details.
+   :doc:`Storage Pools </rados/operations/pools>` for details.
 
 Listing Block Device Images
 ===========================
@@ -322,7 +326,3 @@ For example:
 .. prompt:: bash $
    
    rbd trash restore swimmingpool/2bf4474b0dc51 --image new-name
-
-
-.. _Storage Pools: ../../rados/operations/pools
-.. _RBD – Manage RADOS Block Device (RBD) Images: ../../man/8/rbd/

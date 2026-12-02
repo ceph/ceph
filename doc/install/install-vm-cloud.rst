@@ -62,9 +62,6 @@ driver is not installed: install ``qemu-block-extra`` on Debian and Ubuntu or
 Next steps
 ==========
 
-To use QEMU with Ceph Block Devices, see `QEMU and Block Devices`_. To use
-``libvirt`` with Ceph Block Devices, see `Using libvirt with Ceph Block
-Device`_.
-
-.. _QEMU and Block Devices: ../../rbd/qemu-rbd
-.. _Using libvirt with Ceph Block Device: ../../rbd/libvirt
+To use QEMU with Ceph Block Devices, see :doc:`QEMU and Block
+Devices </rbd/qemu-rbd>`. To use ``libvirt`` with Ceph Block Devices, see
+:doc:`Using libvirt with Ceph Block Device </rbd/libvirt>`.

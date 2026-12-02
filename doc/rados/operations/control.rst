@@ -73,6 +73,8 @@ To list the cluster's keys and their capabilities, run the following command:
    ceph auth ls
 
 
+.. _pg-subsystem:
+
 Placement Group Subsystem
 =========================
 

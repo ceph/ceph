@@ -49,7 +49,8 @@ diagram shows the Nomad/Ceph technology stack.
 
 .. important::
    ``ceph-csi`` uses the RBD kernel modules by default, which may not support
-   all Ceph `CRUSH tunables`_ or `RBD image features`_.
+   all Ceph :ref:`CRUSH tunables <crush-map-tunables>` or :ref:`RBD image
+   features <rbd-image-features>`.
 
 Create a Pool
 =============
@@ -61,9 +62,10 @@ cluster is running, then create a pool for Nomad persistent storage:
 
   ceph osd pool create nomad
 
-See `Create a Pool`_ for details on specifying the number of placement groups
-for your pools. See `Placement Groups`_ for details on the number of placement
-groups you should set for your pools.
+See :ref:`Create a Pool <createpool>` for details on specifying the number of
+placement groups for your pools. See :doc:`Placement
+Groups </rados/operations/placement-groups>` for details on the number of
+placement groups you should set for your pools.
 
 A newly created pool must be initialized prior to use. Use the ``rbd`` tool
 to initialize the pool:
@@ -467,9 +469,5 @@ really).
 
 .. _ceph-csi: https://github.com/ceph/ceph-csi/
 .. _csi: https://www.nomadproject.io/docs/internals/plugins/csi
-.. _Create a Pool: ../../rados/operations/pools#createpool
-.. _Placement Groups: ../../rados/operations/placement-groups
-.. _CRUSH tunables: ../../rados/operations/crush-map/#tunables
-.. _RBD image features: ../rbd-config-ref/#image-features
 .. _nomad stateful: https://learn.hashicorp.com/tutorials/nomad/stateful-workloads-csi-volumes?in=nomad/stateful-workloads#create-the-job-file
 .. _ceph-csi release: https://github.com/ceph/ceph-csi#ceph-csi-container-images-and-release-compatibility
