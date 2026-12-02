@@ -2249,7 +2249,7 @@ options:
     into all of its addresses and distribute outgoing requests across them
     using round-robin, with per-IP health tracking. This applies to
     multisite replication traffic between zones (via RGWRESTConn). For example, in a
-    multisite deployment where zone endpoints such as "https://zone-a.example.com"
+    multisite deployment where zone endpoints such as ``https://zone-a.example.com``
     map to several backend RGW nodes, this allows inter-zone traffic to be spread
     across all peers without requiring an external load balancer.
     Disable it to fall back to plain libcurl behavior.

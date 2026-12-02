@@ -118,7 +118,7 @@ What ?
 * See also the `backport HOWTO`_ document
 
 .. _`backport HOWTO`:
-  http://tracker.ceph.com/projects/ceph-releases/wiki/HOWTO#HOWTO
+  https://tracker.ceph.com/projects/ceph-releases/wiki/HOWTO
 
 Where ?
 ^^^^^^^
