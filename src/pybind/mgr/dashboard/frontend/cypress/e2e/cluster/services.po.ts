@@ -29,6 +29,18 @@ export class ServicesPageHelper extends PageHelper {
     return this.selectOption('service_type', serviceType);
   }
 
+  // cds-number keeps id on the host, so cy.get('#count').clear() either
+  // rejects the custom element or leaves the previous value in place.
+  private setServiceCount(count: string | number) {
+    const value = String(count);
+    cy.get('cds-number#count input')
+      .should('be.visible')
+      .click()
+      .type('{selectall}{backspace}')
+      .type(value)
+      .should('have.value', value);
+  }
+
   private getServiceSidebarLabel(tabName: string) {
     const legacyToSidebarLabel: Record<string, string> = {
       Daemons: 'Service Instances',
@@ -59,7 +71,7 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('foo');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : this.setServiceCount(count);
           break;
 
         case 'ingress':
@@ -77,14 +89,14 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('testnfs');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : this.setServiceCount(count);
           break;
 
         case 'smb':
           cy.get('#service_id').type('testsmb');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : this.setServiceCount(count);
           cy.get('#cluster_id').type('cluster_foo');
           cy.get('#config_uri').type('rados://.smb/foo/scc.toml');
           break;
@@ -125,7 +137,7 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('test');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : this.setServiceCount(count);
           break;
       }
       cy.wait(1000);
@@ -144,7 +156,7 @@ export class ServicesPageHelper extends PageHelper {
     cy.get(`${this.pages.create.id}`).within(() => {
       cy.get('cds-select#service_type select').should('be.disabled');
       cy.get('#service_id').should('be.disabled');
-      cy.get('#count').clear().type(daemonCount);
+      this.setServiceCount(daemonCount);
       cy.get('cd-submit-button').click();
     });
   }
