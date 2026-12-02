@@ -5,12 +5,10 @@ import _ from 'lodash';
 import { map } from 'rxjs/operators';
 
 import { ApiClient } from '~/app/shared/api/api-client';
-import { cdEncode, cdEncodeNot } from '../decorators/cd-encode';
 import { ImageSpec } from '../models/image-spec';
 import { RbdConfigurationService } from '../services/rbd-configuration.service';
 import { RbdPool } from './rbd.model';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -99,11 +97,7 @@ export class RbdService extends ApiClient {
     return this.http.get<number>('api/block/image/clone_format_version');
   }
 
-  createSnapshot(
-    imageSpec: ImageSpec,
-    @cdEncodeNot snapshotName: string,
-    mirrorImageSnapshot: boolean
-  ) {
+  createSnapshot(imageSpec: ImageSpec, snapshotName: string, mirrorImageSnapshot: boolean) {
     const request = {
       snapshot_name: snapshotName,
       mirrorImageSnapshot: mirrorImageSnapshot
@@ -113,12 +107,12 @@ export class RbdService extends ApiClient {
     });
   }
 
-  renameSnapshot(imageSpec: ImageSpec, snapshotName: string, @cdEncodeNot newSnapshotName: string) {
+  renameSnapshot(imageSpec: ImageSpec, snapshotName: string, newSnapshotName: string) {
     const request = {
       new_snap_name: newSnapshotName
     };
     return this.http.put(
-      `api/block/image/${imageSpec.toStringEncoded()}/snap/${snapshotName}`,
+      `api/block/image/${imageSpec.toStringEncoded()}/snap/${encodeURIComponent(snapshotName)}`,
       request,
       {
         observe: 'response'
@@ -126,12 +120,12 @@ export class RbdService extends ApiClient {
     );
   }
 
-  protectSnapshot(imageSpec: ImageSpec, snapshotName: string, @cdEncodeNot isProtected: boolean) {
+  protectSnapshot(imageSpec: ImageSpec, snapshotName: string, isProtected: boolean) {
     const request = {
       is_protected: isProtected
     };
     return this.http.put(
-      `api/block/image/${imageSpec.toStringEncoded()}/snap/${snapshotName}`,
+      `api/block/image/${imageSpec.toStringEncoded()}/snap/${encodeURIComponent(snapshotName)}`,
       request,
       {
         observe: 'response'
@@ -141,7 +135,7 @@ export class RbdService extends ApiClient {
 
   rollbackSnapshot(imageSpec: ImageSpec, snapshotName: string) {
     return this.http.post(
-      `api/block/image/${imageSpec.toStringEncoded()}/snap/${snapshotName}/rollback`,
+      `api/block/image/${imageSpec.toStringEncoded()}/snap/${encodeURIComponent(snapshotName)}/rollback`,
       null,
       { observe: 'response' }
     );
@@ -149,16 +143,19 @@ export class RbdService extends ApiClient {
 
   cloneSnapshot(imageSpec: ImageSpec, snapshotName: string, request: any) {
     return this.http.post(
-      `api/block/image/${imageSpec.toStringEncoded()}/snap/${snapshotName}/clone`,
+      `api/block/image/${imageSpec.toStringEncoded()}/snap/${encodeURIComponent(snapshotName)}/clone`,
       request,
       { observe: 'response' }
     );
   }
 
   deleteSnapshot(imageSpec: ImageSpec, snapshotName: string) {
-    return this.http.delete(`api/block/image/${imageSpec.toStringEncoded()}/snap/${snapshotName}`, {
-      observe: 'response'
-    });
+    return this.http.delete(
+      `api/block/image/${imageSpec.toStringEncoded()}/snap/${encodeURIComponent(snapshotName)}`,
+      {
+        observe: 'response'
+      }
+    );
   }
 
   listTrash() {
@@ -169,17 +166,22 @@ export class RbdService extends ApiClient {
     const request = {
       namespace: namespace
     };
-    return this.http.post(`api/block/pool/${pool}/namespace`, request, { observe: 'response' });
+    return this.http.post(`api/block/pool/${encodeURIComponent(pool)}/namespace`, request, {
+      observe: 'response'
+    });
   }
 
   listNamespaces(pool: string) {
-    return this.http.get(`api/block/pool/${pool}/namespace/`);
+    return this.http.get(`api/block/pool/${encodeURIComponent(pool)}/namespace/`);
   }
 
   deleteNamespace(pool: string, namespace: string) {
-    return this.http.delete(`api/block/pool/${pool}/namespace/${namespace}`, {
-      observe: 'response'
-    });
+    return this.http.delete(
+      `api/block/pool/${encodeURIComponent(pool)}/namespace/${encodeURIComponent(namespace)}`,
+      {
+        observe: 'response'
+      }
+    );
   }
 
   moveTrash(imageSpec: ImageSpec, delay: number) {
@@ -191,12 +193,16 @@ export class RbdService extends ApiClient {
   }
 
   purgeTrash(poolName: string) {
-    return this.http.post(`api/block/image/trash/purge/?pool_name=${poolName}`, null, {
-      observe: 'response'
-    });
+    return this.http.post(
+      `api/block/image/trash/purge/?pool_name=${encodeURIComponent(poolName)}`,
+      null,
+      {
+        observe: 'response'
+      }
+    );
   }
 
-  restoreTrash(imageSpec: ImageSpec, @cdEncodeNot newImageName: string) {
+  restoreTrash(imageSpec: ImageSpec, newImageName: string) {
     return this.http.post(
       `api/block/image/trash/${imageSpec.toStringEncoded()}/restore`,
       { new_image_name: newImageName },
