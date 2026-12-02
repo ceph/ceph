@@ -19,6 +19,16 @@ applications use it through the ``librbd`` library. Both talk to the cluster
 over the :abbr:`RADOS (Reliable Autonomic Distributed Object Store)` protocol.
 To use Ceph Block Devices, you must have access to a running Ceph cluster.
 
+.. ditaa::
+
+            +------------------------+ +------------------------+
+            |     Kernel Module      | |        librbd          |
+            +------------------------+-+------------------------+
+            |                   RADOS Protocol                  |
+            +------------------------+-+------------------------+
+            |          OSDs          | |        Monitors        |
+            +------------------------+ +------------------------+
+
 .. toctree::
    :maxdepth: 1
    :hidden:
