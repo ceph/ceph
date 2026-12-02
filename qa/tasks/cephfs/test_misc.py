@@ -622,6 +622,53 @@ class TestMisc(CephFSTestCase):
             "The client stripped CEPH_SETATTR_ATIME from the mask, "
             "causing the MDS to skip advancing ctime during value-equality matches.")
 
+    def test_stat_stuck_after_buffered_write_and_rename(self):
+        """
+        Check that stat from another client after a buffered write and rename
+        does not get stuck waiting for an MDS tick-triggered mdlog flush.
+
+        When the writer releases Fb with dirty=0 while clearing max_size,
+        the MDS must flush the journal immediately if filelock is unstable or
+        has waiters.
+
+        See: https://tracker.ceph.com/issues/83641
+        """
+
+        # vstart.sh enables mds_debug_subtrees=true, which creates a new
+        # LogSegment every 2 events and causes MDLog::trim() (running every 1s)
+        # to expire segments and flush mdlog, masking a missing mdlog->flush().
+        self.fs.rank_asok(["config", "set", "mds_debug_subtrees", "false"])
+
+        test_dir = "test_stat_stuck"
+        self.mount_a.run_shell(["mkdir", "-p", test_dir])
+
+        try:
+            for i in range(5):
+                tmp_file = os.path.join(test_dir, f"test_file_{i}.tmp")
+                dst_file = os.path.join(test_dir, f"test_file_{i}")
+
+                self.mount_a.run_shell_payload(
+                    f'echo "round {i}" > {tmp_file} && mv {tmp_file} {dst_file}'
+                )
+
+                dst_path_b = os.path.join(self.mount_b.mountpoint, dst_file)
+                elapsed = float(self.mount_b.run_shell([
+                    "python3", "-c",
+                    f"import os, time; t0 = time.monotonic(); "
+                    f"os.stat({dst_path_b!r}); print(time.monotonic() - t0)"
+                ]).stdout.getvalue().strip())
+                log.info(f"round {i} stat elapsed: {elapsed:.3f}s")
+
+                self.assertLess(
+                    elapsed, 1.0,
+                    f"round {i}: stat took {elapsed:.3f}s, likely waiting for "
+                    "MDS tick-triggered mdlog flush"
+                )
+
+                time.sleep(1)
+        finally:
+            self.mount_a.run_shell(["rm", "-rf", test_dir])
+
 @classhook('_add_session_client_evictions')
 class TestSessionClientEvict(CephFSTestCase):
     CLIENTS_REQUIRED = 3
