@@ -36,11 +36,11 @@ protected:
     }
   }
 
-  // resolve the backend of the request, and the namespace and storage mode
-  // of the vector bucket. the name of the vector bucket is empty when the
-  // request has no individual target bucket
+  // resolve the backend of the request, and the storage mode of the vector bucket.
+  // the vector bucket is looked up in the namespace of the request, so this must be
+  // called after resolve_namespace(). the name of the vector bucket is empty when
+  // the request has no individual target bucket
   int init_backend(rgw::s3vector::BackendConfig& backend_config,
-                   const boost::optional<rgw::ARN>& arn,
                    const std::string& vector_bucket_name,
                    optional_yield y) {
     const auto backend_name = s->cct->_conf.get_val<std::string>("rgw_s3vector_backend");
@@ -48,9 +48,6 @@ protected:
       return -EINVAL;
     }
 
-    if (const int rc = resolve_namespace(arn, y); rc < 0) {
-      return rc;
-    }
     // Resolve storage mode before entering LanceDB's alternate stack.
     if (!vector_bucket_name.empty()) {
       std::unique_ptr<rgw::sal::VectorBucket> bucket;
@@ -99,20 +96,21 @@ protected:
       return -EINVAL;
     }
 
-    static const boost::optional<rgw::ARN> no_arn;
-    static const std::string no_bucket;
-    const boost::optional<rgw::ARN>* arn = &no_arn;
+    int rc = 0;
     if constexpr (requires { rest_config.vector_bucket_arn; }) {
-      arn = &rest_config.vector_bucket_arn;
+      rc = resolve_namespace(rest_config.vector_bucket_arn, y);
     } else if constexpr (requires { rest_config.index_arn; }) {
-      arn = &rest_config.index_arn;
+      rc = resolve_namespace(rest_config.index_arn, y);
+    }
+    if (rc < 0) {
+      return rc;
     }
     // ListVectorBuckets has no individual target bucket.
-    const std::string* vector_bucket_name = &no_bucket;
     if constexpr (requires { rest_config.vector_bucket_name; }) {
-      vector_bucket_name = &rest_config.vector_bucket_name;
+      return init_backend(backend_config, rest_config.vector_bucket_name, y);
+    } else {
+      return init_backend(backend_config, std::string{}, y);
     }
-    return init_backend(backend_config, *arn, *vector_bucket_name, y);
   }
 
   // a vector bucket that is identified by name is looked up in the namespace of
@@ -734,7 +732,10 @@ private:
     // the vectors were converted, the payload is not needed anymore
     in_data.clear();
 
-    return init_backend(backend_config, rest_config.index_arn, rest_config.vector_bucket_name, y);
+    if (const int ret = resolve_namespace(rest_config.index_arn, y); ret < 0) {
+      return ret;
+    }
+    return init_backend(backend_config, rest_config.vector_bucket_name, y);
   }
 
   // called when the request fails before it is executed. when the payload has an invalid
