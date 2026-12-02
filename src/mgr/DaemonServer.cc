@@ -151,11 +151,11 @@ public:
            Formatter *f,
            std::ostream& errss,
            bufferlist& out) override {
-    stringstream outss;
     int r = 0;
     try {
-      r = daemon_server->asok_command(admin_command, cmdmap, f, outss);
-      out.append(outss);
+      // asok_command() only writes to the stream on failure, so it goes to
+      // errss and the formatter output is used on success.
+      r = daemon_server->asok_command(admin_command, cmdmap, f, errss);
     } catch (const TOPNSPC::common::bad_cmd_get& e) {
       errss << e.what();
       r = -EINVAL;
@@ -3924,7 +3924,7 @@ int DaemonServer::get_mds_perf_counters(MDSPerfCollector *collector)
   return mds_perf_metric_collector.get_counters(collector);
 }
 
-bool DaemonServer::asok_command(
+int DaemonServer::asok_command(
   std::string_view admin_command,
   const cmdmap_t& cmdmap,
   Formatter *f,
@@ -3981,16 +3981,14 @@ will start to track new ops received afterwards.";
         goto out;
       }
     } else if (admin_command == "dump_historic_slow_ops") {
-      if (!op_tracker.dump_historic_ops(f, true, filters)) {
+      if (!op_tracker.dump_historic_slow_ops(f, filters)) {
         ss << error_str;
         ret = -EINVAL;
         goto out;
       }
     }
   }
-  dout(10) << "ret := " << ret << dendl;
-  return true;
-
 out:
-  return false;
+  dout(10) << "ret := " << ret << dendl;
+  return ret;
 }
