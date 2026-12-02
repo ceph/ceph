@@ -171,6 +171,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   const std::optional<uint64_t> olh_epoch;
   const std::string unique_tag;
   bufferlist first_chunk; // written with the head in complete()
+  const bufferlist *id_tag_guard = nullptr;
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -186,6 +187,9 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
                               owner, obj_ctx, _head_obj, dpp, y, trace),
       olh_epoch(olh_epoch), unique_tag(unique_tag)
   {}
+
+  // write the head only over the head whose ID tag this is
+  void set_id_tag_guard(const bufferlist *guard) { id_tag_guard = guard; }
 
   // prepare a trivial manifest
   int prepare(optional_yield y) override;
