@@ -255,6 +255,7 @@ void SnapTrimObjSubEvent::remove_head_whiteout(
   // PG::submit_transaction() (the clone obc) only, so update the head
   // here, as this event does with head_obc->obs and head_obc->ssc.
   head_obc->attr_cache.clear();
+  head_obc->omap_header.reset();
 }
 
 SnapTrimObjSubEvent::interruptible_future<>

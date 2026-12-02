@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -16,16 +17,23 @@ namespace crimson::osd {
 /// the xattrs of one object, as in ObjectContext::attr_cache
 using attr_map_t = std::map<std::string, ceph::buffer::list, std::less<>>;
 
-/// one object whose xattrs update_attr_cache() keeps up to date
+/// the omap header of one object, as in ObjectContext::omap_header:
+/// std::nullopt if it is not known
+using omap_header_t = std::optional<ceph::buffer::list>;
+
+/// one object whose xattrs (and omap header, if omap_header is not
+/// nullptr) update_attr_cache() keeps up to date
 struct tracked_attrs_t {
   const hobject_t* oid = nullptr;
   attr_map_t* attrs = nullptr;
+  omap_header_t* omap_header = nullptr;
 };
 
 /**
  * update_attr_cache
  *
- * Apply the xattr changes of txn to the xattr maps in objs.
+ * Apply the xattr and omap header changes of txn to the xattr maps and
+ * omap headers in objs.
  *
  * The ops of a request write only to txn. As on the classic OSD, the
  * attr_cache of an obc changes when the request is submitted, so all the
@@ -36,6 +44,10 @@ struct tracked_attrs_t {
  * holds the same xattrs as the store after the transaction.
  *
  * An op on an object that is not in objs does not change any map.
+ *
+ * The omap header follows the same rules. An op whose effect on the
+ * omap header depends on the store (RMATTRS) makes it unknown
+ * (std::nullopt), so that the next read goes to the store.
  *
  * Aborts on an op that it does not know, and on a CLONE to an object in
  * objs from an object that is not in objs: in both cases the map could no

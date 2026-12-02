@@ -14,16 +14,25 @@ void update_attr_cache(
   std::span<const tracked_attrs_t> objs)
 {
   using ceph::os::Transaction;
-  const auto find = [objs](const ghobject_t& oid) -> attr_map_t* {
+  const auto find_obj = [objs](const ghobject_t& oid) -> const tracked_attrs_t* {
     for (const auto& obj : objs) {
       if (*obj.oid == oid.hobj) {
-	return obj.attrs;
+	return &obj;
       }
     }
     return nullptr;
   };
+  const auto find = [&find_obj](const ghobject_t& oid) -> attr_map_t* {
+    auto obj = find_obj(oid);
+    return obj ? obj->attrs : nullptr;
+  };
+  // nullptr if the object is not in objs or its omap header is not tracked
+  const auto find_header = [&find_obj](const ghobject_t& oid) -> omap_header_t* {
+    auto obj = find_obj(oid);
+    return obj ? obj->omap_header : nullptr;
+  };
   // The data of the ops is decoded in order, so also decode the data of
-  // the ops that do not change xattrs.
+  // the ops that do not change xattrs or the omap header.
   for (auto i = txn.begin(); i.have_op(); ) {
     const auto* op = i.decode_op();
     switch (op->op) {
@@ -54,17 +63,36 @@ void update_attr_cache(
       break;
     }
     case Transaction::OP_RMATTRS:
+      if (auto attrs = find(i.get_oid(op->oid)); attrs) {
+	attrs->clear();
+      }
+      // A store that keeps the omap header with the xattrs (SeaStore)
+      // removes the omap header too, other stores do not.
+      if (auto header = find_header(i.get_oid(op->oid)); header) {
+	header->reset();
+      }
+      break;
     case Transaction::OP_REMOVE:
       if (auto attrs = find(i.get_oid(op->oid)); attrs) {
 	attrs->clear();
       }
+      if (auto header = find_header(i.get_oid(op->oid)); header) {
+	header->emplace();
+      }
       break;
     case Transaction::OP_CLONE:
-      // the destination gets all the xattrs of the source
+      // the destination gets all the xattrs and the omap of the source
       if (auto dst = find(i.get_oid(op->dest_oid)); dst) {
 	auto src = find(i.get_oid(op->oid));
 	ceph_assert(src);
 	*dst = *src;
+      }
+      if (auto dst = find_header(i.get_oid(op->dest_oid)); dst) {
+	if (auto src = find_header(i.get_oid(op->oid)); src) {
+	  *dst = *src;
+	} else {
+	  dst->reset();
+	}
       }
       break;
     case Transaction::OP_COLL_MOVE_RENAME:
@@ -78,8 +106,21 @@ void update_attr_cache(
       // these ops have no dest_oid
       ceph_assert(!find(i.get_oid(op->oid)));
       break;
+    case Transaction::OP_OMAP_SETHEADER: {
+      ceph::bufferlist bl;
+      i.decode_bl(bl);
+      if (auto header = find_header(i.get_oid(op->oid)); header) {
+	*header = std::move(bl);
+      }
+      break;
+    }
+    case Transaction::OP_OMAP_CLEAR:
+      // removes the omap header too
+      if (auto header = find_header(i.get_oid(op->oid)); header) {
+	header->emplace();
+      }
+      break;
     case Transaction::OP_WRITE:
-    case Transaction::OP_OMAP_SETHEADER:
     case Transaction::OP_COLL_HINT: {
       ceph::bufferlist bl;
       i.decode_bl(bl);
@@ -105,7 +146,6 @@ void update_attr_cache(
     case Transaction::OP_TOUCH_TEMP:
     case Transaction::OP_ZERO:
     case Transaction::OP_TRUNCATE:
-    case Transaction::OP_OMAP_CLEAR:
     case Transaction::OP_CLONERANGE2:
     case Transaction::OP_SETALLOCHINT:
     case Transaction::OP_MKCOLL:
@@ -113,7 +153,7 @@ void update_attr_cache(
     case Transaction::OP_COLL_SET_BITS:
     case Transaction::OP_SPLIT_COLLECTION2:
     case Transaction::OP_MERGE_COLLECTION:
-      // no xattr change and no data
+      // no xattr or omap header change, and no data
       break;
     default:
       ceph_abort_msg(
