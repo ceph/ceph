@@ -146,6 +146,18 @@ PGBackend::decode_metadata2(
           crimson::ct_error::object_corrupted::make()));
     }
   }
+  // A store that keeps the omap header with the xattrs gives it to us
+  // here. Keep it apart from the xattrs: on replicated pools,
+  // update_attr_cache() keeps it up to date.
+  if (const auto header_attr = store.f_store.get_omap_header_attr_name();
+      header_attr && !is_erasure()) {
+    if (auto it = attrs.find(*header_attr); it != attrs.end()) {
+      ret->omap_header = std::move(it->second);
+      attrs.erase(it);
+    } else {
+      ret->omap_header.emplace();
+    }
+  }
   ret->attr_cache = std::move(attrs);
   return loaded_object_md_t::ref(std::move(ret));
 }
@@ -1522,11 +1534,17 @@ PGBackend::omap_get_header(
 PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_header(
   const ObjectState& os,
+  const std::optional<ceph::bufferlist>& cached_header,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats,
   uint32_t op_flags) const
 {
-  if (os.oi.is_omap()) {
+  if (os.oi.is_omap() && cached_header) {
+    osd_op.outdata = *cached_header;
+    delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
+    delta_stats.num_rd++;
+    return seastar::now();
+  } else if (os.oi.is_omap()) {
     return omap_get_header(
       coll, ghobject_t{os.oi.soid}, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
     ).safe_then_interruptible(

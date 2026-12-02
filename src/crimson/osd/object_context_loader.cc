@@ -221,6 +221,7 @@ ObjectContextLoader::load_obc(
     obc->set_clone_state(std::move(md->os));
   }
   obc->attr_cache = std::move(md->attr_cache);
+  obc->omap_header = std::move(md->omap_header);
   DEBUGDPP("loaded obc {} for {}", dpp, obc->obs.oi, obc->obs.oi.soid);
 }
 

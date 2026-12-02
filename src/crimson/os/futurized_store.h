@@ -5,6 +5,7 @@
 
 #include <limits>
 #include <string>
+#include <string_view>
 #include <map>
 #include <optional>
 #include <vector>
@@ -291,6 +292,14 @@ public:
   /// Override to report a tighter per-object cap than osd_max_object_size.
   virtual uint64_t get_max_object_size() const {
     return crimson::common::local_conf()->osd_max_object_size;
+  }
+
+  /// The name of the xattr that holds the omap header, for a store that
+  /// keeps the omap header with the xattrs of the object. Then
+  /// Shard::get_attrs() returns the omap header with the xattrs, under
+  /// this name; no such xattr means no omap header.
+  virtual std::optional<std::string_view> get_omap_header_attr_name() const {
+    return std::nullopt;
   }
 
   virtual seastar::future<> write_meta(const std::string& key,

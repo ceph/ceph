@@ -833,7 +833,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
   case CEPH_OSD_OP_OMAPGETHEADER:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.omap_get_header(os, osd_op, delta_stats);
+      return backend.omap_get_header(
+	os, std::as_const(obc->omap_header), osd_op, delta_stats);
     });
   case CEPH_OSD_OP_OMAPGETVALSBYKEYS:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {

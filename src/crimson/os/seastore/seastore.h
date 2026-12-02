@@ -872,6 +872,11 @@ public:
       crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
   }
 
+  std::optional<std::string_view> get_omap_header_attr_name() const override {
+    // see Shard::_omap_set_header()
+    return OMAP_HEADER_XATTR_KEY;
+  }
+
   seastar::future<> write_meta(const std::string& key, const std::string& value) override;
 
   seastar::future<std::tuple<int, std::string>> read_meta(const std::string& key) override;

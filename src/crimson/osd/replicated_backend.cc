@@ -117,14 +117,14 @@ ReplicatedBackend::submit_transaction(
   auto _new_clone = std::move(new_clone);
 
   // before the first suspension point, so that the next request on these
-  // obcs sees the new xattrs
+  // obcs sees the new xattrs and omap header
   {
     static_assert(std::is_same_v<ObjectContext::attr_cache_t, attr_map_t>);
     std::array<tracked_attrs_t, 3> objs;
     size_t num_objs = 0;
     for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
       if (o) {
-        objs[num_objs++] = {&o->get_oid(), &o->attr_cache};
+        objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
       }
     }
     update_attr_cache(txn, std::span(objs.data(), num_objs));

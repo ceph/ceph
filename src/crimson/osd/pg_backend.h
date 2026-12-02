@@ -406,12 +406,16 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
+  /// Always reads the store.
   ll_read_ierrorator::future<ceph::bufferlist> omap_get_header(
     const crimson::os::CollectionRef& c,
     const ghobject_t& oid,
     uint32_t op_flags = 0) const;
+  /// Reads cached_header (the omap_header of the obc) if it is set, and
+  /// the store if not.
   ll_read_ierrorator::future<> omap_get_header(
     const ObjectState& os,
+    const std::optional<ceph::bufferlist>& cached_header,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats,
     uint32_t op_flags = 0) const;
@@ -497,6 +501,8 @@ public:
     ObjectState os;
     crimson::osd::SnapSetContextRef ssc;
     crimson::os::FuturizedStore::Shard::attrs_t attr_cache;
+    /// see ObjectContext::omap_header
+    std::optional<ceph::bufferlist> omap_header;
     using ref = std::unique_ptr<loaded_object_md_t>;
   };
 
