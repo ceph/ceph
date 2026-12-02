@@ -35,12 +35,16 @@ namespace {
   };
   constexpr json_opts_t json_opts{{.null_terminated = false}};
 
-  // the structures below are read by glaze, according to their fields. a field that is
-  // missing from the JSON is left as is, an unknown field is an error, and when a field
-  // is repeated the last one is used
+  // the structures below are read by glaze, according to the fields that are listed in
+  // their "glaze" structure. a field that is missing from the JSON is left as is, an unknown
+  // field is an error, and when a field is repeated the last one is used.
 
   struct vector_data_t {
     std::vector<float> float32;
+
+    struct glaze {
+      static constexpr auto value = glz::object("float32", &vector_data_t::float32);
+    };
   };
 
   // a vector: {"key": "string", "data": {"float32": [float, ...]}, "metadata": {...}}
@@ -50,6 +54,13 @@ namespace {
     std::string key;
     vector_data_t data;
     glz::raw_json_view metadata;
+
+    struct glaze {
+      static constexpr auto value = glz::object(
+          "key", &vector_t::key,
+          "data", &vector_t::data,
+          "metadata", &vector_t::metadata);
+    };
   };
 
   // the top level fields of the metadata of a vector, without parsing their values
@@ -189,7 +200,7 @@ namespace {
     };
 
     struct glaze {
-      [[maybe_unused]] static constexpr auto value = glz::custom<vector_read_t{}, nullptr>;
+      static constexpr auto value = glz::custom<vector_read_t{}, nullptr>;
     };
   };
 
