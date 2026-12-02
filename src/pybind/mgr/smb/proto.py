@@ -159,6 +159,10 @@ class TransactingConfigStore(ConfigStore, Protocol):
         ...  # pragma: no cover
 
 
+class CephFSSubvolumeResolutionError(KeyError):
+    pass
+
+
 class PathResolver(Protocol):
     """A protocol describing a type that can map volumes, subvolumes, and
     paths to real paths within a cephfs system.
@@ -168,7 +172,8 @@ class PathResolver(Protocol):
         self, volume: str, subvolumegroup: str, subvolume: str, path: str
     ) -> str:
         """Return the path within the volume for the given subvolume and path.
-        No other checking is performed.
+        No other checking is performed. Raises CephFSSubvolumeResolutionError
+        if the subvolume can not be found.
         """
         ...  # pragma: no cover
 
