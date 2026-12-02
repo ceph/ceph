@@ -1864,3 +1864,239 @@ TEST_F(ConditionTest, KeystoneUserIdStringEquals)
   EXPECT_TRUE(cond.eval({{key, "user-123"}}, nullptr));
   EXPECT_FALSE(cond.eval({{key, "user-456"}}, nullptr));
 }
+
+// The overloads of verify_object_permission() and
+// verify_bucket_permission() that take a perm_bucket_state, for a bucket
+// other than s->bucket such as the one a large object's segments are read
+// from, apply that bucket's settings and the environment they are given,
+// not those of s->bucket and s->env.
+class SegmentReader : public Identity {
+  const std::string id = "reader";
+public:
+  ACLOwner get_aclowner() const override { return {rgw_user(id), ""}; }
+  uint32_t get_perms_from_aclspec(const DoutPrefixProvider*,
+                                  const aclspec_t& aclspec) const override {
+    const auto i = aclspec.find(id);
+    return i != aclspec.end() ? i->second : 0;
+  }
+  bool is_admin() const override { return false; }
+  bool is_owner_of(const rgw_owner& o) const override {
+    return o == rgw_owner{rgw_user(id)};
+  }
+  bool is_root() const override { return false; }
+  uint32_t get_perm_mask() const override { return RGW_PERM_FULL_CONTROL; }
+  void to_str(std::ostream& out) const override { out << id; }
+  bool is_identity(const Principal& p) const override {
+    return p.is_wildcard();
+  }
+  uint32_t get_identity_type() const override { return TYPE_RGW; }
+  std::optional<ARN> get_caller_identity() const override {
+    return std::nullopt;
+  }
+  std::string get_acct_name() const override { return {}; }
+  std::string get_subuser() const override { return {}; }
+  const std::string& get_tenant() const override {
+    static const std::string no_tenant;
+    return no_tenant;
+  }
+  const std::optional<RGWAccountInfo>& get_account() const override {
+    static const std::optional<RGWAccountInfo> no_account;
+    return no_account;
+  }
+};
+
+class PermBucketStateTest : public ::testing::Test {
+protected:
+  intrusive_ptr<CephContext> cct;
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  std::unique_ptr<req_state> s;
+  const std::string tenant;
+  const rgw_user owner{"owner"};
+  const rgw_obj obj{rgw_bucket("", "segments"), "part"};
+  RGWAccessControlPolicy owner_only;  // the owner's grant alone
+  RGWAccessControlPolicy public_read; // and READ to all users
+  const Environment no_env;
+
+  PermBucketStateTest() {
+    cct.reset(new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+    s = std::make_unique<req_state>(cct.get(), penv, &rgw_env, 0);
+    s->auth.identity = std::make_unique<SegmentReader>();
+    s->perm_mask = RGW_PERM_FULL_CONTROL;
+    owner_only.create_default(owner, "owner");
+    public_read.create_default(owner, "owner");
+    ACLGrant all_users;
+    all_users.set_group(ACL_GROUP_ALL_USERS, RGW_PERM_READ);
+    public_read.get_acl().add_grant(all_users);
+  }
+
+  // the settings of obj's bucket; s->bucket's are left at their defaults
+  perm_bucket_state segment_bucket() const {
+    perm_bucket_state b;
+    b.info.bucket = obj.bucket;
+    b.info.owner = owner;
+    return b;
+  }
+
+  Policy policy(const std::string& text) const {
+    return Policy(cct.get(), &tenant, text, false);
+  }
+
+  // an object read of obj: with the overload for b, or the req_state one
+  bool read(const perm_bucket_state* b, const Environment& env,
+            const RGWAccessControlPolicy& object_acl,
+            const boost::optional<Policy>& bucket_policy = none) {
+    const NoDoutPrefix dpp(cct.get(), ceph_subsys_rgw);
+    if (b) {
+      return verify_object_permission(&dpp, s.get(), *b, env, obj, {},
+                                      owner_only, object_acl, bucket_policy,
+                                      {}, {}, s3GetObject);
+    }
+    return verify_object_permission(&dpp, s.get(), obj, {}, owner_only,
+                                    object_acl, bucket_policy, {}, {},
+                                    s3GetObject);
+  }
+};
+
+TEST_F(PermBucketStateTest, ObjectReadIgnoresPublicAclsOfItsBucket)
+{
+  perm_bucket_state b = segment_bucket();
+  b.public_access_block.IgnorePublicAcls = true;
+  EXPECT_TRUE(read(nullptr, no_env, public_read));
+  EXPECT_FALSE(read(&b, no_env, public_read));
+}
+
+TEST_F(PermBucketStateTest, ObjectReadNotBlockedByRequestBucket)
+{
+  s->public_access_block.IgnorePublicAcls = true;
+  perm_bucket_state b = segment_bucket();
+  EXPECT_FALSE(read(nullptr, no_env, public_read));
+  EXPECT_TRUE(read(&b, no_env, public_read));
+}
+
+TEST_F(PermBucketStateTest, ObjectReadUsesObjectOwnershipOfItsBucket)
+{
+  perm_bucket_state b = segment_bucket();
+  b.object_ownership = rgw::s3::ObjectOwnership::BucketOwnerEnforced;
+  EXPECT_TRUE(read(nullptr, no_env, public_read));
+  EXPECT_FALSE(read(&b, no_env, public_read));
+}
+
+TEST_F(PermBucketStateTest, ObjectReadUsesTheGivenEnvironment)
+{
+  const auto tagged = policy(R"({"Version": "2012-10-17", "Statement": [{
+      "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::segments/*",
+      "Condition": {"StringEquals": {"s3:ExistingObjectTag/share": "yes"}}}]})");
+  // the tag of the object the request names (a manifest), not of obj
+  s->env.emplace("s3:ExistingObjectTag/share", "yes");
+  perm_bucket_state b = segment_bucket();
+  EXPECT_TRUE(read(nullptr, no_env, owner_only, tagged));
+  EXPECT_FALSE(read(&b, no_env, owner_only, tagged));
+  const Environment obj_tagged{{"s3:ExistingObjectTag/share", "yes"}};
+  EXPECT_TRUE(read(&b, obj_tagged, owner_only, tagged));
+}
+
+TEST_F(PermBucketStateTest, ObjectReadUsesRequesterPaysOfItsBucket)
+{
+  perm_bucket_state b = segment_bucket();
+  b.info.requester_pays = true;
+  EXPECT_TRUE(read(nullptr, no_env, public_read));
+  EXPECT_FALSE(read(&b, no_env, public_read));
+  rgw_env.set("HTTP_X_AMZ_REQUEST_PAYER", "requester");
+  EXPECT_TRUE(read(&b, no_env, public_read));
+}
+
+TEST_F(PermBucketStateTest, ObjectReadIgnoresTheRequestsPrefix)
+{
+  const auto in_pub = policy(R"({"Version": "2012-10-17", "Statement": [{
+      "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::segments/*",
+      "Condition": {"StringLike": {"s3:prefix": "pub/*"}}}]})");
+  // the name of a missing object, which a GET sets before a static
+  // website serves its error document in the same request
+  s->env.emplace("s3:prefix", "pub/zz");
+  perm_bucket_state b = segment_bucket();
+  EXPECT_TRUE(read(nullptr, no_env, owner_only, in_pub));
+  Environment env;
+  ASSERT_EQ(0, rgw_segment_iam_environment(s->env, {}, true, true, env));
+  EXPECT_FALSE(read(&b, env, owner_only, in_pub));
+}
+
+namespace {
+using env_entries = std::vector<std::pair<std::string, std::string>>;
+env_entries sorted(const Environment& env) {
+  env_entries v(env.begin(), env.end());
+  std::sort(v.begin(), v.end());
+  return v;
+}
+} // anonymous namespace
+
+TEST(SegmentIamEnvironment, KeepsOnlyTheCallersKeys)
+{
+  const env_entries caller{
+    {"aws:CurrentTime", "1700000000"},
+    {"aws:EpochTime", "2023-11-14T22:13:20.000000Z"},
+    {"aws:PrincipalTag/team", "x"},
+    {"aws:PrincipalType", "User"},
+    {"aws:Referer", "http://example.com/"},
+    {"aws:SecureTransport", "true"},
+    {"aws:SourceIp", "192.0.2.1"},
+    {"aws:TagKeys", "team"},
+    {"aws:TokenIssueTime", "2023-11-14T22:13:20Z"},
+    {"aws:UserAgent", "client"},
+    {"aws:userid", "reader"},
+    {"aws:username", "reader"},
+    {"keystone:role", "member"},
+    {"keystone:userid", "kid"},
+    {"rgw:subuser", "swift"},
+    {"sts:authentication", "false"},
+  };
+  Environment request_env(caller.begin(), caller.end());
+  request_env.emplace("s3:prefix", "pub/zz");
+  request_env.emplace("s3:ExistingObjectTag/share", "yes");
+  request_env.emplace("s3:ResourceTag/share", "yes");
+  request_env.emplace("s3:x-amz-copy-source", "bucket/object");
+  request_env.emplace("s3:delimiter", "/");
+  request_env.emplace("s3:max-keys", "10");
+  request_env.emplace("rgw:allow-unordered", "true");
+
+  Environment env;
+  ASSERT_EQ(0, rgw_segment_iam_environment(request_env, {}, true, true, env));
+  EXPECT_EQ(caller, sorted(env));
+}
+
+TEST(SegmentIamEnvironment, SetsTheObjectsTags)
+{
+  const Environment request_env{{"aws:SourceIp", "192.0.2.1"},
+                                {"s3:ExistingObjectTag/share", "yes"},
+                                {"s3:ResourceTag/share", "yes"}};
+  RGWObjTags tags;
+  tags.add_tag("share", "no");
+  tags.add_tag("team", "x");
+  rgw::sal::Attrs attrs;
+  tags.encode(attrs[RGW_ATTR_TAGS]);
+
+  Environment env;
+  ASSERT_EQ(0, rgw_segment_iam_environment(request_env, attrs, false, false, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"}}), sorted(env));
+
+  ASSERT_EQ(0, rgw_segment_iam_environment(request_env, attrs, true, false, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"},
+                         {"s3:ExistingObjectTag/share", "no"},
+                         {"s3:ExistingObjectTag/team", "x"}}), sorted(env));
+
+  ASSERT_EQ(0, rgw_segment_iam_environment(request_env, attrs, true, true, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"},
+                         {"s3:ExistingObjectTag/share", "no"},
+                         {"s3:ExistingObjectTag/team", "x"},
+                         {"s3:ResourceTag/share", "no"},
+                         {"s3:ResourceTag/team", "x"}}), sorted(env));
+
+  ASSERT_EQ(0, rgw_segment_iam_environment(request_env, {}, true, true, env));
+  EXPECT_EQ((env_entries{{"aws:SourceIp", "192.0.2.1"}}), sorted(env));
+
+  rgw::sal::Attrs bad;
+  bad[RGW_ATTR_TAGS];
+  EXPECT_EQ(-EIO, rgw_segment_iam_environment(request_env, bad, true, false, env));
+}
