@@ -329,7 +329,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
         auth_meta['dirty'] = False
         self.auth_mdata_mgr.auth_metadata_set(auth_id, auth_meta)
 
-    def authorize(self, auth_id, access_level, tenant_id=None, allow_existing_id=False):
+    def authorize(self, auth_id, access_level, tenant_id=None, allow_existing_id=False, key_type=None):
         """
         Get-or-create a Ceph auth identity for `auth_id` and grant them access
         to
@@ -340,6 +340,8 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                           passing the same tenant ID.
         :allow_existing_id: Optionally authorize existing auth-ids not
                           created by ceph_volume_client.
+        :key_type: Optionally, type of the cephx key to generate. Only
+                          used if the auth ID does not exist yet.
         :return:
         """
 
@@ -414,7 +416,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
             self.auth_mdata_mgr.auth_metadata_set(auth_id, auth_meta)
 
             with self.auth_mdata_mgr.subvol_metadata_lock(self.group.groupname, self.subvolname):
-                key = self._authorize_subvolume(auth_id, access_level, existing_caps)
+                key = self._authorize_subvolume(auth_id, access_level, existing_caps, key_type)
 
             auth_meta['dirty'] = False
             auth_meta['subvolumes'][group_subvol_id]['dirty'] = False
@@ -427,7 +429,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                 # them a key
                 return ""
 
-    def _authorize_subvolume(self, auth_id, access_level, existing_caps):
+    def _authorize_subvolume(self, auth_id, access_level, existing_caps, key_type=None):
         subvol_meta = self.auth_mdata_mgr.subvol_metadata_get(self.group.groupname, self.subvolname)
 
         auth = {
@@ -445,14 +447,14 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
             subvol_meta['auths'].update(auth)
             self.auth_mdata_mgr.subvol_metadata_set(self.group.groupname, self.subvolname, subvol_meta)
 
-        key = self._authorize(auth_id, access_level, existing_caps)
+        key = self._authorize(auth_id, access_level, existing_caps, key_type)
 
         subvol_meta['auths'][auth_id]['dirty'] = False
         self.auth_mdata_mgr.subvol_metadata_set(self.group.groupname, self.subvolname, subvol_meta)
 
         return key
 
-    def _authorize(self, auth_id, access_level, existing_caps):
+    def _authorize(self, auth_id, access_level, existing_caps, key_type=None):
         subvol_path = self.path
         log.debug("Authorizing Ceph id '{0}' for path '{1}'".format(auth_id, subvol_path))
 
@@ -483,7 +485,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                 unwanted_access_level, pool, " namespace={0}".format(namespace) if namespace else "")
 
         return allow_access(self.mgr, client_entity, want_mds_cap, want_osd_cap,
-                            unwanted_mds_cap, unwanted_osd_cap, existing_caps)
+                            unwanted_mds_cap, unwanted_osd_cap, existing_caps, key_type)
 
     def deauthorize(self, auth_id):
         with self.auth_mdata_mgr.auth_lock(auth_id):
@@ -739,7 +741,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                     log.warning(f'Removing of dangling symlink for the clone {path}'
                                 f' failed with the exception:"{e}"')
                     pass
-    
+
     def get_pending_clones(self, snapname):
         pending_clones_info: Dict[str, Any] = {"has_pending_clones": "no"}
         pending_track_id_list = []
