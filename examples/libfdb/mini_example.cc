@@ -392,6 +392,33 @@ try
 
  println("set operators: selected {} key", size(selected_people));
 
+ // Ordinary handles also support exact selector bounds and explicit manual control:
+ auto manual = lfdb::make_transaction(dbh);
+ const string counter_key = "example/manual/counter";
+ lfdb::mark_conflict_read(manual, q::singleton(counter_key), lfdb::read_conflict_mode::deferred);
+ lfdb::erase(manual, q::prefix("example/manual/"));
+ lfdb::set_options(manual, {{FDB_TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, lfdb::option_flag}});
+ const array<uint8_t, 3> counter {0, 0, 0};
+ const array<uint8_t, 3> increment {1, 0, 0};
+ lfdb::set(manual, counter_key, lfdb::preencoded(counter));
+ lfdb::atomic::apply(lfdb::raw, manual, FDB_MUTATION_TYPE_ADD, counter_key, increment);
+
+ const lfdb::selector_range bounds {lfdb::ceiling("example/manual/"),
+                                     lfdb::ceiling(q::successor("example/manual/"))};
+ const auto manual_rows = lfdb::for_each(lfdb::raw, manual, bounds, [](auto, auto) {});
+ lfdb::commit(manual).value();
+
+ // Explicit reuse retains this handle's native recovery budget; cancellation does not claim rollback:
+ lfdb::reset_for_replay(manual, lfdb::fdb_error_code::not_committed,
+                        lfdb::recovery_mode::reuse_completed);
+ lfdb::cancel(manual);
+
+ if (lfdb::commit(manual)) {
+  throw runtime_error("cancelled transaction unexpectedly committed");
+ }
+
+ println("manual controls: traversed {} row", manual_rows);
+
  return 0;
 }
 catch(const lfdb::libfdb_exception& e) {
