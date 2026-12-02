@@ -1,5 +1,6 @@
 #include "IoSequence.h"
 #include <algorithm>
+#include <functional>
 #include <set>
 #include <array>
 
@@ -88,6 +89,12 @@ std::ostream& ceph::io_exerciser::operator<<(std::ostream& os,
     case Sequence::SEQUENCE_SEQ24:
       os << "SEQUENCE_SEQ24";
       break;
+    case Sequence::SEQUENCE_SEQ25:
+      os << "SEQUENCE_SEQ25";
+      break;
+    case Sequence::SEQUENCE_SEQ26:
+      os << "SEQUENCE_SEQ26";
+      break;
     case Sequence::SEQUENCE_END:
       os << "SEQUENCE_END";
       break;
@@ -159,6 +166,10 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
       return std::make_unique<Seq23>(obj_size_range, seed, check_consistency);
     case Sequence::SEQUENCE_SEQ24:
       return std::make_unique<Seq24>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ25:
+      return std::make_unique<Seq25>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ26:
+      return std::make_unique<Seq26>(obj_size_range, seed, check_consistency);
     default:
       break;
   }
@@ -1577,4 +1588,232 @@ ceph::io_exerciser::Seq24::_next() {
   }
 
   ceph_abort_msg("Unreachable phase in Seq24");
+}
+
+namespace {
+// Fixed parameters for the compose smoke sequences (Seq25/Seq26). The object is
+// a small fixed size and each verb gets one canonical, mutually non-overlapping
+// parameter set - the goal is op-compatibility coverage, not an offset/length
+// edge-case sweep.
+constexpr uint64_t COMPOSE_OBJ_SIZE = 10;
+constexpr uint64_t COMPOSE_WRITE_OFFSET = 0;
+constexpr uint64_t COMPOSE_WRITE_LENGTH = 2;
+constexpr uint64_t COMPOSE_ZERO_OFFSET = 4;
+constexpr uint64_t COMPOSE_ZERO_LENGTH = 2;
+constexpr uint64_t COMPOSE_TRUNCATE_SIZE = 6;
+constexpr uint64_t COMPOSE_APPEND_LENGTH = 2;
+constexpr uint64_t COMPOSE_READ_OFFSET = 0;
+constexpr uint64_t COMPOSE_READ_LENGTH = 2;
+// Region read back after each write-compose; always present (min object size
+// across all combos stays above it) and model-tracked, so it validates the
+// surviving prefix regardless of the combo.
+constexpr uint64_t COMPOSE_READBACK_LENGTH = 2;
+// Pairs are the default smoke matrix. Triples are available but off by default
+// to keep the step count in line with the existing sequences.
+constexpr bool COMPOSE_INCLUDE_TRIPLES = false;
+
+// Append every ordered combination of `size` distinct verbs to `combos`.
+void append_ordered_combos(const std::vector<ceph::io_exerciser::SubOpKind>& verbs,
+                           size_t size,
+                           std::vector<std::vector<ceph::io_exerciser::SubOpKind>>& combos) {
+  std::vector<size_t> pick;
+  std::function<void()> recurse = [&]() {
+    if (pick.size() == size) {
+      std::vector<ceph::io_exerciser::SubOpKind> combo;
+      for (size_t i : pick) {
+        combo.push_back(verbs[i]);
+      }
+      combos.push_back(std::move(combo));
+      return;
+    }
+    for (size_t i = 0; i < verbs.size(); i++) {
+      if (std::find(pick.begin(), pick.end(), i) != pick.end()) {
+        continue;  // distinct verbs only
+      }
+      pick.push_back(i);
+      recurse();
+      pick.pop_back();
+    }
+  };
+  recurse();
+}
+}  // namespace
+
+ceph::io_exerciser::Seq25::Seq25(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency) {
+  // Fix the object size; the baseline write auto-creates, so no CreateOp.
+  set_min_object_size(COMPOSE_OBJ_SIZE);
+  set_max_object_size(COMPOSE_OBJ_SIZE);
+  setup_combos();
+}
+
+void ceph::io_exerciser::Seq25::setup_combos() {
+  const std::vector<SubOpKind> verbs = {SubOpKind::Write, SubOpKind::Zero,
+                                        SubOpKind::Truncate, SubOpKind::Append};
+  append_ordered_combos(verbs, 2, combos);
+  if (COMPOSE_INCLUDE_TRIPLES) {
+    append_ordered_combos(verbs, 3, combos);
+  }
+}
+
+ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq25::make_subop(
+    SubOpKind kind) const {
+  ComposeSubOp sub{};
+  sub.kind = kind;
+  switch (kind) {
+    case SubOpKind::Write:
+      sub.offset = COMPOSE_WRITE_OFFSET;
+      sub.length = COMPOSE_WRITE_LENGTH;
+      break;
+    case SubOpKind::Zero:
+      sub.offset = COMPOSE_ZERO_OFFSET;
+      sub.length = COMPOSE_ZERO_LENGTH;
+      break;
+    case SubOpKind::Truncate:
+      sub.size = COMPOSE_TRUNCATE_SIZE;
+      break;
+    case SubOpKind::Append:
+      sub.length = COMPOSE_APPEND_LENGTH;
+      break;
+    default:
+      ceph_abort_msg("Unexpected write-family verb in Seq25");
+      break;
+  }
+  return sub;
+}
+
+ceph::io_exerciser::Sequence ceph::io_exerciser::Seq25::get_id() const {
+  return Sequence::SEQUENCE_SEQ25;
+}
+
+std::string ceph::io_exerciser::Seq25::get_name() const {
+  return "Smoke test of write-compose ops: every ordered combination of two "
+         "distinct write/zero/truncate/append sub-ops in a single transaction";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq25::_next() {
+  switch (stage) {
+    case Stage::BaselineWrite:
+      stage = Stage::BarrierBeforeCompose;
+      return SingleWriteOp::generate(0, obj_size);
+
+    case Stage::BarrierBeforeCompose:
+      stage = Stage::EmitCompose;
+      return BarrierOp::generate();
+
+    case Stage::EmitCompose: {
+      stage = Stage::BarrierBeforeRead;
+      std::vector<ComposeSubOp> subops;
+      for (SubOpKind kind : combos[combo_idx]) {
+        subops.push_back(make_subop(kind));
+      }
+      return ComposeWriteOp::generate(std::move(subops),
+                                      /*expect_failure=*/false);
+    }
+
+    case Stage::BarrierBeforeRead:
+      stage = Stage::ReadBack;
+      return BarrierOp::generate();
+
+    case Stage::ReadBack:
+      stage = Stage::Recreate;
+      return SingleReadOp::generate(0, COMPOSE_READBACK_LENGTH);
+
+    case Stage::Recreate:
+      remove = true;
+      barrier = true;
+      combo_idx++;
+      if (combo_idx >= combos.size()) {
+        done = true;
+      }
+      stage = Stage::BaselineWrite;
+      return BarrierOp::generate();
+  }
+
+  ceph_abort_msg("Unreachable stage in Seq25");
+}
+
+ceph::io_exerciser::Seq26::Seq26(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency) {
+  set_min_object_size(COMPOSE_OBJ_SIZE);
+  set_max_object_size(COMPOSE_OBJ_SIZE);
+  setup_combos();
+}
+
+void ceph::io_exerciser::Seq26::setup_combos() {
+  const std::vector<SubOpKind> verbs = {SubOpKind::Read, SubOpKind::SparseRead,
+                                        SubOpKind::Mapext};
+  append_ordered_combos(verbs, 2, combos);
+  if (COMPOSE_INCLUDE_TRIPLES) {
+    append_ordered_combos(verbs, 3, combos);
+  }
+}
+
+ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq26::make_subop(
+    SubOpKind kind) const {
+  ComposeSubOp sub{};
+  sub.kind = kind;
+  switch (kind) {
+    case SubOpKind::Read:
+      sub.offset = COMPOSE_READ_OFFSET;
+      sub.length = COMPOSE_READ_LENGTH;
+      break;
+    case SubOpKind::SparseRead:
+      sub.offset = 0;
+      sub.length = obj_size;
+      break;
+    case SubOpKind::Mapext:
+      sub.offset = 0;
+      sub.length = obj_size;
+      break;
+    default:
+      ceph_abort_msg("Unexpected read-family verb in Seq26");
+      break;
+  }
+  return sub;
+}
+
+ceph::io_exerciser::Sequence ceph::io_exerciser::Seq26::get_id() const {
+  return Sequence::SEQUENCE_SEQ26;
+}
+
+std::string ceph::io_exerciser::Seq26::get_name() const {
+  return "Smoke test of read-compose ops: every ordered combination of two "
+         "distinct read/sparseread/mapext sub-ops in a single transaction";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq26::_next() {
+  switch (stage) {
+    case Stage::BaselineWrite:
+      stage = Stage::BarrierBeforeCompose;
+      return SingleWriteOp::generate(0, obj_size);
+
+    case Stage::BarrierBeforeCompose:
+      stage = Stage::EmitCompose;
+      return BarrierOp::generate();
+
+    case Stage::EmitCompose: {
+      stage = Stage::Recreate;
+      std::vector<ComposeSubOp> subops;
+      for (SubOpKind kind : combos[combo_idx]) {
+        subops.push_back(make_subop(kind));
+      }
+      return ComposeReadOp::generate(std::move(subops),
+                                     /*balanced_read=*/std::nullopt);
+    }
+
+    case Stage::Recreate:
+      remove = true;
+      barrier = true;
+      combo_idx++;
+      if (combo_idx >= combos.size()) {
+        done = true;
+      }
+      stage = Stage::BaselineWrite;
+      return BarrierOp::generate();
+  }
+
+  ceph_abort_msg("Unreachable stage in Seq26");
 }

@@ -60,6 +60,8 @@ enum class Sequence {
   SEQUENCE_SEQ22,
   SEQUENCE_SEQ23,
   SEQUENCE_SEQ24,
+  SEQUENCE_SEQ25,
+  SEQUENCE_SEQ26,
 
   SEQUENCE_END,
   SEQUENCE_BEGIN = SEQUENCE_SEQ0
@@ -532,6 +534,65 @@ class Seq24 : public IoSequence {
   Phase phase;
  public:
   Seq24(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+// Seq25: smoke test for the write-compose op. Emits every ordered combination
+// of a small set of distinct write-family sub-ops (write, zero, truncate,
+// append) in a single transaction, each with one fixed, safe parameter set, to
+// surface blatant incompatibilities between sub-ops sharing one op. Not an
+// edge-case sweep.
+class Seq25 : public IoSequence {
+ private:
+  enum class Stage {
+    BaselineWrite,
+    BarrierBeforeCompose,
+    EmitCompose,
+    BarrierBeforeRead,
+    ReadBack,
+    Recreate,
+  };
+
+  std::vector<std::vector<SubOpKind>> combos;
+  size_t combo_idx = 0;
+  Stage stage = Stage::BaselineWrite;
+
+  void setup_combos();
+  ComposeSubOp make_subop(SubOpKind kind) const;
+
+ public:
+  Seq25(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+// Seq26: smoke test for the read-compose op. Emits every ordered combination of
+// distinct read-family sub-ops (read, sparseread, mapext) in a single
+// transaction. This is the sequence that exercises the mixed-read dispatch
+// paths (e.g. read-before-sparseread) that single-verb read ops cannot express.
+class Seq26 : public IoSequence {
+ private:
+  enum class Stage {
+    BaselineWrite,
+    BarrierBeforeCompose,
+    EmitCompose,
+    Recreate,
+  };
+
+  std::vector<std::vector<SubOpKind>> combos;
+  size_t combo_idx = 0;
+  Stage stage = Stage::BaselineWrite;
+
+  void setup_combos();
+  ComposeSubOp make_subop(SubOpKind kind) const;
+
+ public:
+  Seq26(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
   Sequence get_id() const override;
   std::string get_name() const override;
