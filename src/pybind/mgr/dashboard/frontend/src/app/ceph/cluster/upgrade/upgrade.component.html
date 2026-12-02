@@ -97,7 +97,12 @@
                             class="cds-mt-3"
                             id="upgrade"
                             aria-label="Upgrade now"
-                            (click)="upgradeNow(info.versions[info.versions.length - 1])"
+                            (click)="
+                              upgradeNow(
+                                info.versions[info.versions.length - 1],
+                                healthData.health?.status
+                              )
+                            "
                             [disabled]="(healthData.mgr_map | mgrSummary)?.total <= 1"
                             type="button"
                             i18n
@@ -107,9 +112,9 @@
                         </div>
                         <a
                           class="cds--link cds-mb-3"
-                          (click)="startUpgradeModal()"
+                          (click)="startUpgradeModal(healthData.health?.status)"
                           tabindex="0"
-                          (keydown.enter)="startUpgradeModal()"
+                          (keydown.enter)="startUpgradeModal(healthData.health?.status)"
                           i18n
                           >Select another version...</a
                         >
@@ -124,9 +129,9 @@
                         </span>
                         <a
                           class="cds--link cds-mb-3"
-                          (click)="startUpgradeModal()"
+                          (click)="startUpgradeModal(healthData.health?.status)"
                           tabindex="0"
-                          (keydown.enter)="startUpgradeModal()"
+                          (keydown.enter)="startUpgradeModal(healthData.health?.status)"
                           i18n
                           >Upgrade using custom image...</a
                         >
@@ -170,9 +175,9 @@
                         </span>
                         <a
                           class="cds--link cds-mb-3"
-                          (click)="startUpgradeModal()"
+                          (click)="startUpgradeModal(healthData.health?.status)"
                           tabindex="0"
-                          (keydown.enter)="startUpgradeModal()"
+                          (keydown.enter)="startUpgradeModal(healthData.health?.status)"
                           i18n
                           >Upgrade using custom image...</a
                         >

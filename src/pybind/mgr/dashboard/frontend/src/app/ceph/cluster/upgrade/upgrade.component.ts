@@ -109,15 +109,19 @@ export class UpgradeComponent implements OnInit, OnDestroy {
     this.fsid$ = this.healthService.getClusterFsid();
   }
 
-  startUpgradeModal() {
-    this.upgradeService.startUpgradeModal();
+  startUpgradeModal(healthStatus?: string) {
+    this.upgradeService.startUpgradeModal(healthStatus);
   }
 
   fetchStatus() {
     this.subject.next();
   }
 
-  upgradeNow(version: string) {
+  upgradeNow(version: string, healthStatus?: string) {
+    if (healthStatus && healthStatus !== 'HEALTH_OK') {
+      this.upgradeService.startUpgradeModal(healthStatus, version);
+      return;
+    }
     this.upgradeService.start(version).subscribe({
       error: (error) => {
         this.notificationService.show(
