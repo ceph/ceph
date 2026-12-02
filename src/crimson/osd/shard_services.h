@@ -429,6 +429,13 @@ class ShardServices : public OSDMapService,
   std::array<uint64_t,
     static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_executed{};
   int64_t client_ops_in_flight = 0;
+  /// backoffs (MOSDBackoff) of this shard's PGs: sent (BLOCK), lifted
+  /// (UNBLOCK), forgotten (their connection reset, or the PG stopped), and
+  /// the client ops dropped as one covered them
+  uint64_t backoffs_sent = 0;
+  uint64_t backoffs_lifted = 0;
+  uint64_t backoffs_forgotten = 0;
+  uint64_t backoff_ops_dropped = 0;
   seastar::metrics::metric_groups metrics;
   void register_metrics();
 
@@ -609,6 +616,19 @@ public:
   }
   void client_op_finished() {
     --client_ops_in_flight;
+  }
+
+  void backoff_sent() {
+    ++backoffs_sent;
+  }
+  void backoffs_were_lifted(size_t n) {
+    backoffs_lifted += n;
+  }
+  void backoffs_were_forgotten(size_t n) {
+    backoffs_forgotten += n;
+  }
+  void backoff_op_dropped() {
+    ++backoff_ops_dropped;
   }
 
   crimson::os::BackendStore get_store(store_index_t store_index) const {

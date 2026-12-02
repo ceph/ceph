@@ -6,6 +6,7 @@
 #include "crimson/osd/osd.h"
 #include "crimson/osd/osdmap_gate.h"
 #include "crimson/osd/osd_operations/background_recovery.h"
+#include "crimson/osd/osd_operations/backoff_request.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/ecrep_request.h"
 #include "crimson/osd/osd_operations/peering_event.h"
@@ -339,6 +340,13 @@ struct EventBackendRegistry<osd::LogMissingRequest> {
 
 template <>
 struct EventBackendRegistry<osd::LogMissingRequestReply> {
+  static std::tuple<> get_backends() {
+    return {/* no extenral backends */};
+  }
+};
+
+template <>
+struct EventBackendRegistry<osd::BackoffRequest> {
   static std::tuple<> get_backends() {
     return {/* no extenral backends */};
   }

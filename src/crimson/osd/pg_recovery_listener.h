@@ -46,6 +46,8 @@ public:
   virtual void set_pglog_based_recovery_op(
     crimson::osd::PglogBasedRecovery *op) = 0;
   virtual void reset_pglog_based_recovery_op() = 0;
+  /// soid was recovered: lift its backoffs
+  virtual void release_object_backoffs(const hobject_t& soid) {}
   virtual void schedule_event_after(PGPeeringEventRef evt, float delay) = 0;
   virtual scrub::PGScrubber* get_scrubber() = 0;
 };

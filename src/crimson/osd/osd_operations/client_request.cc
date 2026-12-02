@@ -150,6 +150,31 @@ ClientRequest::reply_op_error(const Ref<PG>& pg, int err)
   });
 }
 
+ClientRequest::interruptible_future<bool>
+ClientRequest::wait_for_active_or_back_off(instance_handle_t &ihref, PG &pg)
+{
+  LOG_PREFIX(ClientRequest::wait_for_active_or_back_off);
+  // Woken whenever the PG becomes active - and also when it is only peered
+  // (not active), as the classic OSD checks its ops waiting for the PG
+  // to peer again then, backing them off.
+  while (true) {
+    if (pg.back_off_client_op(get_remote_connection(),
+                              m->get_hobj().get_head())) {
+      // dropped: the client sends it again once the backoff is lifted
+      DEBUGDPP("{}: backed off", pg, *this);
+      co_return true;
+    }
+    if (pg.get_peering_state().is_active()) {
+      co_return false;
+    }
+    co_await interruptor::make_interruptible(
+      ihref.enter_blocker(
+        *this,
+        pg.wait_for_active_blocker,
+        &decltype(pg.wait_for_active_blocker)::wait));
+  }
+}
+
 ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptible(
   Ref<PG> pgref, const unsigned this_instance_id, instance_handle_t &ihref)
 {
@@ -179,11 +204,9 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
         std::ref(get_foreign_connection()), m->get_map_epoch()));
     co_return;
   }
-  co_await interruptor::make_interruptible(
-    ihref.enter_blocker(
-      *this,
-      pg.wait_for_active_blocker,
-      &decltype(pg.wait_for_active_blocker)::wait));
+  if (co_await wait_for_active_or_back_off(ihref, pg)) {
+    co_return;
+  }
 
   int cost  = std::max<int>(m->get_cost(), 1);
   unsigned prio  = m->get_priority();
@@ -229,11 +252,10 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
 
   DEBUGDPP("{}.{}: waited for epoch {}, waiting for active",
 	   pg, *this, this_instance_id, map_epoch);
-  co_await interruptor::make_interruptible(
-    ihref.enter_blocker(
-      *this,
-      pg.wait_for_active_blocker,
-      &decltype(pg.wait_for_active_blocker)::wait));
+  // the PG may have changed since the first wait
+  if (co_await wait_for_active_or_back_off(ihref, pg)) {
+    co_return;
+  }
 
   DEBUGDPP("{}.{}: waited for active, entering get_obc stage ",
            pg, *this, this_instance_id);
@@ -439,12 +461,33 @@ ClientRequest::process_op(
       "Skipping recover_missings on non primary pg for soid {}",
       *pg, m->get_hobj());
   } else {
-    auto unfound = co_await pg->do_recover_missing(
-      m->get_hobj().get_head(), m->get_reqid());
+    const auto head = m->get_hobj().get_head();
+    const bool can_back_off = PG::can_back_off(get_foreign_connection());
+    // as the classic OSD: rather than waiting for the recovery of a
+    // degraded object (when do_recover_missing() below would), back it
+    // off (when enabled), and kick its recovery. Lifted once recovered.
+    const auto& missing_loc = pg->get_peering_state().get_missing_loc();
+    if (can_back_off &&
+        crimson::common::local_conf().get_val<bool>("osd_backoff_on_degraded") &&
+        missing_loc.needs_recovery(head) && !missing_loc.is_unfound(head) &&
+        (op_info.may_write() || pg->is_unreadable_object(head))) {
+      DEBUGDPP("{} degraded: backing off", *pg, head);
+      pg->add_object_backoff(get_remote_connection(), head);
+      pg->kick_recovery(head);
+      co_return;
+    }
+    auto unfound = co_await pg->do_recover_missing(head, m->get_reqid());
     if (unfound) {
-      DEBUGDPP("{} unfound, hang it for now", *pg, m->get_hobj().get_head());
+      if (can_back_off &&
+          crimson::common::local_conf().get_val<bool>("osd_backoff_on_unfound")) {
+        // lifted once the object is recovered
+        DEBUGDPP("{} unfound: backing off", *pg, head);
+        pg->add_object_backoff(get_remote_connection(), head);
+        co_return;
+      }
+      DEBUGDPP("{} unfound, hang it for now", *pg, head);
       co_await interruptor::make_interruptible(
-        pg->get_recovery_backend()->add_unfound(m->get_hobj().get_head()));
+        pg->get_recovery_backend()->add_unfound(head));
     }
 
     std::set<snapid_t> snaps = snaps_need_to_recover();
