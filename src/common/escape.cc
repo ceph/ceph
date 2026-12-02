@@ -136,36 +136,54 @@ std::ostream& operator<<(std::ostream& out, const xml_stream_escaper& e)
 {
   boost::optional<hex_formatter> fmt;
 
-  for (unsigned char c : e.str) {
+  /* Characters that need no escape are written a run at a time, up to
+   * the next one that does.  One stream call per character was most
+   * of the CPU of a bucket listing, which escapes every key. */
+  const std::string_view s = e.str;
+  size_t run = 0;
+  const auto write_run = [&](size_t end) {
+    if (end > run) {
+      out.write(s.data() + run, end - run);
+    }
+    run = end + 1;
+  };
+
+  for (size_t i = 0; i < s.size(); ++i) {
+    const unsigned char c = s[i];
     switch (c) {
     case '<':
+      write_run(i);
       out << LESS_THAN_XESCAPE;
       break;
     case '&':
+      write_run(i);
       out << AMPERSAND_XESCAPE;
       break;
     case '>':
+      write_run(i);
       out << GREATER_THAN_XESCAPE;
       break;
     case '\'':
+      write_run(i);
       out << SGL_QUOTE_XESCAPE;
       break;
     case '"':
+      write_run(i);
       out << DBL_QUOTE_XESCAPE;
       break;
     default:
       // Escape control characters.
       if (((c < 0x20) && (c != 0x09) && (c != 0x0a)) || (c == 0x7f)) {
+        write_run(i);
         if (!fmt) {
           fmt.emplace(out); // enable hex formatting
         }
         out << "&#x" << std::setw(2) << static_cast<unsigned int>(c) << ';';
-      } else {
-        out << c;
       }
       break;
     }
   }
+  write_run(s.size());
   return out;
 }
 
