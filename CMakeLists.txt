@@ -734,15 +734,6 @@ if(WITH_RADOSGW)
   endif(WITH_RADOSGW_LANCEDB)
 endif (WITH_RADOSGW)
 
-if(WITH_RADOSGW AND WITH_RADOSGW_FDB)
- find_package(FoundationDB REQUIRED)
- include(CPM)
-
- CPMAddPackage("gh:eyalz800/zpp_bits@4.5.1")
- message("-- enabled zpp_bits")
-
-endif()
-
 #option for CephFS
 option(WITH_CEPHFS "CephFS is enabled" ON)
 

@@ -876,26 +876,16 @@ target_link_libraries(radosgw PRIVATE
 if(WITH_RADOSGW_FDB)
  message("FoundationDB support is active (experimental)")
 
- add_library(rgw_fdb INTERFACE)
-
- target_link_libraries(rgw_fdb INTERFACE
-  FoundationDB::FoundationDB
-  -lm
-  -lrt
- )
-
- target_compile_options(rgw_fdb INTERFACE
-   -pthread)
+ include(CPM)
+ CPMAddPackage(
+  NAME libfdb
+  SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fdb"
+  FORCE YES
+  OPTIONS "LIBFDB_BUILD_TESTS OFF" "LIBFDB_BUILD_EXAMPLES OFF" "LIBFDB_INSTALL OFF")
+ add_library(rgw_fdb ALIAS libfdb)
 
  target_link_libraries(rgw_common PUBLIC
   rgw_fdb)
-
- # Use the zpp_bits back-end for serialization:
- add_library(zpp_bits INTERFACE)
-
- target_include_directories(zpp_bits INTERFACE "${zpp_bits_SOURCE_DIR}")
-
- target_link_libraries(rgw_fdb INTERFACE zpp_bits)
 
 endif(WITH_RADOSGW_FDB)
 
