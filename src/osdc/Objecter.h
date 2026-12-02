@@ -1745,6 +1745,7 @@ class Objecter : public md_config_obs_t, public Dispatcher {
   friend class SplitOp;
   friend class ECSplitOp;
   friend class ReplicaSplitOp;
+  friend class TestObjecterBackoff;
 
   using MOSDOp = _mosdop::MOSDOp<osdc_opvec>;
 public:
@@ -2587,6 +2588,16 @@ public:
     spg_t pgid;
     uint64_t id;
     hobject_t begin, end;
+    /// the connection it came on. The OSD keeps a backoff in the session of
+    /// that connection, and drops it when the connection resets
+    ConnectionRef con;
+
+    /// whether it holds the ops on hoid: [begin, end), or the single object
+    /// begin if begin == end
+    bool covers(const hobject_t& hoid) const {
+      const int r = cmp(hoid, begin);
+      return r == 0 || (r > 0 && hoid < end);
+    }
   };
 
   struct OSDSession : public RefCountedObject {
@@ -2595,9 +2606,18 @@ public:
     std::map<uint64_t, LingerOp*> linger_ops;
     std::map<ceph_tid_t,CommandOp*> command_ops;
 
-    // backoffs
-    std::map<spg_t,std::map<hobject_t,OSDBackoff>> backoffs;
-    std::map<uint64_t,OSDBackoff*> backoffs_by_id;
+    /// the backoffs starting at one object of a PG: one per connection
+    /// they came on
+    using backoffs_by_con_t = std::map<const Connection*, OSDBackoff>;
+
+    /// backoffs: by PG, by the object they start at, and by the connection
+    /// they came on (backoffs that came on several connections to the OSD
+    /// may start at the same object, and their ranges may overlap)
+    std::map<spg_t, std::map<hobject_t, backoffs_by_con_t>> backoffs;
+    /// backoffs by the connection they came on and their id. The ids are
+    /// opaque to the client: keyed by connection, as the OSD keeps them
+    std::map<std::pair<const Connection*, uint64_t>, OSDBackoff*>
+      backoffs_by_id;
 
     int osd;
     // NB locking two sessions at the same time is only safe because
@@ -2794,6 +2814,25 @@ private:
   void _command_cancel_map_check(CommandOp *op);
 
   void _kick_requests(OSDSession *session, std::map<uint64_t, LingerOp *>& lresend);
+
+  // Backoffs, per connection. rwlock is locked, s->lock is locked unique
+
+  /// a BLOCK that came on con: hold the ops it covers, and ack it on con
+  void _backoff_block(OSDSession *s, const ConnectionRef& con,
+                      const MOSDBackoff& m);
+  /// an UNBLOCK that came on con: lift the backoff of con with that id, and
+  /// send the ops in its range again
+  void _backoff_unblock(OSDSession *s, const Connection *con,
+                        const MOSDBackoff& m);
+  /// con reset: the OSD dropped the backoffs that came on it, and will not
+  /// lift them. Forget them, and send the ops they held again. Returns
+  /// their number
+  size_t _backoff_reset_con(OSDSession *s, const Connection *con);
+  /// the backoff holding the ops on hoid of pgid, if any: any of s's
+  /// backoffs covering it, whatever connection it came on. s->lock is
+  /// locked
+  const OSDBackoff* _backoff_holding(const OSDSession *s, spg_t pgid,
+                                     const hobject_t& hoid) const;
   void _linger_ops_resend(std::map<uint64_t, LingerOp *>& lresend,
 			  std::unique_lock<ceph::shared_mutex>& ul);
 

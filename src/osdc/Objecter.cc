@@ -3910,27 +3910,13 @@ void Objecter::_send_op(Op *op)
   // op->session->lock is locked
 
   // backoff?
-  auto p = op->session->backoffs.find(op->target.actual_pgid);
-  if (p != op->session->backoffs.end()) {
-    hobject_t hoid = op->target.get_hobj();
-    auto q = p->second.lower_bound(hoid);
-    if (q != p->second.begin()) {
-      --q;
-      if (hoid >= q->second.end) {
-	++q;
-      }
-    }
-    if (q != p->second.end()) {
-      ldout(cct, 20) << __func__ << " ? " << q->first << " [" << q->second.begin
-		     << "," << q->second.end << ")" << dendl;
-      int r = cmp(hoid, q->second.begin);
-      if (r == 0 || (r > 0 && hoid < q->second.end)) {
-	ldout(cct, 10) << __func__ << " backoff " << op->target.actual_pgid
-		       << " id " << q->second.id << " on " << hoid
-		       << ", queuing " << op << " tid " << op->tid << dendl;
-	return;
-      }
-    }
+  if (auto b = _backoff_holding(op->session, op->target.actual_pgid,
+                                op->target.get_hobj());
+      b) {
+    ldout(cct, 10) << fmt::format(
+      "{} backoff {} id {} on {}, queuing tid {}",
+      __func__, b->pgid, b->id, op->target.get_hobj(), op->tid) << dendl;
+    return;
   }
 
   ceph_assert(op->tid > 0);
@@ -4421,78 +4407,11 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
 
   switch (m->op) {
   case CEPH_OSD_BACKOFF_OP_BLOCK:
-    {
-      // register
-      auto [it, inserted] = s->backoffs[m->pgid].try_emplace(m->begin);
-      OSDBackoff& b = it->second;
-      if (!inserted) {
-        // it replaces a backoff starting at the same object: forget the
-        // replaced one's id, which would point to the replacement (and
-        // dangle once that is lifted)
-        ldout(cct, 10) << fmt::format(
-          "{} pg {} id {}: replaces id {} [{},{})",
-          __func__, m->pgid, m->id, b.id, b.begin, b.end) << dendl;
-        s->backoffs_by_id.erase(b.id);
-      }
-      s->backoffs_by_id.insert(make_pair(m->id, &b));
-      b.pgid = m->pgid;
-      b.id = m->id;
-      b.begin = m->begin;
-      b.end = m->end;
-
-      // ack with original backoff's epoch so that the osd can discard this if
-      // there was a pg split.
-      auto r = new MOSDBackoff(m->pgid, m->map_epoch,
-			       CEPH_OSD_BACKOFF_OP_ACK_BLOCK,
-			       m->id, m->begin, m->end);
-      // this priority must match the MOSDOps from _prepare_osd_op
-      r->set_priority(cct->_conf->osd_client_op_priority);
-      con->send_message(r);
-    }
+    _backoff_block(s, con, *m);
     break;
 
   case CEPH_OSD_BACKOFF_OP_UNBLOCK:
-    {
-      auto p = s->backoffs_by_id.find(m->id);
-      if (p != s->backoffs_by_id.end()) {
-	OSDBackoff *b = p->second;
-	if (b->begin != m->begin ||
-	    b->end != m->end) {
-	  lderr(cct) << __func__ << " got " << m->pgid << " id " << m->id
-		     << " unblock on ["
-		     << m->begin << "," << m->end << ") but backoff is ["
-		     << b->begin << "," << b->end << ")" << dendl;
-	  // hrmpf, unblock it anyway.
-	}
-	ldout(cct, 10) << __func__ << " unblock backoff " << b->pgid
-		       << " id " << b->id
-		       << " [" << b->begin << "," << b->end
-		       << ")" << dendl;
-	auto spgp = s->backoffs.find(b->pgid);
-	ceph_assert(spgp != s->backoffs.end());
-	spgp->second.erase(b->begin);
-	if (spgp->second.empty()) {
-	  s->backoffs.erase(spgp);
-	}
-	s->backoffs_by_id.erase(p);
-
-	// check for any ops to resend
-	for (auto& q : s->ops) {
-	  if (q.second->target.actual_pgid == m->pgid) {
-	    int r = q.second->target.contained_by(m->begin, m->end);
-	    ldout(cct, 20) << __func__ <<  " contained_by " << r << " on "
-			   << q.second->target.get_hobj() << dendl;
-	    if (r) {
-	      _send_op(q.second);
-	    }
-	  }
-	}
-      } else {
-	lderr(cct) << __func__ << " " << m->pgid << " id " << m->id
-		   << " unblock on ["
-		   << m->begin << "," << m->end << ") but backoff dne" << dendl;
-      }
-    }
+    _backoff_unblock(s, con.get(), *m);
     break;
 
   default:
@@ -4503,6 +4422,143 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
   sl.unlock();
 
   put_session(s);
+}
+
+namespace {
+/// forget b, one of s's backoffs (b is invalid afterwards). s.lock is
+/// locked unique
+void forget_backoff(Objecter::OSDSession& s, const Objecter::OSDBackoff* b)
+{
+  const auto pgid = b->pgid;
+  const auto begin = b->begin;
+  const auto con = b->con.get();
+  s.backoffs_by_id.erase({con, b->id});
+  auto by_begin = s.backoffs.find(pgid);
+  ceph_assert(by_begin != s.backoffs.end());
+  auto by_con = by_begin->second.find(begin);
+  ceph_assert(by_con != by_begin->second.end());
+  by_con->second.erase(con);
+  if (by_con->second.empty()) {
+    by_begin->second.erase(by_con);
+  }
+  if (by_begin->second.empty()) {
+    s.backoffs.erase(by_begin);
+  }
+}
+} // namespace
+
+void Objecter::_backoff_block(OSDSession *s, const ConnectionRef& con,
+                              const MOSDBackoff& m)
+{
+  // rwlock is locked, s->lock is locked unique
+  auto& by_con = s->backoffs[m.pgid][m.begin];
+  if (auto replaced = by_con.find(con.get()); replaced != by_con.end()) {
+    // it replaces a backoff of con starting at the same object: forget the
+    // replaced one's id, which would point to the replacement (and dangle
+    // once that is lifted)
+    ldout(cct, 10) << fmt::format(
+      "{} pg {} id {}: replaces id {} [{},{})",
+      __func__, m.pgid, m.id, replaced->second.id, replaced->second.begin,
+      replaced->second.end) << dendl;
+    s->backoffs_by_id.erase({con.get(), replaced->second.id});
+  }
+  auto& b = by_con[con.get()];
+  b = OSDBackoff{m.pgid, m.id, m.begin, m.end, con};
+  s->backoffs_by_id[{con.get(), m.id}] = &b;
+
+  // ack with original backoff's epoch so that the osd can discard this if
+  // there was a pg split.
+  auto r = new MOSDBackoff(m.pgid, m.map_epoch,
+                           CEPH_OSD_BACKOFF_OP_ACK_BLOCK,
+                           m.id, m.begin, m.end);
+  // this priority must match the MOSDOps from _prepare_osd_op
+  r->set_priority(cct->_conf->osd_client_op_priority);
+  con->send_message(r);
+}
+
+void Objecter::_backoff_unblock(OSDSession *s, const Connection *con,
+                                const MOSDBackoff& m)
+{
+  // rwlock is locked, s->lock is locked unique
+  auto p = s->backoffs_by_id.find({con, m.id});
+  if (p == s->backoffs_by_id.end()) {
+    lderr(cct) << fmt::format(
+      "{} {} id {} unblock on [{},{}) but backoff dne",
+      __func__, m.pgid, m.id, m.begin, m.end) << dendl;
+    return;
+  }
+  const OSDBackoff *b = p->second;
+  if (b->begin != m.begin || b->end != m.end) {
+    lderr(cct) << fmt::format(
+      "{} got {} id {} unblock on [{},{}) but backoff is [{},{})",
+      __func__, m.pgid, m.id, m.begin, m.end, b->begin, b->end) << dendl;
+    // hrmpf, unblock it anyway.
+  }
+  ldout(cct, 10) << fmt::format(
+    "{} unblock backoff {} id {} [{},{})",
+    __func__, b->pgid, b->id, b->begin, b->end) << dendl;
+  forget_backoff(*s, b);
+
+  // check for any ops to resend (still held if another backoff covers them)
+  for (auto& [tid, op] : s->ops) {
+    if (op->target.actual_pgid == m.pgid) {
+      int r = op->target.contained_by(m.begin, m.end);
+      ldout(cct, 20) << __func__ << " contained_by " << r << " on "
+                     << op->target.get_hobj() << dendl;
+      if (r) {
+        _send_op(op);
+      }
+    }
+  }
+}
+
+size_t Objecter::_backoff_reset_con(OSDSession *s, const Connection *con)
+{
+  // rwlock is locked, s->lock is locked unique
+  std::vector<OSDBackoff> forgotten;
+  for (auto p = s->backoffs_by_id.lower_bound({con, 0});
+       p != s->backoffs_by_id.end() && p->first.first == con;) {
+    const OSDBackoff *b = p->second;
+    ++p;
+    ldout(cct, 10) << fmt::format(
+      "{} {} id {} [{},{})", __func__, b->pgid, b->id, b->begin,
+      b->end) << dendl;
+    forgotten.push_back(*b);
+    forget_backoff(*s, b);
+  }
+  // send the ops they held again (still held if another backoff covers
+  // them)
+  for (auto& [tid, op] : s->ops) {
+    for (const auto& b : forgotten) {
+      if (op->target.actual_pgid == b.pgid &&
+          b.covers(op->target.get_hobj())) {
+        _send_op(op);
+        break;
+      }
+    }
+  }
+  return forgotten.size();
+}
+
+const Objecter::OSDBackoff* Objecter::_backoff_holding(
+  const OSDSession *s, spg_t pgid, const hobject_t& hoid) const
+{
+  // s->lock is locked
+  auto p = s->backoffs.find(pgid);
+  if (p == s->backoffs.end()) {
+    return nullptr;
+  }
+  // ranges may overlap (a PG backoff and object backoffs, or backoffs that
+  // came on several connections): any of those starting up to hoid may
+  // cover it
+  for (auto q = p->second.begin(); q != p->second.upper_bound(hoid); ++q) {
+    for (const auto& [con, b] : q->second) {
+      if (b.covers(hoid)) {
+        return &b;
+      }
+    }
+  }
+  return nullptr;
 }
 
 uint32_t Objecter::list_nobjects_seek(NListContext *list_context,

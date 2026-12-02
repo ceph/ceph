@@ -198,8 +198,60 @@ protected:
     std::shared_lock l(session->lock);
     size_t n = 0;
     for (const auto& [pg, by_begin] : session->backoffs) {
-      n += by_begin.size();
+      for (const auto& [begin, by_con] : by_begin) {
+        n += by_con.size();
+      }
     }
+    return n;
+  }
+
+  bool has_backoff_id(const Connection* c, uint64_t id)
+  {
+    std::shared_lock l(session->lock);
+    return session->backoffs_by_id.contains({c, id});
+  }
+
+  // Backoffs that came on another connection to the OSD than the
+  // session's (which handle_osd_backoff() does not accept yet): through
+  // the session-level helpers, with their locks held
+
+  /// a BLOCK on c, of [begin, end)
+  void block_on(const ceph::ref_t<RecordingConnection>& c, uint64_t id,
+                const hobject_t& begin, const hobject_t& end)
+  {
+    auto m = ceph::make_message<MOSDBackoff>(
+      spg_t(pgid), epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, id, begin, end);
+    {
+      std::shared_lock rl(objecter->rwlock);
+      std::unique_lock sl(session->lock);
+      objecter->_backoff_block(session, c, *m);
+    }
+    poll();
+  }
+
+  void unblock_on(const ceph::ref_t<RecordingConnection>& c, uint64_t id,
+                  const hobject_t& begin, const hobject_t& end)
+  {
+    auto m = ceph::make_message<MOSDBackoff>(
+      spg_t(pgid), epoch(), CEPH_OSD_BACKOFF_OP_UNBLOCK, id, begin, end);
+    {
+      std::shared_lock rl(objecter->rwlock);
+      std::unique_lock sl(session->lock);
+      objecter->_backoff_unblock(session, c.get(), *m);
+    }
+    poll();
+  }
+
+  /// c resets: returns the number of its backoffs forgotten
+  size_t reset_on(const ceph::ref_t<RecordingConnection>& c)
+  {
+    size_t n;
+    {
+      std::shared_lock rl(objecter->rwlock);
+      std::unique_lock sl(session->lock);
+      n = objecter->_backoff_reset_con(session, c.get());
+    }
+    poll();
     return n;
   }
 };
@@ -282,11 +334,8 @@ TEST_F(TestObjecterBackoff, ReplacedBackoffIdForgotten)
   block_pg(1);
   block_pg(2);
   EXPECT_EQ(1u, num_backoffs());
-  {
-    std::shared_lock l(session->lock);
-    EXPECT_FALSE(session->backoffs_by_id.contains(1));
-    EXPECT_TRUE(session->backoffs_by_id.contains(2));
-  }
+  EXPECT_FALSE(has_backoff_id(con.get(), 1));
+  EXPECT_TRUE(has_backoff_id(con.get(), 2));
   unblock_pg(1);
   EXPECT_EQ(1u, num_backoffs());
   auto b = submit();
@@ -295,4 +344,100 @@ TEST_F(TestObjecterBackoff, ReplacedBackoffIdForgotten)
   unblock_pg(2);
   EXPECT_EQ(0u, num_backoffs());
   EXPECT_EQ((tids_t{a, a, b}), con->op_tids());
+}
+
+// A PG backoff, and an object backoff starting later in the PG: an op on an
+// object after that one is held by the PG backoff (the backoff starting
+// closest before an object is not the only one that may cover it)
+TEST_F(TestObjecterBackoff, OverlappingBackoffsHold)
+{
+  auto a = submit("obj");
+  auto b = submit("other");
+  auto lo = object_of(a);
+  auto hi = object_of(b);
+  if (hi < lo) {
+    std::swap(lo, hi);
+  }
+  block_pg(1);
+  backoff(con, CEPH_OSD_BACKOFF_OP_BLOCK, 2, lo, lo);
+  EXPECT_EQ(2u, num_backoffs());
+  auto c = submit(hi == object_of(a) ? "obj" : "other");
+  EXPECT_EQ((tids_t{a, b}), con->op_tids());
+
+  // lifting the object backoff does not lift the PG's: nothing is sent
+  backoff(con, CEPH_OSD_BACKOFF_OP_UNBLOCK, 2, lo, lo);
+  EXPECT_EQ(1u, num_backoffs());
+  EXPECT_EQ((tids_t{a, b}), con->op_tids());
+  unblock_pg(1);
+  EXPECT_EQ(0u, num_backoffs());
+  EXPECT_EQ((tids_t{a, b, a, b, c}), con->op_tids());
+}
+
+// The ids are opaque to the client, and kept by connection: backoffs with
+// the same id that came on two connections to the OSD are kept apart, and
+// each UNBLOCK lifts its own
+TEST_F(TestObjecterBackoff, SameIdOnTwoConnections)
+{
+  auto con2 = ceph::make_ref<RecordingConnection>(osd);
+  auto a = submit();
+  const auto obj = object_of(a);
+  block_pg(1);
+  block_on(con2, 1, obj, obj);
+  EXPECT_EQ(2u, num_backoffs());
+  EXPECT_TRUE(has_backoff_id(con.get(), 1));
+  EXPECT_TRUE(has_backoff_id(con2.get(), 1));
+  // each acked on its own connection
+  EXPECT_EQ(1u, con->backoffs().size());
+  EXPECT_EQ(1u, con2->backoffs().size());
+
+  auto b = submit();
+  unblock_pg(1);
+  // still held by con2's backoff
+  EXPECT_EQ(1u, num_backoffs());
+  EXPECT_EQ((tids_t{a}), con->op_tids());
+  unblock_on(con2, 1, obj, obj);
+  EXPECT_EQ(0u, num_backoffs());
+  EXPECT_EQ((tids_t{a, a, b}), con->op_tids());
+}
+
+// backoffs that came on two connections may start at the same object: both
+// are kept, and the ops are held until both are lifted
+TEST_F(TestObjecterBackoff, SameStartOnTwoConnections)
+{
+  auto con2 = ceph::make_ref<RecordingConnection>(osd);
+  auto a = submit();
+  block_pg(1);
+  block_on(con2, 9, pgid.get_hobj_start(), pgid.get_hobj_end(1));
+  EXPECT_EQ(2u, num_backoffs());
+
+  auto b = submit();
+  unblock_on(con2, 9, pgid.get_hobj_start(), pgid.get_hobj_end(1));
+  EXPECT_EQ(1u, num_backoffs());
+  EXPECT_EQ((tids_t{a}), con->op_tids());
+  unblock_pg(1);
+  EXPECT_EQ((tids_t{a, a, b}), con->op_tids());
+}
+
+// a connection resets: the OSD dropped the backoffs that came on it, never
+// to lift them. They are forgotten (and only they), and the ops they held
+// are sent again
+TEST_F(TestObjecterBackoff, ConnectionResetForgetsItsBackoffs)
+{
+  auto con2 = ceph::make_ref<RecordingConnection>(osd);
+  auto a = submit("obj");
+  auto b = submit("other");
+  const auto obj = object_of(a);
+  const auto other = object_of(b);
+  backoff(con, CEPH_OSD_BACKOFF_OP_BLOCK, 1, other, other);
+  block_on(con2, 1, obj, obj);
+  auto c = submit("obj");
+  auto d = submit("other");
+  EXPECT_EQ((tids_t{a, b}), con->op_tids());
+
+  EXPECT_EQ(1u, reset_on(con2));
+  EXPECT_EQ(1u, num_backoffs());
+  EXPECT_TRUE(has_backoff_id(con.get(), 1));
+  // a and c (on obj) are sent again; d is still held by con's backoff
+  EXPECT_EQ((tids_t{a, b, a, c}), con->op_tids());
+  (void)d;
 }
