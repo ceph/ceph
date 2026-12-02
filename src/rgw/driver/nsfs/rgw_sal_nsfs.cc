@@ -2598,12 +2598,9 @@ static int get_x_attrs_ring(optional_yield y, const DoutPrefixProvider* dpp,
   if (std::ranges::any_of(unclaimed, [&](const std::string& n) {
 	return xs->parses_disk_attr(n) || (alt && alt->parses_disk_attr(n));
       })) {
-    (void) nsfs::with_identity(dpp, id, nsfs::HopKind::attr_read, [&]() -> int {
-      xs->parse_disk_attrs(dpp, fd, unclaimed, attrs);
-      if (alt) {
-	alt->parse_disk_attrs(dpp, fd, unclaimed, attrs);
-      }
-      return 0;
+    return nsfs::with_identity(dpp, id, nsfs::HopKind::attr_read, [&]() -> int {
+      const int ret = xs->parse_disk_attrs(dpp, fd, unclaimed, attrs);
+      return (ret == 0 && alt) ? alt->parse_disk_attrs(dpp, fd, unclaimed, attrs) : ret;
     }, y);
   }
   return 0;
@@ -2725,10 +2722,8 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
    * attribute on disk -- so this costs a virtual call and no syscall on
    * an nsfs tree. */
   if (!unclaimed.empty()) {
-    xs->parse_disk_attrs(dpp, fd, unclaimed, attrs);
-    if (alt) {
-      alt->parse_disk_attrs(dpp, fd, unclaimed, attrs);
-    }
+    const int ret = xs->parse_disk_attrs(dpp, fd, unclaimed, attrs);
+    return (ret == 0 && alt) ? alt->parse_disk_attrs(dpp, fd, unclaimed, attrs) : ret;
   }
 
   return 0;
