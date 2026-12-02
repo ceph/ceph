@@ -2210,6 +2210,7 @@ int rgw_policy_from_attrset(const DoutPrefixProvider *dpp, CephContext *cct, map
 }
 
 int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
+                                  const RGWAccessControlPolicy& bucket_acl,
                                   const boost::optional<Policy>& bucket_policy,
                                   const segment_bucket** out,
                                   optional_yield y)
@@ -2224,12 +2225,21 @@ int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
       sb.perm.info = s->bucket->get_info();
       sb.perm.object_ownership = s->bucket_object_ownership;
       sb.perm.public_access_block = s->public_access_block;
+      sb.owner_acl = s->user_acl;
     } else {
       sb.perm.info = bucket->get_info();
       sb.perm.object_ownership = rgw::s3::get_object_ownership(bucket->get_attrs());
       int r = read_public_access_conf(this, y, driver, bucket->get_owner(),
                                       bucket->get_attrs(),
                                       sb.perm.public_access_block);
+      // the owner and the condition rgw_build_bucket_policies() loads
+      // s->user_acl with
+      const ACLOwner& owner = bucket_acl.get_owner();
+      if (r == 0 && owner.id == s->bucket_owner.id) {
+        sb.owner_acl = s->user_acl;
+      } else if (r == 0 && s->dialect == "swift" && !s->user->get_id().empty()) {
+        r = get_swift_owner_account_acl(this, y, driver, owner, sb.owner_acl);
+      }
       if (r < 0) {
         segment_buckets.erase(i);
         return r;
@@ -2324,7 +2334,7 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
     return op_ret;
 
   const segment_bucket* sb = nullptr;
-  op_ret = get_segment_bucket(bucket, bucket_policy, &sb, s->yield);
+  op_ret = get_segment_bucket(bucket, bucket_acl, bucket_policy, &sb, s->yield);
   if (op_ret < 0)
     return op_ret;
 
@@ -2336,12 +2346,10 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
   if (op_ret < 0)
     return op_ret;
 
-  /* We can use global user_acl because LOs cannot have segments
-   * stored inside different accounts. */
   if (s->auth.identity->is_admin()) {
     ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
   } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
-				       s->user_acl, bucket_acl, obj_policy, bucket_policy,
+				       sb->owner_acl, bucket_acl, obj_policy, bucket_policy,
 				       s->iam_identity_policies, s->session_policies, action)) {
     return -EPERM;
   }

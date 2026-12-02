@@ -491,9 +491,13 @@ protected:
     // object or resource tags
     bool existing_obj_tag = false;
     bool resource_tag = false;
+    // the Swift account ACL of the bucket's owner, as s->user_acl holds
+    // the one of s->bucket's owner
+    RGWAccessControlPolicy owner_acl;
   };
   std::map<rgw_bucket, segment_bucket> segment_buckets;
   int get_segment_bucket(rgw::sal::Bucket* bucket,
+                         const RGWAccessControlPolicy& bucket_acl,
                          const boost::optional<rgw::IAM::Policy>& bucket_policy,
                          const segment_bucket** out, optional_yield y);
 
