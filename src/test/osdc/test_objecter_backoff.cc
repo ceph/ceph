@@ -272,3 +272,27 @@ TEST_F(TestObjecterBackoff, UnknownUnblockIgnored)
   unblock_pg(1);
   EXPECT_EQ(0u, num_backoffs());
 }
+
+// a BLOCK replacing a backoff that starts at the same object: the replaced
+// one's id is forgotten (an UNBLOCK for it is ignored), and the
+// replacement holds until lifted
+TEST_F(TestObjecterBackoff, ReplacedBackoffIdForgotten)
+{
+  auto a = submit();
+  block_pg(1);
+  block_pg(2);
+  EXPECT_EQ(1u, num_backoffs());
+  {
+    std::shared_lock l(session->lock);
+    EXPECT_FALSE(session->backoffs_by_id.contains(1));
+    EXPECT_TRUE(session->backoffs_by_id.contains(2));
+  }
+  unblock_pg(1);
+  EXPECT_EQ(1u, num_backoffs());
+  auto b = submit();
+  EXPECT_EQ((tids_t{a}), con->op_tids());
+
+  unblock_pg(2);
+  EXPECT_EQ(0u, num_backoffs());
+  EXPECT_EQ((tids_t{a, a, b}), con->op_tids());
+}
