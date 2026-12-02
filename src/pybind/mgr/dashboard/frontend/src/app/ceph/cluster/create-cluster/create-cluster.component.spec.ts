@@ -160,14 +160,6 @@ describe('CreateClusterComponent', () => {
     expect(hostServiceSpy).toHaveBeenCalled();
   });
 
-  it('should show skip button in the Create OSDs step', () => {
-    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
-    stepFixture.detectChanges();
-    const skipBtn = stepFixture.debugElement.query(By.css('#skipStepBtn')).nativeElement;
-    expect(skipBtn).not.toBe(null);
-    expect(skipBtn.textContent.trim()).toBe('Skip');
-  });
-
   it('should default Create OSDs step to skipped so Next acts as skip', () => {
     const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
     stepFixture.detectChanges();
@@ -175,15 +167,10 @@ describe('CreateClusterComponent', () => {
     expect(stepFixture.componentInstance.formGroup.get('created').value).toBe(false);
   });
 
-  it('should skip the Create OSDs step', () => {
-    openTearsheet();
-    spyOn(component.tearsheet, 'onNext');
-
-    component.onSkipOsdStep();
-    fixture.detectChanges();
-
-    expect(component.stepsToSkip['Create OSDs']).toBe(true);
-    expect(component.tearsheet.onNext).toHaveBeenCalled();
+  it('should not render a Skip button in the Create OSDs step', () => {
+    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
+    stepFixture.detectChanges();
+    expect(stepFixture.debugElement.query(By.css('#skipStepBtn'))).toBeNull();
   });
 
   it('should mark Create OSDs skipped when leaving step via Next without creating', () => {

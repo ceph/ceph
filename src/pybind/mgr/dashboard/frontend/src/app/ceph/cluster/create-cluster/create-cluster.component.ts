@@ -149,11 +149,6 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
     this.modalService.show(ConfirmationModalComponent, modalVariables);
   }
 
-  onSkipOsdStep() {
-    this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
-    this.tearsheet.onNext();
-  }
-
   onStepChanged(event: { current: number }) {
     // Leaving Create OSDs via Tearsheet Next (not Skip) must behave as skip when
     // the user did not create OSDs in this step.

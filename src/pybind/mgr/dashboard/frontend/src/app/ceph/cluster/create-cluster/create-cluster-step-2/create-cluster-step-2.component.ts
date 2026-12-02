@@ -1,4 +1,4 @@
-import { Component, EventEmitter, OnInit, Output, ViewEncapsulation } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 
 import { OsdService } from '~/app/shared/api/osd.service';
@@ -14,8 +14,6 @@ import { DriveGroup } from '../../osd/osd-form/drive-group.model';
   encapsulation: ViewEncapsulation.None
 })
 export class CreateClusterStep2Component implements OnInit, TearsheetStep {
-  @Output() skipStep = new EventEmitter<void>();
-
   formGroup: CdFormGroup;
   showForm = false;
 
@@ -24,25 +22,14 @@ export class CreateClusterStep2Component implements OnInit, TearsheetStep {
   ngOnInit() {
     this.formGroup = new CdFormGroup({
       // Default to skipped so Tearsheet "Next" without creating OSDs is treated as skip.
-      // Explicit Skip and successful inline create also keep this true so final submit
-      // does not create OSDs again (inline form already called osdService.create).
+      // Successful inline create also keeps this true so final submit does not create
+      // OSDs again (inline form already called osdService.create).
       skipped: new UntypedFormControl(true),
       created: new UntypedFormControl(false),
       driveGroup: new UntypedFormControl(null),
       selectedOption: new UntypedFormControl(null),
       simpleDeployment: new UntypedFormControl(true)
     });
-  }
-
-  onSkip() {
-    this.clearPendingOsdFormState();
-    this.formGroup.patchValue({
-      skipped: true,
-      created: false,
-      driveGroup: null,
-      selectedOption: null
-    });
-    this.skipStep.emit();
   }
 
   onOsdCreated() {
@@ -86,7 +73,7 @@ export class CreateClusterStep2Component implements OnInit, TearsheetStep {
     this.formGroup.patchValue({ simpleDeployment: mode });
   }
 
-  /** Called when leaving this step via Tearsheet Next without using Skip. */
+  /** Called when leaving this step via Tearsheet Next without creating OSDs. */
   markSkippedIfNotCreated() {
     if (!this.formGroup?.get('created')?.value) {
       this.formGroup.patchValue({ skipped: true });
