@@ -844,11 +844,21 @@ class PgAutoscaler(MgrModule):
                     adjust = True
                 else:
                     if final_pool_pg_target != p['pg_num_target']:
-                        self.log.warning("pool %s won't scale because recommended PG_NUM target"
-                                         " value %d varies from current PG_NUM value %d by"
-                                         " more than '%f' scaling threshold",
-                                         p['pool_name'], p['pg_num_target'], final_pool_pg_target,
-                                         dynamic_threshold if final_pool_pg_target > p['pg_num_target'] else threshold)
+                        if not adjust:
+                            self.log.warning("pool %s won't scale because recommended PG_NUM target"
+                                             " value %d does not vary from current PG_NUM value %d by"
+                                             " more than '%f' scaling threshold",
+                                             p['pool_name'], final_pool_pg_target, p['pg_num_target'],
+                                             dynamic_threshold if final_pool_pg_target > p['pg_num_target'] else threshold)
+                        if not 0.0 <= final_ratio <= 1.0:
+                            self.log.warning("pool %s won't scale because final ratio %f is"
+                                             " outside the valid range [0.0, 1.0]",
+                                             p['pool_name'], final_ratio)
+                        if p['pg_autoscale_mode'] != 'on':
+                            self.log.warning("pool %s won't scale because pg_autoscale_mode"
+                                             " is '%s' instead of 'on'",
+                                             p['pool_name'], p['pg_autoscale_mode'])
+                    adjust = False
                 pool_id = p['pool']
                 capacity = root_map[root_id].capacity
                 metrics = pool_metrics[pool_id]
