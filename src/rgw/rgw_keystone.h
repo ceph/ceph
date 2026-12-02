@@ -30,6 +30,10 @@ static inline std::string rgw_get_token_id(const std::string& token)
 namespace rgw {
 namespace keystone {
 
+// the content of the file at file_path with surrounding whitespace trimmed;
+// empty when the file is missing, unreadable, or holds only whitespace
+std::string read_secret(const std::string& file_path);
+
 class Config {
 protected:
   Config() = default;
