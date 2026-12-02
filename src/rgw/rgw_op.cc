@@ -564,7 +564,7 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     if (inputs) {
       may_list = verify_bucket_permission(dpp, s, inputs->perm, s->env,
                                           rgw::ARN(bucket->get_key()),
-                                          s->user_acl, bucket_policy, policy,
+                                          inputs->owner_acl, bucket_policy, policy,
                                           s->iam_identity_policies,
                                           s->session_policies,
                                           rgw::IAM::s3ListBucket);
