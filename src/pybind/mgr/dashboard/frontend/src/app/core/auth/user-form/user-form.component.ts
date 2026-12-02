@@ -364,6 +364,13 @@ export class UserFormComponent extends CdForm implements OnInit {
   }
 
   submit() {
+    // Use `valid` (not `invalid`) so PENDING async validators cannot bypass
+    // required password checks on double-click.
+    if (!this.userForm.valid) {
+      this.userForm.setErrors({ cdSubmitButton: true });
+      return;
+    }
+
     if (this.mode === this.userFormMode.editing) {
       this.editAction();
     } else {
