@@ -694,8 +694,19 @@ WebTokenEngine::validate_signature(
   ldpp_dout(dpp, 20) << "HTTP status: " << cert_req.get_http_status() << dendl;
   ldpp_dout(dpp, 20) << "JSON Response is: " << cert_resp.c_str() << dendl;
 
+  validate_signature_using_jwks(dpp, decoded, algorithm, thumbprints, cert_resp);
+}
+
+void
+WebTokenEngine::validate_signature_using_jwks(
+    const DoutPrefixProvider *dpp,
+    const rgw_decoded_jwt& decoded,
+    const string& algorithm,
+    const vector<string>& thumbprints,
+    bufferlist& jwks) const
+{
   ceph_json::value cert_json;
-  if (!ceph_json::parse(cert_resp, cert_json)) {
+  if (!ceph_json::parse(jwks, cert_json)) {
     ldpp_dout(dpp, 0) << "Malformed json returned while fetching cert" << dendl;
     throw std::system_error(EINVAL, std::system_category());
   }
