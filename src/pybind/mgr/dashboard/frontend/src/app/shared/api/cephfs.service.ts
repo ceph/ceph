@@ -1,4 +1,4 @@
-import { HttpClient, HttpParams } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 
 import _ from 'lodash';
@@ -62,27 +62,19 @@ export class CephfsService {
   }
 
   mkSnapshot(id: number, path: string, name?: string) {
-    let params = new HttpParams();
-    params = params.append('path', path);
-    if (!_.isUndefined(name)) {
-      params = params.append('name', name);
-    }
-    return this.http.post(`${this.baseURL}/${id}/snapshot`, null, { params });
+    return this.http.post(`${this.baseURL}/${id}/snapshot`, null, {
+      params: name === undefined ? { path } : { path, name }
+    });
   }
 
   rmSnapshot(id: number, path: string, name: string) {
-    let params = new HttpParams();
-    params = params.append('path', path);
-    params = params.append('name', name);
-    return this.http.delete(`${this.baseURL}/${id}/snapshot`, { params });
+    return this.http.delete(`${this.baseURL}/${id}/snapshot`, { params: { path, name } });
   }
 
   quota(id: number, path: string, quotas: CephfsQuotas) {
-    let params = new HttpParams();
-    params = params.append('path', path);
     return this.http.put(`${this.baseURL}/${id}/quota`, quotas, {
       observe: 'response',
-      params
+      params: { path }
     });
   }
 
@@ -174,12 +166,12 @@ export class CephfsService {
     path?: string,
     peerId?: string
   ): Observable<MirrorStatusResponse> {
-    let params = new HttpParams();
+    const params: Record<string, string> = {};
     if (path) {
-      params = params.set('path', path);
+      params.path = path;
     }
     if (peerId) {
-      params = params.set('peer_id', peerId);
+      params.peer_id = peerId;
     }
     return this.http.get<MirrorStatusResponse>(`${this.baseURL}/mirror/${fsName}/status`, {
       params
