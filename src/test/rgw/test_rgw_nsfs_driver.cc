@@ -6602,6 +6602,39 @@ TEST_F(NSFSImpersonatedRenameTest, ASharedReadHandleChecksTheCurrentCredentials)
   EXPECT_LT(prepare(alice), 0);
 }
 
+TEST_F(NSFSImpersonatedRenameTest, XattrReadChecksPermissionsOnAnOpenFile)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  const nsfs::FSIdentity id{alice, creds_for(owner_uid)};
+  std::thread reader([&] {
+    auto* dir = static_cast<NSFSBucket*>(bucket.get())->get_dir();
+    ASSERT_EQ(dir->open(env->dpp), 0);
+    nsfs::File file("object", dir, env->cct.get());
+    file.set_identity(id);
+    ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+    const int fd = file.get_fd();
+    ASSERT_EQ(nsfs::with_identity(env->dpp, id, [&]() -> int {
+      return ::fsetxattr(fd, "user.nsfs:review", "disk", 4, 0) < 0 ? -errno : 0;
+    }, null_yield), 0);
+
+    Attrs attrs;
+    attrs["review"].append("supplied");
+    ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+    EXPECT_EQ(attrs.at("review").to_str(), "supplied");
+    attrs.clear();
+    ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+    ASSERT_TRUE(attrs.contains("review"));
+    EXPECT_EQ(attrs.at("review").to_str(), "disk");
+
+    ASSERT_EQ(nsfs::with_identity(env->dpp, id, [&]() -> int {
+      return ::fchmod(fd, 0) < 0 ? -errno : 0;
+    }, null_yield), 0);
+    attrs.clear();
+    EXPECT_EQ(file.read_attrs(env->dpp, null_yield, attrs), -EACCES);
+  });
+  reader.join();
+}
+
 /* The identity's open refuses a link swapped in after the stat, as the
  * gateway's does (AFileSwappedForALinkAfterItsStatIsNotOpened):
  * open_as() adds O_NOFOLLOW for every caller.  The entry is alice's
@@ -7497,6 +7530,27 @@ TEST(NooBaaXattr, ParsesDiskAttrNamesWhatParseDiskAttrsReads)
   for (const auto& [n, v] : on_disk) {
     EXPECT_EQ(nb.parses_disk_attr(n), n != "user.unrelated") << n;
   }
+}
+
+TEST(FSEnt, NooBaaLockReadFailureReachesTheCaller)
+{
+  nsfs::NooBaaXattrStrategy noobaa;
+  nsfs::File file(get_test_name(), root.get(), env->cct.get());
+  file.set_xattr_strategy(&noobaa);
+  ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+  const int fd = file.get_fd();
+  constexpr char hold[] = "user.noobaa.legal_hold";
+  ASSERT_EQ(::fsetxattr(fd, hold, "ON", 2, 0), 0);
+  Attrs attrs;
+  attrs[RGW_ATTR_TAGS]; // A supplied tag set can coexist with a stored hold.
+  ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+  ASSERT_TRUE(attrs.contains(RGW_ATTR_OBJECT_LEGAL_HOLD));
+
+  // A listed lock attribute that cannot be read must fail the whole read.
+  const std::string oversized(1024, 'x');
+  ASSERT_EQ(::fsetxattr(fd, hold, oversized.data(), oversized.size(), 0), 0);
+  attrs.erase(RGW_ATTR_OBJECT_LEGAL_HOLD);
+  EXPECT_EQ(file.read_attrs(env->dpp, null_yield, attrs), -ERANGE);
 }
 
 TEST(NooBaaXattr, NamesNooBaaAttributes)
