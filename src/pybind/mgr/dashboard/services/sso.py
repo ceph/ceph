@@ -26,6 +26,8 @@ try:
     jmespath = importlib.import_module('jmespath')
     JMESPathError = getattr(jmespath.exceptions, "JMESPathError")
 except ModuleNotFoundError:
+    jmespath = None  # type: ignore
+    JMESPathError = Exception  # type: ignore
     logger.error("Module 'jmespath' is not installed.")
 
 try:
@@ -97,6 +99,11 @@ def load_sso_db():
 
 @DBCLICommand.Write("dashboard sso enable oauth2")
 def enable_sso(_, roles_path: Optional[str] = None):
+    if jmespath is None:
+        return HandleCommandResult(
+            retval=-errno.EPERM,
+            stderr="Required library not found: `jmespath`"
+        )
     if mgr.get_module_option_ex('orchestrator', 'orchestrator') == 'cephadm':
         from orchestrator import DaemonDescriptionStatus
 
@@ -114,7 +121,7 @@ def enable_sso(_, roles_path: Optional[str] = None):
                            'oauth2-proxy service must be deployed and running.'
                 )
     mgr.SSO_DB.protocol = AuthType.OAUTH2
-    if jmespath and roles_path:
+    if roles_path:
         try:
             jmespath.compile(roles_path)
             mgr.SSO_DB.config.roles_path = roles_path

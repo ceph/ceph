@@ -1,5 +1,14 @@
 >=22.0.0
 
+* mgr/dashboard: OAuth2 SSO now verifies OIDC ID tokens (RS256/384/512 via
+  JWKS) and issues a dashboard HttpOnly session cookie. IdP tokens are no
+  longer accepted as session credentials, are not placed in login URLs, and
+  SSO users are no longer written to the dashboard user database. API calls
+  through the gateway that relied on unverified IdP bearer tokens stop
+  working until verified bearer support lands; use a local account against
+  the mgr dashboard port in the meantime. Leftover SSO user rows can be
+  removed with ``ceph dashboard ac-user-delete``.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

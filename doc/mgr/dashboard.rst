@@ -837,13 +837,34 @@ the following logout_url: ``https://<host_name>|<IP_address>[:<port>]/oauth2/sig
 Here ``<host_name>`` or ``<IP_address>`` and ``<port>`` are those of the
 ``mgmt-gateway`` service.
 
+The dashboard verifies the OIDC **ID token** (RS256/384/512 against the
+IdP's JWKS) and then issues its own HttpOnly session cookie. IdP tokens are
+never accepted as dashboard session credentials, and they are not placed in
+URL fragments. SSO users are not stored in the dashboard user database; their
+identity and roles travel in the dashboard session token. The mgr hosts must
+be able to reach the IdP discovery and JWKS endpoints.
+
 In the IdP, give each user a role whose name matches a dashboard system
 role, for example ``administrator`` (or ``admin``) for full access. By
 default the dashboard reads the roles from the ``resource_access`` and
 ``realm_access`` claims of the token, the format that Keycloak uses, or from
-a ``roles`` claim. To read the roles from another claim, give a JMESPath
+a ``roles`` claim. Roles are read from a verified access token when present,
+then from the ID token. To read the roles from another claim, give a JMESPath
 expression when you enable SSO:
 ``ceph dashboard sso enable oauth2 <roles_path>``.
+
+.. note::
+
+   Until verified bearer-token API access is restored in a later release,
+   automation that previously called the dashboard through the gateway with
+   an IdP bearer token will stop working after this change. Use a local
+   dashboard account against the mgr dashboard port in the meantime.
+
+Leftover dashboard user records named after IdP subjects (created by older
+SSO versions) are unused after upgrade. They cannot log in locally without a
+password. Clean them up with ``ceph dashboard ac-user-delete <username>`` if
+desired; do not confuse them with SAML2 users, which are also created without
+passwords.
 
 Make certain that the ``enable_auth`` flag has been included in the ``ceph orch
 apply mgmt-gateway`` command and that it has been set to ``true`` by running a
