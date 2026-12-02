@@ -7,11 +7,7 @@ granted access to only one cluster at a time.
 """
 from typing import Collection, Tuple
 
-import logging
-
 from .proto import ConfigStore, EntryKey
-
-log = logging.getLogger(__name__)
 
 # Convert identifiers into config entry keys
 
@@ -140,10 +136,9 @@ def rm_cluster(store: ConfigStore, cluster_id: str) -> None:
         rm_namespace(cluster_id)
     remaining = store.contents(cluster_id)
     if remaining:
-        log.warning(
-            'objects remain in namespace %r after removing cluster: %r',
-            cluster_id,
-            sorted(remaining),
+        raise RuntimeError(
+            f'objects remain in namespace {cluster_id!r} after removing'
+            f' cluster: {sorted(remaining)!r}'
         )
 
 
