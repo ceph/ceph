@@ -153,3 +153,16 @@ using ro = lfdb::read_only_transaction;
 #if BAD_CASE == 27
  void invalid(ro txn) { lfdb::set(txn, "key", 42, lfdb::commit_after_op::commit); }
 #endif
+#if BAD_CASE == 28
+ void invalid(rw txn) { lfdb::cancel(txn); }
+#endif
+#if BAD_CASE == 29
+ void invalid(rw txn) { lfdb::set_options(txn, {}); }
+#endif
+#if BAD_CASE == 30
+ void invalid(rw txn)
+ {
+  lfdb::reset_for_replay(txn, lfdb::fdb_error_code::not_committed,
+                         lfdb::recovery_mode::reuse_completed);
+ }
+#endif
