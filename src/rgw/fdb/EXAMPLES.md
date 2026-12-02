@@ -40,8 +40,17 @@ For independent typed reads and values encoded before a write, see
 
 Errata: Please report errata, or contact with examples you would like to see.
 
-See `examples/libfdb/` for small standalone programs.
-Build the standalone example against an existing FoundationDB-enabled Ceph build:
+See [README.md](README.md) for the standalone CMake package, independent source
+archive, dependency configuration, installation, and pure unit tests. Build the
+existing transaction example without configuring Ceph:
+
+```sh
+cmake -S src/rgw/fdb -B build-libfdb -DLIBFDB_BUILD_EXAMPLES=ON
+cmake --build build-libfdb --parallel 8
+./build-libfdb/libfdb_example
+```
+
+The existing Makefile in `examples/libfdb/` can also use a FoundationDB-enabled Ceph build:
 
 ```sh
 make -C examples/libfdb -j8 CEPH_BUILD="$PWD/build"
@@ -77,6 +86,7 @@ application rejection: empty name, no commit submitted
 read 2 people, some of them are likely nifty
 intersection assignment: selected 1 key
 set operators: selected 1 key
+manual controls: traversed 1 row
 ```
 
 It releases its handles and stops the client network before exiting, including
@@ -1169,6 +1179,9 @@ records share a prefix, then compose prefixes and bounds into the query you
 mean. `lfdb::select` is the simple interval form; `lfdb::query` adds a small
 interval algebra for prefixes, intersections, unions, differences, complements,
 singleton keys, and explicit open/closed boundaries.
+
+For a compact comparison of selection and read mechanisms, see the
+[query quick reference](#appendix-query-quick-reference).
 
 | Situation | Use | Result Shape | Why |
 | --- | --- | --- | --- |
@@ -2997,3 +3010,66 @@ and does not enforce size limits. The published constants are byte counts:
 These constants do not override server configuration or validate a write.
 Transaction affected data also includes reads and conflict ranges; adding written
 value lengths alone cannot establish that a transaction fits.
+
+## Appendix: Query Quick Reference
+
+Here `lfdb` means `ceph::libfdb`, `q` means `lfdb::query`, and `T` is the stored
+value type. `h` accepts either an ordinary transaction or database handle;
+`txn` and `dbh` indicate a specific handle form.
+
+### Selecting Keys
+
+Selections describe sets of lexicographically ordered byte keys. Constructing
+or combining them performs no database I/O; predicates on decoded values run in client code.
+
+| Mechanism | Behavior |
+|---|---|
+| `q::at(key)` or `q::singleton(key)` | Select one exact key. |
+| `q::prefix(prefix)` | Select keys sharing the byte prefix. |
+| `q::between(lower, upper)` | Select `[lower, upper)`; use `q::open()` and `q::closed()` for explicit endpoint inclusion. |
+| `a \| b`, `a & b`, `a - b`, `a ^ b`, `~a` | Union, intersection, difference, symmetric difference, and complement over ordinary keyspace. |
+| `q::interval_set{expression}` | Own a canonical, ordered set of disjoint intervals; support compound set assignments. |
+| `q::with_options(selection, options)` | Attach native range options, including reverse order, result limit, target bytes, and streaming mode. |
+
+See [prefixes and ranges](#prefixes-and-explicit-ranges) and
+[query algebra](#query-algebra) for detailed examples and option-composition rules.
+
+### Reading And Traversing
+
+| Mechanism | Result and behavior |
+|---|---|
+| `lfdb::get(h, key, value)` | Return presence as `bool` and decode an existing value into the output. |
+| `lfdb::key_exists(h, key)` | Return whether one exact key exists. |
+| `lfdb::get_all<Ts...>(txn, keys)` | Submit all independent point reads before waiting; return a tuple of optionals in key-array order. |
+| `lfdb::get_key(h, selector)` | Resolve a stored-key position relative to an anchor using `lower`, `floor`, `ceiling`, or `higher`. |
+| `lfdb::scan<T>(h, selection)` | Lazily stream decoded key/value pairs. |
+| `lfdb::collect<T>(h, selection)` | Eagerly collect decoded pairs into a vector; an optional container type chooses another representation. |
+| `lfdb::get(dbh, selection, output)` | Read string pairs in one managed transaction, then append or merge into existing output; return the row count. |
+| `lfdb::blocks<T>(dbh, selection)` | Lazily deliver containers of decoded rows using managed transaction windows. |
+| `lfdb::for_each<T>(h, selection, fn)` | Visit decoded rows through a callback; return the number delivered. |
+| `lfdb::for_each(lfdb::raw, h, selection, fn)` | Visit encoded key/value spans that expire when each callback returns; return the number delivered. |
+| `lfdb::transform<T>(h, selection, fn)` | Map decoded rows into a returned vector; an output-iterator overload streams into caller-owned storage. |
+| `lfdb::for_each(lfdb::raw, txn, selector_range, fn)` | Traverse exact ranked selector bounds through joint native range requests. |
+| `lfdb::collect(rows, lfdb::page{n})` | For positive `n`, return up to `n` rows and `has_more`; continuation detection may inspect one additional row. Zero means unlimited. |
+
+`lower`, `floor`, `ceiling`, and `higher` mean the stored key `<`, `<=`, `>=`,
+and `>` the anchor, respectively. An owning `lfdb::key_selector{key, or_equal, offset}`
+also supports arbitrary ranks. See [key selectors](#key-selectors) and
+[explicit selector ranges](#explicit-transaction-controls-and-selector-ranges).
+
+For traversal, callbacks, and paging examples, see
+[scanning and traversal](#scanning-and-traversal). Grouped reads use a
+`std::array<std::string_view, N>` with one key per value type; see
+[grouped point reads](#grouped-point-reads-and-prepared-values).
+
+### Transactions And Limits
+
+- An explicit transaction keeps traversal on that transaction's read version.
+- Database-handle `scan`, `collect`, `blocks`, `for_each`, and `transform` manage
+  independently retried windows; later windows may observe newer read versions.
+  Range `get(dbh, selection, output)` instead materializes one managed transaction.
+- Reads default to `read_mode::serializable`. Explicit `read_mode::snapshot`
+  omits read-conflict ranges and retains the transaction's read-your-writes policy.
+- `query_options::result_limit` applies per emitted interval, across its native
+  windows. `page` bounds the logical returned page; `target_bytes` is a native
+  per-request size target. These controls do not impose a whole-query byte budget.
