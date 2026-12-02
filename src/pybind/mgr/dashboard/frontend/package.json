@@ -73,7 +73,7 @@
     "ng-block-ui": "4.0.1",
     "ng2-charts": "7.0.0",
     "ngx-cookie-service": "21.3.1",
-    "rxjs": "6.6.3",
+    "rxjs": "7.8.2",
     "simplebar-angular": "3.3.0",
     "stream-browserify": "3.0.0",
     "swagger-ui-dist": "5.31.0",
