@@ -5,27 +5,27 @@ Past vulnerabilities
 +------------+-------------------+-------------+---------------------------------------------+
 | Published  | CVE               | Severity    | Summary                                     |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2026-08-19 | `CVE-2026-54330`_ | High        | RGW SigV4 header injection escalation       |
+| 2026-08-19 | |CVE-2026-54330|  | High        | RGW SigV4 header injection escalation       |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2026-08-19 | `CVE-2026-50152`_ | High        | Monitor config-key store unauthorized read  |
+| 2026-08-19 | |CVE-2026-50152|  | High        | Monitor config-key store unauthorized read  |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2026-08-19 | `CVE-2026-39944`_ | High        | RGW STS token bit-flip privilege escalation |
+| 2026-08-19 | |CVE-2026-39944|  | High        | RGW STS token bit-flip privilege escalation |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2026-08-19 | `CVE-2025-30156`_ | High        | CephX authentication bypass                 |
+| 2026-08-19 | |CVE-2025-30156|  | High        | CephX authentication bypass                 |
 +------------+-------------------+-------------+---------------------------------------------+
 | 2023-02-02 | `CVE-2023-46159`_ | Medium      | DoS from RGW                                |
 +------------+-------------------+-------------+---------------------------------------------+
 | 2023-01-17 | `CVE-2022-3650`_  | High        | ceph-crash run as user, not root            |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2022-07-21 | `CVE-2022-0670`_  | Medium      | Native-CephFS Manila Path-restriction bypass|
+| 2022-07-21 | |CVE-2022-0670|   | Medium      | Native-CephFS Manila Path-restriction bypass|
 +------------+-------------------+-------------+---------------------------------------------+
-| 2021-05-13 | `CVE-2021-3531`_  | Medium      | Swift API denial of service                 |
+| 2021-05-13 | |CVE-2021-3531|   | Medium      | Swift API denial of service                 |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2021-05-13 | `CVE-2021-3524`_  | Medium      | HTTP header injects via CORS in RGW         |
+| 2021-05-13 | |CVE-2021-3524|   | Medium      | HTTP header injects via CORS in RGW         |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2021-05-13 | `CVE-2021-3509`_  | High        | Dashboard XSS via token cookie              |
+| 2021-05-13 | |CVE-2021-3509|   | High        | Dashboard XSS via token cookie              |
 +------------+-------------------+-------------+---------------------------------------------+
-| 2021-04-14 | `CVE-2021-20288`_ | High        | Unauthorized global_id reuse in cephx       |
+| 2021-04-14 | |CVE-2021-20288|  | High        | Unauthorized global_id reuse in cephx       |
 +------------+-------------------+-------------+---------------------------------------------+
 | 2020-12-18 | `CVE-2020-27781`_ | 7.1 High    | CephFS creds read/modified by Manila users  |
 +------------+-------------------+-------------+---------------------------------------------+
@@ -96,17 +96,17 @@ Past vulnerabilities
     CVE-2021-3509 <CVE-2021-3509.rst>
     CVE-2021-20288 <CVE-2021-20288.rst>
 
-.. _CVE-2026-54330: ../CVE-2026-54330
-.. _CVE-2026-50152: ../CVE-2026-50152
-.. _CVE-2026-39944: ../CVE-2026-39944
-.. _CVE-2025-30156: ../CVE-2025-30156
+.. |CVE-2026-54330| replace:: :doc:`CVE-2026-54330 <CVE-2026-54330>`
+.. |CVE-2026-50152| replace:: :doc:`CVE-2026-50152 <CVE-2026-50152>`
+.. |CVE-2026-39944| replace:: :doc:`CVE-2026-39944 <CVE-2026-39944>`
+.. |CVE-2025-30156| replace:: :doc:`CVE-2025-30156 <CVE-2025-30156>`
 .. _CVE-2023-46159: https://nvd.nist.gov/vuln/detail/cve-2023-46159
 .. _CVE-2022-3650: https://nvd.nist.gov/vuln/detail/cve-2022-3650
-.. _CVE-2022-0670: ../CVE-2022-0670
-.. _CVE-2021-3531: ../CVE-2021-3531
-.. _CVE-2021-3524: ../CVE-2021-3524
-.. _CVE-2021-3509: ../CVE-2021-3509
-.. _CVE-2021-20288: ../CVE-2021-20288
+.. |CVE-2022-0670| replace:: :doc:`CVE-2022-0670 <CVE-2022-0670>`
+.. |CVE-2021-3531| replace:: :doc:`CVE-2021-3531 <CVE-2021-3531>`
+.. |CVE-2021-3524| replace:: :doc:`CVE-2021-3524 <CVE-2021-3524>`
+.. |CVE-2021-3509| replace:: :doc:`CVE-2021-3509 <CVE-2021-3509>`
+.. |CVE-2021-20288| replace:: :doc:`CVE-2021-20288 <CVE-2021-20288>`
 .. _CVE-2020-27781: https://nvd.nist.gov/vuln/detail/CVE-2020-27781
 .. _CVE-2020-25678: https://nvd.nist.gov/vuln/detail/CVE-2020-25678
 .. _CVE-2020-25677: https://nvd.nist.gov/vuln/detail/CVE-2020-25677

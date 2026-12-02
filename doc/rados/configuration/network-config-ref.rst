@@ -37,7 +37,8 @@ links are well-utilized.
 
 If, despite the complexity, one still wishes to provision a dedicated replication
 network for a Ceph cluster, each :term:`Ceph Node` will need to have more than
-one network interface or VLAN. See `Hardware Recommendations - Networks`_ for additional details.
+one network interface or VLAN. See :ref:`Hardware Recommendations -
+Networks <hardware-recommendations-networks>` for additional details.
 
 .. ditaa::
                                +-------------+
@@ -423,7 +424,6 @@ port 1, and GID index 3, run the following commands and then restart the OSDs:
 .. confval:: ms_async_rdma_polling_us
 
 
-.. _Hardware Recommendations - Networks: ../../../start/hardware-recommendations#networks
 .. _Monitor / OSD Interaction: ../mon-osd-interaction
 .. _Message Signatures: ../auth-config-ref#signatures
 .. _CIDR: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing

@@ -305,6 +305,8 @@ config parameters cannot be modified when using any of the built-in profiles:
 - :confval:`osd_mclock_scheduler_background_best_effort_wgt`
 - :confval:`osd_mclock_scheduler_background_best_effort_lim`
 
+.. _mclock-recovery-backfill-options:
+
 Recovery/Backfill Options
 -------------------------
 .. warning:: The recommendation is to not change these options as the built-in

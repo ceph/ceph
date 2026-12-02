@@ -526,7 +526,7 @@ Erasure-coded pools and cache tiering
 Erasure-coded pools require more resources than replicated pools and
 lack some of the functionality supported by replicated pools (for example, omap
 is not supported by default). To overcome these limitations, one can set up a
-`cache tier <../cache-tiering>`_ before setting up the erasure-coded pool.
+:doc:`cache tier <cache-tiering>` before setting up the erasure-coded pool.
 
 For example, if the pool *hot-storage* is made of fast storage, the following commands
 will place the *hot-storage* pool as a tier of *ecpool* in *writeback*
@@ -541,9 +541,9 @@ mode:
 The result is that every write and read to the *ecpool* actually uses
 the *hot-storage* pool and benefits from its flexibility and speed.
 
-More information can be found in the `cache tiering
-<../cache-tiering>`_ documentation. Note, however, that cache tiering
-is deprecated and may be removed completely in a future release.
+More information can be found in the :doc:`cache tiering <cache-tiering>`
+documentation. Note, however, that cache tiering is deprecated and may be
+removed completely in a future release.
 
 Erasure-coded pool recovery
 ---------------------------

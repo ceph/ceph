@@ -818,8 +818,8 @@ options:
 
     If set to ``false`` (the default), then the Swift API will listen on a URL formed
     like ``http://host:port/<rgw_swift_url_prefix>/v1``, and the account name (commonly
-    a Keystone project UUID if radosgw is configured with `Keystone integration
-    <../keystone>`_) will be inferred from request headers.
+    a Keystone project UUID if radosgw is configured with :doc:`Keystone
+    integration </radosgw/keystone>`) will be inferred from request headers.
 
     If set to ``true``, the Swift API URL will be
     ``http://host:port/<rgw_swift_url_prefix>/v1/AUTH_<account_name>`` (or
@@ -828,8 +828,8 @@ options:
     the ``AUTH_%(tenant_id)s`` suffix.
 
     You **must** set this option to ``true`` (and update the Keystone service catalog)
-    if you want radosgw to support publicly readable containers and `temporary URLs
-    <../swift/tempurl>`_.
+    if you want radosgw to support publicly readable containers and
+    :doc:`temporary URLs </radosgw/swift/tempurl>`.
   default: false
   services:
   - rgw
@@ -952,8 +952,9 @@ options:
   type: str
   level: advanced
   desc: Keystone user to access barbican secrets.
-  fmt_desc: The name of the OpenStack user with access to the `Barbican`_
-    secrets used for `Encryption`_.
+  fmt_desc: The name of the OpenStack user with access to the
+    :doc:`Barbican </radosgw/barbican>` secrets used for
+    :doc:`Encryption </radosgw/encryption>`.
   services:
   - rgw
   with_legacy: true
@@ -961,7 +962,8 @@ options:
   type: str
   level: advanced
   desc: Keystone password for barbican user.
-  fmt_desc: The password associated with the `Barbican`_ user.
+  fmt_desc: The password associated with the
+    :doc:`Barbican </radosgw/barbican>` user.
   services:
   - rgw
   with_legacy: true
@@ -969,8 +971,9 @@ options:
   type: str
   level: advanced
   desc: Keystone barbican user tenant (Keystone v2.0).
-  fmt_desc: The name of the OpenStack tenant associated with the `Barbican`_
-    user when using OpenStack Identity API v2.
+  fmt_desc: The name of the OpenStack tenant associated with the
+    :doc:`Barbican </radosgw/barbican>` user when using OpenStack Identity
+    API v2.
   services:
   - rgw
   with_legacy: true
@@ -978,8 +981,9 @@ options:
   type: str
   level: advanced
   desc: Keystone barbican user project (Keystone v3).
-  fmt_desc: The name of the OpenStack project associated with the `Barbican`_
-    user when using OpenStack Identity API v3.
+  fmt_desc: The name of the OpenStack project associated with the
+    :doc:`Barbican </radosgw/barbican>` user when using OpenStack Identity
+    API v3.
   services:
   - rgw
   with_legacy: true
@@ -987,8 +991,9 @@ options:
   type: str
   level: advanced
   desc: Keystone barbican user domain.
-  fmt_desc: The name of the OpenStack domain associated with the `Barbican`_
-    user when using OpenStack Identity API v3.
+  fmt_desc: The name of the OpenStack domain associated with the
+    :doc:`Barbican </radosgw/barbican>` user when using OpenStack Identity
+    API v3.
   services:
   - rgw
   with_legacy: true
@@ -1642,7 +1647,7 @@ options:
     frontends can be provided in a comma-delimited list. Each frontend
     configuration may include a list of options separated by spaces,
     where each option is in the form "key=value" or "key". See
-    `RGW_SMB Frontends`_ for more on supported options.
+    :doc:`RGW_SMB Frontends </radosgw/smb>` for more on supported options.
   default: rgw-smb
   services:
   - rgw
@@ -2281,7 +2286,7 @@ options:
     See the Architecture documentation for details on striping.
   fmt_desc: The stripe size for RGW objects, which is the maximum size of each backing
     RADOS object; RGW objects larger than this are split across multiple RADOS objects.
-    See `Architecture`_ for details on striping.
+    See :ref:`Architecture <arch-data-striping>` for details on striping.
   default: 4_M
   services:
   - rgw
@@ -2634,8 +2639,8 @@ options:
     for the supported options.
   fmt_desc: Configures the HTTP frontend(s). Provide a comma-delimited list, each entry
     a frontend type followed by an optional space-separated set of options, each of
-    the form ``key=value`` or ``key``. The default is ``beast``. See `HTTP Frontends`_
-    for the supported options.
+    the form ``key=value`` or ``key``. The default is ``beast``. See
+    :doc:`HTTP Frontends </radosgw/frontends>` for the supported options.
   default: beast port=7480
   services:
   - rgw

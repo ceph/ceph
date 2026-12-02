@@ -410,8 +410,9 @@ sub-directory`_ and are run via the `teuthology framework`_.
 .. _`teuthology framework`: https://github.com/ceph/teuthology
 
 The Ceph community has access to the `Sepia lab
-<https://wiki.sepia.ceph.com/doku.php>`_ where `integration tests`_ can be run
-on physical hardware.
+<https://wiki.sepia.ceph.com/doku.php>`_ where :doc:`integration
+tests <testing_integration_tests/tests-integration-testing-teuthology-intro>`
+can be run on physical hardware.
 
 Other contributors might add tags like ``needs-qa`` to your PR. This allows PRs
 to be merged into a single branch and then efficiently tested together.
@@ -426,10 +427,9 @@ should be scheduled.
 To request access to the Sepia lab, start `here
 <https://wiki.sepia.ceph.com/doku.php?id=vpnaccess>`_.
 
-Integration testing is discussed in more detail in the `integration
-tests`_ chapter.
-
-.. _integration tests: ../testing_integration_tests/tests-integration-testing-teuthology-intro
+Integration testing is discussed in more detail in the :doc:`integration
+tests <testing_integration_tests/tests-integration-testing-teuthology-intro>`
+chapter.
 
 Code review
 -----------
