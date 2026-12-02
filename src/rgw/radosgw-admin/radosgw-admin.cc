@@ -8748,9 +8748,15 @@ next:
     }
     if (need_rewrite) {
       RGWRados* store = static_cast<rgw::sal::RadosStore*>(driver)->getRados();
-      ret = store->rewrite_obj(bucket->get_info(), obj->get_obj(), dpp(), null_yield);
+      std::string skip_reason;
+      ret = store->rewrite_obj(bucket->get_info(), obj->get_obj(), dpp(),
+                               null_yield, &skip_reason);
       if (ret < 0) {
-        cerr << "ERROR: object rewrite returned: " << cpp_strerror(-ret) << std::endl;
+        cerr << "ERROR: object rewrite returned: " << cpp_strerror(-ret);
+        if (!skip_reason.empty()) {
+          cerr << ": " << skip_reason;
+        }
+        cerr << std::endl;
         return -ret;
       }
     } else {
@@ -8961,9 +8967,14 @@ next:
             formatter->dump_string("status", "Skipped");
           } else {
             RGWRados* store = static_cast<rgw::sal::RadosStore*>(driver)->getRados();
-            r = store->rewrite_obj(bucket->get_info(), obj->get_obj(), dpp(), null_yield);
+            std::string skip_reason;
+            r = store->rewrite_obj(bucket->get_info(), obj->get_obj(), dpp(),
+                                   null_yield, &skip_reason);
             if (r == 0) {
               formatter->dump_string("status", "Success");
+            } else if (!skip_reason.empty()) {
+              formatter->dump_string("status", "Skipped");
+              formatter->dump_string("reason", skip_reason);
             } else {
               formatter->dump_string("status", cpp_strerror(-r));
             }
