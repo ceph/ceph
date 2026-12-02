@@ -5403,8 +5403,6 @@ void RGWPostObj::pre_exec()
 
 void RGWPostObj::execute(optional_yield y)
 {
-  boost::optional<RGWPutObj_Compress> compressor;
-  CompressorRef plugin;
   std::string supplied_md5;
   supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
 
@@ -5419,7 +5417,12 @@ void RGWPostObj::execute(optional_yield y)
 
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
+  const auto request_attrs = attrs;
   do {
+    /* each file starts from the request's attributes */
+    attrs = request_attrs;
+    off_t ofs = 0;
+
     unsigned char m[CEPH_CRYPTO_MD5_DIGESTSIZE];
     MD5 hash;
     // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
@@ -5465,6 +5468,8 @@ void RGWPostObj::execute(optional_yield y)
       return;
     }
 
+    boost::optional<RGWPutObj_Compress> compressor;
+    CompressorRef plugin;
     std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
     std::unique_ptr<rgw::sal::DataProcessor> encrypt;
 
@@ -5644,7 +5649,7 @@ void RGWPostObj::execute(optional_yield y)
   } while (is_next_file_to_upload());
 
   // send request to notification manager
-  int ret = res->publish_commit(this, ofs, s->object->get_mtime(), etag, s->object->get_instance());
+  int ret = res->publish_commit(this, s->obj_size, s->object->get_mtime(), etag, s->object->get_instance());
   if (ret < 0) {
     ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
     // too late to rollback operation, hence op_ret is not set here

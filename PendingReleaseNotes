@@ -82,6 +82,22 @@
   as 1024, now refuses every file that is not empty. A form without
   ``max_file_count`` counts as 0, so its first file is refused.
 
+* RGW: Swift FormPost now applies ``max_file_size`` to each file of a form, as
+  OpenStack Swift does, instead of to the total of its files, and records
+  every file with its own size, ETag and Content-Type. Files stored before the
+  upgrade keep what was recorded: every file after the first of a form has the
+  total size of the form's files up to it as its size (in listings, bucket
+  stats and quota), the first file's ETag, and the Content-Type of the first
+  file that had one. Where the placement compresses, such a file was stored
+  uncompressed under the first file's compression record: a GET answers with
+  the first file's size and does not return the file's data, and
+  ``radosgw-admin object stat`` shows a ``compression`` record whose blocks do
+  not end at the file's ``size``. Without compression a GET returns the file's
+  data, and ``radosgw-admin bucket list`` shows an ``accounted_size`` above its
+  ``size`` (unless the files before it were empty) until one of its attributes
+  is changed, as ``radosgw-admin bucket chown`` changes its ACL. Upload these
+  files again.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
