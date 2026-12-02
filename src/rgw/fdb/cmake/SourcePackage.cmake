@@ -16,11 +16,15 @@ libfdb_source_file(support/common/container_concepts.h ../../common/container_co
  libfdb_container_header)
 libfdb_source_file(support/examples/mini_example.cc ../../../examples/libfdb/mini_example.cc
  libfdb_example_source)
+libfdb_source_file(support/tests/test_fdb_query.cc ../../test/rgw/test_fdb_query.cc libfdb_test_query_source)
+libfdb_source_file(support/tests/test_fdb_query_algebra.cc ../../test/rgw/test_fdb_query_algebra.cc
+ libfdb_test_query_algebra_source)
 libfdb_source_file(COPYING ../../../COPYING-LGPL2.1 libfdb_license)
 
 file(GLOB libfdb_package_files CONFIGURE_DEPENDS
  "CMakeLists.txt" "*.h" "*.md" "*.txt" "cmake/*.cmake" "cmake/*.in"
- "experimental/*.h" "experimental/*.cmake" "experimental/CMakeLists.txt" "experimental/*.md")
+ "experimental/*.h" "experimental/*.cmake" "experimental/CMakeLists.txt" "experimental/*.md"
+ "tests/CMakeLists.txt")
 foreach(source IN LISTS libfdb_package_files)
  if(source MATCHES "/(asio_adapter|stdexec_adapter)\\.h$")
   continue()
