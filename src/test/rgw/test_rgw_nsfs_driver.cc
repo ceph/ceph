@@ -13950,6 +13950,46 @@ TEST_F(NSFSBucketTest, ALinkDoesNotKeepABucket)
   EXPECT_EQ(read_all(outside), "outside");
 }
 
+/* After an object delete, its directory is read to see whether it is
+ * now empty:  a first read with room for a few names, then larger ones
+ * (DirEntries).  Links do not keep a directory and the prune removes
+ * them, so a directory of more links than both reads hold is read to
+ * its end, and goes.  The control is the same directory with one
+ * object among the links:  it stays, wherever the filesystem lists the
+ * object. */
+TEST_F(NSFSBucketTest, APruneReadsADirectoryPastItsFirstRead)
+{
+  const sf::path d = bucket_path() / "dir1";
+  /* about 50 KiB of entries:  past the first read and the one after */
+  auto add_links = [&]() {
+    for (int i = 0; i < 600; ++i) {
+      sf::create_symlink("nowhere", d / fmt::format("l-{:058d}", i));
+    }
+  };
+  auto del = [&](const std::string& key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    return op->delete_obj(env->dpp, null_yield, 0);
+  };
+
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/kept",
+	     "kept", "text/plain");
+  add_links();
+  write_file(d / "content", "content");
+  EXPECT_EQ(del("dir1/kept"), 0);
+  EXPECT_TRUE(sf::is_directory(d))
+      << "the control:  an object among the links did not keep its directory";
+  EXPECT_EQ(read_all(d / "content"), "content");
+  sf::remove_all(d);
+
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/gone",
+	     "gone", "text/plain");
+  add_links();
+  EXPECT_EQ(del("dir1/gone"), 0);
+  EXPECT_FALSE(sf::exists(sf::symlink_status(d)))
+      << "a directory of links was not read to its end";
+}
+
 /* An upload in progress does not keep its bucket, and deleting the
  * bucket aborts it, as RADOS does (check_bucket_empty(),
  * RadosBucket::remove()).  The control is the same bucket with an

@@ -2893,6 +2893,68 @@ static int delete_directory(int parent_fd, const char* dname, bool delete_childr
 		     const DoutPrefixProvider* dpp,
 		     const nsfs::ReservedNames& rn);
 
+/* The entries of the directory open on `fd`, which this takes and
+ * closes, read with getdents64(2).
+ *
+ * readdir(3) reads 32 KiB at a time, so the kernel fills that much
+ * before the first entry comes back:  some 800 names of a directory of
+ * objects.  Each object delete asks whether the object's directory is
+ * now empty, and the first name that is content answers it, so most of
+ * those names were read for nothing. Start a prune with 1 KiB. Full
+ * scans and subsequent reads use 32 KiB. */
+class DirEntries {
+public:
+  DirEntries(int fd, bool delete_children)
+    : fd(fd), first_read_size(delete_children ? READ_SIZE : FIRST_READ_SIZE) {}
+  ~DirEntries() { ::close(fd); }
+  DirEntries(const DirEntries&) = delete;
+  DirEntries& operator=(const DirEntries&) = delete;
+
+  /* the next entry;  nullptr at the end, or on a failed read, which
+   * error() then returns */
+  const struct dirent64* next() {
+    if (pos >= len) {
+      const size_t size = buf ? READ_SIZE : first_read_size;
+      if (size > buf_size) {
+	buf = std::make_unique_for_overwrite<char[]>(size);
+	buf_size = size;
+      }
+      const ssize_t n = ::getdents64(fd, buf.get(), buf_size);
+      if (n <= 0) {
+	err = (n < 0) ? -errno : 0;
+	return nullptr;
+      }
+      len = n;
+      pos = 0;
+    }
+    const auto* e = reinterpret_cast<const struct dirent64*>(buf.get() + pos);
+    pos += e->d_reclen;
+    return e;
+  }
+
+  int error() const { return err; }
+
+private:
+  /* "." and "..", and a few names after them;  more than one entry of
+   * the longest name, which getdents64() needs room for */
+  static constexpr size_t FIRST_READ_SIZE = 1024;
+  static constexpr size_t READ_SIZE = 32768;
+  static_assert(FIRST_READ_SIZE >
+		offsetof(struct dirent64, d_name) + NAME_MAX + 1);
+
+  const int fd;
+  const size_t first_read_size;
+  std::unique_ptr<char[]> buf;
+  size_t buf_size = 0;
+  size_t len = 0;
+  size_t pos = 0;
+  int err = 0;
+};
+
+/* A peer removed the directory we opened. Skip the final unlinkat:
+ * the name may already identify a replacement. */
+static constexpr int DIRECTORY_ALREADY_REMOVED = 1;
+
 /* Everything in the directory open on `dir_fd`, which this takes, and
  * not the directory itself:  delete_directory() is this and the
  * directory's removal from its parent.  Apart because a bucket in the
@@ -2904,36 +2966,22 @@ static int delete_directory_entries(int dir_fd, const char* dname,
 				    const nsfs::ReservedNames& rn)
 {
   int ret;
-  DIR *dir;
-  struct dirent *entry;
+  DirEntries dir(dir_fd, delete_children);
+  const struct dirent64* entry;
 
-  dir = fdopendir(dir_fd);
-  if (dir == NULL) {
-    ret = errno;
-    ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not open directory {} "
-					       "for listing: {}",
-					       removal_log_prefix(ret), dname,
-					       cpp_strerror(ret));
-    ::close(dir_fd);
-    return -ret;
-  }
-
-  errno = 0;
-  while ((entry = readdir(dir)) != NULL) {
+  while ((entry = dir.next()) != nullptr) {
     struct statx stx;
 
     if ((entry->d_name[0] == '.' && entry->d_name[1] == '\0') ||
         (entry->d_name[0] == '.' && entry->d_name[1] == '.' &&
          entry->d_name[2] == '\0')) {
       /* Skip . and .. */
-      errno = 0;
       continue;
     }
 
     /* scaffolding is removed with the directory;  content blocks the
      * removal unless the caller asked to recurse.  See entry_is_content. */
-    if (entry_is_content(dir_fd, entry->d_name, rn) && !delete_children) {
-      closedir(dir);
+    if (!delete_children && entry_is_content(dir_fd, entry->d_name, rn)) {
       return -ENOTEMPTY;
     }
 
@@ -2945,7 +2993,6 @@ static int delete_directory_entries(int dir_fd, const char* dname,
 						 "{}", removal_log_prefix(ret),
 						 entry->d_name,
 						 cpp_strerror(ret));
-      closedir(dir);
       return -ret;
     }
 
@@ -2953,7 +3000,6 @@ static int delete_directory_entries(int dir_fd, const char* dname,
       /* Recurse */
       ret = delete_directory(dir_fd, entry->d_name, true, dpp, rn);
       if (ret < 0) {
-        closedir(dir);
         return ret;
       }
 
@@ -2968,11 +3014,19 @@ static int delete_directory_entries(int dir_fd, const char* dname,
 						 "{}", removal_log_prefix(ret),
 						 entry->d_name,
 						 cpp_strerror(ret));
-      closedir(dir);
       return -ret;
     }
   }
-  closedir(dir);
+  if (dir.error() == -ENOENT) {
+    return DIRECTORY_ALREADY_REMOVED;
+  }
+  if (dir.error() < 0) {
+    ret = -dir.error();
+    ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not list directory {}: "
+					       "{}", removal_log_prefix(ret),
+					       dname, cpp_strerror(ret));
+    return -ret;
+  }
   return 0;
 }
 
@@ -2981,7 +3035,7 @@ static int delete_directory(int parent_fd, const char* dname, bool delete_childr
 		     const nsfs::ReservedNames& rn)
 {
   int ret;
-  int dir_fd = openat(parent_fd, dname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  int dir_fd = openat(parent_fd, dname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (dir_fd < 0) {
     dir_fd = errno;
     ldpp_dout_fmt(dpp, removal_log_level(dir_fd), "{}could not open subdir "
@@ -2991,6 +3045,9 @@ static int delete_directory(int parent_fd, const char* dname, bool delete_childr
     return -dir_fd;
   }
   ret = delete_directory_entries(dir_fd, dname, delete_children, dpp, rn);
+  if (ret == DIRECTORY_ALREADY_REMOVED) {
+    return 0;
+  }
   if (ret < 0) {
     return ret;
   }
@@ -8529,13 +8586,16 @@ int NSFSBucket::remove_dir_as(const DoutPrefixProvider* dpp, optional_yield y,
 				       nsfs::AccessClass::data,
 				       BUCKET_DELETE_CAPS, [&]() -> int {
       const int efd = ::openat(pfd, leaf.c_str(),
-			       O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+			       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (efd < 0) {
 	return -errno;
       }
       return delete_directory_entries(efd, leaf.c_str(), delete_children,
 				      dpp, rn);
     }, y);
+    if (ret == DIRECTORY_ALREADY_REMOVED) {
+      return 0;
+    }
     if (ret < 0) {
       return ret;
     }
