@@ -6,6 +6,7 @@ from teuthology.exceptions import CommandFailedError
 from textwrap import dedent
 from threading import Thread
 import errno
+import signal
 import platform
 import time
 import json
@@ -836,6 +837,120 @@ class TestSkipReplayInoTable(CephFSTestCase):
 
         ls_out = set(self.mount_a.ls("test_alloc_ino/"))
         self.assertEqual(ls_out, set({"dir1", "dir2"}))
+
+
+class TestReplayClosedSession(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def test_unsafe_replay_closed_session(self):
+        """
+        With mds_replay_unsafe_with_closed_session, a replayed unsafe
+        request of a session that was closed in reconnect is executed in
+        clientreplay.  An open of an existing file then must not issue caps
+        to the closed session (the MDS used to crash in
+        CInode::get_xlocker_mask() on the missing session).
+        """
+        self.mount_a.run_shell(["mkdir", "closed_replay"])
+        self.mount_a.run_shell(["sync"])
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', True)
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', True)
+
+        # The MDS dies once the create is journaled, so the client keeps it
+        # as an unsafe request and replays it to the restarted MDS, which
+        # closes the session in reconnect.
+        self.fs.mds_asok(['config', 'set', 'mds_kill_after_journal_logs_flushed', "true"])
+        self.mount_a.run_shell(["touch", "closed_replay/f"], wait=False)
+        time.sleep(10)
+
+        self.fs.mds_restart()
+        time.sleep(5)
+        self.fs.wait_for_daemons()
+        self.delete_mds_coredump(rank0['name'])
+
+        # The MDS must have gone through clientreplay without crashing.
+        time.sleep(10)
+        self.fs.wait_for_daemons(timeout=60)
+        rank0_now = self.fs.get_rank(rank=0)
+        self.assertEqual(rank0_now['state'], 'up:active')
+
+        # The open of the closed session must have skipped the caps.
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=0)
+        self.assertGreater(perf['mds']['closed_session_caps_skipped'], 0)
+
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', False)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', False)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.assertIn("f", self.mount_a.ls("closed_replay"))
+
+    def test_unsafe_replay_evicted_session(self):
+        """
+        With mds_replay_unsafe_with_closed_session, a session that
+        reconnected the caps of its unsafe creates and was then evicted
+        before clientreplay must not get the reconnected caps back when its
+        replayed creates run (the MDS used to crash in
+        CInode::get_xlocker_mask() on the missing session).
+        """
+        nfiles = 4
+        self.mount_a.run_shell(["mkdir", "evicted_replay"])
+        self.mount_a.run_shell(["sync"])
+
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', True)
+        self.addCleanup(self.fs.set_ceph_conf, 'mds',
+                        'mds_replay_unsafe_with_closed_session', False)
+        self.fs.mds_fail_restart()
+        self.fs.wait_for_daemons()
+        # Reconnect the client to the restarted MDS.
+        self.mount_a.run_shell(["ls", "evicted_replay"])
+
+        # Hold the next rank 0 in rejoin, after it has reopened the client's
+        # session and taken its reconnected caps, until it is evicted.
+        self.config_set('mds', 'mds_defer_rejoin_send_for_testing', True)
+        self.addCleanup(self.config_rm, 'mds', 'mds_defer_rejoin_send_for_testing')
+
+        # Pause the OSDs so the creates get unsafe replies but never reach
+        # the journal: the next MDS will not have the new inodes, and keeps
+        # the client's reconnected caps on them until the replayed creates
+        # run in clientreplay.
+        self.run_ceph_cmd("osd", "set", "pause")
+        self.addCleanup(self.run_ceph_cmd, "osd", "unset", "pause")
+        self.mount_a.run_shell(
+            ["bash", "-c",
+             f"for i in $(seq 1 {nfiles}); do touch evicted_replay/f$i; done"],
+            wait=False)
+        time.sleep(10)
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.fs.mds_daemons[rank0['name']].signal(signal.SIGKILL)
+        self.fs.rank_fail(rank=0)
+        self.run_ceph_cmd("osd", "unset", "pause")
+        self.fs.mds_restart(rank0['name'])
+        self.fs.wait_for_state('up:rejoin', rank=0, timeout=120)
+
+        client_id = self.mount_a.get_global_id()
+        self.fs.rank_asok(['session', 'evict', "%s" % client_id], rank=0)
+        self.wait_until_true(
+            lambda: not any(s['id'] == client_id for s in
+                            self.fs.rank_asok(['session', 'ls'], rank=0)),
+            timeout=60)
+
+        # Release the rejoin.  The MDS must go through clientreplay without
+        # crashing, and must have dropped the reconnected caps of the
+        # evicted session.
+        rank0 = self.fs.get_rank(rank=0)
+        self.config_set('mds', 'mds_defer_rejoin_send_for_testing', False)
+        self.fs.wait_for_state('up:active', rank=0, timeout=120)
+        self.assertEqual(self.fs.get_rank(rank=0)['name'], rank0['name'])
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=0)
+        self.assertGreater(perf['mds']['closed_session_caps_skipped'], 0)
+
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', False)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["ls", "-l", "evicted_replay"])
 
 
 class TestNewFSCreation(CephFSTestCase):
