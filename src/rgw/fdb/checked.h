@@ -60,6 +60,9 @@ inline constexpr diagnostic_text implicit_commit_reason {
 inline constexpr diagnostic_text recovery_reason {
  "libfdb checked: the transactor owns recovery; do not reset a callback view"
 };
+inline constexpr diagnostic_text control_reason {
+ "libfdb checked: the transactor owns lifecycle and configuration; views provide data access only"
+};
 inline constexpr diagnostic_text callback_reason {
  "libfdb checked: callback must accept auto& or checked_transaction&; "
  "transaction_handle& is unrestricted"
@@ -334,6 +337,18 @@ auto commit(checked_view<Access>)
 template <checked_access Access>
 auto reset_for_replay(checked_view<Access>, std::error_code)
  -> checked_detail::rejected_operation<checked_detail::recovery_reason> = delete;
+
+template <checked_access Access>
+auto reset_for_replay(checked_view<Access>, std::error_code, recovery_mode)
+ -> checked_detail::rejected_operation<checked_detail::recovery_reason> = delete;
+
+template <checked_access Access>
+auto cancel(checked_view<Access>)
+ -> checked_detail::rejected_operation<checked_detail::control_reason> = delete;
+
+template <checked_access Access>
+auto set_options(checked_view<Access>, const transaction_options&)
+ -> checked_detail::rejected_operation<checked_detail::control_reason> = delete;
 
 template <checked_access Access, typename ...Args>
 requires (not checked_detail::data_arguments<Args...>)

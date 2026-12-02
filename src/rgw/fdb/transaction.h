@@ -544,6 +544,24 @@ class transaction_source final
 
 } // namespace detail
 
+// Cancellation signals the native transaction; existing owners still observe the actual outcome:
+inline void cancel(transaction_handle txn) noexcept
+{
+ if (txn and txn->raw_handle()) {
+  fdb_transaction_cancel(txn->raw_handle());
+ }
+}
+
+// Apply at this point in the body, without adding applications to the runner's replay configuration:
+inline void set_options(transaction_handle txn, const transaction_options& options)
+{
+ if (not txn or not *txn) {
+  throw libfdb_exception(std::errc::invalid_argument, "set_options requires a transaction");
+ }
+
+ txn->apply_options(options);
+}
+
 // Submit once. Recovery and whole-body replay remain with the transaction owner:
 [[nodiscard]] inline transaction_result<void> commit(const transaction_handle& txn) noexcept
 {
@@ -749,10 +767,16 @@ class transactor final
  return transactor(std::move(dbh), options, policy);
 }
 
+inline void reset_for_replay(const transaction_handle& txn, const std::error_code error,
+                             const recovery_mode mode)
+{
+ auto preparation = detail::block_until_ready(detail::reset_for_replay_if_needed(txn, error, mode));
+ detail::transaction_replay_ready(*txn);
+}
+
 inline void reset_for_replay(const transaction_handle& txn, const std::error_code error)
 {
- auto preparation = detail::block_until_ready(detail::reset_for_replay_if_needed(txn, error));
- detail::transaction_replay_ready(*txn);
+ return reset_for_replay(txn, error, recovery_mode::uncommitted);
 }
 
 namespace detail {
