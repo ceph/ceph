@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Swift FormPost now applies the form's `max_file_count`, as OpenStack
+          Swift does: the first file past the count is refused with `400` "FormPost:
+          Max File Count Exceeded", and the files before it stay stored. In a form with
+          a `redirect` field, a file past the count that is not the form's first file
+          is answered, like every other error while files are stored, with `303` to
+          the redirect URL without a status or message. A `max_file_count` or
+          `max_file_size` that is not a decimal number without a sign (blanks around
+          it are ignored) counts as 0: a `max_file_size` of `+1024`, which was read
+          as 1024, now refuses every file that is not empty. A form without
+          `max_file_count` counts as 0, so its first file is refused.
