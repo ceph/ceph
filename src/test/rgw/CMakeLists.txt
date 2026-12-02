@@ -574,7 +574,6 @@ target_link_libraries(unittest_yield_completion
   rgw_common ${rgw_libs} ${UNITTEST_LIBS})
 
 if(WITH_RADOSGW_FDB)
- list(APPEND rgw_incs "${zpp_bits_SOURCE_DIR}")
  add_catch2_test_rgw(rgw_hex)
  add_catch2_test_rgw(fdb NO_CATCH2_MAIN)
  add_catch2_test_rgw(fdb_checked NO_CATCH2_MAIN)
