@@ -29,15 +29,17 @@ export class ServicesPageHelper extends PageHelper {
     return this.selectOption('service_type', serviceType);
   }
 
-  // cds-number keeps id on the host, so cy.get('#count').clear() either
-  // rejects the custom element or leaves the previous value in place.
+  // cds-number keeps id on the host, and it writes the form control only
+  // from the native change event. type() updates the DOM without that event,
+  // so the submitted count stays at the previous value.
   private setServiceCount(count: string | number) {
     const value = String(count);
     cy.get('cds-number#count input')
       .should('be.visible')
       .click()
-      .type('{selectall}{backspace}')
-      .type(value)
+      .type(`{selectall}{backspace}${value}`)
+      .blur()
+      .trigger('change')
       .should('have.value', value);
   }
 
@@ -152,10 +154,17 @@ export class ServicesPageHelper extends PageHelper {
   }
 
   editService(name: string, daemonCount: string) {
+    // The form fills count from the service spec after it opens. Typing
+    // before that response arrives gets overwritten by the saved count.
+    cy.intercept('GET', '**/api/service?*service_name=*').as('serviceSpec');
     this.navigateEdit(name, true, false);
+    cy.wait('@serviceSpec');
     cy.get(`${this.pages.create.id}`).within(() => {
       cy.get('cds-select#service_type select').should('be.disabled');
       cy.get('#service_id').should('be.disabled');
+      cy.get('cds-number#count input').should(($input) => {
+        expect(String($input.val() ?? ''), 'saved service count').to.match(/^[1-9][0-9]*$/);
+      });
       this.setServiceCount(daemonCount);
       cy.get('cd-submit-button').click();
     });
