@@ -194,6 +194,19 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* BlueStore: When the BlueStore caches are not autotuned, the separate RocksDB
+  block cache for onodes that the default ``bluestore_rocksdb_cfs`` sets up is
+  now sized to its ``bluestore_cache_kv_onode_ratio`` share of the cache size
+  (``bluestore_cache_size``, ``bluestore_cache_size_hdd``, or
+  ``bluestore_cache_size_ssd``), as the other caches are. It used to be sized
+  by ``rocksdb_cache_size`` (512 MiB by default), outside that budget. The
+  caches are not autotuned when ``bluestore_cache_autotune`` is disabled or
+  when ``rocksdb_cache_type`` is not ``binned_lru``. With the defaults, this
+  cache shrinks to about 41 MiB on HDD OSDs and 123 MiB on SSD OSDs, so such
+  OSDs use less memory but keep fewer onode blocks, and fewer of the index and
+  filter blocks of the onode column family, in RocksDB's cache. To keep a
+  larger one, raise ``bluestore_cache_kv_onode_ratio`` or the cache size.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,

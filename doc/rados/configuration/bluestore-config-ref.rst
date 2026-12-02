@@ -278,19 +278,24 @@ things:
 * BlueStore data (that is, recently read or recently written object data)
 
 Cache memory usage is governed by the configuration options
-``bluestore_cache_meta_ratio`` and ``bluestore_cache_kv_ratio``.  The fraction
-of the cache that is reserved for data is governed by both the effective
-BlueStore cache size (which depends on the relevant
-``bluestore_cache_size[_ssd|_hdd]`` option and the device class of the primary
-device) and the "meta" and "kv" ratios.  This data fraction can be calculated
-with the following formula: ``<effective_cache_size> * (1 -
-bluestore_cache_meta_ratio - bluestore_cache_kv_ratio)``.
+``bluestore_cache_meta_ratio``, ``bluestore_cache_kv_ratio``, and
+``bluestore_cache_kv_onode_ratio``. The last is the share that goes to the
+separate block cache that RocksDB keeps for onodes when the onode column family
+has one, as it does with the default :confval:`bluestore_rocksdb_cfs`. Without
+one, that share goes unused. The fraction of the cache that is reserved for
+data is governed by both the effective BlueStore cache size (which depends on
+the relevant ``bluestore_cache_size[_ssd|_hdd]`` option and the device class of
+the primary device) and these ratios. This data fraction can be calculated with
+the following formula:
+``<effective_cache_size> * (1 - bluestore_cache_meta_ratio -
+bluestore_cache_kv_ratio - bluestore_cache_kv_onode_ratio)``.
 
 .. confval:: bluestore_cache_size
 .. confval:: bluestore_cache_size_hdd
 .. confval:: bluestore_cache_size_ssd
 .. confval:: bluestore_cache_meta_ratio
 .. confval:: bluestore_cache_kv_ratio
+.. confval:: bluestore_cache_kv_onode_ratio
 
 Checksums
 =========
