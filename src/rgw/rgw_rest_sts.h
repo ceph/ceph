@@ -72,6 +72,8 @@ class WebTokenEngine : public rgw::auth::Engine {
 
   bool validate_signature_using_ec(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& crv, const std::string& x, const std::string& y) const;
 
+  void validate_signature_using_jwks(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::vector<std::string>& thumbprints, std::string_view jwks) const;
+
   void validate_signature (const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& iss, const std::vector<std::string>& thumbprints, optional_yield y) const;
 
   result_t authenticate(const DoutPrefixProvider* dpp,
