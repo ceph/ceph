@@ -2378,6 +2378,10 @@ class CephadmUpgrade:
                     return
 
             action = 'Upgrading' if not d_entry[1] else 'Redeploying'
+            is_real_upgrade = not d_entry[1] or (
+                d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
+                and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
+            counted = False
             nvmeof_service: Optional[NvmeofService] = None
             gateway_disabled = (
                 daemon_spec.name() in self._nvmeof_disabled_daemons
@@ -2421,6 +2425,15 @@ class CephadmUpgrade:
                             self._nvmeof_disabled_daemons.add(
                                 daemon_spec.name()
                             )
+                # Charge this daemon against --limit and persist that before
+                # redeploying it. Redeploying a mon or mgr can make the active
+                # mgr respawn before _daemon_action returns; if the count were
+                # only saved afterwards, the new active mgr would load the old
+                # remaining_count and upgrade one daemon more than requested.
+                if self.upgrade_state.remaining_count is not None and is_real_upgrade:
+                    self.upgrade_state.remaining_count -= 1
+                    self._save_upgrade_state()
+                    counted = True
                 self.mgr._daemon_action(
                     daemon_spec,
                     'redeploy',
@@ -2448,6 +2461,11 @@ class CephadmUpgrade:
                     action.lower(),
                     daemon_spec.name(),
                     daemon_spec.host)
+                if counted and self.upgrade_state is not None \
+                        and self.upgrade_state.remaining_count is not None:
+                    # the daemon was not upgraded, so give back its slot
+                    self.upgrade_state.remaining_count += 1
+                    self._save_upgrade_state()
                 self._fail_upgrade('UPGRADE_REDEPLOY_DAEMON', {
                     'severity': 'warning',
                     'summary': f'{action} daemon {daemon_spec.name()} on host {daemon_spec.host} failed.',
@@ -2458,12 +2476,6 @@ class CephadmUpgrade:
                 })
                 return
             num += 1
-            is_real_upgrade = not d_entry[1] or (
-                d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
-                and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
-            if self.upgrade_state.remaining_count is not None and is_real_upgrade:
-                self.upgrade_state.remaining_count -= 1
-                self._save_upgrade_state()
 
     def _handle_need_upgrade_self(self, need_upgrade_self: bool, upgrading_mgrs: bool) -> None:
         if need_upgrade_self:

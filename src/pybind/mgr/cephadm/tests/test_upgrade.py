@@ -272,6 +272,84 @@ def test_upgrade_daemons_stops_redeploying_at_limit(
     assert cephadm_module.upgrade.upgrade_state.remaining_count == 0
 
 
+def _mon_upgrade_state(target_digest: str, limit: int) -> UpgradeState:
+    return UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+        daemon_types=['mon'],
+        total_count=limit,
+        remaining_count=limit,
+    )
+
+
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_saves_limit_before_redeploy(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """
+    Redeploying a mon can make the active mgr respawn before _daemon_action
+    returns. The decremented remaining_count must already be in the store by
+    then, or the next active mgr upgrades one daemon past --limit
+    (https://tracker.ceph.com/issues/77093).
+    """
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = _mon_upgrade_state(target_digest, 1)
+    to_upgrade = [
+        (DaemonDescription(daemon_type='mon', daemon_id=i, hostname='host1'), False)
+        for i in ('a', 'b')
+    ]
+
+    stored_counts = []
+
+    def _record_stored_count(*args, **kwargs):
+        stored = json.loads(cephadm_module.get_store('upgrade_state'))
+        stored_counts.append(stored['remaining_count'])
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(cephadm_module, '_daemon_action',
+                         side_effect=_record_stored_count) as daemon_action:
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    assert daemon_action.call_count == 1
+    assert stored_counts == [0]
+
+
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_failed_redeploy_keeps_limit(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = _mon_upgrade_state(target_digest, 1)
+    to_upgrade = [
+        (DaemonDescription(daemon_type='mon', daemon_id='a', hostname='host1'), False)
+    ]
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(cephadm_module, '_daemon_action',
+                         side_effect=OrchestratorError('deploy failed')):
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    # the mon was not upgraded, so it must not use up the --limit
+    assert cephadm_module.upgrade.upgrade_state.remaining_count == 1
+    stored = json.loads(cephadm_module.get_store('upgrade_state'))
+    assert stored['remaining_count'] == 1
+
+
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
 def test_do_upgrade_offline_hosts(cephadm_module: CephadmOrchestrator):
     with with_host(cephadm_module, 'test'):
