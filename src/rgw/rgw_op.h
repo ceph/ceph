@@ -428,6 +428,18 @@ public:
   }
 };
 
+/* What the permission checks of a read from a bucket take from that bucket
+ * where the req_state overloads take s->bucket's, filled by
+ * get_bucket_perm_inputs() */
+struct bucket_perm_inputs {
+  // the owner of the bucket's ACL
+  ACLOwner owner;
+  // the Swift account ACL of that owner, as s->user_acl holds the one of
+  // s->bucket's owner
+  RGWAccessControlPolicy owner_acl;
+  perm_bucket_state perm;
+};
+
 class RGWGetObj : public RGWOp {
 protected:
   const char *range_str;
@@ -485,8 +497,7 @@ protected:
 
   // the settings of each bucket that a large object's segments are read
   // from, which apply to those segments instead of s->bucket's
-  struct segment_bucket {
-    perm_bucket_state perm;
+  struct segment_bucket : bucket_perm_inputs {
     // whether the bucket's policy, or the requester's, has conditions on
     // object or resource tags
     bool existing_obj_tag = false;
@@ -494,6 +505,7 @@ protected:
   };
   std::map<rgw_bucket, segment_bucket> segment_buckets;
   int get_segment_bucket(rgw::sal::Bucket* bucket,
+                         const RGWAccessControlPolicy& bucket_acl,
                          const boost::optional<rgw::IAM::Policy>& bucket_policy,
                          const segment_bucket** out, optional_yield y);
 

@@ -594,6 +594,54 @@ static int get_swift_owner_account_acl(const DoutPrefixProvider* dpp,
   return ret;
 }
 
+// whether a request is checked against Swift account ACLs: the one of the
+// owner of s->bucket in s->user_acl, and the one of the owner of any other
+// bucket it reads from
+static bool swift_account_acls(const req_state* s)
+{
+  return s->dialect == "swift" && !s->user->get_id().empty();
+}
+
+/* Fill in what the permission checks of a read from the bucket with this
+ * info, attrs and ACL take from it. For s->bucket, that is what the
+ * request's own check used, so that a step that depends on it and the
+ * requester alone, such as requester pays, answers as it did for the
+ * request. For another bucket, it is that bucket's own settings, and the
+ * Swift account ACL of the owner of its ACL, loaded as
+ * rgw_build_bucket_policies() loads s->user_acl. */
+static int get_bucket_perm_inputs(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  rgw::sal::Driver* driver,
+                                  req_state* s,
+                                  const RGWBucketInfo& info,
+                                  const rgw::sal::Attrs& attrs,
+                                  const RGWAccessControlPolicy& acl,
+                                  bucket_perm_inputs& out)
+{
+  out.owner = acl.get_owner();
+  if (info.bucket == s->bucket->get_key()) {
+    out.owner_acl = s->user_acl;
+    out.perm.info = s->bucket->get_info();
+    out.perm.object_ownership = s->bucket_object_ownership;
+    out.perm.public_access_block = s->public_access_block;
+    return 0;
+  }
+  out.perm.info = info;
+  out.perm.object_ownership = rgw::s3::get_object_ownership(attrs);
+  int r = read_public_access_conf(dpp, y, driver, info.owner, attrs,
+                                  out.perm.public_access_block);
+  if (r < 0) {
+    return r;
+  }
+  if (out.owner.id == s->bucket_owner.id) {
+    out.owner_acl = s->user_acl;
+  } else if (swift_account_acls(s)) {
+    return get_swift_owner_account_acl(dpp, y, driver, out.owner,
+                                       out.owner_acl);
+  }
+  return 0;
+}
+
 /**
  * Get the AccessControlPolicy for an user, bucket or object off of disk.
  * s: The req_state to draw information from.
@@ -725,7 +773,7 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
   }
 
   /* handle user ACL only for those APIs which support it */
-  if (s->dialect == "swift" && !s->user->get_id().empty()) {
+  if (swift_account_acls(s)) {
     ret = get_swift_owner_account_acl(dpp, y, driver, *acct_acl_user, s->user_acl);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "NOTICE: couldn't get user attrs for handling ACL "
@@ -2212,6 +2260,7 @@ int rgw_policy_from_attrset(const DoutPrefixProvider *dpp, CephContext *cct, map
 }
 
 int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
+                                  const RGWAccessControlPolicy& bucket_acl,
                                   const boost::optional<Policy>& bucket_policy,
                                   const segment_bucket** out,
                                   optional_yield y)
@@ -2219,23 +2268,11 @@ int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
   auto [i, inserted] = segment_buckets.try_emplace(bucket->get_key());
   segment_bucket& sb = i->second;
   if (inserted) {
-    if (bucket->get_key() == s->bucket->get_key()) {
-      /* The settings the request's own check used, so that a step that
-       * depends on them and the requester alone, such as requester pays,
-       * answers as it did for the manifest. */
-      sb.perm.info = s->bucket->get_info();
-      sb.perm.object_ownership = s->bucket_object_ownership;
-      sb.perm.public_access_block = s->public_access_block;
-    } else {
-      sb.perm.info = bucket->get_info();
-      sb.perm.object_ownership = rgw::s3::get_object_ownership(bucket->get_attrs());
-      int r = read_public_access_conf(this, y, driver, bucket->get_owner(),
-                                      bucket->get_attrs(),
-                                      sb.perm.public_access_block);
-      if (r < 0) {
-        segment_buckets.erase(i);
-        return r;
-      }
+    int r = get_bucket_perm_inputs(this, y, driver, s, bucket->get_info(),
+                                   bucket->get_attrs(), bucket_acl, sb);
+    if (r < 0) {
+      segment_buckets.erase(i);
+      return r;
     }
     std::tie(sb.existing_obj_tag, sb.resource_tag) = rgw_check_policy_condition(
         this, bucket_policy, s->iam_identity_policies, s->session_policies);
@@ -2326,7 +2363,7 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
     return op_ret;
 
   const segment_bucket* sb = nullptr;
-  op_ret = get_segment_bucket(bucket, bucket_policy, &sb, s->yield);
+  op_ret = get_segment_bucket(bucket, bucket_acl, bucket_policy, &sb, s->yield);
   if (op_ret < 0)
     return op_ret;
 
@@ -2338,12 +2375,10 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
   if (op_ret < 0)
     return op_ret;
 
-  /* We can use global user_acl because LOs cannot have segments
-   * stored inside different accounts. */
   if (s->auth.identity->is_admin()) {
     ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
   } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
-				       s->user_acl, bucket_acl, obj_policy, bucket_policy,
+				       sb->owner_acl, bucket_acl, obj_policy, bucket_policy,
 				       s->iam_identity_policies, s->session_policies, action)) {
     return -EPERM;
   }
