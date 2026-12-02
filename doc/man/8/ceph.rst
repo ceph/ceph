@@ -1667,6 +1667,14 @@ Usage::
 
     osd reweight <int[0-]> <float[0.0-1.0]>
 
+Subcommand ``reweightn`` reweights multiple OSDs in a single OSD map epoch.
+<weights> is a JSON object mapping OSD IDs to weights, both given as strings.
+Each weight is a 16.16 fixed-point integer (``65536`` is 1.0), not a float.
+
+Usage::
+
+    ceph osd reweightn '{"<id>": "<int[0-65536]>", ...}'
+
 Subcommand ``reweight-by-pg`` reweight OSDs by PG distribution
 [overload-percentage-for-consideration, default 120].
 
