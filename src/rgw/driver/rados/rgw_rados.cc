@@ -6777,6 +6777,15 @@ void RGWRados::update_gc_chain(const DoutPrefixProvider *dpp, rgw_obj head_obj, 
     const rgw_raw_obj& mobj = iter.get_location().get_raw_obj(this);
     if (mobj == raw_head)
       continue;
+    if (mobj.pool.empty()) {
+      // the placement no longer resolves to a data pool (as after its STANDARD
+      // storage class was removed), so gc could not remove the object either
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__ << ": no data pool for "
+          << mobj.oid << " in placement "
+          << manifest.get_tail_placement().placement_rule
+          << ", leaving it out of the gc chain" << dendl;
+      continue;
+    }
     cls_rgw_obj_key key(mobj.oid);
     chain->push_obj(mobj.pool.to_str(), key, mobj.loc);
   }

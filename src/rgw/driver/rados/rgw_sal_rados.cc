@@ -4272,6 +4272,13 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
     RGWObjManifest::obj_iterator miter = manifest.obj_begin(dpp);
     for (; miter != manifest.obj_end(dpp); ++miter) {
       rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
+      if (raw_part_obj.pool.empty()) {
+        ldpp_dout(dpp, 0) << "ERROR: " << __func__ << ": no data pool for "
+            << raw_part_obj.oid << " in placement "
+            << manifest.get_tail_placement().placement_rule
+            << ", leaving it out of the gc chain" << dendl;
+        continue;
+      }
       cls_rgw_obj_key part_key(raw_part_obj.oid);
       chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
     }
