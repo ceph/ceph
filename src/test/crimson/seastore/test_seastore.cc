@@ -1645,26 +1645,22 @@ TEST_P(seastore_test_t, cross_collection_batch)
       EXPECT_EQ(ret, expected);
     };
 
-    // The first transaction may commit before the others are submitted, and
-    // then nothing is merged: retry until a batch was merged.
-    bool merged = false;
-    for (char fill = 'a'; fill < 'a' + 10 && !merged; ++fill) {
-      const auto before = seastore_shard().get_num_batches();
-      std::vector<seastar::future<>> futs;
-      futs.push_back(sharded_seastore->do_transaction(
-        coll, make_write_txn(coll_name, make_oid(1), 4096, fill)));
-      futs.push_back(sharded_seastore->do_transaction(
-        coll, make_write_txn(coll_name, make_oid(0), 4096, fill + 1)));
-      futs.push_back(sharded_seastore->do_transaction(
-        coll2, make_write_txn(coll2_name, make_oid(0), 4096, fill + 2)));
-      seastar::when_all_succeed(futs.begin(), futs.end()).get();
-      merged = seastore_shard().get_num_batches() - before < 3;
+    // The first transaction starts a batch alone. The other two are queued
+    // while it commits and are merged into one batch across the collections.
+    const auto before = seastore_shard().get_num_batches();
+    std::vector<seastar::future<>> futs;
+    futs.push_back(sharded_seastore->do_transaction(
+      coll, make_write_txn(coll_name, make_oid(1), 4096, 'a')));
+    futs.push_back(sharded_seastore->do_transaction(
+      coll, make_write_txn(coll_name, make_oid(0), 4096, 'b')));
+    futs.push_back(sharded_seastore->do_transaction(
+      coll2, make_write_txn(coll2_name, make_oid(0), 4096, 'c')));
+    seastar::when_all_succeed(futs.begin(), futs.end()).get();
+    EXPECT_EQ(seastore_shard().get_num_batches() - before, 2u);
 
-      check(coll, make_oid(1), fill);
-      check(coll, make_oid(0), fill + 1);
-      check(coll2, make_oid(0), fill + 2);
-    }
-    EXPECT_TRUE(merged);
+    check(coll, make_oid(1), 'a');
+    check(coll, make_oid(0), 'b');
+    check(coll2, make_oid(0), 'c');
   });
 }
 
