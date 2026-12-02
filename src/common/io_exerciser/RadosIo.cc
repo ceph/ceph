@@ -401,7 +401,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       for (int i = 0; i < N; i++) {
         if (!db->validate(op_info->bufferlist[i], op_info->offset[i],
                           op_info->length[i], pool,
-                          seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                          seq ? seq->get_id() : sequence_end(),
                           seq ? seq->get_step() : -1)) {
           record_io_error(
               op_desc,
@@ -1025,7 +1025,7 @@ void RadosIo::applyComposeReadOp(IoOp& op) {
       switch (st.kind) {
         case SubOpKind::Read:
           if (!db->validate(st.bufferlist, st.offset, st.length, pool,
-                            seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                            seq ? seq->get_id() : sequence_end(),
                             seq ? seq->get_step() : -1)) {
             record_io_error(
                 op_desc,

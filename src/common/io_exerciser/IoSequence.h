@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "IoOp.h"
@@ -34,38 +36,18 @@
 namespace ceph {
 namespace io_exerciser {
 
-enum class Sequence {
-  SEQUENCE_SEQ0,
-  SEQUENCE_SEQ1,
-  SEQUENCE_SEQ2,
-  SEQUENCE_SEQ3,
-  SEQUENCE_SEQ4,
-  SEQUENCE_SEQ5,
-  SEQUENCE_SEQ6,
-  SEQUENCE_SEQ7,
-  SEQUENCE_SEQ8,
-  SEQUENCE_SEQ9,
-  SEQUENCE_SEQ10,
-  SEQUENCE_SEQ11,
-  SEQUENCE_SEQ12,
-  SEQUENCE_SEQ13,
-  SEQUENCE_SEQ14,
-  SEQUENCE_SEQ15,
-  SEQUENCE_SEQ16,
-  SEQUENCE_SEQ17,
-  SEQUENCE_SEQ18,
-  SEQUENCE_SEQ19,
-  SEQUENCE_SEQ20,
-  SEQUENCE_SEQ21,
-  SEQUENCE_SEQ22,
-  SEQUENCE_SEQ23,
-  SEQUENCE_SEQ24,
-  SEQUENCE_SEQ25,
-  SEQUENCE_SEQ26,
+class IoSequence;
 
-  SEQUENCE_END,
-  SEQUENCE_BEGIN = SEQUENCE_SEQ0
-};
+// Sequence is an opaque, positional identifier for an I/O sequence: its integer
+// value is the sequence's index in the ordered registry returned by
+// io_sequence_registry() (defined in IoSequence.cc). The CLI "-s a,b" option
+// selects sequences by these indices.
+//
+// The registry is APPEND-ONLY: add new sequences at the end so that existing
+// indices - and therefore existing "-s" selections and log output - stay
+// stable. There is deliberately no per-sequence enumerator any more: identify a
+// sequence by its unique registry name, never by a hard-coded number.
+enum class Sequence : int { SEQUENCE_BEGIN = 0 };
 
 inline Sequence operator++(Sequence& s) {
   return s = (Sequence)(((int)(s) + 1));
@@ -73,8 +55,55 @@ inline Sequence operator++(Sequence& s) {
 
 std::ostream& operator<<(std::ostream& os, const Sequence& seq);
 
-/* Parameters shared by the WriteTruncate sequences (Seq18 and Seq19) */
-// Seq18 tests many combinations. Seq19 injects errors, so only tests a few.
+// Number of registered sequences. Valid ids are [SEQUENCE_BEGIN,
+// sequence_count()).
+int sequence_count();
+
+// One-past-the-last sentinel, equal to (Sequence)sequence_count(). Used both to
+// mark "no sequence" and to terminate iteration over all sequences (replacing
+// the old SEQUENCE_END enumerator).
+Sequence sequence_end();
+
+// Look up a sequence by its unique registry name, if present.
+std::optional<Sequence> find_sequence_by_name(std::string_view name);
+
+// How EcIoSequence builds a sequence for an erasure-coded / recovery pool.
+enum class EcSupport {
+  // Default: wrap the replicated sequence in a ReadInjectSequence so that read
+  // errors are injected while the underlying I/O pattern runs.
+  ReadInject,
+  // Build exactly the same class as a replicated pool (no injection wrapper).
+  Direct,
+  // EC-only sequences, built directly by EcIoSequence. These have no replicated
+  // factory. Each EC-only sequence needs its own enumerator because its
+  // constructor takes the EC profile (km / mapping layers).
+  EcFailedWriteRollbackOnly,
+  EcWriteTruncateRollbackOnly,
+};
+
+// Builds a sequence for a replicated pool. Null for EC-only sequences.
+using ReplicatedSequenceFactory = std::function<std::unique_ptr<IoSequence>(
+    std::pair<int, int> obj_size_range, int seed, bool check_consistency)>;
+
+// One row of the ordered sequence registry. The row's position in the registry
+// is the sequence's id (and its "-s" index).
+struct SequenceEntry {
+  // Unique, stable identifier. Printed by operator<< and --listsequence and
+  // accepted by find_sequence_by_name. New sequences should use a short
+  // descriptive name rather than a number.
+  std::string_view name;
+  // Factory for replicated pools; null means the sequence is EC-only.
+  ReplicatedSequenceFactory make_replicated;
+  // How the sequence is built for EC / recovery pools.
+  EcSupport ec_support;
+};
+
+// The single ordered list of all I/O sequences - the source of truth for which
+// sequences exist, their order, and their ids. Append-only (see Sequence).
+const std::vector<SequenceEntry>& io_sequence_registry();
+
+/* Parameters shared by the WriteTruncate sequences (WriteTruncateSeq and EcWriteTruncateRollbackSeq) */
+// WriteTruncateSeq tests many combinations. EcWriteTruncateRollbackSeq injects errors, so only tests a few.
 
 // Objects are always created with this size (in blocks)
 constexpr uint64_t WRITE_TRUNCATE_OBJECT_SIZE = 24;
@@ -109,7 +138,10 @@ class IoSequence {
  public:
   virtual ~IoSequence() = default;
 
-  virtual Sequence get_id() const = 0;
+  // The sequence's registry id. Set by generate_sequence() once the concrete
+  // sequence has been constructed; no longer a per-class override.
+  Sequence get_id() const;
+  void set_id(Sequence s);
   virtual std::string get_name_with_seqseed() const;
   virtual std::string get_name() const = 0;
   int get_step() const;
@@ -137,6 +169,7 @@ class IoSequence {
   uint64_t obj_size;
   int step;
   int seed;
+  Sequence id = Sequence::SEQUENCE_BEGIN;
   ceph::util::random_number_generator<int> rng =
       ceph::util::random_number_generator<int>();
 
@@ -151,11 +184,10 @@ class IoSequence {
   std::unique_ptr<IoOp> process_remove();
 };
 
-class Seq0 : public IoSequence {
+class SequentialReadSeq : public IoSequence {
  public:
-  Seq0(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  SequentialReadSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -164,11 +196,10 @@ class Seq0 : public IoSequence {
   uint64_t length;
 };
 
-class Seq1 : public IoSequence {
+class RandomReadWriteSeq : public IoSequence {
  public:
-  Seq1(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  RandomReadWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -176,11 +207,10 @@ class Seq1 : public IoSequence {
   int count;
 };
 
-class Seq2 : public IoSequence {
+class ReadOffsetLengthSeq : public IoSequence {
  public:
-  Seq2(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  ReadOffsetLengthSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -189,11 +219,10 @@ class Seq2 : public IoSequence {
   uint64_t length;
 };
 
-class Seq3 : public IoSequence {
+class Read2RegionSeq : public IoSequence {
  public:
-  Seq3(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  Read2RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -202,11 +231,10 @@ class Seq3 : public IoSequence {
   uint64_t offset2;
 };
 
-class Seq4 : public IoSequence {
+class Read3RegionSeq : public IoSequence {
  public:
-  Seq4(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  Read3RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -215,11 +243,10 @@ class Seq4 : public IoSequence {
   uint64_t offset2;
 };
 
-class Seq5 : public IoSequence {
+class SequentialWriteSeq : public IoSequence {
  public:
-  Seq5(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  SequentialWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -230,11 +257,10 @@ class Seq5 : public IoSequence {
   bool donebarrier;
 };
 
-class Seq6 : public IoSequence {
+class SequentialWriteAlignedSeq : public IoSequence {
  public:
-  Seq6(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  SequentialWriteAlignedSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -245,11 +271,10 @@ class Seq6 : public IoSequence {
   bool donebarrier;
 };
 
-class Seq7 : public IoSequence {
+class Write2RegionSeq : public IoSequence {
  public:
-  Seq7(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  Write2RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -259,11 +284,10 @@ class Seq7 : public IoSequence {
   bool donebarrier = false;
 };
 
-class Seq8 : public IoSequence {
+class Write3RegionSeq : public IoSequence {
  public:
-  Seq8(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  Write3RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -274,7 +298,7 @@ class Seq8 : public IoSequence {
   bool donebarrier = false;
 };
 
-class Seq9 : public IoSequence {
+class WriteOffsetLengthSeq : public IoSequence {
  private:
   uint64_t offset;
   uint64_t length;
@@ -282,28 +306,26 @@ class Seq9 : public IoSequence {
   bool donebarrier = false;
 
  public:
-  Seq9(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  WriteOffsetLengthSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-      Sequence get_id() const override;
       std::string get_name() const override;
       std::unique_ptr<IoOp> _next() override;
     };
 
-class Seq11 : public IoSequence {
+class AppendSeq : public IoSequence {
  private:
   uint64_t count;
   bool doneread = true;
   bool donebarrier = false;
 
  public:
-  Seq11(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  AppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq12 : public IoSequence {
+class OverwriteAppendSeq : public IoSequence {
  private:
   uint64_t count;
   uint64_t overlap;
@@ -311,14 +333,13 @@ class Seq12 : public IoSequence {
   bool donebarrier = false;
 
  public:
-  Seq12(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  OverwriteAppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq13 : public IoSequence {
+class GapAppendSeq : public IoSequence {
  private:
   uint64_t count;
   uint64_t gap;
@@ -326,14 +347,13 @@ class Seq13 : public IoSequence {
   bool donebarrier = false;
 
  public:
-  Seq13(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  GapAppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq14 : public IoSequence {
+class GapSteppedWriteSeq : public IoSequence {
  private:
   uint64_t offset;
   uint64_t step;
@@ -345,15 +365,14 @@ class Seq14 : public IoSequence {
   bool doneread = false;
 
  public:
-  Seq14(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  GapSteppedWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
   void setup_starts();
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq15 : public IoSequence {
+class WriteCopyResizeReadSeq : public IoSequence {
  private:
   uint64_t offset = 0;
   uint64_t length = 0;
@@ -375,14 +394,13 @@ class Seq15 : public IoSequence {
   Stage stage = Stage::WRITE_PRIMARY;
 
  public:
-  Seq15(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  WriteCopyResizeReadSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq16 : public IoSequence {
+class TruncateWriteConsistencySeq : public IoSequence {
  private:
   uint64_t truncate_size;
   uint64_t write_offset;
@@ -394,14 +412,13 @@ class Seq16 : public IoSequence {
   void setup_next_operation();
 
  public:
-  Seq16(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  TruncateWriteConsistencySeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
   
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq17 : public IoSequence {
+class TruncateWritePermutationSeq : public IoSequence {
  private:
   uint64_t truncate_size = 0;
   std::vector<std::pair<uint64_t, uint64_t>> writes;
@@ -412,16 +429,15 @@ class Seq17 : public IoSequence {
   void setup_writes();
 
  public:
-  Seq17(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  TruncateWritePermutationSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-// Seq18: WriteTruncate and WriteTruncate2 operations on objects of a fixed
+// WriteTruncateSeq: WriteTruncate and WriteTruncate2 operations on objects of a fixed
 // size, covering edge cases for the write location and the truncate sizes.
-class Seq18 : public IoSequence {
+class WriteTruncateSeq : public IoSequence {
  private:
   enum class Stage { WRITE_TRUNCATE, READ, RESET };
 
@@ -430,14 +446,13 @@ class Seq18 : public IoSequence {
   Stage stage;
 
  public:
-  Seq18(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  WriteTruncateSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq20 : public IoSequence {
+class WriteAndZeroSeq : public IoSequence {
 private:
   uint64_t offset1;
   uint64_t offset2;
@@ -447,14 +462,13 @@ private:
   bool donerecreate = true;
 
 public:
-  Seq20(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  WriteAndZeroSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq21 : public IoSequence {
+class ZeroMisalignedSeq : public IoSequence {
 private:
   uint64_t offset;
   uint64_t length;
@@ -464,14 +478,13 @@ private:
   bool donerecreate = true;
 
 public:
-  Seq21(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  ZeroMisalignedSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq22 : public IoSequence {
+class DoubleZeroSeq : public IoSequence {
 private:
   uint64_t offset1;
   uint64_t length1;
@@ -483,14 +496,13 @@ private:
   bool donerecreate = true;
 
 public:
-  Seq22(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  DoubleZeroSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq23 : public IoSequence {
+class ZeroAndTruncateSeq : public IoSequence {
 private:
   uint64_t zero_offset;
   uint64_t zero_length;
@@ -500,14 +512,13 @@ private:
   bool donerecreate = true;
 
 public:
-  Seq23(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  ZeroAndTruncateSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-class Seq24 : public IoSequence {
+class MapextLayoutsSeq : public IoSequence {
  private:
   enum class Phase {
     BaselineWrite,
@@ -533,19 +544,18 @@ class Seq24 : public IoSequence {
   uint64_t mapext_length;
   Phase phase;
  public:
-  Seq24(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  MapextLayoutsSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-// Seq25: smoke test for the write-compose op. Emits every ordered combination
+// WriteComposeSmokeSeq: smoke test for the write-compose op. Emits every ordered combination
 // of a small set of distinct write-family sub-ops (write, zero, truncate,
 // append) in a single transaction, each with one fixed, safe parameter set, to
 // surface blatant incompatibilities between sub-ops sharing one op. Not an
 // edge-case sweep.
-class Seq25 : public IoSequence {
+class WriteComposeSmokeSeq : public IoSequence {
  private:
   enum class Stage {
     BaselineWrite,
@@ -564,18 +574,17 @@ class Seq25 : public IoSequence {
   ComposeSubOp make_subop(SubOpKind kind) const;
 
  public:
-  Seq25(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  WriteComposeSmokeSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };
 
-// Seq26: smoke test for the read-compose op. Emits every ordered combination of
+// ReadComposeSmokeSeq: smoke test for the read-compose op. Emits every ordered combination of
 // distinct read-family sub-ops (read, sparseread, mapext) in a single
 // transaction. This is the sequence that exercises the mixed-read dispatch
 // paths (e.g. read-before-sparseread) that single-verb read ops cannot express.
-class Seq26 : public IoSequence {
+class ReadComposeSmokeSeq : public IoSequence {
  private:
   enum class Stage {
     BaselineWrite,
@@ -592,9 +601,8 @@ class Seq26 : public IoSequence {
   ComposeSubOp make_subop(SubOpKind kind) const;
 
  public:
-  Seq26(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+  ReadComposeSmokeSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 };

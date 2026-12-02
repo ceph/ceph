@@ -685,7 +685,12 @@ void ObjectModel::applyIoOp(IoOp& op) {
       verify_failed_write_and_record(writeOp);
     } break;
     case OpType::WriteTruncate: {
-      IOEX_ASSERT(primary_created);
+      // A successful write auto-creates the object, mirroring librados (and
+      // plain Write / TruncateWrite above). The FailedWriteTruncate variants
+      // below still require an existing object, since they roll back.
+      if (!primary_created) {
+        primary_created = true;
+      }
       IOEX_ASSERT(reads.empty());
       IOEX_ASSERT(writes.empty());
       SingleWriteTruncateOp& writeTruncOp = static_cast<SingleWriteTruncateOp&>(op);
@@ -705,7 +710,10 @@ void ObjectModel::applyIoOp(IoOp& op) {
       num_io++;
     } break;
     case OpType::WriteTruncate2: {
-      IOEX_ASSERT(primary_created);
+      // A successful write auto-creates the object (see WriteTruncate above).
+      if (!primary_created) {
+        primary_created = true;
+      }
       IOEX_ASSERT(reads.empty());
       IOEX_ASSERT(writes.empty());
       DoubleWriteTruncateOp& writeTruncOp = static_cast<DoubleWriteTruncateOp&>(op);

@@ -54,7 +54,6 @@ class ReadInjectSequence : public EcIoSequence {
           mappinglayers,
       bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   virtual std::unique_ptr<IoOp> next() override;
   std::unique_ptr<IoOp> _next() override;
@@ -64,15 +63,14 @@ class ReadInjectSequence : public EcIoSequence {
   std::unique_ptr<IoOp> next_op;
 };
 
-class Seq10 : public EcIoSequence {
+class EcFailedWriteRollbackSeq : public EcIoSequence {
  public:
-  Seq10(std::pair<int, int> obj_size_range, int seed,
+  EcFailedWriteRollbackSeq(std::pair<int, int> obj_size_range, int seed,
         std::optional<std::pair<int, int>> km,
         std::optional<std::pair<std::string_view, std::string_view>>
             mappinglayers,
         bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 
@@ -89,19 +87,18 @@ class Seq10 : public EcIoSequence {
   bool test_all_sizes;
 };
 
-// Seq19: for each WriteTruncate/WriteTruncate2 case, first injects a write
+// EcWriteTruncateRollbackSeq: for each WriteTruncate/WriteTruncate2 case, first injects a write
 // error and issues a FailedWriteTruncate/FailedWriteTruncate2, reading the
 // object to ensure it rolled back. Then clears the injection and issues the
 // same operation successfully, reading the object to ensure it was applied.
-class Seq19 : public EcIoSequence {
+class EcWriteTruncateRollbackSeq : public EcIoSequence {
  public:
-  Seq19(std::pair<int, int> obj_size_range, int seed,
+  EcWriteTruncateRollbackSeq(std::pair<int, int> obj_size_range, int seed,
         std::optional<std::pair<int, int>> km,
         std::optional<std::pair<std::string_view, std::string_view>>
             mappinglayers,
         bool check_consistency);
 
-  Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
 

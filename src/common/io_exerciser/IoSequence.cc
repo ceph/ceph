@@ -15,167 +15,118 @@ using IoSequence = ceph::io_exerciser::IoSequence;
 
 std::ostream& ceph::io_exerciser::operator<<(std::ostream& os,
                                              const Sequence& seq) {
-  switch (seq) {
-    case Sequence::SEQUENCE_SEQ0:
-      os << "SEQUENCE_SEQ0";
-      break;
-    case Sequence::SEQUENCE_SEQ1:
-      os << "SEQUENCE_SEQ1";
-      break;
-    case Sequence::SEQUENCE_SEQ2:
-      os << "SEQUENCE_SEQ2";
-      break;
-    case Sequence::SEQUENCE_SEQ3:
-      os << "SEQUENCE_SEQ3";
-      break;
-    case Sequence::SEQUENCE_SEQ4:
-      os << "SEQUENCE_SEQ4";
-      break;
-    case Sequence::SEQUENCE_SEQ5:
-      os << "SEQUENCE_SEQ5";
-      break;
-    case Sequence::SEQUENCE_SEQ6:
-      os << "SEQUENCE_SEQ6";
-      break;
-    case Sequence::SEQUENCE_SEQ7:
-      os << "SEQUENCE_SEQ7";
-      break;
-    case Sequence::SEQUENCE_SEQ8:
-      os << "SEQUENCE_SEQ8";
-      break;
-    case Sequence::SEQUENCE_SEQ9:
-      os << "SEQUENCE_SEQ9";
-      break;
-    case Sequence::SEQUENCE_SEQ10:
-      os << "SEQUENCE_SEQ10";
-      break;
-    case Sequence::SEQUENCE_SEQ11:
-      os << "SEQUENCE_SEQ11";
-      break;
-    case Sequence::SEQUENCE_SEQ12:
-      os << "SEQUENCE_SEQ12";
-      break;
-    case Sequence::SEQUENCE_SEQ13:
-      os << "SEQUENCE_SEQ13";
-      break;
-    case Sequence::SEQUENCE_SEQ14:
-      os << "SEQUENCE_SEQ14";
-      break;
-    case Sequence::SEQUENCE_SEQ15:
-      os << "SEQUENCE_SEQ15";
-      break;
-    case Sequence::SEQUENCE_SEQ16:
-      os << "SEQUENCE_SEQ16";
-      break;
-    case Sequence::SEQUENCE_SEQ17:
-      os << "SEQUENCE_SEQ17";
-      break;
-    case Sequence::SEQUENCE_SEQ18:
-      os << "SEQUENCE_SEQ18";
-      break;
-    case Sequence::SEQUENCE_SEQ19:
-      os << "SEQUENCE_SEQ19";
-      break;
-    case Sequence::SEQUENCE_SEQ20:
-      os << "SEQUENCE_SEQ20";
-      break;
-    case Sequence::SEQUENCE_SEQ21:
-      os << "SEQUENCE_SEQ21";
-      break;
-    case Sequence::SEQUENCE_SEQ22:
-      os << "SEQUENCE_SEQ22";
-      break;
-    case Sequence::SEQUENCE_SEQ23:
-      os << "SEQUENCE_SEQ23";
-      break;
-    case Sequence::SEQUENCE_SEQ24:
-      os << "SEQUENCE_SEQ24";
-      break;
-    case Sequence::SEQUENCE_SEQ25:
-      os << "SEQUENCE_SEQ25";
-      break;
-    case Sequence::SEQUENCE_SEQ26:
-      os << "SEQUENCE_SEQ26";
-      break;
-    case Sequence::SEQUENCE_END:
-      os << "SEQUENCE_END";
-      break;
+  const int i = static_cast<int>(seq);
+  if (i < 0 || i >= sequence_count()) {
+    os << "SEQUENCE_END";
+  } else {
+    os << io_sequence_registry()[i].name;
   }
   return os;
 }
 
 bool IoSequence::is_supported(Sequence sequence) const {
-  return sequence != Sequence::SEQUENCE_SEQ10 &&
-         sequence != Sequence::SEQUENCE_SEQ19;
+  // A sequence is supported on a replicated pool iff it has a replicated
+  // factory. EC-only sequences (EcFailedWriteRollbackSeq,
+  // EcWriteTruncateRollbackSeq) have none.
+  const int i = static_cast<int>(sequence);
+  if (i < 0 || i >= sequence_count()) {
+    return false;
+  }
+  return static_cast<bool>(io_sequence_registry()[i].make_replicated);
 }
+
+namespace ceph {
+namespace io_exerciser {
+
+// ---------------------------------------------------------------------------
+// The single ordered sequence registry.
+//
+// This list is the source of truth for which sequences exist, their order, and
+// their ids: a sequence's id is simply its index here. To add a sequence,
+// append one entry at the end and define its class - nothing else refers to the
+// id by number. The list is APPEND-ONLY so existing ids (and "-s" selections)
+// stay stable; prefer a short descriptive name over a number for new entries.
+// ---------------------------------------------------------------------------
+const std::vector<SequenceEntry>& io_sequence_registry() {
+  // Helper that builds a replicated-pool factory for a concrete sequence type.
+  auto make = []<typename T>() -> ReplicatedSequenceFactory {
+    return [](std::pair<int, int> obj_size_range, int seed,
+              bool check_consistency) -> std::unique_ptr<IoSequence> {
+      return std::make_unique<T>(obj_size_range, seed, check_consistency);
+    };
+  };
+
+  // EC-only sentinel: no replicated factory (EcIoSequence builds these).
+  static const ReplicatedSequenceFactory ec_only = nullptr;
+
+  static const std::vector<SequenceEntry> registry = {
+      {"SequentialRead", make.operator()<SequentialReadSeq>(), EcSupport::ReadInject},
+      {"RandomReadWrite", make.operator()<RandomReadWriteSeq>(), EcSupport::ReadInject},
+      {"ReadOffsetLength", make.operator()<ReadOffsetLengthSeq>(), EcSupport::ReadInject},
+      {"Read2Region", make.operator()<Read2RegionSeq>(), EcSupport::ReadInject},
+      {"Read3Region", make.operator()<Read3RegionSeq>(), EcSupport::ReadInject},
+      {"SequentialWrite", make.operator()<SequentialWriteSeq>(), EcSupport::ReadInject},
+      {"SequentialWriteAligned", make.operator()<SequentialWriteAlignedSeq>(), EcSupport::ReadInject},
+      {"Write2Region", make.operator()<Write2RegionSeq>(), EcSupport::ReadInject},
+      {"Write3Region", make.operator()<Write3RegionSeq>(), EcSupport::ReadInject},
+      {"WriteOffsetLength", make.operator()<WriteOffsetLengthSeq>(), EcSupport::ReadInject},
+      {"EcFailedWriteRollback", ec_only, EcSupport::EcFailedWriteRollbackOnly},
+      {"Append", make.operator()<AppendSeq>(), EcSupport::ReadInject},
+      {"OverwriteAppend", make.operator()<OverwriteAppendSeq>(), EcSupport::ReadInject},
+      {"GapAppend", make.operator()<GapAppendSeq>(), EcSupport::ReadInject},
+      {"GapSteppedWrite", make.operator()<GapSteppedWriteSeq>(), EcSupport::ReadInject},
+      {"WriteCopyResizeRead", make.operator()<WriteCopyResizeReadSeq>(), EcSupport::ReadInject},
+      {"TruncateWriteConsistency", make.operator()<TruncateWriteConsistencySeq>(), EcSupport::ReadInject},
+      {"TruncateWritePermutation", make.operator()<TruncateWritePermutationSeq>(), EcSupport::ReadInject},
+      {"WriteTruncate", make.operator()<WriteTruncateSeq>(), EcSupport::ReadInject},
+      {"EcWriteTruncateRollback", ec_only, EcSupport::EcWriteTruncateRollbackOnly},
+      {"WriteAndZero", make.operator()<WriteAndZeroSeq>(), EcSupport::ReadInject},
+      {"ZeroMisaligned", make.operator()<ZeroMisalignedSeq>(), EcSupport::ReadInject},
+      {"DoubleZero", make.operator()<DoubleZeroSeq>(), EcSupport::ReadInject},
+      {"ZeroAndTruncate", make.operator()<ZeroAndTruncateSeq>(), EcSupport::ReadInject},
+      {"MapextLayouts", make.operator()<MapextLayoutsSeq>(), EcSupport::Direct},
+      {"WriteComposeSmoke", make.operator()<WriteComposeSmokeSeq>(), EcSupport::Direct},
+      {"ReadComposeSmoke", make.operator()<ReadComposeSmokeSeq>(), EcSupport::Direct},
+  };
+  return registry;
+}
+
+int sequence_count() {
+  return static_cast<int>(io_sequence_registry().size());
+}
+
+Sequence sequence_end() { return static_cast<Sequence>(sequence_count()); }
+
+std::optional<Sequence> find_sequence_by_name(std::string_view name) {
+  const auto& registry = io_sequence_registry();
+  for (size_t i = 0; i < registry.size(); i++) {
+    if (registry[i].name == name) {
+      return static_cast<Sequence>(i);
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace io_exerciser
+}  // namespace ceph
 
 std::unique_ptr<IoSequence> IoSequence::generate_sequence(
     Sequence s, std::pair<int, int> obj_size_range, int seed, bool check_consistency) {
-  switch (s) {
-    case Sequence::SEQUENCE_SEQ0:
-      return std::make_unique<Seq0>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ1:
-      return std::make_unique<Seq1>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ2:
-      return std::make_unique<Seq2>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ3:
-      return std::make_unique<Seq3>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ4:
-      return std::make_unique<Seq4>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ5:
-      return std::make_unique<Seq5>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ6:
-      return std::make_unique<Seq6>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ7:
-      return std::make_unique<Seq7>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ8:
-      return std::make_unique<Seq8>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ9:
-      return std::make_unique<Seq9>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ10:
-      throw ceph::io_exerciser::IoException(
-          "Sequence 10 only supported for erasure coded pools "
-          "through the EcIoSequence interface");
-      return nullptr;
-    case Sequence::SEQUENCE_SEQ11:
-      return std::make_unique<Seq11>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ12:
-      return std::make_unique<Seq12>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ13:
-      return std::make_unique<Seq13>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ14:
-      return std::make_unique<Seq14>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ15:
-      return std::make_unique<Seq15>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ16:
-      return std::make_unique<Seq16>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ17:
-      return std::make_unique<Seq17>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ18:
-      return std::make_unique<Seq18>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ19:
-      throw ceph::io_exerciser::IoException(
-          "Sequence 19 only supported for erasure coded pools "
-          "through the EcIoSequence interface");
-      return nullptr;
-    case Sequence::SEQUENCE_SEQ20:
-      return std::make_unique<Seq20>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ21:
-      return std::make_unique<Seq21>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ22:
-      return std::make_unique<Seq22>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ23:
-      return std::make_unique<Seq23>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ24:
-      return std::make_unique<Seq24>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ25:
-      return std::make_unique<Seq25>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ26:
-      return std::make_unique<Seq26>(obj_size_range, seed, check_consistency);
-    default:
-      break;
+  const int i = static_cast<int>(s);
+  if (i < 0 || i >= sequence_count()) {
+    return nullptr;
   }
-  return nullptr;
+  const SequenceEntry& entry = io_sequence_registry()[i];
+  if (!entry.make_replicated) {
+    throw ceph::io_exerciser::IoException(
+        std::string("Sequence ") + std::string(entry.name) +
+        " is only supported for erasure coded pools through the EcIoSequence "
+        "interface");
+  }
+  std::unique_ptr<IoSequence> seq =
+      entry.make_replicated(obj_size_range, seed, check_consistency);
+  seq->set_id(s);
+  return seq;
 }
 
 IoSequence::IoSequence(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
@@ -199,6 +150,10 @@ IoSequence::IoSequence(std::pair<int, int> obj_size_range, int seed, bool check_
 std::string ceph::io_exerciser::IoSequence::get_name_with_seqseed() const {
   return get_name() + " (seqseed " + std::to_string(get_seed()) + ")";
 }
+
+Sequence IoSequence::get_id() const { return id; }
+
+void IoSequence::set_id(Sequence s) { id = s; }
 
 int IoSequence::get_step() const { return step; }
 
@@ -261,13 +216,13 @@ std::unique_ptr<IoOp> IoSequence::process_remove() {
 Sequence IoSequence::getNextSupportedSequenceId() const {
   Sequence sequence = get_id();
   ++sequence;
-  for (; sequence < Sequence::SEQUENCE_END; ++sequence) {
+  for (; sequence < sequence_end(); ++sequence) {
     if (is_supported(sequence)) {
       return sequence;
     }
   }
 
-  return Sequence::SEQUENCE_END;
+  return sequence_end();
 }
 std::unique_ptr<IoOp> IoSequence::next() {
   step++;
@@ -298,24 +253,20 @@ std::unique_ptr<IoOp> IoSequence::next() {
   return _next();
 }
 
-ceph::io_exerciser::Seq0::Seq0(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::SequentialReadSeq::SequentialReadSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset(0) {
-  // Seq0 is read-only: the object must be explicitly created before any read.
+  // SequentialReadSeq is read-only: the object must be explicitly created before any read.
   create = true;
   select_random_object_size();
   length = 1 + rng(obj_size - 1);
 }
 
-Sequence ceph::io_exerciser::Seq0::get_id() const {
-  return Sequence::SEQUENCE_SEQ0;
-}
-
-std::string ceph::io_exerciser::Seq0::get_name() const {
+std::string ceph::io_exerciser::SequentialReadSeq::get_name() const {
   return "Sequential reads of length " + std::to_string(length) +
          " with queue depth 1";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq0::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::SequentialReadSeq::_next() {
   std::unique_ptr<IoOp> r;
   if (offset >= obj_size) {
     done = true;
@@ -332,24 +283,20 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq0::_next() {
   return r;
 }
 
-ceph::io_exerciser::Seq1::Seq1(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::RandomReadWriteSeq::RandomReadWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
-  // Seq1 may issue a read as its first op (random read/write mix), so the
+  // RandomReadWriteSeq may issue a read as its first op (random read/write mix), so the
   // object must be explicitly created up front.
   create = true;
   select_random_object_size();
   count = 3 * obj_size;
 }
 
-Sequence ceph::io_exerciser::Seq1::get_id() const {
-  return Sequence::SEQUENCE_SEQ1;
-}
-
-std::string ceph::io_exerciser::Seq1::get_name() const {
+std::string ceph::io_exerciser::RandomReadWriteSeq::get_name() const {
   return "Random offset, random length read/write I/O with queue depth 1";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq1::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::RandomReadWriteSeq::_next() {
   barrier = true;
   if (count-- == 0) {
     done = true;
@@ -367,21 +314,17 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq1::_next() {
   }
 }
 
-ceph::io_exerciser::Seq2::Seq2(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::ReadOffsetLengthSeq::ReadOffsetLengthSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset(0), length(0) {
-  // Seq2 is read-only: the object must be explicitly created before any read.
+  // ReadOffsetLengthSeq is read-only: the object must be explicitly created before any read.
   create = true;
 }
 
-Sequence ceph::io_exerciser::Seq2::get_id() const {
-  return Sequence::SEQUENCE_SEQ2;
-}
-
-std::string ceph::io_exerciser::Seq2::get_name() const {
+std::string ceph::io_exerciser::ReadOffsetLengthSeq::get_name() const {
   return "Permutations of offset and length read I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq2::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::ReadOffsetLengthSeq::_next() {
   length++;
   if (length > obj_size - offset) {
     length = 1;
@@ -395,22 +338,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq2::_next() {
   return SingleReadOp::generate(offset, length);
 }
 
-ceph::io_exerciser::Seq3::Seq3(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::Read2RegionSeq::Read2RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset1(0), offset2(0) {
-  // Seq3 is read-only: the object must be explicitly created before any read.
+  // Read2RegionSeq is read-only: the object must be explicitly created before any read.
   create = true;
   set_min_object_size(2);
 }
 
-Sequence ceph::io_exerciser::Seq3::get_id() const {
-  return Sequence::SEQUENCE_SEQ3;
-}
-
-std::string ceph::io_exerciser::Seq3::get_name() const {
+std::string ceph::io_exerciser::Read2RegionSeq::get_name() const {
   return "Permutations of offset 2-region 1-block read I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq3::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Read2RegionSeq::_next() {
   offset2++;
   if (offset2 >= obj_size - offset1) {
     offset2 = 1;
@@ -424,22 +363,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq3::_next() {
   return DoubleReadOp::generate(offset1, 1, offset1 + offset2, 1);
 }
 
-ceph::io_exerciser::Seq4::Seq4(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::Read3RegionSeq::Read3RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset1(0), offset2(1) {
-  // Seq4 is read-only: the object must be explicitly created before any read.
+  // Read3RegionSeq is read-only: the object must be explicitly created before any read.
   create = true;
   set_min_object_size(3);
 }
 
-Sequence ceph::io_exerciser::Seq4::get_id() const {
-  return Sequence::SEQUENCE_SEQ4;
-}
-
-std::string ceph::io_exerciser::Seq4::get_name() const {
+std::string ceph::io_exerciser::Read3RegionSeq::get_name() const {
   return "Permutations of offset 3-region 1-block read I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq4::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Read3RegionSeq::_next() {
   offset2++;
   if (offset2 >= obj_size - offset1) {
     offset2 = 2;
@@ -454,22 +389,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq4::_next() {
                                 (offset1 * 2 + offset2) / 2, 1);
 }
 
-ceph::io_exerciser::Seq5::Seq5(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::SequentialWriteSeq::SequentialWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       offset(0),
       length(1),
       doneread(false),
       donebarrier(false) {}
 
-Sequence ceph::io_exerciser::Seq5::get_id() const {
-  return Sequence::SEQUENCE_SEQ5;
-}
-
-std::string ceph::io_exerciser::Seq5::get_name() const {
+std::string ceph::io_exerciser::SequentialWriteSeq::get_name() const {
   return "Permutation of length sequential writes";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq5::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::SequentialWriteSeq::_next() {
   if (offset >= obj_size) {
     if (!doneread) {
       if (!donebarrier) {
@@ -496,22 +427,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq5::_next() {
   return r;
 }
 
-ceph::io_exerciser::Seq6::Seq6(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::SequentialWriteAlignedSeq::SequentialWriteAlignedSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       offset(0),
       length(1),
       doneread(false),
       donebarrier(false) {}
 
-Sequence ceph::io_exerciser::Seq6::get_id() const {
-  return Sequence::SEQUENCE_SEQ6;
-}
-
-std::string ceph::io_exerciser::Seq6::get_name() const {
+std::string ceph::io_exerciser::SequentialWriteAlignedSeq::get_name() const {
   return "Permutation of length sequential writes, different alignment";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq6::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::SequentialWriteAlignedSeq::_next() {
   if (offset >= obj_size) {
     if (!doneread) {
       if (!donebarrier) {
@@ -541,24 +468,20 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq6::_next() {
   return r;
 }
 
-ceph::io_exerciser::Seq7::Seq7(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::Write2RegionSeq::Write2RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
-  // Seq7 opens every write iteration with a read-back; the !doneread guard fires
+  // Write2RegionSeq opens every write iteration with a read-back; the !doneread guard fires
   // unconditionally on the first _next() call, before any write.
   create = true;
   set_min_object_size(2);
   offset = obj_size;
 }
 
-Sequence ceph::io_exerciser::Seq7::get_id() const {
-  return Sequence::SEQUENCE_SEQ7;
-}
-
-std::string ceph::io_exerciser::Seq7::get_name() const {
+std::string ceph::io_exerciser::Write2RegionSeq::get_name() const {
   return "Permutations of offset 2-region 1-block writes";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq7::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Write2RegionSeq::_next() {
   if (!doneread) {
     if (!donebarrier) {
       donebarrier = true;
@@ -584,23 +507,19 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq7::_next() {
   return DoubleWriteOp::generate(offset, 1, obj_size / 2, 1);
 }
 
-ceph::io_exerciser::Seq8::Seq8(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::Write3RegionSeq::Write3RegionSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset1(0), offset2(1) {
-  // Seq8 opens every write iteration with a read-back; the !doneread guard fires
+  // Write3RegionSeq opens every write iteration with a read-back; the !doneread guard fires
   // unconditionally on the first _next() call, before any write.
   create = true;
   set_min_object_size(3);
 }
 
-Sequence ceph::io_exerciser::Seq8::get_id() const {
-  return Sequence::SEQUENCE_SEQ8;
-}
-
-std::string ceph::io_exerciser::Seq8::get_name() const {
+std::string ceph::io_exerciser::Write3RegionSeq::get_name() const {
   return "Permutations of offset 3-region 1-block write I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq8::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Write3RegionSeq::_next() {
   if (!doneread) {
     if (!donebarrier) {
       donebarrier = true;
@@ -627,22 +546,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq8::_next() {
                                  (offset1 * 2 + offset2) / 2, 1);
 }
 
-ceph::io_exerciser::Seq9::Seq9(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::WriteOffsetLengthSeq::WriteOffsetLengthSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), offset(0), length(0) {
-  // Seq9 opens every write iteration with a read-back; the !doneread guard fires
+  // WriteOffsetLengthSeq opens every write iteration with a read-back; the !doneread guard fires
   // unconditionally on the first _next() call, before any write.
   create = true;
 }
 
-Sequence ceph::io_exerciser::Seq9::get_id() const {
-  return Sequence::SEQUENCE_SEQ9;
-}
-
-std::string ceph::io_exerciser::Seq9::get_name() const {
+std::string ceph::io_exerciser::WriteOffsetLengthSeq::get_name() const {
   return "Permutations of offset and length write I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq9::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteOffsetLengthSeq::_next() {
   if (!doneread) {
     if (!donebarrier) {
       donebarrier = true;
@@ -668,25 +583,21 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq9::_next() {
   return SingleWriteOp::generate(offset, length);
 }
 
-ceph::io_exerciser::Seq11::Seq11(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::AppendSeq::AppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       count(0),
       doneread(false),
       donebarrier(false) {
-  // Seq11 reads back obj_size * (count + 1) blocks after 16 appends; the +1
+  // AppendSeq reads back obj_size * (count + 1) blocks after 16 appends; the +1
   // accounts for the initial object content written by CreateOp.
   create = true;
 }
 
-Sequence ceph::io_exerciser::Seq11::get_id() const {
-  return Sequence::SEQUENCE_SEQ11;
-}
-
-std::string ceph::io_exerciser::Seq11::get_name() const {
+std::string ceph::io_exerciser::AppendSeq::get_name() const {
   return "Permutations of length sequential append I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq11::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::AppendSeq::_next() {
   if (count >= 16) {
     if (!doneread) {
       if (!donebarrier) {
@@ -705,22 +616,18 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq11::_next() {
   return SingleAppendOp::generate(obj_size);
 }
 
-ceph::io_exerciser::Seq12::Seq12(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::OverwriteAppendSeq::OverwriteAppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), count(0), overlap(1), doneread(false) {
-  // Seq12 reads back obj_size * (count + 1) blocks; the +1 accounts for the
+  // OverwriteAppendSeq reads back obj_size * (count + 1) blocks; the +1 accounts for the
   // initial object content written by CreateOp.
   create = true;
 }
 
-Sequence ceph::io_exerciser::Seq12::get_id() const {
-  return Sequence::SEQUENCE_SEQ12;
-}
-
-std::string ceph::io_exerciser::Seq12::get_name() const {
+std::string ceph::io_exerciser::OverwriteAppendSeq::get_name() const {
   return "Permutations of length sequential overwrite+append I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq12::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::OverwriteAppendSeq::_next() {
   if (count >= 16) {
     if (!doneread) {
       doneread = true;
@@ -745,23 +652,19 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq12::_next() {
                                  obj_size + overlap);
 }
 
-ceph::io_exerciser::Seq13::Seq13(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::GapAppendSeq::GapAppendSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency), count(0), gap(1), doneread(false) {
-  // Seq13 reads back obj_size * (count + 1) blocks; the +1 accounts for the
+  // GapAppendSeq reads back obj_size * (count + 1) blocks; the +1 accounts for the
   // initial object content written by CreateOp.
   create = true;
   set_min_object_size(2);
 }
 
-Sequence ceph::io_exerciser::Seq13::get_id() const {
-  return Sequence::SEQUENCE_SEQ13;
-}
-
-std::string ceph::io_exerciser::Seq13::get_name() const {
+std::string ceph::io_exerciser::GapAppendSeq::get_name() const {
   return "Permutations of length sequential gap+append I/O";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq13::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::GapAppendSeq::_next() {
   if (count >= 16) {
     if (!doneread) {
       doneread = true;
@@ -785,7 +688,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq13::_next() {
   return SingleWriteOp::generate((count * obj_size) + gap, obj_size - gap);
 }
 
-ceph::io_exerciser::Seq14::Seq14(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::GapSteppedWriteSeq::GapSteppedWriteSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(std::make_pair(0, obj_size_range.second), seed, check_consistency),
       offset(0),
       step(1) {
@@ -797,7 +700,7 @@ ceph::io_exerciser::Seq14::Seq14(std::pair<int, int> obj_size_range, int seed, b
   setup_starts();
 }
 
-void ceph::io_exerciser::Seq14::setup_starts() {
+void ceph::io_exerciser::GapSteppedWriteSeq::setup_starts() {
   starts.resize(step);
   for (size_t i = 0; i < step; i++) {
     starts[i] = i;
@@ -807,15 +710,11 @@ void ceph::io_exerciser::Seq14::setup_starts() {
   offset = starts[0];
 }
 
-Sequence ceph::io_exerciser::Seq14::get_id() const {
-  return Sequence::SEQUENCE_SEQ14;
-}
-
-std::string ceph::io_exerciser::Seq14::get_name() const {
+std::string ceph::io_exerciser::GapSteppedWriteSeq::get_name() const {
   return "Permutations of gap stepped write I/Os";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq14::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::GapSteppedWriteSeq::_next() {
   if (offset >= target_obj_size) {
     if (!doneread) {
       consistency = check_consistency;
@@ -853,34 +752,30 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq14::_next() {
   return r;
 }
 
-ceph::io_exerciser::Seq15::Seq15(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::WriteCopyResizeReadSeq::WriteCopyResizeReadSeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
-      select_random_object_size();
-      if (obj_size < 4) {
-        obj_size = 4;
-      }
-      primary_size = obj_size;
-      secondary_size = primary_size - 3;
-    }
-
-Sequence ceph::io_exerciser::Seq15::get_id() const {
-  return Sequence::SEQUENCE_SEQ15;
+  select_random_object_size();
+  if (obj_size < 4) {
+    obj_size = 4;
+  }
+  primary_size = obj_size;
+  secondary_size = primary_size - 3;
 }
 
-std::string ceph::io_exerciser::Seq15::get_name() const {
+std::string ceph::io_exerciser::WriteCopyResizeReadSeq::get_name() const {
   return "Different permutations of writes to objects of different sizes, then copy, resize and read";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq15::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteCopyResizeReadSeq::_next() {
   std::unique_ptr<IoOp> r = BarrierOp::generate();
 
-  using Stage = ceph::io_exerciser::Seq15::Stage;
+  using Stage = ceph::io_exerciser::WriteCopyResizeReadSeq::Stage;
   auto next_stage = [this]() {
     stage = static_cast<Stage>(static_cast<int>(stage)+1);
   };
   switch (stage) {
     case Stage::WRITE_PRIMARY:
-      // Seq0 with writes instead of reads
+      // SequentialReadSeq with writes instead of reads
       length = 1 + rng(obj_size - 1);
       if (offset >= obj_size) {
         offset = 0;
@@ -901,7 +796,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq15::_next() {
       next_stage();
       break;
     case Stage::WRITE_SECONDARY:
-      // Seq9
+      // WriteOffsetLengthSeq
       if (!doneread) {
         if (!donebarrier) {
           donebarrier = true;
@@ -962,12 +857,12 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq15::_next() {
 }
 
 
-// Seq16: Multiple TruncateWrite operations with Consistency checks
+// TruncateWriteConsistencySeq: Multiple TruncateWrite operations with Consistency checks
 // Each operation performs:
 //   1. Truncate to a random size between 0 and current object size
 //   2. Write a single block (size 1) at a random offset within the object
 //   3. Consistency check
-ceph::io_exerciser::Seq16::Seq16(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
+ceph::io_exerciser::TruncateWriteConsistencySeq::TruncateWriteConsistencySeq(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       truncate_size(0),
       write_offset(0),
@@ -980,15 +875,11 @@ ceph::io_exerciser::Seq16::Seq16(std::pair<int, int> obj_size_range, int seed, b
   setup_next_operation();
 }
 
-Sequence ceph::io_exerciser::Seq16::get_id() const {
-  return Sequence::SEQUENCE_SEQ16;
-}
-
-std::string ceph::io_exerciser::Seq16::get_name() const {
+std::string ceph::io_exerciser::TruncateWriteConsistencySeq::get_name() const {
   return "Multiple TruncateWrite operations with varying sizes and Consistency checks";
 }
 
-void ceph::io_exerciser::Seq16::setup_next_operation() {
+void ceph::io_exerciser::TruncateWriteConsistencySeq::setup_next_operation() {
   // Generate random truncate size between 0 and current object size
   truncate_size = rng(obj_size + 1);
   
@@ -1000,7 +891,7 @@ void ceph::io_exerciser::Seq16::setup_next_operation() {
   consistency_done = false;
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq16::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::TruncateWriteConsistencySeq::_next() {
   // Check if we're done with all operations
   if (operation_count >= total_operations) {
     done = true;
@@ -1035,29 +926,25 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq16::_next() {
   return BarrierOp::generate();
 }
 
-// Seq17: TruncateWrite ops that truncate an object of size X to T and then
+// TruncateWritePermutationSeq: TruncateWrite ops that truncate an object of size X to T and then
 // write blocks O to E - 1. T takes every value up to X + 3. O and E take the
 // values at and either side of T and X, O also takes 0 and 1, and E also
 // takes O + 1 and max(X, T) + 2. Each op is applied to a new object of size
 // X and followed by a read of the whole object.
-ceph::io_exerciser::Seq17::Seq17(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::TruncateWritePermutationSeq::TruncateWritePermutationSeq(std::pair<int, int> obj_size_range, int seed,
                                  bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
   select_random_object_size();
   setup_writes();
 }
 
-Sequence ceph::io_exerciser::Seq17::get_id() const {
-  return Sequence::SEQUENCE_SEQ17;
-}
-
-std::string ceph::io_exerciser::Seq17::get_name() const {
+std::string ceph::io_exerciser::TruncateWritePermutationSeq::get_name() const {
   return "Permutations of truncate size, write offset and write length in "
          "a TruncateWrite op on an object of size " +
          std::to_string(obj_size);
 }
 
-void ceph::io_exerciser::Seq17::setup_writes() {
+void ceph::io_exerciser::TruncateWritePermutationSeq::setup_writes() {
   std::set<uint64_t> boundaries{truncate_size, truncate_size + 1, obj_size,
                                 obj_size + 1};
   if (truncate_size > 0) {
@@ -1083,7 +970,7 @@ void ceph::io_exerciser::Seq17::setup_writes() {
   write_index = 0;
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq17::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::TruncateWritePermutationSeq::_next() {
   const auto [offset, end] = writes[write_index];
   if (!donewrite) {
     donewrite = true;
@@ -1109,8 +996,8 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq17::_next() {
   return BarrierOp::generate();
 }
 
-// Generates the combinations of write and truncate parameters used by Seq17
-// and Seq18. The points are chosen around the interesting boundaries: the
+// Generates the combinations of write and truncate parameters used by TruncateWritePermutationSeq
+// and WriteTruncateSeq. The points are chosen around the interesting boundaries: the
 // start of the object, the smallest truncate size (10), the object size (24)
 // and the largest truncate size (30).
 std::vector<ceph::io_exerciser::WriteTruncateCase>
@@ -1143,14 +1030,14 @@ ceph::io_exerciser::generate_write_truncate_cases(uint64_t max_write_end) {
   return cases;
 }
 
-// Seq18: WriteTruncate and WriteTruncate2 operations on objects created with
+// WriteTruncateSeq: WriteTruncate and WriteTruncate2 operations on objects created with
 // a fixed size of WRITE_TRUNCATE_OBJECT_SIZE blocks. Each case:
 //   1. Creates the object
 //   2. Writes then truncates (once or twice) in a single operation
 //   3. Reads the whole object and, if requested, checks consistency
 //   4. Removes the object
 // The object size range requested by the user is ignored.
-ceph::io_exerciser::Seq18::Seq18(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::WriteTruncateSeq::WriteTruncateSeq(std::pair<int, int> obj_size_range, int seed,
                                  bool check_consistency)
     : IoSequence(std::make_pair(static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE),
                                 static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE)),
@@ -1159,16 +1046,12 @@ ceph::io_exerciser::Seq18::Seq18(std::pair<int, int> obj_size_range, int seed,
       case_idx(0),
       stage(Stage::WRITE_TRUNCATE) {}
 
-Sequence ceph::io_exerciser::Seq18::get_id() const {
-  return Sequence::SEQUENCE_SEQ18;
-}
-
-std::string ceph::io_exerciser::Seq18::get_name() const {
+std::string ceph::io_exerciser::WriteTruncateSeq::get_name() const {
   return "WriteTruncate and WriteTruncate2 operations with edge case write "
          "locations and truncate sizes on objects of fixed size";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq18::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteTruncateSeq::_next() {
   const WriteTruncateCase& c = cases[case_idx];
   switch (stage) {
     case Stage::WRITE_TRUNCATE:
@@ -1198,7 +1081,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq18::_next() {
   }
 }
 
-ceph::io_exerciser::Seq20::Seq20(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::WriteAndZeroSeq::WriteAndZeroSeq(std::pair<int, int> obj_size_range, int seed,
                                   bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       offset1(0),
@@ -1209,15 +1092,11 @@ ceph::io_exerciser::Seq20::Seq20(std::pair<int, int> obj_size_range, int seed,
   select_random_object_size();
 }
 
-Sequence ceph::io_exerciser::Seq20::get_id() const {
-  return Sequence::SEQUENCE_SEQ20;
-}
-
-std::string ceph::io_exerciser::Seq20::get_name() const {
+std::string ceph::io_exerciser::WriteAndZeroSeq::get_name() const {
   return "Permutations of write+zero compound op (WriteAndZero)";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq20::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteAndZeroSeq::_next() {
   // Phase: post-op barrier + read
   if (!doneread) {
     if (!donebarrier) {
@@ -1263,7 +1142,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq20::_next() {
   return WriteAndZeroOp::generate(offset1, 1, zero_offset, 1);
 }
 
-ceph::io_exerciser::Seq21::Seq21(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::ZeroMisalignedSeq::ZeroMisalignedSeq(std::pair<int, int> obj_size_range, int seed,
                                   bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       offset(0),
@@ -1274,15 +1153,11 @@ ceph::io_exerciser::Seq21::Seq21(std::pair<int, int> obj_size_range, int seed,
   select_random_object_size();
 }
 
-Sequence ceph::io_exerciser::Seq21::get_id() const {
-  return Sequence::SEQUENCE_SEQ21;
-}
-
-std::string ceph::io_exerciser::Seq21::get_name() const {
+std::string ceph::io_exerciser::ZeroMisalignedSeq::get_name() const {
   return "Permutations of offset and length zero I/O (misaligned ZERO)";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq21::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::ZeroMisalignedSeq::_next() {
   // Phase: post-op barrier + read
   if (!doneread) {
     if (!donebarrier) {
@@ -1325,7 +1200,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq21::_next() {
   return ZeroOp::generate(offset, length);
 }
 
-ceph::io_exerciser::Seq22::Seq22(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::DoubleZeroSeq::DoubleZeroSeq(std::pair<int, int> obj_size_range, int seed,
                                   bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       offset1(0),
@@ -1338,15 +1213,11 @@ ceph::io_exerciser::Seq22::Seq22(std::pair<int, int> obj_size_range, int seed,
   select_random_object_size();
 }
 
-Sequence ceph::io_exerciser::Seq22::get_id() const {
-  return Sequence::SEQUENCE_SEQ22;
-}
-
-std::string ceph::io_exerciser::Seq22::get_name() const {
+std::string ceph::io_exerciser::DoubleZeroSeq::get_name() const {
   return "Permutations of offset and length 2-region double-zero compound op (DoubleZero)";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq22::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::DoubleZeroSeq::_next() {
   // Phase: post-op barrier + read
   if (!doneread) {
     if (!donebarrier) {
@@ -1408,7 +1279,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq22::_next() {
   return DoubleZeroOp::generate(offset1, length1, abs_off2, length2);
 }
 
-ceph::io_exerciser::Seq23::Seq23(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::ZeroAndTruncateSeq::ZeroAndTruncateSeq(std::pair<int, int> obj_size_range, int seed,
                                   bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       zero_offset(0),
@@ -1420,15 +1291,11 @@ ceph::io_exerciser::Seq23::Seq23(std::pair<int, int> obj_size_range, int seed,
   select_random_object_size();
 }
 
-Sequence ceph::io_exerciser::Seq23::get_id() const {
-  return Sequence::SEQUENCE_SEQ23;
-}
-
-std::string ceph::io_exerciser::Seq23::get_name() const {
+std::string ceph::io_exerciser::ZeroAndTruncateSeq::get_name() const {
   return "Permutations of zero+truncate compound op (ZeroAndTruncate)";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq23::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::ZeroAndTruncateSeq::_next() {
   // Phase: post-op barrier + read
   if (!doneread) {
     if (!donebarrier) {
@@ -1475,7 +1342,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq23::_next() {
   return ZeroAndTruncateOp::generate(zero_offset, zero_length, truncate_size);
 }
 
-ceph::io_exerciser::Seq24::Seq24(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::MapextLayoutsSeq::MapextLayoutsSeq(std::pair<int, int> obj_size_range, int seed,
                                  bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency),
       layout(Layout::Zero),
@@ -1495,17 +1362,13 @@ ceph::io_exerciser::Seq24::Seq24(std::pair<int, int> obj_size_range, int seed,
   set_max_object_size(10);
 }
 
-Sequence ceph::io_exerciser::Seq24::get_id() const {
-  return Sequence::SEQUENCE_SEQ24;
-}
-
-std::string ceph::io_exerciser::Seq24::get_name() const {
+std::string ceph::io_exerciser::MapextLayoutsSeq::get_name() const {
   return "Permutations of mapext verification across zero, write+zero, and "
          "zero+truncate layouts";
 }
 
 std::unique_ptr<ceph::io_exerciser::IoOp>
-ceph::io_exerciser::Seq24::_next() {
+ceph::io_exerciser::MapextLayoutsSeq::_next() {
   switch (phase) {
     case Phase::BaselineWrite:
       phase = Phase::BarrierBeforeLayout;
@@ -1531,7 +1394,7 @@ ceph::io_exerciser::Seq24::_next() {
           return ZeroAndTruncateOp::generate(
               zero_offset, zero_length, truncate_size);
       }
-      throw ceph::io_exerciser::IoException("Unreachable layout in Seq24");
+      throw ceph::io_exerciser::IoException("Unreachable layout in MapextLayoutsSeq");
 
     case Phase::BarrierBeforeMapext:
       phase = Phase::EmitMapext;
@@ -1589,11 +1452,11 @@ ceph::io_exerciser::Seq24::_next() {
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable phase in Seq24");
+  throw ceph::io_exerciser::IoException("Unreachable phase in MapextLayoutsSeq");
 }
 
 namespace {
-// Fixed parameters for the compose smoke sequences (Seq25/Seq26). The object is
+// Fixed parameters for the compose smoke sequences (WriteComposeSmokeSeq/ReadComposeSmokeSeq). The object is
 // a small fixed size and each verb gets one canonical, mutually non-overlapping
 // parameter set - the goal is op-compatibility coverage, not an offset/length
 // edge-case sweep.
@@ -1641,7 +1504,7 @@ void append_ordered_combos(const std::vector<ceph::io_exerciser::SubOpKind>& ver
 }
 }  // namespace
 
-ceph::io_exerciser::Seq25::Seq25(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::WriteComposeSmokeSeq::WriteComposeSmokeSeq(std::pair<int, int> obj_size_range, int seed,
                                  bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
   // Fix the object size; the baseline write auto-creates, so no CreateOp.
@@ -1650,7 +1513,7 @@ ceph::io_exerciser::Seq25::Seq25(std::pair<int, int> obj_size_range, int seed,
   setup_combos();
 }
 
-void ceph::io_exerciser::Seq25::setup_combos() {
+void ceph::io_exerciser::WriteComposeSmokeSeq::setup_combos() {
   const std::vector<SubOpKind> verbs = {SubOpKind::Write, SubOpKind::Zero,
                                         SubOpKind::Truncate, SubOpKind::Append};
   append_ordered_combos(verbs, 2, combos);
@@ -1659,7 +1522,7 @@ void ceph::io_exerciser::Seq25::setup_combos() {
   }
 }
 
-ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq25::make_subop(
+ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::WriteComposeSmokeSeq::make_subop(
     SubOpKind kind) const {
   ComposeSubOp sub{};
   sub.kind = kind;
@@ -1679,22 +1542,18 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq25::make_subop(
       sub.length = COMPOSE_APPEND_LENGTH;
       break;
     default:
-      throw ceph::io_exerciser::IoException("Unexpected write-family verb in Seq25");
+      throw ceph::io_exerciser::IoException("Unexpected write-family verb in WriteComposeSmokeSeq");
       break;
   }
   return sub;
 }
 
-ceph::io_exerciser::Sequence ceph::io_exerciser::Seq25::get_id() const {
-  return Sequence::SEQUENCE_SEQ25;
-}
-
-std::string ceph::io_exerciser::Seq25::get_name() const {
+std::string ceph::io_exerciser::WriteComposeSmokeSeq::get_name() const {
   return "Smoke test of write-compose ops: every ordered combination of two "
          "distinct write/zero/truncate/append sub-ops in a single transaction";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq25::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteComposeSmokeSeq::_next() {
   switch (stage) {
     case Stage::BaselineWrite:
       stage = Stage::BarrierBeforeCompose;
@@ -1733,10 +1592,10 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq25::_next() {
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable stage in Seq25");
+  throw ceph::io_exerciser::IoException("Unreachable stage in WriteComposeSmokeSeq");
 }
 
-ceph::io_exerciser::Seq26::Seq26(std::pair<int, int> obj_size_range, int seed,
+ceph::io_exerciser::ReadComposeSmokeSeq::ReadComposeSmokeSeq(std::pair<int, int> obj_size_range, int seed,
                                  bool check_consistency)
     : IoSequence(obj_size_range, seed, check_consistency) {
   set_min_object_size(COMPOSE_OBJ_SIZE);
@@ -1744,7 +1603,7 @@ ceph::io_exerciser::Seq26::Seq26(std::pair<int, int> obj_size_range, int seed,
   setup_combos();
 }
 
-void ceph::io_exerciser::Seq26::setup_combos() {
+void ceph::io_exerciser::ReadComposeSmokeSeq::setup_combos() {
   const std::vector<SubOpKind> verbs = {SubOpKind::Read, SubOpKind::SparseRead,
                                         SubOpKind::Mapext};
   append_ordered_combos(verbs, 2, combos);
@@ -1753,7 +1612,7 @@ void ceph::io_exerciser::Seq26::setup_combos() {
   }
 }
 
-ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq26::make_subop(
+ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::ReadComposeSmokeSeq::make_subop(
     SubOpKind kind) const {
   ComposeSubOp sub{};
   sub.kind = kind;
@@ -1771,22 +1630,18 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq26::make_subop(
       sub.length = obj_size;
       break;
     default:
-      throw ceph::io_exerciser::IoException("Unexpected read-family verb in Seq26");
+      throw ceph::io_exerciser::IoException("Unexpected read-family verb in ReadComposeSmokeSeq");
       break;
   }
   return sub;
 }
 
-ceph::io_exerciser::Sequence ceph::io_exerciser::Seq26::get_id() const {
-  return Sequence::SEQUENCE_SEQ26;
-}
-
-std::string ceph::io_exerciser::Seq26::get_name() const {
+std::string ceph::io_exerciser::ReadComposeSmokeSeq::get_name() const {
   return "Smoke test of read-compose ops: every ordered combination of two "
          "distinct read/sparseread/mapext sub-ops in a single transaction";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq26::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::ReadComposeSmokeSeq::_next() {
   switch (stage) {
     case Stage::BaselineWrite:
       stage = Stage::BarrierBeforeCompose;
@@ -1817,5 +1672,5 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq26::_next() {
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable stage in Seq26");
+  throw ceph::io_exerciser::IoException("Unreachable stage in ReadComposeSmokeSeq");
 }

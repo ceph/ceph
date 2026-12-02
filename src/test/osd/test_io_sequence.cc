@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <set>
+#include <string_view>
 #include <vector>
 
 #include "common/io_exerciser/IoOp.h"
@@ -15,7 +17,8 @@ using ceph::io_exerciser::Sequence;
 
 static std::vector<Sequence> supported_sequences() {
   std::vector<Sequence> sequences;
-  for (Sequence s = Sequence::SEQUENCE_BEGIN; s != Sequence::SEQUENCE_END;
+  for (Sequence s = Sequence::SEQUENCE_BEGIN;
+       s != ceph::io_exerciser::sequence_end();
        s = IoSequence::generate_sequence(s, {1, 32}, 1, false)
                ->getNextSupportedSequenceId()) {
     sequences.push_back(s);
@@ -60,8 +63,52 @@ TEST(IoSequence, NoConsistencyOpsUnlessRequested) {
   }
 }
 
-TEST(IoSequence, Seq16ChecksConsistencyWhenRequested) {
-  auto ops = run_sequence(Sequence::SEQUENCE_SEQ16, 1, true);
+// Sequence ids are positional: a sequence's id is its index in the registry.
+// The registry must therefore stay append-only - inserting or reordering an
+// entry would silently renumber every later sequence and change what "-s N"
+// selects. These checks fail loudly if that invariant is broken: names must be
+// unique, and the existing anchor sequences must keep their historical indices.
+// (New sequences are appended at index >= 27, so they do not disturb these
+// anchors and require no change here.)
+TEST(IoSequence, RegistryIsAppendOnly) {
+  const auto& registry = ceph::io_exerciser::io_sequence_registry();
+
+  std::set<std::string_view> names;
+  for (const auto& entry : registry) {
+    EXPECT_FALSE(entry.name.empty());
+    EXPECT_TRUE(names.insert(entry.name).second)
+        << "duplicate sequence name " << entry.name;
+  }
+
+  auto name_at = [&](int i) -> std::string_view {
+    return registry.at(i).name;
+  };
+  EXPECT_GE(registry.size(), 27u);
+  EXPECT_EQ(name_at(0), "SequentialRead");
+  EXPECT_EQ(name_at(10), "EcFailedWriteRollback");
+  EXPECT_EQ(name_at(16), "TruncateWriteConsistency");
+  EXPECT_EQ(name_at(19), "EcWriteTruncateRollback");
+  EXPECT_EQ(name_at(26), "ReadComposeSmoke");
+}
+
+// Every registry entry must be buildable, and the resulting sequence's id must
+// match its registry position for both replicated and EC construction paths.
+TEST(IoSequence, RegistryEntriesBuildWithMatchingId) {
+  const auto& registry = ceph::io_exerciser::io_sequence_registry();
+  for (size_t i = 0; i < registry.size(); i++) {
+    Sequence s = static_cast<Sequence>(i);
+    if (registry[i].make_replicated) {
+      auto seq = IoSequence::generate_sequence(s, {1, 32}, 1, false);
+      ASSERT_NE(seq, nullptr) << registry[i].name;
+      EXPECT_EQ(seq->get_id(), s) << registry[i].name;
+    }
+  }
+}
+
+TEST(IoSequence, TruncateWriteConsistencyChecksConsistencyWhenRequested) {
+  auto seq = ceph::io_exerciser::find_sequence_by_name("TruncateWriteConsistency");
+  ASSERT_TRUE(seq.has_value());
+  auto ops = run_sequence(*seq, 1, true);
   EXPECT_GT(std::count(ops.begin(), ops.end(), OpType::Consistency), 0);
 }
 

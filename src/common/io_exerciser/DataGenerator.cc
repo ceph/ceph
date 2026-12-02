@@ -232,8 +232,8 @@ bool HeaderedSeededRandomGenerator::validate(bufferlist& bufferlist, uint64_t of
   if (!invalid_block_offsets.empty()) {
     dout(0) << "Miscompare for read of oid=" << m_model.get_primary_oid() <<
       " offset=" << offset << " length=" << length << " pool=" << pool <<
-      (seq != Sequence::SEQUENCE_END ? " sequence=" : "") <<
-      (seq != Sequence::SEQUENCE_END ? std::to_string((int)seq) : "") <<
+      (seq != sequence_end() ? " sequence=" : "") <<
+      (seq != sequence_end() ? std::to_string((int)seq) : "") <<
       (step != -1 ? " step=" : "") <<
       (step != -1 ? std::to_string(step) : "") << dendl;
     printDebugInformationForOffsets(offset, invalid_block_offsets, bufferlist);

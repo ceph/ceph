@@ -105,20 +105,44 @@ void validate(boost::any& v, const std::vector<std::string>& values,
   v = boost::any(std::pair<int, int>{first, second});
 }
 
+// Resolve one endpoint of a "-s a,b" range. Each endpoint may be either a
+// registry name (e.g. "SequentialRead") or a non-negative integer id. Returns
+// nullopt if the token is neither.
+static std::optional<ceph::io_exerciser::Sequence> resolve_sequence_token(
+    std::string_view token) {
+  if (auto by_name = ceph::io_exerciser::find_sequence_by_name(token)) {
+    return by_name;
+  }
+  std::string parse_error;
+  uint64_t value = strict_iecstrtoll(token, &parse_error);
+  if (!parse_error.empty()) {
+    return std::nullopt;
+  }
+  return static_cast<ceph::io_exerciser::Sequence>(value);
+}
+
 struct SequencePair {};
 void validate(boost::any& v, const std::vector<std::string>& values,
               SequencePair* target_type, int) {
   po::validators::check_first_occurrence(v);
   const std::string& s = po::validators::get_single_string(values);
-  auto part = ceph::split(s).begin();
-  std::string parse_error;
-  int first = strict_iecstrtoll(*part++, &parse_error);
-  int second = strict_iecstrtoll(*part, &parse_error);
-  if (!parse_error.empty()) {
+
+  std::vector<std::string_view> parts;
+  for (std::string_view part : ceph::split(s)) {
+    parts.push_back(part);
+  }
+  // Accept either a single sequence ("18" or "WriteTruncate"), which selects
+  // just that sequence, or an inclusive range ("1,15" / "a,b").
+  if (parts.size() != 1 && parts.size() != 2) {
     throw po::validation_error(po::validation_error::invalid_option_value);
   }
-  v = boost::any(std::make_pair(static_cast<ceph::io_exerciser::Sequence>(first),
-                                static_cast<ceph::io_exerciser::Sequence>(second)));
+
+  auto first = resolve_sequence_token(parts[0]);
+  auto second = resolve_sequence_token(parts.back());
+  if (!first || !second) {
+    throw po::validation_error(po::validation_error::invalid_option_value);
+  }
+  v = boost::any(std::make_pair(*first, *second));
 }
 
 struct PluginString {};
@@ -223,7 +247,10 @@ po::options_description get_options_description() {
       "listsequence,l", "show list of sequences")(
       "dryrun,d", "test sequence, do not issue any I/O")(
       "verbose", "more verbose output during test")(
-      "sequence,s", po::value<SequencePair>(), "test specified sequence range")(
+      "sequence,s", po::value<SequencePair>(),
+      "test a single sequence or an inclusive range; each value is a sequence id "
+      "or name, e.g. '18', 'WriteTruncate', '1,15', or "
+      "'RandomReadWrite,WriteCopyResizeRead' (see --listsequence)")(
       "seed", po::value<int>(), "seed for whole test")(
       "seqseed", po::value<int>(), "seed for sequence")(
       "blocksize,b", po::value<Size>(), "block size (default 2048)")(
@@ -354,7 +381,7 @@ ceph::io_sequence::tester::SelectSeqRange::SelectSeqRange(po::variables_map& vm)
     using SeqPair = std::pair<ceph::io_exerciser::Sequence, ceph::io_exerciser::Sequence>;
     SeqPair s = vm["sequence"].as<SeqPair>();
     if (s.first < ceph::io_exerciser::Sequence::SEQUENCE_BEGIN ||
-        s.second >= ceph::io_exerciser::Sequence::SEQUENCE_END ||
+        s.second >= ceph::io_exerciser::sequence_end() ||
         s.first > s.second) {
       dout(0) << "Sequence argument out of range" << dendl;
       throw po::validation_error(po::validation_error::invalid_option_value);
@@ -370,7 +397,7 @@ ceph::io_sequence::tester::SelectSeqRange::select() {
     return *force_value;
   } else {
     return std::make_pair(ceph::io_exerciser::Sequence::SEQUENCE_BEGIN,
-                          ceph::io_exerciser::Sequence::SEQUENCE_END);
+                          ceph::io_exerciser::sequence_end());
   }
 }
 
@@ -1367,10 +1394,13 @@ void ceph::io_sequence::tester::TestRunner::list_sequence(bool testrecovery) {
         s, obj_size_range, seqseed.value_or(rng()), checkconsistency);
     }
 
-    dout(0) << s << " " << seq->get_name_with_seqseed() << dendl;
+    // Show the numeric id (the value accepted by "-s") alongside the name, so
+    // descriptively-named sequences are still selectable by number.
+    dout(0) << static_cast<int>(s) << ": " << s << " "
+            << seq->get_name_with_seqseed() << dendl;
     s = seq->getNextSupportedSequenceId();
 
-  } while (s != ceph::io_exerciser::Sequence::SEQUENCE_END);
+  } while (s != ceph::io_exerciser::sequence_end());
 }
 
 void ceph::io_sequence::tester::TestRunner::clear_tokens() {

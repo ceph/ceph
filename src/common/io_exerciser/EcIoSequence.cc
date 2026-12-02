@@ -19,65 +19,34 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
     int seed,
     bool check_consistency) {
-  switch (sequence) {
-    case Sequence::SEQUENCE_SEQ0:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ1:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ2:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ3:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ4:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ5:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ6:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ7:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ8:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ9:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ11:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ12:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ13:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ14:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ15:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ16:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ17:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ18:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ20:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ21:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ22:
-      [[fallthrough]];
-    case Sequence::SEQUENCE_SEQ23:
-      return std::make_unique<ReadInjectSequence>(obj_size_range, seed,
-                                                  sequence, km, mappinglayers, check_consistency);
-    case Sequence::SEQUENCE_SEQ10:
-      return std::make_unique<Seq10>(obj_size_range, seed, km, mappinglayers, check_consistency);
-    case Sequence::SEQUENCE_SEQ19:
-      return std::make_unique<Seq19>(obj_size_range, seed, km, mappinglayers, check_consistency);
-    case Sequence::SEQUENCE_SEQ24:
-      return std::make_unique<Seq24>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ25:
-      return std::make_unique<Seq25>(obj_size_range, seed, check_consistency);
-    case Sequence::SEQUENCE_SEQ26:
-      return std::make_unique<Seq26>(obj_size_range, seed, check_consistency);
-    default:
-      throw ceph::io_exerciser::IoException("Unrecognised sequence");
+  const int i = static_cast<int>(sequence);
+  if (i < 0 || i >= sequence_count()) {
+    throw ceph::io_exerciser::IoException("Unrecognised sequence");
   }
+  const SequenceEntry& entry = io_sequence_registry()[i];
+
+  std::unique_ptr<IoSequence> seq;
+  switch (entry.ec_support) {
+    case EcSupport::ReadInject:
+      // The common case: run the replicated pattern with read errors injected.
+      seq = std::make_unique<ReadInjectSequence>(
+          obj_size_range, seed, sequence, km, mappinglayers, check_consistency);
+      break;
+    case EcSupport::Direct:
+      // EC builds exactly the same class as a replicated pool.
+      seq = entry.make_replicated(obj_size_range, seed, check_consistency);
+      break;
+    case EcSupport::EcFailedWriteRollbackOnly:
+      seq = std::make_unique<EcFailedWriteRollbackSeq>(obj_size_range, seed, km, mappinglayers,
+                                    check_consistency);
+      break;
+    case EcSupport::EcWriteTruncateRollbackOnly:
+      seq = std::make_unique<EcWriteTruncateRollbackSeq>(obj_size_range, seed, km, mappinglayers,
+                                    check_consistency);
+      break;
+  }
+  seq->set_id(sequence);
+  return seq;
 }
 
 EcIoSequence::EcIoSequence(std::pair<int, int> obj_size_range, int seed, bool check_consistency)
@@ -211,10 +180,6 @@ ceph::io_exerciser::ReadInjectSequence::ReadInjectSequence(
   generate_random_read_inject_type();
 }
 
-Sequence ceph::io_exerciser::ReadInjectSequence::get_id() const {
-  return child_sequence->get_id();
-}
-
 std::string ceph::io_exerciser::ReadInjectSequence::get_name() const {
   std::string injected_shard = "UNKNOWN";
   if (shard_to_inject) {
@@ -296,7 +261,7 @@ ceph::io_exerciser::ReadInjectSequence::_next() {
   return DoneOp::generate();
 }
 
-ceph::io_exerciser::Seq10::Seq10(
+ceph::io_exerciser::EcFailedWriteRollbackSeq::EcFailedWriteRollbackSeq(
     std::pair<int, int> obj_size_range, int seed,
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
@@ -320,11 +285,7 @@ ceph::io_exerciser::Seq10::Seq10(
   }
 }
 
-Sequence ceph::io_exerciser::Seq10::get_id() const {
-  return Sequence::SEQUENCE_SEQ10;
-}
-
-std::string ceph::io_exerciser::Seq10::get_name() const {
+std::string ceph::io_exerciser::EcFailedWriteRollbackSeq::get_name() const {
   return "Sequential writes of length " + std::to_string(length) +
          " with queue depth 1"
          " first injecting a failed write and read it to ensure it rolls back, "
@@ -333,7 +294,7 @@ std::string ceph::io_exerciser::Seq10::get_name() const {
          "is applied";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::EcFailedWriteRollbackSeq::_next() {
   if (!inject_error_done) {
     inject_error_done = true;
     barrier = true;
@@ -396,7 +357,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
   }
 }
 
-// Seq19: for each of a small number of WriteTruncate/WriteTruncate2 cases, on
+// EcWriteTruncateRollbackSeq: for each of a small number of WriteTruncate/WriteTruncate2 cases, on
 // a freshly created object of WRITE_TRUNCATE_OBJECT_SIZE blocks:
 //   1. Inject a write error
 //   2. Issue the failed WriteTruncate and read the object to ensure it was
@@ -404,7 +365,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
 //   3. Clear the injected error
 //   4. Issue the same WriteTruncate successfully and read the object to
 //      ensure it was applied
-// Like Seq10, this is kept short because every case needs its own error
+// Like EcFailedWriteRollbackSeq, this is kept short because every case needs its own error
 // injection, so only three cases are used (one failed write each):
 //   - WriteTruncate: write at the end of the object, truncate it away
 //   - WriteTruncate: write at the start of the object, truncate to grow it
@@ -412,7 +373,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
 //     to it and grow to the largest truncate size
 // A failed write must lie within the object, so every write ends at or
 // before the object size.
-ceph::io_exerciser::Seq19::Seq19(
+ceph::io_exerciser::EcWriteTruncateRollbackSeq::EcWriteTruncateRollbackSeq(
     std::pair<int, int> obj_size_range, int seed,
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
@@ -431,11 +392,7 @@ ceph::io_exerciser::Seq19::Seq19(
   setup_inject = false;
 }
 
-Sequence ceph::io_exerciser::Seq19::get_id() const {
-  return Sequence::SEQUENCE_SEQ19;
-}
-
-std::string ceph::io_exerciser::Seq19::get_name() const {
+std::string ceph::io_exerciser::EcWriteTruncateRollbackSeq::get_name() const {
   return "WriteTruncate and WriteTruncate2 operations with edge case write "
          "locations and truncate sizes on objects of fixed size, first "
          "injecting a failed write and reading it to ensure it rolls back, "
@@ -443,7 +400,7 @@ std::string ceph::io_exerciser::Seq19::get_name() const {
          "applied";
 }
 
-std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq19::_next() {
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::EcWriteTruncateRollbackSeq::_next() {
   const WriteTruncateCase& c = cases[case_idx];
   barrier = true;
   switch (stage) {
