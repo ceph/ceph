@@ -2,6 +2,7 @@
 
 #include "fmt/format.h"
 #include "include/ceph_assert.h"
+#include "IoException.h"
 
 using IoOp = ceph::io_exerciser::IoOp;
 using OpType = ceph::io_exerciser::OpType;
@@ -120,9 +121,9 @@ ceph::io_exerciser::ReadWriteOp<opType, numIOs>::ReadWriteOp(
   auto compare = [](uint64_t offset1, uint64_t length1, uint64_t offset2,
                     uint64_t length2) {
     if (offset1 < offset2) {
-      ceph_assert(offset1 + length1 <= offset2);
+      IOEX_ASSERT(offset1 + length1 <= offset2);
     } else {
-      ceph_assert(offset2 + length2 <= offset1);
+      IOEX_ASSERT(offset2 + length2 <= offset1);
     }
   };
 
@@ -207,7 +208,7 @@ std::string ceph::io_exerciser::ReadWriteOp<opType, numIOs>::to_string(
     case OpType::Mapext:
       return fmt::format("Mapext ({})", offset_length_desc);
     default:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           fmt::format("Unsupported op type by ReadWriteOp ({})", opType));
   }
 }
@@ -504,7 +505,7 @@ std::string subop_to_string(const ComposeSubOp& s, uint64_t block_size) {
                          value_to_string(s.offset * block_size),
                          value_to_string(s.length * block_size));
     default:
-      ceph_abort_msg("Unknown ComposeSubOp kind");
+      throw ceph::io_exerciser::IoException("Unknown ComposeSubOp kind");
       return "";
   }
 }

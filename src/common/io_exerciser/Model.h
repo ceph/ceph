@@ -1,7 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include "IoException.h"
 
 /* Overview
  *
@@ -27,6 +33,15 @@ class Model {
   bool delete_objects;
   int num_objects{0};
 
+  // Runtime-error accumulation. Written from both the main thread and the
+  // asio io_thread, so protected by its own lock (independent of the RADOS
+  // completion lock). See IoException.h for the record/throw split.
+  mutable std::mutex error_lock;
+  std::vector<IoError> errors;
+  bool continue_on_error{false};
+  size_t max_errors{0};  // 0 == unlimited
+  bool stop_requested{false};
+
   void set_primary_oid(const std::string& new_oid);
   void set_secondary_oid(const std::string& new_oid);
 
@@ -42,6 +57,33 @@ class Model {
   void swap_primary_secondary_oid();
   const uint64_t get_block_size() const;
   int get_num_io() const;
+
+  // Configure how recorded runtime errors are handled. With
+  // continue_on_error == false (the default) the first recorded error sets
+  // the stop flag; otherwise the test keeps running until max_errors is
+  // reached (0 == unlimited).
+  void configure_error_handling(bool continue_on_error, size_t max_errors);
+
+  // Record a runtime failure observed against librados/the OSD. Thread-safe.
+  // Returns true if the caller should keep issuing I/O, false if the test
+  // should stop.
+  bool record_error(IoError err);
+
+  // True once a recorded error (or error-count limit) means the test should
+  // stop issuing new I/O.
+  bool should_stop() const;
+  bool has_errors() const;
+  size_t error_count() const;
+  std::vector<IoError> get_errors() const;
+
+  // Block until all outstanding asynchronous I/O for this model has
+  // completed. No-op for models that do not issue async I/O.
+  virtual void wait_for_idle() {}
+
+  // True for models that issue real RADOS I/O, so an op's success/failure is
+  // actually observed. False for the pure in-memory model used by --dryrun,
+  // where the expected-failure distinction cannot be evaluated.
+  virtual bool issues_real_io() const { return false; }
 };
 
 /* Simple RADOS I/O generator */

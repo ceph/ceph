@@ -179,38 +179,43 @@ constexpr std::string_view usage[] = {
     "",
     "ceph_test_rados_io_sequence --pool <p> --object <oid> --interactive",
     "\t Execute sequence of I/O commands from stdin. Offset and length",
-    "\t are specified with unit of blocksize. Supported commands:",
-    "\t\t create <len>",
-    "\t\t remove",
-    "\t\t swap",
-    "\t\t copy",
-    "\t\t read <off> <len> [balanced]",
-    "\t\t sparseread <off> <len> [balanced]",
-    "\t\t write|failedwrite <off> <len>",
-    "\t\t read2 <off> <len> <off> <len> [balanced]",
-    "\t\t write2|failedwrite2 <off> <len> <off> <len>",
-    "\t\t read3 <off> <len> <off> <len> <off> <len> [balanced]",
-    "\t\t write3|failedwrite3 <off> <len> <off> <len> <off> <len>",
-    "\t\t append",
-    "\t\t truncate",
-    "\t\t truncatewrite <size> <off> <len>",
-    "\t\t truncatewrite2 <size> <off> <len> <off> <len>",
-    "\t\t truncatewrite3 <size> <off> <len> <off> <len> <off> <len>",
-    "\t\t writetruncate|failedwritetruncate <off> <len> <size>",
-    "\t\t writetruncate2|failedwritetruncate2 <off> <len> <size1> <size2>",
-    "\t\t zero <off> <len>",
-    "\t\t zero2 <off> <len> <off> <len>",
-    "\t\t writeandzero <write_off> <write_len> <zero_off> <zero_len>",
-    "\t\t zeroandtruncate <zero_off> <zero_len> <truncate_size>",
-    "\t\t mapext <off> <len>",
-    "\t\t compose [fail] <write <off> <len>|zero <off> <len>|truncate <size>|"
+    "\t are specified with unit of blocksize. See 'Supported commands' below."};
+
+// The interactive command reference. Single source of truth: printed by the
+// interactive `help` command and appended to the CLI --help output.
+constexpr std::string_view interactive_commands[] = {
+    "\t create <len>",
+    "\t remove",
+    "\t swap",
+    "\t copy",
+    "\t read <off> <len> [balanced]",
+    "\t sparseread <off> <len> [balanced]",
+    "\t write|failedwrite <off> <len>",
+    "\t read2 <off> <len> <off> <len> [balanced]",
+    "\t write2|failedwrite2 <off> <len> <off> <len>",
+    "\t read3 <off> <len> <off> <len> <off> <len> [balanced]",
+    "\t write3|failedwrite3 <off> <len> <off> <len> <off> <len>",
+    "\t append",
+    "\t truncate",
+    "\t truncatewrite <size> <off> <len>",
+    "\t truncatewrite2 <size> <off> <len> <off> <len>",
+    "\t truncatewrite3 <size> <off> <len> <off> <len> <off> <len>",
+    "\t writetruncate|failedwritetruncate <off> <len> <size>",
+    "\t writetruncate2|failedwritetruncate2 <off> <len> <size1> <size2>",
+    "\t zero <off> <len>",
+    "\t zero2 <off> <len> <off> <len>",
+    "\t writeandzero <write_off> <write_len> <zero_off> <zero_len>",
+    "\t zeroandtruncate <zero_off> <zero_len> <truncate_size>",
+    "\t mapext <off> <len>",
+    "\t compose [fail] <write <off> <len>|zero <off> <len>|truncate <size>|"
     "append <len>|create <size>|remove> ... end",
-    "\t\t composeread [balanced] <read <off> <len>|sparseread <off> <len>|"
+    "\t composeread [balanced] <read <off> <len>|sparseread <off> <len>|"
     "mapext <off> <len>> ... end",
-    "\t\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
-    "\t\t clearinject <io_type> <shard> <type>",
-    "\t\t sleep",
-    "\t\t done"};
+    "\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
+    "\t clearinject <io_type> <shard> <type>",
+    "\t sleep <duration>",
+    "\t help|h|?",
+    "\t done|q|quit|exit"};
 
 po::options_description get_options_description() {
   po::options_description desc("ceph_test_rados_io options");
@@ -265,7 +270,15 @@ po::options_description get_options_description() {
       "The percentage of read operations that should be performed with "
       "balanced reads enabled. 100 by default. Doesn't affect interactive mode.")(
       "data_generation_type", po::value<std::string>(),
-      "Data generation type to use for write IOs. Default is HeaderedSeededRandom");
+      "Data generation type to use for write IOs. Default is HeaderedSeededRandom")(
+      "continue_on_error",
+      "On a runtime error, record it and keep running the sequence instead of "
+      "stopping at the first error. All errors are printed at the end. Lets a "
+      "single run reveal the full scope of a bug. Test-harness invariant "
+      "violations remain fatal.")(
+      "max_errors", po::value<uint64_t>(),
+      "With --continue_on_error, stop after this many errors have been "
+      "recorded (0 = unlimited, the default).");
 
   return desc;
 }
@@ -1202,6 +1215,28 @@ bool ceph::io_sequence::tester::TestObject::next() {
 
 bool ceph::io_sequence::tester::TestObject::finished() { return done; }
 
+bool ceph::io_sequence::tester::TestObject::should_stop() {
+  return exerciser_model->should_stop();
+}
+
+void ceph::io_sequence::tester::TestObject::drain() {
+  exerciser_model->wait_for_idle();
+}
+
+std::vector<ceph::io_exerciser::IoError>
+ceph::io_sequence::tester::TestObject::get_errors() {
+  return exerciser_model->get_errors();
+}
+
+std::string ceph::io_sequence::tester::TestObject::get_oid() {
+  return exerciser_model->get_primary_oid();
+}
+
+void ceph::io_sequence::tester::TestObject::configure_error_handling(
+    bool continue_on_error, uint64_t max_errors) {
+  exerciser_model->configure_error_handling(continue_on_error, max_errors);
+}
+
 int ceph::io_sequence::tester::TestObject::get_num_io() {
   return exerciser_model->get_num_io();
 }
@@ -1234,6 +1269,8 @@ ceph::io_sequence::tester::TestRunner::TestRunner(
   verbose = vm.contains("verbose");
   dryrun = vm.contains("dryrun");
   delete_objects = !vm.contains("dont_delete_objects");
+  continue_on_error = vm.contains("continue_on_error");
+  max_errors = vm.contains("max_errors") ? vm["max_errors"].as<uint64_t>() : 0;
 
   data_generation_type = parse_data_generation_type(vm);
 
@@ -1296,6 +1333,10 @@ void ceph::io_sequence::tester::TestRunner::help() {
   for (auto line : usage) {
     std::cout << line << std::endl;
   }
+  std::cout << "\t Supported commands:" << std::endl;
+  for (auto line : interactive_commands) {
+    std::cout << "\t" << line << std::endl;
+  }
 }
 
 void ceph::io_sequence::tester::TestRunner::list_sequence(bool testrecovery) {
@@ -1339,8 +1380,6 @@ void ceph::io_sequence::tester::TestRunner::clear_tokens() {
 std::string ceph::io_sequence::tester::TestRunner::get_token(bool allow_eof) {
   while (line.empty() || tokens == split.end()) {
     if (isatty(STDIN_FILENO)) {
-      // Flush the (async) ceph log first so any dout output from the previous
-      // op is written before the prompt, keeping the REPL output ordered.
       g_ceph_context->_log->flush();
       std::cout << "> " << std::flush;
     }
@@ -1367,6 +1406,17 @@ ceph::io_sequence::tester::TestRunner::get_optional_token() {
     ret = std::string(*tokens++);
   }
   return ret;
+}
+
+bool ceph::io_sequence::tester::TestRunner::parse_balanced_modifier() {
+  if (tokens != split.end()) {
+    std::string next(*tokens);
+    if (next == "-b" || next == "balanced") {
+      ++tokens;  // consume only a recognised modifier
+      return true;
+    }
+  }
+  return false;
 }
 
 uint64_t ceph::io_sequence::tester::TestRunner::get_numeric_token() {
@@ -1455,10 +1505,36 @@ bool ceph::io_sequence::tester::TestRunner::run_test() {
   }
 }
 
+namespace {
+// An op "expects failure" when the test wants the underlying RADOS op to
+// return an error (the Failed* variants, or a compose write marked to fail).
+// Used to pick clear, non-confusing status wording: a legitimate
+// failure-as-expected must not read like a bug, nor an expected-failure op
+// that wrongly succeeds read like a pass.
+bool op_expects_failure(ceph::io_exerciser::IoOp& op) {
+  using OpType = ceph::io_exerciser::OpType;
+  switch (op.getOpType()) {
+    case OpType::FailedWrite:
+    case OpType::FailedWrite2:
+    case OpType::FailedWrite3:
+    case OpType::FailedWriteTruncate:
+    case OpType::FailedWriteTruncate2:
+      return true;
+    case OpType::ComposeWrite:
+      return static_cast<ceph::io_exerciser::ComposeWriteOp&>(op).expect_failure;
+    default:
+      return false;
+  }
+}
+}  // namespace
+
 bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
   bool done = false;
   std::unique_ptr<ceph::io_exerciser::IoOp> ioop;
   std::unique_ptr<ceph::io_exerciser::Model> model;
+  size_t printed_errors = 0;
+  // Set if any op produced a FAILED verdict, so the process exits non-zero.
+  bool any_op_failed = false;
 
   if (dryrun) {
     int model_seed = rng();
@@ -1475,11 +1551,18 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
         spo.get_allow_pool_ec_optimizations(), balanced_read_percentage,
         data_generation_type);
   }
+  model->configure_error_handling(continue_on_error, max_errors);
 
   while (!done) {
+   try {
     const std::string op = get_token(true);
-    if (op == "done" || op == "q" || op == "quit") {
+    if (op == "done" || op == "q" || op == "quit" || op == "exit") {
       ioop = ceph::io_exerciser::DoneOp::generate();
+    } else if (op == "help" || op == "h" || op == "?") {
+      std::cout << "Supported commands:" << std::endl;
+      for (auto line : interactive_commands) {
+        std::cout << line << std::endl;
+      }
     } else if (op == "sleep") {
       uint64_t duration = get_numeric_token();
       dout(0) << "Sleep " << duration << dendl;
@@ -1495,21 +1578,13 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
     } else if (op == "read") {
       uint64_t offset = get_numeric_token();
       uint64_t length = get_numeric_token();
-      std::optional<std::string> token = get_optional_token();
-      if (token.has_value() && (*token == "-b" || *token == "balanced")) {
-        ioop = ceph::io_exerciser::SingleReadOp::generate(offset, length, true);
-      } else {
-        ioop = ceph::io_exerciser::SingleReadOp::generate(offset, length, false);
-      }
+      ioop = ceph::io_exerciser::SingleReadOp::generate(offset, length,
+                                                        parse_balanced_modifier());
     } else if (op == "sparseread") {
       uint64_t offset = get_numeric_token();
       uint64_t length = get_numeric_token();
-      std::optional<std::string> token = get_optional_token();
-      if (token.has_value() && (*token == "-b" || *token == "balanced")) {
-        ioop = ceph::io_exerciser::SingleSparseReadOp::generate(offset, length, true);
-      } else {
-        ioop = ceph::io_exerciser::SingleSparseReadOp::generate(offset, length, false);
-      }
+      ioop = ceph::io_exerciser::SingleSparseReadOp::generate(
+          offset, length, parse_balanced_modifier());
     } else if (op == "compose" || op == "composeread") {
       // Generic combo ops: an ordered list of primitive sub-ops applied in a
       // single RADOS transaction, terminated by "end".
@@ -1564,12 +1639,8 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t length1 = get_numeric_token();
       uint64_t offset2 = get_numeric_token();
       uint64_t length2 = get_numeric_token();
-      std::optional<std::string> token = get_optional_token();
-      if (token.has_value() && (*token == "-b" || *token == "balanced")) {
-        ioop = DoubleReadOp::generate(offset1, length1, offset2, length2, true);
-      } else {
-        ioop = DoubleReadOp::generate(offset1, length1, offset2, length2, false);
-      }
+      ioop = DoubleReadOp::generate(offset1, length1, offset2, length2,
+                                    parse_balanced_modifier());
     } else if (op == "read3") {
       uint64_t offset1 = get_numeric_token();
       uint64_t length1 = get_numeric_token();
@@ -1577,14 +1648,9 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t length2 = get_numeric_token();
       uint64_t offset3 = get_numeric_token();
       uint64_t length3 = get_numeric_token();
-      std::optional<std::string> token = get_optional_token();
-      if (token.has_value() && (*token == "-b" || *token == "balanced")) {
-        ioop = TripleReadOp::generate(offset1, length1, offset2, length2, offset3,
-                                    length3, true);
-      } else {
-        ioop = TripleReadOp::generate(offset1, length1, offset2, length2, offset3,
-                                    length3, false);
-      }
+      const bool balanced = parse_balanced_modifier();
+      ioop = TripleReadOp::generate(offset1, length1, offset2, length2, offset3,
+                                    length3, balanced);
     } else if (op == "write") {
       uint64_t offset = get_numeric_token();
       uint64_t length = get_numeric_token();
@@ -1717,9 +1783,13 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       } else {
         clear_tokens();
         ioop.reset();
-        dout(0) << fmt::format("Invalid error inject {}. No action performed.",
-                               inject_type)
-                << dendl;
+        any_op_failed = true;
+        derr << fmt::format(
+                    "Invalid injecterror io_type '{}'. Expected: injecterror "
+                    "<read|write> <shard> <type> <good_count> <fail_count>. "
+                    "No action performed.",
+                    inject_type)
+             << dendl;
       }
     } else if (op == "clearinject") {
       std::string inject_type = get_token();
@@ -1734,29 +1804,139 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       } else {
         clear_tokens();
         ioop.reset();
-        dout(0) << fmt::format("Invalid error inject {}. No action performed.",
-                               inject_type)
-                << dendl;
+        any_op_failed = true;
+        derr << fmt::format(
+                    "Invalid clearinject io_type '{}'. Expected: clearinject "
+                    "<read|write> <shard> <type>. No action performed.",
+                    inject_type)
+             << dendl;
       }
     } else {
       clear_tokens();
       ioop.reset();
-      dout(0) << fmt::format("Invalid op {}. No action performed.", op)
-              << dendl;
+      any_op_failed = true;
+      derr << fmt::format(
+                  "Invalid op '{}'. Type 'help' to list commands. "
+                  "No action performed.",
+                  op)
+           << dendl;
+    }
+    // A command must consume its whole input line. Leftover tokens mean too
+    // many arguments were supplied; reject the command rather than silently
+    // running it and treating the extras as further (invalid) ops.
+    if (ioop && tokens != split.end()) {
+      derr << fmt::format("Too many arguments for op '{}'. No action performed.",
+                          op)
+           << dendl;
+      any_op_failed = true;
+      clear_tokens();
+      ioop.reset();
     }
     if (ioop) {
-      dout(0) << model->get_primary_oid() << " " << ioop->to_string(model->get_block_size()) << dendl;
-      model->applyIoOp(*ioop);
-      done = ioop->getOpType() == ceph::io_exerciser::OpType::Done;
-      if (!done) {
-        ioop = ceph::io_exerciser::BarrierOp::generate();
+      const std::string op_desc =
+          fmt::format("{} {}", model->get_primary_oid(),
+                      ioop->to_string(model->get_block_size()));
+      const ceph::io_exerciser::OpType optype = ioop->getOpType();
+      const bool expects_failure = op_expects_failure(*ioop);
+      const size_t errors_before = model->error_count();
+
+      // Apply the op (and its barrier). A thrown invariant violation means the
+      // op FAILED; catch it here so we can report a verdict and keep the
+      // session alive.
+      bool threw = false;
+      std::string throw_what;
+      try {
         model->applyIoOp(*ioop);
+        done = optype == ceph::io_exerciser::OpType::Done;
+        if (!done) {
+          ioop = ceph::io_exerciser::BarrierOp::generate();
+          model->applyIoOp(*ioop);
+        }
+      } catch (const ceph::io_exerciser::IoException& e) {
+        threw = true;
+        throw_what = e.what();
+        clear_tokens();
       }
+
+      // A single result line per op carrying a clear OK / FAILED verdict.
+      // Distinct wording is used for ops that are expected to fail,
+      // so a legitimate "failed as expected" is never confused with a bug
+      // (nor an expected-failure op that wrongly succeeds).
+      if (optype != ceph::io_exerciser::OpType::Done) {
+        const bool op_failed = threw || (model->error_count() > errors_before);
+        any_op_failed |= op_failed;
+        std::string status;
+        if (op_failed) {
+          if (threw) {
+            status = fmt::format("FAILED ({})", throw_what);
+          } else {
+            status = expects_failure ? "FAILED (succeeded unexpectedly)"
+                                     : "FAILED";
+          }
+          // Log failures at error level (-1) so they stand out in the log.
+          derr << op_desc << ": " << status << dendl;
+        } else {
+          status = expects_failure ? "OK (failed as expected)" : "OK";
+          dout(0) << op_desc << ": " << status << dendl;
+        }
+      }
+
+      // Flush the async log so the result line is written before the detailed
+      // error lines below (and before the next prompt).
+      g_ceph_context->_log->flush();
+
+      // Detailed runtime errors recorded against the model (e.g. async read
+      // validation failures). These supplement the FAILED verdict above.
+      auto errs = model->get_errors();
+      for (size_t i = printed_errors; i < errs.size(); i++) {
+        std::cerr << fmt::format("Error: {}: {}", errs[i].op_desc,
+                                 errs[i].detail)
+                  << std::endl;
+      }
+      printed_errors = errs.size();
+    }
+   } catch (const std::exception& e) {
+      // Any parse or model error (malformed/overlapping op, a bad numeric
+      // argument, an invalid op, etc.): report it and keep the interactive
+      // session alive rather than aborting it.
+      // Flush the async log first so the op echo precedes the error line.
+      g_ceph_context->_log->flush();
+      std::cerr << "Error: " << e.what() << std::endl;
+      any_op_failed = true;
+      clear_tokens();
     }
   }
 
-  return true;
+  // Non-zero exit if any op failed (thrown invariant violation or a recorded
+  // runtime error).
+  return !(any_op_failed || model->has_errors());
 }
+
+namespace {
+// Print a numbered summary of all runtime errors recorded during a test run.
+// Primary errors (the first observed per object) are the trustworthy ones;
+// errors recorded after a primary may be cascades from a diverged model.
+void print_error_summary(
+    const std::vector<ceph::io_exerciser::IoError>& errors) {
+  // Flush the async ceph log so the summary isn't interleaved with dout output.
+  g_ceph_context->_log->flush();
+  std::cerr << "\n==================== TEST FAILED ===================="
+            << std::endl;
+  std::cerr << errors.size() << " error(s) recorded:" << std::endl;
+  int n = 0;
+  for (const auto& e : errors) {
+    std::cerr << fmt::format(
+                     "  [{}] oid={} seq={} step={}{}\n        op: {}\n"
+                     "        {}",
+                     ++n, e.oid, e.seq_id, e.step,
+                     e.primary ? "" : " (subsequent - model may have diverged)",
+                     e.op_desc.empty() ? "(unknown)" : e.op_desc, e.detail)
+              << std::endl;
+  }
+  std::cerr << "====================================================="
+            << std::endl;
+}
+}  // namespace
 
 bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
   // Create a test for each object
@@ -1779,6 +1959,8 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
               primary_name, secondary_name, rados, asio, sbs, spo, sos, snt, ssr, rng, lock, cond,
               dryrun, verbose, seqseed, testrecovery, checkconsistency, delete_objects,
               balanced_read_percentage, data_generation_type));
+      test_objects.back()->configure_error_handling(continue_on_error,
+                                                    max_errors);
     }
     catch (const std::runtime_error &e) {
       std::cerr << "Error: " << e.what() << std::endl;
@@ -1798,24 +1980,48 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
   // objects are waiting for I/O to complete then wait on a cond
   // that is signalled each time an I/O completes
 
+  // Runtime errors surfaced on the main thread as IoExceptions (test-harness
+  // invariant violations from the model/sequence generator). These are always
+  // fatal - they indicate a bug in the test itself, not an OSD finding.
+  std::vector<ceph::io_exerciser::IoError> harness_errors;
+
+  // An object requests a stop either by throwing (caught below) or by having
+  // its model record a runtime error in fail-fast mode (should_stop()).
+  bool stop = false;
+
   bool started_io = true;
   bool need_wait = true;
-  while (started_io || need_wait) {
+  while ((started_io || need_wait) && !stop) {
     started_io = false;
     need_wait = false;
     for (auto obj = test_objects.begin(); obj != test_objects.end(); ++obj) {
       std::shared_ptr<ceph::io_sequence::tester::TestObject> to = *obj;
-      if (!to->finished()) {
+      if (!to->finished() && !to->should_stop()) {
         lock.lock();
         bool ready = to->readyForIo();
         lock.unlock();
         if (ready) {
-          to->next();
+          try {
+            to->next();
+          } catch (const ceph::io_exerciser::IoException& e) {
+            harness_errors.push_back(ceph::io_exerciser::IoError{
+                .oid = to->get_oid(), .detail = e.what()});
+            stop = true;
+            break;
+          }
           started_io = true;
         } else {
           need_wait = true;
         }
       }
+      // A fail-fast runtime error (recorded on the io_thread) stops the run.
+      if (to->should_stop()) {
+        stop = true;
+        break;
+      }
+    }
+    if (stop) {
+      break;
     }
     if (!started_io && need_wait) {
       std::unique_lock l(lock);
@@ -1836,13 +2042,29 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
     }
   }
 
+  // Drain any outstanding asynchronous I/O before tearing the objects down, so
+  // in-flight completion callbacks (which reference the model) do not run
+  // against freed state. This also lets late errors be recorded.
+  for (auto& to : test_objects) {
+    to->drain();
+  }
+
+  // Gather every recorded error: harness (exception) errors first, then the
+  // per-object runtime errors accumulated by the models.
+  std::vector<ceph::io_exerciser::IoError> all_errors = std::move(harness_errors);
   int total_io = 0;
   for (auto obj = test_objects.begin(); obj != test_objects.end(); ++obj) {
     std::shared_ptr<ceph::io_sequence::tester::TestObject> to = *obj;
     total_io += to->get_num_io();
-    ceph_assert(to->finished());
+    auto errs = to->get_errors();
+    all_errors.insert(all_errors.end(), errs.begin(), errs.end());
   }
   dout(0) << "Total number of IOs = " << total_io << dendl;
+
+  if (!all_errors.empty()) {
+    print_error_summary(all_errors);
+    return false;
+  }
 
   return true;
 }
@@ -1879,7 +2101,15 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (!runner->run_test()) {
+  // Safety net: any IoException (or other std::exception) that escapes the
+  // test loops is reported and turned into a non-zero exit rather than an
+  // unhandled-exception terminate / core dump.
+  try {
+    if (!runner->run_test()) {
+      return 1;
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << std::endl;
     return 1;
   }
 

@@ -95,11 +95,11 @@ void ObjectModel::applyIoOp(IoOp& op) {
        &num_io = num_io,
        &reads = reads,
        &writes = writes]<OpType opType, int N>(ReadWriteOp<opType, N>& readOp) {
-        ceph_assert(primary_created);
+        IOEX_ASSERT(primary_created);
         for (int i = 0; i < N; i++) {
-          ceph_assert(readOp.offset[i] + readOp.length[i] <= primary_contents.size());
+          IOEX_ASSERT(readOp.offset[i] + readOp.length[i] <= primary_contents.size());
           // Not allowed: read overlapping with parallel write
-          ceph_assert(!writes.intersects(readOp.offset[i], readOp.length[i]));
+          IOEX_ASSERT(!writes.intersects(readOp.offset[i], readOp.length[i]));
           reads.union_insert(readOp.offset[i], readOp.length[i]);
         }
         num_io++;
@@ -211,16 +211,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
   auto record_read = [&](uint64_t offset, uint64_t length,
                          bool assert_in_range) {
     if (assert_in_range) {
-      ceph_assert(offset + length <= primary_contents.size());
+      IOEX_ASSERT(offset + length <= primary_contents.size());
     }
-    ceph_assert(!writes.intersects(offset, length));
+    IOEX_ASSERT(!writes.intersects(offset, length));
     reads.union_insert(offset, length);
   };
 
   // Record a write/zero sub-op's range (no overlap with a parallel read/write).
   auto record_write = [&](uint64_t offset, uint64_t length) {
-    ceph_assert(!reads.intersects(offset, length));
-    ceph_assert(!writes.intersects(offset, length));
+    IOEX_ASSERT(!reads.intersects(offset, length));
+    IOEX_ASSERT(!writes.intersects(offset, length));
     writes.union_insert(offset, length);
   };
 
@@ -232,7 +232,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
     for (auto& s : composeOp.subops) {
       switch (s.kind) {
         case SubOpKind::Read:
-          ceph_assert(primary_created);
+          IOEX_ASSERT(primary_created);
           record_read(s.offset, s.length, /*assert_in_range=*/true);
           break;
         case SubOpKind::SparseRead:
@@ -241,13 +241,13 @@ void ObjectModel::applyIoOp(IoOp& op) {
           record_read(s.offset, s.length, /*assert_in_range=*/false);
           break;
         case SubOpKind::Mapext:
-          ceph_assert(primary_created);
+          IOEX_ASSERT(primary_created);
           if (s.length > 0) {
             record_read(s.offset, s.length, /*assert_in_range=*/true);
           }
           break;
         default:
-          ceph_abort_msg("Read sub-op in ComposeRead");
+          throw ceph::io_exerciser::IoException("Read sub-op in ComposeRead");
           break;
       }
     }
@@ -279,13 +279,13 @@ void ObjectModel::applyIoOp(IoOp& op) {
           has_mutating_write = true;
           break;
         default:
-          ceph_abort_msg("Read sub-op in ComposeWrite");
+          throw ceph::io_exerciser::IoException("Read sub-op in ComposeWrite");
           break;
       }
     }
     if (needs_exclusive) {
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
     }
 
     const bool expect_failure = composeOp.expect_failure;
@@ -354,7 +354,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
           apply_truncate(s.size);
           break;
         case SubOpKind::Create:
-          ceph_assert(!primary_created);
+          IOEX_ASSERT(!primary_created);
           primary_created = true;
           if (expect_failure) {
             // Seed write_seeds so the RadosIo pass can generate the (discarded)
@@ -380,7 +380,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
           primary_allocated.resize(0);
           break;
         default:
-          ceph_abort_msg("Read sub-op in ComposeWrite");
+          throw ceph::io_exerciser::IoException("Read sub-op in ComposeWrite");
           break;
       }
     }
@@ -404,8 +404,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
         }
         for (int i = 0; i < N; i++) {
           // Not allowed: write overlapping with parallel read or write
-          ceph_assert(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-          ceph_assert(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
+          IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
+          IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
           writes.union_insert(writeOp.offset[i], writeOp.length[i]);
           uint64_t alloc_end =
                (allocation_mode_local == AllocationMode::ErasureCoded)
@@ -436,8 +436,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
            primary_created = true;
          }
          for (int i = 0; i < N; i++) {
-           ceph_assert(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-           ceph_assert(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
+           IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
+           IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
            writes.union_insert(writeOp.offset[i], writeOp.length[i]);
            zero_with_allocation(writeOp.offset[i], writeOp.offset[i] + writeOp.length[i]);
            if (writeOp.offset[i] + writeOp.length[i] >= primary_contents.size()) {
@@ -456,13 +456,13 @@ void ObjectModel::applyIoOp(IoOp& op) {
        &writes = writes]<OpType opType, int N>(ReadWriteOp<opType, N> writeOp) {
         // Ensure write should still be valid, even though we are expecting OSD
         // failure
-        ceph_assert(primary_created);
+        IOEX_ASSERT(primary_created);
         for (int i = 0; i < N; i++) {
           // Not allowed: write overlapping with parallel read or write
-          ceph_assert(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-          ceph_assert(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
+          IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
+          IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
           writes.union_insert(writeOp.offset[i], writeOp.length[i]);
-          ceph_assert(writeOp.offset[i] + writeOp.length[i] <= primary_contents.size());
+          IOEX_ASSERT(writeOp.offset[i] + writeOp.length[i] <= primary_contents.size());
         }
         num_io++;
       };
@@ -486,9 +486,9 @@ void ObjectModel::applyIoOp(IoOp& op) {
     } break;
 
     case OpType::Copy:
-      ceph_assert(primary_created && secondary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(primary_created && secondary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       write_seeds.clear();
       // The target object may be larger than the source - however, it will be replaced by a new object rather than overwriting
       // and padding the old object. Therefore, the target object should now be the same size as the source object.
@@ -499,9 +499,9 @@ void ObjectModel::applyIoOp(IoOp& op) {
       break;
 
     case OpType::Create:
-      ceph_assert(!primary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(!primary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       write_seeds.clear();
       primary_created = true;
       primary_contents.resize(static_cast<CreateOp&>(op).size);
@@ -511,18 +511,18 @@ void ObjectModel::applyIoOp(IoOp& op) {
       break;
 
     case OpType::Truncate: {
-      ceph_assert(primary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(primary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       write_seeds.clear();
       auto new_size = static_cast<TruncateOp&>(op).size;
       apply_truncate(new_size);
     } break;
 
     case OpType::Remove: {
-      ceph_assert(primary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(primary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       write_seeds.clear();
       if (!delete_objects) {
         const std::string new_primary_oid = primary_oid_base + "_" + std::to_string(++num_objects);
@@ -544,7 +544,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
       // Still track ranges for concurrent-io conflict detection.
       write_seeds.clear();
       SingleSparseReadOp& readOp = static_cast<SingleSparseReadOp&>(op);
-      ceph_assert(!writes.intersects(readOp.offset[0], readOp.length[0]));
+      IOEX_ASSERT(!writes.intersects(readOp.offset[0], readOp.length[0]));
       reads.union_insert(readOp.offset[0], readOp.length[0]);
       num_io++;
     } break;
@@ -582,16 +582,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
       if (!primary_created) {
         primary_created = true;
       }
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       SingleTruncateWriteOp& truncWriteOp = static_cast<SingleTruncateWriteOp&>(op);
       // Blocks that the truncate adds have seed 0, so they read as zeros.
       primary_contents.resize(truncWriteOp.size);
       primary_allocated.resize(truncWriteOp.size, false);
       // Now apply the write operations
       for (int i = 0; i < 1; i++) {
-        ceph_assert(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        ceph_assert(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
         writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
         if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
           primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
@@ -611,16 +611,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
       if (!primary_created) {
         primary_created = true;
       }
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       DoubleTruncateWriteOp& truncWriteOp = static_cast<DoubleTruncateWriteOp&>(op);
       // Blocks that the truncate adds have seed 0, so they read as zeros.
       primary_contents.resize(truncWriteOp.size);
       primary_allocated.resize(truncWriteOp.size, false);
       // Now apply the write operations
       for (int i = 0; i < 2; i++) {
-        ceph_assert(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        ceph_assert(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
         writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
         if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
           primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
@@ -640,16 +640,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
       if (!primary_created) {
         primary_created = true;
       }
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       TripleTruncateWriteOp& truncWriteOp = static_cast<TripleTruncateWriteOp&>(op);
       // Blocks that the truncate adds have seed 0, so they read as zeros.
       primary_contents.resize(truncWriteOp.size);
       primary_allocated.resize(truncWriteOp.size, false);
       // Now apply the write operations
       for (int i = 0; i < 3; i++) {
-        ceph_assert(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        ceph_assert(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
+        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
         writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
         if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
           primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
@@ -667,30 +667,30 @@ void ObjectModel::applyIoOp(IoOp& op) {
     } break;
 
     case OpType::FailedWrite: {
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       write_seeds.clear();
       SingleWriteOp& writeOp = static_cast<SingleWriteOp&>(op);
       verify_failed_write_and_record(writeOp);
     } break;
     case OpType::FailedWrite2: {
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       write_seeds.clear();
       DoubleWriteOp& writeOp = static_cast<DoubleWriteOp&>(op);
       verify_failed_write_and_record(writeOp);
     } break;
     case OpType::FailedWrite3: {
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       write_seeds.clear();
       TripleWriteOp& writeOp = static_cast<TripleWriteOp&>(op);
       verify_failed_write_and_record(writeOp);
     } break;
     case OpType::WriteTruncate: {
-      ceph_assert(primary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(primary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       SingleWriteTruncateOp& writeTruncOp = static_cast<SingleWriteTruncateOp&>(op);
-      ceph_assert(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
       if (writeTruncOp.offset + writeTruncOp.length > primary_contents.size()) {
         primary_contents.resize(writeTruncOp.offset + writeTruncOp.length);
@@ -705,12 +705,12 @@ void ObjectModel::applyIoOp(IoOp& op) {
       num_io++;
     } break;
     case OpType::WriteTruncate2: {
-      ceph_assert(primary_created);
-      ceph_assert(reads.empty());
-      ceph_assert(writes.empty());
+      IOEX_ASSERT(primary_created);
+      IOEX_ASSERT(reads.empty());
+      IOEX_ASSERT(writes.empty());
       DoubleWriteTruncateOp& writeTruncOp = static_cast<DoubleWriteTruncateOp&>(op);
-      ceph_assert(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
       if (writeTruncOp.offset + writeTruncOp.length > primary_contents.size()) {
         primary_contents.resize(writeTruncOp.offset + writeTruncOp.length);
@@ -727,23 +727,23 @@ void ObjectModel::applyIoOp(IoOp& op) {
       num_io++;
     } break;
     case OpType::FailedWriteTruncate: {
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       write_seeds.clear();
       SingleFailedWriteTruncateOp& writeTruncOp = static_cast<SingleFailedWriteTruncateOp&>(op);
-      ceph_assert(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      ceph_assert(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
+      IOEX_ASSERT(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
       num_io++;
     } break;
     case OpType::FailedWriteTruncate2: {
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       write_seeds.clear();
       DoubleFailedWriteTruncateOp& writeTruncOp = static_cast<DoubleFailedWriteTruncateOp&>(op);
-      ceph_assert(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
+      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      ceph_assert(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
+      IOEX_ASSERT(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
       num_io++;
     } break;
     case OpType::WriteZeroData: {
@@ -751,8 +751,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
       if (!primary_created) {
         primary_created = true;
       }
-      ceph_assert(!reads.intersects(wzdOp.offset[0], wzdOp.length[0]));
-      ceph_assert(!writes.intersects(wzdOp.offset[0], wzdOp.length[0]));
+      IOEX_ASSERT(!reads.intersects(wzdOp.offset[0], wzdOp.length[0]));
+      IOEX_ASSERT(!writes.intersects(wzdOp.offset[0], wzdOp.length[0]));
       writes.union_insert(wzdOp.offset[0], wzdOp.length[0]);
       {
         uint64_t alloc_end =
@@ -781,10 +781,10 @@ void ObjectModel::applyIoOp(IoOp& op) {
         primary_created = true;
       }
       WriteAndZeroOp& wzOp = static_cast<WriteAndZeroOp&>(op);
-      ceph_assert(!reads.intersects(wzOp.write_offset, wzOp.write_length));
-      ceph_assert(!writes.intersects(wzOp.write_offset, wzOp.write_length));
-      ceph_assert(!reads.intersects(wzOp.zero_offset, wzOp.zero_length));
-      ceph_assert(!writes.intersects(wzOp.zero_offset, wzOp.zero_length));
+      IOEX_ASSERT(!reads.intersects(wzOp.write_offset, wzOp.write_length));
+      IOEX_ASSERT(!writes.intersects(wzOp.write_offset, wzOp.write_length));
+      IOEX_ASSERT(!reads.intersects(wzOp.zero_offset, wzOp.zero_length));
+      IOEX_ASSERT(!writes.intersects(wzOp.zero_offset, wzOp.zero_length));
       writes.union_insert(wzOp.write_offset, wzOp.write_length);
       writes.union_insert(wzOp.zero_offset, wzOp.zero_length);
       uint64_t write_end = wzOp.write_offset + wzOp.write_length;
@@ -811,8 +811,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
         primary_created = true;
       }
       ZeroAndTruncateOp& ztOp = static_cast<ZeroAndTruncateOp&>(op);
-      ceph_assert(!reads.intersects(ztOp.zero_offset, ztOp.zero_length));
-      ceph_assert(!writes.intersects(ztOp.zero_offset, ztOp.zero_length));
+      IOEX_ASSERT(!reads.intersects(ztOp.zero_offset, ztOp.zero_length));
+      IOEX_ASSERT(!writes.intersects(ztOp.zero_offset, ztOp.zero_length));
       writes.union_insert(ztOp.zero_offset, ztOp.zero_length);
       ensure_size(ztOp.zero_offset + ztOp.zero_length);
       if (ztOp.zero_offset + ztOp.zero_length >= primary_contents.size()) {
@@ -827,9 +827,9 @@ void ObjectModel::applyIoOp(IoOp& op) {
     } break;
     case OpType::Mapext: {
       MapextOp& mop = static_cast<MapextOp&>(op);
-      ceph_assert(primary_created);
+      IOEX_ASSERT(primary_created);
       if (mop.length[0] > 0) {
-        ceph_assert(!writes.intersects(mop.offset[0], mop.length[0]));
+        IOEX_ASSERT(!writes.intersects(mop.offset[0], mop.length[0]));
         reads.union_insert(mop.offset[0], mop.length[0]);
       }
       num_io++;

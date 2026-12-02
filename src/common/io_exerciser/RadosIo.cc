@@ -77,7 +77,10 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
       balanced_read_percentage(balanced_read_percentage) {
   int rc;
   rc = rados.ioctx_create(pool.c_str(), io);
-  ceph_assert(rc == 0);
+  if (rc != 0) {
+    throw ceph::io_exerciser::IoException(
+        fmt::format("failed to create ioctx for pool {}, rc={}", pool, rc));
+  }
   io.set_no_version_on_read(true);
   if (!is_replicated_pool) {
     cc = std::make_unique<ConsistencyChecker>(rados, asio, pool);
@@ -103,6 +106,20 @@ void RadosIo::wait_for_io(int count) {
   while (outstanding_io > count) {
     cond.wait(l);
   }
+}
+
+void RadosIo::wait_for_idle() { wait_for_io(0); }
+
+void RadosIo::record_io_error(const std::string& op_desc,
+                              const std::string& detail) {
+  IoError err;
+  err.oid = get_primary_oid();
+  err.seq_id = seq ? static_cast<int>(seq->get_id()) : -1;
+  err.step = seq ? seq->get_step() : -1;
+  err.op_desc = op_desc;
+  err.detail = detail;
+  // record_error is thread-safe; the main loop polls should_stop().
+  record_error(std::move(err));
 }
 
 template <int N>
@@ -154,8 +171,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       op_info->bufferlist[0] = db->generate_data(0, opSize);
       librados::ObjectWriteOperation wop;
       wop.write_full(op_info->bufferlist[0]);
-      auto create_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto create_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -169,8 +190,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       auto op_info = std::make_shared<AsyncOpInfo<0>>();
       librados::ObjectWriteOperation wop;
       wop.truncate(opSize * block_size);
-      auto truncate_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto truncate_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid, std::move(wop), 0,
@@ -188,8 +213,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       auto op_info = std::make_shared<AsyncOpInfo<0>>();
       librados::ObjectWriteOperation wop;
       wop.remove();
-      auto remove_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto remove_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -205,9 +234,11 @@ void RadosIo::applyIoOp(IoOp& op) {
       if (!is_consistent) {
         std::stringstream strstream;
         cc->print_results(strstream);
-        std::cerr << strstream.str() << std::endl;
+        const std::string results = strstream.str();
+        std::cerr << results << std::endl;
+        record_io_error(op.to_string(block_size),
+                        "consistency check failed: " + results);
       }
-      ceph_assert(is_consistent);
       finish_io();
       break;
     }
@@ -217,8 +248,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       auto op_info = std::make_shared<AsyncOpInfo<0>>();
       librados::ObjectWriteOperation wop;
       wop.copy_from(primary_oid.c_str(), io, io.get_last_version(), 0);
-      auto write_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto write_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, secondary_oid,
@@ -294,8 +329,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       librados::ObjectWriteOperation wop;
       wop.write(wzOp.write_offset * block_size, write_op_info->bufferlist[0]);
       wop.zero(wzOp.zero_offset * block_size, wzOp.zero_length * block_size);
-      auto writeandzero_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto writeandzero_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -310,8 +349,12 @@ void RadosIo::applyIoOp(IoOp& op) {
       librados::ObjectWriteOperation wop;
       wop.zero(ztOp.zero_offset * block_size, ztOp.zero_length * block_size);
       wop.truncate(ztOp.truncate_size * block_size);
-      auto zeroandtruncate_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = op.to_string(block_size);
+      auto zeroandtruncate_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -329,7 +372,7 @@ void RadosIo::applyIoOp(IoOp& op) {
       applyInjectOp(op);
       break;
     default:
-      ceph_abort_msg("Unrecognised Op");
+      throw ceph::io_exerciser::IoException("Unrecognised Op");
       break;
   }
 }
@@ -339,6 +382,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                          ReadWriteOp<opType, N> readOp) {
     auto op_info =
         std::make_shared<AsyncOpInfo<N>>(readOp.offset, readOp.length);
+    const std::string op_desc = static_cast<const IoOp&>(readOp).to_string(block_size);
 
     librados::ObjectReadOperation rop;
     for (int i = 0; i < N; i++) {
@@ -346,14 +390,24 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                readOp.length[i] * block_size, &op_info->bufferlist[i],
                nullptr);
     }
-    auto read_cb = [this, op_info](boost::system::error_code ec, version_t ver,
-                                   bufferlist bl) {
-      ceph_assert(ec == boost::system::errc::success);
+    auto read_cb = [this, op_info, op_desc](boost::system::error_code ec,
+                                            version_t ver, bufferlist bl) {
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("read failed: {} ({})",
+                                             ec.message(), ec.value()));
+        finish_io();
+        return;
+      }
       for (int i = 0; i < N; i++) {
-        ceph_assert(db->validate(op_info->bufferlist[i], op_info->offset[i],
-                                 op_info->length[i], pool,
-                                 seq ? seq->get_id() : Sequence::SEQUENCE_END,
-                                 seq ? seq->get_step() : -1));
+        if (!db->validate(op_info->bufferlist[i], op_info->offset[i],
+                          op_info->length[i], pool,
+                          seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                          seq ? seq->get_step() : -1)) {
+          record_io_error(
+              op_desc,
+              fmt::format("data mismatch at offset {} length {} (block units)",
+                          op_info->offset[i], op_info->length[i]));
+        }
       }
       finish_io();
     };
@@ -383,13 +437,17 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                          ReadWriteOp<opType, N> zeroOp) {
     auto op_info =
         std::make_shared<AsyncOpInfo<N>>(zeroOp.offset, zeroOp.length);
+    const std::string op_desc = static_cast<const IoOp&>(zeroOp).to_string(block_size);
     librados::ObjectWriteOperation wop;
     for (int i = 0; i < N; i++) {
       wop.zero(zeroOp.offset[i] * block_size,
                zeroOp.length[i] * block_size);
     }
-    auto zero_cb = [this](boost::system::error_code ec, version_t ver) {
-      ceph_assert(ec == boost::system::errc::success);
+    auto zero_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                             ec.message(), ec.value()));
+      }
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -408,8 +466,12 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       wop.write(writeOp.offset[i] * block_size,
                 op_info->bufferlist[i]);
     }
-    auto write_cb = [this](boost::system::error_code ec, version_t ver) {
-      ceph_assert(ec == boost::system::errc::success);
+    const std::string op_desc = static_cast<const IoOp&>(writeOp).to_string(block_size);
+    auto write_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                             ec.message(), ec.value()));
+      }
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -428,9 +490,13 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       wop.write(writeOp.offset[i] * block_size,
                 op_info->bufferlist[i]);
     }
-    auto write_cb = [this, writeOp](boost::system::error_code ec,
+    const std::string op_desc = static_cast<const IoOp&>(writeOp).to_string(block_size);
+    auto write_cb = [this, op_desc](boost::system::error_code ec,
                                     version_t ver) {
-      ceph_assert(ec != boost::system::errc::success);
+      if (ec == boost::system::errc::success) {
+        record_io_error(op_desc,
+                        "operation succeeded but was expected to fail");
+      }
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -450,15 +516,27 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
     auto state = std::make_shared<MapextOpState>();
     state->offset = mop.offset;
     state->length = mop.length;
+    const std::string op_desc = static_cast<const IoOp&>(mop).to_string(block_size);
 
     librados::ObjectReadOperation rop;
     rop.mapext(mop.offset[0] * block_size, mop.length[0] * block_size,
                &state->actual_map, &state->prval);
 
-    auto mapext_cb = [this, state](boost::system::error_code ec,
-                                   version_t ver, bufferlist bl) {
-      ceph_assert(ec == boost::system::errc::success);
-      ceph_assert(state->prval >= 0);
+    auto mapext_cb = [this, state, op_desc](boost::system::error_code ec,
+                                            version_t ver, bufferlist bl) {
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("mapext failed: {} ({})",
+                                             ec.message(), ec.value()));
+        finish_io();
+        return;
+      }
+      if (state->prval < 0) {
+        record_io_error(op_desc,
+                        fmt::format("mapext returned error prval {}",
+                                    state->prval));
+        finish_io();
+        return;
+      }
 
       // Compute expected extent map from the model and filter to the
       // queried [offset_bytes, offset_bytes+length_bytes) range.
@@ -523,7 +601,8 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
         }
 
         lderr(g_ceph_context) << msg << dendl;
-        ceph_abort_msg("Mapext result does not match expected extent map");
+        record_io_error(op_desc,
+                        "Mapext result does not match expected extent map");
       }
 
       finish_io();
@@ -577,13 +656,19 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
           flags = librados::OPERATION_BALANCE_READS;
         }
       }
-      auto sparse_read_cb = [this, extents, op_info](boost::system::error_code ec,
-                                                     version_t ver, bufferlist bl) {
+      const std::string op_desc = static_cast<const IoOp&>(sparseOp).to_string(block_size);
+      auto sparse_read_cb = [this, extents, op_info, op_desc](
+                                boost::system::error_code ec,
+                                version_t ver, bufferlist bl) {
         // The call must succeed (or return EIO/EAGAIN after fix).
         // A crash on the OSD side would be visible as a connection error.
-        ceph_assert(ec == boost::system::errc::success ||
-                    ec == boost::system::errc::io_error ||
-                    ec.value() == EAGAIN);
+        if (!(ec == boost::system::errc::success ||
+              ec == boost::system::errc::io_error ||
+              ec.value() == EAGAIN)) {
+          record_io_error(op_desc,
+                          fmt::format("sparse_read failed unexpectedly: {} ({})",
+                                      ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -654,8 +739,12 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       op_info->bufferlist[0].append_zero(wzdOp.length[0] * block_size);
       librados::ObjectWriteOperation wop;
       wop.write(wzdOp.offset[0] * block_size, op_info->bufferlist[0]);
-      auto writezerodata_cb = [this](boost::system::error_code ec, version_t ver) {
-        ceph_assert(ec == boost::system::errc::success);
+      const std::string op_desc = static_cast<const IoOp&>(wzdOp).to_string(block_size);
+      auto writezerodata_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -671,7 +760,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
     }
 
     default:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           fmt::format("Unsupported Read/Write operation ({})", op.getOpType()));
       break;
   }
@@ -695,8 +784,12 @@ void RadosIo::applyTruncateWriteOp(IoOp& op) {
                 op_info->bufferlist[i]);
     }
 
-    auto write_cb = [this](boost::system::error_code ec, version_t ver) {
-      ceph_assert(ec == boost::system::errc::success);
+    const std::string op_desc = static_cast<const IoOp&>(truncWriteOp).to_string(block_size);
+    auto write_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                             ec.message(), ec.value()));
+      }
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -724,7 +817,7 @@ void RadosIo::applyTruncateWriteOp(IoOp& op) {
       break;
     }
     default:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           fmt::format("Unsupported TruncateWrite operation ({})", op.getOpType()));
       break;
   }
@@ -749,12 +842,19 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
       wop.truncate(writeTruncOp.size[i] * block_size);
     }
 
-    auto write_cb = [this](boost::system::error_code ec, version_t ver) {
+    const std::string op_desc = static_cast<const IoOp&>(writeTruncOp).to_string(block_size);
+    auto write_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
       if constexpr (opType == OpType::FailedWriteTruncate ||
                     opType == OpType::FailedWriteTruncate2) {
-        ceph_assert(ec != boost::system::errc::success);
+        if (ec == boost::system::errc::success) {
+          record_io_error(op_desc,
+                          "operation succeeded but was expected to fail");
+        }
       } else {
-        ceph_assert(ec == boost::system::errc::success);
+        if (ec != boost::system::errc::success) {
+          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+                                               ec.message(), ec.value()));
+        }
       }
       finish_io();
     };
@@ -789,7 +889,7 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
       break;
     }
     default:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           fmt::format("Unsupported WriteTruncate operation ({})", op.getOpType()));
       break;
   }
@@ -831,7 +931,7 @@ void RadosIo::applyComposeWriteOp(IoOp& op) {
         wop.remove();
         break;
       default:
-        ceph_abort_msg(
+        throw ceph::io_exerciser::IoException(
             fmt::format("Unsupported sub-op in ComposeWrite ({})",
                         static_cast<int>(s.kind)));
         break;
@@ -839,12 +939,19 @@ void RadosIo::applyComposeWriteOp(IoOp& op) {
   }
 
   const bool expect_failure = composeOp.expect_failure;
-  auto write_cb = [this, expect_failure, state](boost::system::error_code ec,
-                                                version_t ver) {
+  const std::string op_desc = static_cast<const IoOp&>(composeOp).to_string(block_size);
+  auto write_cb = [this, expect_failure, state, op_desc](
+                      boost::system::error_code ec, version_t ver) {
     if (expect_failure) {
-      ceph_assert(ec != boost::system::errc::success);
+      if (ec == boost::system::errc::success) {
+        record_io_error(op_desc,
+                        "compose write succeeded but was expected to fail");
+      }
     } else {
-      ceph_assert(ec == boost::system::errc::success);
+      if (ec != boost::system::errc::success) {
+        record_io_error(op_desc, fmt::format("compose write failed: {} ({})",
+                                             ec.message(), ec.value()));
+      }
     }
     finish_io();
   };
@@ -883,7 +990,7 @@ void RadosIo::applyComposeReadOp(IoOp& op) {
                    &st.extent_map, &st.prval);
         break;
       default:
-        ceph_abort_msg(
+        throw ceph::io_exerciser::IoException(
             fmt::format("Unsupported sub-op in ComposeRead ({})",
                         static_cast<int>(s.kind)));
         break;
@@ -905,16 +1012,26 @@ void RadosIo::applyComposeReadOp(IoOp& op) {
     }
   }
 
-  auto read_cb = [this, state](boost::system::error_code ec, version_t ver,
-                               bufferlist bl) {
-    ceph_assert(ec == boost::system::errc::success);
+  const std::string op_desc = static_cast<const IoOp&>(composeOp).to_string(block_size);
+  auto read_cb = [this, state, op_desc](boost::system::error_code ec,
+                                        version_t ver, bufferlist bl) {
+    if (ec != boost::system::errc::success) {
+      record_io_error(op_desc, fmt::format("compose read failed: {} ({})",
+                                           ec.message(), ec.value()));
+      finish_io();
+      return;
+    }
     for (auto& st : state->subops) {
       switch (st.kind) {
         case SubOpKind::Read:
-          ceph_assert(db->validate(
-              st.bufferlist, st.offset, st.length, pool,
-              seq ? seq->get_id() : Sequence::SEQUENCE_END,
-              seq ? seq->get_step() : -1));
+          if (!db->validate(st.bufferlist, st.offset, st.length, pool,
+                            seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                            seq ? seq->get_step() : -1)) {
+            record_io_error(
+                op_desc,
+                fmt::format("data mismatch at offset {} length {} (block units)",
+                            st.offset, st.length));
+          }
           break;
         case SubOpKind::SparseRead:
           // TODO(compose-validation follow-up): validate returned data and the
@@ -945,11 +1062,11 @@ void RadosIo::applyInjectOp(IoOp& op) {
   ceph::messaging::osd::OSDMapRequest osdMapRequest{pool, get_primary_oid(), ""};
   int rc = send_mon_command(osdMapRequest, rados, "OSDMapRequest", {},
                             &osdmap_outbl, formatter.get());
-  ceph_assert(rc == 0);
+  if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
 
   JSONParser p;
   bool success = p.parse(osdmap_outbl.c_str(), osdmap_outbl.length());
-  ceph_assert(success);
+  if (!success) { throw ceph::io_exerciser::IoException("failed to parse OSDMap reply"); }
 
   ceph::messaging::osd::OSDMapReply reply;
   reply.decode_json(&p);
@@ -968,7 +1085,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::ReadMissingShard>
@@ -977,9 +1094,9 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else {
-        ceph_abort_msg("Unsupported inject type");
+        throw ceph::io_exerciser::IoException("Unsupported inject type");
       }
       break;
     }
@@ -994,7 +1111,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::WriteOSDAbort>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
@@ -1002,13 +1119,13 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
 
         // This inject is sent directly to the shard we want to inject the error
         // on
         osd = shard_order[errorOp.shard];
       } else {
-        ceph_abort("Unsupported inject type");
+        throw ceph::io_exerciser::IoException("Unsupported inject type");
       }
 
       break;
@@ -1023,7 +1140,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::ReadMissingShard>
@@ -1031,9 +1148,9 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else {
-        ceph_abort("Unsupported inject type");
+        throw ceph::io_exerciser::IoException("Unsupported inject type");
       }
 
       break;
@@ -1049,7 +1166,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteOSDAbort>
@@ -1057,15 +1174,15 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
       } else {
-        ceph_abort("Unsupported inject type");
+        throw ceph::io_exerciser::IoException("Unsupported inject type");
       }
 
       break;
     }
     default:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           fmt::format("Unsupported inject operation ({})", op.getOpType()));
       break;
   }

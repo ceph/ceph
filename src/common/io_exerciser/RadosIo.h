@@ -96,7 +96,17 @@ class RadosIo : public Model {
   bool readyForIoOp(IoOp& op);
   void applyIoOp(IoOp& op);
 
+  // Block until all outstanding asynchronous I/O has drained.
+  void wait_for_idle() override;
+
+  bool issues_real_io() const override { return true; }
+
  private:
+  // Record a runtime failure observed in an async completion callback (runs on
+  // the asio io_thread). Fills in the current object / sequence location and
+  // forwards to Model::record_error. Must never throw.
+  void record_io_error(const std::string& op_desc, const std::string& detail);
+
   void applyReadWriteOp(IoOp& op);
   void applyTruncateWriteOp(IoOp& op);
   void applyWriteTruncateOp(IoOp& op);

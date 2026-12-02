@@ -1,5 +1,7 @@
 #include "EcIoSequence.h"
 
+#include "IoException.h"
+
 #include <algorithm>
 #include <memory>
 
@@ -74,7 +76,7 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ26:
       return std::make_unique<Seq26>(obj_size_range, seed, check_consistency);
     default:
-      ceph_abort_msg("Unrecognised sequence");
+      throw ceph::io_exerciser::IoException("Unrecognised sequence");
   }
 }
 
@@ -104,7 +106,7 @@ void EcIoSequence::select_random_data_shard_to_inject_read_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      ceph_assert(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos);
     }
   }
   setup_inject = true;
@@ -130,7 +132,7 @@ void EcIoSequence::select_random_data_shard_to_inject_write_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      ceph_assert(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos);
     }
   }
   setup_inject = true;
@@ -152,7 +154,7 @@ void EcIoSequence::select_random_shard_to_inject_read_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      ceph_assert(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos);
     }
   }
   setup_inject = true;
@@ -178,7 +180,7 @@ void EcIoSequence::select_random_shard_to_inject_write_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      ceph_assert(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos);
     }
   }
   setup_inject = true;
@@ -237,7 +239,7 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
   switch (child_op->getOpType()) {
     case OpType::Remove:
       next_op.swap(child_op);
-      ceph_assert(shard_to_inject.has_value());
+      IOEX_ASSERT(shard_to_inject.has_value());
       switch (inject_op_type) {
         case InjectOpType::ReadEIO:
           return ClearReadErrorInjectOp::generate(*shard_to_inject, 0);
@@ -250,7 +252,7 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
         case InjectOpType::None:
           [[fallthrough]];
         default:
-          ceph_abort_msg("Unsupported operation");
+          throw ceph::io_exerciser::IoException("Unsupported operation");
       }
       break;
     case OpType::Create:
@@ -274,7 +276,7 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
         case InjectOpType::None:
           [[fallthrough]];
         default:
-          ceph_abort_msg("Unsupported operation");
+          throw ceph::io_exerciser::IoException("Unsupported operation");
       }
       break;
     default:
@@ -287,7 +289,7 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
 
 std::unique_ptr<ceph::io_exerciser::IoOp>
 ceph::io_exerciser::ReadInjectSequence::_next() {
-  ceph_abort_msg(
+  throw ceph::io_exerciser::IoException(
       "Should not reach this point, "
       "this sequence should only consume complete sequences");
 
@@ -389,7 +391,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
 
     return BarrierOp::generate();
   } else {
-    ceph_abort_msg("Sequence in undefined state. Aborting");
+    throw ceph::io_exerciser::IoException("Sequence in undefined state. Aborting");
     return DoneOp::generate();
   }
 }

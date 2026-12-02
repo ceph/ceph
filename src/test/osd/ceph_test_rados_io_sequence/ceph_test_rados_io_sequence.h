@@ -474,6 +474,16 @@ class TestObject {
   bool next();
   bool finished();
 
+  // True once the underlying model has recorded a runtime error that means
+  // this object should stop issuing new I/O (fail-fast, or error limit hit).
+  bool should_stop();
+  // Block until all outstanding asynchronous I/O for this object completes.
+  void drain();
+  // Snapshot of runtime errors recorded against this object.
+  std::vector<ceph::io_exerciser::IoError> get_errors();
+  std::string get_oid();
+  void configure_error_handling(bool continue_on_error, uint64_t max_errors);
+
  protected:
   std::unique_ptr<ceph::io_exerciser::Model> exerciser_model;
   std::pair<int, int> obj_size_range;
@@ -529,6 +539,8 @@ class TestRunner {
   bool verbose;
   bool dryrun;
   bool delete_objects;
+  bool continue_on_error;
+  uint64_t max_errors;
   std::optional<int> seqseed;
   bool interactive;
 
@@ -560,6 +572,11 @@ class TestRunner {
   std::optional<std::string> get_optional_token();
   uint64_t get_numeric_token();
   std::optional<uint64_t> get_optional_numeric_token();
+
+  // Consume a trailing "-b"/"balanced" read modifier if present and return
+  // true. A non-modifier token is left in place (so it is reported as a
+  // superfluous argument), not silently swallowed.
+  bool parse_balanced_modifier();
 
   // Parse a single compose sub-op given its leading keyword, consuming its
   // numeric arguments. Returns std::nullopt if the keyword is not a valid

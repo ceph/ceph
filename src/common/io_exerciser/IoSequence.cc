@@ -1,4 +1,6 @@
 #include "IoSequence.h"
+
+#include "IoException.h"
 #include <algorithm>
 #include <functional>
 #include <set>
@@ -131,7 +133,7 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ9:
       return std::make_unique<Seq9>(obj_size_range, seed, check_consistency);
     case Sequence::SEQUENCE_SEQ10:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           "Sequence 10 only supported for erasure coded pools "
           "through the EcIoSequence interface");
       return nullptr;
@@ -152,7 +154,7 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ18:
       return std::make_unique<Seq18>(obj_size_range, seed, check_consistency);
     case Sequence::SEQUENCE_SEQ19:
-      ceph_abort_msg(
+      throw ceph::io_exerciser::IoException(
           "Sequence 19 only supported for erasure coded pools "
           "through the EcIoSequence interface");
       return nullptr;
@@ -1529,7 +1531,7 @@ ceph::io_exerciser::Seq24::_next() {
           return ZeroAndTruncateOp::generate(
               zero_offset, zero_length, truncate_size);
       }
-      ceph_abort_msg("Unreachable layout in Seq24");
+      throw ceph::io_exerciser::IoException("Unreachable layout in Seq24");
 
     case Phase::BarrierBeforeMapext:
       phase = Phase::EmitMapext;
@@ -1587,7 +1589,7 @@ ceph::io_exerciser::Seq24::_next() {
       return BarrierOp::generate();
   }
 
-  ceph_abort_msg("Unreachable phase in Seq24");
+  throw ceph::io_exerciser::IoException("Unreachable phase in Seq24");
 }
 
 namespace {
@@ -1677,7 +1679,7 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq25::make_subop(
       sub.length = COMPOSE_APPEND_LENGTH;
       break;
     default:
-      ceph_abort_msg("Unexpected write-family verb in Seq25");
+      throw ceph::io_exerciser::IoException("Unexpected write-family verb in Seq25");
       break;
   }
   return sub;
@@ -1731,7 +1733,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq25::_next() {
       return BarrierOp::generate();
   }
 
-  ceph_abort_msg("Unreachable stage in Seq25");
+  throw ceph::io_exerciser::IoException("Unreachable stage in Seq25");
 }
 
 ceph::io_exerciser::Seq26::Seq26(std::pair<int, int> obj_size_range, int seed,
@@ -1769,7 +1771,7 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::Seq26::make_subop(
       sub.length = obj_size;
       break;
     default:
-      ceph_abort_msg("Unexpected read-family verb in Seq26");
+      throw ceph::io_exerciser::IoException("Unexpected read-family verb in Seq26");
       break;
   }
   return sub;
@@ -1815,5 +1817,5 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq26::_next() {
       return BarrierOp::generate();
   }
 
-  ceph_abort_msg("Unreachable stage in Seq26");
+  throw ceph::io_exerciser::IoException("Unreachable stage in Seq26");
 }

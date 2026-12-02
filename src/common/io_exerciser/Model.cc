@@ -33,3 +33,40 @@ void Model::swap_primary_secondary_oid() {
 const uint64_t Model::get_block_size() const { return block_size; }
 
 int Model::get_num_io() const { return num_io; }
+
+void Model::configure_error_handling(bool continue_on_error, size_t max_errors) {
+    std::lock_guard l(error_lock);
+    this->continue_on_error = continue_on_error;
+    this->max_errors = max_errors;
+}
+
+bool Model::record_error(IoError err) {
+    std::lock_guard l(error_lock);
+    err.primary = errors.empty();
+    errors.push_back(std::move(err));
+    const bool over_limit = (max_errors != 0 && errors.size() >= max_errors);
+    if (!continue_on_error || over_limit) {
+        stop_requested = true;
+    }
+    return !stop_requested;
+}
+
+bool Model::should_stop() const {
+    std::lock_guard l(error_lock);
+    return stop_requested;
+}
+
+bool Model::has_errors() const {
+    std::lock_guard l(error_lock);
+    return !errors.empty();
+}
+
+size_t Model::error_count() const {
+    std::lock_guard l(error_lock);
+    return errors.size();
+}
+
+std::vector<ceph::io_exerciser::IoError> Model::get_errors() const {
+    std::lock_guard l(error_lock);
+    return errors;
+}
