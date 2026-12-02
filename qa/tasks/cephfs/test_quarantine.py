@@ -941,31 +941,6 @@ class TestQuarantineMgrAsyncJobs(QuarantineTestBase):
 
     # -- tests ---------------------------------------------------------------
 
-    def test_purge_of_quarantined_trash_is_deferred(self):
-        """
-        The trash of a subvolume removed with --retain-snapshots lives inside
-        the subvolume. Purging it while the subvolume is quarantined must be
-        deferred, keeping the trash entry, and complete after disable.
-        """
-        self.config_set('mgr', 'mgr/volumes/pause_purging', True)
-        self._fs_cmd("subvolume", "rm", self.volname, self.SUBVOLUME_NAME,
-                     "--retain-snapshots")
-        trash = self._trash_entries()
-        self.assertEqual(len(trash), 1, "expected one trash entry: %s" % trash)
-
-        self.enable_and_wait()
-        self.config_set('mgr', 'mgr/volumes/pause_purging', False)
-
-        # the trash link must survive: dropping it would orphan the data
-        # left inside the subvolume
-        self._hold_quarantine(lambda: self._trash_entries() == trash,
-                              "trash entry was dropped while quarantined")
-
-        self._quarantine_disable()
-        self._wait_for(lambda: self._trash_entries() == [],
-                       self.RESUME_TIMEOUT,
-                       "trash not purged after quarantine was lifted")
-
     def test_clone_from_quarantined_source_fails_and_detaches(self):
         """
         A clone whose source is quarantined fails with a clear reason. Its

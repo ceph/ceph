@@ -6766,48 +6766,6 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
-    def test_subvolume_retain_snapshot_trash_busy_recreate(self):
-        """
-        ensure retained subvolume recreate fails if its trash is not yet purged
-        """
-        subvolume = self._gen_subvol_name()
-        snapshot = self._gen_subvol_snap_name()
-
-        # create subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # snapshot subvolume
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
-
-        # remove with snapshot retention
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
-
-        # fake a trash entry
-        self._update_fake_trash(subvolume)
-
-        # recreate subvolume
-        try:
-            self._fs_cmd("subvolume", "create", self.volname, subvolume)
-        except CommandFailedError as ce:
-            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of subvolume with purge pending")
-        else:
-            self.fail("expected recreate of subvolume with purge pending to fail")
-
-        # clear fake trash entry
-        self._update_fake_trash(subvolume, create=False)
-
-        # recreate subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # remove snapshot
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
-
-        # remove subvolume
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
-
-        # verify trash dir is clean
-        self._wait_for_trash_empty()
-
     def test_subvolume_rm_with_snapshots(self):
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()
@@ -8646,63 +8604,6 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         # verify list subvolumes returns an empty list
         subvolumels = json.loads(self._fs_cmd('subvolume', 'ls', self.volname))
         self.assertEqual(len(subvolumels), 0)
-
-        # verify trash dir is clean
-        self._wait_for_trash_empty()
-
-    def test_subvolume_retain_snapshot_trash_busy_recreate_clone(self):
-        """
-        ensure retained clone recreate fails if its trash is not yet purged
-        """
-        subvolume = self._gen_subvol_name()
-        snapshot = self._gen_subvol_snap_name()
-        clone = self._gen_subvol_clone_name()
-
-        # create subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # snapshot subvolume
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
-
-        # clone subvolume snapshot
-        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-
-        # check clone status
-        self._wait_for_clone_to_complete(clone)
-
-        # snapshot clone
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, clone, snapshot)
-
-        # remove clone with snapshot retention
-        self._fs_cmd("subvolume", "rm", self.volname, clone, "--retain-snapshots")
-
-        # fake a trash entry
-        self._update_fake_trash(clone)
-
-        # clone subvolume snapshot (recreate)
-        try:
-            self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-        except CommandFailedError as ce:
-            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of clone with purge pending")
-        else:
-            self.fail("expected recreate of clone with purge pending to fail")
-
-        # clear fake trash entry
-        self._update_fake_trash(clone, create=False)
-
-        # recreate subvolume
-        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-
-        # check clone status
-        self._wait_for_clone_to_complete(clone)
-
-        # remove snapshot
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, clone, snapshot)
-
-        # remove subvolume
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
-        self._fs_cmd("subvolume", "rm", self.volname, clone)
 
         # verify trash dir is clean
         self._wait_for_trash_empty()
@@ -11572,3 +11473,199 @@ class TestCorruptedSubvolumes(TestVolumesHelper):
         self.run_ceph_cmd(f'fs subvolume snapshot rm {self.volname} {sv1} {ss1} '
                            '--force')
         self.run_ceph_cmd(f'fs subvolume rm {self.volname} {sv1} --force')
+
+
+class TestSubvolV2(TestVolumesHelper):
+    """
+    Tests specific to v2 subvols.
+
+    v2 subvol ops still run when MGR is upgraded but MDS isn't (auto-upgrade
+    to v3 is skipped then). These tests are yet to be adapted to work on a v2
+    subvol.
+    """
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_subvolume_retain_snapshot_trash_busy_recreate(self):
+        """
+        ensure retained subvolume recreate fails if its trash is not yet purged
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # remove with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        # fake a trash entry
+        self._update_fake_trash(subvolume)
+
+        # recreate subvolume
+        try:
+            self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of subvolume with purge pending")
+        else:
+            self.fail("expected recreate of subvolume with purge pending to fail")
+
+        # clear fake trash entry
+        self._update_fake_trash(subvolume, create=False)
+
+        # recreate subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_subvolume_retain_snapshot_trash_busy_recreate_clone(self):
+        """
+        ensure retained clone recreate fails if its trash is not yet purged
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+        clone = self._gen_subvol_clone_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # clone subvolume snapshot
+        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+
+        # check clone status
+        self._wait_for_clone_to_complete(clone)
+
+        # snapshot clone
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, clone, snapshot)
+
+        # remove clone with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, clone, "--retain-snapshots")
+
+        # fake a trash entry
+        self._update_fake_trash(clone)
+
+        # clone subvolume snapshot (recreate)
+        try:
+            self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of clone with purge pending")
+        else:
+            self.fail("expected recreate of clone with purge pending to fail")
+
+        # clear fake trash entry
+        self._update_fake_trash(clone, create=False)
+
+        # recreate subvolume
+        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+
+        # check clone status
+        self._wait_for_clone_to_complete(clone)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, clone, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._fs_cmd("subvolume", "rm", self.volname, clone)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_purge_of_quarantined_trash_is_deferred(self):
+        """
+        The trash of a subvolume removed with --retain-snapshots lives inside
+        the subvolume. Purging it while the subvolume is quarantined must be
+        deferred, keeping the trash entry, and complete after disable.
+
+        Moved from TestQuarantineMgrAsyncJobs in test_quarantine.py, along
+        with the parts of that class's setUp(), tearDown() and helpers that
+        this test needs.
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+        # see TestQuarantineMgrAsyncJobs for these values
+        hold_secs = 50
+        resume_timeout = 20
+
+        def trash_entries():
+            # mgr creates _deleting root-owned with mode 0700
+            p = self.mount_a.run_shell(['sudo', 'ls', '-1',
+                                        'volumes/_deleting'],
+                                       check_status=False)
+            if p.exitstatus != 0:
+                err = p.stderr.getvalue()
+                if 'No such file or directory' in err:
+                    return []
+                self.fail(f'ls volumes/_deleting failed: {err}')
+            return [e for e in p.stdout.getvalue().split() if e]
+
+        def quarantine(op):
+            self._fs_cmd('subvolume', 'quarantine', op, self.volname,
+                         subvolume)
+
+        self._fs_cmd('subvolume', 'create', self.volname, subvolume,
+                     '--mode=777')
+        self._do_subvolume_io(subvolume, number_of_files=1)
+        self._fs_cmd('subvolume', 'snapshot', 'create', self.volname,
+                     subvolume, snapshot)
+
+        try:
+            self.config_set('mgr', 'mgr/volumes/pause_purging', True)
+            self._fs_cmd('subvolume', 'rm', self.volname, subvolume,
+                         '--retain-snapshots')
+            trash = trash_entries()
+            self.assertEqual(len(trash), 1,
+                             f'expected one trash entry: {trash}')
+
+            quarantine('enable')
+            time.sleep(2)
+            self.config_set('mgr', 'mgr/volumes/pause_purging', False)
+
+            # the trash link must survive: dropping it would orphan the data
+            # left inside the subvolume
+            deadline = time.time() + hold_secs
+            while time.time() < deadline:
+                self.assertEqual(trash_entries(), trash,
+                                 'trash entry was dropped while quarantined')
+                time.sleep(5)
+
+            quarantine('disable')
+            deadline = time.time() + resume_timeout
+            while trash_entries() != []:
+                if time.time() >= deadline:
+                    self.fail('trash not purged after quarantine was lifted')
+                time.sleep(1)
+        finally:
+            try:
+                quarantine('disable')
+            except CommandFailedError:
+                pass
+            self.config_set('mgr', 'mgr/volumes/pause_purging', False)
+
+        # remove snapshot, this removes the retained subvolume too
+        self._fs_cmd('subvolume', 'snapshot', 'rm', self.volname, subvolume,
+                     snapshot)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
