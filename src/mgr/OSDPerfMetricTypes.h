@@ -112,11 +112,10 @@ struct denc_traits<OSDPerfMetricKeyDescriptor> {
   static constexpr bool need_contiguous = true;
   static void bound_encode(const OSDPerfMetricKeyDescriptor& v, size_t& p) {
     p += sizeof(uint32_t);
-    const auto size = v.size();
-    if (size) {
-      size_t per = 0;
-      denc(v.front(), per);
-      p +=  per * size;
+    // each sub key descriptor carries its own regex string, so the
+    // size of the first one says nothing about the others
+    for (auto& i : v) {
+      denc(i, p);
     }
   }
   static void encode(const OSDPerfMetricKeyDescriptor& v,

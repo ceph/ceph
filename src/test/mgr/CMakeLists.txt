@@ -97,6 +97,21 @@ target_link_libraries(unittest_mgr_mgroprequest
   Python3::Python
 )
 
+# unittest_mgr_osd_perf_metric
+add_executable(unittest_mgr_osd_perf_metric
+  test_osd_perf_metric.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/MetricCollector.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/OSDPerfMetricCollector.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/OSDPerfMetricTypes.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/MDSPerfMetricTypes.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mgr_osd_perf_metric)
+target_link_libraries(unittest_mgr_osd_perf_metric
+  ceph-common
+  global
+)
+
 #scripts
 if(WITH_MGR_DASHBOARD_FRONTEND)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm|ARM")
