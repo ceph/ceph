@@ -949,6 +949,34 @@ int rgw_segment_iam_environment(const rgw::IAM::Environment& request_env,
   return 0;
 }
 
+// give key the value val alone, replacing any value env holds for it
+static void rgw_iam_env_set(rgw::IAM::Environment& env, const std::string& key,
+                            std::string_view val)
+{
+  env.erase(key);
+  env.emplace(key, val);
+}
+
+int rgw_listing_iam_environment(const rgw::IAM::Environment& request_env,
+                                const rgw::sal::Attrs& bucket_attrs,
+                                bool resource_tag,
+                                const std::string& prefix,
+                                unsigned max_keys,
+                                rgw::IAM::Environment& env)
+{
+  int r = rgw_segment_iam_environment(request_env, bucket_attrs, false,
+                                      resource_tag, env);
+  if (r < 0) {
+    return r;
+  }
+  if (!prefix.empty()) {
+    rgw_iam_env_set(env, "s3:prefix", prefix);
+  }
+  rgw_iam_env_set(env, "s3:max-keys", std::to_string(max_keys));
+  rgw_iam_env_set(env, "rgw:allow-unordered", "false");
+  return 0;
+}
+
 static void rgw_iam_add_crypt_attrs(rgw::IAM::Environment& e,
                                     const meta_map_t& attrs)
 {
@@ -2209,6 +2237,9 @@ int rgw_policy_from_attrset(const DoutPrefixProvider *dpp, CephContext *cct, map
   return 0;
 }
 
+// the number of entries each listing of a DLO's segments asks for
+static constexpr auto USER_MANIFEST_LIST_MAX = 100u;
+
 int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
                                   const RGWAccessControlPolicy& bucket_acl,
                                   const boost::optional<Policy>& bucket_policy,
@@ -2252,6 +2283,94 @@ int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
   return 0;
 }
 
+int RGWGetObj::verify_user_manifest_part(rgw::sal::Bucket* bucket,
+                                         rgw::sal::Object* part,
+                                         const RGWAccessControlPolicy& bucket_acl,
+                                         const boost::optional<Policy>& bucket_policy,
+                                         optional_yield y)
+{
+  RGWAccessControlPolicy obj_policy;
+  int r = rgw_policy_from_attrset(s, s->cct, part->get_attrs(), &obj_policy);
+  if (r < 0)
+    return r;
+
+  const segment_bucket* sb = nullptr;
+  r = get_segment_bucket(bucket, bucket_acl, bucket_policy, &sb, y);
+  if (r < 0)
+    return r;
+
+  // the environment a direct read of the segment has
+  rgw::IAM::Environment env;
+  r = rgw_segment_iam_environment(s->env, part->get_attrs(),
+                                  sb->existing_obj_tag, sb->resource_tag, env);
+  if (r < 0)
+    return r;
+
+  /* A segment is read as its current version, whatever version of the
+   * manifest the request names. */
+  if (s->auth.identity->is_admin()) {
+    ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
+  } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
+				       sb->owner_acl, bucket_acl, obj_policy, bucket_policy,
+				       s->iam_identity_policies, s->session_policies,
+				       rgw::IAM::s3GetObject)) {
+    return -EPERM;
+  }
+  return 0;
+}
+
+/* A DLO's size and ETag describe every object under its prefix. Answer
+ * only a requester that may list the segment bucket under that prefix, or
+ * that may read every object listed under it: may_list tells which one
+ * handle_user_manifest() must check. */
+int RGWGetObj::verify_user_manifest_listing(rgw::sal::Bucket* bucket,
+                                            const std::string& obj_prefix,
+                                            const RGWAccessControlPolicy& bucket_acl,
+                                            const boost::optional<Policy>& bucket_policy,
+                                            bool* may_list,
+                                            optional_yield y)
+{
+  *may_list = true;
+  if (s->auth.identity->is_admin()) {
+    return 0;
+  }
+  const segment_bucket* sb = nullptr;
+  int r = get_segment_bucket(bucket, bucket_acl, bucket_policy, &sb, y);
+  if (r < 0) {
+    return r;
+  }
+
+  rgw::IAM::Environment env;
+  r = rgw_listing_iam_environment(s->env, bucket->get_attrs(),
+                                  sb->resource_tag, obj_prefix,
+                                  USER_MANIFEST_LIST_MAX, env);
+  if (r < 0) {
+    return r;
+  }
+  *may_list = verify_bucket_permission(this, s, sb->perm, env,
+                                       rgw::ARN(bucket->get_key()),
+                                       sb->owner_acl, bucket_acl, bucket_policy,
+                                       s->iam_identity_policies,
+                                       s->session_policies,
+                                       rgw::IAM::s3ListBucket);
+  return 0;
+}
+
+int RGWGetObj::verify_user_manifest_entry(rgw::sal::Bucket* bucket,
+                                          const rgw_bucket_dir_entry& ent,
+                                          const RGWAccessControlPolicy& bucket_acl,
+                                          const boost::optional<Policy>& bucket_policy,
+                                          optional_yield y)
+{
+  std::unique_ptr<rgw::sal::Object> part = bucket->get_object(ent.key);
+  int r = part->get_obj_attrs(y, this);
+  if (r < 0) {
+    return r;
+  }
+  return verify_user_manifest_part(bucket, part.get(), bucket_acl,
+                                   bucket_policy, y);
+}
+
 int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
                                        const rgw_bucket_dir_entry& ent,
                                        const RGWAccessControlPolicy& bucket_acl,
@@ -2270,8 +2389,6 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
   int64_t cur_end = end_ofs;
 
   std::unique_ptr<rgw::sal::Object> part = bucket->get_object(ent.key);
-
-  RGWAccessControlPolicy obj_policy;
 
   ldpp_dout(this, 20) << "reading obj=" << part << " ofs=" << cur_ofs
       << " end=" << cur_end << dendl;
@@ -2329,33 +2446,10 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
     }
   }
 
-  op_ret = rgw_policy_from_attrset(s, s->cct, part->get_attrs(), &obj_policy);
+  op_ret = verify_user_manifest_part(bucket, part.get(), bucket_acl,
+                                     bucket_policy, s->yield);
   if (op_ret < 0)
     return op_ret;
-
-  const segment_bucket* sb = nullptr;
-  op_ret = get_segment_bucket(bucket, bucket_acl, bucket_policy, &sb, s->yield);
-  if (op_ret < 0)
-    return op_ret;
-
-  // the environment a direct read of the segment has
-  rgw::IAM::Environment env;
-  op_ret = rgw_segment_iam_environment(s->env, part->get_attrs(),
-                                       sb->existing_obj_tag, sb->resource_tag,
-                                       env);
-  if (op_ret < 0)
-    return op_ret;
-
-  /* A segment is read as its current version, whatever version of the
-   * manifest the request names. */
-  if (s->auth.identity->is_admin()) {
-    ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
-  } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
-				       sb->owner_acl, bucket_acl, obj_policy, bucket_policy,
-				       s->iam_identity_policies, s->session_policies,
-				       rgw::IAM::s3GetObject)) {
-    return -EPERM;
-  }
   if (ent.meta.size == 0) {
     return 0;
   }
@@ -2381,6 +2475,7 @@ static int iterate_user_manifest_parts(const DoutPrefixProvider *dpp,
                                        uint64_t * const ptotal_len,
                                        uint64_t * const pobj_size,
                                        string * const pobj_sum,
+                                       uint64_t * const pobj_count,
                                        int (*cb)(rgw::sal::Bucket* bucket,
                                                  const rgw_bucket_dir_entry& ent,
                                                  const RGWAccessControlPolicy& bucket_acl,
@@ -2390,9 +2485,10 @@ static int iterate_user_manifest_parts(const DoutPrefixProvider *dpp,
                                                  void *param,
                                                  bool swift_slo),
                                        void * const cb_param,
+                                       RGWGetObj * const checker,
 				       optional_yield y)
 {
-  uint64_t obj_ofs = 0, len_count = 0;
+  uint64_t obj_ofs = 0, len_count = 0, obj_count = 0;
   bool found_start = false, found_end = false, handled_end = false;
   string delim;
 
@@ -2407,8 +2503,7 @@ static int iterate_user_manifest_parts(const DoutPrefixProvider *dpp,
   // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
   etag_sum.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
   do {
-    static constexpr auto MAX_LIST_OBJS = 100u;
-    int r = bucket->list(dpp, params, MAX_LIST_OBJS, results, y);
+    int r = bucket->list(dpp, params, USER_MANIFEST_LIST_MAX, results, y);
     if (r < 0) {
       return r;
     }
@@ -2423,6 +2518,17 @@ static int iterate_user_manifest_parts(const DoutPrefixProvider *dpp,
 	found_start = true;
       }
 
+      /* With a checker, check each entry this pass uses, up to the end of
+       * the range, before using it; cb checks the ones it reads. */
+      if (checker && !handled_end && !(cb && found_start)) {
+        r = checker->verify_user_manifest_entry(bucket, ent, bucket_acl,
+                                                bucket_policy, y);
+        if (r < 0) {
+          return r;
+        }
+      }
+
+      ++obj_count;
       obj_ofs += obj_size;
       if (pobj_sum) {
         etag_sum.Update((const unsigned char *)ent.meta.etag.c_str(),
@@ -2463,6 +2569,9 @@ static int iterate_user_manifest_parts(const DoutPrefixProvider *dpp,
   }
   if (pobj_sum) {
     complete_etag(etag_sum, pobj_sum);
+  }
+  if (pobj_count) {
+    *pobj_count = obj_count;
   }
 
   return 0;
@@ -2631,16 +2740,33 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
     bucket_policy = &s->iam_policy;
   }
 
+  bool may_list = true;
+  r = verify_user_manifest_listing(pbucket, obj_prefix, *bucket_acl,
+                                   *bucket_policy, &may_list, y);
+  if (r < 0) {
+    return r;
+  }
+  // a requester that may not list has each object checked as a read
+  // before its size or ETag is used
+  RGWGetObj* const checker = may_list ? nullptr : this;
+
   /* dry run to find out:
    * - total length (of the parts we are going to send to client),
    * - overall DLO's content size,
    * - md5 sum of overall DLO's content (for etag of Swift API). */
+  uint64_t obj_count = 0;
   r = iterate_user_manifest_parts(this, s->cct, driver, ofs, end,
         pbucket, obj_prefix, *bucket_acl, *bucket_policy,
-        nullptr, &s->obj_size, &lo_etag,
-	nullptr /* cb */, nullptr /* cb arg */, y);
+        nullptr, &s->obj_size, &lo_etag, &obj_count,
+	nullptr /* cb */, nullptr /* cb arg */, checker, y);
   if (r < 0) {
     return r;
+  }
+  /* A requester that may not list is refused an empty listing too:
+   * otherwise a success there, and a refusal where the prefix holds an
+   * object it may not read, would tell it which prefixes hold objects. */
+  if (checker && obj_count == 0) {
+    return -EPERM;
   }
   s->object->set_obj_size(s->obj_size);
 
@@ -2651,8 +2777,8 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
 
   r = iterate_user_manifest_parts(this, s->cct, driver, ofs, end,
         pbucket, obj_prefix, *bucket_acl, *bucket_policy,
-        &total_len, nullptr, nullptr,
-	nullptr, nullptr, y);
+        &total_len, nullptr, nullptr, nullptr,
+	nullptr, nullptr, checker, y);
   if (r < 0) {
     return r;
   }
@@ -2665,8 +2791,8 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
 
   r = iterate_user_manifest_parts(this, s->cct, driver, ofs, end,
         pbucket, obj_prefix, *bucket_acl, *bucket_policy,
-        nullptr, nullptr, nullptr,
-	get_obj_user_manifest_iterate_cb, (void *)this, y);
+        nullptr, nullptr, nullptr, nullptr,
+	get_obj_user_manifest_iterate_cb, (void *)this, checker, y);
   if (r < 0) {
     return r;
   }

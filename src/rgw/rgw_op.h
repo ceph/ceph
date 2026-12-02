@@ -500,6 +500,19 @@ protected:
                          const RGWAccessControlPolicy& bucket_acl,
                          const boost::optional<rgw::IAM::Policy>& bucket_policy,
                          const segment_bucket** out, optional_yield y);
+  int verify_user_manifest_part(
+    rgw::sal::Bucket* bucket,
+    rgw::sal::Object* part,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    optional_yield y);
+  int verify_user_manifest_listing(
+    rgw::sal::Bucket* bucket,
+    const std::string& obj_prefix,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    bool* may_list,
+    optional_yield y);
 
   int init_common();
 public:
@@ -550,6 +563,12 @@ public:
     const off_t start_ofs,
     const off_t end_ofs,
     bool swift_slo);
+  int verify_user_manifest_entry(
+    rgw::sal::Bucket* bucket,
+    const rgw_bucket_dir_entry& ent,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    optional_yield y);
   int handle_user_manifest(const char *prefix, optional_yield y);
   int handle_slo_manifest(bufferlist& bl, optional_yield y);
 
@@ -2383,6 +2402,17 @@ extern void rgw_build_iam_environment(req_state* s);
 int rgw_segment_iam_environment(const rgw::IAM::Environment& request_env,
                                 const rgw::sal::Attrs& attrs,
                                 bool existing_obj_tag, bool resource_tag,
+                                rgw::IAM::Environment& env);
+
+/* The IAM environment of a ListObjects of prefix, max_keys at a time and
+ * without a delimiter, in a bucket with these attrs, by the caller of the
+ * request whose environment is request_env, as
+ * RGWListBucket::verify_permission() builds it. */
+int rgw_listing_iam_environment(const rgw::IAM::Environment& request_env,
+                                const rgw::sal::Attrs& bucket_attrs,
+                                bool resource_tag,
+                                const std::string& prefix,
+                                unsigned max_keys,
                                 rgw::IAM::Environment& env);
 
 inline int get_system_versioning_params(req_state *s,
