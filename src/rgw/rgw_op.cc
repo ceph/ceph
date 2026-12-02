@@ -2587,7 +2587,6 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
   int r = 0;
 
   if (bucket_name.compare(s->bucket->get_name()) != 0) {
-    map<string, bufferlist> bucket_attrs;
     r = driver->load_bucket(this, rgw_bucket(auth_tenant, bucket_name),
                             &ubucket, y);
     if (r < 0) {
@@ -2596,12 +2595,23 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
       return r;
     }
     bucket_acl = &_bucket_acl;
-    r = read_bucket_policy(this, driver, s, ubucket->get_info(), bucket_attrs, *bucket_acl, ubucket->get_key(), y);
+    r = read_bucket_policy(this, driver, s, ubucket->get_info(), ubucket->get_attrs(),
+                           *bucket_acl, ubucket->get_key(), y);
     if (r < 0) {
       ldpp_dout(this, 0) << "failed to read bucket policy" << dendl;
       return r;
     }
-    _bucket_policy = get_iam_policy_from_attr(s->cct, bucket_attrs, auth_tenant);
+    try {
+      _bucket_policy = get_iam_policy_from_attr(s->cct, ubucket->get_attrs(),
+                                                auth_tenant);
+    } catch (const std::exception& e) {
+      // refuse, as rgw_build_bucket_policies() does for the request's bucket
+      ldpp_dout(this, 0) << "failed to parse the bucket policy of "
+                         << bucket_name << ": " << e.what() << dendl;
+      if (!s->auth.identity->is_admin()) {
+        return -EACCES;
+      }
+    }
     bucket_policy = &_bucket_policy;
     pbucket = ubucket.get();
   } else {
