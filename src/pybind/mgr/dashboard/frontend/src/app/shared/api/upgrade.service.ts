@@ -101,9 +101,11 @@ export class UpgradeService extends ApiClient {
     return this._listData$;
   }
 
-  startUpgradeModal(): NgbModalRef {
+  startUpgradeModal(healthStatus?: string, version?: string): NgbModalRef {
     return this.modalService.show(UpgradeStartModalComponent, {
-      versions: this._upgradableVersions
+      versions: this._upgradableVersions,
+      healthStatus: healthStatus,
+      selectedVersion: version
     });
   }
 }

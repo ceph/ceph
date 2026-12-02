@@ -108,15 +108,22 @@ export class UpgradeComponent implements OnInit, OnDestroy {
     this.fsid$ = this.healthService.getClusterFsid();
   }
 
-  startUpgradeModal() {
-    this.upgradeService.startUpgradeModal();
+  startUpgradeModal(healthStatus?: string) {
+    this.upgradeService.startUpgradeModal(healthStatus);
   }
 
   fetchStatus() {
     this.subject.next();
   }
 
-  upgradeNow(version: string) {
+  upgradeNow(version: string, healthStatus?: string) {
+    // Starting an upgrade on an unhealthy cluster can make things worse, so
+    // route it through the start modal where the user has to acknowledge
+    // the current health before the upgrade begins.
+    if (healthStatus && healthStatus !== 'HEALTH_OK') {
+      this.upgradeService.startUpgradeModal(healthStatus, version);
+      return;
+    }
     this.upgradeService.start(version).subscribe({
       error: (error) => {
         this.notificationService.show(
