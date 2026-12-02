@@ -304,6 +304,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.utils.resolve_ip")
     def test_mtu_check_fail_still_adds_host(self, resolve_ip, cephadm_module):
         """MTU probe fails → _add_host() still succeeds → host is in inventory → result contains WARNING."""
+        cephadm_module.check_mtu_on_host_add = True
         resolve_ip.return_value = '192.168.122.1'
 
         # Add the mgr host first so ref_host is in inventory
@@ -335,6 +336,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.utils.resolve_ip")
     def test_mtu_check_ok_no_warning(self, resolve_ip, cephadm_module):
         """MTU check passes → no warning in result."""
+        cephadm_module.check_mtu_on_host_add = True
         resolve_ip.return_value = '192.168.122.1'
 
         mgr_host = 'mgr-host'
@@ -362,6 +364,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.utils.resolve_ip")
     def test_mtu_check_ssh_error_still_adds(self, resolve_ip, cephadm_module):
         """SSH error during MTU check → host added, no warning (logged at debug)."""
+        cephadm_module.check_mtu_on_host_add = True
         resolve_ip.return_value = '192.168.122.1'
 
         mgr_host = 'mgr-host'
@@ -389,6 +392,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.utils.resolve_ip")
     def test_mtu_check_skipped_when_host_is_mgr(self, resolve_ip, cephadm_module):
         """New host is the active mgr host → check skipped."""
+        cephadm_module.check_mtu_on_host_add = True
         resolve_ip.return_value = '192.168.122.1'
 
         mgr_dd = mock.MagicMock()
@@ -398,6 +402,37 @@ class TestCephadm(object):
             result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.1'))
 
         assert 'newhost' in cephadm_module.inventory
+        assert 'WARNING' not in result
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.utils.resolve_ip")
+    def test_mtu_check_disabled_by_default(self, resolve_ip, cephadm_module):
+        """check_mtu_on_host_add is off by default → check-mtu is never run."""
+        resolve_ip.return_value = '192.168.122.1'
+        assert cephadm_module.check_mtu_on_host_add is False
+
+        mgr_host = 'mgr-host'
+        cephadm_module._add_host(HostSpec(mgr_host, '192.168.122.99'))
+
+        mgr_dd = mock.MagicMock()
+        mgr_dd.hostname = mgr_host
+
+        cmds = []
+
+        async def _run_cephadm_record(s, host, entity, cmd, e, **kwargs):
+            cmds.append(cmd)
+            if cmd == 'check-mtu':
+                return [''], ['ERROR: MTU validation failed'], 1
+            if cmd == 'gather-facts':
+                return '{}', '', 0
+            return ['[]'], '', 0
+
+        with mock.patch.object(cephadm_module, 'get_active_mgr', return_value=mgr_dd), \
+             mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm_record):
+            result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.2'))
+
+        assert 'newhost' in cephadm_module.inventory
+        assert 'check-mtu' not in cmds
         assert 'WARNING' not in result
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))

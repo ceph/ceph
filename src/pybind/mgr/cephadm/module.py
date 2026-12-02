@@ -387,6 +387,16 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='Enable or disable cephadm configuration analysis'
         ),
         Option(
+            'check_mtu_on_host_add',
+            type='bool',
+            default=False,
+            desc='Check for an MTU mismatch when a host is added',
+            long_desc='When enabled, adding a host sends a don\'t-fragment ping, '
+            'sized to the NIC MTU, from the active mgr host to the new host, '
+            'and warns when it fails. The check takes a few seconds per host, '
+            'and runs for each new host one after the other.'
+        ),
+        Option(
             'default_registry',
             type='str',
             default='quay.io',
@@ -751,6 +761,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.registry_insecure: bool = False
             self.use_repo_digest = True
             self.config_checks_enabled = False
+            self.check_mtu_on_host_add = False
             self.default_registry = ''
             self.autotune_memory_target_ratio = 0.0
             self.autotune_interval = 0
@@ -2411,10 +2422,13 @@ Then run the following:
     def _maybe_check_host_mtu(self, spec: HostSpec, addr: str) -> Optional[str]:
         """Run _check_host_mtu() for a host being added, when it applies.
 
-        Only new hosts and hosts re-added with a new address are probed;
-        routine re-applies are skipped to avoid two 3-packet pings per
-        existing host. Returns the warning to report, or None.
+        Only when check_mtu_on_host_add is enabled, and only for new hosts
+        and hosts re-added with a new address; routine re-applies are
+        skipped to avoid two 3-packet pings per existing host. Returns the
+        warning to report, or None.
         """
+        if not self.check_mtu_on_host_add:
+            return None
         if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) == spec.addr:
             return None
         return self._check_host_mtu(spec.hostname, addr)
