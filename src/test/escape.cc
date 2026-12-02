@@ -67,6 +67,45 @@ TEST(EscapeXml, Utf8) {
   ASSERT_EQ(escape_xml_stream("<\xe6\xb1\x89\xe5\xad\x97>\n"), "&lt;\xe6\xb1\x89\xe5\xad\x97&gt;\n");
 }
 
+/* The stream escaper writes the text between escapes a run at a time:
+ * escapes first, last and back to back must still land in place. */
+TEST(EscapeXml, StreamRunsAroundEscapes) {
+  ASSERT_EQ(escape_xml_stream("<a>"), "&lt;a&gt;");
+  ASSERT_EQ(escape_xml_stream("<<>>"), "&lt;&lt;&gt;&gt;");
+  ASSERT_EQ(escape_xml_stream("&"), "&amp;");
+  ASSERT_EQ(escape_xml_stream("a&"), "a&amp;");
+  ASSERT_EQ(escape_xml_stream("&a"), "&amp;a");
+  ASSERT_EQ(escape_xml_stream("x\x01y\x7fz"), "x&#x01;y&#x7f;z");
+  ASSERT_EQ(escape_xml_stream("a\tb\nc"), "a\tb\nc");
+  ASSERT_EQ(escape_xml_stream("folder01/stage01_000000000042"),
+	    "folder01/stage01_000000000042");
+}
+
+/* escape_xml_attr() is a separate implementation of the same rules:  the
+ * two agree on every byte, alone, doubled and between others. */
+TEST(EscapeXml, StreamMatchesAttrForEveryByte) {
+  for (int b = 1; b < 256; ++b) {
+    const char c = static_cast<char>(b);
+    for (const std::string& s : {std::string(1, c), std::string(2, c),
+				 "ab" + std::string(1, c) + "cd"}) {
+      ASSERT_EQ(escape_xml_stream(s.c_str()), escape_xml_attrs(s.c_str()))
+	<< "byte " << b;
+    }
+  }
+}
+
+TEST(EscapeXml, StreamEscapesAnEmbeddedNul) {
+  std::stringstream ss;
+  ss << xml_stream_escaper(std::string_view("a\0b", 3));
+  ASSERT_EQ(ss.str(), "a&#x00;b");
+}
+
+TEST(EscapeXml, StreamFormattingIsRestored) {
+  std::stringstream ss;
+  ss << xml_stream_escaper("\x01") << 10;
+  ASSERT_EQ(ss.str(), "&#x01;10");
+}
+
 static std::string escape_json_attrs(const char *str, size_t src_len = 0)
 {
   if (!src_len)
