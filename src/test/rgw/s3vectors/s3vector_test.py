@@ -7854,8 +7854,8 @@ def test_background_segment_merge_tier():
 
     # Set abs threshold low enough that 250 rows trigger it
     set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '200')
-    # Ratio > 1.0 so only abs fires (not ratio)
-    set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.1')
+    # Ratio at schema max (1.0) so only abs fires (ratio never hits 100%% unindexed on incremental batches)
+    set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.0')
     # Set segment threshold to 4 to keep the test fast
     set_rgw_config_option('rgw_s3vector_index_segment_threshold', '4')
     set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
