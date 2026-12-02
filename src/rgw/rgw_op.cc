@@ -894,6 +894,61 @@ int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s) {
   return rgw_iam_add_buckettags(dpp, s, s->bucket.get());
 }
 
+/* Whether a key of a request's IAM environment describes the request's
+ * caller or its connection. Those keys are set by rgw_build_iam_environment()
+ * and by the modify_request_state() of the identity appliers that
+ * authenticate S3 and Swift requests; a key added there must be added here.
+ * Every other key describes the operation, or what it names, and is set by
+ * that operation. */
+static bool rgw_iam_caller_key(std::string_view key)
+{
+  static constexpr std::string_view keys[] = {
+    "aws:CurrentTime", "aws:EpochTime", "aws:PrincipalType", "aws:Referer",
+    "aws:SecureTransport", "aws:SourceIp", "aws:UserAgent", "aws:username",
+    "rgw:subuser", "sts:authentication",
+    "aws:userid", "aws:TokenIssueTime", "aws:TagKeys",
+    "keystone:role", "keystone:userid",
+  };
+  return std::find(std::begin(keys), std::end(keys), key) != std::end(keys) ||
+         key.starts_with("aws:PrincipalTag/");
+}
+
+int rgw_segment_iam_environment(const rgw::IAM::Environment& request_env,
+                                const rgw::sal::Attrs& attrs,
+                                bool existing_obj_tag, bool resource_tag,
+                                rgw::IAM::Environment& env)
+{
+  env.clear();
+  for (const auto& [key, val] : request_env) {
+    if (rgw_iam_caller_key(key)) {
+      env.emplace(key, val);
+    }
+  }
+  if (!existing_obj_tag && !resource_tag) {
+    return 0;
+  }
+  auto tags = attrs.find(RGW_ATTR_TAGS);
+  if (tags == attrs.end()) {
+    return 0;
+  }
+  RGWObjTags tagset;
+  try {
+    auto bliter = tags->second.cbegin();
+    tagset.decode(bliter);
+  } catch (const buffer::error&) {
+    return -EIO;
+  }
+  for (const auto& [key, val] : tagset.get_tags()) {
+    if (existing_obj_tag) {
+      rgw_add_to_iam_environment(env, "s3:ExistingObjectTag/" + key, val);
+    }
+    if (resource_tag) {
+      rgw_add_to_iam_environment(env, "s3:ResourceTag/" + key, val);
+    }
+  }
+  return 0;
+}
+
 static void rgw_iam_add_crypt_attrs(rgw::IAM::Environment& e,
                                     const meta_map_t& attrs)
 {
@@ -2154,6 +2209,39 @@ int rgw_policy_from_attrset(const DoutPrefixProvider *dpp, CephContext *cct, map
   return 0;
 }
 
+int RGWGetObj::get_segment_bucket(rgw::sal::Bucket* bucket,
+                                  const boost::optional<Policy>& bucket_policy,
+                                  const segment_bucket** out,
+                                  optional_yield y)
+{
+  auto [i, inserted] = segment_buckets.try_emplace(bucket->get_key());
+  segment_bucket& sb = i->second;
+  if (inserted) {
+    if (bucket->get_key() == s->bucket->get_key()) {
+      /* The settings the request's own check used, so that a step that
+       * depends on them and the requester alone, such as requester pays,
+       * answers as it did for the manifest. */
+      sb.perm.info = s->bucket->get_info();
+      sb.perm.object_ownership = s->bucket_object_ownership;
+      sb.perm.public_access_block = s->public_access_block;
+    } else {
+      sb.perm.info = bucket->get_info();
+      sb.perm.object_ownership = rgw::s3::get_object_ownership(bucket->get_attrs());
+      int r = read_public_access_conf(this, y, driver, bucket->get_owner(),
+                                      bucket->get_attrs(),
+                                      sb.perm.public_access_block);
+      if (r < 0) {
+        segment_buckets.erase(i);
+        return r;
+      }
+    }
+    std::tie(sb.existing_obj_tag, sb.resource_tag) = rgw_check_policy_condition(
+        this, bucket_policy, s->iam_identity_policies, s->session_policies);
+  }
+  *out = &sb;
+  return 0;
+}
+
 int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
                                        const rgw_bucket_dir_entry& ent,
                                        const RGWAccessControlPolicy& bucket_acl,
@@ -2235,12 +2323,25 @@ int RGWGetObj::read_user_manifest_part(rgw::sal::Bucket* bucket,
   if (op_ret < 0)
     return op_ret;
 
+  const segment_bucket* sb = nullptr;
+  op_ret = get_segment_bucket(bucket, bucket_policy, &sb, s->yield);
+  if (op_ret < 0)
+    return op_ret;
+
+  // the environment a direct read of the segment has
+  rgw::IAM::Environment env;
+  op_ret = rgw_segment_iam_environment(s->env, part->get_attrs(),
+                                       sb->existing_obj_tag, sb->resource_tag,
+                                       env);
+  if (op_ret < 0)
+    return op_ret;
+
   /* We can use global user_acl because LOs cannot have segments
    * stored inside different accounts. */
   if (s->auth.identity->is_admin()) {
     ldpp_dout(this, 2) << "overriding permissions due to admin operation" << dendl;
-  } else if (!verify_object_permission(this, s, part->get_obj(), s->user_acl,
-				       bucket_acl, obj_policy, bucket_policy,
+  } else if (!verify_object_permission(this, s, sb->perm, env, part->get_obj(),
+				       s->user_acl, bucket_acl, obj_policy, bucket_policy,
 				       s->iam_identity_policies, s->session_policies, action)) {
     return -EPERM;
   }
