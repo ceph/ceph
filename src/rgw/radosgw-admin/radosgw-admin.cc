@@ -6551,6 +6551,15 @@ int main(int argc, const char **argv)
           cerr << "ERROR: --placement-id not specified" << std::endl;
           return EINVAL;
         }
+        // every reader of the zone re-creates STANDARD without a data pool,
+        // which leaves the target's objects with no pool to resolve to
+        if (opt_cmd == OPT::ZONE_PLACEMENT_RM &&
+            opt_storage_class == RGW_STORAGE_CLASS_STANDARD) {
+          cerr << "ERROR: the STANDARD storage class cannot be removed from a"
+               << " placement target; use 'zone placement modify' to change"
+               << " its data pool, or remove the placement target" << std::endl;
+          return EINVAL;
+        }
         // validate compression type
         if (compression_type && *compression_type != "random"
             && !Compressor::get_comp_alg_type(*compression_type)) {
