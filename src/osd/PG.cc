@@ -582,7 +582,8 @@ void PG::add_backoff(const ceph::ref_t<Session>& s, const hobject_t& begin, cons
     ceph_abort();
   }
   std::lock_guard l(backoff_lock);
-  b = ceph::make_ref<Backoff>(info.pgid, this, s, ++s->backoff_seq, begin, end);
+  b = ceph::make_ref<Backoff>(info.pgid, this, s, osd->get_next_backoff_id(),
+                              begin, end);
   backoffs[begin].insert(b);
   s->add_backoff(b);
   dout(10) << __func__ << " session " << s << " added " << *b << dendl;
