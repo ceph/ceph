@@ -63,7 +63,8 @@ void SimplePolicy::do_shuffle_add_instances(
     // TODO: improve for weight > 1: find the best entity(ies) to cut off
     while (it != instance.second.end() && cut_off > 0) {
       auto weight = get_weight(*it);
-      if (it->type == MIRROR_ENTITY_TYPE_IMAGE && weight == 0) {
+      // Skip zero-weight entries because moving them does not help balance the load.
+      if (weight == 0) {
         ++it;
         continue;
       }

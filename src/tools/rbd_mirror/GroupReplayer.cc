@@ -491,6 +491,13 @@ void GroupReplayer<I>::print_status(Formatter *f) {
     state = STATE_STOPPED;
   }
   f->dump_string("state", state_to_string(state));
+  f->open_array_section("image_replayers");
+  if (m_state == STATE_REPLAYING) {
+    for (auto& [_, image_replayer] : m_image_replayers) {
+      image_replayer->print_status(f);
+    }
+  }
+  f->close_section(); // image_replayers
   f->close_section(); // group_replayer
 }
 

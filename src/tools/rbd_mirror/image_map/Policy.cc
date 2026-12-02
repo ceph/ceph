@@ -226,6 +226,7 @@ void Policy::add_instances(const InstanceIds &instance_ids,
   for (auto& instance : instance_ids) {
     ceph_assert(!instance.empty());
     m_map.emplace(instance, GlobalIds{});
+    m_dead_instances.erase(instance); // The daemon is alive again.
   }
 
   // post-failover, remove dead instances and re-shuffle their entities
@@ -301,17 +302,22 @@ void Policy::remove_instances(const ceph::shared_mutex& lock,
       ceph_assert(it != m_image_states.end());
 
       auto& image_state = it->second;
-      if (global_id.type == MIRROR_ENTITY_TYPE_IMAGE &&
-          image_state.weight == 0) {
-        continue;
-      }
       if (is_state_scheduled(image_state,
-                             StateTransition::STATE_DISSOCIATING)) {
-        // don't shuffle entities that no longer exist
+                             StateTransition::STATE_DISSOCIATING) ||
+          is_state_scheduled(image_state,
+                             StateTransition::STATE_REMOVING_STANDBY)) {
+        // These groups or images are being removed, including group member images.
+        // Do not move them to another daemon.
         continue;
       }
 
-      if (set_state(&image_state, StateTransition::STATE_SHUFFLING, true)) {
+      // The group manages this image's replayer.
+      // Update its mapping to a live daemon for future detach or leader changes.
+      auto state = (global_id.type == MIRROR_ENTITY_TYPE_IMAGE &&
+                    image_state.weight == 0) ?
+        StateTransition::STATE_ASSOCIATING_STANDBY :
+        StateTransition::STATE_SHUFFLING;
+      if (set_state(&image_state, state, true)) {
         global_ids->emplace(global_id);
       }
     }
