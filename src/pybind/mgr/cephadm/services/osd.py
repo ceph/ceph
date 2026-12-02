@@ -108,7 +108,7 @@ class OSDService(CephService):
                                          drive_group: DriveGroupSpec,
                                          drive_selection: DriveSelection) -> Optional[float]:
         """
-        Ask the optional 'fcm_ad' mgr module whether any data device needs space
+        Ask the optional 'fcm_dedup' mgr module whether any data device needs space
         reserved. Returns the data_allocate_fraction to pass to ceph-volume
         lvm batch, or None when no reservation is needed (including when the
         module is not loaded).
@@ -140,13 +140,13 @@ class OSDService(CephService):
                 inv_dev = device
             if getattr(inv_dev, 'ceph_device_lvm', False):
                 logger.debug(f'{path} on {host} already hosts an OSD, '
-                             'not asking fcm_ad for constraints')
+                             'not asking fcm_dedup for constraints')
                 continue
             try:
                 # remote() blocks, and the module may call back into cephadm,
                 # so keep it off the event loop thread.
                 constraints = await to_thread(
-                    self.mgr.remote, 'fcm_ad', 'get_device_constraints', host, path)
+                    self.mgr.remote, 'fcm_dedup', 'get_device_constraints', host, path)
             except (ImportError, NameError):
                 # ImportError: the module is not loaded. NameError: it is
                 # loaded but has no such method, which an older build gives.
@@ -157,13 +157,13 @@ class OSDService(CephService):
                 # ceph-volume take the whole drive.
                 if fractions:
                     raise DeviceConstraintError(
-                        f'fcm_ad stopped answering partway through {host}: '
+                        f'fcm_dedup stopped answering partway through {host}: '
                         f'{sorted(fractions)} require a size reservation but '
                         f'{path} could not be checked')
                 return None
             except Exception as e:
                 raise DeviceConstraintError(
-                    f'fcm_ad get_device_constraints failed for {path} on {host}: {e}')
+                    f'fcm_dedup get_device_constraints failed for {path} on {host}: {e}')
             if constraints is None:
                 plain.append(path)
                 continue
@@ -179,7 +179,7 @@ class OSDService(CephService):
                 valid = False
             if not valid:
                 raise DeviceConstraintError(
-                    f'Invalid fcm_ad constraints for {path} on {host}: {constraints!r}')
+                    f'Invalid fcm_dedup constraints for {path} on {host}: {constraints!r}')
             fractions[path] = data_size / device_size
 
         if not fractions:
@@ -221,7 +221,7 @@ class OSDService(CephService):
         # one device asked for -- over-allocating is what eats into a reserved
         # region, under-allocating only wastes a little space.
         fraction = min(frac_values)
-        logger.debug(f'fcm_ad size reservation on {host}: data_allocate_fraction={fraction}')
+        logger.debug(f'fcm_dedup size reservation on {host}: data_allocate_fraction={fraction}')
         return fraction
 
     def create_from_spec(self, drive_group: DriveGroupSpec, force_apply: bool = False) -> str:

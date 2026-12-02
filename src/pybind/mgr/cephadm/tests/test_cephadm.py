@@ -1813,7 +1813,7 @@ class TestCephadm(object):
             assert CephadmServe(cephadm_module)._apply_all_services() is False
 
             cephadm_module.remote.assert_any_call(
-                'fcm_ad', 'get_device_constraints', 'test', '/dev/sdb')
+                FCM_MODULE, 'get_device_constraints', 'test', '/dev/sdb')
             _run_cephadm.assert_any_call(
                 'test', 'osd', 'ceph-volume',
                 ['--config-json', '-', '--', '--log-level', 'info', 'lvm', 'batch',
@@ -1846,7 +1846,7 @@ class TestCephadm(object):
 
     @staticmethod
     def _fcm_calls(cephadm_module):
-        # remote() is shared with other modules, only look at fcm_ad calls
+        # remote() is shared with other modules, only look at fcm_dedup calls
         return [c for c in cephadm_module.remote.call_args_list if c.args[:1] == (FCM_MODULE,)]
 
     def test_fcm_fraction_module_absent(self, cephadm_module):
@@ -1874,7 +1874,7 @@ class TestCephadm(object):
             cephadm_module.osd_service.get_data_allocate_fraction('test', dg, ds)) == 0.9
         # only the new device is reported to the module
         assert self._fcm_calls(cephadm_module) == [
-            mock.call('fcm_ad', 'get_device_constraints', 'test', '/dev/sdc')]
+            mock.call(FCM_MODULE, 'get_device_constraints', 'test', '/dev/sdc')]
 
     def test_fcm_fraction_only_existing_osds_is_noop(self, cephadm_module):
         dg = DriveGroupSpec(
@@ -1904,19 +1904,19 @@ class TestCephadm(object):
           '/dev/sdc': {'data_size_bytes': 800, 'device_bytes': 1000}}, {},
          'different size reservations'),
         ({'/dev/sdb': RuntimeError('boom'), '/dev/sdc': None}, {}, 'boom'),
-        ({'/dev/sdb': {'device_bytes': 1000}, '/dev/sdc': None}, {}, 'Invalid fcm_ad constraints'),
+        ({'/dev/sdb': {'device_bytes': 1000}, '/dev/sdc': None}, {}, 'Invalid fcm_dedup constraints'),
         ({'/dev/sdb': {'data_size_bytes': 0, 'device_bytes': 1000}, '/dev/sdc': None}, {},
-         'Invalid fcm_ad constraints'),
+         'Invalid fcm_dedup constraints'),
         ({'/dev/sdb': {'data_size_bytes': 1001, 'device_bytes': 1000}, '/dev/sdc': None}, {},
-         'Invalid fcm_ad constraints'),
-        ({'/dev/sdb': 'junk', '/dev/sdc': None}, {}, 'Invalid fcm_ad constraints'),
+         'Invalid fcm_dedup constraints'),
+        ({'/dev/sdb': 'junk', '/dev/sdc': None}, {}, 'Invalid fcm_dedup constraints'),
     ])
     def test_fcm_fraction_errors(self, cephadm_module, constraints, spec_kwargs, msg):
         with pytest.raises(OrchestratorError, match=msg):
             self._fraction(cephadm_module, ['/dev/sdb', '/dev/sdc'], constraints, **spec_kwargs)
 
     def test_fcm_fraction_repeated_probe_failure_still_refuses(self, cephadm_module):
-        # fcm_ad raises NotImplementedError for a probe failure it has already
+        # fcm_dedup raises NotImplementedError for a probe failure it has already
         # reported, so the mgr does not file another crash record. It must
         # stay a refusal: returning None would mean "no constraints" and let
         # ceph-volume build the OSD over the whole device.

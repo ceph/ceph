@@ -85,12 +85,12 @@ def receive_agent_metadata_all_hosts(m: CephadmOrchestrator) -> None:
 
 
 # The optional mgr module cephadm asks for device constraints.
-FCM_MODULE = 'fcm_ad'
+FCM_MODULE = 'fcm_dedup'
 
 
 def _remote_fcm_absent(module_name, *args, **kwargs):
     # mgr.remote() raises ImportError for a module that is not loaded. Model
-    # the optional 'fcm_ad' module as absent; other modules keep the MagicMock
+    # the optional 'fcm_dedup' module as absent; other modules keep the MagicMock
     # return value.
     if module_name == FCM_MODULE:
         raise ImportError('Module not found')
