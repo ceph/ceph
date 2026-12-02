@@ -103,6 +103,13 @@ void Client::ms_handle_connect(
 {
   LOG_PREFIX(Client::ms_handle_connect);
   DEBUGDPP("prev_shard: {}", *this, prv_shard);
+  // The mgr client is chained into the OSD's public and cluster messengers,
+  // so it sees connect events for every peer, including OSD connections
+  // that a reconnect moved to another shard. Only the mgr connection is
+  // expected to stay on the shard it was created on.
+  if (!c->peer_is_mgr()) {
+    return;
+  }
   ceph_assert_always(prv_shard == seastar::this_shard_id());
   gates.dispatch_in_background(__func__, *this,
   [this, c, FNAME] {
