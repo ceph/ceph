@@ -217,6 +217,50 @@ if(NOT HAVE_CXX11_ATOMIC)
     " ${LIBATOMIC_LINK_FLAGS}")
 endif()
 
+set(CPM_DONT_UPDATE_MODULE_PATH ON)
+include(CPM)
+
+# Read the version and checksum shared with source-tarball packaging:
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/cmake/modules/Glaze.release")
+file(STRINGS "${CMAKE_SOURCE_DIR}/cmake/modules/Glaze.release" glaze_release)
+separate_arguments(glaze_release UNIX_COMMAND "${glaze_release}")
+list(GET glaze_release 0 glaze_version)
+list(GET glaze_release 1 glaze_sha256)
+unset(glaze_release)
+
+# Use Glaze bundled in release tarballs, or fetch the pinned archive:
+set(glaze_source_args
+  URL "https://github.com/stephenberry/glaze/archive/refs/tags/v${glaze_version}.tar.gz"
+  URL_HASH SHA256=${glaze_sha256})
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/glaze/CMakeLists.txt")
+  set(glaze_source_args SOURCE_DIR "${CMAKE_SOURCE_DIR}/src/glaze")
+endif()
+# Acquire sources before applying compatibility fixes and configuring Glaze:
+CPMAddPackage(
+  NAME glaze
+  VERSION ${glaze_version}
+  ${glaze_source_args}
+  DOWNLOAD_ONLY YES
+  FIND_PACKAGE_ARGUMENTS EXACT)
+unset(glaze_source_args)
+
+# Configure upstream targets unless CPM found an installed Glaze package:
+if(NOT TARGET glaze::glaze AND EXISTS "${glaze_SOURCE_DIR}/CMakeLists.txt")
+  set(GLAZE_PATCH_SOURCE_DIR "${glaze_SOURCE_DIR}")
+  include(PatchGlaze)
+  unset(GLAZE_PATCH_SOURCE_DIR)
+  add_subdirectory("${glaze_SOURCE_DIR}" "${glaze_BINARY_DIR}" EXCLUDE_FROM_ALL)
+endif()
+
+# Set Ceph's formatting policy on the real target behind the alias, or the imported target:
+get_target_property(glaze_target glaze::glaze ALIASED_TARGET)
+if(NOT glaze_target)
+  set(glaze_target glaze::glaze)
+endif()
+target_compile_definitions(${glaze_target} INTERFACE GLZ_USE_STD_FORMAT_FLOAT=0)
+unset(glaze_target)
+
 option(WITH_RDMA "Enable RDMA in async messenger" ON)
 if(WITH_RDMA)
   find_package(verbs REQUIRED)
@@ -563,8 +607,6 @@ option(WITH_CATCH2 "Enable Catch2 unit tests" ON)
 option(WITH_SYSTEM_CATCH2 "Enable Catch2 unit tests (require system packages)" OFF)
 
 if(WITH_CATCH2)
-  include(CPM)
-
   # Save pre-existing definitions (if any):
   set(ORIG_CPM_LOCAL_PACKAGES_ONLY ${CPM_LOCAL_PACKAGES_ONLY})
 
