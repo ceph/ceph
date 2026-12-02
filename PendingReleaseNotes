@@ -59,6 +59,27 @@
 * RGW: S3 Select is deprecated. The default value of ``rgw_disable_s3select``
   changed from ``false`` to ``true``.
 
+* RGW: Segments of Swift dynamic (DLO) and static (SLO) large objects are now
+  checked against the bucket that holds them rather than the bucket of the
+  manifest: its ACL and bucket policy, its public access block, object
+  ownership and requester-pays settings, and the Swift account ACL of its
+  owner. Policy conditions see the requester's keys, such as
+  ``aws:SourceIp``, and the segment's own tags, but no key the request sets
+  for the manifest, such as its tags or ``s3:prefix``. A segment is checked
+  as ``s3:GetObject`` whatever version of the manifest a request names. A
+  segment in a requester-pays bucket other than the manifest's is now read
+  only by that bucket's owner or by a requester that sends
+  ``x-amz-request-payer: requester`` (over Swift, the
+  ``X-Amz-Request-Payer: requester`` header), never without credentials. A
+  DLO now answers a HEAD or GET only when the requester may list the segment
+  container under the manifest's prefix, checked as ``s3:ListBucket`` with
+  ``s3:prefix``, ``s3:max-keys`` 100 and ``rgw:allow-unordered`` false, or
+  may read every object listed under it, so a requester that may not list
+  now gets 401 or 403 for a DLO whose prefix matches no object or whose
+  listing includes an object it may not read. Grants on a DLO's segment
+  container, such as a Swift container read ACL, ``.r:*`` or a bucket
+  policy, now apply to the DLO.
+
 * RGW: Fixed a bug in same-account evaluation of bucket policy statements that
   allow the account principal. Users and roles in that account now require a
   corresponding allow from identity policy to match AWS behavior. The evaluation
