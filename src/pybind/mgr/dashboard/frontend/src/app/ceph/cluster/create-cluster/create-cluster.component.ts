@@ -31,6 +31,15 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 import { DriveGroup } from '../osd/osd-form/drive-group.model';
 import { Icons } from '~/app/shared/enum/icons.enum';
+import { CreateClusterStep2Component } from './create-cluster-step-2/create-cluster-step-2.component';
+
+type OsdStepData = {
+  skipped?: boolean;
+  created?: boolean;
+  driveGroup?: DriveGroup;
+  selectedOption?: { option?: string; encrypted?: boolean };
+  simpleDeployment?: boolean;
+};
 
 const STEP_LABELS = {
   ADD_HOSTS: $localize`Add Hosts`,
@@ -50,6 +59,7 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
   @ViewChild('skipConfirmTpl', { static: true })
   skipConfirmTpl: TemplateRef<any>;
   @ViewChild(TearsheetComponent) tearsheet!: TearsheetComponent;
+  @ViewChild(CreateClusterStep2Component) osdStep?: CreateClusterStep2Component;
 
   permissions: Permissions;
   projectConstants: typeof AppConstants = AppConstants;
@@ -70,10 +80,12 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
   driveGroup = new DriveGroup();
   driveGroups: Object[] = [];
   deploymentOption: DeploymentOptions;
-  selectedOption = {};
+  selectedOption: { option?: string; encrypted?: boolean } = {};
   simpleDeployment = true;
   stepsToSkip: { [steps: string]: boolean } = {};
   icons = Icons;
+  private readonly createOsdsStepIndex = 1;
+  private previousStepIndex = 0;
 
   constructor(
     private authStorageService: AuthStorageService,
@@ -142,17 +154,31 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
     this.tearsheet.onNext();
   }
 
-  onSubmit() {
-    const osdStepData = this.tearsheet?.getStepValueByLabel<{
-      skipped: boolean;
-      driveGroup: DriveGroup;
-      selectedOption: object;
-      simpleDeployment: boolean;
-    }>(STEP_LABELS.CREATE_OSDS);
+  onStepChanged(event: { current: number }) {
+    // Leaving Create OSDs via Tearsheet Next (not Skip) must behave as skip when
+    // the user did not create OSDs in this step.
+    if (
+      this.previousStepIndex === this.createOsdsStepIndex &&
+      event.current !== this.createOsdsStepIndex
+    ) {
+      this.osdStep?.markSkippedIfNotCreated();
+      const osdStepData = this.getOsdStepData();
+      if (
+        osdStepData?.skipped ||
+        osdStepData?.created ||
+        !this.hasExplicitOsdCreateIntent(osdStepData)
+      ) {
+        this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
+      }
+    }
+    this.previousStepIndex = event.current;
+  }
 
-    if (osdStepData?.skipped) {
-      this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
-    } else if (osdStepData) {
+  onSubmit() {
+    const osdStepData = this.getOsdStepData();
+    this.syncOsdStepSkipState(osdStepData);
+
+    if (!this.stepsToSkip[STEP_LABELS.CREATE_OSDS] && osdStepData) {
       if (osdStepData.driveGroup) {
         this.driveGroup = osdStepData.driveGroup;
       }
@@ -192,49 +218,105 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
       });
     }
 
-    if (!this.stepsToSkip[STEP_LABELS.CREATE_OSDS]) {
-      if (this.driveGroup) {
-        const user = this.authStorageService.getUsername();
-        this.driveGroup.setName(`dashboard-${user}-${_.now()}`);
-        this.driveGroups.push(this.driveGroup.spec);
-      }
-
-      if (this.simpleDeployment) {
-        const title = this.deploymentOption?.options[this.selectedOption['option']]?.title;
-        const trackingId = $localize`${title} deployment`;
-        this.taskWrapper
-          .wrapTaskAroundCall({
-            task: new FinishedTask('osd/' + URLVerbs.CREATE, {
-              tracking_id: trackingId
-            }),
-            call: this.osdService.create([this.selectedOption], trackingId, 'predefined')
-          })
-          .subscribe({
-            error: (error) => error.preventDefault()
-          });
-      } else {
-        if (this.osdService.osdDevices['totalDevices'] > 0) {
-          this.driveGroup.setFeature('encrypted', this.selectedOption['encrypted']);
-          const trackingId = _.join(_.map(this.driveGroups, 'service_id'), ', ');
-          this.taskWrapper
-            .wrapTaskAroundCall({
-              task: new FinishedTask('osd/' + URLVerbs.CREATE, {
-                tracking_id: trackingId
-              }),
-              call: this.osdService.create(this.driveGroups, trackingId)
-            })
-            .subscribe({
-              error: (error) => error.preventDefault(),
-              complete: () => {
-                this.osdService.osdDevices = [];
-              }
-            });
-        }
-      }
+    if (
+      !this.stepsToSkip[STEP_LABELS.CREATE_OSDS] &&
+      this.hasExplicitOsdCreateIntent(osdStepData)
+    ) {
+      this.createOsdsFromStep(osdStepData);
     }
+  }
+
+  private getOsdStepData(): OsdStepData | null {
+    return (
+      this.tearsheet?.getStepValueByLabel<OsdStepData>(STEP_LABELS.CREATE_OSDS) ??
+      (this.osdStep?.formGroup?.value as OsdStepData) ??
+      null
+    );
+  }
+
+  private syncOsdStepSkipState(osdStepData: OsdStepData | null) {
+    // No step data, explicit skip, or OSDs already created inline → do not create on submit.
+    if (
+      !osdStepData ||
+      osdStepData.skipped ||
+      osdStepData.created ||
+      !this.hasExplicitOsdCreateIntent(osdStepData)
+    ) {
+      this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
+    }
+  }
+
+  /**
+   * Parent must not create OSDs from ngOnInit defaults (recommended deployment option).
+   * Only create when the Create OSDs step collected real user intent and did not skip/create inline.
+   */
+  private hasExplicitOsdCreateIntent(osdStepData: OsdStepData | null | undefined): boolean {
+    if (!osdStepData || osdStepData.skipped || osdStepData.created) {
+      return false;
+    }
+    const simple =
+      osdStepData.simpleDeployment !== undefined
+        ? osdStepData.simpleDeployment
+        : this.simpleDeployment;
+    if (simple) {
+      return !!osdStepData.selectedOption?.option;
+    }
+    return (this.osdService.osdDevices?.['totalDevices'] ?? 0) > 0 && !!osdStepData.driveGroup;
+  }
+
+  private createOsdsFromStep(osdStepData: OsdStepData) {
+    const simple =
+      osdStepData.simpleDeployment !== undefined
+        ? osdStepData.simpleDeployment
+        : this.simpleDeployment;
+    const selectedOption = osdStepData.selectedOption || this.selectedOption;
+
+    if (simple) {
+      if (!selectedOption?.option) {
+        return;
+      }
+      const title = this.deploymentOption?.options[selectedOption.option]?.title;
+      const trackingId = $localize`${title} deployment`;
+      this.taskWrapper
+        .wrapTaskAroundCall({
+          task: new FinishedTask('osd/' + URLVerbs.CREATE, {
+            tracking_id: trackingId
+          }),
+          call: this.osdService.create([selectedOption], trackingId, 'predefined')
+        })
+        .subscribe({
+          error: (error) => error.preventDefault()
+        });
+      return;
+    }
+
+    if ((this.osdService.osdDevices?.['totalDevices'] ?? 0) <= 0 || !osdStepData.driveGroup) {
+      return;
+    }
+
+    this.driveGroup = osdStepData.driveGroup;
+    const user = this.authStorageService.getUsername();
+    this.driveGroup.setName(`dashboard-${user}-${_.now()}`);
+    this.driveGroups = [this.driveGroup.spec];
+    this.driveGroup.setFeature('encrypted', !!selectedOption?.encrypted);
+    const trackingId = _.join(_.map(this.driveGroups, 'service_id'), ', ');
+    this.taskWrapper
+      .wrapTaskAroundCall({
+        task: new FinishedTask('osd/' + URLVerbs.CREATE, {
+          tracking_id: trackingId
+        }),
+        call: this.osdService.create(this.driveGroups, trackingId)
+      })
+      .subscribe({
+        error: (error) => error.preventDefault(),
+        complete: () => {
+          this.osdService.osdDevices = [];
+        }
+      });
   }
 
   ngOnDestroy(): void {
     this.osdService.selectedFormValues = null;
+    this.osdService.isDeployementModeSimple = true;
   }
 }

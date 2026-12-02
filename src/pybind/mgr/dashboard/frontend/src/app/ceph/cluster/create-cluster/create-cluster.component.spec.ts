@@ -94,9 +94,49 @@ describe('CreateClusterComponent', () => {
     expect(osdServiceSpy).toHaveBeenCalledTimes(0);
   });
 
+  it('should not create OSDs when Create OSDs step was skipped via Next', () => {
+    openTearsheet();
+    const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: true,
+      created: false,
+      selectedOption: null,
+      simpleDeployment: true
+    });
+
+    component.onSubmit();
+    fixture.detectChanges();
+
+    expect(component.stepsToSkip['Create OSDs']).toBe(true);
+    expect(osdServiceSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('should not create OSDs from recommended defaults when step has no explicit intent', () => {
+    openTearsheet();
+    const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
+    component.selectedOption = { option: 'cost_capacity', encrypted: false };
+    component.simpleDeployment = true;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue(null);
+
+    component.onSubmit();
+    fixture.detectChanges();
+
+    expect(osdServiceSpy).toHaveBeenCalledTimes(0);
+  });
+
   it('should ensure osd creation did happen when devices are selected', () => {
+    openTearsheet();
     const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
     osdService.osdDevices['totalDevices'] = 1;
+    const driveGroup = { spec: { service_id: 'dg1' }, setName: jest.fn(), setFeature: jest.fn() };
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: false,
+      created: false,
+      simpleDeployment: false,
+      selectedOption: { option: 'cost_capacity', encrypted: false },
+      driveGroup
+    });
+
     component.onSubmit();
     fixture.detectChanges();
     expect(osdServiceSpy).toHaveBeenCalledTimes(1);
@@ -128,6 +168,13 @@ describe('CreateClusterComponent', () => {
     expect(skipBtn.textContent.trim()).toBe('Skip');
   });
 
+  it('should default Create OSDs step to skipped so Next acts as skip', () => {
+    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
+    stepFixture.detectChanges();
+    expect(stepFixture.componentInstance.formGroup.get('skipped').value).toBe(true);
+    expect(stepFixture.componentInstance.formGroup.get('created').value).toBe(false);
+  });
+
   it('should skip the Create OSDs step', () => {
     openTearsheet();
     spyOn(component.tearsheet, 'onNext');
@@ -137,5 +184,24 @@ describe('CreateClusterComponent', () => {
 
     expect(component.stepsToSkip['Create OSDs']).toBe(true);
     expect(component.tearsheet.onNext).toHaveBeenCalled();
+  });
+
+  it('should mark Create OSDs skipped when leaving step via Next without creating', () => {
+    openTearsheet();
+    component['previousStepIndex'] = 1;
+    const markSpy = jasmine.createSpy('markSkippedIfNotCreated');
+    component.osdStep = {
+      markSkippedIfNotCreated: markSpy,
+      formGroup: { value: { skipped: true, created: false } }
+    } as any;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: true,
+      created: false
+    });
+
+    component.onStepChanged({ current: 2 });
+
+    expect(markSpy).toHaveBeenCalled();
+    expect(component.stepsToSkip['Create OSDs']).toBe(true);
   });
 });

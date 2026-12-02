@@ -236,6 +236,7 @@
     [submitButtonLabel]="submitButtonLabel"
     [isSubmitLoading]="isSubmitLoading"
     (submitRequested)="onSubmit()"
+    (stepChanged)="onStepChanged($event)"
     [overflowScroll]="'auto'"
   >
     <cd-tearsheet-step>
