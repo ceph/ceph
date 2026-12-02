@@ -571,6 +571,8 @@ To generate a pending key without using ``auth rotate-pending``:
 
     ceph auth get-or-create-pending <entity>
 
+.. _user-management-cli:
+
 Command Line Usage
 ==================
 
@@ -690,6 +692,8 @@ non-clients, such as Ceph Monitors, OSDs, and Metadata Servers.
    functionality for end users. The Ceph File System uses POSIX semantics, and
    the user space associated with the Ceph File System is not the same as the
    user space associated with a Ceph Storage Cluster user.
+
+.. _user-management-capabilities:
 
 Authorization (Capabilities)
 ----------------------------
