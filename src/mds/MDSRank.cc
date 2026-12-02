@@ -3854,6 +3854,9 @@ void MDSRank::create_logger()
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",
                             "OpenIno peer inode discovers");
+    mds_plb.add_u64_counter(l_mds_closed_session_caps_skipped,
+                            "closed_session_caps_skipped",
+                            "Caps not issued or reconnected to closed sessions");
 
     // scrub stats
     mds_plb.add_u64(l_mds_scrub_backtrace_fetch, "scrub_backtrace_fetch",
