@@ -75,7 +75,7 @@ struct Backoff : public RefCountedObject {
   };
   std::atomic<int> state = {STATE_NEW};
   spg_t pgid;          ///< owning pgid
-  uint64_t id = 0;     ///< unique id (within the Session)
+  uint64_t id = 0;     ///< unique id (within the OSD instance)
 
   bool is_new() const {
     return state.load() == STATE_NEW;
@@ -139,8 +139,6 @@ struct Session : public RefCountedObject {
   ceph::mutex backoff_lock = ceph::make_mutex("Session::backoff_lock");
   std::atomic<int> backoff_count= {0};  ///< simple count of backoffs
   std::map<spg_t, std::map<hobject_t, std::set<ceph::ref_t<Backoff>>>> backoffs;
-
-  std::atomic<uint64_t> backoff_seq = {0};
 
   // for heartbeat connections only
   int peer = -1;

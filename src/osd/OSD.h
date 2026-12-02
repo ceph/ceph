@@ -466,6 +466,14 @@ public:
     return (ceph_tid_t)last_tid++;
   }
 
+  // -- backoff ids --
+  // unique within this OSD instance, whatever the client connection: a
+  // client may have several connections to the OSD
+  std::atomic<uint64_t> last_backoff_id{0};
+  uint64_t get_next_backoff_id() {
+    return ++last_backoff_id;
+  }
+
   // -- backfill_reservation --
   Finisher reserver_finisher;
   AsyncReserver<spg_t, Finisher> local_reserver;
