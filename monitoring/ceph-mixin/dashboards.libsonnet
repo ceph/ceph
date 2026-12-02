@@ -6,6 +6,7 @@
     (import 'dashboards/pool.libsonnet') +
     (import 'dashboards/rbd.libsonnet') +
     (import 'dashboards/rgw.libsonnet') +
+    (import 'dashboards/rgw-gap-list.libsonnet') +
     (import 'dashboards/ceph-cluster.libsonnet') +
     (import 'dashboards/rgw-s3-analytics.libsonnet') +
     (import 'dashboards/rgw-s3-analytics-users-buckets.libsonnet') +

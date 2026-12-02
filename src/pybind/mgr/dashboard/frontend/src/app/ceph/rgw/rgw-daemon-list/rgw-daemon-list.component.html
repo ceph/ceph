@@ -41,6 +41,27 @@
     </ng-container>
   }
 
+  @if (grafanaPermission.read) {
+    <ng-container ngbNavItem>
+      <a
+        ngbNavLink
+        i18n
+        >Gap List</a
+      >
+      <ng-template ngbNavContent>
+        <cd-grafana
+          i18n-title
+          title="RGW gap list"
+          [grafanaPath]="'ceph-object-gap-list?'"
+          [type]="'metrics'"
+          uid="rgw-gap-list"
+          grafanaStyle="three"
+        >
+        </cd-grafana>
+      </ng-template>
+    </ng-container>
+  }
+
   @if (grafanaPermission.read && isMultiSite) {
     <ng-container ngbNavItem>
       <a

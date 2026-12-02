@@ -103,6 +103,9 @@ The scan still finishes when Pushgateway is absent or the post fails.
 ``--promexport`` is not part of the scan command: that flag prints the
 gauges and does not scan.
 
+The dashboard Object Gateway page shows these gauges on the Gap List
+tab when Grafana is configured. The dashboard uid is ``rgw-gap-list``.
+
 Scan status
 ===========
 
