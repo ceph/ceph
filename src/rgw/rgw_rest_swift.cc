@@ -2106,6 +2106,35 @@ std::size_t RGWFormPost::get_max_file_size() /*const*/
   return max_file_size;
 }
 
+std::size_t RGWFormPost::get_max_file_count() /*const*/
+{
+  std::string max_str = get_part_str(ctrl_parts, "max_file_count", "0");
+
+  std::string err;
+  const long long count = strict_strtoll(max_str.c_str(), 10, &err);
+
+  if (! err.empty()) {
+    ldpp_dout(this, 5) << "failed to parse FormPost's max_file_count: " << err
+                     << dendl;
+    return 0;
+  }
+
+  return static_cast<std::size_t>(std::max(count, 0LL));
+}
+
+/* Like Swift's FormPost, refuse the file past max_file_count. The files
+ * stored before it stay stored. */
+bool RGWFormPost::count_file()
+{
+  if (file_count >= max_file_count) {
+    err_msg = "FormPost: Max File Count Exceeded";
+    return false;
+  }
+
+  ++file_count;
+  return true;
+}
+
 bool RGWFormPost::is_non_expired()
 {
   std::string expires = get_part_str(ctrl_parts, "expires", "0");
@@ -2317,6 +2346,7 @@ int RGWFormPost::get_params(optional_yield y)
 
   min_len = 0;
   max_len = get_max_file_size();
+  max_file_count = get_max_file_count();
 
   if (! current_data_part) {
     err_msg = "FormPost: no files to process";
@@ -2331,6 +2361,10 @@ int RGWFormPost::get_params(optional_yield y)
   if (! is_integral()) {
     err_msg = "FormPost: Invalid Signature";
     return -EPERM;
+  }
+
+  if (! count_file()) {
+    return -EINVAL;
   }
 
   return 0;
@@ -2380,6 +2414,11 @@ bool RGWFormPost::is_next_file_to_upload()
       const auto& filename_iter = params.find("filename");
 
       if (std::end(params) != filename_iter && ! filename_iter->second.empty()) {
+        if (! count_file()) {
+          /* ends RGWPostObj::execute()'s loop with this error */
+          op_ret = -EINVAL;
+          return false;
+        }
         current_data_part = std::move(part);
         return true;
       }

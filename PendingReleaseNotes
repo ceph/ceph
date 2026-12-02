@@ -71,6 +71,11 @@
   This means that account users will now require an Allow from identity policy
   to assume roles in other accounts.
 
+* RGW: Swift FormPost now applies the form's ``max_file_count``, as OpenStack
+  Swift does: the first file past the count is refused with ``400`` "FormPost:
+  Max File Count Exceeded", and the files before it stay stored. A form without
+  ``max_file_count`` counts as 0, so its first file is refused.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
