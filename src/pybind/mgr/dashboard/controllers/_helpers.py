@@ -42,6 +42,17 @@ def _get_function_params(func):
     return func_params
 
 
+def path_param_positions(path):
+    """Yield the segment index and name for Dashboard's whole-segment parameters."""
+    for index, segment in enumerate(path.split('/')):
+        if segment.startswith(':') and len(segment) > 1:
+            yield index, segment[1:]
+        elif segment.startswith('{') and segment.endswith('}'):
+            name = segment[1:-1].partition(':')[0]
+            if name:
+                yield index, name
+
+
 def generate_controller_routes(endpoint, mapper, base_url):
     inst = endpoint.inst
     ctrl_class = endpoint.ctrl
