@@ -302,6 +302,11 @@ std::ostream &operator<<(std::ostream &, const segments_info_t &);
  * transactions need the gate to make progress. Client writers therefore
  * reserve their projected usage before taking the gate, see
  * TransactionManager::reserve_writer_usage().
+ *
+ * TODO: an allocation that fails while holding the gate aborts, see
+ * TransactionManager::wait_background_for_alloc(). With a cold tier, hot
+ * space is freed by demote, which needs the gate too, so a demote or
+ * clean turn has to run before starting a writer that wouldn't fit.
  */
 class writer_gate_t {
 public:
