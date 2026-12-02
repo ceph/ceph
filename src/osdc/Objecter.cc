@@ -21,6 +21,7 @@
 
 #include "osd/OSDMap.h"
 #include "osd/error_code.h"
+#include "osd/osd_types_fmt.h"
 #include "Filer.h"
 
 #include "mon/MonClient.h"
@@ -4422,7 +4423,17 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
   case CEPH_OSD_BACKOFF_OP_BLOCK:
     {
       // register
-      OSDBackoff& b = s->backoffs[m->pgid][m->begin];
+      auto [it, inserted] = s->backoffs[m->pgid].try_emplace(m->begin);
+      OSDBackoff& b = it->second;
+      if (!inserted) {
+        // it replaces a backoff starting at the same object: forget the
+        // replaced one's id, which would point to the replacement (and
+        // dangle once that is lifted)
+        ldout(cct, 10) << fmt::format(
+          "{} pg {} id {}: replaces id {} [{},{})",
+          __func__, m->pgid, m->id, b.id, b.begin, b.end) << dendl;
+        s->backoffs_by_id.erase(b.id);
+      }
       s->backoffs_by_id.insert(make_pair(m->id, &b));
       b.pgid = m->pgid;
       b.id = m->id;
