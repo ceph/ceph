@@ -109,13 +109,9 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
       }
     ];
     this.rgwDaemonService.list().subscribe();
-    const getEditURL = () => {
-      if (this.selection.first().groupName && this.selection.first().bucket) {
-        return `${URLVerbs.EDIT}/${this.selection.first().groupName}/${
-          this.selection.first().bucket
-        }`;
-      }
-      return `${URLVerbs.EDIT}/${this.selection.first().groupName}`;
+    const getEditCommands = () => {
+      const { groupName, bucket } = this.selection.first();
+      return bucket ? [URLVerbs.EDIT, groupName, bucket] : [URLVerbs.EDIT, groupName];
     };
     const addAction: CdTableAction = {
       permission: 'create',
@@ -127,7 +123,7 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
     const editAction: CdTableAction = {
       permission: 'update',
       icon: Icons.edit,
-      click: () => this.router.navigate([BASE_URL, { outlets: { modal: getEditURL() } }]),
+      click: () => this.router.navigate([BASE_URL, { outlets: { modal: getEditCommands() } }]),
       name: this.actionLabels.EDIT
     };
     const deleteAction: CdTableAction = {
@@ -146,8 +142,6 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
       allSyncPolicyData.forEach((policy: any) => {
         const groupName = policy['id'];
         const bucketName = policy['bucketName'];
-        const encodedGroupName = encodeURIComponent(groupName);
-        const cdLink = `/rgw/multisite/sync-policy/${encodedGroupName}/overview`;
 
         this.syncPolicyData.push({
           uniqueId: groupName + (bucketName ? bucketName : ''),
@@ -155,7 +149,7 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
           status: policy['status'],
           bucket: bucketName,
           zonegroup: policy['zonegroup'],
-          cdLink: cdLink,
+          cdLink: [`/${BASE_URL}`, groupName, 'overview'],
           cdParams: bucketName ? { bucketName: bucketName } : undefined
         });
       });

@@ -67,7 +67,9 @@ export class RgwMultisiteService {
       if (bucket_name) {
         params = params.append('bucket_name', bucket_name);
       }
-      return this.http.get(`${this.url}/sync-policy-group/${group_id}`, { params });
+      return this.http.get(`${this.url}/sync-policy-group/${encodeURIComponent(group_id)}`, {
+        params
+      });
     });
   }
 
@@ -88,7 +90,9 @@ export class RgwMultisiteService {
       if (bucket_name) {
         params = params.append('bucket_name', bucket_name);
       }
-      return this.http.delete(`${this.url}/sync-policy-group/${group_id}`, { params });
+      return this.http.delete(`${this.url}/sync-policy-group/${encodeURIComponent(group_id)}`, {
+        params
+      });
     });
   }
 
@@ -145,7 +149,7 @@ export class RgwMultisiteService {
   removeSyncFlow(flow_id: string, flow_type: string, group_id: string, bucket_name?: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
       if (bucket_name) {
-        params = params.append('bucket_name', encodeURIComponent(bucket_name));
+        params = params.append('bucket_name', bucket_name);
       }
       return this.http.delete(
         `${this.url}/sync-flow/${encodeURIComponent(flow_id)}/${flow_type}/${encodeURIComponent(
@@ -171,7 +175,7 @@ export class RgwMultisiteService {
   removeSyncPipe(pipe_id: string, group_id: string, bucket_name?: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
       if (bucket_name) {
-        params = params.append('bucket_name', encodeURIComponent(bucket_name));
+        params = params.append('bucket_name', bucket_name);
       }
       return this.http.delete(
         `${this.url}/sync-pipe/${encodeURIComponent(group_id)}/${encodeURIComponent(pipe_id)}`,

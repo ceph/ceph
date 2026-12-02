@@ -1,5 +1,6 @@
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
-import { TestBed } from '@angular/core/testing';
+import { fakeAsync, TestBed, tick } from '@angular/core/testing';
+import { of } from 'rxjs';
 
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { AlertmanagerNotification } from '../models/prometheus-alerts';
@@ -297,14 +298,46 @@ describe('PrometheusService', () => {
     });
   });
 
-  describe('getMultiClusterQueriesData', () => {
+  describe('PromQL query parameters', () => {
+    const range = 'sum(rate(requests_total{job="ceph"}[5m]))';
+    const instant = 'up{job="ceph"}';
+
     beforeEach(() => {
-      spyOn(service, 'ifPrometheusConfigured').and.callFake((fn) => fn());
-      service.timerTime = 100; // Reduce timer for faster tests
+      spyOn(service, 'isPrometheusUsable').and.returnValue(of(true));
     });
 
-    afterEach(() => {
+    it('passes raw range queries to HttpClient', fakeAsync(() => {
+      const sub = service.getRangeQueriesData(service.lastHourDateObject, { range }).subscribe();
+      tick();
+      const req = httpTesting.expectOne((request) => request.url === 'api/prometheus/data');
+      expect(req.request.params.get('params')).toBe(range);
+      req.flush({ result: [] });
+      sub.unsubscribe();
+    }));
+
+    it('passes raw multi-cluster range and instant queries to HttpClient', fakeAsync(() => {
+      const queries = { range, instant };
+      const names = Object.keys(queries);
+      service
+        .getMultiClusterQueriesData(
+          {},
+          names,
+          ['range'],
+          { cluster: { queries, selectedTime: service.lastHourDateObject } },
+          names,
+          names
+        )
+        .subscribe();
+      tick();
+      const rangeReq = httpTesting.expectOne((request) => request.url === 'api/prometheus/data');
+      const instantReq = httpTesting.expectOne(
+        (request) => request.url === 'api/prometheus/prometheus_query_data'
+      );
+      expect(rangeReq.request.params.get('params')).toBe(range);
+      expect(instantReq.request.params.get('params')).toBe(instant);
+      rangeReq.flush({ result: [] });
+      instantReq.flush({ result: [] });
       service.unsubscribe();
-    });
+    }));
   });
 });

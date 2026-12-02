@@ -71,7 +71,7 @@
   <div class="username-cell">
     <a
       cdsLink
-      [routerLink]="[viewUrl, row.uid | encodeUri, 'overview']"
+      [routerLink]="[viewUrl, row.uid, 'overview']"
       (click)="$event.stopPropagation()"
     >
       {{ row.uid }}

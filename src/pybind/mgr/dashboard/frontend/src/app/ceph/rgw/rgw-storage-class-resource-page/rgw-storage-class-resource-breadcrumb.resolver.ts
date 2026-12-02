@@ -9,6 +9,6 @@ import { BreadcrumbsResolver, IBreadcrumb } from '~/app/shared/models/breadcrumb
 export class RgwStorageClassResourceBreadcrumbResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot): IBreadcrumb[] {
     const storageClass = route.parent?.params?.storage_class || route.params?.storage_class || '';
-    return [{ text: storageClass, path: this.getFullPath(route) }];
+    return [{ text: storageClass, path: this.getFullPath(route), disableSplit: true }];
   }
 }

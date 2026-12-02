@@ -34,7 +34,9 @@ describe('RgwStorageClassResourceBreadcrumbResolver', () => {
       const result = resolver.resolve(route);
 
       // Assert
-      expect(result).toEqual([{ text: 'parent-sc-name', path: '/mock/full/path' }]);
+      expect(result).toEqual([
+        { text: 'parent-sc-name', path: '/mock/full/path', disableSplit: true }
+      ]);
       expect(resolver.getFullPath).toHaveBeenCalledWith(route);
     });
 
@@ -51,7 +53,9 @@ describe('RgwStorageClassResourceBreadcrumbResolver', () => {
       const result = resolver.resolve(route);
 
       // Assert
-      expect(result).toEqual([{ text: 'child-sc-name', path: '/mock/full/path' }]);
+      expect(result).toEqual([
+        { text: 'child-sc-name', path: '/mock/full/path', disableSplit: true }
+      ]);
       expect(resolver.getFullPath).toHaveBeenCalledWith(route);
     });
 
@@ -66,7 +70,9 @@ describe('RgwStorageClassResourceBreadcrumbResolver', () => {
       const result = resolver.resolve(route);
 
       // Assert
-      expect(result).toEqual([{ text: 'child-sc-name', path: '/mock/full/path' }]);
+      expect(result).toEqual([
+        { text: 'child-sc-name', path: '/mock/full/path', disableSplit: true }
+      ]);
     });
 
     it('should return an empty string if storage_class is missing entirely', () => {
@@ -80,7 +86,7 @@ describe('RgwStorageClassResourceBreadcrumbResolver', () => {
       const result = resolver.resolve(route);
 
       // Assert
-      expect(result).toEqual([{ text: '', path: '/mock/full/path' }]);
+      expect(result).toEqual([{ text: '', path: '/mock/full/path', disableSplit: true }]);
     });
   });
 });

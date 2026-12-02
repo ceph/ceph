@@ -25,10 +25,8 @@ describe('RgwStorageClassService', () => {
   });
 
   it('should call remove', () => {
-    service.removeStorageClass('default-placement', 'Cloud8ibm').subscribe();
-    const req = httpTesting.expectOne(
-      'api/rgw/zonegroup/storage-class/default-placement/Cloud8ibm'
-    );
+    service.removeStorageClass('fast/ssd', 'cold%2F').subscribe();
+    const req = httpTesting.expectOne('api/rgw/zonegroup/storage-class/fast%2Fssd/cold%252F');
     expect(req.request.method).toBe('DELETE');
     expect(req.request.params.has('zone_name')).toBe(false);
   });

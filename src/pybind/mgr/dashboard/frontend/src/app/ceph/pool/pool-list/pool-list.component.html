@@ -93,7 +93,7 @@
 >
   <a
     cdsLink
-    [routerLink]="[viewUrl, row.pool_name | encodeUri]"
+    [routerLink]="[viewUrl, row.pool_name]"
     (click)="$event.stopPropagation()"
   >
     {{ row.pool_name }}

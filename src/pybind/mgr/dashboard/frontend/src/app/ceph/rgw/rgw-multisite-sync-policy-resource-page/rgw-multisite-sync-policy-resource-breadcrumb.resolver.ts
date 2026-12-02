@@ -18,7 +18,7 @@ export class RgwMultisiteSyncPolicyResourceBreadcrumbResolver extends Breadcrumb
 
     return [
       { text: 'Sync-policy', path: '/rgw/multisite/sync-policy' },
-      { text: groupName, path: resourcePath }
+      { text: groupName, path: resourcePath, disableSplit: true }
     ];
   }
 }
