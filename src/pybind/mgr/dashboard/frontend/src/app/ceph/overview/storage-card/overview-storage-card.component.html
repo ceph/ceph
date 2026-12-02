@@ -13,7 +13,7 @@
   @if (!storageEmptyState) {
     <div class="overview-storage-card-usage-text">
       @if (usedRaw !== null && totalRaw !== null && usedRawUnit && totalRawUnit) {
-        <h5>
+        <div class="h5">
           <span
             class="cds--type-heading-05"
             i18n
@@ -56,7 +56,7 @@
               <span i18n>Capacity critically low</span>
             </cds-tag>
           }
-        </h5>
+        </div>
       } @else {
         <cds-skeleton-text
           [lines]="1"

@@ -357,6 +357,126 @@ describe('OverviewHealthCardComponent (warn only)', () => {
   });
 });
 
+describe('OverviewHealthCardComponent accessibility', () => {
+  let fixture: ComponentFixture<OverviewHealthCardComponent>;
+  let el: HTMLElement;
+
+  const vm: any = {
+    fsid: 'fsid-1',
+    overallSystemSev: 'warningAltFilled',
+    incidents: 0,
+    checks: [],
+    clusterHealth: { icon: 'warningAltFilled', title: 'Warning', message: 'msg' },
+    resiliencyHealth: { icon: 'success', title: 't', description: 'd', severity: 'ok' },
+    pgs: { total: 0, states: [], io: [], activeCleanChartReason: [] },
+    mon: { value: 'Quorum: 3/3', severity: 'success' },
+    mgr: { value: '1 active, 1 standby', severity: 'warningAltFilled' },
+    osd: { value: '3/3 in/up', severity: 'error' },
+    hosts: { value: '3 / 3 available', severity: 'success' }
+  };
+
+  const toggle = (name: string) =>
+    Array.from(el.querySelectorAll<HTMLButtonElement>('.overview-health-card-tab button')).find(
+      (b) => b.textContent.trim() === name
+    );
+
+  const iconLabels = (selector: string) =>
+    Array.from(el.querySelectorAll(`${selector} svg[role="img"]`)).map((s) =>
+      s.getAttribute('aria-label')
+    );
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [OverviewHealthCardComponent, ComponentsModule, RouterModule],
+      providers: [
+        { provide: SummaryService, useValue: { summaryData$: of({ version: 'ceph version 1' }) } },
+        { provide: UpgradeService, useValue: { listCached: jest.fn(() => of({ versions: [] })) } },
+        {
+          provide: AuthStorageService,
+          useValue: { getPermissions: jest.fn(() => ({ configOpt: { read: true } })) }
+        },
+        {
+          provide: HardwareService,
+          useValue: {
+            isHardwareMonitoringEnabled$: of(true),
+            getSummary: jest.fn(() => of(MOCK_HW_SUMMARY))
+          }
+        },
+        { provide: HealthService, useValue: { getTelemetryStatus: jest.fn(() => of(false)) } },
+        { provide: PrometheusAlertService, useValue: { totalAlerts$: of(0), alerts: [] } },
+        provideRouter([])
+      ]
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(OverviewHealthCardComponent);
+    fixture.componentRef.setInput('vm', vm);
+    fixture.detectChanges();
+    el = fixture.nativeElement;
+  });
+
+  it('should render the section toggles as native buttons', () => {
+    ['Systems', 'Hardware', 'Data resiliency'].forEach((name) => {
+      const button = toggle(name);
+      expect(button).toBeTruthy();
+      expect(button.getAttribute('type')).toBe('button');
+    });
+    expect(el.querySelector('.overview-health-card-tab cds-tooltip-definition')).toBeNull();
+  });
+
+  it('should reflect the selected section in aria-expanded', () => {
+    const systems = toggle('Systems');
+    const hardware = toggle('Hardware');
+    expect(systems.getAttribute('aria-expanded')).toBe('false');
+
+    systems.click();
+    fixture.detectChanges();
+    expect(systems.getAttribute('aria-expanded')).toBe('true');
+    expect(hardware.getAttribute('aria-expanded')).toBe('false');
+
+    hardware.click();
+    fixture.detectChanges();
+    expect(systems.getAttribute('aria-expanded')).toBe('false');
+    expect(hardware.getAttribute('aria-expanded')).toBe('true');
+
+    hardware.click();
+    fixture.detectChanges();
+    expect(hardware.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('should name the overall severity icon of each section', () => {
+    // Systems: warning, Hardware (mock has critical): critical, Resiliency: ok
+    expect(iconLabels('.overview-health-card-tab')).toEqual(['Warning', 'Critical', 'Healthy']);
+  });
+
+  it('should name the severity icon of each system component', () => {
+    toggle('Systems').click();
+    fixture.detectChanges();
+    expect(iconLabels('.overview-health-card-tab-content')).toEqual([
+      'Healthy',
+      'Warning',
+      'Critical',
+      'Healthy'
+    ]);
+  });
+
+  it('should name the severity icons of the hardware status counts', () => {
+    toggle('Hardware').click();
+    fixture.detectChanges();
+    const labels = iconLabels('.overview-health-card-hardware-status');
+    expect(labels.length).toBeGreaterThan(0);
+    expect(new Set(labels)).toEqual(new Set(['Critical', 'Warning', 'Healthy']));
+  });
+
+  it('should keep the cluster status icon decorative as its title is next to it', () => {
+    expect(el.querySelector('p.overview-health-card-status--warningAltFilled svg')).toBeTruthy();
+    expect(
+      el
+        .querySelector('p.overview-health-card-status--warningAltFilled svg')
+        .getAttribute('aria-hidden')
+    ).toBe('true');
+  });
+});
+
 describe('OverviewHealthCardComponent (hw disabled)', () => {
   let component: OverviewHealthCardComponent;
   let fixture: ComponentFixture<OverviewHealthCardComponent>;

@@ -19,6 +19,9 @@ export class IconComponent implements OnInit, OnChanges {
   @Input() type!: keyof typeof ICON_TYPE;
   @Input() size: IconSize = IconSize.size16;
   @Input() customClass: string = '';
+  // Accessible name for icons that convey information on their own.
+  // Icons without it are decorative and hidden from assistive technology.
+  @Input() ariaLabel: string = '';
   // No CSS class will be applied.
   @Input() useDefault: boolean = false;
 

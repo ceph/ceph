@@ -65,4 +65,12 @@ describe('OverviewStorageSavingsComponent', () => {
 
     expect(!!element.querySelector('cd-icon[type="growth"]')).toBe(shown);
   });
+
+  it('should expose the trending icon as an image with an accessible name', () => {
+    render(createSavingsVm({ isTrendingUp: true }));
+
+    const svg = element.querySelector('cd-icon[type="growth"] svg');
+    expect(svg?.getAttribute('role')).toBe('img');
+    expect(svg?.getAttribute('aria-label')).toBe('Savings trending up');
+  });
 });

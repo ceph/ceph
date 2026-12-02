@@ -10,6 +10,7 @@ import { CommonModule } from '@angular/common';
 import { combineLatest } from 'rxjs';
 
 import { PrometheusAlertService } from '~/app/shared/services/prometheus-alert.service';
+import { SeverityLabelMap } from '~/app/shared/models/overview';
 import {
   ButtonModule,
   GridModule,
@@ -53,6 +54,7 @@ const AlertIcon = {
 })
 export class OverviewAlertsCardComponent implements OnInit {
   @Input() compact = true;
+  readonly severityLabels = SeverityLabelMap;
   private readonly prometheusAlertService = inject(PrometheusAlertService);
 
   ngOnInit(): void {
