@@ -4979,7 +4979,7 @@ int RGWPutObj::verify_permission(optional_yield y)
 
     if (!verify_object_permission(this, s, cs.perm, s->env,
                                   cs_object->get_obj(),
-                                  s->user_acl, cs_bucket_acl, cs_acl,
+                                  cs.owner_acl, cs_bucket_acl, cs_acl,
                                   policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
@@ -6905,7 +6905,7 @@ int RGWCopyObj::verify_permission(optional_yield y)
 
     if (!verify_bucket_permission(this, s, src.perm, s->env,
                                   ARN(s->src_object->get_obj()),
-                                  s->user_acl, src_bucket_acl,
+                                  src.owner_acl, src_bucket_acl,
                                   src_policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
