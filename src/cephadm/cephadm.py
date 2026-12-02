@@ -3580,16 +3580,7 @@ def command_bootstrap(ctx):
     if not ctx.skip_ssh:
         prepare_ssh(ctx, cli, wait_for_mgr_restart)
 
-    if ctx.registry_url and ctx.registry_username and ctx.registry_password:
-        registry_credentials = {
-            'registry_credentials': [{
-                'url': ctx.registry_url,
-                'username': ctx.registry_username,
-                'password': ctx.registry_password,
-            }]
-        }
-        cli(['config-key', 'set', 'mgr/cephadm/registry_credentials',
-             json.dumps(registry_credentials)])
+    _store_bootstrap_registry_credentials(ctx, cli)
 
     cli(['config', 'set', 'mgr', 'mgr/cephadm/container_init', str(ctx.container_init), '--force'])
 
@@ -3678,6 +3669,27 @@ def command_bootstrap(ctx):
 ##################################
 
 
+def _store_bootstrap_registry_credentials(ctx: CephadmContext, cli: Callable[..., Any]) -> None:
+    # Prefer the full --registry-json list. CLI url/user/pass is a one-element fallback.
+    creds = getattr(ctx, 'registry_credentials', None)
+    if not creds:
+        if not (ctx.registry_url and ctx.registry_username and ctx.registry_password):
+            return
+        creds = [{
+            'url': ctx.registry_url,
+            'username': ctx.registry_username,
+            'password': ctx.registry_password,
+        }]
+    cred_file = write_tmp(
+        json.dumps({'registry_credentials': creds}),
+        os.getuid(),
+        os.getgid(),
+    )
+    cli(['config-key', 'set', 'mgr/cephadm/registry_credentials',
+         '-i', '/tmp/registry_credentials.json'],
+        extra_mounts={pathify(cred_file.name): '/tmp/registry_credentials.json:z'})
+
+
 def command_registry_login(ctx: CephadmContext) -> int:
     logger.info('Logging into custom registry.')
     if ctx.registry_json:
@@ -3704,11 +3716,17 @@ def command_registry_login(ctx: CephadmContext) -> int:
         registry_creds = d.get('registry_credentials')
         if not registry_creds:
             registry_creds = [d]
+        ctx.registry_credentials = []
         for d in registry_creds:
             if d.get('url') and d.get('username') and d.get('password'):
                 ctx.registry_url = d.get('url')
                 ctx.registry_username = d.get('username')
                 ctx.registry_password = d.get('password')
+                ctx.registry_credentials.append({
+                    'url': ctx.registry_url,
+                    'username': ctx.registry_username,
+                    'password': ctx.registry_password,
+                })
                 registry_login(ctx, ctx.registry_url, ctx.registry_username, ctx.registry_password)
             else:
                 raise Error(

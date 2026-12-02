@@ -2414,6 +2414,70 @@ public_network = fd00::/64
                 retval = _cephadm.command_bootstrap(ctx)
                 assert retval == 0
 
+    def _persisted_registry_credentials(self, tmp_path, registry_json=None, extra_args=()):
+        args = list(extra_args)
+        if registry_json is not None:
+            path = tmp_path / 'registry.json'
+            path.write_text(json.dumps(registry_json))
+            args = ['--registry-json', str(path)] + args
+        ctx = _cephadm.cephadm_init_ctx(self._get_cmd(
+            '--mon-ip', '192.168.1.1',
+            '--skip-mon-network',
+            *args,
+        ))
+        stored = []
+
+        def cli(cmd, extra_mounts=None, **kwargs):
+            if list(cmd[:5]) != [
+                'config-key', 'set', 'mgr/cephadm/registry_credentials',
+                '-i', '/tmp/registry_credentials.json',
+            ]:
+                return
+            for host_path, dest in (extra_mounts or {}).items():
+                if dest.startswith('/tmp/registry_credentials.json'):
+                    with open(host_path) as f:
+                        stored.append(json.loads(f.read()))
+
+        with mock.patch('cephadm.registry_login'):
+            assert _cephadm.command_registry_login(ctx) == 0
+            _cephadm._store_bootstrap_registry_credentials(ctx, cli)
+        assert len(stored) == 1
+        return stored[0]
+
+    def test_bootstrap_persists_two_registry_credentials(self, tmp_path):
+        expected = [
+            {'url': 'cp.icr.io', 'username': 'user-a', 'password': 'pass-a'},
+            {'url': 'preprod.icr.io', 'username': 'user-b', 'password': 'pass-b'},
+        ]
+        assert self._persisted_registry_credentials(
+            tmp_path, {'registry_credentials': expected}
+        ) == {'registry_credentials': expected}
+
+    def test_bootstrap_persists_legacy_single_registry_json(self, tmp_path):
+        expected = [{
+            'url': 'cp.icr.io',
+            'username': 'legacy-user',
+            'password': 'legacy-pass',
+        }]
+        assert self._persisted_registry_credentials(tmp_path, expected[0]) == {
+            'registry_credentials': expected
+        }
+
+    def test_bootstrap_persists_registry_url_options(self, tmp_path):
+        expected = [{
+            'url': 'cp.icr.io',
+            'username': 'flag-user',
+            'password': 'flag-pass',
+        }]
+        assert self._persisted_registry_credentials(
+            tmp_path,
+            extra_args=(
+                '--registry-url', 'cp.icr.io',
+                '--registry-username', 'flag-user',
+                '--registry-password', 'flag-pass',
+            ),
+        ) == {'registry_credentials': expected}
+
 
 class TestShell(object):
 
