@@ -13141,6 +13141,160 @@ TEST_P(StoreTestSpecificAUSize, SpilloverFixedPartialTest) {
     << std::endl;
 }
 
+// capacity of the block cache that the onode column family has of its own,
+// -1 if it has none
+static int64_t onode_cache_capacity(ObjectStore* store)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  KeyValueDB* kv = bstore->get_kv();
+  auto onode = kv->get_priority_cache(PREFIX_OBJ);
+  if (!onode || onode == kv->get_priority_cache()) {
+    return -1;
+  }
+  return onode->get_committed_size();
+}
+
+// capacity of the default block cache, -1 if it isn't a binned_lru one
+static int64_t default_cache_capacity(ObjectStore* store)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  auto c = bstore->get_kv()->get_priority_cache();
+  return c ? c->get_committed_size() : -1;
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreOnodeCacheSizeTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  const uint64_t gib = 1ull << 30;
+  const double kv_ratio = g_conf().get_val<double>("bluestore_cache_kv_ratio");
+  const double onode_ratio =
+    g_conf().get_val<double>("bluestore_cache_kv_onode_ratio");
+  std::string onode_ratio_str;
+  g_conf().get_val("bluestore_cache_kv_onode_ratio", &onode_ratio_str);
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size", stringify(gib).c_str());
+  // a size that neither share matches by accident
+  SetVal(g_conf(), "rocksdb_cache_size", "100663296"); // 96 MiB
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ASSERT_TRUE(bstore);
+
+  // without the autotuner, the block cache that the default
+  // bluestore_rocksdb_cfs gives the onode column family gets its share of
+  // the cache size, as the default block cache does
+  ASSERT_EQ(onode_cache_capacity(store.get()), int64_t(onode_ratio * gib));
+  ASSERT_EQ(default_cache_capacity(store.get()), int64_t(kv_ratio * gib));
+
+  coll_t cid;
+  ghobject_t hoid(hobject_t(sobject_t("Object 1", CEPH_NOSNAP)));
+  bufferlist data;
+  data.append("abcde");
+  {
+    auto ch = store->create_new_collection(cid);
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    t.write(cid, hoid, 0, data.length(), data);
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+
+  // the cache size is read at mount, so a change applies at the next one
+  SetVal(g_conf(), "bluestore_cache_size", stringify(2 * gib).c_str());
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(onode_cache_capacity(store.get()), int64_t(onode_ratio * gib));
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  ASSERT_EQ(onode_cache_capacity(store.get()),
+	    int64_t(onode_ratio * (2 * gib)));
+
+  // a zero ratio leaves it no room, and onodes still read back
+  SetVal(g_conf(), "bluestore_cache_kv_onode_ratio", "0");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(store->umount(), 0);
+  ASSERT_EQ(store->mount(), 0);
+  ASSERT_EQ(onode_cache_capacity(store.get()), 0);
+  ASSERT_EQ(default_cache_capacity(store.get()),
+	    int64_t(kv_ratio * (2 * gib)));
+  {
+    auto ch = store->open_collection(cid);
+    ASSERT_TRUE(ch);
+    bufferlist bl;
+    ASSERT_EQ(store->read(ch, hoid, 0, data.length(), bl), (int)data.length());
+    ASSERT_TRUE(bl_eq(bl, data));
+  }
+
+  // the sizes the caches are created at, before any autotuner runs:
+  // cold_open() starts none. Mounted again before anything is checked.
+  int64_t onode = 0, def = 0;
+  auto cold_capacities = [&]() {
+    ASSERT_EQ(store->umount(), 0);
+    ASSERT_EQ(bstore->cold_open(), 0);
+    onode = onode_cache_capacity(store.get());
+    def = default_cache_capacity(store.get());
+    ASSERT_EQ(bstore->cold_close(), 0);
+    ASSERT_EQ(store->mount(), 0);
+  };
+
+  // the autotuner sizes it itself and starts from rocksdb_cache_size, as
+  // before
+  SetVal(g_conf(), "bluestore_cache_kv_onode_ratio", onode_ratio_str.c_str());
+  SetVal(g_conf(), "bluestore_cache_autotune", "true");
+  g_conf().apply_changes(nullptr);
+  ASSERT_NO_FATAL_FAILURE(cold_capacities());
+  ASSERT_EQ(onode, 100663296);
+
+  // the autotuner needs a binned_lru default block cache; without one it
+  // doesn't run and the onode block cache gets its share again.
+  // rocksdb_cache_type can't change while threads run, so allow that.
+  g_conf()._clear_safe_to_start_threads();
+  SetVal(g_conf(), "rocksdb_cache_type", "lru");
+  g_conf().apply_changes(nullptr);
+  ASSERT_NO_FATAL_FAILURE(cold_capacities());
+  ASSERT_EQ(def, -1);
+  ASSERT_EQ(onode, int64_t(onode_ratio * (2 * gib)));
+  ASSERT_EQ(onode_cache_capacity(store.get()),
+	    int64_t(onode_ratio * (2 * gib)));
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreOnodeCacheSizeNoShardingTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // a database without column families, as OSDs deployed prior to Pacific
+  // have, has no onode block cache, and the default one keeps its share
+  const uint64_t gib = 1ull << 30;
+  const double kv_ratio = g_conf().get_val<double>("bluestore_cache_kv_ratio");
+  SetVal(g_conf(), "bluestore_rocksdb_cf", "false");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size", stringify(gib).c_str());
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  ASSERT_EQ(onode_cache_capacity(store.get()), -1);
+  ASSERT_EQ(default_cache_capacity(store.get()), int64_t(kv_ratio * gib));
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreOnodeCacheSizeSharedTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // sharding that gives the onode column family no block cache of its own
+  // leaves it on the default one, which keeps its share
+  const uint64_t gib = 1ull << 30;
+  const double kv_ratio = g_conf().get_val<double>("bluestore_cache_kv_ratio");
+  SetVal(g_conf(), "bluestore_rocksdb_cfs", "m(3) p(3,0-12) O(3,0-13) L P");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size", stringify(gib).c_str());
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ASSERT_TRUE(bstore);
+  ASSERT_FALSE(bstore->get_kv()->get_priority_cache(PREFIX_OBJ));
+  ASSERT_EQ(default_cache_capacity(store.get()), int64_t(kv_ratio * gib));
+}
+
 TEST_P(StoreTestSpecificAUSize, BluestoreNoDBShardingAlertTest) {
   if (string(GetParam()) != "bluestore")
     return;
