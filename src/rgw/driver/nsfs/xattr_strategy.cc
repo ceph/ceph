@@ -263,16 +263,15 @@ static const std::string NB_LEGAL_HOLD = "user.noobaa.legal_hold";
 static const std::string NB_RETENTION_MODE = "user.noobaa.retention_mode";
 static const std::string NB_RETENTION_DATE = "user.noobaa.retention_date";
 
-/* one of NooBaa's plain attributes, or nothing */
-static std::optional<std::string> nb_read(const DoutPrefixProvider* dpp,
-					  int fd, const std::string& name)
+static int nb_read(int fd, const std::string& name, std::string& value)
 {
   char buf[512];
   const ssize_t len = nsfs::fgetxattr(fd, name.c_str(), buf, sizeof(buf));
   if (len < 0) {
-    return std::nullopt;
+    return -errno;
   }
-  return std::string(buf, len);
+  value.assign(buf, len);
+  return 0;
 }
 
 /* Is this on-disk name one of NooBaa's tags?
@@ -315,28 +314,27 @@ bool NooBaaXattrStrategy::parses_disk_attr(const std::string& disk) const
     (disk == NB_RETENTION_MODE) || (disk == NB_RETENTION_DATE);
 }
 
-void NooBaaXattrStrategy::parse_disk_attrs(
+int NooBaaXattrStrategy::parse_disk_attrs(
     const DoutPrefixProvider* dpp, int fd,
     const std::vector<std::string>& unclaimed, Attrs& out) const
 {
   /* parses_disk_attr() names every attribute read here:  a family
    * added here is added there */
-  if (out.contains(RGW_ATTR_TAGS)) {
-    /* nsfs's is already there, from the per-name pass on a converting
-     * object;  it is the later word */
-    return;
-  }
+  const bool read_tags = !out.contains(RGW_ATTR_TAGS);
 
   RGWObjTags tags;
   bool any = false;
   for (const auto& disk : unclaimed) {
     std::string key;
-    if (!nb_tag_name(disk, key)) {
+    if (!read_tags || !nb_tag_name(disk, key)) {
       continue;
     }
     char buf[1024];
     const ssize_t len = nsfs::fgetxattr(fd, disk.c_str(), buf, sizeof(buf));
     if (len < 0) {
+      if (errno != ENODATA && errno != ERANGE) {
+        return -errno;
+      }
       /* raced with a delete, or longer than any tag may be -- NooBaa's
        * own limit is far below this.  One tag, not the set. */
       ldpp_dout_fmt(dpp, 4, "could not read {}: {};  skipping it",
@@ -370,9 +368,14 @@ void NooBaaXattrStrategy::parse_disk_attrs(
   }
 
   if (has_hold && !out.contains(RGW_ATTR_OBJECT_LEGAL_HOLD)) {
-    if (auto v = nb_read(dpp, fd, NB_LEGAL_HOLD)) {
+    std::string status;
+    const int ret = nb_read(fd, NB_LEGAL_HOLD, status);
+    if (ret < 0 && ret != -ENODATA) {
+      return ret;
+    }
+    if (ret == 0) {
       RGWObjectLegalHold lh;
-      lh.set_status(*v);
+      lh.set_status(status);
       bufferlist bl;
       lh.encode(bl);
       out.emplace(RGW_ATTR_OBJECT_LEGAL_HOLD, std::move(bl));
@@ -380,22 +383,29 @@ void NooBaaXattrStrategy::parse_disk_attrs(
   }
 
   if (has_mode && has_date && !out.contains(RGW_ATTR_OBJECT_RETENTION)) {
-    auto mode = nb_read(dpp, fd, NB_RETENTION_MODE);
-    auto date = nb_read(dpp, fd, NB_RETENTION_DATE);
+    std::string mode, date;
+    int ret = nb_read(fd, NB_RETENTION_MODE, mode);
+    if (ret == 0) {
+      ret = nb_read(fd, NB_RETENTION_DATE, date);
+    }
+    if (ret < 0) {
+      return ret == -ENODATA ? 0 : ret;
+    }
     ceph::real_time until;
-    if (mode && date && (parse_time(date->c_str(), &until) == 0)) {
+    if (parse_time(date.c_str(), &until) == 0) {
       RGWObjectRetention r;
-      r.set_mode(*mode);
+      r.set_mode(mode);
       r.set_retain_until_date(until);
       bufferlist bl;
       r.encode(bl);
       out.emplace(RGW_ATTR_OBJECT_RETENTION, std::move(bl));
-    } else if (mode && date) {
+    } else {
       ldpp_dout_fmt(dpp, 0, "ERROR: object carries a retention date this "
 		    "gateway cannot parse (\"{}\");  reporting no "
-		    "retention rather than one that reads as expired", *date);
+		    "retention rather than one that reads as expired", date);
     }
   }
+  return 0;
 }
 
 bool NooBaaXattrStrategy::disk_attrs(const std::string& key,
