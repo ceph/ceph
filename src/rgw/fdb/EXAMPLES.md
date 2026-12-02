@@ -33,6 +33,7 @@ Choose the interface according to transaction ownership:
 | Managed recovery with restricted data authority | `checked(make_transactor(dbh))` |
 | A composed operation within an existing transaction | `txr(txn, body, args...)` |
 | Explicit transaction boundaries and recovery | Free functions taking a transaction handle |
+| Exact selector ranks, byte mutations, and manual controls | [Explicit transaction controls](#explicit-transaction-controls-and-selector-ranges) |
 
 For independent typed reads and values encoded before a write, see
 [grouped point reads and prepared values](#grouped-point-reads-and-prepared-values).
@@ -1040,6 +1041,117 @@ outcome classification.
 A failure constructing configuration occurs before invocation. Failures creating
 a transaction or binding arguments are reported with phase setup and zero body
 attempts. A manual precondition failure reports that no commit was submitted.
+
+## Explicit Transaction Controls And Selector Ranges
+
+Ordinary transaction handles provide lower-level control alongside managed Transactors.
+The checked callback interface keeps lifecycle and configuration with its owner;
+`cancel`, `set_options`, and explicit recovery are unavailable on checked views and
+produce direct compile-time explanations.
+
+`key_selector` owns its key. The named `lower`, `floor`, `ceiling`, and `higher`
+factories remain convenient; `key_selector{key, or_equal, offset}` also accepts
+FoundationDB's full selector convention. Its `key()` accessor borrows from an
+lvalue selector, while `or_equal()` and `offset()` return their values.
+
+Use `selector_range` when endpoints depend on stored-key ranks. These endpoints
+are resolved together by each native range request, retaining its conflict
+footprint rather than separately reading endpoint keys. They are distinct from
+the interval algebra, whose bounds are ordinary key bytes:
+
+```cpp
+auto txn = lfdb::make_transaction(dbh);
+lfdb::query::query_options options;
+options.result_limit = 20;
+options.target_bytes = 4096;
+
+lfdb::selector_range bounds {
+  lfdb::key_selector{"user/", false, 2}, lfdb::ceiling("user0"), options
+};
+lfdb::for_each(lfdb::raw, txn, std::move(bounds), lfdb::read_mode::serializable,
+  [](std::span<const std::uint8_t> key, std::span<const std::uint8_t> value) {
+    consume_row(key, value);
+  });
+```
+
+Traversal honors the result limit across windows, reverse order, target bytes,
+streaming mode, and snapshot/serializable read mode. The callback's byte spans
+expire when it returns; copy data that must outlive it. Callback exceptions retain
+their identity and application origin. This overload takes a transaction handle;
+put it inside a Transactor body for managed whole-body replay and commit.
+
+`atomic::apply(raw, txn, kind, key, bytes[, commit_after])` submits an exact blind
+mutation with an unencoded byte operand. For example, a three-byte counter retains
+its native width instead of being padded to a C++ integer type:
+
+```cpp
+const std::array<std::uint8_t, 3> increment {1, 0, 0};
+lfdb::atomic::apply(lfdb::raw, txn, FDB_MUTATION_TYPE_ADD, "counter", increment);
+```
+
+The byte form also supports long bitmaps and native versionstamped mutation payloads.
+It preserves native mutation validation and error timing. Existing named integral
+and bytewise operations remain available and share the same submission path.
+Read/modify/write is a separate operation with read conflicts.
+
+Apply transaction options at their required position in a body:
+
+```cpp
+lfdb::set_options(txn, {
+  {FDB_TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, lfdb::option_flag}
+});
+lfdb::set(txn, "key", "value");
+```
+
+Applications retain written order and repetition. A one-shot option affects the
+next applicable write. `set_options` applies now without appending to the Transactor's
+constructor configuration; a replayed body must execute its point-of-use applications
+again. Native persistent retry/timeout options retain their native behavior. Runtime
+causal-write-risk options also participate in the returned commit-status evidence;
+successful recovery restores the original constructor configuration and clears
+runtime risk flags when the native reset clears those options.
+
+`cancel(txn)` signals the native transaction through any owning handle alias. Null
+handles are harmless and repeated cancellation is permitted. It cancels outstanding
+native requests without dropping the shared handle. The function retains ownership
+for the call and does not modify the C++ attempt state or versionstamp containers.
+Other operations on the shared transaction retain their existing serialization
+requirements. C++ versionstamp outputs settle when commit, recovery, or destruction
+observes completion. Watches have independent future lifetimes; explicitly call
+`watch.cancel()` when a watch is no longer needed. A transaction cancellation is
+not a substitute for disposing of an outstanding watch. Cancellation after commit
+submission does not prove rollback;
+inspect the actual completion result. Cancellation does not grant checked data views
+lifecycle authority.
+
+The ordinary `reset_for_replay(txn, error)` still rejects a committed handle. An
+explicit manual owner can request native recovery on the same completed handle,
+retaining its retry/backoff/timeout budget:
+
+```cpp
+lfdb::reset_for_replay(txn, lfdb::fdb_error_code::not_committed,
+                        lfdb::recovery_mode::reuse_completed);
+```
+
+This is an explicit new attempt after completed work, not automatic replay of a
+confirmed commit. Recovery errors remain observable. Managed Transactors and async
+owners retain their existing completion/replay safeguards.
+
+`mark_conflict_read(txn, selection)` still acquires a read version first. Pass
+`read_conflict_mode::deferred` to register the native read conflict while leaving
+read-version acquisition to a later operation:
+
+```cpp
+lfdb::mark_conflict_read(txn, lfdb::query::singleton("dependency"),
+                           lfdb::read_conflict_mode::deferred);
+```
+
+Registration occurs at this point relative to the transaction's own writes;
+the deferred mode does not postpone registration across subsequent mutations.
+
+The runnable mini-example combines byte mutations, selector traversal, point-of-use
+options, deferred read conflicts, explicit completed-handle reuse, and cancellation.
+Its final output line is `manual controls: traversed 1 row`.
 
 ## Reads, Selectors, And Queries
 
