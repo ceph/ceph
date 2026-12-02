@@ -2033,7 +2033,10 @@ bool RGWOp::generate_cors_headers(string& origin, string& method, string& header
   origin = orig;
 
   read_global_cors();
-  op_ret = read_bucket_cors();
+  /* Only for bucket_cors and cors_exist. This runs from end_header(), after
+   * send_response() has turned op_ret into the status line and before it
+   * tests op_ret again to choose the body, so op_ret must not change here. */
+  read_bucket_cors();
   if (!cors_exist) {
     ldpp_dout(this, 2) << "No global CORS or bucket CORS configuration set yet" << dendl;
     return false;
