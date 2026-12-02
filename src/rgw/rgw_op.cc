@@ -5419,7 +5419,14 @@ void RGWPostObj::execute(optional_yield y)
 
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
+  const auto request_attrs = attrs;
   do {
+    /* Every file is an object of its own, so neither its offset (its size,
+     * checked against max_len) nor its attributes carry over from the
+     * previous file. */
+    ofs = 0;
+    attrs = request_attrs;
+
     unsigned char m[CEPH_CRYPTO_MD5_DIGESTSIZE];
     MD5 hash;
     // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes

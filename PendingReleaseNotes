@@ -76,6 +76,9 @@
   Max File Count Exceeded", and the files before it stay stored. A form without
   ``max_file_count`` counts as 0, so its first file is refused.
 
+* RGW: Swift FormPost now applies ``max_file_size`` to each file of a form, as
+  OpenStack Swift does, instead of to the total of its files.
+
 * ``src/script/ceph-backport.sh`` now runs on macOS in addition to Linux: it
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
