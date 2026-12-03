@@ -8119,6 +8119,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
                          << length << std::dec << dendl;
               } else {
                 intersects = true;
+                ++errors;
                 if (repair) {
                   repairer.fix_false_free(db, alloc, fm,
                                           pos * min_alloc_size,
@@ -8134,7 +8135,6 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
           derr << "fsck error: free extent 0x" << std::hex << offset
                << "~" << length << std::dec
                << " intersects allocated blocks" << dendl;
-          ++errors;
         }
       };
 
