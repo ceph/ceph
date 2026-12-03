@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A Swift container `POST` that sets `X-Container-Read` or
+          `X-Container-Write` now builds the container's new ACL for the bucket's
+          owner, as the bucket info records it, with full control for that owner. The
+          new ACL was built for the request's owner.
