@@ -2,19 +2,22 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "include/types.h"
-#include "os/bluestore/bluestore_types.h"
 #include "gtest/gtest.h"
 #include "include/stringify.h"
 #include "common/ceph_time.h"
 #include "os/bluestore/BlueStore.h"
+#include "os/bluestore/BlueStore_objects.h"
+#include "os/bluestore/BlueStore_components.h"
+#include "os/bluestore/BlueStore_inlines.h"
 #include "os/bluestore/simple_bitmap.h"
-#include "os/bluestore/AvlAllocator.h"
+#include "os/bluestore/AvlAllocator.h" // for range_seg_t, FIXME: remove?
 #include "common/ceph_argparse.h"
 #include "global/global_init.h"
 #include "global/global_context.h"
 #include "perfglue/heap_profiler.h"
 #include "os/bluestore/Writer.h"
 #include "common/pretty_binary.h"
+#include "test/sanitized_bench.h"
 #include <bitset>
 #include <sstream>
 #include <boost/random/mersenne_twister.hpp>
@@ -34,8 +37,8 @@ TEST(bluestore, sizeof) {
   P(BlueStore::Blob);
   P(BlueStore::SharedBlob);
   P(BlueStore::ExtentMap);
-  P(BlueStore::extent_map_t);
-  P(BlueStore::blob_map_t);
+  P(bluestore::extent_map_t);
+  P(bluestore::blob_map_t);
   P(BlueStore::BufferSpace);
   P(BlueStore::Buffer);
   P(bluestore_onode_t);
@@ -174,6 +177,42 @@ TEST(sb_info_space_efficient_map_t, size) {
     ceph_assert(sbi.pool_id == sb_info_t::INVALID_POOL_ID);
   }
   dump_mempools();
+}
+
+// Collection::split_cache() moves cached buffers to the new collection's
+// shard with _move(). The moved bytes must then be counted in the
+// destination shard's age bins, not in the source shard's.
+TEST(BufferCacheShard, move_rebins) {
+  BlueStore store(g_ceph_context, "", 4096);
+  for (auto type : {"lru", "2q"}) {
+    std::unique_ptr<BlueStore::BufferCacheShard> src{
+        BlueStore::BufferCacheShard::create(&store, type, NULL)};
+    std::unique_ptr<BlueStore::BufferCacheShard> dst{
+        BlueStore::BufferCacheShard::create(&store, type, NULL)};
+    bufferlist bl;
+    bl.append_zero(4096);
+    auto b = std::make_unique<BlueStore::Buffer>(
+        nullptr, BlueStore::Buffer::STATE_CLEAN, nullptr, 0, bl);
+
+    std::scoped_lock l{src->lock, dst->lock};
+    src->_add(b.get(), 1, nullptr);
+    ASSERT_EQ(4096u, src->sum_bins(0, src->get_bin_count()))
+      << type << ": _add() does not count the buffer in the age bins";
+
+    dst->_move(src.get(), b.get());
+    EXPECT_EQ(0u, src->_get_bytes())
+      << type << ": source shard still counts the buffer bytes";
+    EXPECT_EQ(4096u, dst->_get_bytes())
+      << type << ": destination shard does not count the buffer bytes";
+    EXPECT_EQ(0u, src->sum_bins(0, src->get_bin_count()))
+      << type << ": source age bins still count the buffer";
+    EXPECT_EQ(4096u, dst->sum_bins(0, dst->get_bin_count()))
+      << type << ": destination age bins do not count the buffer";
+
+    dst->_rm(b.get());
+    EXPECT_EQ(0u, dst->sum_bins(0, dst->get_bin_count()))
+      << type << ": age bins still count the removed buffer";
+  }
 }
 
 TEST(bluestore_extent_ref_map_t, add) {
@@ -437,7 +476,7 @@ TEST(bluestore_blob_t, csum_bench) {
   for (char *a = bp.c_str(); a < bp.c_str() + bp.length(); ++a)
     *a = (unsigned long)a & 0xff;
   bl.append(bp);
-  int count = 256;
+  int count = sanitized_bench_rounds(256);
   for (unsigned csum_type = 1; csum_type < Checksummer::CSUM_MAX; ++csum_type) {
     bluestore_blob_t b;
     b.init_csum(csum_type, 12, bl.length());
@@ -1856,12 +1895,12 @@ class PunchHoleFixture : public BlueStoreFixture
   interval_set<uint64_t> disk_allocated;
   std::set<BlueStore::BlobRef> blobs_created;
   std::set<BlueStore::SharedBlobRef> blobs_shared_created;
-  BlueStore::volatile_statfs statfs;
+  volatile_statfs statfs;
 
   interval_set<uint64_t> disk_to_free;
   std::set<BlueStore::BlobRef> blobs_to_free;
   std::set<BlueStore::SharedBlobRef> blobs_shared_to_free;
-  BlueStore::volatile_statfs statfs_to_free;
+  volatile_statfs statfs_to_free;
 
   uint32_t allocate_block = 10; //let's not start from 0
   uint32_t allocate_offset = 0;
@@ -2391,6 +2430,103 @@ public:
   }
 };
 
+// https://tracker.ceph.com/issues/72848
+//
+// merge_blob() uses move_data() that moves csum data in whole csum chunks.
+// So, it must be prepared to handle tha case when multiple allocations
+// encoded by pextents are in total a multiply of csum size, but individual
+// allocations are not. This has not been the case and merge_blob()
+// asserted on (len % (1 << csum_chunk_order)) == 0.
+TEST_F(ExtentMapFixture, merge_blob_csum_chunk_unaligned) {
+  constexpr uint32_t csum_chunk_order = 15;               // 32K csum chunks
+  constexpr uint32_t csum_chunk = 1 << csum_chunk_order;
+
+  // Emulates a write of one csum chunk at blob offset 'b_off' of a blob
+  // starting at logical offset 'blob_start'.  'fragments' is how the
+  // allocator split the space; they must add up to csum_chunk.
+  auto write_blob = [&](t_onode& o, uint32_t blob_start, uint32_t b_off,
+                        uint32_t blob_length,
+                        const std::vector<uint32_t>& fragments) {
+    BlueStore::BlobRef b(coll->new_blob());
+    bluestore_blob_t& bb = b->dirty_blob();
+    bb.init_csum(Checksummer::CSUM_CRC32C, csum_chunk_order, blob_length);
+    bb.set_csum_item(b_off / csum_chunk, 0x11111111 + b_off);
+    PExtentVector pex;
+    uint32_t total = 0;
+    for (auto len : fragments) {
+      ceph_assert((len % au_size) == 0);
+      pex.emplace_back(allocate(len / au_size) * au_size, len);
+      total += len;
+    }
+    ceph_assert(total == csum_chunk);
+    bb.allocated(b_off, csum_chunk, pex);
+    auto* e = new BlueStore::Extent(blob_start + b_off, b_off, csum_chunk, b);
+    o.onode->extent_map.extent_map.insert(*e);
+    b->get_ref(coll.get(), b_off, csum_chunk);
+    return b;
+  };
+  auto clone = [&](t_onode& from, t_onode& to, uint64_t len) {
+    BlueStore::TransContext txc(store.cct, coll.get(), nullptr, nullptr);
+    uint64_t off = 0, dstoff = 0;
+    from.onode->extent_map.dup_esb(&store, &txc, coll, from.onode, to.onode,
+                                   off, len, dstoff);
+  };
+  auto blob_at = [&](t_onode& o, uint32_t logical_offset) {
+    return o.onode->extent_map.seek_lextent(logical_offset)->blob.get();
+  };
+
+  // 1. blobs that are csum chunk aligned still do get merged.
+  //    Blob #2 lives at blob offset 32K of a 64K blob that starts at logical
+  //    0 - this is what the 'suggested_boff' logic in _do_alloc_write() does
+  //    to keep blobs aligned with max_blob_size.
+  {
+    t_onode a = create();
+    write_blob(a, 0, 0, csum_chunk, {csum_chunk});
+    t_onode c1 = create();
+    clone(a, c1, csum_chunk);                     // makes blob #1 shared
+    ASSERT_TRUE(blob_at(a, 0)->get_blob().is_shared());
+
+    write_blob(a, 0, csum_chunk, 2 * csum_chunk, {csum_chunk});
+    uint32_t blob_width = 0;
+    ASSERT_NE(blob_at(a, 0), blob_at(a, csum_chunk));
+    ASSERT_TRUE(blob_at(a, 0)->can_merge_blob(blob_at(a, csum_chunk),
+                                              blob_width));
+
+    t_onode c2 = create();
+    clone(a, c2, 2 * csum_chunk);
+    // blob #2 got dissolved into the shared blob #1
+    ASSERT_EQ(blob_at(a, 0), blob_at(a, csum_chunk));
+    ASSERT_TRUE(blob_at(a, csum_chunk)->get_blob().is_shared());
+  }
+
+  // 2. same layout, but blob #2's 32K got allocated as 12K + 20K, so its
+  //    pextents do not align with the 32K csum chunk.  The merge still
+  //    has to complete successfully.
+  {
+    t_onode a = create();
+    write_blob(a, 0, 0, csum_chunk, {csum_chunk});
+    t_onode c1 = create();
+    clone(a, c1, csum_chunk);                     // makes blob #1 shared
+    ASSERT_TRUE(blob_at(a, 0)->get_blob().is_shared());
+
+    write_blob(a, 0, csum_chunk, 2 * csum_chunk, {0x3000, 0x5000});
+    BlueStore::Blob* shared = blob_at(a, 0);
+    BlueStore::Blob* fragmented = blob_at(a, csum_chunk);
+    uint32_t blob_width = 0;
+    ASSERT_TRUE(shared->can_merge_blob(fragmented, blob_width));
+
+    t_onode c2 = create();
+    clone(a, c2, 2 * csum_chunk);
+    // check is blobs are merged
+    shared = blob_at(a, 0);
+    fragmented = blob_at(a, csum_chunk);
+    EXPECT_EQ(shared, fragmented);
+
+   // and its csum data is still where it belongs
+    ASSERT_EQ(fragmented->get_blob().get_csum_item(1), 0x11111111 + csum_chunk);
+  }
+}
+
 TEST_F(ExtentMapFixture, walk) {
   std::vector<t_onode> X;
   for (size_t i = 0; i < 100; i++) {
@@ -2509,7 +2645,7 @@ TEST_P(PunchHoleFixture, selftest)
   PExtentVector released;
   std::vector<BlueStore::BlobRef> pruned_blobs;
   std::set<BlueStore::SharedBlobRef> shared_changed;
-  BlueStore::volatile_statfs statfs_delta;
+  volatile_statfs statfs_delta;
   store->debug_punch_hole_2(coll, onode, 1000, 32000,
     released, pruned_blobs, shared_changed, statfs_delta);
   clear();
@@ -2535,7 +2671,7 @@ TEST_P(PunchHoleFixture, all)
     PExtentVector released;
     std::vector<BlueStore::BlobRef> pruned_blobs;
     std::set<BlueStore::SharedBlobRef> shared_changed;
-    BlueStore::volatile_statfs statfs_delta;
+    volatile_statfs statfs_delta;
     store->debug_punch_hole_2(coll, onode, start, end - start,
                          released, pruned_blobs, shared_changed, statfs_delta);
     EXPECT_EQ(to_iset(released), disk_to_free);
@@ -2574,7 +2710,7 @@ TEST_P(PunchHoleFixture, some)
     PExtentVector released;
     std::vector<BlueStore::BlobRef> pruned_blobs;
     std::set<BlueStore::SharedBlobRef> shared_changed;
-    BlueStore::volatile_statfs statfs_delta;
+    volatile_statfs statfs_delta;
     store->debug_punch_hole_2(coll, onode, hole_start, hole_end - hole_start,
                          released, pruned_blobs, shared_changed, statfs_delta);
     EXPECT_EQ(to_iset(released), disk_to_free);
@@ -2624,7 +2760,7 @@ TEST_P(PunchHoleFixture, multipunch)
     PExtentVector released;
     std::vector<BlueStore::BlobRef> pruned_blobs;
     std::set<BlueStore::SharedBlobRef> shared_changed;
-    BlueStore::volatile_statfs statfs_delta;
+    volatile_statfs statfs_delta;
 
     for (int j = 0; j < 10; j++) {
       uint32_t s = rand() % ((hole_end - hole_start) / 5 + 1);
@@ -2991,7 +3127,7 @@ TEST_P(BlueStoreWriteFixture, statfs_zero)
     w.test_read_divertor = &zr;
     wctx.target_blob_size = blob_size;
 
-    BlueStore::volatile_statfs statfs_delta;
+    volatile_statfs statfs_delta;
     int write_cnt = (rand() % 10) + 1;
     for (int j = 0; j < write_cnt; j++) {
       uint32_t offset = get_offset(rand() % size_range);
@@ -3210,7 +3346,7 @@ TEST(ExtentMap, dup_extent_map)
   }
 }
 
-void clear_and_dispose(BlueStore::old_extent_map_t &old_em) {
+void clear_and_dispose(bluestore::old_extent_map_t &old_em) {
   auto oep = old_em.begin();
   while (oep != old_em.end()) {
     auto &lo = *oep;
@@ -3232,7 +3368,7 @@ TEST(GarbageCollector, BasicTest) {
       &onode,
       g_ceph_context->_conf->bluestore_extent_map_inline_shard_prealloc_size);
 
-  BlueStore::old_extent_map_t old_extents;
+  bluestore::old_extent_map_t old_extents;
 
   /*
    min_alloc_size = 4096
@@ -3256,7 +3392,7 @@ TEST(GarbageCollector, BasicTest) {
      -> blob3<raw, len_on_disk=4096, llen=4096>
    */
   {
-    BlueStore::GarbageCollector gc(g_ceph_context);
+    bluestore::GarbageCollector gc(g_ceph_context);
     int64_t saving;
     BlueStore::BlobRef b1(coll->new_blob());
     BlueStore::BlobRef b2(coll->new_blob());
@@ -3318,8 +3454,8 @@ TEST(GarbageCollector, BasicTest) {
         &onode,
         g_ceph_context->_conf->bluestore_extent_map_inline_shard_prealloc_size);
 
-    BlueStore::old_extent_map_t old_extents;
-    BlueStore::GarbageCollector gc(g_ceph_context);
+    bluestore::old_extent_map_t old_extents;
+    bluestore::GarbageCollector gc(g_ceph_context);
     int64_t saving;
     BlueStore::BlobRef b1(coll->new_blob());
     BlueStore::BlobRef b2(coll->new_blob());
@@ -3390,7 +3526,7 @@ TEST(GarbageCollector, BasicTest) {
      -> blob2<compressed, len_on_disk=0x2000, llen=0x4000>
    */
   {
-    BlueStore::GarbageCollector gc(g_ceph_context);
+    bluestore::GarbageCollector gc(g_ceph_context);
     int64_t saving;
     BlueStore::BlobRef b1(coll->new_blob());
     BlueStore::BlobRef b2(coll->new_blob());
@@ -3444,8 +3580,8 @@ TEST(GarbageCollector, BasicTest) {
         &onode,
         g_ceph_context->_conf->bluestore_extent_map_inline_shard_prealloc_size);
 
-    BlueStore::old_extent_map_t old_extents;
-    BlueStore::GarbageCollector gc(g_ceph_context);
+    bluestore::old_extent_map_t old_extents;
+    bluestore::GarbageCollector gc(g_ceph_context);
     int64_t saving;
     BlueStore::BlobRef b0(coll->new_blob());
     BlueStore::BlobRef b1(coll->new_blob());
@@ -4615,6 +4751,68 @@ TEST(bluestore_blob_use_tracker_t, mempool_stats_test) {
     ASSERT_EQ(allocated_items(), other_items0);
     ASSERT_EQ(allocated_bytes(), other_bytes0);
   }
+}
+
+// maybe_unpin() may be entered through the shard an onode was in before a
+// PG split moved it; the shard that holds it now must do the work, or the
+// caller links the onode into the wrong shard's lists under the wrong lock.
+TEST(OnodeCache, maybe_unpin_works_on_the_shard_that_holds_the_onode) {
+  BlueStore store(g_ceph_context, "", 4096);
+  std::unique_ptr<BlueStore::OnodeCacheShard> old_shard{
+      BlueStore::OnodeCacheShard::create(g_ceph_context, "lru", NULL)};
+  std::unique_ptr<BlueStore::OnodeCacheShard> new_shard{
+      BlueStore::OnodeCacheShard::create(g_ceph_context, "lru", NULL)};
+  std::unique_ptr<BlueStore::BufferCacheShard> bc{
+      BlueStore::BufferCacheShard::create(&store, "lru", NULL)};
+  for (auto* sh : {old_shard.get(), new_shard.get()}) {
+    sh->set_bin_count(64);
+    sh->set_max(1ull << 40);
+  }
+  auto coll = ceph::make_ref<BlueStore::Collection>(&store, new_shard.get(),
+                                                    bc.get(), coll_t());
+  ghobject_t oid(hobject_t(object_t("o1"), "", CEPH_NOSNAP, 1, 0, ""));
+  BlueStore::Onode* raw;
+  {
+    BlueStore::OnodeRef o = new BlueStore::Onode(coll.get(), oid, "");
+    o->exists = true;
+    coll->onode_space.add_onode(oid, o);
+    raw = o.get();
+  }
+  // promote it: the move-within-LRU path is the one that touches the lists
+  for (int b = 0; b < 2; b++) {
+    new_shard->shift_bins();
+    BlueStore::OnodeRef o = coll->onode_space.lookup(oid);
+    ASSERT_TRUE(o);
+  }
+  uint64_t onodes = 0, pinned = 0;
+  new_shard->add_stats(&onodes, &pinned);
+  ASSERT_EQ(1u, onodes);
+
+  // as if the caller had read the collection's shard before the split
+  old_shard->maybe_unpin(raw);
+
+  onodes = pinned = 0;
+  old_shard->add_stats(&onodes, &pinned);
+  EXPECT_EQ(0u, onodes);
+  EXPECT_EQ(0u, pinned);
+  onodes = pinned = 0;
+  new_shard->add_stats(&onodes, &pinned);
+  EXPECT_EQ(1u, onodes);
+  EXPECT_EQ(0u, pinned);
+  // the touch stamps the onode into the age bin of the shard whose lists
+  // it is in: the list sizes alone cannot tell a wrongly linked onode apart
+  EXPECT_EQ(0u, old_shard->sum_bins(0, 64)) << "stamped into the wrong shard";
+  EXPECT_EQ(1u, new_shard->sum_bins(0, 64)) << "lost from its shard's bins";
+
+  // the shard that holds the onode must still be able to evict it; an onode
+  // linked into old_shard's list leaves new_shard's list inconsistent here
+  old_shard->flush();
+  EXPECT_TRUE(coll->onode_space.lookup(oid));
+  new_shard->flush();
+  EXPECT_FALSE(coll->onode_space.lookup(oid));
+  onodes = pinned = 0;
+  new_shard->add_stats(&onodes, &pinned);
+  EXPECT_EQ(0u, onodes);
 }
 
 int main(int argc, char **argv) {

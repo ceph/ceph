@@ -207,12 +207,6 @@ auto create_vector_bucket_metadata_handler(librados::Rados& rados,
                                     RGWBucketCtl* ctl_bucket)
     -> std::unique_ptr<RGWMetadataHandler>;
 
-// vector bucket instance metadata handler factory
-auto create_vector_bucket_instance_metadata_handler(rgw::sal::Driver* driver,
-                                             RGWSI_Zone* svc_zone,
-                                             RGWSI_Bucket* svc_bucket)
-    -> std::unique_ptr<RGWMetadataHandler>;
-
 extern int rgw_remove_object(const DoutPrefixProvider* dpp,
 			     rgw::sal::Driver* driver,
 			     rgw::sal::Bucket* bucket,
@@ -416,6 +410,10 @@ public:
   static int info(rgw::sal::Driver* driver, const rgw::SiteConfig& site, RGWBucketAdminOpState& op_state, RGWFormatterFlusher& flusher, optional_yield y, const DoutPrefixProvider *dpp);
   static int limit_check(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state,
 			 const std::list<std::string>& user_ids,
+			 RGWFormatterFlusher& flusher, optional_yield y,
+                         const DoutPrefixProvider *dpp,
+			 bool warnings_only = false);
+  static int limit_check(rgw::sal::Driver* driver, rgw::sal::Bucket& bucket,
 			 RGWFormatterFlusher& flusher, optional_yield y,
                          const DoutPrefixProvider *dpp,
 			 bool warnings_only = false);

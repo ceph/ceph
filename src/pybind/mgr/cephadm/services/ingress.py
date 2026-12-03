@@ -4,7 +4,7 @@ import random
 import string
 from typing import List, Dict, Any, Tuple, cast, Optional, TYPE_CHECKING
 
-from ceph.deployment.service_spec import ServiceSpec, IngressSpec, MonitorCertSource
+from ceph.deployment.service_spec import ServiceSpec, IngressSpec, MgmtGatewaySpec, MonitorCertSource
 from ceph.deployment.utils import is_ipv6
 from mgr_util import build_url
 from cephadm import utils
@@ -18,6 +18,13 @@ if TYPE_CHECKING:
     from ..module import CephadmOrchestrator
 
 logger = logging.getLogger(__name__)
+
+# keepalived's backend health check: fail on HTTP errors too (curl exits 0
+# on them otherwise) and never hang the check
+HEALTH_CHECK_CURL = '/usr/bin/curl -fs --connect-timeout 2 --max-time 3'
+
+# A dependency diff confined to these prefixes is a log-only change for haproxy.
+HAPROXY_LOG_DEP_PREFIXES = ('haproxy_log_target:', 'haproxy_log_level:')
 
 
 @register_cephadm_service
@@ -152,6 +159,11 @@ class IngressService(CephService):
                 deps.append(
                     f'monitor_ssl_key: {utils.config_hash(ingress_spec.monitor_ssl_key)}'
                 )
+
+        # A changed spec or an upgrade reconfigures the daemon
+        # with new log config without a manual redeploy.
+        deps.append(f'haproxy_log_target: {ingress_spec.haproxy_log_target}')
+        deps.append(f'haproxy_log_level: {ingress_spec.haproxy_log_level}')
 
         return sorted(deps)
 
@@ -503,11 +515,22 @@ class IngressService(CephService):
                     assert d.ports
                     port = d.ports[1]   # monitoring port
                     host_ip = d.ip or self.mgr.inventory.get_addr(d.hostname)
-                    script = f'/usr/bin/curl {build_url(scheme="http", host=host_ip, port=port)}/health'
+                    script = f'{HEALTH_CHECK_CURL} {build_url(scheme="http", host=host_ip, port=port)}/health'
                 elif d.daemon_type == 'mgmt-gateway':
+                    mgmt_gw_spec = cast(MgmtGatewaySpec, self.mgr.spec_store[d.service_name()].spec)
                     mgmt_gw_port = d.ports[0] if d.ports else None
-                    host_ip = d.ip or self.mgr.inventory.get_addr(d.hostname)
-                    script = f'/usr/bin/curl -k {build_url(scheme="https", host=host_ip, port=mgmt_gw_port)}/health'
+                    # Check the gateway on this host through the loopback:
+                    # with a virtual_ip nginx serves clients on the VIP only
+                    # (not on the host address, see tracker 74929) and
+                    # answers this check on 127.0.0.1; keepalived and nginx
+                    # both use the host network. The certificate is not issued
+                    # for 127.0.0.1, so skip verification (-k) over https.
+                    if mgmt_gw_spec.ssl:
+                        url = build_url(scheme='https', host='127.0.0.1', port=mgmt_gw_port)
+                        script = f'{HEALTH_CHECK_CURL} -k {url}/health'
+                    else:
+                        url = build_url(scheme='http', host='127.0.0.1', port=mgmt_gw_port)
+                        script = f'{HEALTH_CHECK_CURL} {url}/health'
         assert script
 
         states = []
@@ -634,6 +657,16 @@ class IngressService(CephService):
             return True
         return False
 
+    @staticmethod
+    def get_haproxy_sighup_reload_step() -> utils.NextDaemonStep:
+        """Return the NextDaemonStep that reloads HAProxy via SIGHUP.
+        """
+        return utils.NextDaemonStep(
+            utils.Action.RECONFIG,
+            skip_restart_for_reconfig=True,
+            send_signal_to_daemon='SIGHUP',
+        )
+
     def choose_next_action(
         self,
         scheduled_action: utils.Action,
@@ -665,6 +698,33 @@ class IngressService(CephService):
             )
             return utils.NextDaemonStep(utils.Action.REDEPLOY)
 
+        # HAProxy logging options can be applied with a graceful SIGHUP reload
+        # Here the master keeps the listening sockets, a new worker is forked
+        # with the new config, and the old worker drains.
+        #
+        # Reload only a running daemon with no pending start/restart, for a
+        # log-only dep change. Any other case (mixed changes, stopped/failed
+        # daemon, queued start/restart, non-haproxy) falls through to the
+        # restart-capable reconfigure/redeploy path.
+        if (
+            daemon_type == 'haproxy'
+            and action is utils.Action.RECONFIG
+            and daemon is not None
+            and daemon.status == DaemonDescriptionStatus.running
+            and scheduled_action in (
+                utils.Action.NO_ACTION, utils.Action.RECONFIG
+            )
+        ):
+            sym_diff = set(curr_deps).symmetric_difference(last_deps)
+            if sym_diff and all(
+                s.startswith(HAPROXY_LOG_DEP_PREFIXES) for s in sym_diff
+            ):
+                logger.debug(
+                    'Reload HAProxy with SIGHUP: logging options changed (%s)',
+                    spec.service_name() if spec else daemon_type,
+                )
+                return self.get_haproxy_sighup_reload_step()
+
         if (
             action is not utils.Action.REDEPLOY
             and daemon_type == 'haproxy'
@@ -689,9 +749,5 @@ class IngressService(CephService):
                         '(%s)',
                         spec.service_name(),
                     )
-                    return utils.NextDaemonStep(
-                        utils.Action.RECONFIG,
-                        skip_restart_for_reconfig=True,
-                        send_signal_to_daemon='SIGHUP',
-                    )
+                    return self.get_haproxy_sighup_reload_step()
         return step

@@ -44,6 +44,7 @@ RGW_DAEMON_SCHEMA = {
     "zonegroup_name": (str, "Zone Group"),
     "zone_name": (str, "Zone"),
     "port": (int, "Port"),
+    "http_port": (int, "HTTP Port")
 }
 
 RGW_USER_SCHEMA = {
@@ -51,8 +52,8 @@ RGW_USER_SCHEMA = {
 }
 
 
-def _get_owner(owner):
-    accounts = RgwAccounts().get_accounts()
+def _get_owner(owner, daemon_name=None):
+    accounts = RgwAccounts().get_accounts(daemon_name)
 
     # if the owner is present in the accounts list,
     # then the bucket is owned by an account.
@@ -325,14 +326,21 @@ class RgwDaemon(RESTController):
                 metadata = service['metadata']
 
                 frontend_config = metadata['frontend_config#0']
-                port_match = re.search(r"port=(\d+)", frontend_config)
+
+                # The first port option wins: cephadm writes the ports it
+                # manages (ssl_port/ssl_endpoint, then port/endpoint) before
+                # any rgw_frontend_extra_args. A secondary (plain HTTP) port is
+                # only reported when the first option is an SSL one. Values may
+                # carry an address ("port=1.2.3.4:80"); only the port is kept.
+                port_options = re.findall(
+                    r"(?<!\S)(ssl_)?(?:port=(?:\S*:)?|endpoint=\S+:)(\d+)", frontend_config)
                 port = None
-                if port_match:
-                    port = port_match.group(1)
-                else:
-                    match_from_endpoint = re.search(r"endpoint=\S+:(\d+)", frontend_config)
-                    if match_from_endpoint:
-                        port = match_from_endpoint.group(1)
+                http_port = None
+                if port_options:
+                    is_ssl, port = port_options[0]
+                    if is_ssl:
+                        http_port = next(
+                            (p for ssl, p in port_options[1:] if not ssl), None)
 
                 # extract per-daemon service data and health
                 daemon = {
@@ -345,7 +353,8 @@ class RgwDaemon(RESTController):
                     'zonegroup_id': metadata['zonegroup_id'],
                     'zone_name': metadata['zone_name'],
                     'default': instance.daemon.name == metadata['id'],
-                    'port': int(port) if port else None
+                    'port': int(port) if port else None,
+                    'http_port': int(http_port) if http_port else None,
                 }
 
                 daemons.append(daemon)
@@ -536,9 +545,11 @@ class RgwBucket(RgwRESTController):
         if replication:
             zonegroup_name = RgwClient.admin_instance(
                 daemon_name=daemon_name).get_default_zonegroup()
-            policy_exists = multisite.policy_group_exists(_SYNC_GROUP_ID, zonegroup_name)
+            policy_exists = multisite.policy_group_exists(
+                _SYNC_GROUP_ID, zonegroup_name, daemon_name=daemon_name)
             if not policy_exists:
-                multisite.create_dashboard_admin_sync_group(zonegroup_name=zonegroup_name)
+                multisite.create_dashboard_admin_sync_group(
+                    zonegroup_name=zonegroup_name, daemon_name=daemon_name)
             return rgw_client.set_bucket_replication(bucket_name)
 
         return rgw_client.delete_bucket_replication(bucket_name)
@@ -554,7 +565,8 @@ class RgwBucket(RgwRESTController):
         # Check for sync policies
         sync_policy_active = False
         try:
-            sync_policy = multisite.get_sync_policy(bucket_name=bucket_name)
+            sync_policy = multisite.get_sync_policy(
+                bucket_name=bucket_name, daemon_name=daemon_name)
             # Check if there are sync policy groups with 'enabled' status
             groups = sync_policy.get('groups', [])
             sync_policy_active = any(g.get('status', '').lower() == 'enabled' for g in groups)
@@ -607,7 +619,7 @@ class RgwBucket(RgwRESTController):
         owner_ids = {bucket['owner'] for bucket in result}
 
         # Get available account IDs
-        valid_accounts = set(RgwAccounts().get_accounts())
+        valid_accounts = set(RgwAccounts().get_accounts(daemon_name))
 
         # Determine which owner IDs are valid and need querying
         query_ids = owner_ids & valid_accounts
@@ -649,7 +661,7 @@ class RgwBucket(RgwRESTController):
         bucket_name = RgwBucket.get_s3_bucket_name(result['bucket'],
                                                    result['tenant'])
 
-        owner = _get_owner(result['owner'])
+        owner = _get_owner(result['owner'], daemon_name)
         # Append the versioning configuration.
         versioning = self._get_versioning(owner, daemon_name, bucket_name)
         encryption = self._get_encryption(bucket_name, daemon_name, owner)
@@ -731,7 +743,7 @@ class RgwBucket(RgwRESTController):
                 'bucket-id': bucket_id,
             }
 
-            accounts = RgwAccounts().get_accounts()
+            accounts = RgwAccounts().get_accounts(daemon_name)
             if uid in accounts:
                 # If the bucket is owned by an account, we need to use the account-id
                 # instead of uid.
@@ -743,9 +755,17 @@ class RgwBucket(RgwRESTController):
                                 'bucket', params,
                                 json_response=False)
 
-        uid_tenant = uid[:uid.find('$')] if uid.find('$') >= 0 else None
+        if uid:
+            uid_tenant = uid[:uid.find('$')] if '$' in uid else None
+            owner = uid
+        else:
+            # The owner is not being changed, so take the tenant and the
+            # owner from the bucket itself (same approach as get()).
+            bucket_info = self.proxy(daemon_name, 'GET', 'bucket', {'bucket': bucket})
+            uid_tenant = bucket_info['tenant'] or None
+            owner = bucket_info['owner']
         bucket_name = RgwBucket.get_s3_bucket_name(bucket, uid_tenant)
-        uid = _get_owner(uid)
+        uid = _get_owner(owner, daemon_name)
 
         locking = self._get_locking(uid, daemon_name, bucket_name)
         if versioning_state:
@@ -880,27 +900,29 @@ class RgwBucket(RgwRESTController):
     @Endpoint(method='GET', path='/ratelimit')
     @EndpointDoc("Get the bucket global rate limit")
     @ReadPermission
-    def get_global_rate_limit(self):
+    def get_global_rate_limit(self, daemon_name: Optional[str] = None):
         rgwBucketRateLimit_instance = RgwRateLimit()
-        return rgwBucketRateLimit_instance.get_global_rateLimit()
+        return rgwBucketRateLimit_instance.get_global_rateLimit(daemon_name=daemon_name)
 
     @Endpoint(method='GET', path='{uid}/ratelimit')
     @EndpointDoc("Get the bucket rate limit")
     @ReadPermission
-    def get_rate_limit(self, uid: str):
+    def get_rate_limit(self, uid: str, daemon_name: Optional[str] = None):
         rgwBucketRateLimit_instance = RgwRateLimit()
-        return rgwBucketRateLimit_instance.get_rateLimit('bucket', uid)
+        return rgwBucketRateLimit_instance.get_rateLimit('bucket', uid, daemon_name=daemon_name)
 
     @Endpoint(method='PUT', path='{uid}/ratelimit')
     @UpdatePermission
     @allow_empty_body
     @EndpointDoc("Update the bucket rate limit")
     def set_rate_limit(self, enabled: bool, uid: str, max_read_ops: int,
-                       max_write_ops: int, max_read_bytes: int, max_write_bytes: int):
+                       max_write_ops: int, max_read_bytes: int, max_write_bytes: int,
+                       daemon_name: Optional[str] = None):
         rgwBucketRateLimit_instance = RgwRateLimit()
         return rgwBucketRateLimit_instance.set_rateLimit('bucket', enabled, uid,
                                                          max_read_ops, max_write_ops,
-                                                         max_read_bytes, max_write_bytes)
+                                                         max_read_bytes, max_write_bytes,
+                                                         daemon_name=daemon_name)
 
 
 @UIRouter('/rgw/bucket', Scope.RGW)
@@ -1255,27 +1277,29 @@ class RgwUser(RgwRESTController):
     @Endpoint(method='GET', path='/ratelimit')
     @EndpointDoc("Get the user global rate limit")
     @ReadPermission
-    def get_global_rate_limit(self):
+    def get_global_rate_limit(self, daemon_name: Optional[str] = None):
         rgwUserRateLimit_instance = RgwRateLimit()
-        return rgwUserRateLimit_instance.get_global_rateLimit()
+        return rgwUserRateLimit_instance.get_global_rateLimit(daemon_name=daemon_name)
 
     @Endpoint(method='GET', path='{uid}/ratelimit')
     @EndpointDoc("Get the user rate limit")
     @ReadPermission
-    def get_rate_limit(self, uid: str):
+    def get_rate_limit(self, uid: str, daemon_name: Optional[str] = None):
         rgwUserRateLimit_instance = RgwRateLimit()
-        return rgwUserRateLimit_instance.get_rateLimit('user', uid)
+        return rgwUserRateLimit_instance.get_rateLimit('user', uid, daemon_name=daemon_name)
 
     @Endpoint(method='PUT', path='{uid}/ratelimit')
     @UpdatePermission
     @allow_empty_body
     @EndpointDoc("Update the user rate limit")
     def set_rate_limit(self, uid: str, enabled: bool = False, max_read_ops: int = 0,
-                       max_write_ops: int = 0, max_read_bytes: int = 0, max_write_bytes: int = 0):
+                       max_write_ops: int = 0, max_read_bytes: int = 0, max_write_bytes: int = 0,
+                       daemon_name: Optional[str] = None):
         rgwUserRateLimit_instance = RgwRateLimit()
         return rgwUserRateLimit_instance.set_rateLimit('user', enabled,
                                                        uid, max_read_ops, max_write_ops,
-                                                       max_read_bytes, max_write_bytes)
+                                                       max_read_bytes, max_write_bytes,
+                                                       daemon_name=daemon_name)
 
 
 class RGWRoleEndpoints:
@@ -1646,13 +1670,14 @@ class RgwZone(RESTController):
             placement_target: str = '', data_pool: str = '', index_pool: str = '',
             data_extra_pool: str = '', storage_class: str = '', data_pool_class: str = '',
             compression: str = '', tier_type: str = '', sync_from: str = '',
-            sync_from_all: str = ''):
+            sync_from_rm: str = '', sync_from_all: str = ''):
         multisite_instance = RgwMultisite()
         result = multisite_instance.edit_zone(zone_name, new_zone_name, zonegroup_name, default,
                                               master, zone_endpoints, access_key, secret_key,
                                               placement_target, data_pool, index_pool,
                                               data_extra_pool, storage_class, data_pool_class,
-                                              compression, tier_type, sync_from, sync_from_all)
+                                              compression, tier_type, sync_from, sync_from_rm,
+                                              sync_from_all)
         return result
 
     @Endpoint()

@@ -251,6 +251,11 @@ void SnapTrimObjSubEvent::remove_head_whiteout(
   head_obc->obs.oi = object_info_t(head_oid);
   txn.remove(pg->get_collection_ref()->get_cid(),
              ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
+  // The backend updates the attr_cache of the obc given to
+  // PG::submit_transaction() (the clone obc) only, so update the head
+  // here, as this event does with head_obc->obs and head_obc->ssc.
+  head_obc->attr_cache.clear();
+  head_obc->omap_header.reset();
 }
 
 SnapTrimObjSubEvent::interruptible_future<>
@@ -323,6 +328,12 @@ void SnapTrimObjSubEvent::update_head(
     pg->get_collection_ref()->get_cid(),
     ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD},
     attrs);
+  // See remove_head_whiteout(). On EC pools, ECTransaction updates
+  // attr_cache.
+  if (!pg->get_pool().is_erasure()) {
+    head_obc->attr_cache[SS_ATTR] = attrs[SS_ATTR];
+    head_obc->attr_cache[OI_ATTR] = attrs[OI_ATTR];
+  }
 }
 
 SnapTrimObjSubEvent::remove_or_update_iertr::future<ceph::os::Transaction>
@@ -421,7 +432,8 @@ SnapTrimObjSubEvent::start()
         std::max<int>(pg->get_average_object_size(), 1),
         static_cast<unsigned>(local_conf()->osd_snap_trim_priority),
         0,
-        SchedulerClass::background_best_effort}));
+        SchedulerClass::background_best_effort},
+      scheduler::throttle_level_t::foreground));
 
   co_await enter_stage<interruptor>(
     obc_orderer->obc_pp().process);
@@ -433,15 +445,32 @@ SnapTrimObjSubEvent::start()
     *obc_orderer,
     coid, false /* resolve_oid */);
 
+  bool load_failed = false;
   co_await pg->obc_loader.load_and_lock(
     obc_manager, RWState::RWWRITE
   ).handle_error_interruptible(
     remove_or_update_iertr::pass_further{},
+    crimson::ct_error::object_corrupted::handle([this, &load_failed] {
+      logger().error("{}: object corrupted during snap trim - repair needed", *this);
+      load_failed = true;
+      return seastar::now();
+    }),
     crimson::ct_error::assert_all(
       "{} error SnapTrimObjSubEvent::snap_trim_obj_subevent_ret_t with {}",
       std::cref(*this), coid)
   );
+  if (load_failed) {
+    // Object is corrupted - following classic OSD behavior:
+    // Set error state and stop snap trimming (do not remove from snap_mapper)
+    // This requires manual repair intervention
+    pg->get_peering_state().state_set(PG_STATE_SNAPTRIM_ERROR);
+    pg->publish_stats_to_osd();
+    logger().error("{}: snap trim encountered corrupted object {}, stopping snap trim",
+                   *this, coid);
+    co_return;
+  }
 
+  // If we got here, the object was loaded successfully
   logger().debug("{}: got obc={}", *this, obc_manager.get_obc()->get_oid());
 
   auto all_completed = interruptor::now();
@@ -465,6 +494,7 @@ SnapTrimObjSubEvent::start()
     auto submitted = interruptor::now();
     std::tie(submitted, all_completed) = co_await pg->submit_transaction(
       ObjectContextRef(obc_manager.get_obc()),
+      nullptr,
       nullptr,
       std::move(txn),
       std::move(osd_op_p),

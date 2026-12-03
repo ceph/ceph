@@ -197,11 +197,11 @@ eversion_t ECPeeringTestFixture::compute_submit_trim_to() {
   if (!enable_log_trimming) {
     return eversion_t(0, 0);
   }
-  int primary = get_primary_shard_from_osdmap();
-  if (primary < 0 || primary == CRUSH_ITEM_NONE) {
+  TestPG* primary = get_primary_test_pg();
+  if (!primary || !primary->has_peering_state()) {
     return eversion_t(0, 0);
   }
-  auto* ps = get_peering_state(primary);
+  auto* ps = primary->get_peering_state();
   ps->update_trim_to();  // mirrors PrimaryLogPG pre-submit
   return ps->get_pg_trim_to();
 }
@@ -210,23 +210,23 @@ eversion_t ECPeeringTestFixture::compute_submit_pg_committed_to() {
   if (!enable_log_trimming) {
     return eversion_t(0, 0);
   }
-  int primary = get_primary_shard_from_osdmap();
-  if (primary < 0 || primary == CRUSH_ITEM_NONE) {
+  TestPG* primary = get_primary_test_pg();
+  if (!primary || !primary->has_peering_state()) {
     return eversion_t(0, 0);
   }
-  return get_peering_state(primary)->get_pg_committed_to();
+  return primary->get_peering_state()->get_pg_committed_to();
 }
 
 void ECPeeringTestFixture::on_primary_write_committed(const eversion_t& at_version) {
   if (!enable_log_trimming) {
     return;
   }
-  int primary = get_primary_shard_from_osdmap();
-  if (primary < 0 || primary == CRUSH_ITEM_NONE) {
+  TestPG* primary = get_primary_test_pg();
+  if (!primary || !primary->has_peering_state()) {
     return;
   }
-  auto* ps = get_peering_state(primary);
-  ps->complete_write(at_version, at_version);  // mirrors PrimaryLogPG::repop_all_committed
+  // mirrors PrimaryLogPG::repop_all_committed
+  primary->get_peering_state()->complete_write(at_version, at_version);
 }
 
 // Find the TestPG for a given shard by spg_t(pgid, shard_id_t(shard)).
@@ -471,7 +471,7 @@ void ECPeeringTestFixture::unsuspend_primary_to_osd(int to_osd) {
 
 void ECPeeringTestFixture::inject_read_error_for_shard(const std::string& obj_name, int shard, int error_code)
 {
-  hobject_t hoid(object_t(obj_name), "", CEPH_NOSNAP, 0, pool_id, "");
+  hobject_t hoid = make_test_object(obj_name);
   ghobject_t ghoid(hoid, ghobject_t::NO_GEN, shard_id_t(shard));
 
   OsdTestFixture* osd_fixture = get_osd_fixture(shard);
@@ -529,9 +529,11 @@ PeeringState* ECPeeringTestFixture::create_child_peering_state(int shard,
     child_bl->shard_info[pg_shard_t(j, shard_id_t(j))] = shard_pg_info;
     child_bl->shard_missing[pg_shard_t(j, shard_id_t(j))] = pg_missing_t();
   }
+  child_bl->set_osd(this);
   child_bl->set_store(osd_fixture->store.get(), child_ch);
   child_bl->set_event_loop(event_loop.get());
   child_bl->set_messenger(messenger.get());
+  child_bl->set_osd(this);
 
   // Create peering listener for child
   child_test_pg->peering_listener = std::make_unique<MockPeeringListener>(
@@ -542,6 +544,9 @@ PeeringState* ECPeeringTestFixture::create_child_peering_state(int shard,
   auto& pl = child_test_pg->peering_listener;
   pl->current_epoch = osdmap->get_epoch();
   pl->inject_event_stall = stall_recovery_reservations;
+  pl->clear_object_contexts = [child_test_pg]() {
+    child_test_pg->object_contexts.clear();
+  };
   pl->set_messenger(messenger.get());
   pl->set_event_loop(event_loop.get());
   pl->backend_listener->set_messenger(messenger.get());
@@ -568,7 +573,6 @@ void ECPeeringTestFixture::ensure_osd_fixture_exists(int osd) {
   // Create a new store for this OSD
   osd_fixture->store = MockStore::create(g_ceph_context, osd);
   ceph_assert(osd_fixture->store);
-  osd_fixture->data_dir = osd_fixture->store->get_data_dir();
 
   // Create extent cache LRU for this OSD
   osd_fixture->lru = std::make_unique<ECExtentCache::LRU>(1024 * 1024 * 100);
@@ -652,9 +656,11 @@ void ECPeeringTestFixture::ensure_test_pg_exists(pg_shard_t pg_whoami) {
     osdmap, pool_id, test_pg->dpp.get(), pg_whoami);
 
   shard_listener->info.pgid = shard_spgid;
+  shard_listener->set_osd(this);
   shard_listener->set_store(osd_fixture->store.get(), test_pg->ch);
   shard_listener->set_event_loop(event_loop.get());
   shard_listener->set_messenger(messenger.get());
+  shard_listener->set_osd(this);
 
   // Create EC backend using the TestPG's collection
   auto shard_ec_switch = std::make_unique<ECSwitch>(
@@ -678,6 +684,9 @@ void ECPeeringTestFixture::ensure_test_pg_exists(pg_shard_t pg_whoami) {
   peering_listener->set_event_loop(event_loop.get());
   peering_listener->backend_listener->set_messenger(messenger.get());
   peering_listener->pg_backend = test_pg->backend.get();
+  peering_listener->clear_object_contexts = [test_pg]() {
+    test_pg->object_contexts.clear();
+  };
 
   peering_listener->queue_transaction_callback =
     [this, test_pg](ObjectStore::Transaction&& t) -> int {
@@ -1052,6 +1061,33 @@ void ECPeeringTestFixture::set_pool_min_size(unsigned new_min_size)
   update_osdmap_with_peering(new_osdmap);
 }
 
+void ECPeeringTestFixture::enter_degraded_stretch_mode(int surviving_zone)
+{
+  auto new_osdmap = std::make_shared<OSDMap>();
+  new_osdmap->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::set_degraded_stretch_mode(*new_osdmap, surviving_zone);
+
+  update_osdmap_with_peering(new_osdmap);
+}
+
+void ECPeeringTestFixture::enter_recovery_stretch_mode()
+{
+  auto new_osdmap = std::make_shared<OSDMap>();
+  new_osdmap->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::set_recovery_stretch_mode(*new_osdmap);
+
+  update_osdmap_with_peering(new_osdmap);
+}
+
+void ECPeeringTestFixture::enter_healthy_stretch_mode()
+{
+  auto new_osdmap = std::make_shared<OSDMap>();
+  new_osdmap->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::set_healthy_stretch_mode(*new_osdmap);
+
+  update_osdmap_with_peering(new_osdmap);
+}
+
 void ECPeeringTestFixture::advance_epoch()
 {
   auto new_osdmap = std::make_shared<OSDMap>();
@@ -1271,6 +1307,8 @@ void ECPeeringTestFixture::run_parallel_recovery(
   bool recover_primary,
   const std::vector<std::string>& expected_data)
 {
+  ++run_recovery_call_count;
+
   // Verify we have matching sizes
   ASSERT_EQ(obj_names.size(), expected_data.size())
     << "obj_names and expected_data must have the same size";

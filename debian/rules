@@ -29,6 +29,12 @@ endif
 ifneq ($(filter pkg.ceph.system-rdkafka,$(DEB_BUILD_PROFILES)),)
   extraopts += -DWITH_SYSTEM_RDKAFKA=ON
 endif
+ifneq ($(filter pkg.ceph.fdb,$(DEB_BUILD_PROFILES)),)
+  extraopts += -DWITH_RADOSGW_FDB=ON
+  fdb_dep = foundationdb-clients (>= 7.3)
+else
+  extraopts += -DWITH_RADOSGW_FDB=OFF
+endif
 
 extraopts += -DWITH_JAEGER=ON
 extraopts += -DWITH_SYSTEM_JERASURE=ON
@@ -77,18 +83,18 @@ py3_overrides_packages := $(basename $(notdir $(wildcard debian/*.requires)))
 py3_packages := cephfs-shell cephfs-top cephadm
 
 %:
-	dh $@ --buildsystem=cmake --with javahelper,python3 --parallel
+	dh $@ --buildsystem=cmake+ninja --with javahelper,python3 --parallel
 
 override_dh_auto_configure:
 	env | sort
-	dh_auto_configure --buildsystem=cmake -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS)
+	dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS)
 
 override_dh_auto_clean:
-	dh_auto_clean --buildsystem=cmake
+	dh_auto_clean --buildsystem=cmake+ninja
 	rm -f debian/radosgw.init debian/ceph.logrotate debian/ceph-base.docs
 
 override_dh_auto_install:
-	dh_auto_install --buildsystem=cmake --destdir=$(DESTDIR)
+	dh_auto_install --buildsystem=cmake+ninja --destdir=$(DESTDIR)
 	install -D -m 644 udev/50-rbd.rules $(DESTDIR)/lib/udev/rules.d/50-rbd.rules
 	install -D -m 644 src/etc-rbdmap $(DESTDIR)/etc/ceph/rbdmap
 	install -D -m 644 etc/sysctl/90-ceph-osd.conf $(DESTDIR)/etc/sysctl.d/30-ceph-osd.conf
@@ -155,6 +161,11 @@ override_dh_strip:
 override_dh_shlibdeps:
 	dh_shlibdeps -a --exclude=erasure-code --exclude=rados-classes --exclude=compressor --exclude=ceph_crypto
 
+# The FoundationDB client DEB does not supply shared-library dependency metadata.
+override_dh_gencontrol:
+	dh_gencontrol -pceph-common -plibrgw2 -pradosgw -- -V'fdb:Depends=$(fdb_dep)'
+	dh_gencontrol --remaining-packages
+
 override_dh_python3:
 	@for binding in $(py3_bindings); do \
 	  dh_python3 -p python3-$$binding;  \
@@ -170,7 +181,12 @@ override_dh_python3:
 	dh_python3 -p ceph-fuse --shebang=/usr/bin/python3
 	dh_python3 -p ceph-volume --shebang=/usr/bin/python3
 
+# match the RPM's %attr(0700,root,root) for the cephadm invoker
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0700 debian/cephadm/usr/libexec/cephadm_invoker.py
+
 # do not run tests
 override_dh_auto_test:
 
-.PHONY: override_dh_autoreconf override_dh_auto_configure override_dh_auto_clean override_dh_auto_install override_dh_installlogrotate override_dh_installinit override_dh_strip override_dh_auto_test
+.PHONY: override_dh_autoreconf override_dh_auto_configure override_dh_auto_clean override_dh_auto_install override_dh_installlogrotate override_dh_installinit override_dh_strip override_dh_fixperms override_dh_auto_test

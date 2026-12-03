@@ -48,7 +48,8 @@ def is_release_eol(codename):
             releases = yaml.safe_load(response)['releases']
             return 'actual_eol' in releases.get(codename, {})
     except Exception as e:
-        logger.warn(f"Failed to fetch releases.yml from main, falling back to local: {e}")
+        # Not a warning, so that a network hiccup can't fail a strict build
+        logger.info(f"Failed to fetch releases.yml from main, falling back to local: {e}")
         # Fallback to the local file if the network request fails
         with open(os.path.join(top_level, 'doc/releases/releases.yml')) as input:
             releases = yaml.safe_load(input)['releases']
@@ -137,6 +138,7 @@ extensions = [
     'sphinx_substitution_extensions',
     'substitution_prompt',
     'breathe',
+    'ceph_doc_mocks',
     'ceph_commands',
     'ceph_releases',
     'ceph_confval',
@@ -196,6 +198,16 @@ breathe_doxygen_config_options = {
 
 # graphviz options
 graphviz_output_format = 'svg'
+
+# linkcheck options
+# The release notes hold tens of thousands of PR and tracker links. Checking
+# them trips GitHub's rate limits and finds nothing to fix.
+linkcheck_exclude_documents = [r'releases/.*']
+# GitHub adds its heading and line anchors with JavaScript.
+linkcheck_anchors_ignore_for_url = [r'https?://github\.com/']
+# Sphinx's default user agent poses as Firefox. tracker.ceph.com, SourceForge,
+# and others answer that with 403, and wiki.samba.org with an endless 429.
+user_agent = f'Sphinx/{sphinx.__version__} (+https://docs.ceph.com)'
 
 def generate_state_diagram(input_paths, output_path):
     sys.path.append(os.path.join(top_level, 'doc', 'scripts'))

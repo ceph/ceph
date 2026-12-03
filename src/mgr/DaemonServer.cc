@@ -1096,8 +1096,27 @@ void DaemonServer::_check_offlines_pgs(
   *report = offline_pg_report();
   report->osds = osds;
 
+  // whether one of the OSDs being checked is `osd`
+  auto in_set = [&osds](int osd) -> bool {
+    return std::visit([osd](auto& container) -> bool {
+      using T = std::decay_t<decltype(container)>;
+      if constexpr (std::is_same_v<T, std::set<int>>) {
+        return container.count(osd) > 0;
+      } else if constexpr (std::is_same_v<T, std::vector<int>>) {
+        return std::find(container.begin(), container.end(), osd) !=
+               container.end();
+      } else {
+        return false;
+      }
+    }, osds);
+  };
+
   for (const auto& q : pgmap.pg_stat) {
     std::set<int32_t> pg_acting;  // net acting sets (with no missing if degraded)
+    // true once ANY member of the acting set is one of the OSDs being
+    // checked: it must stick for the rest of the loop, not reflect the
+    // last member only, or a PG whose last acting OSD is not in the set
+    // would be skipped altogether.
     bool found = false;
     if (q.second.state == 0) {
       report->unknown.insert(q.first);
@@ -1105,16 +1124,8 @@ void DaemonServer::_check_offlines_pgs(
     }
     if (q.second.state & PG_STATE_DEGRADED) {
       for (auto& anm : q.second.avail_no_missing) {
-        std::visit([anm, &found](auto& container) {
-          using T = std::decay_t<decltype(container)>;
-          if constexpr (std::is_same_v<T, std::set<int>>) {
-            found = container.count(anm.osd);
-          } else if constexpr (std::is_same_v<T, std::vector<int>>) {
-            auto it = std::find(container.begin(), container.end(), anm.osd);
-            found = (it != container.end());
-          }
-        }, osds);
-        if (found) {
+        if (in_set(anm.osd)) {
+          found = true;
           continue;
         }
 	if (anm.osd != CRUSH_ITEM_NONE) {
@@ -1123,16 +1134,8 @@ void DaemonServer::_check_offlines_pgs(
       }
     } else {
       for (auto& a : q.second.acting) {
-        std::visit([a, &found](auto& container) {
-          using T = std::decay_t<decltype(container)>;
-          if constexpr (std::is_same_v<T, std::set<int>>) {
-            found = container.count(a);
-          } else if constexpr (std::is_same_v<T, std::vector<int>>) {
-            auto it = std::find(container.begin(), container.end(), a);
-            found = (it != container.end());
-          }
-        }, osds);
-        if (found) {
+        if (in_set(a)) {
+          found = true;
           continue;
         }
 	if (a != CRUSH_ITEM_NONE) {
@@ -1153,7 +1156,9 @@ void DaemonServer::_check_offlines_pgs(
       report->bad_already_inactive.insert(q.first);
       dangerous = true;
     }
-    if (pg_acting.size() < pi->min_size) {
+    bool below_min_size = pi && osdmap.num_acting_below_min_size(
+      *pi, std::vector<int>(pg_acting.begin(), pg_acting.end()));
+    if (below_min_size) {
       report->bad_become_inactive.insert(q.first);
       dangerous = true;
     }
@@ -3082,6 +3087,10 @@ bool DaemonServer::_handle_command(
       ss << "unable to parse datetime '" << to_str << "'";
       r = -EINVAL;
       cmdctx->reply(r, ss);
+    } else if (to != utime_t() && from > to) {
+      ss << "'from' time " << from << " is after 'to' time " << to;
+      r = -EINVAL;
+      cmdctx->reply(r, ss);
     } else {
       std::map<string,string> meta;
       daemon_state.with_device_create(
@@ -3445,6 +3454,14 @@ void DaemonServer::adjust_pgs()
 	const pg_pool_t& p = i.second;
         const auto& pool_name = osdmap.get_pool_name(i.first);
         current_pools[i.first] = pool_name;
+
+        //If it has the nopgchange flag skip the pool
+        if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
+          dout(10) << "Pool " << i.first << " has the flag NOPGCHANGE "
+                   << "so will be skipped" << dendl;
+          continue;
+        }
+
 	// adjust pg_num?
 	if (p.get_pg_num_target() != p.get_pg_num()) {
 	  dout(20) << "pool " << i.first

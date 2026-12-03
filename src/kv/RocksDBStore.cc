@@ -1568,11 +1568,14 @@ void RocksDBStore::get_statistics(Formatter *f)
       f->dump_string("block_cache_pinned_blocks_usage", str);
       str.clear();
     }
-    db->GetProperty("rocksdb.cur-size-all-mem-tables", &str);
-    f->dump_string("rocksdb_memtable_usage", str);
-    str.clear();
-    db->GetProperty("rocksdb.estimate-table-readers-mem", &str);
-    f->dump_string("rocksdb_index_filter_blocks_usage", str);
+    // every column family: GetProperty() without a handle answers for the default
+    // family only, which on a sharded store (O, L, P, M...) holds almost nothing
+    uint64_t v = 0;
+    db->GetAggregatedIntProperty("rocksdb.cur-size-all-mem-tables", &v);
+    f->dump_string("rocksdb_memtable_usage", stringify(v));
+    v = 0;
+    db->GetAggregatedIntProperty("rocksdb.estimate-table-readers-mem", &v);
+    f->dump_string("rocksdb_index_filter_blocks_usage", stringify(v));
     f->close_section();
   }
 }
@@ -2778,9 +2781,8 @@ public:
   // invalid is larger then actual value
   bool is_main_smaller() {
     if (main->valid()) {
-      if (current_shard != shards.end()) {
+      if (current_shard != shards.end() && current_shard->second->valid()) {
 	auto main_rk = main->raw_key();
-	ceph_assert(current_shard->second->valid());
 	auto shards_rk = current_shard->second->raw_key();
 	if (main_rk.first < shards_rk.first)
 	  return true;
@@ -3115,7 +3117,14 @@ public:
 
   int status() override
   {
-    //because we already had to inspect key, it must be ok
+    if (main->status() != 0) {
+      return -1;
+    }
+    for (auto& [prefix, it] : shards) {
+      if (it->status() != 0) {
+        return -1;
+      }
+    }
     return 0;
   }
 

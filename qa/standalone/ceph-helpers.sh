@@ -95,6 +95,9 @@ EXTRA_OPTS=""
 #
 
 
+# Global associative array to store crimson OSD arguments
+declare -A CRIMSON_OSD_ARGS
+
 function get_asok_dir() {
     if [ -n "$CEPH_ASOK_DIR" ]; then
         echo "$CEPH_ASOK_DIR"
@@ -178,15 +181,33 @@ function teardown() {
         fi
     fi
     if [ "$cores" = "yes" -o "$dumplogs" = "1" ]; then
-	if [ -n "$LOCALRUN" ]; then
-	    display_logs $dir
+ if [ -n "$LOCALRUN" ]; then
+     # Check if this is a Crimson test by checking directory name or log files
+     if [[ "$dir" == *"crimson"* ]] || ls $dir/*crimson-osd*.log >/dev/null 2>&1; then
+         # Use tail to display only last part of logs to avoid pipe buffer overflow with large Crimson logs
+         echo "Crimson test detected - displaying last 1000 lines of each log file in $dir:"
+         for logfile in $dir/*.log; do
+             if [ -f "$logfile" ]; then
+                 echo "=== Last 1000 lines of $(basename $logfile) ==="
+                 tail -n 1000 "$logfile" 2>/dev/null || true
+             fi
+         done
+         echo "Full logs preserved in $dir"
+     else
+         # Classic OSD test - display full logs
+         display_logs $dir
+     fi
         else
-	    # Move logs to where Teuthology will archive it
-	    mkdir -p $TESTDIR/archive/log
-	    mv $dir/*.log $TESTDIR/archive/log
-	fi
+     # Move logs to where Teuthology will archive it
+     mkdir -p $TESTDIR/archive/log
+     mv $dir/*.log $TESTDIR/archive/log
+ fi
     fi
-    rm -fr $dir
+    if [ "${NOREMOVE:-0}" = "1" ]; then
+        echo "NOREMOVE set: preserving log directory $dir"
+    else
+        rm -fr $dir
+    fi
     rm -rf $(get_asok_dir)
     if [ "$cores" = "yes" ]; then
         echo "ERROR: Failure due to cores found"
@@ -404,6 +425,10 @@ function get_unused_port() {
 # The remaining arguments are passed verbatim to ceph-mon --mkfs
 # and the ceph-mon daemon.
 #
+# The run_mon function creates the monitor data directory with
+# ceph-mon --mkfs and relies on the activate_mon function to run
+# the daemon.
+#
 # Two mandatory arguments must be provided: --fsid and --mon-host
 # Instead of adding them to every call to run_mon, they can be
 # set in the CEPH_ARGS environment variable to be read implicitly
@@ -449,6 +474,40 @@ function run_mon() {
         --run-dir=$dir \
         "$@" || return 1
 
+    activate_mon $dir $id "$@" || return 1
+
+    cat > $dir/ceph.conf <<EOF
+[global]
+fsid = $(get_config mon $id fsid)
+mon host = $(get_config mon $id mon_host)
+EOF
+}
+
+##
+# Run (activate) a monitor by the name mon.**id** with data in
+# **dir**/**id**, either just created by run_mon or left by a
+# previous run of ceph-mon. The logs can be found in
+# **dir**/mon.**id**.log and the pid file is **dir**/mon.**id**.pid.
+#
+# The remaining arguments are passed verbatim to ceph-mon.
+#
+# Examples:
+#
+# kill_daemons $dir TERM mon.a
+# activate_mon $dir a --public-addr 127.0.0.1:7018 # restart mon.a
+#
+# @param dir path name of the environment
+# @param id mon identifier
+# @param ... can be any option valid for ceph-mon
+# @return 0 on success, 1 on error
+#
+function activate_mon() {
+    local dir=$1
+    shift
+    local id=$1
+    shift
+    local data=$dir/$id
+
     ceph-mon \
         --id $id \
 	--osd-failsafe-full-ratio=.99 \
@@ -474,12 +533,6 @@ function run_mon() {
 	--mon-osd-backfillfull-ratio .99 \
 	--mon-warn-on-insecure-global-id-reclaim-allowed=false \
         "$@" || return 1
-
-    cat > $dir/ceph.conf <<EOF
-[global]
-fsid = $(get_config mon $id fsid)
-mon host = $(get_config mon $id mon_host)
-EOF
 }
 
 function test_run_mon() {
@@ -523,6 +576,23 @@ function test_run_mon() {
     teardown $dir || return 1
 }
 
+function test_activate_mon() {
+    local dir=$1
+
+    setup $dir || return 1
+
+    run_mon $dir a || return 1
+    kill_daemons $dir TERM mon || return 1
+
+    activate_mon $dir a --osd_pool_default_size=3 || return 1
+    ceph mon dump | grep "mon.a" || return 1
+    local size=$(CEPH_ARGS='' ceph --format=json daemon $(get_asok_path mon.a) \
+        config get osd_pool_default_size)
+    test "$size" = '{"osd_pool_default_size":"3"}' || return 1
+
+    teardown $dir || return 1
+}
+
 function create_rbd_pool() {
     ceph osd pool delete rbd rbd --yes-i-really-really-mean-it || return 1
     create_pool rbd $PG_NUM || return 1
@@ -537,6 +607,62 @@ function create_pool() {
 function delete_pool() {
     local poolname=$1
     ceph osd pool delete $poolname $poolname --yes-i-really-really-mean-it
+}
+
+##
+# Add the replicated CRUSH rule **name** for a pool over zones, as
+# ceph osd pool create --num_zones builds one: it takes **root**, or
+# only the devices of **device_class** under it, chooses **num_zones**
+# buckets of type **zone_type**, and **replicas_per_zone** of type
+# **osd_type** in each. The rule id is one more than the highest in
+# use.
+#
+# @param dir path name of the environment
+# @param name the name of the rule
+# @param root the CRUSH root the rule takes
+# @param zone_type the CRUSH type of the zones
+# @param num_zones the number of zones
+# @param osd_type the CRUSH type of the replicas' failure domain
+# @param replicas_per_zone the number of replicas in each zone
+# @param device_class (optional) the device class the rule takes
+# @return 0 on success, 1 on error
+#
+function add_stretch_rule() {
+    local dir=$1
+    local name=$2
+    local root=$3
+    local zone_type=$4
+    local num_zones=$5
+    local osd_type=$6
+    local replicas_per_zone=$7
+    local device_class=$8
+    local map=$dir/add_stretch_rule.crushmap
+
+    local take=$root
+    if [ -n "$device_class" ]; then
+        take+=" class $device_class"
+    fi
+    # chooseleaf of type osd can return OSDs that are out
+    local choose=chooseleaf
+    if [ "$osd_type" = osd ]; then
+        choose=choose
+    fi
+    local id
+    id=$(ceph osd crush rule dump --format json | jq 'map(.rule_id) | max + 1') || return 1
+    ceph osd getcrushmap -o $map || return 1
+    crushtool -d $map -o $map.txt || return 1
+    cat >> $map.txt <<EOF
+rule $name {
+        id $id
+        type replicated
+        step take $take
+        step choose firstn $num_zones type $zone_type
+        step $choose firstn $replicas_per_zone type $osd_type
+        step emit
+}
+EOF
+    crushtool -c $map.txt -o $map.new || return 1
+    ceph osd setcrushmap -i $map.new || return 1
 }
 
 #######################################################################
@@ -713,6 +839,7 @@ function run_crimson_osd() {
     ceph_args+=" --osd-journal=${osd_data}/journal"
     ceph_args+=" --chdir="
     ceph_args+=$EXTRA_OPTS
+    ceph_args+=${CRIMSON_EXTRA_OPTS:+" $CRIMSON_EXTRA_OPTS"}
     ceph_args+=" --run-dir=$dir"
     ceph_args+=" --admin-socket=$(get_asok_path)"
     ceph_args+=" --log-file=$dir/\$name.log"
@@ -725,6 +852,9 @@ function run_crimson_osd() {
     ceph_args+=" "
     ceph_args+="$@"
     mkdir -p $osd_data
+
+    # Save the original arguments in global array for potential restart
+    CRIMSON_OSD_ARGS[$id]="$@"
 
     # Find ceph-osd-crimson binary
     local crimson_osd=""
@@ -953,19 +1083,50 @@ function activate_osd() {
     ceph_args+=$EXTRA_OPTS
     ceph_args+=" --run-dir=$dir"
     ceph_args+=" --admin-socket=$(get_asok_path)"
-    ceph_args+=" --debug-osd=20"
     ceph_args+=" --log-file=$dir/\$name.log"
     ceph_args+=" --pid-file=$dir/\$name.pid"
     ceph_args+=" --osd-max-object-name-len=460"
     ceph_args+=" --osd-max-object-namespace-len=64"
-    ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
-    ceph_args+=" --osd-mclock-profile=high_recovery_ops"
-    ceph_args+=" "
-    ceph_args+="$@"
     mkdir -p $osd_data
 
+    # Check if this is a Crimson OSD by checking the type file
+    local osd_binary="ceph-osd"
+    if [ -f "$osd_data/type" ]; then
+        local osd_type=$(cat $osd_data/type)
+        if [ "$osd_type" = "seastore" ]; then
+            # This is a Crimson OSD, use crimson-osd binary
+            if [ -f "./bin/crimson-osd" ]; then
+                osd_binary="./bin/crimson-osd"
+            elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
+                osd_binary="$CEPH_ROOT/build/bin/crimson-osd"
+            elif command -v ceph-osd-crimson &>/dev/null; then
+                osd_binary="ceph-osd-crimson"
+            else
+                echo "ERROR: crimson-osd binary not found for OSD $id"
+                return 1
+            fi
+            # Crimson requires msgr2 and explicit objectstore type
+            ceph_args+=" --ms-bind-msgr2=true"
+            ceph_args+=" --ms-bind-msgr1=false"
+            ceph_args+=" --osd_objectstore=$osd_type"
+        else
+            # Classic OSD
+            ceph_args+=" --debug-osd=20"
+            ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
+            ceph_args+=" --osd-mclock-profile=high_recovery_ops"
+        fi
+    else
+        # No type file, assume classic OSD
+        ceph_args+=" --debug-osd=20"
+        ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
+        ceph_args+=" --osd-mclock-profile=high_recovery_ops"
+    fi
+
+    ceph_args+=" "
+    ceph_args+="$@"
+
     echo start osd.$id
-    ceph-osd -i $id $ceph_args &
+    $osd_binary -i $id $ceph_args &
 
     [ "$id" = "$(cat $osd_data/whoami)" ] || return 1
 
@@ -1358,7 +1519,16 @@ function _objectstore_tool_nodown() {
     shift
     local osd_data=$dir/$id
 
-    ceph-objectstore-tool \
+    # Detect if this is a crimson OSD by checking the type file
+    local objectstore_tool="ceph-objectstore-tool"
+    if [ -f "$osd_data/type" ]; then
+        local osd_type=$(cat $osd_data/type)
+        if [ "$osd_type" = "seastore" ]; then
+            objectstore_tool="crimson-objectstore-tool"
+        fi
+    fi
+
+    $objectstore_tool \
         --data-path $osd_data \
         "$@" || return 1
 }
@@ -1368,11 +1538,81 @@ function _objectstore_tool_nowait() {
     shift
     local id=$1
     shift
+    local osd_data=$dir/$id
 
-    kill_daemons $dir TERM osd.$id >&2 < /dev/null || return 1
+    # Check if this is a crimson OSD - they need KILL signal instead of TERM
+    local signal="TERM"
+    if [ -f "$osd_data/type" ]; then
+        local osd_type=$(cat $osd_data/type)
+        if [ "$osd_type" = "seastore" ]; then
+            # Crimson OSDs (Seastar-based) don't respond well to TERM, use KILL
+            signal="KILL"
+        fi
+    fi
+
+    kill_daemons $dir $signal osd.$id >&2 < /dev/null || return 1
 
     _objectstore_tool_nodown $dir $id "$@" || return 1
-    activate_osd $dir $id $ceph_osd_args >&2 || return 1
+
+    # Check if this is a crimson OSD and restart appropriately
+    if [ -f "$osd_data/type" ]; then
+        local osd_type=$(cat $osd_data/type)
+        if [ "$osd_type" = "seastore" ]; then
+            # For crimson OSDs, we need to restart with crimson-osd
+            # Extract the crimson-osd binary path
+            local crimson_osd=""
+            if [ -f "./bin/crimson-osd" ]; then
+                crimson_osd="./bin/crimson-osd"
+            elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
+                crimson_osd="$CEPH_ROOT/build/bin/crimson-osd"
+            elif command -v ceph-osd-crimson &>/dev/null; then
+                crimson_osd="ceph-osd-crimson"
+            else
+                echo "ERROR: crimson-osd binary not found for restarting OSD $id"
+                return 1
+            fi
+
+            # Build the command line arguments (similar to run_crimson_osd but for restart)
+            local ceph_args="$CEPH_ARGS"
+            ceph_args+=" --osd-failsafe-full-ratio=.99"
+            ceph_args+=" --osd-journal-size=100"
+            ceph_args+=" --osd-scrub-load-threshold=2000"
+            ceph_args+=" --osd-data=$osd_data"
+            ceph_args+=" --osd-journal=${osd_data}/journal"
+            ceph_args+=" --chdir="
+            ceph_args+=$EXTRA_OPTS
+            ceph_args+=" --run-dir=$dir"
+            ceph_args+=" --admin-socket=$(get_asok_path)"
+            ceph_args+=" --log-file=$dir/\$name.log"
+            ceph_args+=" --pid-file=$dir/\$name.pid"
+            ceph_args+=" --osd-max-object-name-len=460"
+            ceph_args+=" --osd-max-object-namespace-len=64"
+            ceph_args+=" --ms-bind-msgr2=true"
+            ceph_args+=" --ms-bind-msgr1=false"
+            ceph_args+=" "
+
+            # Restore original arguments from global array
+            if [ -n "${CRIMSON_OSD_ARGS[$id]}" ]; then
+                ceph_args+="${CRIMSON_OSD_ARGS[$id]}"
+                ceph_args+=" "
+            fi
+            ceph_args+="$ceph_osd_args"
+
+            echo "Restarting crimson osd.$id" >&2
+            $crimson_osd -i $id $ceph_args >&2 &
+
+            # Wait for OSD to come up (unless noup is set)
+            if ! ceph osd dump --format=json | jq '.flags_set[]' | grep -q '"noup"' ; then
+                wait_for_osd up $id >&2 || return 1
+            fi
+        else
+            # Regular OSD, use activate_osd
+            activate_osd $dir $id $ceph_osd_args >&2 || return 1
+        fi
+    else
+        # No type file, assume regular OSD
+        activate_osd $dir $id $ceph_osd_args >&2 || return 1
+    fi
 }
 
 ##
@@ -1616,15 +1856,28 @@ function test_wait_osd_id_used_by_pgs() {
 # as reported by ceph pg dump pgs. Note that a repair also sets this
 # date.
 #
+# 'pg dump pgs' is mgr-mediated, and lags behind the OSD. With **source**
+# set to 'query', the stamp is instead taken from the PG's history, as
+# reported by its primary OSD ('pg query'). That is also the stamp the OSD
+# bases the scrub scheduling on.
+#
 # @param pgid the id of the PG
+# @param sname the stamp name (default: last_scrub_stamp)
+# @param source either 'dump' (the default) or 'query'
 # @param STDOUT the date and time of the last scrub
 # @return 0 on success, 1 on error
 #
 function get_last_scrub_stamp() {
     local pgid=$1
     local sname=${2:-last_scrub_stamp}
-    ceph --format json pg dump pgs 2>/dev/null | \
-        jq -r ".pg_stats | .[] | select(.pgid==\"$pgid\") | .$sname"
+    local source=${3:-dump}
+    if [ "$source" = query ]; then
+        ceph pg $pgid query -f json 2>/dev/null | \
+            jq -r ".info.history.$sname // empty"
+    else
+        ceph --format json pg dump pgs 2>/dev/null | \
+            jq -r ".pg_stats | .[] | select(.pgid==\"$pgid\") | .$sname"
+    fi
 }
 
 function test_get_last_scrub_stamp() {
@@ -1637,6 +1890,8 @@ function test_get_last_scrub_stamp() {
     create_rbd_pool || return 1
     wait_for_clean || return 1
     stamp=$(get_last_scrub_stamp 1.0)
+    test -n "$stamp" || return 1
+    stamp=$(get_last_scrub_stamp 1.0 last_scrub_stamp query)
     test -n "$stamp" || return 1
     teardown $dir || return 1
 }
@@ -1685,7 +1940,7 @@ function is_pg_clean() {
 
 #######################################################################
 
-calc() { $AWK "BEGIN{print $*}"; }
+calc() { $AWK "BEGIN{print ($*) }"; }
 
 ##
 # Return a list of numbers that are increasingly larger and whose
@@ -1825,6 +2080,63 @@ function wait_for_pg_clean() {
         loop+=1
     done
     return 0
+}
+
+##
+# Wait until the mgr's PGMap - what `osd ok-to-stop` and `osd ok-to-upgrade`
+# read, as opposed to the mon's OSDMap that get_osds() reads - reports PG
+# **pgid** with the given **acting** set and a state containing **state**,
+# or until a timeout of $WAIT_FOR_CLEAN_TIMEOUT seconds. On timeout, the
+# acting set and state last reported for the PG are displayed.
+#
+# @param pgid the PG id, e.g. 1.0
+# @param acting the expected acting set, space separated and in order, e.g. "0 1 2"
+# @param state a substring the PG state must contain (default: active)
+# @return 0 if the PG reached the acting set and state, 1 otherwise
+#
+function wait_for_pg_acting() {
+    local pgid=$1
+    local acting="$2"
+    local state=${3:-active}
+    local -a delays=($(get_timeout_delays $WAIT_FOR_CLEAN_TIMEOUT .1))
+    local -i loop=0
+    local last
+
+    flush_pg_stats || return 1
+    while true ; do
+        last=$(ceph --format json pg dump pgs 2>/dev/null | \
+            jq -r --arg pgid "$pgid" \
+               '.pg_stats[] | select(.pgid == $pgid)
+                | "\(.acting | map(tostring) | join(" "))|\(.state)"')
+        if test "${last%%|*}" = "$acting" && [[ "${last#*|}" == *"$state"* ]] ; then
+            return 0
+        fi
+        if (( $loop >= ${#delays[*]} )) ; then
+            echo "PG $pgid: expected acting [$acting] with state containing '$state'," \
+                 "got acting [${last%%|*}] state '${last#*|}'"
+            return 1
+        fi
+        sleep ${delays[$loop]}
+        loop+=1
+    done
+}
+
+function test_wait_for_pg_acting() {
+    local dir=$1
+
+    setup $dir || return 1
+    run_mon $dir a --osd_pool_default_size=2 || return 1
+    run_osd $dir 0 || return 1
+    run_osd $dir 1 || return 1
+    run_mgr $dir x || return 1
+    create_rbd_pool || return 1
+    wait_for_clean || return 1
+    local pgid=$(get_pg rbd SOMETHING)
+    local acting=$(get_osds rbd SOMETHING)
+    wait_for_pg_acting $pgid "$acting" clean || return 1
+    ! WAIT_FOR_CLEAN_TIMEOUT=1 wait_for_pg_acting $pgid "$acting" degraded || return 1
+    ! WAIT_FOR_CLEAN_TIMEOUT=1 wait_for_pg_acting $pgid "9" || return 1
+    teardown $dir || return 1
 }
 
 ##
@@ -2388,11 +2700,23 @@ function test_wait_background() {
 function flush_pg_stats()
 {
     local timeout=${1:-$TIMEOUT}
+    # An OSD that was just (re)started is marked up by the mon as soon as it
+    # sends its boot message, but it may not accept 'ceph tell' for a short
+    # while; retry for OSDs that the osdmap says are up before skipping them.
+    local tell_retries=${FLUSH_PG_STATS_TELL_RETRIES:-15}
 
     ids=`ceph osd ls`
     seqs=''
     for osd in $ids; do
         seq=$(timeout $timeout ceph tell osd.$osd flush_pg_stats 2>/dev/null) || true
+        local retry=0
+        while test -z "$seq" && test $retry -lt $tell_retries; do
+            # a down OSD is skipped, as before
+            ceph osd dump | grep -q "^osd.$osd up " || break
+            sleep 1
+            seq=$(timeout $timeout ceph tell osd.$osd flush_pg_stats 2>/dev/null) || true
+            retry=$(expr $retry + 1)
+        done
 	    if test -z "$seq"; then
 		    continue
 	    fi
@@ -2663,10 +2987,10 @@ function create_ec_pool() {
 
     ceph osd erasure-code-profile set myprofile crush-failure-domain=osd "$@" || return 1
 
-    create_pool "$poolname" 1 1 erasure myprofile || return 1
+    create_pool "$pool_name" 1 1 erasure myprofile || return 1
 
     if [ "$allow_overwrites" = "true" ]; then
-        ceph osd pool set "$poolname" allow_ec_overwrites true || return 1
+        ceph osd pool set "$pool_name" allow_ec_overwrites true || return 1
     fi
 
     wait_for_clean || return 1

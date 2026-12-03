@@ -102,9 +102,6 @@ synchronization.
 At the bottom of this diagram, we see the data distributed into the Ceph
 Storage Cluster.
 
-For additional details on setting up a cluster, see `Ceph Object Gateway for
-Production <https://access.redhat.com/documentation/en-us/red_hat_ceph_storage/3/html/ceph_object_gateway_for_production/index/>`_.
-
 Functional Changes from Infernalis
 ==================================
 
@@ -149,6 +146,27 @@ Ceph Object Gateway.
 
 See :ref:`Sync Policy Config <radosgw-multisite-sync-policy>` for instructions
 on defining fine-grained bucket sync policy rules.
+
+.. _radosgw-multisite-cephadm:
+
+Setting Up Multi-site on Clusters Managed by cephadm
+====================================================
+
+On clusters managed by cephadm, the ``rgw`` Manager module can set up a
+multi-site configuration for you (see :ref:`mgr-rgw-module`):
+
+#. On the cluster that will hold the master zone, ``ceph rgw realm bootstrap``
+   creates the realm, the master zonegroup, the master zone, and a system user
+   for synchronization, and deploys the gateways.
+#. ``ceph rgw realm tokens`` prints a token for the realm. The token contains
+   the endpoint of the master zone and the keys of the system user.
+#. On each other cluster, ``ceph rgw zone create`` uses the token to pull the
+   realm, creates a secondary zone with the keys of the system user, updates
+   the period, and deploys the gateways.
+
+The rest of this guide describes the manual procedure, which uses
+``radosgw-admin`` commands. If you follow it on a cluster managed by cephadm,
+deploy the gateways with ``ceph orch apply rgw`` (see `Starting the Gateway`_).
 
 .. _master-zone-label:
 
@@ -372,19 +390,14 @@ For example:
 
     [client.rgw.rgw1]
     host = rgw1
-    rgw frontends = "civetweb port=80"
+    rgw frontends = "beast port=80"
     rgw_zone=us-east
 
 Start the Gateway
 -----------------
 
-On the object gateway host, start and enable the Ceph Object Gateway
-service:
-
-.. prompt:: bash #
-
-   systemctl start ceph-radosgw@rgw.`hostname -s`
-   systemctl enable ceph-radosgw@rgw.`hostname -s`
+On the object gateway host, start the Ceph Object Gateway and enable it to
+start at boot. See :ref:`rados-operating-daemons`.
 
 .. _secondary-zone-label:
 
@@ -508,7 +521,7 @@ For example:
 
     [client.rgw.rgw2]
     host = rgw2
-    rgw frontends = "civetweb port=80"
+    rgw frontends = "beast port=80"
     rgw_zone=us-west
 
 Updating the Period
@@ -526,20 +539,12 @@ After updating the secondary zone configuration, update the period:
 Starting the Gateway
 --------------------
 
-To start the gateway, start and enable the Ceph Object Gateway service by
-running the following commands on the object gateway host:
+On a cluster installed from packages, start the Ceph Object Gateway on the
+object gateway host and enable it to start at boot. See
+:ref:`rados-operating-daemons`.
 
-.. prompt:: bash #
-
-   systemctl start ceph-radosgw@rgw.`hostname -s`
-   systemctl enable ceph-radosgw@rgw.`hostname -s`
-
-If the ``cephadm`` command was used to deploy the cluster, you will not be able
-to use ``systemctl`` to start the gateway because no services will exist on
-which ``systemctl`` could operate. This is due to the containerized nature of
-the ``cephadm``-deployed Ceph cluster. If you have used the ``cephadm`` command
-and you have a containerized cluster, you must run a command of the following
-form to start the gateway:
+On a cluster managed by cephadm, deploy the gateway instead, with a command of
+the following form:
 
 .. prompt:: bash #
 
@@ -637,6 +642,8 @@ shards are of two types:
   acquiring a lock on a bucket. Errors of this kind typically resolve on their
   own.
 
+.. _rgw-multisite-check-the-logs:
+
 Check the logs
 --------------
 
@@ -709,11 +716,8 @@ disaster recovery by following these steps:
 
       radosgw-admin period update --commit
 
-#. Finally, restart the Ceph Object Gateway.
-
-   .. prompt:: bash #
-
-      systemctl restart ceph-radosgw@rgw.`hostname -s`
+#. Finally, restart the Ceph Object Gateway. See
+   :ref:`rados-operating-daemons`.
 
 Reverting from Failover
 -----------------------
@@ -740,11 +744,8 @@ If the former master zone recovers, you can revert the failover operation by fol
 
       radosgw-admin period update --commit
 
-#. Restart the Ceph Object Gateway in the recovered zone:
-
-   .. prompt:: bash #
-
-       systemctl restart ceph-radosgw@rgw.`hostname -s`
+#. Restart the Ceph Object Gateway in the recovered zone. See
+   :ref:`rados-operating-daemons`.
 
 #. If the secondary zone needs to be a read-only configuration, update
    the secondary zone:
@@ -759,11 +760,8 @@ If the former master zone recovers, you can revert the failover operation by fol
 
       radosgw-admin period update --commit
 
-#. Restart the Ceph Object Gateway in the secondary zone:
-
-   .. prompt:: bash #
-
-      systemctl restart ceph-radosgw@rgw.`hostname -s`
+#. Restart the Ceph Object Gateway in the secondary zone. See
+   :ref:`rados-operating-daemons`.
 
 .. _rgw-multisite-migrate-from-single-site:
 
@@ -829,11 +827,7 @@ to a multi-site system, follow these steps:
 
       radosgw-admin period update --commit
 
-8. Restart the Ceph Object Gateway:
-
-   .. prompt:: bash #
-
-      systemctl restart ceph-radosgw@rgw.`hostname -s`
+8. Restart the Ceph Object Gateway. See :ref:`rados-operating-daemons`.
 
 After completing this procedure, proceed to :ref:`secondary-zone-label`
 and create a secondary zone in the master zonegroup.

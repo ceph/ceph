@@ -50,6 +50,7 @@ from ceph.deployment.service_spec import (
     TunedProfileSpec,
     MgmtGatewaySpec,
     NvmeofServiceSpec,
+    NFSServiceSpec,
     CertificateSource
 )
 from ceph.deployment.drive_group import DeviceSelection
@@ -59,8 +60,9 @@ from cephadm.serve import CephadmServe
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.http_server import CephadmHttpServer
 from cephadm.agent import CephadmAgentHelpers
+from cephadm.agent_metrics import AgentMetadataStats
 from cephadm.services.service_registry import service_registry
-
+from .utils import build_ceph_volume_cmd
 
 from mgr_module import (
     MgrModule,
@@ -84,7 +86,8 @@ from . import utils
 from . import ssh
 from .cli import CephadmCLICommand
 from .migrations import Migrations
-from .services.cephadmservice import MgrService, RgwService
+from .services.mgr import MgrService
+from .services.rgw import RgwService
 from .services.container import CustomContainerService
 from .services.iscsi import IscsiService
 from .services.mgmt_gateway import MgmtGatewayService
@@ -420,9 +423,27 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         ),
         Option(
             'agent_refresh_rate',
-            type='secs',
-            default=20,
-            desc='How often the agent on each host will gather and send metadata'
+            type='int',
+            default=-1,
+            desc='How often each agent sends metadata. Use -1 to auto-adjust based on cluster size.'
+        ),
+        Option(
+            'agent_avg_concurrency',
+            type='int',
+            default=-1,
+            desc='Target average number of agents sending per second. Used to compute jitter window. Set -1 for auto.'
+        ),
+        Option(
+            'agent_initial_startup_delay_max',
+            type='int',
+            default=-1,
+            desc='Max random startup delay (sec) before agent start sending metadata. Set to -1 for auto (default), or 0 to disable.'
+        ),
+        Option(
+            'agent_jitter_seconds',
+            type='int',
+            default=-1,
+            desc='Max random delay before agent sends metadata; set -1 for auto (default), 0 to disable'
         ),
         Option(
             'agent_starting_port',
@@ -431,10 +452,28 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='The first TCP port the agent will try to bind to. Up to 1000 subsequent ports will be attempted if this port cannot be bound'
         ),
         Option(
+            'agent_metadata_compresion_enabled',
+            type='bool',
+            default=False,
+            desc='Enable compression of metadata sent from agent to reduce payload size'
+        ),
+        Option(
             'agent_down_multiplier',
             type='float',
             default=3.0,
             desc='Multiplied by agent refresh rate to calculate how long agent must not report before being marked down'
+        ),
+        Option(
+            'agent_drop_stale_reports',
+            type='bool',
+            default=True,
+            level=OptionLevel.DEV,
+            desc='Drop agent metadata reports the agent has stopped waiting for, without processing them',
+            long_desc='A report is dropped when it is older than the agent report '
+                      'timeout (see "ceph orch agent show-config") plus a margin for '
+                      'clock skew, and other requests are queued at the agent endpoint. '
+                      'The agent sends a full report again on its next cycle. A dropped '
+                      'report does not count as a sign of life from the agent.'
         ),
         Option(
             'hw_monitoring',
@@ -459,6 +498,18 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             type='int',
             default=16,
             desc='Maximum number of OSD daemons upgraded in parallel.'
+        ),
+        Option(
+            'max_gateway_upgrades_per_pass',
+            type='int',
+            default=16,
+            min=0,
+            desc='Maximum number of gateway daemons (rgw, iscsi, nfs, nvmeof, smb) '
+            'upgraded in a single upgrade pass. For rgw, iscsi, nvmeof and smb this is '
+            'a per-daemon cap and a service larger than it is split across passes. nfs '
+            'daemons are batched by whole services instead, because restarting one nfs '
+            'daemon puts the rest of its service into a grace period, so a pass may '
+            'exceed this value when a single nfs service is larger than it.'
         ),
         Option(
             'pg_autoscale_during_upgrade',
@@ -588,7 +639,41 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                 'but these log statements may contain sensitive info such as cephx keys. Only relevant '
                 'when logging at debug level'
             )
-        )
+        ),
+        Option(
+            'asyncssh_log_level',
+            type='str',
+            default='INFO',
+            desc=(
+                'asyncssh library log level. Controls the verbosity of the SSH log that '
+                'cephadm captures per connection attempt and writes to the mgr log when a '
+                'connection fails. Default is INFO, WARNING or ERROR reduce the captured '
+                'output. Set to DEBUG only when actively diagnosing SSH connectivity issues.'
+            ),
+            enum_allowed=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+        ),
+        Option(
+            'asyncssh_debug_level',
+            type='int',
+            default=0,
+            desc=(
+                'asyncssh library debug verbosity level. Set asyncssh_log_level to DEBUG '
+                'first to see any debug output. 1-3 produce increasing detail (Use 3 = full '
+                'debug cautiously as it may expose passwords in clear text). 0 restores the '
+                'minimum verbosity (asyncssh level 1). To turn debug output off, set '
+                'asyncssh_log_level to INFO, WARNING, or ERROR.'
+            ),
+            min=0,
+            max=3,  # 3 is the maximum level for asyncssh
+        ),
+        Option(
+            'ceph_volume_log_level',
+            type='str',
+            default='info',
+            enum_allowed=['debug', 'info', 'warning', 'error', 'critical'],
+            desc='Change log level for ceph-volume commands '
+            'executed by cephadm',
+        ),
     ]
     for image in DefaultImages:
         MODULE_OPTIONS.append(Option(image.key, default=image.image_ref, desc=image.desc))
@@ -681,8 +766,13 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.ssh_cert: Optional[str] = None
             self.use_agent = False
             self.agent_refresh_rate = 0
+            self.agent_avg_concurrency = 0
+            self.agent_initial_startup_delay_max = 0
+            self.agent_jitter_seconds = 0
             self.agent_down_multiplier = 0.0
+            self.agent_drop_stale_reports = True
             self.agent_starting_port = 0
+            self.agent_metadata_compresion_enabled = True
             self.hw_monitoring = False
             self.hw_monitoring_vendor = 'generic'
             self.service_discovery_port = 0
@@ -690,6 +780,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.apply_spec_fails: List[Tuple[str, str]] = []
             self.max_osd_draining_count = 10
             self.max_parallel_osd_upgrades = 16
+            self.max_gateway_upgrades_per_pass = 16
             self.device_enhanced_scan = False
             self.inventory_list_all = False
             self.cgroups_split = True
@@ -697,6 +788,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.default_cephadm_command_timeout = 0
             self.cephadm_log_destination = ''
             self.oob_default_addr = ''
+            self.ceph_volume_log_level = 'info'
             self.ssh_keepalive_interval = 0
             self.ssh_keepalive_count_max = 0
             self.sudo_hardening = False
@@ -708,6 +800,8 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.certificate_check_period = 0
             self.cephadm_binary_logging_level = 'debug'
             self.log_deploy_configuration = False
+            self.asyncssh_log_level = 'INFO'
+            self.asyncssh_debug_level = 0
 
         self.notify(NotifyType.mon_map, None)
         self.config_notify()
@@ -790,6 +884,10 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.need_connect_dashboard_rgw = False
 
         self.config_checker = CephadmConfigChecks(self)
+
+        # In-memory diagnostics for the cephadm-agent HTTP/persistence path.
+        # These stats are intentionally process-local and reset on mgr restart/failover.
+        self.agent_metadata_stats = AgentMetadataStats(self.log)
 
         self.http_server = CephadmHttpServer(self)
         self.http_server.start()
@@ -1440,6 +1538,33 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             return HandleCommandResult(stdout=ssh_config)
         return HandleCommandResult(stdout=get_default_ssh_config())
 
+    @CephadmCLICommand.Read('cephadm agent-stats')
+    def _agent_stats(self, format: Format = Format.plain) -> HandleCommandResult:
+        """Show in-memory cephadm-agent request and persistence diagnostics."""
+        if format not in [Format.plain, Format.json, Format.json_pretty]:
+            return HandleCommandResult(
+                retval=1,
+                stderr='Requested format is not supported for cephadm agent stats',
+            )
+
+        mgr_name = f'mgr.{self.get_mgr_id()}'
+        if format == Format.plain:
+            return HandleCommandResult(
+                stdout=self.agent_metadata_stats.format_plain(mgr_name)
+            )
+
+        stats = self.agent_metadata_stats.snapshot(mgr_name)
+        return HandleCommandResult(
+            stdout=json.dumps(stats, indent=2 if format == Format.json_pretty else None,
+                              sort_keys=True) + '\n'
+        )
+
+    @CephadmCLICommand.Write('cephadm agent-stats reset')
+    def _agent_stats_reset(self) -> HandleCommandResult:
+        """Reset in-memory cephadm-agent diagnostics."""
+        self.agent_metadata_stats.reset()
+        return HandleCommandResult(stdout='cephadm agent stats reset\n')
+
     @CephadmCLICommand.Write('cephadm generate-key')
     def _generate_key(self) -> Tuple[int, str, str]:
         """
@@ -1654,11 +1779,14 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
     def check_host(self, host: str, addr: Optional[str] = None) -> Tuple[int, str, str]:
         """Check whether we can access and manage a remote host"""
         try:
-            with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
-                out, err, code = self.wait_async(
-                    CephadmServe(self)._run_cephadm(
-                        host, cephadmNoImage, 'check-host', ['--expect-hostname', host],
-                        addr=addr, error_ok=True, no_fsid=True))
+            try:
+                with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
+                    out, err, code = self.wait_async(
+                        CephadmServe(self)._run_cephadm(
+                            host, cephadmNoImage, 'check-host', ['--expect-hostname', host],
+                            addr=addr, error_ok=True, no_fsid=True))
+            finally:
+                self._close_unmanaged_host_con(host)
             if code:
                 return 1, '', ('check-host failed:\n' + '\n'.join(err))
         except ssh.HostConnectionError as e:
@@ -1682,11 +1810,14 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         'cephadm prepare-host')
     def _prepare_host(self, host: str, addr: Optional[str] = None) -> Tuple[int, str, str]:
         """Prepare a remote host for use with cephadm"""
-        with self.async_timeout_handler(host, 'cephadm prepare-host'):
-            out, err, code = self.wait_async(
-                CephadmServe(self)._run_cephadm(
-                    host, cephadmNoImage, 'prepare-host', ['--expect-hostname', host],
-                    addr=addr, error_ok=True, no_fsid=True))
+        try:
+            with self.async_timeout_handler(host, 'cephadm prepare-host'):
+                out, err, code = self.wait_async(
+                    CephadmServe(self)._run_cephadm(
+                        host, cephadmNoImage, 'prepare-host', ['--expect-hostname', host],
+                        addr=addr, error_ok=True, no_fsid=True))
+        finally:
+            self._close_unmanaged_host_con(host)
         if code:
             return 1, '', ('prepare-host failed:\n' + '\n'.join(err))
         # if we have an outstanding health alert for this host, give the
@@ -2245,6 +2376,38 @@ Then run the following:
             raise OrchestratorError(str(e))
         return ip_addr
 
+    def _check_host_mtu(self, hostname: str, addr: str) -> Optional[str]:
+        """Advisory MTU check: DF ping from the active mgr host to the new host.
+
+        Returns a warning string on mismatch or None on success/skip. Never
+        raises, so an upgrade does not break clusters where ICMP is filtered
+        or the path MTU differs.
+        """
+        ref_host = self.get_active_mgr().hostname
+        if not ref_host or ref_host == hostname or ref_host not in self.inventory:
+            return None
+        try:
+            with self.async_timeout_handler(ref_host, f'cephadm check-mtu --target-ip {addr}'):
+                out, err, code = self.wait_async(CephadmServe(self)._run_cephadm(
+                    ref_host, cephadmNoImage, 'check-mtu',
+                    ['--target-ip', addr],
+                    error_ok=True, no_fsid=True))
+        except Exception as e:
+            self.log.debug(f'MTU check from {ref_host} to {addr} not run: {e}')
+            return None
+        if code:
+            err_str = '; '.join(err) if err else ''
+            if 'MTU validation failed' in err_str:
+                msg = (f'MTU check from {ref_host} to {hostname} ({addr}) failed, '
+                       f'possible MTU mismatch: {err_str}')
+                self.log.warning(msg)
+                return msg
+            # Any other failure (route lookup, SSH, missing ping, etc.) means
+            # the probe didn't run — log at debug and skip.
+            self.log.debug('MTU check from %s to %s not run: %s',
+                           ref_host, addr, err_str or 'unknown error')
+        return None
+
     def _get_cephadm_version_for_host_prep(self) -> Optional[str]:
         """Extract cephadm version from cluster version string."""
         try:
@@ -2286,13 +2449,28 @@ Then run the following:
             )
         self.log.info('Successfully prepared host %s for sudo hardening', hostname)
 
-    def _add_host(self, spec):
-        # type: (HostSpec) -> str
+    def _close_unmanaged_host_con(self, host: str) -> None:
+        """Close the SSH connection to a host that is not in the inventory
+        (a host that failed to be added, or a host only checked or prepared),
+        instead of keeping it open until the mgr restarts."""
+        if host not in self.inventory:
+            self.ssh.reset_con(host)
+
+    def _add_host(self, spec: HostSpec) -> str:
         """
         Add a host to be managed by the orchestrator.
 
-        :param host: host name
+        :param spec: host specification
         """
+        try:
+            return self._do_add_host(spec)
+        except Exception:
+            # Whatever failed, if the host was not added, close the SSH
+            # connection opened to check it: nothing else will use it.
+            self._close_unmanaged_host_con(spec.hostname)
+            raise
+
+    def _do_add_host(self, spec: HostSpec) -> str:
         HostSpec.validate(spec)
         # Drop the cached SSH connection when re-adding a host with a new
         # address. Otherwise check-host may reuse the old connection and
@@ -2307,9 +2485,20 @@ Then run the following:
             # wrong address so future operations use a fresh connection.
             if addr_changed:
                 self.ssh.reset_con(spec.hostname)
+            # The SSH failure in _check_valid_addr may have added the hostname
+            # to offline_hosts. Only undo that for hosts we never registered.
+            # An existing inventory host that just failed SSH should stay offline.
+            if spec.hostname not in self.inventory:
+                self.offline_hosts_remove(spec.hostname)
             raise
         if spec.addr == spec.hostname and ip_addr:
             spec.addr = ip_addr
+
+        # Only probe MTU for new hosts or when the address changed; skip on
+        # routine re-applies to avoid two 3-packet pings per existing host.
+        is_new_host = spec.hostname not in self.inventory
+        mtu_warning = self._check_host_mtu(spec.hostname, ip_addr or spec.addr) \
+            if is_new_host or self.inventory.get_addr(spec.hostname) != spec.addr else None
 
         if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr:
             self.cache.refresh_all_host_info(spec.hostname)
@@ -2338,6 +2527,7 @@ Then run the following:
         if spec.hostname not in self.inventory:
             self.cache.prime_empty_host(spec.hostname)
         self.inventory.add_host(spec)
+        self.cache.registry_login_queue.add(spec.hostname)
         self.offline_hosts_remove(spec.hostname)
         if spec.status == 'maintenance':
             self.update_maintenance_healthcheck()
@@ -2353,7 +2543,10 @@ Then run the following:
                     f'Failed to prepare host {spec.hostname} for sudo hardening. '
                     f'Host was not added to the cluster. Error: {e}'
                 )
-        return "Added host '{}' with addr '{}'".format(spec.hostname, spec.addr)
+        res = "Added host '{}' with addr '{}'".format(spec.hostname, spec.addr)
+        if mtu_warning:
+            res += f'\nWARNING: {mtu_warning}'
+        return res
 
     @handle_orch_error
     def add_host(self, spec: HostSpec) -> str:
@@ -2403,6 +2596,11 @@ Then run the following:
             self.log.error(e)
             raise OrchestratorValidationError(f"Can't perform powercycle on node {hostname}: {e}")
         return f'Powercycle scheduled on {hostname}'
+
+    @handle_orch_error
+    def node_proxy_list_hosts(self) -> List[str]:
+        # Returns hosts with a complete node-proxy report; no blobs loaded.
+        return self.node_proxy_cache.list_hosts()
 
     @handle_orch_error
     def node_proxy_fullreport(self, hostname: Optional[str] = None) -> Dict[str, Any]:
@@ -2527,6 +2725,7 @@ Then run the following:
 
         self.inventory.rm_host(host)
         self.cache.rm_host(host)
+        self.agent_cache.rm_agent(host)
         self.ssh.reset_con(host)
         # if host was in offline host list, we should remove it now.
         self.offline_hosts_remove(host)
@@ -3114,6 +3313,15 @@ Then run the following:
                         dd.name(),
                         f"{dd.daemon_type}_memory_target"
                     ))
+                if dd.daemon_type == 'rgw':
+                    # Report the ports the daemon really listens on, the same
+                    # ones `ceph orch ls` shows for the service: besides the
+                    # ports cephadm deployed, those given in
+                    # rgw_frontend_extra_args. dd is a copy, so the cache is
+                    # not altered.
+                    rgw_ports = self.rgw_service.get_daemon_ports(dd.name())
+                    if rgw_ports:
+                        dd.ports = sorted(set(dd.ports or []) | rgw_ports)
                 result.append(dd)
         return result
 
@@ -3369,7 +3577,7 @@ Then run the following:
         self._daemon_action_set_image(action, image, d.daemon_type, d.daemon_id)
 
         self.log.info(f'Schedule {action} daemon {daemon_name}')
-        msg = self._schedule_daemon_action(daemon_name, action)
+        msg = self._schedule_daemon_action(daemon_name, action, force=force)
         note = self._unmanaged_noop_note(d.service_name())
         if note:
             msg += f'\n{note}'
@@ -3386,7 +3594,7 @@ Then run the following:
             self.cache.get_daemons_by_type('mgr')).container_image_digests
         return digests if digests else []
 
-    def _schedule_daemon_action(self, daemon_name: str, action: str) -> str:
+    def _schedule_daemon_action(self, daemon_name: str, action: str, force: bool = False) -> str:
         dd = self.cache.get_daemon(daemon_name)
         assert dd.daemon_type is not None
         assert dd.daemon_id is not None
@@ -3395,7 +3603,7 @@ Then run the following:
                 and not self.mgr_service.mgr_map_has_standby():
             raise OrchestratorError(
                 f'Unable to schedule redeploy for {daemon_name}: No standby MGRs')
-        self.cache.schedule_daemon_action(dd.hostname, dd.name(), action)
+        self.cache.schedule_daemon_action(dd.hostname, dd.name(), action, force=force)
         self.cache.save_host(dd.hostname)
         msg = "Scheduled to {} {} on host '{}'".format(action, daemon_name, dd.hostname)
         self._kick_serve_loop()
@@ -3446,6 +3654,8 @@ Then run the following:
         )
         self._trigger_preview_refresh(service_name=service_name)
         if service_name in self.spec_store:
+            if self.spec_store[service_name].spec.service_type == 'agent':
+                self.agent_helpers.check_agent_service_remove()
             if self.spec_store[service_name].spec.service_type in ('mon', 'mgr'):
                 return (
                     f'Unable to remove {service_name} service.\n'
@@ -3580,7 +3790,8 @@ Then run the following:
                     f"OSD{'s' if len(active_osds) > 1 else ''}"
                     f" ({', '.join(active_osds)}). Use 'ceph orch osd rm' first.")
 
-        cv_args = ['--', 'lvm', 'zap', '--destroy', path]
+        cv_args = build_ceph_volume_cmd(
+            self.ceph_volume_log_level, ['lvm', 'zap', '--destroy', path])
         with self.async_timeout_handler(host, f'cephadm ceph-volume {" ".join(cv_args)}'):
             out, err, code = self.wait_async(CephadmServe(self)._run_cephadm(
                 host, 'osd', 'ceph-volume', cv_args, error_ok=True))
@@ -3837,6 +4048,7 @@ Then run the following:
 
     @handle_orch_error
     def create_osds(self, drive_group: DriveGroupSpec, skip_validation: bool = False) -> str:
+        self.osd_service.validate_encryption(drive_group)
         hosts: List[HostSpec] = self.inventory.all_specs()
         filtered_hosts: List[str] = drive_group.placement.filter_matching_hostspecs(hosts)
         if not filtered_hosts:
@@ -4200,11 +4412,28 @@ Then run the following:
                 'certificate': self.cert_mgr.get_root_ca()}
 
     @handle_orch_error
-    def cert_store_cert_ls(self,
-                           filter_by: str = '',
-                           show_details: bool = False,
-                           include_cephadm_signed: bool = False) -> Dict[str, Any]:
-        return self.cert_mgr.cert_ls(filter_by, show_details, include_cephadm_signed)
+    def cert_store_cert_ls(
+        self,
+        filter_by: str = '',
+        show_details: bool = False,
+        include_cephadm_signed: bool = False
+    ) -> Dict[str, Any]:
+        return self.cert_mgr.cert_ls(
+            filter_by, show_details, include_cephadm_signed
+        )
+
+    @handle_orch_error
+    def show_agent_config(self) -> Dict[str, str]:
+        agent = self.http_server.agent
+        return {
+            'agent_refresh_rate': str(agent.compute_agents_refrsh_rate()),
+            'agent_avg_concurrency': str(agent.compute_agents_avg_concurrency()),
+            'agent_initial_startup_delay_max': str(agent.get_initial_delay()),
+            'agent_jitter_seconds': str(agent.get_jitter()),
+            'agent_report_timeout': str(agent.get_report_timeout()),
+            'agent_down_multiplier': str(self.agent_down_multiplier),
+            'agent_starting_port': str(self.agent_starting_port),
+        }
 
     @handle_orch_error
     def cert_store_bindings_ls(self) -> Dict[str, Dict[str, List[str]]]:
@@ -4406,7 +4635,12 @@ Then run the following:
         service_name: Optional[str] = None,
         hostname: Optional[str] = None,
     ) -> str:
-        self.cert_mgr.save_key(key_name, key, service_name, hostname, True)
+        # The key belongs to the pair of its certificate: do not let it override
+        # a pair that is not editable (inline in the spec or cephadm-generated).
+        cert_name = key_name.replace('_key', '_cert')
+        if not self.cert_mgr.is_cert_editable(cert_name, service_name or '', hostname or ''):
+            self._raise_non_editable_cert_error(cert_name, key_name, service_name or '', hostname or '')
+        self.cert_mgr.save_key(key_name, key, service_name, hostname, user_made=True, editable=True)
         return f'Key for {key_name} set correctly'
 
     @handle_orch_error
@@ -4450,6 +4684,7 @@ Then run the following:
             return self._add_host(cast(HostSpec, spec))
 
         if spec.service_type == 'osd':
+            self.osd_service.validate_encryption(cast(DriveGroupSpec, spec))
             # _trigger preview refresh needs to be smart and
             # should only refresh if a change has been detected
             self._trigger_preview_refresh(specs=[cast(DriveGroupSpec, spec)])
@@ -4631,7 +4866,7 @@ Then run the following:
         return {
             'service_name': spec.service_name(),
             'service_type': spec.service_type,
-            'add': [hs.hostname for hs in to_add],
+            'add': [f'{spec.service_name()}.{hs.hostname}' for hs in to_add],
             'remove': [d.name() for d in to_remove]
         }
 
@@ -4696,12 +4931,20 @@ Then run the following:
                         f"\nunder the certificate '{svc.cert_name}' within the certmgr store. To set the certificate, use:\n"
                         f"\n  > ceph orch certmgr cert-key set --consumer {spec.service_type} --service-name {spec.service_name()} -i <cert-key-pem-file> \n"
                     )
+            elif svc.SCOPE == TLSObjectScope.GLOBAL:
+                cert_warning += (
+                    f"\n\n\nWarning: SSL is configured with '{CertificateSource.REFERENCE.value}', and this service uses a global certificate.\n\n"
+                    f"To configure the certificate/key, run:\n"
+                    f"  > ceph orch certmgr cert-key set --consumer {spec.service_type} -i <cert-key-pem-file>\n\n"
+                    f"Then run:\n"
+                    f"  > ceph orch reconfig {spec.service_name()}\n"
+                    f"to reconfigure the service with the certificate."
+                )
             else:
                 cert_warning += (
                     f"\n\n\nWarning: SSL is configured with '{CertificateSource.REFERENCE.value}', and this service uses per-host certificates.\n\n"
-                    f"To configure keys/certificates, run the following commands for each host daemons are deployed on:\n"
-                    f"  > ceph orch certmgr cert set --cert-name {svc.cert_name} --service-name {spec.service_name()} --hostname <host>  -i <cert-file>\n"
-                    f"  > ceph orch certmgr key set --key-name {svc.cert_name} --service-name {spec.service_name()} --hostname <host> -i <key-file>\n\n"
+                    f"To configure keys/certificates, run the following command for each host daemons are deployed on:\n"
+                    f"  > ceph orch certmgr cert-key set --consumer {spec.service_type} --service-name {spec.service_name()} --hostname <host> -i <cert-key-pem-file>\n\n"
                     f"Once all certificates are provisioned, run:\n"
                     f"  > ceph orch reconfig {spec.service_name()}\n"
                     f"to reconfigure the service with the certificates."
@@ -4804,6 +5047,17 @@ Then run the following:
         spec.rgw_frontend_ssl_certificate = None
 
     def _apply_service_spec(self, spec: ServiceSpec) -> str:
+        agent_note = ''
+        if spec.service_type == 'agent':
+            spec, agent_note = self.agent_helpers.check_agent_spec_apply(spec)
+            if self.agent_helpers.agent_spec_unchanged(spec):
+                return (
+                    'The agent service is managed by the mgr/cephadm/use_agent setting'
+                    ' and is already up to date; nothing to do.\n'
+                    f'To redeploy the agents, run: ceph orch redeploy {spec.service_name()}'
+                    f'{agent_note}'
+                )
+
         if spec.placement.is_empty():
             # fill in default placement
             defaults = {
@@ -4844,6 +5098,9 @@ Then run the following:
                 spec.placement.count < 1:
             raise OrchestratorError('cannot scale %s service below 1' % (
                 spec.service_type))
+
+        if spec.service_type == 'nfs':
+            self._check_nfs_clients_per_pool(cast(NFSServiceSpec, spec))
 
         host_count = len(self.inventory.keys())
         max_count = self.max_count_per_host
@@ -4900,11 +5157,24 @@ Then run the following:
             allow_colo=service_registry.get_service(spec.service_type).allow_colo(),
         ).validate()
 
+        revived = False
+        if not spec.preview_only and self.spec_store.undelete(spec.service_name()):
+            # Applying a service that is pending removal ('orch rm') cancels
+            # the removal. Otherwise the spec would stay marked deleted: it
+            # would not be reconciled and its daemons would be removed as
+            # orphans, while 'orch apply' reported success.
+            revived = True
+            self.log.info('Cancelled the pending removal of service %s' % spec.service_name())
         self.log.info('Saving service %s spec with placement %s' % (
             spec.service_name(), spec.placement.pretty_str()))
         self.spec_store.save(spec)
         self._kick_serve_loop()
-        msg = f"Scheduled {spec.service_name()} update...{cert_warning}"
+        msg = f"Scheduled {spec.service_name()} update...{cert_warning}{agent_note}"
+        if revived:
+            msg += (
+                f'\nNOTE: {spec.service_name()} was pending removal. The'
+                f' removal has been cancelled.'
+            )
         if spec.unmanaged:
             # Spec is stored, but reconciliation/_check_daemons will no-op until
             # the service is managed again. Do not special-case OSDs here: an
@@ -4968,6 +5238,37 @@ Then run the following:
     @handle_orch_error
     def apply_rbd_mirror(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
+
+    def _check_nfs_clients_per_pool(self, spec: NFSServiceSpec) -> None:
+        """clients_per_pool may be enabled or grown, never shrunk or removed.
+
+        Growing a pool only adds CephX users, so the exports keep working
+        through it. Shrinking one would have to retire users that a running
+        Ganesha still holds handles for, so it stays a recreate.
+        """
+        name = spec.service_name()
+        if name not in self.spec_store:
+            return
+        existing_desc = self.spec_store[name]
+        if existing_desc.deleted:
+            # The cluster is on its way out, so this is a re-creation rather
+            # than a change: the new value wins.
+            return
+        existing = existing_desc.spec
+        old_n = getattr(existing, 'clients_per_pool', None)
+        new_n = getattr(spec, 'clients_per_pool', None)
+        if new_n is None:
+            # An apply that stays silent about the pool leaves it as it is
+            # rather than turning it off.
+            spec.clients_per_pool = old_n
+            return
+        if old_n is not None and new_n < old_n:
+            raise OrchestratorError(
+                f"clients_per_pool cannot be lowered from {old_n} to {new_n}. "
+                "It can be set on an NFS cluster that does not use a CephFS "
+                "client pool yet, or raised on one that does, but lowering it "
+                "requires deleting the cluster and creating a new one."
+            )
 
     @handle_orch_error
     def apply_nfs(self, spec: ServiceSpec) -> str:
@@ -5129,9 +5430,9 @@ Then run the following:
             # `--daemon_types "mon, crash"` is treated the same as `--daemon_types "mon,crash"`.
             daemon_types = [dtype.strip() for dtype in daemon_types]
             for dtype in daemon_types:
-                if dtype not in utils.CEPH_IMAGE_TYPES:
+                if dtype not in utils.SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES:
                     raise OrchestratorError(f'Upgrade aborted - Got unexpected daemon type "{dtype}".\n'
-                                            f'Viable daemon types for this command are: {utils.CEPH_IMAGE_TYPES}')
+                                            f'Viable daemon types for this command are: {utils.SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES}')
         if services is not None:
             for service in services:
                 if service not in self.spec_store:

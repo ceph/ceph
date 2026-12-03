@@ -4,16 +4,36 @@
  Ceph Object Gateway Config Reference
 ======================================
 
-The following settings may be added to the Ceph configuration file (i.e., usually
-``ceph.conf``) under the ``[client.radosgw.{instance-name}]`` section. The
-settings may contain default values. If you do not specify each setting in the
-Ceph configuration file, the default value will be set automatically.
+The following options can be set in the central configuration database or in
+the Ceph configuration file, ``ceph.conf``. An option that is not set in either
+place takes its default value.
 
-Configuration variables set under the ``[client.radosgw.{instance-name}]``
-section will not apply to rgw or radosgw-admin commands without an instance-name
-specified in the command. Thus variables meant to be applied to all RGW
-instances or all radosgw-admin options can be put into the ``[global]`` or the
-``[client]`` section to avoid specifying ``instance-name``.
+.. note:: Most deployments are best served by setting options in the central
+   configuration database with ``ceph config set`` instead of in
+   ``ceph.conf``. The database keeps every gateway's settings in one place,
+   and ``ceph config dump`` shows them. See :ref:`ceph-conf-database`.
+
+A Ceph Object Gateway reads its settings from the section for its own Ceph
+name, ``client.{name}``. A gateway deployed by cephadm is named
+``client.rgw.{daemon-id}``. A gateway started by hand has the name given by
+its ``--name`` (or ``-n``) option, such as ``client.radosgw.gateway`` in
+:doc:`/man/8/radosgw`. Neither ``rgw`` nor ``radosgw`` is required in the name.
+
+The central configuration database and ``ceph.conf`` match section names
+differently:
+
+- In the central configuration database, a section applies to every daemon
+  whose name begins with it. For example, this command applies to every gateway
+  named ``client.rgw.*``, which includes every gateway deployed by cephadm:
+
+  .. prompt:: bash #
+
+     ceph config set client.rgw rgw_enable_usage_log true
+
+- In ``ceph.conf``, a daemon reads only the section for its full name, then
+  ``[client]``, then ``[global]``. A ``[client.rgw]`` section applies only to a
+  gateway named exactly ``client.rgw``. To apply a setting to every gateway and
+  to ``radosgw-admin`` commands, put it in ``[client]`` or ``[global]``.
 
 .. confval:: rgw_frontends
 .. confval:: rgw_data
@@ -28,6 +48,8 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_op_thread_timeout
 .. confval:: rgw_op_thread_suicide_timeout
 .. confval:: rgw_thread_pool_size
+.. confval:: rgw_heap_release_interval
+.. confval:: rgw_heap_release_bytes
 .. confval:: rgw_num_control_oids
 .. confval:: rgw_init_timeout
 .. confval:: rgw_mime_types_file
@@ -70,6 +92,14 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_smb_run_lc_threads
 .. confval:: rgw_smb_run_sync_thread
 
+S3 RDMA Settings
+================
+
+For dependencies, build instructions, deployment examples, and the S3 RDMA
+request protocol, see :ref:`radosgw-s3rdma`. The guide includes the complete
+:ref:`S3 RDMA configuration reference <radosgw-cuobj-config-ref>` and
+:ref:`memory sizing and transfer limits <radosgw-cuobj-buffer-limits>`.
+
 Lifecycle Settings
 ==================
 
@@ -101,6 +131,20 @@ The lifecycle maintenance thread must also be enabled on at least one RGW
 daemon for each zone. 
 
 .. confval:: rgw_enable_lc_threads
+
+Each Ceph Object Gateway that runs lifecycle threads starts a lifecycle run
+once a day, at the start of the window set by
+:confval:`rgw_lifecycle_work_time`, in the host's local time. A run that is
+still going at the end of that window continues until it has processed every
+bucket.
+
+.. confval:: rgw_lifecycle_work_time
+
+In multisite deployments, beginning with the Quincy 17.2.8 and Reef releases,
+every zone processes lifecycle for the buckets that it holds. A zone adds a
+bucket to its lifecycle list when the bucket's lifecycle configuration syncs to
+it, so a zone that is promoted to master keeps processing. To check, run
+``radosgw-admin lc list`` in each zone.
 
 Garbage Collection Settings
 ===========================
@@ -170,8 +214,8 @@ for dedup operations to function:
 Multisite Settings
 ==================
 
-You may include the following settings in your Ceph configuration
-file under each ``[client.radosgw.{instance-name}]`` instance.
+Set the following options for each gateway, in the section for its name, as
+described at the start of this page.
 
 .. confval:: rgw_zone
 .. confval:: rgw_zonegroup
@@ -300,11 +344,8 @@ KMS Secrets Cache Settings
 QoS Settings
 ============
 
-The older and now non-default ``civetweb`` frontend has a threading model that uses a thread per
-connection and hence is automatically throttled by :confval:`rgw_thread_pool_size`
-when accepting connections. The newer and default ``beast`` frontend is
-not limited by the thread pool size when it comes to accepting new
-connections, so a scheduler abstraction was introduced in the Nautilus release
+The ``beast`` frontend is not limited by :confval:`rgw_thread_pool_size`
+when it comes to accepting new connections, so a scheduler abstraction was introduced in the Nautilus release
 to support additional methods of scheduling requests.
 
 Currently the scheduler defaults to a throttler that limits active
@@ -336,6 +377,7 @@ implementation of the *dmclock_client* op queue divides RGW ops into admin, auth
 .. _Barbican: ../barbican
 .. _Encryption: ../encryption
 .. _HTTP Frontends: ../frontends
+.. _RGW_SMB Frontends: ../smb
 
 D4N Settings
 ============
@@ -397,7 +439,7 @@ For more information, see `Bucket Notifications`_.
 
 The default behavior is to push indefinitely and as frequently as possible.
 With these settings you can control how long and how often to retry an
-unsuccessful notification by configuring the maximum retention time and/or or
+unsuccessful notification by configuring the maximum retention time and/or
 maximum number of retries.
 The interval between push retries can be configured via the sleep duration
 parameter.

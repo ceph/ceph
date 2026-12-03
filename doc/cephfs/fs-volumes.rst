@@ -73,7 +73,7 @@ cluster nodes:
    # echo validate the placement then run
    # ceph orch apply -i /tmp/mds.zac.spec
 
-See also :ref:`orchestrator-cli-cephfs` for more information information
+See also :ref:`orchestrator-cli-cephfs` for more information
 regarding placement.
 
 When the cluster is running Ceph Tentacle (20.2.0) or later, one may condense these
@@ -136,6 +136,12 @@ List volumes by running the following command:
 .. prompt:: bash #
 
    ceph fs volume ls
+
+List volumes using search string filter by running following command:
+
+.. prompt:: bash #
+
+   ceph fs volume ls [--filter <filter_string>]
 
 Rename a volume by running a command of the following form:
 
@@ -217,7 +223,7 @@ Create a subvolume group by running a command of the following form:
 
 .. prompt:: bash #
 
-   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--normalization <form>] [--casesensitive <bool>]
+   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--normalization <form>] [--casesensitive <bool>] [--namespace-isolated] [--pool-namespace <namespace>]
 
 The command succeeds even if the subvolume group already exists.
 
@@ -252,6 +258,58 @@ file. The case of the file name used when the file was created is preserved.
 .. note:: Setting ``--casesensitive=0`` option implicitly enables
    Unicode normalization on the subvolume group.
 
+A subvolume group can be created in a separate RADOS namespace by specifying
+the ``--namespace-isolated`` option. When a subvolume group has namespace
+isolation enabled, the group directory is placed in its own RADOS namespace
+(``fsvolumens__<group>``), and any subvolume subsequently created within that
+group automatically inherits namespace isolation. Each subvolume gets its
+own unique RADOS namespace (``fsvolumens__<group>_<subvolume>``) without
+needing the ``--namespace-isolated`` flag on the ``fs subvolume create``
+command. This provides security isolation at the RADOS level for all
+subvolumes belonging to the group.
+
+An explicit RADOS namespace can be specified via the ``--pool-namespace``
+option (e.g. ``--pool-namespace my-custom-ns``), which overrides the
+auto-generated namespace. This is useful when a RADOS namespace has been
+pre-created by an administrator and needs to be associated with a specific
+subvolume group.
+
+To check if a subvolume group has namespace isolation enabled, use the
+``fs subvolumegroup info`` command and look for the ``pool_namespace``
+field in the output.
+
+Namespace isolation is opt-in, so upgrading a cluster does not change any
+existing subvolume group, subvolume, or the data in it. Nothing is migrated
+automatically.
+
+Because ``fs subvolumegroup create`` is idempotent, an existing subvolume
+group can be given namespace isolation by re-running the command with the
+``--namespace-isolated`` option:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup create <vol_name> <group_name> --namespace-isolated [--pool-namespace <namespace>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>]
+
+Note the following restrictions when an existing subvolume group is
+converted this way:
+
+* The idempotent create re-applies the UID, GID and file mode of the group.
+  Any of the three that is not passed on the command line is reset to its
+  default (``0``, ``0`` and ``755``, respectively), so pass the values that
+  the group is already using. The size (quota), data pool layout,
+  normalization form and case sensitivity of the group are left unchanged.
+* Only the subvolumes that are created in the group *after* it has been
+  converted inherit namespace isolation. Subvolumes that already exist are
+  not moved, and their data remains in the RADOS namespace that it was
+  written to. Isolating such a subvolume requires creating a new subvolume
+  in the group and copying the data into it.
+* Namespace isolation cannot be removed from a subvolume group after it has
+  been set, but its RADOS namespace can be changed by re-running the create
+  command with ``--namespace-isolated --pool-namespace <namespace>``. With
+  ``--namespace-isolated`` alone, the namespace is reset to the
+  auto-generated ``fsvolumens__<group>``. Existing files and subvolumes keep
+  their RADOS namespace.
+
 Remove a subvolume group by running a command of the following form:
 
 .. prompt:: bash #
@@ -274,6 +332,12 @@ List subvolume groups by running a command of the following form:
 .. prompt:: bash #
 
    ceph fs subvolumegroup ls <vol_name>
+
+List subvolume groups using search string filter by running a command of the following form:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup ls <vol_name> [--filter <filter_string>]
 
 .. note:: Subvolume group snapshot feature is no longer supported in mainline CephFS (existing group
           snapshots can still be listed and deleted).
@@ -303,6 +367,8 @@ The output format is JSON and contains fields as follows:
 * ``bytes_used``: current used size of the subvolume group in bytes
 * ``created_at``: creation time of the subvolume group in the format "YYYY-MM-DD HH:MM:SS"
 * ``data_pool``: data pool to which the subvolume group belongs
+* ``pool_namespace``: RADOS namespace of the subvolume group if namespace isolation is
+  enabled, otherwise empty string
 
 Check for the presence of a given subvolume group by running a command of the
 following form:
@@ -349,6 +415,12 @@ List snapshots of a subvolume group by running a command of the following form:
 .. prompt:: bash #
 
    ceph fs subvolumegroup snapshot ls <vol_name> <group_name>
+
+List snapshots of a subvolume group with search string filter by running a command of the following form:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup snapshot ls <vol_name> <group_name> [--filter <filter_string>]
 
 
 FS Subvolumes
@@ -473,6 +545,42 @@ involve the retained snapshots.
 
 .. note:: Retained snapshots can be used as clone sources for recreating the
    subvolume or for cloning to a newer subvolume.
+
+Pinning the Trash Folder
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The trash folder is ``/volumes/_deleting``. When a subvolume is removed and no
+snapshots are retained, the whole subvolume is moved into this folder, and the
+``volumes`` Manager module deletes its files and directories from there.
+Removing a large subvolume therefore sends many unlink requests to the MDS rank
+that holds ``/volumes/_deleting``, which is the rank that holds ``/volumes``,
+usually rank 0. If the file system has more than one active MDS, you can pin
+the trash folder to another rank to keep this load off rank 0. To do so, mount
+the file system and run a command of the following form (see
+:ref:`cephfs-pinning`):
+
+.. prompt:: bash #
+
+   setfattr -n ceph.dir.pin -v <rank> <mount_point>/volumes/_deleting
+
+This pin does not move every purge to that rank:
+
+* A subvolume that has its own pin, set with ``ceph fs subvolume pin``, keeps
+  that pin in the trash folder. Its contents are deleted by the rank it is
+  pinned to.
+* A subvolume's data directory is never moved into ``/volumes/_deleting`` on
+  its own. The subvolume's directory is marked with the ``ceph.dir.subvolume``
+  attribute, and the MDS does not allow renames across subvolume boundaries.
+  When the data directory is removed but the subvolume remains, for example
+  when its snapshots are retained with ``--retain-snapshots``, the data
+  directory is moved to a trash folder inside the subvolume, and
+  ``/volumes/_deleting`` gets only a symbolic link to it. The purge follows
+  the link, so the data is deleted by the rank that holds the subvolume.
+
+The MDS migrates a pinned directory to its rank only when the directory is not
+empty. If ``/volumes/_deleting`` is empty when you set the pin, it moves to
+the pinned rank when the next subvolume is moved into it, and it stays there
+after it is empty again.
 
 Resizing a Subvolume
 ~~~~~~~~~~~~~~~~~~~~
@@ -623,6 +731,12 @@ Use a command of the following form to list subvolumes:
 
    ceph fs subvolume ls <vol_name> [--group_name <subvol_group_name>]
 
+Use a command of the following form to list subvolumes with search string filter:
+
+.. prompt:: bash #
+
+   ceph fs subvolume ls <vol_name> [--group_name <subvol_group_name>] [--filter <filter_string>]
+
 .. note:: Subvolumes that have been removed but have snapshots retained, are
    also listed.
 
@@ -710,7 +824,7 @@ Use a command of the following form to set the earmark of a subvolume:
 
 .. prompt:: bash #
 
-   ceph fs subvolume earmark set <vol_name> <subvol_name> [--group_name <subvol_group_name>] <earmark>
+   ceph fs subvolume earmark set <vol_name> <subvol_name> <earmark> [--group_name <subvol_group_name>]
 
 Removing Earmark of a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -737,7 +851,7 @@ Use a command of the following form to set the enctag on a subvolume:
 
 .. prompt:: bash #
 
-   ceph fs subvolume enctag set <vol_name> <subvol_name> [--group_name <subvol_group_name>] <enctag>
+   ceph fs subvolume enctag set <vol_name> <subvol_name> <enctag> [--group_name <subvol_group_name>]
 
 Removing enctag of a subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -791,6 +905,12 @@ Use a command of the following form to list the snapshots of a subvolume:
 
    ceph fs subvolume snapshot ls <vol_name> <subvol_name> [--group_name <subvol_group_name>]
 
+Use a command of the following form to list the snapshots of a subvolume with search string filter:
+
+.. prompt:: bash #
+
+   ceph fs subvolume snapshot ls <vol_name> <subvol_name> [--group_name <subvol_group_name>] [--filter <filter_string>]
+
 Fetching a Snapshot's Information
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -802,6 +922,7 @@ Use a command of the following form to fetch a snapshot's information:
 
 The output format is JSON and contains the following fields.
 
+* ``bytes_quota``: quota size in bytes if quota is set; else ``infinite``
 * ``created_at``: creation time of the snapshot in the format ``YYYY-MM-DD
   HH:MM:SS:ffffff``
 * ``data_pool``: data pool to which the snapshot belongs
@@ -821,7 +942,8 @@ Sample output when snapshot clones are in progress or pending:
 ::
 
     {
-        "created_at": "2022-06-14 13:54:58.618769",
+        "bytes_quota": 3072,
+        "created_at": "2025-01-21 10:54:45.687621",
         "data_pool": "cephfs.cephfs.data",
         "has_pending_clones": "yes",
         "pending_clones": [
@@ -848,7 +970,8 @@ Sample output when no snapshot clone is in progress or pending:
 ::
 
     {
-        "created_at": "2022-06-14 13:54:58.618769",
+        "bytes_quota": 3072,
+        "created_at": "2025-01-21 10:54:45.687621",
         "data_pool": "cephfs.cephfs.data",
         "has_pending_clones": "no"
     }
@@ -1306,6 +1429,14 @@ group:
 This enables distributed subtree partitioning policy for the "csi" subvolume
 group. This will cause every subvolume within the group to be automatically
 pinned to one of the available ranks on the file system.
+
+.. note:: Setting pins on the default group i.e. ``_nogroup`` is allowed.
+
+Here's an example of setting pins on the default group:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup pin <vol_name> _nogroup <pin_type> <pin_setting>
 
 Normalization and Case Sensitivity
 ----------------------------------
@@ -2054,10 +2185,11 @@ instead of getting served. Which eventually causes policy throttles to kick in
 and the Manager becomes unresponsive.
 
 In this event, the volumes plugin can be disabled even though it is an
-``always on`` module in the Manager. To do so, run ``ceph mgr module disable volumes
---yes-i-really-mean-it``. Do note that this command will disable operations
-and remove commands of the volumes plugin since it will disable all CephFS
-services on the Ceph cluster accessed through this plugin.
+``always on`` module in the Manager. To do so, run
+``ceph mgr module force disable volumes --yes-i-really-mean-it`` (Squid 19.2.3
+and later releases). Do note that this command will disable operations and
+remove commands of the volumes plugin since it will disable all CephFS services
+on the cluster accessed through this plugin.
 
 Before resorting to a measure as drastic as this, it is a good idea to try less
 drastic measures and then assess if the file system experience has improved due
@@ -2067,11 +2199,11 @@ on these see: :ref:`Pause Purge threads<pause-purge-threads>` and :ref:`Pause Cl
 
 
 
-.. note:: Pool namespace for CephFS volumes until Tentacle release had names in
-   this format: "fsvolumens__<subvol-name>". However, this could lead to clash
-   in namespace when two subvolumes of same were located in this different
-   subvolume group. And therefore after Tentacle pool namespace format was
-   changed to "fsvolumens__<subvol-grp-name>_<subvol-name>".
+.. note:: Before Squid 19.2.4, pool namespaces for CephFS subvolumes had names
+   of the form "fsvolumens_<subvol-name>". However, this could lead to a
+   namespace clash when two subvolumes with the same name were located in
+   different subvolume groups. Squid 19.2.4 and later, and all Tentacle and
+   later releases, use the format "fsvolumens__<subvol-grp-name>_<subvol-name>".
 
 
 .. _manila: https://github.com/openstack/manila

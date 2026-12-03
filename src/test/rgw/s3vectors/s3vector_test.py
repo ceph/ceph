@@ -1,10 +1,12 @@
 import logging
 import random
+import re
 import time
 import threading
 import subprocess
 import os
 import string
+import tempfile
 from datetime import datetime, timedelta, timezone
 import pytest
 import boto3
@@ -26,6 +28,7 @@ from . import(
     get_config_master_cluster,
     has_backing_bucket,
     get_s3vector_backend,
+    get_s3vector_data_s3_bucket,
     get_s3vector_local_path
     )
 
@@ -121,6 +124,9 @@ def _backend_options(host, port, cluster):
     options = {'rgw_s3vector_backend': backend}
     if backend == 'local':
         options['rgw_s3vector_local_path'] = _configured_local_path(port, cluster)
+    else:
+        options['rgw_s3vector_data_s3_bucket'] = str(
+            get_s3vector_data_s3_bucket()).lower()
     return options
 
 
@@ -365,9 +371,9 @@ def another_account_user(account_id=None, tenant=None):
 
 def _ensure_s3_bucket_for_vector_bucket(bucket_name, s3conn=None, retries=12, delay=5):
     """
-    When using the RGW backend, create a regular S3 bucket with the same name
-    as the vector bucket. Required because that backend stores LanceDB data
-    directly in an S3 bucket with the vector bucket name.
+    When using a separate S3 backing bucket, create it with the same name as
+    the vector bucket. Native vector-bucket storage and local storage need no
+    S3 backing bucket.
     In a multisite configuration, the connection of the second zone should be
     used to create the bucket there as well, since a vector bucket cannot be
     used in a zone before its backing bucket exists in it. Note that a creation
@@ -402,10 +408,62 @@ def _ensure_s3_bucket_for_vector_bucket(bucket_name, s3conn=None, retries=12, de
         f"{retries * delay} seconds")
 
 
+def _allow_backing_bucket_access(bucket_name, principals, s3conn=None):
+    """
+    When using the RGW backend, every vector operation that reaches the backend
+    is also verified against the backing S3 bucket. A user that is granted access
+    by the policy of the vector bucket must therefore be allowed to use the
+    backing bucket as well, by the policy of that bucket. The "s3" connection of
+    the owner of the backing bucket must be given when it is not the main user
+    """
+    if not has_backing_bucket():
+        return
+    if not s3conn:
+        s3conn = connection('s3')
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": list(principals)},
+            "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": [
+                f"arn:aws:s3:::{bucket_name}",
+                f"arn:aws:s3:::{bucket_name}/*"
+            ]
+        }]
+    })
+    s3conn.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+
+
+def _clean_s3_objects_for_vector_bucket(bucket_name):
+    """
+    When using S3/SAL backend, delete all objects from the regular S3 bucket
+    without deleting the bucket itself. This removes lock files and other
+    artifacts left by the background process, so that the subsequent
+    delete_vector_bucket call finds an empty bucket and succeeds.
+    """
+    if not has_backing_bucket():
+        return
+    s3conn = connection('s3')
+    try:
+        paginator = s3conn.get_paginator('list_objects_v2')
+        for page in paginator.paginate(Bucket=bucket_name):
+            if 'Contents' in page:
+                objects = [{'Key': obj['Key']} for obj in page['Contents']]
+                if objects:
+                    s3conn.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+        log.info("Cleaned S3 objects from bucket '%s'", bucket_name)
+    except s3conn.exceptions.ClientError as err:
+        if err.response['Error']['Code'] in ('404', 'NoSuchBucket'):
+            log.info("S3 bucket '%s' does not exist, nothing to clean", bucket_name)
+        else:
+            log.warning("Failed to clean S3 bucket '%s': %s", bucket_name, str(err))
+
+
 def _delete_s3_bucket_for_vector_bucket(bucket_name, s3conn=None):
     """
-    When using the RGW backend, delete the regular S3 bucket that was created
-    for the vector bucket. The connection of the owner must be given when the
+    Delete the separate S3 backing bucket only when that mode is configured.
+    The connection of the owner must be given when the
     bucket is not owned by the main user, since it is not visible to it.
     """
     if not has_backing_bucket():
@@ -428,14 +486,49 @@ def _delete_s3_bucket_for_vector_bucket(bucket_name, s3conn=None):
             log.warning("Failed to delete S3 bucket '%s': %s", bucket_name, str(err))
 
 
-def _delete_all_indexes(conn, bucket_name):
+def _delete_all_indexes(conn, bucket_name, retries=12, delay=5):
     """
     Delete all indexes of a vector bucket. must be done before the vector bucket
-    itself is deleted, since deleting a vector bucket with indexes is not allowed
+    itself is deleted, since deleting a vector bucket with indexes is not allowed.
+
+    Tolerant of a concurrent background rebuild: DeleteIndex can transiently race
+    an in-flight rebuild of the same index and return NoSuchKey/404 while the
+    index still exists. We re-list and retry rather than assume success — so a
+    genuinely-gone index drops out of the listing (loop ends), while an index
+    that only raced is deleted for real once the rebuild settles.
     """
-    result = conn.list_indexes(vectorBucketName=bucket_name)
-    for index in result['indexes']:
-        _ = conn.delete_index(vectorBucketName=bucket_name, indexName=index['indexName'])
+    for _attempt in range(retries):
+        indexes = conn.list_indexes(vectorBucketName=bucket_name)['indexes']
+        if not indexes:
+            return
+        raced = False
+        for index in indexes:
+            name = index['indexName']
+            try:
+                conn.delete_index(vectorBucketName=bucket_name, indexName=name)
+            except conn.exceptions.ClientError as err:
+                code = err.response['Error']['Code']
+                if code in ('404', 'NoSuchKey', 'NoSuchIndex'):
+                    # raced an in-flight rebuild (or already gone) — re-list to tell
+                    # the two apart on the next pass
+                    log.info("index '%s' not deletable yet (%s), will re-check",
+                             name, code)
+                    raced = True
+                    continue
+                raise
+        if not raced:
+            return
+        time.sleep(delay)
+    # Best-effort: if an index is still listed but keeps refusing deletion
+    # (delete_index returns NoSuchKey), it is a phantom from a corrupted or
+    # interrupted rebuild that the test cannot remove. Warn rather than fail the
+    # test — cleanup is best-effort, like the backing-bucket cleanup above.
+    remaining = [i['indexName']
+                 for i in conn.list_indexes(vectorBucketName=bucket_name)['indexes']]
+    if remaining:
+        log.warning("best-effort cleanup: indexes of '%s' still listed after %d "
+                    "retries (undeletable phantom?): %s",
+                    bucket_name, retries, remaining)
 
 
 def _delete_vector_bucket(conn, bucket_name):
@@ -470,9 +563,9 @@ def _delete_vector_bucket_if_exists(conn, bucket_name):
 
 def _cleanup_vector_bucket(conn, bucket_name, s3conn=None):
     """
-    Best effort deletion of a vector bucket, with its indexes and its backing
-    bucket. The "s3" connection of the owner must be given when it is not the
-    main user
+    Best effort deletion of a vector bucket and its indexes, plus its separate
+    S3 backing bucket when configured. The "s3" connection of the owner must
+    be given when it is not the main user.
     """
     _delete_vector_bucket_if_exists(conn, bucket_name)
     _delete_s3_bucket_for_vector_bucket(bucket_name, s3conn)
@@ -625,6 +718,94 @@ def test_vector_bucket_without_backend():
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.parametrize('use_s3_bucket', [False, True])
+@pytest.mark.parametrize('owner_type', ['user', 'account', 'tenant_account'])
+def test_vector_bucket_storage_mode(use_s3_bucket, owner_type):
+    """Storage choice survives config changes and same-name buckets stay isolated."""
+    if get_s3vector_backend() != 'rgw' or get_config_host2():
+        pytest.skip("requires the RGW backend in a single zone")
+
+    if owner_type == 'user':
+        conn = connection()
+        s3conn = connection('s3')
+    else:
+        tenant = gen_tenant_name() if owner_type == 'tenant_account' else None
+        conn = another_account_user(tenant=tenant)
+        s3conn = conn.s3
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    vector_created = False
+    s3_created = False
+    index_created = False
+    option = 'rgw_s3vector_data_s3_bucket'
+    try:
+        if not use_s3_bucket:
+            # A failed creation must not pin a session to the discarded default.
+            set_rgw_config_option(option, 'true')
+            with pytest.raises(conn.exceptions.ClientError):
+                conn.create_vector_bucket(vectorBucketName=bucket_name)
+            assert not _vector_bucket_exists(conn, bucket_name)
+        set_rgw_config_option(option, str(use_s3_bucket).lower())
+        if use_s3_bucket:
+            _create_s3bucket(s3conn, bucket_name)
+            s3_created = True
+        conn.create_vector_bucket(vectorBucketName=bucket_name)
+        vector_created = True
+        if not use_s3_bucket:
+            with pytest.raises(s3conn.exceptions.ClientError) as exc_info:
+                s3conn.head_bucket(Bucket=bucket_name)
+            assert exc_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 404
+            _create_s3bucket(s3conn, bucket_name)
+            s3_created = True
+        s3conn.put_object(Bucket=bucket_name, Key='probe', Body=b's3 data')
+
+        conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                          dataType='float32', dimension=4, distanceMetric='euclidean')
+        index_created = True
+        # Both short-lived index sessions and cached vector sessions must continue
+        # to use the bucket attribute after the creation default changes.
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=generate_vectors(3, 4))
+        set_rgw_config_option(option, str(not use_s3_bucket).lower())
+        result = conn.list_indexes(vectorBucketName=bucket_name)
+        assert [i['indexName'] for i in result['indexes']] == [index_name]
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=generate_vectors(3, 4))
+        result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                    queryVector=generate_data(4, 0), topK=3)
+        assert len(result['vectors']) == 3
+        keys = {o['Key'] for o in s3conn.list_objects_v2(Bucket=bucket_name).get('Contents', [])}
+        if use_s3_bucket:
+            assert keys - {'probe'}
+            if owner_type != 'user':
+                assert all(key.startswith(conn.account_id + '/')
+                           for key in keys - {'probe'})
+        else:
+            assert keys == {'probe'}
+            s3conn.delete_object(Bucket=bucket_name, Key='probe')
+            s3conn.delete_bucket(Bucket=bucket_name)
+            s3_created = False
+            result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                        queryVector=generate_data(4, 0), topK=3)
+            assert len(result['vectors']) == 3
+    finally:
+        try:
+            if index_created:
+                conn.delete_index(vectorBucketName=bucket_name, indexName=index_name)
+            if vector_created:
+                conn.delete_vector_bucket(vectorBucketName=bucket_name)
+            if s3_created:
+                for page in s3conn.get_paginator('list_objects_v2').paginate(Bucket=bucket_name):
+                    objects = [{'Key': obj['Key']} for obj in page.get('Contents', [])]
+                    if objects:
+                        s3conn.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+                s3conn.delete_bucket(Bucket=bucket_name)
+        finally:
+            set_rgw_config_option(
+                option, str(get_s3vector_data_s3_bucket()).lower())
+
+
+@pytest.mark.vector_bucket_test
 def test_get_vector_bucket():
     conn = connection()
     bucket_name = gen_bucket_name()
@@ -646,6 +827,269 @@ def test_get_vector_bucket():
     pytest.raises(conn.exceptions.ClientError, conn.get_vector_bucket, vectorBucketName=invalid_name)
     # cleanup
     _delete_all_vector_buckets(conn)
+
+
+@pytest.mark.vector_bucket_test
+@pytest.mark.parametrize('delete_first', ['vector', 's3'])
+@pytest.mark.parametrize('owner_type', ['user', 'account', 'tenant_account'])
+def test_vector_bucket_shared_instance_namespace(delete_first, owner_type):
+    """Same-name buckets share instance storage, but resolve and delete independently."""
+    if owner_type == 'user':
+        conn = connection()
+        s3conn = connection('s3')
+    else:
+        tenant = gen_tenant_name() if owner_type == 'tenant_account' else None
+        conn = another_account_user(tenant=tenant)
+        s3conn = conn.s3
+    bucket_name = gen_bucket_name()
+    s3_namespace = getattr(conn, 'tenant', None) or ''
+    vector_namespace = getattr(conn, 'account_id', s3_namespace)
+    s3_name = f'{s3_namespace}/{bucket_name}' if s3_namespace else bucket_name
+    vector_name = (f'{vector_namespace}/{bucket_name}'
+                   if vector_namespace else bucket_name)
+    # --tenant qualifies a user ID; bucket-only commands use namespace/name.
+    s3_args = ['--bucket', s3_name]
+    vector_args = ['--bucket', vector_name]
+    vector_created = False
+    s3_created = False
+
+    def admin_json(args):
+        # Keep startup warnings on stderr out of the JSON response on stdout.
+        out, ret = admin(args, stderr=None)
+        assert ret == 0, out
+        return json.loads(out)
+
+    def metadata_get(key):
+        return admin_json(['metadata', 'get', key])['data']
+
+    try:
+        _create_s3bucket(s3conn, bucket_name)
+        s3_created = True
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_created = True
+
+        s3_entry = metadata_get(f'bucket:{s3_name}')
+        vector_entry = metadata_get(f'vectorbucket:{vector_name}')
+        assert s3_entry['bucket']['tenant'] == s3_namespace
+        assert vector_entry['bucket']['tenant'] == vector_namespace
+        s3_id = s3_entry['bucket']['bucket_id']
+        vector_id = vector_entry['bucket']['bucket_id']
+        assert s3_id != vector_id
+        s3_key = f'{s3_name}:{s3_id}'
+        vector_key = f'{vector_name}:{vector_id}'
+
+        # These calls use the common bucket controller, including for the vector
+        # instance. Name-only lookup must still resolve the S3 entrypoint.
+        vector_index = ('Normal' if get_s3vector_backend() == 'rgw' and
+                        not has_backing_bucket() else 'Indexless')
+        for bucket_id, index_type, bucket_args in (
+                (s3_id, 'Normal', s3_args),
+                (vector_id, vector_index, vector_args)):
+            result = admin_json(['bucket', 'layout'] + bucket_args +
+                                ['--bucket-id', bucket_id])
+            layout = result['layout']['current_index']['layout']
+            assert layout['type'] == index_type
+        result = admin_json(['bucket', 'stats'] + s3_args)
+        assert result['id'] == s3_id
+
+        # Both types use one instance metadata section. Metadata sync skips
+        # vector instances when applying the decoded metadata on the peer.
+        keys = admin_json(['metadata', 'list', 'bucket.instance'])
+        assert s3_key in keys
+        assert vector_key in keys
+        for key in (s3_key, vector_key):
+            metadata_get(f'bucket.instance:{key}')
+
+        # A local metadata update must preserve the vector layout and initialize
+        # its native index, while remaining valid for indexless storage too.
+        # the vector instance is local to the zone, so the update is legitimate on
+        # a non-master zone as well, where it has to be confirmed
+        vector_metadata_key = f'bucket.instance:{vector_key}'
+        vector_metadata = admin_json(['metadata', 'get', vector_metadata_key])
+        s3_metadata = metadata_get(f'bucket.instance:{s3_key}')
+        with tempfile.NamedTemporaryFile(mode='w+') as metadata_file:
+            json.dump(vector_metadata, metadata_file)
+            metadata_file.flush()
+            out, ret = admin(['metadata', 'put', vector_metadata_key,
+                              '--infile', metadata_file.name,
+                              '--yes-i-really-mean-it'])
+            assert ret == 0, out
+        assert metadata_get(vector_metadata_key) == vector_metadata['data']
+        # the S3 instance of the same name is not touched by the update
+        assert metadata_get(f'bucket.instance:{s3_key}') == s3_metadata
+
+        if delete_first == 'vector':
+            # A vector bucket deletion must leave S3 objects untouched.
+            s3conn.put_object(Bucket=bucket_name, Key='probe', Body=b's3 data')
+            conn.delete_vector_bucket(vectorBucketName=bucket_name)
+            vector_created = False
+            obj = s3conn.get_object(Bucket=bucket_name, Key='probe')
+            try:
+                assert obj['Body'].read() == b's3 data'
+            finally:
+                obj['Body'].close()
+            s3conn.delete_object(Bucket=bucket_name, Key='probe')
+            metadata_get(f'bucket.instance:{s3_key}')
+            _, ret = admin(['metadata', 'get', f'bucket.instance:{vector_key}'])
+            assert ret != 0
+            _, ret = admin(['bucket', 'layout'] + vector_args +
+                           ['--bucket-id', vector_id])
+            assert ret != 0
+
+            # Reusing the vector bucket name allocates another instance id.
+            conn.create_vector_bucket(vectorBucketName=bucket_name)
+            vector_created = True
+            new_entry = metadata_get(f'vectorbucket:{vector_name}')
+            assert new_entry['bucket']['bucket_id'] not in (s3_id, vector_id)
+            assert metadata_get(f'bucket:{s3_name}')['bucket']['bucket_id'] == s3_id
+        else:
+            s3conn.delete_bucket(Bucket=bucket_name)
+            s3_created = False
+            assert _vector_bucket_exists(conn, bucket_name)
+            metadata_get(f'bucket.instance:{vector_key}')
+            _, ret = admin(['metadata', 'get', f'bucket:{s3_name}'])
+            assert ret != 0
+            # Restore the backing bucket so the RGW backend can clean up normally.
+            _create_s3bucket(s3conn, bucket_name)
+            s3_created = True
+    finally:
+        if vector_created:
+            try:
+                conn.delete_vector_bucket(vectorBucketName=bucket_name)
+            except conn.exceptions.ClientError as err:
+                log.warning("failed to delete vector bucket '%s': %s", bucket_name, err)
+        if s3_created:
+            s3conn.delete_object(Bucket=bucket_name, Key='probe')
+            s3conn.delete_bucket(Bucket=bucket_name)
+
+
+def _admin_json(args, cluster=None):
+    """ the JSON output of a "radosgw-admin" command. the startup warnings on
+    stderr are kept out of the JSON on stdout """
+    out, ret = admin(args, cluster=cluster, stderr=None)
+    assert ret == 0, out
+    return json.loads(out)
+
+
+def _instance_keys(bucket_name):
+    """ the instance metadata keys of a vector bucket of the main user, and of
+    the S3 bucket of the same name when it exists """
+    vector_id = _admin_json(['metadata', 'get', f'vectorbucket:{bucket_name}'])['data']['bucket']['bucket_id']
+    keys = [f'{bucket_name}:{vector_id}']
+    out, ret = admin(['metadata', 'get', f'bucket:{bucket_name}'], stderr=None)
+    if ret == 0:
+        s3_id = json.loads(out)['data']['bucket']['bucket_id']
+        keys.append(f'{bucket_name}:{s3_id}')
+    return keys
+
+
+@pytest.mark.vector_bucket_test
+def test_vector_bucket_not_stale_instance():
+    """ the stale instances of resharding are told apart by their S3 entrypoint,
+    which a vector bucket does not have. a vector bucket is listed with the S3
+    instances, but must not be reported as stale, and must survive the deletion
+    of the stale instances """
+    conn = connection()
+    s3conn = connection('s3')
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    dimension = 4
+    # an S3 bucket of the same name has a different instance id. with a
+    # separate backing bucket it is also the backing bucket of the vector bucket
+    _create_s3bucket(s3conn, bucket_name)
+    try:
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                   dataType='float32', dimension=dimension,
+                                   distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vectors = generate_vectors(3, dimension)
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_key, s3_key = _instance_keys(bucket_name)
+        keys = _admin_json(['metadata', 'list', 'bucket.instance'])
+        assert vector_key in keys
+        assert s3_key in keys
+
+        # the listing has to be confirmed where resharding is disabled, i.e. in
+        # a multisite configuration
+        stale = _admin_json(['reshard', 'stale-instances', 'list',
+                             '--yes-i-really-mean-it'])
+        assert vector_key not in stale, f'vector bucket instance reported as stale: {stale}'
+        assert s3_key not in stale, f'S3 bucket instance reported as stale: {stale}'
+
+        # the deletion is refused where resharding is disabled, i.e. in a
+        # multisite configuration. where it runs, it must leave the vector
+        # bucket alone
+        out, ret = admin(['reshard', 'stale-instances', 'delete'], stderr=None)
+        if ret == 0:
+            deleted = [d['bucket_instance'] for d in json.loads(out)]
+            assert vector_key not in deleted, f'vector bucket instance deleted: {deleted}'
+            assert s3_key not in deleted, f'S3 bucket instance deleted: {deleted}'
+        else:
+            log.info("stale instances are not deleted: %s", out)
+
+        # the vector bucket, its index and its vectors are intact
+        _admin_json(['metadata', 'get', f'bucket.instance:{vector_key}'])
+        result = conn.list_indexes(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert index_name in [i['indexName'] for i in result['indexes']]
+        result = conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  keys=[v['key'] for v in vectors])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == len(vectors)
+    finally:
+        _delete_vector_bucket_if_exists(conn, bucket_name)
+        s3conn.delete_bucket(Bucket=bucket_name)
+
+
+@pytest.mark.vector_bucket_test
+def test_vector_bucket_instance_metadata_rm():
+    """ "metadata rm bucket.instance:<key>" deletes the instance of a vector
+    bucket. S3 instances are left to the bilog trimming of each zone, but vector
+    instances are local to the zone, and nothing else removes them. the S3
+    bucket of the same name is not affected """
+    conn = connection()
+    s3conn = connection('s3')
+    bucket_name = gen_bucket_name()
+    _create_s3bucket(s3conn, bucket_name)
+    try:
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_key, s3_key = _instance_keys(bucket_name)
+        keys = _admin_json(['metadata', 'list', 'bucket.instance'])
+        assert vector_key in keys
+        assert s3_key in keys
+
+        # the vector instance is local to the zone, so the removal is legitimate
+        # on a non-master zone as well, where it has to be confirmed
+        out, ret = admin(['metadata', 'rm', f'bucket.instance:{vector_key}',
+                          '--yes-i-really-mean-it'], stderr=None)
+        assert ret == 0, out
+        keys = _admin_json(['metadata', 'list', 'bucket.instance'])
+        assert vector_key not in keys, f'vector bucket instance still listed: {keys}'
+        out, ret = admin(['metadata', 'get', f'bucket.instance:{vector_key}'], stderr=None)
+        assert ret != 0, f'vector bucket instance still exists: {out}'
+        # a missing instance is reported, as for any metadata key
+        out, ret = admin(['metadata', 'rm', f'bucket.instance:{vector_key}',
+                          '--yes-i-really-mean-it'], stderr=None)
+        assert ret != 0, f'removing a missing vector bucket instance succeeded: {out}'
+
+        # the S3 bucket of the same name is intact
+        assert s3_key in keys
+        _admin_json(['metadata', 'get', f'bucket.instance:{s3_key}'])
+        s3conn.put_object(Bucket=bucket_name, Key='probe', Body=b'probe')
+        s3conn.delete_object(Bucket=bucket_name, Key='probe')
+    finally:
+        # without its instance the vector bucket cannot be deleted through the
+        # API any more, so its entrypoint is dropped directly
+        _delete_vector_bucket_if_exists(conn, bucket_name)
+        admin(['metadata', 'rm', f'vectorbucket:{bucket_name}',
+               '--yes-i-really-mean-it'], stderr=None)
+        s3conn.delete_bucket(Bucket=bucket_name)
 
 
 @pytest.mark.vector_bucket_test
@@ -754,7 +1198,7 @@ def test_vector_buckets_not_synced():
     if not conn2:
         pytest.skip("skipping test_vector_buckets_not_synced since second connection is not configured")
 
-    # the backing buckets are regular S3 buckets, and must exist in the zone in
+    # the backing buckets are S3 buckets, and must exist in the zone in
     # which their vector bucket is used
     bucket_name1 = gen_bucket_name()
     bucket_name2 = gen_bucket_name()
@@ -861,6 +1305,58 @@ def test_vector_data_not_synced():
     for c in (conn2, conn):
         _ = _delete_vector_bucket(c, bucket_name)
     _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.multisite_test
+def test_vector_bucket_survives_bilog_autotrim():
+    """ the automated trimming of the bucket index logs removes the instances of
+    buckets that are deleted: no peer zone syncs them, and they have no
+    entrypoint. a vector bucket is never synced and has no S3 entrypoint, and
+    must be left alone by the trimming """
+    conn = connection()
+    conn2 = connection2()
+    if not conn2:
+        pytest.skip("skipping test_vector_bucket_survives_bilog_autotrim since second connection is not configured")
+
+    dimension = 4
+    index_name = 'test-index'
+    bucket_name = gen_bucket_name()
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    try:
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                   dataType='float32', dimension=dimension,
+                                   distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vectors = generate_vectors(3, dimension)
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_key = _instance_keys(bucket_name)[0]
+        # the instance is listed with the S3 instances, which the trim walks
+        assert vector_key in _admin_json(['metadata', 'list', 'bucket.instance'])
+
+        # the zone holding the vector bucket finds no peer syncing it. the other
+        # zone has nothing of it, and is not trimmed: in teuthology, its keyring
+        # is not installed on the node running the tests
+        out, ret = admin(['bilog', 'autotrim'])
+        assert ret == 0, out
+
+        # the vector bucket, its index and its vectors are intact
+        _admin_json(['metadata', 'get', f'bucket.instance:{vector_key}'])
+        result = conn.get_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = conn.list_indexes(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert index_name in [i['indexName'] for i in result['indexes']]
+        result = conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  keys=[v['key'] for v in vectors])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == len(vectors)
+    finally:
+        _delete_vector_bucket_if_exists(conn, bucket_name)
+        _delete_s3_bucket_for_vector_bucket(bucket_name)
 
 
 def _create_s3bucket(s3conn, bucket_name):
@@ -2313,6 +2809,63 @@ def test_get_vectors_multiple_fragments():
     _delete_s3_bucket_for_vector_bucket(bucket_name)
 
 @pytest.mark.vector_test
+def test_get_vectors_large_fragment():
+    """
+    Vectors written by one request whose data is larger than 4 MiB.
+    With the rgw backend the data file of the fragment is larger than
+    rgw_max_chunk_size (4 MiB by default), so it is striped over several RADOS
+    objects, and uploaded in several multipart parts. Reading rows from the
+    middle of the file makes lancedb ask for a byte range that crosses a stripe
+    boundary, which a single SAL read does not return in full. Reading all the
+    rows asks for a range larger than a chunk, which is read in several parts.
+    """
+    # 320 vectors of 4096 floats are 5 MiB of vector data, and about 25 MB of JSON
+    dimension = 4096
+    num_vectors = 320
+    set_rgw_config_option('rgw_s3vector_max_request_size', 64 * 1024 * 1024)
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    vector_created = False
+    try:
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_created = True
+
+        result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                   dataType='float32', dimension=dimension,
+                                   distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        vectors = generate_vectors(num_vectors, dimension)
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                  vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # rows 200 to 299 are the bytes between 3.2 MiB and 4.8 MiB of the vector data
+        vector_ids = [v['key'] for v in vectors[200:300]]
+        returned_vectors = verify_get_vectors(conn, bucket_name, index_name, vector_ids,
+                                              expected_dimension=dimension)
+        assert sorted(v['key'] for v in returned_vectors) == sorted(vector_ids)
+
+        # all the rows, with their data, in one page
+        result = conn.list_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                   maxResults=num_vectors, returnData=True)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert 'nextToken' not in result
+        assert sorted(v['key'] for v in result['vectors']) == sorted(v['key'] for v in vectors)
+        for vector in result['vectors']:
+            assert len(vector['data']['float32']) == dimension
+    finally:
+        try:
+            if vector_created:
+                _delete_vector_bucket(conn, bucket_name)
+        finally:
+            _delete_s3_bucket_for_vector_bucket(bucket_name)
+            set_rgw_config_option('rgw_s3vector_max_request_size', 20 * 1024 * 1024)
+
+@pytest.mark.vector_test
 def test_list_vectors_multiple_fragments():
     """
     A page of the listing must be full even when its vectors were written by
@@ -3756,6 +4309,208 @@ def test_put_vectors_must_exist():
     _delete_s3_bucket_for_vector_bucket(bucket_name)
 
 @pytest.mark.vector_test
+
+def test_background_index_rebuild():
+    """Test that vector index is rebuilt in the background when unindexed rows exceed threshold.
+    The default threshold is 256 rows. We insert 500 vectors (above the minimum required for index creation)
+    and wait for the background manager to build the vector index."""
+    _grant_admin_caps()
+    dimension = 32
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    index_name = 'rebuild-test-index'
+    result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name, dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    batch_size = 100
+    total_vectors = 500
+
+    # Pause the background rebuild worker while we load data and snapshot the
+    # pre-rebuild state. Setting rgw_s3vector_max_concurrent_rebuilds=0 makes the
+    # worker skip its table scan entirely (rgw_s3vector_background.cc: "background
+    # rebuilds paused"), so it builds no index AND does not consume the table's
+    # pending mutation counters. Without this the pre-rebuild assertions below
+    # (numIndexSegments==0, numUnindexedRows==total) are racy: the FIRST rebuild
+    # of a table is not gated by the cooldown, so on a fast cluster the worker
+    # fires the moment the row count crosses the threshold, mid-load.
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+    # block until the daemon has actually applied it (config push is async); the
+    # admin API reports the same cct value the worker's scan reads.
+    wait_for_max_concurrent_rebuilds(0)
+    try:
+        # insert 500 vectors in batches (exceeds default threshold of 256 and
+        # the minimum required for reliable index creation)
+        for batch_start in range(0, total_vectors, batch_size):
+            batch_end = min(batch_start + batch_size, total_vectors)
+            vectors = generate_vectors(batch_end - batch_start, dimension)
+            # offset keys to avoid duplicates across batches
+            for i, v in enumerate(vectors):
+                v['key'] = f'vec-{batch_start + i}'
+            result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # verify no index exists before rebuild (deterministic: worker paused)
+        stats = get_index_stats(conn, bucket_name, index_name)
+        log.info('pre-rebuild stats: %s', stats)
+        assert stats['numIndexSegments'] == 0, 'index should not exist before rebuild'
+        assert stats['numUnindexedRows'] == total_vectors
+
+        # resume the worker: the 500 pending inserts survived the pause (skipped
+        # scans don't consume counters), so the next scan spawns the rebuild.
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        # poll until background rebuild completes (unindexed ratio below threshold)
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name)
+        assert stats['numIndexedRows'] >= total_vectors * 0.9
+    finally:
+        # always resume so a failure above doesn't leave the worker paused for
+        # subsequent tests in the suite
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+
+    # verify query works after rebuild — just check the response is valid
+    top_k = 10
+    query_vector = generate_data(dimension, 42)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name, queryVector=query_vector, topK=top_k)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert len(result['vectors']) == top_k
+
+    # verify we can get specific vectors
+    verify_get_vectors(conn, bucket_name, index_name, ['vec-0', 'vec-250', 'vec-499'], expected_dimension=dimension)
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
+    _ = _delete_vector_bucket(conn, bucket_name)
+
+
+
+def test_query_consistency_before_and_after_index_build():
+    """Verify that query_vectors returns consistent nearest-neighbour results
+    whether the vector index has been built (ANN path) or not (brute-force
+    flat-scan path).
+
+    This is the core correctness invariant: the ANN index must agree with the
+    brute-force ground truth on the nearest neighbours.  A bug in distance-
+    metric selection, vector ingestion order, or IVF partition assignment
+    during the build would cause the ANN path to diverge silently — the test
+    suite would not catch it without this check.
+
+    Strategy:
+      1. Pause the rebuild worker, insert 500 vectors, assert numIndexSegments==0
+         so the first query provably uses the brute-force flat scan.
+      2. Query with a fixed vector and record the result (brute-force ground truth).
+      3. Resume the worker and wait for the rebuild (numIndexSegments > 0).
+      4. Query with the exact same vector and record the result (ANN path).
+      5. Assert:
+         - The true nearest neighbour (the stored query vector) is in the ANN top-k.
+         - At least 80 % of the brute-force top-k keys appear in the ANN top-k
+           (recall check — IVF_FLAT is exact so this should be 100%, threshold is 80%).
+    """
+    _grant_admin_caps()
+    dimension = 32
+    total_vectors = 500
+    top_k = 10
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'consistency-test-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                               dataType='float32', dimension=dimension,
+                               distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # Deterministic, well-separated data: vector N is centred on N in every
+    # dimension (plus a little noise), so its nearest neighbour is unambiguous.
+    # generate_vectors() is not usable here: it restarts the centre at 0 for each
+    # batch, which leaves several keys drawn from the same distribution and makes
+    # the top-1 result random.
+    # The query is the stored vector 250 itself, generated once and reused for
+    # both queries, so the nearest neighbour is vec-250 on both paths.
+    rng = random.Random(1234)
+    all_vectors = [{'key': f'vec-{n}',
+                    'data': {'float32': [n + rng.gauss(0.0, 0.01) for _ in range(dimension)]}}
+                   for n in range(total_vectors)]
+    query_vector = all_vectors[250]['data']
+
+    # pause the worker before inserting so we can assert brute-force path
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+    wait_for_max_concurrent_rebuilds(0)
+    try:
+        batch_size = 100
+        for batch_start in range(0, total_vectors, batch_size):
+            result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                      vectors=all_vectors[batch_start:batch_start + batch_size])
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # ── Step 1: confirm brute-force path (no index) ───────────────────────
+        stats = get_index_stats(conn, bucket_name, index_name)
+        assert stats['numIndexSegments'] == 0, \
+            'index must not exist yet (worker paused) — query will use brute-force'
+        assert stats['numUnindexedRows'] == total_vectors
+
+        # ── Step 2: brute-force query ─────────────────────────────────────────
+        result = conn.query_vectors(vectorBucketName=bucket_name,
+                                    indexName=index_name,
+                                    queryVector=query_vector,
+                                    topK=top_k)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == top_k
+        brute_force_keys = [v['key'] for v in result['vectors']]
+        log.info('brute-force top-%d: %s', top_k, brute_force_keys)
+
+        # ── Step 3: rebuild ───────────────────────────────────────────────────
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        wait_for_index_rebuild(conn, bucket_name, index_name)
+
+        stats = get_index_stats(conn, bucket_name, index_name)
+        assert stats['numIndexSegments'] > 0, 'ANN index must exist after rebuild'
+        log.info('post-rebuild stats: %s', stats)
+
+        # ── Step 4: ANN query ─────────────────────────────────────────────────
+        result = conn.query_vectors(vectorBucketName=bucket_name,
+                                    indexName=index_name,
+                                    queryVector=query_vector,
+                                    topK=top_k)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == top_k
+        ann_keys = [v['key'] for v in result['vectors']]
+        log.info('ANN top-%d: %s', top_k, ann_keys)
+
+        # ── Step 5: consistency assertions ────────────────────────────────────
+        # the query is the stored vector 250, so the brute-force path must
+        # return it first; the ANN path must still return it within its top-k.
+        # The exact ORDER of near neighbours is not compared: adjacent vectors
+        # may swap places due to floating-point tie-breaking.
+        assert brute_force_keys[0] == 'vec-250', (
+            f'brute-force top-1 is {brute_force_keys[0]}, expected vec-250 '
+            f'(the stored vector used as the query)')
+        assert 'vec-250' in ann_keys, (
+            f'the true nearest neighbour vec-250 is missing from the ANN top-{top_k}: '
+            f'{ann_keys}. The ANN index disagrees with ground truth.')
+
+        # recall: at least 80 % overlap between the two top-k sets
+        brute_force_set = set(brute_force_keys)
+        ann_set = set(ann_keys)
+        overlap = len(brute_force_set & ann_set)
+        recall = overlap / top_k
+        log.info('ANN recall@%d: %.0f%% (%d/%d keys match brute-force)',
+                 top_k, recall * 100, overlap, top_k)
+        assert recall >= 0.8, (
+            f'ANN recall@{top_k} is {recall:.0%} — too low. '
+            f'Brute-force: {brute_force_keys}, ANN: {ann_keys}')
+
+    finally:
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _ = _delete_vector_bucket(conn, bucket_name)
+
+
 def test_query_vectors_filter():
     """Test metadata filtering during vector queries."""
     conn = connection()
@@ -3871,65 +4626,63 @@ def test_query_vectors_filter():
 @pytest.mark.vector_test
 def test_query_vectors_post_filtering():
     """Test that postFiltering forces all filtering through JSON post-filtering."""
+    # The candidate count must not depend on a previous test or cluster config.
+    set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1)
     conn = connection()
     bucket_name = gen_bucket_name()
     dimension = 4
-    _ensure_s3_bucket_for_vector_bucket(bucket_name)
-    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-
-    index_name = 'test-index'
-    filterable_keys = [
-        {'name': 'genre'},
-        {'name': 'year', 'type': 'Number'},
-        {'name': 'popular', 'type': 'Boolean'},
-    ]
-    result = conn.create_index(
-        vectorBucketName=bucket_name, indexName=index_name,
-        dataType='float32', dimension=dimension, distanceMetric='euclidean',
-        metadataConfiguration={'filterableMetadataKeys': filterable_keys})
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-
-    # v0 (index=0) and v3 (index=10) are rock; v1 and v2 are jazz.
-    # query is centered at index 0, so v0 is nearest and v3 is far away.
-    # with topK=2: pre-filtering on genre=rock searches only rock vectors
-    # and returns both (v0, v3). post-filtering fetches the 2 nearest
-    # overall (v0, v1), then filters to rock, returning only v0.
-    vectors = [
-        {'key': 'v0', 'data': generate_data(dimension, 0),
-         'metadata': json.dumps({'genre': 'rock', 'year': 2020, 'popular': True, 'color': 'red'})},
-        {'key': 'v1', 'data': generate_data(dimension, 1),
-         'metadata': json.dumps({'genre': 'jazz', 'year': 2019, 'popular': False, 'color': 'blue'})},
-        {'key': 'v2', 'data': generate_data(dimension, 2),
-         'metadata': json.dumps({'genre': 'jazz', 'year': 2018, 'popular': True, 'color': 'green'})},
-        {'key': 'v3', 'data': generate_data(dimension, 10),
-         'metadata': json.dumps({'genre': 'rock', 'year': 2021, 'popular': False, 'color': 'red'})},
-    ]
-    result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-
-    query_vector = generate_data(dimension, 0)
-
-    def query_keys(filter_expr, top_k, post_filtering=False):
-        kwargs = dict(vectorBucketName=bucket_name, indexName=index_name,
-                      queryVector=query_vector, topK=top_k, filter=filter_expr)
-        if post_filtering:
-            kwargs['postFiltering'] = True
-        result = conn.query_vectors(**kwargs)
+    try:
+        _ensure_s3_bucket_for_vector_bucket(bucket_name)
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
         assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-        return sorted([v['key'] for v in result['vectors']])
 
-    # pre-filtering on genre=rock with topK=2 returns both rock vectors
-    assert query_keys({'genre': 'rock'}, top_k=2) == ['v0', 'v3']
-    # post-filtering with topK=3 only sees the 3 nearest (v0, v1, v2), so v3 is excluded
-    assert query_keys({'genre': 'rock'}, top_k=3, post_filtering=True) == ['v0']
+        index_name = 'test-index'
+        filterable_keys = [
+            {'name': 'genre'},
+            {'name': 'year', 'type': 'Number'},
+            {'name': 'popular', 'type': 'Boolean'},
+        ]
+        result = conn.create_index(
+            vectorBucketName=bucket_name, indexName=index_name,
+            dataType='float32', dimension=dimension, distanceMetric='euclidean',
+            metadataConfiguration={'filterableMetadataKeys': filterable_keys})
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    # post-filtering allows mixed $or (column + JSON fields)
-    assert query_keys({'$or': [{'genre': 'rock'}, {'color': 'blue'}]}, top_k=10, post_filtering=True) == ['v0', 'v1', 'v3']
+        # Fixed vectors make the distance order v0, v1, v2, v3. With
+        # oversampling disabled, post-filtering topK=3 excludes the distant v3.
+        vectors = [
+            {'key': 'v0', 'data': {'float32': [0.0] * dimension},
+             'metadata': json.dumps({'genre': 'rock', 'year': 2020, 'popular': True, 'color': 'red'})},
+            {'key': 'v1', 'data': {'float32': [1.0] * dimension},
+             'metadata': json.dumps({'genre': 'jazz', 'year': 2019, 'popular': False, 'color': 'blue'})},
+            {'key': 'v2', 'data': {'float32': [2.0] * dimension},
+             'metadata': json.dumps({'genre': 'jazz', 'year': 2018, 'popular': True, 'color': 'green'})},
+            {'key': 'v3', 'data': {'float32': [10.0] * dimension},
+             'metadata': json.dumps({'genre': 'rock', 'year': 2021, 'popular': False, 'color': 'red'})},
+        ]
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    # cleanup
-    _ = _delete_vector_bucket(conn, bucket_name)
-    _delete_s3_bucket_for_vector_bucket(bucket_name)
+        query_vector = {'float32': [0.0] * dimension}
+
+        def query_keys(filter_expr, top_k, post_filtering=False):
+            kwargs = dict(vectorBucketName=bucket_name, indexName=index_name,
+                          queryVector=query_vector, topK=top_k, filter=filter_expr)
+            if post_filtering:
+                kwargs['postFiltering'] = True
+            result = conn.query_vectors(**kwargs)
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            return sorted([v['key'] for v in result['vectors']])
+
+        # pre-filtering on genre=rock with topK=2 returns both rock vectors
+        assert query_keys({'genre': 'rock'}, top_k=2) == ['v0', 'v3']
+        # post-filtering with topK=3 only sees the 3 nearest (v0, v1, v2), so v3 is excluded
+        assert query_keys({'genre': 'rock'}, top_k=3, post_filtering=True) == ['v0']
+
+        # post-filtering allows mixed $or (column + JSON fields)
+        assert query_keys({'$or': [{'genre': 'rock'}, {'color': 'blue'}]}, top_k=10, post_filtering=True) == ['v0', 'v1', 'v3']
+    finally:
+        _cleanup_vector_bucket(conn, bucket_name)
 
 @pytest.mark.vector_test
 def test_query_vectors_filter_nonfilterable():
@@ -4268,111 +5021,346 @@ def test_query_vectors_filter_errors():
 def test_query_vectors_post_filter_topk():
     """ Test topK oversampling with JSON post-filtering """
 
-    set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1.5)
     conn = connection()
     bucket_name = gen_bucket_name()
     dimension = 4
-    _ensure_s3_bucket_for_vector_bucket(bucket_name)
-    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    try:
+        set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1.5)
+        _ensure_s3_bucket_for_vector_bucket(bucket_name)
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    index_name = 'test-index'
-    result = conn.create_index(
-        vectorBucketName=bucket_name, indexName=index_name,
-        dataType='float32', dimension=dimension, distanceMetric='euclidean')
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        index_name = 'test-index'
+        result = conn.create_index(
+            vectorBucketName=bucket_name, indexName=index_name,
+            dataType='float32', dimension=dimension, distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    vectors = []
-    for i in range(7):
-        vectors.append({
-            'key': f'red-{i}',
-            'data': generate_data(dimension, i),
-            'metadata': json.dumps({'color': 'red'}),
-        })
-    for i in range(13):
-        vectors.append({
-            'key': f'blue-{i}',
-            'data': generate_data(dimension, 100 + i),
-            'metadata': json.dumps({'color': 'blue'}),
-        })
-    result = conn.put_vectors(
-        vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vectors = []
+        for i in range(7):
+            vectors.append({
+                'key': f'red-{i}',
+                'data': generate_data(dimension, i),
+                'metadata': json.dumps({'color': 'red'}),
+            })
+        for i in range(13):
+            vectors.append({
+                'key': f'blue-{i}',
+                'data': generate_data(dimension, 100 + i),
+                'metadata': json.dumps({'color': 'blue'}),
+            })
+        result = conn.put_vectors(
+            vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    top_k = 9
+        top_k = 9
 
-    # test 1: fewer than k matches after filtering — return all matches
-    # query near red vectors (index 0), so all 7 red are in the top results
-    result = conn.query_vectors(
-        vectorBucketName=bucket_name, indexName=index_name,
-        queryVector=generate_data(dimension, 0), topK=top_k, filter={'color': 'red'})
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-    assert len(result['vectors']) == 7
+        # test 1: fewer than k matches after filtering — return all matches
+        # query near red vectors (index 0), so all 7 red are in the top results
+        result = conn.query_vectors(
+            vectorBucketName=bucket_name, indexName=index_name,
+            queryVector=generate_data(dimension, 0), topK=top_k, filter={'color': 'red'})
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == 7
 
-    # test 2: more than k matches after filtering — return exactly k
-    # query near blue vectors (index 106), so all 13 blue are in the top results
-    # do not request returnDistance
-    result = conn.query_vectors(
-        vectorBucketName=bucket_name, indexName=index_name,
-        queryVector=generate_data(dimension, 106), topK=top_k, filter={'color': 'blue'})
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-    assert len(result['vectors']) == top_k
-    # verify distance is not in the response
-    for v in result['vectors']:
-        log.info(v)
-        assert 'distance' not in v, "distance should not be in response when not requested"
-
-    # cleanup
-    _ = _delete_vector_bucket(conn, bucket_name)
-    set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1)
-
+        # test 2: more than k matches after filtering — return exactly k
+        # query near blue vectors (index 106), so all 13 blue are in the top results
+        # do not request returnDistance
+        result = conn.query_vectors(
+            vectorBucketName=bucket_name, indexName=index_name,
+            queryVector=generate_data(dimension, 106), topK=top_k, filter={'color': 'blue'})
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result['vectors']) == top_k
+        # verify distance is not in the response
+        for v in result['vectors']:
+            log.info(v)
+            assert 'distance' not in v, "distance should not be in response when not requested"
+    finally:
+        try:
+            _cleanup_vector_bucket(conn, bucket_name)
+        finally:
+            set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1)
 
 @pytest.mark.vector_test
 def test_sal_error_propagation():
     """Verify that SAL errors propagate through LanceDB back to the S3Vector API.
 
-    For RGW backend: create a vector bucket and index, delete the backing
-    S3 bucket, then attempt put_vectors. The operation should fail because the
-    underlying storage is gone. This validates the error chain:
+    Remove a data object from either native vector storage or an S3 backing
+    bucket, then read its vectors. Keep the bucket and index metadata intact
+    so that the request reaches SAL. This validates the error chain:
     rgw_sal_wrapper -> store.rs -> LanceDB -> lancedb-c -> rgw_s3vector.cc
     """
-    if not has_backing_bucket():
+    if get_s3vector_backend() != 'rgw':
         pytest.skip("error propagation test only applies to RGW backend")
 
     conn = connection()
     bucket_name = gen_bucket_name()
     _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    vector_created = False
+
+    try:
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector_created = True
+
+        index_name = 'test-error-prop'
+        result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                   dataType='float32', dimension=4, distanceMetric='cosine')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        vectors = generate_vectors(2, 4)
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                 vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        section = 'bucket' if has_backing_bucket() else 'vectorbucket'
+        out, ret = admin(['metadata', 'get', f'{section}:{bucket_name}'], stderr=None)
+        assert ret == 0, out
+        bucket_id = json.loads(out)['data']['bucket']['bucket_id']
+        bucket_args = ['--bucket', bucket_name, '--bucket-id', bucket_id]
+        out, ret = admin(['bucket', 'list'] + bucket_args, stderr=None)
+        assert ret == 0, out
+        data_objects = [entry['name'] for entry in json.loads(out)
+                        if entry['name'].endswith('.lance')]
+        assert data_objects, "the index must contain a Lance data object"
+        for name in data_objects:
+            out, ret = admin(['object', 'rm'] + bucket_args + ['--object', name])
+            assert ret == 0, out
+
+        with pytest.raises(conn.exceptions.ClientError) as exc:
+            conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                             keys=[vector['key'] for vector in vectors], returnData=True)
+        assert exc.value.response['ResponseMetadata']['HTTPStatusCode'] >= 400
+    finally:
+        try:
+            if vector_created:
+                _delete_vector_bucket(conn, bucket_name)
+        finally:
+            _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.vector_bucket_test
+def test_native_vector_bucket_owner():
+    """A same-name S3 bucket owned by another user grants no native vector access."""
+    if get_s3vector_backend() != 'rgw' or has_backing_bucket():
+        pytest.skip("requires native vector storage")
+    owner = connection()
+    other = another_user()
+    bucket_name = gen_bucket_name()
+    index_name = 'owner-index'
+    vector_created = False
+    index_created = False
+    s3_created = False
+    try:
+        _create_s3bucket(other.s3, bucket_name)
+        s3_created = True
+        owner.create_vector_bucket(vectorBucketName=bucket_name)
+        vector_created = True
+        owner.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                           dataType='float32', dimension=4, distanceMetric='euclidean')
+        index_created = True
+        vectors = generate_vectors(2, 4)
+        owner.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        operations = [
+            lambda: other.list_indexes(vectorBucketName=bucket_name),
+            lambda: other.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                      vectors=vectors),
+            lambda: other.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                        queryVector=vectors[0]['data'], topK=2),
+            lambda: other.delete_index(vectorBucketName=bucket_name, indexName=index_name),
+            lambda: other.delete_vector_bucket(vectorBucketName=bucket_name),
+        ]
+        for operation in operations:
+            with pytest.raises(other.exceptions.ClientError) as exc_info:
+                operation()
+            assert exc_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+        result = owner.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                     queryVector=vectors[0]['data'], topK=2)
+        assert len(result['vectors']) == 2
+    finally:
+        if index_created:
+            owner.delete_index(vectorBucketName=bucket_name, indexName=index_name)
+        if vector_created:
+            owner.delete_vector_bucket(vectorBucketName=bucket_name)
+        if s3_created:
+            other.s3.delete_bucket(Bucket=bucket_name)
+        out, ret = admin(['user', 'rm', '--uid', other.uid])
+        assert ret == 0, out
+
+
+def get_index_stats(conn, bucket_name, index_name):
+    """Call the GetIndexStats extension API.
+    Requires the botocore s3vectors service model to include GetIndexStats.
+    Returns dict with numIndexedRows, numUnindexedRows, numIndexSegments."""
+    result = conn.get_index_stats(vectorBucketName=bucket_name, indexName=index_name)
+    return result['indexStats']
+
+
+def wait_for_index_rebuild(conn, bucket_name, index_name, timeout=60, poll_interval=2,
+                           unindexed_ratio=0.10):
+    """Poll GetIndexStats until the index is built and the unindexed ratio is
+    within the background rebuild threshold.  The background process only
+    triggers a rebuild when unindexed/total >= the configured ratio (default
+    10%), so after a rebuild cycle the remaining unindexed rows may be non-zero
+    but below threshold.  Accepting the same tolerance here avoids a race
+    between ongoing inserts and background rebuilds."""
+    for i in range(timeout // poll_interval):
+        stats = get_index_stats(conn, bucket_name, index_name)
+        if stats['numIndexSegments'] > 0:
+            total = stats['numIndexedRows'] + stats['numUnindexedRows']
+            if total == 0 or stats['numUnindexedRows'] / total < unindexed_ratio:
+                log.info('index rebuild complete after %ds: %s', i * poll_interval, stats)
+                return stats
+        time.sleep(poll_interval)
+    stats = get_index_stats(conn, bucket_name, index_name)
+    raise AssertionError(f'index rebuild did not complete within {timeout}s, stats: {stats}')
+
+
+def test_delete_vectors_triggers_rebuild():
+    """Verify that deletes alone — with no concurrent inserts — trigger the background
+    index rebuild via the delete-ratio threshold.
+
+    Strategy:
+      Phase 1 – insert 500 vectors and wait for the initial rebuild.  After it
+                completes the index has ~500 indexed rows and 0 unindexed rows.
+      Phase 2 – pause the rebuild worker, delete 110 vectors (22 % ghost ratio >=
+                default delete_rebuild_ratio of 20 %), assert that numUnindexedRows
+                is still 0 (no insert path involved), capture the current FINISH
+                epoch set, then re-enable the worker and wait for a second rebuild
+                driven purely by the delete-ratio check.
+      Assertions – numUnindexedRows stays 0 throughout (insert_rebuild=False), a new
+                   FINISH event appears in the admin log, deleted vectors are absent
+                   from GET, and non-deleted vectors remain queryable.
+    """
+    _grant_admin_caps()
+    dimension = 32
+    # 110 deletes out of 500 indexed rows = 22 % > default delete_rebuild_ratio of 20 %
+    num_to_delete = 110
+    delete_batch_size = 20
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
     result = conn.create_vector_bucket(vectorBucketName=bucket_name)
     assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-
-    index_name = 'test-error-prop'
+    index_name = 'delete-rebuild-index'
     result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
-                               dataType='float32', dimension=4, distanceMetric='cosine')
+                               dataType='float32', dimension=dimension, distanceMetric='cosine')
     assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    # put some initial vectors to ensure the index is working
-    vectors = generate_vectors(2, 4)
-    result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
-    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-
-    # delete the backing S3 bucket to trigger SAL errors
-    _delete_s3_bucket_for_vector_bucket(bucket_name)
-
-    # put_vectors should now fail since the backing store is gone
-    new_vectors = generate_vectors(2, 4)
+    # ── Phase 1: insert-triggered rebuild ────────────────────────────────────
+    # Pause the worker before inserting so the rebuild does not fire mid-load and
+    # before we can pause — same technique as test_background_index_rebuild.
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+    wait_for_max_concurrent_rebuilds(0)
     try:
-        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=new_vectors)
-        # if we get here, the operation unexpectedly succeeded
-        log.warning("put_vectors succeeded after backing bucket deletion (status=%s)",
-                    result['ResponseMetadata']['HTTPStatusCode'])
-    except conn.exceptions.ClientError as err:
-        log.info("put_vectors correctly failed after backing bucket deletion: %s", err)
-        assert err.response['ResponseMetadata']['HTTPStatusCode'] >= 400
+        vectors = generate_vectors(500, dimension)
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
-    # cleanup - recreate backing bucket so delete_vector_bucket can clean up
-    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+        # resume to let Phase 1 rebuild fire
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        wait_for_index_rebuild(conn, bucket_name, index_name)
+
+        stats_after_phase1 = get_index_stats(conn, bucket_name, index_name)
+        log.info('phase 1 complete: %s', stats_after_phase1)
+        assert stats_after_phase1['numIndexSegments'] > 0, 'index must exist after phase 1'
+        assert stats_after_phase1['numUnindexedRows'] == 0, \
+            'no unindexed rows expected after initial rebuild'
+
+        # ── Phase 2: delete-only rebuild ─────────────────────────────────────
+        # Re-pause immediately after Phase 1 while the worker is idle (no pending
+        # mutations for this bucket).  Pausing here — before any deletes — ensures
+        # the daemon cannot act on delete notifications until we explicitly resume.
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+
+        # wait for the cooldown window to expire so delete notifications will not
+        # be rate-limited when the worker resumes (default cooldown = 5 s)
+        time.sleep(6)
+
+        # delete 110 vectors in small batches (avoids deep OR-chain in LanceDB SQL planner)
+        for batch_start in range(0, num_to_delete, delete_batch_size):
+            batch_end = min(batch_start + delete_batch_size, num_to_delete)
+            keys_to_delete = [f'vec-{i}' for i in range(batch_start, batch_end)]
+            result = conn.delete_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                         keys=keys_to_delete)
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # key invariant: numUnindexedRows must still be 0 — only deletes were made.
+        # If a rebuild fires next it can only be via the delete-ratio path.
+        stats_before_rebuild = get_index_stats(conn, bucket_name, index_name)
+        log.info('after deletes, before rebuild (worker paused): %s', stats_before_rebuild)
+        assert stats_before_rebuild['numUnindexedRows'] == 0, \
+            'numUnindexedRows must be 0 before rebuild — only deletes were performed'
+
+        # record wall-clock time just before re-enabling the worker so we can
+        # identify FINISH events that are genuinely new (not Phase 1 leftovers).
+        rebuild_start_time = time.time()
+        log.info('re-enabling worker; rebuild_start_time=%s', rebuild_start_time)
+
+        # re-enable the worker — delete-ratio (22 % >= 20 %) triggers the rebuild
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        # Poll the admin event log until a FINISH event with a timestamp after
+        # rebuild_start_time appears for this bucket.
+        # We cannot reuse wait_for_index_rebuild here: numIndexSegments > 0 is already
+        # true from Phase 1, so it would return immediately without the rebuild firing.
+        deadline = time.time() + 90
+        new_finish_event = None
+        threshold_str = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(rebuild_start_time))
+        while time.time() < deadline:
+            events_now = get_rebuild_admin_status(bucket=bucket_name).get('rebuild_events', [])
+            for e in events_now:
+                if e.get('type') != 'finish':
+                    continue
+                # timestamps are ISO-8601 strings; compare lexicographically —
+                # ISO-8601 in UTC is lexicographically monotone.
+                if e.get('timestamp', '') > threshold_str:
+                    new_finish_event = e
+                    break
+            if new_finish_event:
+                log.info('delete-triggered rebuild confirmed: new FINISH event=%s',
+                         new_finish_event)
+                break
+            time.sleep(2)
+        assert new_finish_event, (
+            f'expected a new FINISH event after delete-triggered rebuild within 90 s '
+            f'(rebuild_start_time={rebuild_start_time})')
+
+    finally:
+        # always restore so a test failure does not leave the worker paused
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+
+    stats_after_rebuild = get_index_stats(conn, bucket_name, index_name)
+    log.info('after delete-triggered rebuild: %s', stats_after_rebuild)
+
+    # numUnindexedRows must still be 0 — rebuild was delete-ratio driven, not insert driven
+    assert stats_after_rebuild['numUnindexedRows'] == 0, \
+        'numUnindexedRows must remain 0 after delete-only rebuild'
+    log.info('delete-triggered rebuild FINISH event: %s', new_finish_event)
+
+    # deleted vectors must be absent from GET
+    result = conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                              keys=['vec-0', 'vec-50', 'vec-100'])
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert len(result['vectors']) == 0, \
+        f'deleted vectors must not be returned, got: {result["vectors"]}'
+
+    # non-deleted vectors must still be queryable via the rebuilt index
+    top_k = 5
+    query_vector = generate_data(dimension, 200)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                queryVector=query_vector, topK=top_k)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert len(result['vectors']) == top_k, \
+        f'expected {top_k} query results after delete rebuild, got {len(result["vectors"])}'
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
     _ = _delete_vector_bucket(conn, bucket_name)
-    _delete_s3_bucket_for_vector_bucket(bucket_name)
 
 
 @pytest.mark.vector_bucket_test
@@ -4523,6 +5511,10 @@ def test_account_vector_buckets():
                                    dataType='float32', dimension=dimension,
                                    distanceMetric='euclidean')
         assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        vector = {'key': 'account-vector', 'data': {'float32': [1, 2, 3, 4]}}
+        result = conn.put_vectors(vectorBucketName=bucket_name,
+                                  indexName=index_name, vectors=[vector])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
         # the vector bucket belongs to the account, so it is listed by the user that
         # created it, and by any other user of the same account
@@ -4534,6 +5526,10 @@ def test_account_vector_buckets():
                 f"user '{account_conn.uid}' of the account sees the vector buckets: {bucket_names}"
             result = account_conn.get_vector_bucket(vectorBucketName=bucket_name)
             assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            result = account_conn.get_vectors(
+                vectorBucketName=bucket_name, indexName=index_name,
+                keys=[vector['key']], returnData=True)
+            assert result['vectors'] == [vector]
 
         # the vector bucket is not owned by the user that created it, so it is not
         # part of the data of that user: the user is deleted with its data purged,
@@ -4548,6 +5544,18 @@ def test_account_vector_buckets():
         result = other.list_indexes(vectorBucketName=bucket_name)
         assert result['ResponseMetadata']['HTTPStatusCode'] == 200
         assert [i['indexName'] for i in result['indexes']] == [index_name]
+        result = other.get_vectors(
+            vectorBucketName=bucket_name, indexName=index_name,
+            keys=[vector['key']], returnData=True)
+        assert result['vectors'] == [vector]
+        vector['data']['float32'] = [4, 3, 2, 1]
+        result = other.put_vectors(vectorBucketName=bucket_name,
+                                   indexName=index_name, vectors=[vector])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = other.get_vectors(
+            vectorBucketName=bucket_name, indexName=index_name,
+            keys=[vector['key']], returnData=True)
+        assert result['vectors'] == [vector]
     finally:
         # best effort cleanup. the account and its users are left behind, as done
         # for the users created by another_user()
@@ -4767,6 +5775,77 @@ def test_tenant_vectors_isolated():
 
 
 @pytest.mark.tenant_test
+def test_tenant_background_rebuild_isolated():
+    """Two tenants holding the same vector-bucket and index name each get their
+    index rebuilt independently by the background worker. This exercises the
+    tenant-aware rebuild path: the manager keys tables/locks/counters by
+    (tenant, bucket, index), connects per-tenant, and scopes the distributed
+    lock to the tenant's bucket. If tenant were dropped from the key (the old
+    behavior), the two tenants' mutation counters would merge, they would share
+    one lock, and the rebuild would resolve the wrong (default-tenant) bucket.
+
+    Each tenant inserts a DIFFERENT number of vectors (both above the minimum
+    required for index creation), and we assert each index rebuilds to its own row count — proving
+    no cross-tenant collision."""
+    _grant_admin_caps()
+    dimension = 32
+    bucket_name = gen_bucket_name()
+    index_name = 'shared-rebuild-index'
+    # distinct counts, both above the ~256-row minimum for index creation
+    counts = {}
+    conn1 = another_user(tenant=gen_tenant_name())
+    conn2 = another_user(tenant=gen_tenant_name())
+    counts[conn1.tenant] = 500
+    counts[conn2.tenant] = 800
+    before_time = int(time.time())
+    try:
+        for conn in (conn1, conn2):
+            _create_vector_bucket(conn, bucket_name, conn.s3)
+            result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                       dataType='float32', dimension=dimension,
+                                       distanceMetric='euclidean')
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            total = counts[conn.tenant]
+            batch_size = 100
+            for batch_start in range(0, total, batch_size):
+                batch_end = min(batch_start + batch_size, total)
+                vectors = generate_vectors(batch_end - batch_start, dimension)
+                for i, v in enumerate(vectors):
+                    v['key'] = f'vec-{batch_start + i}'
+                result = conn.put_vectors(vectorBucketName=bucket_name,
+                                          indexName=index_name, vectors=vectors)
+                assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # each tenant's index rebuilds independently to ITS OWN row count
+        for conn in (conn1, conn2):
+            stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=120)
+            total = counts[conn.tenant]
+            indexed = stats['numIndexedRows']
+            assert indexed >= total * 0.9, (
+                f"tenant '{conn.tenant}' index rebuilt to {indexed} rows, "
+                f"expected ~{total} (cross-tenant counter collision?)")
+            # and it must NOT have absorbed the other tenant's rows
+            other_total = counts[conn2.tenant if conn is conn1 else conn1.tenant]
+            assert indexed < total + other_total, (
+                f"tenant '{conn.tenant}' index has {indexed} rows, which looks "
+                f"merged with the other tenant ({total}+{other_total})")
+
+        # the admin event log attributes rebuilds to the right tenant
+        for conn in (conn1, conn2):
+            status = get_rebuild_admin_status(since=before_time, bucket=bucket_name,
+                                              tenant=conn.tenant)
+            events = status['rebuild_events']
+            spawns = [e for e in events if e['type'] == 'spawn'
+                      and e.get('tenant') == conn.tenant
+                      and e['bucket'] == bucket_name]
+            assert len(spawns) >= 1, (
+                f"expected a spawn event for tenant '{conn.tenant}', got: {events}")
+    finally:
+        _cleanup_vector_bucket(conn1, bucket_name, conn1.s3)
+        _cleanup_vector_bucket(conn2, bucket_name, conn2.s3)
+
+
+@pytest.mark.tenant_test
 def test_tenant_delete_vector_bucket_isolated():
     """ an empty vector bucket may be deleted even when another tenant holds
     indexes in a vector bucket with the same name """
@@ -4914,8 +5993,8 @@ def _share_backing_bucket(bucket_name, account_conns):
 
 
 def _cleanup_shared_vector_bucket(conns, bucket_name):
-    """ best effort deletion of the vector buckets that share a name, and a
-    backing bucket. see: _share_backing_bucket() """
+    """Delete same-name vector buckets, then their shared S3 backing bucket
+    only when configured. See: _share_backing_bucket()."""
     for conn in conns:
         _delete_vector_bucket_if_exists(conn, bucket_name)
     _delete_s3_bucket_for_vector_bucket(bucket_name)
@@ -5140,3 +6219,1384 @@ def test_tenant_account_vector_buckets():
         assert not _vector_bucket_exists(conn, bucket_name)
     finally:
         _cleanup_vector_bucket(conn, bucket_name, conn.s3)
+def _setup_vector_bucket_with_index(conn, bucket_name, index_name, dimension=4):
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = conn.create_index(
+        vectorBucketName=bucket_name,
+        indexName=index_name,
+        dataType='float32',
+        dimension=dimension,
+        distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = [
+        {'key': 'v0', 'data': generate_data(dimension, 0)},
+        {'key': 'v1', 'data': generate_data(dimension, 1)}
+    ]
+    result = conn.put_vectors(
+        vectorBucketName=bucket_name,
+        indexName=index_name,
+        vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+# Basic vector bucket policy management test 
+@pytest.mark.vector_test
+def test_put_get_delete_vector_bucket_policy():
+    owner = connection()
+    bucket_name = gen_bucket_name()
+    index_name = "test-index"
+    _ensure_s3_bucket_for_vector_bucket(bucket_name) 
+    _setup_vector_bucket_with_index(owner, bucket_name, index_name)
+
+    bucket_arn = 'arn:aws:s3vectors:::bucket/{}'.format(bucket_name)
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Principal": "*",
+                       "Action": "s3vectors:GetVectors",
+                       "Resource": bucket_arn}]
+    })
+
+    result = owner.put_vector_bucket_policy(
+        vectorBucketName=bucket_name, policy=policy)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 204
+
+    #get
+    result = owner.get_vector_bucket_policy(vectorBucketName=bucket_name)
+    returned_policy = json.loads(result['policy'])
+    assert returned_policy == json.loads(policy)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    #delete
+    result = owner.delete_vector_bucket_policy(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 204
+
+    # post delete get must fail
+    with pytest.raises(owner.exceptions.ClientError) as err_info:
+        owner.get_vector_bucket_policy(vectorBucketName=bucket_name)
+    assert err_info.value.response['Error']['Code'] == 'NoSuchBucketPolicy'
+
+    #cleanup
+    owner.delete_vector_bucket_policy(vectorBucketName=bucket_name)
+    _delete_vector_bucket(owner, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+# Test of index operations with policy
+@pytest.mark.vector_test
+def test_create_get_list_delete_index_with_policy():
+    owner = connection()
+    other = another_user()
+    other_arn = f"arn:aws:iam:::user/{other.uid}"
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    dimension = 128
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    # access to the backing bucket is not enough: the vector bucket policy is
+    # verified as well
+    _allow_backing_bucket_access(bucket_name, [other_arn])
+    result = owner.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                           dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": other_arn},
+            "Action": "s3vectors:CreateIndex",
+            "Resource": f"arn:aws:s3vectors:::bucket/{bucket_name}"
+        }]
+    })
+    owner.put_vector_bucket_policy(vectorBucketName=bucket_name, policy=policy)
+
+    result = other.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.get_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.list_indexes(vectorBucketName=bucket_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": other_arn},
+            "Action": ["s3vectors:GetIndex", "s3vectors:ListIndexes", "s3vectors:DeleteIndex"],
+            "Resource": f"arn:aws:s3vectors:::bucket/{bucket_name}"
+        }]
+    })
+    owner.put_vector_bucket_policy(vectorBucketName=bucket_name, policy=policy)
+
+    result = other.get_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert result['index']['indexName'] == index_name
+
+    result = other.list_indexes(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert index_name in [i['indexName'] for i in result['indexes']]
+
+    result = other.delete_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    _delete_vector_bucket(owner, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+# Vector operations with policy
+@pytest.mark.vector_test
+def test_put_get_list_query_delete_vectors_with_policy():
+    owner = connection()
+    other = another_user()
+    other_arn = f"arn:aws:iam:::user/{other.uid}"
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    # access to the backing bucket is not enough: the vector bucket policy is
+    # verified as well
+    _allow_backing_bucket_access(bucket_name, [other_arn])
+    _setup_vector_bucket_with_index(owner, bucket_name, index_name, dimension=dimension)
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                          vectors=[{'key': 'v1', 'data': generate_data(dimension, 1)}])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.get_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v0'])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.list_vectors(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                            queryVector=generate_data(dimension, 0), topK=1)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v0'])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": other_arn},
+            "Action": [
+                "s3vectors:PutVectors",
+                "s3vectors:GetVectors",
+                "s3vectors:ListVectors",
+                "s3vectors:QueryVectors"
+            ],
+            "Resource": f"arn:aws:s3vectors:::bucket/{bucket_name}"
+        }]
+    })
+    owner.put_vector_bucket_policy(vectorBucketName=bucket_name, policy=policy)
+
+    other_vec_data = generate_data(dimension, 2)
+    result = other.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                               vectors=[{'key': 'v-other', 'data': other_vec_data}])
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = other.get_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v-other'])
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = other.list_vectors(vectorBucketName=bucket_name, indexName=index_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = other.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                 queryVector=other_vec_data, topK=1)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v-other'])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": other_arn},
+            "Action": "s3vectors:DeleteVectors",
+            "Resource": f"arn:aws:s3vectors:::bucket/{bucket_name}"
+        }]
+    })
+    owner.put_vector_bucket_policy(vectorBucketName=bucket_name, policy=policy)
+
+    result = other.delete_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v-other'])
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    _delete_vector_bucket(owner, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.vector_test
+def test_vector_bucket_policy_ops_with_implicit_deny():
+    owner = connection()
+    other = another_user()
+    bucket_name = gen_bucket_name()
+    index_name = 'test-index'
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    _setup_vector_bucket_with_index(owner, bucket_name, index_name, dimension=dimension)
+
+    # bucket-level operations
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.get_vector_bucket(vectorBucketName=bucket_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    # ListVectorBuckets always succeeds, but shows only the caller's own buckets
+    result = other.list_vector_buckets()
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert bucket_name not in [b['vectorBucketName'] for b in result['vectorBuckets']]
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_vector_bucket(vectorBucketName=bucket_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    # index-level operations
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.create_index(vectorBucketName=bucket_name, indexName='new-index',
+                           dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.get_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.list_indexes(vectorBucketName=bucket_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_index(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    # vector-level operations
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                          vectors=[{'key': 'v2', 'data': generate_data(dimension, 2)}])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.get_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v0'])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.list_vectors(vectorBucketName=bucket_name, indexName=index_name)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                            queryVector=generate_data(dimension, 0), topK=1)
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    with pytest.raises(other.exceptions.ClientError) as err_info:
+        other.delete_vectors(vectorBucketName=bucket_name, indexName=index_name, keys=['v0'])
+    assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+    # cleanup
+    _delete_vector_bucket(owner, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+
+@pytest.mark.vector_test
+def test_vector_bucket_policy_account_level():
+    dimension = 4
+    index_name = 'test-index'
+
+    # two root users of the same account
+    owner = another_account_user()
+    account_peer = another_account_user(account_id=owner.account_id)
+    # a regular user that does not belong to the account
+    outsider = another_user()
+    outsider_arn = f"arn:aws:iam:::user/{outsider.uid}"
+
+    bucket_name = gen_bucket_name()
+    try:
+        _create_vector_bucket(owner, bucket_name, owner.s3)
+        # the outsider is allowed to use the backing bucket, so that only the
+        # policy of the vector bucket decides on its access
+        _allow_backing_bucket_access(bucket_name, [outsider_arn], owner.s3)
+        result = owner.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                                    dataType='float32', dimension=dimension,
+                                    distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = owner.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                   vectors=[{'key': 'v0', 'data': generate_data(dimension, 0)}])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        # the ARNs hold the account, and are the way users outside of the account
+        # refer to the vector bucket and its index
+        result = owner.get_vector_bucket(vectorBucketName=bucket_name)
+        bucket_arn = result['vectorBucket']['vectorBucketArn']
+        assert owner.account_id in bucket_arn
+        result = owner.get_index(vectorBucketName=bucket_name, indexName=index_name)
+        index_arn = result['index']['indexArn']
+
+        # same-account peer can perform all operations without any bucket policy
+        result = account_peer.get_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        result = account_peer.list_vector_buckets()
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert bucket_name in [b['vectorBucketName'] for b in result['vectorBuckets']]
+
+        result = account_peer.get_index(vectorBucketName=bucket_name, indexName=index_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        result = account_peer.list_indexes(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert index_name in [i['indexName'] for i in result['indexes']]
+
+        result = account_peer.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                          keys=['v0'])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        result = account_peer.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                            queryVector=generate_data(dimension, 0), topK=1)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # the name of the vector bucket is looked up in the namespace of the
+        # outsider, which has no such bucket
+        with pytest.raises(outsider.exceptions.ClientError) as err_info:
+            outsider.get_vector_bucket(vectorBucketName=bucket_name)
+        assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 404
+
+        # outsider is denied all operations without a policy
+        with pytest.raises(outsider.exceptions.ClientError) as err_info:
+            outsider.get_vector_bucket(vectorBucketArn=bucket_arn)
+        assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+        with pytest.raises(outsider.exceptions.ClientError) as err_info:
+            outsider.get_index(indexArn=index_arn)
+        assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+        with pytest.raises(outsider.exceptions.ClientError) as err_info:
+            outsider.get_vectors(indexArn=index_arn, keys=['v0'])
+        assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+        # a policy grants the outsider read access; write operations remain denied
+        policy = json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"AWS": outsider_arn},
+                "Action": ["s3vectors:GetVectors", "s3vectors:QueryVectors",
+                           "s3vectors:GetIndex", "s3vectors:ListIndexes"],
+                "Resource": bucket_arn
+            }]
+        })
+        owner.put_vector_bucket_policy(vectorBucketName=bucket_name, policy=policy)
+
+        result = outsider.get_index(indexArn=index_arn)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert result['index']['indexArn'] == index_arn
+
+        result = outsider.get_vectors(indexArn=index_arn, keys=['v0'])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert [v['key'] for v in result['vectors']] == ['v0']
+
+        with pytest.raises(outsider.exceptions.ClientError) as err_info:
+            outsider.put_vectors(indexArn=index_arn,
+                                 vectors=[{'key': 'v1', 'data': generate_data(dimension, 1)}])
+        assert err_info.value.response['ResponseMetadata']['HTTPStatusCode'] == 403
+
+        # the same-account peer is not affected by the policy: it still has full access
+        result = account_peer.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                          keys=['v0'])
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    finally:
+        _cleanup_vector_bucket(owner, bucket_name, owner.s3)
+
+
+def test_concurrent_conditional_lock_acquisition():
+    """Test that when multiple threads race to acquire the same lock via
+    conditional PUT (If-None-Match: *), exactly one wins and all others fail
+    with PreconditionFailed."""
+    s3conn = connection('s3')
+    bucket_name = gen_bucket_name()
+    s3conn.create_bucket(Bucket=bucket_name)
+    lock_key = '.s3v-lock-concurrent-test.lock'
+
+    num_threads = 10
+    results = [None] * num_threads
+
+    def try_acquire(thread_id):
+        """Each thread creates its own S3 client and attempts a conditional PUT."""
+        thread_conn = connection('s3')
+        body = json.dumps({'token': f'thread-{thread_id}', 'timestamp': int(time.time())})
+        try:
+            resp = thread_conn.put_object(Bucket=bucket_name, Key=lock_key,
+                                          Body=body.encode(), IfNoneMatch='*')
+            results[thread_id] = ('won', resp.get('ETag', '').strip('"'))
+        except thread_conn.exceptions.ClientError as e:
+            results[thread_id] = ('lost', e.response['Error']['Code'])
+
+    threads = [threading.Thread(target=try_acquire, args=(i,)) for i in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    winners = [(i, r) for i, r in enumerate(results) if r[0] == 'won']
+    losers = [(i, r) for i, r in enumerate(results) if r[0] == 'lost']
+
+    log.info('concurrent lock results: %d winners, %d losers', len(winners), len(losers))
+    for i, r in winners:
+        log.info('  thread %d: WON (ETag=%s)', i, r[1])
+    for i, r in losers:
+        log.info('  thread %d: lost (%s)', i, r[1])
+
+    assert len(winners) == 1, f'exactly one thread must win, but {len(winners)} won: {winners}'
+    assert len(losers) == num_threads - 1
+    for _, r in losers:
+        assert r[1] == 'PreconditionFailed', f'losers must get PreconditionFailed, got {r[1]}'
+
+    # verify the winner's token is in the lock object
+    winner_id = winners[0][0]
+    get_result = s3conn.get_object(Bucket=bucket_name, Key=lock_key)
+    body = json.loads(get_result['Body'].read().decode())
+    assert body['token'] == f'thread-{winner_id}'
+    log.info('verified: lock object contains winner thread-%d token', winner_id)
+
+    # cleanup
+    s3conn.delete_object(Bucket=bucket_name, Key=lock_key)
+    s3conn.delete_bucket(Bucket=bucket_name)
+
+
+
+def test_below_threshold_no_rebuild():
+    """Test that inserting fewer vectors than the threshold does not trigger a rebuild.
+    Queries should still work via brute-force search (no vector index needed)."""
+    dimension = 16
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    index_name = 'no-rebuild-index'
+    result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name, dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # insert only 100 vectors (below default threshold of 256)
+    vectors = generate_vectors(100, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # wait for background manager to process the notification, then verify no rebuild
+    time.sleep(5)
+    stats = get_index_stats(conn, bucket_name, index_name)
+    log.info('below-threshold stats: %s', stats)
+    assert stats['numIndexSegments'] == 0, 'index should not be built below threshold'
+
+    # queries should work via brute-force (no vector index)
+    top_k = 5
+    query_vector = generate_data(dimension, 42)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name, queryVector=query_vector, topK=top_k)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert len(result['vectors']) == top_k
+    assert 'vec-42' in [v['key'] for v in result['vectors']]
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
+    _ = _delete_vector_bucket(conn, bucket_name)
+
+
+def _grant_admin_caps():
+    """Grant the main test user 'buckets=read' so it can call GET on
+    the ceph admin REST API at /admin/vectorbucket. Idempotent — safe to call
+    multiple times."""
+    uid = _admin_json(['user', 'info', '--access-key', get_access_key()])['user_id']
+    _, ret = admin(['caps', 'add', '--uid', uid, '--caps', 'buckets=read'])
+    assert ret == 0, f'failed to grant buckets=read cap to {uid}'
+
+
+def get_rebuild_admin_status(since=0, bucket='', tenant=''):
+    """Query the ceph admin REST API (/admin/vectorbucket/rebuild) for
+    this RGW instance's background rebuild status + event log. Replaces log
+    scraping. Returns the parsed JSON response. Optionally filter by bucket
+    and/or tenant.
+
+    Uses stdlib urllib (not requests) so it works with the offline wheelhouse
+    used by tox, which ships boto3/botocore but not requests."""
+    import ssl
+    import urllib.request
+    import urllib.error
+    from botocore.auth import S3SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    hostname = get_config_host()
+    port_no = get_config_port()
+    scheme = 'https://' if port_no in (443, 8443) else 'http://'
+
+    params = {}
+    if since:
+        params['since'] = str(since)
+    if bucket:
+        params['vectorbucket'] = bucket
+    if tenant:
+        params['tenant'] = tenant
+
+    url = f'{scheme}{hostname}:{port_no}/admin/vectorbucket/rebuild'
+    # Send the Host header explicitly, so that the signed value and the sent
+    # value are the same: botocore signs the host WITHOUT the port when it is
+    # the default one of the scheme (80/443), while urllib sends it WITH the
+    # port of the URL. RGW signs the header it received, so on a default port
+    # (as in teuthology) the signatures differ and the request gets a 403.
+    headers = {'Host': f'{hostname}:{port_no}'}
+    creds = Credentials(get_access_key(), get_secret_key())
+    request = AWSRequest(method='GET', url=url, params=params, headers=headers)
+    # S3SigV4Auth (not plain SigV4Auth): RGW is an S3 service, so it expects the
+    # x-amz-content-sha256 header and S3-style path canonicalization. Plain
+    # SigV4Auth omits that header, causing a SignatureDoesNotMatch (403).
+    S3SigV4Auth(creds, 's3', get_config_zonegroup()).add_auth(request)
+    # AWSRequest.url does NOT include params; only .prepare() folds the query
+    # string into the URL (and carries the signed Authorization header over).
+    prepared = request.prepare()
+
+    ctx = None
+    if scheme == 'https://':
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    req = urllib.request.Request(prepared.url, headers=dict(prepared.headers),
+                                 method='GET')
+    try:
+        with urllib.request.urlopen(req, context=ctx) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8', 'replace')
+        raise AssertionError(
+            f'admin rebuild-status request failed: HTTP {e.code} {e.reason}: {body}')
+
+
+def wait_for_max_concurrent_rebuilds(expected, timeout=20):
+    """Poll the admin API until the RGW daemon reports it has actually observed
+    the given rgw_s3vector_max_concurrent_rebuilds value.
+
+    `ceph config set` writes the mon config db; the daemon applies the change a
+    moment later (asynchronously). The admin status reads the *same* cct config
+    key that the background worker's spawn gate reads
+    (active_rebuilds >= max_concurrent), so once this reports `expected`, the
+    worker is guaranteed to see it on its next poll too. Requires admin caps
+    (call _grant_admin_caps() first)."""
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = get_rebuild_admin_status()['status']['max_concurrent_rebuilds']
+        if last == expected:
+            return
+        time.sleep(0.5)
+    raise AssertionError(
+        f'RGW did not apply rgw_s3vector_max_concurrent_rebuilds={expected} '
+        f'within {timeout}s (last observed {last})')
+
+
+def verify_max_concurrency(spawn_events, finish_events, max_concurrent):
+    """Verify that the active_rebuilds counter reported in spawn and finish
+    log messages never exceeds max_concurrent. These values come directly
+    from the C++ atomic counter — the ground truth.
+    Returns the observed peak active_rebuilds across all events."""
+    peak = 0
+    for e in spawn_events:
+        assert e['active_rebuilds'] <= max_concurrent, (
+            f'active_rebuilds={e["active_rebuilds"]} at spawn of '
+            f'{e["index"]} exceeds max_concurrent={max_concurrent}')
+        peak = max(peak, e['active_rebuilds'])
+    for e in finish_events:
+        assert e['active_rebuilds'] <= max_concurrent + 1, (
+            f'active_rebuilds={e["active_rebuilds"]} at finish of '
+            f'{e["index"]} exceeds max_concurrent={max_concurrent}')
+        peak = max(peak, e['active_rebuilds'])
+
+    assert len(spawn_events) == len(finish_events), (
+        f'spawn/finish count mismatch: {len(spawn_events)} spawns '
+        f'vs {len(finish_events)} finishes')
+
+    return peak
+
+
+def test_concurrent_rebuild_limit():
+    """Test that the background rebuild system respects the max_concurrent_rebuilds limit.
+    Creates multiple indexes, inserts vectors concurrently, then verifies via the ceph
+    admin REST API that at most max_concurrent_rebuilds were in-flight simultaneously."""
+    max_concurrent = 2
+    num_indexes = 5
+    dimension = 32
+    vectors_per_index = 500
+
+    # allow the test user to query the admin rebuild-status endpoint
+    _grant_admin_caps()
+
+    # configure concurrency limit and disable cooldown
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', max_concurrent)
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 0)
+
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_names = [f'idx-{i}' for i in range(num_indexes)]
+
+    try:
+        # record start time to filter events (analogous to the old log offset)
+        before_time = int(time.time())
+
+        # create bucket and indexes
+        _ensure_s3_bucket_for_vector_bucket(bucket_name)
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        for idx_name in index_names:
+            result = conn.create_index(vectorBucketName=bucket_name, indexName=idx_name,
+                                       dataType='float32', dimension=dimension,
+                                       distanceMetric='euclidean')
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        # insert vectors concurrently using threads
+        errors = []
+        def insert_vectors(idx_name):
+            try:
+                t_conn = connection()
+                vectors = generate_vectors(vectors_per_index, dimension)
+                for i, v in enumerate(vectors):
+                    v['key'] = f'{idx_name}-vec-{i}'
+                batch_size = 100
+                for batch_start in range(0, vectors_per_index, batch_size):
+                    batch = vectors[batch_start:batch_start + batch_size]
+                    result = t_conn.put_vectors(vectorBucketName=bucket_name,
+                                                indexName=idx_name, vectors=batch)
+                    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            except Exception as e:
+                errors.append((idx_name, e))
+
+        threads = []
+        for idx_name in index_names:
+            t = threading.Thread(target=insert_vectors, args=(idx_name,))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f'insert errors: {errors}'
+        log.info('all %d indexes populated with %d vectors each', num_indexes, vectors_per_index)
+
+        # wait for all rebuilds to complete
+        for idx_name in index_names:
+            wait_for_index_rebuild(conn, bucket_name, idx_name, timeout=120)
+
+        log.info('all %d indexes rebuilt successfully', num_indexes)
+
+        # query the admin API and verify concurrency. limit_reached events are
+        # global (no bucket), so query without a bucket filter and filter
+        # spawn/finish client-side by bucket.
+        status = get_rebuild_admin_status(since=before_time)
+        events = status['rebuild_events']
+        spawn_events = [e for e in events
+                        if e['type'] == 'spawn' and e.get('bucket') == bucket_name]
+        finish_events = [e for e in events
+                         if e['type'] == 'finish' and e.get('bucket') == bucket_name]
+        limit_events = [e for e in events if e['type'] == 'limit_reached']
+
+        log.info('admin events: %d spawns, %d finishes, %d limit-reached',
+                 len(spawn_events), len(finish_events), len(limit_events))
+        for e in spawn_events:
+            log.info('  spawn: %s.%s active_rebuilds=%d/%d',
+                     e['bucket'], e['index'], e['active_rebuilds'], e['max_concurrent'])
+        for e in finish_events:
+            log.info('  finish: %s.%s active_rebuilds=%d',
+                     e['bucket'], e['index'], e['active_rebuilds'])
+
+        assert len(spawn_events) >= num_indexes, (
+            f'expected at least {num_indexes} spawn events, got {len(spawn_events)}')
+        assert len(finish_events) >= num_indexes, (
+            f'expected at least {num_indexes} finish events, got {len(finish_events)}')
+        assert len(limit_events) >= 1, (
+            f'expected concurrency limit reached at least once, got {len(limit_events)}')
+
+        peak = verify_max_concurrency(spawn_events, finish_events, max_concurrent)
+        log.info('peak active_rebuilds: %d (limit: %d)', peak, max_concurrent)
+
+    finally:
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _ = _delete_vector_bucket(conn, bucket_name)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 5)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_only_returns_plan_without_results():
+    """explainOnly=True returns only queryPlan, no vectors or distanceMetric."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(10, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=3, explainOnly=True)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert 'queryPlan' in result, "explainOnly response must contain queryPlan"
+    assert len(result['queryPlan']) > 0, "queryPlan must not be empty"
+    assert len(result.get('vectors', [])) == 0, "explainOnly must not return vectors"
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_returns_plan_with_results():
+    """explainPlan=True returns queryPlan alongside normal query results."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(10, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=3, explainPlan=True)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert 'queryPlan' in result, "explainPlan response must contain queryPlan"
+    assert len(result['queryPlan']) > 0
+    assert len(result['vectors']) == 3, "explainPlan must also return vectors"
+    assert result['distanceMetric'] == 'euclidean'
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_normal_query_has_no_plan():
+    """Normal query (no explain flags) must not contain queryPlan."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(10, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=3)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert 'queryPlan' not in result, "normal query must not contain queryPlan"
+    assert len(result['vectors']) == 3
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_brute_force_scan():
+    """With few vectors (no vector index built), the plan should show
+    KNNVectorDistance (brute force flat scan) and NOT ANNSubIndex."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 8
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(50, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, explainOnly=True)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    plan = result['queryPlan']
+    log.info('brute force plan:\n%s', plan)
+
+    assert 'KNNVectorDistance' in plan, \
+        "plan should use KNNVectorDistance for brute force scan"
+    assert 'ANNSubIndex' not in plan, \
+        "plan should NOT contain ANNSubIndex when no vector index exists"
+    assert 'ANNIvfPartition' not in plan, \
+        "plan should NOT contain ANNIvfPartition when no vector index exists"
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_vector_index_used():
+    """After building a vector index (500+ vectors), the plan should show
+    ANNSubIndex or ANNIvfPartition instead of KNNVectorDistance."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 32
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    batch_size = 100
+    total_vectors = 500
+    for batch_start in range(0, total_vectors, batch_size):
+        batch_end = min(batch_start + batch_size, total_vectors)
+        vectors = generate_vectors(batch_end - batch_start, dimension)
+        for i, v in enumerate(vectors):
+            v['key'] = f'vec-{batch_start + i}'
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    wait_for_index_rebuild(conn, bucket_name, 'idx')
+
+    query_vector = generate_data(dimension, 42)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, explainOnly=True)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    plan = result['queryPlan']
+    log.info('indexed plan:\n%s', plan)
+
+    has_ann = 'ANNSubIndex' in plan or 'ANNIvfPartition' in plan
+    assert has_ann, \
+        f"plan should use ANNSubIndex or ANNIvfPartition when vector index exists, got:\n{plan}"
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
+    _ = _delete_vector_bucket(conn, bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_topk_visible():
+    """The topK parameter should appear in the plan as a GlobalLimitExec fetch value."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(20, dimension)
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+
+    for top_k in [3, 7, 15]:
+        result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+            queryVector=query_vector, topK=top_k, explainOnly=True)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        plan = result['queryPlan']
+        assert f'fetch={top_k}' in plan, \
+            f"plan should contain fetch={top_k} for topK={top_k}, got:\n{plan}"
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_distance_metric():
+    """The distance metric (euclidean vs cosine) should be visible in the plan."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = generate_vectors(10, dimension)
+    query_vector = generate_data(dimension, 0)
+
+    for metric in ['euclidean', 'cosine']:
+        index_name = f'idx-{metric}'
+        result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+            dataType='float32', dimension=dimension, distanceMetric=metric)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        result = conn.query_vectors(vectorBucketName=bucket_name, indexName=index_name,
+            queryVector=query_vector, topK=3, explainOnly=True)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        plan = result['queryPlan']
+        log.info('plan for metric=%s:\n%s', metric, plan)
+
+        plan_lower = plan.lower()
+        if metric == 'euclidean':
+            assert 'l2' in plan_lower or 'euclidean' in plan_lower, \
+                f"plan for euclidean metric should mention L2 or euclidean, got:\n{plan}"
+        elif metric == 'cosine':
+            assert 'cosine' in plan_lower, \
+                f"plan for cosine metric should mention cosine, got:\n{plan}"
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_prefilter_on_filterable_column():
+    """When a filter on a filterable (schema) column is applied, the plan
+    should show it as a pre-filter: a FilterExec with the column predicate
+    placed BELOW KNNVectorDistance (inside the scan pipeline), and the
+    LanceRead node should contain full_filter with the predicate.
+    JSON metadata filters (non-filterable) are handled at the RGW layer
+    and do NOT appear in the DataFusion plan."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    filterable_keys = [{'name': 'genre'}]
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean',
+        metadataConfiguration={'filterableMetadataKeys': filterable_keys})
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    vectors = [
+        {'key': f'v{i}', 'data': generate_data(dimension, i),
+         'metadata': json.dumps({'genre': 'rock' if i % 2 == 0 else 'jazz'})}
+        for i in range(10)
+    ]
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    query_vector = generate_data(dimension, 0)
+
+    # without filter — plan has no genre reference
+    result_no_filter = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, explainOnly=True)
+    plan_no_filter = result_no_filter['queryPlan']
+    assert 'genre' not in plan_no_filter, \
+        f"plan without filter should not mention genre, got:\n{plan_no_filter}"
+
+    # with filterable column filter — plan should show pre-filter
+    result_with_filter = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, filter={'genre': 'rock'}, explainOnly=True)
+    plan_with_filter = result_with_filter['queryPlan']
+    log.info('plan with pre-filter:\n%s', plan_with_filter)
+
+    # the filter predicate should appear in the plan (as FilterExec or in LanceRead full_filter)
+    assert 'genre' in plan_with_filter, \
+        f"pre-filter plan should contain the genre column predicate, got:\n{plan_with_filter}"
+
+    # verify the FilterExec with genre is BELOW KNNVectorDistance (pre-filter position)
+    lines = plan_with_filter.split('\n')
+    knn_line = None
+    genre_filter_line = None
+    for i, line in enumerate(lines):
+        if 'KNNVectorDistance' in line and knn_line is None:
+            knn_line = i
+        if 'genre' in line and 'FilterExec' in line and genre_filter_line is None:
+            genre_filter_line = i
+    if knn_line is not None and genre_filter_line is not None:
+        assert genre_filter_line > knn_line, \
+            f"FilterExec with genre (line {genre_filter_line}) should be below " \
+            f"KNNVectorDistance (line {knn_line}) for pre-filtering"
+
+    # verify LanceRead shows full_filter with the predicate
+    assert 'full_filter=' in plan_with_filter, \
+        f"LanceRead should show full_filter with the predicate, got:\n{plan_with_filter}"
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_hybrid_scan():
+    """After building an index and adding new unindexed rows, the plan should
+    show a hybrid scan pattern (UnionExec or both ANNSubIndex and KNNVectorDistance)."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 32
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # insert 500 vectors and wait for index build
+    batch_size = 100
+    total_vectors = 500
+    for batch_start in range(0, total_vectors, batch_size):
+        batch_end = min(batch_start + batch_size, total_vectors)
+        vectors = generate_vectors(batch_end - batch_start, dimension)
+        for i, v in enumerate(vectors):
+            v['key'] = f'vec-{batch_start + i}'
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    wait_for_index_rebuild(conn, bucket_name, 'idx')
+
+    # add new unindexed rows (below rebuild threshold)
+    new_vectors = generate_vectors(50, dimension)
+    for i, v in enumerate(new_vectors):
+        v['key'] = f'new-{i}'
+    result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=new_vectors)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # verify unindexed rows exist
+    stats = get_index_stats(conn, bucket_name, 'idx')
+    log.info('hybrid scan stats: %s', stats)
+
+    query_vector = generate_data(dimension, 42)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, explainOnly=True)
+    plan = result['queryPlan']
+    log.info('hybrid scan plan:\n%s', plan)
+
+    has_ann = 'ANNSubIndex' in plan or 'ANNIvfPartition' in plan
+    has_knn = 'KNNVectorDistance' in plan or 'KNNFlat' in plan
+    if stats['numUnindexedRows'] > 0:
+        assert has_ann, \
+            f"hybrid plan should contain ANNSubIndex for indexed fragments, got:\n{plan}"
+        assert has_knn, \
+            f"hybrid plan should contain KNNVectorDistance for unindexed fragments, got:\n{plan}"
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
+    _ = _delete_vector_bucket(conn, bucket_name)
+
+
+@pytest.mark.explain_plan_test
+def test_explain_plan_ivf_nprobes():
+    """After building an IVF index, the plan should show nprobes parameter
+    in the ANNIvfPartition node when a vector index is used."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 32
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    result = conn.create_index(vectorBucketName=bucket_name, indexName='idx',
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    batch_size = 100
+    total_vectors = 500
+    for batch_start in range(0, total_vectors, batch_size):
+        batch_end = min(batch_start + batch_size, total_vectors)
+        vectors = generate_vectors(batch_end - batch_start, dimension)
+        for i, v in enumerate(vectors):
+            v['key'] = f'vec-{batch_start + i}'
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName='idx', vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    wait_for_index_rebuild(conn, bucket_name, 'idx')
+
+    query_vector = generate_data(dimension, 42)
+    result = conn.query_vectors(vectorBucketName=bucket_name, indexName='idx',
+        queryVector=query_vector, topK=5, explainOnly=True)
+    plan = result['queryPlan']
+    log.info('IVF plan:\n%s', plan)
+
+    if 'ANNIvfPartition' in plan:
+        assert 'nprobes=' in plan or 'nprobe=' in plan, \
+            f"ANNIvfPartition node should show nprobes parameter, got:\n{plan}"
+
+    # cleanup
+    _clean_s3_objects_for_vector_bucket(bucket_name)
+    _ = _delete_vector_bucket(conn, bucket_name)
+
+
+def test_lock_timestamp_refresh_during_rebuild():
+    """Prove the main loop refreshes the distributed lock *while* an index
+    rebuild is in flight. This is the critical coordination point between two
+    sub-systems running on different threads:
+      - the index build  — worker thread, blocked in the synchronous,
+        non-cancellable LanceDB FFI, rebuilding the *entire* table from scratch
+        (vec_config.replace=1), so its duration grows with total row count; and
+      - the distributed-lock refresh — dedicated main-loop thread, ticking every
+        1s, that re-stamps the lock once TTL/3 has elapsed since the last refresh.
+    If the refresh is ever starved by a build, the lock goes stale, another
+    instance steals it, and the same index is rebuilt twice.
+
+    Because a build only becomes refresh-eligible after it has run for >= TTL/3
+    (last_refresh is seeded at build start), a *single* rebuild must outlast the
+    refresh interval to emit a lock_refresh event. The time one rebuild takes is
+    hardware-dependent, so instead of hard-coding a vector count we ESCALATE the
+    table size in rounds: each round adds more rows, every rebuild re-indexes the
+    whole (now larger) table and therefore takes longer, until one rebuild spans
+    a refresh tick. We stop at the first observed refresh, or fail at a row cap.
+
+    Observes refreshes through the ceph admin REST API rebuild event log.
+    """
+    # allow the test user to query the admin rebuild-status endpoint
+    _grant_admin_caps()
+
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 128
+    index_name = 'lock-refresh-test'
+
+    # short lock TTL => refresh interval (TTL/3) = 2s; with the 1s main-loop tick
+    # a rebuild lasting ~3s or more reliably spans at least one refresh. low
+    # cooldown so the background picks up each round's inserts promptly.
+    set_rgw_config_option('rgw_s3vector_index_lock_ttl_seconds', 6)
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 1)
+
+    # escalation parameters. hardware-adaptive: slow hardware catches a refresh in
+    # the first round; fast hardware grows the table until a rebuild is slow
+    # enough. the cap bounds runtime so the test fails loudly rather than hanging.
+    # batch_size is bounded by request *body* size, not the max_put_vectors count:
+    # at dimension=128 a 500-vector PutVectors body (~1.2 MB) trips RGW's large-body
+    # path and returns 405, so keep batches small (100 x 128 floats is well within).
+    batch_size = 100
+    round_step = 10000        # vectors added per escalation round
+    max_total = 80000         # give up (fail) beyond this many vectors
+
+    before_time = int(time.time())
+
+    def _lock_events():
+        """current (refresh, lost, fail) lock events for this bucket/index.
+
+        NOTE: the admin API reads the rebuild event ring buffer of the *single*
+        RGW instance it is queried against. This test implicitly assumes that
+        instance is the one performing the rebuild — true for single-RGW vstart.
+        In a multi-RGW deployment a refresh performed by a different instance
+        would not appear here, so this assertion would need to query (or
+        aggregate across) the instance that actually holds the lock.
+        """
+        status = get_rebuild_admin_status(since=before_time, bucket=bucket_name)
+        evs = status['rebuild_events']
+        refresh = [e for e in evs if e['type'] == 'lock_refresh'
+                   and e['bucket'] == bucket_name and e['index'] == index_name]
+        lost = [e for e in evs if e['type'] == 'lock_lost']
+        fail = [e for e in evs if e['type'] == 'lock_refresh_fail']
+        return refresh, lost, fail
+
+    try:
+        _ensure_s3_bucket_for_vector_bucket(bucket_name)
+        result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        result = conn.create_index(
+            vectorBucketName=bucket_name, indexName=index_name,
+            dataType='float32', dimension=dimension,
+            distanceMetric='euclidean')
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+        refresh_events, lost_events, fail_events = [], [], []
+        total = 0
+        while total < max_total:
+            # grow the table — the next full-table rebuild will be slower
+            target = min(total + round_step, max_total)
+            for batch_start in range(total, target, batch_size):
+                batch_end = min(batch_start + batch_size, target)
+                vectors = generate_vectors(batch_end - batch_start, dimension)
+                for i, v in enumerate(vectors):
+                    v['key'] = f'vec-{batch_start + i}'
+                result = conn.put_vectors(
+                    vectorBucketName=bucket_name, indexName=index_name,
+                    vectors=vectors)
+                assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            total = target
+            log.info("inserted up to %d vectors; watching this round's rebuild", total)
+
+            # wait out this round's rebuild: succeed the instant a refresh (or a
+            # lost/fail — also meaningful) shows up; otherwise wait until the
+            # rebuild settles below the unindexed threshold, then escalate.
+            deadline = time.time() + 180
+            while time.time() < deadline:
+                refresh_events, lost_events, fail_events = _lock_events()
+                if refresh_events or lost_events or fail_events:
+                    break
+                stats = get_index_stats(conn, bucket_name, index_name)
+                tot = stats['numIndexedRows'] + stats['numUnindexedRows']
+                settled = (stats['numIndexSegments'] > 0 and tot > 0
+                           and stats['numUnindexedRows'] / tot < 0.10)
+                if settled:
+                    break  # rebuild done this round, no refresh yet -> escalate
+                time.sleep(0.5)
+
+            if refresh_events or lost_events or fail_events:
+                break
+
+        log.info('lock events after %d vectors: %d refresh, %d lost, %d fail',
+                 total, len(refresh_events), len(lost_events), len(fail_events))
+
+        # the behaviour under test: a refresh fired *during* an active rebuild.
+        assert len(refresh_events) >= 1, (
+            f'no lock_refresh observed for {bucket_name}.{index_name} even after '
+            f'growing to {total} vectors. Either no single rebuild outlasted the '
+            f'refresh interval (raise max_total for faster hardware) or the '
+            f'main-loop refresh is not running during builds (regression).')
+
+        # and the lock must have stayed healthy throughout
+        assert len(lost_events) == 0, (
+            f'lock was lost during rebuild: {lost_events}')
+        assert len(fail_events) == 0, (
+            f'lock refresh failed during rebuild: {fail_events}')
+
+        # verify the refresh events are for the correct bucket/index
+        for event in refresh_events:
+            assert event['bucket'] == bucket_name
+            assert event['index'] == index_name
+
+        log.info('PASS: lock refreshed %d time(s) during an active rebuild '
+                 '(reached %d vectors)', len(refresh_events), total)
+
+    finally:
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _ = _delete_vector_bucket(conn, bucket_name)
+        set_rgw_config_option('rgw_s3vector_index_lock_ttl_seconds', 120)  # restore default
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 5)
+
+
+def test_sustained_writes_below_threshold_bounded_spawns():
+    """Continuous put_vectors calls while staying below the rebuild threshold
+    must not cause a coroutine spawn on every call. The last_rebuild_epoch is
+    updated on RESULT_SKIPPED, so the cooldown gate fires and the table is not
+    re-selected on every scan tick.
+
+    Setup:
+    - min_rows = 256 (default)
+    - cooldown = 5s
+    - insert 20 vectors per batch (20 batches × 1s apart = ~20s), always staying
+      below the 256-row threshold
+    - each batch triggers a notify_index_mutation → name enters pending_mutations
+
+    Expected: at most ~5 spawn events (1 per cooldown window over 20s) regardless
+    of how many put_vectors calls were made. Without the fix, up to 20 spawns would
+    be observed (1 per put_vectors call collapsing to 1 per scan tick ≈ 1/s).
+    """
+    dimension = 16
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'bounded-spawn-test'
+
+    _grant_admin_caps()
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = conn.create_index(
+        vectorBucketName=bucket_name, indexName=index_name,
+        dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # set a known cooldown so the assertion bound is deterministic
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 5)
+    # ensure rebuilds are enabled
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+
+    try:
+        before_time = int(time.time())
+
+        # 20 put_vectors calls, 1s apart, 20 vectors each → 400 total rows at end
+        # but each call stays below 256 until ~batch 13, so early batches are
+        # always below threshold.  We care about the spawn count during the
+        # below-threshold phase; once above threshold a real rebuild fires.
+        num_batches = 20
+        batch_size = 20
+        for i in range(num_batches):
+            vectors = generate_vectors(batch_size, dimension)
+            for j, v in enumerate(vectors):
+                v['key'] = f'b{i}-v{j}'
+            result = conn.put_vectors(
+                vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            time.sleep(1)
+
+        # allow one more cooldown window for any trailing spawn to finish
+        time.sleep(6)
+
+        status = get_rebuild_admin_status(since=before_time, bucket=bucket_name)
+        events = status['rebuild_events']
+
+        spawn_events = [e for e in events
+                        if e['type'] == 'spawn' and e.get('bucket') == bucket_name]
+        finish_events = [e for e in events
+                         if e['type'] == 'finish' and e.get('bucket') == bucket_name]
+        skipped_finish = [e for e in finish_events
+                          if e.get('result') == 'skipped']
+
+        log.info('bounded-spawn test: %d spawns, %d finishes (%d skipped)',
+                 len(spawn_events), len(finish_events), len(skipped_finish))
+        def event_offset(e):
+            ts = e.get('timestamp', '')
+            try:
+                return int(datetime.fromisoformat(ts.rstrip('Z')).replace(
+                    tzinfo=timezone.utc).timestamp()) - before_time
+            except Exception:
+                return 0
+        for e in spawn_events:
+            log.info('  spawn  at t+%ds: %s.%s active=%d',
+                     event_offset(e),
+                     e.get('bucket', ''), e.get('index', ''),
+                     e.get('active_rebuilds', 0))
+        for e in finish_events:
+            log.info('  finish at t+%ds: %s.%s result=%s duration_ms=%d',
+                     event_offset(e),
+                     e.get('bucket', ''), e.get('index', ''),
+                     e.get('result', ''), e.get('duration_ms', 0))
+
+        # 20s test window / 5s cooldown = at most 4 cooldown windows → ≤5 spawns
+        # (one extra allowed for the boundary: first evaluation fires immediately,
+        # then at most one per 5s cooldown window)
+        max_expected_spawns = 6
+        assert len(spawn_events) <= max_expected_spawns, (
+            f'too many spawns ({len(spawn_events)}) for below-threshold table — '
+            f'expected ≤{max_expected_spawns} (one per cooldown window). '
+            f'This indicates the cooldown is not being applied on RESULT_SKIPPED. '
+            f'Events: {spawn_events}')
+
+        log.info('PASS: %d spawns in 20s with 5s cooldown (limit %d)',
+                 len(spawn_events), max_expected_spawns)
+
+    finally:
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 5)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)

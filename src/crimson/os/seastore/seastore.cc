@@ -4,6 +4,7 @@
 #include "seastore.h"
 
 #include <algorithm>
+#include <functional>
 #include <string_view>
 
 #include <boost/algorithm/string/trim.hpp>
@@ -133,6 +134,8 @@ SeaStore::Shard::Shard(
       get_conf<uint64_t>("seastore_max_concurrent_transactions")),
    store_index(store_index)
 {
+  batch_max_txns = get_conf<uint64_t>("seastore_batch_max_txns");
+  batch_max_bytes = get_conf<Option::size_t>("seastore_batch_max_bytes");
   if (store_active = is_shard_store_active(store_index, store_shard_nums); !store_active) {
     LOG_PREFIX(SeaStore::Shard::Shard);
     INFO("store_index {} is out of range - inactivating this store shard, store_shard_nums {}", store_index, store_shard_nums);
@@ -353,7 +356,120 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
                         "stored in the xattr omap tree"),
         {sm::label_instance("shard_store_index", std::to_string(store_index)),
          sm::label_instance("attr", "oi")}
+      ),
+      sm::make_counter(
+        "attr_inline",
+        [this] { return stats.ss_inline; },
+        sm::description("attributes stored in the onode's inline slot"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index)),
+         sm::label_instance("attr", "ss")}
+      ),
+      sm::make_counter(
+        "attr_overflow",
+        [this] { return stats.ss_overflow; },
+        sm::description("attributes too large for the inline slot, "
+                        "stored in the xattr omap tree"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index)),
+         sm::label_instance("attr", "ss")}
       )
+    }
+  );
+
+  stats.xattr_tree_kv_size.buckets.resize(XATTR_KV_SIZE_BUCKETS.size());
+  for (std::size_t i = 0; i < XATTR_KV_SIZE_BUCKETS.size(); ++i) {
+    stats.xattr_tree_kv_size.buckets[i].upper_bound = XATTR_KV_SIZE_BUCKETS[i];
+    stats.xattr_tree_kv_size.buckets[i].count = 0;
+  }
+  metrics.add_group(
+    "seastore",
+    {
+      sm::make_counter(
+        "xattr_set_ops",
+        [this] { return stats.xattr_set_ops; },
+        sm::description("setattr and setattrs transaction ops, "
+                        "counted again on a conflict replay"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "xattr_rm_ops",
+        [this] { return stats.xattr_rm_ops; },
+        sm::description("rmattr and rmattrs transaction ops, "
+                        "counted again on a conflict replay"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "xattr_change_count",
+        [this] { return stats.xattr_change_count; },
+        sm::description("setattr, setattrs, rmattr and rmattrs ops that "
+                        "completed; the count of xattr_change_usec "
+                        "(like the classic chgattr_lat)"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "xattr_change_usec",
+        [this] { return stats.xattr_change_usec; },
+        sm::description("total time (microseconds) to apply setattr, "
+                        "setattrs, rmattr and rmattrs ops in the transaction "
+                        "build, including waits for extent reads"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "xattr_tree_set_records",
+        [this] { return stats.xattr_tree_set_records; },
+        sm::description("attributes written to the xattr omap tree "
+                        "(not the inline OI and SnapSet)"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "xattr_tree_set_bytes",
+        [this] { return stats.xattr_tree_set_bytes; },
+        sm::description("key + value bytes written to the xattr omap tree"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_histogram(
+        "xattr_tree_kv_size",
+        [this]() -> seastar::metrics::histogram& {
+          return stats.xattr_tree_kv_size;
+        },
+        sm::description("size (bytes) of key + value of each attribute "
+                        "written to the xattr omap tree"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+    }
+  );
+
+  stats.batch_txns.buckets.resize(BATCH_TXNS_BUCKETS.size());
+  for (std::size_t i = 0; i < BATCH_TXNS_BUCKETS.size(); ++i) {
+    stats.batch_txns.buckets[i].upper_bound = BATCH_TXNS_BUCKETS[i];
+    stats.batch_txns.buckets[i].count = 0;
+  }
+  stats.batch_bytes.buckets.resize(BATCH_BYTES_BUCKETS.size());
+  for (std::size_t i = 0; i < BATCH_BYTES_BUCKETS.size(); ++i) {
+    stats.batch_bytes.buckets[i].upper_bound = BATCH_BYTES_BUCKETS[i];
+    stats.batch_bytes.buckets[i].count = 0;
+  }
+  metrics.add_group(
+    "seastore",
+    {
+      sm::make_histogram(
+        "batch_txns",
+        [this]() -> seastar::metrics::histogram& {
+          return stats.batch_txns;
+        },
+        sm::description("number of client transactions merged into each "
+                        "batch committed by the shard (sample_count is the "
+                        "number of batches, sample_sum the transactions)"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_histogram(
+        "batch_bytes",
+        [this]() -> seastar::metrics::histogram& {
+          return stats.batch_bytes;
+        },
+        sm::description("encoded size (bytes) of each batch committed by "
+                        "the shard"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
     }
   );
 }
@@ -426,11 +542,26 @@ seastar::future<> SeaStore::shard_stores_stop()
   return shard_stores.stop();
 }
 
+// seastore_spdk_transport_id names a single NVMe namespace and the device
+// factories ignore the device path while it is set, so every device would be
+// opened on that same namespace. Refuse a second device rather than let it
+// alias, and overwrite, the first one.
+static void check_spdk_single_device(std::size_t existing_devices)
+{
+  if (existing_devices > 0 &&
+      !get_conf<std::string>("seastore_spdk_transport_id").empty()) {
+    throw std::invalid_argument(
+      "seastore_spdk_transport_id is set: SPDK supports a single device, "
+      "secondary devices are not supported");
+  }
+}
+
 seastar::future<> SeaStore::create_cache_device(
   std::string &cache_dev_path,
   device_type_t dtype,
   backend_type_t btype)
 {
+  check_spdk_single_device(cache_devices.size() + data_devices.size());
   co_await seastar::make_directory(cache_dev_path);
   std::string path = fmt::format("{}/block", cache_dev_path);
   DeviceRef cache_dev = co_await Device::make_device(path, dtype, btype, 0);
@@ -468,6 +599,7 @@ seastar::future<> SeaStore::start_cache_devices()
       }
       device_id_t id = *p;
       std::string path = fmt::format("{}/{}", cache_dev_path, entry.name);
+      check_spdk_single_device(cache_devices.size() + data_devices.size());
       DeviceRef cache_dev = co_await Device::make_device(
         path, dtype, btype, id);
       ceph_assert(cache_dev);
@@ -493,6 +625,7 @@ seastar::future<> SeaStore::create_data_device(
   backend_type_t btype)
 {
   std::string path = fmt::format("{}/block", root);
+  check_spdk_single_device(cache_devices.size() + data_devices.size());
   DeviceRef data_dev = co_await Device::make_device(
     path, dtype, btype, cache_devices.size());
   ceph_assert(data_dev);
@@ -531,6 +664,7 @@ seastar::future<> SeaStore::start_data_devices()
       continue;
     }
     device_id_t id = *p;
+    check_spdk_single_device(cache_devices.size() + data_devices.size());
     DeviceRef data_dev = co_await Device::make_device(
       path, dtype, btype, id);
     ceph_assert(data_dev);
@@ -878,8 +1012,7 @@ Device::access_ertr::future<> SeaStore::_mkfs(uuid_d new_osd_fsid)
     cds.emplace((device_id_t)id,
                 device_spec_t{magic, dtype, btype, (device_id_t)id});
     co_await dev->mkfs(
-      device_config_t::create_cache(new_osd_fsid, id, dtype, btype, magic)
-    ).handle_error(crimson::ct_error::assert_all("not possible"));
+      device_config_t::create_cache(new_osd_fsid, id, dtype, btype, magic));
   }
 
   device_set_t dds;
@@ -994,6 +1127,19 @@ seastar::future<store_statfs_t> SeaStore::stat() const
     DEBUG("done, stat={}", final_stats);
     return seastar::make_ready_future<store_statfs_t>(std::move(final_stats));
   });
+}
+
+seastar::future<bool> SeaStore::is_any_shard_storage_full() const
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  return shard_stores.map_reduce0(
+    [](auto& local_store) {
+      return std::ranges::any_of(
+        local_store.mshard_stores,
+        [](auto& mshard_store) { return mshard_store->is_storage_full(); });
+    },
+    false,
+    std::logical_or<bool>());
 }
 
 seastar::future<store_statfs_t> SeaStore::pool_statfs(int64_t pool_id) const
@@ -1224,10 +1370,10 @@ SeaStore::get_objs_range(CollectionRef ch, unsigned bits)
     obj_ranges.temp_end = obj_ranges.obj_end;
   }
 
-  obj_ranges.obj_begin.generation = 0;
-  obj_ranges.obj_end.generation = 0;
-  obj_ranges.temp_begin.generation = 0;
-  obj_ranges.temp_end.generation = 0;
+  obj_ranges.obj_begin.generation = ghobject_t::NO_GEN;
+  obj_ranges.obj_end.generation = ghobject_t::NO_GEN;
+  obj_ranges.temp_begin.generation = ghobject_t::NO_GEN;
+  obj_ranges.temp_end.generation = ghobject_t::NO_GEN;
   return obj_ranges;
 }
 
@@ -1500,6 +1646,14 @@ SeaStore::Shard::read(
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
 
+  // Check for injected data error
+  if (_debug_data_eio(oid)) {
+    LOG_PREFIX(SeaStoreS::read);
+    ERROR("injected data error for oid={}", oid);
+    --(shard_stats.pending_read_num);
+    return crimson::ct_error::input_output_error::make();
+  }
+
   return repeat_with_onode<ceph::bufferlist>(
     ch,
     oid,
@@ -1615,6 +1769,15 @@ SeaStore::Shard::get_attr(
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
 
+  // Check for injected metadata error
+  // Use enodata error since get_attr_errorator doesn't include input_output_error
+  if (_debug_mdata_eio(oid)) {
+    LOG_PREFIX(SeaStoreS::get_attr);
+    ERROR("injected metadata error for oid={}", oid);
+    --(shard_stats.pending_read_num);
+    return crimson::ct_error::enodata::make();
+  }
+
   return repeat_with_onode<ceph::bufferlist>(
     ch,
     oid,
@@ -1625,8 +1788,8 @@ SeaStore::Shard::get_attr(
     [this, name](auto &t, auto& onode) {
     return _get_attr(t, onode, name);
   }).handle_error(
-    crimson::ct_error::input_output_error::assert_failure{
-      "EIO when getting attrs"},
+    crimson::ct_error::input_output_error::assert_failure(
+      "EIO when getting attrs"),
     crimson::ct_error::pass_further_all{}
   ).finally([this] {
     assert(shard_stats.pending_read_num);
@@ -1672,6 +1835,14 @@ SeaStore::Shard::get_attrs(
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
 
+  // Check for injected metadata error (matches get_attr behavior)
+  if (_debug_mdata_eio(oid)) {
+    LOG_PREFIX(SeaStoreS::get_attrs);
+    ERROR("injected metadata error for oid={}", oid);
+    --(shard_stats.pending_read_num);
+    return crimson::ct_error::enoent::make();
+  }
+
   return repeat_with_onode<attrs_t>(
     ch,
     oid,
@@ -1682,8 +1853,8 @@ SeaStore::Shard::get_attrs(
     [this](auto &t, auto& onode) {
     return _get_attrs(t, onode);
   }).handle_error(
-    crimson::ct_error::input_output_error::assert_failure{
-      "EIO when getting attrs"},
+    crimson::ct_error::input_output_error::assert_failure(
+      "EIO when getting attrs"),
     crimson::ct_error::pass_further_all{}
   ).finally([this] {
     assert(shard_stats.pending_read_num);
@@ -1708,16 +1879,24 @@ seastar::future<struct stat> SeaStore::Shard::_stat(
   return seastar::make_ready_future<struct stat>(st);
 }
 
-seastar::future<struct stat> SeaStore::Shard::stat(
+SeaStore::Shard::stat_ertr::future<struct stat> SeaStore::Shard::stat(
   CollectionRef c,
   const ghobject_t& oid,
   uint32_t op_flags)
 {
   if(!store_active) {
-    return seastar::make_ready_future<struct stat>();
+    return stat_ertr::make_ready_future<struct stat>();
   }
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
+
+  // Check for injected metadata error (matches BlueStore::stat -EIO behavior)
+  if (_debug_mdata_eio(oid)) {
+    LOG_PREFIX(SeaStoreS::stat);
+    ERROR("injected metadata error for oid={}", oid);
+    --(shard_stats.pending_read_num);
+    return crimson::ct_error::input_output_error::make();
+  }
 
   return repeat_with_onode<struct stat>(
     c,
@@ -1729,9 +1908,8 @@ seastar::future<struct stat> SeaStore::Shard::stat(
     [this, oid](auto &t, auto &onode) {
     return _stat(t, onode, oid);
   }).handle_error(
-    crimson::ct_error::enoent::handle([] {
-      return seastar::make_ready_future<struct stat>();
-    }),
+    crimson::ct_error::enoent::pass_further{},
+    crimson::ct_error::input_output_error::pass_further{},
     crimson::ct_error::assert_all(
       "Invalid error in SeaStoreS::stat"
     )
@@ -1768,6 +1946,14 @@ SeaStore::Shard::omap_get_values(
   assert(store_active);
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
+
+  // Check for injected metadata error
+  if (_debug_mdata_eio(oid)) {
+    LOG_PREFIX(SeaStoreS::omap_get_values);
+    ERROR("injected metadata error for oid={}", oid);
+    --(shard_stats.pending_read_num);
+    return crimson::ct_error::input_output_error::make();
+  }
 
   return repeat_with_onode<omap_values_t>(
     ch,
@@ -1918,9 +2104,20 @@ static bool txn_is_batchable(ceph::os::Transaction& t)
   auto i = t.begin();
   while (i.have_op()) {
     auto op = i.decode_op();
-    if (op->op == Transaction::OP_OMAP_RMKEYS ||
-        op->op == Transaction::OP_OMAP_RMKEYRANGE) {
+    switch (op->op) {
+    case Transaction::OP_OMAP_RMKEYS:
+    case Transaction::OP_OMAP_RMKEYRANGE:
+    case Transaction::OP_CLONE:
+    case Transaction::OP_CLONERANGE:
+    case Transaction::OP_CLONERANGE2:
+    case Transaction::OP_MKCOLL:
+    case Transaction::OP_RMCOLL:
+    case Transaction::OP_SPLIT_COLLECTION2:
+    case Transaction::OP_MERGE_COLLECTION:
+    case Transaction::OP_COLL_SET_BITS:
       return false;
+    default:
+      break;
     }
   }
   return true;
@@ -1934,37 +2131,52 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
   assert(store_active);
   ++(shard_stats.io_num);
 
-  auto& coll = static_cast<SeastoreCollection&>(*_ch);
-  auto& entry = coll.pending_txns.emplace_back();
+  auto& entry = pending_txns.emplace_back();
   entry.txn = std::move(_t);
   entry.batchable = txn_is_batchable(entry.txn);
+  entry.bytes = entry.txn.get_num_bytes();
+  // payload plus, per op, a block of alignment and a block of metadata
+  entry.journal_bytes = entry.bytes +
+    entry.txn.get_num_ops() * 2 * primary_device->get_block_size();
   auto fut = entry.pr.get_future();
   DEBUG("enqueue cid={} queue_depth={} in_flight={}",
-        coll.get_cid(), coll.pending_txns.size(), coll.collection_in_flight);
-  if (!coll.collection_in_flight) {
-    coll.collection_in_flight = true;
-    DEBUG("cid={} gate closed, starting dispatch", coll.get_cid());
-    std::ignore = dispatch_collection(_ch);
+        _ch->get_cid(), pending_txns.size(), batch_in_flight);
+  if (!batch_in_flight) {
+    batch_in_flight = true;
+    DEBUG("gate closed, starting dispatch");
+    std::ignore = dispatch_batches();
   }
   return fut;
 }
 
 ceph::os::Transaction SeaStore::Shard::build_next_batch(
-  SeastoreCollection& coll,
   std::vector<seastar::promise<>>& pending_txns_promises)
 {
   ceph::os::Transaction merged;
   bool first = true;
   uint64_t batch_features = 0;
-  while (!coll.pending_txns.empty()) {
-    const bool no_batch = !coll.pending_txns.front().batchable;
+  uint64_t batch_bytes = 0;
+  uint64_t batch_journal_bytes = 0;
+  const uint64_t journal_max =
+    transaction_manager->get_journal()->get_max_write_length();
+  while (!pending_txns.empty()) {
+    const bool no_batch = !pending_txns.front().batchable;
     if (!first &&
-        (no_batch || coll.pending_txns.front().txn.get_data_features() != batch_features)) {
+        (no_batch || pending_txns.front().txn.get_data_features() != batch_features)) {
       // Batch boundary: seal what we have so far in the batch
       break;
     }
-    auto e = std::move(coll.pending_txns.front());
-    coll.pending_txns.pop_front();
+    if (!first &&
+        ((batch_max_txns && pending_txns_promises.size() >= batch_max_txns) ||
+         (batch_max_bytes &&
+          batch_bytes + pending_txns.front().bytes > batch_max_bytes) ||
+         batch_journal_bytes + pending_txns.front().journal_bytes > journal_max)) {
+      break;
+    }
+    batch_bytes += pending_txns.front().bytes;
+    batch_journal_bytes += pending_txns.front().journal_bytes;
+    auto e = std::move(pending_txns.front());
+    pending_txns.pop_front();
     if (first) {
       batch_features = e.txn.get_data_features();
       merged = std::move(e.txn);
@@ -1981,28 +2193,26 @@ ceph::os::Transaction SeaStore::Shard::build_next_batch(
   return merged;
 }
 
-seastar::future<> SeaStore::Shard::dispatch_collection(CollectionRef ch)
+seastar::future<> SeaStore::Shard::dispatch_batches()
 {
-  LOG_PREFIX(SeaStoreS::dispatch_collection);
-  auto& coll = static_cast<SeastoreCollection&>(*ch);
-  while (!coll.pending_txns.empty()) {
+  LOG_PREFIX(SeaStoreS::dispatch_batches);
+  while (!pending_txns.empty()) {
     std::vector<seastar::promise<>> pending_txns_promises;
-    auto merged = build_next_batch(coll, pending_txns_promises);
-    DEBUG("draining {} txns from cid={}, committing batch ({} ops)",
-          pending_txns_promises.size(), coll.get_cid(), merged.get_num_ops());
-    co_await run_one_batch(ch, std::move(merged));
-    DEBUG("committed batch of {} txns for cid={}",
-          pending_txns_promises.size(), coll.get_cid());
+    auto merged = build_next_batch(pending_txns_promises);
+    DEBUG("draining {} txns, committing batch ({} ops)",
+          pending_txns_promises.size(), merged.get_num_ops());
+    add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
+    co_await run_one_batch(std::move(merged));
+    DEBUG("committed batch of {} txns", pending_txns_promises.size());
     for (auto& p : pending_txns_promises) {
       p.set_value();
     }
   }
-  DEBUG("cid={} drained, gate open", coll.get_cid());
-  coll.collection_in_flight = false;
+  DEBUG("drained, gate open");
+  batch_in_flight = false;
 }
 
 seastar::future<> SeaStore::Shard::run_one_batch(
-  CollectionRef _ch,
   ceph::os::Transaction&& _t)
 {
   LOG_PREFIX(SeaStoreS::run_one_batch);
@@ -2011,7 +2221,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
 
   auto flags = _t.get_fadvise_flags();
   internal_context_t ctx{
-    _ch, std::move(_t),
+    std::move(_t),
     transaction_manager->create_transaction(
       Transaction::src_t::MUTATE,
       "do_transaction",
@@ -2050,14 +2260,14 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       TRACET("{}", t, str.str());
 #endif
 
-      DEBUGT("cid={}, {} operations, 0x{:x} bytes, {} colls, {} objects ...",
-	     t, ctx.ch->get_cid(),
+      DEBUGT("{} operations, 0x{:x} bytes, {} colls, {} objects ...",
+	     t,
 	     ctx.ext_transaction.get_num_ops(),
 	     ctx.ext_transaction.get_num_bytes(),
 	     ctx.iter.colls.size(),
 	     ctx.iter.objects.size());
 
-      std::vector<OnodeRef> onodes(ctx.iter.objects.size());
+      onode_cache_t onodes;
 
       // Get the total number of operations from the transaction
       const size_t total_ops = ctx.ext_transaction.get_num_ops();
@@ -2067,15 +2277,13 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       while (ctx.iter.have_op()) {
         current_op++;
 
-        DEBUGT("processing op {} of {} for cid={}",
-               t, current_op, total_ops, ctx.ch->get_cid());
+        DEBUGT("processing op {} of {}", t, current_op, total_ops);
 	co_await _do_transaction_step(
-	  ctx, ctx.ch, onodes, ctx.iter);
+	  ctx, onodes, ctx.iter);
       }
       ctx.build_time += seastar::lowres_clock::now() - build_start;
 
-      DEBUGT("completed all {} ops for cid={}",
-             t, total_ops, ctx.ch->get_cid());
+      DEBUGT("completed all {} ops", t, total_ops);
       auto submit_start = seastar::lowres_clock::now();
       co_await transaction_manager->submit_transaction(*ctx.transaction);
       ctx.submit_time += seastar::lowres_clock::now() - submit_start;
@@ -2157,8 +2365,7 @@ seastar::future<> SeaStore::Shard::flush(CollectionRef ch)
 SeaStore::Shard::tm_ret
 SeaStore::Shard::_do_transaction_step(
   internal_context_t &ctx,
-  CollectionRef &col,
-  std::vector<OnodeRef> &onodes,
+  onode_cache_t &onodes,
   ceph::os::Transaction::iterator &i)
 {
   LOG_PREFIX(SeaStoreS::_do_transaction_step);
@@ -2221,6 +2428,11 @@ SeaStore::Shard::_do_transaction_step(
 
   using onode_iertr = OnodeManager::get_onode_iertr::extend<
     crimson::ct_error::value_too_large>;
+  // cid must stay a reference into the iterator: the async lookups outlive a local copy
+  const coll_t &cid = i.get_cid(op->cid);
+  const uint64_t cid_key = uint64_t(op->cid) << 32;
+  const uint64_t oid_idx = cid_key | op->oid;
+  const uint64_t dest_oid_idx = cid_key | op->dest_oid;
   auto fut = onode_iertr::make_ready_future<OnodeRef>(OnodeRef());
   bool create = false;
   if (op->op == Transaction::OP_TOUCH ||
@@ -2230,32 +2442,32 @@ SeaStore::Shard::_do_transaction_step(
       op->op == Transaction::OP_ZERO) {
     create = true;
   }
-  if (!onodes[op->oid]) {
+  if (!onodes[oid_idx]) {
     const ghobject_t& oid = i.get_oid(op->oid);
     auto t0 = seastar::lowres_clock::now();
     if (!create) {
       DEBUGT("op {}, get oid={} ...",
              *ctx.transaction, (uint32_t)op->op, oid);
-      fut = onode_manager->get_onode(*ctx.transaction, col->get_cid(), oid);
+      fut = onode_manager->get_onode(*ctx.transaction, cid, oid);
     } else {
       DEBUGT("op {}, get_or_create oid={} ...",
              *ctx.transaction, (uint32_t)op->op, oid);
       fut = onode_manager->get_or_create_onode(
-        *ctx.transaction, col->get_cid(), oid);
+        *ctx.transaction, cid, oid);
     }
     fut = std::move(fut).si_then([&ctx, t0](auto onode) {
       ctx.get_onode_time += seastar::lowres_clock::now() - t0;
       return onode_iertr::make_ready_future<OnodeRef>(std::move(onode));
     });
   }
-  return fut.si_then([&, op, this, FNAME](auto get_onode)
+  return fut.si_then([&, op, oid_idx, dest_oid_idx, this, FNAME](auto get_onode)
                       -> OnodeManager::get_or_create_onode_iertr::future<> {
-    OnodeRef& onode = onodes[op->oid];
+    OnodeRef& onode = onodes[oid_idx];
     if (!onode) {
       assert(get_onode);
       onode = get_onode;
     }
-    OnodeRef& d_onode = onodes[op->dest_oid];
+    OnodeRef& d_onode = onodes[dest_oid_idx];
     if ((op->op == Transaction::OP_CLONE
 	  || op->op == Transaction::OP_COLL_MOVE_RENAME
 	  || op->op == Transaction::OP_CLONERANGE2)
@@ -2266,7 +2478,7 @@ SeaStore::Shard::_do_transaction_step(
       //TODO: use when_all_succeed after making onode tree
       //      support parallel extents loading
       return onode_manager->get_or_create_onode(
-        *ctx.transaction, col->get_cid(), dest_oid
+        *ctx.transaction, cid, dest_oid
       ).si_then([&d_onode](auto dest_onode) {
 	assert(dest_onode);
 	assert(!d_onode);
@@ -2278,26 +2490,26 @@ SeaStore::Shard::_do_transaction_step(
       DEBUGT("op {}, get_onode dest oid={} ...",
              *ctx.transaction, (uint32_t)op->op, dest_oid);
       return onode_manager->get_or_create_onode(
-        *ctx.transaction, col->get_cid(), dest_oid
+        *ctx.transaction, cid, dest_oid
       ).si_then([&d_onode](auto target_onode) {
         d_onode = target_onode;
       });
     } else {
       return OnodeManager::get_or_create_onode_iertr::now();
     }
-  }).si_then([&ctx, &i, &onodes, op, this, FNAME]() -> tm_ret {
+  }).si_then([&ctx, &i, &onodes, op, &cid, oid_idx, dest_oid_idx, this, FNAME]() -> tm_ret {
     const ghobject_t& oid = i.get_oid(op->oid);
-    OnodeRef& onode = onodes[op->oid];
+    OnodeRef& onode = onodes[oid_idx];
     assert(onode);
     try {
       switch (op->op) {
       case Transaction::OP_REMOVE:
       {
         DEBUGT("op REMOVE, oid={} ...", *ctx.transaction, oid);
-        return _remove(ctx, onode
-	).si_then([&onode] {
-	  onode.reset();
-	});
+        return _remove(ctx, cid, onode, oid
+ ).si_then([&onode] {
+   onode.reset();
+ });
       }
       case Transaction::OP_CREATE:
       case Transaction::OP_TOUCH:
@@ -2316,7 +2528,7 @@ SeaStore::Shard::_do_transaction_step(
                "TOUCH_TEMP",
                oid,
                dest_oid);
-        OnodeRef& d_onode = onodes[op->dest_oid];
+        OnodeRef& d_onode = onodes[dest_oid_idx];
         assert(d_onode);
         assert(d_onode->get_hobj() == dest_oid.hobj);
         assert(!dest_oid.hobj.is_temp());
@@ -2359,7 +2571,12 @@ SeaStore::Shard::_do_transaction_step(
         i.decode_bl(bl);
         DEBUGT("op SETATTR, oid={}, attr name={}, value length=0x{:x} ...",
                *ctx.transaction, oid, name, bl.length());
-        return _setattrs(ctx, *onode, std::move(to_set));
+        ++stats.xattr_set_ops;
+        auto start = xattr_clock_t::now();
+        return _setattrs(ctx, *onode, std::move(to_set)
+        ).si_then([this, start] {
+          add_xattr_change_sample(start);
+        });
       }
       case Transaction::OP_SETATTRS:
       {
@@ -2367,19 +2584,34 @@ SeaStore::Shard::_do_transaction_step(
         i.decode_attrset(to_set);
         DEBUGT("op SETATTRS, oid={}, attrs size={} ...",
                *ctx.transaction, oid, to_set.size());
-        return _setattrs(ctx, *onode, std::move(to_set));
+        ++stats.xattr_set_ops;
+        auto start = xattr_clock_t::now();
+        return _setattrs(ctx, *onode, std::move(to_set)
+        ).si_then([this, start] {
+          add_xattr_change_sample(start);
+        });
       }
       case Transaction::OP_RMATTR:
       {
         std::string name = i.decode_string();
         DEBUGT("op RMATTR, oid={}, attr name={} ...",
                *ctx.transaction, oid, name);
-        return _rmattr(ctx, *onode, name);
+        ++stats.xattr_rm_ops;
+        auto start = xattr_clock_t::now();
+        return _rmattr(ctx, *onode, name
+        ).si_then([this, start] {
+          add_xattr_change_sample(start);
+        });
       }
       case Transaction::OP_RMATTRS:
       {
         DEBUGT("op RMATTRS, oid={} ...", *ctx.transaction, oid);
-        return _rmattrs(ctx, *onode);
+        ++stats.xattr_rm_ops;
+        auto start = xattr_clock_t::now();
+        return _rmattrs(ctx, *onode
+        ).si_then([this, start] {
+          add_xattr_change_sample(start);
+        });
       }
       case Transaction::OP_OMAP_SETKEYS:
       {
@@ -2444,31 +2676,32 @@ SeaStore::Shard::_do_transaction_step(
       }
       case Transaction::OP_SETALLOCHINT:
       {
-        // TODO
-        DEBUGT("op SETALLOCHINT, oid={}, not implemented",
-               *ctx.transaction, oid);
-	if (op->hint & CEPH_OSD_ALLOC_HINT_FLAG_LOG) {
-	  ceph_assert(get_omap_root(omap_type_t::LOG, *onode).is_null());
-	  ceph_assert(get_omap_root(omap_type_t::OMAP, *onode).is_null());
-	  return seastar::do_with(
-	    crimson::os::seastore::log_manager::LogManager(*transaction_manager),
-	    [&onode, &ctx, this](auto& mgr) {
-	    return mgr.initialize_omap(
-	      *ctx.transaction, 
-	      onode->get_metadata_hint(primary_device->get_block_size()),
-	      omap_type_t::LOG
-	    ).si_then([&onode, &ctx](auto new_root) {
-	      onode->update_omap_root(*ctx.transaction, new_root);
-	    });
-	  });
-	}
+        DEBUGT("op SETALLOCHINT, oid={}, hint=0x{:x}",
+               *ctx.transaction, oid, (uint32_t)op->hint);
+ if (op->hint & CEPH_OSD_ALLOC_HINT_FLAG_LOG) {
+   auto log_root = get_omap_root(omap_type_t::LOG, *onode);
+   auto omap_root = get_omap_root(omap_type_t::OMAP, *onode);
+   if (log_root.is_null() && omap_root.is_null()) {
+     return seastar::do_with(
+       crimson::os::seastore::log_manager::LogManager(*transaction_manager),
+       [&onode, &ctx, this](auto& mgr) {
+       return mgr.initialize_omap(
+         *ctx.transaction,
+         onode->get_metadata_hint(primary_device->get_block_size()),
+         omap_type_t::LOG
+       ).si_then([&onode, &ctx](auto new_root) {
+         onode->update_omap_root(*ctx.transaction, new_root);
+       });
+     });
+   }
+ }
         return tm_iertr::now();
       }
       case Transaction::OP_CLONE:
       {
         DEBUGT("op CLONE, oid={}, dest oid={} ...",
                *ctx.transaction, oid, i.get_oid(op->dest_oid));
-	return _clone(ctx, *onode, *onodes[op->dest_oid]);
+	return _clone(ctx, *onode, *onodes[dest_oid_idx]);
       }
       case Transaction::OP_CLONERANGE2:
       {
@@ -2481,7 +2714,7 @@ SeaStore::Shard::_do_transaction_step(
         return _clone_range(
           ctx,
           onode,
-          onodes[op->dest_oid],
+          onodes[dest_oid_idx],
           srcoff,
           len,
           dstoff);
@@ -2491,9 +2724,9 @@ SeaStore::Shard::_do_transaction_step(
         DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
                *ctx.transaction, oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
-        auto &target_onode = onodes[op->dest_oid];
+        auto &target_onode = onodes[dest_oid_idx];
 	return _rename(
-	  ctx, onode, target_onode
+	  ctx, cid, onode, target_onode
 	).si_then([&onode] {
 	  onode.reset();
 	});
@@ -2508,20 +2741,34 @@ SeaStore::Shard::_do_transaction_step(
     }
   }).handle_error_interruptible(
     tm_iertr::pass_further{},
-    crimson::ct_error::enoent::handle([op] {
+    crimson::ct_error::enoent::handle([FNAME, op, &i] {
+      using ceph::os::Transaction;
       //OMAP_CLEAR, TRUNCATE, REMOVE etc ops will tolerate absent onode.
       if (op->op == Transaction::OP_CLONERANGE ||
           op->op == Transaction::OP_CLONE ||
           op->op == Transaction::OP_CLONERANGE2 ||
           op->op == Transaction::OP_COLL_ADD ||
-          op->op == Transaction::OP_SETATTR ||
-          op->op == Transaction::OP_SETATTRS ||
-          op->op == Transaction::OP_RMATTR ||
           op->op == Transaction::OP_OMAP_SETKEYS ||
           op->op == Transaction::OP_OMAP_RMKEYS ||
           op->op == Transaction::OP_OMAP_RMKEYRANGE ||
           op->op == Transaction::OP_OMAP_SETHEADER) {
         ceph_abort_msg("unexpected enoent error");
+      }
+      // For SETATTR, SETATTRS, RMATTR operations, log error but don't abort
+      // This can happen during snapshot trimming when objects are in corrupted state
+      // We must decode and skip the operation parameters to keep the iterator in sync
+      if (op->op == Transaction::OP_SETATTR) {
+        ERROR("OP_SETATTR encountered ENOENT - object may be in corrupted state, skipping");
+        std::string name = i.decode_string();
+        ceph::bufferlist bl;
+        i.decode_bl(bl);
+      } else if (op->op == Transaction::OP_SETATTRS) {
+        ERROR("OP_SETATTRS encountered ENOENT - object may be in corrupted state, skipping");
+        std::map<std::string, bufferlist> to_set;
+        i.decode_attrset(to_set);
+      } else if (op->op == Transaction::OP_RMATTR) {
+        ERROR("OP_RMATTR encountered ENOENT - object may be in corrupted state, skipping");
+        std::string name = i.decode_string();
       }
       return seastar::now();
     }),
@@ -2563,10 +2810,10 @@ void rename_onode_omap_metadata(
 SeaStore::Shard::tm_ret
 SeaStore::Shard::_rename(
   internal_context_t &ctx,
+  const coll_t &cid,
   OnodeRef &onode,
   OnodeRef &d_onode)
 {
-  auto cid = ctx.ch->get_cid();
   return _migrate_onode(ctx, cid, onode, d_onode);
 }
 
@@ -2622,8 +2869,13 @@ SeaStore::Shard::_migrate_onode(
 SeaStore::Shard::tm_ret
 SeaStore::Shard::_remove(
   internal_context_t &ctx,
-  OnodeRef &onode)
+  const coll_t &cid,
+  OnodeRef &onode,
+  const ghobject_t &oid)
 {
+  // Clean up any injected errors for this object
+  _debug_obj_on_delete(oid);
+
   return omaptree_clear_no_onode(
     *ctx.transaction,
     get_omap_root(omap_type_t::OMAP, *onode)
@@ -2646,9 +2898,9 @@ SeaStore::Shard::_remove(
 	  });
       });
     });
-  }).si_then([this, &ctx, &onode] {
+  }).si_then([this, &ctx, &cid, &onode] {
     return onode_manager->erase_onode(
-      *ctx.transaction, ctx.ch->get_cid(), onode);
+      *ctx.transaction, cid, onode);
   }).handle_error_interruptible(
     crimson::ct_error::input_output_error::pass_further(),
     crimson::ct_error::assert_all(
@@ -2959,10 +3211,12 @@ SeaStore::Shard::_setattrs(
             SS_ATTR);
         });
       }
+      ++stats.ss_inline;
       onode.update_snapset(*ctx.transaction, val);
       aset.erase(it);
       DEBUGT("set ss in onode layout", *ctx.transaction);
     } else {
+      ++stats.ss_overflow;
       onode.clear_snapset(*ctx.transaction);
     }
   }
@@ -2973,6 +3227,7 @@ SeaStore::Shard::_setattrs(
   }
 
   DEBUGT("set {} attrs in omap ...", *ctx.transaction, aset.size());
+  add_xattr_tree_sample(aset);
   return std::move(fut
   ).si_then([this, &onode, &ctx, aset=std::move(aset)]() mutable {
     return omaptree_set_keys(
@@ -3249,6 +3504,7 @@ SeaStore::Shard::_remove_collection(
           cid
         ).si_then([this, &ctx, &cmroot, cid] {
           onode_manager->remove_tree(cid);
+          coll_map.erase(cid);
           // param here denotes whether it already existed, probably error
           if (cmroot.must_update()) {
             transaction_manager->write_collection_root(
@@ -3268,7 +3524,11 @@ SeaStore::Shard::_remove_collection(
 boost::intrusive_ptr<SeastoreCollection>
 SeaStore::Shard::_get_collection(const coll_t& cid)
 {
-  return new SeastoreCollection{cid};
+  auto [it, inserted] = coll_map.try_emplace(cid, nullptr);
+  if (inserted || !it->second) {
+    it->second = new SeastoreCollection{cid};
+  }
+  return it->second;
 }
 
 seastar::future<> SeaStore::write_meta(
@@ -3992,5 +4252,42 @@ SeaStore::Shard::omaptree_rm_key(
     return run(BtreeOMapManager(*transaction_manager));
   }
 }
+// Error injection implementation
+bool SeaStore::Shard::_debug_data_eio(const ghobject_t& o) const
+{
+  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+    return false;
+  }
+  return debug_data_error_objects.count(o) > 0;
+}
+
+bool SeaStore::Shard::_debug_mdata_eio(const ghobject_t& o) const
+{
+  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+    return false;
+  }
+  return debug_mdata_error_objects.count(o) > 0;
+}
+
+void SeaStore::Shard::_debug_obj_on_delete(const ghobject_t& o)
+{
+  if (crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+    debug_data_error_objects.erase(o);
+    debug_mdata_error_objects.erase(o);
+  }
+}
+
+seastar::future<> SeaStore::Shard::inject_data_error(const ghobject_t& o)
+{
+  debug_data_error_objects.insert(o);
+  return seastar::now();
+}
+
+seastar::future<> SeaStore::Shard::inject_mdata_error(const ghobject_t& o)
+{
+  debug_mdata_error_objects.insert(o);
+  return seastar::now();
+}
+
 
 }

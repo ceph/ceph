@@ -224,7 +224,7 @@ void StrayManager::_purge_stray_purged(
       // Nobody should be taking new references to an inode when it
       // is being purged (aside from it were 
 
-      derr << "Rogue reference after purge to " << *dn << dendl;
+      derr << "Rogue reference after purge to " << *dn << " " << *in << dendl;
       ceph_abort_msg("rogue reference to purging inode");
     }
 
@@ -476,7 +476,7 @@ bool StrayManager::_eval_stray(CDentry *dn)
   }
 
   // purge?
-  if (in->get_inode()->nlink == 0) {
+  if (in->get_inode()->nlink <= 0) {
     // past snaprealm parents imply snapped dentry remote links.
     // only important for directories.  normal file data snaps are handled
     // by the object store.
@@ -499,11 +499,17 @@ bool StrayManager::_eval_stray(CDentry *dn)
       mds->mdcache->clear_dirty_bits_for_stray(in);
 
       if (!in->remote_parents.empty()) {
-	// unlink any stale remote snap dentry.
+	// unlink any stale remote dentries (both snap and non-snap).
+	// When nlink <= 0, the inode has been fully deleted and all
+	// remote parents are stale.  Snap dentries are created during
+	// snapshot operations; non-snap dentries may remain from
+	// incomplete hardlink cleanup (e.g. after MDS failover).
 	for (auto it = in->remote_parents.begin(); it != in->remote_parents.end(); ) {
 	  CDentry *remote_dn = *it;
 	  ++it;
-	  ceph_assert(remote_dn->last != CEPH_NOSNAP);
+	  dout(10) << __func__ << ": unlinking stale remote "
+	           << (remote_dn->last != CEPH_NOSNAP ? "snap " : "")
+	           << "dentry " << *remote_dn << dendl;
 	  remote_dn->unlink_remote(remote_dn->get_linkage());
 	}
       }
@@ -630,8 +636,26 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
   CDentry::linkage_t *stray_dnl = stray_dn->get_projected_linkage();
   ceph_assert(stray_dnl->is_primary());
   CInode *stray_in = stray_dnl->get_inode();
-  ceph_assert(stray_in->get_inode()->nlink >= 1);
   ceph_assert(stray_in->last == CEPH_NOSNAP);
+
+  if (stray_in->get_inode()->nlink <= 0) {
+    /*
+     * When nlink reaches 0, the inode has been fully deleted and is
+     * pending purge from the stray directory.  Any remote parents that
+     * still point here are stale dentries that haven't been cleaned
+     * up yet (e.g. after an MDS failover, stale remote dentries may
+     * still reside on disk and get loaded during dirfrag fetch).
+     *
+     * We must NOT attempt to reintegrate a stray with nlink <= 0,
+     * because reintegration assumes at least one valid hard link
+     * remains.  Instead, just return; the normal _eval_stray path
+     * will handle cleanup when it processes this inode via the
+     * nlink <= 0 purge path.
+     */
+    dout(10) << __func__ << ": stray inode " << *stray_in
+             << " nlink <= 0, skipping reintegration" << dendl;
+    return;
+  }
 
   /* If no remote_dn hinted, pick one arbitrarily */
   if (remote_dn == NULL) {
@@ -686,6 +710,13 @@ void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn)
     return;
   }
 
+  mds_rank_t to = rdn->authority().first;
+  if (!mds->mdsmap->is_up(to)) {
+    // send_message_mds() would drop the request and nothing would reply
+    dout(10) << __func__ << ": mds." << to << " is not up" << dendl;
+    return;
+  }
+
   logger->inc(l_mdc_strays_reintegrated);
 
   // rename it to remote linkage .
@@ -699,10 +730,10 @@ void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn)
   req->set_filepath2(src);
   req->set_tid(tid);
 
-  auto ptr = std::make_unique<StrayEvalRequest>(CEPH_MDS_OP_RENAME, tid, straydn);
+  auto ptr = std::make_unique<StrayEvalRequest>(CEPH_MDS_OP_RENAME, tid, straydn, to);
   mds->internal_client_requests.emplace(tid, std::move(ptr));
 
-  mds->send_message_mds(req, rdn->authority().first);
+  mds->send_message_mds(req, to);
 }
 
 void StrayManager::migrate_stray(CDentry *dn, mds_rank_t to)
@@ -712,6 +743,12 @@ void StrayManager::migrate_stray(CDentry *dn, mds_rank_t to)
   if (dn->reintegration_reqid) {
     dout(20) << __func__ << ": stray dentry " << *dn
              << " is already under migrating" << dendl;
+    return;
+  }
+
+  if (!mds->mdsmap->is_up(to)) {
+    // send_message_mds() would drop the request and nothing would reply
+    dout(10) << __func__ << ": mds." << to << " is not up" << dendl;
     return;
   }
 
@@ -731,10 +768,41 @@ void StrayManager::migrate_stray(CDentry *dn, mds_rank_t to)
   req->set_filepath2(src);
   req->set_tid(tid);
 
-  auto ptr = std::make_unique<StrayEvalRequest>(CEPH_MDS_OP_RENAME, tid, dn);
+  auto ptr = std::make_unique<StrayEvalRequest>(CEPH_MDS_OP_RENAME, tid, dn, to);
   mds->internal_client_requests.emplace(tid, std::move(ptr));
 
   mds->send_message_mds(req, to);
+}
+
+void StrayManager::drop_requests_to(mds_rank_t who)
+{
+  std::vector<inodeno_t> migrating;
+  auto& reqs = mds->internal_client_requests;
+  for (auto it = reqs.begin(); it != reqs.end(); ) {
+    auto req = dynamic_cast<StrayEvalRequest*>(it->second.get());
+    if (!req || req->get_target() != who) {
+      ++it;
+      continue;
+    }
+    CDentry *dn = req->dentry;
+    dout(5) << __func__ << ": mds." << who << " will not reply to tid "
+            << it->first << ", dropping it for " << *dn << dendl;
+    auto dnl = dn->get_projected_linkage();
+    if (dnl->is_primary())
+      migrating.push_back(dnl->get_inode()->ino());
+    // releases the dentry
+    it = reqs.erase(it);
+  }
+
+  // a stopping mds waits for each stray it migrates, see
+  // MDCache::shutdown_export_strays(). A rename that send_message_mds()
+  // deferred until the target was active may still go out later. If it
+  // moves the stray first, the next migration gets -ENOENT, and its
+  // reply releases that request.
+  if (mds->is_stopping()) {
+    for (auto ino : migrating)
+      mds->mdcache->shutdown_export_stray_finish(ino);
+  }
 }
 
 StrayManager::StrayManager(MDSRank *mds, PurgeQueue &purge_queue_)

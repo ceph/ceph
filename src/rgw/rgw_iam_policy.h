@@ -227,6 +227,7 @@ enum action_t {
   s3vectorsDeleteVectorBucketPolicy,
   s3vectorsDeleteVectors,
   s3vectorsGetIndex,
+  s3vectorsGetIndexStats,
   s3vectorsGetVectorBucket,
   s3vectorsGetVectorBucketPolicy,
   s3vectorsGetVectors,
@@ -291,6 +292,13 @@ inline int op_to_perm(std::uint64_t op) {
   case s3ListBucketVersions:
   case s3ListMultipartUploadParts:
   case s3GetObjectVersionForReplication:
+  case s3vectorsGetVectors:
+  case s3vectorsGetVectorBucket:
+  case s3vectorsGetIndex:
+  case s3vectorsListVectors:
+  case s3vectorsListVectorBuckets:
+  case s3vectorsListIndexes:
+  case s3vectorsQueryVectors:
     return RGW_PERM_READ;
 
   case s3AbortMultipartUpload:
@@ -310,6 +318,12 @@ inline int op_to_perm(std::uint64_t op) {
   case s3ReplicateDelete:
   case s3ReplicateObject:
   case s3ReplicateTags:
+  case s3vectorsCreateIndex:
+  case s3vectorsCreateVectorBucket:
+  case s3vectorsDeleteIndex:
+  case s3vectorsDeleteVectorBucket:
+  case s3vectorsDeleteVectors:
+  case s3vectorsPutVectors:
     return RGW_PERM_WRITE;
 
   case s3GetAccelerateConfiguration:
@@ -332,6 +346,7 @@ inline int op_to_perm(std::uint64_t op) {
   case s3GetBucketObjectLockConfiguration:
   case s3GetBucketPublicAccessBlock:
   case s3GetBucketOwnershipControls:
+  case s3vectorsGetVectorBucketPolicy:
     return RGW_PERM_READ_ACP;
 
   case s3DeleteBucketPolicy:
@@ -356,6 +371,8 @@ inline int op_to_perm(std::uint64_t op) {
   case s3PutBucketObjectLockConfiguration:
   case s3PutBucketPublicAccessBlock:
   case s3PutBucketOwnershipControls:
+  case s3vectorsDeleteVectorBucketPolicy:
+  case s3vectorsPutVectorBucketPolicy:
     return RGW_PERM_WRITE_ACP;
 
   case snsGetTopicAttributes:
@@ -369,6 +386,7 @@ inline int op_to_perm(std::uint64_t op) {
     return RGW_PERM_WRITE;
 
   case s3All:
+  case s3vectorsAll:
     return RGW_PERM_FULL_CONTROL;
   }
   return RGW_PERM_INVALID;
@@ -489,7 +507,7 @@ struct Condition {
     }
   }
 
-  static boost::optional<ceph::real_time> as_date(const std::string& s) {
+  static std::optional<ceph::real_time> as_date(const std::string& s) {
     std::size_t p = 0;
 
     try {
@@ -502,9 +520,9 @@ struct Condition {
 				  * 1000000000)));
       }
 
-      return from_iso_8601(std::string_view(s), false);
+      return from_iso_8601(std::string_view(s), ceph::iso_8601_mode::strict);
     } catch (const std::logic_error& e) {
-      return boost::none;
+      return std::nullopt;
     }
   }
 

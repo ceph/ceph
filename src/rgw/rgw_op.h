@@ -89,6 +89,11 @@ std::tuple<bool, bool> rgw_check_policy_condition(const DoutPrefixProvider *dpp,
 
 int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s);
 
+int select_bucket_placement(const DoutPrefixProvider* dpp,
+                            const RGWZoneGroup& zonegroup,
+                            const RGWUserInfo& user,
+                            rgw_placement_rule& rule);
+
 int get_owner_quota_info(const DoutPrefixProvider* dpp,
                                 optional_yield y,
                                 rgw::sal::Driver* driver,
@@ -1229,9 +1234,10 @@ class RGWCreateBucket : public RGWOp {
 };
 
 class RGWDeleteBucket : public RGWOp {
+private:
+  bool log_op{true};
 protected:
   RGWObjVersionTracker objv_tracker;
-
 public:
   RGWDeleteBucket() {}
 
@@ -1244,6 +1250,7 @@ public:
   std::string canonical_name() const override { return fmt::format("REST.{}.BUCKET", s->info.method); }
   RGWOpType get_type() override { return RGW_OP_DELETE_BUCKET; }
   uint32_t op_mask() override { return RGW_OP_TYPE_DELETE; }
+  bool always_do_bucket_logging() const override { return log_op; }
 };
 
 struct rgw_slo_entry {
@@ -1625,6 +1632,8 @@ protected:
   const char *if_unmod;
   const char *if_match{nullptr};
   const char *if_nomatch{nullptr};
+  const char *dest_if_match{nullptr};
+  const char *dest_if_nomatch{nullptr};
   // Required or it is not a copy operation
   std::string_view copy_source;
   // Not actually required

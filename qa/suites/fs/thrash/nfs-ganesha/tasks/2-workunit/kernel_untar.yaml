@@ -1,0 +1,13 @@
+# qa/workunits/kernel_untar_build.sh, but with a cleanup that survives ganesha
+# restarts: see qa/workunits/fs/nfs/kernel_untar_build.sh.
+overrides:
+  check-counter:
+    counters:
+      mds:
+        - "mds.dir_split"
+tasks:
+- workunit:
+    timeout: 5h
+    clients:
+      all:
+        - fs/nfs/kernel_untar_build.sh

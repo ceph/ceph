@@ -34,7 +34,8 @@ Create NFS-Ganesha Cluster
    ceph nfs cluster create <cluster_id> [<placement>] [--ingress] [--virtual_ip <value>] \
           [--ingress-mode {default|keepalive-only|haproxy-standard|haproxy-protocol}] \
           [--ingress-placement <placement>] [--port <int>] \
-          [--enable-rdma] [--rdma_port <int>] [--enable-nfsv3] [-i <spec_file>]
+          [--enable-rdma] [--rdma_port <int>] [--enable-nfsv3] [--networks <value>...] \
+          [-i <spec_file>]
 
 This creates a common recovery pool for all NFS-Ganesha daemons, a new user based on
 ``cluster_id``, and a common NFS-Ganesha config RADOS object.
@@ -68,6 +69,9 @@ NFS can be deployed on a port other than 2049 (the default) with ``--port <port>
 
 By default, only NFSv4 protocol is enabled. To enable both NFSv3 and NFSv4 protocols,
 add the ``--enable-nfsv3`` flag.
+
+To bind NFS daemons to specific networks, use ``--networks <value>...`` with one or
+more CIDR network subnets (e.g., ``--networks 10.0.0.0/24``).
 
 To deploy NFS with a high-availability front-end (virtual IP and load balancer), add the
 ``--ingress`` flag and specify a virtual IP address. This will deploy a combination
@@ -283,6 +287,28 @@ Example use cases include:
              ALL = FULL_DEBUG;
          }
      }
+
+   .. note::
+
+      When deploying NFS with cephadm, a ``LOG`` block ``FACILITY`` that
+      writes to a file **must** use ``/var/log/ceph/`` as the destination
+      directory.  This is the only host directory bind-mounted into the NFS
+      container.  Logs written to any other path will stay inside the
+      container and will not be visible on the host.  For example::
+
+         LOG {
+             FACILITY {
+                 name = logfile;
+                 destination = "/var/log/ceph/ganesha.log";
+                 max_level = FULL_DEBUG;
+                 enable = active;
+             }
+         }
+
+      If ``log_to_file`` is already enabled (see
+      :ref:`cephadm-nfs-file-logging`), do **not** add a ``LOG`` block
+      ``FACILITY`` that also writes to a file — using both mechanisms
+      simultaneously causes every log event to be written twice.
 
 #. Adding custom export block.
 
@@ -1169,9 +1195,10 @@ If the NFS service is running on a non-standard port number:
 Troubleshooting
 ===============
 
-There are two methods for examining NFS-Ganesha logs:
+There are three methods for examining NFS-Ganesha logs:
 
-#. ``cephadm``: List the NFS daemons by running the following command:
+#. **STDERR / journald** (default): List the NFS daemons by running the
+   following command:
 
    .. prompt:: bash #
 
@@ -1183,6 +1210,19 @@ There are two methods for examining NFS-Ganesha logs:
    .. prompt:: bash #
 
       cephadm logs --fsid <fsid> --name nfs.mynfs.0.0.myhost.xkfzal
+
+#. **Log files on the host**: When ``log_to_file`` is enabled
+   (see :ref:`cephadm-nfs-file-logging`), NFS-Ganesha writes logs to a
+   per-daemon file on the host::
+
+      /var/log/ceph/<fsid>/<daemon_name>/ganesha.log
+
+   For example::
+
+      /var/log/ceph/<fsid>/nfs.mynfs.0.0.myhost.xkfzal/ganesha.log
+
+   Enable file logging by setting ``log_to_file: true`` in the NFS service
+   spec (see :ref:`cephadm-nfs-file-logging`).
 
 #. ``rook``:
 

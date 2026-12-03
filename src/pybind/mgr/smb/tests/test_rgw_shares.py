@@ -1,3 +1,5 @@
+from typing import Optional
+
 import json
 
 import pytest
@@ -7,33 +9,157 @@ import smb.external
 
 
 class _FakeToolExecer:
-    """Mock tool executor for testing RGW operations."""
+    """Mock tool executor for testing RGW operations.
+
+    Buckets are owned by 'testuser' unless overridden via the ``owners``
+    mapping of bucket name to owner user id (or account id).  The
+    ``accounts`` mapping of user id to account id makes ``user info``
+    report an ``account_id`` for that user.
+    """
+
+    def __init__(self, owners: Optional[dict[str, str]] = None) -> None:
+        self.owners: dict[str, str] = dict(owners or {})
+        self.accounts: dict[str, str] = {}
 
     def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
         """Mock tool_exec that returns success for RGW commands."""
         # Check if this is a radosgw-admin bucket stats command
         if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
             # Return mock bucket stats with owner field
+            bucket = cmd[cmd.index('--bucket') + 1]
             bucket_stats = json.dumps(
-                {'owner': 'testuser', 'bucket': 'my-bucket', 'usage': {}}
+                {
+                    'owner': self.owners.get(bucket, 'testuser'),
+                    'bucket': bucket,
+                    'usage': {},
+                }
             )
             return (0, bucket_stats, '')
         # Check if this is a radosgw-admin user info command
         if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
             # Return mock user info with credentials
+            info: dict = {
+                'user_id': 'testuser',
+                'keys': [
+                    {
+                        'access_key': 'AUTO_FETCHED_ACCESS_KEY',
+                        'secret_key': 'AUTO_FETCHED_SECRET_KEY',
+                    }
+                ],
+            }
+            uid = cmd[cmd.index('--uid') + 1]
+            if uid in self.accounts:
+                info['account_id'] = self.accounts[uid]
+            return (0, json.dumps(info), '')
+        # Default response for other commands
+        return (0, '{}', '')
+
+
+class _InvalidUserFakeToolExecer:
+    """Mock tool executor that simulates an invalid/non-existent user."""
+
+    def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Mock tool_exec that returns failure for non-existent user."""
+        # Check if this is a radosgw-admin bucket stats command
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket_stats = json.dumps(
+                {
+                    'owner': 'nonexistent_user',
+                    'bucket': 'my-bucket',
+                    'usage': {},
+                }
+            )
+            return (0, bucket_stats, '')
+        # User info fails for invalid user
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            return (1, '', 'ERROR: failed to get user info')
+        return (0, '{}', '')
+
+
+class _InvalidAccessKeyFakeToolExecer:
+    """Mock tool executor that has mismatched credentials (invalid access key)."""
+
+    def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Mock tool_exec with wrong access key."""
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket_stats = json.dumps(
+                {'owner': 'testuser', 'bucket': 'my-bucket', 'usage': {}}
+            )
+            return (0, bucket_stats, '')
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            # Return user info but with different access key
             user_info = json.dumps(
                 {
                     'user_id': 'testuser',
                     'keys': [
                         {
-                            'access_key': 'AUTO_FETCHED_ACCESS_KEY',
+                            'access_key': 'DIFFERENT_ACCESS_KEY',
                             'secret_key': 'AUTO_FETCHED_SECRET_KEY',
                         }
                     ],
                 }
             )
             return (0, user_info, '')
-        # Default response for other commands
+        return (0, '{}', '')
+
+
+class _SuspendedUserFakeToolExecer:
+    """Mock tool executor that returns a suspended user."""
+
+    def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Mock tool_exec returning suspended user."""
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket_stats = json.dumps(
+                {
+                    'owner': 'suspended_user',
+                    'bucket': 'my-bucket',
+                    'usage': {},
+                }
+            )
+            return (0, bucket_stats, '')
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            # Return user info with suspended flag set
+            user_info = json.dumps(
+                {
+                    'user_id': 'suspended_user',
+                    'suspended': 1,
+                    'keys': [
+                        {
+                            'access_key': 'SUSPENDED_USER_ACCESS_KEY',
+                            'secret_key': 'SUSPENDED_USER_SECRET_KEY',
+                        }
+                    ],
+                }
+            )
+            return (0, user_info, '')
+        return (0, '{}', '')
+
+
+class _InactiveKeyFakeToolExecer:
+    """Mock tool executor that returns user with inactive key."""
+
+    def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Mock tool_exec returning user with inactive key."""
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket_stats = json.dumps(
+                {'owner': 'testuser', 'bucket': 'my-bucket', 'usage': {}}
+            )
+            return (0, bucket_stats, '')
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            # Return user info with inactive key
+            user_info = json.dumps(
+                {
+                    'user_id': 'testuser',
+                    'keys': [
+                        {
+                            'access_key': 'INACTIVE_ACCESS_KEY',
+                            'secret_key': 'INACTIVE_SECRET_KEY',
+                            'active': False,
+                        }
+                    ],
+                }
+            )
+            return (0, user_info, '')
         return (0, '{}', '')
 
 
@@ -67,6 +193,11 @@ def test_internal_apply_cluster_and_rgw_share(thandler):
                 source_type=smb.resources.UserGroupSourceType.EMPTY,
             ),
         ],
+        share_defaults=smb.resources.ShareDefaults(
+            availability=smb.resources.ShareAvailability(
+                persistent_handles=True
+            )
+        ),
     )
     share = smb.resources.Share(
         cluster_id='rgwtest',
@@ -95,6 +226,12 @@ def test_internal_apply_cluster_and_rgw_share(thandler):
 
     # Verify share uses credential_ref pointing to the auto-created credential
     share_data = thandler.internal_store.data[('shares', 'rgwtest.rgwshare1')]
+    assert 'availability' not in share_data
+    cfg = thandler.public_store['rgwtest', 'config.smb'].get()
+    assert (
+        'continuous availability' not in cfg['shares'][share.name]['options']
+    )
+    assert cfg['globals']['rgwtest']['options']['persistent handles'] == 'yes'
     cred_ref = share_data['rgw']['credential_ref']
     assert ('rgw_creds', cred_ref) in thandler.internal_store.data
     assert (
@@ -123,6 +260,7 @@ def test_apply_rgw_share_with_credentials(thandler):
             user_id='rgwuser',
         ),
     )
+    thandler._tool_execer.owners['test-bucket'] = 'rgwuser'
     rg = thandler.apply([cluster, share])
     assert rg.success, rg.to_simplified()
 
@@ -299,6 +437,7 @@ def test_multiple_rgw_shares_same_cluster(thandler):
             user_id='user2',
         ),
     )
+    thandler._tool_execer.owners.update(bucket1='user1', bucket2='user2')
     rg = thandler.apply([cluster, share1, share2])
     assert rg.success, rg.to_simplified()
 
@@ -356,6 +495,9 @@ def test_rgw_credential_reuse_same_user(thandler):
             user_id='shareduser',
         ),
     )
+    thandler._tool_execer.owners.update(
+        bucket1='shareduser', bucket2='shareduser'
+    )
     rg = thandler.apply([cluster, share1, share2])
     assert rg.success, rg.to_simplified()
 
@@ -379,6 +521,144 @@ def test_rgw_credential_reuse_same_user(thandler):
         thandler.internal_store.data[('rgw_creds', cred1_ref)]['user_id']
         == 'shareduser'
     )
+
+
+def test_rgw_bucket_owned_by_different_user(thandler):
+    """Test that a share fails when the bucket is owned by a different valid user."""
+    from smb.rgw import validate_rgw_bucket
+
+    # user1 and user2 are both valid RGW users, but bucket1 belongs to user1
+    thandler._tool_execer.owners['bucket1'] = 'user1'
+
+    # Direct validation: passes for the owner, raises for any other user
+    validate_rgw_bucket(thandler._tool_execer, 'bucket1', 'user1')
+    with pytest.raises(ValueError):
+        validate_rgw_bucket(thandler._tool_execer, 'bucket1', 'user2')
+
+    cluster = _cluster(
+        cluster_id='ownermismatch',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    # Negative: user2 is not the owner of bucket1, so the share is rejected
+    bad_share = smb.resources.Share(
+        cluster_id='ownermismatch',
+        share_id='badshare',
+        name='RGW Bad Share',
+        rgw=smb.resources.RGWStorage(bucket='bucket1', user_id='user2'),
+    )
+    rg = thandler.apply([cluster, bad_share])
+    assert rg.success is False
+    assert (
+        'shares',
+        'ownermismatch.badshare',
+    ) not in thandler.internal_store.data
+
+    # Positive control: same bucket with its real owner is accepted
+    good_share = smb.resources.Share(
+        cluster_id='ownermismatch',
+        share_id='goodshare',
+        name='RGW Good Share',
+        rgw=smb.resources.RGWStorage(bucket='bucket1', user_id='user1'),
+    )
+    rg = thandler.apply([cluster, good_share])
+    assert rg.success is True
+    assert (
+        'shares',
+        'ownermismatch.goodshare',
+    ) in thandler.internal_store.data
+
+
+def test_rgw_bucket_owned_by_account(thandler):
+    """Buckets created by account users are owned by the account id."""
+    from smb.rgw import validate_rgw_bucket
+
+    account = 'RGW33567154695143645'
+    thandler._tool_execer.owners['acctbucket'] = account
+    thandler._tool_execer.accounts.update(
+        acctuser=account, otheruser='RGW00000000000000001'
+    )
+
+    # Member of the owning account is accepted; others are rejected
+    validate_rgw_bucket(thandler._tool_execer, 'acctbucket', 'acctuser')
+    with pytest.raises(ValueError):
+        validate_rgw_bucket(thandler._tool_execer, 'acctbucket', 'otheruser')
+    with pytest.raises(ValueError):
+        validate_rgw_bucket(thandler._tool_execer, 'acctbucket', 'plainuser')
+
+    cluster = _cluster(
+        cluster_id='acctcluster',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    # Auto-created credential path
+    share = smb.resources.Share(
+        cluster_id='acctcluster',
+        share_id='acctshare',
+        name='RGW Account Share',
+        rgw=smb.resources.RGWStorage(bucket='acctbucket', user_id='acctuser'),
+    )
+    rg = thandler.apply([cluster, share])
+    assert rg.success, rg.to_simplified()
+
+    # Without user_id the owner is an account id, which is not a user
+    nouser = smb.resources.Share(
+        cluster_id='acctcluster',
+        share_id='acctnouser',
+        name='RGW Account No User',
+        rgw=smb.resources.RGWStorage(bucket='acctbucket'),
+    )
+    rg = thandler.apply([cluster, nouser])
+    assert rg.success is False
+    assert 'provide a member user_id' in str(rg.to_simplified())
+
+    # Explicit credential_ref path
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='acctcred',
+        user_id='acctuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+    )
+    share2 = smb.resources.Share(
+        cluster_id='acctcluster',
+        share_id='acctshare2',
+        name='RGW Account Share 2',
+        rgw=smb.resources.RGWStorage(
+            bucket='acctbucket', credential_ref='acctcred'
+        ),
+    )
+    rg = thandler.apply([cluster, cred, share2])
+    assert rg.success, rg.to_simplified()
+
+
+def test_rgw_bucket_owner_check_user_lookup_failure():
+    """A failed user lookup is reported as such, not as an owner mismatch."""
+    from smb.rgw import validate_rgw_bucket
+
+    class _UserInfoFailsToolExecer(_FakeToolExecer):
+        def tool_exec(self, cmd):
+            if 'user' in cmd and 'info' in cmd:
+                return (1, '', 'ERROR: could not fetch user info')
+            return super().tool_exec(cmd)
+
+    executor = _UserInfoFailsToolExecer()
+    executor.owners['bucket1'] = 'user1'
+
+    # Owner matches directly: no user lookup is needed, so it still passes
+    validate_rgw_bucket(executor, 'bucket1', 'user1')
+
+    # Owner differs: the account lookup fails and the error says so
+    with pytest.raises(ValueError, match='could not be looked up') as exc:
+        validate_rgw_bucket(executor, 'bucket1', 'user2')
+    assert 'not by user' not in str(exc.value)
 
 
 # ---- priv-store credential isolation tests ----
@@ -561,6 +841,7 @@ def test_multi_share_stub_covers_all_rgw_shares(split_handler):
             user_id='u2',
         ),
     )
+    h._tool_execer.owners.update(bucket1='u1', bucket2='u2')
     rg = h.apply([cluster, share1, share2])
     assert rg.success, rg.to_simplified()
 
@@ -723,6 +1004,10 @@ def test_external_cluster_mixed_users(thandler):
         [ext_cluster, cluster, cephfs_share, credential, rgw_share]
     )
     assert rg.success, rg.to_simplified()
+
+    # spec backup in the public store must not contain the keys
+    backup = json.dumps(thandler.public_store['exo-mixed', 'spec.smb'].get())
+    assert 'AQExternal' not in backup
 
     # Verify external cluster has both users
     ext_data = thandler.internal_store.data[
@@ -992,6 +1277,7 @@ def test_rgw_share_acl_configuration(thandler):
             user_id='acluser',
         ),
     )
+    thandler._tool_execer.owners['acl-bucket'] = 'acluser'
     rg = thandler.apply([cluster, share])
     assert rg.success, rg.to_simplified()
 
@@ -1133,12 +1419,12 @@ def test_tenant_user_extraction():
 
     # Test plain user format (no tenant)
     tenant, user = _split_tenant_user_id('plainuser')
-    assert tenant == ''
+    assert tenant is None
     assert user == 'plainuser'
 
     # Test empty string
     tenant, user = _split_tenant_user_id('')
-    assert tenant == ''
+    assert tenant is None
     assert user == ''
 
 
@@ -1148,15 +1434,17 @@ def test_tenant_aware_bucket_validation():
 
     executor = _TenantAwareFakeToolExecer()
 
-    # Validate bucket with tenant-aware user_id
-    result = validate_rgw_bucket(
+    # Validate bucket with tenant-aware user_id (raises on failure)
+    validate_rgw_bucket(
         executor, 'tenant-bucket', user_id='mytenant$tenantuser'
     )
-    assert result is True
 
     # Validate bucket with plain user_id
-    result = validate_rgw_bucket(executor, 'my-bucket', user_id='testuser')
-    assert result is True
+    validate_rgw_bucket(executor, 'my-bucket', user_id='testuser')
+
+    # Validate bucket with an empty tenant prefix ("$user"): the owner is
+    # reported without the "$", so it must still match
+    validate_rgw_bucket(executor, 'my-bucket', user_id='$testuser')
 
 
 def test_fetch_rgw_credentials_with_tenant():
@@ -1352,3 +1640,641 @@ def test_tenant_bucket_without_user_id_fails():
 
     with pytest.raises(ValueError):
         fetch_rgw_credentials(executor, 'tenant-bucket', user_id='')
+
+
+def test_rgw_share_with_invalid_user():
+    """Test that RGW share creation fails when provided user does not exist."""
+    # Use a custom handler with the invalid user executor
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_InvalidUserFakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='invaliduser',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    # Create credential with invalid user
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='invalid_cred_1',
+        user_id='nonexistent_user',
+        access_key_id='SOME_ACCESS_KEY',
+        secret_access_key='SOME_SECRET_KEY',
+        linked_to_cluster='invaliduser',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='invaliduser',
+        share_id='invalidshare',
+        name='Invalid User Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='invalid_cred_1',
+        ),
+    )
+
+    # Apply should fail because user does not exist
+    rg = handler.apply([cluster, cred, share])
+    assert not rg.success, 'Expected share creation to fail with invalid user'
+    # Verify share was not created
+    assert (
+        'shares',
+        'invaliduser.invalidshare',
+    ) not in handler.internal_store.data
+
+
+def test_rgw_share_with_invalid_access_key():
+    """Test that RGW share creation fails when provided access key does not match."""
+    # Use a custom handler with the mismatched key executor
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_InvalidAccessKeyFakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='invalidkey',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    # Create credential with wrong access key
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='mismatch_cred_1',
+        user_id='testuser',
+        access_key_id='WRONG_ACCESS_KEY',  # This doesn't match what the mock returns
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='invalidkey',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='invalidkey',
+        share_id='mismatchshare',
+        name='Mismatched Key Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='mismatch_cred_1',
+        ),
+    )
+
+    # Apply should fail because access key does not match
+    rg = handler.apply([cluster, cred, share])
+    assert (
+        not rg.success
+    ), 'Expected share creation to fail with mismatched access key'
+    # Verify share was not created
+    assert (
+        'shares',
+        'invalidkey.mismatchshare',
+    ) not in handler.internal_store.data
+
+
+def test_rgw_share_with_suspended_user():
+    """Test that RGW share creation fails when user is suspended."""
+    # Use a custom handler with the suspended user executor
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_SuspendedUserFakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='suspendeduser',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    # Create credential with suspended user
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='suspended_cred_1',
+        user_id='suspended_user',
+        access_key_id='SUSPENDED_USER_ACCESS_KEY',
+        secret_access_key='SUSPENDED_USER_SECRET_KEY',
+        linked_to_cluster='suspendeduser',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='suspendeduser',
+        share_id='suspendedshare',
+        name='Suspended User Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='suspended_cred_1',
+        ),
+    )
+
+    # Apply should fail because user is suspended
+    rg = handler.apply([cluster, cred, share])
+    assert (
+        not rg.success
+    ), 'Expected share creation to fail with suspended user'
+    # Verify share was not created
+    assert (
+        'shares',
+        'suspendeduser.suspendedshare',
+    ) not in handler.internal_store.data
+
+
+def test_rgw_share_with_inactive_key():
+    """Test that RGW share creation fails when key is inactive."""
+    # Use a custom handler with the inactive key executor
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_InactiveKeyFakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='inactivekey',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    # Create credential with inactive key
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='inactive_cred_1',
+        user_id='testuser',
+        access_key_id='INACTIVE_ACCESS_KEY',
+        secret_access_key='INACTIVE_SECRET_KEY',
+        linked_to_cluster='inactivekey',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='inactivekey',
+        share_id='inactiveshare',
+        name='Inactive Key Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='inactive_cred_1',
+        ),
+    )
+
+    # Apply should fail because key is inactive
+    rg = handler.apply([cluster, cred, share])
+    assert not rg.success, 'Expected share creation to fail with inactive key'
+    # Verify share was not created
+    assert (
+        'shares',
+        'inactivekey.inactiveshare',
+    ) not in handler.internal_store.data
+
+
+def test_credential_only_update_with_invalid_creds():
+    """Test that updating just credentials (without share) still validates them.
+
+    This tests the fix for the reviewer comment: "Updating an RGWCredential
+    without reapplying its share bypasses this check, allowing invalid keys
+    to be saved and potentially breaking existing shares."
+    """
+    # First phase: Create valid cluster, share, and credentials
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='credupdate',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    # Create valid credential and share
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-1',
+        user_id='testuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credupdate',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='credupdate',
+        share_id='credshare',
+        name='Credential Update Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='valid-cred-1',
+        ),
+    )
+
+    # Apply initial resources - should succeed
+    rg = handler.apply([cluster, cred, share])
+    assert rg.success, 'Expected initial setup to succeed'
+    assert ('shares', 'credupdate.credshare') in handler.internal_store.data
+
+    # Second phase: Try to update credential to have suspended user
+    # WITHOUT reapplying the share
+    ext_store2 = smb.config_store.MemConfigStore()
+    handler2 = smb.handler.ClusterConfigHandler(
+        internal_store=handler.internal_store,  # Keep same internal store
+        public_store=ext_store2,
+        priv_store=ext_store2,
+        mon_cmd_issuer=None,
+        tool_execer=_SuspendedUserFakeToolExecer(),
+    )
+
+    # Update credential to use suspended user, but don't update the share
+    updated_cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-1',
+        user_id='suspended_user',
+        access_key_id='SUSPENDED_USER_ACCESS_KEY',
+        secret_access_key='SUSPENDED_USER_SECRET_KEY',
+        linked_to_cluster='credupdate',
+    )
+
+    # Apply should fail - credential validation should catch suspended user
+    # even though we're not touching the share
+    rg2 = handler2.apply([updated_cred])
+    assert (
+        not rg2.success
+    ), 'Expected credential-only update to fail with suspended user'
+
+
+def test_credential_only_update_with_inactive_key():
+    """Test that updating just credentials with inactive key is rejected.
+
+    Similar to test_credential_only_update_with_invalid_creds but for
+    inactive keys to ensure credential-only updates are fully validated.
+    """
+    # First phase: Create valid cluster, share, and credentials
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='credupdate2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-2',
+        user_id='testuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credupdate2',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='credupdate2',
+        share_id='credshare2',
+        name='Credential Update Share 2',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='valid-cred-2',
+        ),
+    )
+
+    # Apply initial resources - should succeed
+    rg = handler.apply([cluster, cred, share])
+    assert rg.success, 'Expected initial setup to succeed'
+    assert ('shares', 'credupdate2.credshare2') in handler.internal_store.data
+
+    # Second phase: Try to update credential to have inactive key
+    ext_store2 = smb.config_store.MemConfigStore()
+    handler2 = smb.handler.ClusterConfigHandler(
+        internal_store=handler.internal_store,
+        public_store=ext_store2,
+        priv_store=ext_store2,
+        mon_cmd_issuer=None,
+        tool_execer=_InactiveKeyFakeToolExecer(),
+    )
+
+    # Update credential to use inactive key
+    updated_cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-2',
+        user_id='testuser',
+        access_key_id='INACTIVE_ACCESS_KEY',
+        secret_access_key='INACTIVE_SECRET_KEY',
+        linked_to_cluster='credupdate2',
+    )
+
+    # Apply should fail - credential validation should catch inactive key
+    rg2 = handler2.apply([updated_cred])
+    assert (
+        not rg2.success
+    ), 'Expected credential-only update to fail with inactive key'
+
+
+def test_credential_only_update_with_valid_creds():
+    """Test that updating credentials with valid credentials succeeds.
+
+    Positive counterpart to the invalid-credential update tests — confirms
+    that _check_rgw_credential_present does not block a legitimate update.
+    """
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='credupdate3',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-3',
+        user_id='testuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credupdate3',
+    )
+
+    share = smb.resources.Share(
+        cluster_id='credupdate3',
+        share_id='credshare3',
+        name='Credential Update Share 3',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='valid-cred-3',
+        ),
+    )
+
+    # Apply initial resources - should succeed
+    rg = handler.apply([cluster, cred, share])
+    assert rg.success, 'Expected initial setup to succeed'
+    assert ('shares', 'credupdate3.credshare3') in handler.internal_store.data
+
+    # Second phase: update credential with still-valid credentials
+    ext_store2 = smb.config_store.MemConfigStore()
+    handler2 = smb.handler.ClusterConfigHandler(
+        internal_store=handler.internal_store,
+        public_store=ext_store2,
+        priv_store=ext_store2,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+
+    updated_cred = smb.resources.RGWCredential(
+        rgw_credential_id='valid-cred-3',
+        user_id='testuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credupdate3',
+    )
+
+    # Apply should succeed - credentials are still valid
+    rg2 = handler2.apply([updated_cred])
+    assert (
+        rg2.success
+    ), 'Expected credential-only update with valid creds to succeed'
+
+
+def test_credential_update_to_non_owner_user_rejected(thandler):
+    """Changing the user on a credential must re-check bucket ownership.
+
+    The share was created while 'user1' owned the bucket.  Updating the
+    credential (without re-staging the share) to 'user2' passes the key
+    check, but user2 does not own the bucket, so it must be rejected.
+    """
+    thandler._tool_execer.owners['ownedbucket'] = 'user1'
+
+    cluster = _cluster(
+        cluster_id='credowner',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='owner-cred',
+        user_id='user1',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credowner',
+    )
+    share = smb.resources.Share(
+        cluster_id='credowner',
+        share_id='ownershare',
+        name='Credential Owner Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='ownedbucket',
+            credential_ref='owner-cred',
+        ),
+    )
+    rg = thandler.apply([cluster, cred, share])
+    assert rg.success, rg.to_simplified()
+
+    # Credential switched to a user that does not own the bucket
+    bad_cred = smb.resources.RGWCredential(
+        rgw_credential_id='owner-cred',
+        user_id='user2',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credowner',
+    )
+    rg = thandler.apply([bad_cred])
+    assert rg.success is False
+    assert 'ownedbucket' in str(rg.to_simplified())
+
+    # Same for a credential that is not linked to a cluster
+    unlinked = smb.resources.RGWCredential(
+        rgw_credential_id='owner-cred',
+        user_id='user2',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+    )
+    rg = thandler.apply([unlinked])
+    assert rg.success is False
+
+    # Switching to the account that owns the bucket is accepted
+    thandler._tool_execer.accounts['user2'] = 'RGW33567154695143645'
+    thandler._tool_execer.owners['ownedbucket'] = 'RGW33567154695143645'
+    rg = thandler.apply([bad_cred])
+    assert rg.success, rg.to_simplified()
+
+
+def test_credential_update_same_user_skips_bucket_owner_check(thandler):
+    """Re-applying a credential for the same user must not be blocked by a
+    share whose bucket has since changed owner (e.g. during key rotation).
+    """
+    thandler._tool_execer.owners['rotbucket'] = 'user1'
+
+    cluster = _cluster(
+        cluster_id='credrotate',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='rotate-cred',
+        user_id='user1',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credrotate',
+    )
+    share = smb.resources.Share(
+        cluster_id='credrotate',
+        share_id='rotshare',
+        name='Credential Rotate Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='rotbucket',
+            credential_ref='rotate-cred',
+        ),
+    )
+    rg = thandler.apply([cluster, cred, share])
+    assert rg.success, rg.to_simplified()
+
+    # The bucket is re-linked to another owner behind SMB's back
+    thandler._tool_execer.owners['rotbucket'] = 'user2'
+
+    # Same user, linked and unlinked: no ownership re-check
+    rg = thandler.apply([cred])
+    assert rg.success, rg.to_simplified()
+    unlinked = smb.resources.RGWCredential(
+        rgw_credential_id='rotate-cred',
+        user_id='user1',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+    )
+    rg = thandler.apply([unlinked])
+    assert rg.success, rg.to_simplified()
+
+    # Changing the user does trigger the check
+    changed = smb.resources.RGWCredential(
+        rgw_credential_id='rotate-cred',
+        user_id='user3',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='credrotate',
+    )
+    rg = thandler.apply([changed])
+    assert rg.success is False
+    assert 'rotbucket' in str(rg.to_simplified())
+
+
+def test_share_staged_with_stale_credential():
+    """Test that a share staged against a pre-existing invalid credential is rejected.
+
+    Covers the gap where a credential was stored in a previous transaction and
+    has since become invalid (user suspended, key deactivated, etc.).
+    Staging only the share — without re-staging the credential — must still
+    validate the referenced credential against RGW.
+    """
+    # Phase 1: Create cluster and a valid credential (without a share)
+    ext_store = smb.config_store.MemConfigStore()
+    handler = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+
+    cluster = _cluster(
+        cluster_id='stalecred',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+
+    cred = smb.resources.RGWCredential(
+        rgw_credential_id='stale-cred-1',
+        user_id='testuser',
+        access_key_id='AUTO_FETCHED_ACCESS_KEY',
+        secret_access_key='AUTO_FETCHED_SECRET_KEY',
+        linked_to_cluster='stalecred',
+    )
+
+    # Store cluster and credential — no share yet
+    rg = handler.apply([cluster, cred])
+    assert rg.success, 'Expected initial cluster+credential setup to succeed'
+    assert ('clusters', 'stalecred') in handler.internal_store.data
+    assert ('rgw_creds', 'stale-cred-1') in handler.internal_store.data
+
+    # Phase 2: Credential has become invalid (user suspended) between transactions.
+    # Stage only the share — the credential is NOT re-staged.
+    # The share check must still validate the existing stored credential.
+    ext_store2 = smb.config_store.MemConfigStore()
+    handler2 = smb.handler.ClusterConfigHandler(
+        internal_store=handler.internal_store,
+        public_store=ext_store2,
+        priv_store=ext_store2,
+        mon_cmd_issuer=None,
+        tool_execer=_SuspendedUserFakeToolExecer(),
+    )
+
+    share = smb.resources.Share(
+        cluster_id='stalecred',
+        share_id='staleshare',
+        name='Stale Credential Share',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            credential_ref='stale-cred-1',
+        ),
+    )
+
+    # Apply only the share — credential is pre-existing but now invalid
+    rg2 = handler2.apply([share])
+    assert (
+        not rg2.success
+    ), 'Expected share creation to fail when referenced credential is invalid'
+    assert (
+        'shares',
+        'stalecred.staleshare',
+    ) not in handler2.internal_store.data

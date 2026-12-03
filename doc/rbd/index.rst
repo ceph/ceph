@@ -4,20 +4,20 @@
  Ceph Block Device
 ===================
 
+.. meta::
+   :description: Ceph block devices (RBD): create images, attach them to hosts and virtual machines, export them through gateways, protect and tune them, and look up their settings.
+   :ceph-page-type: assembly
+
 .. index:: Ceph Block Device; introduction
 
-A block is a sequence of bytes (often 512).
-Block-based storage interfaces are a mature and common way to store data on
-media including HDDs, SSDs, CDs, floppy disks, and even tape.
-The ubiquity of block device interfaces is a perfect fit for interacting
-with mass data storage including Ceph.
-
-Ceph block devices are thin-provisioned, resizable, and store data striped over
-multiple OSDs.  Ceph block devices leverage
-:abbr:`RADOS (Reliable Autonomic Distributed Object Store)` capabilities
-including snapshotting, replication and strong consistency. Ceph block
-storage clients communicate with Ceph clusters through kernel modules or
-the ``librbd`` library.
+A :term:`Ceph Block Device` (RBD) image presents its data as blocks, each a
+sequence of bytes (often 512). Images are thin-provisioned and resizable,
+store their data striped over multiple :term:`OSDs <Ceph OSD>`, and use
+:term:`RADOS` capabilities such as snapshotting, replication, and strong
+consistency. Linux hosts use an image through the kernel module, and
+applications use it through the ``librbd`` library. Both talk to the cluster
+over the :abbr:`RADOS (Reliable Autonomic Distributed Object Store)` protocol.
+To use Ceph Block Devices, you must have access to a running Ceph cluster.
 
 .. ditaa::
 
@@ -29,47 +29,105 @@ the ``librbd`` library.
             |          OSDs          | |        Monitors        |
             +------------------------+ +------------------------+
 
-.. note:: Kernel modules can use Linux page caching. For ``librbd``-based
-   applications, Ceph supports `RBD Caching`_.
-
-Ceph's block devices deliver high performance with vast scalability to
-`kernel modules`_, or to :abbr:`KVMs (kernel virtual machines)` such as `QEMU`_, and
-cloud-based computing systems like `OpenStack`_, `OpenNebula`_ and `CloudStack`_
-that rely on libvirt and QEMU to integrate with Ceph block devices. You can use
-the same cluster to operate the :ref:`Ceph RADOS Gateway <object-gateway>`, the
-:ref:`Ceph File System <ceph-file-system>`, and Ceph block devices simultaneously.
-
-.. important:: To use Ceph Block Devices, you must have access to a running
-   Ceph cluster.
-
 .. toctree::
-        :maxdepth: 1
+   :maxdepth: 1
+   :hidden:
 
-	Basic Commands <rados-rbd-cmds>
+   Basic Commands <rados-rbd-cmds>
+   Operations <rbd-operations>
+   Integrations <rbd-integrations>
+   Manpages <man/index>
+   APIs <api/index>
 
-.. toctree::
-        :maxdepth: 2
+.. rubric:: Create and Manage Images
 
-        Operations <rbd-operations>
+- :ref:`Creating and Mounting a Block Device <quick-rbd>`: create a first
+  image on a new cluster, map it on a Linux client, and mount a file system
+  on it.
+- :doc:`Basic Block Device Commands <rados-rbd-cmds>`: create a
+  :term:`pool <Pools>` and a user, then create, list, inspect, resize, remove,
+  and restore images.
 
-.. toctree::
-	:maxdepth: 2
+.. rubric:: Attach Images to Hosts and Virtual Machines
 
-        Integrations <rbd-integrations>
+- :doc:`rbd-ko`: map an image to a device such as ``/dev/rbd0`` on a Linux
+  host, show the mapping, and unmap it.
+- :doc:`Windows <rbd-windows>`: map images as disks on a Windows host, and
+  use them for Hyper-V virtual machines.
+- :doc:`QEMU <qemu-rbd>`: create images and attach them to virtual machines
+  that run on QEMU with :abbr:`KVM (Kernel-based Virtual Machine)`.
+- :doc:`libvirt <libvirt>`: set up libvirt so that its virtual machines use
+  images through QEMU and ``librbd``.
+- :doc:`OpenStack <rbd-openstack>`: attach images to OpenStack instances
+  through libvirt and QEMU.
+- :doc:`CloudStack <rbd-cloudstack>`: use images as CloudStack primary
+  storage through libvirt and QEMU.
+- `OpenNebula`_: use images in an OpenNebula Ceph datastore through libvirt
+  and QEMU, as described in the OpenNebula documentation.
+- :doc:`Kubernetes <rbd-kubernetes>`: use images as Kubernetes volumes, which
+  :ref:`Ceph CSI <ceph-csi>` creates and maps on worker nodes.
+- :doc:`Nomad <rbd-nomad>`: use images for Nomad workloads, which Ceph CSI
+  provisions or imports.
 
-.. toctree::
-	:maxdepth: 2
+.. rubric:: Export Images through a Gateway
 
-	Manpages <man/index>
+- :ref:`NVMe-oF Gateway <ceph-nvmeof>`: export images over NVMe/TCP to Linux
+  and VMware hosts.
+- :ref:`iSCSI Gateway <ceph-iscsi>`: export images as SCSI disks over iSCSI
+  to clients without Ceph support. The iSCSI gateway is deprecated, and new
+  deployments should not use it.
 
-.. toctree::
-	:maxdepth: 2
+.. rubric:: Protect and Move Images
 
-	APIs <api/index>
+- :doc:`Snapshots <rbd-snapshot>`: create, list, roll back, and delete
+  snapshots, and clone images from a snapshot.
+- :doc:`RBD Mirroring <rbd-mirroring>`: mirror images asynchronously between
+  two Ceph clusters, journal-based or snapshot-based.
+- :doc:`Image Live-Migration <rbd-live-migration>`: move an image to another
+  pool, image format, or layout, or import one from another Ceph cluster or
+  an external data source.
+- :doc:`Image Encryption <rbd-encryption>`: encrypt an image with LUKS.
 
-.. _RBD Caching: ./rbd-config-ref/
-.. _kernel modules: ./rbd-ko/
-.. _QEMU: ./qemu-rbd/
-.. _OpenStack: ./rbd-openstack
-.. _OpenNebula: https://docs.opennebula.io/stable/open_cluster_deployment/storage_setup/ceph_ds.html
-.. _CloudStack: ./rbd-cloudstack
+.. rubric:: Tune and Test Performance
+
+- :doc:`Persistent Read-only Cache <rbd-persistent-read-only-cache>`: cache a
+  parent image on the local disk of a client host, to speed up reads from its
+  clones.
+- :doc:`Persistent Write Log Cache <rbd-persistent-write-log-cache>`: keep a
+  persistent write-back cache for ``librbd`` clients on a local SSD.
+- :doc:`RBD Replay <rbd-replay>`: capture an RBD workload and replay it,
+  against the same image or a different one.
+
+.. rubric:: Learn
+
+- :ref:`Ceph Clients <architecture_ceph_clients>`: how Ceph stripes an image
+  over objects and spreads them across the cluster through
+  :term:`placement groups <Placement Groups (PGs)>`.
+- :ref:`RBD Exclusive Locks <rbd-exclusive-locks>`: how write access to an
+  image passes between clients, and how a client that takes over the lock
+  blocklists a holder that stopped responding.
+
+.. rubric:: Look Up
+
+- :doc:`rbd-config-ref`: the ``librbd`` options, including RBD caching, and
+  the image features.
+- :doc:`Manpages <man/index>`: ``rbd``, ``rbd-nbd``, ``rbdmap``, and the
+  other block device commands.
+- :doc:`APIs <api/index>`: the ``librbd`` Python API.
+
+.. rubric:: Next Steps
+
+- Run the :ref:`Ceph Object Gateway <object-gateway>` and the
+  :ref:`Ceph File System <ceph-file-system>` on the same cluster, at the same
+  time as block devices.
+
+.. rubric:: Additional Resources
+
+- :ref:`Troubleshooting <rados_troubleshooting>`: what to check when a
+  cluster is unhealthy.
+- :doc:`Glossary </glossary>`: definitions of the terms used throughout this
+  documentation.
+- :ref:`Documenting Ceph <documenting_ceph>`: how to fix or improve this
+  documentation.
+
+.. _OpenNebula: https://docs.opennebula.io/stable/product/cluster_configuration/storage_system/ceph_ds/

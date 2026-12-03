@@ -81,9 +81,9 @@ click on `New issue`_.
 Slack
 -----
 
-Ceph developers and users chat on `Ceph's Slack`_.
-
-.. _`Ceph's Slack`: https://join.slack.com/t/ceph-storage/shared_invite/zt-32hkefbs5-f6qZDZLd5U8CYj7drBTHFw
+Ceph developers and users chat on the ``ceph-storage`` Slack workspace. Slack
+invite links expire, so the current invite link is kept in one place: see
+:ref:`Ceph Community Channels <get-involved>`.
 
 .. _mailing-list:
 
@@ -126,7 +126,7 @@ IRC
 In addition to mailing lists, the Ceph community also communicates in real time
 using `Internet Relay Chat`_.
 
-.. _`Internet Relay Chat`: http://www.irchelp.org/
+.. _`Internet Relay Chat`: https://www.irchelp.org/
 
 The Ceph community gathers in the #ceph channel of the Open and Free Technology
 Community (OFTC) IRC network.
@@ -189,8 +189,26 @@ Building from source
 
 See instructions at :doc:`/install/build-ceph`.
 
-Using ccache to speed up local builds
--------------------------------------
+Speeding up local builds
+------------------------
+
+Using a faster linker
+~~~~~~~~~~~~~~~~~~~~~
+
+With the default ``ld.bfd``, linking takes a large share of incremental build
+time. ``lld`` and ``mold`` link several times faster:
+
+.. prompt:: bash $
+
+  cmake -DCMAKE_LINKER_TYPE=LLD ..
+
+``CMAKE_LINKER_TYPE`` accepts ``BFD``, ``LLD`` and ``MOLD``. ``lld`` needs the
+least CPU and memory when many targets are relinked at once; ``mold`` is
+slightly faster for a single binary. ``librados`` always links with ``ld.bfd``,
+the only one of the three that handles its symbol versions.
+
+Using ccache
+~~~~~~~~~~~~
 `ccache`_ can make the process of rebuilding the ceph source tree faster. 
 
 Before you use `ccache`_ to speed up your rebuilds of the ceph source tree,
@@ -204,7 +222,7 @@ build errors when you attempt a local build, follow the procedure below to
 clean your source tree.
 
 Cleaning the Source Tree
-~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. prompt:: bash $
 
@@ -219,7 +237,7 @@ Cleaning the Source Tree
    git clean -fdx; git submodule foreach git clean -fdx
 
 Building Ceph with ccache
-~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ccache`` is available as a package in most distros. To build ceph with
 ccache, run the following command.
@@ -229,7 +247,7 @@ ccache, run the following command.
   cmake -DWITH_CCACHE=ON ..
 
 Using ccache to Speed Up Build Times
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ccache`` can be used for speeding up all builds of the system. For more
 details, refer to the `run modes`_ section of the ccache manual. The default
@@ -305,7 +323,7 @@ With some configuration, Dependabot can perform non-security updates (for
 example, it can upgrade to the latest minor version or patch version).
 
 Dependabot supports `several languages and package managers
-<https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/about-dependabot-version-updates#supported-repositories-and-ecosystems>`_.
+<https://docs.github.com/en/code-security/reference/supply-chain-security/supported-ecosystems-and-repositories>`_.
 As of July 2022, the Ceph project receives alerts only from pip (based on the
 `requirements.txt` files) and npm (`package*.json`). It is possible to extend
 these alerts to git submodules, Golang, and Java. As of July 2022, there is no

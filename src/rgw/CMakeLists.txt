@@ -25,6 +25,12 @@ if(WITH_RADOSGW_ARROW_FLIGHT)
   message("-- arrow flight is installed")
 endif(WITH_RADOSGW_ARROW_FLIGHT)
 
+if(WITH_RADOSGW_LANCEDB AND NOT ARROW_LIBRARIES AND NOT ARROW_FLIGHT_LIBRARIES)
+  # rgw_s3vector.cc uses the Arrow C++ API; Arrow::Arrow is provided by
+  # find_package(Arrow) or build_arrow() in src/CMakeLists.txt
+  set(S3VECTOR_ARROW_LIBRARIES Arrow::Arrow)
+endif()
+
 if(CEPH_HAVE_ISAL)
   message("-- building RGW with ISA-L support")
   add_definitions(-DSPDK_CONFIG_ISAL)
@@ -66,6 +72,8 @@ set(librgw_common_srcs
   rgw_compression.cc
   rgw_cors.cc
   rgw_cors_s3.cc
+  rgw_cuobj.cc
+  rgw_cuobj_dl.cc
   rgw_env.cc
   rgw_es_query.cc
   rgw_formats.cc
@@ -168,6 +176,7 @@ if(WITH_RADOSGW_LANCEDB)
   list(APPEND librgw_common_srcs
     rgw_sal_wrapper.cc
     rgw_rest_s3vector.cc
+    rgw_rest_vector_bucket.cc
     rgw_s3vector.cc
     rgw_s3vector_filter.cc
     rgw_s3vector_background.cc)
@@ -311,7 +320,7 @@ list(APPEND librgw_d4n_srcs
   driver/d4n/d4n_policy.cc
   driver/d4n/rgw_sal_d4n.cc)
 
-set(rgw_common_libs)
+set(rgw_common_libs ${CMAKE_DL_LIBS})
 
 if(WITH_RADOSGW_RADOS)
   list(APPEND librgw_driver_srcs ${librgw_rados_srcs})
@@ -377,6 +386,7 @@ target_link_libraries(rgw_common
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
   PUBLIC
     ${LUA_LIBRARIES}
@@ -490,6 +500,7 @@ if(WITH_RADOSGW_STANDALONE)
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
     PUBLIC
     ${LUA_LIBRARIES}
@@ -544,10 +555,9 @@ if(WITH_RADOSGW_LANCEDB)
 
   # lancedb-c (upstream LanceDB C FFI bindings, git submodule) and
   # lancedb-rgw-store (the SAL backend for LanceDB) are combined by the
-  # rgw-lancedb umbrella crate into a single Rust librgw_lancedb.a,
-  # which is linked statically into the executables.
-  # A single static library is required because two independent static libraries
-  # cannot be linked into one binary (duplicate Rust runtime symbols).
+  # rgw-lancedb umbrella crate into a single Rust shared library,
+  # librgw_lancedb.so, so the binaries that link rgw_common load the Rust
+  # code at run time instead of each linking it in.
   # All three crates share a Cargo workspace (src/rgw/Cargo.toml) with a
   # single Cargo.lock, guaranteeing identical dependency versions.
   set(LANCEDB_C_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lancedb-c")
@@ -561,7 +571,8 @@ if(WITH_RADOSGW_LANCEDB)
     set(RGW_LANCEDB_TARGET_DIR "${RGW_LANCEDB_BUILD_DIR}/target/release")
     set(RGW_LANCEDB_CARGO_FLAG "--release")
   endif()
-  set(RGW_LANCEDB_STATIC_LIB "${RGW_LANCEDB_TARGET_DIR}/librgw_lancedb.a")
+  set(RGW_LANCEDB_SONAME "librgw_lancedb.so.1")
+  set(RGW_LANCEDB_SHARED_LIB "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/${RGW_LANCEDB_SONAME}")
 
   ExternalProject_Add(rgw-lancedb
     SOURCE_DIR ${RGW_LANCEDB_SOURCE_DIR}
@@ -569,10 +580,14 @@ if(WITH_RADOSGW_LANCEDB)
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ${CMAKE_COMMAND} -E env
           CARGO_TARGET_DIR=${RGW_LANCEDB_BUILD_DIR}/target
+          RGW_LANCEDB_SONAME=${RGW_LANCEDB_SONAME}
           ${CARGO_EXECUTABLE} build ${RGW_LANCEDB_CARGO_FLAG}
           --manifest-path ${RGW_LANCEDB_SOURCE_DIR}/Cargo.toml
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          ${RGW_LANCEDB_TARGET_DIR}/librgw_lancedb.so
+          ${RGW_LANCEDB_SHARED_LIB}
     BUILD_ALWAYS OFF
-    BUILD_BYPRODUCTS ${RGW_LANCEDB_STATIC_LIB}
+    BUILD_BYPRODUCTS ${RGW_LANCEDB_SHARED_LIB}
     INSTALL_COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     ${LANCEDB_C_SOURCE_DIR}/include/lancedb.h
                     ${CMAKE_BINARY_DIR}/src/include/lancedb.h
@@ -591,57 +606,30 @@ if(WITH_RADOSGW_LANCEDB)
   ExternalProject_Add_StepDependencies(rgw-lancedb build
     ${RGW_LANCEDB_RUST_SOURCES}
     ${LANCEDB_RGW_STORE_SOURCE_DIR}/build.rs
+    ${RGW_LANCEDB_SOURCE_DIR}/build.rs
     ${LANCEDB_C_SOURCE_DIR}/Cargo.toml
     ${LANCEDB_RGW_STORE_SOURCE_DIR}/Cargo.toml
     ${RGW_LANCEDB_SOURCE_DIR}/Cargo.toml
     ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
     ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock)
 
-  # Native system libraries required when linking a Rust staticlib,
-  # probed with lancedb-c's own cmake module -- the same source of truth
-  # used to fill Libs.private in the lancedb.pc that standalone lancedb-c
-  # builds install.  The probe only runs when BUILD_SHARED_LIBS is false,
-  # so force it off for the duration of the include.
-  set(_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-  set(BUILD_SHARED_LIBS OFF)
-  include(${LANCEDB_C_SOURCE_DIR}/cmake/ProbeRustNativeLibs.cmake)
-  set(BUILD_SHARED_LIBS "${_saved_build_shared_libs}")
-  unset(_saved_build_shared_libs)
-
-  # Create imported library target for librgw_lancedb.a
-  add_library(rgw_lancedb STATIC IMPORTED)
+  # Create imported library target for librgw_lancedb.so
+  add_library(rgw_lancedb SHARED IMPORTED)
   set_target_properties(rgw_lancedb PROPERTIES
-    IMPORTED_LOCATION ${RGW_LANCEDB_STATIC_LIB}
-    INTERFACE_LINK_LIBRARIES "${LANCEDB_NATIVE_STATIC_LIBS}"
+    IMPORTED_LOCATION ${RGW_LANCEDB_SHARED_LIB}
+    IMPORTED_SONAME ${RGW_LANCEDB_SONAME}
   )
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64" AND NOT USING_MOLD_LINKER)
-    include(CheckLinkerFlag)
-    check_linker_flag(CXX "-fuse-ld=lld" HAVE_FUSE_LD_LLD)
-    if(HAVE_FUSE_LD_LLD)
-      set(RGW_LANCEDB_LINKER_OPTIONS "-fuse-ld=lld")
-    else()
-      message(WARNING "aarch64: lld not usable, linking librgw_lancedb.a with "
-        "the default linker is likely to fail with R_AARCH64_CALL26 relocation "
-        "overflows -- install lld or build with -DWITH_RADOSGW_LANCEDB=OFF")
-    endif()
-  endif()
-  # librgw_lancedb.a references the rgw_sal_wrapper_* symbols defined in
+  install(IMPORTED_RUNTIME_ARTIFACTS rgw_lancedb
+    LIBRARY DESTINATION ${CEPH_INSTALL_PKGLIBDIR})
+  # librgw_lancedb.so references the rgw_sal_wrapper_* symbols defined in
   # rgw_common (rgw_sal_wrapper.cc) while rgw_common calls the C API
-  # exported by the archive.  Nothing in the C++ code references the
+  # exported by the library.  Nothing in the C++ code references the
   # wrapper symbols directly, so force the linker to pull in the wrapper
-  # object before the archive is scanned, letting both directions of the
-  # cycle resolve in a single pass.
+  # object, which the executables and shared libraries that load
+  # librgw_lancedb.so then export to it.
   target_link_options(rgw_common PUBLIC
     "LINKER:--undefined=rgw_sal_wrapper_version"
   )
-  # Keep the archive's Rust runtime symbols (std, tokio, ...) out of the
-  # dynamic symbol table of the linked executables and shared libraries.
-  target_link_options(rgw_common PUBLIC
-    "LINKER:--exclude-libs,librgw_lancedb.a"
-  )
-  if(RGW_LANCEDB_LINKER_OPTIONS)
-    target_link_options(rgw_common PUBLIC ${RGW_LANCEDB_LINKER_OPTIONS})
-  endif()
   target_link_libraries(rgw_common PUBLIC rgw_lancedb)
   target_include_directories(rgw_common PRIVATE
     ${CMAKE_SOURCE_DIR}/src/rgw
@@ -651,17 +639,11 @@ if(WITH_RADOSGW_LANCEDB)
 
   if(WITH_RADOSGW_STANDALONE)
     # rgw_s3vector.cc and rgw_sal_wrapper.cc are part of librgw_common_srcs,
-    # so rgw_common_standalone needs the same archive, link options and
+    # so rgw_common_standalone needs the same library, link option and
     # include paths as rgw_common.
     target_link_options(rgw_common_standalone PUBLIC
       "LINKER:--undefined=rgw_sal_wrapper_version"
     )
-    target_link_options(rgw_common_standalone PUBLIC
-      "LINKER:--exclude-libs,librgw_lancedb.a"
-    )
-    if(RGW_LANCEDB_LINKER_OPTIONS)
-      target_link_options(rgw_common_standalone PUBLIC ${RGW_LANCEDB_LINKER_OPTIONS})
-    endif()
     target_link_libraries(rgw_common_standalone PUBLIC rgw_lancedb)
     target_include_directories(rgw_common_standalone PRIVATE
       ${CMAKE_SOURCE_DIR}/src/rgw
@@ -716,7 +698,14 @@ gperf_generate(${CMAKE_SOURCE_DIR}/src/rgw/rgw_iam_policy_keywords.gperf
 set_source_files_properties(rgw_iam_policy.cc PROPERTIES
   OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/src/rgw/rgw_iam_policy_keywords.frag.cc
   COMPILE_FLAGS -I${CMAKE_BINARY_DIR}/src/rgw)
-
+# Own target: Ninja runs gperf without waiting for rgw_common's dependencies,
+# and Make runs it once.
+add_custom_target(rgw_iam_policy_keywords
+  DEPENDS rgw_iam_policy_keywords.frag.cc)
+add_dependencies(rgw_common rgw_iam_policy_keywords)
+if(WITH_RADOSGW_STANDALONE)
+  add_dependencies(rgw_common_standalone rgw_iam_policy_keywords)
+endif()
 
 add_library(rgw_a STATIC
     ${rgw_a_srcs}
@@ -781,6 +770,7 @@ target_link_libraries(rgw_a
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
   PUBLIC
     rgw_common
@@ -820,6 +810,7 @@ if(WITH_RADOSGW_STANDALONE)
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
     PUBLIC
     rgw_common_standalone
@@ -885,7 +876,7 @@ if(WITH_RADOSGW_FDB)
  add_library(rgw_fdb INTERFACE)
 
  target_link_libraries(rgw_fdb INTERFACE
-  -lfdb_c
+  FoundationDB::FoundationDB
   -lm
   -lrt
  )
@@ -893,21 +884,8 @@ if(WITH_RADOSGW_FDB)
  target_compile_options(rgw_fdb INTERFACE
    -pthread)
 
-#JFW: this is where the FDB client library packages install
-#fdb_c headers-- we need to find a smarter way to handle this
-#end of it before libfdb can be non-experimental:
- target_include_directories(rgw_fdb INTERFACE
-  /usr/include/foundationdb)
-
- target_include_directories(rgw_common PRIVATE
-  /usr/include/foundationdb
-  "${CMAKE_SOURCE_DIR}/src/rgw")
-
- target_link_libraries(rgw_common PRIVATE
+ target_link_libraries(rgw_common PUBLIC
   rgw_fdb)
-
- target_include_directories(radosgw PRIVATE
-  /usr/include/foundationdb)
 
  # Use the zpp_bits back-end for serialization:
  add_library(zpp_bits INTERFACE)
@@ -1154,7 +1132,6 @@ endif(WITH_TESTS)
 
 install(PROGRAMS
   rgw-gap-list
-  rgw-gap-list-comparator
   rgw-orphan-list
   rgw-restore-bucket-index
   DESTINATION bin)

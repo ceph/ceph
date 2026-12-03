@@ -44,10 +44,9 @@ For most deployments of Ceph, setting up your first CephFS file system is as sim
     # Create a CephFS volume named (for example) "cephfs":
     ceph fs volume create cephfs
 
-The Ceph `Orchestrator`_  will automatically create and configure MDS for
-your file system if the back-end deployment technology supports it (see
-`Orchestrator deployment table`_). Otherwise, please `deploy MDS manually
-as needed`_. You can also `create other CephFS volumes`_.
+The Ceph `Orchestrator`_ will automatically create and configure MDS for
+your file system. Without an orchestrator, please `deploy MDS manually as
+needed`_. You can also `create other CephFS volumes`_.
 
 Finally, to mount CephFS on your client nodes, see `Mount CephFS:
 Prerequisites`_ page. Additionally, a command-line shell utility is available
@@ -58,7 +57,6 @@ see :ref:`csi-cephfs`.
 .. _Orchestrator: ../mgr/orchestrator
 .. _deploy MDS manually as needed: add-remove-mds
 .. _create other CephFS volumes: fs-volumes
-.. _Orchestrator deployment table: ../mgr/orchestrator/#current-implementation-status
 .. _Mount CephFS\: Prerequisites: mount-prerequisites
 
 
@@ -79,11 +77,13 @@ Administration
 
     Create a CephFS file system <createfs>
     Administrative commands <administration>
+    MDS daemon commands <mds-daemon-commands>
     Creating Multiple File Systems <multifs>
     Provision/Add/Remove MDS(s) <add-remove-mds>
     MDS failover and standby configuration <standby>
     MDS Cache Configuration <cache-configuration>
     MDS Configuration Settings <mds-config-ref>
+    MDS Phase Times <mds-phase-times>
     MDS Quality of Service <mds-qos>
     Manual: ceph-mds <../../man/8/ceph-mds>
     Export over NFS <nfs>
@@ -146,6 +146,7 @@ CephFS Concepts
     POSIX compatibility <posix>
     MDS Journaling <mds-journaling>
     File layouts <file-layouts>
+    Recursive statistics <recursive-stats>
     Distributed Metadata Cache <mdcache>
     Dynamic Metadata Management in CephFS <dynamic-metadata-management>
     CephFS I/O Path <cephfs-io-path>

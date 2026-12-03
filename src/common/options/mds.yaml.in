@@ -1268,6 +1268,19 @@ options:
     are flushed to the pool.
     (for testing only).
   with_legacy: true
+- name: mds_kill_after_unlink_finish
+  type: bool
+  level: dev
+  default: false
+  services:
+  - mds
+  fmt_desc: MDS will crash after _unlink_local_finish commits the unlink but
+    before CDir::commit has written the directory omap to RADOS.
+    This reproduces the crash in _eval_stray_remote when a stale remote
+    dentry on disk is loaded after MDS recovery and triggers reintegration
+    of an nlink==0 stray inode (tracker 62663).
+    (for developers only).
+  with_legacy: true
 - name: mds_inject_skip_replaying_inotable
   type: bool
   level: dev
@@ -1320,6 +1333,26 @@ options:
   services:
   - mds
   with_legacy: true
+- name: mds_enable_phase_tracker
+  type: bool
+  level: advanced
+  desc: account for the time mds_lock is held by each kind of upkeep work
+  long_desc: Charge wall time to a phase (client requests, cache trim, client
+    recall, subtree export, log trim, ...) so that "ceph tell mds.X perf dump
+    mds_phase" and "ceph tell mds.X dump phase times" show where a rank spends
+    its time, and how much of the wall clock it spends holding mds_lock. Off by
+    default because the accounting is not free -- two monotonic clock reads per
+    instrumented scope and three per mds_lock acquisition. A client request
+    passes through two of each, so a few hundred nanoseconds of serialized work
+    per request where clock_gettime is a vDSO read, or one to two percent of a
+    rank serving 50k requests per second. It costs considerably more on a host
+    without a usable TSC clocksource. Enable it at runtime when investigating
+    where a rank spends its time.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 # Max number of completed ops to track
 - name: mds_op_history_size
   type: uint
@@ -1563,6 +1596,15 @@ options:
   default: false
   services:
   - mds
+- name: mds_inject_session_open_reply_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the reply to a client session open request
+  long_desc: Testing only. The session is marked open on the MDS but the
+    client is not told so until after this delay.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
@@ -1804,6 +1846,16 @@ options:
   default: 0
   flags:
   - runtime
+- name: mds_defer_rejoin_send_for_testing
+  type: bool
+  level: dev
+  desc: Defer cache rejoin messages until this option is cleared
+  long_desc: While set, rejoin_send_rejoins() records rejoins_pending and returns without sending. Clearing it retries the send from a rank that is still in rejoin. Used to reproduce https://tracker.ceph.com/issues/54840.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_server_dispatch_killpoint_random
   type: float
   level: dev
@@ -1883,3 +1935,16 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_debug_rejoin_ack_delay
+  type: float
+  level: dev
+  desc: Test-only delay (seconds) inserted before a recovering MDS sends its
+    cache rejoin acks, after undef dirfrags have been fetched. Lets a surviving
+    peer trim and send a cache expire while the recovering rank is still
+    processing expires, widening the race in tracker 80407. Developers only.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
+  with_legacy: true

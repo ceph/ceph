@@ -126,6 +126,7 @@ from cephadmlib.net_utils import (
     check_subnet,
     get_fqdn,
     get_hostname,
+    get_route_interface,
     get_short_hostname,
     ip_in_subnets,
     is_ipv6,
@@ -166,7 +167,7 @@ from cephadmlib.decorators import (
     executes_early,
     require_image
 )
-from cephadmlib.host_facts import HostFacts, list_networks, list_rdma
+from cephadmlib.host_facts import HostFacts, get_interface_mtu, list_networks, list_rdma
 from cephadmlib.ssh import authorize_ssh_key, check_ssh_connectivity
 from cephadmlib.daemon_form import (
     DaemonForm,
@@ -675,16 +676,6 @@ def move_files(ctx, src, dst, uid=None, gid=None):
             os.chown(dst_file, uid, gid)
 
 
-def get_unit_name(
-    fsid: str, daemon_type: str, daemon_id: Union[str, int]
-) -> str:
-    """Return the name of the systemd unit given an fsid, a daemon_type,
-    and the daemon_id.
-    """
-    # TODO: fully replace get_unit_name with DaemonIdentity instances
-    return DaemonIdentity(fsid, daemon_type, daemon_id).unit_name
-
-
 def lookup_unit_name_by_daemon_name(ctx: CephadmContext, fsid: str, name: str) -> str:
     daemon = get_daemon_description(ctx, fsid, name)
     try:
@@ -1180,6 +1171,262 @@ def _avail_bytes(ctx: CephadmContext, path: str) -> int:
     return int(lines[1])
 
 
+def _read_metrics_push_endpoint(path: str) -> Dict[str, str]:
+    saved: Dict[str, str] = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                saved[key] = value
+    except FileNotFoundError:
+        return {}
+    return saved
+
+
+def _metrics_push_target_changed(
+    saved: Dict[str, str],
+    pushgateway_url: str,
+    zone_name: str,
+) -> bool:
+    # No saved push means there is nothing to drop. Disable uses
+    # force_delete so it does not depend on this comparison.
+    if not saved.get('endpoint'):
+        return False
+    return (
+        saved.get('pushgateway_url', '') != pushgateway_url
+        or saved.get('zone_name', '') != zone_name
+    )
+
+
+def _delete_pushgateway_group(
+    ctx: CephadmContext,
+    ident: 'DaemonIdentity',
+    endpoint: str,
+) -> bool:
+    # 404 means the group is already gone. Pushgateway returns 202 on
+    # delete. A failure must not abort reconfig; the caller keeps the
+    # endpoint file so a later reconfig or push can retry.
+    if not endpoint:
+        return True
+    data_dir = ident.data_dir(ctx.data_dir)
+    cert_names = (
+        'metrics-push-ca.pem',
+        'metrics-push.crt',
+        'metrics-push.key',
+    )
+    have_certs = all(
+        os.path.exists(os.path.join(data_dir, name)) for name in cert_names
+    )
+    engine = getattr(getattr(ctx, 'container_engine', None), 'path', '')
+    cid = ''
+    if engine:
+        for name in (ident.container_name, ident.legacy_container_name):
+            out, _, code = call(
+                ctx,
+                [engine, 'ps', '-q', '--filter', f'name={name}'],
+                verbosity=CallVerbosity.DEBUG,
+                timeout=30,
+            )
+            if code != 0:
+                continue
+            ids = [line.strip() for line in out.splitlines() if line.strip()]
+            if ids:
+                cid = ids[0]
+                break
+    cert_dir = (
+        f'/var/lib/ceph/radosgw/ceph-rgw.{ident.daemon_id}' if cid else data_dir
+    )
+    cmd = [
+        'curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}',
+        '-X', 'DELETE',
+    ]
+    if have_certs:
+        cmd.extend([
+            '--cacert', os.path.join(cert_dir, cert_names[0]),
+            '--cert', os.path.join(cert_dir, cert_names[1]),
+            '--key', os.path.join(cert_dir, cert_names[2]),
+        ])
+    cmd.append(endpoint)
+    if cid and engine:
+        cmd = [engine, 'exec', cid, *cmd]
+    out, err, code = call(
+        ctx, cmd, verbosity=CallVerbosity.DEBUG, timeout=30,
+    )
+    http = out.split()[-1] if out.split() else ''
+    if http in ('200', '202', '404'):
+        return True
+    detail = err.strip().replace('\n', ' ')[:200]
+    logger.warning(
+        f'failed to delete pushgateway group {endpoint} for '
+        f'{ident.daemon_name} (http={http!r} rc={code}'
+        f'{": " + detail if detail else ""})'
+    )
+    return False
+
+
+def _retire_metrics_push_timer(
+    ctx: CephadmContext,
+    ident: 'DaemonIdentity',
+    desired: Optional[Dict[str, Any]],
+    force_delete: bool,
+) -> None:
+    unit_id = f'metrics-push@{ident.daemon_type}.{ident.daemon_id}'
+    # Stop the timer before deleting so an in-flight push cannot
+    # rewrite the group we just removed.
+    systemd_unit.remove_timer_unit(ctx, ident.fsid, unit_id)
+    data_dir = ident.data_dir(ctx.data_dir)
+    path = os.path.join(data_dir, 'metrics-push.endpoint')
+    saved = _read_metrics_push_endpoint(path)
+    if not saved.get('endpoint'):
+        return
+    changed = False
+    if desired is not None:
+        changed = _metrics_push_target_changed(
+            saved,
+            str(desired.get('pushgateway_url', '')),
+            str(desired.get('zone_name', '')),
+        )
+    if force_delete or changed:
+        endpoint = saved.get('endpoint', '')
+        if endpoint and _delete_pushgateway_group(ctx, ident, endpoint):
+            unlink_file(path, missing_ok=True)
+            logger.info(
+                f'Removed pushgateway group {endpoint} for {ident.daemon_name}'
+            )
+        elif endpoint:
+            # Keep the file so the next reconfig or push can retry.
+            logger.warning(
+                f'Leaving {path} in place so the pushgateway group for '
+                f'{ident.daemon_name} can be deleted on a later reconfig'
+            )
+        return
+    if desired is not None:
+        # Same target on a daemon that is no longer elected: handoff.
+        # The new exporter replaces the group on its next push.
+        logger.debug(
+            f'{ident.daemon_name}: keeping pushgateway group across '
+            f'metrics-push handoff'
+        )
+
+
+def _deploy_metrics_push_timer(
+    ctx: CephadmContext,
+    ident: 'DaemonIdentity',
+    metrics_push: Dict[str, Any],
+) -> None:
+    """Set up a systemd timer that periodically pushes RGW bucket usage
+    metrics to pushgateway via rgw-export-bucket-usage."""
+    pushgateway_url = str(metrics_push.get('pushgateway_url', ''))
+    zone_name = str(metrics_push.get('zone_name', ''))
+    interval = int(metrics_push.get('interval', 3600))
+    timeout = int(metrics_push.get('timeout', 300))
+
+    if not pushgateway_url:
+        logger.warning('metrics_push enabled but no pushgateway_url provided, skipping timer')
+        return
+
+    data_dir = ident.data_dir(ctx.data_dir)
+    unit_id = f'metrics-push@{ident.daemon_type}.{ident.daemon_id}'
+    endpoint_path = os.path.join(data_dir, 'metrics-push.endpoint')
+    saved_endpoint = _read_metrics_push_endpoint(endpoint_path)
+    if _metrics_push_target_changed(saved_endpoint, pushgateway_url, zone_name):
+        systemd_unit.remove_timer_unit(ctx, ident.fsid, unit_id)
+        endpoint = saved_endpoint.get('endpoint', '')
+        if endpoint and _delete_pushgateway_group(ctx, ident, endpoint):
+            unlink_file(endpoint_path, missing_ok=True)
+            logger.info(
+                f'Removed pushgateway group {endpoint} for {ident.daemon_name}'
+            )
+        elif endpoint:
+            logger.warning(
+                f'Leaving {endpoint_path} in place so the pushgateway group '
+                f'for {ident.daemon_name} can be deleted on a later reconfig'
+            )
+
+    # The endpoint URL expected by rgw-export-bucket-usage includes the job path
+    endpoint = f'{pushgateway_url}/metrics/job/rgw-bucket-usage'
+
+    container_name = ident.container_name
+    legacy_container_name = ident.legacy_container_name
+    script_path = os.path.join(data_dir, 'metrics-push.run')
+    status_file = os.path.join(data_dir, 'metrics-push.status')
+
+    # The RGW container only has the daemon keyring, not the admin keyring.
+    # CEPH_ARGS lets radosgw-admin authenticate with the daemon keyring.
+    daemon_name = f'client.rgw.{ident.daemon_id}'
+    keyring_path = f'/var/lib/ceph/radosgw/ceph-rgw.{ident.daemon_id}/keyring'
+    ceph_args = f'-n {daemon_name} -k {keyring_path}'
+
+    # Build the zone-id resolution command.  If a zone name was provided in
+    # the spec, query that specific zone, otherwise query the default zone.
+    if zone_name:
+        zone_get_cmd = f'radosgw-admin zone get --rgw-zone {shlex.quote(zone_name)}'
+    else:
+        zone_get_cmd = 'radosgw-admin zone get'
+
+    # When secure_monitoring_stack is enabled, write TLS certs to the data
+    # directory (which is mounted into the RGW container) so curl can
+    # authenticate with pushgateway.
+    pushgateway_args = ''
+    root_cert = metrics_push.get('root_cert', '')
+    client_cert = metrics_push.get('client_cert', '')
+    client_key = metrics_push.get('client_key', '')
+    if root_cert and client_cert and client_key:
+        for fname, content in [('metrics-push-ca.pem', root_cert),
+                               ('metrics-push.crt', client_cert),
+                               ('metrics-push.key', client_key)]:
+            fpath = os.path.join(data_dir, fname)
+            with write_new(fpath, owner=None, perms=0o600) as f:
+                f.write(content)
+        # cert paths inside the container
+        cdata_dir = f'/var/lib/ceph/radosgw/ceph-rgw.{ident.daemon_id}'
+        pushgateway_args = (
+            f'--cacert {cdata_dir}/metrics-push-ca.pem '
+            f'--cert {cdata_dir}/metrics-push.crt '
+            f'--key {cdata_dir}/metrics-push.key'
+        )
+
+    # generate the bash script that exec's into the RGW container
+    engine = ctx.container_engine.path
+    script = templating.render(
+        ctx,
+        templating.Templates.metrics_push_run,
+        status_file=status_file,
+        engine=engine,
+        container_name=container_name,
+        legacy_container_name=legacy_container_name,
+        ceph_args=ceph_args,
+        zone_get_cmd=zone_get_cmd,
+        endpoint=endpoint,
+        endpoint_file=endpoint_path,
+        pushgateway_url=pushgateway_url,
+        zone_name=zone_name,
+        pushgateway_args=pushgateway_args,
+        timeout=timeout,
+    )
+    with write_new(script_path, owner=None, perms=0o755) as f:
+        f.write(script)
+
+    logger.info(
+        f'Installing metrics push timer for {ident.daemon_name} '
+        f'(interval={interval}s, pushgateway={pushgateway_url})'
+    )
+    # install a systemd timer to run the script periodically
+    systemd_unit.install_timer_unit(
+        ctx,
+        fsid=ident.fsid,
+        unit_id=unit_id,
+        job_description=f'RGW metrics push for {ident.daemon_name}',
+        script_path=script_path,
+        interval_sec=interval,
+        timeout_sec=timeout,
+        randomized_delay_sec=min(60, interval // 10),
+    )
+
+
 def deploy_daemon(
     ctx: CephadmContext,
     ident: 'DaemonIdentity',
@@ -1266,6 +1513,19 @@ def deploy_daemon(
                     d3n_state(ctx, data_dir, D3NStateAction.WRITE, d3n, uid, gid)
                 except Exception as e:
                     logger.warning(f'[D3N] failed to persist D3N state in {data_dir}: {e}')
+
+            metrics_push = config_json.get('metrics_push')
+            if metrics_push:
+                assert isinstance(metrics_push, dict)
+                _deploy_metrics_push_timer(ctx, ident, metrics_push)
+            else:
+                target = config_json.get('metrics_push_target')
+                _retire_metrics_push_timer(
+                    ctx,
+                    ident,
+                    desired=target if isinstance(target, dict) else None,
+                    force_delete=bool(config_json.get('metrics_push_cleanup')),
+                )
 
     # only write out unit files and start daemon
     # with systemd if this is not a reconfig
@@ -1411,6 +1671,9 @@ def deploy_daemon_units(
             _osd_unit_poststop_commands(ctx, ident, osd_fsid)
         )
     if ident.daemon_type == CephIscsi.daemon_type:
+        # Load target_core_user so rbd-target-api can contact the API (required on
+        # some distros e.g. Fedora 43 where it is in kernel-modules-extra).
+        pre_start_commands.append(CephIscsi.shell_load_target_core_user())
         pre_start_commands.append(
             CephIscsi.configfs_mount_umount(data_dir, mount=True)
         )
@@ -1460,7 +1723,7 @@ def deploy_daemon_units(
     )
     call_throws(ctx, ['systemctl', 'daemon-reload'])
 
-    unit_name = get_unit_name(ident.fsid, ident.daemon_type, ident.daemon_id)
+    unit_name = ident.unit_name
     call(ctx, ['systemctl', 'stop', unit_name],
          verbosity=CallVerbosity.DEBUG)
     call(ctx, ['systemctl', 'reset-failed', unit_name],
@@ -1571,22 +1834,55 @@ class MgrListener(Thread):
         self.agent = agent
         self.stop = False
         self._listen_socket: Optional[ssl.SSLSocket] = None
+        # set if the listener stopped on an unexpected error; the agent
+        # exits when it sees it
+        self.error: Optional[str] = None
         super(MgrListener, self).__init__(target=self.run)
 
-    def run(self) -> None:
+    def setup(self) -> None:
+        """Bind the listen socket and set up TLS.
+
+        Called by the agent before it starts this thread, so that a
+        listener that can't start (bad or empty cert/key, port taken) makes
+        the agent exit instead of running on without a listener: the mgr
+        would then fail to reach it on every message while it keeps getting
+        its reports.
+        """
         listenSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # Allow rebinding after restart while the prior socket is in TIME_WAIT.
-        # Does not allow stealing a port from a live LISTEN socket.
-        listenSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listenSocket.bind(('0.0.0.0', int(self.agent.listener_port)))
-        listenSocket.settimeout(60)
-        listenSocket.listen(1)
-        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        ssl_ctx.verify_mode = ssl.CERT_REQUIRED
-        ssl_ctx.load_cert_chain(self.agent.listener_cert_path, self.agent.listener_key_path)
-        ssl_ctx.load_verify_locations(self.agent.ca_path)
-        secureListenSocket = ssl_ctx.wrap_socket(listenSocket, server_side=True)
+        try:
+            # Allow rebinding after restart while the prior socket is in TIME_WAIT.
+            # Does not allow stealing a port from a live LISTEN socket.
+            listenSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listenSocket.bind(('0.0.0.0', int(self.agent.listener_port)))
+            listenSocket.settimeout(60)
+            listenSocket.listen(1)
+            ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+            ssl_ctx.load_cert_chain(self.agent.listener_cert_path, self.agent.listener_key_path)
+            ssl_ctx.load_verify_locations(self.agent.ca_path)
+            secureListenSocket = ssl_ctx.wrap_socket(listenSocket, server_side=True)
+        except Exception as e:
+            listenSocket.close()
+            raise Error(f'Failed to start agent listener on port {self.agent.listener_port}: {e}')
         self._listen_socket = secureListenSocket
+
+    def run(self) -> None:
+        try:
+            self._serve()
+        except Exception as e:
+            if self.stop:
+                return
+            self.error = str(e)
+            logger.error(f'Mgr Listener stopped: {e}')
+            self.agent.wakeup()
+        finally:
+            self._close_listen_socket()
+
+    def _serve(self) -> None:
+        if self._listen_socket is None:
+            self.setup()
+        secureListenSocket = self._listen_socket
+        assert secureListenSocket is not None
         while not self.stop:
             try:
                 try:
@@ -1629,14 +1925,18 @@ class MgrListener(Thread):
                     break
                 logger.error(f'Mgr Listener encountered exception: {e}')
 
-    def shutdown(self) -> None:
-        self.stop = True
-        if self._listen_socket is not None:
+    def _close_listen_socket(self) -> None:
+        sock = self._listen_socket
+        self._listen_socket = None
+        if sock is not None:
             try:
-                self._listen_socket.close()
+                sock.close()
             except Exception:
                 pass
-            self._listen_socket = None
+
+    def shutdown(self) -> None:
+        self.stop = True
+        self._close_listen_socket()
 
     def handle_json_payload(self, data: Dict[Any, Any]) -> None:
         if 'counter' in data:
@@ -1686,6 +1986,7 @@ class CephadmAgent(DaemonForm):
         self.target_ip = ''
         self.target_port = ''
         self.host = ''
+        self.target_changed = False
         self.daemon_dir = os.path.join(ctx.data_dir, self.fsid, f'{self.daemon_type}.{self.daemon_id}')
         self.config_path = os.path.join(self.daemon_dir, 'agent.json')
         self.keyring_path = os.path.join(self.daemon_dir, 'keyring')
@@ -1699,6 +2000,11 @@ class CephadmAgent(DaemonForm):
         self.ls_gatherer = AgentGatherer(self, lambda: self._get_ls(), 'Ls')
         self.volume_gatherer = AgentGatherer(self, lambda: self._ceph_volume(enhanced=False), 'Volume')
         self.device_enhanced_scan = False
+        # optional agent.json settings, overridden by pull_conf_settings()
+        self.initial_startup_delay_max = 0
+        self.jitter_seconds = 0
+        self.metadata_compresion_enabled = False
+        self.report_timeout = 10
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         self.cached_ls_values: Dict[str, Dict[str, str]] = {}
@@ -1706,11 +2012,22 @@ class CephadmAgent(DaemonForm):
         self.ssl_ctx.check_hostname = True
         self.ssl_ctx.verify_mode = ssl.CERT_REQUIRED
 
+    # files the agent can't work without: an empty listener cert or key
+    # kills the listener, so the mgr can no longer reach the agent
+    non_empty_files = [
+        'root_cert.pem',
+        'listener.crt',
+        'listener.key',
+    ]
+
     def validate(self, config: Dict[str, str] = {}) -> None:
         # check for the required files
         for fname in self.required_files:
             if fname not in config:
                 raise Error('required file missing from config: %s' % fname)
+        for fname in self.non_empty_files:
+            if not (config[fname] or '').strip():
+                raise Error('required file is empty in config: %s' % fname)
 
     def write_required_files(self, config: Dict[str, str]) -> None:
         """Write agent required config files. These are the same set that
@@ -1798,6 +2115,7 @@ class CephadmAgent(DaemonForm):
         self.event.set()
 
     def pull_conf_settings(self) -> None:
+        previous_target = (self.target_ip, self.target_port)
         try:
             with open(self.config_path, 'r') as f:
                 config = json.load(f)
@@ -1805,15 +2123,29 @@ class CephadmAgent(DaemonForm):
                 self.target_port = config['target_port']
                 self.loop_interval = int(config['refresh_period'])
                 self.starting_port = int(config['listener_port'])
+                self.metadata_compresion_enabled = bool(config.get('metadata_compresion_enabled', False))
+                self.initial_startup_delay_max = int(config.get('initial_startup_delay_max', 0))
+                self.jitter_seconds = int(config.get('jitter_seconds', 0))
+                self.report_timeout = int(config['report_timeout'])
                 self.host = config['host']
                 # Older agent.json files do not contain this field. Keep the
                 # existing image inference fallback for upgrade compatibility.
                 if 'container_image' in config:
                     self.ctx.image = config['container_image'] or None
                 use_lsm = config['device_enhanced_scan']
+                logger.info(f'Agent configuration at startup: {config}')
         except Exception as e:
             self.shutdown()
             raise Error(f'Failed to get agent target ip and port from config: {e}')
+
+        current_target = (self.target_ip, self.target_port)
+        if previous_target[0] and previous_target != current_target:
+            self.target_changed = True
+            logger.info(
+                f'Target mgr changed from '
+                f'{previous_target[0]}:{previous_target[1]} to '
+                f'{self.target_ip}:{self.target_port}'
+            )
 
         try:
             with open(self.keyring_path, 'r') as f:
@@ -1830,8 +2162,15 @@ class CephadmAgent(DaemonForm):
         self.volume_gatherer.update_func(lambda: self._ceph_volume(enhanced=self.device_enhanced_scan))
 
     def run(self) -> None:
+
         self.pull_conf_settings()
         self.ssl_ctx.load_verify_locations(self.ca_path)
+
+        # Introduce the randomness in the initialization (up to initial_startup_delay_max delay)
+        if self.initial_startup_delay_max:
+            delay = random.uniform(0, self.initial_startup_delay_max)
+            logger.debug(f'Delaying startup for {delay} seconds.')
+            time.sleep(delay)
 
         try:
             for _ in range(1001):
@@ -1845,6 +2184,9 @@ class CephadmAgent(DaemonForm):
             raise Error(f'Failed to pick port for agent to listen on: {e}')
 
         if not self.mgr_listener.is_alive():
+            # raises if the listener can't start: exit (and let systemd
+            # retry) rather than keep reporting without a listener
+            self.mgr_listener.setup()
             self.mgr_listener.start()
 
         if not self.ls_gatherer.is_alive():
@@ -1854,6 +2196,18 @@ class CephadmAgent(DaemonForm):
             self.volume_gatherer.start()
 
         while not self.stop:
+            if self.target_changed:
+                self.target_changed = False
+                delay = random.uniform(0, self.jitter_seconds)
+                logger.info(
+                    f'Target mgr changed, delaying next metadata report '
+                    f'for {delay:.2f} seconds'
+                )
+                time.sleep(delay)
+
+            if self.mgr_listener.error is not None:
+                raise Error(f'Agent listener stopped: {self.mgr_listener.error}')
+
             start_time = time.monotonic()
             ack = self.ack
 
@@ -1884,11 +2238,23 @@ class CephadmAgent(DaemonForm):
                                               port=self.target_port,
                                               data=data,
                                               endpoint='/data',
-                                              ssl_ctx=self.ssl_ctx)
+                                              ssl_ctx=self.ssl_ctx,
+                                              compress=self.metadata_compresion_enabled,
+                                              # wait up to the report period set by the mgr
+                                              timeout=self.report_timeout,
+                                              headers={
+                                                  'X-Cephadm-Agent-Sent-At': str(time.time())
+                                              })
                 if status != 200:
                     logger.error(f'HTTP error {status} while querying agent endpoint: {response}')
                     raise RuntimeError(f'non-200 response <{status}> from agent endpoint: {response}')
                 response_json = json.loads(response)
+                if 'refresh_period' in response_json:
+                    self.loop_interval = int(response_json['refresh_period'])
+                if 'jitter_seconds' in response_json:
+                    self.jitter_seconds = int(response_json['jitter_seconds'])
+                if 'report_timeout' in response_json:
+                    self.report_timeout = int(response_json['report_timeout'])
                 total_request_time = datetime.timedelta(seconds=(time.monotonic() - send_time)).total_seconds()
                 logger.info(f'Received mgr response: "{response_json["result"]}" {total_request_time} seconds after sending request.')
             except Exception as e:
@@ -1900,7 +2266,10 @@ class CephadmAgent(DaemonForm):
             self.recent_iteration_index = (self.recent_iteration_index + 1) % 3
             run_time_average = sum(self.recent_iteration_run_times, 0.0) / len([t for t in self.recent_iteration_run_times if t])
 
-            self.event.wait(max(self.loop_interval - int(run_time_average), 0))
+            # Add ± jitter_seconds to introduce randomness
+            jitter = random.uniform(-self.jitter_seconds, self.jitter_seconds)
+            delay = max(self.loop_interval - int(run_time_average) + jitter, 0)
+            self.event.wait(delay)
             self.event.clear()
 
     def _ceph_volume(self, enhanced: bool = False) -> Tuple[str, bool]:
@@ -1959,7 +2328,9 @@ class CephadmAgent(DaemonForm):
                 for j in os.listdir(os.path.join(data_dir, i)):
                     if '.' in j and os.path.isdir(os.path.join(data_dir, fsid, j)):
                         (daemon_type, daemon_id) = j.split('.', 1)
-                        unit_name = get_unit_name(fsid, daemon_type, daemon_id)
+                        unit_name = DaemonIdentity(
+                            fsid, daemon_type, daemon_id
+                        ).unit_name
                         (enabled, state, _) = check_unit(self.ctx, unit_name)
                         daemons[j] = {
                             'style': 'cephadm:v1',
@@ -2980,7 +3351,7 @@ def finish_bootstrap_config(
         call_throws(ctx, [
             'systemctl',
             'restart',
-            get_unit_name(fsid, 'mon', mon_id)
+            DaemonIdentity(fsid, 'mon', mon_id).unit_name
         ])
     elif 'image' in ctx and ctx.image:
         # we still want to assimilate the given container image if provided
@@ -3317,8 +3688,15 @@ def command_bootstrap(ctx):
         prepare_ssh(ctx, cli, wait_for_mgr_restart)
 
     if ctx.registry_url and ctx.registry_username and ctx.registry_password:
-        registry_credentials = {'url': ctx.registry_url, 'username': ctx.registry_username, 'password': ctx.registry_password}
-        cli(['config-key', 'set', 'mgr/cephadm/registry_credentials', json.dumps(registry_credentials)])
+        registry_credentials = {
+            'registry_credentials': [{
+                'url': ctx.registry_url,
+                'username': ctx.registry_username,
+                'password': ctx.registry_password,
+            }]
+        }
+        cli(['config-key', 'set', 'mgr/cephadm/registry_credentials',
+             json.dumps(registry_credentials)])
 
     cli(['config', 'set', 'mgr', 'mgr/cephadm/container_init', str(ctx.container_init), '--force'])
 
@@ -3419,14 +3797,14 @@ def command_registry_login(ctx: CephadmContext) -> int:
         example_multi_registry = {
             'registry_credentials': [
                 {
-                    'url': 'REGISTRY_URL1',
-                    'username': 'REGISTRY_USERNAME1',
-                    'password': 'REGISTRY_PASSWORD1'
+                    'url': '<REGISTRY_URL1>',
+                    'username': '<REGISTRY_USERNAME1>',
+                    'password': '<REGISTRY_PASSWORD1>'  # noqa: E501 (example placeholder)
                 },
                 {
-                    'url': 'REGISTRY_URL2',
-                    'username': 'REGISTRY_USERNAME2',
-                    'password': 'REGISTRY_PASSWORD2'
+                    'url': '<REGISTRY_URL2>',
+                    'username': '<REGISTRY_USERNAME2>',
+                    'password': '<REGISTRY_PASSWORD2>'  # noqa: E501 (example placeholder)
                 }
             ]
         }
@@ -4472,6 +4850,8 @@ def command_rm_daemon(ctx):
 
     if ident.daemon_type == 'rgw':
         d3n_state(ctx, data_dir, action=D3NStateAction.CLEANUP)
+        timer_unit_id = f'metrics-push@{ident.daemon_type}.{ident.daemon_id}'
+        systemd_unit.remove_timer_unit(ctx, ctx.fsid, timer_unit_id)
 
     if ident.daemon_type in ['mon', 'osd', 'prometheus'] and \
        not ctx.force_delete_data:
@@ -4646,6 +5026,14 @@ def _rm_cluster(ctx: CephadmContext, keep_logs: bool, zap_osds: bool) -> None:
     unlink_file(unit_dir / f'ceph-{ctx.fsid}@.service', missing_ok=True)
     unlink_file(unit_dir / f'ceph-{ctx.fsid}.target', missing_ok=True)
     shutil.rmtree(unit_dir / f'ceph-{ctx.fsid}.target.wants', ignore_errors=True)
+    # `systemctl edit` creates <unit>.d directories that match this glob.
+    # unlink() raises IsADirectoryError on a real directory and would abort
+    # rm-cluster before the cluster data is deleted.
+    for p in unit_dir.glob(f'ceph-{ctx.fsid}-metrics-push@*'):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            unlink_file(p, missing_ok=True)
 
     # rm data
     shutil.rmtree(Path(ctx.data_dir) / ctx.fsid, ignore_errors=True)
@@ -4776,6 +5164,78 @@ def command_check_host(ctx: CephadmContext) -> None:
     logger.info('Host looks OK')
 
 ##################################
+
+
+def ping_overhead(ipv6: bool) -> int:
+    """IP + ICMP header overhead: IPv4 20+8 = 28, IPv6 40+8 = 48."""
+    return 48 if ipv6 else 28
+
+
+def command_check_mtu(ctx: CephadmContext) -> int:
+    """Don't-fragment ping to a target IP using this host's NIC MTU."""
+    target_ip = unwrap_ipv6(ctx.target_ip)
+    try:
+        ipv6 = ipaddress.ip_address(target_ip).version == 6
+    except ValueError:
+        raise Error(f'Invalid target IP: {ctx.target_ip}')
+
+    iface, route_mtu = get_route_interface(ctx, target_ip, ipv6)
+    if iface == 'lo':
+        logger.info('Target %s is local; skipping path MTU ping', target_ip)
+        return 0
+
+    # Prefer the route-level MTU (explicit per-route mtu or a cached PMTU) when
+    # present, since that is the effective MTU for traffic to this target; fall
+    # back to the NIC/link MTU otherwise.
+    try:
+        mtu = route_mtu if route_mtu else get_interface_mtu(iface)
+    except ValueError as e:
+        raise Error(str(e))
+    payload_size = mtu - ping_overhead(ipv6)
+    if payload_size <= 0:
+        raise Error(f'Invalid MTU {mtu} on interface {iface}')
+
+    check_mtu_ping(ctx, target_ip, payload_size, ipv6)
+    logger.info('MTU check OK for %s via %s (mtu=%s)', target_ip, iface, mtu)
+    return 0
+
+
+def check_mtu_ping(ctx: CephadmContext, addr: str, payload_size: int, ipv6: bool) -> None:
+    try:
+        ping_bin = find_program('ping')
+    except ValueError:
+        # iputils may be absent on minimal hosts and isn't validated by
+        # check-host; skip the MTU check rather than block host add.
+        logger.warning(
+            'Skipping MTU check for %s: ping binary not found '
+            '(install iputils to enable path MTU validation).', addr)
+        return
+    af = '-6' if ipv6 else '-4'
+
+    # Baseline reachability probe: small payload, fragmentation allowed. If this
+    # fails, ICMP is likely filtered or the host is briefly unreachable -- that's
+    # not an MTU problem, so warn and skip rather than report a false mismatch.
+    _, _, baseline_code = call(ctx, [ping_bin, af, '-c', '3', '-W', '2', addr],
+                               verbosity=CallVerbosity.SILENT)
+    if baseline_code:
+        logger.warning(
+            'Skipping MTU check for %s: baseline ping failed '
+            '(ICMP may be filtered or host temporarily unreachable).', addr)
+        return
+
+    # Path-MTU probe: large payload, don't fragment. -c 3 so a single dropped
+    # packet on a lossy link doesn't cause a false failure; ping exits 0 if any
+    # of the probes gets a reply.
+    cmd = [ping_bin, af, '-M', 'do', '-s', str(payload_size),
+           '-c', '3', '-W', '2', addr]
+    out, err, code = call(ctx, cmd, verbosity=CallVerbosity.SILENT)
+    if code:
+        overhead = ping_overhead(ipv6)
+        raise Error(
+            f'MTU validation failed for host {addr}. '
+            f'Could not send {payload_size + overhead} byte packet without fragmentation. '
+            f'{err or out}'
+        )
 
 
 def command_check_online(ctx: CephadmContext) -> int:
@@ -5350,6 +5810,9 @@ def _add_deploy_parser_args(
         '--container-init',
         action='store_true',
         default=CONTAINER_INIT,
+        help=argparse.SUPPRESS)
+    parser_deploy.add_argument(
+        '--auth-entity',
         help=argparse.SUPPRESS)
     parser_deploy.add_argument(
         '--memory-request',
@@ -6076,6 +6539,15 @@ def _get_parser():
         '--expect-hostname',
         help='Check that hostname matches an expected value')
 
+    parser_check_mtu = subparsers.add_parser(
+        'check-mtu',
+        help="verify path MTU to a target IP with a don't-fragment ping")
+    parser_check_mtu.set_defaults(func=command_check_mtu)
+    parser_check_mtu.add_argument(
+        '--target-ip',
+        required=True,
+        help='IP address to ping using the local interface MTU')
+
     parser_prepare_host = subparsers.add_parser(
         'prepare-host', help='prepare a host for cephadm use')
     parser_prepare_host.set_defaults(func=command_prepare_host)
@@ -6353,6 +6825,7 @@ def main() -> None:
         if ctx.func not in \
                 [
                     command_check_host,
+                    command_check_mtu,
                     command_check_online,
                     command_prepare_host,
                     command_setup_ssh_user,

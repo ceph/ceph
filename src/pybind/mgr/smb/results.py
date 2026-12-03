@@ -14,6 +14,7 @@ from typing import (
 
 import errno
 
+from .internal import resource_key
 from .proto import Self, Simplified
 from .resources import ConversionOp, SMBResource
 from .utils import one
@@ -73,11 +74,14 @@ class ResourceResult(BaseResult):
         success: bool,
         msg: str = '',
         status: Union[ResourceStatus, Simplified, None] = None,
+        *,
+        warnings: Optional[List[str]] = None,
     ) -> None:
         self.src = src
         self.success = success
         self.msg = msg
         self.status = status
+        self.warnings: List[str] = warnings or []
         self._check_status()
 
     _allowed_status: Any = ResourceStatus
@@ -94,11 +98,19 @@ class ResourceResult(BaseResult):
                 f'unknown keys in status: {", ".join(sorted(other_keys))}'
             )
 
+    def record_warning(self, warning: str) -> None:
+        """Record a new warning associated with this resource.
+        Warnings are non-fatal issues we want to notify the user about.
+        """
+        self.warnings.append(warning)
+
     def to_simplified(self) -> Simplified:
         ds: Simplified = {}
         ds['resource'] = self.src.to_simplified()
         if self.status:
             ds.update(self.status)
+        if self.warnings:
+            ds['warnings'] = self.warnings
         if self.msg:
             ds['msg'] = self.msg
         ds['success'] = self.success
@@ -110,6 +122,30 @@ class ResourceResult(BaseResult):
             success=self.success,
             msg=self.msg,
             status=self.status,
+            warnings=self.warnings,
+        )
+
+    def combine(self, other: 'ResourceResult') -> Optional[Self]:
+        if self.src != other.src:
+            # duplicate ID but differing content. this should only happen
+            # when a batch of resources contains 2 or more of the same.
+            # we only need to annotate the (final) matching result so
+            # it should be safe to skip this. A future change to the mgr
+            # module should probably filter or merge duplicates at ingest
+            # and avoid this problem entirely
+            return None
+        if self.msg and other.msg:
+            raise ValueError('unable to combine two result messages')
+        status = dict(self.status or {}) | dict(other.status or {})
+        if 'checked' in status and 'state' in status:
+            # checked is irrelevant if state is set, so lose it
+            del status['checked']
+        return self.__class__(
+            src=self.src,
+            success=self.success and other.success,
+            msg=self.msg or other.msg,
+            status=status or None,
+            warnings=self.warnings + other.warnings,
         )
 
     @classmethod
@@ -125,6 +161,26 @@ class ResourceResult(BaseResult):
         resource has been checked for validity.
         """
         return cls(src, success=True, status={'checked': True})
+
+    @classmethod
+    def pending(cls, src: SMBResource) -> Self:
+        """Return a new ResourceResult with metadata indicating that the
+        resource has NOT been checked for validity and thus is still pending
+        getting checked.
+        """
+        return cls(src, success=False, status={'checked': False})
+
+    @classmethod
+    def checked_from_result(cls, other: 'ResourceResult') -> Self:
+        """Return a new ResourceResult with metadata indicating that the
+        resource has been checked for validity.
+        """
+        return cls(
+            other.src,
+            success=True,
+            status={'checked': True},
+            warnings=other.warnings,
+        )
 
 
 class ResourceErrorStatus(TypedDict, total=False):
@@ -152,6 +208,7 @@ class ResourceErrorStatus(TypedDict, total=False):
     other_cluster_id: str
     shares: List[str]
     unknown_id: str
+    existing_values: List[Dict]
 
 
 class ErrorResult(ResourceResult, Exception):
@@ -162,15 +219,29 @@ class ErrorResult(ResourceResult, Exception):
         src: SMBResource,
         msg: str = '',
         status: Union[ResourceErrorStatus, Simplified, None] = None,
+        *,
+        warnings: Optional[List[str]] = None,
     ) -> None:
         super().__init__(
             src,
             success=False,
             msg=msg,
             status=cast(Union[Dict, None], status),
+            warnings=warnings,
         )
 
     _allowed_status: Any = ResourceErrorStatus
+
+    def replace_resource(self, resource: SMBResource) -> Self:
+        # an error result is never successful so the constructor takes no
+        # success argument; the base class version passes it and would raise
+        # a TypeError when an error result goes through convert_results
+        return self.__class__(
+            src=resource,
+            msg=self.msg,
+            status=cast(Union[Dict, None], self.status),
+            warnings=self.warnings,
+        )
 
 
 class InvalidResourceResult(BaseResult):
@@ -204,6 +275,16 @@ class ResultGroup:
 
     def append(self, result: Result) -> None:
         self._contents.append(result)
+
+    def replace(self, result: Result) -> None:
+        """Replace or append a result without merging incompatible metadata."""
+        key = self._rkey(result)
+        if key:
+            for index, previous in enumerate(self._contents):
+                if self._rkey(previous) == key:
+                    self._contents[index] = result
+                    return
+        self.append(result)
 
     def one(self) -> Result:
         return one(self._contents)
@@ -247,10 +328,33 @@ class ResultGroup:
         return all(r.success for r in self._contents)
 
     def to_simplified(self) -> Simplified:
-        return {
-            'results': [r.to_simplified() for r in self._contents],
+        warnings: List[str] = []
+        res = []
+        for result in self:
+            res.append(result.to_simplified())
+            warnings.extend(getattr(result, 'warnings', None) or [])
+        out = {
+            'results': res,
             'success': self.success,
         }
+        # add a warnings summary section to inform of warnings and recap them
+        # so that the user "sees" something unusual at the end of the results
+        # group output (vs needing to scroll back to the specific output of
+        # one share out of N with a warning).
+        if warnings:
+            recap = warnings[:5]
+            wslen = len(recap)
+            wlen = len(warnings)
+            if wslen < wlen:
+                recap.append(
+                    f'{wlen - wslen} other warning(s) detected'
+                    ' (see resource result for details)'
+                )
+            out['warnings_summary'] = {
+                'count': len(warnings),
+                'recap': recap,
+            }
+        return out
 
     def mgr_return_value(self) -> int:
         return 0 if self.success else -errno.EAGAIN
@@ -272,6 +376,33 @@ class ResultGroup:
                 for result in self._contents
             ]
         )
+
+    def _rkey(self, result: Result) -> str:
+        if not isinstance(result, ResourceResult):
+            return ''  # to be ignored by caller
+        try:
+            ns, rk = resource_key(result.src)
+        except TypeError:
+            # apply() can wrap a standalone resource component in ErrorResult.
+            return ''  # no resource key; append without replacing
+        return f'ResourceResult:{ns}:{rk}'
+
+    def merge(self, other: Iterable[Result]) -> None:
+        icache = {}
+        for idx, result in enumerate(self):
+            if rkey := self._rkey(result):
+                icache[rkey] = idx
+        for result in other:
+            rkey = self._rkey(result)
+            if rkey in icache:
+                idx = icache[rkey]
+                rr = self._contents[idx]
+                assert isinstance(result, ResourceResult)
+                assert isinstance(rr, ResourceResult)
+                if res := rr.combine(result):
+                    self._contents[idx] = res
+            else:
+                self._contents.append(result)
 
 
 def _replace_resource(result: Result, operation: ConversionOp) -> Result:

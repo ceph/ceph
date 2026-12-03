@@ -107,6 +107,26 @@ struct omap_manager_test_t :
     set_key(omap_root, t, key, bl);
   }
 
+  // Returns true if the insert fails with value_too_large. The test
+  // mappings do not change.
+  bool set_key_too_large(
+    omap_root_t &omap_root,
+    Transaction &t,
+    const string &key,
+    const bufferlist &val) {
+    bool too_large = false;
+    with_trans_intr(t, [&, this](auto &t) {
+      return omap_manager->omap_set_key(omap_root, t, key, val);
+    }).handle_error(
+      crimson::ct_error::value_too_large::handle([&too_large] {
+        too_large = true;
+        return seastar::now();
+      }),
+      crimson::ct_error::assert_all("unexpected error")
+    ).get();
+    return too_large;
+  }
+
   std::string set_random_key(
     omap_root_t &omap_root,
     Transaction &t,
@@ -433,6 +453,73 @@ TEST_P(omap_manager_test_t, set_key)
       submit_transaction(std::move(t));
       check_mappings(omap_root);
     }
+  });
+}
+
+// SeaStore gives omap_manager::get_max_kv_length() to the OSD, which
+// rejects larger entries before it builds a transaction. The value must
+// match the leaf rule: the largest entry fits, one more byte returns
+// value_too_large.
+TEST_P(omap_manager_test_t, max_kv_length)
+{
+  run_async([this] {
+    const uint64_t max_kv = omap_manager::get_max_kv_length();
+    EXPECT_EQ(max_kv, 16382u);
+
+    omap_root_t omap_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      const std::string key(16, 'k');
+      set_key(omap_root, *t, key, std::string(max_kv - key.size(), 'v'));
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+    {
+      // Same key length, one more byte of value
+      auto t = create_mutate_transaction();
+      const std::string key(16, 'j');
+      bufferlist val;
+      val.append(std::string(max_kv - key.size() + 1, 'v'));
+      EXPECT_TRUE(set_key_too_large(omap_root, *t, key, val));
+    }
+    check_mappings(omap_root);
+  });
+}
+
+// SeaStore gives omap_manager::get_max_key_length() to the OSD, which
+// rejects longer omap keys. The value must match the inner node rule,
+// which applies once the tree has inner nodes: the longest key fits, one
+// more byte returns value_too_large.
+TEST_P(omap_manager_test_t, max_key_length)
+{
+  run_async([this] {
+    const uint64_t max_key = omap_manager::get_max_key_length();
+    EXPECT_EQ(max_key, 2030u);
+    EXPECT_LT(max_key, omap_manager::get_max_kv_length());
+
+    omap_root_t omap_root = initialize();
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      set_key(omap_root, *t, std::string(max_key, 'k'), std::string("v"));
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+    {
+      auto t = create_mutate_transaction();
+      bufferlist val;
+      val.append("v");
+      EXPECT_TRUE(set_key_too_large(
+        omap_root, *t, std::string(max_key + 1, 'j'), val));
+    }
+    check_mappings(omap_root);
   });
 }
 
@@ -1019,19 +1106,19 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
 
   // SeaStore merges queued transactions of a collection into one
   // (SeaStore::Shard::build_next_batch). Return a transaction whose first
-  // write moved the tail to a new node, so that the tail is initial_pending
+  // write moved the head to a new node, so that the head is initial_pending
   // for the rest of the transaction.
-  TransactionRef txn_with_new_tail(omap_root_t &root) {
+  TransactionRef txn_with_new_head(omap_root_t &root) {
     for (int i = 0; i < 1000; ++i) {
       auto t = create_mutate_transaction();
-      auto old_tail = root.addr;
+      auto old_head_addr = root.addr;
       write(*t, root, LOG_VAL);
-      if (root.addr != old_tail) {
+      if (root.addr != old_head_addr) {
 	return t;
       }
       submit_transaction(std::move(t));
     }
-    ceph_abort_msg("the log tail never moved to a new node");
+    ceph_abort_msg("the log head never moved to a new node");
   }
 
   void check_one_live_fastinfo(omap_root_t &root) {
@@ -1041,7 +1128,7 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
     size_t n = 0;
     for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
       auto node = read_node(*t, addr);
-      auto bitmap = node->get_cur_bitmap();
+      auto bitmap = node->get_live_bitmap();
       size_t live = 0;
       uint32_t index = 0;
       out << "  node " << n << ":";
@@ -1070,7 +1157,7 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
     size_t n = 0;
     for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
       auto node = read_node(*t, addr);
-      auto bitmap = node->get_cur_bitmap();
+      auto bitmap = node->get_live_bitmap();
       for (uint32_t index = 0; index < node->get_size(); ++index) {
 	EXPECT_FALSE(bitmap.is_set(index))
 	  << "node " << n << ": entry " << index << " is removed";
@@ -1089,10 +1176,10 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
   }
 
   // a log value that is too large to go over the _fastinfo at the end of
-  // the tail, but small enough for one node
-  size_t too_large_for_fastinfo_slot(log_manager::LogNode &tail) {
-    return tail.free_space() - tail.get_reserved_len() +
-      tail.get_entry_size(log_manager::get_ow_key().size(), FASTINFO_VAL);
+  // the head, but small enough for one node
+  size_t too_large_for_fastinfo_slot(log_manager::LogNode &node) {
+    return node.free_space() - node.get_reserved_len() +
+      node.get_entry_size(log_manager::get_ow_key().size(), FASTINFO_VAL);
   }
 
   // the pg log trim removes a continuous range of log keys
@@ -1115,12 +1202,12 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
   }
 };
 
-// merged writes, the first one moves the tail to a new node
-TEST_P(log_manager_fastinfo_test_t, merged_writes_new_tail)
+// merged writes, the first one moves the head to a new node
+TEST_P(log_manager_fastinfo_test_t, merged_writes_new_head)
 {
   run_async([this] {
     auto root = init_root();
-    auto t = txn_with_new_tail(root);
+    auto t = txn_with_new_head(root);
     write(*t, root, LOG_VAL);
     submit_transaction(std::move(t));
     check_one_live_fastinfo(root);
@@ -1131,11 +1218,11 @@ TEST_P(log_manager_fastinfo_test_t, merged_writes_new_tail)
 }
 
 // many merged writes in the new node
-TEST_P(log_manager_fastinfo_test_t, many_merged_writes_new_tail)
+TEST_P(log_manager_fastinfo_test_t, many_merged_writes_new_head)
 {
   run_async([this] {
     auto root = init_root();
-    auto t = txn_with_new_tail(root);
+    auto t = txn_with_new_head(root);
     for (int i = 0; i < 32; ++i) {
       write(*t, root, LOG_VAL);
     }
@@ -1146,12 +1233,12 @@ TEST_P(log_manager_fastinfo_test_t, many_merged_writes_new_tail)
 }
 
 // merged writes, a log entry does not fit over the _fastinfo of the new node
-TEST_P(log_manager_fastinfo_test_t, merged_writes_new_tail_overflow)
+TEST_P(log_manager_fastinfo_test_t, merged_writes_new_head_overflow)
 {
   run_async([this] {
     auto root = init_root();
-    auto t = txn_with_new_tail(root);
-    const auto new_tail = root.addr;
+    auto t = txn_with_new_head(root);
+    const auto new_head_addr = root.addr;
     for (;;) {
       auto node = read_node(*t, root.addr);
       ASSERT_TRUE(node->is_initial_pending());
@@ -1159,21 +1246,21 @@ TEST_P(log_manager_fastinfo_test_t, merged_writes_new_tail_overflow)
 	break;
       }
       write(*t, root, LOG_VAL);
-      ASSERT_EQ(root.addr, new_tail);
+      ASSERT_EQ(root.addr, new_head_addr);
     }
     auto node = read_node(*t, root.addr);
     ASSERT_TRUE(node->can_ow());
     const size_t len = too_large_for_fastinfo_slot(*node);
     ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
     write(*t, root, len);
-    ASSERT_NE(root.addr, new_tail);
+    ASSERT_NE(root.addr, new_head_addr);
     submit_transaction(std::move(t));
     check_one_live_fastinfo(root);
   });
 }
 
-// a large log entry overflows a committed tail
-TEST_P(log_manager_fastinfo_test_t, large_entry_overflows_tail)
+// a large log entry overflows a committed head
+TEST_P(log_manager_fastinfo_test_t, large_entry_overflows_head)
 {
   run_async([this] {
     auto root = init_root();
@@ -1183,16 +1270,16 @@ TEST_P(log_manager_fastinfo_test_t, large_entry_overflows_tail)
     ASSERT_TRUE(node->can_ow());
     const size_t len = too_large_for_fastinfo_slot(*node);
     ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
-    auto old_tail = root.addr;
+    auto old_head_addr = root.addr;
     write(*t, root, len);
-    ASSERT_NE(root.addr, old_tail);
+    ASSERT_NE(root.addr, old_head_addr);
     submit_transaction(std::move(t));
     check_one_live_fastinfo(root);
   });
 }
 
-// merged writes go over the _fastinfo of a committed tail, then a large log
-// entry overflows it. The earlier writes are still deltas of the tail, not
+// merged writes go over the _fastinfo of a committed head, then a large log
+// entry overflows it. The earlier writes are still deltas of the head, not
 // applied to it, when the large entry comes.
 TEST_P(log_manager_fastinfo_test_t, large_entry_after_merged_writes)
 {
@@ -1200,17 +1287,17 @@ TEST_P(log_manager_fastinfo_test_t, large_entry_after_merged_writes)
     auto root = init_root();
     write_one(root, LOG_VAL);
     auto t = create_mutate_transaction();
-    const auto old_tail = root.addr;
+    const auto old_head_addr = root.addr;
     for (int i = 0; i < 3; ++i) {
       write(*t, root, LOG_VAL);
     }
-    ASSERT_EQ(root.addr, old_tail);
+    ASSERT_EQ(root.addr, old_head_addr);
     auto node = read_node(*t, root.addr);
     ASSERT_TRUE(node->can_ow());
     const size_t len = too_large_for_fastinfo_slot(*node);
     ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
     write(*t, root, len);
-    ASSERT_NE(root.addr, old_tail);
+    ASSERT_NE(root.addr, old_head_addr);
     submit_transaction(std::move(t));
     check_one_live_fastinfo(root);
     replay_log();
@@ -1250,6 +1337,130 @@ TEST_P(log_manager_fastinfo_test_t, entry_larger_than_node_trim)
   });
 }
 
+// On crimson, PGLog::merge_log rewrites the whole pg log: it removes all log
+// keys and writes the log entries again in the same transaction. The removed
+// copies stay in their nodes, so a node can start with removed log keys that
+// are newer than its live ones. The trim must still remove the live ones.
+struct log_manager_trim_test_t : log_manager_fastinfo_test_t {
+  // PGLog::_write_log_and_missing with dirty_to = max, for the log
+  // (tail, head], with tail and head as in pg_log_t
+  void rewrite_log(omap_root_t &root, uint64_t tail) {
+    std::map<std::string, bufferlist> kvs;
+    for (auto v = tail + 1; v <= head; ++v) {
+      kvs[log_key(v)] = rand_buffer(LOG_VAL);
+    }
+    // omap_rm_key_range() keeps references to the keys across suspension
+    // points, so the keys must outlive the call
+    const auto first = log_key(0);
+    const auto last = log_key(std::numeric_limits<uint64_t>::max());
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_key_range(root, t, first, last);
+    }).unsafe_get();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+  }
+
+  bool has_key(omap_root_t &root, uint64_t v) {
+    auto t = create_read_transaction();
+    return with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_get_value(root, t, log_key(v));
+    }).unsafe_get().has_value();
+  }
+};
+
+// the log is (first - 3, first + 1], where first is the oldest log entry of
+// the head LogNode, then the log is rewritten into the head LogNode and the
+// trim removes first - 2 and first - 1
+TEST_P(log_manager_trim_test_t, trim_after_log_rewrite)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    // the test reads this LogNode, so the rewrite must not leave it
+    ASSERT_EQ(root.addr, head_addr);
+    trim(root, first - 2, first - 1);
+    // the trimmed keys came back when the OSD read the log again
+    replay_log();
+    EXPECT_FALSE(has_key(root, first - 2));
+    EXPECT_FALSE(has_key(root, first - 1));
+    EXPECT_TRUE(has_key(root, first));
+    EXPECT_TRUE(has_key(root, first + 1));
+  });
+}
+
+// after the rewrite, remove the newest log entries first and first + 1, so
+// that the head LogNode starts and ends with removed log keys around the live
+// first - 2 and first - 1
+TEST_P(log_manager_trim_test_t, live_checks_after_log_rewrite)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    // the test reads this LogNode, so the rewrite must not leave it
+    ASSERT_EQ(root.addr, head_addr);
+    trim(root, first, first + 1);
+    auto t = create_read_transaction();
+    auto node = read_node(*t, root.addr);
+    EXPECT_FALSE(node->log_has_larger_than(log_key(first - 1)));
+    EXPECT_TRUE(node->log_has_larger_than(log_key(first - 3)));
+    EXPECT_TRUE(node->log_less_than(log_key(first)));
+    EXPECT_FALSE(node->log_less_than(log_key(first - 1)));
+  });
+}
+
+// SeaStore merges queued transactions, so the trim can find the newest
+// LogNode already changed by a log write in its transaction, with no removal
+// in that transaction yet
+TEST_P(log_manager_trim_test_t, trim_after_log_rewrite_in_merged_txn)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    ASSERT_EQ(root.addr, head_addr);
+    auto t = create_mutate_transaction();
+    std::map<std::string, bufferlist> kvs;
+    kvs[log_key(++head)] = rand_buffer(LOG_VAL);
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    ASSERT_EQ(root.addr, head_addr);
+    const std::set<std::string> keys = {log_key(first - 2), log_key(first - 1)};
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    replay_log();
+    EXPECT_FALSE(has_key(root, first - 2));
+    EXPECT_FALSE(has_key(root, first - 1));
+    EXPECT_TRUE(has_key(root, first));
+    EXPECT_TRUE(has_key(root, first + 2));
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
@@ -1266,6 +1477,19 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
   log_manager_fastinfo_test,
   log_manager_fastinfo_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_trim_test,
+  log_manager_trim_test_t,
   ::testing::Combine(
     ::testing::Values (
       "segmented",

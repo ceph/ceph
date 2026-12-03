@@ -17,6 +17,7 @@
 #ifndef CEPH_MOSDOPREPLY_H
 #define CEPH_MOSDOPREPLY_H
 
+#include <optional>
 #include <ostream>
 #include <vector>
 
@@ -37,7 +38,7 @@
 
 class MOSDOpReply final : public Message {
 private:
-  static constexpr int HEAD_VERSION = 8;
+  static constexpr int HEAD_VERSION = 9;
   static constexpr int COMPAT_VERSION = 2;
 
   object_t oid;
@@ -53,6 +54,8 @@ private:
   int32_t retry_attempt = -1;
   bool do_redirect;
   request_redirect_t redirect;
+  /// (v9) the PG's owning core on a Crimson OSD, if it names one
+  std::optional<osd_core_hint_t> core_hint;
 
 public:
   const object_t& get_oid() const { return oid; }
@@ -100,6 +103,11 @@ public:
   const request_redirect_t& get_redirect() const { return redirect; }
   bool is_redirect_reply() const { return do_redirect; }
 
+  void set_core_hint(const osd_core_hint_t& hint) { core_hint = hint; }
+  const std::optional<osd_core_hint_t>& get_core_hint() const {
+    return core_hint;
+  }
+
   void add_flags(int f) { flags |= f; }
 
   void claim_op_out_data(std::vector<OSDOp>& o) {
@@ -107,6 +115,9 @@ public:
     for (unsigned i = 0; i < o.size(); i++) {
       ops[i].outdata = std::move(o[i].outdata);
     }
+  }
+  auto const& get_ops() const {
+    return ops;
   }
   void claim_ops(std::vector<OSDOp>& o) {
     o.swap(ops);
@@ -229,6 +240,9 @@ public:
         }
       }
       encode_trace(payload, features);
+      // optional (a presence flag, then the hint). Appended last, whatever
+      // the version: older decoders, including the kernel's, stop before it
+      encode(core_hint, payload);
     }
   }
   void decode_payload() override {
@@ -262,6 +276,11 @@ public:
       if (do_redirect)
 	decode(redirect, p);
       decode_trace(p);
+      // note: this HEAD_VERSION-only path is not the standard decode
+      // convention. Any field added here must also be decoded, gated on
+      // its version, in the generic 'else' branch below - which handles
+      // all other versions, including those newer than HEAD_VERSION.
+      decode(core_hint, p);
     } else if (header.version < 2) {
       ceph_osd_reply_head head;
       decode(head, p);
@@ -325,6 +344,9 @@ public:
       if (header.version >= 8) {
         decode_trace(p);
       }
+      if (header.version >= 9) {
+        decode(core_hint, p);
+      }
     }
   }
 
@@ -347,6 +369,9 @@ public:
     }
     if (is_redirect_reply()) {
       out << " redirect: { " << redirect << " }";
+    }
+    if (core_hint) {
+      out << fmt::format(" hint: {{ {} }}", *core_hint);
     }
     out << ")";
   }

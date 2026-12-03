@@ -265,6 +265,8 @@ protected:
         erasure_code_profile);
     p->erasure_code_profile =
         "default";
+    p->ec_data_shard_count = k;
+    p->ec_coding_shard_count = m;
     p->set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
     if (fast_ec) {
       p->nonprimary_shards.clear();
@@ -301,12 +303,11 @@ protected:
     setup_up_acting();
   }
 
-#if POOL_MIGRATION
   // Create a 2nd pool as an EC pool and set up migration from the old pool
-  void migrate_to_ec_pool(int k = 2, int m = 2, bool fast_ec = true)
+  // Test cases run on the target pool
+  void migrate_to_ec_pool_target(int k = 2, int m = 2, bool fast_ec = true)
   {
     uint64_t old_pool_id = pool_id;
-    int old_pool_size = pool_size;
     create_ec_pool(k, m, fast_ec);
     OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
     const pg_pool_t *sp = osdmap->get_pg_pool(old_pool_id);
@@ -320,12 +321,20 @@ protected:
     spi->migrating_pgs.emplace(pg_t(0, old_pool_id));
     spi->lowest_migrated_pg = 1;
     apply_incremental(pending_inc);
+    setup_up_acting();
+  }
+
+  // Create a 2nd pool as an EC pool and set up migration from the old pool
+  // Test cases run on the source pool
+  void migrate_to_ec_pool_source(int k = 2, int m = 2, bool fast_ec = true)
+  {
+    uint64_t old_pool_id = pool_id;
+    int old_pool_size = pool_size;
+    migrate_to_ec_pool_target(k, m, fast_ec);
     // Reset to the source pool
     pool_id = old_pool_id;
     pool_size = old_pool_size;
-    setup_up_acting();
   }
-#endif
 
   // Helper to swap an OSD in the up and acting set
   void modify_up_acting(int offset, int osd)
@@ -367,12 +376,130 @@ protected:
   }
 
   // ============================================================================
+  // Helpers for upmap and upmap_primary
+  // ============================================================================
+
+  // Helper to set pg_upmap for a PG
+  // upmap - vector of OSD IDs
+  void set_pg_upmap(const vector<int32_t>& upmap)
+  {
+    dout(0) << "= set_pg_upmap for pg " << pg_t(0, pool_id)
+            << " to " << upmap << " =" << dendl;
+
+    pg_t pgid(0, pool_id);
+
+    // Validate the mapping
+    int pool_min_size = osdmap->get_pg_pool_min_size(pgid);
+    ceph_assert((int)upmap.size() >= pool_min_size);
+
+    int pool_size = osdmap->get_pg_pool_size(pgid);
+    ceph_assert((int)upmap.size() <= pool_size);
+
+    // Verify all OSDs exist
+    for (auto osd : upmap) {
+      if (osd != CRUSH_ITEM_NONE) {
+        ceph_assert(osdmap->exists(osd));
+      }
+    }
+
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.new_pg_upmap[pgid] = mempool::osdmap::vector<int32_t>(
+      upmap.begin(), upmap.end());
+    apply_incremental(pending_inc);
+  }
+
+  // Helper to clear pg_upmap for a PG
+  void clear_pg_upmap()
+  {
+    dout(0) << "= clear_pg_upmap for pg " << pg_t(0, pool_id) << " =" << dendl;
+
+    pg_t pgid(0, pool_id);
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.old_pg_upmap.insert(pgid);
+    apply_incremental(pending_inc);
+  }
+
+  // Helper to set pg_upmap_primary for a PG
+  // primary_osd - OSD ID to set as primary
+  void set_pg_upmap_primary(int32_t primary_osd)
+  {
+    dout(0) << "= set_pg_upmap_primary for pg " << pg_t(0, pool_id)
+            << " to osd." << primary_osd << " =" << dendl;
+
+    pg_t pgid(0, pool_id);
+
+    // Verify this is a replicated pool
+    const pg_pool_t *pt = osdmap->get_pg_pool(pgid.pool());
+    ceph_assert(pt->is_replicated());
+
+    // Verify OSD exists
+    if (primary_osd != CRUSH_ITEM_NONE) {
+      ceph_assert(osdmap->exists(primary_osd));
+    }
+
+    // Get current acting set
+    vector<int> acting_osds;
+    int current_primary;
+    osdmap->pg_to_acting_osds(pgid, &acting_osds, &current_primary);
+
+    // Verify the new primary is in the acting set
+    int found_idx = 0;
+    for (int i = 0; i < (int)acting_osds.size(); i++) {
+      if (acting_osds[i] == primary_osd) {
+        found_idx = i;
+        break;
+      }
+    }
+    ceph_assert(found_idx > 0);
+
+    // Create new acting set with swapped primary
+    vector<int> new_acting(acting_osds);
+    new_acting[found_idx] = new_acting[0];
+    new_acting[0] = primary_osd;
+
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.new_pg_upmap_primary[pgid] = primary_osd;
+    apply_incremental(pending_inc);
+  }
+
+  // Helper to clear pg_upmap_primary for a PG
+  void clear_pg_upmap_primary()
+  {
+    dout(0) << "= clear_pg_upmap_primary for pg " << pg_t(0, pool_id) << " =" << dendl;
+
+    pg_t pgid(0, pool_id);
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.old_pg_upmap_primary.insert(pgid);
+    apply_incremental(pending_inc);
+  }
+
+  // ============================================================================
   // Dispatchers - Send work (peering messages) to other OSDs and process queued
   // peering events. These functions emulate Messenger and the OSD Scheduler.
   // Normally dispatch_all() is called to process all the queues until they are
   // all empty, but there are more granular versions which can be used to test
   // state or inject changes after each step
   // ============================================================================
+
+  // Deliver a peering event the way PG::do_peering_event() does: an event
+  // sent before the PG's last peering reset is discarded, not handled.
+  // This matters when a test queues a message (e.g. a share_pg_info())
+  // and calls new_epoch() before dispatching it.
+  void deliver_peering_event(int osd, PGPeeringEventRef evt)
+  {
+    PeeringState *ps = get_ps(osd);
+    if (ps->pg_has_reset_since(evt->get_epoch_sent()) ||
+        ps->pg_has_reset_since(evt->get_epoch_requested())) {
+      dout(0) << __func__ << " discard old " << evt->get_desc()
+              << " to osd." << osd << dendl;
+      return;
+    }
+    ps->handle_event(evt, get_ctx(osd));
+  }
 
   // Dispatcher - send peering messages to other OSDs from a given OSD. Peering
   // messages are queued in message_map in PeeringCtx
@@ -404,7 +531,7 @@ protected:
         ConnectionRef c = ceph::make_ref<MockConnection>();
         pm->set_connection(c);
 #endif
-        get_ps(osd)->handle_event(PGPeeringEventRef(pm->get_event()), get_ctx(osd));
+        deliver_peering_event(osd, PGPeeringEventRef(pm->get_event()));
         // MessageRef m goes out of scope here, automatically releasing the reference
         did_work = true;
         if (num_messages > 0 && --num_messages == 0) {
@@ -449,12 +576,8 @@ protected:
         MessageRef m = *it;
         it = ls.erase(it);
         // NOTE: This dispatcher only handles MOSDPeeringOp-derived messages (MOSDPGLog,
-        // MOSDPGNotify2, MOSDPGInfo2, MOSDPGLease, MOSDPGLeaseAck, MOSDPGQuery2, MOSDPGTrim).
-        // Non-peering messages like MOSDPGRemove and MRecoveryReserve are sent via
-        // send_cluster_message() but are not dispatched through this function - they are
-        // handled by other test mechanisms or are not relevant to peering state transitions.
-        // This is sufficient for testing PeeringState behavior as all peering-related
-        // messages derive from MOSDPeeringOp and provide get_event() for state machine events.
+        // MOSDPGNotify2, MOSDPGInfo2, MOSDPGLease, MOSDPGLeaseAck, MOSDPGQuery2, MOSDPGTrim,
+        // MRecoveryReserve). Non-peering messages like MOSDPGRemove are not expected here.
         // Future enhancement: If testing non-peering cluster messages becomes necessary,
         // add type checking and appropriate handling for Message-derived (non-MOSDPeeringOp) types.
         dout(0) << __func__ << " message type = " << m->get_type() << dendl;
@@ -469,7 +592,7 @@ protected:
         ConnectionRef c = ceph::make_ref<MockConnection>();
         pm->set_connection(c);
 #endif
-        get_ps(osd)->handle_event(PGPeeringEventRef(pm->get_event()), get_ctx(osd));
+        deliver_peering_event(osd, PGPeeringEventRef(pm->get_event()));
         // MessageRef m goes out of scope here, automatically releasing the reference
         did_work = true;
         if (num_messages > 0 && --num_messages == 0) {
@@ -509,7 +632,7 @@ protected:
       auto evt = *it;
       it = ls.erase(it);
       dout(0) << __func__ << " event to osd." << fromosd << " " << evt->get_desc() << dendl;
-      get_ps(fromosd)->handle_event(evt, get_ctx(fromosd));
+      deliver_peering_event(fromosd, evt);
       did_work = true;
       if (num_events > 0 && --num_events == 0) {
         return did_work;
@@ -881,8 +1004,7 @@ protected:
     get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
   }
 
-#if POOL_MIGRATION
-// Helper - migration done
+  // Helper - migration done
   void test_event_migration_done()
   {
     dout(0) << "= test_event_migration_done =" << dendl;
@@ -893,7 +1015,68 @@ protected:
 
     get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
   }
-#endif
+
+  // Helper - start pool migration on target
+  void test_event_start_target_pool_migration(int64_t num_bytes, int64_t num_objects)
+  {
+    dout(0) << "= test_event_start_target_pool_migration =" << dendl;
+    auto evt = std::make_shared<PGPeeringEvent>(
+      osdmap->get_epoch(),
+      osdmap->get_epoch(),
+      StartTargetPoolMigration(
+        num_bytes,
+        num_objects));
+
+    get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - stop pool migration on target
+  void test_event_stop_target_pool_migration()
+  {
+    dout(0) << "= test_event_stop_target_pool_migration =" << dendl;
+    auto evt = std::make_shared<PGPeeringEvent>(
+      osdmap->get_epoch(),
+      osdmap->get_epoch(),
+      PeeringState::StopTargetPoolMigration());
+
+    get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - stop pool migration on source - unfound object
+  void test_event_stop_pool_migration_unfound()
+  {
+    dout(0) << "= test_event_stop_pool_migration_unfound =" << dendl;
+    auto evt = std::make_shared<PGPeeringEvent>(
+      osdmap->get_epoch(),
+      osdmap->get_epoch(),
+      PeeringState::PoolMigrationStoppedUnfound());
+
+    get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - stop pool migration on source - too full
+  void test_event_stop_pool_migration_toofull()
+  {
+    dout(0) << "= test_event_stop_pool_migration_toofull =" << dendl;
+    auto evt = std::make_shared<PGPeeringEvent>(
+      osdmap->get_epoch(),
+      osdmap->get_epoch(),
+      PeeringState::PoolMigrationStoppedTooFull());
+
+    get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - stop pool migration on source - revoked
+  void test_event_stop_pool_migration_revoked()
+  {
+    dout(0) << "= test_event_stop_pool_migration_revoked =" << dendl;
+    auto evt = std::make_shared<PGPeeringEvent>(
+      osdmap->get_epoch(),
+      osdmap->get_epoch(),
+      PeeringState::PoolMigrationStoppedRevoked());
+
+    get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
 
   // Helper - run peering cycle with new epochs if required for upthru or pgtemp
   void test_peering()
@@ -924,9 +1107,7 @@ protected:
     EXPECT_TRUE(ps->is_clean());
     EXPECT_FALSE(ps->is_recovering());
     EXPECT_FALSE(ps->is_backfilling());
-#if POOL_MIGRATION
     EXPECT_FALSE(ps->is_migrating());
-#endif
   }
 
   // Helper - verify primary OSD is in active+recovering state
@@ -938,9 +1119,7 @@ protected:
     EXPECT_FALSE(ps->is_clean());
     EXPECT_TRUE(ps->is_recovering());
     EXPECT_FALSE(ps->is_backfilling());
-#if POOL_MIGRATION
     EXPECT_FALSE(ps->is_migrating());
-#endif
   }
 
   // Helper - verify primary OSD is in active+backfilling state
@@ -952,9 +1131,7 @@ protected:
     EXPECT_FALSE(ps->is_clean());
     EXPECT_FALSE(ps->is_recovering());
     EXPECT_TRUE(ps->is_backfilling());
-#if POOL_MIGRATION
     EXPECT_FALSE(ps->is_migrating());
-#endif
   }
 
   // Helper - verify primary OSD is in active+migrating state
@@ -966,9 +1143,7 @@ protected:
     EXPECT_FALSE(ps->is_clean());
     EXPECT_FALSE(ps->is_recovering());
     EXPECT_FALSE(ps->is_backfilling());
-#if POOL_MIGRATION
     EXPECT_TRUE(ps->is_migrating());
-#endif
   }
 
   // Helper - verify replica OSD is activated
@@ -1162,7 +1337,6 @@ protected:
     verify_logs();
   }
 
-#if POOL_MIGRATION
   // Helper - verify all OSDs in active+migrating state with log checks
   void verify_all_active_migrating(const eversion_t& expected_update = eversion_t(),
                                 const eversion_t& expected_tail = eversion_t())
@@ -1182,7 +1356,6 @@ protected:
     }
     verify_logs();
   }
-#endif
 
   // Helper - verify PWLC state
   void verify_pwlc(epoch_t e,  std::map<shard_id_t,std::pair<eversion_t, eversion_t>> pwlc, int toosd = -1)
@@ -1369,6 +1542,59 @@ TEST_F(PeeringStateTest, TrimLog) {
 
   // Fresh PG should have no trim boundary
   EXPECT_EQ(trim_to, eversion_t());
+}
+
+TEST_F(PeeringStateTest, TrimLogAggressive) {
+  dout(0) << "== TrimLogAggressive ==" << dendl;
+  // pg_trim_to keeps the newest target_pg_log_entries entries and only moves
+  // once at least osd_pg_log_trim_min entries can go
+  // (calc_trim_to_aggressive() is used once the cluster has pglog_hardlimit)
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.new_flags = osdmap->get_flags() | CEPH_OSDMAP_PGLOG_HARDLIMIT;
+  apply_incremental(inc);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  new_epoch(); // for wait_upthru
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  verify_all_active_clean();
+
+  PeeringState *ps = get_ps(acting_primary);
+  ASSERT_TRUE(ps->get_osdmap()->test_flag(CEPH_OSDMAP_PGLOG_HARDLIMIT));
+  const unsigned target = get_listener(acting_primary)->target_pg_log_entries;
+  const unsigned trim_min = g_ceph_context->_conf->osd_pg_log_trim_min;
+
+  std::vector<eversion_t> versions;
+  // fewer than osd_pg_log_trim_min entries over the target: nothing to trim
+  for (unsigned i = 0; i < target + trim_min / 2; ++i) {
+    versions.push_back(test_append_log_entry());
+  }
+  // the primary only trims what is committed
+  ps->complete_write(versions.back(), versions.back());
+  ps->update_trim_to();
+  EXPECT_EQ(eversion_t(), ps->get_pg_trim_to());
+
+  // now target + trim_min + target / 2 entries: trim all but the newest target
+  for (unsigned i = 0; i < trim_min / 2 + target / 2; ++i) {
+    versions.push_back(test_append_log_entry());
+  }
+  ps->complete_write(versions.back(), versions.back());
+  ps->update_trim_to();
+  EXPECT_EQ(versions[versions.size() - target - 1], ps->get_pg_trim_to());
+
+  // osd_pg_log_trim_max = 0 leaves nothing to count from the tail: the trim
+  // point is the oldest entry
+  g_ceph_context->_conf.set_val("osd_pg_log_trim_max", "0");
+  g_ceph_context->_conf.apply_changes(nullptr);
+  ps->update_trim_to();
+  EXPECT_EQ(versions.front(), ps->get_pg_trim_to());
+  g_ceph_context->_conf.rm_val("osd_pg_log_trim_max");
+  g_ceph_context->_conf.apply_changes(nullptr);
 }
 
 // ============================================================================
@@ -1838,12 +2064,11 @@ TEST_F(PeeringStateTest, Backfill) {
   verify_all_active_clean(expected, expected_tail);
 }
 
-#if POOL_MIGRATION
 // Multi-OSD test of peering with pool migration all the way to active+clean
 TEST_F(PeeringStateTest, PoolMigration) {
   dout(0) << "== PoolMigration ==" << dendl;
   // Configure pool migration to an EC pool
-  migrate_to_ec_pool();
+  migrate_to_ec_pool_source();
   // Init
   test_create_peering_state();
   test_init();
@@ -1851,6 +2076,11 @@ TEST_F(PeeringStateTest, PoolMigration) {
   // Full peering cycle
   test_peering();
   // Verify pool migration started
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_source_reserved);
+  // Remote reservations successful
+  get_ps(acting[0])->state_set(PG_STATE_MIGRATING);
+  get_ps(acting[0])->state_clear(PG_STATE_MIGRATION_TOOFULL);
+  get_ps(acting[0])->state_clear(PG_STATE_MIGRATION_WAIT);
   verify_all_active_migrating(eversion_t(), eversion_t());
   // Signal migration complete
   test_event_migration_done();
@@ -1858,38 +2088,60 @@ TEST_F(PeeringStateTest, PoolMigration) {
   verify_all_active_clean(eversion_t(), eversion_t());
   EXPECT_TRUE(get_listener(acting[0])->pg_migrated_pool_sent);
 }
-#endif
 
-#if POOL_MIGRATION
 // Multi-OSD test of peering with pool migration too full
 TEST_F(PeeringStateTest, PoolMigrationTooFull) {
-  dout(0) << "== PoolMigration ==" << dendl;
+  dout(0) << "== PoolMigrationTooFull ==" << dendl;
   // Configure pool migration to an EC pool
-  migrate_to_ec_pool();
+  migrate_to_ec_pool_target();
   // Init
   test_create_peering_state();
   test_init();
   test_event_initialize();
-  // Fail reservation on OSD 1
-  get_listener(acting[1])->inject_fail_reserve_recovery_space = true;
   // Full peering cycle
   test_peering();
+  // Verify that we got to active+clean
+  verify_all_active_clean(eversion_t(), eversion_t());
+
+  // Start target pool migration - Fail reservation on OSD 1
+  get_listener(acting[1])->inject_fail_reserve_recovery_space = true;
+  test_event_start_target_pool_migration(102400, 10);
+  dispatch_all();
+  // Verify that pool migration is stalled with too full
+  EXPECT_EQ(get_listener(acting[0])->events_scheduled, 0);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended_toofull);
+  EXPECT_TRUE(get_ps(acting[0])->state_test(PG_STATE_MIGRATION_TOOFULL));
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/Clean");
+  EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
+  EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
+  EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
+
+  // Try again - this time rety should be scheduled locally
+  get_listener(acting[0])->pool_migration_target_suspended = false;
+  test_event_start_target_pool_migration(102400, 10);
+  dispatch_all();
   // Verify that pool migration is stalled with too full
   EXPECT_EQ(get_listener(acting[0])->events_scheduled, 1);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
   EXPECT_TRUE(get_ps(acting[0])->state_test(PG_STATE_MIGRATION_TOOFULL));
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/NotMigrating");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/Clean");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
 
   // Fail reservation on OSD 2 as well
   get_listener(acting[2])->inject_fail_reserve_recovery_space = true;
-  dispatch_all_events(true); // run stalled schedule_after event to retry migration
+  dispatch_all_events(true);  // run stalled schedule_after event to retry migration
   dispatch_all();
   // Verify that pool migration is stalled with too full
   EXPECT_EQ(get_listener(acting[0])->events_scheduled, 2);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
   EXPECT_TRUE(get_ps(acting[0])->state_test(PG_STATE_MIGRATION_TOOFULL));
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/NotMigrating");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/Clean");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
@@ -1900,32 +2152,36 @@ TEST_F(PeeringStateTest, PoolMigrationTooFull) {
   dispatch_all_events(true);  // run stalled schedule_after event to retry migration
   dispatch_all();
   // Verify pool migration started
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
   verify_all_active_migrating(eversion_t(), eversion_t());
   // Signal migration complete
-  test_event_migration_done();
+  test_event_stop_target_pool_migration();
   // Verify that we got to active+clean
   verify_all_active_clean(eversion_t(), eversion_t());
-  EXPECT_TRUE(get_listener(acting[0])->pg_migrated_pool_sent);
 }
-#endif
 
-#if POOL_MIGRATION
 // Multi-OSD test of peering with pool migration reservtion preempt
-TEST_F(PeeringStateTest, PoolMigrationPrempt) {
+TEST_F(PeeringStateTest, PoolMigrationPreempt) {
   dout(0) << "== PoolMigration ==" << dendl;
   // Configure pool migration to an EC pool
-  migrate_to_ec_pool();
+  migrate_to_ec_pool_target();
   // Init
   test_create_peering_state();
   test_init();
   test_event_initialize();
-  // Keep preempt reservation event on OSD 1
-  get_listener(acting[1])->inject_keep_preempt = true;
   // Full peering cycle
   test_peering();
+  // Verify that we got to active+clean
+  verify_all_active_clean(eversion_t(), eversion_t());
+
+  // Start target pool migration - Keep preempt reservation event on OSD 1
+  get_listener(acting[1])->inject_keep_preempt = true;
+  test_event_start_target_pool_migration(102400, 10);
+  dispatch_all();
   // Verify pool migration started
   verify_all_active_migrating(eversion_t(), eversion_t());
-  EXPECT_EQ(get_listener(acting[0])->io_reservations_requested, 1);
+  EXPECT_EQ(get_listener(acting[0])->remote_recovery_reservations_requested, 1);
   EXPECT_EQ(get_listener(acting[1])->remote_recovery_reservations_requested, 1);
   EXPECT_EQ(get_listener(acting[2])->remote_recovery_reservations_requested, 1);
   EXPECT_EQ(get_listener(acting[3])->remote_recovery_reservations_requested, 1);
@@ -1933,21 +2189,30 @@ TEST_F(PeeringStateTest, PoolMigrationPrempt) {
   EXPECT_EQ(get_listener(acting[1])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[2])->stalled_events.size(), 0);
   EXPECT_EQ(get_listener(acting[3])->stalled_events.size(), 0);
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  dout(0) << "= PoolMigration prempt reservation osd 1 =" << dendl;
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
+  get_listener(acting[0])->pool_migration_target_reserved = false;
+  dout(0) << "= PoolMigration preempt reservation osd 1 =" << dendl;
   dispatch_all_events(true); // preempt reservation on OSD 1
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  // Keep preempt reservation event on OSD 2 as well
-  get_listener(acting[2])->inject_keep_preempt = true;
   dispatch_all();
-  verify_all_active_migrating(eversion_t(), eversion_t());
-  EXPECT_EQ(get_listener(acting[0])->io_reservations_requested, 2);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended_toofull);
+  get_listener(acting[0])->pool_migration_target_suspended = false;
+  verify_all_active_clean(eversion_t(), eversion_t());
+  // Start target pool migration - Keep preempt reservation event on OSD 2 as well
+  get_listener(acting[2])->inject_keep_preempt = true;
+  test_event_start_target_pool_migration(102400, 10);
+  dispatch_all();
+  EXPECT_EQ(get_listener(acting[0])->remote_recovery_reservations_requested, 2);
   EXPECT_EQ(get_listener(acting[1])->remote_recovery_reservations_requested, 2);
   EXPECT_EQ(get_listener(acting[2])->remote_recovery_reservations_requested, 2);
   EXPECT_EQ(get_listener(acting[3])->remote_recovery_reservations_requested, 2);
@@ -1955,21 +2220,31 @@ TEST_F(PeeringStateTest, PoolMigrationPrempt) {
   EXPECT_EQ(get_listener(acting[1])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[2])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[3])->stalled_events.size(), 0);
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  dout(0) << "= PoolMigration prempt reservation osd 1 and 2 =" << dendl;
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
+  get_listener(acting[0])->pool_migration_target_reserved = false;
+  dout(0) << "= PoolMigration preempt reservation osd 1 and 2 =" << dendl;
   dispatch_all_events(true); // preempt reservation on OSD 1 and 2
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  // Keep preempt reservation event on OSD 0 (primary) as well
+  dispatch_all();
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended_toofull);
+  get_listener(acting[0])->pool_migration_target_suspended = false;
+  verify_all_active_clean(eversion_t(), eversion_t());
+  // Start target pool migration - Keep preempt reservation event on OSD 0 (primary) as well
   get_listener(acting[0])->inject_keep_preempt = true;
+  test_event_start_target_pool_migration(102400, 10);
   dispatch_all();
   verify_all_active_migrating(eversion_t(), eversion_t());
-  EXPECT_EQ(get_listener(acting[0])->io_reservations_requested, 3);
+  EXPECT_EQ(get_listener(acting[0])->remote_recovery_reservations_requested, 3);
   EXPECT_EQ(get_listener(acting[1])->remote_recovery_reservations_requested, 3);
   EXPECT_EQ(get_listener(acting[2])->remote_recovery_reservations_requested, 3);
   EXPECT_EQ(get_listener(acting[3])->remote_recovery_reservations_requested, 3);
@@ -1977,25 +2252,36 @@ TEST_F(PeeringStateTest, PoolMigrationPrempt) {
   EXPECT_EQ(get_listener(acting[1])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[2])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[3])->stalled_events.size(), 0);
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  dout(0) << "= PoolMigration prempt reservation osd 0, 1 and 2 =" << dendl;
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
+  get_listener(acting[0])->pool_migration_target_reserved = false;
+  dout(0) << "= PoolMigration preempt reservation osd 0, 1 and 2 =" << dendl;
   // 0 Sends RELEASE first, then 1,2 send REVOKE
   dispatch_events(acting[0], true , 1);
   dispatch_events(acting[1], true , 1);
   dispatch_events(acting[2], true , 1);
   dispatch_all();
   dispatch_events(acting[0], true , 1);
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/WaitLocalPoolMigrationReserved");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/Clean");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
   dispatch_all();
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended_toofull);
+  get_listener(acting[0])->pool_migration_target_suspended = false;
+  verify_all_active_clean(eversion_t(), eversion_t());
+  // Start target pool migration - Still capturing premept events
+  test_event_start_target_pool_migration(102400, 10);
+  dispatch_all();
   // Verify pool migration started
   verify_all_active_migrating(eversion_t(), eversion_t());
-  EXPECT_EQ(get_listener(acting[0])->io_reservations_requested, 4);
+  EXPECT_EQ(get_listener(acting[0])->remote_recovery_reservations_requested, 4);
   EXPECT_EQ(get_listener(acting[1])->remote_recovery_reservations_requested, 4);
   EXPECT_EQ(get_listener(acting[2])->remote_recovery_reservations_requested, 4);
   EXPECT_EQ(get_listener(acting[3])->remote_recovery_reservations_requested, 4);
@@ -2003,32 +2289,46 @@ TEST_F(PeeringStateTest, PoolMigrationPrempt) {
   EXPECT_EQ(get_listener(acting[1])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[2])->stalled_events.size(), 1); // captured preempt event
   EXPECT_EQ(get_listener(acting[3])->stalled_events.size(), 0);
-  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingSource");
+  EXPECT_EQ(get_listener(acting[0])->last_state_entered, "Started/Primary/Active/MigratingTarget");
   EXPECT_EQ(get_listener(acting[1])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[2])->last_state_entered, "Started/ReplicaActive/RepRecovering");
   EXPECT_EQ(get_listener(acting[3])->last_state_entered, "Started/ReplicaActive/RepRecovering");
-  dout(0) << "= PoolMigration prempt reservation osd 0, 1 and 2 race hazard =" << dendl;
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
+  get_listener(acting[0])->pool_migration_target_reserved = false;
+  dout(0) << "= PoolMigration preempt reservation osd 0, 1 and 2 race hazard =" << dendl;
   // 1,2 send REVOKE first, then 0 sends RELEASE
   get_listener(acting[0])->inject_keep_preempt = false;
   get_listener(acting[1])->inject_keep_preempt = false;
   get_listener(acting[2])->inject_keep_preempt = false;
-  // 1 and 2 prempt reservation and send messages to osd 0
+  // 1 and 2 preempt reservation and send messages to osd 0
   dispatch_events(acting[1], true);
   dispatch_events(acting[2], true);
   dispatch_cluster_messages(1);
   dispatch_cluster_messages(2);
-  // 0 prempt reservation is slow
+  // 0 preempt reservation is slow
   dispatch_events(acting[0], true);
+  dispatch_all();
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_suspended);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended_toofull);
+  get_listener(acting[0])->pool_migration_target_suspended = false;
+  verify_all_active_clean(eversion_t(), eversion_t());
+  // Start target pool migration
+  test_event_start_target_pool_migration(102400, 10);
   dispatch_all();
   // Verify pool migration started
   verify_all_active_migrating(eversion_t(), eversion_t());
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
+  get_listener(acting[0])->pool_migration_target_reserved = false;
   // Signal migration complete
-  test_event_migration_done();
+  test_event_stop_target_pool_migration();
   // Verify that we got to active+clean
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_reserved);
+  EXPECT_FALSE(get_listener(acting[0])->pool_migration_target_suspended);
   verify_all_active_clean(eversion_t(), eversion_t());
-  EXPECT_TRUE(get_listener(acting[0])->pg_migrated_pool_sent);
 }
-#endif
 
 // Test that BackfillTooFull event won't crash the OSD when received
 // in RepNotRecovering state.
@@ -2466,20 +2766,22 @@ TEST_F(PeeringStateTest, Issue79706_test3) {
 //
 // These exercise the vulnerability-window tracking in
 // prepare_stats_for_publish() that feeds rs_pg_vulnerability_duration
-// (avgcount/sum/avgtime). The window is bracketed by three pg_history_t
-// fields -- last_degraded (onset, latched once and never moved again),
-// last_clean (resolution), and vuln_window_reported (the "recorded up to"
-// marker) -- and is genuinely merged across peers on every peering info
-// exchange, so it is recorded exactly once, by whichever OSD is primary
-// when the window closes, regardless of how many primaries held it along
-// the way. pg_stat_t.last_degraded/last_clean mirror these fields on every
-// publish, purely for external reporting.
+// (avgcount/sum/avgtime). The window is tracked by two pg_history_t
+// fields -- last_degraded (onset, latched once and never moved again) and
+// vuln_window_reported (the "recorded up to" marker, set to the time of the
+// clean publish that closes the window) -- which are genuinely merged across
+// peers on every peering info exchange, so it is recorded exactly once, by
+// whichever OSD is primary when the window closes, regardless of how many
+// primaries held it along the way. pg_stat_t.last_degraded mirrors the
+// history onset on every publish, purely for external reporting;
+// pg_stat_t.last_clean is stamped on every clean publish, and pg_history_t
+// is left unchanged by a clean publish that does not close a window.
 // Design notes:
 //   - call_prepare_stats(osd) passes nullopt so the publish branch always
 //     runs, which is what drives the window logic even when stats are
 //     otherwise unchanged.
 //   - A 10 ms sleep between opening the window and reaching clean ensures
-//     (last_clean - last_degraded).to_msec() > 0 so the record commits.
+//     (close time - last_degraded).to_msec() > 0 so the record commits.
 //   - get_ps(osd)->get_info().stats.{last_degraded,last_clean} (the mirror)
 //     and get_ps(osd)->get_info().history.* (the source of truth) are read
 //     directly to check the latch/record/inheritance invariants.
@@ -3266,13 +3568,13 @@ TEST_F(PeeringStateTest, ActiveRebuildLatchMarksInfoDirty) {
 }
 
 // ============================================================================
-// Test 12: Recording a window marks it for sharing
-// (rebuild_stats_close_unshared), and the replicas receive the post-close
-// history (vuln_window_reported) on the next Active AdvMap. try_mark_clean()
-// itself always shares right after publishing, but prepare_stats_for_publish()
-// is reachable from other contexts (e.g. an op's on-commit callback) that don't
-// -- a replica left holding the pre-close history would, if promoted, see the
-// already-recorded window as still open and record it again.
+// Test 12: Recording a window marks it for sharing (rebuild_stats_unshared),
+// and the replicas receive the post-close history (vuln_window_reported) on
+// the next Active AdvMap. try_mark_clean() itself always shares right after
+// publishing, but prepare_stats_for_publish() is reachable from other
+// contexts (e.g. an op's on-commit callback) that don't -- a replica left
+// holding the pre-close history would, if promoted, see the already-recorded
+// window as still open and record it again.
 // ============================================================================
 TEST_F(PeeringStateTest, VulnerabilityWindowCloseSharesWithReplicasOnAdvMap) {
   dout(0) << "== VulnerabilityWindowCloseSharesWithReplicasOnAdvMap ==" << dendl;
@@ -3305,7 +3607,7 @@ TEST_F(PeeringStateTest, VulnerabilityWindowCloseSharesWithReplicasOnAdvMap) {
   auto *primary = get_ps(acting_primary);
   const utime_t reported = primary->get_info().history.vuln_window_reported;
   ASSERT_GT(reported, primary->get_info().history.last_degraded);
-  EXPECT_TRUE(primary->rebuild_stats_close_unshared);
+  EXPECT_TRUE(primary->rebuild_stats_unshared);
 
   for (auto osd : acting) {
     if (osd == acting_primary) continue;
@@ -3314,8 +3616,8 @@ TEST_F(PeeringStateTest, VulnerabilityWindowCloseSharesWithReplicasOnAdvMap) {
   }
 
   // Drain whatever unrelated dirty state (e.g. dirty_big_info from
-  // activation) is still set, so only rebuild_stats_close_unshared can
-  // trigger the retry-share below.
+  // activation) is still set, so only rebuild_stats_unshared can trigger
+  // the retry-share below.
   {
     ObjectStore::Transaction t;
     primary->write_if_dirty(t);
@@ -3323,7 +3625,7 @@ TEST_F(PeeringStateTest, VulnerabilityWindowCloseSharesWithReplicasOnAdvMap) {
   test_event_advance_map(acting_primary);  // same map: Active AdvMap
   dispatch_all();
 
-  EXPECT_FALSE(primary->rebuild_stats_close_unshared);
+  EXPECT_FALSE(primary->rebuild_stats_unshared);
   for (auto osd : acting) {
     if (osd == acting_primary) continue;
     const auto &h = get_ps(osd)->get_info().history;
@@ -3371,7 +3673,7 @@ TEST_F(PeeringStateTest, RebuildSpanCloseSharesWithReplicasOnAdvMap) {
   primary->close_rebuild_span();  // span closes and is recorded
   const utime_t reported = primary->get_info().history.rebuild_span_reported;
   ASSERT_GT(reported, onset);
-  EXPECT_TRUE(primary->rebuild_stats_close_unshared);
+  EXPECT_TRUE(primary->rebuild_stats_unshared);
 
   for (auto osd : acting) {
     if (osd == acting_primary) continue;
@@ -3380,8 +3682,8 @@ TEST_F(PeeringStateTest, RebuildSpanCloseSharesWithReplicasOnAdvMap) {
   }
 
   // Drain whatever unrelated dirty state (e.g. dirty_big_info from
-  // activation) is still set, so only rebuild_stats_close_unshared can
-  // trigger the retry-share below.
+  // activation) is still set, so only rebuild_stats_unshared can trigger
+  // the retry-share below.
   {
     ObjectStore::Transaction t;
     primary->write_if_dirty(t);
@@ -3389,7 +3691,7 @@ TEST_F(PeeringStateTest, RebuildSpanCloseSharesWithReplicasOnAdvMap) {
   test_event_advance_map(acting_primary);  // same map: Active AdvMap
   dispatch_all();
 
-  EXPECT_FALSE(primary->rebuild_stats_close_unshared);
+  EXPECT_FALSE(primary->rebuild_stats_unshared);
   for (auto osd : acting) {
     if (osd == acting_primary) continue;
     const auto &h = get_ps(osd)->get_info().history;
@@ -3397,6 +3699,233 @@ TEST_F(PeeringStateTest, RebuildSpanCloseSharesWithReplicasOnAdvMap) {
         << "osd." << osd << " must learn the span was recorded";
     EXPECT_LE(h.last_rebuild_active_start, h.rebuild_span_reported)
         << "osd." << osd << " must not see the recorded span as open";
+  }
+}
+
+// ============================================================================
+// Test 14: A clean publish that does not close a window must leave
+// pg_history_t unchanged and must not mark info dirty. Stats are published
+// on every client write, and pg_fast_info_t does not cover pg_history_t, so
+// any history change there makes prepare_info_keymap() write the full _info
+// instead of _fastinfo on every op. Only pg_stat_t.last_clean, which
+// _fastinfo covers, may advance. Checked both before any window and after a
+// recorded close.
+// ============================================================================
+TEST_F(PeeringStateTest, VulnerabilityWindowCleanPublishKeepsHistory) {
+  dout(0) << "== VulnerabilityWindowCleanPublishKeepsHistory ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t v = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(v, eversion_t());
+
+  auto *primary = get_ps(acting_primary);
+  auto check_clean_publishes_keep_history = [&](const char *when) {
+    {
+      ObjectStore::Transaction t;
+      primary->write_if_dirty(t);
+    }
+    ASSERT_FALSE(primary->debug_has_dirty_state());
+    const pg_history_t history = primary->get_info().history;
+    const utime_t last_clean = primary->get_info().stats.last_clean;
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    call_prepare_stats(acting_primary);
+    call_prepare_stats(acting_primary);
+
+    EXPECT_GT(primary->get_info().stats.last_clean, last_clean)
+        << when << ": a clean publish must stamp pg_stat_t.last_clean";
+    EXPECT_EQ(primary->get_info().history, history)
+        << when << ": a clean publish must not change pg_history_t";
+    EXPECT_FALSE(primary->debug_has_dirty_state())
+        << when << ": a clean publish must not mark info dirty";
+  };
+
+  // Let the first publish settle anything initial peering left behind.
+  call_prepare_stats(acting_primary);
+  check_clean_publishes_keep_history("before any window");
+
+  // One full episode, so the second check runs after a recorded close.
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  call_prepare_stats(acting_primary);  // window opens on the primary
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, v);
+  test_recover_got(9, v);
+  test_object_recovered();
+  test_event_all_replicas_recovered();
+  verify_all_active_clean(v, eversion_t());
+
+  call_prepare_stats(acting_primary);  // window closes and is recorded
+  auto [sum_ns, count] = get_listener(acting_primary)->recoverystate_perf
+    ->get_tavg_ns(rs_pg_vulnerability_duration);
+  ASSERT_EQ(count, 1u);
+  const auto &h = primary->get_info().history;
+  EXPECT_EQ(h.vuln_window_reported, primary->get_info().stats.last_clean)
+      << "the close must record up to the clean publish that closed it";
+  EXPECT_EQ(h.last_clean, h.vuln_window_reported);
+
+  check_clean_publishes_keep_history("after a recorded close");
+}
+
+// ============================================================================
+// Test 15: The open/arm side of the same gap Test 12 covers for close: an
+// onset latched by prepare_stats_for_publish() marks itself for sharing
+// (rebuild_stats_unshared), and a peer left holding the pre-arm view would,
+// if promoted before any share goes out, latch a fresh onset of its own
+// instead of inheriting the true one.
+// ============================================================================
+TEST_F(PeeringStateTest, VulnerabilityWindowOpenSharesWithReplicasOnAdvMap) {
+  dout(0) << "== VulnerabilityWindowOpenSharesWithReplicasOnAdvMap ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t v = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(v, eversion_t());
+
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  call_prepare_stats(acting_primary);  // window opens on the primary
+  auto *primary = get_ps(acting_primary);
+  const utime_t onset = primary->get_info().history.last_degraded;
+  ASSERT_GT(onset, primary->get_info().history.vuln_window_reported);
+  EXPECT_TRUE(primary->rebuild_stats_unshared);
+
+  for (auto osd : acting) {
+    if (osd == acting_primary) continue;
+    EXPECT_LE(get_ps(osd)->get_info().history.last_degraded,
+              get_ps(osd)->get_info().history.vuln_window_reported)
+        << "osd." << osd << " has not been told about the open yet";
+  }
+
+  // Drain whatever unrelated dirty state (e.g. dirty_big_info from
+  // activation) is still set, so only rebuild_stats_unshared can trigger
+  // the retry-share below.
+  {
+    ObjectStore::Transaction t;
+    primary->write_if_dirty(t);
+  }
+  test_event_advance_map(acting_primary);  // same map: Active AdvMap
+  dispatch_all();
+
+  EXPECT_FALSE(primary->rebuild_stats_unshared);
+  for (auto osd : acting) {
+    if (osd == acting_primary) continue;
+    const auto &h = get_ps(osd)->get_info().history;
+    EXPECT_EQ(h.last_degraded, onset)
+        << "osd." << osd << " must inherit the true onset, not a fresh one";
+  }
+}
+
+// ============================================================================
+// Test 16: Same as Test 15, for the other rebuild-stats counter's own
+// open/arm transition: arm_rebuild_span() (reached when test_peering()
+// drives the PG into Recovering here). Unlike the vulnerability window's
+// own open branch (Test 15), arm_rebuild_span() is shared synchronously
+// from Recovering::Recovering() itself the moment it arms, not deferred to
+// a later AdvMap retry -- see rebuild_stats_unshared's own comment in
+// PeeringState.h for why the two differ.
+// ============================================================================
+TEST_F(PeeringStateTest, RebuildSpanOpenSharesWithReplicasImmediately) {
+  dout(0) << "== RebuildSpanOpenSharesWithReplicasImmediately ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t v = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(v, eversion_t());
+
+  // Introduce a missing replica: swap acting[1] from OSD 1 to OSD 9.
+  // test_peering() drives the PG straight into Recovering, arming the
+  // active-rebuild latch and sharing it synchronously right there.
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  auto *primary = get_ps(acting_primary);
+  const utime_t onset = primary->get_info().history.last_rebuild_active_start;
+  ASSERT_GT(onset, primary->get_info().history.rebuild_span_reported);
+
+  // Already shared, synchronously, by Recovering::Recovering() itself --
+  // no AdvMap needed.
+  EXPECT_FALSE(primary->rebuild_stats_unshared);
+  for (auto osd : acting) {
+    if (osd == acting_primary) continue;
+    const auto &h = get_ps(osd)->get_info().history;
+    EXPECT_EQ(h.last_rebuild_active_start, onset)
+        << "osd." << osd << " must inherit the true onset, not a fresh one";
+  }
+}
+
+// ============================================================================
+// Test 17: Same as Test 16, for the pause side: pause_rebuild_span()
+// (reached from NotRecovering/NotBackfilling) advances rebuild_span_reported
+// without closing the episode, so a peer left behind would see a pre-pause,
+// still-fully-open view. An UnfoundRecovery event moves the primary from
+// Recovering to NotRecovering, which shares the pause synchronously -- no
+// AdvMap needed.
+// ============================================================================
+TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
+  dout(0) << "== RebuildSpanPauseSharesWithReplicasImmediately ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t v = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(v, eversion_t());
+
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  ASSERT_EQ(get_listener(acting_primary)->last_state_entered,
+            "Started/Primary/Active/Recovering");
+  auto *primary = get_ps(acting_primary);
+  const utime_t onset = primary->get_info().history.last_rebuild_active_start;
+  ASSERT_GT(onset, primary->get_info().history.rebuild_span_reported);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  // Recovering -> NotRecovering: the span pauses, onset stays pinned.
+  auto evt = std::make_shared<PGPeeringEvent>(
+    osdmap->get_epoch(),
+    osdmap->get_epoch(),
+    PeeringState::UnfoundRecovery());
+  primary->handle_event(evt, get_ctx(acting_primary));
+  ASSERT_EQ(get_listener(acting_primary)->last_state_entered,
+            "Started/Primary/Active/NotRecovering");
+
+  const utime_t reported = primary->get_info().history.rebuild_span_reported;
+  ASSERT_GT(reported, onset);
+  EXPECT_EQ(primary->get_info().history.last_rebuild_active_start, onset)
+      << "a pause must not change the pinned onset";
+  // Already shared, synchronously, by NotRecovering::NotRecovering().
+  EXPECT_FALSE(primary->rebuild_stats_unshared);
+
+  dispatch_all();
+
+  for (auto osd : acting) {
+    if (osd == acting_primary) continue;
+    const auto &h = get_ps(osd)->get_info().history;
+    EXPECT_EQ(h.rebuild_span_reported, reported)
+        << "osd." << osd << " must learn the pause happened";
+    EXPECT_EQ(h.last_rebuild_active_start, onset)
+        << "osd." << osd << " must inherit the true onset, not a fresh one";
   }
 }
 

@@ -146,6 +146,34 @@ class NFSService(CephService):
 
         assert self.TYPE == spec.service_type
         create_ganesha_pool(self.mgr)
+        self._reconcile_client_pool(spec)
+
+    def _reconcile_client_pool(self, spec: NFSServiceSpec) -> None:
+        """Have the nfs module size the CephFS client pool to the spec.
+
+        Pool users are normally provisioned by the first cmount_path=/ export
+        of a filesystem. A cluster that enables or raises clients_per_pool
+        when those exports already exist has no such trigger, so the pools are
+        topped up from here instead.
+
+        config() runs once per apply, ahead of every path that can write a
+        ganesha.conf, so raising here keeps clients_per_pool out of a config
+        the CEPH_USERS object cannot back.
+        """
+        clients_per_pool = spec.clients_per_pool
+        if not clients_per_pool or not spec.service_id:
+            return
+        service_name = spec.service_name()
+        try:
+            created = self.mgr.remote('nfs', 'reconcile_client_pool',
+                                      spec.service_id, clients_per_pool)
+        except Exception as e:
+            raise OrchestratorError(
+                f'Cannot size the CephFS client pool of {service_name} to '
+                f'{clients_per_pool}: {e}') from e
+        if created:
+            logger.info('Added CephFS client pool users to %s: %s',
+                        service_name, created)
 
     @classmethod
     def _get_service_dependencies(
@@ -163,6 +191,12 @@ class NFSService(CephService):
         # Metrics related
         if nfs_spec.enable_nfs_metrics:
             deps.append(f'enable_nfs_metrics: {nfs_spec.enable_nfs_metrics}')
+        # BYOK related
+        if (nfs_spec.kmip_cert and nfs_spec.kmip_key and nfs_spec.kmip_ca_cert and nfs_spec.kmip_host_list):
+            deps.append(f'kmip_cert: {str(utils.config_hash(nfs_spec.kmip_cert))}')
+            deps.append(f'kmip_key: {str(utils.config_hash(nfs_spec.kmip_key))}')
+            deps.append(f'kmip_ca_cert: {str(utils.config_hash(nfs_spec.kmip_ca_cert))}')
+            deps.append(f'kmip_host_list: {nfs_spec.kmip_host_list}')
         # RDMA related
         if nfs_spec.enable_rdma:
             deps.append(f'enable_rdma: {nfs_spec.enable_rdma}')
@@ -173,6 +207,11 @@ class NFSService(CephService):
             deps.append(f'enable_cephfs_client_log: {nfs_spec.enable_cephfs_client_log}')
             if nfs_spec.cephfs_client_log_level is not None:
                 deps.append(f'cephfs_client_log_level: {nfs_spec.cephfs_client_log_level}')
+            # cephfs_client_log_dir controls the bind-mount source as well
+            # as the ceph.conf log path.  When log_to_file is also True the
+            # per-daemon directory is used for the mount, but ceph.conf still
+            # references cephfs_client_log_dir, so changing it must trigger a
+            # redeploy regardless of log_to_file.
             if nfs_spec.cephfs_client_log_dir is not None:
                 deps.append(f'cephfs_client_log_dir: {nfs_spec.cephfs_client_log_dir}')
         # TLS related
@@ -196,6 +235,15 @@ class NFSService(CephService):
                     f'client_object_cache_max_dirty: '
                     f'{nfs_spec.client_object_cache_max_dirty}'
                 )
+        if nfs_spec.mem_stats_disable:
+            deps.append(f'mem_stats_disable: {nfs_spec.mem_stats_disable}')
+        # CephFS client pool: the size reaches Ganesha through ganesha.conf,
+        # so a pool that is enabled or grown has to reconfigure the daemons.
+        if nfs_spec.clients_per_pool is not None:
+            deps.append(f'clients_per_pool: {nfs_spec.clients_per_pool}')
+        # NFS-Ganesha server file logging (opt-in via spec)
+        if nfs_spec.log_to_file:
+            deps.append('log_to_file: True')
 
         return sorted(deps)
 
@@ -221,11 +269,20 @@ class NFSService(CephService):
         return f'{service_name}'
 
     @staticmethod
-    def _cephfs_client_log_ceph_conf(spec: NFSServiceSpec) -> Optional[str]:
-        if not spec.enable_cephfs_client_log:
-            return None
-        level = 10 if spec.cephfs_client_log_level is None else spec.cephfs_client_log_level
-        return f'\n[client]\n\tdebug client = {level}\n\tlog file = /var/log/ceph/$name.$pid.log\n'
+    def _extra_ceph_conf(spec: NFSServiceSpec) -> Optional[str]:
+        strand = spec.objecter_dispatch_to_session_strand
+
+        conf_lines = [
+            '[client]',
+            f'\tobjecter_dispatch_to_session_strand = {str(strand).lower()}',
+        ]
+
+        if spec.enable_cephfs_client_log:
+            level = 10 if spec.cephfs_client_log_level is None else spec.cephfs_client_log_level
+            conf_lines.append(f'\tdebug client = {level}')
+            conf_lines.append('\tlog file = /var/log/ceph/$name.$pid.log')
+
+        return '\n'.join(conf_lines) + '\n'
 
     def _get_cephfs_client_log_dir(self, spec: NFSServiceSpec) -> str:
         if spec.cephfs_client_log_dir:
@@ -371,6 +428,8 @@ class NFSService(CephService):
         elif nfs_spec.cluster_qos_port:
             cluster_qos_port = nfs_spec.cluster_qos_port
 
+        add_kmip_block = (nfs_spec.kmip_cert and nfs_spec.kmip_key and nfs_spec.kmip_ca_cert and nfs_spec.kmip_host_list)
+
         # generate the ganesha config
         rdma_port = None
         if nfs_spec.enable_rdma and daemon_spec.ports and len(daemon_spec.ports) > 3:
@@ -403,6 +462,7 @@ class NFSService(CephService):
                 "tls_min_version": nfs_spec.tls_min_version,
                 "tls_ktls": nfs_spec.tls_ktls,
                 "tls_debug": nfs_spec.tls_debug,
+                "kmip_addrs": nfs_spec.kmip_host_list if add_kmip_block else None,
                 "ceph_nodes": ceph_nodes,
                 "protocols": "3, 4" if nfs_spec.enable_nfsv3 else "4",
                 "enable_nfs_metrics": nfs_spec.enable_nfs_metrics,
@@ -416,6 +476,9 @@ class NFSService(CephService):
                     with_units_to_int(str(nfs_spec.client_object_cache_max_dirty))
                     if nfs_spec.client_object_cache_max_dirty is not None else None
                 ),
+                "mem_stats_disable": nfs_spec.mem_stats_disable,
+                "clients_per_pool": nfs_spec.clients_per_pool,
+                "ceph_nodeid": daemon_id
             }
             if nfs_spec.enable_haproxy_protocol:
                 context["haproxy_hosts"] = self._haproxy_hosts()
@@ -449,6 +512,15 @@ class NFSService(CephService):
                 'ganesha.conf': get_ganesha_conf(),
                 'idmap.conf': get_idmap_conf()
             }
+
+            if add_kmip_block:
+                for kmip_cert_key_field in [
+                    'kmip_cert',
+                    'kmip_key',
+                    'kmip_ca_cert',
+                ]:
+                    config['files'][f'{kmip_cert_key_field}.pem'] = getattr(nfs_spec, kmip_cert_key_field)
+
             if nfs_spec.ssl:
                 tls_creds = self.get_certificates(
                     daemon_spec,
@@ -460,12 +532,13 @@ class NFSService(CephService):
                     'tls_key.pem': tls_creds.key,
                     'tls_ca_cert.pem': tls_creds.ca_cert,
                 })
+
             config.update(
                 self.get_config_and_keyring(
                     daemon_type, daemon_id,
                     keyring=rados_keyring,
                     host=host,
-                    extra_ceph_config=self._cephfs_client_log_ceph_conf(nfs_spec),
+                    extra_ceph_config=self._extra_ceph_conf(nfs_spec),
                 )
             )
             if nfs_spec.enable_cephfs_client_log:
@@ -477,6 +550,7 @@ class NFSService(CephService):
                 'keyring': rgw_keyring,
             }
             config['enable_rdma'] = nfs_spec.enable_rdma
+            config['log_to_file'] = nfs_spec.log_to_file
             logger.debug('Generated cephadm config-json: %s' % config)
             return config
 
@@ -841,4 +915,10 @@ class NFSService(CephService):
         only_kmip_updated = all(s.startswith('kmip') for s in sym_diff)
         if not only_kmip_updated:
             action = utils.Action.REDEPLOY
+        else:
+            return utils.NextDaemonStep(
+                utils.Action.RECONFIG,
+                skip_restart_for_reconfig=True,
+                send_signal_to_daemon='SIGHUP',
+            )
         return utils.NextDaemonStep(action)

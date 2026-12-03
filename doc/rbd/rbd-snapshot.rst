@@ -42,9 +42,10 @@ the ``rbd`` command and several higher-level interfaces, including `QEMU`_,
 CephX Notes
 ===========
 
-When :ref:`CephX <rados-cephx-config-ref>` authentication is enabled (it is by default), you must specify a
-user name or ID and a path to the keyring containing the corresponding key. See
-:ref:`User Management <user-management>` for details.
+When :ref:`CephX <rados-cephx-config-ref>` authentication is enabled (it is by
+default), ``rbd`` uses ``client.admin`` and the default keyring paths unless
+you specify a user name or ID and, if needed, a path to the keyring containing
+the corresponding key. See :ref:`User Management <user-management>` for details.
 
 .. prompt:: bash $
 
@@ -104,6 +105,15 @@ For example:
 
 Roll back Snapshot
 ------------------
+
+.. warning:: Rolling back replaces the current content of the image with the
+   content of the snapshot, and every write made since the snapshot is lost,
+   unless a later snapshot holds it. Unmount and unmap the image, or shut
+   down the virtual machine that uses it, before you roll back.
+   ``rbd snap rollback`` fails with
+   ``rbd: rollback failed: (30) Read-only file system`` while another client
+   holds the exclusive lock of the image, but it does not stop for a client
+   that has the image open without the lock.
 
 To roll back to a snapshot,  use the ``rbd snap rollback`` command and specify
 the pool name, the image name, and the snap name:
@@ -197,7 +207,7 @@ Each cloned image (child) stores a reference to its parent image, which enables
 the cloned image to open the parent snapshot and read it.
 
 A copy-on-write clone of a snapshot behaves exactly like any other Ceph
-block device image. You can read to, write from, clone, and resize cloned
+block device image. You can read from, write to, clone, and resize cloned
 images. There are no special restrictions with cloned images. However, the
 copy-on-write clone of a snapshot depends on the snapshot, so you must
 protect the snapshot before you clone it. The diagram below depicts this
@@ -363,6 +373,6 @@ For example:
 
 .. _QEMU: ../qemu-rbd/
 .. _OpenStack: ../rbd-openstack/
-.. _OpenNebula: https://docs.opennebula.io/stable/management_and_operations/vm_management/vm_instances.html?highlight=ceph#managing-disk-snapshots
+.. _OpenNebula: https://docs.opennebula.io/stable/product/virtual_machines_operation/virtual_machines/vm_resources/#managing-disk-snapshots
 .. _CloudStack: ../rbd-cloudstack/
 .. _libvirt: ../libvirt/

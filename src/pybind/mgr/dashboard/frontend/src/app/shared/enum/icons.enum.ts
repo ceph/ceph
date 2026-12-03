@@ -88,6 +88,7 @@ export enum Icons {
   dataTable = 'data-table',
   idea = 'idea',
   userAccessLocked = 'user--access-locked', // User access locked
+  userAdmin = 'user--admin', // System user
   chevronDown = 'chevron--down',
   chevronUp = 'chevron--up',
   connect = 'connect',
@@ -113,6 +114,7 @@ export enum Icons {
   upgrade = 'upgrade',
   warningAltFilled = 'warning--alt--filled',
   help = 'help',
+  growth = 'growth',
   incidentReporter = 'incident-reporter',
   ibmStreamSets = 'ibm--streamsets',
   dataEnrichment = 'data-enrichment',
@@ -159,6 +161,7 @@ export const ICON_TYPE = {
   dataCenter: 'data--center',
   upgrade: 'upgrade',
   warningAltFilled: 'warning--alt--filled',
+  growth: 'growth',
   help: 'help',
   incidentReporter: 'incident-reporter',
   ibmStreamSets: 'ibm--streamsets',
@@ -190,7 +193,9 @@ export const ICON_TYPE = {
   pendingFilled: 'pending--filled',
   chevronDown: 'chevron--down',
   chevronUp: 'chevron--up',
-  folder: 'folder'
+  folder: 'folder',
+  userAccessLocked: 'user--access-locked',
+  userAdmin: 'user--admin'
 } as const;
 
 export const EMPTY_STATE_IMAGE = {

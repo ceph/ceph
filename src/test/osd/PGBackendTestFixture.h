@@ -20,6 +20,7 @@
 #include <string>
 #include <gtest/gtest.h>
 #include "common/errno.h"
+#include "include/ceph_hash.h"
 #include "test/osd/MockErasureCode.h"
 #include "test/osd/MockPGBackendListener.h"
 #include "test/osd/EventLoop.h"
@@ -515,6 +516,58 @@ public:
     });
   }
 
+  /**
+   * Simulate failure of multiple OSDs by marking them down in the OSDMap.
+   * This is similar to TestECFailover::simulate_osd_failure but handles
+   * multiple failures at once.
+   */
+  void simulate_multiple_osd_failures(const std::set<int>& failed_osds) {
+    auto new_osdmap = std::make_shared<OSDMap>();
+    new_osdmap->deepish_copy_from(*osdmap);
+
+    // Build new acting set with failed OSDs replaced by CRUSH_ITEM_NONE
+    std::vector<int> new_acting;
+    int total_osds = num_zones * (k + m);
+
+    for (int i = 0; i < total_osds; i++) {
+      bool is_failed = failed_osds.contains(i);
+      new_acting.push_back(is_failed ? CRUSH_ITEM_NONE : i);
+    }
+
+    // Get the pool to use pgtemp_primaryfirst transformation
+    const pg_pool_t* pool = new_osdmap->get_pg_pool(pgid.pool());
+    ceph_assert(pool != nullptr);
+
+    // For EC pools with optimizations, pgtemp_primaryfirst reorders the acting set
+    std::vector<int> transformed_acting = new_osdmap->pgtemp_primaryfirst(*pool, new_acting);
+
+    // Use OSDMap::Incremental to set pg_temp and mark OSDs as down
+    OSDMap::Incremental inc(new_osdmap->get_epoch() + 1);
+    inc.fsid = new_osdmap->get_fsid();
+
+    for (int failed_osd : failed_osds) {
+      ceph_assert(new_osdmap->is_up(failed_osd));
+      inc.new_state[failed_osd] = CEPH_OSD_UP;  // toggles UP: marks it down
+    }
+
+    // Convert to mempool vector for pg_temp
+    mempool::osdmap::vector<int> pg_temp_vec(transformed_acting.begin(), transformed_acting.end());
+    inc.new_pg_temp[pgid] = pg_temp_vec;
+
+    new_osdmap->apply_incremental(inc);
+
+    // Finalize the CRUSH map
+    new_osdmap->crush->finalize();
+
+    // Update listener shardsets to remove failed shards
+    for (int failed_osd : failed_osds) {
+      remove_shard_from_all_listeners(pg_shard_t(failed_osd, shard_id_t(failed_osd)));
+    }
+
+    // update_osdmap will query the OSDMap to determine the primary
+    update_osdmap(new_osdmap);
+  }
+
   // Get the primary listener and backend by checking which listener reports itself as primary
   virtual MockPGBackendListener* get_primary_listener() {
     TestPG* test_pg = get_primary_test_pg();
@@ -528,8 +581,8 @@ public:
     return test_pg->get_backend();
   }
   
-  // Default hash 0 (all objects map to PG seed 0).  Override to steer an
-  // object into a specific child PG after a split.
+  // Default: a hash from the name with the low 8 bits 0 (PG seed 0).
+  // Override to steer an object into a specific child PG after a split.
   std::map<std::string, uint32_t> object_hash_overrides;
 
   void set_object_hash(const std::string& name, uint32_t hash) {
@@ -537,7 +590,9 @@ public:
   }
 
   hobject_t make_test_object(const std::string& name) const {
-    uint32_t hash = 0;
+    // Low bits 0: PG 0, also once it has split. The rest from the name, as
+    // MemStore and the PG log look objects up by this hash.
+    uint32_t hash = ceph_str_hash_rjenkins(name.data(), name.size()) << 8;
     auto it = object_hash_overrides.find(name);
     if (it != object_hash_overrides.end()) {
       hash = it->second;
@@ -601,7 +656,8 @@ public:
    * write-shaped public entry point (create_and_write, write,
    * truncate_and_write, create_snapshot, rollback, delete_object,
    * write_attribute): look up the primary TestPG (returning -EINVAL if
-   * there isn't one), allocate the heap-backed result cell that `body`
+   * there isn't one, or -EAGAIN while it is peering and not active),
+   * allocate the heap-backed result cell that `body`
    * writes into via its completion, schedule `body` on the primary OSD,
    * optionally drain the event loop, and return the outcome.
    *
@@ -627,6 +683,18 @@ public:
     std::shared_ptr<int> result,
     std::function<void()> on_error,
     std::function<void(int)> on_success);
+
+  // Also for subclasses, which cannot call ObjectTracker's record methods.
+  void record_truncate_and_write(
+    const std::string& obj_name,
+    std::optional<uint64_t> truncate_size,
+    const std::vector<std::pair<uint64_t, std::string>>& writes,
+    const eversion_t& version) {
+    if (object_tracker) {
+      object_tracker->record_truncate_and_write(
+        obj_name, truncate_size, writes, version);
+    }
+  }
 
   /**
    * Look up (creating if necessary) the OBCs for `hoid` and its snap=1
@@ -721,7 +789,20 @@ public:
     uint64_t offset,
     uint64_t length,
     bufferlist& out_data,
-    uint64_t object_size);
+    uint64_t object_size,
+    bool fast_read = false);
+
+  /**
+   * Direct read of one extent from the shard of backend. As in
+   * PrimaryLogPG::do_op, a read that holds none of the shard's data is
+   * refused with -EINVAL.
+   */
+  int direct_read(
+    PGBackend* backend,
+    const hobject_t& hoid,
+    uint64_t offset,
+    uint64_t length,
+    bufferlist& out_data);
 
   int delete_object(const std::string& obj_name);
 
@@ -871,7 +952,8 @@ public:
     const std::string& obj_name,
     const std::string& attr_name,
     const std::string& attr_value,
-    bool force_all_shards);
+    bool force_all_shards,
+    bool run = true);
 
   /**
    * List all attributes on an object.
@@ -928,6 +1010,16 @@ public:
    * @return true if corruption detected, false if object is consistent
    */
   bool scrub_object(const std::string& obj_name, bool skip_verify = false);
+
+  /**
+   * Counts calls to scrub_object() made since this fixture instance was
+   * constructed (i.e. since the start of the current TEST_P). Lets a test
+   * assert that it actually invoked an inline scrub at a given point in its
+   * own body, as distinct from the unconditional consistency scrub TearDown()
+   * runs afterwards (see scrub_all_objects()), which checks only final state
+   * and would not catch a claimed mid-test scrub that never happened.
+   */
+  int scrub_object_call_count = 0;
 
   /**
    * Corrupt the data for a specific shard of an object.

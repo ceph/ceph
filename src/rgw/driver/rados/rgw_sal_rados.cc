@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <string>
+#include <shared_mutex>
 
 #include <unistd.h>
 
@@ -62,6 +63,7 @@
 #include "rgw_sal.h"
 #include "rgw_sal_rados.h"
 #ifdef WITH_RADOSGW_LANCEDB
+#include "rgw_rest_vector_bucket.h"
 #include "rgw_s3vector.h"
 #include "rgw_s3vector_background.h"
 #endif
@@ -655,6 +657,8 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
   return ret;
 }
 
+RadosVectorBucket::~RadosVectorBucket() = default;
+
 int RadosVectorBucket::unlink(const DoutPrefixProvider* dpp, const rgw_owner& owner, optional_yield y, bool update_entrypoint)
 {
   ldpp_dout(dpp, 20) << "s3vector --- RadosVectorBucket::unlink called" << dendl;
@@ -707,6 +711,34 @@ int RadosVectorBucket::remove(const DoutPrefixProvider* dpp,
     rgw::s3vector::notify_session_delete(dpp, ns, info.bucket.name);
   }
 #endif
+
+  // Once no vector indexes remain, remove internal objects and uploads before
+  // dropping the bucket index. A separate S3 backing bucket is left intact.
+  // This is being indicated by the fact the vector bucket is indexless
+  if (!info.is_indexless()) {
+    ListParams params;
+    params.list_versions = true;
+    params.allow_unordered = true;
+    ListResults results;
+    do {
+      results.objs.clear();
+      int r = list(dpp, params, 1000, results, y);
+      if (r < 0) {
+        return r;
+      }
+      for (const auto& obj : results.objs) {
+        rgw_obj_key key(obj.key);
+        r = rgw_remove_object(dpp, store, this, key, y);
+        if (r < 0 && r != -ENOENT) {
+          return r;
+        }
+      }
+    } while (results.is_truncated);
+    int r = abort_multiparts(dpp, store->ctx(), y);
+    if (r < 0) {
+      return r;
+    }
+  }
 
   RGWObjVersionTracker ot;
 
@@ -790,7 +822,7 @@ int RadosVectorBucket::create(const DoutPrefixProvider* dpp,
   key.bucket_id = params.bucket_id;
 
   int ret = store->getRados()->create_vector_bucket(
-      dpp, y, key, params.owner, params.zonegroup_id,
+      dpp, y, key, params.owner, params.zonegroup_id, params.zone_placement,
       params.placement_rule, params.attrs,
       params.quota, params.creation_time, params.index_type,
       params.index_shards, &bucket_version, info);
@@ -905,7 +937,12 @@ int RadosBucket::sync_owner_stats(const DoutPrefixProvider *dpp, optional_yield 
                                   RGWBucketEnt* ent)
 {
   librados::Rados& rados = *store->getRados()->get_rados_handle();
-  return store->ctl()->bucket->sync_owner_stats(dpp, rados, info.owner, info, y, ent);
+  // This shared method handles both S3 and vector buckets.
+  auto* ctl = info.is_vector() ? store->ctl()->vector_bucket : store->ctl()->bucket;
+  if (info.is_vector() && info.is_indexless()) {
+    return 0;
+  }
+  return ctl->sync_owner_stats(dpp, rados, info.owner, info, y, ent);
 }
 
 int RadosBucket::check_bucket_shards(const DoutPrefixProvider* dpp,
@@ -1021,6 +1058,10 @@ int RadosVectorBucket::put_info(const DoutPrefixProvider* dpp, bool exclusive, c
 
 int RadosBucket::check_empty(const DoutPrefixProvider* dpp, optional_yield y)
 {
+  // Indexless vector buckets have no local objects to inspect.
+  if (info.is_vector() && info.is_indexless()) {
+    return 0;
+  }
   return store->getRados()->check_bucket_empty(dpp, info, y);
 }
 
@@ -2728,11 +2769,12 @@ void RadosStore::get_quota(RGWQuota& quota)
     quota.user_quota = svc()->quota->get_user_quota();
 }
 
-void RadosStore::get_ratelimit(RGWRateLimitInfo& bucket_ratelimit, RGWRateLimitInfo& user_ratelimit, RGWRateLimitInfo& anon_ratelimit)
+void RadosStore::get_ratelimit(RGWRateLimitInfo& bucket_ratelimit, RGWRateLimitInfo& user_ratelimit, RGWRateLimitInfo& account_ratelimit, RGWRateLimitInfo& anon_ratelimit)
 {
   bucket_ratelimit = svc()->zone->get_current_period().get_config().bucket_ratelimit;
   user_ratelimit = svc()->zone->get_current_period().get_config().user_ratelimit;
   anon_ratelimit = svc()->zone->get_current_period().get_config().anon_ratelimit;
+  account_ratelimit = svc()->zone->get_current_period().get_config().account_ratelimit;
 }
 
 int RadosStore::set_buckets_enabled(const DoutPrefixProvider* dpp, vector<rgw_bucket>& buckets, bool enabled, optional_yield y)
@@ -2819,6 +2861,9 @@ void RadosStore::register_admin_apis(RGWRESTMgr* mgr)
 {
   mgr->register_resource("user", new RGWRESTMgr_User);
   mgr->register_resource("bucket", new RGWRESTMgr_Bucket);
+#ifdef WITH_RADOSGW_LANCEDB
+  mgr->register_resource("vectorbucket", new RGWRESTMgr_VectorBucket);
+#endif
   /*Registering resource for /admin/metadata */
   mgr->register_resource("metadata", new RGWRESTMgr_Metadata);
   mgr->register_resource("log", new RGWRESTMgr_Log);
@@ -3199,15 +3244,12 @@ int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, A
 {
   Attrs empty;
   const bool log_op = flags & rgw::sal::FLAG_LOG_OP;
-  // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
-  // won't return ERR_NOT_MODIFIED when syncing the modified object
-  const auto mtime = log_op ? state.mtime + ceph::timespan{std::chrono::nanoseconds{1}} : state.mtime;
   return store->getRados()->set_attrs(dpp, rados_ctx,
 			bucket->get_info(),
 			get_obj(),
 			setattrs ? *setattrs : empty,
 			delattrs ? delattrs : nullptr,
-			y, log_op, mtime);
+			y, log_op);
 }
 
 int RadosObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
@@ -4064,6 +4106,8 @@ int RadosObject::copy_object(const ACLOwner& owner,
 				bool high_precision_time,
 				const char* if_match,
 				const char* if_nomatch,
+				const char* dest_if_match,
+				const char* dest_if_nomatch,
 				AttrsMod attrs_mod,
 				bool copy_if_newer,
 				Attrs& attrs,
@@ -4097,6 +4141,8 @@ int RadosObject::copy_object(const ACLOwner& owner,
 				     high_precision_time,
 				     if_match,
 				     if_nomatch,
+				     dest_if_match,
+				     dest_if_nomatch,
 				     static_cast<RGWRados::AttrsMod>(attrs_mod),
 				     copy_if_newer,
 				     attrs,
@@ -4264,7 +4310,7 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
   list<rgw_obj_index_key> remove_objs;
   bool truncated;
   int marker = 0;
-  int ret;
+  int ret = 0;
   uint64_t parts_accounted_size = 0;
 
   prefix_map_t processed_prefixes;
@@ -5729,6 +5775,7 @@ RadosLuaManager::RadosLuaManager(RadosStore* _s, const std::string& _luarocks_pa
 }
 
 uint64_t RadosLuaManager::get_watch_handle_for_script(const std::string& script_oid) {
+  std::shared_lock<std::shared_mutex> lock(watch_mutex);
   auto search = script_watches.find(script_oid);
   if (search != script_watches.end()) {
     return search->second;
@@ -5737,6 +5784,7 @@ uint64_t RadosLuaManager::get_watch_handle_for_script(const std::string& script_
 }
 
 std::string RadosLuaManager::get_script_for_watch_handle(uint64_t handle) {
+  std::shared_lock<std::shared_mutex> lock(watch_mutex);
   auto search = reverse_script_watches.find(handle);
   if (search != reverse_script_watches.end()) {
     return search->second;
@@ -5755,16 +5803,18 @@ int RadosLuaManager::watch_script(const DoutPrefixProvider* dpp, const std::stri
     if (r < 0) {
       ldpp_dout(dpp, 1) << "ERROR: failed to watch " << script_oid
                         << ". error: " << cpp_strerror(r) << dendl;
-      if (r == -ENOENT) {
-        // Let the background thread know to update the script cache
+      // Let the background thread know to update the script cache
+      if (lua_background) {
         lua_background->process_script_add(script_oid);
       }
-    // Return error?
       return r;
     }
     ldpp_dout(dpp, 20) << "INFO: inited watch on " << script_oid  << " with handle " << w_handle << dendl;
-    script_watches.emplace(script_oid, w_handle);
-    reverse_script_watches.emplace(w_handle, script_oid);
+    {
+      std::lock_guard<std::shared_mutex> lock(watch_mutex);
+      script_watches.emplace(script_oid, w_handle);
+      reverse_script_watches.emplace(w_handle, script_oid);
+    }
   }
   return 0;
 }
@@ -5789,10 +5839,11 @@ int RadosLuaManager::unwatch_script(const DoutPrefixProvider* dpp, const std::st
         << ". error: " << cpp_strerror(r) << dendl;
     return r;
   }
-
-  script_watches.erase(script_oid);
-  reverse_script_watches.erase(w_handle);
-
+  {
+    std::lock_guard<std::shared_mutex> lock(watch_mutex);
+    script_watches.erase(script_oid);
+    reverse_script_watches.erase(w_handle);
+  }
   ldpp_dout(dpp, 20) << "Stopped watching for updates of Lua script " << script_oid
     << " with handle: " << w_handle << dendl;
 
@@ -5859,7 +5910,6 @@ std::tuple<rgw::lua::LuaCodeType, int> RadosLuaManager::get_script_or_bytecode(c
                       <<  ", error = " << err.what() << dendl;
     return std::make_tuple("", -EIO);
   }
-
   r = watch_script(dpp, key);
   if (r < 0) {
     ldpp_dout(dpp, 10) << "WARNING: failed to watch Lua script: " << key << ", err:"
@@ -6252,6 +6302,10 @@ void RadosLuaManager::ScriptsWatcher::handle_error(uint64_t cookie, int err)
     ldpp_dout(this, 5) << "ERROR: failed to find the script for watch handle: "
                        << cookie << dendl;
     return;
+  }
+
+  if (parent->lua_background) {
+    parent->lua_background->process_script_add(script_oid);
   }
   ldpp_dout(this, 5) << "WARNING: restarting watch handler for script: "
                      << script_oid << ", err:" << err << dendl;

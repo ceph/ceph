@@ -28,7 +28,7 @@
 #include "common/compiler_extensions.h"
 #include "include/common_fwd.h"
 #include "include/cephfs/ceph_ll_client.h"
-#include "include/filepath.h"
+#include "common/filepath.h"
 #include "include/interval_set.h"
 #include "include/lru.h"
 #include "include/types.h"
@@ -42,7 +42,6 @@
 #include "osdc/ObjectCacher.h"
 
 #include "RWRef.h"
-#include "Dentry.h"
 #include "DentryRef.h"
 #include "InodeRef.h"
 #include "MetaSession.h"
@@ -53,11 +52,11 @@
 #endif
 
 #include <fstream>
+#include <atomic>
 #include <locale>
 #include <map>
 #include <memory>
 #include <set>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -104,6 +103,74 @@ enum {
   l_c_wr_avg,
   l_c_wr_sqsum,
   l_c_wr_ops,
+  l_c_rd_sz_avg,
+  l_c_rd_sz_sqsum,
+  l_c_wr_sz_avg,
+  l_c_wr_sz_sqsum,
+  l_c_aio_ops,
+  l_c_aio_completions,
+  l_c_aio_in_flight,
+  l_c_aio_in_flight_peak,
+  l_c_sync_in_flight,
+  l_c_sync_in_flight_peak,
+  l_c_osdc_hit,
+  l_c_osdc_miss,
+  l_c_osdc_dirty,
+  l_c_mds_req,
+  l_c_mds_req_lookup,
+  l_c_mds_req_getattr,
+  l_c_mds_req_lookuphash,
+  l_c_mds_req_lookupparent,
+  l_c_mds_req_lookupino,
+  l_c_mds_req_lookupname,
+  l_c_mds_req_getvxattr,
+  l_c_mds_req_dummy,
+  l_c_mds_req_setxattr,
+  l_c_mds_req_rmxattr,
+  l_c_mds_req_setlayout,
+  l_c_mds_req_setattr,
+  l_c_mds_req_setfilelock,
+  l_c_mds_req_getfilelock,
+  l_c_mds_req_setdirlayout,
+  l_c_mds_req_mknod,
+  l_c_mds_req_link,
+  l_c_mds_req_unlink,
+  l_c_mds_req_rename,
+  l_c_mds_req_mkdir,
+  l_c_mds_req_rmdir,
+  l_c_mds_req_symlink,
+  l_c_mds_req_create,
+  l_c_mds_req_open,
+  l_c_mds_req_readdir,
+  l_c_mds_req_lookupsnap,
+  l_c_mds_req_mksnap,
+  l_c_mds_req_rmsnap,
+  l_c_mds_req_lssnap,
+  l_c_mds_req_renamesnap,
+  l_c_mds_req_readdir_snapdiff,
+  l_c_mds_req_file_blockdiff,
+  l_c_mds_req_fragmentdir,
+  l_c_mds_req_exportdir,
+  l_c_mds_req_flush,
+  l_c_mds_req_enqueue_scrub,
+  l_c_mds_req_repair_fragstats,
+  l_c_mds_req_repair_inodestats,
+  l_c_mds_req_rdlock_fragsstats,
+  l_c_mds_req_quiesce_path,
+  l_c_mds_req_quiesce_inode,
+  l_c_mds_req_lock_path,
+  l_c_mds_req_uninline_data,
+  l_c_caps,
+  l_c_caps_dirty,
+  l_c_caps_grant,
+  l_c_caps_revoke,
+  l_c_caps_release,
+  l_c_fscrypt_wr_amp,
+  l_c_fscrypt_rd_amp,
+  l_c_fscrypt_enc_lat,
+  l_c_fscrypt_dec_lat,
+  l_c_fscrypt_rd_lat,
+  l_c_fscrypt_wr_lat,
   l_c_last,
 };
 
@@ -147,6 +214,7 @@ struct DirEntry {
 
 struct Cap;
 class Dir;
+class Dentry;
 struct SnapRealm;
 struct Fh;
 struct CapSnap;
@@ -312,6 +380,7 @@ public:
   friend class C_Client_RequestInterrupt;
   friend class C_Deleg_Timeout; // Asserts on client_lock, called when a delegation is unreturned
   friend class C_Client_CacheRelease; // Asserts on client_lock
+  friend class Dentry; // for client_lock assert check
   friend class SyntheticClient;
   friend void intrusive_ptr_release(Inode *in);
   template <typename T> friend struct RWRefState;
@@ -863,7 +932,9 @@ public:
   void handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m);
   void handle_quota(const MConstRef<MClientQuota>& m);
   void handle_snap(const MConstRef<MClientSnap>& m);
+  void _handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m);
   void handle_caps(const MConstRef<MClientCaps>& m);
+  void _handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m);
   void handle_cap_import(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m);
   void handle_cap_export(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m);
   void handle_cap_trunc(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m);
@@ -957,15 +1028,8 @@ public:
   void tick();
   void start_tick_thread();
 
-  void update_read_io_size(size_t size) {
-    total_read_ops++;
-    total_read_size += size;
-  }
-
-  void update_write_io_size(size_t size) {
-    total_write_ops++;
-    total_write_size += size;
-  }
+  void update_read_io_size(size_t size);
+  void update_write_io_size(size_t size);
 
   void inc_dentry_nr() {
     ++dentry_nr;
@@ -991,6 +1055,60 @@ public:
   }
   std::pair<uint64_t, uint64_t> get_cap_hit_rates() {
     return std::make_pair(cap_hits, cap_misses);
+  }
+
+  void inc_caps() {
+    if (logger)
+      logger->inc(l_c_caps);
+  }
+  void dec_caps() {
+    if (logger)
+      logger->dec(l_c_caps);
+  }
+  void inc_caps_grant() {
+    if (logger)
+      logger->inc(l_c_caps_grant);
+  }
+  void inc_caps_revoke() {
+    if (logger)
+      logger->inc(l_c_caps_revoke);
+  }
+  void inc_caps_release() {
+    if (logger)
+      logger->inc(l_c_caps_release);
+  }
+  void inc_aio_in_flight() {
+    if (!logger) {
+      return;
+    }
+    auto cur = aio_in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+    logger->inc(l_c_aio_in_flight);
+    // set_max is lock-free so the peak never goes backwards under races.
+    logger->set_max(l_c_aio_in_flight_peak, cur);
+  }
+  void dec_aio_in_flight() {
+    if (!logger) {
+      return;
+    }
+    auto prev = aio_in_flight.fetch_sub(1, std::memory_order_relaxed);
+    ceph_assert(prev > 0);
+    logger->dec(l_c_aio_in_flight);
+  }
+  void inc_sync_in_flight() {
+    if (!logger) {
+      return;
+    }
+    auto cur = sync_in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+    logger->inc(l_c_sync_in_flight);
+    logger->set_max(l_c_sync_in_flight_peak, cur);
+  }
+  void dec_sync_in_flight() {
+    if (!logger) {
+      return;
+    }
+    auto prev = sync_in_flight.fetch_sub(1, std::memory_order_relaxed);
+    ceph_assert(prev > 0);
+    logger->dec(l_c_sync_in_flight);
   }
 
   void inc_opened_files() {
@@ -1044,6 +1162,9 @@ public:
   bool tick_thread_stopped = false;
 
   std::unique_ptr<PerfCounters> logger;
+  std::unique_ptr<PerfCounters> readahead_logger;
+  std::atomic<uint64_t> aio_in_flight{0};
+  std::atomic<uint64_t> sync_in_flight{0};
   std::unique_ptr<MDSMap> mdsmap;
 #if defined(__linux__)
   std::unique_ptr<FSCrypt> fscrypt;
@@ -1097,6 +1218,8 @@ protected:
   bool _any_stale_sessions() const;
   void _kick_stale_sessions();
   void handle_client_session(const MConstRef<MClientSession>& m);
+  bool maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m);
+  void replay_deferred_mds_msgs(MetaSession *session);
   void send_reconnect(MetaSession *s);
   void resend_unsafe_requests(MetaSession *s);
   void wait_unsafe_requests();
@@ -1104,7 +1227,8 @@ protected:
   void dump_mds_requests(Formatter *f);
   void dump_mds_sessions(Formatter *f, bool cap_dump=false);
 
-  // path traversal for testing, looking at walk_dentry_result
+  // path traversal for testing, looking at walk_dentry_result (dn is not
+  // returned)
   int walk(std::string_view path, struct walk_dentry_result* result, const UserPerm& perms, bool followsym=true);
 
   int make_request(MetaRequest *req, const UserPerm& perms,
@@ -1248,21 +1372,6 @@ protected:
   void trim_cache(bool trim_kernel_dcache=false);
   void trim_cache_for_reconnect(MetaSession *s);
   void trim_dentry(Dentry *dn);
-  void assert_lru_num_pinned_sane(const char *where, const Dentry *dn = nullptr) {
-    if (lru.lru_get_num_pinned() <= lru.lru_get_size())
-      return;
-    std::ostringstream oss;
-    oss << where << " LRU num_pinned drift: pinned="
-	<< lru.lru_get_num_pinned() << " size=" << lru.lru_get_size()
-	<< " (top=" << lru.lru_get_top() << " bot=" << lru.lru_get_bot()
-	<< " pintail=" << lru.lru_get_pintail() << ")";
-    if (dn)
-      oss << " dentry '" << dn->name << "' dn " << dn
-	  << " ref=" << dn->ref
-	  << " expireable=" << dn->lru_is_expireable();
-    lderr(cct) << oss.str() << dendl;
-    ceph_assert(lru.lru_get_num_pinned() <= lru.lru_get_size());
-  }
   void trim_caps(MetaSession *s, uint64_t max);
   void _invalidate_kernel_dcache();
   void _trim_negative_child_dentries(const InodeRef& in);
@@ -1845,6 +1954,7 @@ private:
 
     int64_t get_ofs() { return offset; }
     uint64_t get_size() { return size; }
+    utime_t start;
   };
 
   class WriteEncMgr_Buffered : public WriteEncMgr {
@@ -2052,6 +2162,7 @@ private:
   /* Flags for VXattr */
   static const unsigned VXATTR_RSTAT = 0x1;
   static const unsigned VXATTR_DIRSTAT = 0x2;
+  static const unsigned VXATTR_ALTNAME = 0x4;
 
   static const VXattr _dir_vxattrs[];
   static const VXattr _file_vxattrs[];
@@ -2141,16 +2252,16 @@ private:
   int _getattr(const InodeRef& in, int mask, const UserPerm& perms, bool force=false);
   int _readlink(const InodeRef& diri, const char* relpath, char *buf, size_t size, const UserPerm& perms);
   int _getxattr(Inode *in, const char *name, void *value, size_t len,
-		const UserPerm& perms);
+		const UserPerm& perms, Dentry *dn=nullptr);
   int _getxattr(const InodeRef &in, const char *name, void *value, size_t len,
 		const UserPerm& perms);
   int _getvxattr(Inode *in, const UserPerm& perms, const char *attr_name,
                  ssize_t size, void *value, mds_rank_t rank);
   int _listxattr(Inode *in, char *names, size_t len, const UserPerm& perms);
   int _do_setxattr(Inode *in, const char *name, const void *value, size_t len,
-		   int flags, const UserPerm& perms);
+		   int flags, const UserPerm& perms, Dentry *dn=nullptr);
   int _setxattr(const InodeRef &in, const char *name, const void *value, size_t len,
-		int flags, const UserPerm& perms);
+		int flags, const UserPerm& perms, Dentry *dn=nullptr);
   int _setxattr_check_data_pool(std::string& name, std::string& value, const OSDMap *osdmap);
   void _setxattr_maybe_wait_for_osdmap(const char *name, const void *value, size_t len);
   int _removexattr(Inode *in, const char *nm, const UserPerm& perms);
@@ -2251,6 +2362,10 @@ private:
   bool _vxattrcb_mirror_info_exists(Inode *in);
   size_t _vxattrcb_mirror_info(Inode *in, char *val, size_t size);
 
+  int _set_alternate_name(Inode *in, const void *val, size_t size,
+			  const UserPerm& perms, Dentry *dn);
+  int _get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen);
+
   size_t _vxattrcb_cluster_fsid(Inode *in, char *val, size_t size);
   size_t _vxattrcb_client_id(Inode *in, char *val, size_t size);
 
@@ -2327,11 +2442,13 @@ private:
   std::unique_ptr<FSMap> fsmap;
   std::unique_ptr<FSMapUser> fsmap_user;
 
+protected:
   // This mutex only protects command_table
   ceph::mutex command_lock = ceph::make_mutex("Client::command_lock");
   // MDS command state
   CommandTable<MDSCommandOp> command_table;
 
+private:
   bool _use_faked_inos;
 
   // Cluster fsid
@@ -2425,6 +2542,7 @@ private:
 
   bool is_fuse = false;
   bool client_permissions;
+  bool alternate_name_visible;
   bool fuse_default_permissions;
   bool respect_subvolume_snapshot_visibility;
 

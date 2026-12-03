@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include <boost/algorithm/string.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <string_view>
 
 #include <boost/container/flat_set.hpp>
@@ -2187,8 +2188,9 @@ int RGWRados::Bucket::List::list_objects_ordered(
       }
 
       if (count < max) {
-	params.marker = index_key;
-	next_marker = index_key;
+        const auto marker = rgw_list_resume_marker(entry, params.list_versions);
+        params.marker = marker;
+        next_marker = marker;
       }
 
       if (params.access_list_filter &&
@@ -2445,8 +2447,9 @@ int RGWRados::Bucket::List::list_objects_unordered(const DoutPrefixProvider *dpp
       rgw_obj_key obj(index_key);
 
       if (count < max) {
-	params.marker.set(index_key);
-	next_marker.set(index_key);
+        const auto marker = rgw_list_resume_marker(entry, params.list_versions);
+        params.marker.set(marker);
+        next_marker.set(marker);
       }
 
       /* note that parse_raw_oid() here will not set the correct
@@ -2655,6 +2658,7 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
                             const rgw_bucket& bucket,
                             const rgw_owner& owner,
                             const std::string& zonegroup_id,
+                            const RGWZonePlacementInfo* zone_placement,
                             const rgw_placement_rule& placement_rule,
                             const std::map<std::string, bufferlist>& attrs,
                             const std::optional<RGWQuotaInfo>& quota,
@@ -2664,7 +2668,7 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
                             obj_version* pep_objv,
                             RGWBucketInfo& info)
 {
-  ldpp_dout(dpp, 20) << "s3vector --- RGWRados::create_vector_bucke called" << dendl;
+  ldpp_dout(dpp, 20) << "s3vector --- RGWRados::create_vector_bucket called" << dendl;
   int ret = 0;
 
   for (int i = 0; i < MAX_CREATE_RETRIES; i++) {
@@ -2683,11 +2687,23 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
     info.zonegroup = zonegroup_id;
     info.placement_rule = placement_rule;
 
-    // vector buckets have no bucket index, so no index is initialized here.
-    // the layout still needs to be filled in, otherwise it defaults to a
-    // Normal index layout that does not exist
+    if (zone_placement) {
+      if (!index_type) {
+        index_type = zone_placement->index_type;
+      }
+    } else {
+      index_type = rgw::BucketIndexType::Indexless;
+    }
     init_default_bucket_layout(cct, info.layout, svc.zone->get_zone(),
                                index_type, index_shards);
+    info.flags |= BUCKET_VECTOR | BUCKET_DATASYNC_DISABLED;
+
+    if (zone_placement) {
+      ret = svc.bi->init_index(dpp, y, info, info.layout.current_index);
+      if (ret < 0) {
+        return ret;
+      }
+    }
 
     if (creation_time) {
       info.creation_time = *creation_time;
@@ -2716,7 +2732,7 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
       }
 
       /* only remove it if it's a different bucket instance */
-      if (orig_info.bucket.bucket_id != bucket.bucket_id) {
+      if (orig_info.bucket.bucket_id != info.bucket.bucket_id) {
         r = ctl.vector_bucket->remove_bucket_instance_info(info.bucket, info, y, dpp);
         if (r < 0) {
           ldpp_dout(dpp, 0) << "WARNING: " << __func__ << "(): failed to remove s3vector bucket instance info: bucket instance=" << info.bucket.get_key() << ": r=" << r << dendl;
@@ -2724,6 +2740,9 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
         }
       }
 
+      if (orig_info.bucket.bucket_id != info.bucket.bucket_id && zone_placement) {
+        std::ignore = svc.bi->clean_index(dpp, y, info, info.layout.current_index);
+      }
       info = std::move(orig_info);
       /* ret == -EEXIST here */
     }
@@ -2923,7 +2942,7 @@ int RGWRados::move_rados_obj(const DoutPrefixProvider *dpp,
   int ret = 0;
   real_time mtime;
   struct timespec mtime_ts;
-  uint64_t size;
+  uint64_t size = 0; // set by stat2() on the first loop iteration
 
   if (src_oid == dst_oid && src_locator == dst_locator) {
     return 0;
@@ -3260,6 +3279,8 @@ int RGWRados::swift_versioning_copy(RGWObjectCtx& obj_ctx,
                false, /* bool high_precision_time */
                NULL, /* const char *if_match */
                NULL, /* const char *if_nomatch */
+               NULL, /* const char *dest_if_match */
+               NULL, /* const char *dest_if_nomatch */
                RGWRados::ATTRSMOD_NONE,
                true, /* bool copy_if_newer */
                state->attrset,
@@ -3361,6 +3382,8 @@ int RGWRados::swift_versioning_restore(RGWObjectCtx& obj_ctx,
                        false,         /* bool high_precision_time */
                        nullptr,       /* const char *if_match */
                        nullptr,       /* const char *if_nomatch */
+                       nullptr,       /* const char *dest_if_match */
+                       nullptr,       /* const char *dest_if_nomatch */
                        RGWRados::ATTRSMOD_NONE,
                        true,          /* bool copy_if_newer */
                        no_attrs,
@@ -3453,7 +3476,8 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   target->state = state;
   RGWObjState* current_state = target->state;
   RGWObjState no_current_version;
-  if (!target->obj.key.instance.empty() || is_olh) {
+  if ((!target->obj.key.instance.empty() || is_olh) &&
+      (meta.if_match || meta.if_nomatch)) {
     r = target->get_current_version_state(rctx.dpp, current_state, rctx.y);
     if (r == -ENOENT) {
       current_state = &no_current_version;
@@ -3781,7 +3805,7 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   index_op.set_zones_trace(meta.zones_trace);
   
   bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
-  int r;
+  int r = 0;
   if (assume_noent) {
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
     if (r == -EEXIST) {
@@ -4133,7 +4157,7 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   return copy_obj_data(octx, owner, dest_bucket_info,
                        dest_bucket_info.placement_rule,
                        read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, dpp, y);
+                       attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y);
 }
 
 
@@ -4692,6 +4716,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                bool high_precision_time,
                const char *if_match,
                const char *if_nomatch,
+               const char *dest_if_match,
+               const char *dest_if_nomatch,
                AttrsMod attrs_mod,
                bool copy_if_newer,
                rgw::sal::Attrs& attrs,
@@ -5019,6 +5045,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   if (!keep_tags) {
     attrs.erase(RGW_ATTR_TAGS);
   }
+  attrs.erase(RGW_ATTR_TAIL_TAG);
   attrs.erase(RGW_ATTR_SHARE_MANIFEST);
   attrs.erase(RGW_ATTR_BLAKE3);
 
@@ -5058,7 +5085,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   for (i = 0; i < MAX_COMPLETE_RETRY; i++) {
     bool canceled = false;
     ret = processor.complete(accounted_size, etag, mtime, set_mtime,
-                             attrs, rgw::cksum::no_cksum, delete_at, nullptr, nullptr,
+                             attrs, rgw::cksum::no_cksum, delete_at, dest_if_match, dest_if_nomatch,
 			     nullptr, zones_trace, &canceled, rctx,
 			     rgw::sal::FLAG_LOG_OP);
     if (ret < 0) {
@@ -5201,6 +5228,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                bool high_precision_time,
                const char *if_match,
                const char *if_nomatch,
+               const char *dest_if_match,
+               const char *dest_if_nomatch,
                AttrsMod attrs_mod,
                bool copy_if_newer,
                rgw::sal::Attrs& attrs,
@@ -5241,6 +5270,12 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     return -EINVAL;
   }
 
+  // XXX: destination conditionals are not forwarded to a remote zonegroup yet
+  if (remote_dest && (dest_if_match || dest_if_nomatch)) {
+    ldpp_dout(dpp, 10) << "destination If-Match/If-None-Match not supported when the dest bucket is remote" << dendl;
+    return -ERR_NOT_IMPLEMENTED;
+  }
+
   ldpp_dout(dpp, 5) << "Copy object " << src_obj.bucket << ":" << src_obj.get_oid() << " => " << dest_obj.bucket << ":" << dest_obj.get_oid() << dendl;
 
   if (remote_src || !source_zone.empty()) {
@@ -5256,7 +5291,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    dest_obj, src_obj, dest_bucket_info, &src_bucket_info,
                    dest_placement, src_mtime, mtime, mod_ptr,
                    unmod_ptr, high_precision_time,
-                   if_match, if_nomatch, attrs_mod, copy_if_newer, attrs, category,
+                   if_match, if_nomatch, dest_if_match, dest_if_nomatch,
+                   attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
                    nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
 
@@ -5422,6 +5458,12 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     copy_data = true;
   }
 
+  // no tail tag means no owner, and an appendable copy would append under the source's prefix
+  if (dest_obj != src_obj && (!astate->tail_tag.length() ||
+                              astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
+    copy_data = true;
+  }
+
   if (petag) {
     const auto iter = attrs.find(RGW_ATTR_ETAG);
     if (iter != attrs.end()) {
@@ -5438,7 +5480,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     attrs.erase(RGW_ATTR_CRYPT_PREFETCH_ALIGN);
     return copy_obj_data(dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op, obj_size - 1, dest_obj,
-                         mtime, real_time(), attrs, olh_epoch, delete_at, petag, dp_factory, dpp, y,
+                         mtime, real_time(), attrs, olh_epoch, delete_at, petag,
+                         dest_if_match, dest_if_nomatch, dp_factory, dpp, y,
                          astate->accounted_size);
   }
 
@@ -5482,10 +5525,11 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
       manifest.set_tail_placement(tail_placement.placement_rule, src_obj.bucket);
     }
     string ref_tag;
+    const string src_tag = astate->tail_tag.to_str();
     for (; miter != amanifest->obj_end(dpp); ++miter) {
       ObjectWriteOperation op;
       ref_tag = tag + '\0';
-      cls_refcount_get(op, ref_tag, true);
+      cls_refcount_get(op, ref_tag, true, src_tag);
 
       rgw_rados_ref obj;
       ret = rgw_get_rados_ref(dpp, driver->getRados()->get_rados_handle(),
@@ -5543,6 +5587,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   write_op.meta.category = category;
   write_op.meta.olh_epoch = olh_epoch;
   write_op.meta.delete_at = delete_at;
+  write_op.meta.if_match = dest_if_match;
+  write_op.meta.if_nomatch = dest_if_nomatch;
   write_op.meta.modify_tail = !copy_itself;
   write_op.meta.keep_tail = copy_itself;
 
@@ -5609,11 +5655,14 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                uint64_t olh_epoch,
 	       real_time delete_at,
                string *petag,
+               const char *dest_if_match,
+               const char *dest_if_nomatch,
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
                uint64_t src_accounted_size,
-               bool log_op)
+               bool log_op,
+               bool *pcanceled)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5694,10 +5743,27 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
     accounted_size = dp_factory->get_accounted_size(accounted_size);
   }
 
+  // for testing: hold the copy after reading the source and before writing
+  // the head, to reproduce a race with a concurrent overwrite
+  if (cct->_conf->rgw_inject_delay_sec > 0 &&
+      std::string_view(cct->_conf->rgw_inject_delay_pattern) == "delay_copy_obj_data_complete") {
+    ldpp_dout(dpp, 0) << __func__ << ": injecting delay of " << cct->_conf->rgw_inject_delay_sec
+                      << "s for " << dest_obj << dendl;
+    const auto delay = ceph::make_timespan(cct->_conf->rgw_inject_delay_sec);
+    if (y) {
+      auto yield = y.get_yield_context();
+      boost::asio::steady_timer timer{yield.get_executor(), delay};
+      boost::system::error_code ec;
+      timer.async_wait(yield[ec]);
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
+  }
+
   const req_context rctx{dpp, y, nullptr};
   return aoproc.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    rgw::cksum::no_cksum, delete_at,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, rctx,
+                            dest_if_match, dest_if_nomatch, nullptr, nullptr, pcanceled, rctx,
                             log_op ? rgw::sal::FLAG_LOG_OP : 0);
 }
 
@@ -5947,6 +6013,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
         << dendl;
   }
 
+  bool canceled = false;
   ret = copy_obj_data(obj_ctx,
                       owner,
                       bucket_info,
@@ -5960,13 +6027,20 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
                       olh_epoch,
                       real_time(),
                       nullptr /* petag */,
+                      nullptr /* dest_if_match */,
+                      nullptr /* dest_if_nomatch */,
                       dp_factory,
                       dpp,
                       y,
                       0, /* src_accounted_size: unknown here, keep ofs-based size */
-                      log_op);
+                      log_op,
+                      &canceled);
   if (ret < 0) {
     return ret;
+  }
+  if (canceled) {
+    // the object was overwritten or removed while it was transitioning
+    return -ECANCELED;
   }
 
   return 0;
@@ -6126,6 +6200,7 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
       attrs[RGW_ATTR_RESTORE_VERSIONED_EPOCH] = std::move(bl);
     }
   }
+  attrs.erase(RGW_ATTR_TAIL_TAG);
 
   {
     bufferlist bl;
@@ -6599,6 +6674,10 @@ int RGWRados::delete_vector_bucket(RGWBucketInfo& bucket_info, RGWObjVersionTrac
     return r;
   }
 
+  if (bucket_info.layout.current_index.layout.type != rgw::BucketIndexType::Indexless) {
+    std::ignore = svc.bi->clean_index(dpp, y, bucket_info, bucket_info.layout.current_index);
+  }
+
   return 0;
 }
 
@@ -6829,10 +6908,6 @@ static int resync_encrypted_multipart(const DoutPrefixProvider* dpp,
   // only overwrite if the tag hasn't changed
   obj_ctx.set_atomic(state.obj, true);
 
-  // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
-  // won't return ERR_NOT_MODIFIED when resyncing the object
-  const auto set_mtime = state.mtime + std::chrono::nanoseconds(1);
-
   // use set_attrs() to update the mtime in a bucket index transaction so the
   // change is recorded in bilog and datalog entries. this will cause any peer
   // zones to resync the object
@@ -6841,7 +6916,7 @@ static int resync_encrypted_multipart(const DoutPrefixProvider* dpp,
   };
 
   return store->set_attrs(dpp, &obj_ctx, bucket_info, state.obj,
-                          add_attrs, nullptr, y, true, set_mtime);
+                          add_attrs, nullptr, y, true);
 }
 
 static void try_resync_encrypted_multipart(const DoutPrefixProvider* dpp,
@@ -7042,7 +7117,10 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       if (r < 0)
         return r;
       RGWObjState* current_state = target->state;
-      r = target->get_current_version_state(dpp, current_state, y);
+      if (params.if_match || params.size_match ||
+          !real_clock::is_zero(params.last_mod_time_match)) {
+        r = target->get_current_version_state(dpp, current_state, y);
+      }
       if (r == -ENOENT) {
         current_state = target->state;
       } else if (r < 0) {
@@ -7423,7 +7501,8 @@ int RGWRados::get_olh_target_state(const DoutPrefixProvider *dpp, RGWObjectCtx&
 int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *octx,
                                  RGWBucketInfo& bucket_info, const rgw_obj& obj,
                                  RGWObjStateManifest** psm, bool follow_olh,
-                                 optional_yield y, bool assume_noent)
+                                 optional_yield y, bool assume_noent,
+                                 const rgw_placement_rule *placement_rule)
 {
   if (obj.empty()) {
     return -EINVAL;
@@ -7445,7 +7524,8 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
   s->obj = obj;
 
   rgw_raw_obj raw_obj;
-  obj_to_raw(bucket_info.placement_rule, obj, &raw_obj);
+  // use the caller's placement rule if given (e.g. a multipart part's tail placement)
+  obj_to_raw(placement_rule ? *placement_rule : bucket_info.placement_rule, obj, &raw_obj);
 
   int r = -ENOENT;
 
@@ -7454,6 +7534,20 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
   }
 
   if (r == -ENOENT) {
+    /* check if this non-null versioned instance is a delete marker */
+    if ((!obj.key.instance.empty() || !obj.key.have_null_instance())
+         && bucket_info.versioned() ) {
+      rgw_bucket_dir_entry dirent;
+      int ret = bi_get_instance(dpp, bucket_info, obj, &dirent, y);
+      if (ret == 0 && dirent.is_delete_marker()) {
+        s->is_dm = true;
+        s->mtime = dirent.meta.mtime;
+        ldpp_dout(dpp, 20) << __func__ << "(): detected delete marker for obj=" << obj
+            << " mtime=" << s->mtime << dendl;
+        return 0;
+      }
+    }
+
     s->exists = false;
     s->has_attrs = true;
     tombstone_entry entry;
@@ -7622,16 +7716,18 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
 int RGWRados::get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *octx,
                             RGWBucketInfo& bucket_info, const rgw_obj& obj,
                             RGWObjStateManifest** psm, bool follow_olh,
-                            optional_yield y, bool assume_noent)
+                            optional_yield y, bool assume_noent,
+                            const rgw_placement_rule *placement_rule)
 {
   int ret;
+  unsigned attempts = 0;
 
   do {
     ret = get_obj_state_impl(dpp, octx, bucket_info, obj, psm,
-                             follow_olh, y, assume_noent);
-  } while (ret == -EAGAIN);
+                             follow_olh, y, assume_noent, placement_rule);
+  } while (ret == -EAGAIN && ++attempts < 5);
 
-  return ret;
+  return ret == -EAGAIN ? -ERR_SERVICE_UNAVAILABLE : ret;
 }
 
 int RGWRados::get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
@@ -7963,8 +8059,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>& attrs,
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op,
-                        ceph::real_time set_mtime /* = zero() */)
+                        bool log_op)
 {
   rgw_obj obj = src_obj;
   if (obj.key.instance == "null") {
@@ -8063,8 +8158,10 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
    * set the metadata.
    * Hence do not update mtime for any other attr changes */
   real_time mtime = state->mtime;
-  if (set_mtime != ceph::real_clock::zero()) {
-    mtime = set_mtime;
+  if (log_op) {
+    // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
+    // won't return ERR_NOT_MODIFIED when syncing the modified object
+    mtime += ceph::timespan{std::chrono::nanoseconds{1}};
   }
   struct timespec mtime_ts = real_clock::to_timespec(mtime);
   op.mtime2(&mtime_ts);
@@ -8247,11 +8344,27 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
   }
   RGWObjStateManifest* sm = nullptr;
   constexpr bool follow_olh = false; // parts aren't versioned
+  // the part head is written with the upload's tail placement
+  const rgw_placement_rule& part_placement = manifest->get_tail_placement().placement_rule;
   int r = store->get_obj_state(dpp, rctx, bucket_info, *head_obj,
-                               &sm, follow_olh, y);
+                               &sm, follow_olh, y, false, &part_placement);
   if (r < 0) {
     return r;
   }
+
+  // for backward compatibility:
+  //   parts written before tracker #49128 (v16.2.8) have their head attrs in a zero-size object
+  //   in the bucket's default pool, and their data in the tail placement's pool without attrs
+  if (part_placement != bucket_info.placement_rule &&
+      (!sm->state.exists || !sm->state.attrset.count(RGW_ATTR_ETAG))) {
+    rctx->invalidate(*head_obj);
+    r = store->get_obj_state(dpp, rctx, bucket_info, *head_obj,
+                             &sm, follow_olh, y);
+    if (r < 0) {
+      return r;
+    }
+  }
+
   *pstate = &sm->state;
 
   // if the part has its own manifest, use it directly
@@ -8513,7 +8626,7 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
 {
   RGWRados *store = target->get_store();
   BucketShard *bs = nullptr;
-  int r;
+  int r = 0;
 
 #define NUM_RESHARD_RETRIES 10
   for (int i = 0; i < NUM_RESHARD_RETRIES; ++i) {
@@ -9083,6 +9196,23 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
     return;
   }
 
+  // for testing: hold the rollback, to reproduce a race with a concurrent
+  // overwrite of the head
+  if (cct->_conf->rgw_inject_delay_sec > 0 &&
+      std::string_view(cct->_conf->rgw_inject_delay_pattern) == "delay_olh_cancel_modification") {
+    ldpp_dout(dpp, 0) << __func__ << ": injecting delay of " << cct->_conf->rgw_inject_delay_sec
+                      << "s for " << olh_obj << dendl;
+    const auto delay = ceph::make_timespan(cct->_conf->rgw_inject_delay_sec);
+    if (y) {
+      auto yield = y.get_yield_context();
+      boost::asio::steady_timer timer{yield.get_executor(), delay};
+      boost::system::error_code ec;
+      timer.async_wait(yield[ec]);
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
+  }
+
   rgw_rados_ref ref;
   int r = get_obj_head_ref(dpp, bucket_info, olh_obj, &ref);
   if (r < 0) {
@@ -9093,13 +9223,40 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
   attr_name.append(op_tag);
 
   // first remove the relevant pending prefix
-  ObjectWriteOperation op;
-  bucket_index_guard_olh_op(dpp, state, op);
-  op.rmxattr(attr_name.c_str());
-  r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
+  auto remove_pending = [&] (const real_time& mtime, const bufferlist& obj_tag) {
+    ObjectWriteOperation op;
+    bucket_index_guard_olh_op(dpp, state, op);
+    // pin mtime only if the head object wasn't overwritten (RGW_ATTR_ID_TAG unchanged)
+    op.cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, obj_tag);
+    struct timespec mtime_ts = real_clock::to_timespec(mtime);
+    op.mtime2(&mtime_ts);
+    op.rmxattr(attr_name.c_str());
+    return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
+  };
+
+  // try to preserve the head object's original mtime
+  r = remove_pending(state.mtime, state.obj_tag);
+  // if received -ECANCELED, the head may have been overwritten
+  // then try to preserve its current mtime instead
+  constexpr int max_retries = 3;
+  for (int i = 0; r == -ECANCELED && i < max_retries; i++) {
+    real_time mtime;
+    map<string, bufferlist> attrs;
+    r = raw_obj_stat(dpp, ref.obj, nullptr, &mtime, nullptr, &attrs, nullptr, nullptr, y);
+    if (r < 0) {
+      break;
+    }
+    if (!attrs[RGW_ATTR_OLH_ID_TAG].contents_equal(state.olh_tag)) {
+      // olh itself removed/re-created, no need to retry anymore
+      r = -ECANCELED;
+      break;
+    }
+    r = remove_pending(mtime, attrs[RGW_ATTR_ID_TAG]);
+  }
+
   if (r < 0) {
     if (r != -ENOENT && r != -ECANCELED) {
-      ldpp_dout(dpp, 0) << __func__ << " target_obj=" << olh_obj << " rmxattr rgw_rados_operate() returned " << r << dendl;
+      ldpp_dout(dpp, 0) << __func__ << " target_obj=" << olh_obj << " removing olh pending xattr returned " << r << dendl;
     }
     return;
   }
@@ -9241,7 +9398,7 @@ int RGWRados::guard_reshard(const DoutPrefixProvider *dpp,
 {
   rgw_obj obj;
   const rgw_obj *pobj = &obj_instance;
-  int r;
+  int r = 0;
 
   for (int i = 0; i < NUM_RESHARD_RETRIES; ++i) {
     r = bs->init(pobj->bucket, *pobj, nullptr /* no RGWBucketInfo */, dpp, y);
@@ -10054,12 +10211,12 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
 
   const rgw_bucket& bucket = obj.bucket;
 
+  bufferlist bl;
   if (need_to_link) {
     rgw_obj target(bucket, key);
     RGWOLHInfo info;
     info.target = target;
     info.removed = delete_marker;
-    bufferlist bl;
     encode(info, bl);
     op.setxattr(RGW_ATTR_OLH_INFO, bl);
   }
@@ -10085,6 +10242,17 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
       ldpp_dout(dpp, 0) << "ERROR: " << __func__ << ": could not apply olh update to oid \"" << ref.obj.oid << "\", r=" << r << dendl;
     }
     return r;
+  }
+
+  // apply the same changes to the cached olh state
+  state.attrset[RGW_ATTR_OLH_VER] = ver_bl;
+  if (need_to_link) {
+    state.attrset[RGW_ATTR_OLH_INFO] = bl;
+  }
+  for (const auto& [epoch, entries] : log) {
+    for (const auto& entry : entries) {
+      state.attrset.erase(RGW_ATTR_OLH_PENDING_PREFIX + entry.op_tag);
+    }
   }
 
   if (need_to_remove) {
@@ -10162,6 +10330,9 @@ int RGWRados::clear_olh(const DoutPrefixProvider *dpp,
   if (r == -ECANCELED) {
     return r; /* someone else made a modification in the meantime */
   }
+  // apply the same change to the cached olh state
+  s->exists = false;
+  s->is_olh = false;
   /* 
    * only clear if was successful, otherwise we might clobber pending operations on this object
    */
@@ -10268,7 +10439,7 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
       // object from being cleaned by another thread that was deleting the last
       // existing version. We invoke a best-effort update_olh here to handle this case.
       if (! skip_olh_obj_update) {
-        int r = update_olh(dpp, obj_ctx, state, bucket_info, olh_obj, y, zones_trace, log_data_change);
+        int r = update_olh(dpp, obj_ctx, state, bucket_info, olh_obj, y, zones_trace, false /* null_verid */, log_data_change);
         if (r < 0 && r != -ECANCELED) {
           ldpp_dout(dpp, 20) << "update_olh() target_obj=" << olh_obj << " returned " << r << dendl;
         }
@@ -10289,7 +10460,7 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
     return 0;
   }
 
-  ret = update_olh(dpp, obj_ctx, state, bucket_info, olh_obj, y, zones_trace, log_data_change);
+  ret = update_olh(dpp, obj_ctx, state, bucket_info, olh_obj, y, zones_trace, false /* null_verid */, log_data_change);
   if (ret == -ECANCELED) { /* already did what we needed, no need to retry, raced with another user */
     ret = 0;
   }
@@ -10484,10 +10655,33 @@ int RGWRados::remove_olh_pending_entries(const DoutPrefixProvider *dpp, const RG
   // trim no more than 1000 entries per osd op
   constexpr int max_entries = 1000;
 
+  // read the head's current mtime and ID_TAG: the caller's state can be stale, e.g. in
+  // clear_olh() it's cached from before apply_olh_log() removed the null version's data
+  real_time mtime;
+  map<string, bufferlist> attrs;
+  r = raw_obj_stat(dpp, ref.obj, nullptr, &mtime, nullptr, &attrs, nullptr, nullptr, y);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << ": could not stat oid \"" << ref.obj.oid << "\", r=" << r << dendl;
+    return r;
+  }
+  struct timespec mtime_ts = real_clock::to_timespec(mtime);
+  // a head without the tag (e.g. its data was removed by apply_olh_log()) compares as empty
+  // cmpxattr below also checks that the tag is still absent
+  bufferlist obj_tag;
+  if (auto it = attrs.find(RGW_ATTR_ID_TAG); it != attrs.end()) {
+    obj_tag = it->second;
+  }
+
   auto i = pending_attrs.begin();
   while (i != pending_attrs.end()) {
     ObjectWriteOperation op;
     bucket_index_guard_olh_op(dpp, state, op);
+    // preserve the head object's mtime, unless it was overwritten since we read it
+    op.cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, obj_tag);
+    op.mtime2(&mtime_ts);
 
     for (int n = 0; n < max_entries && i != pending_attrs.end(); ++n, ++i) {
       op.rmxattr(i->first.c_str());
@@ -10525,14 +10719,28 @@ int RGWRados::follow_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_in
     ldpp_dout(dpp, 20) << __func__ << "(): found pending entries, need to update_olh() on bucket=" << olh_obj.bucket << dendl;
 
     int ret = update_olh(dpp, obj_ctx, state, bucket_info, olh_obj, y);
-    if (ret < 0) {
-      if (ret == -ECANCELED) {
-        // In this context, ECANCELED means that the OLH tag changed in either the bucket index entry or the OLH object.
-        // If the OLH tag changed, it indicates that a previous OLH entry was removed since this request started. We
-        // return ENOENT to indicate that the OLH object was removed.
-        ret = -ENOENT;
+    if (ret == -ECANCELED) {
+      // ECANCELED can mean the olh tag changed in the bucket index or object,
+      // or another replay advanced the olh version. If a version was linked,
+      // reread the olh head and replay again instead of treating it as removed.
+      if (state->attrset.find(RGW_ATTR_OLH_INFO) == state->attrset.end()) {
+        return -ENOENT; // no version was ever linked
       }
+      // callers hold pointers to this state, so reset it in place rather than invalidate()
+      RGWObjState fresh;
+      fresh.is_atomic = state->is_atomic;
+      fresh.prefetch_data = state->prefetch_data;
+      fresh.compressed = state->compressed;
+      *state = fresh;
+      obj_ctx.get_state(olh_obj)->manifest.reset();
+      return -EAGAIN;
+    }
+    if (ret < 0) {
       return ret;
+    }
+    // later follows in this request resolve the same version
+    for (const auto& [name, bl] : pending_entries) {
+      state->attrset.erase(name);
     }
   }
 
@@ -10541,8 +10749,8 @@ int RGWRados::follow_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_in
     return -EINVAL;
   }
   iter = state->attrset.find(RGW_ATTR_OLH_INFO);
-  if (iter == state->attrset.end()) {
-    return -ENOENT;
+  if (!state->exists || iter == state->attrset.end()) {
+    return -ENOENT; // the replay removed the olh head, or no version was linked
   }
 
   RGWOLHInfo olh;
@@ -11425,6 +11633,19 @@ uint32_t RGWRados::calc_ordered_bucket_list_per_shard(uint32_t num_entries,
 }
 
 
+rgw_obj_index_key rgw_list_resume_marker(const rgw_bucket_dir_entry& dirent,
+                                         bool list_versions)
+{
+  rgw_obj_index_key marker = dirent.key;
+  if (list_versions && marker.instance.empty() &&
+      (dirent.flags & rgw_bucket_dir_entry::FLAG_VER)) {
+    // name the null version explicitly so CLS resumes after it, not before its versions.
+    marker.instance = "null";
+  }
+  return marker;
+}
+
+
 int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
                                       RGWBucketInfo& bucket_info,
                                       const rgw::bucket_index_layout_generation& idx_layout,
@@ -11747,7 +11968,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   }
 
   if (last_entry_visited != nullptr && last_entry) {
-    *last_entry = last_entry_visited->key;
+    *last_entry = rgw_list_resume_marker(*last_entry_visited, list_versions);
     ldpp_dout(dpp, 20) << __func__ <<
       ": returning, last_entry=" << *last_entry << dendl;
   } else {
@@ -11954,7 +12175,7 @@ int RGWRados::cls_bucket_list_unordered(const DoutPrefixProvider *dpp,
 	  dirent.key << dendl;
 
 	if (count < num_entries) {
-	  marker = last_added_entry = dirent.key; // double assign
+	  marker = last_added_entry = rgw_list_resume_marker(dirent, list_versions);
 	  ent_list.emplace_back(std::move(dirent));
 	  ++count;
 	} else {
@@ -11967,7 +12188,7 @@ int RGWRados::cls_bucket_list_unordered(const DoutPrefixProvider *dpp,
       } else { // r == -ENOENT
 	// in the case of -ENOENT, make sure we're advancing marker
 	// for possible next call to CLSRGWIssueBucketList
-	marker = dirent.key;
+	marker = rgw_list_resume_marker(dirent, list_versions);
       }
     } // entry for loop
 
@@ -12428,6 +12649,10 @@ int RGWRados::check_bucket_shards(const RGWBucketInfo& bucket_info,
 				  uint64_t num_objs,
                                   const DoutPrefixProvider* dpp, optional_yield y)
 {
+  // The reshard queue resolves names through the S3 entrypoint namespace.
+  if (bucket_info.is_vector()) {
+    return 0;
+  }
   if (! cct->_conf.get_val<bool>("rgw_dynamic_resharding")) {
     return 0;
   }

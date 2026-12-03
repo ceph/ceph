@@ -214,7 +214,8 @@ public:
     object_stat_sum_t& delta_stats,
     crimson::osd::ObjectContextRef head,
     crimson::osd::ObjectContextLoader& obc_loader,
-    const SnapContext &snapc);
+    const SnapContext &snapc,
+    crimson::osd::ObjectContextRef& rollback_to);
   write_iertr::future<> truncate(
     ObjectState& os,
     const OSDOp& osd_op,
@@ -274,15 +275,25 @@ public:
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
-    object_stat_sum_t& delta_stats,
-    ObjectContext::attr_cache_t& attr_cache);
+    object_stat_sum_t& delta_stats);
   using get_attr_errorator = crimson::os::FuturizedStore::Shard::get_attr_errorator;
   using get_attr_ierrorator =
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
       get_attr_errorator>;
+  /// xattr reads of an obc use its attr_cache, not the store. The ops of
+  /// a request do not change attr_cache (it changes when the request is
+  /// submitted), so these reads see the xattrs as they were before the
+  /// request, as on the classic OSD. exists is also the value from before
+  /// the request.
+  get_attr_ierrorator::future<ceph::bufferlist> get_xattr_from_cache(
+    const hobject_t& soid,
+    bool exists,
+    const ObjectContext::attr_cache_t& attr_cache,
+    std::string&& name) const;
   get_attr_ierrorator::future<> getxattr(
-    const ObjectState& os,
+    const hobject_t& soid,
+    bool exists,
     const ObjectContext::attr_cache_t& attr_cache,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats) const;
@@ -290,7 +301,8 @@ public:
     const hobject_t& soid,
     std::string&& key) const = 0;
   get_attr_ierrorator::future<> get_xattrs(
-    const ObjectState& os,
+    const hobject_t& soid,
+    bool exists,
     const ObjectContext::attr_cache_t& attr_cache,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats) const;
@@ -302,7 +314,9 @@ public:
       ::crimson::osd::IOInterruptCondition,
       cmp_xattr_errorator>;
   cmp_xattr_ierrorator::future<> cmp_xattr(
-    const ObjectState& os,
+    const hobject_t& soid,
+    bool exists,
+    const ObjectContext::attr_cache_t& attr_cache,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats) const;
   using rm_xattr_ertr = crimson::errorator<crimson::ct_error::enoent>;
@@ -313,9 +327,13 @@ public:
   rm_xattr_iertr::future<> rm_xattr(
     ObjectState& os,
     const OSDOp& osd_op,
-    ceph::os::Transaction& trans,
-    ObjectContext::attr_cache_t& attr_cache);
-  interruptible_future<struct stat> stat(
+    ceph::os::Transaction& trans);
+  using store_stat_ertr = crimson::os::FuturizedStore::Shard::stat_ertr;
+  using store_stat_iertr =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      store_stat_ertr>;
+  store_stat_iertr::future<struct stat> stat(
     CollectionRef c,
     const ghobject_t& oid) const;
   read_errorator::future<std::map<uint64_t, uint64_t>> fiemap(
@@ -375,22 +393,33 @@ public:
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats) const;
-  interruptible_future<> omap_set_vals(
+  using omap_set_errorator = crimson::errorator<
+    crimson::ct_error::file_too_large,
+    crimson::ct_error::enametoolong>;
+  using omap_set_ierrorator =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      omap_set_errorator>;
+  omap_set_ierrorator::future<> omap_set_vals(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
+  /// Always reads the store.
   ll_read_ierrorator::future<ceph::bufferlist> omap_get_header(
     const crimson::os::CollectionRef& c,
     const ghobject_t& oid,
     uint32_t op_flags = 0) const;
+  /// Reads cached_header (the omap_header of the obc) if it is set, and
+  /// the store if not.
   ll_read_ierrorator::future<> omap_get_header(
     const ObjectState& os,
+    const std::optional<ceph::bufferlist>& cached_header,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats,
     uint32_t op_flags = 0) const;
-  interruptible_future<> omap_set_header(
+  omap_set_ierrorator::future<> omap_set_header(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
@@ -419,7 +448,7 @@ public:
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
 
-  /// sets oi and (for head) ss attrs
+  /// sets oi and (for head) ss attrs in trans
   void set_metadata(
     const hobject_t &obj,
     object_info_t &oi,
@@ -432,10 +461,13 @@ public:
     const hobject_t &to,
     ceph::os::Transaction& trans);
 
+  /// Also applies the xattr changes of txn to the attr_cache of obc,
+  /// new_clone and rollback_to, before the first suspension point.
   virtual rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
+       crimson::osd::ObjectContextRef&& rollback_to,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& osd_op_p,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -445,12 +477,19 @@ public:
   virtual void got_rep_op_reply(const MOSDRepOpReply&) {}
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
+  virtual bool auto_repair_supported() const { return false; }
 protected:
   const pg_shard_t whoami;
   CollectionRef coll;
   crimson::osd::ShardServices &shard_services;
   DoutPrefixProvider &dpp; ///< provides log prefix context
   crimson::os::BackendStore store;
+
+  /// Size limits of the store for one xattr or one omap entry. They do
+  /// not change, so get_store_kv_limits() asks the store only once.
+  using store_kv_limits_t = crimson::os::FuturizedStore::Shard::kv_limits_t;
+  std::optional<store_kv_limits_t> store_kv_limits;
+  seastar::future<store_kv_limits_t> get_store_kv_limits();
   virtual seastar::future<> request_committed(
     const osd_reqid_t& reqid,
     const eversion_t& at_version) = 0;
@@ -462,6 +501,8 @@ public:
     ObjectState os;
     crimson::osd::SnapSetContextRef ssc;
     crimson::os::FuturizedStore::Shard::attrs_t attr_cache;
+    /// see ObjectContext::omap_header
+    std::optional<ceph::bufferlist> omap_header;
     using ref = std::unique_ptr<loaded_object_md_t>;
   };
 

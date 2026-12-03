@@ -1,4 +1,5 @@
 add_executable(crimson-osd
+  attr_cache_update.cc
   backfill_state.cc
   ec_backend.cc
   ec_recovery_backend.cc
@@ -19,6 +20,7 @@ add_executable(crimson-osd
   object_metadata_helper.cc
   ops_executer.cc
   osd_operation.cc
+  operation_throttler.cc
   osd_operations/ecrep_request.cc
   osd_operations/client_request.cc
   osd_operations/internal_client_request.cc
@@ -39,8 +41,14 @@ add_executable(crimson-osd
   scheduler/scheduler.cc
   scheduler/mclock_scheduler.cc
   scrub/scrub_machine.cc
+  scrub/scrub_metrics.cc
   scrub/scrub_validator.cc
   scrub/pg_scrubber.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/scrubber/scrub_job.cc
+  scrub/scrub_queue.cc
+  scrub/scrub_scheduler.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/scrubber/scrub_resources.cc
+  scrub/scrub_reservations.cc
   osdmap_gate.cc
   pg_activation_blocker.cc
   pg_map.cc
@@ -72,36 +80,16 @@ if(HAS_VTA)
   set_source_files_properties(main.cc
     PROPERTIES COMPILE_FLAGS -fno-var-tracking-assignments)
 endif()
-if(USING_MOLD_LINKER AND WITH_BLUESTORE)
-  # With Mold, duplicate symbols between crimson-alienstore and crimson-common
-  # must be resolved in favor of crimson-alienstore (compiled without
-  # WITH_CRIMSON) so the alien thread uses the classic code paths.
-  # Link crimson-alienstore BEFORE crimson-common so its definitions win
-  # with --allow-multiple-definition (Mold picks first definition).
-  target_link_libraries(crimson-osd
-    legacy-option-headers
-    crimson-admin
-    crimson-alienstore
-    crimson-common
-    crimson-os
-    crimson
-    erasure_code
-    ${FMT_LIB}
-    Boost::MPL
-    dmclock::dmclock)
-  target_link_options(crimson-osd PRIVATE -Wl,--allow-multiple-definition)
-else()
-  target_link_libraries(crimson-osd
-    legacy-option-headers
-    crimson-admin
-    crimson-common
-    crimson-os
-    crimson
-    erasure_code
-    ${FMT_LIB}
-    Boost::MPL
-    dmclock::dmclock)
-endif()
+target_link_libraries(crimson-osd
+  legacy-option-headers
+  crimson-admin
+  crimson-common
+  crimson-os
+  crimson
+  erasure_code
+  ${FMT_LIB}
+  Boost::MPL
+  dmclock::dmclock)
 set_target_properties(crimson-osd PROPERTIES
   POSITION_INDEPENDENT_CODE ${EXE_LINKER_USE_PIE}
   JOB_POOL_LINK heavy_link_job_pool)

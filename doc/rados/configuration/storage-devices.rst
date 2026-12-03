@@ -8,7 +8,7 @@ There are several Ceph daemons in a storage cluster:
 
 * **Ceph OSDs** (Object Storage Daemons) store most of the data
   in Ceph. Usually each OSD is backed by a single storage device.
-  This can be a traditional hard disk (HDD) or a solid state disk
+  This can be a hard disk drive (HDD) or a solid-state drive
   (SSD). OSDs can also be backed by a combination of devices: for
   example, a HDD for most data and an SSD (or partition of an
   SSD) for some metadata. The number of OSDs in a cluster is
@@ -30,9 +30,15 @@ There are several Ceph daemons in a storage cluster:
 OSD Back Ends
 =============
 
-There are two ways that OSDs manage the data they store.  As of the Luminous
-12.2.z release, the default (and recommended) back end is *BlueStore*.  Prior
-to the Luminous release, the default (and only) back end was *Filestore*.
+As of 2026 September, BlueStore is the only OSD back end supported for
+production use. It has been the default back end since the Luminous 12.2.z
+release. Crimson OSDs use a different back end, SeaStore, which is a tech
+preview; see :doc:`/crimson/crimson`.
+
+Filestore, the back end that preceded BlueStore, was deprecated in the Quincy
+release and removed in Reef: a Filestore OSD cannot start on this release.
+Clusters that still contain Filestore OSDs must migrate them to BlueStore
+before upgrading. See :ref:`rados_operations_bluestore_migration`.
 
 .. _rados_config_storage_devices_bluestore:
 
@@ -57,33 +63,15 @@ Key BlueStore features include:
   to the user without being verified.
 * Inline compression.  Data can be optionally compressed before being written
   to disk.
-* Multi-device metadata tiering. BlueStore allows its internal
-  journal (write-ahead log) to be written to a separate, high-speed
-  device (like an SSD, NVMe, or NVDIMM) for increased performance.  If
-  a significant amount of faster storage is available, internal
-  metadata can be stored on the faster device.
+* Multi-device metadata tiering. BlueStore can keep its write-ahead log and
+  RocksDB metadata (WAL+DB) on a faster device than the bulk data. HDD OSDs,
+  other than the deepest archives, benefit from moving WAL+DB to a shared SSD;
+  SSD OSDs keep WAL+DB on the same device. See :ref:`Storage Devices
+  <hardware-storage-devices>` in :ref:`hardware-recommendations`.
 * Efficient copy-on-write. RBD and CephFS snapshots rely on a
   copy-on-write *clone* mechanism that is implemented efficiently in
   BlueStore. This results in efficient I/O both for regular snapshots
   and for erasure-coded pools (which rely on cloning to implement
   efficient two-phase commits).
 
-For more information, see :doc:`bluestore-config-ref` and :doc:`/rados/operations/bluestore-migration`.
-
-FileStore
----------
-
-FileStore was the original approach to storing objects in Ceph. It
-relied on a standard file system (normally XFS) in combination with a
-key/value database (traditionally LevelDB, later RocksDB) for
-metadata. FileStore was deprecated in the Reef release and is no
-longer supported: FileStore OSDs cannot run on Reef or later
-releases.
-
-Clusters that still have FileStore OSDs must migrate them to
-BlueStore before upgrading to Reef or later. See
-:doc:`/rados/operations/bluestore-migration`. The FileStore
-configuration reference is available in the documentation of the
-releases that supported it, for example
-`the Quincy documentation
-<https://docs.ceph.com/en/quincy/rados/configuration/filestore-config-ref/>`_.
+For more information, see :doc:`bluestore-config-ref`.

@@ -10,6 +10,12 @@ add_ceph_unittest(unittest-crimson-backfill
   --memory 256M --smp 1)
 target_link_libraries(unittest-crimson-backfill crimson GTest::Main Boost::MPL)
 
+add_executable(unittest-crimson-cyan-object
+  test_cyan_object.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/os/cyanstore/cyan_object.cc)
+add_ceph_unittest(unittest-crimson-cyan-object)
+target_link_libraries(unittest-crimson-cyan-object crimson GTest::Main)
+
 add_executable(unittest-seastar-buffer
   test_buffer.cc)
 add_ceph_unittest(unittest-seastar-buffer
@@ -80,6 +86,13 @@ add_ceph_unittest(unittest-seastar-calc-subsets
   --memory 256M --smp 1)
 target_link_libraries(unittest-seastar-calc-subsets crimson GTest::Main)
 
+add_executable(unittest-crimson-attr-cache-update
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/attr_cache_update.cc
+  ${PROJECT_SOURCE_DIR}/src/os/Transaction.cc
+  test_attr_cache_update.cc)
+add_ceph_unittest(unittest-crimson-attr-cache-update)
+target_link_libraries(unittest-crimson-attr-cache-update crimson GTest::Main)
+
 add_executable(unittest-fixed-kv-node-layout
   test_fixed_kv_node_layout.cc)
 add_ceph_unittest(unittest-fixed-kv-node-layout)
@@ -129,14 +142,20 @@ add_ceph_unittest(unittest-crimson-coroutine
 
 add_executable(unittest-crimson-scrub
   test_crimson_scrub.cc
-  ${PROJECT_SOURCE_DIR}/src/crimson/osd/scrub/scrub_machine.cc
   ${PROJECT_SOURCE_DIR}/src/crimson/osd/scrub/scrub_validator.cc
+  # scrub_validator.cc references ECLegacy::ECUtilL::get_hinfo_key() from its
+  # (currently unreachable) EC branches; those are defined out of line, so the
+  # test has to compile them in.  Dropping them only links with compilers that
+  # fold the "if (policy.is_ec())" branch away.
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtilL.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
 target_link_libraries(
   unittest-crimson-scrub
+  crimson
   crimson-common
   crimson::gtest)
+add_ceph_unittest(unittest-crimson-scrub
+  --memory 256M --smp 1)
 
 add_executable(unittest-crimson-watch-notify
   test_watch_notify.cc
@@ -156,4 +175,40 @@ target_compile_options(unittest-crimson-watch-notify PRIVATE -UNDEBUG)
 add_ceph_unittest(unittest-crimson-watch-notify
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-mclock-scheduler
+  test_mclock_scheduler.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/scheduler/mclock_scheduler.cc)
+target_link_libraries(unittest-crimson-mclock-scheduler
+  crimson::gtest crimson-common Boost::MPL dmclock::dmclock)
+add_ceph_unittest(unittest-crimson-mclock-scheduler
+  --memory 256M --smp 1)
+
+add_executable(ceph_test_crimson_scrub_scheduling
+  test_crimson_scrub_scheduling.cc
+)
+target_link_libraries(ceph_test_crimson_scrub_scheduling
+  librados
+)
+install(TARGETS ceph_test_crimson_scrub_scheduling DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+add_executable(unittest-crimson-pg-shard-mapping
+  test_pg_shard_mapping.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/pg_map.cc)
+target_link_libraries(
+  unittest-crimson-pg-shard-mapping
+  crimson
+  crimson::gtest
+  Boost::MPL)
+add_ceph_unittest(unittest-crimson-pg-shard-mapping
+  --memory 256M --smp 4)
+
 add_subdirectory(cbt)
+
+add_executable(unittest-crimson-operation-throttler
+  test_operation_throttler.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/operation_throttler.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/scheduler/scheduler.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/scheduler/mclock_scheduler.cc)
+target_link_libraries(unittest-crimson-operation-throttler
+  crimson::gtest crimson-common Boost::MPL dmclock::dmclock)
+add_ceph_unittest(unittest-crimson-operation-throttler --memory 256M --smp 1)

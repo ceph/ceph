@@ -117,7 +117,7 @@ function TEST_divergent() {
     inject_eio rep data $poolname existing_$case3 $dir 0 || return 1
     rados -p $poolname get existing_$case3 $dir/existing &
     sleep 10
-    killall -9 rados
+    kill -9 $(jobs -p) 2>/dev/null
 
     # kill all the osds but leave divergent in
     echo 'killing all the osds'
@@ -287,7 +287,7 @@ function TEST_divergent_ec() {
     rados -p $poolname mksnap snap1
     rados -p $poolname put existing_$(expr $testobjects - 1) $dummyfile &
     sleep 10
-    killall -9 rados
+    kill -9 $(jobs -p) 2>/dev/null
 
     # kill all the osds but leave divergent in
     echo 'killing all the osds'
@@ -496,7 +496,7 @@ function TEST_divergent_2() {
       rados -p $poolname rm existing_$rmi &
     done
     sleep 10
-    killall -9 rados
+    kill -9 $(jobs -p) 2>/dev/null
 
     # kill all the osds but leave divergent in
     echo 'killing all the osds'
@@ -722,7 +722,7 @@ function TEST_divergent_3() {
       rados -p $poolname rm existing_$rmi &
     done
     sleep 10
-    killall -9 rados
+    kill -9 $(jobs -p) 2>/dev/null
 
     # kill all the osds but leave divergent in
     echo 'killing all the osds'
@@ -855,10 +855,10 @@ function TEST_divergent_3() {
 # describes rejoins via PeeringState::Stray::react(MInfoRec)'s "rewind
 # the primary's pg_stat_t (last_degraded/last_clean included) onto the
 # rejoining replica's own info.stats -- but never touches info.history.
-# Since pg_stat_t.last_degraded/last_clean are only ever a mirror re-derived
-# from info.history on the next publish, whatever this copy puts in them is
-# overwritten again before it can matter; the vulnerability-window latch
-# itself never sees a value it didn't compute from its own info.history.
+# pg_stat_t.last_degraded is only ever a mirror re-derived from info.history
+# on the next publish, and the window close reads only info.history and the
+# publish's own clock, never the copied pg_stat_t.last_clean, so whatever
+# this copy puts in them cannot reopen or close a window.
 # This test confirms that directly: forcing primary role onto the
 # once-divergent replica afterward must not surface the primary's
 # pre-rejoin episode as its own.

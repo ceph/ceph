@@ -873,7 +873,7 @@ static int is_versioned_instance_listable(const DoutPrefixProvider *dpp,
         listable = true;
         return 0;
       }
-      marker = entry.second.key;
+      marker = rgw_list_resume_marker(entry.second, true);
     }
   } while (result.is_truncated);
   return 0;
@@ -1749,6 +1749,101 @@ static int bucket_stats(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
   return 0;
 }
 
+static bool format_bucket_limit_entry(const DoutPrefixProvider *dpp,
+                                      optional_yield y,
+                                      rgw::sal::Bucket& bucket,
+                                      Formatter *formatter,
+                                      size_t safe_max_objs_per_shard,
+                                      uint16_t shard_warn_pct,
+                                      bool warnings_only)
+{
+  const auto& index = bucket.get_info().get_current_index();
+  if (is_layout_indexless(index)) {
+    return false;
+  }
+
+  string bucket_ver, master_ver;
+  std::map<RGWObjCategory, RGWStorageStats> stats;
+  int ret = bucket.read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver,
+                              &master_ver, stats, nullptr);
+  if (ret < 0) {
+    return false;
+  }
+
+  uint64_t num_objects = 0;
+  for (const auto& s : stats) {
+    num_objects += s.second.num_objects;
+  }
+
+  const uint32_t num_shards = rgw::num_shards(index.layout.normal);
+  const uint64_t objs_per_shard =
+    (num_shards) ? num_objects / num_shards : num_objects;
+
+  bool warn;
+  stringstream ss;
+  const uint64_t fill_pct = safe_max_objs_per_shard
+    ? objs_per_shard * 100 / safe_max_objs_per_shard
+    : 0;
+  if (fill_pct > 100) {
+    ss << "OVER " << fill_pct << "%";
+    warn = true;
+  } else if (fill_pct >= shard_warn_pct) {
+    ss << "WARN " << fill_pct << "%";
+    warn = true;
+  } else {
+    ss << "OK";
+    warn = false;
+  }
+
+  if (!warn && warnings_only) {
+    return false;
+  }
+
+  formatter->open_object_section("bucket");
+  formatter->dump_string("bucket", bucket.get_name());
+  formatter->dump_string("tenant", bucket.get_tenant());
+  formatter->dump_int("num_objects", num_objects);
+  formatter->dump_int("num_shards", num_shards);
+  formatter->dump_int("objects_per_shard", objs_per_shard);
+  formatter->dump_string("fill_status", ss.str());
+  formatter->close_section();
+  return true;
+}
+
+int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
+				  rgw::sal::Bucket& bucket,
+				  RGWFormatterFlusher& flusher, optional_yield y,
+                                  const DoutPrefixProvider *dpp,
+				  bool warnings_only)
+{
+  const size_t safe_max_objs_per_shard =
+    driver->ctx()->_conf->rgw_safe_max_objects_per_shard;
+
+  uint16_t shard_warn_pct =
+    driver->ctx()->_conf->rgw_shard_warning_threshold;
+  if (shard_warn_pct > 100) {
+    shard_warn_pct = 90;
+  }
+
+  Formatter *formatter = flusher.get_formatter();
+  flusher.start(0);
+
+  formatter->open_array_section("users");
+  formatter->open_object_section("user");
+  formatter->dump_string("user_id", to_string(bucket.get_info().owner));
+  formatter->open_array_section("buckets");
+
+  format_bucket_limit_entry(dpp, y, bucket, formatter, safe_max_objs_per_shard,
+                            shard_warn_pct, warnings_only);
+
+  formatter->close_section();
+  formatter->close_section();
+  formatter->close_section();
+  formatter->flush(cout);
+
+  return 0;
+}
+
 int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
 				  RGWBucketAdminOpState& op_state,
 				  const std::list<std::string>& user_ids,
@@ -1788,59 +1883,14 @@ int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
         return ret;
 
       for (const auto& ent : listing.buckets) {
-	uint64_t num_objects = 0;
-
 	std::unique_ptr<rgw::sal::Bucket> bucket;
 	ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
 	if (ret < 0)
 	  continue;
 
-	const auto& index = bucket->get_info().get_current_index();
-	if (is_layout_indexless(index)) {
-	  continue; // indexless buckets don't have stats
-	}
-
-	/* need stats for num_entries */
-	string bucket_ver, master_ver;
-	std::map<RGWObjCategory, RGWStorageStats> stats;
-	ret = bucket->read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver, &master_ver, stats, nullptr);
-
-	if (ret < 0)
-	  continue;
-
-	for (const auto& s : stats) {
-	  num_objects += s.second.num_objects;
-	}
-
-	const uint32_t num_shards = rgw::num_shards(index.layout.normal);
-	uint64_t objs_per_shard =
-	  (num_shards) ? num_objects/num_shards : num_objects;
-	{
-	  bool warn;
-	  stringstream ss;
-	  uint64_t fill_pct = objs_per_shard * 100 / safe_max_objs_per_shard;
-	  if (fill_pct > 100) {
-	    ss << "OVER " << fill_pct << "%";
-	    warn = true;
-	  } else if (fill_pct >= shard_warn_pct) {
-	    ss << "WARN " << fill_pct << "%";
-	    warn = true;
-	  } else {
-	    ss << "OK";
-	    warn = false;
-	  }
-
-	  if (warn || !warnings_only) {
-	    formatter->open_object_section("bucket");
-	    formatter->dump_string("bucket", bucket->get_name());
-	    formatter->dump_string("tenant", bucket->get_tenant());
-	    formatter->dump_int("num_objects", num_objects);
-	    formatter->dump_int("num_shards", num_shards);
-	    formatter->dump_int("objects_per_shard", objs_per_shard);
-	    formatter->dump_string("fill_status", ss.str());
-	    formatter->close_section();
-	  }
-	}
+	format_bucket_limit_entry(dpp, y, *bucket, formatter,
+                                  safe_max_objs_per_shard, shard_warn_pct,
+                                  warnings_only);
       }
       formatter->flush(cout);
     } while (!listing.next_marker.empty()); /* foreach: bucket */
@@ -2086,6 +2136,12 @@ void get_stale_instances(rgw::sal::Driver* driver, const std::string& bucket_nam
       continue;
     }
     binfo = bucket->get_info();
+    // vector buckets are never resharded, and have no S3 entrypoint to compare
+    // against, so they would look stale. they are listed with the S3 instances
+    if (binfo.is_vector()) {
+      ldpp_dout(dpp, 10) << "skipping vector bucket instance: " << bucket_instance << dendl;
+      continue;
+    }
     if (binfo.reshard_status == cls_rgw_reshard_status::DONE)
       stale_instances.emplace_back(std::move(binfo));
     else {
@@ -2964,12 +3020,12 @@ class RGWBucketInstanceMetadataHandler : public RGWMetadataHandler {
   RGWDataChangesLog *svc_datalog{nullptr};
 
 protected:
-  virtual int put_prepare(const DoutPrefixProvider* dpp, optional_yield y,
+  int put_prepare(const DoutPrefixProvider* dpp, optional_yield y,
                   const std::string& entry, RGWBucketCompleteInfo& bci,
                   const std::optional<RGWBucketCompleteInfo>& old_bci,
                   const RGWObjVersionTracker& objv_tracker,
                   bool from_remote_zone);
-  virtual int put_post(const DoutPrefixProvider* dpp, optional_yield y,
+  int put_post(const DoutPrefixProvider* dpp, optional_yield y,
                const RGWBucketCompleteInfo& bci,
                const std::optional<RGWBucketCompleteInfo>& old_bci,
                RGWObjVersionTracker& objv_tracker);
@@ -3038,6 +3094,15 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
                                           optional_yield y, const DoutPrefixProvider *dpp,
                                           RGWMDLogSyncType sync_type, bool from_remote_zone)
 {
+  auto newobj = static_cast<RGWBucketInstanceMetadataObject*>(obj);
+  RGWBucketCompleteInfo& bci = newobj->get_bci();
+
+  // Full metadata sync lists both bucket types, but vector instances are local
+  // to each zone. Skip them before reading or modifying any local state.
+  if (from_remote_zone && bci.info.is_vector()) {
+    return STATUS_NO_APPLY;
+  }
+
   // read existing bucket instance
   std::optional old = RGWBucketCompleteInfo{};
   int ret = svc_bucket->read_bucket_instance_info(entry, &old->info, nullptr,
@@ -3048,8 +3113,10 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
     return ret;
   }
 
-  auto newobj = static_cast<RGWBucketInstanceMetadataObject*>(obj);
-  RGWBucketCompleteInfo& bci = newobj->get_bci();
+  // A put must not change the type of an existing instance.
+  if (old && old->info.is_vector() != bci.info.is_vector()) {
+    return -EINVAL;
+  }
 
   // initializate/update the bucket instance info
   ret = put_prepare(dpp, y, entry, bci, old, objv_tracker, from_remote_zone);
@@ -3133,29 +3200,50 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
     string bucket_instance;
     parse_bucket(entry, &tenant_name, &bucket_name, &bucket_instance);
 
-    RGWZonePlacementInfo rule_info;
     bci.info.bucket.name = bucket_name;
     bci.info.bucket.bucket_id = bucket_instance;
     bci.info.bucket.tenant = tenant_name;
-    // if the sync module never writes data, don't require the zone to specify all placement targets
-    if (svc_zone->sync_module_supports_writes()) {
-      int ret = svc_zone->select_bucket_location_by_rule(dpp, bci.info.placement_rule, &rule_info, y);
-      if (ret < 0) {
-        ldpp_dout(dpp, 0) << "ERROR: select_bucket_placement() returned " << ret << dendl;
-        return ret;
+
+    // Indexless vector instances store their data outside the vector bucket.
+    // Native vector instances need the same local placement setup as S3.
+    if (!bci.info.is_vector() || !bci.info.is_indexless()) {
+      RGWZonePlacementInfo rule_info;
+      // if the sync module never writes data, don't require the zone to specify all placement targets
+      if (svc_zone->sync_module_supports_writes()) {
+        int ret = svc_zone->select_bucket_location_by_rule(dpp, bci.info.placement_rule, &rule_info, y);
+        if (ret < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: select_bucket_placement() returned " << ret << dendl;
+          return ret;
+        }
       }
+      bci.info.layout.current_index.layout.type = rule_info.index_type;
     }
-    bci.info.layout.current_index.layout.type = rule_info.index_type;
   } else {
     /* existing bucket, keep its placement */
     bci.info.bucket.explicit_placement = old_bci->info.bucket.explicit_placement;
     bci.info.placement_rule = old_bci->info.placement_rule;
 
+    /* keep existing layout logs */
+    if (bci.info.layout.logs.empty()) {
+      bci.info.layout.logs = old_bci->info.layout.logs;
+    }
+
+    // reject metadata with empty logs, since logs not being empty is
+    // an invariant assumed broadly in codebase. indexless buckets are
+    // created without logs (see init_default_bucket_layout()), so the
+    // invariant does not apply to them
+    if (!bci.info.is_indexless() && bci.info.layout.logs.empty()) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
+        "(): bucket info's layout logs may not be empty" << dendl;
+      return -EINVAL;
+    }
+
     //if the bucket is being deleted, create and store a special log type for
     //bucket instance cleanup in multisite setup
-    const auto& log = bci.info.layout.logs.back();
-    if (bci.info.bucket_deleted() && log.layout.type != rgw::BucketLogType::Deleted) {
-      const auto index_log = bci.info.layout.logs.back();
+    if (!bci.info.is_vector() && bci.info.bucket_deleted() &&
+        bci.info.layout.logs.back().layout.type != rgw::BucketLogType::Deleted) {
+      const auto& log = bci.info.layout.logs.back();
+      const auto index_log = log;
       const int shards_num = rgw::num_shards(index_log);
       bci.info.layout.logs.push_back({log.gen+1, {rgw::BucketLogType::Deleted}});
       ldpp_dout(dpp, 10) << "store log layout type: " <<  bci.info.layout.logs.back().layout.type << dendl;
@@ -3166,22 +3254,24 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
           ldpp_dout(dpp, 1) << "WARNING: failed writing data log for bucket="
           << bci.info.bucket << ", shard_id=" << i << "of generation="
           << index_log.gen << dendl;
-          } // datalog error is not fatal
+        } // datalog error is not fatal
       }
     }
   }
 
   //always keep bucket versioning enabled on archive zone
-  if (driver->get_zone()->get_tier_type() == "archive") {
+  if (!bci.info.is_vector() &&
+      driver->get_zone()->get_tier_type() == "archive") {
     bci.info.flags = (bci.info.flags & ~BUCKET_VERSIONS_SUSPENDED) | BUCKET_VERSIONED;
   }
 
   /* record the read version (if any), store the new version */
   bci.info.objv_tracker.read_version = objv_tracker.read_version;
   bci.info.objv_tracker.write_version = objv_tracker.write_version;
-  
+
   return 0;
-}
+} // RGWBucketInstanceMetadataHandler::put_prepare
+
 
 int RGWBucketInstanceMetadataHandler::put_post(
     const DoutPrefixProvider* dpp, optional_yield y,
@@ -3192,6 +3282,13 @@ int RGWBucketInstanceMetadataHandler::put_post(
   int ret = svc_bi->init_index(dpp, y, bci.info, bci.info.layout.current_index);
   if (ret < 0) {
     return ret;
+  }
+
+  // Native vector instances need an index, but not S3 lifecycle or topics.
+  // init_index() is a no-op for indexless instances.
+  if (bci.info.is_vector()) {
+    objv_tracker = bci.info.objv_tracker;
+    return STATUS_APPLIED;
   }
 
   /* update lc list on changes to lifecyle policy */
@@ -3259,6 +3356,13 @@ int RGWBucketInstanceMetadataHandler::remove(std::string& entry, RGWObjVersionTr
     return ret;
   }
 
+  // vector instances are local to the zone and are never trimmed by sync, so
+  // the removal of the metadata is the only way to drop one
+  if (bci.info.is_vector()) {
+    return svc_bucket->remove_bucket_instance_info(entry, bci.info,
+                                                   &bci.info.objv_tracker, y, dpp);
+  }
+
   // skip bucket instance removal. each zone will handle it independently during trimming
 
   std::ignore = update_bucket_topic_mappings(dpp, &bci, /*current_bci=*/nullptr,
@@ -3321,31 +3425,6 @@ class RGWArchiveBucketInstanceMetadataHandler : public RGWBucketInstanceMetadata
   }
 };
 
-class RGWVectorBucketInstanceMetadataHandler : public RGWBucketInstanceMetadataHandler {
-protected:
-  int put_prepare(const DoutPrefixProvider* dpp, optional_yield y,
-                  const std::string& entry, RGWBucketCompleteInfo& bci,
-                  const std::optional<RGWBucketCompleteInfo>& old_bci,
-                  const RGWObjVersionTracker& objv_tracker,
-                  bool from_remote_zone) override {
-    bci.info.layout.current_index.layout.type = rgw::BucketIndexType::Indexless;
-    return 0;
-  }
-  int put_post(const DoutPrefixProvider* dpp, optional_yield y,
-               const RGWBucketCompleteInfo& bci,
-               const std::optional<RGWBucketCompleteInfo>& old_bci,
-               RGWObjVersionTracker& objv_tracker) override {return 0;}
- public:
-   RGWVectorBucketInstanceMetadataHandler(rgw::sal::Driver* driver,
-                                   RGWSI_Zone* svc_zone,
-                                   RGWSI_Bucket* svc_bucket) :
-     RGWBucketInstanceMetadataHandler(driver, svc_zone, svc_bucket, nullptr,  nullptr) {}
-
-  string get_type() override { return "vectorbucket.instance"; }
-
-  // see RGWVectorBucketMetadataHandler::is_synced()
-  bool is_synced() const override { return false; }
-};
 #endif
 
 RGWBucketCtl::RGWBucketCtl(RGWSI_Zone *zone_svc,
@@ -3900,14 +3979,6 @@ auto create_vector_bucket_metadata_handler(librados::Rados& rados,
       rados, svc_bucket, ctl_bucket);
 }
 
-auto create_vector_bucket_instance_metadata_handler(rgw::sal::Driver* driver,
-                                             RGWSI_Zone* svc_zone,
-                                             RGWSI_Bucket* svc_bucket)
-    -> std::unique_ptr<RGWMetadataHandler>
-{
-  return std::make_unique<RGWVectorBucketInstanceMetadataHandler>(driver, svc_zone,
-                                                            svc_bucket);
-}
 #endif
 
 list<RGWBucketEntryPoint> RGWBucketEntryPoint::generate_test_instances()

@@ -5,21 +5,27 @@
 
 #include <sys/utsname.h>
 
+#include <cmath>
+
 #include <boost/iterator/counting_iterator.hpp>
 #include <boost/range/join.hpp>
 #include <fmt/format.h>
 #include <fmt/os.h>
 #include <fmt/ostream.h>
+#include <fmt/ranges.h>
 #include <seastar/core/timer.hh>
 #include <seastar/coroutine/parallel_for_each.hh>
 
 #include "common/pick_address.h"
+#include "crimson/common/failsafe_full_ratio.h"
 #include "include/util.h"
+#include "include/utime_fmt.h"
 #include "include/uuid_fmt.h"
 
 #include "messages/MCommand.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
+#include "messages/MOSDFull.h"
 #include "messages/MOSDMap.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOp.h"
@@ -159,6 +165,10 @@ OSD::OSD(int id, uint32_t nonce,
   LOG_PREFIX(OSD::OSD);
   DEBUG("");
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+
+  // Register as config observer to handle config changes
+  crimson::common::local_conf().add_observer(this);
+
   for (auto msgr : {std::ref(cluster_msgr), std::ref(public_msgr),
                     std::ref(hb_front_msgr), std::ref(hb_back_msgr)}) {
     msgr.get()->set_auth_server(monc.get());
@@ -177,7 +187,13 @@ OSD::OSD(int id, uint32_t nonce,
   clog->set_log_to_monitors(true);
 }
 
-OSD::~OSD() = default;
+OSD::~OSD()
+{
+  // Balances the add_observer() in the constructor: the config proxy keeps a
+  // raw pointer to the observer, so leaving it registered lets a later config
+  // change dereference a destroyed OSD.
+  crimson::common::local_conf().remove_observer(this);
+}
 
 namespace {
 // Initial features in new superblock.
@@ -305,6 +321,30 @@ seastar::future<OSDMeta> OSD::open_or_create_meta_coll(FuturizedStore &store)
   });
 }
 
+namespace {
+
+/// Fail a --mkfs step with a plain error exit rather than an abort.
+///
+/// mkfs is a one-shot tool invocation, and its failures are overwhelmingly
+/// environmental: no space for the backing device files, wrong permissions
+/// on osd_data, a path that is not there. Aborting turns every one of those
+/// into a SIGABRT plus a core dump, which buries the single line that says
+/// what actually went wrong. Throwing instead lets main() report the error
+/// and exit non-zero.
+auto mkfs_step_failed(std::string what)
+{
+  return crimson::stateful_ec::handle(
+    [what = std::move(what)](const std::error_code &ec) {
+      LOG_PREFIX(OSD::mkfs);
+      auto osd_data = local_conf().get_val<std::string>("osd_data");
+      ERROR("{} in {}: {}", what, osd_data, ec.message());
+      return seastar::make_exception_future<>(
+        std::system_error(ec, fmt::format("{} in {}", what, osd_data)));
+    });
+}
+
+}
+
 seastar::future<> OSD::mkfs(
   FuturizedStore &store,
   unsigned whoami,
@@ -316,50 +356,77 @@ seastar::future<> OSD::mkfs(
   DEBUG("starting store mkfs");
   co_await store.start();
 
-  DEBUG("calling store mkfs");
-  co_await store.mkfs(osd_uuid).handle_error(
-    crimson::stateful_ec::assert_failure(fmt::format(
-      "{} error creating empty object store in {}",
-       FNAME, local_conf().get_val<std::string>("osd_data")).c_str())
-  );
+  // Every exit past start() must go through stop(): destroying a started
+  // seastar::sharded<> asserts, which would turn the error exit back into
+  // an abort.
+  bool mounted = false;
+  std::exception_ptr failure;
+  try {
+    DEBUG("calling store mkfs");
+    co_await store.mkfs(osd_uuid).handle_error(
+      mkfs_step_failed("error creating empty object store")
+    );
 
-  DEBUG("mounting store mkfs");
-  co_await store.mount().handle_error(
-    crimson::stateful_ec::assert_failure(fmt::format(
-      "{} error mounting object store in {}",
-      FNAME, local_conf().get_val<std::string>("osd_data")).c_str())
-  );
+    DEBUG("mounting store mkfs");
+    co_await store.mount().handle_error(
+      mkfs_step_failed("error mounting object store")
+    );
+    // set only once the whole mount succeeded, and cleared before umount():
+    // SeaStore::umount() closes every device unconditionally, and closing a
+    // seastar::file that was never opened (or was already closed) dereferences
+    // a null impl. stop() alone is safe after a partial mount or umount; the
+    // destructors close whatever is still open.
+    mounted = true;
 
-  {
-    auto meta_coll = co_await open_or_create_meta_coll(store);
+    {
+      auto meta_coll = co_await open_or_create_meta_coll(store);
 
-    OSDSuperblock superblock;
-    superblock.cluster_fsid = cluster_fsid;
-    superblock.osd_fsid = store.get_fsid();
-    superblock.whoami = whoami;
-    superblock.compat_features = get_osd_initial_compat_set();
-    co_await _write_superblock(
-      store, std::move(meta_coll), std::move(superblock));
+      OSDSuperblock superblock;
+      superblock.cluster_fsid = cluster_fsid;
+      superblock.osd_fsid = store.get_fsid();
+      superblock.whoami = whoami;
+      superblock.compat_features = get_osd_initial_compat_set();
+      co_await _write_superblock(
+        store, std::move(meta_coll), std::move(superblock));
+    }
+
+    co_await store.write_meta("ceph_fsid", cluster_fsid.to_string());
+
+    co_await store.write_meta("magic", CEPH_OSD_ONDISK_MAGIC);
+
+    co_await store.write_meta("whoami", std::to_string(whoami));
+
+    co_await _write_key_meta(store);
+
+    co_await store.write_meta("osdspec_affinity", osdspec_affinity);
+
+    co_await store.write_meta("ready", "ready");
+
+    INFO("created object store {} for osd.{} fsid {}\n",
+         local_conf().get_val<std::string>("osd_data"),
+         whoami, cluster_fsid);
+    mounted = false;
+    co_await store.umount();
+  } catch (...) {
+    failure = std::current_exception();
   }
 
-  co_await store.write_meta("ceph_fsid", cluster_fsid.to_string());
-
-  co_await store.write_meta("magic", CEPH_OSD_ONDISK_MAGIC);
-
-  co_await store.write_meta("whoami", std::to_string(whoami));
-
-  co_await _write_key_meta(store);
-
-  co_await store.write_meta("osdspec_affinity", osdspec_affinity);
-
-  co_await store.write_meta("ready", "ready");
-
-  INFO("created object store {} for osd.{} fsid {}\n",
-       local_conf().get_val<std::string>("osd_data"),
-       whoami, cluster_fsid);
-  co_await store.umount();
-
-  co_await store.stop();
+  if (failure && mounted) {
+    co_await store.umount().handle_exception([FNAME](auto ep) {
+      ERROR("umount after a failed mkfs also failed: {}", ep);
+    });
+  }
+  co_await store.stop().handle_exception([FNAME, failure](auto ep) {
+    if (!failure) {
+      return seastar::make_exception_future<>(ep);
+    }
+    // keep the original error: it is the one the operator needs to see
+    ERROR("stop after a failed mkfs also failed: {}", ep);
+    return seastar::make_ready_future<>();
+  });
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
 }
 
 seastar::future<> OSD::_write_superblock(
@@ -523,9 +590,9 @@ seastar::future<> OSD::start()
     *monc, *hb_front_msgr, *hb_back_msgr);
   DEBUG("mounting store");
   co_await store.mount().handle_error(
-      crimson::stateful_ec::assert_failure(fmt::format(
+      crimson::stateful_ec::assert_failure(
         "{} error mounting object store in {}",
-        FNAME, local_conf().get_val<std::string>("osd_data")).c_str())
+        FNAME, local_conf().get_val<std::string>("osd_data"))
     );
   auto stats_seconds = local_conf().get_val<int64_t>("crimson_osd_stat_interval");
   if (stats_seconds > 0) {
@@ -611,14 +678,13 @@ seastar::future<> OSD::start()
     return _add_me_to_crush();
   });
   co_await _add_device_class();
-  if (is_rotational.has_value()) {
-    co_await shard_services.invoke_on_all([this](auto &local_service) {
-      local_service.local_state.initialize_scheduler(local_service.get_cct(), *is_rotational);
-    });
-  } else {
+  if (!is_rotational.has_value()) {
     WARN("no device class set, defaulting is_rotational to false");
     is_rotational = false;
   }
+  co_await shard_services.invoke_on_all([this](auto &local_service) {
+    local_service.local_state.initialize_scheduler(local_service.get_cct(), *is_rotational);
+  });
   monc->sub_want("osd_pg_creates", last_pg_create_epoch, 0);
   monc->sub_want("mgrmap", 0, 0);
   monc->sub_want("osdmap", 0, 0);
@@ -630,6 +696,7 @@ seastar::future<> OSD::start()
     DEBUG("replacing unkwnown addrs of cluster messenger");
     cluster_msgr->set_myaddrs(addrs);
   }
+  co_await start_cluster_lanes(osd_required);
   co_await heartbeat->start(pick_addresses(CEPH_PICK_ADDRESS_PUBLIC),
                             pick_addresses(CEPH_PICK_ADDRESS_CLUSTER));
   // create the admin-socket server, and the objects that register
@@ -638,6 +705,18 @@ seastar::future<> OSD::start()
   co_await log_client.set_fsid(monc->get_fsid());
   DEBUG("starting boot");
   co_await start_boot();
+}
+
+seastar::future<> OSD::start_cluster_lanes(uint64_t osd_required)
+{
+  LOG_PREFIX(OSD::start_cluster_lanes);
+  INFO("starting a cluster messenger on each reactor");
+  co_await shard_services.invoke_on_all(
+    [this, osd_required, addrs=cluster_msgr->get_myaddrs()]
+    (auto &local_service) {
+    return local_service.start_cluster_lane(
+      nonce, addrs, osd_required, *this, monc.get(), monc.get());
+  });
 }
 
 seastar::future<> OSD::start_boot()
@@ -824,13 +903,22 @@ seastar::future<> OSD::start_asok_admin()
     asok->register_command(make_asok_hook<SendBeaconHook>(*this));
     asok->register_command(make_asok_hook<RunOSDBenchHook>(*this));
     asok->register_command(make_asok_hook<FlushPgStatsHook>(*this));
+    asok->register_command(make_asok_hook<GetLatestOSDMapHook>(*this));
     asok->register_command(
       make_asok_hook<DumpPGStateHistory>(std::as_const(pg_shard_manager)));
     asok->register_command(make_asok_hook<DumpMetricsHook>());
     asok->register_command(make_asok_hook<DumpPerfCountersHook>());
+    asok->register_command(make_asok_hook<DumpScrubsHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<DumpScrubReservationsHook>(get_shard_services()));
     asok->register_command(make_asok_hook<AssertAlwaysHook>());
     asok->register_command(make_asok_hook<InjectDataErrorHook>(get_shard_services()));
     asok->register_command(make_asok_hook<InjectMDataErrorHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<SetOmapValHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<RmOmapKeyHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<SetOmapHeaderHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<TruncObjHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<WriteObjHook>(get_shard_services()));
+    asok->register_command(make_asok_hook<RemoveObjHook>(get_shard_services()));
     // PG commands
     asok->register_command(make_asok_hook<pg::PGOldFormCommand>(*this));
     asok->register_command(make_asok_hook<pg::QueryCommand>(*this));
@@ -843,6 +931,12 @@ seastar::future<> OSD::start_asok_admin()
                                                                   std::string_view{"deep-scrub"}));
     asok->register_command(make_asok_hook<pg::ScrubCommand<false>>(*this,
                                                                    std::string_view{"scrub"}));
+    asok->register_command(make_asok_hook<pg::ScheduleScrubCommand<false>>(*this,
+                                                                           std::string_view{"schedule-scrub"}));
+    asok->register_command(make_asok_hook<pg::ScheduleScrubCommand<true>>(*this,
+                                                                          std::string_view{"schedule-deep-scrub"}));
+    asok->register_command(make_asok_hook<pg::ScrubMetricsCommand>(*this));
+    asok->register_command(make_asok_hook<pg::ScrubDebugCommand>(*this));
     // ops commands
     asok->register_command(
       make_asok_hook<DumpInFlightOpsHook>(
@@ -876,6 +970,9 @@ seastar::future<> OSD::stop()
     DEBUG("prepared to stop");
     public_msgr->stop();
     cluster_msgr->stop();
+    co_await shard_services.invoke_on_all([](auto &local_service) {
+      local_service.stop_cluster_lane();
+    });
     auto gate_close_fut = gate.close_all();
     co_await asok->stop();
     co_await heartbeat->stop();
@@ -885,6 +982,9 @@ seastar::future<> OSD::stop()
     co_await pg_shard_manager.stop_pgs();
     co_await monc->stop();
     co_await mgrc->stop();
+    co_await shard_services.invoke_on_all([](auto &local_service) {
+      return local_service.shutdown_cluster_lane();
+    });
     co_await shard_services.stop();
     co_await osd_states.stop();
     co_await osd_singleton_state.stop();
@@ -968,6 +1068,9 @@ OSD::do_ms_dispatch(
     return handle_osd_map(boost::static_pointer_cast<MOSDMap>(m));
   case CEPH_MSG_OSD_OP:
     return handle_osd_op(conn, boost::static_pointer_cast<MOSDOp>(m));
+  case CEPH_MSG_PING:
+    // clients ping connections with laggy ops, only to detect their reset
+    return seastar::now();
   case MSG_OSD_PG_CREATE2:
     return handle_pg_create(
       conn, boost::static_pointer_cast<MOSDPGCreate2>(m));
@@ -1006,6 +1109,8 @@ OSD::do_ms_dispatch(
     [[fallthrough]];
   case MSG_OSD_RECOVERY_RESERVE:
     [[fallthrough]];
+  case MSG_OSD_POOLMIGRATION_RESERVE:
+    [[fallthrough]];
   case MSG_OSD_PG_LOG:
     return handle_peering_op(conn, boost::static_pointer_cast<MOSDPeeringOp>(m));
   case MSG_OSD_PG_REMOVE:
@@ -1019,6 +1124,7 @@ OSD::do_ms_dispatch(
       conn, boost::static_pointer_cast<MOSDScrub2>(m));
   case MSG_OSD_REP_SCRUB:
   case MSG_OSD_REP_SCRUBMAP:
+  case MSG_OSD_SCRUB_RESERVE:
     return handle_scrub_message(
       conn,
       boost::static_pointer_cast<MOSDFastDispatchOp>(m));
@@ -1107,16 +1213,55 @@ void OSD::handle_authentication(const EntityName& name,
 
 std::vector<std::string> OSD::get_tracked_keys() const noexcept
 {
-  return {"osd_beacon_report_interval"s};
+  return {
+    "osd_beacon_report_interval"s,
+    "osd_scrub_min_interval"s,
+    "osd_scrub_max_interval"s,
+    "osd_scrub_interval_randomize_ratio"s,
+    "osd_deep_scrub_interval"s,
+    "osd_deep_scrub_interval_cv"s,
+    "osd_scrub_begin_hour"s,
+    "osd_scrub_end_hour"s,
+    "osd_scrub_begin_week_day"s,
+    "osd_scrub_end_week_day"s,
+    "osd_scrub_auto_repair"s
+  };
 }
 
 void OSD::handle_conf_change(
   const crimson::common::ConfigProxy& conf,
   const std::set <std::string> &changed)
 {
+  LOG_PREFIX(OSD::handle_conf_change);
   if (changed.contains("osd_beacon_report_interval")) {
     beacon_timer.rearm_periodic(
       std::chrono::seconds(conf->osd_beacon_report_interval));
+  }
+
+  // Check if any scrub-related config changed
+  static const std::set<std::string> scrub_configs = {
+    "osd_scrub_min_interval",
+    "osd_scrub_max_interval",
+    "osd_scrub_interval_randomize_ratio",
+    "osd_deep_scrub_interval",
+    "osd_deep_scrub_interval_cv",
+    "osd_scrub_begin_hour",
+    "osd_scrub_end_hour",
+    "osd_scrub_begin_week_day",
+    "osd_scrub_end_week_day",
+    "osd_scrub_auto_repair"
+  };
+
+  for (const auto& config : scrub_configs) {
+    if (changed.contains(config)) {
+      INFO("Scrub config changed: {}, updating scrub schedules", config);
+      if (shard_services.local_is_initialized()) {
+        (void)shard_services.invoke_on_all([](auto &local_service) {
+          local_service.get_scrub_scheduler().on_config_change();
+        });
+      }
+      break;
+    }
   }
 }
 
@@ -1153,10 +1298,129 @@ void OSD::update_stats()
       return get_shard_services().update_osd_stat(
         get_shard_services().get_up_epoch(),
         heartbeat->get_peers(),
-        st);
+        st
+      ).then([this, st] {
+        return check_full_status(st);
+      });
     });
   });
 
+}
+
+std::string_view OSD::full_state_name(full_state_t state)
+{
+  switch (state) {
+  case full_state_t::none:
+    return "none";
+  case full_state_t::nearfull:
+    return "nearfull";
+  case full_state_t::backfillfull:
+    return "backfillfull";
+  case full_state_t::full:
+    return "full";
+  case full_state_t::failsafe:
+    return "failsafe";
+  }
+  return "???";
+}
+
+OSD::full_state_t OSD::calc_full_state(double ratio, bool any_shard_full) const
+{
+  // as classic's OSDService::recalc_full_state(): the OSDMap ratios take
+  // precedence, so the failsafe ratio is never below the full ratio.
+  // (The OSDMap holds them as float; they widen to double exactly.)
+  double nearfull_ratio = osdmap->get_nearfull_ratio();
+  double backfillfull_ratio =
+    std::max<double>(osdmap->get_backfillfull_ratio(), nearfull_ratio);
+  double full_ratio =
+    std::max<double>(osdmap->get_full_ratio(), backfillfull_ratio);
+  double failsafe_ratio =
+    std::max(crimson::common::get_failsafe_full_ratio(), full_ratio);
+  if (full_ratio <= 0 || backfillfull_ratio <= 0 || nearfull_ratio <= 0) {
+    full_ratio = backfillfull_ratio = nearfull_ratio = failsafe_ratio;
+  }
+
+  // A store shard past its local full limit rejects writes (see
+  // OpsExecuter::do_execute_op()), even when the OSD as a whole has space
+  // left. Report failsafe, so that the monitor marks the pools full and the
+  // clients stop sending writes that are bound to be rejected.
+  if (any_shard_full || ratio > failsafe_ratio) {
+    return full_state_t::failsafe;
+  } else if (ratio > full_ratio) {
+    return full_state_t::full;
+  } else if (ratio > backfillfull_ratio) {
+    return full_state_t::backfillfull;
+  } else if (ratio > nearfull_ratio) {
+    return full_state_t::nearfull;
+  }
+  return full_state_t::none;
+}
+
+seastar::future<> OSD::check_full_status(store_statfs_t st)
+{
+  LOG_PREFIX(OSD::check_full_status);
+  if (st.total == 0 || !osdmap || osdmap->get_epoch() == 0) {
+    co_return;
+  }
+  const bool any_shard_full = co_await store.is_any_shard_storage_full();
+  const double ratio = double(st.get_used_raw()) / double(st.total);
+  const auto new_state = calc_full_state(ratio, any_shard_full);
+  if (new_state != full_state) {
+    INFO("full state {} -> {}, {:.2f}% used{}",
+         full_state_name(full_state), full_state_name(new_state),
+         ratio * 100, any_shard_full ? ", a store shard is full" : "");
+    const auto percent = static_cast<int>(std::round(ratio * 100));
+    if (new_state == full_state_t::failsafe) {
+      clog->error() << fmt::format(
+        "full status failsafe engaged, now {}% full{}",
+        percent,
+        any_shard_full ?
+          ", a store shard is past its full limit and rejects writes" : "");
+    } else if (full_state == full_state_t::failsafe) {
+      clog->error() << fmt::format(
+        "full status failsafe disengaged, now {}% full", percent);
+    }
+    full_state = new_state;
+  }
+  co_await send_full_update();
+}
+
+seastar::future<> OSD::send_full_update()
+{
+  LOG_PREFIX(OSD::send_full_update);
+  // only the monitor's record of an up OSD can be changed
+  if (!pg_shard_manager.is_active() || !osdmap->exists(whoami)) {
+    co_return;
+  }
+  unsigned want = 0;
+  if (full_state >= full_state_t::full) {
+    want = CEPH_OSD_FULL;
+  } else if (full_state >= full_state_t::backfillfull) {
+    want = CEPH_OSD_BACKFILLFULL;
+  } else if (full_state >= full_state_t::nearfull) {
+    want = CEPH_OSD_NEARFULL;
+  }
+  // as classic's OSDService::need_fullness_update(): compare the most
+  // severe of the flags the osdmap holds for this OSD
+  const unsigned osd_state = osdmap->get_state(whoami);
+  unsigned cur = 0;
+  if (osd_state & CEPH_OSD_FULL) {
+    cur = CEPH_OSD_FULL;
+  } else if (osd_state & CEPH_OSD_BACKFILLFULL) {
+    cur = CEPH_OSD_BACKFILLFULL;
+  } else if (osd_state & CEPH_OSD_NEARFULL) {
+    cur = CEPH_OSD_NEARFULL;
+  }
+  if (want == cur) {
+    co_return;
+  }
+  // repeated on every tick until the osdmap shows the new state. The
+  // monitor ignores the copies that arrive after it has updated the map.
+  std::set<std::string> states;
+  OSDMap::calc_state_set(want, states);
+  INFO("want state {}, osdmap e{}", states, osdmap->get_epoch());
+  co_await monc->send_message(
+    crimson::make_message<MOSDFull>(osdmap->get_epoch(), want));
 }
 
 seastar::future<MessageURef> OSD::get_stats()
@@ -1190,6 +1454,18 @@ seastar::future<uint64_t> OSD::send_pg_stats()
   // mgr client sends the report message in background
   mgrc->report();
   co_return osd_stat.seq;
+}
+
+seastar::future<epoch_t> OSD::wait_for_latest_osdmap()
+{
+  LOG_PREFIX(OSD::wait_for_latest_osdmap);
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  const auto [newest, oldest] = co_await monc->get_version("osdmap");
+  DEBUG("newest osdmap: {}, mine: {}", newest, osdmap->get_epoch());
+  // the OSD-level gate is updated only after all PGs have advanced
+  co_return co_await
+    get_shard_services().local_state.osdmap_gate.wait_for_map_untracked(
+      newest, &get_shard_services());
 }
 
 seastar::future<> OSD::handle_osd_map(Ref<MOSDMap> m)
@@ -1315,8 +1591,12 @@ seastar::future<> OSD::committed_osd_maps(
       // osd_id came from old_map->get_all_osds(); if it was purged in the new
       // osdmap, osdmap->get_cluster_addrs(osd_id) would ceph_assert(exists()).
       // old_map is guaranteed to contain osd_id and holds its last-known addr.
-      co_await cluster_msgr->mark_down(
-        old_map->get_cluster_addrs(osd_id).front());
+      const auto addr = old_map->get_cluster_addrs(osd_id).front();
+      // its lanes connected to us from their own ports
+      co_await cluster_msgr->mark_down_all_ports(addr);
+      co_await shard_services.invoke_on_all([addr](auto &local_service) {
+        return local_service.mark_down_cluster_lane(addr);
+      });
     });
 
     co_await pg_shard_manager.update_map(std::move(o));
@@ -1358,7 +1638,7 @@ seastar::future<> OSD::committed_osd_maps(
     co_await pg_shard_manager.broadcast_map_to_pgs(osdmap->get_epoch());
   } else {
     if (pg_shard_manager.is_prestop()) {
-      got_stop_ack();
+      got_stop_ack("committed_osd_maps");
     }
   }
 
@@ -1493,7 +1773,7 @@ seastar::future<> OSD::handle_scrub_command(
     [m, conn, this](spg_t pgid) {
     return pg_shard_manager.start_pg_operation<
       crimson::osd::ScrubRequested
-      >(m->deep, conn, m->epoch, pgid).second;
+      >(m->deep, m->repair, conn, m->epoch, pgid).second;
   });
 }
 
@@ -1512,7 +1792,7 @@ seastar::future<> OSD::handle_mark_me_down(
 {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   if (pg_shard_manager.is_prestop()) {
-    got_stop_ack();
+    got_stop_ack("handle_mark_me_down");
   }
   co_return;
 }
@@ -1820,6 +2100,17 @@ seastar::future<> OSD::check_osdmap_features()
   }
 }
 
+void OSD::got_stop_ack(const char* from)
+{
+  LOG_PREFIX(OSD::got_stop_ack);
+  if (!stop_acked.available()) {
+    INFO("osd.{}: stop acked via {}", whoami, from);
+    stop_acked.set_value();
+  } else {
+    DEBUG("osd.{}: stop already acked, ignoring {}", whoami, from);
+  }
+}
+
 seastar::future<> OSD::prepare_to_stop()
 {
   if (osdmap && osdmap->is_up(whoami)) {
@@ -1839,7 +2130,7 @@ seastar::future<> OSD::prepare_to_stop()
 	    osdmap->get_addrs(whoami),
 	    osdmap->get_epoch(),
 	    true)).then([this] {
-	return stop_acked.get_future();
+	return stop_acked.get_shared_future();
       }));
     } catch (seastar::timed_out_error&) {}
   }

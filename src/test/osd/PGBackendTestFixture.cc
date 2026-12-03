@@ -25,6 +25,15 @@
 #include "messages/MOSDPGPush.h"
 #include "messages/MOSDPGPushReply.h"
 #include "messages/MOSDPGPull.h"
+#include <boost/random/splitmix64.hpp>
+#include <cstring>
+
+// PrimaryLogPG holds client ops until a peering PG is active.
+static bool holds_client_ops(TestPG* primary)
+{
+  return primary && primary->has_peering_state() &&
+         !primary->get_peering_state()->is_active();
+}
 
 void PGBackendTestFixture::initialize_scrub_infra()
 {
@@ -71,6 +80,10 @@ void PGBackendTestFixture::setup_ec_pool()
   osdmap->apply_incremental(inc);
 
   pg_pool_t pool = OSDMapTestHelpers::create_ec_pool(k, m, stripe_unit * k, pool_flags, pool_id, num_zones);
+  if (num_zones > 1) {
+    int rule = OSDMapTestHelpers::enable_stretch_mode(cct, *osdmap, k + m, num_zones);
+    OSDMapTestHelpers::make_stretch_pool(*osdmap, pool, rule, k, m);
+  }
   OSDMapTestHelpers::add_pool(osdmap, pool_id, pool);
 
   pgid = pg_t(0, pool_id);
@@ -121,7 +134,6 @@ void PGBackendTestFixture::setup_ec_pool()
     auto osd_fixture = std::make_unique<OsdTestFixture>(i);
     osd_fixture->store = MockStore::create(g_ceph_context, i);
     ASSERT_TRUE(osd_fixture->store);
-    osd_fixture->data_dir = osd_fixture->store->get_data_dir();
     osd_fixture->lru = std::make_unique<ECExtentCache::LRU>(1024 * 1024 * 100);
     osd_fixtures[i] = std::move(osd_fixture);
   }
@@ -240,7 +252,6 @@ void PGBackendTestFixture::setup_replicated_pool()
     auto osd_fixture = std::make_unique<OsdTestFixture>(i);
     osd_fixture->store = MockStore::create(g_ceph_context, i);
     ASSERT_TRUE(osd_fixture->store);
-    osd_fixture->data_dir = osd_fixture->store->get_data_dir();
     osd_fixtures[i] = std::move(osd_fixture);
 
     auto* osd_fix = osd_fixtures[i].get();
@@ -420,6 +431,10 @@ int PGBackendTestFixture::run_primary_op(
   TestPG* primary_test_pg = get_primary_test_pg();
   if (!primary_test_pg) {
     return -EINVAL;
+  }
+
+  if (holds_client_ops(primary_test_pg)) {
+    return -EAGAIN;
   }
 
   int primary_osd = primary_test_pg->pg_whoami.osd;
@@ -868,9 +883,7 @@ void PGBackendTestFixture::do_truncate_and_write_impl(
       obc->attr_cache.clear();
     },
     [this, obj_name, truncate_size, writes, at_version](int) {
-      if (object_tracker) {
-        object_tracker->record_truncate_and_write(obj_name, truncate_size, writes, at_version);
-      }
+      record_truncate_and_write(obj_name, truncate_size, writes, at_version);
     });
 
   do_transaction(
@@ -1048,11 +1061,15 @@ int PGBackendTestFixture::read_object(
   uint64_t offset,
   uint64_t length,
   bufferlist& out_data,
-  uint64_t object_size)
+  uint64_t object_size,
+  bool fast_read)
 {
   hobject_t hoid = make_test_object(obj_name);
 
   if (pool_type == EC) {
+    if (holds_client_ops(get_primary_test_pg())) {
+      return -EAGAIN;
+    }
     bool completed = false;
     int completion_result = -1;
 
@@ -1080,7 +1097,7 @@ int PGBackendTestFixture::read_object(
       object_size,
       to_read,
       on_complete,
-      false
+      fast_read
     );
 
     event_loop->run_until_idle();
@@ -1104,6 +1121,28 @@ int PGBackendTestFixture::read_object(
 
     return result;
   }
+}
+
+int PGBackendTestFixture::direct_read(
+  PGBackend* backend,
+  const hobject_t& hoid,
+  uint64_t offset,
+  uint64_t length,
+  bufferlist& out_data)
+{
+  // do_op refuses a direct read to a pool without EC optimizations.
+  if (!backend->get_is_ec_optimized()) {
+    return -EOPNOTSUPP;
+  }
+  std::vector<OSDOp> ops(1);
+  ops[0].op.op = CEPH_OSD_OP_READ;
+  ops[0].op.extent.offset = offset;
+  ops[0].op.extent.length = length;
+  int r = backend->check_direct_read(ops);
+  if (r < 0) {
+    return r;
+  }
+  return backend->objects_read_local(hoid, offset, length, 0, &out_data);
 }
 
 void PGBackendTestFixture::visualize_miscompare(
@@ -1294,15 +1333,7 @@ void PGBackendTestFixture::verify_object(
     const char* read_buf = read_data.c_str();
     const char* expected_buf = expected.c_str() + offset;
 
-    bool has_mismatch = false;
-    for (size_t i = 0; i < size; i++) {
-      if (read_buf[i] != expected_buf[i]) {
-        has_mismatch = true;
-        break;
-      }
-    }
-
-    if (has_mismatch) {
+    if (std::memcmp(read_buf, expected_buf, size) != 0) {
       visualize_miscompare(obj_name, expected_buf, read_buf, size, "verify_object");
       FAIL() << "Data mismatch detected for " << obj_name;
     }
@@ -1503,12 +1534,13 @@ int PGBackendTestFixture::write_attribute(
   const std::string& obj_name,
   const std::string& attr_name,
   const std::string& attr_value,
-  bool force_all_shards)
+  bool force_all_shards,
+  bool run)
 {
   return run_primary_op(
     [this, obj_name, attr_name, attr_value, force_all_shards](std::shared_ptr<int> result) {
       do_write_attribute_impl(obj_name, attr_name, attr_value, force_all_shards, result);
-    });
+    }, run);
 }
 
 int PGBackendTestFixture::list_attributes(
@@ -1631,6 +1663,7 @@ void PGBackendTestFixture::scrub_all_objects()
 
 bool PGBackendTestFixture::scrub_object(const std::string& obj_name, bool skip_verify)
 {
+  ++scrub_object_call_count;
   hobject_t hoid = make_test_object(obj_name);
 
   // Get the acting set from the OSDMap to know which OSDs to scrub
@@ -1850,12 +1883,16 @@ bufferlist PGBackendTestFixture::create_random_buffer(size_t size)
 
   ceph::buffer::ptr bp(size);
 
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<unsigned char> dis(0, 255);
-
-  for (size_t i = 0; i < size; ++i) {
-    bp[i] = dis(gen);
+  boost::random::splitmix64 gen(std::random_device{}());
+  char* data = bp.c_str();
+  const size_t last_block_end = size - size % sizeof(uint64_t);
+  for (size_t i = 0; i < last_block_end; i += sizeof(uint64_t)) {
+    const uint64_t z = gen();
+    std::memcpy(data + i, &z, sizeof(z));
+  }
+  if (last_block_end < size) {
+    const uint64_t z = gen();
+    std::memcpy(data + last_block_end, &z, size - last_block_end);
   }
 
   bl.append(std::move(bp));

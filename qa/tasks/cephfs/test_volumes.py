@@ -645,6 +645,32 @@ class TestVolumes(TestVolumesHelper):
             for volume in volumenames:
                 self._fs_cmd("volume", "rm", volume, "--yes-i-really-mean-it")
 
+    def test_volume_ls_with_search_filter(self):
+        """
+        That the volumes can be listed using search filter and
+        finally cleans up.
+        """
+        #create new volumes and add it to the existing list of volumes
+        self._fs_cmd("volume", "create", "vol")
+        volumenames = self._gen_vol_name(2)
+        for volumename in volumenames:
+            self._fs_cmd("volume", "create", f"filter_{volumename}")
+
+        search_filter = "filter"
+
+        # list volumes
+        try:
+            volumels = json.loads(self._fs_cmd('volume', 'ls', f"--filter={search_filter}"))
+            volumes = [volume['name'] for volume in volumels]
+            if ( len(volumes) !=2 or [vols for vols in volumenames
+                                      if f"filter_{vols}" not in volumes] ):
+                raise RuntimeError("Error in listing volumes")
+        finally:
+            # clean up
+            self._fs_cmd("volume", "rm", "vol", "--yes-i-really-mean-it")
+            for volume in volumenames:
+                self._fs_cmd("volume", "rm", f"filter_{volume}", "--yes-i-really-mean-it")
+
     def test_volume_rm(self):
         """
         That the volume can only be removed when --yes-i-really-mean-it is used
@@ -1373,7 +1399,7 @@ class TestSubvolumeGroups(TestVolumesHelper):
         # tests the 'fs subvolumegroup info' command
 
         group_md = ["atime", "bytes_pcent", "bytes_quota", "bytes_used", "created_at", "ctime",
-                     "data_pool", "gid", "mode", "mon_addrs", "mtime", "uid"]
+                     "data_pool", "gid", "mode", "mon_addrs", "mtime", "pool_namespace", "uid"]
 
         # create group
         group = self._gen_subvol_grp_name()
@@ -1476,6 +1502,192 @@ class TestSubvolumeGroups(TestVolumesHelper):
             self.assertEqual(int(desired_pool), newid) # old kernel returns id
 
         # remove group
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_group_create_with_namespace_isolation(self):
+        """
+        Create subvolume group with --namespace-isolated and verify
+        the pool_namespace xattr is set on the group directory.
+        """
+        group = self._gen_subvol_grp_name()
+        self._fs_cmd("subvolumegroup", "create", self.volname, group,
+                     "--namespace-isolated")
+
+        # verify group has pool_namespace xattr
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, group))
+        self.assertIn("pool_namespace", group_info)
+        self.assertEqual(group_info["pool_namespace"],
+                         f'fsvolumens__{group}')
+
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_namespace_inheritance_from_group(self):
+        """
+        Create subvolume group with --namespace-isolated, then create
+        a subvolume without --namespace-isolated in that group.
+        Verify the subvolume inherits namespace isolation and gets its
+        own unique namespace.
+        """
+        sv = self._gen_subvol_name()
+        svg = self._gen_subvol_grp_name()
+        self._fs_cmd("subvolumegroup", "create", self.volname, svg,
+                     "--namespace-isolated")
+
+        # create subvolume WITHOUT --namespace-isolated
+        self._fs_cmd("subvolume", "create", self.volname, sv, svg)
+
+        # verify subvolume inherits namespace isolation
+        subvol_info = json.loads(self._get_subvolume_info(self.volname, sv, svg))
+        self.assertIn("pool_namespace", subvol_info)
+        expected_ns = f'fsvolumens__{svg}_{sv}'
+        self.assertEqual(subvol_info["pool_namespace"], expected_ns)
+
+        # cleanup
+        self._fs_cmd("subvolume", "rm", self.volname, sv, svg)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, svg)
+        self._wait_for_trash_empty()
+
+    def test_subvolume_explicit_namespace_isolation_in_nonisolated_group(self):
+        """
+        Creating a subvolume with explicit --namespace-isolated should
+        still work in a group that was created without --namespace-isolated.
+        """
+        sv = self._gen_subvol_name()
+        svg = self._gen_subvol_grp_name()
+        # group WITHOUT namespace-isolated
+        self._fs_cmd("subvolumegroup", "create", self.volname, svg)
+
+        # subvolume WITH --namespace-isolated
+        self._fs_cmd("subvolume", "create", self.volname, sv, svg,
+                     "--namespace-isolated")
+
+        subvol_info = json.loads(self._get_subvolume_info(self.volname, sv, svg))
+        expected_ns = f'fsvolumens__{svg}_{sv}'
+        self.assertEqual(subvol_info["pool_namespace"], expected_ns)
+
+        self._fs_cmd("subvolume", "rm", self.volname, sv, svg)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, svg)
+        self._wait_for_trash_empty()
+
+    def test_subvolume_no_namespace_isolation_in_nonisolated_group(self):
+        """
+        A subvolume created without --namespace-isolated in a group that
+        was created without --namespace-isolated must not be namespace
+        isolated, even though the group directory has a pool layout.
+        """
+        sv = self._gen_subvol_name()
+        svg = self._gen_subvol_grp_name()
+        # group WITHOUT namespace-isolated
+        self._fs_cmd("subvolumegroup", "create", self.volname, svg)
+
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, svg))
+        self.assertEqual(group_info["pool_namespace"], "")
+
+        # subvolume WITHOUT --namespace-isolated
+        self._fs_cmd("subvolume", "create", self.volname, sv, svg)
+
+        subvol_info = json.loads(self._get_subvolume_info(self.volname, sv, svg))
+        self.assertEqual(subvol_info["pool_namespace"], "",
+                         "expected pool namespace to be empty")
+
+        self._fs_cmd("subvolume", "rm", self.volname, sv, svg)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, svg)
+        self._wait_for_trash_empty()
+
+    def test_subvolume_group_create_idempotence_namespace_isolation(self):
+        """
+        Re-running subvolumegroup create with --namespace-isolated on
+        an existing group (idempotent) should succeed and add the
+        pool_namespace xattr.
+        """
+        group = self._gen_subvol_grp_name()
+        # create without isolation
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+
+        # re-create with --namespace-isolated (idempotent)
+        self._fs_cmd("subvolumegroup", "create", self.volname, group,
+                     "--namespace-isolated")
+
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, group))
+        self.assertEqual(group_info["pool_namespace"],
+                         f'fsvolumens__{group}')
+
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_group_create_with_custom_pool_namespace(self):
+        """
+        Create subvolume group with --namespace-isolated and
+        --pool-namespace to specify an explicit RADOS namespace.
+        Verify the custom namespace is used instead of the auto-generated one.
+        """
+        group = self._gen_subvol_grp_name()
+        custom_ns = "my-custom-namespace"
+        self._fs_cmd("subvolumegroup", "create", self.volname, group,
+                     "--namespace-isolated",
+                     "--pool-namespace", custom_ns)
+
+        # verify group has custom pool_namespace, not auto-generated
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, group))
+        self.assertEqual(group_info["pool_namespace"], custom_ns)
+
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_inherit_from_custom_pool_namespace_group(self):
+        """
+        Create subvolume group with --namespace-isolated and an explicit
+        --pool-namespace. Then create a subvolume in that group. Verify the
+        subvolume inherits namespace isolation (its own namespace is still
+        auto-generated based on group name).
+        """
+        sv = self._gen_subvol_name()
+        svg = self._gen_subvol_grp_name()
+        custom_ns = "my-custom-namespace"
+        self._fs_cmd("subvolumegroup", "create", self.volname, svg,
+                     "--namespace-isolated",
+                     "--pool-namespace", custom_ns)
+
+        # create subvolume WITHOUT --namespace-isolated
+        self._fs_cmd("subvolume", "create", self.volname, sv, svg)
+
+        # verify group has custom pool_namespace
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, svg))
+        self.assertEqual(group_info["pool_namespace"], custom_ns)
+
+        # verify subvolume inherits namespace isolation with auto-generated ns
+        subvol_info = json.loads(self._get_subvolume_info(self.volname, sv, svg))
+        self.assertIn("pool_namespace", subvol_info)
+        expected_ns = f'fsvolumens__{svg}_{sv}'
+        self.assertEqual(subvol_info["pool_namespace"], expected_ns)
+
+        # cleanup
+        self._fs_cmd("subvolume", "rm", self.volname, sv, svg)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, svg)
+        self._wait_for_trash_empty()
+
+    def test_subvolume_group_create_idempotence_custom_pool_namespace(self):
+        """
+        Re-running subvolumegroup create with --pool-namespace on an
+        existing group that already has namespace isolation should
+        update the pool_namespace to the new custom value.
+        """
+        group = self._gen_subvol_grp_name()
+        # create with --namespace-isolated (auto-generated namespace)
+        self._fs_cmd("subvolumegroup", "create", self.volname, group,
+                     "--namespace-isolated")
+
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, group))
+        self.assertEqual(group_info["pool_namespace"],
+                         f'fsvolumens__{group}')
+
+        # re-create with --pool-namespace to override
+        custom_ns = "my-custom-namespace"
+        self._fs_cmd("subvolumegroup", "create", self.volname, group,
+                     "--namespace-isolated",
+                     "--pool-namespace", custom_ns)
+
+        group_info = json.loads(self._get_subvolume_group_info(self.volname, group))
+        self.assertEqual(group_info["pool_namespace"], custom_ns)
+
         self._fs_cmd("subvolumegroup", "rm", self.volname, group)
 
     def test_subvolume_group_create_idempotence_resize(self):
@@ -2177,6 +2389,30 @@ class TestSubvolumeGroups(TestVolumesHelper):
             subvolgroupnames = [subvolumegroup['name'] for subvolumegroup in subvolumegroupls]
             if collections.Counter(subvolgroupnames) != collections.Counter(subvolumegroups):
                 raise RuntimeError("Error creating or listing subvolume groups")
+            
+    def test_subvolume_group_ls_with_search_filter(self):
+        # tests the 'fs subvolumegroup ls' command with search filter
+
+        #create subvolumegroups
+        self._fs_cmd("subvolumegroup", "create", self.volname, "group")
+        self._fs_cmd("subvolumegroup", "create", self.volname, 'test_subvolumegroup1')
+        self._fs_cmd("subvolumegroup", "create", self.volname, 'test_subvolumegroup2')
+
+        search_filter = 'test'
+
+        subvolumegroupls = json.loads(self._fs_cmd('subvolumegroup', 'ls', self.volname, f"--filter={search_filter}"))
+        subvolgroupnames = [subvolumegroup['name'] for subvolumegroup in subvolumegroupls]
+        if ( len(subvolgroupnames) != 2 or "test_subvolumegroup1" not in subvolgroupnames or
+           "test_subvolumegroup2" not in subvolgroupnames ):
+            raise RuntimeError("Error in listing subvolume groups")
+
+        # remove subvolumegroup
+        self._fs_cmd("subvolumegroup", "rm", self.volname, "group")
+        self._fs_cmd("subvolumegroup", "rm", self.volname, "test_subvolumegroup1")
+        self._fs_cmd("subvolumegroup", "rm", self.volname, "test_subvolumegroup2")
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
 
     def test_subvolume_group_ls_filter(self):
         # tests the 'fs subvolumegroup ls' command filters '_deleting' directory
@@ -2268,6 +2504,29 @@ class TestSubvolumeGroups(TestVolumesHelper):
         # remove subvolumes
         for subvolume in subvolumes:
             self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolumegroup_pin_for_default_group(self):
+        subvol = self._gen_subvol_name()
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_ephemeral_distributed', True)
+
+        # create subvolume which will create '_nogroup' directory
+        self._fs_cmd("subvolume", "create", self.volname, subvol)
+
+        self._fs_cmd("subvolumegroup", "pin", self.volname, "_nogroup", "distributed", "True")
+        subvolumes = self._gen_subvol_name(50)
+        for subvolume in subvolumes:
+            self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        self._wait_distributed_subtrees(2 * 2, status=status, rank="all")
+
+        # remove subvolumes
+        self._fs_cmd("subvolume", "rm", self.volname, subvol)
+        for subvolume in subvolumes:
+            self._fs_cmd("subvolume", "rm", self.volname, subvolume)
 
         # verify trash dir is clean
         self._wait_for_trash_empty()
@@ -2913,6 +3172,19 @@ class TestSubvolumes(TestVolumesHelper):
         get_earmark = self._fs_cmd("subvolume", "earmark", "get", self.volname, subvolume)
         self.assertEqual(get_earmark.rstrip('\n'), earmark)
     
+    def test_subvolume_set_earmark_with_positional_argument(self):
+        # create subvolume
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # set earmark
+        earmark = "smb"
+        self._fs_cmd("subvolume", "earmark", "set", self.volname, subvolume, earmark)
+
+        # get earmark
+        get_earmark = self._fs_cmd("subvolume", "earmark", "get", self.volname, subvolume)
+        self.assertEqual(get_earmark.rstrip('\n'), earmark)
+    
     def test_subvolume_clear_earmark(self):
         # create subvolume
         subvolume = self._gen_subvol_name()
@@ -3104,6 +3376,19 @@ class TestSubvolumes(TestVolumesHelper):
         get_enctag = self._fs_cmd("subvolume", "enctag", "get", self.volname, subvolume)
         self.assertEqual(get_enctag.rstrip('\n'), enctag)
 
+    def test_subvolume_set_enctag_with_positional_argument(self):
+        # create subvolume
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # set enctag
+        enctag = "enc_tag"
+        self._fs_cmd("subvolume", "enctag", "set", self.volname, subvolume, enctag)
+
+        # get enctag
+        get_enctag = self._fs_cmd("subvolume", "enctag", "get", self.volname, subvolume)
+        self.assertEqual(get_enctag.rstrip('\n'), enctag)
+
     def test_subvolume_clear_enctag(self):
         # create subvolume
         subvolume = self._gen_subvol_name()
@@ -3250,6 +3535,31 @@ class TestSubvolumes(TestVolumesHelper):
         # remove subvolume
         for subvolume in subvolumes:
             self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_ls_with_search_filter(self):
+        # tests the 'fs subvolume ls' command using search filter
+
+        # create subvolumes
+        self._fs_cmd("subvolume", "create", self.volname, "subvol")
+        self._fs_cmd("subvolume", "create", self.volname, "test_subvol1")
+        self._fs_cmd("subvolume", "create", self.volname, "test_subvol2")
+
+        search_filter = "test"
+
+        # list subvolumes
+        subvolumels = json.loads(self._fs_cmd('subvolume', 'ls', self.volname, f"--filter={search_filter}"))
+        subvolnames = [subvolume['name'] for subvolume in subvolumels]
+        if ( len(subvolnames) != 2 or "test_subvol1" not in subvolnames or
+           "test_subvol2" not in subvolnames ):
+            raise RuntimeError("Error in listing subvolumes")
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, "subvol")
+        self._fs_cmd("subvolume", "rm", self.volname, "test_subvol1")
+        self._fs_cmd("subvolume", "rm", self.volname, "test_subvol2")
 
         # verify trash dir is clean
         self._wait_for_trash_empty()
@@ -5134,6 +5444,77 @@ class TestSubvolumes(TestVolumesHelper):
             errmsgs='Error ENAMETOOLONG: use shorter group or subvol name, '
                     'combination of both should be less than 249 characters')
 
+    def _assert_fs_cmd_einval(self, *args):
+        with self.assertRaises(CommandFailedError) as cm:
+            self._fs_cmd(*args)
+        self.assertEqual(cm.exception.exitstatus, errno.EINVAL,
+                         f"expected EINVAL for 'ceph fs {' '.join(args)}'")
+
+    def test_subvolume_invalid_name_rejected(self):
+        """
+        Verify that '', '.', '..' and names containing '/' are rejected with
+        EINVAL, and fail early, across the subvolume commands.
+        """
+        group = self._gen_subvol_grp_name()
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+
+        v = self.volname
+        invalid_names = ['', '.', '..', 'sub/vol', '/sub', 'sub/']
+        cmds = [
+            ("create", v, "{n}"),
+            ("info", v, "{n}"),
+            ("getpath", v, "{n}"),
+            ("rm", v, "{n}"),
+            ("resize", v, "{n}", "inf"),
+            ("metadata", "set", v, "{n}", "key", "val"),
+            ("snapshot", "create", v, "{n}", "snap1"),
+            ("snapshot", "rm", v, "{n}", "snap1"),
+            ("authorize", v, "{n}", "client1"),
+        ]
+        for name in invalid_names:
+            for cmd in cmds:
+                args = [a.format(n=name) for a in cmd]
+                self._assert_fs_cmd_einval("subvolume", *args,
+                                           "--group_name", group)
+
+        self._fs_cmd("subvolumegroup", "rm", v, group)
+
+    def test_subvolume_invalid_name_does_not_mark_dirs(self):
+        """
+        Verify that 'fs subvolume info' with '', '.' or '..' does not set
+        'ceph.dir.subvolume=1' on the group directory or on its parent
+        (the volumes base directory), and that the group stays usable.
+        """
+        group = self._gen_subvol_grp_name()
+        subvol = self._gen_subvol_name()
+
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        group_path = self._get_subvolume_group_path(self.volname, group)
+        volumes_path = os.path.dirname(group_path)
+
+        for name in ('', '.', '..'):
+            self._assert_fs_cmd_einval("subvolume", "info", self.volname,
+                                       name, "--group_name", group)
+            for path in (group_path, volumes_path):
+                xattr_val = self.mount_a.getfattr(path, "ceph.dir.subvolume")
+                self.assertNotEqual(
+                    xattr_val, "1",
+                    f"'{path}' was incorrectly marked as a subvolume by "
+                    f"'subvolume info' on '{name}'")
+
+        # the group is still usable: creating a subvolume in it succeeds and
+        # the new subvolume has valid metadata (info reads the .meta file)
+        self._fs_cmd("subvolume", "create", self.volname, subvol,
+                     "--group_name", group)
+        self._fs_cmd("subvolume", "info", self.volname, subvol,
+                     "--group_name", group)
+
+        # Clean up
+        self._fs_cmd("subvolume", "rm", self.volname, subvol,
+                     "--group_name", group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+        self._wait_for_trash_empty()
+
 class TestPausePurging(TestVolumesHelper):
     '''
     Tests related to config "mgr/volumes/pause_purging".
@@ -5259,16 +5640,41 @@ class TestPausePurging(TestVolumesHelper):
         return trashed_sv_path
 
     def _get_num_of_files_in_trashed_sv(self, trashed_sv_path):
-        trashed_sv_files = self.mount_a.get_shell_stdout(
-            f'sudo ls {trashed_sv_path}').strip().split('\n')
-        return len(trashed_sv_files)
+        # ''.split('\n') == [''] (len 1); treat empty ls output as 0 entries.
+        out = self.mount_a.get_shell_stdout(
+            f'sudo ls {trashed_sv_path}').strip()
+        if not out:
+            return 0
+        return len(out.split('\n'))
 
     def _assert_trashed_sv_has_num_of_files(self, trashed_sv_path,
                                             num_of_files):
-        sv_files = self.mount_a.get_shell_stdout(
-            f'sudo ls {trashed_sv_path}').strip().split('\n')
+        out = self.mount_a.get_shell_stdout(
+            f'sudo ls {trashed_sv_path}').strip()
+        sv_files = out.split('\n') if out else []
 
-        self.assertEqual(len(sv_files),  num_of_files)
+        self.assertEqual(len(sv_files), num_of_files)
+
+    def _wait_for_trashed_sv_with_files(self, sv, sv_path, tries=40, sleep=0.25):
+        '''
+        Wait until the trashed subvolume path is listable and has at least one
+        remaining entry. Listing can race with an in-flight purge (ENOENT).
+        '''
+        with safe_while(tries=tries, sleep=sleep) as proceed:
+            while proceed():
+                try:
+                    trashed_sv_path = self._get_trashed_sv_path(sv, sv_path)
+                    num_of_files = self._get_num_of_files_in_trashed_sv(
+                        trashed_sv_path)
+                    if num_of_files > 0:
+                        return trashed_sv_path, num_of_files
+                except CommandFailedError as cfe:
+                    if cfe.exitstatus != 2:
+                        raise
+        # safe_while raises MaxWhileTries when exhausted; keep an explicit
+        # failure path so callers never unpack None.
+        raise MaxWhileTries(
+            'trashed subvolume never became listable with remaining files')
 
     def test_pausing_halts_ongoing_purge(self):
         '''
@@ -5278,23 +5684,50 @@ class TestPausePurging(TestVolumesHelper):
         this config option is not explicitly set to False.
         '''
         v = self.volname
-        sv = 'sv1'
+        # Enough dentries that purge usually cannot finish before pause is
+        # applied (see tracker #77807). file_size=0 keeps setup cheap; the
+        # race is about entry count under rmtree(), not bytes written.
+        # With faster rmtree() the race can still be lost, so retry a handful
+        # of times before giving up.
+        attempts = 5
+        last_exc = None
+        for attempt in range(1, attempts + 1):
+            sv = f'sv_pause_purge_{attempt}'
+            try:
+                self.run_ceph_cmd(f'fs subvolume create {v} {sv} --mode=777')
 
-        self.run_ceph_cmd(f'fs subvolume create {v} {sv} --mode=777')
+                sv_path = self._get_sv_path(v, sv)
+                self._do_subvolume_io(sv, number_of_files=5000, file_size=0)
 
-        sv_path = self._get_sv_path(v, sv)
-        # adding more files for this test since in once few runs it fails due
-        # to race condition
-        self._do_subvolume_io(sv, number_of_files=200)
+                self.run_ceph_cmd(f'fs subvolume rm {v} {sv}')
+                # Pause immediately after rm so an in-flight purge is cancelled
+                # before it can finish. Waiting to list trash first widens the
+                # race that caused #77807 (ENOENT because purge already
+                # completed).
+                self.config_set('mgr', self.CONF_OPT, True)
 
-        self.run_ceph_cmd(f'fs subvolume rm {v} {sv}')
-        # XXX actual test here: test that purging halts
-        self.config_set('mgr', self.CONF_OPT, True)
-        trashed_sv_path = self._get_trashed_sv_path(sv, sv_path)
-        NUM_OF_FILES = self._get_num_of_files_in_trashed_sv(trashed_sv_path)
-        time.sleep(2)
-        self._assert_trashed_sv_has_num_of_files(trashed_sv_path,
-                                                 NUM_OF_FILES)
+                # Listing can still race briefly with the cancelled purge
+                # thread.
+                trashed_sv_path, num_of_files = (
+                    self._wait_for_trashed_sv_with_files(sv, sv_path))
+                self.assertGreater(num_of_files, 0)
+
+                time.sleep(2)
+                self._assert_trashed_sv_has_num_of_files(
+                    trashed_sv_path, num_of_files)
+                return
+            except (MaxWhileTries, AssertionError, CommandFailedError) as e:
+                last_exc = e
+                log.warning(
+                    'test_pausing_halts_ongoing_purge attempt %d/%d lost '
+                    'race with purge (%s); retrying',
+                    attempt, attempts, e)
+                self.config_set('mgr', self.CONF_OPT, False)
+                self._wait_for_trash_empty()
+
+        self.fail(
+            f'test_pausing_halts_ongoing_purge lost race with purge after '
+            f'{attempts} attempts: {last_exc}')
 
     def test_on_resuming_partly_purged_subvol_purges_fully(self):
         '''
@@ -5680,7 +6113,7 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         tests the 'fs subvolume snapshot info' command
         """
 
-        snap_md = ["created_at", "data_pool", "has_pending_clones"]
+        snap_md = ["bytes_quota", "created_at", "data_pool", "has_pending_clones"]
 
         subvolume = self._gen_subvol_name()
         snapshot, snap_missing = self._gen_subvol_snap_name(2)
@@ -5706,6 +6139,127 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
             self.assertEqual(ce.exitstatus, errno.ENOENT, "invalid error code on snapshot info of non-existent snapshot")
         else:
             self.fail("expected snapshot info of non-existent snapshot to fail")
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_snapshot_bytes_quota_not_set_with_retained_snapshots(self):
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # remove with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        # fetch info
+        subvol_info = json.loads(self._fs_cmd("subvolume", "info", self.volname, subvolume))
+        self.assertEqual(subvol_info["state"], "snapshot-retained",
+                         msg="expected state to be 'snapshot-retained', found '{0}".format(subvol_info["state"]))
+
+        # snapshot info
+        snap_info = json.loads(self._get_subvolume_snapshot_info(self.volname, subvolume, snapshot))
+        # check bytes_quota value with retained snapshot
+        self.assertEqual(snap_info["bytes_quota"], "infinite")
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # verify list subvolumes returns an empty list
+        subvolumels = json.loads(self._fs_cmd('subvolume', 'ls', self.volname))
+        self.assertEqual(len(subvolumels), 0)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_snapshot_bytes_quota_set_with_retained_snapshots(self):
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        osize = self.DEFAULT_FILE_SIZE*1024*1024*100
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--mode=777", "--size", str(osize))
+
+        # do some IO
+        self._do_subvolume_io(subvolume, number_of_files=1)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # remove with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        # fetch info
+        subvol_info = json.loads(self._fs_cmd("subvolume", "info", self.volname, subvolume))
+        self.assertEqual(subvol_info["state"], "snapshot-retained",
+                         msg="expected state to be 'snapshot-retained', found '{0}".format(subvol_info["state"]))
+
+        # snapshot info
+        snap_info = json.loads(self._get_subvolume_snapshot_info(self.volname, subvolume, snapshot))
+        # check bytes_quota value with retained snapshot
+        self.assertEqual(snap_info["bytes_quota"], osize)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # verify list subvolumes returns an empty list
+        subvolumels = json.loads(self._fs_cmd('subvolume', 'ls', self.volname))
+        self.assertEqual(len(subvolumels), 0)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_snapshot_bytes_quota_with_quota_value_set(self):
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        osize = self.DEFAULT_FILE_SIZE*1024*1024*100
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--mode=777", "--size", str(osize))
+
+        # do some IO
+        self._do_subvolume_io(subvolume, number_of_files=1)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        snap_info = json.loads(self._get_subvolume_snapshot_info(self.volname, subvolume, snapshot))
+        self.assertEqual(snap_info["bytes_quota"], osize)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_snapshot_bytes_quota_with_no_quota_value_set(self):
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--mode=777")
+
+        # do some IO
+        self._do_subvolume_io(subvolume, number_of_files=1)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        snap_info = json.loads(self._get_subvolume_snapshot_info(self.volname, subvolume, snapshot))
+        self.assertEqual(snap_info["bytes_quota"], "infinite")
 
         # remove snapshot
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
@@ -5767,6 +6321,37 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         # remove snapshot
         for snapshot in snapshots:
             self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolume_snapshot_ls_with_search_filter(self):
+        # tests the 'fs subvolume snapshot ls' command using search filter
+
+        # create subvolume
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # create subvolume snapshots
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, "snap")
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, "test_snapshot1")
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, "test_snapshot2")
+
+        search_filter = "test"
+
+        subvolsnapshotls = json.loads(self._fs_cmd('subvolume', 'snapshot', 'ls', self.volname, subvolume, f"--filter={search_filter}"))
+        snapshotnames = [snapshot['name'] for snapshot in subvolsnapshotls]
+        if ( len(snapshotnames) != 2 or "test_snapshot1" not in snapshotnames or
+           "test_snapshot2" not in snapshotnames ):
+            raise RuntimeError("Error in listing subvolume snapshots")
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "snap")
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "test_snapshot1")
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "test_snapshot2")
 
         # remove subvolume
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
@@ -6007,7 +6592,7 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         """
         ensure a retained subvolume can be recreated and further snapshotted
         """
-        snap_md = ["created_at", "data_pool", "has_pending_clones"]
+        snap_md = ["bytes_quota", "created_at", "data_pool", "has_pending_clones"]
 
         subvolume = self._gen_subvol_name()
         snapshot1, snapshot2 = self._gen_subvol_snap_name(2)
@@ -6070,7 +6655,7 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         ensure retain snapshots based delete of a subvolume with snapshots retains the subvolume
         also test allowed and dis-allowed operations on a retained subvolume
         """
-        snap_md = ["created_at", "data_pool", "has_pending_clones"]
+        snap_md = ["bytes_quota", "created_at", "data_pool", "has_pending_clones"]
 
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()
@@ -10511,7 +11096,7 @@ class TestMisc(TestVolumesHelper):
         subvol_md = ["atime", "bytes_pcent", "bytes_quota", "bytes_used", "created_at", "ctime",
                      "data_pool", "gid", "mode", "mon_addrs", "mtime", "path", "pool_namespace",
                      "type", "uid", "features", "state"]
-        snap_md = ["created_at", "data_pool", "has_pending_clones"]
+        snap_md = ["bytes_quota", "created_at", "data_pool", "has_pending_clones"]
 
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()

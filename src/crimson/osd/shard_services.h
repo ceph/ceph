@@ -5,9 +5,11 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
 #include <seastar/core/metrics.hh>
 
 #include "include/common_fwd.h"
@@ -26,14 +28,12 @@
 #include "crimson/osd/object_context.h"
 #include "crimson/osd/pg_map.h"
 #include "crimson/osd/state.h"
+#include "crimson/osd/scrub/scrub_scheduler.h"
 #include "common/AsyncReserver.h"
 #include "crimson/net/Connection.h"
+#include "crimson/net/Messenger.h"
 #include "mgr/OSDPerfMetricTypes.h"
 #include "osd/ECExtentCache.h"
-
-namespace crimson::net {
-  class Messenger;
-}
 
 namespace crimson::mgr {
   class Client;
@@ -335,6 +335,9 @@ private:
 			  bool forced = false);
   void remove_want_pg_temp(pg_t pgid);
   void requeue_pg_temp();
+
+  seastar::future<> send_pg_migrated_pool(int64_t migration_target, pg_t pgid);
+
   seastar::future<> send_pg_temp();
 
   std::set<pg_t> pg_created;
@@ -350,6 +353,7 @@ private:
   AsyncReserver<spg_t, DirectFinisher> local_reserver;
   AsyncReserver<spg_t, DirectFinisher> remote_reserver;
   AsyncReserver<spg_t, DirectFinisher> snap_reserver;
+  AsyncReserver<spg_t, DirectFinisher> scrub_reserver;
 
   epoch_t up_thru_wanted = 0;
   seastar::future<> send_alive(epoch_t want);
@@ -411,12 +415,26 @@ class ShardServices : public OSDMapService,
   PGShardMapping& pg_to_shard_mapping;
   uint32_t store_shard_nums = 0;
 
+  seastar::timer<seastar::lowres_clock> scrub_timer;
+  /// Keeps prepare_scrub() alive across stop(): it is a coroutine capturing
+  /// this and suspending on cross-shard calls, so the timer alone cannot
+  /// guarantee it has finished before *this is destroyed.
+  seastar::gate scrub_gate;
+  ScrubScheduler scrub_scheduler;
+
   std::array<uint64_t,
     static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_local{};
   std::array<uint64_t,
     static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_remote{};
+  std::array<uint64_t,
+    static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_executed{};
+  int64_t client_ops_in_flight = 0;
   seastar::metrics::metric_groups metrics;
   void register_metrics();
+
+  // This reactor's own cluster messenger. send_to_osd() sends on it
+  // instead of on reactor 0's.
+  crimson::net::MessengerRef cluster_lane_msgr;
 
   template <typename F, typename... Args>
   auto with_singleton(F &&f, Args&&... args) {
@@ -426,6 +444,7 @@ class ShardServices : public OSDMapService,
       std::forward<Args>(args)...
     );
   }
+  seastar::future<> prepare_scrub();
 
 public:
   /**
@@ -532,23 +551,79 @@ public:
     : local_state(std::forward<PSSArgs>(args)...),
       osd_singleton_state(osd_singleton_state),
       pg_to_shard_mapping(pg_to_shard_mapping),
-      store_shard_nums(store_shard_nums) {
-    register_metrics();
+      store_shard_nums(store_shard_nums),
+      scrub_timer{[this] {
+        if (!scrub_gate.is_closed()) {
+          std::ignore = seastar::with_gate(scrub_gate, [this] {
+            return prepare_scrub();
+          }).handle_exception([](std::exception_ptr) {
+            // gate closed underneath us, or prepare_scrub() failed; the next
+            // tick retries.  Consumed so it is not reported as an ignored
+            // exceptional future.
+          });
+        }
+        scrub_timer.arm(std::chrono::seconds(SCRUB_TICK_INTERVAL));
+      }},
+      scrub_scheduler(*this) {
+        scrub_timer.arm(std::chrono::seconds(SCRUB_TICK_INTERVAL));
+        register_metrics();
+  }
+  /// Called by seastar::sharded<ShardServices>::stop() before the instances
+  /// are destroyed, so an in-flight prepare_scrub() cannot resume into a
+  /// destroyed ShardServices.
+  seastar::future<> stop() {
+    scrub_timer.cancel();
+    return scrub_gate.close();
+  }
+  ~ShardServices() {
+    scrub_timer.cancel();
+  }
+  ScrubScheduler &get_scrub_scheduler() {
+    return scrub_scheduler;
+  }
+  seastar::future<int> get_scrubs_total() const {
+    return container().map_reduce0(
+      [] (auto &s) {
+        return s.scrub_scheduler.get_scrubs_local();
+      },
+      0,
+      [](auto a, auto b) { return a + b; }
+    );
   }
 
-  FORWARD_TO_OSD_SINGLETON(send_to_osd)
+  seastar::future<> send_to_osd(int peer, MessageURef m, epoch_t from_epoch);
 
-  crimson::os::BackendStore get_store(store_index_t store_index) {
+  seastar::future<> start_cluster_lane(
+    uint32_t nonce,
+    entity_addrvec_t addrs,
+    uint64_t osd_required,
+    crimson::net::Dispatcher &dispatcher,
+    crimson::auth::AuthClient *auth_client,
+    crimson::auth::AuthServer *auth_server);
+  void stop_cluster_lane();
+  seastar::future<> shutdown_cluster_lane();
+  seastar::future<> mark_down_cluster_lane(entity_addr_t addr);
+
+  void client_op_started() {
+    ++client_ops_in_flight;
+  }
+  void client_op_finished() {
+    --client_ops_in_flight;
+  }
+
+  crimson::os::BackendStore get_store(store_index_t store_index) const {
     auto store = local_state.b_store;
     store.store_index = store_index;
     return store;
   }
 
-  bool is_local_storage_full(store_index_t store_index) const {
-    const auto &shard_store =
-        local_state.b_store.f_store.get_sharded_store(store_index);
-    return shard_store.is_storage_full();
-  }
+  // Fullness when this reactor hosts the store. nullopt when the store
+  // lives on another reactor: the local SeaStore shard is inactive, and
+  // get_sharded_store() would abort. Call is_storage_full() for that case.
+  std::optional<bool> resident_storage_full(store_index_t store_index) const;
+  // Fullness of the store that holds this PG's data. May submit to the
+  // owning reactor.
+  seastar::future<bool> is_storage_full(store_index_t store_index) const;
 
   struct shard_stats_t {
     double reactor_utilization;
@@ -561,15 +636,34 @@ public:
     return pg_to_shard_mapping.dump_store_shards(f);
   }
 
+  /// Whether this OSD is the up primary of pgid (and, for EC, holds the
+  /// primary shard), according to the current osdmap. Used to place the pg.
+  bool is_mapping_primary(spg_t pgid) const;
+
   auto create_split_pg_mapping(spg_t pgid, core_id_t core, store_index_t store_index) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(pgid, core, store_index);
+    return pg_to_shard_mapping.get_or_create_pg_mapping(
+      pgid, core, store_index, is_mapping_primary(pgid));
   }
 
   seastar::future<core_id_t> get_pg_mapping(spg_t pgid) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(pgid).then(
+    return pg_to_shard_mapping.get_or_create_pg_mapping(
+      pgid, NULL_CORE, NULL_STORE_INDEX, false).then(
       [](std::pair<core_id_t, store_index_t> mapping) {
         return mapping.first;
       });
+  }
+
+  /// Returns the (core_id, store_index) mapping for the PG that owns pgid.
+  /// Callers should use crimson::submit_to(core, ...) to run store operations
+  /// on the correct reactor rather than dispatching cross-shard.
+  seastar::future<std::pair<core_id_t, store_index_t>> get_pg_core_and_store(
+    spg_t pgid) {
+    return pg_to_shard_mapping.get_or_create_pg_mapping(
+      pgid, NULL_CORE, NULL_STORE_INDEX, false);
+  }
+
+  seastar::future<> set_pg_primary(spg_t pgid, bool is_primary) {
+    return pg_to_shard_mapping.set_pg_primary(pgid, is_primary);
   }
 
   auto remove_pg(spg_t pgid) {
@@ -734,6 +828,7 @@ public:
   QUEUE_FOR_OSD_SINGLETON(send_pg_created)
   QUEUE_FOR_OSD_SINGLETON(send_alive)
   QUEUE_FOR_OSD_SINGLETON(send_pg_temp)
+  QUEUE_FOR_OSD_SINGLETON(send_pg_migrated_pool)
   FORWARD_TO_OSD_SINGLETON(get_osd_stat)
   FORWARD_TO_OSD_SINGLETON(update_osd_stat)
   FORWARD_TO_OSD_SINGLETON(inc_osd_stat_repaired)
@@ -748,10 +843,23 @@ public:
     snap_dump_reservations,
     snap_reserver.dump)
 
-  bool throttle_available() const {
-    return local_state.throttler.available();
+  bool throttle_available(
+    crimson::osd::scheduler::throttle_level_t level) const {
+    return local_state.throttler.available(level);
   }
 
+  auto is_recovery_active() {
+    LOG_PREFIX(ShardServices::is_recovery_active);
+    SUBDEBUG(osd, "sending to singleton");
+    if (crimson::common::local_conf()->osd_debug_pretend_recovery_active) {
+      return seastar::make_ready_future<bool>(true);
+    }
+    return with_singleton(
+      [FNAME](auto &singleton) {
+      SUBDEBUG(osd, "on singleton");
+      return singleton.local_reserver.has_reservation() || singleton.remote_reserver.has_reservation();
+    });
+  }
   auto local_update_priority(
     singleton_orderer_t &orderer,
     spg_t pgid, unsigned newprio) {
@@ -881,6 +989,52 @@ public:
       invoke_context_on_core(seastar::this_shard_id(), on_reserved));
   }
 
+  seastar::future<> scrub_local_request_reservation(
+    spg_t item,
+    Context *on_reserved,
+    unsigned prio,
+    Context *on_preempt) {
+    LOG_PREFIX(ShardServices::scrub_local_request_reservation);
+    SUBDEBUG(osd, "sending to singleton pgid {} prio {}", item, prio);
+    return with_singleton(
+      [FNAME, item, prio](
+        OSDSingletonState &singleton,
+        Context *wrapped_on_reserved,
+        Context *wrapped_on_preempt) {
+        SUBDEBUG(osd, "on singleton pgid {} prio {}", item, prio);
+        singleton.scrub_reserver.request_reservation(
+          item,
+          wrapped_on_reserved,
+          prio,
+          wrapped_on_preempt);
+        return seastar::now();
+      },
+      invoke_context_on_core(seastar::this_shard_id(), on_reserved),
+      invoke_context_on_core(seastar::this_shard_id(), on_preempt));
+  }
+
+  seastar::future<bool> scrub_local_request_reservation_or_fail(spg_t item) {
+    LOG_PREFIX(ShardServices::scrub_local_request_reservation_or_fail);
+    SUBDEBUG(osd, "sending to singleton pgid {}", item);
+    return with_singleton(
+      [FNAME, item](OSDSingletonState &singleton) {
+        SUBDEBUG(osd, "on singleton pgid {}", item);
+        return seastar::make_ready_future<bool>(
+          singleton.scrub_reserver.request_reservation_or_fail(item));
+      });
+  }
+
+  seastar::future<> scrub_local_cancel_reservation(spg_t item) {
+    LOG_PREFIX(ShardServices::scrub_local_cancel_reservation);
+    SUBDEBUG(osd, "sending to singleton pgid {}", item);
+    return with_singleton(
+      [FNAME, item](OSDSingletonState &singleton) {
+        SUBDEBUG(osd, "on singleton pgid {}", item);
+        singleton.scrub_reserver.cancel_reservation(item);
+        return seastar::now();
+      });
+  }
+
 private:
   seastar::future<> reset_target_merge_rendezvous(spg_t target);
   seastar::future<> send_stop_pool_merge(pg_t source_pgid);
@@ -896,8 +1050,7 @@ private:
 #undef FORWARD_TO_LOCAL
 #undef FORWARD_TO_LOCAL_CONST
 };
-
-}
+} // namespace crimson::osd
 
 #if FMT_VERSION >= 90000
 template <> struct fmt::formatter<crimson::osd::OSDSingletonState::pg_temp_t> : fmt::ostream_formatter {};

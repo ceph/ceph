@@ -352,6 +352,52 @@ command:
 
    ceph osd reweight {osd-num} {weight}
 
+To assign override weights to several OSDs at once, use the ``ceph osd
+reweightn`` command. All of the new weights are applied in a single OSD map
+epoch, which means that the cluster peers and remaps data once instead of once
+per OSD. The command takes a JSON object that maps OSD IDs to weights:
+
+.. prompt:: bash $
+
+   ceph osd reweightn '{"{osd-num}": "{weight}", ...}'
+
+.. note:: ``ceph osd reweightn`` is intended mainly for internal use by Ceph.
+   Most administrators should use ``ceph osd reweight-by-utilization``, ``ceph
+   osd reweight-by-pg``, or ``ceph osd reweight`` instead of running ``ceph osd
+   reweightn`` directly.
+
+.. important:: Unlike ``ceph osd reweight``, ``ceph osd reweightn`` does not
+   accept floating-point weights. Each weight must be an integer in 16.16
+   fixed-point form, where ``65536`` (``0x10000``) represents ``1.0``. To
+   convert a weight, multiply it by 65536 and round the result to an integer.
+   For example, ``0.5`` is ``32768`` and ``0.85`` is ``55706``. Fractional
+   values are not rejected. Instead, they are truncated at the decimal point:
+   ``"0.5"`` is read as ``0`` (which marks the OSD ``out``), and ``"1.0"`` is
+   read as ``1`` (a weight of approximately 0.00002). Both mistakes trigger
+   large-scale data movement. Values greater than ``65536`` are also accepted
+   and should not be used.
+
+For example, to set the override weight of ``osd.3`` to ``0.5`` and the
+override weight of ``osd.7`` to ``0.85``, run the following command:
+
+.. prompt:: bash $
+
+   ceph osd reweightn '{"3": "32768", "7": "55706"}'
+
+Both the OSD IDs and the weights must be JSON strings. A weight given as a
+JSON number (for example, ``{"3": 32768}``) is rejected. Single quotes inside
+the JSON object are treated as double quotes, so ``"{'3': '32768'}"`` is
+equivalent to the example above.
+
+All entries are validated before any weight is changed. If any entry is
+malformed or names an OSD that does not exist, the command fails and none of
+the weights are applied. In each of these cases the error message reports
+``unable to parse 'weights' value``, even when the actual problem is a
+nonexistent OSD.
+
+To confirm the new values, check the ``REWEIGHT`` column of ``ceph osd tree``
+or ``ceph osd df``.
+
 .. note:: Any assigned override reweight value will conflict with the balancer.
    This means that when the balancer is in use, all override reweight values
    must be reset to ``1.0000`` in order to avoid unbalanced usage and
@@ -529,8 +575,6 @@ standby if a standby is present), run the following command:
 .. prompt:: bash $
 
    ceph mds fail 0
-
-.. todo:: ``ceph mds`` subcommands missing docs: set, dump, getmap, stop, setmap
 
 
 Mon Subsystem

@@ -533,6 +533,75 @@ bool OSDMap::containing_subtree_is_down(CephContext *cct, int id, int subtree_ty
   }
 }
 
+void OSDMap::get_stretch_zones(const pg_pool_t& pool,
+                               map<int, set<int>>* zone_osds) const
+{
+  set<int> rule_roots;
+  crush->find_takes_by_rule(pool.crush_rule, &rule_roots);
+  for (int root : rule_roots) {
+    vector<int> zones;
+    // A device-class rule takes a shadow root, whose zones are shadow buckets
+    crush->get_children_of_type(root, pool.peering_crush_bucket_barrier, &zones,
+                                false);
+    for (int zone : zones) {
+      vector<int> osds;
+      crush->get_children_of_type(zone, 0, &osds);
+      // A zone with no OSDs the rule can use cannot hold any of the pool.
+      // A rule can take a zone with several device classes.
+      if (!osds.empty()) {
+        (*zone_osds)[crush->get_non_shadow_id(zone)].insert(osds.begin(),
+                                                            osds.end());
+      }
+    }
+  }
+}
+
+unsigned OSDMap::num_acting_below_min_size(const pg_pool_t& pool,
+                                           const vector<int>& acting) const
+{
+  if (!pool.is_stretch_pool()) {
+    const unsigned num_acting = std::count_if(
+      acting.begin(), acting.end(), [](int osd) {
+        return osd != CRUSH_ITEM_NONE;
+      });
+    return num_acting < pool.min_size ? pool.min_size - num_acting : 0;
+  }
+  // Special case for 3-zone clusters with 2 peering crush buckets, and pools
+  // of one zone (stretch values from an older 'osd pool stretch set')
+  if (pool.num_zones < 2 ||
+      (pool.num_zones == 3 && pool.peering_crush_bucket_count == 2)) {
+    const auto cluster_min_size = pool.min_size * pool.num_zones;
+    const auto cluster_acting = std::count_if(
+      acting.begin(), acting.end(), [](int osd) {
+        return osd != CRUSH_ITEM_NONE;
+      });
+    return cluster_acting < cluster_min_size
+      ? cluster_min_size - cluster_acting
+      : 0;
+  } else {
+    // General case for stretch pools with num_zones < 3
+    map<int, set<int>> zones;
+    get_stretch_zones(pool, &zones);
+    int deficit = 0;
+    for (const auto& [zone, zone_osd_set] : zones) {
+      if (pool.peering_crush_mandatory_member != CRUSH_ITEM_NONE &&
+          zone != (int)pool.peering_crush_mandatory_member) {
+        continue;
+      }
+      unsigned zone_acting = 0;
+      for (int osd : acting) {
+        if (osd != CRUSH_ITEM_NONE && zone_osd_set.find(osd) != zone_osd_set.end()) {
+          ++zone_acting;
+        }
+      }
+      if (zone_acting < pool.min_size) {
+        deficit += (pool.min_size - zone_acting);
+      }
+    }
+    return deficit;
+  }
+}
+
 bool OSDMap::subtree_type_is_down(
   CephContext *cct,
   int id,
@@ -1822,12 +1891,11 @@ void OSDMap::get_out_of_subnet_osd_counts(CephContext *cct,
   unreachable->clear();
   for (int i = 0; i < max_osd; i++) {
     if (exists(i) && is_up(i)) {
-      if (const auto& addrs = get_addrs(i).v; addrs.size() >= 2) {
-        if (!is_addr_in_subnet(cct, public_network, addrs[0])) {
-          unreachable->emplace(i);
-        }
-        if (!is_addr_in_subnet(cct, public_network, addrs[1])) {
-          unreachable->emplace(i);
+      if (const auto& addrs = get_addrs(i).v; !addrs.empty()) {
+        for (const auto& addr : addrs) {
+          if (!is_addr_in_subnet(cct, public_network, addr)) {
+            unreachable->emplace(i);
+          }
         }
       }
     }
@@ -1974,8 +2042,12 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
       if (crush->is_v5_rule(ruleid))
 	features |= CEPH_FEATURE_CRUSH_TUNABLES5;
     }
+    if (pool.second.is_migrating()) {
+      features |= CEPH_FEATUREMASK_SERVER_VAMPIRE;
+    }
   }
-  mask |= CEPH_FEATURE_OSDHASHPSPOOL | CEPH_FEATURE_OSD_CACHEPOOL;
+  mask |= CEPH_FEATURE_OSDHASHPSPOOL | CEPH_FEATURE_OSD_CACHEPOOL |
+          CEPH_FEATUREMASK_SERVER_VAMPIRE;
 
   if (osd_primary_affinity) {
     for (int i = 0; i < max_osd; ++i) {
@@ -2005,6 +2077,11 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
       features |= CEPH_FEATUREMASK_STRETCH_MODE;
       mask |= CEPH_FEATUREMASK_STRETCH_MODE;
     }
+    // an OSD of an earlier release would judge stretch pools by its rules
+    if (stretch_zones()) {
+      features |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+    }
+    mask |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
   }
 
   if (require_min_compat_client >= ceph_release_t::nautilus) {
@@ -2027,6 +2104,9 @@ ceph_release_t OSDMap::get_min_compat_client() const
 {
   uint64_t f = get_features(CEPH_ENTITY_TYPE_CLIENT, nullptr);
 
+  if (HAVE_FEATURE(f, SERVER_VAMPIRE)) {
+    return ceph_release_t::vampire;
+  }
   if (HAVE_FEATURE(f, CRUSH_MSR)) {
     return ceph_release_t::squid;        // v19.2.0
   }
@@ -2317,6 +2397,13 @@ bool OSDMap::check_pg_upmaps(
     if (r < 0) {
       ldout(cct, 0) << __func__ << " verify_upmap of pg " << pg
                     << " returning " << r
+                    << dendl;
+      to_cancel->push_back(pg);
+      continue;
+    }
+    if (!keeps_zone_blocks(*pi, crush_rule, up)) {
+      ldout(cct, 0) << __func__ << " pg " << pg << " upmap " << up
+                    << " puts a zone block in more than one zone"
                     << dendl;
       to_cancel->push_back(pg);
       continue;
@@ -3191,46 +3278,96 @@ const std::vector<int> OSDMap::pgtemp_undo_primaryfirst(const pg_pool_t& pool,
   return acting;
 }
 
-const shard_id_t OSDMap::pgtemp_primaryfirst(const pg_pool_t& pool,
-	const pg_t pg, const shard_id_t shard) const
+shard_id_t OSDMap::pgtemp_undo_primaryfirst(const pg_pool_t& pool,
+                                            const pg_t pg, const shard_id_t primary_first_pos) const
 {
-  if ((shard == shard_id_t::NO_SHARD) ||
-      (shard == shard_id_t(0))) {
-    return shard;
+  if ((primary_first_pos == shard_id_t::NO_SHARD) ||
+      (primary_first_pos == shard_id_t(0)) ||
+      !pool.allows_ecoptimizations() ||
+      !has_pgtemp(pool.raw_pg_to_pg(pg))) {
+    return primary_first_pos;
   }
-  shard_id_t result = shard;
-  if (pool.allows_ecoptimizations()) {
-    if (has_pgtemp(pool.raw_pg_to_pg(pg))) {
-      int num_parity_shards = pool.size - pool.nonprimary_shards.size() - 1;
-      if (shard >= pool.size - num_parity_shards) {
-	result = shard_id_t(result + num_parity_shards + 1 - pool.size);
-      } else {
-	result = shard_id_t(result + num_parity_shards);
+  shard_id_t i(0);
+  shard_id_t j(pool.size - pool.nonprimary_shards.size());
+  for (shard_id_t shard(0); shard < pool.size; ++shard) {
+    if (pool.is_nonprimary_shard(shard_id_t(shard))) {
+      if (j == primary_first_pos) {
+        return shard;
       }
+      ++j;
+    } else {
+      if (i == primary_first_pos) {
+        return shard;
+      }
+      ++i;
     }
   }
-  return result;
+  ceph_abort("Shard out of range!");
 }
 
-shard_id_t OSDMap::pgtemp_undo_primaryfirst(const pg_pool_t& pool,
-	const pg_t pg, const shard_id_t shard) const
+bool OSDMap::undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const
 {
-  if ((shard == shard_id_t::NO_SHARD) ||
-      (shard == shard_id_t(0))) {
-    return shard;
+  const pg_pool_t *pool = get_pg_pool(pgid->pool());
+  if (!pool || pgid->shard >= pool->size) {
+    return false;
   }
-  shard_id_t result = shard;
-  if (pool.allows_ecoptimizations()) {
-    if (has_pgtemp(pool.raw_pg_to_pg(pg))) {
-      int num_parity_shards = pool.size - pool.nonprimary_shards.size() - 1;
-      if (shard > num_parity_shards) {
-	result = shard_id_t(result - num_parity_shards);
-      } else {
-	result = shard_id_t(result + pool.size - num_parity_shards - 1);
-      }
+  if (pool->get_num_zones() < 2 ||
+      pgid->shard == shard_id_t::NO_SHARD ||
+      pgid->shard == shard_id_t(0) ||
+      !pool->allows_ecoptimizations() ||
+      !has_pgtemp(pool->raw_pg_to_pg(pgid->pgid))) {
+    return true;
+  }
+  // the client gave position p, after the primary, the shard p - parity, and
+  // a parity position the shard p + size - parity - 1
+  const int size = pool->size;
+  const int parity = size - pool->nonprimary_shards.size() - 1;
+  const int shard = pgid->shard.id;
+  const int pos = shard >= size - parity ? shard - size + parity + 1
+                                         : shard + parity;
+  pgid->reset_shard(pgtemp_undo_primaryfirst(*pool, pgid->pgid, shard_id_t(pos)));
+  return true;
+}
+
+bool OSDMap::undo_pre_tentacle_primaryfirst(spg_t *pgid) const
+{
+  const pg_pool_t *pool = get_pg_pool(pgid->pool());
+  if (!pool || pgid->shard >= pool->size) {
+    return false;
+  }
+  pgid->reset_shard(pgtemp_undo_primaryfirst(*pool, pgid->pgid, pgid->shard));
+  return true;
+}
+
+bool OSDMap::acting_set_writeable(const pg_pool_t& pool,
+                                  const std::vector<int>& acting,
+                                  std::ostream *out) const
+{
+  return num_acting_below_min_size(pool, acting) == 0 &&
+    pool.stretch_set_can_peer(acting, *this, out);
+}
+
+bool OSDMap::keeps_zone_blocks(const pg_pool_t& pool, int crush_rule,
+                               const std::vector<int>& up) const
+{
+  if (!pool.is_erasure() || !pool.is_stretch_pool() ||
+      pool.get_num_zones() <= 1) {
+    return true;
+  }
+  std::map<int, int> block_zone, zone_block;
+  for (unsigned i = 0; i < up.size(); ++i) {
+    if (up[i] == CRUSH_ITEM_NONE) {
+      continue;
+    }
+    const int block = pool.get_shard_zone(shard_id_t(i));
+    const int zone = crush->get_parent_of_type(
+      up[i], pool.peering_crush_bucket_barrier, crush_rule);
+    if (block_zone.emplace(block, zone).first->second != zone ||
+        zone_block.emplace(zone, block).first->second != block) {
+      return false;
     }
   }
-  return result;
+  return true;
 }
 
 void OSDMap::_get_temp_osds(const pg_pool_t& pool, pg_t pg,
@@ -3476,6 +3613,12 @@ bool OSDMap::primary_changed_broken(
 uint64_t OSDMap::get_encoding_features() const
 {
   uint64_t f = SIGNIFICANT_FEATURES;
+  if (!stretch_zones()) {
+    f &= ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+  }
+  if (require_osd_release < ceph_release_t::vampire) {
+    f &= ~CEPH_FEATURE_SERVER_VAMPIRE;
+  }
   if (require_osd_release < ceph_release_t::umbrella) {
     f &= ~CEPH_FEATURE_SERVER_UMBRELLA;
   }
@@ -4312,7 +4455,8 @@ void OSDMap::dump_osd(int id, Formatter *f) const
 void OSDMap::dump_pool(CephContext *cct,
 		       int64_t pid,
                        const pg_pool_t &pdata,
-		       ceph::Formatter *f) const
+		       ceph::Formatter *f,
+		       bool with_read_balance) const
 {
   std::string name("<unknown>");
   const auto &pni = pool_name.find(pid);
@@ -4322,7 +4466,9 @@ void OSDMap::dump_pool(CephContext *cct,
   f->dump_int("pool", pid);
   f->dump_string("pool_name", name);
   pdata.dump(f);
-  dump_read_balance_score(cct, pid, pdata, f);
+  if (with_read_balance) {
+    dump_read_balance_score(cct, pid, pdata, f);
+  }
   f->close_section(); // pool
 }
 
@@ -4394,7 +4540,8 @@ void OSDMap::dump_read_balance_score(CephContext *cct,
   }
 }
 
-void OSDMap::dump(Formatter *f, CephContext *cct) const
+void OSDMap::dump(Formatter *f, CephContext *cct,
+		  bool with_read_balance) const
 {
   f->dump_int("epoch", get_epoch());
   f->dump_stream("fsid") << get_fsid();
@@ -4428,7 +4575,7 @@ void OSDMap::dump(Formatter *f, CephContext *cct) const
   f->dump_bool("allow_crimson", allow_crimson);
   f->open_array_section("pools");
   for (const auto &[pid, pdata] : pools) {
-    dump_pool(cct, pid, pdata, f);
+    dump_pool(cct, pid, pdata, f, with_read_balance);
   }
   f->close_section();
 
@@ -4655,6 +4802,8 @@ string OSDMap::get_flag_string(unsigned f)
     s += ",pglog_hardlimit";
   if (f & CEPH_OSDMAP_NOAUTOSCALE)
     s += ",noautoscale";
+  if (f & CEPH_OSDMAP_STRETCH_ZONES)
+    s += ",stretch_zones";
   if (s.length())
     s.erase(0, 1);
   return s;
@@ -4666,41 +4815,119 @@ string OSDMap::get_flag_string() const
 }
 
 void OSDMap::print_pools(CephContext *cct, ostream& out,
-                         bool show_rule_names) const
+                         bool show_rule_names, bool show_all) const
 {
   const CrushWrapper *crush_for_names = show_rule_names ? crush.get() : nullptr;
-  for (const auto &[pid, pdata] : pools) {
+  // Emits the full detail line for pool epid with the given indent prefix.
+  auto emit_pool = [&](int64_t epid, const std::string& indent) {
+    const auto &epdata = pools.at(epid);
     std::string name("<unknown>");
-    const auto &pni = pool_name.find(pid);
+    const auto &pni = pool_name.find(epid);
     if (pni != pool_name.end())
       name = pni->second;
     char rb_score_str[32] = "";
     int rc = 0;
     read_balance_info_t rb_info;
-    if (pdata.is_replicated()) {
-      rc = calc_read_balance_score(cct, pid, &rb_info);
+    if (epdata.is_replicated()) {
+      rc = calc_read_balance_score(cct, epid, &rb_info);
       if (rc >= 0)
-        snprintf (rb_score_str, sizeof(rb_score_str),
-		  " read_balance_score %.2f", rb_info.acting_adj_score);
+        snprintf(rb_score_str, sizeof(rb_score_str),
+                 " read_balance_score %.2f", rb_info.acting_adj_score);
     }
-
-    out << "pool " << pid << " '" << name << "' ";
-    pdata.print(out, crush_for_names);
+    out << indent << "pool " << epid << " '" << name << "' ";
+    epdata.print(out, crush_for_names);
     out << rb_score_str << "\n";
     if (rb_info.err_msg.length() > 0) {
-      out << (rc < 0 ? " ERROR: " : " Warning: ") << rb_info.err_msg << "\n";
+      out << indent << (rc < 0 ? " ERROR: " : " Warning: ") << rb_info.err_msg << "\n";
+    }
+    for (const auto &snap : epdata.snaps)
+      out << indent << "\tsnap " << snap.second.snapid << " '" << snap.second.name << "' " << snap.second.stamp << "\n";
+    if (!epdata.removed_snaps.empty())
+      out << indent << "\tremoved_snaps " << epdata.removed_snaps << "\n";
+    auto p = removed_snaps_queue.find(epid);
+    if (p != removed_snaps_queue.end()) {
+      out << indent << "\tremoved_snaps_queue " << p->second << "\n";
+    }
+  };
+
+  std::vector<int64_t> displayed_pools;
+
+  for (const auto &[pid, pdata] : pools) {
+    // Without --show-all, suppress source/intermediate pools and only
+    // show the tip of each migration chain (the target pool).
+    if (!show_all && pdata.is_migration_src()) {
+      continue;
     }
 
-  //TODO - print error messages here.
+    if (show_all) {
+      // Skip if already output as part of a cascade.
+      if (std::find(displayed_pools.begin(), displayed_pools.end(), pid) != displayed_pools.end()) {
+        continue;
+      }
 
-    for (const auto &snap : pdata.snaps)
-      out << "\tsnap " << snap.second.snapid << " '" << snap.second.name << "' " << snap.second.stamp << "\n";
+      // Resolve the tip: if this pool is a src use its migration_target,
+      // otherwise it is already the tip (or standalone).
+      int64_t check_id = pdata.migration_target.value_or(pid);
 
-    if (!pdata.removed_snaps.empty())
-      out << "\tremoved_snaps " << pdata.removed_snaps << "\n";
-    auto p = removed_snaps_queue.find(pid);
-    if (p != removed_snaps_queue.end()) {
-      out << "\tremoved_snaps_queue " << p->second << "\n";
+      // Collect all src pools pointing at check_id (ascending ID order
+      // because pools map is ordered by key).
+      std::vector<int64_t> cascade;
+      for (const auto &[pool_id, pool_data] : pools) {
+        if (pool_data.migration_target.has_value() &&
+            *pool_data.migration_target == check_id) {
+          cascade.push_back(pool_id);
+        }
+      }
+
+      if (cascade.empty()) {
+        // Standalone pool — not part of any migration cascade.
+        emit_pool(pid, "");
+      } else {
+        // Root (lowest ID, cascade[0]) is unindented; all others indented;
+        // tip (check_id) is printed last, also indented.
+        emit_pool(cascade.front(), "");
+        displayed_pools.push_back(cascade.front());
+        for (size_t i = 1; i < cascade.size(); i++) {
+          emit_pool(cascade[i], "    ");
+          displayed_pools.push_back(cascade[i]);
+        }
+        emit_pool(check_id, "    ");
+        displayed_pools.push_back(check_id);
+      }
+    } else {
+      // Default (no --show-all): show only the tip, use root pool's ID.
+      int64_t display_pid = pid;
+      int64_t root = get_pool_migration_root_from_target(pid);
+      if (root >= 0)
+        display_pid = root;
+      std::string name("<unknown>");
+      const auto &pni = pool_name.find(pid);
+      if (pni != pool_name.end())
+        name = pni->second;
+      char rb_score_str[32] = "";
+      int rc = 0;
+      read_balance_info_t rb_info;
+      if (pdata.is_replicated()) {
+        rc = calc_read_balance_score(cct, pid, &rb_info);
+        if (rc >= 0)
+          snprintf(rb_score_str, sizeof(rb_score_str),
+                   " read_balance_score %.2f", rb_info.acting_adj_score);
+      }
+      out << "pool " << display_pid << " '" << name << "' ";
+      pdata.print(out, crush_for_names);
+      out << rb_score_str << "\n";
+      if (rb_info.err_msg.length() > 0) {
+        out << (rc < 0 ? " ERROR: " : " Warning: ") << rb_info.err_msg << "\n";
+      }
+      //TODO - print error messages here.
+      for (const auto &snap : pdata.snaps)
+        out << "\tsnap " << snap.second.snapid << " '" << snap.second.name << "' " << snap.second.stamp << "\n";
+      if (!pdata.removed_snaps.empty())
+        out << "\tremoved_snaps " << pdata.removed_snaps << "\n";
+      auto p = removed_snaps_queue.find(pid);
+      if (p != removed_snaps_queue.end()) {
+        out << "\tremoved_snaps_queue " << p->second << "\n";
+      }
     }
   }
   out << std::endl;
@@ -5060,6 +5287,8 @@ int OSDMap::build_simple_optioned(CephContext *cct, epoch_t e, uuid_d &fsid,
 		 << " osds" << dendl;
   epoch = e;
   set_fsid(fsid);
+  // a cluster of this release, unless the monitor creates it for an upgrade
+  set_flag(CEPH_OSDMAP_STRETCH_ZONES);
   created = modified = ceph_clock_now();
 
   if (nosd >=  0) {
@@ -5129,6 +5358,7 @@ int OSDMap::build_simple_optioned(CephContext *cct, epoch_t e, uuid_d &fsid,
       if (cct->_conf->osd_pool_default_flag_bulk)
         pools[pool].set_flag(pg_pool_t::FLAG_BULK);
       pools[pool].size = cct->_conf.get_val<uint64_t>("osd_pool_default_size");
+      pools[pool].replica = pools[pool].size;
       pools[pool].min_size = cct->_conf.get_osd_pool_default_min_size(
                                  pools[pool].size);
       pools[pool].crush_rule = default_replicated_rule;
@@ -6387,10 +6617,6 @@ map<uint64_t,set<pg_t>> OSDMap::get_pgs_by_osd(
     map<uint64_t, set<pg_t>> *p_primaries_by_osd,
     map<uint64_t, set<pg_t>> *p_acting_primaries_by_osd) const
 {
-  // Set up the OSDMap
-  OSDMap tmp_osd_map;
-  tmp_osd_map.deepish_copy_from(*this);
-
   // Set up map to return
   map<uint64_t,set<pg_t>> pgs_by_osd;
 
@@ -6408,7 +6634,7 @@ map<uint64_t,set<pg_t>> OSDMap::get_pgs_by_osd(
     vector<int> up;
     int primary;
     int acting_prim;
-    tmp_osd_map.pg_to_up_acting_osds(pg, &up, &primary, nullptr, &acting_prim);
+    pg_to_up_acting_osds(pg, &up, &primary, nullptr, &acting_prim);
     if (cct != nullptr)
       ldout(cct, 20) << __func__ << " " << pg
                      << " up " << up
@@ -7038,7 +7264,7 @@ int OSDMap::set_rbi_fair(
   return 0;
 }
 
-int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id,
+int OSDMap::calc_rbs_fair(CephContext *cct, int64_t pool_id,
                           const pg_pool_t *pgpool, read_balance_info_t &rbi) const
 {
   auto num_pgs = pgpool->get_pg_num();
@@ -7047,7 +7273,7 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
   map<uint64_t,set<pg_t>> prim_pgs_by_osd;
   map<uint64_t,set<pg_t>> acting_prims_by_osd;
 
-  pgs_by_osd = tmp_osd_map.get_pgs_by_osd(cct, pool_id, &prim_pgs_by_osd, &acting_prims_by_osd);
+  pgs_by_osd = get_pgs_by_osd(cct, pool_id, &prim_pgs_by_osd, &acting_prims_by_osd);
 
   if (cct != nullptr)
     ldout(cct,30) << __func__ << " Primaries for pool: "
@@ -7085,8 +7311,8 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
 
   map<int,float> osds_crush_weight;
   // Set up the OSDMap
-  int ruleno = tmp_osd_map.pools.at(pool_id).get_crush_rule();
-  tmp_osd_map.crush->get_rule_weight_osd_map(ruleno, &osds_crush_weight);
+  int ruleno = pools.at(pool_id).get_crush_rule();
+  crush->get_rule_weight_osd_map(ruleno, &osds_crush_weight);
 
   if (cct != nullptr) {
     ldout(cct,20) << __func__ << " pool " << pool_id
@@ -7111,7 +7337,7 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
       continue;
     }
     total_osd_weight += oweight;
-    float osd_pa = tmp_osd_map.get_primary_affinityf(osd);
+    float osd_pa = get_primary_affinityf(osd);
     total_weighted_pa += oweight * osd_pa;
     if (osd_pa != 0.) {
       osd_pa_count++;
@@ -7142,7 +7368,7 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
       ldout(cct,30) << __func__ << " OSD." << osd << " info: "
 		    << " num_primaries " << np
 		    << " num_acting_prims " << nap
-		    << " prim_affinity " << tmp_osd_map.get_primary_affinityf(osd)
+		    << " prim_affinity " << get_primary_affinityf(osd)
 		    << " weight " << wt
 		    << dendl;
     }
@@ -7168,11 +7394,11 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
     max_osd_score *= prim_affinity_sum / num_osds;
   }
 
-  int rc = tmp_osd_map.set_rbi_fair(cct, rbi, pool_id, total_weighted_pa,
-                                    prim_affinity_sum, osd_pa_count,
-                                    total_osd_weight, num_pgs, max_prims_per_osd,
-                                    max_acting_prims_per_osd, avg_prims_per_osd,
-                                    prim_on_zero_pa, acting_on_zero_pa, max_osd_score);
+  int rc = set_rbi_fair(cct, rbi, pool_id, total_weighted_pa,
+                        prim_affinity_sum, osd_pa_count,
+                        total_osd_weight, num_pgs, max_prims_per_osd,
+                        max_acting_prims_per_osd, avg_prims_per_osd,
+                        prim_on_zero_pa, acting_on_zero_pa, max_osd_score);
 
   if (cct != nullptr) {
     ldout(cct,30) << __func__ << " pool " << get_pool_name(pool_id)
@@ -7195,7 +7421,7 @@ int OSDMap::calc_rbs_fair(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id
 
 }
 
-int OSDMap::calc_rbs_size_optimal(CephContext *cct, OSDMap& tmp_osd_map, int64_t pool_id,
+int OSDMap::calc_rbs_size_optimal(CephContext *cct, int64_t pool_id,
                                   const pg_pool_t *pgpool, read_balance_info_t &rbi) const
 {
   zero_rbi(rbi);
@@ -7216,12 +7442,12 @@ int OSDMap::calc_rbs_size_optimal(CephContext *cct, OSDMap& tmp_osd_map, int64_t
   map<uint64_t,set<pg_t>> prim_pgs_by_osd;
   map<uint64_t,set<pg_t>> acting_prims_by_osd;
 
-  pgs_by_osd = tmp_osd_map.get_pgs_by_osd(cct, pool_id, &prim_pgs_by_osd, &acting_prims_by_osd);
+  pgs_by_osd = get_pgs_by_osd(cct, pool_id, &prim_pgs_by_osd, &acting_prims_by_osd);
   auto num_osds = pgs_by_osd.size();
   int64_t num_pg_osd_legs = 0;
   // Iterate over the OSDs which hold PGs of this pool, keyed by OSD id.
   for (const auto& [osd, pgs] : pgs_by_osd) {
-    if (tmp_osd_map.get_primary_affinity(int(osd)) != CEPH_OSD_DEFAULT_PRIMARY_AFFINITY) {
+    if (get_primary_affinity(int(osd)) != CEPH_OSD_DEFAULT_PRIMARY_AFFINITY) {
       if (cct != nullptr) {
         ldout(cct, 30) << __func__ << " pool " << pool_id
                            << " has primary_affinity set to non-default value on some OSDs" << dendl;
@@ -7315,8 +7541,6 @@ int OSDMap::calc_read_balance_score(CephContext *cct, int64_t pool_id,
   if (cct != nullptr)
     ldout(cct,20) << __func__ << " pool " << get_pool_name(pool_id) << dendl;
 
-  OSDMap tmp_osd_map;
-  tmp_osd_map.deepish_copy_from(*this);
   if (p_rbi == nullptr) {
     // The only case where error message is not set - this is not tested in the unit test.
     if (cct != nullptr)
@@ -7324,7 +7548,7 @@ int OSDMap::calc_read_balance_score(CephContext *cct, int64_t pool_id,
     return -EINVAL;
   }
 
-  if (tmp_osd_map.pools.count(pool_id) == 0) {
+  if (pools.count(pool_id) == 0) {
     if (cct != nullptr)
       ldout(cct,30) << __func__ << " pool " << pool_id << " not found." << dendl;
     zero_rbi(*p_rbi);
@@ -7332,7 +7556,7 @@ int OSDMap::calc_read_balance_score(CephContext *cct, int64_t pool_id,
     return -ENOENT;
   }
 
-  const pg_pool_t* pool = tmp_osd_map.get_pg_pool(pool_id);
+  const pg_pool_t* pool = get_pg_pool(pool_id);
   if (!pool->is_replicated()) {
     zero_rbi(*p_rbi);
     p_rbi->err_msg = fmt::format("pool {} is not a replicated pool, read balance score is meaningless", pool_id);
@@ -7340,10 +7564,10 @@ int OSDMap::calc_read_balance_score(CephContext *cct, int64_t pool_id,
   }
   if (pool->opts.is_set(pool_opts_t::READ_RATIO)) {
     // if read_ratio is set use osd-size-aware read balance score
-    return calc_rbs_size_optimal(cct, tmp_osd_map, pool_id, pool, *p_rbi);
+    return calc_rbs_size_optimal(cct, pool_id, pool, *p_rbi);
   } else {
     // if read ratio is not set use fair read balance score
-    return calc_rbs_fair(cct, tmp_osd_map, pool_id, pool, *p_rbi);
+    return calc_rbs_fair(cct, pool_id, pool, *p_rbi);
   }
 }
 
@@ -8484,7 +8708,7 @@ float OSDMap::pool_raw_used_rate(int64_t poolid) const
       int mk = m + k;
       ceph_assert(mk != 0);
       ceph_assert(k != 0);
-      return (float)mk / k;
+      return (float)mk * pool->get_num_zones() / k;
     } else {
       return 0.0;
     }
@@ -8532,6 +8756,10 @@ unsigned OSDMap::get_device_class_flags(int id) const
 
 std::optional<std::string> OSDMap::pending_require_osd_release() const
 {
+  if (HAVE_FEATURE(get_up_osd_features(), SERVER_VAMPIRE) &&
+      require_osd_release < ceph_release_t::vampire) {
+    return "vampire";
+  }
   if (HAVE_FEATURE(get_up_osd_features(), SERVER_UMBRELLA) &&
       require_osd_release < ceph_release_t::umbrella) {
     return "umbrella";

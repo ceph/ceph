@@ -830,6 +830,38 @@ def test_apply_password_filter_in_out(tmodule):
     assert out['values']['users'][1]['password'] == 'xyzzy'
 
 
+def test_apply_password_filter_out_error(tmodule):
+    txt = json.dumps(
+        {
+            'resource_type': 'ceph.smb.usersgroups',
+            'users_groups_id': 'ug1',
+            'intent': 'present',
+            'values': {
+                'users': [{'username': 'foo', 'password': 'abracadabra'}],
+                'groups': [],
+            },
+            'linked_to_cluster': 'nope',
+        }
+    )
+
+    # a failed resource must still pass through the output password filter
+    # and be reported as an error result, not raise from the filtering
+    rg = tmodule.apply_resources(
+        txt,
+        password_filter_out=smb.enums.PasswordFilter.HIDDEN,
+    )
+    assert not rg.success
+    ts = rg.to_simplified()
+    assert len(ts['results']) == 1
+    res = ts['results'][0]
+    assert res['success'] is False
+    assert res['msg']
+    assert res['unknown_id'] == 'nope'
+    r = res['resource']
+    assert r['resource_type'] == 'ceph.smb.usersgroups'
+    assert r['values']['users'][0]['password'] == '****************'
+
+
 cert1 = """
 -----BEGIN CERTIFICATE-----
 MIIGFjCCA/6gAwIBAgIUZLL4QTx5ESBYQYS761DcZ7S1c24wDQYJKoZIhvcNAQEN
@@ -1244,6 +1276,96 @@ def test_keybridge_config_scope_error(tmodule, params):
     assert params['expected'] in failure.msg
 
 
+def test_keybridge_config_missing_tls_credential(tmodule):
+    example = _keybridge_example()
+    example[3]['keybridge']['scopes'][1]['kmip_ca_cert'] = {'ref': 'ca-cert1'}
+    txt = json.dumps(example)
+
+    rg = tmodule.apply_resources(txt)
+    assert not rg.success, rg.to_simplified()
+    failures = [r for r in rg if not r.success]
+    assert len(failures) == 1
+    failure = failures[0]
+    assert "TLS credential 'ca-cert1' not found" in failure.msg
+    assert failure.status == {'unknown_id': 'ca-cert1'}
+    # nothing was stored, so the cluster is not half configured
+    assert tmodule.cluster_ls() == []
+
+
+def test_remote_control_missing_tls_credential(tmodule):
+    example = _keybridge_example()
+    del example[3]['keybridge']
+    del example[-1]['cephfs']['fscrypt_key']
+    example[3]['remote_control'] = {
+        'locally_enabled': True,
+        'cert': {'ref': 'cert1'},
+        'key': {'ref': 'key1'},
+        'ca_cert': {'ref': 'ca-cert1'},
+    }
+    txt = json.dumps(example)
+
+    rg = tmodule.apply_resources(txt)
+    assert not rg.success, rg.to_simplified()
+    failures = [r for r in rg if not r.success]
+    assert len(failures) == 1
+    assert "TLS credential 'ca-cert1' not found" in failures[0].msg
+
+    # the same cluster applies once the reference is fixed
+    example[3]['remote_control']['ca_cert'] = {'ref': 'cacert1'}
+    rg = tmodule.apply_resources(json.dumps(example))
+    assert rg.success, rg.to_simplified()
+
+
+def test_keybridge_config_tls_credential_removed_in_batch(tmodule):
+    example = _keybridge_example()
+    rg = tmodule.apply_resources(json.dumps(example[:3]))
+    assert rg.success, rg.to_simplified()
+
+    # the stored CA cert is removed in the same batch that adds the cluster
+    removed = {
+        'resource_type': 'ceph.smb.tls.credential',
+        'tls_credential_id': 'cacert1',
+        'intent': 'removed',
+    }
+    rg = tmodule.apply_resources(json.dumps([removed] + example[3:]))
+    assert not rg.success, rg.to_simplified()
+    failures = [r for r in rg if not r.success]
+    assert any(
+        "TLS credential 'cacert1' not found" in f.msg for f in failures
+    )
+    assert tmodule.cluster_ls() == []
+
+
+def test_remote_control_tls_credential_linked_to_other_cluster(tmodule):
+    example = _keybridge_example()
+    del example[3]['keybridge']
+    del example[-1]['cephfs']['fscrypt_key']
+    example[3]['remote_control'] = {
+        'locally_enabled': True,
+        'cert': {'ref': 'cert1'},
+        'key': {'ref': 'key1'},
+        'ca_cert': {'ref': 'cacert1'},
+    }
+    # cluster bar owns the CA cert
+    example[2]['linked_to_cluster'] = 'bar'
+    example[3]['cluster_id'] = 'bar'
+    example[-1]['cluster_id'] = 'bar'
+    rg = tmodule.apply_resources(json.dumps(example))
+    assert rg.success, rg.to_simplified()
+
+    # cluster foo may not borrow it
+    foo = dict(example[3], cluster_id='foo')
+    rg = tmodule.apply_resources(json.dumps([foo]))
+    assert not rg.success, rg.to_simplified()
+    failures = [r for r in rg if not r.success]
+    assert len(failures) == 1
+    failure = failures[0]
+    assert "TLS credential 'cacert1' linked to different cluster" in (
+        failure.msg
+    )
+    assert failure.status == {'other_cluster_id': 'bar'}
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -1424,3 +1546,42 @@ def test_cluster_update_client_compat_nonexistent(tmodule):
         tmodule.cluster_update_client_compat(
             smb.enums.ClientSupportMode.MACOS, 'nonexistent'
         )
+
+
+def test_overlapping_shares_result_state(tmodule, monkeypatch):
+    # will be used to verify warnings are correctly added to result
+    monkeypatch.setattr(
+        smb.handler._FakePathResolver,
+        '_result_resolve_case_sensitivity',
+        (True, True),
+    )
+    _example_cfg_1(tmodule)
+    # inject duplicate change ops
+    same1 = smb.resources.Share(
+        cluster_id='foo',
+        share_id='sthree',
+        name='Share Three',
+        cephfs=smb.resources.CephFSStorage(
+            volume='tres',
+            path='/',
+        ),
+    )
+    same2 = smb.resources.Share(
+        cluster_id='foo',
+        share_id='sthree',
+        name='Share Tres',
+        cephfs=smb.resources.CephFSStorage(
+            volume='tres',
+            path='/',
+        ),
+    )
+    rg = tmodule._handler.apply([same1, same2])
+    assert rg.success, rg.to_simplified()
+    res = rg.to_simplified()
+    # verify that a single result is returend WITH warnings
+    assert set(res.keys()) == {'success', 'results', 'warnings_summary'}
+    assert len(res['results']) == 1
+    rr1 = res['results'][0]['resource']
+    assert rr1['resource_type'] == 'ceph.smb.share'
+    assert rr1['cluster_id'] == 'foo'
+    assert rr1['share_id'] == 'sthree'

@@ -142,7 +142,15 @@ options:
 - name: crimson_osd_scheduler_concurrency
   type: uint
   level: advanced
-  desc: The maximum number of concurrent I/O operations, 0 for unlimited
+  desc: The maximum number of concurrent I/O operations per shard, 0 for unlimited
+  long_desc: Zero disables the concurrency limit. Nonzero values below 3 are
+             treated as 3. With an effective limit of N, foreground operations,
+             including client requests and snaptrim, can use at most N-2 slots.
+             This leaves capacity for recovery and leaf operations needed to
+             complete foreground work. All levels share the total limit.
+             Lowering the limit does not cancel running operations. Their
+             dependencies may temporarily exceed the new limit so those
+             operations can finish.
   default: 0
 
 - name: crimson_osd_stat_interval
@@ -169,6 +177,46 @@ options:
   long_desc: Limits how many buffer::ptr entries are batched into one Seastar
              packet during the outgoing message sweep. Prevents overflow of the
              Seastar packet fragment counter (uint16_t).
+
+- name: crimson_msgr_ack_delay
+  type: millisecs
+  level: advanced
+  default: 5
+  desc: How long a lossless connection may defer acking received messages
+  long_desc: Every outgoing message carries the ack of the messages received
+             so far, so on request/reply traffic (e.g. a repop and its reply)
+             acks need no frame of their own. A standalone ack frame is written
+             only if no message was written for this long since an ack became
+             owed. 0 writes an ack frame as soon as a message is received,
+             unless a message is already pending to carry it. Read when a
+             connection is created.
+  see_also:
+  - crimson_msgr_ack_max_pending_msgs
+  - crimson_msgr_ack_max_pending_bytes
+
+- name: crimson_msgr_ack_max_pending_msgs
+  type: uint
+  level: advanced
+  default: 64
+  min: 1
+  desc: Write an ack frame once this many received messages are unacked
+  long_desc: Bounds the number of messages the peer of a lossless connection
+             keeps for resending while acks are deferred. Read when a
+             connection is created.
+  see_also:
+  - crimson_msgr_ack_delay
+
+- name: crimson_msgr_ack_max_pending_bytes
+  type: size
+  level: advanced
+  default: 4_M
+  min: 1
+  desc: Write an ack frame once this many received payload bytes are unacked
+  long_desc: Bounds the memory the peer of a lossless connection keeps for
+             resending while acks are deferred. Read when a connection is
+             created.
+  see_also:
+  - crimson_msgr_ack_delay
 
 - name: crimson_allow_pg_split
   type: bool
@@ -290,6 +338,29 @@ options:
         Note this size ratio does not reflect actual memory usage, as it represents the size of evicted
         pages from A1_in queue.
   default: 0.5
+- name: seastore_batch_max_txns
+  type: uint
+  level: advanced
+  desc: Maximum number of client transactions merged into one SeaStore batch.
+        A shard commits one batch at a time, so all transactions of a batch
+        wait for the slowest IO of the batch; a smaller limit bounds the tail
+        latency. 0 means unlimited.
+  default: 16
+  see_also:
+  - seastore_batch_max_bytes
+- name: seastore_batch_max_bytes
+  type: size
+  level: advanced
+  desc: Maximum encoded size of the client transactions merged into one
+        SeaStore batch. A batch is journaled as one record, which must fit in
+        the journal (for a segmented journal, in one segment), so this must stay
+        well below seastore_segment_size. A transaction bigger than the limit
+        still runs, alone. 0 means unlimited. Independently of this option, a
+        batch never exceeds what the journal accepts in one record.
+  default: 4_M
+  see_also:
+  - seastore_batch_max_txns
+  - seastore_segment_size
 - name: seastore_max_concurrent_transactions
   type: uint
   level: advanced
@@ -463,3 +534,37 @@ options:
   level: dev
   desc: Seconds of the period to force process background tasks
   default: 5
+
+- name: seastore_spdk_transport_id
+  type: str
+  level: advanced
+  desc: SPDK NVMe transport id for the seastore device
+  long_desc: When set (e.g. "0000:01:00.0" or "trtype:PCIe traddr:0000:01:00.0"),
+    seastore drives the device over SPDK's userspace polled NVMe driver instead
+    of the kernel/io_uring path. The device must be bound to vfio-pci and
+    hugepages configured. Not supported for zoned (ZBD/ZNS) devices. Requires
+    a build with WITH_CRIMSON_SPDK. Empty (default) uses the kernel path.
+    Reactor shards driving an SPDK device stay in poll mode (the poller never
+    agrees to enter the reactor's idle interrupt mode), so completions are
+    always reaped by polling and no kernel interrupt handling is relied upon;
+    such shards do not sleep when idle. The transport id format matches the
+    "spdk:" prefix accepted by bluestore_block_path.
+  flags:
+  - startup
+
+- name: seastore_spdk_iova_mode
+  type: str
+  level: advanced
+  desc: IOVA mode for the SPDK/DPDK environment ("va", "pa", or empty)
+  long_desc: Controls DPDK's DMA addressing mode. Empty (default) lets DPDK
+    auto-detect - virtual-address (VA) when an IOMMU is present (the vfio-pci
+    production setup), physical-address (PA) otherwise. Force "va" in
+    unprivileged environments without an IOMMU that do no device DMA (e.g. an
+    NVMe-oF/TCP initiator). Only consulted when seastore_spdk_transport_id is set.
+  flags:
+  - startup
+- name: seastore_debug_inject_read_err
+  type: bool
+  level: dev
+  default: false
+  desc: Inject read errors for testing scrub and repair functionality

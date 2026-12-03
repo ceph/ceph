@@ -65,9 +65,12 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
     def mark_subvolume(self):
         # set subvolume attr, on subvolume root, marking it as a CephFS subvolume
         # subvolume root is where snapshots would be taken, and hence is the <uuid> dir for v1 subvolumes
+        subvol_path = self.path
+        # never mark the group/volume directory or anything outside the group
+        self._validate_path_within_group(subvol_path)
         try:
             # MDS treats this as a noop for already marked subvolume
-            self.fs.setxattr(self.path, 'ceph.dir.subvolume', b'1', 0)
+            self.fs.setxattr(subvol_path, 'ceph.dir.subvolume', b'1', 0)
         except cephfs.InvalidValue:
             raise VolumeException(-errno.EINVAL, "invalid value specified for ceph.dir.subvolume")
         except cephfs.Error as e:
@@ -827,6 +830,7 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
                                   "snapshot name '{0}' is invalid".format(snapname))
         snappath = self.snapshot_data_path(snapname)
         snap_info = {}
+        nsize = 0
         try:
             snap_attrs = {'created_at':'ceph.snap.btime',
                           'data_pool':'ceph.dir.layout.pool'}
@@ -835,7 +839,15 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
             pending_clones_info = self.get_pending_clones(snapname)
             info_dict = {'created_at': str(datetime.fromtimestamp(float(snap_info['created_at']))),
                     'data_pool': snap_info['data_pool'].decode('utf-8')}
-            info_dict.update(pending_clones_info);
+
+            try:
+                nsize = int(self.fs.getxattr(snappath,
+                                                'ceph.quota.max_bytes'
+                                                ).decode('utf-8'))
+            except cephfs.NoData:
+                pass
+            info_dict.update({'bytes_quota': "infinite" if nsize == 0 else nsize})
+            info_dict.update(pending_clones_info)
             return info_dict
         except cephfs.Error as e:
             if e.errno == errno.ENOENT:

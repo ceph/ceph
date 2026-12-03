@@ -101,8 +101,9 @@ The dedup estimate process skips the following RGW objects:
   split-head which is unavailable on such pools)
 
 The full dedup process skips all of the above and additionally skips
-**user-encrypted** objects.  Server-side **compressed** objects can
-optionally be skipped by setting :confval:`rgw_dedup_skip_compressed`.
+**user-encrypted** objects and objects written with AppendObject.  Server-side
+**compressed** objects can optionally be skipped by setting
+:confval:`rgw_dedup_skip_compressed`.
 
 The minimum RGW object size to be deduplicated is controlled by the following
 configuration option:
@@ -120,6 +121,9 @@ Estimate Processing
 The dedup estimate process collects all needed information directly from
 the bucket indexes, reading one full bucket index object a thousand entries at
 a time.
+
+For versioned buckets, the scan includes current and noncurrent object versions,
+including the null version. Delete markers are not counted.
 
 Bucket index objects are sharded between the participating members so each
 is read exactly one time. The sharding allows processing to

@@ -201,6 +201,16 @@ public:
     }
   }
 
+  void cancel_recovery_op(const hobject_t &soid) override
+  {
+    if (is_optimized_unchecked()) {
+      optimized.cancel_recovery_op(soid);
+    }
+    else {
+      legacy.cancel_recovery_op(soid);
+    }
+  }
+
   IsPGRecoverablePredicate *get_is_recoverable_predicate() const override
   {
     return new ECRecPred(this);
@@ -291,6 +301,13 @@ public:
       return optimized.objects_readv_sync(hoid, m, op_flags, bl);
     }
     ceph_abort_msg("Sync reads legacy EC");
+  }
+
+  bool is_direct_read_local(uint64_t off, uint64_t len) override {
+    if (is_optimized()) {
+      return optimized.is_direct_read_local(off, len);
+    }
+    ceph_abort_msg("Direct reads legacy EC");
   }
 
   std::pair<uint64_t, uint64_t> extent_to_shard_extent(

@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <utility>
+
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
@@ -390,7 +392,8 @@ PGRecovery::on_local_recover(
   const hobject_t& soid,
   const ObjectRecoveryInfo& recovery_info,
   const bool is_delete,
-  ceph::os::Transaction& t)
+  ceph::os::Transaction& t,
+  bool is_repair)
 {
   LOG_PREFIX(PGRecovery::on_local_recover);
   DEBUGDPP("{}", *pg->get_dpp(), soid);
@@ -406,32 +409,40 @@ PGRecovery::on_local_recover(
   }
 
   return RecoveryBackend::interruptor::async(
-    [soid, &recovery_info, is_delete, &t, this] {
+    [soid, &recovery_info, is_delete, &t, is_repair, FNAME, this] {
     if (soid.is_snap()) {
       OSDriver::OSTransaction _t(pg->get_osdriver().get_transaction(&t));
       [[maybe_unused]] int r = pg->get_snap_mapper().remove_oid(soid, &_t);
       assert(r == 0 || r == -ENOENT);
 
       if (!is_delete) {
-	set<snapid_t> snaps;
-	auto p = recovery_info.ss.clone_snaps.find(soid.snap);
-	assert(p != recovery_info.ss.clone_snaps.end());
-	snaps.insert(p->second.begin(), p->second.end());
-	pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
+        set<snapid_t> snaps;
+        auto p = recovery_info.ss.clone_snaps.find(soid.snap);
+        if (p != recovery_info.ss.clone_snaps.end()) {
+          snaps.insert(p->second.begin(), p->second.end());
+          pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
+        } else {
+          ERRORDPP("{} had no clone_snaps", *pg->get_dpp(), soid);
+        }
       }
     }
 
     pg->get_peering_state().recover_got(soid,
-	recovery_info.version, is_delete, t);
+      recovery_info.version, is_delete, t);
+
+    // Increment OSD-level repair counter when this OSD recovers an object during repair
+    if (is_repair) {
+      pg->inc_osd_stat_repaired();
+    }
 
     if (pg->is_primary()) {
       if (!is_delete) {
-	auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
-	obc->obs.exists = true;
-	obc->obs.oi = recovery_info.oi;
+        auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
+        obc->obs.exists = true;
+        obc->obs.oi = recovery_info.oi;
       }
       if (!pg->is_unreadable_object(soid)) {
-	pg->get_recovery_backend()->get_recovering(soid).set_readable();
+        pg->get_recovery_backend()->get_recovering(soid).set_readable();
       }
       pg->publish_stats_to_osd();
     }
@@ -445,7 +456,14 @@ void PGRecovery::on_global_recover (
 {
   LOG_PREFIX(PGRecovery::on_global_recover);
   DEBUGDPP("{}", *pg->get_dpp(), soid);
-  pg->get_peering_state().object_recovered(soid, stat_diff);
+
+  // Increment num_objects_repaired if this is a repair operation
+  object_stat_sum_t adjusted_stat_diff = stat_diff;
+  if (pg->get_peering_state().is_repair()) {
+    adjusted_stat_diff.num_objects_repaired++;
+  }
+
+  pg->get_peering_state().object_recovered(soid, adjusted_stat_diff);
   pg->publish_stats_to_osd();
   auto& recovery_waiter = pg->get_recovery_backend()->get_recovering(soid);
   if (!is_delete)
@@ -475,6 +493,9 @@ void PGRecovery::on_peer_recover(
   LOG_PREFIX(PGRecovery::on_peer_recover);
   DEBUGDPP("{}, {} on {}", *pg->get_dpp(), oid, recovery_info.version, peer);
   pg->get_peering_state().on_peer_recover(peer, oid, recovery_info.version);
+
+  // Note: num_objects_repaired is incremented in on_global_recover()
+  // to avoid counting the same object multiple times (once per peer)
 }
 
 void PGRecovery::_committed_pushed_object(epoch_t epoch,
@@ -572,8 +593,16 @@ void PGRecovery::request_primary_scan(
 PGRecovery::interruptible_future<OperationThrottler::ThrottleReleaser>
 PGRecovery::get_backfill_throttle()
 {
+  // The retry reservation belongs to the next backfill operation. Transfer
+  // it to a scan rather than waiting for another slot while holding this one.
+  if (auto reserved = std::exchange(budget_retry_releaser, std::nullopt)) {
+    return interruptor::make_ready_future<OperationThrottler::ThrottleReleaser>(
+      std::move(*reserved));
+  }
   return interruptor::make_interruptible(
-    pg->get_shard_services().get_throttle(backfill_throttle_params));
+    pg->get_shard_services().get_throttle(
+      backfill_throttle_params,
+      crimson::osd::scheduler::throttle_level_t::recovery));
 }
 
 PGRecovery::interruptible_future<>
@@ -600,9 +629,8 @@ void PGRecovery::enqueue_push(
   if (!added)
     return;
   peering_state.prepare_backfill_for_missing(obj, v, peers);
-  // release the budget_retry_releaser now that we're dispatching a real
-  // push -- recover_object_with_throttle will acquire its own slot
-  budget_retry_releaser.reset();
+  // get_backfill_throttle() transfers any retry reservation to this push.
+  // Releasing it here would make the same work acquire and pay for QoS twice.
   std::ignore = recover_object_with_throttle(obj, v).\
   handle_exception_interruptible([] (auto) {
     ceph_abort_msg("got exception on backfill's push");
@@ -715,8 +743,14 @@ void PGRecovery::update_peers_last_backfill(
 
 bool PGRecovery::budget_available() const
 {
+  // the slot held by budget_retry_releaser is the budget for the operation
+  // being enqueued
+  if (budget_retry_releaser.has_value()) {
+    return true;
+  }
   auto &ss = pg->get_shard_services();
-  return ss.throttle_available();
+  return ss.throttle_available(
+    crimson::osd::scheduler::throttle_level_t::recovery);
 }
 
 PGRecovery::interruptible_future<>
@@ -804,6 +838,7 @@ void PGRecovery::all_replicas_recovered()
   LOG_PREFIX(PGRecovery::all_replicas_recovered);
   DEBUGDPP("posting AllReplicasRecovered event", *pg->get_dpp());
   start_peering_event_operation_listener(PeeringState::AllReplicasRecovered());
+
 }
 
 void PGRecovery::backfill_suspended()
@@ -873,6 +908,34 @@ hobject_t PGRecovery::get_temp_recovery_object(
   return pg->get_recovery_backend()->get_temp_recovery_object(
     target,
     version);
+}
+
+void PGRecovery::on_pool_migration_source_suspended()
+{
+  LOG_PREFIX(PGRecovery::on_pool_migration_source_suspended);
+  DEBUGDPP("", *pg->get_dpp());
+  // TODO
+}
+
+void PGRecovery::on_pool_migration_source_reserved()
+{
+  LOG_PREFIX(PGRecovery::on_pool_migration_source_reserved);
+  DEBUGDPP("", *pg->get_dpp());
+  // TODO
+}
+
+void PGRecovery::on_pool_migration_target_suspended(bool toofull)
+{
+  LOG_PREFIX(PGRecovery::on_pool_migration_target_suspended);
+  DEBUGDPP("", *pg->get_dpp());
+  // TODO
+}
+
+void PGRecovery::on_pool_migration_target_reserved()
+{
+  LOG_PREFIX(PGRecovery::on_pool_migration_target_reserved);
+  DEBUGDPP("", *pg->get_dpp());
+  // TODO
 }
 
 } // namespace crimson::osd

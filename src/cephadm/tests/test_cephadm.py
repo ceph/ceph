@@ -8,6 +8,7 @@ import mock
 import os
 import pytest
 import socket
+import subprocess
 import unittest
 from textwrap import dedent
 
@@ -533,10 +534,6 @@ class TestCephAdm(object):
             dest=lambda *args, **kwargs: (None, 'running', None),
         )
         funkypatch.patch(
-            'cephadm.get_unit_name',
-            dest=lambda *args, **kwargs: 'mon-unit-name',
-        )
-        funkypatch.patch(
             'cephadm.extract_uid_gid', dest=lambda *args, **kwargs: (0, 0)
         )
         _get_container = funkypatch.patch('cephadm.get_container')
@@ -604,10 +601,6 @@ class TestCephAdm(object):
         funkypatch.patch(
             'cephadm.check_unit',
             dest=lambda *args, **kwargs: (None, 'running', None),
-        )
-        funkypatch.patch(
-            'cephadm.get_unit_name',
-            dest=lambda *args, **kwargs: 'mon-unit-name',
         )
         funkypatch.patch(
             'cephadm.extract_uid_gid', dest=lambda *args, **kwargs: (0, 0)
@@ -2650,9 +2643,14 @@ class TestCephVolume(object):
 
 class TestIscsi:
     def test_unit_run(self, cephadm_fs, funkypatch):
+        # Same uid/gid as cephadm_fs fixture's cephadm.extract_uid_gid so
+        # 0o700 daemon dirs remain writable under pyfakefs.
         funkypatch.patch(
             'cephadmlib.daemons.iscsi.extract_uid_gid'
-        ).return_value = (123, 123)
+        ).return_value = (os.getuid(), os.getgid())
+        funkypatch.patch(
+            'cephadmlib.exe_utils.find_program'
+        ).return_value = '/usr/bin/python3'
 
         fsid = '9b9d7609-f4d5-4aba-94c8-effa764d96c9'
         config_json = {
@@ -2674,6 +2672,7 @@ class TestIscsi:
             with open('/var/lib/ceph/9b9d7609-f4d5-4aba-94c8-effa764d96c9/iscsi.daemon_id/unit.run') as f:
                 contents = f.read()
                 assert contents == """set -e
+if ! [ -d /sys/module/target_core_user ]; then modprobe target_core_user; fi
 if ! grep -qs /var/lib/ceph/9b9d7609-f4d5-4aba-94c8-effa764d96c9/iscsi.daemon_id/configfs /proc/mounts; then mount -t configfs none /var/lib/ceph/9b9d7609-f4d5-4aba-94c8-effa764d96c9/iscsi.daemon_id/configfs; fi
 # iscsi.daemon_id
 ! /usr/bin/docker rm -f ceph-9b9d7609-f4d5-4aba-94c8-effa764d96c9-iscsi.daemon_id 2> /dev/null
@@ -2694,6 +2693,9 @@ if [ "$1" = stop ] || [ "$1" = poststop ]; then
     ! /usr/bin/docker inspect ceph-9b9d7609-f4d5-4aba-94c8-effa764d96c9-iscsi-daemon_id-tcmu &>/dev/null
     exit $?
 fi
+if ! [ -d /sys/module/target_core_user ]; then modprobe target_core_user; fi
+if ! grep -qs /var/lib/ceph/9b9d7609-f4d5-4aba-94c8-effa764d96c9/iscsi.daemon_id/configfs /proc/mounts; then mount -t configfs none /var/lib/ceph/9b9d7609-f4d5-4aba-94c8-effa764d96c9/iscsi.daemon_id/configfs; fi
+
 
 ! /usr/bin/docker rm -f ceph-9b9d7609-f4d5-4aba-94c8-effa764d96c9-iscsi-daemon_id-tcmu 2> /dev/null
 
@@ -3451,6 +3453,127 @@ cluster_network=3.3.3.0/24, 4.4.4.0/24
         assert not ipv6
         assert _str_to_networks(cluster_network) == ['3.3.3.0/24', '4.4.4.0/24']
 
+class TestGetRouteInterface:
+
+    CALL_MOCK = 'cephadmlib.net_utils.call'
+
+    def test_ipv4_returns_dev(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'dev': 'eth0', 'prefsrc': '192.168.1.1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)) as _call:
+            assert get_route_interface(ctx, '192.168.1.5', False) == ('eth0', None)
+        cmd = _call.call_args.args[1]
+        assert cmd == ['ip', '-j', 'route', 'get', '192.168.1.5']
+
+    def test_ipv6_uses_dash_6_and_returns_dev(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '2001:db8::5', 'dev': 'eth1', 'prefsrc': '2001:db8::1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)) as _call:
+            assert get_route_interface(ctx, '2001:db8::5', True) == ('eth1', None)
+        cmd = _call.call_args.args[1]
+        assert cmd == ['ip', '-6', '-j', 'route', 'get', '2001:db8::5']
+
+    def test_route_mtu_is_returned(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'dev': 'eth0', 'mtu': 1450}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '192.168.1.5', False) == ('eth0', 1450)
+
+    def test_local_route_type_returns_lo(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.1', 'dev': 'eth0', 'type': 'local'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '192.168.1.1', False) == ('lo', None)
+
+    def test_dev_lo_returns_lo(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '127.0.0.1', 'dev': 'lo'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '127.0.0.1', False) == ('lo', None)
+
+    def test_ip_command_failure_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('', 'network is unreachable', 1)):
+            with pytest.raises(_cephadm.Error, match='ip route command failed'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_invalid_json_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('not json', '', 0)):
+            with pytest.raises(_cephadm.Error, match='invalid JSON'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_empty_route_list_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('[]', '', 0)):
+            with pytest.raises(_cephadm.Error, match='no route was returned'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_non_dict_route_entry_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(json.dumps(['oops']), '', 0)):
+            with pytest.raises(_cephadm.Error, match='unexpected route data'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_route_without_dev_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'prefsrc': '192.168.1.1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            with pytest.raises(_cephadm.Error, match='does not contain a network interface'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+
+class TestGetInterfaceMtu:
+
+    def test_valid_mtu(self):
+        from cephadmlib.host_facts import get_interface_mtu
+        with mock.patch('cephadmlib.host_facts.read_file', return_value='9000'):
+            assert get_interface_mtu('eth0') == 9000
+
+    def test_unknown_mtu_raises(self):
+        from cephadmlib.host_facts import get_interface_mtu
+        with mock.patch('cephadmlib.host_facts.read_file', return_value='Unknown'):
+            with pytest.raises(ValueError, match='Unable to determine MTU'):
+                get_interface_mtu('eth0')
+
+
+class TestCheckMtuPing:
+
+    def test_ipv4_payload_size_for_mtu_9000(self):
+        """MTU 9000 IPv4 → payload = 9000 - 28 = 8972, so -s 8972."""
+        ctx = _cephadm.CephadmContext()
+        with mock.patch('cephadm.find_program', return_value='/usr/bin/ping'), \
+             mock.patch('cephadm.call', return_value=('', '', 0)) as _call:
+            _cephadm.check_mtu_ping(ctx, '10.0.0.1', 8972, False)
+        # The path-MTU probe is the second call (first is baseline)
+        mtu_call = _call.call_args_list[1]
+        cmd = mtu_call.args[1]
+        assert '-s' in cmd
+        assert cmd[cmd.index('-s') + 1] == '8972'
+
+    def test_ipv6_payload_size_for_mtu_9000(self):
+        """MTU 9000 IPv6 → payload = 9000 - 48 = 8952, so -s 8952."""
+        ctx = _cephadm.CephadmContext()
+        with mock.patch('cephadm.find_program', return_value='/usr/bin/ping'), \
+             mock.patch('cephadm.call', return_value=('', '', 0)) as _call:
+            _cephadm.check_mtu_ping(ctx, '2001:db8::1', 8952, True)
+        mtu_call = _call.call_args_list[1]
+        cmd = mtu_call.args[1]
+        assert '-s' in cmd
+        assert cmd[cmd.index('-s') + 1] == '8952'
+        assert '-6' in cmd
+
+
 class TestSysctl:
     @mock.patch('cephadmlib.sysctl.sysctl_get')
     def test_filter_sysctl_settings(self, _sysctl_get):
@@ -3727,6 +3850,262 @@ class TestRmClusterConfigCleanup(fake_filesystem_unittest.TestCase):
 
         assert os.path.exists('/etc/ceph/ceph.conf')
         assert os.path.isdir('/etc/ceph/ceph.conf')
+
+    @mock.patch('cephadm.get_ceph_cluster_count', return_value=1)
+    @mock.patch('cephadm.daemons_summary', return_value=[])
+    @mock.patch('cephadmlib.systemd.terminate_service')
+    @mock.patch('cephadm.terminate_service')
+    @mock.patch('cephadmlib.call_wrappers.call', return_value=('', '', 0))
+    @mock.patch('cephadm.call', return_value=('', '', 0))
+    @mock.patch('cephadm.logger')
+    def test_metrics_push_dropin_directory_removed(
+        self, _logger, _call, _call2, _term, _term2, _daemons, _count
+    ):
+        """A systemctl edit drop-in must not abort cluster removal."""
+        unit_dir = '/etc/systemd/system'
+        prefix = f'ceph-{self.TEST_FSID}-metrics-push@rgw.foo'
+        self.fs.create_file(f'{unit_dir}/{prefix}.service', contents='[Service]\n')
+        self.fs.create_file(f'{unit_dir}/{prefix}.timer', contents='[Timer]\n')
+        dropin = f'{unit_dir}/{prefix}.service.d'
+        self.fs.create_file(f'{dropin}/override.conf', contents='[Service]\n')
+        # Symlink to a directory: remove the link, leave the target alone.
+        self.fs.create_dir('/var/lib/keep-me')
+        self.fs.create_file('/var/lib/keep-me/data', contents='x')
+        self.fs.create_symlink(f'{unit_dir}/{prefix}.linked.service', '/var/lib/keep-me')
+        other_fsid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        other = f'{unit_dir}/ceph-{other_fsid}-metrics-push@rgw.foo.service'
+        self.fs.create_file(other, contents='[Service]\n')
+
+        ctx = self._make_ctx()
+        _cephadm._rm_cluster(ctx, keep_logs=True, zap_osds=False)
+
+        assert not os.path.exists(f'{unit_dir}/{prefix}.service')
+        assert not os.path.exists(f'{unit_dir}/{prefix}.timer')
+        assert not os.path.exists(dropin)
+        assert not os.path.lexists(f'{unit_dir}/{prefix}.linked.service')
+        assert os.path.exists('/var/lib/keep-me/data')
+        assert os.path.exists(other)
+
+
+def _metrics_endpoint_record(endpoint, url, zone):
+    return (
+        f'endpoint={endpoint}\n'
+        f'pushgateway_url={url}\n'
+        f'zone_name={zone}\n'
+    )
+
+
+def test_metrics_push_timer_repeats_after_the_run_finishes():
+    from cephadmlib.templating import Templates
+    unit = _cephadm.templating.render(
+        _cephadm.CephadmContext(),
+        Templates.ceph_timer,
+        fsid='fsid',
+        job_description='RGW metrics push',
+        interval_sec=60,
+        randomized_delay_sec=6,
+    )
+    assert 'OnActiveSec=60s' in unit
+    assert 'OnUnitInactiveSec=60s' in unit
+    assert 'OnUnitActiveSec=' not in unit
+
+
+def test_read_metrics_push_endpoint_roundtrip(tmp_path):
+    path = tmp_path / 'metrics-push.endpoint'
+    endpoint = 'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc=1'
+    path.write_text(_metrics_endpoint_record(endpoint, 'http://h:9091', 'zone a'))
+    saved = _cephadm._read_metrics_push_endpoint(str(path))
+    assert saved['endpoint'] == endpoint
+    assert saved['pushgateway_url'] == 'http://h:9091'
+    assert saved['zone_name'] == 'zone a'
+    assert _cephadm._read_metrics_push_endpoint(str(tmp_path / 'missing')) == {}
+
+
+def test_metrics_push_target_changed_ignores_empty_record():
+    saved = {
+        'endpoint': 'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc',
+        'pushgateway_url': 'http://h:9091',
+        'zone_name': 'z1',
+    }
+    assert not _cephadm._metrics_push_target_changed(saved, 'http://h:9091', 'z1')
+    assert _cephadm._metrics_push_target_changed(saved, 'http://h:9091', 'z2')
+    assert _cephadm._metrics_push_target_changed(saved, 'http://other:9091', 'z1')
+    assert not _cephadm._metrics_push_target_changed({}, 'http://h:9091', 'z1')
+
+
+def _metrics_push_ident(tmp_path):
+    from cephadmlib.daemon_identity import DaemonIdentity
+    ident = DaemonIdentity('fsid', 'rgw', 'zone.host.a')
+    ctx = _cephadm.CephadmContext()
+    ctx.data_dir = str(tmp_path)
+    data = os.path.join(ident.data_dir(ctx.data_dir))
+    os.makedirs(data)
+    return ctx, ident, data
+
+
+def test_retire_handoff_keeps_pushgateway_group(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    path = os.path.join(data, 'metrics-push.endpoint')
+    endpoint = 'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc'
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(endpoint, 'http://h:9091', 'z1'))
+    deleted = []
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'remove_timer_unit', lambda *a, **k: None)
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group',
+        lambda *a, **k: deleted.append(a[2]) or True)
+
+    _cephadm._retire_metrics_push_timer(
+        ctx, ident,
+        desired={'pushgateway_url': 'http://h:9091', 'zone_name': 'z1'},
+        force_delete=False,
+    )
+    assert deleted == []
+    assert os.path.exists(path)
+
+
+def test_retire_disable_deletes_pushgateway_group(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    path = os.path.join(data, 'metrics-push.endpoint')
+    endpoint = 'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc'
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(endpoint, 'http://h:9091', 'z1'))
+    deleted = []
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'remove_timer_unit', lambda *a, **k: None)
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group',
+        lambda *a, **k: deleted.append(a[2]) or True)
+
+    _cephadm._retire_metrics_push_timer(
+        ctx, ident, desired=None, force_delete=True)
+    assert deleted == [endpoint]
+    assert not os.path.exists(path)
+
+
+def test_retire_retarget_deletes_previous_group(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    path = os.path.join(data, 'metrics-push.endpoint')
+    endpoint = 'http://h:9091/metrics/job/rgw-bucket-usage/zone/old'
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(endpoint, 'http://h:9091', 'oldzone'))
+    deleted = []
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'remove_timer_unit', lambda *a, **k: None)
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group',
+        lambda *a, **k: deleted.append(a[2]) or True)
+
+    _cephadm._retire_metrics_push_timer(
+        ctx, ident,
+        desired={'pushgateway_url': 'http://h:9091', 'zone_name': 'newzone'},
+        force_delete=False,
+    )
+    assert deleted == [endpoint]
+    assert not os.path.exists(path)
+
+
+def test_retire_keeps_record_when_delete_fails(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    path = os.path.join(data, 'metrics-push.endpoint')
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(
+            'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc',
+            'http://h:9091', 'z1'))
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'remove_timer_unit', lambda *a, **k: None)
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group', lambda *a, **k: False)
+
+    _cephadm._retire_metrics_push_timer(
+        ctx, ident, desired=None, force_delete=True)
+    assert os.path.exists(path)
+
+
+def test_deploy_deletes_group_when_zone_changes(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    ctx.container_engine = mock.Mock()
+    ctx.container_engine.path = '/usr/bin/podman'
+    path = os.path.join(data, 'metrics-push.endpoint')
+    endpoint = 'http://h:9091/metrics/job/rgw-bucket-usage/zone/old'
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(endpoint, 'http://h:9091', 'oldzone'))
+    events = []
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'remove_timer_unit',
+        lambda *a, **k: events.append('remove'))
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'install_timer_unit',
+        lambda *a, **k: events.append('install'))
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group',
+        lambda *a, **k: events.append(('delete', a[2])) or True)
+
+    _cephadm._deploy_metrics_push_timer(ctx, ident, {
+        'pushgateway_url': 'http://h:9091',
+        'zone_name': 'newzone',
+        'interval': 3600,
+        'timeout': 300,
+    })
+    assert events[0] == 'remove'
+    assert events[1] == ('delete', endpoint)
+    assert events[-1] == 'install'
+    assert not os.path.exists(path)
+    script = open(os.path.join(data, 'metrics-push.run')).read()
+    assert 'ENDPOINT_FILE=' in script
+    assert '-X DELETE' in script
+    assert "printf 'zone_name=%s\\n' newzone" in script
+    subprocess.check_call(['bash', '-n', os.path.join(data, 'metrics-push.run')])
+
+
+def test_deploy_keeps_group_when_target_is_unchanged(tmp_path, monkeypatch):
+    ctx, ident, data = _metrics_push_ident(tmp_path)
+    ctx.container_engine = mock.Mock()
+    ctx.container_engine.path = '/usr/bin/podman'
+    path = os.path.join(data, 'metrics-push.endpoint')
+    with open(path, 'w') as f:
+        f.write(_metrics_endpoint_record(
+            'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc',
+            'http://h:9091', 'z1'))
+    deleted = []
+    monkeypatch.setattr(
+        _cephadm.systemd_unit, 'install_timer_unit', lambda *a, **k: None)
+    monkeypatch.setattr(
+        _cephadm, '_delete_pushgateway_group',
+        lambda *a, **k: deleted.append(a[2]) or True)
+
+    _cephadm._deploy_metrics_push_timer(ctx, ident, {
+        'pushgateway_url': 'http://h:9091',
+        'zone_name': 'z1',
+        'interval': 1800,
+        'timeout': 120,
+    })
+    assert deleted == []
+    assert os.path.exists(path)
+
+
+def test_pushgateway_delete_accepts_already_gone(monkeypatch):
+    ctx = _cephadm.CephadmContext()
+    ctx.container_engine = mock.Mock()
+    ctx.container_engine.path = '/usr/bin/podman'
+    from cephadmlib.daemon_identity import DaemonIdentity
+    ident = DaemonIdentity('fsid', 'rgw', 'zone.host.a')
+    ctx.data_dir = '/var/lib/ceph'
+    seen = {}
+
+    def fake_call(ctx, cmd, **kwargs):
+        seen['cmd'] = cmd
+        if cmd[1:2] == ['ps']:
+            return 'cid\n', '', 0
+        return '404', '', 0
+
+    monkeypatch.setattr(_cephadm, 'call', fake_call)
+    assert _cephadm._delete_pushgateway_group(
+        ctx, ident, 'http://h:9091/metrics/job/rgw-bucket-usage/zone/abc')
+    assert seen['cmd'][:3] == ['/usr/bin/podman', 'exec', 'cid']
+    assert 'DELETE' in seen['cmd']
+    assert seen['cmd'][-1].endswith('/zone/abc')
 
 
 class TestZapOsds(object):

@@ -196,6 +196,14 @@ private:
 
   size_t num_read = 0;    ///< count read ops
   size_t num_write = 0;   ///< count update ops
+  bool initial_obs_dirty = false; ///< FLAG_DIRTY on the object before this op
+
+  /// obc->obs.exists as it was before the first op of this request.
+  /// The ops of a request change obc->obs, but not obc->attr_cache:
+  /// the backend updates attr_cache when the request is submitted. Xattr
+  /// reads use this value with attr_cache, so they see the object as it
+  /// was before the request, as on the classic OSD.
+  const bool initial_obs_exists;
 
   SnapContext snapc; // writer snap context
   struct CloningContext {
@@ -207,6 +215,10 @@ private:
     ObjectContextRef clone_obc;
   };
   std::unique_ptr<CloningContext> cloning_ctx;
+
+  /// the clone that a ROLLBACK op copies to the head, populated in
+  /// PGBackend::rollback()
+  ObjectContextRef rollback_to;
 
   /**
    * prepare_cloning_ctx
@@ -355,8 +367,6 @@ private:
 
   template <class Func>
   auto do_write_op(Func&& f, modified_by m = modified_by::user);
-  template <class Func>
-  auto do_write_op_attr_cache(Func&& f, modified_by m = modified_by::user);
 
   decltype(auto) dont_do_legacy_op() {
     return crimson::ct_error::operation_not_supported::make();
@@ -364,6 +374,10 @@ private:
 
   interruptible_errorated_future<osd_op_errorator>
   do_execute_op(OSDOp& osd_op);
+  interruptible_errorated_future<osd_op_errorator>
+  do_execute_op_body(OSDOp& osd_op);
+  interruptible_errorated_future<osd_op_errorator>
+  do_execute_op_remote_full_checked(OSDOp& osd_op);
 
   OpsExecuter(Ref<PG> pg,
               ObjectContextRef obc,
@@ -562,13 +576,14 @@ class PgOpsExecuter {
 
 public:
   PgOpsExecuter(const PG& pg, const MOSDOp& msg)
-    : pg(pg), nspace(msg.get_hobj().nspace) {
+    : pg(pg), m(&msg), nspace(msg.get_hobj().nspace) {
   }
 
   interruptible_future<> execute_op(OSDOp& osd_op);
 
 private:
   const PG& pg;
+  const MOSDOp* m;
   const std::string& nspace;
 };
 

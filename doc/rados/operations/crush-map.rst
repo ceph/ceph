@@ -319,9 +319,20 @@ Ceph supports two types of weight sets:
 #. A **per-pool** weight set is more flexible in that it allows placement to
    be optimized for each data pool. Additionally, weights can be adjusted
    for each position of placement, allowing the optimizer to correct for a
-   subtle skew of data toward devices with small weights relative to their
-   peers (an effect that is usually apparent only in very large clusters
-   but that can cause balancing problems).
+   skew of data toward devices and buckets with small weights relative to
+   their peers.
+
+   This skew does not depend on the size of the cluster. It arises whenever
+   a rule places the replicas or shards of a PG on items of unequal weight,
+   for example hosts or racks: when a draw lands on an item that the PG
+   already uses, CRUSH draws again, and because larger items are more likely
+   to have been chosen already, the extra draws favor the smaller items. The
+   skew is greater when the items differ more in weight and when there are
+   few items relative to the number of replicas or shards. For example, if an
+   erasure-coded pool with six shards per PG uses a ``rack`` failure domain
+   with eight racks, three of which have half the weight of the other five,
+   then each of the three smaller racks receives about 30% more data than its
+   weight calls for.
 
 When weight sets are in use, the weights associated with each node in the
 hierarchy are visible in a separate column (labeled either as ``(compat)`` or
@@ -527,6 +538,54 @@ run a command of the following form:
 
    ceph osd crush rename-bucket {oldname} {newname}
 
+Swapping Buckets
+----------------
+
+To exchange the positions of two buckets in the CRUSH hierarchy in a single
+step, run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph osd crush swap-bucket {source-bucket} {dest-bucket} [--yes-i-really-mean-it]
+
+The two buckets trade places: the name, contents, and weight of each bucket
+move to the other bucket's position in the hierarchy. Bucket IDs do not
+change. Because the swap is a single CRUSH map update, data moves once, from
+the OSDs that were under ``{dest-bucket}`` to the OSDs that were under
+``{source-bucket}``.
+
+The usual use is to replace a set of OSDs with new ones without draining the
+old OSDs to the rest of the cluster first. Add the new host (or rack) as a
+bucket that is not attached to the hierarchy, provision its OSDs, and then
+swap it with the bucket that it replaces. The new OSDs take over the old
+bucket's position, and the old OSDs are left in an unattached bucket from which
+they can be removed once the data has migrated:
+
+.. prompt:: bash $
+
+   ceph osd crush add-bucket newhost host
+   ceph osd crush swap-bucket newhost oldhost
+
+By default, the Monitor refuses the swap unless ``{source-bucket}`` is an
+orphan (that is, it has no parent in the hierarchy) and both buckets use the
+same bucket algorithm. Pass ``--yes-i-really-mean-it`` to override either
+check. Neither bucket may be an ancestor of the other, and both arguments must
+be buckets, not OSDs.
+
+For details on this command's parameters, see the following:
+
+``source-bucket``
+   :Description: The bucket whose contents take over the position of ``dest-bucket``. Normally an orphan bucket.
+   :Type: String
+   :Required: Yes
+   :Example: ``newhost``
+
+``dest-bucket``
+   :Description: The bucket that ``source-bucket`` replaces in the hierarchy.
+   :Type: String
+   :Required: Yes
+   :Example: ``oldhost``
+
 Removing a Bucket
 -----------------
 
@@ -643,7 +702,8 @@ failure domain of ``host``, then CRUSH will ensure that each replica of the
 data is stored on a unique host.  Alternatively, if you select a failure domain
 of ``rack``, then each replica of the data will be stored in a different rack.
 Your selection of failure domain should be guided by the size and its CRUSH
-topology. 
+topology. :ref:`fdcalc` shows how the CRUSH weights of the failure domains
+limit the raw capacity that a pool can use.
 
 The entire cluster hierarchy is typically nested beneath a root node that is
 named ``default``. If you have customized your hierarchy, you might want to
@@ -740,6 +800,9 @@ The relevant erasure-code profile properties are as follows:
    a CRUSH MSR rule being created.
  * **crush-device-class**: the device class on which to place data [default:
    none, which means that all devices are used].
+ * **crush-zone-failure-domain**: the CRUSH bucket type of the zones of a pool
+   or rule over more than one zone [default:
+   :confval:`osd_pool_default_zone_failure_domain`].
  * **k** and **m** (and, for the ``lrc`` plugin, **l**): these determine the
    number of erasure-code shards, affecting the resulting CRUSH rule.
 
@@ -748,12 +811,47 @@ The relevant erasure-code profile properties are as follows:
 
 .. prompt:: bash $
 
-   ceph osd crush rule create-erasure {name} {profile-name}
+   ceph osd crush rule create-erasure {name} {profile-name} [{num_zones}]
+
+``num_zones`` (default ``1``) is the number of zones that the rule spans. A
+rule over more than one zone places the ``k+m`` shards in each of
+``num_zones`` buckets of the profile's ``crush-zone-failure-domain`` type, or
+of :confval:`osd_pool_default_zone_failure_domain` if the profile does not set
+one.
 
 .. note:: When creating a new pool, it is not necessary to create the rule
    explicitly. If only the erasure-code profile is specified and the rule
    argument is omitted, then Ceph will create the CRUSH rule automatically.
 
+Replicated CRUSH rules over zones
+---------------------------------
+
+Ceph generates a CRUSH rule for each replicated pool that is stretched over
+zones without being given one: by ``ceph osd pool create {pool-name}
+--num_zones 2``, by ``ceph osd pool set {pool-name} num_zones 2``, and by
+``ceph mon enable_stretch_mode``. The generated
+rule has this form, from the pool's ``replica`` and the
+:confval:`osd_pool_default_root`, :confval:`osd_pool_default_zone_failure_domain`,
+:confval:`osd_pool_default_osd_failure_domain` and
+:confval:`osd_pool_default_class` defaults, unless the command gives them::
+
+   rule {pool-name} {
+      id 2
+      type replicated
+      step take {root}
+      step choose firstn {num_zones} type {zone_failure_domain}
+      step chooseleaf firstn {replica} type {osd_failure_domain}
+      step emit
+   }
+
+If ``{osd_failure_domain}`` is ``osd``, the rule uses ``step choose firstn``
+instead of ``step chooseleaf firstn``.
+
+A rule shared by several pools, or a rule over three or more zones for an
+individual stretch pool (see :ref:`individual_stretch_pools`), is written by hand: get the
+CRUSH map with ``ceph osd getcrushmap``, decompile it with ``crushtool -d``, add
+a rule of the form above with an unused ``id``, compile it with ``crushtool
+-c`` and set it with ``ceph osd setcrushmap``.
 
 .. _rados-crush-msr-rules:
 
@@ -775,8 +873,9 @@ OSDs and clients are required to support the CRUSH_MSR feature bit
 Deleting rules
 --------------
 
-To delete rules that are not in use by pools, run a command of the following
-form:
+The Monitors delete a rule automatically when the last pool that uses it is
+deleted or given another rule, unless it is the default replicated rule. To
+delete a rule that no pool uses, run a command of the following form:
 
 .. prompt:: bash $
 

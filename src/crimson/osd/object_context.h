@@ -79,6 +79,13 @@ public:
   using attr_cache_t = std::map<std::string, ceph::buffer::list, std::less<>>;
   attr_cache_t attr_cache;
 
+  /// The omap header, kept like attr_cache: loaded with the obc and
+  /// changed when a request is submitted, so a read sees the header as it
+  /// was before the request. std::nullopt if the OSD does not know the
+  /// header: then OMAPGETHEADER reads it from the store. Used on
+  /// replicated pools only. Kept in memory while the obc is cached.
+  std::optional<ceph::buffer::list> omap_header;
+
   CommonOBCPipeline obc_pipeline;
 
   ObjectContext(hobject_t hoid) : lock(hoid.to_str()),

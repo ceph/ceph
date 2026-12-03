@@ -34,6 +34,7 @@ public:
   void got_rep_op_reply(const MOSDRepOpReply& reply) final;
   seastar::future<> stop() final;
   void on_actingset_changed(bool same_primary) final;
+  bool auto_repair_supported() const final { return true; }
 
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,
@@ -50,6 +51,7 @@ private:
     const std::set<pg_shard_t> &pg_shards,
     crimson::osd::ObjectContextRef&& obc,
     crimson::osd::ObjectContextRef&& new_clone,
+    crimson::osd::ObjectContextRef&& rollback_to,
     ceph::os::Transaction&& txn,
     osd_op_params_t&& osd_op_p,
     epoch_t min_epoch, epoch_t max_epoch,

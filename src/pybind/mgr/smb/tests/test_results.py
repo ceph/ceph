@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 import smb.enums
@@ -167,6 +169,43 @@ def test_error_result_std():
     assert dump['resource'].get('cluster_id') == 'foo'
     assert dump['resource'].get('share_id') == 'bar'
     assert dump['msg'] == 'Whoops share fell down'
+
+
+def test_error_result_replace():
+    share = smb.resources.Share(
+        cluster_id='foo',
+        share_id='bar',
+        name='Foo Bar',
+        cephfs=smb.resources.CephFSStorage(
+            volume='myvol',
+            path='/',
+        ),
+    )
+    share2 = dataclasses.replace(share, share_id='bar2')
+    er = smb.results.ErrorResult(
+        share,
+        msg='Whoops share fell down',
+        status={'cluster_id': 'foo'},
+    )
+    er.record_warning('mind the gap')
+    er2 = er.replace_resource(share2)
+
+    assert isinstance(er2, smb.results.ErrorResult)
+    assert er2.mgr_return_value() == -11
+    dump = er2.to_simplified()
+    assert set(dump) == {
+        'success',
+        'resource',
+        'msg',
+        'cluster_id',
+        'warnings',
+    }
+    assert dump['success'] is False
+    assert dump['resource'].get('share_id') == 'bar2'
+    assert dump['msg'] == 'Whoops share fell down'
+    assert dump['cluster_id'] == 'foo'
+    assert dump['warnings'] == ['mind the gap']
+    assert er.src is share
 
 
 def test_error_result_bad_keys():
@@ -977,3 +1016,191 @@ def test_qos_batch_result_unhandled():
     dump = qbr.to_simplified()
     assert dump['success'] is False
     assert dump['msg'] == 'Something strange in the neighborhood'
+
+
+def test_resource_result_warnings():
+    share = smb.resources.Share(
+        cluster_id='foo',
+        share_id='bar',
+        name='Foo Bar',
+        cephfs=smb.resources.CephFSStorage(
+            volume='myvol',
+            path='/',
+        ),
+    )
+    rr = smb.results.ResourceResult(
+        share, success=True, warnings=["Blim", "Blam"]
+    )
+    assert rr.mgr_return_value() == 0
+    assert rr.mgr_status_value() == ''
+    dump = rr.to_simplified()
+    assert set(dump) == {'success', 'resource', 'warnings'}
+    assert dump['success'] is True
+    assert dump['resource'].get('resource_type') == 'ceph.smb.share'
+    assert dump['resource'].get('cluster_id') == 'foo'
+    assert dump['resource'].get('share_id') == 'bar'
+    assert dump['warnings'] == ['Blim', 'Blam']
+
+
+def test_result_group_warnings(cs2):
+    cluster, share, share2 = cs2
+    rg = smb.results.ResultGroup(
+        initial_results=[
+            smb.results.ResourceResult(
+                cluster,
+                success=True,
+                warnings=['Flim', 'Flam'],
+            ),
+            smb.results.ResourceResult(
+                share,
+                success=True,
+                warnings=['Blim', 'Blam'],
+            ),
+            smb.results.ResourceResult(
+                share2,
+                success=True,
+                warnings=['Glim', 'Glam', 'Glom'],
+            ),
+        ]
+    )
+
+    assert rg.mgr_return_value() == 0
+    assert rg.mgr_status_value() == ''
+    dump = rg.to_simplified()
+    assert set(dump) == {'success', 'results', 'warnings_summary'}
+    assert dump['success'] is True
+    assert len(dump['results']) == 3
+    assert dump['warnings_summary']['count'] == 7
+    assert len(dump['warnings_summary']['recap']) == 6
+    assert dump['warnings_summary']['recap'][0] == 'Flim'
+    assert dump['warnings_summary']['recap'][-1].startswith('2 other')
+
+
+def test_resource_result_combine_ok():
+    share = smb.resources.Share(
+        cluster_id='foo',
+        share_id='bar',
+        name='Foo Bar',
+        cephfs=smb.resources.CephFSStorage(
+            volume='myvol',
+            path='/',
+        ),
+    )
+    rr1 = smb.results.ResourceResult(
+        share, success=True, warnings=["Blim", "Blam"]
+    )
+    rr2 = smb.results.ResourceResult(
+        share, success=True, status={'state': 'created'}
+    )
+    rr3 = rr2.combine(rr1)
+    assert rr3.mgr_return_value() == 0
+    assert rr3.mgr_status_value() == ''
+    dump = rr3.to_simplified()
+    assert set(dump) == {'success', 'resource', 'warnings', 'state'}
+    assert dump['success'] is True
+    assert dump['resource'].get('resource_type') == 'ceph.smb.share'
+    assert dump['resource'].get('cluster_id') == 'foo'
+    assert dump['resource'].get('share_id') == 'bar'
+    assert dump['warnings'] == ['Blim', 'Blam']
+    assert dump['state'] == 'created'
+
+
+def test_resource_result_combine_fail():
+    share = smb.resources.Share(
+        cluster_id='foo',
+        share_id='bar',
+        name='Foo Bar',
+        cephfs=smb.resources.CephFSStorage(
+            volume='myvol',
+            path='/',
+        ),
+    )
+    rr1 = smb.results.ErrorResult(share, msg='Whoops share fell down')
+    rr2 = smb.results.ErrorResult(share, msg='Whoops share blew up')
+    with pytest.raises(ValueError):
+        rr2.combine(rr1)
+
+
+def test_result_group_merge(cs2):
+    cluster, share, share2 = cs2
+    rg1 = smb.results.ResultGroup(
+        initial_results=[
+            smb.results.ResourceResult(
+                cluster,
+                success=True,
+                warnings=['Flim', 'Flam'],
+            ),
+            smb.results.ResourceResult(
+                share,
+                success=True,
+                warnings=['Blim', 'Blam'],
+            ),
+            smb.results.ResourceResult(
+                share2,
+                success=True,
+                warnings=['Glim', 'Glam', 'Glom'],
+            ),
+        ]
+    )
+    rg2 = smb.results.ResultGroup(
+        initial_results=[
+            smb.results.ResourceResult.processed(
+                cluster, smb.enums.State.UPDATED
+            ),
+            smb.results.ResourceResult.processed(
+                share, smb.enums.State.UPDATED
+            ),
+            smb.results.ResourceResult.processed(
+                share2, smb.enums.State.UPDATED
+            ),
+        ]
+    )
+
+    rg2.merge(rg1)
+    rr1, rr2, rr3 = list(rg2)
+    assert rr1.src == cluster
+    assert rr1.success
+    assert rr1.warnings == ['Flim', 'Flam']
+    assert rr1.status == {'state': smb.enums.State.UPDATED}
+
+    assert rr2.src == share
+    assert rr2.success
+    assert rr2.warnings == ['Blim', 'Blam']
+    assert rr2.status == {'state': smb.enums.State.UPDATED}
+
+    assert rr3.src == share2
+    assert rr3.success
+    assert rr3.warnings == ['Glim', 'Glam', 'Glom']
+    assert rr3.status == {'state': smb.enums.State.UPDATED}
+
+
+def test_result_group_replace(cs2):
+    cluster, share, share2 = cs2
+    checked = smb.results.ResourceResult.checked(cluster)
+    checked.record_warning('obsolete enabled-state warning')
+    other = smb.results.ResourceResult.checked(share)
+    other.record_warning('unrelated warning')
+    group = smb.results.ResultGroup([checked, other])
+    error = smb.results.ErrorResult(
+        cluster,
+        msg='transition rejected',
+        status={
+            'cluster_id': cluster.cluster_id,
+            'hint': {'note': 'create first'},
+        },
+    )
+    group.replace(error)
+    assert list(group) == [error, other]
+    data = group.to_simplified()
+    assert data['success'] is False
+    assert data['results'][0]['msg'] == 'transition rejected'
+    assert data['results'][0]['hint'] == {'note': 'create first'}
+    assert 'checked' not in data['results'][0]
+    assert 'warnings' not in data['results'][0]
+    assert data['warnings_summary']['recap'] == ['unrelated warning']
+    # Results without a matching resource are appended.
+    unmatched = smb.results.ErrorResult(share2, msg='share rejected')
+    invalid = smb.results.InvalidResourceResult({}, msg='invalid input')
+    group.replace(unmatched)
+    group.replace(invalid)
+    assert list(group) == [error, other, unmatched, invalid]

@@ -58,6 +58,7 @@ using mempool_xattr_map = xattr_map<mempool::mds_co::pool_allocator>; // FIXME b
 class Locker {
 public:
   Locker(MDSRank *m, MDCache *c);
+  ~Locker();
 
   SimpleLock *get_lock(int lock_type, const MDSCacheObjectInfo &info);
   
@@ -160,6 +161,11 @@ public:
   // process_request_cap_release to preserve ordering.
   bool should_defer_client_cap_frozen(CInode *in);
 
+  // hold back a cap flush/flushsnap that follows a snap this rank has
+  // prepared but not yet committed (see handle_client_caps).
+  bool should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m);
+  void retry_client_caps_for_snap(inodeno_t ino);
+
   void process_request_cap_release(const MDRequestRef& mdr, client_t client, const ceph_mds_request_release& r,
 				   std::string_view dname);
 
@@ -215,6 +221,12 @@ public:
   void handle_client_lease(const cref_t<MClientLease> &m);
 
   void issue_client_lease(CDentry *dn, CInode *in, const MDRequestRef &mdr, utime_t now, bufferlist &bl);
+  /// whether the directory lets mdr's client hold dentry leases in it at all
+  bool can_lease_dentries_in(CInode *diri, const MDRequestRef &mdr);
+  /// issue_client_lease() for a caller that has asked can_lease_dentries_in()
+  /// once for all the dentries of a directory
+  void issue_client_lease(CDentry *dn, CInode *in, const MDRequestRef &mdr, utime_t now,
+			  bufferlist &bl, bool dir_leasable);
   void revoke_client_leases(SimpleLock *lock);
   void encode_lease(bufferlist& bl, const session_info_t& info, const LeaseStat& ls);
 
@@ -299,5 +311,9 @@ private:
   MDSRank *mds;
   MDCache *mdcache;
   xlist<ScatterLock*> updated_filelocks;
+
+  // cap messages held back by should_defer_client_caps_for_snap(), in
+  // arrival order
+  std::map<inodeno_t, std::vector<cref_t<MClientCaps>>> caps_waiting_for_snap;
 };
 #endif

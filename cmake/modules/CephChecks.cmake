@@ -49,11 +49,6 @@ if(LINUX)
   CHECK_INCLUDE_FILES("sched.h" HAVE_SCHED)
 endif()
 CHECK_INCLUDE_FILES("valgrind/helgrind.h" HAVE_VALGRIND_HELGRIND_H)
-CHECK_INCLUDE_FILES("openssl/engine.h" HAVE_OPENSSL_ENGINE_H)
-option(WITH_OPENSSL_ENGINE "Build with OpenSSL Engine Support")
-if(WITH_OPENSSL_ENGINE AND NOT HAVE_OPENSSL_ENGINE)
-  message(FATAL_ERROR "Can't find openssl/engine.h")
-endif()
 
 include(CheckTypeSize)
 set(CMAKE_EXTRA_INCLUDE_FILES "linux/types.h" "netinet/in.h")
@@ -206,12 +201,3 @@ try_compile(HAVE_LINK_EXCLUDE_LIBS
   ${CMAKE_CURRENT_BINARY_DIR}
   SOURCES ${CMAKE_CURRENT_LIST_DIR}/CephCheck_link.c
   LINK_LIBRARIES "-Wl,--exclude-libs,ALL")
-
-# Mold linker applies --exclude-libs after version script processing,
-# which hides .symver-aliased symbols (e.g. rados_*) even when the
-# version script lists them as global.  Disable --exclude-libs for Mold;
-# version scripts already control symbol visibility.
-if(HAVE_LINK_EXCLUDE_LIBS AND USING_MOLD_LINKER)
-  message(STATUS "Mold linker -- disabling --exclude-libs (incompatible with .symver)")
-  set(HAVE_LINK_EXCLUDE_LIBS FALSE CACHE INTERNAL "" FORCE)
-endif()

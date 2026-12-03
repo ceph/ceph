@@ -40,6 +40,7 @@
 #include "messages/MMDSMap.h"
 #include "messages/MMDSTableRequest.h"
 #include "messages/MMDSMetrics.h"
+#include "msg/Messenger.h"
 
 #include "mgr/MgrClient.h"
 
@@ -484,6 +485,7 @@ MDSRank::MDSRank(
     damage_table(whoami_), sessionmap(this),
     op_tracker(g_ceph_context, g_conf()->mds_enable_op_tracker,
                g_conf()->osd_num_op_tracker_shard),
+    phase_tracker(msgr->cct, mds_lock_),
     progress_thread(this), whoami(whoami_),
     purge_queue(g_ceph_context, whoami_,
       mdsmap_->get_metadata_pool(), objecter,
@@ -512,6 +514,8 @@ MDSRank::MDSRank(
   purge_queue.update_op_limit(*mdsmap);
 
   objecter->unset_honor_pool_full();
+  // Clients must direct ops to the source of a pool migration
+  objecter->set_honor_pool_migration();
 
   finisher = new Finisher(cct, "MDSRank", "mds-rank-fin");
 
@@ -540,6 +544,8 @@ MDSRank::MDSRank(
                                            cct->_conf->mds_op_history_duration);
   op_tracker.set_history_slow_op_size_and_threshold(cct->_conf->mds_op_history_slow_op_size,
                                                     cct->_conf->mds_op_history_slow_op_threshold);
+
+  phase_tracker.set_enabled(cct->_conf.get_val<bool>("mds_enable_phase_tracker"));
 
   schedule_update_timer_task();
 }
@@ -709,7 +715,13 @@ void MDSRank::set_mdsmap_multimds_snaps_allowed()
 
 void MDSRankDispatcher::tick()
 {
+  MDSPhaseTracker::Timer phase_timer(&phase_tracker, l_mdsp_tick);
+
   heartbeat_reset();
+
+  /* mds_lock accounting is cumulative in the mutex itself; fold it into the
+   * perf counters here rather than on every acquisition. */
+  phase_tracker.update_lock_stats();
 
   if (beacon.is_laggy()) {
     dout(1) << "skipping upkeep work because connection to Monitors appears laggy" << dendl;
@@ -730,6 +742,7 @@ void MDSRankDispatcher::tick()
 
   // ...
   if (is_clientreplay() || is_active() || is_stopping()) {
+    MDSPhaseTracker::Timer locker_timer(&phase_tracker, l_mdsp_locker_tick);
     server->clear_laggy_clients();
     server->find_idle_sessions();
     server->evict_cap_revoke_non_responders();
@@ -746,7 +759,10 @@ void MDSRankDispatcher::tick()
     server->reconnect_tick();
 
   if (is_active()) {
-    balancer->tick();
+    {
+      MDSPhaseTracker::Timer balancer_timer(&phase_tracker, l_mdsp_balancer_tick);
+      balancer->tick();
+    }
     mdcache->find_stale_fragment_freeze();
     mdcache->migrator->find_stale_export_freeze();
 
@@ -1230,6 +1246,9 @@ bool MDSRank::is_valid_message(const cref_t<Message> &m) {
 
 void MDSRank::handle_message(const cref_t<Message> &m)
 {
+  MDSPhaseTracker::Timer phase_timer(
+    &phase_tracker, MDSPhaseTracker::phase_for_message(m->get_type()));
+
   int port = m->get_type() & 0xff00;
 
   switch (port) {
@@ -1322,6 +1341,7 @@ void MDSRank::_advance_queues()
   ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
 
   if (!finished_queue.empty()) {
+    MDSPhaseTracker::Timer phase_timer(&phase_tracker, l_mdsp_finished_contexts);
     dout(7) << "mds has " << finished_queue.size() << " queued contexts" << dendl;
     while (!finished_queue.empty()) {
       auto fin = finished_queue.front();
@@ -2037,6 +2057,9 @@ void MDSRank::reconnect_done()
 void MDSRank::rejoin_joint_start()
 {
   dout(1) << "rejoin_joint_start" << dendl;
+  // Refresh recovery_set so a creating->active rank picks up peers already
+  // in recovery, and a recovering rank picks up newly active survivors.
+  calc_recovery_set();
   mdcache->rejoin_send_rejoins();
 }
 void MDSRank::rejoin_start()
@@ -2400,6 +2423,7 @@ void MDSRankDispatcher::handle_mds_map(
 	    // -> stopped (missing) -> starting -> active
 	    restart.insert(r);
 	    mdcache->migrator->handle_mds_failure_or_stop(r);
+	    mdcache->drop_stray_requests_to(r);
 	    if (mdsmap->get_tableserver() == whoami)
 	      snapserver->handle_mds_failure_or_stop(r);
 	  }
@@ -2510,14 +2534,21 @@ void MDSRankDispatcher::handle_mds_map(
       set<mds_rank_t> olddis, dis;
       oldmap.get_mds_set_lower_bound(olddis, MDSMap::STATE_REJOIN);
       mdsmap->get_mds_set_lower_bound(dis, MDSMap::STATE_REJOIN);
+      bool send_rejoins = false;
       for (const auto& r : dis) {
 	if (r == whoami)
 	  continue; // not me
 	if (!olddis.count(r) || restart.count(r)) {  // newly so?
 	  mdcache->kick_discovers(r);
 	  mdcache->kick_open_ino_peers(r);
+	  send_rejoins = true;
 	}
       }
+      // Retry OP_WEAK that was skipped while this peer was still below
+      // rejoin. Only from rejoin, and only if an OP_WEAK was deferred:
+      // an active rank can still be importing/exporting.
+      if (send_rejoins && is_rejoin())
+	mdcache->rejoin_send_rejoins_if_pending();
     }
   }
 
@@ -2579,6 +2610,7 @@ void MDSRankDispatcher::handle_mds_map(
     for (const auto& r : stopped)
       if (oldstopped.count(r) == 0) {     // newly so?
 	mdcache->migrator->handle_mds_failure_or_stop(r);
+	mdcache->drop_stray_requests_to(r);
 	if (mdsmap->get_tableserver() == whoami)
 	  snapserver->handle_mds_failure_or_stop(r);
       }
@@ -2644,6 +2676,7 @@ void MDSRank::handle_mds_failure(mds_rank_t who)
   dout(5) << "handle_mds_failure mds." << who << dendl;
 
   mdcache->handle_mds_failure(who);
+  mdcache->drop_stray_requests_to(who);
 
   if (mdsmap->get_tableserver() == whoami)
     snapserver->handle_mds_failure_or_stop(who);
@@ -3121,6 +3154,11 @@ void MDSRankDispatcher::handle_asok_command(
     std::lock_guard l(mds_lock);
     mdcache->stray_status(ctx);
     return;
+  } else if (command == "dump phase times") {
+    /* deliberately without mds_lock: the whole point is to report how busy
+     * the lock is, and taking it here would both perturb that and block on
+     * whatever phase we are trying to measure */
+    phase_tracker.dump(f);
   } else if (command == "dump qos") {
     std::lock_guard l(mds_lock);
     mds_dmclock_scheduler->dump(f);
@@ -3316,8 +3354,9 @@ int MDSRank::_command_export_dir(
     std::string_view path,
     mds_rank_t target)
 {
+  auto fp = filepath(path, {.drop_trailing = true});
+
   std::lock_guard l(mds_lock);
-  filepath fp(path);
 
   if (target == whoami || !mdsmap->is_up(target) || !mdsmap->is_in(target)) {
     derr << "bad MDS target " << target << dendl;
@@ -3354,10 +3393,11 @@ void MDSRank::command_dump_tree(const cmdmap_t &cmdmap, std::ostream &ss, Format
   }
 
   auto dump = [&](Formatter *f) {
+    auto fp = filepath(root, {.drop_trailing = true});
     std::lock_guard l(mds_lock);
-    CInode *in = mdcache->cache_traverse(filepath(root.c_str()));
+    CInode *in = mdcache->cache_traverse(fp);
     if (!in) {
-      ss << "inode for path '" << filepath(root.c_str()) << "' is not in cache";
+      ss << "inode for path '" << fp << "' is not in cache";
       return;
     }
     f->open_array_section("inodes");
@@ -3393,7 +3433,8 @@ CDir *MDSRank::_command_dirfrag_get(
     return NULL;
   }
 
-  CInode *in = mdcache->cache_traverse(filepath(path.c_str()));
+  auto fp = filepath(path, {.drop_trailing = true});
+  CInode *in = mdcache->cache_traverse(fp);
   if (!in) {
     // TODO really we should load something in if it's not in cache,
     // but the infrastructure is harder, and we might still be unable
@@ -3469,7 +3510,8 @@ bool MDSRank::command_dirfrag_merge(
     return false;
   }
 
-  CInode *in = mdcache->cache_traverse(filepath(path.c_str()));
+  auto fp = filepath(path, {.drop_trailing = true});
+  CInode *in = mdcache->cache_traverse(fp);
   if (!in) {
     ss << "directory '" << path << "' inode not in cache";
     return false;
@@ -3499,7 +3541,8 @@ bool MDSRank::command_dirfrag_ls(
     return false;
   }
 
-  CInode *in = mdcache->cache_traverse(filepath(path.c_str()));
+  auto fp = filepath(path, {.drop_trailing = true});
+  CInode *in = mdcache->cache_traverse(fp);
   if (!in) {
     ss << "directory inode not in cache";
     return false;
@@ -3660,7 +3703,8 @@ void MDSRank::command_dump_dir(Formatter *f, const cmdmap_t &cmdmap, std::ostrea
   bool dentry_dump = false;
   cmd_getval(cmdmap, "dentry_dump", dentry_dump);
 
-  CInode *in = mdcache->cache_traverse(filepath(path.c_str()));
+  auto fp = filepath(path, {.drop_trailing = true});
+  CInode *in = mdcache->cache_traverse(fp);
   if (!in) {
     ss << "directory inode not in cache";
     return;
@@ -4172,6 +4216,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_dump_cache_threshold_file",
     "mds_dump_cache_threshold_formatter",
     "mds_enable_op_tracker",
+    "mds_enable_phase_tracker",
     "mds_export_ephemeral_distributed",
     "mds_export_ephemeral_random",
     "mds_export_ephemeral_random_max",
@@ -4245,6 +4290,9 @@ void MDSRankDispatcher::handle_conf_change(const ConfigProxy& conf, const std::s
   }
   if (changed.count("mds_enable_op_tracker")) {
     op_tracker.set_tracking(conf->mds_enable_op_tracker);
+  }
+  if (changed.count("mds_enable_phase_tracker")) {
+    phase_tracker.set_enabled(conf.get_val<bool>("mds_enable_phase_tracker"));
   }
   if (changed.count("mds_extraordinary_events_dump_interval")) {
     reset_event_flags();

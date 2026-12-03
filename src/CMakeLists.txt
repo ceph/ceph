@@ -1,5 +1,6 @@
 include(GetGitRevisionDescription)
 include(CheckCXXCompilerFlag)
+include(CheckLinkerFlag)
 
 # for erasure and compressor plugins
 set(CEPH_INSTALL_PKGLIBDIR ${CMAKE_INSTALL_LIBDIR}/${PROJECT_NAME})
@@ -174,19 +175,19 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-private-field>)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-address-of-packed-member>)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-unknown-warning-option>)
+  # might reach a GCC C compiler, which ignores unknown -Wno- but not -W options
   add_compile_options(
     -Wno-unused-function
     -Wno-unused-local-typedef
     -Wno-varargs
     -Wno-gnu-designator
     -Wno-missing-braces
-    -Wno-parentheses
-    -Wno-deprecated-register)
+    -Wno-parentheses)
   if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 18)
     add_compile_options(
     -Wno-vla-cxx-extension)
   endif()
-  if(FREEBSD)
+  if(FREEBSD AND NOT CMAKE_LINKER_TYPE)
     # Need to use the GNU binutils linker to get versioning right.
     string(APPEND CMAKE_EXE_LINKER_FLAGS " -fuse-ld=/usr/local/bin/ld -Wno-unused-command-line-argument")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -fuse-ld=/usr/local/bin/ld -Wno-unused-command-line-argument")
@@ -195,6 +196,17 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -undefined dynamic_lookup")
   endif()
 endif(CMAKE_CXX_COMPILER_ID STREQUAL GNU)
+
+# checked per language, since the C and C++ compilers may differ
+add_compile_options($<$<COMPILE_LANG_AND_ID:C,AppleClang,Clang>:-Wconditional-uninitialized>)
+add_compile_options($<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang>:-Wconditional-uninitialized>)
+
+# --copy-dt-needed-entries is a GNU ld option; lld, Apple's ld64 and
+# lld in MinGW mode reject it. Test the linker instead of the OS or
+# the compiler, since clang on Linux uses GNU ld by default.
+# Recheck on each configure, as the linker may have changed.
+unset(HAVE_LINK_COPY_DT_NEEDED_ENTRIES CACHE)
+check_linker_flag(CXX "-Wl,--copy-dt-needed-entries" HAVE_LINK_COPY_DT_NEEDED_ENTRIES)
 
 if(WITH_CEPH_DEBUG_MUTEX)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-DCEPH_DEBUG_MUTEX>)
@@ -451,14 +463,16 @@ else()
 endif()
 
 # in osd/PeeringState.h, the number of elements in PeeringState::Active::reactions
-# is now 21 which exceeds the default value of BOOST_MPL_LIMIT_VECTOR_SIZE, which
-# is 20. so we need to override it. see
+# now exceeds the default value of BOOST_MPL_LIMIT_LIST_SIZE, which is 20, so we
+# override it. The limit must be a multiple of 10, and
+# BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS forces the preprocessor to regenerate the
+# mpl::list machinery for the requested size. see
 # https://www.boost.org/doc/libs/1_74_0/libs/mpl/doc/refmanual/limit-list-size.html
 # link with this library, if your code includes osd/PeeringState.h (indirectly)
 add_library(Boost::MPL INTERFACE IMPORTED)
 set_target_properties(Boost::MPL PROPERTIES
   INTERFACE_COMPILE_DEFINITIONS
-    "BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS;BOOST_MPL_LIMIT_LIST_SIZE=30")
+    "BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS;BOOST_MPL_LIMIT_LIST_SIZE=40")
 
 if(WITH_CRIMSON)
   find_package(c-ares 1.13.0 QUIET)
@@ -481,11 +495,12 @@ if(WITH_CRIMSON)
     set(Seastar_SANITIZE "OFF" CACHE STRING "" FORCE)
   endif()
   if(Seastar_DPDK)
-    find_package(DPDK QUIET)
-    if(NOT DPDK_FOUND)
-      include(BuildDPDK)
-      build_dpdk(${CMAKE_BINARY_DIR}/src/dpdk)
+    if(WITH_CRIMSON_SPDK OR WITH_SPDK)
+      message(FATAL_ERROR "Seastar_DPDK cannot be enabled together with SPDK: "
+        "SPDK links its own bundled DPDK. "
+        "Set WITH_CRIMSON_SPDK=OFF and WITH_SPDK=OFF")
     endif()
+    find_package(DPDK REQUIRED)
   endif()
   set(old_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -516,6 +531,7 @@ if(WITH_CRIMSON)
     "-Wno-sign-compare"
     "-Wno-attributes"
     "-Wno-pessimizing-move"
+    "$<$<CXX_COMPILER_ID:Clang>:-Wno-conditional-uninitialized>"
     "-Wno-address-of-packed-member")
   if(WITH_ASAN)
     # As built here (RelWithDebInfo) seastar keeps its own allocator, which
@@ -536,7 +552,6 @@ set(libcommon_files
   ceph_ver.c
   global/global_context.cc
   xxHash/xxhash.c
-  include/filepath.cc
   include/invoke_date.cc
   include/object.cc
   include/client_t.cc
@@ -572,6 +587,7 @@ set(libcommon_files
   osd/osd_types.cc
   osdc/Striper.cc
   osdc/Objecter.cc
+  osdc/crimson_core_route/session_routes.cc
   osdc/error_code.cc
   osdc/SplitOp.cc
   librbd/Features.cc
@@ -1121,7 +1137,10 @@ if(WITH_NVMEOF_GATEWAY_MONITOR_CLIENT)
     nvmeof/NVMeofGwMonitorGroupClient.cc
     nvmeof/NVMeofGwMonitorClient.cc)
   add_executable(ceph-nvmeof-monitor-client ${ceph_nvmeof_monitor_client_srcs})
-  add_dependencies(ceph-nvmeof-monitor-client ceph-common)
+  # Own target: Ninja runs protoc without waiting for the client's deps.
+  add_custom_target(nvmeof_protos
+    DEPENDS ${nvmeof_gateway_proto_srcs} ${nvmeof_monitor_proto_srcs})
+  add_dependencies(ceph-nvmeof-monitor-client nvmeof_protos)
   if(_HAVE_ABSEIL)
     target_compile_definitions(ceph-nvmeof-monitor-client PRIVATE HAVE_ABSEIL)
     target_compile_definitions(ceph-mon PRIVATE HAVE_ABSEIL)
@@ -1167,10 +1186,13 @@ endif(WITH_RBD)
 
 # RadosGW
 if(WITH_RADOSGW)
-  if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+  # s3select parquet, arrow flight and s3vectors (lancedb) use the Arrow C++ API
+  if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT OR WITH_RADOSGW_LANCEDB)
     if(WITH_SYSTEM_ARROW)
       find_package(Arrow 9 REQUIRED QUIET)
-      find_package(Parquet 9 REQUIRED QUIET)
+      if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+        find_package(Parquet 9 REQUIRED QUIET)
+      endif()
     else()
       # find arrow's dependencies
       if (WITH_SYSTEM_UTF8PROC)
@@ -1184,7 +1206,7 @@ if(WITH_RADOSGW)
       include(BuildArrow)
       build_arrow()
     endif(WITH_SYSTEM_ARROW)
-  endif(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+  endif(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT OR WITH_RADOSGW_LANCEDB)
 
   add_subdirectory(crypto)
   add_subdirectory(libkmip)

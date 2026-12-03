@@ -23,6 +23,7 @@
 %bcond_with make_check
 %bcond_with cmake_verbose_logging
 %bcond_without ceph_test_package
+%bcond_with radosgw_fdb
 %ifarch s390
 %bcond_with tcmalloc
 %else
@@ -165,18 +166,6 @@
   [ $jobs -lt 1 ] && jobs=1 \
   echo $jobs )
 
-# $1==1: fresh install; $1==0: removal. Skip try-restart on upgrade ($1>1).
-%define ceph_mgr_module_scripts() \
-%post %1\
-if [ $1 -eq 1 ] ; then\
-    /usr/bin/systemctl try-restart ceph-mgr.target >/dev/null 2>&1 || :\
-fi\
-\
-%postun %1\
-if [ $1 -eq 1 ] ; then\
-    /usr/bin/systemctl try-restart ceph-mgr.target >/dev/null 2>&1 || :\
-fi
-
 %if 0%{?_smp_ncpus_max} == 0
 %if 0%{?__isa_bits} == 32
 # 32-bit builds can use 3G memory max, which is not enough even for -j2
@@ -233,6 +222,7 @@ ExclusiveArch:  x86_64 aarch64 ppc64le s390x riscv64
 Requires:       ceph-osd = %{_epoch_prefix}%{version}-%{release}
 Requires:       ceph-mds = %{_epoch_prefix}%{version}-%{release}
 Requires:       ceph-mgr = %{_epoch_prefix}%{version}-%{release}
+Requires:       ceph-mgr-modules-standard = %{_epoch_prefix}%{version}-%{release}
 Requires:       ceph-mon = %{_epoch_prefix}%{version}-%{release}
 Requires(post):	binutils
 %if 0%{with cephfs_java}
@@ -246,6 +236,9 @@ BuildRequires:	selinux-policy-devel
 %endif
 BuildRequires:	gperf
 BuildRequires:  cmake > 3.5
+%if %{with radosgw_fdb}
+BuildRequires:  foundationdb-clients >= 7.3
+%endif
 BuildRequires:	pkgconfig(fuse3)
 BuildRequires:	git
 BuildRequires:	pkgconfig(grpc++)
@@ -433,6 +426,12 @@ BuildRequires:	python3-devel
 %endif
 %if 0%{?openruyi}
 BuildRequires:	ninja
+%endif
+%if 0%{with crimson}
+BuildRequires:	meson
+BuildRequires:	python3dist(jinja2)
+BuildRequires:	python3dist(pyelftools)
+BuildRequires:	python3dist(tabulate)
 %endif
 # distro-conditional make check dependencies
 %if 0%{with make_check}
@@ -637,6 +636,7 @@ Requires:	    libcephsqlite = %{_epoch_prefix}%{version}-%{release}
 %if 0%{?weak_deps}
 Recommends:	ceph-mgr-alerts = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-cephadm = %{_epoch_prefix}%{version}-%{release}
+Recommends:	ceph-mgr-ceph-secrets = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-cli-api = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-dashboard = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-diskprediction-local = %{_epoch_prefix}%{version}-%{release}
@@ -804,6 +804,7 @@ Requires:       python3dist(pyopenssl)
 Requires:       cephadm = %{_epoch_prefix}%{version}-%{release}
 Requires:       python3dist(cherrypy)
 Requires:       python3dist(jinja2)
+Requires:       python3dist(routes)
 %if 0%{?suse_version}
 Requires:       openssh
 %endif
@@ -813,6 +814,16 @@ Requires:       openssh-clients
 %description mgr-cephadm
 ceph-mgr-cephadm is a ceph-mgr module for orchestration functions using
 the integrated cephadm deployment tool management operations.
+
+%package mgr-ceph-secrets
+BuildArch:         noarch
+Summary:           Ceph Manager module for managing secrets
+%if 0%{?suse_version}
+Group:             System/Filesystems
+%endif
+Requires:          ceph-mgr = %{_epoch_prefix}%{version}-%{release}
+%description mgr-ceph-secrets
+ceph-mgr-ceph-secrets is a ceph-mgr module providing secret management.
 
 %package mgr-cli-api
 BuildArch:      noarch
@@ -1802,6 +1813,7 @@ cmake .. \
 %else
     -DWITH_RADOSGW_AMQP_ENDPOINT:BOOL=OFF \
 %endif
+    -DWITH_RADOSGW_FDB:BOOL=%{with radosgw_fdb} \
 %if 0%{with kafka_endpoint}
     -DWITH_RADOSGW_KAFKA_ENDPOINT:BOOL=ON \
 %else
@@ -2118,11 +2130,12 @@ exit 0
 %{_bindir}/rbd-replay-many
 %{_bindir}/rbdmap
 %{_bindir}/rgw-gap-list
-%{_bindir}/rgw-gap-list-comparator
 %{_bindir}/rgw-orphan-list
 %{_bindir}/rgw-policy-check
 %{_bindir}/rgw-policy-test
 %{_bindir}/rgw-restore-bucket-index
+%{_bindir}/rgw-export-bucket-usage
+%{_bindir}/rgw-format-bucket-usage
 %{_sbindir}/mount.ceph
 %if 0%{?suse_version} && 0%{?suse_version} < 1550
 /sbin/mount.ceph
@@ -2294,12 +2307,8 @@ fi
 %files mgr-dashboard
 %{_datadir}/ceph/mgr/dashboard
 
-%ceph_mgr_module_scripts mgr-dashboard
-
 %files mgr-diskprediction-local
 %{_datadir}/ceph/mgr/diskprediction_local
-
-%ceph_mgr_module_scripts mgr-diskprediction-local
 
 %files mgr-modules-core
 %dir %{_datadir}/ceph/mgr
@@ -2319,117 +2328,74 @@ fi
 %files mgr-alerts
 %{_datadir}/ceph/mgr/alerts
 
-%ceph_mgr_module_scripts mgr-alerts
-
 %files mgr-influx
 %{_datadir}/ceph/mgr/influx
-
-%ceph_mgr_module_scripts mgr-influx
 
 %files mgr-insights
 %{_datadir}/ceph/mgr/insights
 
-%ceph_mgr_module_scripts mgr-insights
-
 %files mgr-iostat
 %{_datadir}/ceph/mgr/iostat
-
-%ceph_mgr_module_scripts mgr-iostat
 
 %files mgr-localpool
 %{_datadir}/ceph/mgr/localpool
 
-%ceph_mgr_module_scripts mgr-localpool
-
 %files mgr-mds-autoscaler
 %{_datadir}/ceph/mgr/mds_autoscaler
-
-%ceph_mgr_module_scripts mgr-mds-autoscaler
 
 %files mgr-mirroring
 %{_datadir}/ceph/mgr/mirroring
 
-%ceph_mgr_module_scripts mgr-mirroring
-
 %files mgr-nfs
 %{_datadir}/ceph/mgr/nfs
-
-%ceph_mgr_module_scripts mgr-nfs
 
 %files mgr-nvmeof
 %{_datadir}/ceph/mgr/nvmeof
 
-%ceph_mgr_module_scripts mgr-nvmeof
-
 %files mgr-osd-perf-query
 %{_datadir}/ceph/mgr/osd_perf_query
-
-%ceph_mgr_module_scripts mgr-osd-perf-query
 
 %files mgr-osd-support
 %{_datadir}/ceph/mgr/osd_support
 
-%ceph_mgr_module_scripts mgr-osd-support
-
 %files mgr-prometheus
 %{_datadir}/ceph/mgr/prometheus
-
-%ceph_mgr_module_scripts mgr-prometheus
 
 %files mgr-rgw
 %{_datadir}/ceph/mgr/rgw
 
-%ceph_mgr_module_scripts mgr-rgw
-
 %files mgr-selftest
 %{_datadir}/ceph/mgr/selftest
-
-%ceph_mgr_module_scripts mgr-selftest
 
 %files mgr-smb
 %{_datadir}/ceph/mgr/smb
 
-%ceph_mgr_module_scripts mgr-smb
-
 %files mgr-snap-schedule
 %{_datadir}/ceph/mgr/snap_schedule
-
-%ceph_mgr_module_scripts mgr-snap-schedule
 
 %files mgr-stats
 %{_datadir}/ceph/mgr/stats
 
-%ceph_mgr_module_scripts mgr-stats
-
 %files mgr-telegraf
 %{_datadir}/ceph/mgr/telegraf
-
-%ceph_mgr_module_scripts mgr-telegraf
 
 %files mgr-test-orchestrator
 %{_datadir}/ceph/mgr/test_orchestrator
 
-%ceph_mgr_module_scripts mgr-test-orchestrator
-
 %files mgr-rook
 %{_datadir}/ceph/mgr/rook
-
-%ceph_mgr_module_scripts mgr-rook
 
 %files mgr-k8sevents
 %{_datadir}/ceph/mgr/k8sevents
 
-%ceph_mgr_module_scripts mgr-k8sevents
-
 %files mgr-cephadm
 %{_datadir}/ceph/mgr/cephadm
 
-%ceph_mgr_module_scripts mgr-cephadm
+%files mgr-ceph-secrets
+%{_datadir}/ceph/mgr/ceph_secrets
 
 %files mgr-cli-api
 %{_datadir}/ceph/mgr/cli_api
-
-%ceph_mgr_module_scripts mgr-cli-api
 
 %files mon
 %{_bindir}/ceph-mon
@@ -2672,6 +2638,9 @@ fi
 %doc %{_docdir}/ceph/sample.ceph.conf
 %dir %{_libdir}/ceph
 %{_libdir}/ceph/libceph-common.so.*
+%if 0%{with lancedb}
+%{_libdir}/ceph/librgw_lancedb.so.*
+%endif
 %{_bindir}/rgw-standalone
 %{_bindir}/rgw-standalone-admin
 %dir %{_localstatedir}/lib/ceph/radosgw
@@ -2899,6 +2868,10 @@ fi
 
 %files -n librgw2
 %{_libdir}/librgw.so.*
+%if 0%{with lancedb}
+%dir %{_libdir}/ceph
+%{_libdir}/ceph/librgw_lancedb.so.*
+%endif
 %if %{with lttng}
 %{_libdir}/librgw_op_tp.so.*
 %{_libdir}/librgw_rados_tp.so.*

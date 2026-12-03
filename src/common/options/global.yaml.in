@@ -1333,6 +1333,20 @@ options:
   desc: Time before an idle connection is closed (seconds)
   default: 900
   with_legacy: true
+- name: ms_connection_stall_timeout
+  type: uint
+  level: advanced
+  desc: Reset a lossless connection when no message has been acknowledged for
+    this long while messages are outstanding (seconds, 0 to disable)
+  long_desc: A TCP connection can stop delivering data while both ends still
+    consider it open. Each end checks its own messages against its own setting,
+    so either end can reset the connection. After a reset, a client or a peer
+    daemon (OSD to OSD, MDS to MDS, mon to mon) reconnects and resends the
+    unacknowledged messages, while a server end, such as an MDS's connection to
+    a client, closes it and waits for the peer to reconnect. Only msgr2
+    connections are checked.
+  default: 0
+  with_legacy: true
 - name: ms_pq_max_tokens_per_priority
   type: uint
   level: dev
@@ -1373,6 +1387,15 @@ options:
   level: dev
   desc: Inject various internal delays to induce races (seconds)
   default: 0
+  with_legacy: true
+- name: ms_inject_blackhole_lossless
+  type: bool
+  level: dev
+  desc: Stop all I/O on the next lossless connection to an OSD, without closing
+    it (testing only)
+  default: false
+  flags:
+  - runtime
   with_legacy: true
 - name: ms_inject_network_congestion
   type: uint
@@ -2089,19 +2112,19 @@ options:
   see_also:
   - mon_debug_dump_transactions
   with_legacy: true
-- name: mon_debug_no_require_tentacle
+- name: mon_debug_no_require_umbrella
   type: bool
   level: dev
-  desc: Do not require the Tentacle feature for new Monitor clusters
+  desc: Do not require the Umbrella feature for new Monitor clusters
   default: false
   services:
   - mon
   flags:
   - cluster_create
-- name: mon_debug_no_require_umbrella
+- name: mon_debug_no_require_vampire
   type: bool
   level: dev
-  desc: Do not require the Umbrella feature for new Monitor clusters
+  desc: Do not require the Vampire feature for new Monitor clusters
   default: false
   services:
   - mon
@@ -2493,6 +2516,14 @@ options:
   level: dev
   default: 32
   with_legacy: true
+- name: objecter_dispatch_to_session_strand
+  type: bool
+  level: advanced
+  desc: Offload OSD session message handlers to a per-session ASIO strand instead of running them on the messenger thread
+  long_desc: When false (default), OSD op replies, watch notifies, backoffs, and OSD command replies are handled directly on the messenger thread (pre-strand behavior). When true, handlers are posted to the per-OSDSession strand. Enable for NFS-Ganesha / FSAL_CEPH workloads that benefit from not blocking messenger dispatch; leave disabled for latency-sensitive small-IO clients such as librbd fio.
+  default: false
+  flags:
+  - startup
 # suppress watch pings
 - name: objecter_inject_no_watch_ping
   type: bool
@@ -2613,15 +2644,23 @@ options:
 - name: osd_pool_default_size
   type: uint
   level: advanced
-  desc: the number of copies of an object for new replicated pools
-  fmt_desc: Sets the number of replicas for objects in the pool. The default
-    value is the same as
-    ``ceph osd pool set {pool-name} size {size}``.
+  desc: the number of copies in each zone of an object for new replicated pools
+  long_desc: A replicated pool over num_zones zones gets num_zones times this many copies,
+    so this option is the default replica of a pool, not its size. It keeps the name size
+    for backward compatibility; for a pool of one zone, replica and size are the same.
+  fmt_desc: Sets the number of replicas in each zone for objects in new replicated
+    pools, the ``replica`` of the pool. A pool over ``num_zones`` zones gets
+    ``num_zones`` times this many copies. The option keeps the name ``size`` for
+    backward compatibility; for a pool of one zone, ``replica`` and ``size`` are the
+    same. The default value is the same as
+    ``ceph osd pool set {pool-name} replica {replica}``.
   default: 3
   services:
   - mon
   min: 0
   max: 10
+  see_also:
+  - osd_pool_default_num_zones
   flags:
   - runtime
 - name: osd_pool_default_min_size
@@ -2633,14 +2672,16 @@ options:
     order to acknowledge an I/O operation to the client. If minimum is not met, Ceph
     will not acknowledge the I/O to the client, which may result in data loss. This
     setting ensures a minimum number of replicas when operating in degraded mode. The
-    default value is 0 which means no particular minimum. If 0, minimum is size - (size
-    / 2).
+    default value is 0 which means no particular minimum. If 0, minimum is replica -
+    (replica / 2), where replica is the number of copies in each zone (the size of a
+    pool in one zone).
   fmt_desc: Sets the minimum number of written replicas for objects in the pool in
     order to acknowledge an I/O operation to the client.  If minimum is not met, Ceph
     will not acknowledge the I/O to the client, **which may result in data loss**.
     This setting ensures a minimum number of replicas when operating in ``degraded``
     mode. The default value is ``0`` which means no particular minimum. If ``0``, minimum
-    is ``size - (size / 2)``.
+    is ``replica - (replica / 2)``, where ``replica`` is the number of copies in each
+    zone (the ``size`` of a pool in one zone).
   default: 0
   services:
   - mon
@@ -2866,6 +2907,81 @@ options:
   flags:
   - runtime
   with_legacy: true
+- name: osd_pool_default_num_zones
+  type: int
+  level: advanced
+  desc: Default number of zones for new pools
+  long_desc: Sets the default number of zones used when creating a new pool, 1 or 2. A
+    value of 1 (the default) means no zone-based stretch layout. A pool with 2 zones
+    keeps a full copy in each of two CRUSH buckets of the zone failure domain type, gets
+    a CRUSH rule generated for it unless it is given one, and puts the cluster in
+    stretch mode. This value can be overridden at pool creation time by passing the
+    ``num_zones`` argument explicitly.
+  default: 1
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_zone_failure_domain
+  min: 1
+  flags:
+  - runtime
+- name: osd_pool_default_zone_failure_domain
+  type: str
+  level: advanced
+  desc: Default CRUSH zone failure domain for pools over zones
+  long_desc: Sets the default CRUSH failure domain type (such as datacenter) used to separate
+    zones when a pool gets more than one zone (num_zones > 1) and no explicit zone failure
+    domain is provided. Erasure coded pools are created with the one in their erasure code
+    profile; the default profile gets it from this option when the profile is created, and ceph
+    osd pool default set writes it there while the default pool type is erasure.
+  default: datacenter
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_num_zones
+  flags:
+  - runtime
+- name: osd_pool_default_osd_failure_domain
+  type: str
+  level: advanced
+  desc: Default CRUSH failure domain within a zone for new pools
+  long_desc: The CRUSH bucket type (for example, host or rack) that the copies of a replicated
+    pool are spread over, within each zone. It is used for the CRUSH rules generated for new
+    replicated pools. Erasure coded pools take it from their erasure code profile; the default
+    profile gets it from this option when the profile is created, and ceph osd pool default
+    set writes it there while the default pool type is erasure.
+  default: host
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_zone_failure_domain
+  flags:
+  - runtime
+- name: osd_pool_default_root
+  type: str
+  level: advanced
+  desc: Default CRUSH root for new pools
+  long_desc: The CRUSH root of the rules generated for new replicated pools. Erasure coded pools
+    take it from their erasure code profile; the default profile gets it from this option when
+    the profile is created, and ceph osd pool default set writes it there while the default pool
+    type is erasure.
+  default: default
+  services:
+  - mon
+  flags:
+  - runtime
+- name: osd_pool_default_class
+  type: str
+  level: advanced
+  desc: Default device class for new pools; empty means any class
+  long_desc: The device class of the rules generated for new replicated pools; empty means any
+    class. Erasure coded pools take it from their erasure code profile; the default
+    profile gets it from this option when the profile is created, and ceph osd pool default
+    set writes it there while the default pool type is erasure.
+  services:
+  - mon
+  flags:
+  - runtime
 # min target size for a HitSet
 - name: osd_hit_set_min_size
   type: int
@@ -3399,6 +3515,11 @@ options:
   level: dev
   default: false
   with_legacy: true
+# inject a single copyfrom failure with a specific errno then self-clear
+- name: osd_debug_inject_copyfrom_single_error
+  type: int
+  level: dev
+  default: 0
 - name: osd_debug_misdirected_ops
   type: bool
   level: dev
@@ -4244,7 +4365,15 @@ options:
   default: false
   with_legacy: true
 - name: bdev_enable_discard
-  desc: Enable OSD devices trimming during in runtime
+  desc: Discard (TRIM) space on OSD devices as it is freed
+  long_desc: When enabled, BlueStore sends a discard (TRIM) request to the
+    device for space that it frees, which can help an SSD sustain write
+    performance. Discards are costly for many drives and can increase client
+    latency, and many drives perform well without them. Some drives,
+    especially older ones, do not implement discard properly. Before enabling
+    this option for many OSDs, update one drive of each model to the latest
+    available firmware, and enable this option first on the OSD that uses
+    that drive, as a canary.
   type: bool
   level: advanced
   default: false
@@ -4267,9 +4396,9 @@ options:
   - bdev_enable_discard
   - bdev_async_discard_max_pending
 - name: bdev_async_discard
-  long_desc: When set this works like an alias for 'bdev_async_discard_threads = 1"
+  long_desc: When set this works like an alias for 'bdev_async_discard_threads = 1'
     mode to avoid implicit async discard mode disablement after upgrade.
-    Ignored if 'dev_asunc_discard_threads' is greater than zero.
+    Ignored if 'bdev_async_discard_threads' is greater than zero.
     This parameter is DEPRECATED and provided for backward compatibility for
     Squid minor releases only.
     PLEASE SWITCH TO 'bdev_async_discard_threads' USE.

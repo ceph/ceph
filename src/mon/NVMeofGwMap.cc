@@ -84,7 +84,7 @@ int NVMeofGwMap::cfg_add_gw(
   const NvmeGwId &gw_id, const NvmeGroupKey& group_key, uint64_t features)
 {
   std::set<NvmeAnaGrpId> allocated;
-  if (HAVE_FEATURE(features, NVMEOFHAMAP)) {
+  {
     auto gw_epoch_it = gw_epoch.find(group_key);
     if (gw_epoch_it == gw_epoch.end()) {
       gw_epoch[group_key] = epoch;
@@ -170,15 +170,18 @@ int NVMeofGwMap::cfg_add_gw(
 int NVMeofGwMap::cfg_delete_gw(
   const NvmeGwId &gw_id, const NvmeGroupKey& group_key)
 {
-  if (HAVE_FEATURE(mon->get_quorum_con_features(), NVMEOFHA)) {
-    dout(10) << " has NVMEOFHA: 1" << dendl;
+  {
     for (auto& [created_gw_id, state]: created_gws[group_key]) {
       if (created_gw_id == gw_id) {
         if (state.availability == gw_availability_t::GW_AVAILABLE) {
 		   /*prevent failover because blocklisting right now cause IO errors */
 		   dout(4) << "Delete GW: set skip-failovers for group " << gw_id
 				   << " group " << group_key << dendl;
-		   skip_failovers_for_group(group_key, DELAY_FAILOVERS_INTERVAL_SEC);
+		   const auto delay = g_conf().get_val<std::chrono::seconds>(
+		     "mon_nvmeofgw_delay_internal_failovers");
+		   if (delay > std::chrono::seconds(0)) {
+		     skip_failovers_for_group(group_key, delay);
+		   }
 		}
         state.availability = gw_availability_t::GW_DELETING;
         dout(4) << " Deleting  GW :"<< gw_id  << " in state  "
@@ -189,8 +192,6 @@ int NVMeofGwMap::cfg_delete_gw(
         return 0;
       }
     }
-  } else {
-    return do_delete_gw(gw_id, group_key);
   }
   return -EINVAL;
 }
@@ -272,6 +273,11 @@ int NVMeofGwMap::cfg_admin_state_change(const NvmeGwId &gw_id,
         dout(4) << "GW-id set admin Disabled " << group_key
                 << " " << gw_id << dendl;
         if (st.availability == gw_availability_t::GW_AVAILABLE) {
+          const auto delay = g_conf().get_val<std::chrono::seconds>(
+            "mon_nvmeofgw_delay_internal_failovers");
+          if (delay > std::chrono::seconds(0)) {
+            skip_failovers_for_group(group_key, delay);
+          }
           process_gw_map_gw_down(gw_id, group_key, propose_pending);
         }
         st.gw_admin_state = state;
@@ -292,18 +298,41 @@ int NVMeofGwMap::cfg_admin_state_change(const NvmeGwId &gw_id,
   return 0;
 }
 
-int NVMeofGwMap::is_ok_to_stop(const NvmeGroupKey& group_key)
+int NVMeofGwMap::is_ok_to_stop(const NvmeGroupKey& group_key, const NvmeGwId &gw_id,
+    bool gw_present,  bool disable_if_ok, bool &propose_pending)
 {
   auto grp_it = created_gws.find(group_key);
   if (grp_it == created_gws.end()) {
     return -ENOENT;
   }
-
   const uint32_t num_gws = grp_it->second.size();
   uint32_t num_down_gws = 0;
   uint32_t num_avail_gws = 0;
 
-  for (const auto& [gw_id, state] : grp_it->second) {
+  if (gw_present) {
+    if (created_gws[group_key].find(gw_id) == created_gws[group_key].end()) {
+       dout(1) << "ok to stop not approved: gw not found " << gw_id << dendl;
+       return -ENOENT;
+    }
+    if (created_gws[group_key][gw_id].gw_admin_state ==
+          gw_admin_state_t::GW_ADMIN_DISABLED) {
+      dout(1) << "the gw is already in state "
+              << created_gws[group_key][gw_id].gw_admin_state << dendl;
+      return -EALREADY;
+    }
+    /* It is safe to stop the Gateway that is not Active - no impact on IOs*/
+    if (created_gws[group_key][gw_id].availability
+      != gw_availability_t::GW_AVAILABLE ) {
+          dout(1) << "Safe to stop the gw " << gw_id << " in availability state "
+                  << created_gws[group_key][gw_id].availability << dendl;
+      if (disable_if_ok) {
+        return cfg_admin_state_change(gw_id, group_key,
+           gw_admin_state_t::GW_ADMIN_DISABLED, propose_pending);
+      }
+      return 0;
+    }
+  }
+  for (const auto& [_, state] : grp_it->second) {
     if (state.availability != gw_availability_t::GW_AVAILABLE) {
       num_down_gws++; // GWs passing redeploy process
     } else {
@@ -319,8 +348,21 @@ int NVMeofGwMap::is_ok_to_stop(const NvmeGroupKey& group_key)
   if (num_avail_gws == 0) {
     return -EBUSY;
   } else if (max_down_gws == 0 || max_down_gws > num_down_gws) {
-    return 0;
+      if (gw_present) {
+        if (disable_if_ok) {
+          dout(1) << "ok to stop approved: set gw to admin disabled " << gw_id << dendl;
+          return cfg_admin_state_change(gw_id, group_key, gw_admin_state_t::GW_ADMIN_DISABLED,
+                                 propose_pending);
+        } else {
+          dout(1) << "the probe approved" << dendl;
+          return 0;
+        }
+      } else {
+        dout(1) << "the probe approved" << dendl;
+        return 0;
+      }
   } else {
+    dout(1) << "not approved - busy" << dendl;
     return -EBUSY;
   }
 }
@@ -607,7 +649,7 @@ void NVMeofGwMap::set_addr_vect(const NvmeGwId &gw_id,
 
 void NVMeofGwMap::increment_gw_epoch(const NvmeGroupKey& group_key)
 {
-  if (HAVE_FEATURE(mon->get_quorum_con_features(), NVMEOFHAMAP)) {
+  {
     if (gw_epoch.find(group_key) == gw_epoch.end()) {
       gw_epoch[group_key] = epoch;
       dout(4) << "recreated GW epoch of " << group_key
@@ -660,18 +702,27 @@ void NVMeofGwMap::track_deleting_gws(const NvmeGroupKey& group_key,
 }
 
 void NVMeofGwMap::skip_failovers_for_group(const NvmeGroupKey& group_key,
-   int interval_sec)
+   std::chrono::seconds interval)
 {
-  std::chrono::seconds skip_failovers;
-  if (interval_sec == 0) {
+  std::chrono::seconds skip_failovers = interval;
+  if (interval == std::chrono::seconds(0)) {
     skip_failovers = g_conf().get_val<std::chrono::seconds>
 	      ("mon_nvmeofgw_skip_failovers_interval");
-	} else {
-	skip_failovers = std::chrono::seconds(interval_sec);
   }
+  const auto new_ts = std::chrono::system_clock::now() + skip_failovers;
+  bool updated = false;
   for (auto& gw_created: created_gws[group_key]) {
-    gw_created.second.allow_failovers_ts = std::chrono::system_clock::now()
-        + skip_failovers;
+    // Never shorten a skip-failovers period that is already active:
+    // set the new timestamp only if the current one is not set, already
+    // expired, or completes before the new interval.
+    if (gw_created.second.allow_failovers_ts < new_ts) {
+      gw_created.second.allow_failovers_ts = new_ts;
+      updated = true;
+    }
+  }
+  if (updated) {
+    dout(4) << "skip-failovers set for group " << group_key << " for "
+            << skip_failovers.count() << " sec" << dendl;
   }
 }
 
@@ -788,6 +839,23 @@ void NVMeofGwMap::process_gw_map_ka(
     validate_gw_map(group_key);
     increment_gw_epoch(group_key);
   }
+}
+
+bool NVMeofGwMap::consume_expired_skip_failovers()
+{
+  const std::chrono::system_clock::time_point not_set{};
+  const auto now = std::chrono::system_clock::now();
+  bool expired = false;
+  for (auto& [group_key, gws_states] : created_gws) {
+    for (auto& [gw_id, state] : gws_states) {
+      if (state.allow_failovers_ts != not_set &&
+          state.allow_failovers_ts <= now) {
+        state.allow_failovers_ts = not_set;
+        expired = true;
+      }
+    }
+  }
+  return expired;
 }
 
 void NVMeofGwMap::handle_abandoned_ana_groups(bool& propose)
