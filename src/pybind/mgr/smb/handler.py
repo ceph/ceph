@@ -42,6 +42,7 @@ from .enums import (
     State,
     UserGroupSourceType,
 )
+from .fs import CephFSSubvolumeResolutionError
 from .internal import (
     ClusterEntry,
     CommonResourceEntry,
@@ -120,6 +121,9 @@ class ClusterChangeGroup:
         self.ext_ceph_clusters = ext_ceph_clusters
         # a cache for modified entries
         self.cache = config_store.EntryCache()
+        # shares left out of the generated config because their CephFS path
+        # can no longer be resolved (share_id -> (subvolume name, reason))
+        self.stale_shares: Dict[str, Tuple[str, str]] = {}
 
     def cache_updated_entry(self, entry: ConfigEntry) -> None:
         self.cache[entry.full_key] = entry
@@ -439,9 +443,40 @@ class ClusterConfigHandler:
                 results = db_results
                 staging.prune_linked_entries()
             _reconcile_store(staging.destination_store)
-            with _store_transaction(staging.destination_store):
-                self._sync_modified(results)
+            try:
+                with _store_transaction(staging.destination_store):
+                    self._sync_modified(results)
+            except ErrorResult as err:
+                # the resources were already saved to the internal store
+                # (an earlier transaction) and are published by the next
+                # successful sync of the cluster.
+                log.warning('sync failed: %s', err.msg)
+                results.replace(self._sync_error_result(results, err))
         return results
+
+    def _sync_error_result(
+        self, results: ResultGroup, err: ErrorResult
+    ) -> ErrorResult:
+        """Return an error result for the resource the user acted on so that
+        a failed sync is reported as a single failed result.
+        """
+        cluster_id = getattr(err.src, 'cluster_id', None)
+        target = next(
+            (
+                r
+                for r in results.resources(check=False)
+                if getattr(r.src, 'cluster_id', None) == cluster_id
+            ),
+            None,
+        ) or next(results.resources(check=False), None)
+        if target is None:
+            return err
+        status = dict(err.status or {})
+        status['hint'] = {
+            'note': 'the change was saved but could not be published to '
+            'the cluster; it is retried on the next change to the cluster',
+        }
+        return ErrorResult(target.src, msg=err.msg, status=status)
 
     def cluster_ids(self) -> List[str]:
         return list(ClusterEntry.ids(self.internal_store))
@@ -584,9 +619,10 @@ class ClusterConfigHandler:
 
     def _sync_clusters(
         self, modified_cluster_ids: Optional[Collection[str]] = None
-    ) -> None:
+    ) -> List[ClusterChangeGroup]:
         """Trigger synchronization for all the clusters listed in
         `modified_cluster_ids` or all clusters if None.
+        Returns the change groups that were synchronized.
         """
         present_cluster_ids = set()
         removed_cluster_ids = set()
@@ -657,6 +693,7 @@ class ClusterConfigHandler:
             removed_cluster_ids = ext_ids - set(cluster_ids)
         for cluster_id in removed_cluster_ids:
             self._remove_cluster(cluster_id)
+        return change_groups
 
     def _sync_modified(self, updated: ResultGroup) -> None:
         # Only new clusters start as not yet orchestrated.
@@ -679,7 +716,57 @@ class ClusterConfigHandler:
                         {'cluster_id': cluster_id, 'orch_submitted': False}
                     )
         cluster_ids = self._find_modifications(updated)
-        self._sync_clusters(cluster_ids)
+        change_groups = self._sync_clusters(cluster_ids)
+        self._warn_stale_shares(change_groups, updated)
+
+    def _warn_stale_shares(
+        self,
+        change_groups: Iterable[ClusterChangeGroup],
+        updated: ResultGroup,
+    ) -> None:
+        """Report shares that were left out of their cluster's config in the
+        additional_results of a result for the same cluster. The requested
+        operation itself has succeeded so this must not fail the result.
+        """
+        for change_group in change_groups:
+            if not change_group.stale_shares:
+                continue
+            cluster_id = change_group.cluster.cluster_id
+            # only attach to a result that belongs to this cluster: either
+            # a resource of the cluster or one it references (e.g. a join
+            # auth that triggered the sync). Never use an unrelated one.
+            recorder = next(
+                (
+                    r
+                    for r in updated.resources()
+                    if _result_affects_cluster(r.src, change_group)
+                ),
+                None,
+            )
+            for share_id, (subvolume, reason) in sorted(
+                change_group.stale_shares.items()
+            ):
+                msg = (
+                    f"Subvolume issue for cluster '{cluster_id}' with share "
+                    f"'{share_id}'. This may indicate that one or more "
+                    "shares reference a subvolume that no longer exists. "
+                    "Please verify share configurations and remove or "
+                    "update any shares with invalid subvolume references."
+                )
+                log.warning('%s (reason: %s)', msg, reason)
+                if not recorder:
+                    continue
+                entry: Dict[str, Any] = {
+                    'msg': msg,
+                    'success': False,
+                    'cluster_id': cluster_id,
+                    'share_id': share_id,
+                }
+                if subvolume:
+                    entry['subvolume_id'] = subvolume
+                status = cast(Dict[str, Any], recorder.status or {})
+                status.setdefault('additional_results', []).append(entry)
+                recorder.status = status
 
     def _find_modifications(self, updated: ResultGroup) -> Collection[str]:
         """Given a ResultGroup tracking what was recently updated in the
@@ -769,6 +856,17 @@ class ClusterConfigHandler:
             for share in change_group.shares
             if share.rgw is not None
         }
+        # Create RGW authorizer for this cluster configuration
+        rgw_authorizer = RGWAuthorizer(self._mon_cmd_issuer)
+        cluster_conf = _ClusterConf.assemble(
+            change_group,
+            self._path_resolver,
+            self._authorizer,
+            rgw_authorizer,
+        )
+        # generate the config first: if this fails nothing external has been
+        # written yet so the public and private stores stay consistent
+        cluster_config = _generate_config(cluster_conf)
         # save the various object types
         previous_info = _swap_pending_cluster_info(
             self.public_store,
@@ -778,15 +876,7 @@ class ClusterConfigHandler:
         _save_pending_join_auths(self.priv_store, change_group)
         _save_pending_users_and_groups(self.priv_store, change_group)
         _save_pending_tls_credentials(self.priv_store, change_group)
-        # Create RGW authorizer for this cluster configuration
-        rgw_authorizer = RGWAuthorizer(self._mon_cmd_issuer)
-        cluster_conf = _ClusterConf.assemble(
-            change_group,
-            self._path_resolver,
-            self._authorizer,
-            rgw_authorizer,
-        )
-        _save_pending_config(self.public_store, cluster_conf)
+        _save_pending_config(self.public_store, cluster_conf, cluster_config)
         _save_pending_rgw_config(self.priv_store, cluster_conf)
         # remove any stray objects
         external.rm_other_in_ns(
@@ -1045,6 +1135,42 @@ class _ClusterConf:
         )
 
 
+def _result_affects_cluster(
+    src: SMBResource, change_group: ClusterChangeGroup
+) -> bool:
+    """Return true if the resource belongs to, or is referenced by, the
+    cluster in the change group.
+    """
+    cluster_id = change_group.cluster.cluster_id
+    if getattr(src, 'cluster_id', None) == cluster_id:
+        return True
+    if getattr(src, 'linked_to_cluster', None) == cluster_id:
+        return True
+    if isinstance(src, resources.JoinAuth):
+        return any(r.auth_id == src.auth_id for r in change_group.join_auths)
+    if isinstance(src, resources.UsersAndGroups):
+        return any(
+            r.users_groups_id == src.users_groups_id
+            for r in change_group.users_and_groups
+        )
+    if isinstance(src, resources.TLSCredential):
+        return any(
+            r.tls_credential_id == src.tls_credential_id
+            for r in change_group.tls_credentials
+        )
+    if isinstance(src, resources.RGWCredential):
+        return any(
+            r.rgw_credential_id == src.rgw_credential_id
+            for r in change_group.rgw_credentials
+        )
+    if isinstance(src, resources.ExternalCephCluster):
+        return any(
+            r.external_ceph_cluster_id == src.external_ceph_cluster_id
+            for r in change_group.ext_ceph_clusters
+        )
+    return False
+
+
 def _generate_rgw_share(
     conf: _ShareConf,
     cred_map: Dict[str, resources.RGWCredential],
@@ -1285,6 +1411,9 @@ def _generate_share_hosts_access(
 def _generate_config(conf: _ClusterConf) -> Dict[str, Any]:
     cluster_global_opts = {}
     cluster = conf.resource
+    # NOTE: stale shares (see below) are intentionally still counted here.
+    # persistent handles can not be re-enabled once disabled, so a share that
+    # is temporarily left out of the config must not change this setting.
     persistent_handles = resources.requires_persistent_handles(
         cluster, (share.resource for share in conf.shares)
     )
@@ -1350,14 +1479,36 @@ def _generate_config(conf: _ClusterConf) -> Dict[str, Any]:
         c.rgw_credential_id: c for c in conf.change_group.rgw_credentials
     }
 
-    share_configs = {
-        share.resource.name: (
-            _generate_rgw_share(share, cred_map)
-            if share.resource.rgw
-            else _generate_share(share)
-        )
-        for share in conf.shares
-    }
+    share_configs: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for share in conf.shares:
+        if share.resource.rgw:
+            share_configs[share.resource.name] = _generate_rgw_share(
+                share, cred_map
+            )
+            continue
+        try:
+            share_configs[share.resource.name] = _generate_share(share)
+        except CephFSSubvolumeResolutionError as err:
+            if not err.is_missing:
+                # possibly transient: do not unpublish a live share. Abort
+                # the sync with an error naming the share.
+                raise ErrorResult(
+                    share.resource,
+                    msg=(
+                        f"share '{share.resource.share_id}': "
+                        f'unable to resolve subvolume: {err.reason}'
+                    ),
+                    status={
+                        'cluster_id': share.resource.cluster_id,
+                        'shares': [share.resource.share_id],
+                    },
+                ) from err
+            # one share with a missing subvolume must not stop the rest of
+            # the cluster's shares from being published
+            conf.change_group.stale_shares[share.resource.share_id] = (
+                share.resource.checked_cephfs.subvolume,
+                err.reason,
+            )
 
     instance_features = []
     if cluster.is_clustered():
@@ -1668,9 +1819,9 @@ def _save_pending_tls_credentials(
 def _save_pending_config(
     store: ConfigStore,
     cluster_conf: _ClusterConf,
+    cconfig: Dict[str, Any],
 ) -> None:
-    # generate the cluster configuration and save it in the public store
-    cconfig = _generate_config(cluster_conf)
+    # save the generated cluster configuration in the public store
     centry = store[external.config_key(cluster_conf.resource.cluster_id)]
     centry.set(cconfig)
     cluster_conf.change_group.cache_updated_entry(centry)
