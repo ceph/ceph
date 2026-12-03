@@ -2116,6 +2116,24 @@ void print_error_summary(const std::vector<ObjectResult>& results) {
   std::cerr << "====================================================="
             << std::endl;
 }
+
+// Print the summary for a run in which no errors were recorded, in the same
+// style as the failure summary.
+void print_success_summary(const std::vector<ObjectResult>& results) {
+  g_ceph_context->_log->flush();
+  std::cout << "\n=================== TEST SUCCEEDED ==================="
+            << std::endl;
+  std::cout << fmt::format("No errors recorded across {} object(s):",
+                           results.size())
+            << std::endl;
+  for (const auto& r : results) {
+    std::cout << fmt::format("  Object {}: {} IOs, {}", r.name, r.num_io,
+                             r.outcome)
+              << std::endl;
+  }
+  std::cout << "====================================================="
+            << std::endl;
+}
 }  // namespace
 
 bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
@@ -2296,6 +2314,7 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
     return false;
   }
 
+  print_success_summary(results);
   return true;
 }
 
