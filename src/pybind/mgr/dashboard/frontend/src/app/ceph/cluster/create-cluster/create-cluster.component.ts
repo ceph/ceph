@@ -30,7 +30,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 import { DriveGroup } from '../osd/osd-form/drive-group.model';
-import { Icons } from '~/app/shared/enum/icons.enum';
+import { IconSize } from '~/app/shared/enum/icons.enum';
 
 const STEP_LABELS = {
   ADD_HOSTS: $localize`Add Hosts`,
