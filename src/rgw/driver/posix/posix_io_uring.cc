@@ -216,6 +216,42 @@ std::vector<std::string> NSFSIOConf::get_tracked_keys() const noexcept
           "rgw_nsfs_read_chunk_size", "rgw_nsfs_write_chunk_size"};
 }
 
+POSIXIOConf::POSIXIOConf(ConfigProxy& conf)
+  : conf(conf)
+{
+  conf.add_observer(this);
+  refresh();
+}
+
+POSIXIOConf::~POSIXIOConf()
+{
+  conf.remove_observer(this);
+}
+
+void POSIXIOConf::refresh()
+{
+  // As NSFSIOConf::refresh():  callbacks can run concurrently, so the
+  // reads are serialized with the stores.
+  std::lock_guard lock(refresh_mutex);
+  sync_policy = rgw::posix::parse_sync_policy(
+      conf.get_val<std::string>("rgw_posix_sync_policy"));
+  direct_io = conf.get_val<bool>("rgw_posix_direct_io");
+  read_fadvise = conf.get_val<int64_t>("rgw_posix_read_fadvise");
+  write_fadvise = conf.get_val<int64_t>("rgw_posix_write_fadvise");
+  get_iodepth = conf.get_val<uint64_t>("rgw_posix_get_iodepth");
+  put_iodepth = conf.get_val<uint64_t>("rgw_posix_put_iodepth");
+  read_chunk_size = conf.get_val<Option::size_t>("rgw_posix_read_chunk_size");
+  write_chunk_size = conf.get_val<Option::size_t>("rgw_posix_write_chunk_size");
+}
+
+std::vector<std::string> POSIXIOConf::get_tracked_keys() const noexcept
+{
+  return {"rgw_posix_sync_policy", "rgw_posix_direct_io",
+          "rgw_posix_read_fadvise", "rgw_posix_write_fadvise",
+          "rgw_posix_get_iodepth", "rgw_posix_put_iodepth",
+          "rgw_posix_read_chunk_size", "rgw_posix_write_chunk_size"};
+}
+
 bool posix_try_use_uring(const DoutPrefixProvider* dpp, optional_yield y,
                          bool nsfs, bool use_uring)
 {
