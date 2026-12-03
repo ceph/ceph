@@ -54,6 +54,7 @@ Private registries use your podman/docker login ($REGISTRY_AUTH_FILE,
 
 import argparse
 import concurrent.futures
+import functools
 import gzip
 import json
 import os
@@ -429,7 +430,7 @@ def file_build_id(path):
                 elf_section(path, ".note.gnu.build-id") or b""):
             if name == b"GNU" and ntype == NT_GNU_BUILD_ID:
                 return desc.hex()
-    except (OSError, struct.error):
+    except (OSError, struct.error, ValueError, IndexError):
         pass
     return None
 
@@ -549,6 +550,25 @@ def cache_put(bid, kind, src):
     return dst
 
 
+def cache_put_checked(bid, kind, f, allow_no_id=False):
+    """cache_put f only if it is the file with build-id bid (a truncated or
+    wrong download must never get into the cache).  allow_no_id: dwz
+    multifiles may carry no build-id note; then any ELF that parses will
+    do.  Returns the cached path, or None."""
+    got = file_build_id(f)
+    if got == bid:
+        return cache_put(bid, kind, f)
+    if allow_no_id and got is None:
+        try:
+            ok = bool(elf_sections(f))
+        except (OSError, struct.error, ValueError, IndexError):
+            ok = False
+        if ok:
+            return cache_put(bid, kind, f)
+    vlog(f"{f}: build-id {got} is not {bid}; not cached")
+    return None
+
+
 def cache_get(bid, kind):
     p = bid_path(bid, kind)
     return p if os.path.exists(p) else None
@@ -619,6 +639,18 @@ def _pump(r, dst, nbytes=None, label=""):
     return total
 
 
+@functools.lru_cache(maxsize=None)
+def is_gnu(tool):
+    """GNU tar/cpio (Linux) or the BSD ones (macOS), which reject some GNU
+    options."""
+    try:
+        return "GNU" in subprocess.run([tool, "--version"],
+                                       capture_output=True,
+                                       text=True).stdout
+    except OSError:
+        return False
+
+
 def rpm_stream_extract(url, dest, members):
     """curl | strip rpm headers | zstd/xz -dc | cpio -id <members>."""
     os.makedirs(dest, exist_ok=True)
@@ -642,10 +674,12 @@ def rpm_stream_extract(url, dest, members):
             tag, _t, off, _c = struct.unpack_from(">IIII", h, 16 + 16 * i)
             if tag == 1125:  # RPMTAG_PAYLOADCOMPRESSOR
                 comp = h[store + off:h.index(b"\0", store + off)].decode()
+        # bsdcpio refuses absolute names by default and lacks the option
         cpio = subprocess.Popen(
-            ["cpio", "-idmu", "--quiet", "--no-absolute-filenames"] +
+            ["cpio", "-idmu", "--quiet"] +
+            (["--no-absolute-filenames"] if is_gnu("cpio") else []) +
             ["." + m for m in members],
-            cwd=dest, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            cwd=dest, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         unz = subprocess.Popen(DECOMP[comp], stdin=subprocess.PIPE,
                                stdout=cpio.stdin)
         cpio.stdin.close()
@@ -653,6 +687,14 @@ def rpm_stream_extract(url, dest, members):
         unz.stdin.close()
         unz.wait()
         cpio.wait()
+        err = cpio.stderr.read().decode(errors="replace").strip()
+        cpio.stderr.close()
+        if unz.returncode:
+            raise RuntimeError(f"{url}: {comp} exit {unz.returncode}")
+        # a member that isn't in the package is not an error to cpio
+        # (GNU or BSD), so any failure status means a broken archive
+        if cpio.returncode:
+            raise RuntimeError(f"{url}: cpio exit {cpio.returncode}: {err}")
 
 
 def deb_stream_extract(url, dest, members):
@@ -672,29 +714,68 @@ def deb_stream_extract(url, dest, members):
                 r.read(size + (size & 1))
                 continue
             ext = name.rsplit(".", 1)[-1]
-            cmd = ["tar", "-x", "-C", dest, "-f", "-", "--wildcards"]
-            if ext in DECOMP and ext != "tar":
-                cmd += ["-I", " ".join(DECOMP[ext])]
+            cmd = ["tar", "-x", "-C", dest, "-f", "-"]
+            # bsdtar finds the compression itself and lacks these options
+            if is_gnu("tar"):
+                cmd += ["--wildcards"]
+                if ext in DECOMP and ext != "tar":
+                    cmd += ["-I", " ".join(DECOMP[ext])]
             # deb members are ./usr/..., older ones usr/...
             pats = []
             for m in members:
                 pats += ["." + m, m.lstrip("/")]
             tar = subprocess.Popen(cmd + pats, stdin=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL)
+                                   stderr=subprocess.PIPE)
+            cut = False
             try:
-                _pump(r, tar.stdin, size, os.path.basename(url))
+                cut = _pump(r, tar.stdin, size,
+                            os.path.basename(url)) < size
                 tar.stdin.close()
             except BrokenPipeError:
                 pass
+            except Exception:
+                tar.kill()
+                tar.wait()
+                raise
             tar.wait()
+            err = tar.stderr.read().decode(errors="replace").strip()
+            tar.stderr.close()
+            if cut:
+                raise RuntimeError(f"{url}: download cut off")
+            # tar always fails here: one of the two spellings of each
+            # member never matches.  Only other complaints are failures.
+            # (GNU tar, then bsdtar, wording of the closing complaint)
+            real = [l for l in err.splitlines() if l.strip() and
+                    "Not found in archive" not in l and
+                    "Exiting with failure status due to previous errors"
+                    not in l and
+                    "Error exit delayed from previous errors" not in l]
+            if tar.returncode and real:
+                raise RuntimeError(f"{url}: tar: {err}")
             break
 
 
 def stream_extract(url, dest, members):
-    if url.endswith(".rpm"):
-        rpm_stream_extract(url, dest, members)
-    else:
-        deb_stream_extract(url, dest, members)
+    """All or nothing: extract into a scratch directory beside dest and
+    move the files in only when the whole package was read."""
+    os.makedirs(dest, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(dest.rstrip("/")),
+                           prefix="x-")
+    try:
+        if url.endswith(".rpm"):
+            rpm_stream_extract(url, tmp, members)
+        else:
+            deb_stream_extract(url, tmp, members)
+        for root, dirs, files in os.walk(tmp):
+            rel = os.path.relpath(root, tmp)
+            target = dest if rel == "." else os.path.join(dest, rel)
+            os.makedirs(target, exist_ok=True)
+            # symlinks to directories show up in dirs, not files
+            for n in files + [d for d in dirs
+                              if os.path.islink(os.path.join(root, d))]:
+                os.replace(os.path.join(root, n), os.path.join(target, n))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def usr_variants(p):
@@ -917,6 +998,16 @@ def fetch_ceph(repo, mods, local_bins):
                 jobs.setdefault(pkg, set()).update(ms)
     run_extract_jobs(repo, jobs, stage)
     alts = {}
+
+    def staged_debug(bid):
+        """False if a staged debug file failed the check (and is removed)."""
+        f = os.path.join(stage, "usr/lib/debug/.build-id", bid[:2],
+                         bid[2:] + ".debug")
+        if not os.path.exists(f) or cache_put_checked(bid, "debuginfo", f):
+            return True
+        os.unlink(f)
+        return False
+    redo = []
     for m in mods:
         path, bid = m["path"], m["build_id"]
         if not cache_get(bid, "executable"):
@@ -925,11 +1016,24 @@ def fetch_ceph(repo, mods, local_bins):
                 f = os.path.join(stage, member.lstrip("/"))
                 if os.path.exists(f) and file_build_id(f) == bid:
                     cache_put(bid, "executable", f)
-        if not cache_get(bid, "debuginfo"):
-            f = os.path.join(stage, "usr/lib/debug/.build-id", bid[:2],
-                             bid[2:] + ".debug")
-            if os.path.exists(f):
-                cache_put(bid, "debuginfo", f)
+        if not cache_get(bid, "debuginfo") and not staged_debug(bid):
+            redo.append(m)
+    if redo:
+        # a stage dir left broken (older versions of this script, or a
+        # killed run): extract those packages once more
+        jobs = {}
+        for m in redo:
+            pkg, ms = repo.debug_members(m["build_id"], m["path"])
+            if pkg:
+                jobs.setdefault(pkg, set()).update(ms)
+        log(f"re-extracting {len(jobs)} package(s) with damaged staged "
+            "debuginfo")
+        run_extract_jobs(repo, jobs, stage)
+        for m in redo:
+            if not staged_debug(m["build_id"]):
+                log(f"debuginfo for {m['path']} is damaged in its package")
+    for m in mods:
+        path, bid = m["path"], m["build_id"]
         d = cache_get(bid, "debuginfo")
         alt = d and debugaltlink(d)
         if alt and not cache_get(alt[1], "debuginfo"):
@@ -949,8 +1053,8 @@ def fetch_ceph(repo, mods, local_bins):
             for f in (os.path.join(stage, "usr/lib/debug/.build-id",
                                    abid[:2], abid[2:] + ".debug"),
                       os.path.join(stage, apath.lstrip("/"))):
-                if os.path.exists(f):
-                    cache_put(abid, "debuginfo", f)
+                if os.path.exists(f) and cache_put_checked(
+                        abid, "debuginfo", f, allow_no_id=True):
                     break
 
 
@@ -962,7 +1066,10 @@ def run_extract_jobs(repo, jobs, stage):
                for m in members):
             return
         log(f"streaming {pkg} ({len(members)} members)")
-        stream_extract(repo.pkgurl.get(pkg, pkg), stage, members)
+        try:
+            stream_extract(repo.pkgurl.get(pkg, pkg), stage, members)
+        except Exception as e:  # noqa - the other packages may still do
+            log(f"streaming {pkg} failed: {e}")
     with concurrent.futures.ThreadPoolExecutor(4) as ex:
         list(ex.map(one, sorted(jobs.items())))
 
@@ -1163,9 +1270,8 @@ def fetch_rpm_debuginfo(m, nvra, dbgrepo):
     stage = os.path.join(CACHE, "stage", "distro", nvra)
     stream_extract(dbgrepo + idx[dn], stage, [link, real])
     f = os.path.join(stage, link.lstrip("/"))
-    if not os.path.exists(f):
+    if not os.path.exists(f) or not cache_put_checked(bid, "debuginfo", f):
         return
-    cache_put(bid, "debuginfo", f)
     alt = debugaltlink(f)
     if alt and not cache_get(alt[1], "debuginfo"):
         # /usr/lib/debug/.dwz/<src>-<ver>-<rel>.<arch> in <src>-debuginfo
@@ -1178,7 +1284,7 @@ def fetch_rpm_debuginfo(m, nvra, dbgrepo):
             stream_extract(dbgrepo + idx[sn], stage, [alt[0]])
             a = os.path.join(stage, alt[0].lstrip("/"))
             if os.path.exists(a):
-                cache_put(alt[1], "debuginfo", a)
+                cache_put_checked(alt[1], "debuginfo", a, allow_no_id=True)
 
 
 def binary_rpm_urls(archive, distro, srcname=None):
@@ -1272,7 +1378,11 @@ def extract_verify(pkgfile, mods):
             for v in usr_variants(d + "/libthread_db.so.1"):
                 members.add(v)
     with scratch_dir() as tmp:
-        stream_extract(pkgfile, tmp, sorted(members))
+        try:
+            stream_extract(pkgfile, tmp, sorted(members))
+        except Exception as e:  # noqa - cache nothing from this package
+            log(f"extracting from {os.path.basename(pkgfile)} failed: {e}")
+            return
         for m in mods:
             for v in usr_variants(m["path"]):
                 f = os.path.join(tmp, v.lstrip("/"))
@@ -1617,29 +1727,45 @@ def fetch_from_image(ref, mods):
     total = sum(l.get("size", 0) for l in m["layers"]) >> 20
     log(f"streaming image {ref} ({total} MB, {len(m['layers'])} layers)")
     import tarfile
-    for layer in m["layers"]:
-        resp = reg.get(f"blobs/{layer['digest']}", stream=True)
-        mt = layer.get("mediaType", "")
-        src = resp
-        proc = None
-        if "zstd" in mt:
-            proc = subprocess.Popen(["zstd", "-dcq"], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE)
-            threading.Thread(target=lambda: (shutil.copyfileobj(
-                resp, proc.stdin, 1 << 20), proc.stdin.close()),
-                daemon=True).start()
-            src = proc.stdout
-        with tarfile.open(fileobj=src, mode="r|*") as tf:
-            for ti in tf:
-                n = ti.name.lstrip("./")
-                if not ti.isfile() or (n not in want and n not in extra):
-                    continue
-                dst = os.path.join(stage, n)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with tf.extractfile(ti) as fi, open(dst + ".tmp", "wb") as fo:
-                    shutil.copyfileobj(fi, fo, 1 << 20)
-                os.replace(dst + ".tmp", dst)   # later layers win
+
+    def feed(resp, proc):
+        try:
+            shutil.copyfileobj(resp, proc.stdin, 1 << 20)
+            proc.stdin.close()
+        except (OSError, ValueError):   # zstd was stopped
+            pass
+    proc = None
+    try:
+        for layer in m["layers"]:
+            resp = reg.get(f"blobs/{layer['digest']}", stream=True)
+            mt = layer.get("mediaType", "")
+            src = resp
+            proc = None
+            if "zstd" in mt:
+                proc = subprocess.Popen(["zstd", "-dcq"],
+                                        stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE)
+                threading.Thread(target=feed, args=(resp, proc),
+                                 daemon=True).start()
+                src = proc.stdout
+            with tarfile.open(fileobj=src, mode="r|*") as tf:
+                for ti in tf:
+                    n = ti.name.lstrip("./")
+                    if not ti.isfile() or (n not in want and n not in extra):
+                        continue
+                    dst = os.path.join(stage, n)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with tf.extractfile(ti) as fi, \
+                            open(dst + ".tmp", "wb") as fo:
+                        shutil.copyfileobj(fi, fo, 1 << 20)
+                    os.replace(dst + ".tmp", dst)   # later layers win
+            if proc:
+                proc.wait()
+    except Exception as e:  # noqa - use whatever was staged
+        log(f"image {ref}: {e} (using what was read)")
         if proc:
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()
     matched = 0
     for n, mod in want.items():
@@ -1995,6 +2121,49 @@ def populate_sysroot(sysroot, mods, names=(), lean=(), compress=False):
     return tdb_dirs
 
 
+def prepare_core(core_src, out):
+    """Path of out/core for core_src.  A package dir that holds another
+    core (a re-run with different input) is emptied first: its sysroot and
+    manifest belong to that other core."""
+    core = os.path.join(out, "core")
+    stamp = os.path.join(out, "core.source")
+    st = os.stat(core_src)
+    want = {"source": os.path.realpath(core_src), "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns}
+    try:
+        with open(stamp) as f:
+            have = json.load(f)
+    except (OSError, ValueError):
+        have = None
+    if os.path.lexists(core) and have == want:
+        return core
+    if os.listdir(out):
+        log(f"{out}: holds a different core; rebuilding it")
+        shutil.rmtree(out)
+        os.makedirs(out)
+    tool = core_compressor(core_src)
+    if tool:
+        log(f"decompressing {os.path.basename(core_src)}")
+        # cores are mostly zeros: write holes (599 MB -> 14 MB on disk)
+        dec = subprocess.Popen([tool, "-dc", core_src],
+                               stdout=subprocess.PIPE)
+        write_sparse(dec.stdout, core + ".tmp")
+        if dec.wait():
+            log(f"WARNING: {tool} failed part-way through {core_src}: "
+                "the core is truncated (continuing with what there is)")
+        os.rename(core + ".tmp", core)
+    else:
+        src = os.path.abspath(core_src)
+        rel = os.path.relpath(src, out)
+        # relative when the core lives inside the package (--in-place),
+        # so the package can be moved
+        os.symlink(rel if not rel.startswith("../../..") else src, core)
+    # last: a stamp means the core above is complete
+    with open(stamp, "w") as f:
+        json.dump(want, f)
+    return core
+
+
 def make_bundle(core_src, args, out, check=None):
     """Build one core's bundle in directory out (cores/<name>/ of a
     package).  check: verify_core() result for core_src."""
@@ -2002,25 +2171,7 @@ def make_bundle(core_src, args, out, check=None):
     out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
     log(f"core {os.path.basename(core_src)} -> {out}")
-    core = os.path.join(out, "core")
-    if not os.path.exists(core):
-        tool = core_compressor(core_src)
-        if tool:
-            log(f"decompressing {os.path.basename(core_src)}")
-            # cores are mostly zeros: write holes (599 MB -> 14 MB on disk)
-            dec = subprocess.Popen([tool, "-dc", core_src],
-                                   stdout=subprocess.PIPE)
-            write_sparse(dec.stdout, core + ".tmp")
-            if dec.wait():
-                log(f"WARNING: {tool} failed part-way through {core_src}: "
-                    "the core is truncated (continuing with what there is)")
-            os.rename(core + ".tmp", core)
-        else:
-            src = os.path.abspath(core_src)
-            rel = os.path.relpath(src, out)
-            # relative when the core lives inside the package (--in-place),
-            # so the package can be moved
-            os.symlink(rel if not rel.startswith("../../..") else src, core)
+    core = prepare_core(core_src, out)
 
     c = Core(core)
     mods = c.modules()
@@ -2073,8 +2224,12 @@ def make_bundle(core_src, args, out, check=None):
             continue
         for rec in recs:
             rd = rec_distro(rec)
-            r = CephRepo(rec, rd, os.path.join(
-                CACHE, "repos", s, rec["flavor"], rd.replace("/", "_")))
+            try:
+                r = CephRepo(rec, rd, os.path.join(
+                    CACHE, "repos", s, rec["flavor"], rd.replace("/", "_")))
+            except Exception as e:  # noqa - one bad build, try the rest
+                log(f"build {rec['url']}: {e}")
+                continue
             if bids & set(r.bid2pkg):
                 repo, distro, flavor = r, rd, rec["flavor"]
                 log(f"ceph build {rec['extra'].get('version')} {rd} "
@@ -2186,10 +2341,13 @@ def make_bundle(core_src, args, out, check=None):
         if not cache_get(m["build_id"], "executable") and m["path"] in local:
             if file_build_id(local[m["path"]]) == m["build_id"]:
                 cache_put(m["build_id"], "executable", local[m["path"]])
-    if distro.startswith("ubuntu"):
-        fetch_system_deb(sys_mods, distro.split("/")[1], servers)
-    else:
-        fetch_system_rpm(sys_mods, distro, servers)
+    try:
+        if distro.startswith("ubuntu"):
+            fetch_system_deb(sys_mods, distro.split("/")[1], servers)
+        else:
+            fetch_system_rpm(sys_mods, distro, servers)
+    except Exception as e:  # noqa - the core is still usable without them
+        log(f"distro libraries: {e!r}")
 
     sysroot = os.path.join(out, "sysroot")
     exe_base = next((int(m["base"], 16) for m in mods if m["path"] == exe), 0)
