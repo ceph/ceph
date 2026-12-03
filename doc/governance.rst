@@ -107,13 +107,13 @@ CSC members are expected to take an active part in the governance of the
 project.  At a minimum, this means casting a ballot in CSC votes.  An
 abstention counts as participation.
 
-Notice on a missed vote
-^^^^^^^^^^^^^^^^^^^^^^^
+Notice on a missed ballot
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-When a member does not participate in a CSC vote, the Co-Chairs send that
+When a member does not participate in a CSC ballot, the Co-Chairs send that
 member a written notice stating that:
 
- * they missed the vote
+ * they missed the ballot
  * they will be removed if they remain inactive as described below
  * they may request an exception
 
@@ -123,9 +123,13 @@ Removal for inactivity
 A member is considered inactive, and is removed from the membership list,
 when both of the following hold:
 
- * they have not participated in two or more consecutive CSC votes, and
+ * they have not participated in four consecutive CSC ballots, and
  * at least 60 days have passed since the notice for the first of those
-   missed votes
+   missed ballots
+
+A ballot is a single call for votes.  Votes opened together, or on the same
+day, count as one ballot, and voting on any item in a ballot counts as
+participating in it.
 
 No CSC vote is required.  Removal follows solely from these criteria.
 
