@@ -6925,11 +6925,25 @@ def test_object_metadata_internal_mtime_sync():
             if zone != origin:
                 zone_bucket_checkpoint(zone.zone, origin.zone, bucket)
         expected_listing = {zone.name: bucket_list(zone, bucket) for zone in zones}
+        def object_stat(zone):
+            output, _ = zone.zone.cluster.admin(
+                ['object', 'stat', '--bucket', bucket, '--object', 'metadata',
+                 '--object-version', version], read_only=True)
+            return json.loads(output)
+
+        initial_mtime = object_stat(origin)['mtime']
+        previous_internal = None
 
         def verify(writer):
+            nonlocal previous_internal
             expected_tags = writer.s3_client.get_object_tagging(**args)['TagSet']
             expected_acl = writer.s3_client.get_object_acl(**args)['Grants']
             expected_head = writer.s3_client.head_object(**args)
+            stat = object_stat(writer)
+            eq(stat['mtime'], initial_mtime)
+            internal = stat['attrs']['user.rgw.rgw-internal-mtime']
+            if previous_internal is not None:
+                assert internal > previous_internal
             for zone in zones:
                 if zone != writer:
                     zone_bucket_checkpoint(zone.zone, writer.zone, bucket)
@@ -6946,6 +6960,9 @@ def test_object_metadata_internal_mtime_sync():
                     response['Body'].close()
                 eq(head['LastModified'], public_mtime)
                 eq(head['ETag'], etag)
+                stat = object_stat(zone)
+                eq(stat['mtime'], initial_mtime)
+                eq(stat['attrs']['user.rgw.rgw-internal-mtime'], internal)
                 eq([(v['name'], v['instance'], v['meta']['mtime'])
                     for v in bucket_list(zone, bucket)],
                    [(v['name'], v['instance'], v['meta']['mtime'])
@@ -6965,6 +6982,8 @@ def test_object_metadata_internal_mtime_sync():
                     finally:
                         if 'Body' in response:
                             response['Body'].close()
+
+            previous_internal = internal
 
         public_mtime, etag = expected_head['LastModified'], expected_head['ETag']
         for writer, seconds in ((origin, 600), (peer, 1200)):
