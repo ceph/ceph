@@ -62,6 +62,13 @@ TEST_F(BulkUploadEntryName, FileWithoutContainer)
   }
 }
 
+TEST_F(BulkUploadEntryName, FileWithoutObject)
+{
+  for (const auto& path : std::vector<std::string>{"c", "c/", "/c", "//c"}) {
+    EXPECT_EQ(-EINVAL, op.file(path)) << "path=\"" << path << "\"";
+  }
+}
+
 TEST_F(BulkUploadEntryName, DirWithoutContainer)
 {
   for (const auto& path : std::vector<std::string>{"", "/", "//",

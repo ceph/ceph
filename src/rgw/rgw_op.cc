@@ -8962,6 +8962,11 @@ int RGWBulkUploadOp::handle_file(const std::string_view path,
   std::string bucket_name;
   rgw_obj_key object;
   std::tie(bucket_name, object) = std::move(*bucket_and_object);
+  if (object.empty()) {
+    ldpp_dout(this, 10) << "no object name in file=" << path << dendl;
+    op_ret = -EINVAL;
+    return op_ret;
+  }
 
   std::unique_ptr<rgw::sal::Bucket> bucket;
   ACLOwner bowner;
