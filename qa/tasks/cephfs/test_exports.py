@@ -1590,3 +1590,86 @@ class TestFastExport(CephFSTestCase):
         for kill in [5, 6, 7, 8, 9]:
             log.info(f"mds_kill_import_at: {kill}")
             self._run_kill('mds_kill_import_at', kill, 1, f'test/i{kill}', 'f')
+
+
+class TestExportTrimUnused(CephFSTestCase):
+    """
+    Exports that first drop the dentries nothing uses (mds_export_trim_unused).
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+    NFILES = 200
+
+    def config_set(self, section, key, value):
+        super().config_set(section, key, value)
+        # tearDown resets the config to an epoch that vstart_runner may move
+        # past this change when a test fails: remove it in any case
+        self.addCleanup(self.config_rm, section, key)
+
+    def setUp(self):
+        super().setUp()
+
+        self.fs.set_max_mds(self.MDSS_REQUIRED)
+        self.fs.set_var('balance_automate', False)
+        self.status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_trim_unused', True)
+
+        self.mount_a.run_shell_payload(
+            f'mkdir -p test/d && for i in $(seq {self.NFILES}); do echo $i > test/d/f$i; done')
+        # drop the client's caps and leases first: the unmount flushes the
+        # caps, which dirties the inodes again; then make the dentries clean
+        self.mount_a.umount_wait()
+        self.fs.flush(rank=0)
+        self.mount_a.mount_wait()
+
+    def _perf(self, rank, key):
+        return self.perf_dump(rank=rank, status=self.status)['mds'][key]
+
+    def _export(self):
+        self.fs.rank_asok(['export', 'dir', '/test/d', '1'], rank=0, status=self.status)
+        self._wait_subtrees([('/test/d', 1)], status=self.status, rank=1)
+
+    def _check_files(self):
+        files = self.mount_a.ls('test/d')
+        self.assertEqual(sorted(files), sorted(f'f{i}' for i in range(1, self.NFILES + 1)))
+        for i in (1, self.NFILES // 2, self.NFILES):
+            self.assertEqual(self.mount_a.read_file(f'test/d/f{i}').strip(), str(i))
+
+    def test_trim_unused(self):
+        """
+        The unused dentries are dropped instead of exported, and the importer
+        loads them again.
+        """
+        trimmed = self._perf(0, 'export_trimmed')
+        exported = self._perf(0, 'exported_inodes')
+        self._export()
+        self.assertGreaterEqual(self._perf(0, 'export_trimmed') - trimmed, self.NFILES)
+        self.assertLess(self._perf(0, 'exported_inodes') - exported, self.NFILES)
+        self._check_files()
+
+    def test_trim_keeps_open_files(self):
+        """
+        A file that a client has open keeps its dentry and caps through the export.
+        """
+        p = self.mount_a.open_background('test/d/f1', write=True)
+        trimmed = self._perf(0, 'export_trimmed')
+        self._export()
+        # the other files are dropped, the open one is not
+        n = self._perf(0, 'export_trimmed') - trimmed
+        self.assertGreater(n, 0)
+        self.assertLess(n, self.NFILES)
+        # the open file is still served after the export
+        self.mount_a.run_shell_payload('echo more >> test/d/f2')
+        self.mount_a.kill_background(p)
+        self.assertEqual(self.mount_a.read_file('test/d/f2').split(), ['2', 'more'])
+        self.assertEqual(self.mount_a.read_file('test/d/f1'), 'content')
+
+    def test_trim_disabled(self):
+        """
+        With the option off nothing is dropped.
+        """
+        self.config_set('mds', 'mds_export_trim_unused', False)
+        trimmed = self._perf(0, 'export_trimmed')
+        self._export()
+        self.assertEqual(self._perf(0, 'export_trimmed'), trimmed)
+        self._check_files()
