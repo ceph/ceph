@@ -3714,10 +3714,6 @@ int BlueStore::_init_alloc()
   return 0;
 }
 
-void BlueStore::_post_init_alloc()
-{
-}
-
 void BlueStore::_close_alloc()
 {
   ceph_assert(bdev);
@@ -4228,10 +4224,6 @@ int BlueStore::_open_db_and_around(
   r = _open_db(false, to_repair, read_only);
   if (r < 0) {
     goto out_alloc;
-  }
-
-  if (!read_only) {
-    _post_init_alloc();
   }
 
   if (replay_deferred && !keys_to_remove.empty()) {
