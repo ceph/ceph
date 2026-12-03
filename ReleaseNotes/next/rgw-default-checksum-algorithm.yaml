@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A new option, `rgw_default_checksum_algorithm`, makes RGW compute and
+          store a checksum for uploads that carry none, as Amazon S3 does by
+          default with CRC64NVME. Set it to `crc64nvme` (or `crc32`, `crc32c`)
+          to enable it. Such objects then report the checksum like
+          client-checksummed ones (HeadObject and GetObject with
+          `x-amz-checksum-mode: ENABLED`, GetObjectAttributes), and a multipart
+          upload created without a checksum algorithm gets a full-object
+          checksum. The default, `none`, keeps the previous behavior.

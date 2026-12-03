@@ -2763,6 +2763,28 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_default_checksum_algorithm
+  type: str
+  level: advanced
+  desc: Checksum RGW computes and stores for uploads that carry none
+  long_desc: When set to an algorithm, RGW computes that checksum for every PutObject,
+    POST object and multipart upload whose request carries no checksum, stores it with
+    the object, and returns it as it would a checksum the client supplied (in the upload
+    response, in HeadObject and GetObject with x-amz-checksum-mode ENABLED, and in
+    GetObjectAttributes). A multipart upload created without a checksum algorithm gets a
+    full-object checksum. Requests that carry a checksum keep it unchanged. This mirrors
+    the default data integrity protections of Amazon S3, which use CRC64NVME. The
+    default, none, stores no checksum for such uploads.
+  default: none
+  services:
+  - rgw
+  enum_values:
+  - none
+  - crc32
+  - crc32c
+  - crc64nvme
+  flags:
+  - runtime
 - name: rgw_multipart_part_upload_limit
   type: int
   level: advanced

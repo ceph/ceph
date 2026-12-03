@@ -62,6 +62,12 @@ namespace rgw::putobj {
     case Type::blake3:
       return cksum_hdr_t(hdr.data(), "BLAKE3");
       break;
+    case Type::crc64nvme:
+      return cksum_hdr_t(hdr.data(), "CRC64NVME");
+      break;
+    case Type::md5:
+      return cksum_hdr_t(hdr.data(), "MD5");
+      break;
     default:
       break;
     };
@@ -120,6 +126,14 @@ namespace rgw::putobj {
       cksum_algo = rgw::cksum::parse_cksum_type(algo_hdr.second);
     }
     return cksum_algo;
+  }
+
+  /* the checksum RGW computes for an upload that carries none
+   * (rgw_default_checksum_algorithm); Type::none when that is off */
+  static inline cksum::Type default_cksum_type(CephContext* cct) {
+    const auto name =
+      cct->_conf.get_val<std::string>("rgw_default_checksum_algorithm");
+    return cksum::parse_cksum_type(name.c_str());
   }
 
   using GetHeaderCksumResult = std::pair<cksum::Cksum, std::string_view>;
@@ -213,7 +227,7 @@ namespace rgw::putobj {
 
     const cksum::Cksum& finalize() {
       _cksum = finalize_digest(_digest, _type);
-      _cksum.flags = flags; // n.b., this may clear the COMPOSITE flag
+      _cksum.flags = flags | cksum::Cksum::FLAG_V2; // n.b., this may clear the COMPOSITE flag
       return _cksum;
     }
 

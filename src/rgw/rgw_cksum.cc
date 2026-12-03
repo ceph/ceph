@@ -138,7 +138,8 @@ namespace rgw::cksum {
       }
     }
     virtual Cksum final() {
-      cksum.flags |= Cksum::FULL_OBJECT_MASK;
+      cksum.flags = (cksum.flags & ~Cksum::FLAG_SERVER_DEFAULT) |
+		    Cksum::FLAG_V2 | Cksum::FULL_OBJECT_MASK;
       return cksum;
     }
   }; /* CRCCombine */
