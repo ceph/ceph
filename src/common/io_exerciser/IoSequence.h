@@ -551,8 +551,8 @@ class MapextLayoutsSeq : public IoSequence {
 };
 
 // WriteComposeSmokeSeq: smoke test for the write-compose op. Emits every ordered combination
-// of a small set of distinct write-family sub-ops (write, zero, truncate,
-// append) in a single transaction, each with one fixed, safe parameter set, to
+// of a small set of distinct write-family sub-ops (write, zero, writezerodata,
+// truncate, append) in a single transaction, each with one fixed, safe parameter set, to
 // surface blatant incompatibilities between sub-ops sharing one op. Not an
 // edge-case sweep.
 class WriteComposeSmokeSeq : public IoSequence {

@@ -1465,14 +1465,23 @@ constexpr uint64_t COMPOSE_WRITE_OFFSET = 0;
 constexpr uint64_t COMPOSE_WRITE_LENGTH = 2;
 constexpr uint64_t COMPOSE_ZERO_OFFSET = 4;
 constexpr uint64_t COMPOSE_ZERO_LENGTH = 2;
+// WriteZeroData sits in the gap between the write and zero ranges, so it
+// overlaps no other verb and survives the truncate.
+constexpr uint64_t COMPOSE_WRITE_ZERO_DATA_OFFSET = 2;
+constexpr uint64_t COMPOSE_WRITE_ZERO_DATA_LENGTH = 2;
 constexpr uint64_t COMPOSE_TRUNCATE_SIZE = 6;
 constexpr uint64_t COMPOSE_APPEND_LENGTH = 2;
 constexpr uint64_t COMPOSE_READ_OFFSET = 0;
 constexpr uint64_t COMPOSE_READ_LENGTH = 2;
 // Region read back after each write-compose; always present (min object size
 // across all combos stays above it) and model-tracked, so it validates the
-// surviving prefix regardless of the combo.
-constexpr uint64_t COMPOSE_READBACK_LENGTH = 2;
+// surviving prefix regardless of the combo. It covers both the write and the
+// write-zero-data ranges.
+constexpr uint64_t COMPOSE_READBACK_LENGTH =
+    COMPOSE_WRITE_ZERO_DATA_OFFSET + COMPOSE_WRITE_ZERO_DATA_LENGTH;
+// Smallest surviving object: truncate then zero-to-end shrinks it to the zero
+// offset.
+static_assert(COMPOSE_READBACK_LENGTH <= COMPOSE_ZERO_OFFSET);
 // Pairs are the default smoke matrix. Triples are available but off by default
 // to keep the step count in line with the existing sequences.
 constexpr bool COMPOSE_INCLUDE_TRIPLES = false;
@@ -1515,6 +1524,7 @@ ceph::io_exerciser::WriteComposeSmokeSeq::WriteComposeSmokeSeq(std::pair<int, in
 
 void ceph::io_exerciser::WriteComposeSmokeSeq::setup_combos() {
   const std::vector<SubOpKind> verbs = {SubOpKind::Write, SubOpKind::Zero,
+                                        SubOpKind::WriteZeroData,
                                         SubOpKind::Truncate, SubOpKind::Append};
   append_ordered_combos(verbs, 2, combos);
   if (COMPOSE_INCLUDE_TRIPLES) {
@@ -1535,6 +1545,10 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::WriteComposeSmokeSeq::make_
       sub.offset = COMPOSE_ZERO_OFFSET;
       sub.length = COMPOSE_ZERO_LENGTH;
       break;
+    case SubOpKind::WriteZeroData:
+      sub.offset = COMPOSE_WRITE_ZERO_DATA_OFFSET;
+      sub.length = COMPOSE_WRITE_ZERO_DATA_LENGTH;
+      break;
     case SubOpKind::Truncate:
       sub.size = COMPOSE_TRUNCATE_SIZE;
       break;
@@ -1550,7 +1564,8 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::WriteComposeSmokeSeq::make_
 
 std::string ceph::io_exerciser::WriteComposeSmokeSeq::get_name() const {
   return "Smoke test of write-compose ops: every ordered combination of two "
-         "distinct write/zero/truncate/append sub-ops in a single transaction";
+         "distinct write/zero/writezerodata/truncate/append sub-ops in a "
+         "single transaction";
 }
 
 std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteComposeSmokeSeq::_next() {
