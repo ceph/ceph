@@ -1028,9 +1028,12 @@ void FSMap::promote(
   }
   auto& info = mds_map.mds_info.at(standby_gid);
 
-  if (!fs.mds_map.compat.writeable(info.compat)) {
+  // the bits about what the daemon itself can do are not merged
+  auto cs = info.compat;
+  cs.compat.remove(MDS_FEATURE_COMPAT_FAST_EXPORT);
+  if (!fs.mds_map.compat.writeable(cs)) {
     ceph_assert(fs.is_upgradeable());
-    fs.mds_map.compat.merge(info.compat);
+    fs.mds_map.compat.merge(cs);
   }
 
   if (mds_map.stopped.erase(assigned_rank)) {

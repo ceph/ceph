@@ -25,11 +25,18 @@ public:
   ceph::buffer::list export_data;
   std::vector<dirfrag_t> bounds;
   ceph::buffer::list client_map;
+  // fast export of an empty and clean subtree: no prep was sent, so the
+  // base dirfrag replica comes with this message
+  bool fast = false;
+  ceph::buffer::list basedir;
 
 protected:
-  MExportDir() : MMDSOp{MSG_MDS_EXPORTDIR} {}
+  static constexpr int HEAD_VERSION = 2;
+  static constexpr int COMPAT_VERSION = 1;
+
+  MExportDir() : MMDSOp{MSG_MDS_EXPORTDIR, HEAD_VERSION, COMPAT_VERSION} {}
   MExportDir(dirfrag_t df, uint64_t tid) :
-    MMDSOp{MSG_MDS_EXPORTDIR}, dirfrag(df) {
+    MMDSOp{MSG_MDS_EXPORTDIR, HEAD_VERSION, COMPAT_VERSION}, dirfrag(df) {
     set_tid(tid);
   }
   ~MExportDir() final {}
@@ -37,7 +44,7 @@ protected:
 public:
   std::string_view get_type_name() const override { return "Ex"; }
   void print(std::ostream& o) const override {
-    o << "export(" << dirfrag << ")";
+    o << "export(" << dirfrag << (fast ? " fast" : "") << ")";
   }
 
   void add_export(dirfrag_t df) { 
@@ -50,6 +57,8 @@ public:
     encode(bounds, payload);
     encode(export_data, payload);
     encode(client_map, payload);
+    encode(fast, payload);
+    encode(basedir, payload);
   }
   void decode_payload() override {
     using ceph::decode;
@@ -58,6 +67,10 @@ public:
     decode(bounds, p);
     decode(export_data, p);
     decode(client_map, p);
+    if (header.version >= 2) {
+      decode(fast, p);
+      decode(basedir, p);
+    }
   }
 private:
   template<class T, typename... Args>
