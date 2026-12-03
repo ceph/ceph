@@ -96,11 +96,15 @@ describe('RgwDaemonListComponent', () => {
     expectTabsAndHeading(1, 'Gateways List');
   });
 
-  it('should show Overall Performance tab', () => {
+  it('should show Overall Performance and Gap List tabs', () => {
     getPermissionsSpy.and.returnValue(permissions);
     fixture.detectChanges();
 
-    expectTabsAndHeading(2, 'Overall Performance');
+    expect(TabHelper.getTextContents(fixture)).toEqual([
+      'Gateways List',
+      'Overall Performance',
+      'Gap List'
+    ]);
   });
 
   it('should show Sync Performance tab', () => {
@@ -108,6 +112,11 @@ describe('RgwDaemonListComponent', () => {
     getRealmsSpy.and.returnValue(of(['realm1']));
     fixture.detectChanges();
 
-    expectTabsAndHeading(3, 'Sync Performance');
+    expect(TabHelper.getTextContents(fixture)).toEqual([
+      'Gateways List',
+      'Overall Performance',
+      'Gap List',
+      'Sync Performance'
+    ]);
   });
 });

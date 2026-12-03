@@ -12,6 +12,7 @@ for details on individual services:
     mgr
     osd
     rgw
+    rgw-gap-list
     mds
     nfs
     iscsi
