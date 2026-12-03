@@ -636,8 +636,10 @@ if(WITH_RADOSGW_LANCEDB)
     ${CMAKE_SOURCE_DIR}/src/rgw
     ${CMAKE_SOURCE_DIR}/src/rgw/lancedb-rgw-store/include
   )
-  target_include_directories(rgw_common SYSTEM PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/glaze/include)
+  add_subdirectory(${CMAKE_SOURCE_DIR}/src/glaze
+                   ${CMAKE_BINARY_DIR}/src/glaze
+                   EXCLUDE_FROM_ALL)
+  target_link_libraries(rgw_common PRIVATE glaze::glaze)
   add_dependencies(rgw_common rgw-lancedb)
   target_compile_definitions(rgw_common PRIVATE GLZ_USE_STD_FORMAT_FLOAT=0)
 
@@ -653,8 +655,7 @@ if(WITH_RADOSGW_LANCEDB)
       ${CMAKE_SOURCE_DIR}/src/rgw
       ${CMAKE_SOURCE_DIR}/src/rgw/lancedb-rgw-store/include
     )
-    target_include_directories(rgw_common_standalone SYSTEM PRIVATE
-      ${CMAKE_SOURCE_DIR}/src/glaze/include)
+    target_link_libraries(rgw_common_standalone PRIVATE glaze::glaze)
     add_dependencies(rgw_common_standalone rgw-lancedb)
   endif()
 endif()

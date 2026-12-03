@@ -94,3 +94,4 @@
 [submodule "src/glaze"]
 	path = src/glaze
 	url = https://github.com/stephenberry/glaze.git
+	# pinned to the release tag v8.0.0, the last one that does not require cmake 3.31
