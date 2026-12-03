@@ -20596,7 +20596,7 @@ def _bucket_logging_cleanup(cleanup_type, logging_type, single_prefix, concurren
             logging_enabled['ObjectRollTime'] = updated_longer_time
             if concurrency:
                 thr = threading.Thread(target = client.put_bucket_logging,
-                                       kwargs={'Bucket': src_bucket_name, 'BucketLoggingStatus': {'LoggingEnabled': logging_enabled}})
+                                       kwargs={'Bucket': src_bucket_name, 'BucketLoggingStatus': {'LoggingEnabled': logging_enabled.copy()}})
                 thr.start()
                 t.append(thr)
             else:
