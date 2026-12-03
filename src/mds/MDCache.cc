@@ -2747,23 +2747,25 @@ ESubtreeMap *MDCache::create_subtree_map()
   for (auto& [frag, bfrags] : le->subtrees) {
     if (le->ambiguous_subtrees.count(frag))
       continue;
-    unsigned i = 0;
-    while (i < bfrags.size()) {
+    // bfrags doubles as the work list: the bounds of a swallowed subtree
+    // are appended and checked in turn.  Keep the survivors in a new
+    // vector, erasing them in place is quadratic in the number of bounds.
+    std::vector<dirfrag_t> kept;
+    kept.reserve(bfrags.size());
+    for (size_t i = 0; i < bfrags.size(); ++i) {
       dirfrag_t b = bfrags[i];
-      if (le->subtrees.count(b) &&
+      auto q = le->subtrees.find(b);
+      if (q != le->subtrees.end() &&
 	  le->ambiguous_subtrees.count(b) == 0) {
-	auto& bb = le->subtrees.at(b);
-	dout(10) << "simplify: " << frag << " swallowing " << b << " with bounds " << bb << dendl;
-	for (auto& r : bb) {
-	  bfrags.push_back(r);
-        }
+	dout(10) << "simplify: " << frag << " swallowing " << b << " with bounds " << q->second << dendl;
+	bfrags.insert(bfrags.end(), q->second.begin(), q->second.end());
 	dirs_to_add.erase(b);
-	le->subtrees.erase(b);
-	bfrags.erase(bfrags.begin() + i);
+	le->subtrees.erase(q);
       } else {
-	++i;
+	kept.push_back(b);
       }
     }
+    bfrags.swap(kept);
   }
 
   for (auto &p : dirs_to_add) {
