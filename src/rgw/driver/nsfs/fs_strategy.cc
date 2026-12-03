@@ -235,7 +235,7 @@ int read_xattrs_as(const DoutPrefixProvider* dpp, int fd,
 	  const ssize_t k = nsfs::fgetxattr(fd, v.name.c_str(), nullptr, 0);
 	  return (k < 0) ? -errno : static_cast<int>(k);
 	}, y);
-	if (r >= 0) {
+	if (r > 0) {
 	  v.value.resize(r);
 	  UringOp read = ring_op(UringOp::Kind::fgetxattr, fd, v.name.c_str());
 	  read.buf = v.value.data();
@@ -858,7 +858,7 @@ int POSIXStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
 
     if (vallen < 0 && errno == ERANGE) {
       vallen = nsfs::fgetxattr(fd, p, nullptr, 0);
-      if (vallen >= 0) {
+      if (vallen > 0) {
         spill.resize(vallen);
         vp = spill.data();
         vallen = nsfs::fgetxattr(fd, p, spill.data(), vallen);
