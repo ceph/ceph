@@ -8,8 +8,8 @@ The arc is from individual objects to ML-driven groups: in the MVP, objects are 
 
 - Tier objects based on actual access, not a fixed age window
 - Detect periodic access (daily/weekly/quarterly) and pre-warm the object before the next expected access
-- Keep hot data on the fast pool, move cold data to cheaper pool or cloud. Transparent to S3 clients, i.e, storage-class as seen by the client never changes
-- Should scale to billions of objects with negligible overhead on the request path
+- Keep hot data on the fast pool, move cold data to denser, more cost-effective pools or cloud services. Transparent to S3 clients, i.e, storage class as seen by the client never changes
+- Scale to billions of objects with negligible overhead on the request path
 - Beyond the MVP (see Future work):
   - Fit the knobs to the workload: named profiles per bucket or object (half-life, cold-after, pre-warm), picked by tag or by the admin
   - Rule-based profile assignment at PUT: pick the profile, and with it the initial placement, from object size/prefix/tag or content-type, (instead of using Lua script)
@@ -27,7 +27,7 @@ The arc is from individual objects to ML-driven groups: in the MVP, objects are 
 
 ### AWS S3 Intelligent-Tiering:
 
-- Client writes with one storage-class INTELLIGENT_TIERING. Object keeps that class for life, S3 moves it between access tiers underneath
+- Client writes with one storage class INTELLIGENT_TIERING. Object keeps that class for life, S3 moves it between access tiers underneath
 - New objects start in Frequent Access. 30 days no access -> Infrequent Access, 90 days -> Archive Instant Access. Opt-in: Archive Access (90-730 days), Deep Archive Access (180-730 days)
 - GET/PUT/copy on an object in Infrequent or Archive Instant Access moves it straight back to Frequent Access. The two archive tiers need an explicit restore
 - Objects < 128KB are not monitored/tiered. There is a per-object monitoring fee
@@ -43,37 +43,48 @@ The arc is from individual objects to ML-driven groups: in the MVP, objects are 
 
 Top to bottom: *the sink is the only step on a live request. Everything below is a background thread that reads one store and writes the next.*
 
-## 1. Storage-class:
+## 1. Storage class:
 
-- New storage-class INTELLIGENT_TIERING. Set on every object at PUT once ITE is enabled on the bucket.
-- Unlike a regular storage-class (one data pool), this one has two placements
+- New storage class INTELLIGENT_TIERING. Selected per upload like any other storage class, the AWS way: `x-amz-storage-class: INTELLIGENT_TIERING` on PutObject, CopyObject or CreateMultipartUpload
+  - no ITE enable step on a bucket. Uploads without the header get the default class as today (STANDARD, or the user's `default_storage_class`)
+  - a bucket can hold a mix of ITE and non-ITE objects. ITE only looks at objects in INTELLIGENT_TIERING
+- Unlike a regular storage class (one data pool), this one has two placements
   - hot: fast pool, eg., replicated SSD
   - cold: cheaper pool, eg., EC HDD, or a cloud-s3 endpoint
 - RGW reads/writes whichever placement the object is currently in. ITE moves objects between the two in the background.
-- This two-placement storage-class is the only new RGW plumbing needed. Everything else reuses what is already there
-- Defined at zonegroup level like any other storage-class. Each zone creates its own pools for it
+- This two-placement storage class is the only new RGW plumbing needed. Everything else reuses what is already there
+- Defined at zonegroup level like any other storage class. Each zone creates its own pools for it
 - For MVP: exactly two placements with in RGW
-  - Later we may add support for multiple placements., for eg., cloud-placement similar to DeepArchive in AWS S3
-- For this MVP, LC transition rules and ITE are mutually exclusive on a bucket. Setting one where the other exists -> error.
-  - LC expiration still works as-is.
-  - Later we could add support to select INTELLIGENT_TIERING storage class via LC rules. See [Future work: Enable ITE via LC rules](#m2xysj7v4j6.1191)
+  - Later we may add support for multiple placements, for eg., cloud-placement similar to DeepArchive in AWS S3. See [More than two placements](#more-than-two-placements)
+- LC and ITE in this MVP
+  - ITE acts only on objects in INTELLIGENT_TIERING
+  - LC transition into INTELLIGENT_TIERING is supported, the AWS way to move existing objects into the class. Reuses the existing LC transition path, no ITE logic in LC.
+    - Like a replicated object, it lands in the hot placement by default, with no history. A transition is not user access, so it adds no heat.
+    - Cold-after counts from when ITE starts tracking the object, not its (old) mtime, so a periodically read object is not demoted blindly
+    - Post-PoC: optimize and add options for more effective data movement, eg., data that is already cold is transitioned directly to ITE's cold placement. See [LC transitions post-PoC](#lc-transitions-post-poc)
+  - LC transition out of INTELLIGENT_TIERING is not supported in the PoC: LC transition rules skip INTELLIGENT_TIERING objects
+  - LC expiration works as-is, on all objects
 
 ## 2. Access events (access-log sink):
 
 - New ITE sink hooked into the existing ops-log fan out. No new hook on the request path
+  - works with ops-log disabled (the default): one extra check so the log entry is also built for INTELLIGENT_TIERING objects
 - On every completed request the sink checks
-  - ITE enabled on this bucket? (in-memory cache, no per-request lookup)
   - op is one of GET/PUT/HEAD/DELETE/COPY/CompleteMultipartUpload and has an object name
+  - object's storage class is INTELLIGENT_TIERING (from what the request already loaded, no extra lookup)
   - caller is USER
-- If yes, appends one event {bucket id, object instance, UTC ts, op, caller} to a sharded append-only queue in a dedicated ITE pool. Shard = hash(bucket, object), so all events of an object land on the same shard
-  - This push is the only work ITE does on a live request
+  - object size >= min tier size (section 7). Smaller objects are never tiered
+- If yes, appends one event {bucket id, object instance, UTC ts, op, caller} to a sharded append-only queue in a dedicated ITE pool
+  - This push is the only work ITE does on a live request. Events are buffered in memory and flushed in batches
+  - the buffer is bounded. When full, events are dropped and counted. Losing a few events is acceptable for a heuristic signal
+  - one queue per zone. Shard count is sized by event rate (cluster knob), not by bucket or object count
 - Caller type = who caused the request
   - USER: any client identity, incl. anonymous
   - REPLICATION: multisite system user
   - LIFECYCLE / GC / TIERING: internal threads mark themselves. TIERING = ITE's own pre-warm/restore IO
   - MVP logs only USER events. Rest are dropped at the sink. Logging internal callers later is just a minor change if needed, the field is already in the event
   - User GET that triggers a restore counts as access. Pre-warm done by ITE does not (else object looks hot because of our own prediction)
-  - Replication writes never count. A replicated object starts cold in the receiving zone and warms up only on local reads
+  - Replication writes never count. A replicated object starts with zero temperature in the receiving zone (bytes in the hot placement) and warms up only on local reads
 - COPY and multipart
   - CopyObject = read on the source (like GET) + write on the destination (like PUT). Destination is a new instance
   - Multipart = one event at CompleteMultipartUpload, as PUT. UploadPart is not logged, object doesn't exist yet
@@ -96,23 +107,22 @@ Top to bottom: *the sink is the only step on a live request. Everything below is
   - counts + marker go in one atomic write. Replay after a crash sees the marker and skips, so no double counting
   - trim the shard. Raw events are kept 48h max
 - Retention
-  - one object per day per shard. Days older than the window (90d default, 180d max) are deleted as whole objects. No key-by-key trimming, nothing grows unbounded
-  - 16 shards x 180 days = 2880 small objects per bucket, max
-  - raising shard count only affects new days
+  - one object per day per shard. Days older than the retention window (default 90d, max 365d, covers the longest period span in use) are deleted as whole objects. No key-by-key trimming, nothing grows unbounded
+  - count shards per bucket follow the bucket index shard count (clamped by cluster knobs). A change applies from the next day, no rehash
 - Note: instance here = name + version-id. Counts are keyed by name, so they continue across overwrites. See section 6
 
 ## 4. Temperature scorer:
 
 - Daily thread. Gives every object one number, its temperature, for how actively it is used right now. Temperature is an exponentially smoothed daily access rate (weighted accesses per day).
-- Discrete EWMA over UTC days, scoring as done in the prototype in [1]
+- Discrete EWMA (exponentially weighted moving average) over UTC days, scoring as done in the prototype in [1]
   - `temperature = alpha * Y + (1 - alpha) * temperature_prev`, applied once per day window
-  - `Y` = weighted count of the day's USER accesses (weights below). A day with no access just decays the value
+  - `Y` = weighted count of the day's USER accesses (weights below). A day with no user requests just decays the value
   - `alpha = 1 - 2^(-1 / half-life)`, so with no new access the temperature halves every half-life. Default half-life 7 days -> alpha ~0.094
 - Sample Weights: GET 1.0, PUT 0.5 (object is alive, but a write is not read pressure), HEAD 0.1, DELETE 0
   - COPY = GET on source + PUT on destination. Multipart complete = PUT
   - no per-caller weight, only USER events reach the scorer
 - No history needed. Per object we keep (temperature, timestamp). Scorer decays the stored value to today, applies the latest day's weighted counts, writes it back
-- Objects with no access are not rewritten. Decay is a pure function of (stored temperature, stored timestamp, now): `temperature_now = temperature_stored * 2^(-days_since / half-life)`, so the decision engine decays lazily when it reads the entry. No sweep
+- Objects with no user requests in the day's counts are not rewritten. Decay is a pure function of (stored temperature, stored timestamp, now): `temperature_now = temperature_stored * 2^(-days_since / half-life)`, so the decision engine decays lazily when it reads the entry. No sweep
 - Reads only the latest day's count objects. Candidates = objects present in that window, not a bucket scan
 - We may reuse the existing decay counter (MDS uses it for load balancing, half-life based), with our own wall-clock timestamp
 - Temperature is just a number. Decision engine (section 7) is what calls an object hot/lukewarm/cold
@@ -122,33 +132,38 @@ Top to bottom: *the sink is the only step on a live request. Everything below is
   - `scratch_dump.csv` written once 59 days ago, never read: 0.5 x 0.094 x 2^(-59/7) ~ 0.0001, cold
   - A: 1000 GETs on day 0 -> day 10: 94 x 2^(-10/7) = 35, hot. B: 1 GET on day 3 -> day 10: 0.094 x 2^(-7/7) = 0.047, cold. A is hotter than B although B was read more recently
 
-## 5. FFT periodic detector:
+## 5. Periodicity detector:
 
-- Temperature alone can't tell a quarterly report from a dead scratch file, both are cold most of the time. FFT finds the repeat cycle so we can pre-warm before the next read instead of after
+- Temperature alone can't tell a quarterly report from a dead scratch file, both are cold most of the time. The periodicity detector finds the repeat cycle so we can pre-warm before the next read instead of after
 - Weekly thread (a weekly/monthly cycle doesn't change day to day)
+- Pluggable module with a generic interface: input = an object's daily count series over the span, output = period, confidence, predicted next access. The rest of ITE (knobs, state, decision engine) depends only on this interface, so the algorithm can be replaced (eg., FFT) without other changes
 - For each object with > 3 accesses in the span
-  - build daily count series over the last 90 days (span, per-bucket config)
-  - run FFT, pick the strongest frequency above confidence 0.5
+  - build daily count series over the span (default 90 days, per-bucket knob)
+  - run autocorrelation (below). Accept the period if confidence >= min confidence (default 0.5)
   - trust the period only if >= 3 full cycles fit inside the span
   - predicted next access = last access + period. Stored with the object
-  - no clear peak -> aperiodic, temperature only
+  - no period found -> aperiodic, temperature only
+- Autocorrelation: find the smallest lag L (in days) at which the series best matches itself shifted by L, confidence = correlation r
+  - why not FFT for now: access series are sparse (a few non-zero days), so FFT gives no clear peak and only coarse periods (span / k). Autocorrelation gives the period directly in days
 - Span is the main knob. Longest detectable period = span / 3
   - 30d -> daily, weekly. 90d -> upto monthly. 180d -> ~2 months. Quarterly reports need 270d+
   - default 90d keeps the count store small
-- No FFT in ceph tree.
-- A small self-contained radix-2 routine may be implemented, input is a few hundred numbers per object
 - Reads the day objects in order and builds every object's series in one pass. No per-object lookup, no extra index
 
 ## 6. ITE state, object lifecycle and evaluation:
 
 ### Per-object state:
 
-- Fields: temperature + ts, FFT (periodic flag, period, next access, confidence), tier state (HOT/PSEUDO/COMMITTED) + time entered PSEUDO, commit count, restore count
-- MVP: stored on the bucket index entry. Not in S3 tags or user metadata. Visible only to the admin
+- Fields: temperature + ts, period prediction (periodic flag, period, next access, confidence), tier state (HOT/PSEUDO/COMMITTED) + time entered PSEUDO, commit count, restore count, tracked-since
+  - tracked-since: the day ITE first tracked the object in this zone. cold-after counts from it, not from mtime (a replicated object keeps the source zone's mtime)
+- MVP: stored on the bucket index entry of INTELLIGENT_TIERING objects only. Not in S3 tags or user metadata. Visible only to the admin
   - why index entry: scorers and decision engine are batch jobs that need to look at every object cheaply. Bucket listing already does that
+  - small (~50 bytes) and optional: a HOT object with no period carries only temperature and timestamps
+  - written only by background workers, never on a client request. Not replicated (section 10)
+  - cost on the index is measured early, see Open items
 - State belongs to the data instance (name + version-id) and restarts on every data write. Access counts belong to the name
   - reshard, ACL/tag update, ITE's own move -> same instance, state carried through
-  - overwrite, new version, replication write with new content -> new instance, starts cold
+  - overwrite, new version, replication write with new content -> new instance: tier state HOT (bytes in the hot placement), temperature restarts with no history
   - no separate discriminator is stored: the data write rewrites the index entry, and that rewrite is the reset. The mover detects a racing overwrite by comparing the entry's mtime with the one recorded at decision time (section 8)
 
 ### Object lifecycle:
@@ -158,46 +173,47 @@ Top to bottom: *the sink is the only step on a live request. Everything below is
 HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions (COMMIT, RESTORE, PRE-WARM) move bytes.
 
 - Create (PUT / COPY dest / multipart complete): class INTELLIGENT_TIERING, bytes in hot placement, state HOT, no history. Nothing moves for the first 30 days (cold-after) anyway
+- Replication write, or LC transition into the class: same as create. cold-after counts from tracked-since, not the old mtime
 - Move to cold: age > cold-after, temperature < cool (0.1), no predicted access -> PSEUDO. Stays cold through grace (~half-life) -> COMMIT queued -> mover moves bytes -> COMMITTED
-- Overwrite, unversioned bucket: new PUT rewrites the index entry with a fresh ITE block -> starts HOT with an empty history (temperature restarts from the PUT weight). Access counts are keyed by name, so FFT keeps summing across the rewrite and a rewrite cycle is still seen. Old bytes freed by normal RGW GC, nothing new there. Old counts simply age out with retention
-- Overwrite, versioned bucket: previous version is its own instance, scored and tiered on its own. Old version nobody reads goes cold while current stays hot. FFT sums counts across version-ids of the name, so a report re-uploaded as new versions still shows its cycle. Any pre-warm it predicts targets the current version (what an un-versioned GET resolves to); old versions are candidates for RESTORE on demand only
+- Overwrite, unversioned bucket: new PUT rewrites the index entry with a fresh ITE block -> starts HOT with an empty history (temperature restarts from the PUT weight). Access counts are keyed by name, so the period detector keeps summing across the rewrite and a rewrite cycle is still seen. Old bytes freed by normal RGW GC, nothing new there. Old counts simply age out with retention
+- Overwrite, versioned bucket: previous version is its own instance, scored and tiered on its own. Old version nobody reads goes cold while current stays hot. The period detector sums counts across version-ids of the name, so a report re-uploaded as new versions still shows its cycle. Any pre-warm it predicts targets the current version (what an un-versioned GET resolves to); old versions are candidates for RESTORE on demand only
 - Delete: index entry removed -> ITE fields gone with it, nothing to clean up. Bytes GC'ed from whichever placement. DELETE event has weight 0, logged for audit only. Recreate under the same name is a fresh PUT: same as an overwrite, state starts empty and the name's counts continue after the gap
   - versioned bucket: DELETE without version-id = delete marker only. Data, state, placement untouched. DELETE with version-id removes that instance
   - pending COMMIT/PRE-WARM/RESTORE for a deleted or overwritten instance: mover re-reads the index entry before moving, finds the entry gone or its mtime changed since the decision and silently drops it
 
 ## 7. Decision engine:
 
-- Daily thread. Input: temperature, FFT prediction, current state. Output: one action per object
+- Daily thread. Input: temperature, period prediction, current state. Output: one action per object
 
 * Writes the two free state changes itself. Queues everything else for the mover. Never moves data
-* One set of bucket-level knobs for all objects
+* One set of knobs for all INTELLIGENT_TIERING objects of a bucket. Defaults come from the class definition, a bucket can override them (section 12)
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
 | half-life | 7 days | temperature halves every half-life with no access (section 4). Also sets PSEUDO grace period |
 | warm threshold | 0.3 /day | above this the object is hot. ~2 reads a week |
 | cool threshold | 0.1 /day | between warm and cool = lukewarm, hold. ~1 read every 10 days. One stray GET (alpha ~0.094) stays below it |
-| cold-after | 30 days | min age before an object can be demoted. Residency floor, not a trigger |
+| cold-after | 30 days | min time in the class before an object can be demoted, counted from tracked-since (section 6). Residency floor, not a trigger |
 | max-age backstop | off | optional. Past this age, demote regardless of temperature |
 | pre-warm | on, 7 day lead | restore a periodic object this many days before predicted access |
 | min tier size | 4 KiB | smaller objects are never tiered, move costs more than it saves |
-| FFT confidence | 0.5 | min peak strength to trust a period |
-| FFT span | 90 days | history window for the detector (section 5) |
+| period confidence | 0.5 | min confidence reported by the periodicity detector to trust a period |
+| period span | 90 days | history window for the periodicity detector (section 5) |
 
 - Rules, in order checked
   1. size < min tier size -> skip
-  2. age < cold-after -> hold
+  2. time since tracked-since < cold-after -> hold
   3. max-age set and exceeded -> demote regardless
   4. temperature > warm -> hold. If COMMITTED and back above warm -> promote
-  5. FFT predicts access within pre-warm lead and pre-warm on -> queue PRE-WARM
+  5. period detector predicts access within pre-warm lead and pre-warm on -> queue PRE-WARM
   6. temperature > cool -> hold (lukewarm)
   7. already PSEUDO and cold for longer than grace -> queue COMMIT
   8. else -> mark PSEUDO
 - Temperature is the primary signal. cold-after and max-age only bound it from either side
 - RESTORE is not produced by the daily pass. It is queued when a COMMITTED object on cloud is actually read
 - ### How objects are evaluated:
-  - Option A (MVP): decision engine walks the whole bucket index once a day, one sequential pass. Simple, stateless, reuses the listing. Cost grows linearly with object count, most entries are read only to be held
-  - Option B: due-date scheduling. An alternative design. Each evaluation computes the first day the object could change tier (cold-after expiry, grace expiry, predicted access minus pre-warm lead) and writes a schedule entry for that day. Engine visits only due objects, plus anything re-accessed since (re-scheduled early). Daily cost scales with due objects, not total object count. Needs a time-bucketed schedule store and a reconciler for crashes. This is what the external prototype in [1] does
+  - Option A (MVP): decision engine walks the whole bucket index once a day, one sequential pass. Bucket listing filters on the INTELLIGENT_TIERING storage class. Simple, stateless, reuses the listing. Cost grows linearly with object count, most entries are read only to be held
+  - Option B: due-date scheduling, on top of A. Each evaluation computes the first day the object could change tier (cold-after expiry, grace expiry, predicted access minus pre-warm lead) and writes a schedule entry for that day. Engine visits only due objects, plus anything re-accessed since. Daily cost scales with due objects, not total object count. This is what the external prototype in [1] does
   - Option C: Using S3 inventory to track these objects?
   -
 
@@ -206,12 +222,12 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
 - The only component that moves bytes. Background, throttled batches, never on a client request. Same style as LC/GC/Restore worker threads
 - Decision engine pushes actions (instance, action, the entry's mtime at decision time) to a sharded move queue in the ITE pool. Mover runs on every RGW, drains the queue under a per-shard lock, acks an action only once the bytes are durably in place. Queue is trimmed only after ack, never on a timer
 - Before each move: re-read the object's index entry and compare its mtime with the one the decision engine recorded in the action. Entry gone or mtime different -> the instance was deleted or overwritten since the action was queued -> skip silently, not an error. Nothing younger than cold-after moves to cold either way
-- A move = change of placement + tier state flip. Storage-class never changes, so nothing is visible to the S3 client
+- A move = change of placement + tier state flip. Storage class never changes, so nothing is visible to the S3 client
 - Every move is copy -> verify -> delete source. A crash leaves at worst an orphan copy to clean, never lost data
 - Reuses existing paths
-  - COMMIT: same transition path used today for storage-class / cloud transition
+  - COMMIT: same transition path used today for storage class / cloud transition
   - RESTORE / PRE-WARM: the existing cloud-tier restore path, i.e, the Glacier style restore that writes the object back into the cluster
-  - cold placement (pool or cloud-s3) is assumed configured before ITE is enabled. ITE only moves objects in and out of it
+  - cold placement (pool or cloud-s3) is assumed configured before the class is added to the placement target. ITE only moves objects in and out of it
 - Only byte move a live request can cause: read-through restore of an object on a cloud placement. Existing path
 
 ### Tiering states:
@@ -233,8 +249,8 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
 
 ## 9. Example:
 
-- Bucket `hospital-records`, ITE enabled with defaults. FFT span set to 270d since it holds quarterly reports
-- Day 0: upload `patients/Ram/checkup.pdf`, `reports/quarterly_q1.pdf`, `exports/scratch_dump.csv`. All three get INTELLIGENT_TIERING, land in hot pool, state HOT, no history
+- Bucket `hospital-records`, placement target has INTELLIGENT_TIERING with default knobs. The app uploads with `x-amz-storage-class: INTELLIGENT_TIERING`. period span overridden to 270d since it holds quarterly reports
+- Day 0: upload `patients/Ram/checkup.pdf`, `reports/quarterly_q1.pdf`, `exports/scratch_dump.csv`. All three are stored as INTELLIGENT_TIERING, land in hot pool, state HOT, no history
 - Days 1-30
   - doctor opens `checkup.pdf` every day. analyst reads `quarterly_q1.pdf` ~10 times a day in week 1 then stops. nobody opens `scratch_dump.csv`
   - each read -> USER event via the sink. nightly LC scan and sync to the second zone are LIFECYCLE/REPLICATION, dropped
@@ -254,7 +270,7 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
   - cold = local pool: read served from there, feeds temperature. one read adds 0.094, still cold. four reads the same day give 0.38 > warm -> promoted back to hot
   - cold = cloud endpoint: first read triggers read-through RESTORE at once. the read counts, a user caused it
   - either way object is HOT for the burst, cools after, committed again ~day 140
-- Day 270: weekly FFT sees three quarter-end bursts in the span, trusts a 90d period, predicted next access = day 360
+- Day 270: weekly period detector sees three quarter-end bursts 90 days apart in the span, trusts a 90d period, predicted next access = day 360
   - day 353: PRE-WARM queued (7 day lead). mover brings it to hot. the pre-warm is TIERING, doesn't count as access
   - day 360: analyst's read is served hot
   - `scratch_dump.csv` has no pattern, stays COMMITTED
@@ -262,12 +278,13 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
 
 ## 10. Multisite / replication:
 
-- Objects in an ITE bucket replicate between zones exactly as today. However **ITE state does NOT replicate**
+- INTELLIGENT_TIERING objects replicate between zones exactly as today. However **ITE state does NOT replicate**
 - ITE runs per zone (like AWS Intelligent-Tiering decides per region). Each zone has its own fifo, count store, per-object state and worker threads. Scores on the access it sees locally
 - Same object can be hot in one zone and cold in another. That is intended. A zone saves fast storage by cooling data its own users never read
 - Why it stays consistent with no cross-zone sync
-  - storage-class is set once at PUT and replicated with the object. No tiering action ever rewrites it -> every zone shows INTELLIGENT_TIERING regardless of where each zone put the bytes
-  - replication writes are tagged REPLICATION and dropped at the sink. sync traffic never looks like demand. replicated object starts cold in the receiving zone, warms only on local reads
+  - storage class is set once at PUT and replicated with the object. No tiering action ever rewrites it -> every zone shows INTELLIGENT_TIERING regardless of where each zone put the bytes
+  - replication writes are tagged REPLICATION and dropped at the sink. sync traffic never looks like demand. replicated object starts with zero temperature in the receiving zone, warms only on local reads
+  - cold-after counts from the receiving zone's tracked-since, not the source's mtime (section 6), so a replicated object gets the same residency in hot as a new upload
   - ITE fields never ride the sync stream. bilog carries index ops, not the entry payload
 - Shared cloud cold endpoint: before uploading, a zone checks by ETag if the instance is already there. If yes, only drops its local hot copy. Commit is idempotent across zones
 - Test plan has the two-zone scenario (same object stays hot where users read it, goes cold where nobody does)
@@ -280,56 +297,57 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
 | --- | --- |
 | 1. write buffer | append-only sharded event queue. append / read after cursor / trim upto cursor |
 | 2. aggregated counts | windowed counter store. idempotent apply of deltas + marker, read one window, iterate windows, drop a window |
-| 3. per-object ITE state | read/write one object's fields. enumerate all objects of a bucket in one sequential pass |
+| 3. per-object ITE state | read/write one object's fields. enumerate a bucket's INTELLIGENT_TIERING objects in one sequential pass |
 | 4. move queue | append-only sharded action queue. append / read after cursor / ack upto cursor |
-| 5. two-placement storage-class | one class resolves to hot + cold placement. report which one an instance is in, move it between them |
+| 5. two-placement storage class | one class resolves to hot + cold placement. report which one an instance is in, move it between them |
 
-- Workers (aggregator, temperature scorer, FFT detector, decision engine, lazy mover) are background threads started at RGW boot, same as LC/GC workers
+- Workers (aggregator, temperature scorer, periodicity detector, decision engine, lazy mover) are background threads started at RGW boot, same as LC/GC workers
 - Patterns reused
   - The existing restore subsystem is the template: per-zone pool, sharded queue, per-zone worker thread with clean shutdown
   - EWMA decay reuses the existing decay counter (the one MDS load balancing uses)
   - sharded day objects scale the same way the bucket index does
-- Cluster-level config knobs: number of write-buffer shards, how long raw events stay in the buffer, how long aggregated day objects are kept, aggregator interval, hash shards per bucket per day window, window granularity (day or week), per-shard lock lifetime
+- Cluster-level config knobs: number of write-buffer shards, event buffer size and flush interval, how long raw events stay in the buffer, how long aggregated day objects are kept, aggregator interval, count shards per bucket per day window, window granularity (day or week), per-shard lock lifetime
 - Time handling, so the feature is testable without waiting days
-  - debug interval knobs for each worker (aggregator, temperature scorer, FFT detector, decision engine, mover), same style as `rgw_lc_debug_interval` for LC. The external prototype in [1] was tested the same way, with 1 day = 60 seconds
+  - debug interval knobs for each worker (aggregator, temperature scorer, periodicity detector, decision engine, mover), same style as `rgw_lc_debug_interval` for LC. The external prototype in [1] was tested the same way, with 1 day = 60 seconds
 
-* Scoring/decision knobs (half-life, warm, cool, cold-after, pre-warm lead, min tier size, FFT confidence, FFT span) are bucket-level settings, listed in section 7
+* Scoring/decision knobs (half-life, warm, cool, cold-after, pre-warm lead, min tier size, period confidence, period span) have defaults in the class definition and per-bucket overrides, listed in section 7
 
 ## 12. Admin CLI:
 
 - Driven through admin CLI subcommands. Same operations exposed over the admin REST API
 
-* Operations: enable ITE on a bucket; show a bucket's ITE config and knobs; set a knob on a bucket (eg., FFT span); disable ITE on a bucket (config preserved, see note); view the ITE state of an object or a bucket
+* Operations: show the class defaults and a bucket's ITE knobs (defaults + overrides); set or clear a knob override on a bucket (eg., period span); view the ITE state of an object or a bucket
 
-- ITE state (temperature, tier state, FFT prediction) is admin-only in the MVP. Not exposed to end users over S3
-- Config is per bucket. Global default for new buckets is future work
-- Note: MVP focuses on green-field buckets. Once ITE is enabled it stays enabled, a working disable is a stretch item. The disable command above keeps the bucket's thresholds for re-enable
+- ITE state (temperature, tier state, period prediction) is admin-only in the MVP. Not exposed to end users over S3
+- No enable/disable command: ITE applies to every object stored as INTELLIGENT_TIERING
 - Knobs per bucket = section 7 table
   - time knobs take a value with a unit suffix: `30s`, `10m`, `2h`, `7d`. eg., half-life `7d` in production, `7m` in a test
-- LC transition rule and ITE can't both be set on a bucket. LC expiration can
+- LC transition into INTELLIGENT_TIERING is supported (lands in hot), out of it is not (section 1). LC expiration works as-is
 
 ## 13. Test plan:
 
-- Setup: dev cluster with 3 RGW instances and a cold storage-class pre-configured.
+- Setup: dev cluster with 3 RGW instances and a cold storage class pre-configured.
 - Driven with the S3 CLI, the admin CLI and a small history injection tool
 - Fast clock: tests run with short windows and worker debug intervals
   - Unit tests , performance, security, regression
 
-* driven by cold storage-class, driven by synthetic workloads (steady, bursty, daily/weekly/quarterly periodic, write-once).
+* driven by cold storage class, driven by synthetic workloads (steady, bursty, daily/weekly/quarterly periodic, write-once).
+  - Index overhead, early in the PoC (Open items): ~1M small objects with read/write/delete mixes and the background workers running. Measure client latency and throughput, background processing time and index overhead
   - Then a scale run at tens of millions of objects to check that overhead grows linearly with object count
   - Could refer to the testing done for the prototype in [1] (GET throughput unchanged with tracking, transition speed within 3% of LC at 9 concurrent transitions)
 
 ## Open items:
 
-- Evaluation and state store: Option A, state on the bucket index entry with a daily full walk, or Option B, separate name-keyed state store with due-date scheduling. B removes the bucket-index change and the daily walk, no longer differs on overwrite history (counts are keyed by name in both), needs event-driven cleanup plus a reconciler for deletes (section 6). Choosing B reopens the index-entry decision above
+- Index cost of the per-object state (section 6): entry size, daily updates and the daily walk, and their effect on client latency. Measured early in the PoC (section 13)
+- Where per-object state lives, decided on those numbers: bucket index entry (MVP), object attributes, or a separate state store as in prototype [1]
+- Evaluation cost: Option A follows bucket size, not ITE object count. Option B (due-date scheduling) wins when total objects >> objects due or accessed per day [1]. Decided on the scale run numbers
 
 ## MVP0 Scope:
 
-- Fresh deployments only. ITE is enabled on new (green-field) buckets before data lands. Buckets with existing data are not handled
+- Objects uploaded into INTELLIGENT_TIERING (header or user default class) or moved in by an LC transition. Objects in other classes are untouched
 - Exactly two storage placements under INTELLIGENT_TIERING: one hot pool, one cold placement (pool or cloud-s3 endpoint). No chain of more than two
-- One flat set of bucket-level knobs for every object. No workload profiles, no clustering, no per-object policy
-- Once ITE is enabled on a bucket it stays enabled. Disable is a stretch item
-- Enabled only through the admin CLI / admin API, not through an LC rule
+- One flat set of knobs (class defaults + bucket overrides) for every ITE object. No workload profiles, no clustering, no per-object policy
+- LC transition into the class lands in the hot placement. No LC transition out of the class. LC expiration works as-is
 - Only USER events are logged. Internal callers (LC, GC, replication, ITE's own moves) are dropped at the sink
 - Event set is GET/PUT/HEAD/DELETE/COPY/CompleteMultipartUpload. Nothing else
 - Multisite: per-zone decisions, nothing replicated apart from the object itself
@@ -340,42 +358,43 @@ HOT and PSEUDO keep bytes in the hot placement; only the three mover transitions
 
 Details for each of these will be followed up later.
 
-### Brown-field buckets:
+### LC transitions post-PoC:
 
-- Enabling ITE on a bucket that already has data. Needs a one-time pass to set the class/placement on existing objects and seed their state
+- Into the class: the PoC always lands transitioned objects in the hot placement. Post-PoC, optimize and add options for more effective data movement, so a bulk rule doesn't fill the hot pool or copy cold data twice. eg.,
+  - cold data goes directly to ITE's cold placement as COMMITTED, eg., objects transitioned from a cold storage class (eg., an EC HDD pool), or not accessed for long (signal from S3 access logs or age)
+  - hot or recently read data goes to ITE's hot placement as today
+  - a one-time, throttled admin adoption pass for admins who don't want an LC rule
+- Out of the class, to a regular storage class
+  - allowed while the data is in a local pool. ITE state is dropped and the object's accesses are no longer logged
+  - not for objects committed to a cloud endpoint, they need a restore first (same as cloud-transitioned objects today)
+  - LC and the ITE mover must not move the same object at the same time
 
 ### More than two placements:
 
-- MVP gives INTELLIGENT_TIERING exactly two placements. Natural follow-on is an ordered chain under the same class, eg., hot (replicated SSD) -> cold (EC HDD) -> archive (cloud). S3 clients still see one class
-- Ordered chain under the same INTELLIGENT_TIERING class, eg., hot (SSD) -> cold (EC HDD) -> archive. Archive could be a cloud placement using the existing cloud-tier, eg., S3 Glacier Deep Archive, with restore via the cloud-tier restore path
-- Tier state becomes placement index + pending flag. Each boundary gets its own thresholds and residency floor
+- MVP gives INTELLIGENT_TIERING exactly two placements. Natural follow-on is an ordered chain under the same class, eg., hot (replicated SSD) -> cold (EC HDD) -> archive. Archive could be a cloud placement using the existing cloud-tier, eg., S3 Glacier Deep Archive, with restore via the cloud-tier restore path. S3 clients still see one class
 - What changes
-  - storage-class definition becomes an ordered list of placements instead of a pair
-  - tier state becomes index of current placement + pending flag, instead of HOT/PSEUDO/COMMITTED. PSEUDO grace applies at every boundary
+  - storage class definition becomes an ordered list of placements instead of a pair
+  - tier state becomes index of current placement + pending flag (PSEUDO), instead of HOT/PSEUDO/COMMITTED. PSEUDO grace applies at every boundary
   - each boundary gets its own demotion rule. hot->cold keeps today's warm/cool + cold-after. cold->archive adds a lower temperature threshold and a longer residency floor in cold, so an object must be quiet a long time before paying the archive round trip
   - decision engine moves one step at a time going down, never skips a placement. Promotion goes straight back to hot in one move
   - mover needs nothing new. commit is already "one step colder", restore/pre-warm already "move to hot"
-  - profiles carry per-boundary knobs. admin CLI lists the chain per bucket
+  - profiles carry per-boundary knobs. admin CLI shows the chain of the class
+- Choosing the starting placement by object size or type (eg., tiny objects on a replicated TLC pool, large WORM objects on a QLC EC pool) is the rule-based profile assignment at PUT (Workload profiles)
 
 ### Quotas:
 
 - Hot-tier capacity budgets and quota enforcement: a ceiling on bytes in the hot placement per bucket or user. Under pressure the decision engine commits the coldest PSEUDO objects before their grace runs out, and holds pre-warms once the budget is full
 
-### Enable ITE via LC rules:
-
-- Enable ITE through an LC rule: a lifecycle transition to INTELLIGENT_TIERING (the AWS way) turns ITE on for the matching prefix or tags, alongside the admin enable command
-
 ### Other deferred items:
 
-- Global ITE default for new buckets: a zone-level setting so every new bucket starts with ITE on and the default thresholds, instead of enabling bucket by bucket
-- Disable ITE on a bucket: stop scoring and moves and leave objects where they are, with a restore-all-to-hot option. Thresholds are kept so re-enable picks up where it left off
+- Admin-side class assignment: store objects as INTELLIGENT_TIERING even when clients send no class or another one (done today with a Lua override of the request header). Covered by rule-based profile assignment at PUT (Future work)
 - Logging internal callers with zero scoring weight (audit, pre-warm hit rate): events from LC, replication and ITE's own mover are logged but do not heat the object, so pre-warm hits can be measured. The caller field is already in the event
 - Additional S3 ops as events: UploadPartCopy, s3select, POST Object, append, range GETs, batch DeleteObjects, metadata ops. Each needs a weight and a call on whether it is a data write (state reset) or a read
 - Per-upload generation number: only if a consumer needs per-upload scoping of access counts (rewrite count as a clustering feature, admin stats since the last rewrite). The MVP resets state on every data write and keeps counts with the name, which needs none
 
 ## Future work (ML-driven):
 
-The MVP applies one knob set to every object in a bucket. The items below make the knobs fit the workload: first by hand (profiles), then by learning (clustering, co-access, Markov), then by weighing cost and priority.
+The MVP applies one knob set to every ITE object in a bucket. The items below make the knobs fit the workload: first by hand (profiles), then by learning (clustering, co-access, Markov), then by weighing cost and priority.
 
 ### Workload profiles:
 
@@ -389,7 +408,7 @@ The MVP applies one knob set to every object in a bucket. The items below make t
 - Initial placement is part of the profile
   - MVP: every new object starts in the hot placement
   - with profiles, a profile can start objects directly in the cold placement, state COMMITTED. eg., rule `size > 1 GiB and prefix backups/` -> archive profile -> written straight to cold, never occupies the hot pool
-  - this covers the storage-class selection at PUT that is done today with a Lua preRequest script (by size and other object parameters), without scripting. Storage-class seen by the client stays INTELLIGENT_TIERING
+  - this covers the storage class selection at PUT that is done today with a Lua preRequest script (by size and other object parameters), without scripting. Storage class seen by the client stays INTELLIGENT_TIERING
   - objects placed cold at PUT are still scored. Sustained reads promote them like any other COMMITTED object
 
 | Profile | Half-life | Cold after | Pre-warm | Typical data |
