@@ -63,6 +63,7 @@ class ObjectModel : public Model {
   int get_seed(uint64_t offset) const;
   std::vector<int> get_seed_offsets(int seed) const;
   uint64_t get_primary_size() const;
+  bool is_primary_created() const;
 
   std::map<uint64_t, uint64_t> get_expected_extent_map() const;
 

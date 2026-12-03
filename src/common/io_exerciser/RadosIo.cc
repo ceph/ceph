@@ -73,7 +73,8 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
       outstanding_io(0),
       seq(seq),
       rng(seed),
-      balanced_read_percentage(balanced_read_percentage) {
+      balanced_read_percentage(balanced_read_percentage),
+      sparse_read_returns_holes(is_replicated_pool || ec_optimizations) {
   int rc;
   rc = rados.ioctx_create(pool.c_str(), io);
   if (rc != 0) {
@@ -310,32 +311,62 @@ void RadosIo::add_subop(librados::ObjectReadOperation& rop,
   }
 }
 
-void RadosIo::validate_mapext(uint64_t offset, uint64_t length,
-                              const std::map<uint64_t, uint64_t>& actual_map,
-                              int prval, const std::string& op_desc) {
-  if (prval < 0) {
-    record_io_error(op_desc,
-                    fmt::format("mapext returned error prval {}", prval));
-    return;
-  }
-
-  // Compute expected extent map from the model and filter to the
-  // queried [offset_bytes, offset_bytes+length_bytes) range.
-  const uint64_t off_bytes = offset * block_size;
-  const uint64_t end_bytes = off_bytes + length * block_size;
+std::map<uint64_t, uint64_t> RadosIo::expected_extents_in_range(
+    uint64_t start, uint64_t end) const {
+  const uint64_t start_bytes = start * block_size;
+  const uint64_t end_bytes = end * block_size;
   std::map<uint64_t, uint64_t> expected;
+  if (end <= start) {
+    return expected;
+  }
   for (auto& [ext_off, ext_len] : om->get_expected_extent_map()) {
     const uint64_t ext_end = ext_off + ext_len;
-    if (ext_off >= end_bytes || ext_end <= off_bytes) {
-      continue;  // outside query range
+    if (ext_off >= end_bytes || ext_end <= start_bytes) {
+      continue;  // outside the range
     }
-    const uint64_t clamp_off = std::max(ext_off, off_bytes);
+    const uint64_t clamp_off = std::max(ext_off, start_bytes);
     const uint64_t clamp_end = std::min(ext_end, end_bytes);
     expected.emplace(clamp_off, clamp_end - clamp_off);
   }
+  return expected;
+}
 
-  if (actual_map == expected) {
+void RadosIo::snapshot_expected_extents(ComposeSubState& st) {
+  if (st.kind != SubOpKind::SparseRead && st.kind != SubOpKind::Mapext) {
     return;
+  }
+  if (!om->is_primary_created()) {
+    // Only a sparse read can get here (ObjectModel asserts the object exists
+    // for mapext). This is a sparse read of an object the model does not
+    // know, e.g. a pre-existing object in interactive mode, so there is
+    // nothing to compare against.
+    return;
+  }
+  // The OSD clamps both sparse_read and mapext to the object size.
+  const uint64_t end =
+      std::max(st.offset, std::min(st.offset + st.length,
+                                   om->get_primary_size()));
+  st.expected_end = end;
+  if (st.kind == SubOpKind::SparseRead && !sparse_read_returns_holes) {
+    // Legacy EC: the OSD sends a normal read and returns a single extent that
+    // covers the clamped range (or no extent if the range is empty).
+    std::map<uint64_t, uint64_t> dense;
+    if (end > st.offset) {
+      dense.emplace(st.offset * block_size, (end - st.offset) * block_size);
+    }
+    st.expected_extent_map = std::move(dense);
+    return;
+  }
+  st.expected_extent_map = expected_extents_in_range(st.offset, end);
+}
+
+bool RadosIo::check_extent_map(std::string_view what, uint64_t off_bytes,
+                               uint64_t len_bytes,
+                               const std::map<uint64_t, uint64_t>& actual,
+                               const std::map<uint64_t, uint64_t>& expected,
+                               const std::string& op_desc) {
+  if (actual == expected) {
+    return true;
   }
 
   auto fmt_extents = [](const std::map<uint64_t, uint64_t>& m) {
@@ -349,18 +380,18 @@ void RadosIo::validate_mapext(uint64_t offset, uint64_t length,
   };
 
   std::string msg;
-  msg += "Mapext mismatch!\n";
-  msg += fmt::format("  Query range : [{}+{})\n", off_bytes,
-                     length * block_size);
-  msg += fmt::format("  Actual   ({}): {}\n", actual_map.size(),
-                     fmt_extents(actual_map));
+  msg += fmt::format("{} extent map mismatch!\n", what);
+  msg += fmt::format("  Query range : [{}+{})\n", off_bytes, len_bytes);
+  msg += fmt::format("  Actual   ({}): {}\n", actual.size(),
+                     fmt_extents(actual));
   msg += fmt::format("  Expected ({}): {}\n", expected.size(),
                      fmt_extents(expected));
 
   // Show extents present in actual but not in expected (unexpected)
   std::map<uint64_t, uint64_t> unexpected;
-  for (auto& [o, l] : actual_map) {
-    if (expected.find(o) == expected.end() || expected.at(o) != l) {
+  for (auto& [o, l] : actual) {
+    auto it = expected.find(o);
+    if (it == expected.end() || it->second != l) {
       unexpected.emplace(o, l);
     }
   }
@@ -372,7 +403,8 @@ void RadosIo::validate_mapext(uint64_t offset, uint64_t length,
   // Show extents present in expected but not in actual (missing)
   std::map<uint64_t, uint64_t> missing;
   for (auto& [o, l] : expected) {
-    if (actual_map.find(o) == actual_map.end() || actual_map.at(o) != l) {
+    auto it = actual.find(o);
+    if (it == actual.end() || it->second != l) {
       missing.emplace(o, l);
     }
   }
@@ -382,7 +414,127 @@ void RadosIo::validate_mapext(uint64_t offset, uint64_t length,
   }
 
   lderr(g_ceph_context) << msg << dendl;
-  record_io_error(op_desc, "Mapext result does not match expected extent map");
+  record_io_error(op_desc,
+                  fmt::format("{} result does not match expected extent map: "
+                              "actual {} expected {}",
+                              what, fmt_extents(actual),
+                              fmt_extents(expected)));
+  return false;
+}
+
+void RadosIo::validate_mapext(const ComposeSubState& st,
+                              const std::string& op_desc) {
+  if (st.prval < 0) {
+    record_io_error(op_desc,
+                    fmt::format("mapext returned error prval {}", st.prval));
+    return;
+  }
+  if (!st.expected_extent_map) {
+    return;
+  }
+  check_extent_map("Mapext", st.offset * block_size, st.length * block_size,
+                   st.extent_map, *st.expected_extent_map, op_desc);
+}
+
+void RadosIo::validate_sparse_read(ComposeSubState& st,
+                                   const std::string& op_desc) {
+  if (!st.expected_extent_map) {
+    return;  // the model knows nothing about this object
+  }
+  const uint64_t off_bytes = st.offset * block_size;
+  const uint64_t end_bytes = st.expected_end * block_size;
+
+  // 1. Which extents the OSD reported as allocated.
+  check_extent_map("Sparse read", off_bytes, st.length * block_size,
+                   st.extent_map, *st.expected_extent_map, op_desc);
+
+  // 2. Check the shape of the returned map before using it to find each
+  // extent's data in the returned buffer (substr_of throws if out of range).
+  uint64_t prev_end = off_bytes;
+  uint64_t total = 0;
+  for (auto& [ext_off, ext_len] : st.extent_map) {
+    const uint64_t ext_end = ext_off + ext_len;
+    std::string problem;
+    if (ext_off < prev_end) {
+      problem = ext_off < off_bytes ? "starts before the read offset"
+                                    : "overlaps the previous extent";
+    } else if (ext_end > end_bytes) {
+      problem = "extends past the end of the read (clamped to object size)";
+    } else if (ext_off % block_size != 0 || ext_len % block_size != 0) {
+      problem = "is not block aligned";
+    }
+    if (!problem.empty()) {
+      record_io_error(
+          op_desc,
+          fmt::format("sparse read extent [{}+{}) {} (read range [{}+{}), "
+                      "data not validated)",
+                      ext_off, ext_len, problem, off_bytes,
+                      end_bytes - off_bytes));
+      return;
+    }
+    prev_end = ext_end;
+    total += ext_len;
+  }
+  if (total != st.bufferlist.length()) {
+    record_io_error(
+        op_desc,
+        fmt::format("sparse read returned {} data bytes but its extent map "
+                    "covers {} bytes (data not validated)",
+                    st.bufferlist.length(), total));
+    return;
+  }
+
+  // 3. Data. Each extent must match the model. Each gap must be a block the
+  // model expects to read back as zeros (seed 0), because a client fills
+  // sparse-read holes with zeros.
+  std::vector<uint64_t> nonzero_holes;
+  auto check_hole = [&](uint64_t start_block, uint64_t end_block) {
+    for (uint64_t b = start_block; b < end_block; b++) {
+      if (om->get_seed(b) != 0) {
+        nonzero_holes.push_back(b);
+      }
+    }
+  };
+
+  uint64_t data_pos = 0;
+  uint64_t next_block = st.offset;
+  for (auto& [ext_off, ext_len] : st.extent_map) {
+    const uint64_t ext_block = ext_off / block_size;
+    const uint64_t ext_blocks = ext_len / block_size;
+    check_hole(next_block, ext_block);
+    if (ext_blocks > 0) {
+      ceph::bufferlist extent_bl;
+      extent_bl.substr_of(st.bufferlist, data_pos, ext_len);
+      if (!db->validate(extent_bl, ext_block, ext_blocks, pool,
+                        seq ? seq->get_id() : sequence_end(),
+                        seq ? seq->get_step() : -1)) {
+        record_io_error(
+            op_desc,
+            fmt::format("sparse read data mismatch in extent at offset {} "
+                        "length {} (block units)",
+                        ext_block, ext_blocks));
+      }
+    }
+    data_pos += ext_len;
+    next_block = ext_block + ext_blocks;
+  }
+  check_hole(next_block, st.expected_end);
+
+  if (!nonzero_holes.empty()) {
+    std::string blocks;
+    for (size_t i = 0; i < nonzero_holes.size() && i < 16; i++) {
+      if (!blocks.empty()) blocks += ",";
+      blocks += std::to_string(nonzero_holes[i]);
+    }
+    if (nonzero_holes.size() > 16) {
+      blocks += ",...";
+    }
+    record_io_error(
+        op_desc,
+        fmt::format("sparse read reported a hole at {} block(s) the model "
+                    "expects to hold data: {}",
+                    nonzero_holes.size(), blocks));
+  }
 }
 
 void RadosIo::validate_subop(ComposeSubState& st,
@@ -399,11 +551,10 @@ void RadosIo::validate_subop(ComposeSubState& st,
       }
       break;
     case SubOpKind::SparseRead:
-      // TODO(compose-validation follow-up): validate returned data and the
-      // extent map against the model (separate work item).
+      validate_sparse_read(st, op_desc);
       break;
     case SubOpKind::Mapext:
-      validate_mapext(st.offset, st.length, st.extent_map, st.prval, op_desc);
+      validate_mapext(st, op_desc);
       break;
     default:
       break;
@@ -463,6 +614,10 @@ void RadosIo::applyComposeReadOp(ComposeReadOp& composeOp,
   // that exercises the mixed-read dispatch paths in the OSD.
   for (const auto& s : composeOp.subops) {
     state->subops.push_back(ComposeSubState{s.kind, s.offset, s.length});
+    // ObjectModel::applyIoOp has already run for this op, and librados keeps
+    // ops to one object in order, so the model's state now is the state this
+    // read will see.
+    snapshot_expected_extents(state->subops.back());
     add_subop(rop, s, state->subops.back());
   }
 

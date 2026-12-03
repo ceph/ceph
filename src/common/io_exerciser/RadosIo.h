@@ -8,8 +8,10 @@
 #include "common/ceph_mutex.h"
 #include "include/rados/librados.hpp"
 
+#include <map>
 #include <optional>
 #include <random>
+#include <string_view>
 
 namespace boost::asio { class io_context; }
 
@@ -47,6 +49,11 @@ class RadosIo : public Model {
   std::shared_ptr<ceph::io_exerciser::IoSequence> seq;
   std::mt19937_64 rng;
   int balanced_read_percentage;
+  // True if CEPH_OSD_OP_SPARSE_READ returns real holes (replicated pools and
+  // EC pools with optimizations, which get FLAG_SUPPORTS_SPARSE_READS). Legacy
+  // EC pools turn a sparse read into a normal read and return one dense extent
+  // that covers the whole range, clamped to the object size.
+  bool sparse_read_returns_holes;
 
   void start_io();
   void finish_io();
@@ -77,6 +84,17 @@ class RadosIo : public Model {
     ceph::bufferlist bufferlist;             // write data, or read/sparse data
     std::map<uint64_t, uint64_t> extent_map; // sparse_read / mapext output
     int prval = 0;                           // mapext output
+    // sparse_read / mapext only: what the model expects, taken when the op is
+    // issued (see snapshot_expected_extents). It must not be computed in the
+    // completion callback. By then the main thread may have applied later ops
+    // to the model, and on EC pools a write to a neighbouring block in the
+    // same allocation unit changes the expected allocation of blocks in this
+    // range. nullopt means the model knows nothing about the object, so
+    // validation is skipped.
+    std::optional<std::map<uint64_t, uint64_t>> expected_extent_map;
+    // sparse_read / mapext only: end of the range (block units) after
+    // clamping offset+length to the model's object size, as the OSD does.
+    uint64_t expected_end = 0;
   };
   struct AsyncComposeInfo {
     std::vector<ComposeSubState> subops;
@@ -112,12 +130,32 @@ class RadosIo : public Model {
   // (st is non-const because DataGenerator::validate takes a non-const
   // bufferlist&.)
   void validate_subop(ComposeSubState& st, const std::string& op_desc);
-  // Check a mapext result (offset/length in block units) against the model's
-  // expected extent map, clamped to the queried range. Runs on the asio
-  // thread; must never throw.
-  void validate_mapext(uint64_t offset, uint64_t length,
-                       const std::map<uint64_t, uint64_t>& actual_map,
-                       int prval, const std::string& op_desc);
+  // Fill in st.expected_extent_map / st.expected_end from the current model
+  // state for sparse_read and mapext sub-ops. Called on the main thread when
+  // the op is issued (after ObjectModel::applyIoOp). Does nothing for other
+  // sub-op kinds.
+  void snapshot_expected_extents(ComposeSubState& st);
+  // The model's allocated extents (in bytes) that overlap the block range
+  // [start, end), clamped to that range.
+  std::map<uint64_t, uint64_t> expected_extents_in_range(uint64_t start,
+                                                         uint64_t end) const;
+  // Compare an extent map returned by the OSD with the expected one. On a
+  // mismatch, log a diff and record an error naming `what`. Returns true if
+  // they match. Must never throw.
+  bool check_extent_map(std::string_view what, uint64_t off_bytes,
+                        uint64_t len_bytes,
+                        const std::map<uint64_t, uint64_t>& actual,
+                        const std::map<uint64_t, uint64_t>& expected,
+                        const std::string& op_desc);
+  // Check a mapext result against the snapshot of the model's extent map.
+  // Runs on the asio thread; must never throw.
+  void validate_mapext(const ComposeSubState& st, const std::string& op_desc);
+  // Check a sparse_read result: its extent map against the model snapshot,
+  // the extents are in order, do not overlap, are block aligned, stay inside
+  // the clamped range and add up to the length of the returned data, each
+  // extent's data matches the model, and every gap (hole) is zero in the
+  // model. Runs on the asio thread; must never throw.
+  void validate_sparse_read(ComposeSubState& st, const std::string& op_desc);
 
   void applyComposeReadOp(ComposeReadOp& op, const std::string& op_desc);
   void applyComposeWriteOp(ComposeWriteOp& op, const std::string& op_desc);

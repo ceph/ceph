@@ -33,6 +33,10 @@ uint64_t ObjectModel::get_primary_size() const {
   return primary_contents.size();
 }
 
+bool ObjectModel::is_primary_created() const {
+  return primary_created;
+}
+
 std::vector<int> ObjectModel::get_seed_offsets(int seed) const {
   std::vector<int> offsets;
   for (size_t i = 0; i < primary_contents.size(); i++) {
@@ -221,8 +225,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
   };
 
   // Read-family sub-ops only record ranges and assert validity; they do not
-  // mutate object state. Data/extent-map validation against the model is a
-  // separate follow-up.
+  // mutate object state. The returned data and extent maps are validated
+  // against the model by RadosIo (see RadosIo::validate_subop).
   auto apply_compose_read = [&](ComposeReadOp& composeOp) {
     write_seeds.clear();
     for (auto& s : composeOp.subops) {
