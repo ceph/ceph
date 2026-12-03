@@ -269,6 +269,11 @@ def configure():
     except (configparser.NoSectionError, configparser.NoOptionError):
         config.rgw_restore_processor_period = 100
 
+    try:
+        config.default_checksum_algorithm = cfg.get('s3 main',"default_checksum_algorithm").lower()
+    except (configparser.NoSectionError, configparser.NoOptionError):
+        config.default_checksum_algorithm = 'none'
+
     config.alt_access_key = cfg.get('s3 alt',"access_key")
     config.alt_secret_key = cfg.get('s3 alt',"secret_key")
     config.alt_display_name = cfg.get('s3 alt',"display_name")
@@ -875,6 +880,9 @@ def get_restore_debug_interval():
 
 def get_restore_processor_period():
     return config.rgw_restore_processor_period
+
+def get_default_checksum_algorithm():
+    return config.default_checksum_algorithm
 
 def get_read_through_days():
     return config.read_through_restore_days
