@@ -8841,6 +8841,12 @@ int RGWBulkUploadOp::handle_dir(const std::string_view path, optional_yield y)
 {
   ldpp_dout(this, 20) << "got directory=" << path << dendl;
 
+  auto bucket_and_object = parse_path(path);
+  if (!bucket_and_object || bucket_and_object->first.empty()) {
+    ldpp_dout(this, 10) << "no container name in directory=" << path << dendl;
+    return -EINVAL;
+  }
+
   int ret = handle_dir_verify_permission(y);
   if (ret < 0) {
     return ret;
@@ -8848,7 +8854,7 @@ int RGWBulkUploadOp::handle_dir(const std::string_view path, optional_yield y)
 
   std::string bucket_name;
   rgw_obj_key object_junk;
-  std::tie(bucket_name, object_junk) =  *parse_path(path);
+  std::tie(bucket_name, object_junk) = std::move(*bucket_and_object);
 
   rgw_bucket new_bucket;
   new_bucket.tenant = s->bucket_tenant; /* ignored if bucket exists */
@@ -8946,9 +8952,16 @@ int RGWBulkUploadOp::handle_file(const std::string_view path,
     return op_ret;
   }
 
+  auto bucket_and_object = parse_path(path);
+  if (!bucket_and_object || bucket_and_object->first.empty()) {
+    ldpp_dout(this, 10) << "no container name in file=" << path << dendl;
+    op_ret = -EINVAL;
+    return op_ret;
+  }
+
   std::string bucket_name;
   rgw_obj_key object;
-  std::tie(bucket_name, object) = *parse_path(path);
+  std::tie(bucket_name, object) = std::move(*bucket_and_object);
 
   std::unique_ptr<rgw::sal::Bucket> bucket;
   ACLOwner bowner;
