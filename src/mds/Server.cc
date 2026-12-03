@@ -5993,6 +5993,10 @@ void Server::handle_client_setlayout(const MDRequestRef& mdr)
   // add the old pool to the inode
   pi.inode->add_old_pool(old_layout.pool_id);
   pi.inode->version = cur->pre_dirty();
+  // a new pool needs the backtrace, and the old pools need the new pool id
+  if (layout.pool_id != old_layout.pool_id) {
+    pi.inode->update_backtrace();
+  }
   pi.inode->ctime = mdr->get_op_stamp();
   if (mdr->get_op_stamp() > pi.inode->rstat.rctime)
     pi.inode->rstat.rctime = mdr->get_op_stamp();
