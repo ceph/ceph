@@ -171,6 +171,8 @@ class Core:
 
     def __init__(self, path):
         self.path = path
+        self._scans = {}        # (pattern, limit) -> result
+        self._versions = None
         self.f = open(path, "rb")
         hdr = self.f.read(64)
         if len(hdr) < 64 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or \
@@ -333,6 +335,12 @@ class Core:
         return out
 
     def _scan(self, pat, limit=20):
+        key = (pat.pattern, limit)
+        if key not in self._scans:   # one pass over the core per question
+            self._scans[key] = self._scan_core(pat, limit)
+        return list(self._scans[key])
+
+    def _scan_core(self, pat, limit):
         found = {}
         for _v, off, filesz in self.loads:
             self.f.seek(off)
@@ -368,6 +376,11 @@ class Core:
         'ceph version 21.1.0-716-gc495cce6 (c495cce6...40) umbrella (dev)'
         is common in classic daemons' heap (logs, admin socket); crimson
         often only has the git-describe form '21.3.0-2602-g25ae64de'."""
+        if self._versions is None:
+            self._versions = self._find_ceph_versions()
+        return list(self._versions[0]), list(self._versions[1])
+
+    def _find_ceph_versions(self):
         full_pat = re.compile(rb"ceph version [0-9][\w.\-+~]* \(([0-9a-f]{40})\)")
         short_pat = re.compile(rb"\b\d+\.\d+\.\d+-\d+-g([0-9a-f]{7,12})\b")
         full, short = {}, {}
@@ -875,7 +888,7 @@ class CephRepo:
         os.makedirs(cachedir, exist_ok=True)
         self.path2pkg, self.bid2pkg, self.pkgfiles, self.pkgurl = \
             {}, {}, {}, {}
-        idx = os.path.join(cachedir, "index.json")
+        idx = os.path.join(cachedir, "index-v2.json")
         if os.path.exists(idx):
             d = json.load(open(idx))
         else:
@@ -898,9 +911,21 @@ class CephRepo:
         with http_get(base + "repodata/repomd.xml") as r:
             md = ET.parse(r).getroot()
         ns = "{http://linux.duke.edu/metadata/repo}"
-        loc = next(d.find(ns + "location").get("href")
-                   for d in md.findall(ns + "data")
-                   if d.get("type") == "filelists")
+        locs = {d.get("type"): d.find(ns + "location").get("href")
+                for d in md.findall(ns + "data")}
+        loc = locs["filelists"]
+        # where each package really is (a repo may keep them in Packages/f/
+        # and so on, not next to repodata/); primary maps pkgid -> href
+        hrefs = {}
+        common = "{http://linux.duke.edu/metadata/common}"
+        if "primary" in locs:
+            with open_meta(base + locs["primary"]) as g:
+                for _ev, el in ET.iterparse(g):
+                    if el.tag != common + "package":
+                        continue
+                    hrefs[el.findtext(common + "checksum")] = \
+                        el.find(common + "location").get("href")
+                    el.clear()
         p2p, b2p, pf, pu = {}, {}, {}, {}
         tag = "{http://linux.duke.edu/metadata/filelists}"
         with open_meta(base + loc) as g:
@@ -910,7 +935,7 @@ class CephRepo:
                 v = el.find(tag + "version")
                 rpm = "%s-%s-%s.%s.rpm" % (el.get("name"), v.get("ver"),
                                            v.get("rel"), el.get("arch"))
-                pu[rpm] = base + rpm
+                pu[rpm] = base + hrefs.get(el.get("pkgid"), rpm)
                 files = [f.text for f in el.findall(tag + "file")]
                 dbg = [f for f in files if f.startswith("/usr/lib/debug/")]
                 if dbg:
@@ -971,6 +996,16 @@ class CephRepo:
                         f.endswith(".debug"):
                     ms.append(f)
         return pkg, ms
+
+
+def is_ceph_path(path):
+    """True for files that ceph itself ships (not distro libraries)."""
+    b = os.path.basename(path)
+    return ("/ceph/" in path or "/rados-classes/" in path or
+            b.startswith(("ceph-", "ceph_", "radosgw", "rbd-", "crimson",
+                          "librados", "librbd", "libceph", "librgw",
+                          "libos_tp", "libosd_tp")) or
+            re.match(r"(rados|rbd|cephfs|rgw)\.cpython-", b) is not None)
 
 
 def ceph_stage(repo):
@@ -1087,10 +1122,12 @@ def fetch_system_rpm(mods, distro, servers):
         bid = m["build_id"]
         d, arch = debuginfod(bid, "debuginfo", servers)
         alt = d and debugaltlink(d)
-        if cache_get(bid, "executable"):
+        # libc's libthread_db only comes out of the glibc rpm
+        tdb = "/libc.so" in m["path"] and not cache_get(bid, "libthread_db")
+        if cache_get(bid, "executable") and not tdb:
             return m, None
         e, _ = debuginfod(bid, "executable", servers)
-        if e:
+        if e and not tdb:
             return m, None
         src = None
         if alt:   # /usr/lib/debug/.dwz/<srcname>-<ver>-<rel>.<arch>
@@ -1675,7 +1712,11 @@ def image_candidates(c, args, sha1s, flavor, distro):
     if out or getattr(args, "no_image_search", False):
         return out
     needles = [s for s in sha1s if s]
-    _full, short = c.find_ceph_versions()
+    # Quay's tag filter is a substring match, so a short sha finds the tags
+    # of full-sha builds too
+    for sh in c.find_ceph_versions()[1]:
+        if not any(n.startswith(sh) for n in needles):
+            needles.append(sh)
     for ver in c.find_ceph_release_versions():
         needles.append("v" + ver)
     want_debug = flavor == "debug"
@@ -1705,7 +1746,8 @@ def image_candidates(c, args, sha1s, flavor, distro):
 
 def fetch_from_image(ref, mods):
     """Stream the image's layers, extract the core's files, keep those
-    whose build-id matches.  Returns (number matched, os-release dict)."""
+    whose build-id matches.  Returns (files taken, os-release dict, files
+    wanted); wanted is None when the image could not be read."""
     h, r, t = parse_image_ref(ref)
     reg = Registry(h, r)
     try:
@@ -1713,16 +1755,32 @@ def fetch_from_image(ref, mods):
     except Exception as e:  # noqa
         log(f"image {ref}: {e} (expired or private? podman/docker login "
             "credentials are used if present)")
-        return 0, {}
-    want = {}
+        return 0, {}, None
+    osr_cache = os.path.join(CACHE, "images",
+                             digest.replace(":", "_") + ".os-release.json")
+    want, want_tdb, libc = {}, {}, {}
     for mod in mods:
-        if cache_get(mod["build_id"], "executable"):
-            continue
-        for v in usr_variants(mod["path"]):
-            want[v.lstrip("/")] = mod
+        bid = mod["build_id"]
+        if not cache_get(bid, "executable"):
+            for v in usr_variants(mod["path"]):
+                want[v.lstrip("/")] = mod
+        if "/libc.so" in mod["path"] and not cache_get(bid, "libthread_db"):
+            # so gdb can decode pthreads (extract_verify does the same);
+            # libc too, to check this image's glibc is the core's
+            for v in usr_variants(os.path.dirname(mod["path"]) +
+                                  "/libthread_db.so.1"):
+                want_tdb[v.lstrip("/")] = mod
+            for v in usr_variants(mod["path"]):
+                libc[v.lstrip("/")] = mod
     extra = {"etc/os-release", "usr/lib/os-release"}
-    if not want:
-        return 0, {}
+    nwanted = len({id(x) for x in list(want.values()) +
+                   list(want_tdb.values())})
+    if not nwanted:
+        try:
+            with open(osr_cache) as f:
+                return 0, json.load(f), 0
+        except (OSError, ValueError):
+            return 0, {}, 0
     stage = os.path.join(CACHE, "stage", "image", digest.replace(":", "_"))
     total = sum(l.get("size", 0) for l in m["layers"]) >> 20
     log(f"streaming image {ref} ({total} MB, {len(m['layers'])} layers)")
@@ -1751,7 +1809,10 @@ def fetch_from_image(ref, mods):
             with tarfile.open(fileobj=src, mode="r|*") as tf:
                 for ti in tf:
                     n = ti.name.lstrip("./")
-                    if not ti.isfile() or (n not in want and n not in extra):
+                    if not ti.isfile() or (n not in want and
+                                           n not in want_tdb and
+                                           n not in libc and
+                                           n not in extra):
                         continue
                     dst = os.path.join(stage, n)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1774,13 +1835,29 @@ def fetch_from_image(ref, mods):
                 and file_build_id(f) == mod["build_id"]:
             cache_put(mod["build_id"], "executable", f)
             matched += 1
+    for n, mod in want_tdb.items():
+        f = os.path.join(stage, n)
+        bid = mod["build_id"]
+        # only next to the core's own libc: another glibc's libthread_db
+        # would be refused by gdb
+        same = any(x is mod and file_build_id(os.path.join(stage, p)) == bid
+                   for p, x in libc.items())
+        if os.path.exists(f) and same and \
+                not cache_get(bid, "libthread_db"):
+            cache_put(bid, "libthread_db", f)
+            matched += 1
     osr = {}
     for n in extra:
         f = os.path.join(stage, n)
         if os.path.exists(f):
             osr = dict(re.findall(r'^(\w+)="?([^"\n]*)"?$', open(f).read(),
                                   re.M))
-    return matched, osr
+    if osr:
+        os.makedirs(os.path.dirname(osr_cache), exist_ok=True)
+        with open(osr_cache + ".tmp", "w") as f:
+            json.dump(osr, f)
+        os.replace(osr_cache + ".tmp", osr_cache)
+    return matched, osr, nwanted
 
 
 def cmd_images(args):
@@ -2259,6 +2336,49 @@ def make_bundle(core_src, args, out, check=None):
             if repo:
                 break
 
+    # Container images: exact binaries (ceph and distro) for containerized
+    # daemons; also a fallback when the chacra build has gone.
+    image_used = os_id = os_ver = None
+    want_images = (getattr(args, "image", None) or
+                   c.find_env("CONTAINER_IMAGE") or
+                   (not repo and not args.no_image_search))
+    if want_images:
+        cands = image_candidates(c, args, [t for t in tried if t],
+                                 flavor, distro)
+        exe_bid = next((m["build_id"] for m in mods if m["path"] == exe),
+                       None)
+        explicit = bool(getattr(args, "image", None) or
+                        c.find_env("CONTAINER_IMAGE"))
+        for ref in cands:
+            new, osr, wanted = fetch_from_image(ref, mods)
+            have = sum(1 for m in mods
+                       if cache_get(m["build_id"], "executable"))
+            if wanted is None:
+                pass            # fetch_from_image said why
+            elif new:
+                log(f"image {ref}: {new} files taken from it; {have} of "
+                    f"{len(mods)} binaries now in hand")
+            elif not wanted:
+                log(f"image {ref}: all {len(mods)} binaries already cached")
+            else:
+                log(f"image {ref}: none of the {wanted} missing files "
+                    "match this core")
+            if new and not image_used:
+                image_used = ref
+            # a containerized daemon ran on the image's userland, whatever
+            # the host (or the job config) says
+            if osr.get("ID") and not args.distro and (new or explicit):
+                ident = osr["ID"]
+                os_id, os_ver = ident, osr.get("VERSION_ID", "")
+                ver = os_ver.split(".")[0]
+                distro = (f"ubuntu/{UBUNTU_CODENAMES.get(osr.get('VERSION_ID'), '')}"
+                          if ident == "ubuntu" else
+                          f"{'rocky' if ident == 'rocky' else 'centos'}/{ver}")
+            if exe_bid and cache_get(exe_bid, "executable"):
+                break
+        if not image_used:
+            image_used = (c.find_env("CONTAINER_IMAGE") or [None])[0]
+
     # Not $DEBUGINFOD_URLS: distros set that for the *host* (Ubuntu points it
     # at debuginfod.ubuntu.com), which is wrong for e.g. a CentOS core.
     servers = (args.debuginfod or
@@ -2270,28 +2390,6 @@ def make_bundle(core_src, args, out, check=None):
                     # EPEL, ...
                     "https://debuginfod.elfutils.org/",
                     "https://debuginfod.fedoraproject.org/"]))
-
-    # Container images: exact binaries (ceph and distro) for containerized
-    # daemons; also a fallback when the chacra build has gone.
-    want_images = (getattr(args, "image", None) or
-                   c.find_env("CONTAINER_IMAGE") or
-                   (not repo and not args.no_image_search))
-    if want_images:
-        cands = image_candidates(c, args, [t for t in tried if t],
-                                 flavor, distro)
-        exe_bid = next((m["build_id"] for m in mods if m["path"] == exe),
-                       None)
-        for ref in cands:
-            n, osr = fetch_from_image(ref, mods)
-            log(f"image {ref}: {n} of {len(mods)} files match the core")
-            if n and osr.get("ID") and not info.get("os_type"):
-                ident = osr["ID"]
-                ver = osr.get("VERSION_ID", "").split(".")[0]
-                distro = (f"ubuntu/{UBUNTU_CODENAMES.get(osr.get('VERSION_ID'), '')}"
-                          if ident == "ubuntu" else
-                          f"{'rocky' if ident == 'rocky' else 'centos'}/{ver}")
-            if exe_bid and cache_get(exe_bid, "executable"):
-                break
 
     # local copies teuthology left next to the core (the main binary)
     # (matched by build-id: e.g. it saves ceph-osd for /usr/bin/ceph-osd-classic)
@@ -2308,8 +2406,8 @@ def make_bundle(core_src, args, out, check=None):
             if not cache_get(b, "executable"):
                 cache_put(b, "executable", lf)
 
-    ceph_mods = [m for m in mods if repo and repo.owns(m["path"],
-                                                         m["build_id"])]
+    ceph_mods = [m for m in mods if (repo and repo.owns(
+        m["path"], m["build_id"])) or is_ceph_path(m["path"])]
     sys_mods = [m for m in mods if m not in ceph_mods]
     if repo:
         fetch_ceph(repo, ceph_mods, local)
@@ -2332,20 +2430,22 @@ def make_bundle(core_src, args, out, check=None):
         log(f"debug repo {url}: debuginfo for {len(hits)} files")
         if hits:
             fetch_ceph(dr, hits, {})
-            for m in hits:
-                if m not in ceph_mods:
-                    ceph_mods.append(m)
-                if m in sys_mods:
-                    sys_mods.remove(m)
     for m in ceph_mods:
         if not cache_get(m["build_id"], "executable") and m["path"] in local:
             if file_build_id(local[m["path"]]) == m["build_id"]:
                 cache_put(m["build_id"], "executable", local[m["path"]])
+    lookup = list(sys_mods)
+    if not repo and c.find_ceph_release_versions():
+        # a plain release version may be a distro's own ceph (Ubuntu's
+        # packages, a client linking distro librados); CI and downstream
+        # builds are never in the distro repos
+        lookup += [m for m in ceph_mods
+                   if not cache_get(m["build_id"], "executable")]
     try:
         if distro.startswith("ubuntu"):
-            fetch_system_deb(sys_mods, distro.split("/")[1], servers)
+            fetch_system_deb(lookup, distro.split("/")[1], servers)
         else:
-            fetch_system_rpm(sys_mods, distro, servers)
+            fetch_system_rpm(lookup, distro, servers)
     except Exception as e:  # noqa - the core is still usable without them
         log(f"distro libraries: {e!r}")
 
