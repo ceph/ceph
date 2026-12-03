@@ -763,10 +763,8 @@ target_link_libraries(rgw_a
   PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
-    heap_profiler
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
@@ -804,7 +802,6 @@ if(WITH_RADOSGW_STANDALONE)
     PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
     ${CRYPTO_LIBS}
@@ -835,8 +832,11 @@ if(COMPILER_SUPPORTS_VLA_ERROR)
     $<$<COMPILE_LANGUAGE:CXX>:-Werror=vla>)
 endif()
 
+# rgw_heap_profiler.cc uses heap_profiler, which links tcmalloc. Keep both
+# out of rgw_a so that librgw does not depend on tcmalloc.
 set(radosgw_srcs
-  rgw_main.cc)
+  rgw_main.cc
+  rgw_heap_profiler.cc)
 
 add_executable(radosgw ${radosgw_srcs})
 
@@ -868,6 +868,7 @@ target_include_directories(radosgw
 target_link_libraries(radosgw PRIVATE
   legacy-option-headers
   ${rgw_libs}
+  heap_profiler
   ${ALLOC_LIBS})
 
 if(WITH_RADOSGW_FDB)
@@ -919,6 +920,7 @@ if(WITH_RADOSGW_STANDALONE)
   target_link_libraries(rgw-standalone PRIVATE
     legacy-option-headers
     rgw_a_standalone
+    heap_profiler
     ${ALLOC_LIBS})
 
   install(TARGETS rgw-standalone DESTINATION bin)
