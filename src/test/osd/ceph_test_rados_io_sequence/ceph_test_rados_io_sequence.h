@@ -476,6 +476,7 @@ class TestObject {
 
   // True once the underlying model has recorded a runtime error that means
   // this object should stop issuing new I/O (fail-fast, or error limit hit).
+  // Only this object stops; other objects in the test keep running.
   bool should_stop();
   // Block until all outstanding asynchronous I/O for this object completes.
   void drain();

@@ -368,12 +368,16 @@ po::options_description get_options_description() {
       "Data generation type to use for write IOs. Default is HeaderedSeededRandom")(
       "continue_on_error",
       "On a runtime error, record it and keep running the sequence instead of "
-      "stopping at the first error. All errors are printed at the end. Lets a "
-      "single run reveal the full scope of a bug. Test-harness invariant "
-      "violations remain fatal.")(
+      "stopping I/O to that object at its first error. Lets a single run "
+      "reveal the full scope of a bug. Errors are summarised per object at the "
+      "end (with --verbose they are also logged when detected). Error limits "
+      "are per object: with "
+      "--parallel, an object that stops does not stop the others. Internal "
+      "test errors (bugs in the test itself) still stop the whole run.")(
       "max_errors", po::value<uint64_t>(),
-      "With --continue_on_error, stop after this many errors have been "
-      "recorded (0 = unlimited, the default).");
+      "With --continue_on_error, stop I/O to an object once this many errors "
+      "have been recorded against it; other objects keep running (0 = "
+      "unlimited, the default).");
 
   return desc;
 }
@@ -1398,7 +1402,10 @@ std::string ceph::io_sequence::tester::TestObject::get_oid() {
 
 void ceph::io_sequence::tester::TestObject::configure_error_handling(
     bool continue_on_error, uint64_t max_errors) {
-  exerciser_model->configure_error_handling(continue_on_error, max_errors);
+  // In verbose mode, log each error when it is detected so it appears next to
+  // the step log of the op that failed.
+  exerciser_model->configure_error_handling(continue_on_error, max_errors,
+                                            verbose);
 }
 
 int ceph::io_sequence::tester::TestObject::get_num_io() {
@@ -2045,25 +2052,55 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
 }
 
 namespace {
-// Print a numbered summary of all runtime errors recorded during a test run.
+// One error, formatted for both the live output and the final summary.
 // Primary errors (the first observed per object) are the trustworthy ones;
 // errors recorded after a primary may be cascades from a diverged model.
-void print_error_summary(
-    const std::vector<ceph::io_exerciser::IoError>& errors) {
+std::string format_error(size_t n, const ceph::io_exerciser::IoError& e) {
+  return fmt::format(
+      "  [{}] oid={} seq={} step={}{}\n        op: {}\n        {}", n, e.oid,
+      e.seq_id, e.step,
+      e.primary ? "" : " (subsequent - model may have diverged)",
+      e.op_desc.empty() ? "(unknown)" : e.op_desc, e.detail);
+}
+
+// What happened to one test object, for the final summary.
+struct ObjectResult {
+  std::string name;
+  std::string outcome;
+  int num_io = 0;
+  // An internal test error (IoException) that stopped the run, if this object
+  // raised it. Listed separately from the OSD/data errors below.
+  std::optional<ceph::io_exerciser::IoError> harness_error;
+  std::vector<ceph::io_exerciser::IoError> errors;
+};
+
+// Print a summary of every object's outcome and errors, grouped by object.
+void print_error_summary(const std::vector<ObjectResult>& results) {
   // Flush the async ceph log so the summary isn't interleaved with dout output.
   g_ceph_context->_log->flush();
+  size_t total = 0;
+  for (const auto& r : results) {
+    total += r.errors.size() + (r.harness_error ? 1 : 0);
+  }
   std::cerr << "\n==================== TEST FAILED ===================="
             << std::endl;
-  std::cerr << errors.size() << " error(s) recorded:" << std::endl;
-  int n = 0;
-  for (const auto& e : errors) {
-    std::cerr << fmt::format(
-                     "  [{}] oid={} seq={} step={}{}\n        op: {}\n"
-                     "        {}",
-                     ++n, e.oid, e.seq_id, e.step,
-                     e.primary ? "" : " (subsequent - model may have diverged)",
-                     e.op_desc.empty() ? "(unknown)" : e.op_desc, e.detail)
+  std::cerr << fmt::format("{} error(s) recorded across {} object(s):", total,
+                           results.size())
+            << std::endl;
+  for (const auto& r : results) {
+    std::cerr << fmt::format("\nObject {}: {} error(s), {} IOs, {}", r.name,
+                             r.errors.size() + (r.harness_error ? 1 : 0),
+                             r.num_io, r.outcome)
               << std::endl;
+    if (r.harness_error) {
+      std::cerr << "  Internal test error (a bug in the test, not an OSD "
+                   "failure):"
+                << std::endl;
+      std::cerr << format_error(1, *r.harness_error) << std::endl;
+    }
+    for (size_t i = 0; i < r.errors.size(); i++) {
+      std::cerr << format_error(i + 1, r.errors[i]) << std::endl;
+    }
   }
   std::cerr << "====================================================="
             << std::endl;
@@ -2074,6 +2111,9 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
   // Create a test for each object
   std::vector<std::shared_ptr<ceph::io_sequence::tester::TestObject>>
       test_objects;
+  // The name each object was created with. get_oid() can change during a run
+  // (swap, or renaming with --dont_delete_objects), so use this in output.
+  std::vector<std::string> object_names;
 
   for (int obj = 0; obj < num_object_pairs; obj++) {
     std::string primary_name;
@@ -2093,6 +2133,7 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
               balanced_read_percentage, data_generation_type));
       test_objects.back()->configure_error_handling(continue_on_error,
                                                     max_errors);
+      object_names.push_back(primary_name);
     }
     catch (const std::runtime_error &e) {
       std::cerr << "Error: " << e.what() << std::endl;
@@ -2107,74 +2148,99 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
     rados.wait_for_latest_osdmap();
   }
 
-  // Main loop of test - while not all test objects have finished
-  // check to see if any are able to start a new I/O. If all test
-  // objects are waiting for I/O to complete then wait on a cond
-  // that is signalled each time an I/O completes
+  // Main loop of test - while any test object is still active, check to see
+  // if any are able to start a new I/O. If all active test objects are
+  // waiting for I/O to complete then wait on a cond that is signalled each
+  // time an I/O completes.
+  //
+  // Error limits are per object. When an object's model asks it to stop
+  // (its first error in fail-fast mode, or --max_errors reached with
+  // --continue_on_error), only that object stops issuing I/O; the others
+  // keep running. The loop ends once every object has either completed its
+  // sequences or stopped. Each object runs against its own pool and
+  // configuration, so an error in one must not hide results from another.
+  //
+  // The exception is an internal test error (IoException from the model or
+  // sequence generator). That is a bug in the test itself, not an OSD
+  // finding, so it stops the whole run.
+  const size_t num_objects = test_objects.size();
+  std::vector<std::optional<ceph::io_exerciser::IoError>> harness_errors(
+      num_objects);
+  bool harness_stop = false;
 
-  // Runtime errors surfaced on the main thread as IoExceptions (test-harness
-  // invariant violations from the model/sequence generator). These are always
-  // fatal - they indicate a bug in the test itself, not an OSD finding.
-  std::vector<ceph::io_exerciser::IoError> harness_errors;
+  // Whether each object's stop has been announced. The errors themselves are
+  // printed once, in the summary at the end (and, in verbose mode, also
+  // logged by the model at the moment each one is detected).
+  std::vector<bool> stop_announced(num_objects, false);
 
-  // An object requests a stop either by throwing (caught below) or by having
-  // its model record a runtime error in fail-fast mode (should_stop()).
-  bool stop = false;
+  auto is_active = [](ceph::io_sequence::tester::TestObject& to) {
+    return !to.finished() && !to.should_stop();
+  };
 
-  bool started_io = true;
-  bool need_wait = true;
-  while ((started_io || need_wait) && !stop) {
-    started_io = false;
-    need_wait = false;
-    for (auto obj = test_objects.begin(); obj != test_objects.end(); ++obj) {
-      std::shared_ptr<ceph::io_sequence::tester::TestObject> to = *obj;
-      if (!to->finished() && !to->should_stop()) {
-        lock.lock();
-        bool ready = to->readyForIo();
-        lock.unlock();
-        if (ready) {
-          try {
-            to->next();
-          } catch (const ceph::io_exerciser::IoOpException& e) {
-            harness_errors.push_back(e.error);
-            stop = true;
-            break;
-          } catch (const ceph::io_exerciser::IoException& e) {
-            harness_errors.push_back(ceph::io_exerciser::IoError{
-                .oid = to->get_oid(), .detail = e.what()});
-            stop = true;
-            break;
-          }
-          started_io = true;
-        } else {
-          need_wait = true;
-        }
+  // Announce once when object i stops because of its errors.
+  auto report_stop = [&](size_t i) {
+    auto& to = *test_objects[i];
+    if (!stop_announced[i] && !to.finished() && to.should_stop()) {
+      stop_announced[i] = true;
+      dout(0) << fmt::format(
+                     "{}: stopping I/O to this object after {} error(s) ({}); "
+                     "other objects will continue",
+                     object_names[i], to.error_count(),
+                     continue_on_error
+                         ? fmt::format("--max_errors {} reached", max_errors)
+                         : "first error; pass --continue_on_error to keep "
+                           "going")
+              << dendl;
+    }
+  };
+
+  while (!harness_stop) {
+    bool any_active = false;
+    bool started_io = false;
+    for (size_t i = 0; i < num_objects; i++) {
+      auto& to = *test_objects[i];
+      report_stop(i);
+      if (!is_active(to)) {
+        continue;
       }
-      // A fail-fast runtime error (recorded on the io_thread) stops the run.
-      if (to->should_stop()) {
-        stop = true;
+      any_active = true;
+      lock.lock();
+      bool ready = to.readyForIo();
+      lock.unlock();
+      if (!ready) {
+        continue;
+      }
+      try {
+        to.next();
+        started_io = true;
+      } catch (const ceph::io_exerciser::IoOpException& e) {
+        harness_errors[i] = e.error;
+        harness_stop = true;
+        break;
+      } catch (const ceph::io_exerciser::IoException& e) {
+        harness_errors[i] = ceph::io_exerciser::IoError{
+            .oid = to.get_oid(), .detail = e.what()};
+        harness_stop = true;
         break;
       }
     }
-    if (stop) {
+    if (harness_stop || !any_active) {
       break;
     }
-    if (!started_io && need_wait) {
+    if (!started_io) {
       std::unique_lock l(lock);
-      // Recheck with lock incase anything has changed
-      for (auto obj = test_objects.begin(); obj != test_objects.end(); ++obj) {
-        std::shared_ptr<ceph::io_sequence::tester::TestObject> to = *obj;
-        if (!to->finished()) {
-          need_wait = !to->readyForIo();
-          if (!need_wait) {
-            break;
-          }
+      // Recheck with lock in case anything has changed. Every active object
+      // that is not ready has I/O in flight, whose completion signals cond.
+      bool need_wait = true;
+      for (auto& to : test_objects) {
+        if (is_active(*to) && to->readyForIo()) {
+          need_wait = false;
+          break;
         }
       }
       if (need_wait) {
         cond.wait(l);
       }
-      need_wait = true;
     }
   }
 
@@ -2185,20 +2251,37 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
     to->drain();
   }
 
-  // Gather every recorded error: harness (exception) errors first, then the
-  // per-object runtime errors accumulated by the models.
-  std::vector<ceph::io_exerciser::IoError> all_errors = std::move(harness_errors);
+  // Build each object's result for the summary.
+  std::vector<ObjectResult> results;
   int total_io = 0;
-  for (auto obj = test_objects.begin(); obj != test_objects.end(); ++obj) {
-    std::shared_ptr<ceph::io_sequence::tester::TestObject> to = *obj;
-    total_io += to->get_num_io();
-    auto errs = to->get_errors();
-    all_errors.insert(all_errors.end(), errs.begin(), errs.end());
+  bool any_errors = false;
+  for (size_t i = 0; i < num_objects; i++) {
+    auto& to = *test_objects[i];
+    ObjectResult r;
+    r.name = object_names[i];
+    r.num_io = to.get_num_io();
+    r.harness_error = harness_errors[i];
+    r.errors = to.get_errors();
+    if (r.harness_error) {
+      r.outcome = "stopped by an internal test error";
+    } else if (to.finished()) {
+      r.outcome = "completed all sequences";
+    } else if (to.should_stop()) {
+      r.outcome = continue_on_error
+                      ? fmt::format("stopped after reaching --max_errors {}",
+                                    max_errors)
+                      : "stopped at its first error";
+    } else {
+      r.outcome = "interrupted by an internal test error in another object";
+    }
+    total_io += r.num_io;
+    any_errors |= r.harness_error.has_value() || !r.errors.empty();
+    results.push_back(std::move(r));
   }
   dout(0) << "Total number of IOs = " << total_io << dendl;
 
-  if (!all_errors.empty()) {
-    print_error_summary(all_errors);
+  if (any_errors) {
+    print_error_summary(results);
     return false;
   }
 

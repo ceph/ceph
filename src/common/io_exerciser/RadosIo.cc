@@ -152,6 +152,13 @@ void RadosIo::record_io_error(const std::string& op_desc,
   err.step = seq ? seq->get_step() : -1;
   err.op_desc = op_desc;
   err.detail = detail;
+  // log_errors is set before this model issues any I/O and never changes
+  // afterwards, so it is safe to read here without error_lock.
+  if (log_errors) {
+    lderr(g_ceph_context) << fmt::format("{} ERROR: {}: {}", err.oid, op_desc,
+                                         detail)
+                          << dendl;
+  }
   // record_error is thread-safe; the main loop polls should_stop().
   record_error(std::move(err));
 }

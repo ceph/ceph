@@ -40,6 +40,9 @@ class Model {
   std::vector<IoError> errors;
   bool continue_on_error{false};
   size_t max_errors{0};  // 0 == unlimited
+  // Log each error as soon as it is recorded (verbose mode), in addition to
+  // the summary printed at the end of the test.
+  bool log_errors{false};
   bool stop_requested{false};
 
   void set_primary_oid(const std::string& new_oid);
@@ -58,19 +61,22 @@ class Model {
   const uint64_t get_block_size() const;
   int get_num_io() const;
 
-  // Configure how recorded runtime errors are handled. With
-  // continue_on_error == false (the default) the first recorded error sets
-  // the stop flag; otherwise the test keeps running until max_errors is
-  // reached (0 == unlimited).
-  void configure_error_handling(bool continue_on_error, size_t max_errors);
+  // Configure how recorded runtime errors are handled for this model (one
+  // test object). With continue_on_error == false (the default) the first
+  // recorded error sets the stop flag; otherwise this model keeps running
+  // until max_errors is reached (0 == unlimited). The stop flag only stops
+  // this object; other objects in a parallel run carry on. With log_errors,
+  // models that issue real I/O log each error at the moment it is detected.
+  void configure_error_handling(bool continue_on_error, size_t max_errors,
+                                bool log_errors = false);
 
   // Record a runtime failure observed against librados/the OSD. Thread-safe.
   // Returns true if the caller should keep issuing I/O, false if the test
   // should stop.
   bool record_error(IoError err);
 
-  // True once a recorded error (or error-count limit) means the test should
-  // stop issuing new I/O.
+  // True once a recorded error (or error-count limit) means this object
+  // should stop issuing new I/O.
   bool should_stop() const;
   bool has_errors() const;
   size_t error_count() const;

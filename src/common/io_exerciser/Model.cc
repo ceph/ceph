@@ -34,10 +34,12 @@ const uint64_t Model::get_block_size() const { return block_size; }
 
 int Model::get_num_io() const { return num_io; }
 
-void Model::configure_error_handling(bool continue_on_error, size_t max_errors) {
+void Model::configure_error_handling(bool continue_on_error, size_t max_errors,
+                                     bool log_errors) {
     std::lock_guard l(error_lock);
     this->continue_on_error = continue_on_error;
     this->max_errors = max_errors;
+    this->log_errors = log_errors;
 }
 
 bool Model::record_error(IoError err) {
