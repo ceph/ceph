@@ -2,6 +2,9 @@ overrides:
   ceph:
     log-ignorelist:
       - Replacing daemon mds
+      - MDS_READ_ONLY
+      - MDS in read-only mode
+      - force file system read-only
 tasks:
 - cephfs_test_runner:
     fail_on_skip: false
