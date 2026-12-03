@@ -90,6 +90,7 @@ enum {
   l_mds_export_freeze_lat,
   l_mds_import_prep_fail,
   l_mds_export_fast,
+  l_mds_export_trimmed,
   l_mds_export_frozen_lat,
   l_mds_export_freeze_hist,
   l_mds_export_frozen_hist,
