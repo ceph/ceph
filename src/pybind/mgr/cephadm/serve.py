@@ -76,6 +76,12 @@ class _PhaseTimer:
         return f'{total:.2f}s ({steps})'
 
 
+# A not-ok-to-stop answer this soon after cephadm restarted an OSD is most
+# likely caused by that restart, so retry after a short sleep instead of the
+# full serve interval.
+OSD_RESTART_RETRY_WINDOW_SECONDS = 300
+
+
 class CephadmServe:
     """
     This module contains functions that are executed in the
@@ -93,6 +99,8 @@ class CephadmServe:
         self.log = logger
         self.last_certificates_check: Optional[datetime.datetime] = None
         self._daemon_retry_requested = False
+        # an OSD action was deferred; wake the serve loop again soon
+        self.osd_action_deferred = False
 
     def serve(self) -> None:
         """
@@ -215,6 +223,9 @@ class CephadmServe:
             down_mult = max(self.mgr.agent_down_multiplier, 1.5)
             refresh_rate = self.mgr.http_server.agent.compute_agents_refrsh_rate()
             candidates.append(int(down_mult * refresh_rate))
+        if self.osd_action_deferred:
+            self.osd_action_deferred = False
+            candidates.append(self.mgr.osd_restart_settle_time)
         if self._daemon_retry_requested:
             sleep_interval = DAEMON_RETRY_INTERVAL_SECONDS
         else:
@@ -1413,6 +1424,20 @@ class CephadmServe:
                     and action in ('redeploy', 'reconfig')
                     and not scheduled_action
                 ):
+                    since_restart = self.mgr.seconds_since_osd_restart()
+                    if (
+                        since_restart is not None
+                        and since_restart < self.mgr.osd_restart_settle_time
+                    ):
+                        # The PG stats may not show the last restart yet,
+                        # so ok-to-stop could wrongly pass for this OSD.
+                        self.log.info(
+                            'Deferring %s of %s: another OSD was restarted '
+                            '%.0fs ago; will retry in a later serve loop',
+                            action, dd.name(), since_restart,
+                        )
+                        self.osd_action_deferred = True
+                        continue
                     r = svc_obj.ok_to_stop([dd.daemon_id])
                     if r.retval:
                         self.log.info(
@@ -1420,6 +1445,11 @@ class CephadmServe:
                             'will retry next serve loop',
                             action, dd.name(), r.stderr,
                         )
+                        if (
+                            since_restart is not None
+                            and since_restart < OSD_RESTART_RETRY_WINDOW_SECONDS
+                        ):
+                            self.osd_action_deferred = True
                         continue
                 nvmeof_redeploy_group = None
                 nvmeof_gateway_disabled = False
