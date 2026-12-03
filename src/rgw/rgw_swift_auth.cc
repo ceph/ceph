@@ -407,6 +407,13 @@ TempURLEngine::authenticate(const DoutPrefixProvider* dpp, const req_state* cons
     return result_t::reject(-EINVAL);
   }
 
+  /* A COPY takes its destination from a header that the signature does not
+   * cover. OpenStack Swift does not accept COPY with a TempURL either. */
+  if (strcmp(s->info.method, "COPY") == 0) {
+    ldpp_dout(dpp, 5) << "temp url rejected: COPY is not allowed" << dendl;
+    return result_t::reject(-EINVAL);
+  }
+
   /* We need to verify two paths because of compliance with Swift, Tempest
    * and old versions of RadosGW. The second item will have the prefix
    * of Swift API entry point removed. */
