@@ -2,7 +2,7 @@
 
 #include <string>
 #include "include/common_fwd.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 struct lua_State;
 class req_state;

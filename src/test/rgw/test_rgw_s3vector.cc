@@ -4,7 +4,7 @@
 #include "gtest/gtest.h"
 #include "rgw_s3vector.h"
 #include "rgw_s3vector_filter.h"
-#include "rgw_sal_filter.h"
+#include "sal/filter.h"
 #include "common/ceph_json.h"
 #include "common/dout.h"
 #include "lancedb.h"

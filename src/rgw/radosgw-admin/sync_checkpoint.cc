@@ -22,7 +22,7 @@
 
 #include "common/errno.h"
 
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_data_sync.h"
 #include "rgw_http_errors.h"

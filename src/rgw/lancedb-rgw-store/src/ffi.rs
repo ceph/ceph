@@ -6,7 +6,7 @@
  * See file COPYING for licensing information.
  */
 
-//! FFI bindings to Ceph's rgw_sal_wrapper.cc
+//! FFI bindings to Ceph's sal/bindings/rgw_sal_wrapper.cc
 //!
 //! These functions are implemented in Ceph's C++ code and resolved at runtime.
 //! The Rust code calls these functions to perform actual storage operations.
@@ -17,7 +17,7 @@
 
 use std::os::raw::{c_char, c_int};
 
-/// Opaque handle types matching C typedefs in rgw_sal_wrapper.h
+/// Opaque handle types matching C typedefs in sal/bindings/rgw_sal_wrapper.h
 #[repr(C)]
 pub struct CRgwDriver {
     _opaque: [u8; 0],
@@ -37,7 +37,7 @@ pub struct CRgwYieldContext {
 ///
 /// `is_vector_bucket` tells the wrapper which RGW entrypoint namespace to resolve the
 /// bucket in: the vector-bucket namespace (true) or the S3 bucket namespace
-/// (false). It must stay in sync with the `CRgwBucket` typedef in rgw_sal_wrapper.h.
+/// (false). It must stay in sync with the `CRgwBucket` typedef in sal/bindings/rgw_sal_wrapper.h.
 #[repr(C)]
 pub struct CRgwBucket {
     pub name: *const c_char,

@@ -4,7 +4,7 @@
 #include "rgw_op.h"
 #include "rgw_usage.h"
 #include "rgw_rest_usage.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #include "include/str_list.h"
 

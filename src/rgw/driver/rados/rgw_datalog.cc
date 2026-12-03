@@ -40,7 +40,7 @@
 #include "rgw_datalog.h"
 #include "rgw_log_backing.h"
 #include "rgw_tools.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 static constexpr auto dout_subsys = ceph_subsys_rgw;
 

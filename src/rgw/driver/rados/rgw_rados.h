@@ -32,7 +32,7 @@
 #include "rgw_trim_bilog.h"
 #include "rgw_bilog.h"
 #include "rgw_service.h"
-#include "rgw_sal_store.h"
+#include "sal/store.h"
 #include "rgw_aio.h"
 #include "rgw_d3n_cacherequest.h"
 
@@ -41,7 +41,7 @@
 #include "common/Throttle.h"
 #include "common/ceph_mutex.h"
 #include "rgw_cache.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 #include "rgw_pubsub.h"
 #include "rgw_tools.h"
 #include "rgw_restore.h"

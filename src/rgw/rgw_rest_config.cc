@@ -21,7 +21,7 @@
 #include "rgw_rest_config.h"
 #include "rgw_client_io.h"
 #ifdef WITH_RADOSGW_RADOS
-#include "driver/rados/rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 #include "common/errno.h"
 #include "include/ceph_assert.h"

@@ -7,8 +7,8 @@
 #include "common/errno.h"
 
 #include "rgw_zone.h"
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
 #include "driver/rados/rgw_sync.h"
 
 #include "services/svc_zone.h"

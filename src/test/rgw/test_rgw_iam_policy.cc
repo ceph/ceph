@@ -22,7 +22,7 @@
 
 #include <gtest/gtest.h>
 
-#include "rgw_sal_store.h"
+#include "sal/store.h"
 
 #include "include/stringify.h"
 #include "common/ceph_context.h"
@@ -30,7 +30,7 @@
 #include "rgw_iam_managed_policy.h"
 #include "rgw_op.h"
 #include "rgw_process_env.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 
 using std::string;
 

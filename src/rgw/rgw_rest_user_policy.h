@@ -6,7 +6,7 @@
 #include "rgw_arn.h"
 #include "rgw_rest.h"
 #include "rgw_user_types.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class RGWRestUserPolicy : public RGWRESTOp {
 protected:

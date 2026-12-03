@@ -3,8 +3,8 @@
 
 #include "rgw_rest_ratelimit.h"
 
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
 #include "rgw_op.h"
 #include "rgw_process_env.h"
 #include "rgw_zone.h"

@@ -7,9 +7,9 @@
 #include "rgw_period_pusher.h"
 #include "rgw_cr_rest.h"
 #include "rgw_zone.h"
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
-#include "rgw_sal_rados.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 #include "services/svc_zone.h"
 

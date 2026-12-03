@@ -11,8 +11,8 @@
 
 #include "rgw_sal_test_env.h"
 
-#include "rgw/rgw_sal.h"
-#include "rgw/rgw_sal_config.h"
+#include "rgw/sal/rgw_sal.h"
+#include "rgw/sal/config.h"
 #include "rgw/rgw_bucket.h"
 #include "rgw/rgw_zone.h"
 #include "common/ceph_argparse.h"

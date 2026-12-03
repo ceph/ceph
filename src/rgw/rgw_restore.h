@@ -18,7 +18,7 @@
 #include "common/Thread.h"
 #include "rgw_common.h"
 #include "cls/rgw/cls_rgw_types.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_restore_waiter.h"
 
 #include <atomic>

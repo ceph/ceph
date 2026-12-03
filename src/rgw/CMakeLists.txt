@@ -123,9 +123,16 @@ set(librgw_common_srcs
   rgw_rest_pubsub.cc
   rgw_rest_zero.cc
   rgw_s3select.cc
-  rgw_role.cc
-  rgw_sal.cc
-  rgw_sal_filter.cc
+  sal/role.cc
+  sal/driver_manager.cc
+  sal/object.cc
+  sal/restore.cc
+  sal/filter/driver.cc
+  sal/filter/user.cc
+  sal/filter/bucket.cc
+  sal/filter/object.cc
+  sal/filter/multipart.cc
+  sal/filter/services.cc
   rgw_string.cc
   rgw_tag.cc
   rgw_tag_s3.cc
@@ -167,14 +174,14 @@ set(librgw_common_srcs
   rgw_rest_restore.cc)
 
 list(APPEND librgw_common_srcs
-  driver/immutable_config/store.cc
-  driver/json_config/store.cc)
+  sal/drivers/immutable_config/store.cc
+  sal/drivers/json_config/store.cc)
 
 # the s3vectors API is implemented on top of lancedb, and is compiled out
 # together with it
 if(WITH_RADOSGW_LANCEDB)
   list(APPEND librgw_common_srcs
-    rgw_sal_wrapper.cc
+    sal/bindings/rgw_sal_wrapper.cc
     rgw_rest_s3vector.cc
     rgw_rest_vector_bucket.cc
     rgw_s3vector.cc
@@ -248,7 +255,7 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_rest_log.cc
   driver/rados/rgw_rest_realm.cc
   driver/rados/rgw_rest_user.cc
-  driver/rados/rgw_sal_rados.cc
+  sal/drivers/rados/rgw_sal_rados.cc
   driver/rados/rgw_service.cc
   driver/rados/rgw_sync.cc
   driver/rados/rgw_sync_counters.cc
@@ -273,14 +280,14 @@ list(APPEND librgw_rados_srcs
   driver/rados/topic_migration.cc
   driver/rados/topics.cc
   driver/rados/users.cc
-  driver/rados/config/impl.cc
-  driver/rados/config/period.cc
-  driver/rados/config/period_config.cc
-  driver/rados/config/realm.cc
-  driver/rados/config/realm_watcher.cc
-  driver/rados/config/store.cc
-  driver/rados/config/zone.cc
-  driver/rados/config/zonegroup.cc
+  sal/drivers/rados/config/impl.cc
+  sal/drivers/rados/config/period.cc
+  sal/drivers/rados/config/period_config.cc
+  sal/drivers/rados/config/realm.cc
+  sal/drivers/rados/config/realm_watcher.cc
+  sal/drivers/rados/config/store.cc
+  sal/drivers/rados/config/zone.cc
+  sal/drivers/rados/config/zonegroup.cc
   driver/rados/rgw_dedup.cc
   driver/rados/rgw_dedup_filter.cc
   driver/rados/rgw_dedup_table.cc
@@ -290,35 +297,35 @@ list(APPEND librgw_rados_srcs
   rgw_coroutine.cc
 )
 list(APPEND librgw_dbstore_srcs
-  rgw_sal_dbstore.cc
-  driver/dbstore/common/dbstore_log.h
-  driver/dbstore/common/dbstore.h
-  driver/dbstore/common/dbstore.cc
-  driver/dbstore/config/store.cc
-  driver/dbstore/config/sqlite.cc
-  driver/dbstore/sqlite/connection.cc
-  driver/dbstore/sqlite/error.cc
-  driver/dbstore/sqlite/statement.cc
-  driver/dbstore/dbstore_mgr.h
-  driver/dbstore/dbstore_mgr.cc
-  driver/dbstore/sqlite/sqliteDB.h
-  driver/dbstore/sqlite/sqliteDB.cc
+  sal/drivers/dbstore/rgw_sal_dbstore.cc
+  sal/drivers/dbstore/common/dbstore_log.h
+  sal/drivers/dbstore/common/dbstore.h
+  sal/drivers/dbstore/common/dbstore.cc
+  sal/drivers/dbstore/config/store.cc
+  sal/drivers/dbstore/config/sqlite.cc
+  sal/drivers/dbstore/sqlite/connection.cc
+  sal/drivers/dbstore/sqlite/error.cc
+  sal/drivers/dbstore/sqlite/statement.cc
+  sal/drivers/dbstore/dbstore_mgr.h
+  sal/drivers/dbstore/dbstore_mgr.cc
+  sal/drivers/dbstore/sqlite/sqliteDB.h
+  sal/drivers/dbstore/sqlite/sqliteDB.cc
 )
 list(APPEND librgw_daos_srcs
-  driver/daos/rgw_sal_daos.cc
+  sal/drivers/daos/rgw_sal_daos.cc
 )
 list(APPEND librgw_posix_srcs
-  driver/posix/rgw_sal_posix.cc
-  driver/posix/lmdb-safe.cc
-  driver/posix/posixDB.cc
-  driver/posix/notify.cpp
+  sal/drivers/posix/rgw_sal_posix.cc
+  sal/drivers/posix/lmdb-safe.cc
+  sal/drivers/posix/posixDB.cc
+  sal/drivers/posix/notify.cpp
 )
 list(APPEND librgw_d4n_srcs
-  rgw_redis_driver.cc
-  rgw_ssd_driver.cc
-  driver/d4n/d4n_directory.cc
-  driver/d4n/d4n_policy.cc
-  driver/d4n/rgw_sal_d4n.cc)
+  sal/drivers/d4n/rgw_redis_driver.cc
+  sal/drivers/d4n/rgw_ssd_driver.cc
+  sal/drivers/d4n/d4n_directory.cc
+  sal/drivers/d4n/d4n_policy.cc
+  sal/drivers/d4n/rgw_sal_d4n.cc)
 
 set(rgw_common_libs ${CMAKE_DL_LIBS})
 
@@ -349,7 +356,7 @@ if(WITH_RADOSGW_STANDALONE)
   add_compile_definitions(LMDB_SAFE_NO_CPP_UTILITIES)
   list(APPEND librgw_driver_standalone_srcs
     ${librgw_posix_srcs}
-    driver/posix/rgw_standalone.cc
+    sal/drivers/posix/rgw_standalone.cc
   )
 endif()
 
@@ -624,7 +631,7 @@ if(WITH_RADOSGW_LANCEDB)
   install(IMPORTED_RUNTIME_ARTIFACTS rgw_lancedb
     LIBRARY DESTINATION ${CEPH_INSTALL_PKGLIBDIR})
   # librgw_lancedb.so references the rgw_sal_wrapper_* symbols defined in
-  # rgw_common (rgw_sal_wrapper.cc) while rgw_common calls the C API
+  # rgw_common (sal/bindings/rgw_sal_wrapper.cc) while rgw_common calls the C API
   # exported by the library.  Nothing in the C++ code references the
   # wrapper symbols directly, so force the linker to pull in the wrapper
   # object, which the executables and shared libraries that load
@@ -640,7 +647,7 @@ if(WITH_RADOSGW_LANCEDB)
   add_dependencies(rgw_common rgw-lancedb)
 
   if(WITH_RADOSGW_STANDALONE)
-    # rgw_s3vector.cc and rgw_sal_wrapper.cc are part of librgw_common_srcs,
+    # rgw_s3vector.cc and sal/bindings/rgw_sal_wrapper.cc are part of librgw_common_srcs,
     # so rgw_common_standalone needs the same library, link option and
     # include paths as rgw_common.
     target_link_options(rgw_common_standalone PUBLIC

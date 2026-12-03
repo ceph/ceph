@@ -13,7 +13,7 @@
 #include "rgw_common.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_acl_swift.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
 

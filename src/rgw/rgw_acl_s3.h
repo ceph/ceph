@@ -12,7 +12,7 @@
 #include "rgw_xml.h"
 #include "rgw_acl.h"
 #include "rgw_object_ownership.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class RGWEnv;
 

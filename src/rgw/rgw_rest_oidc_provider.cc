@@ -17,7 +17,7 @@
 #include "rgw_rest_oidc_provider.h"
 #include "rgw_oidc_provider.h"
 #include "rgw_process_env.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
 

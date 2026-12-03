@@ -7,8 +7,8 @@
 #include "include/ceph_assert.h"
 #include "include/timegm.h" // for internal_timegm()
 #include "rgw_coroutine.h"
-#include "rgw_sal.h"
-#include "rgw_sal_rados.h"
+#include "sal/rgw_sal.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_bucket_sync.h"
 #include "common/WorkQueue.h"
 #include "common/Throttle.h"

@@ -73,7 +73,7 @@
 #include "rgw_bucket_sync.h"
 
 #include "include/ceph_assert.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_rest_sts.h"
 #include "rgw_rest_iam.h"
 #include "rgw_rest_bucket_logging.h"

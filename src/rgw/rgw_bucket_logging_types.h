@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 #include "common/ceph_time.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 namespace rgw::bucketlogging {
 
