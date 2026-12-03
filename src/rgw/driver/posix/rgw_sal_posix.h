@@ -29,6 +29,7 @@
 #include "posixDB.h"
 #include "qd2_pending.h"
 #include "posix_io_uring.h"
+#include "bucket_attr_cache.h"
 
 class RGWLC;
 
@@ -163,6 +164,7 @@ protected:
   std::unique_ptr<posix::MultipartCache> multipart_cache;
   std::unique_ptr<rgw::posix::SyncFsThread> syncfs_thread;
   UserCache user_cache;
+  posix::BucketAttrCache bucket_attr_cache;
   std::string base_path;
   std::unique_ptr<posix::Directory> root_dir;
   RGWSyncModuleInstanceRef sync_module;
@@ -543,10 +545,13 @@ public:
   int get_root_fd() { return root_dir->get_fd(); }
   rgw::store::POSIXUserDB* get_user_db() { return userDB.get(); }
   posix::Directory* get_root_dir() { return root_dir.get(); }
+  /* the request-path I/O settings, cached (POSIXIOConf) */
+  const POSIXIOConf& get_io_conf() { return root_dir->ioc(); }
   const std::string& get_base_path() const { return base_path; }
   posix::BucketCache* get_bucket_cache() { return bucket_cache.get(); }
   posix::MultipartCache* get_multipart_cache() { return multipart_cache.get(); }
   UserCache& get_user_cache() { return user_cache; }
+  posix::BucketAttrCache& get_bucket_attr_cache() { return bucket_attr_cache; }
 
   /* called by posix::BucketCache layer when a new object is discovered
    * by inotify or similar */
@@ -736,6 +741,13 @@ private:
   POSIXDriver* driver;
   RGWAccessControlPolicy acls;
   std::unique_ptr<posix::FSEnt> ent;
+  /* state.attrset is what get_obj_attrs() last read from `ent`, and
+   * nothing has replaced either since:  a new entry, a write of the
+   * attributes, or a set the caller supplies clears it.  A GET prepares
+   * one read op for its ACL check, asks it for the ACL, and prepares
+   * another for the data, and each read every attribute again;
+   * read_op_attrs() lets the later ones take the set in hand. */
+  bool attrs_read{false};
   DeleteResult del_result;
   std::map<std::string, int64_t> parts;
   std::unique_ptr<rgw::sal::Bucket> pinned_bucket;
@@ -831,6 +843,18 @@ public:
 			    Attrs* delattrs, optional_yield y, uint32_t flags,
 			    const rgw_owner& authenticated_user) override;
   virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+  /* get_obj_attrs(), unless the set in hand is what it would read */
+  int read_op_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
+    if (attrs_read && state.has_attrs) {
+      return 0;
+    }
+    return get_obj_attrs(y, dpp);
+  }
+  /* a set the caller supplies, not one read */
+  virtual int set_attrs(Attrs a) override {
+    attrs_read = false;
+    return StoreObject::set_attrs(std::move(a));
+  }
   virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
 			       optional_yield y, const DoutPrefixProvider* dpp,
 			       const rgw_owner& authenticated_user,

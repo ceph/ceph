@@ -73,6 +73,33 @@ public:
   std::atomic<int64_t> nsfs_write_chunk_size{0};
 };
 
+/* The posix driver's per-request I/O settings, as NSFSIOConf holds the
+ * nsfs driver's:  read when the gateway starts and when they change,
+ * rather than from the config, under its lock, on every open, read,
+ * write and close.  One per CephContext;  a posix FSEnt takes it from
+ * its parent, and the root from the context. */
+class POSIXIOConf : public md_config_obs_t {
+  ConfigProxy& conf;
+  std::mutex refresh_mutex;
+  void refresh();
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy&, const std::set<std::string>&) override {
+    refresh();
+  }
+
+public:
+  explicit POSIXIOConf(ConfigProxy& conf);
+  ~POSIXIOConf() override;
+  std::atomic<rgw::posix::SyncPolicy> sync_policy{rgw::posix::SyncPolicy::NONE};
+  std::atomic<bool> direct_io{false};
+  std::atomic<int64_t> read_fadvise{0};
+  std::atomic<int64_t> write_fadvise{0};
+  std::atomic<uint64_t> get_iodepth{1};
+  std::atomic<uint64_t> put_iodepth{1};
+  std::atomic<int64_t> read_chunk_size{0};
+  std::atomic<int64_t> write_chunk_size{0};
+};
+
 /* engine=io_uring, yield available, and the thread-local ring is ready. */
 bool posix_try_use_uring(const DoutPrefixProvider* dpp, optional_yield y,
                          bool nsfs, bool use_uring);
