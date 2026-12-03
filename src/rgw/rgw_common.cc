@@ -179,6 +179,81 @@ rgw_http_errors rgw_http_iam_errors({
     { ERR_INTERNAL_ERROR, {500, "ServiceFailure" }},
 });
 
+// Descriptions of the S3 error codes RGW returns, worded after the messages
+// AWS sends for them, used as the Message of an error that doesn't set one of
+// its own. InvalidRequest is left out on purpose: one of the messages AWS
+// documents for it is "Please use AWS4-HMAC-SHA256.", which the aws cli takes
+// as a hint to switch to sigv4.
+static const std::map<std::string_view, std::string_view> s3_error_descriptions = {
+  {"AccessControlListNotSupported", "The bucket does not allow ACLs."},
+  {"AccessDenied", "Access Denied"},
+  {"BadDigest", "The Content-MD5 you specified did not match what we received."},
+  {"BucketAlreadyExists", "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again."},
+  {"BucketNotEmpty", "The bucket you tried to delete is not empty."},
+  {"EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size."},
+  {"EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size."},
+  {"ExpiredToken", "The provided token has expired."},
+  {"InternalError", "We encountered an internal error. Please try again."},
+  {"InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records."},
+  {"InvalidArgument", "Invalid Argument"},
+  {"InvalidBucketAclWithObjectOwnership", "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting."},
+  {"InvalidBucketName", "The specified bucket is not valid."},
+  {"InvalidBucketState", "The request is not valid with the current state of the bucket."},
+  {"InvalidDigest", "The Content-MD5 you specified is not valid."},
+  {"InvalidEncryptionAlgorithmError", "The encryption request you specified is not valid. The valid value is AES256."},
+  {"InvalidLocationConstraint", "The specified location constraint is not valid."},
+  {"InvalidObjectState", "The operation is not valid for the current state of the object."},
+  {"InvalidPart", "One or more of the specified parts could not be found. The part might not have been uploaded, or the specified entity tag might not have matched the part's entity tag."},
+  {"InvalidPartOrder", "The list of parts was not in ascending order. Parts must be ordered by part number."},
+  {"InvalidRange", "The requested range is not satisfiable"},
+  {"InvalidTag", "The tag provided was not a valid tag."},
+  {"MalformedACLError", "The XML you provided was not well-formed or did not validate against our published schema."},
+  {"MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema."},
+  {"MethodNotAllowed", "The specified method is not allowed against this resource."},
+  {"MissingContentLength", "You must provide the Content-Length HTTP header."},
+  {"NoSuchBucket", "The specified bucket does not exist"},
+  {"NoSuchBucketPolicy", "The bucket policy does not exist"},
+  {"NoSuchCORSConfiguration", "The CORS configuration does not exist"},
+  {"NoSuchKey", "The specified key does not exist."},
+  {"NoSuchLifecycleConfiguration", "The lifecycle configuration does not exist"},
+  {"NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"},
+  {"NoSuchTagSet", "The TagSet does not exist"},
+  {"NoSuchUpload", "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed."},
+  {"NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration"},
+  {"NotImplemented", "A header you provided implies functionality that is not implemented"},
+  {"ObjectLockConfigurationNotFoundError", "Object Lock configuration does not exist for this bucket"},
+  {"OperationAborted", "A conflicting conditional operation is currently in progress against this resource. Please try again."},
+  {"OwnershipControlsNotFoundError", "The bucket ownership controls were not found"},
+  {"PermanentRedirect", "The bucket you are attempting to access must be addressed using the specified endpoint. Please send all future requests to this endpoint."},
+  {"PreconditionFailed", "At least one of the pre-conditions you specified did not hold"},
+  {"RequestTimeTooSkewed", "The difference between the request time and the current time is too large."},
+  {"RequestTimeout", "Your socket connection to the server was not read from or written to within the timeout period. Idle connections will be closed."},
+  {"RestoreAlreadyInProgress", "Object restore is already in progress"},
+  {"ServerSideEncryptionConfigurationNotFoundError", "The server side encryption configuration was not found"},
+  {"ServiceUnavailable", "Please reduce your request rate."},
+  {"SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method."},
+  {"SlowDown", "Please reduce your request rate."},
+  {"TooManyBuckets", "You have attempted to create more buckets than allowed"},
+  {"UnresolvableGrantByEmailAddress", "The e-mail address you provided does not match any account on record."},
+  {"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed."},
+};
+
+std::string_view rgw_error_message(const rgw_err& err, int prot_flags)
+{
+  if (!err.message.empty() ||
+      (prot_flags & (RGW_REST_SWIFT | RGW_REST_SWIFT_AUTH))) {
+    return err.message;
+  }
+  // some clients (veeam) can't decode an Error without a Message
+  // (https://tracker.ceph.com/issues/59433), and some (the aws cli) fail on
+  // an empty one, so always send one, as AWS does
+  if (auto i = s3_error_descriptions.find(err.err_code);
+      i != s3_error_descriptions.end()) {
+    return i->second;
+  }
+  return err.err_code;
+}
+
 using namespace std;
 using namespace ceph::crypto;
 
@@ -408,7 +483,7 @@ void dump(req_state* s)
     s->formatter->open_object_section("Error");
   if (!s->err.err_code.empty())
     s->formatter->dump_string("Code", s->err.err_code);
-  s->formatter->dump_string("Message", s->err.message);
+  s->formatter->dump_string("Message", rgw_error_message(s->err, s->prot_flags));
   if (!s->bucket_name.empty())	// TODO: connect to expose_bucket
     s->formatter->dump_string("BucketName", s->bucket_name);
   if (!s->trans_id.empty())	// TODO: connect to expose_bucket or another toggle
