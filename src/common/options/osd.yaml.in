@@ -491,9 +491,9 @@ options:
   type: bool
   level: advanced
   desc: Automatically repair damaged objects detected during scrub
-  fmt_desc: Setting this to ``true`` will enable automatic PG repair when errors
+  long_desc: Setting this to true will enable automatic PG repair when errors
     are found by scrubs or deep-scrubs.  However, if more than
-    ``osd_scrub_auto_repair_num_errors`` damaged objects are found
+    osd_scrub_auto_repair_num_errors damaged objects are found
     a repair is NOT performed.
   default: false
   with_legacy: true
@@ -502,7 +502,7 @@ options:
   type: uint
   level: advanced
   desc: Maximum number of damaged objects to automatically repair
-  fmt_desc: Scrub will not perform automatic repair if more than this many
+  long_desc: Scrub will not perform automatic repair if more than this many
     damaged objects are found.
   default: 5
   see_also:
