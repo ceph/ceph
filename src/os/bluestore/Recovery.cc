@@ -19,8 +19,6 @@
 #include <stdlib.h>
 #include <algorithm>
 
-#include <boost/container/flat_set.hpp>
-#include <boost/algorithm/string.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_real.hpp>

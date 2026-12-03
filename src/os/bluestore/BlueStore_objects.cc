@@ -46,8 +46,6 @@ using ceph::Formatter;
 
 using bid_t = decltype(bluestore::Blob::id);
 
-void get_shared_blob_key(uint64_t sbid, string* key);
-
 template<typename S>
 int get_key_object(const S& key, ghobject_t* oid);
 
