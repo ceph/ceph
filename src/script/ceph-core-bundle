@@ -110,16 +110,59 @@ SIGNALS = {4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE",
            9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM"}
 
 
+# e_machine of the cores we can't read, for the error message
+EM_X86_64 = 62
+MACHINES = {183: "aarch64", 21: "ppc64", 22: "s390x"}
+
+
+def machine_name(e_machine):
+    return MACHINES.get(e_machine, f"e_machine {e_machine}")
+
+
 def parse_notes(data):
+    """Complete notes only: one cut off at the end of data is dropped."""
     off = 0
     while off + 12 <= len(data):
         namesz, descsz, ntype = struct.unpack_from("<III", data, off)
         off += 12
+        if off + namesz > len(data):
+            break
         name = data[off:off + namesz].rstrip(b"\0")
         off += (namesz + 3) & ~3
+        if off + descsz > len(data):
+            break
         desc = data[off:off + descsz]
         off += (descsz + 3) & ~3
         yield name, ntype, desc
+
+
+# compressed core suffixes and the tool that reads each
+CORE_COMPRESSORS = {"gz": "gzip", "zst": "zstd", "xz": "xz", "lz4": "lz4",
+                    "bz2": "bzip2"}
+
+
+def core_compressor(path):
+    """The tool that decompresses core file path, or None if it is plain."""
+    base = os.path.basename(path)
+    return CORE_COMPRESSORS.get(base.rsplit(".", 1)[-1]) \
+        if "." in base else None
+
+
+def parse_nt_file(desc):
+    """[(start, end, offset in bytes, path)] from an NT_FILE note."""
+    if len(desc) < 16:
+        return []
+    count, pagesz = struct.unpack_from("<QQ", desc, 0)
+    count = min(count, (len(desc) - 16) // 24)
+    ents = [struct.unpack_from("<QQQ", desc, 16 + 24 * i)
+            for i in range(count)]
+    names = desc[16 + 24 * count:].split(b"\0")
+    return [(s, e, o * pagesz, n.decode(errors="replace"))
+            for (s, e, o), n in zip(ents, names)]
+
+
+class CoreError(Exception):
+    """The file is not a core we can read."""
 
 
 class Core:
@@ -129,20 +172,36 @@ class Core:
         self.path = path
         self.f = open(path, "rb")
         hdr = self.f.read(64)
-        if hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
-            raise SystemExit(f"{path}: not a 64-bit LE ELF file")
-        e_type, = struct.unpack_from("<H", hdr, 16)
+        if len(hdr) < 64 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or \
+                hdr[5] != 1:
+            raise CoreError(f"{path}: not a 64-bit LE ELF file")
+        e_type, e_machine = struct.unpack_from("<HH", hdr, 16)
         e_phoff, = struct.unpack_from("<Q", hdr, 32)
         e_phentsize, e_phnum = struct.unpack_from("<HH", hdr, 54)
         if e_type != 4:
-            raise SystemExit(f"{path}: not an ELF core (e_type={e_type})")
+            raise CoreError(f"{path}: not an ELF core (e_type={e_type})")
+        if e_machine != EM_X86_64:
+            raise CoreError(f"{path}: {machine_name(e_machine)} core: only "
+                            "x86_64 cores are supported")
+        if e_phnum == 0xffff:   # PN_XNUM: real count in section header 0
+            e_shoff, = struct.unpack_from("<Q", hdr, 40)
+            self.f.seek(e_shoff)
+            sh = self.f.read(64)
+            if len(sh) < 64:
+                raise CoreError(f"{path}: extended program header count "
+                                "missing (truncated core)")
+            e_phnum, = struct.unpack_from("<I", sh, 44)
         self.loads = []   # (vaddr, offset, filesz)
         self.expected_size = 0
         notes = b""
         for i in range(e_phnum):
             self.f.seek(e_phoff + i * e_phentsize)
+            raw = self.f.read(56)
+            if len(raw) < 56:
+                raise CoreError(f"{path}: program headers cut off "
+                                "(truncated core)")
             (p_type, _fl, p_off, p_vaddr, _pa, p_filesz,
-             _memsz, _al) = struct.unpack("<IIQQQQQQ", self.f.read(56))
+             _memsz, _al) = struct.unpack("<IIQQQQQQ", raw)
             self.expected_size = max(self.expected_size, p_off + p_filesz)
             if p_type == PT_LOAD:
                 self.loads.append((p_vaddr, p_off, p_filesz))
@@ -155,22 +214,17 @@ class Core:
         for name, ntype, desc in parse_notes(notes):
             if ntype == NT_PRSTATUS and name == b"CORE":
                 self.threads += 1
-                if self.signo is None:
+                if self.signo is None and len(desc) >= 16:
                     self.signo = struct.unpack_from("<i", desc, 12)[0]
-            elif ntype == NT_PRPSINFO and name == b"CORE":
+            elif ntype == NT_PRPSINFO and name == b"CORE" and \
+                    len(desc) >= 136:
                 self.exe_name = desc[40:56].split(b"\0")[0].decode()
                 self.psargs = desc[56:136].split(b"\0")[0].decode(
                     errors="replace").strip()
-            elif ntype == NT_SIGINFO:
+            elif ntype == NT_SIGINFO and len(desc) >= 4:
                 self.signo = struct.unpack_from("<i", desc, 0)[0]
             elif ntype == NT_FILE:
-                count, pagesz = struct.unpack_from("<QQ", desc, 0)
-                ents = [struct.unpack_from("<QQQ", desc, 16 + 24 * i)
-                        for i in range(count)]
-                names = desc[16 + 24 * count:].split(b"\0")
-                for (s, e, o), n in zip(ents, names):
-                    self.files.append((s, e, o * pagesz,
-                                       n.decode(errors="replace")))
+                self.files.extend(parse_nt_file(desc))
 
     def read(self, addr, size):
         for vaddr, off, filesz in self.loads:
@@ -1675,6 +1729,37 @@ def guess_distro(mods):
     return "centos"
 
 
+def looks_like_core(path):
+    """Compressed files are judged by verify; plain ones must be ELF."""
+    if core_compressor(path):
+        return True
+    try:
+        with open(path, "rb") as f:
+            ok = f.read(4) == b"\x7fELF"
+    except OSError:
+        ok = False
+    if not ok:
+        vlog(f"skipping {path}: not an ELF file")
+    return ok
+
+
+def dedup_cores(found):
+    """One entry per core: X beats X.<suffix>, else the first by name."""
+    def stem(p):
+        return p.rsplit(".", 1)[0] if core_compressor(p) else p
+    keep = {}
+    for p in sorted(found):
+        k = stem(p)
+        if k not in keep or (core_compressor(keep[k]) and
+                             not core_compressor(p)):
+            keep[k] = p
+    kept = set(keep.values())
+    for p in sorted(found):
+        if p not in kept:
+            log(f"skipping {p}: same core as {keep[stem(p)]}")
+    return [p for p in found if p in kept]
+
+
 def find_cores(arg):
     if os.path.isfile(arg):
         return [arg]
@@ -1683,7 +1768,8 @@ def find_cores(arg):
                          f"(current directory is {os.getcwd()})")
     # teuthology: <time>.<pid>.core[.gz]; systemd-coredump:
     # core.<comm>.<uid>.<boot>.<pid>.<time>[.zst|.lz4|.xz]; plain "core"
-    pat = re.compile(r"(\.core|^core\..+|^core)(\.gz|\.zst|\.xz|\.lz4)?$")
+    sfx = "|".join(re.escape("." + x) for x in CORE_COMPRESSORS)
+    pat = re.compile(rf"(\.core|^core\..+|^core)({sfx})?$")
     teuth, other = [], []
     for root, dirs, files in os.walk(arg):
         dirs[:] = [d for d in dirs if d not in ("log", "syslog", "audit",
@@ -1695,6 +1781,7 @@ def find_cores(arg):
         found = [os.path.join(root, f) for f in files if pat.search(f) and
                  os.path.isfile(os.path.join(root, f)) and
                  os.path.getsize(os.path.join(root, f)) > 0]
+        found = dedup_cores([f for f in found if looks_like_core(f)])
         (teuth if os.path.basename(root) == "coredump" else other).extend(
             found)
     # a teuthology job/run dir: only its coredump/ dirs; else anything
@@ -1917,10 +2004,9 @@ def make_bundle(core_src, args, out, check=None):
     log(f"core {os.path.basename(core_src)} -> {out}")
     core = os.path.join(out, "core")
     if not os.path.exists(core):
-        if core_src.endswith((".gz", ".zst", ".xz", ".lz4")):
+        tool = core_compressor(core_src)
+        if tool:
             log(f"decompressing {os.path.basename(core_src)}")
-            tool = {"gz": "gzip", "zst": "zstd", "xz": "xz", "lz4": "lz4"}[
-                core_src.rsplit(".", 1)[1]]
             # cores are mostly zeros: write holes (599 MB -> 14 MB on disk)
             dec = subprocess.Popen([tool, "-dc", core_src],
                                    stdout=subprocess.PIPE)
@@ -2336,10 +2422,8 @@ several things per call with multiple `-ex`.
 # --------------------------------------------------------------------------
 def open_core(core_src):
     """Core object for a possibly-compressed core (temp decompress)."""
-    ext = core_src.rsplit(".", 1)[-1]
-    if ext in ("gz", "zst", "xz", "lz4", "bz2"):
-        tool = {"gz": "gzip", "zst": "zstd", "xz": "xz", "lz4": "lz4",
-                "bz2": "bzip2"}[ext]
+    tool = core_compressor(core_src)
+    if tool:
         tmp = tempfile.NamedTemporaryFile(delete=False)
         dec = subprocess.Popen([tool, "-dc", core_src], stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
@@ -2361,11 +2445,9 @@ class CoreStream:
 
     def __init__(self, path):
         self.path = path
-        ext = path.rsplit(".", 1)[-1]
+        tool = core_compressor(path)
         self.proc = None
-        if ext in ("gz", "zst", "xz", "bz2", "lz4"):
-            tool = {"gz": "gzip", "zst": "zstd", "xz": "xz",
-                    "bz2": "bzip2", "lz4": "lz4"}[ext]
+        if tool:
             self.proc = subprocess.Popen([tool, "-dc", path],
                                          stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE)
@@ -2415,7 +2497,11 @@ class CoreStream:
 
 def verify_core(path):
     """Check a core for truncation/corruption.  Returns a result dict."""
-    r = _verify_core(path)
+    try:
+        r = _verify_core(path)
+    except (struct.error, ValueError, IndexError) as e:
+        r = {"core": path, "problems": [f"core headers are damaged: {e}"],
+             "warnings": [], "fatal": True}
     r["ok"] = not r["problems"]
     return r
 
@@ -2426,14 +2512,17 @@ def _verify_core(path):
         st = CoreStream(path)
     except OSError as e:
         r["problems"].append(str(e))
+        r["fatal"] = True
         return r
     eh = st.read_head(64)
     if len(eh) < 64 or eh[:4] != b"\x7fELF":
         r["problems"].append("not an ELF file (empty, or not a core?)")
+        r["fatal"] = True
         st.drain()
         return r
     if eh[4] != 2 or eh[5] != 1:
         r["problems"].append("not a 64-bit little-endian ELF file")
+        r["fatal"] = True
         return r
     e_type, e_machine = struct.unpack_from("<HH", eh, 16)
     e_phoff, = struct.unpack_from("<Q", eh, 32)
@@ -2441,11 +2530,32 @@ def _verify_core(path):
     e_phentsize, e_phnum = struct.unpack_from("<HH", eh, 54)
     if e_type != 4:
         r["problems"].append(f"ELF type {e_type}, not a core file")
+        r["fatal"] = True
+        return r
+    if e_machine != EM_X86_64:
+        r["problems"].append(f"{machine_name(e_machine)} core: only "
+                             "x86_64 cores are supported")
+        r["fatal"] = True
         return r
     if e_phnum == 0xffff:   # PN_XNUM: real count in section header 0
-        sh = st.read_head(e_shoff + 64)[e_shoff:e_shoff + 64]
-        if len(sh) == 64:
-            e_phnum = struct.unpack_from("<I", sh, 44)[0]
+        # read just those 64 bytes: buffering up to e_shoff would hold the
+        # whole core in memory
+        sh = b""
+        if st.proc is None:
+            with open(path, "rb") as f:
+                f.seek(e_shoff)
+                sh = f.read(64)
+        else:   # compressed: one more streaming pass
+            xs = CoreStream(path)
+            xs.wanted.append([e_shoff, 64, bytearray(64)])
+            _size, _err = xs.drain()
+            sh = bytes(xs.wanted[0][2]) if _size >= e_shoff + 64 else b""
+        if len(sh) < 64:
+            r["problems"].append("TRUNCATED: extended program header count "
+                                 "missing")
+            r["size"], err = st.drain()
+            return r
+        e_phnum = struct.unpack_from("<I", sh, 44)[0]
     ph = st.read_head(e_phoff + e_phnum * e_phentsize)[e_phoff:]
     if len(ph) < e_phnum * e_phentsize:
         r["problems"].append("program headers cut off: file truncated "
@@ -2470,18 +2580,13 @@ def _verify_core(path):
             rip, = struct.unpack_from("<Q", desc, 112 + 16 * 8)
             rsp, = struct.unpack_from("<Q", desc, 112 + 19 * 8)
             threads.append({"lwp": pid, "rip": rip, "rsp": rsp})
-        elif ntype == NT_PRPSINFO and name == b"CORE":
+        elif ntype == NT_PRPSINFO and name == b"CORE" and len(desc) >= 136:
             info["psargs"] = desc[56:136].split(b"\0")[0].decode(
                 errors="replace").strip()
-        elif ntype == NT_SIGINFO:
+        elif ntype == NT_SIGINFO and len(desc) >= 4:
             info["signal"] = struct.unpack_from("<i", desc, 0)[0]
         elif ntype == NT_FILE:
-            count, pagesz = struct.unpack_from("<QQ", desc, 0)
-            ents = [struct.unpack_from("<QQQ", desc, 16 + 24 * i)
-                    for i in range(count)]
-            names = desc[16 + 24 * count:].split(b"\0")
-            files = [(s_, e_, o * pagesz, n.decode(errors="replace"))
-                     for (s_, e_, o), n in zip(ents, names)]
+            files = parse_nt_file(desc)
     r.update(info)
     r["threads"] = len(threads)
     if note_end and len(head) < note_end:
@@ -2583,16 +2688,22 @@ def do_list(cores, args):
 
 
 def do_info(cores, args):
+    bad = 0
     for core_src in cores:
-        c = open_core(core_src)
-        mods = c.modules()
-        print(json.dumps({"core": core_src, "psargs": c.psargs,
-                          "exe": c.exe(mods), "signal": c.signo,
-                          "threads": c.threads, "job": job_info(core_src),
-                          "container_image": c.find_env("CONTAINER_IMAGE"),
-                          "ceph_versions": c.find_ceph_versions()[0],
-                          "modules": mods}, indent=1))
-    return 0
+        try:
+            c = open_core(core_src)
+            mods = c.modules()
+            out = {"core": core_src, "psargs": c.psargs,
+                   "exe": c.exe(mods), "signal": c.signo,
+                   "threads": c.threads, "job": job_info(core_src),
+                   "container_image": c.find_env("CONTAINER_IMAGE"),
+                   "ceph_versions": c.find_ceph_versions()[0],
+                   "modules": mods}
+        except (CoreError, OSError) as e:
+            out = {"core": core_src, "error": str(e)}
+            bad += 1
+        print(json.dumps(out, indent=1))
+    return 1 if bad else 0
 
 
 PKG_GDB = """\
@@ -2630,7 +2741,8 @@ def core_label(core_src):
     """Short unique-ish name for a core inside a package."""
     parts = os.path.abspath(core_src).split(os.sep)
     base = os.path.basename(core_src)
-    base = re.sub(r"\.(gz|zst|xz|lz4|bz2)$", "", base)
+    if core_compressor(base):
+        base = base.rsplit(".", 1)[0]
     m = re.match(r"core\.([^.]+)\.\d+\.[0-9a-f]+\.(\d+)\.\d+", base)
     if m:                                  # systemd-coredump
         return f"{m.group(1)}-{m.group(2)}"
@@ -2680,13 +2792,17 @@ def do_make(cores, args):
         # explains missing threads/libraries later
         r = verify_core(c)
         print_check(r)
-        if not r["ok"]:
-            log("core is damaged; building from what is there")
-        try:
-            m = make_bundle(c, args, os.path.join(pkg, "cores", label), r)
-        except Exception as e:  # noqa - keep going with the other cores
-            log(f"FAILED on {c}: {e!r}")
-            m = None
+        m = None
+        if r.get("fatal"):
+            log(f"skipping {c}: not a usable core")
+        else:
+            if not r["ok"]:
+                log("core is damaged; building from what is there")
+            try:
+                m = make_bundle(c, args, os.path.join(pkg, "cores", label),
+                                r)
+            except Exception as e:  # noqa - keep going with the others
+                log(f"FAILED on {c}: {e!r}")
         rows.append((n, label, r, m, c))
 
     with open(os.path.join(pkg, "cores.list"), "w") as f:
@@ -2777,7 +2893,7 @@ def main():
         description=__doc__, epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", metavar="CORE|DIR",
-                    help="core files (.core, .gz, .zst, .xz, .lz4) or "
+                    help="core files (.core, .gz, .zst, .xz, .lz4, .bz2) or "
                     "directories to search for them (teuthology run/job "
                     "dirs: their coredump/ dirs)")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -2875,6 +2991,13 @@ def main():
         if not found:
             log(f"no cores found under {p}")
         cores += found
+    seen, uniq = set(), []
+    for c in cores:   # a directory and a file inside it may both be given
+        rp = os.path.realpath(c)
+        if rp not in seen:
+            seen.add(rp)
+            uniq.append(c)
+    cores = uniq
     if not cores:
         sys.exit(1)
     if args.verify_only:
