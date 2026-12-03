@@ -862,8 +862,18 @@ seastar::future<> SeaStore::umount()
 
 base_ertr::future<> SeaStore::Shard::umount()
 {
+  LOG_PREFIX(SeaStoreS::umount);
   if(!store_active) {
     co_return;
+  }
+  if (!txn_gate.is_closed()) {
+    // Wait for the submitted transactions to commit, and refuse new ones.
+    // This must precede TransactionManager::close(): it first stops the
+    // background processes, which a pending transaction might wait on
+    // (e.g. for space reservation), and closing the journal with a record
+    // write outstanding asserts in RecordSubmitter::close().
+    INFO("waiting for {} in-flight transactions", txn_gate.get_count());
+    co_await txn_gate.close();
   }
   if (transaction_manager) {
     co_await transaction_manager->close();
@@ -2129,6 +2139,13 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
 {
   LOG_PREFIX(SeaStoreS::do_transaction_no_callbacks);
   assert(store_active);
+  if (txn_gate.is_closed()) {
+    // the caller did not wait for the store to be quiescent before umount()
+    ERROR("transaction submitted after umount started, cid={}",
+          _ch->get_cid());
+    ceph_abort_msg("SeaStore: transaction submitted after umount started");
+  }
+  auto gate_holder = txn_gate.hold();
   ++(shard_stats.io_num);
 
   auto& entry = pending_txns.emplace_back();
@@ -2146,7 +2163,7 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
     DEBUG("gate closed, starting dispatch");
     std::ignore = dispatch_batches();
   }
-  return fut;
+  return fut.finally([gate_holder = std::move(gate_holder)] {});
 }
 
 ceph::os::Transaction SeaStore::Shard::build_next_batch(
@@ -3646,6 +3663,10 @@ void SeaStore::Shard::init_managers()
   assert(store_active);
   LOG_PREFIX(SeaStore::init_managers);
   DEBUG("start");
+  if (txn_gate.is_closed()) {
+    // (re)mounting after an umount(), which drained and closed it
+    txn_gate = seastar::gate{};
+  }
   transaction_manager.reset();
   collection_manager.reset();
   onode_manager.reset();
