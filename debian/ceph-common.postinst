@@ -99,6 +99,7 @@ case "$1" in
        # create /run/ceph.  fail softly if systemd isn't present or
        # something.
        [ -x /bin/systemd-tmpfiles ] && systemd-tmpfiles --create || true
+       /usr/bin/python3 -I /usr/share/ceph/cephadm-logrotate/logrotate.py package /etc/logrotate.d
     ;;
     abort-upgrade|abort-remove|abort-deconfigure)
        :
