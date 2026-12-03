@@ -86,6 +86,9 @@ template <typename option_type,
           const std::array< option_type,
                             num_selections>& selections_array>
 class ProgramOptionSelector : public ProgramOptionReader<option_type> {
+  static_assert(num_selections > 0,
+                "An option selector needs at least one value to choose from");
+
  public:
   ProgramOptionSelector(std::mt19937_64& rng,
                         po::variables_map& vm,
@@ -93,7 +96,6 @@ class ProgramOptionSelector : public ProgramOptionReader<option_type> {
                         bool select_first)
       : ProgramOptionReader<option_type>(vm, option_name), rng(rng) {
     if (select_first) {
-      ceph_assert(selections_array.size() > 0);
       first_value = selections_array[0];
     }
   }
@@ -128,6 +130,12 @@ template <typename option_type,
           const std::array< option_type,
                             num_selections_stable>& selections_array_stable>
 class StableOptionSelector : public ProgramOptionReader<option_type> {
+  static_assert(num_selections > 0,
+                "An option selector needs at least one value to choose from");
+  static_assert(num_selections_stable > 0,
+                "An option selector needs at least one stable value to choose "
+                "from");
+
 public:
   StableOptionSelector(std::mt19937_64& rng,
                         po::variables_map& vm,
@@ -138,10 +146,8 @@ public:
           vm.contains("disable_pool_ec_optimizations")) {
     if (select_first) {
       if (stable) {
-        ceph_assert(selections_array.size() > 0);
         first_value = selections_array_stable[0];
       } else {
-        ceph_assert(selections_array.size() > 0);
         first_value = selections_array[0];
       }
     }

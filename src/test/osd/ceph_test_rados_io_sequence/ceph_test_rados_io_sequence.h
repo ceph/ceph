@@ -504,6 +504,13 @@ class TestObject {
   bool delete_objects;
   int balanced_read_percentage;
   GenerationType data_generation_type;
+
+ private:
+  // Apply the current op and generate the next one. next() wraps this so
+  // that any IoException escaping it is reported against the failing op.
+  bool next_op();
+  ceph::io_exerciser::IoOpException op_exception(const std::string& op_desc,
+                                                 const std::string& detail);
 };
 
 class TestRunner {

@@ -13,6 +13,7 @@
 #include "common/ceph_json.h"
 #include "common/debug.h"
 #include "common/dout.h"
+#include "common/errno.h"
 #include "common/split.h"
 #include "common/strtol.h" // for strict_iecstrtoll()
 #include "common/ceph_json.h"
@@ -303,7 +304,9 @@ std::unique_ptr<ceph::io_exerciser::IoOp> make_single_op(
     case SubOpKind::Remove:
       return RemoveOp::generate();
   }
-  throw std::logic_error("make_single_op: unhandled SubOpKind");
+  throw std::logic_error(fmt::format(
+      "Internal test error: no standalone op exists for sub-op type {}",
+      static_cast<int>(s.kind)));
 }
 
 po::options_description get_options_description() {
@@ -428,12 +431,38 @@ int parse_io_seq_options(po::variables_map& vm, int argc, char** argv) {
 template <typename S>
 int send_mon_command(S& s, librados::Rados& rados, const char* name,
                      ceph::buffer::list&& inbl, ceph::buffer::list* outbl,
-                     Formatter* f) {
+                     Formatter* f, std::string* outs = nullptr) {
   std::ostringstream oss;
   encode_json(name, s, f);
   f->flush(oss);
-  int rc = rados.mon_command(oss.str(), std::move(inbl), outbl, nullptr);
+  int rc = rados.mon_command(oss.str(), std::move(inbl), outbl, outs);
   return rc;
+}
+
+// Send a monitor command that the test cannot continue without. On failure,
+// throw an error saying which step failed (`what`, phrased to follow "Failed
+// to"), the error code and the monitor's own explanation.
+template <typename S>
+void send_required_mon_command(S& s, librados::Rados& rados, const char* name,
+                               std::string_view what,
+                               ceph::buffer::list* outbl, Formatter* f) {
+  std::string outs;
+  int rc = send_mon_command(s, rados, name, {}, outbl, f, &outs);
+  if (rc != 0) {
+    throw std::runtime_error(fmt::format("Failed to {}: {} ({}){}{}", what,
+                                         cpp_strerror(rc), rc,
+                                         outs.empty() ? "" : ": ", outs));
+  }
+}
+
+// Parse a JSON reply from the monitor, throwing an error naming the step
+// (`what`) if it cannot be parsed.
+void parse_mon_reply(JSONParser& p, ceph::buffer::list& outbl,
+                     std::string_view what) {
+  if (!p.parse(outbl.c_str(), outbl.length())) {
+    throw std::runtime_error(fmt::format(
+        "Could not parse the monitor's reply when trying to {}", what));
+  }
 }
 
 }  // namespace
@@ -850,7 +879,9 @@ ceph::io_sequence::tester::SelectErasureProfile::select() {
                      cct->_conf.get_val<std::string>("erasure_code_dir"),
                      erasure_code_profile, &ec_impl, &ss);
     if (!ec_impl) {
-      throw std::runtime_error(ss.str());
+      throw std::runtime_error(fmt::format(
+          "Failed to load erasure code plugin {} to choose a chunk size: {}",
+          profile.plugin, ss.str()));
     }
 
     SelectErasureChunkSize scs{rng, vm, ec_impl, first_use};
@@ -927,28 +958,28 @@ void ceph::io_sequence::tester::SelectErasureProfile::create(
       profile.chunk_size.has_value() && (*(profile.chunk_size) % 4096 != 0);
   ceph::messaging::osd::OSDECProfileSetRequest ec_profile_set_request{
       profile.name, profile_values, force};
-  int rc =
-      send_mon_command(ec_profile_set_request, rados, "OSDECProfileSetRequest",
-                       {}, &outbl, formatter.get());
-  ceph_assert(rc == 0);
+  send_required_mon_command(
+      ec_profile_set_request, rados, "OSDECProfileSetRequest",
+      fmt::format("create erasure code profile {}", profile.name), &outbl,
+      formatter.get());
 }
 
 const ceph::io_sequence::tester::Profile
 ceph::io_sequence::tester::SelectErasureProfile::selectExistingProfile(
     const std::string& profile_name) {
-  int rc;
   bufferlist outbl;
   auto formatter = std::make_shared<JSONFormatter>(false);
 
   ceph::messaging::osd::OSDECProfileGetRequest ec_profile_get_request{
       profile_name};
-  rc = send_mon_command(ec_profile_get_request, rados, "OSDECProfileGetRequest",
-                        {}, &outbl, formatter.get());
-  ceph_assert(rc == 0);
+  const std::string what =
+      fmt::format("read erasure code profile {}", profile_name);
+  send_required_mon_command(ec_profile_get_request, rados,
+                            "OSDECProfileGetRequest", what, &outbl,
+                            formatter.get());
 
   JSONParser p;
-  bool success = p.parse(outbl.c_str(), outbl.length());
-  ceph_assert(success);
+  parse_mon_reply(p, outbl, what);
 
   ceph::messaging::osd::OSDECProfileGetReply reply;
   reply.decode_json(&p);
@@ -1013,19 +1044,18 @@ const std::string ceph::io_sequence::tester::SelectErasurePool::select() {
   std::string created_pool_name = "";
   if (!dry_run) {
     if (isForced()) {
-      int rc;
       bufferlist outbl;
       auto formatter = std::make_shared<JSONFormatter>(false);
 
       ceph::messaging::osd::OSDPoolGetRequest osdPoolGetRequest{*force_value,
                                                                 "all"};
-      rc = send_mon_command(osdPoolGetRequest, rados, "OSDPoolGetRequest", {},
-                            &outbl, formatter.get());
-      ceph_assert(rc == 0);
+      const std::string what = fmt::format(
+          "read the settings of pool {} (does the pool exist?)", *force_value);
+      send_required_mon_command(osdPoolGetRequest, rados, "OSDPoolGetRequest",
+                                what, &outbl, formatter.get());
 
       JSONParser p;
-      bool success = p.parse(outbl.c_str(), outbl.length());
-      ceph_assert(success);
+      parse_mon_reply(p, outbl, what);
 
       ceph::messaging::osd::OSDPoolGetReply pool_get_reply;
       pool_get_reply.decode_json(&p);
@@ -1063,7 +1093,6 @@ const std::string ceph::io_sequence::tester::SelectErasurePool::select() {
 }
 
 std::string ceph::io_sequence::tester::SelectErasurePool::create() {
-  int rc;
   bufferlist outbl;
   auto formatter = std::make_shared<JSONFormatter>(false);
 
@@ -1074,9 +1103,11 @@ std::string ceph::io_sequence::tester::SelectErasurePool::create() {
 
   ceph::messaging::osd::OSDECPoolCreateRequest pool_create_request{
       pool_name, "erasure", 8, 8, profile->name};
-  rc = send_mon_command(pool_create_request, rados, "OSDECPoolCreateRequest",
-                        {}, &outbl, formatter.get());
-  ceph_assert(rc == 0);
+  send_required_mon_command(
+      pool_create_request, rados, "OSDECPoolCreateRequest",
+      fmt::format("create erasure coded pool {} with profile {}", pool_name,
+                  profile->name),
+      &outbl, formatter.get());
 
   return pool_name;
 }
@@ -1089,11 +1120,10 @@ void ceph::io_sequence::tester::SelectErasurePool::setApplication(
   ceph::messaging::osd::OSDEnableApplicationRequest
   enableApplicationRequest{pool_name, "rados"};
 
-  int rc = send_mon_command(enableApplicationRequest, rados,
-                            "OSDEnableApplicationRequest", {}, &outbl,
-                            formatter.get());
-
-  ceph_assert(rc == 0);
+  send_required_mon_command(
+      enableApplicationRequest, rados, "OSDEnableApplicationRequest",
+      fmt::format("enable the rados application on pool {}", pool_name),
+      &outbl, formatter.get());
 }
 
 void ceph::io_sequence::tester::SelectErasurePool::configureServices(
@@ -1106,52 +1136,58 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
     bool allow_pool_ec_optimizations,
     bool allow_pool_ec_overwrites,
     bool test_recovery) {
-  int rc;
   bufferlist outbl;
   auto formatter = std::make_shared<JSONFormatter>(false);
 
   if (!allow_pool_autoscaling) {
     ceph::messaging::osd::OSDSetRequest no_autoscale_request{"noautoscale",
                                                               std::nullopt};
-    rc = send_mon_command(no_autoscale_request, rados, "OSDSetRequest", {},
-                          &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(
+        no_autoscale_request, rados, "OSDSetRequest",
+        "disable pool autoscaling (set the noautoscale flag)", &outbl,
+        formatter.get());
   }
 
   if (!allow_pool_balancer) {
     ceph::messaging::balancer::BalancerOffRequest balancer_off_request;
-    rc = send_mon_command(balancer_off_request, rados, "BalancerOffRequest", {},
-                          &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(balancer_off_request, rados,
+                              "BalancerOffRequest", "turn the balancer off",
+                              &outbl, formatter.get());
 
     ceph::messaging::balancer::BalancerStatusRequest balancer_status_request;
-    rc = send_mon_command(balancer_status_request, rados, "BalancerStatusRequest",
-                          {}, &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    const std::string_view what =
+        "read the balancer status after turning it off";
+    send_required_mon_command(balancer_status_request, rados,
+                              "BalancerStatusRequest", what, &outbl,
+                              formatter.get());
 
     JSONParser p;
-    bool success = p.parse(outbl.c_str(), outbl.length());
-    ceph_assert(success);
+    parse_mon_reply(p, outbl, what);
 
     ceph::messaging::balancer::BalancerStatusReply balancer_status_reply;
     balancer_status_reply.decode_json(&p);
-    ceph_assert(!balancer_status_reply.active);
+    if (balancer_status_reply.active) {
+      throw std::runtime_error(
+          "The balancer is still active after being turned off. Pass "
+          "--allow_pool_balancer to run with the balancer enabled");
+    }
   }
 
   if (!allow_pool_deep_scrubbing) {
     ceph::messaging::osd::OSDSetRequest no_deep_scrub_request{"nodeep-scrub",
                                                               std::nullopt};
-    rc = send_mon_command(no_deep_scrub_request, rados, "setNoDeepScrubRequest",
-                          {}, &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(
+        no_deep_scrub_request, rados, "setNoDeepScrubRequest",
+        "disable deep scrubbing (set the nodeep-scrub flag)", &outbl,
+        formatter.get());
   }
 
   if (!allow_pool_scrubbing) {
     ceph::messaging::osd::OSDSetRequest no_scrub_request{"noscrub",
                                                          std::nullopt};
-    rc = send_mon_command(no_scrub_request, rados, "OSDSetRequest", {},
-                          &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(no_scrub_request, rados, "OSDSetRequest",
+                              "disable scrubbing (set the noscrub flag)",
+                              &outbl, formatter.get());
   }
 
   if (pool_type == pg_pool_t::TYPE_ERASURE)
@@ -1162,15 +1198,17 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
                                         "allow_ec_optimizations",
                                         "true",
                                         std::nullopt};
-      rc = send_mon_command(allow_ec_optimisations_request, rados,
-                            "OSDPoolSetRequest", {}, &outbl, formatter.get());
+      std::string outs;
+      int rc = send_mon_command(allow_ec_optimisations_request, rados,
+                                "OSDPoolSetRequest", {}, &outbl,
+                                formatter.get(), &outs);
       if (rc != 0) {
-        throw std::invalid_argument("Failed to enable EC optimisations, "
-                                    "the specified plugin type may not "
-                                    "support them");
+        throw std::invalid_argument(fmt::format(
+            "Failed to enable EC optimisations on pool {}, the specified "
+            "plugin type may not support them (pass "
+            "--disable_pool_ec_optimizations to run without them): {} ({}){}{}",
+            pool_name, cpp_strerror(rc), rc, outs.empty() ? "" : ": ", outs));
       }
-
-      ceph_assert(rc == 0);
     }
 
     if (allow_pool_ec_overwrites) {
@@ -1179,24 +1217,28 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
                                         "allow_ec_overwrites",
                                         "true",
                                         std::nullopt};
-      rc = send_mon_command(allow_ec_overwrites_request, rados,
-                            "OSDPoolSetRequest", {}, &outbl, formatter.get());
-      ceph_assert(rc == 0);
+      send_required_mon_command(
+          allow_ec_overwrites_request, rados, "OSDPoolSetRequest",
+          fmt::format("enable EC overwrites on pool {}", pool_name), &outbl,
+          formatter.get());
     }
   }
 
   if (test_recovery) {
     ceph::messaging::config::ConfigSetRequest bluestore_debug_request{
         "global", "bluestore_debug_inject_read_err", "true", std::nullopt};
-    rc = send_mon_command(bluestore_debug_request, rados,
-                          "ConfigSetRequest", {}, &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(
+        bluestore_debug_request, rados, "ConfigSetRequest",
+        "enable read error injection (set bluestore_debug_inject_read_err) "
+        "for --testrecovery",
+        &outbl, formatter.get());
 
     ceph::messaging::config::ConfigSetRequest max_markdown_request{
         "global", "osd_max_markdown_count", "99999999", std::nullopt};
-    rc = send_mon_command(max_markdown_request, rados,
-                          "ConfigSetRequest", {}, &outbl, formatter.get());
-    ceph_assert(rc == 0);
+    send_required_mon_command(
+        max_markdown_request, rados, "ConfigSetRequest",
+        "raise osd_max_markdown_count for --testrecovery", &outbl,
+        formatter.get());
   }
 }
 
@@ -1219,7 +1261,10 @@ ceph::io_sequence::tester::TestObject::TestObject(
     const std::string pool = spo.select();
     if (!dryrun) {
       if (!spo.is_replicated_pool()) {
-	ceph_assert(spo.getProfile());
+	if (!spo.getProfile()) {
+	  throw std::runtime_error(fmt::format(
+	      "Could not determine the erasure code profile of pool {}", pool));
+	}
 	pool_km = spo.getProfile()->km;
 	if (spo.getProfile()->mapping && spo.getProfile()->layers) {
 	  pool_mappinglayers = {*spo.getProfile()->mapping,
@@ -1265,18 +1310,45 @@ bool ceph::io_sequence::tester::TestObject::readyForIo() {
   return exerciser_model->readyForIoOp(*op);
 }
 
+ceph::io_exerciser::IoOpException
+ceph::io_sequence::tester::TestObject::op_exception(
+    const std::string& op_desc, const std::string& detail) {
+  return ceph::io_exerciser::IoOpException(ceph::io_exerciser::IoError{
+      .oid = exerciser_model->get_primary_oid(),
+      .seq_id = static_cast<int>(seq->get_id()),
+      .step = seq->get_step(),
+      .op_desc = op_desc,
+      .detail = detail});
+}
+
 bool ceph::io_sequence::tester::TestObject::next() {
+  try {
+    return next_op();
+  } catch (const ceph::io_exerciser::IoOpException&) {
+    throw;
+  } catch (const ceph::io_exerciser::IoException& e) {
+    // Thrown while generating the next op of the sequence rather than while
+    // applying one.
+    throw op_exception("(generating the next op of the sequence)", e.what());
+  }
+}
+
+bool ceph::io_sequence::tester::TestObject::next_op() {
   if (!done) {
+    const std::string op_desc =
+        op->to_string(exerciser_model->get_block_size());
     if (verbose) {
       dout(0) << exerciser_model->get_primary_oid() << " Step " << seq->get_step()
-              << ": " << op->to_string(exerciser_model->get_block_size())
-              << dendl;
+              << ": " << op_desc << dendl;
     } else {
       dout(5) << exerciser_model->get_primary_oid() << " Step " << seq->get_step()
-              << ": " << op->to_string(exerciser_model->get_block_size())
-              << dendl;
+              << ": " << op_desc << dendl;
     }
-    exerciser_model->applyIoOp(*op);
+    try {
+      exerciser_model->applyIoOp(*op);
+    } catch (const ceph::io_exerciser::IoException& e) {
+      throw op_exception(op_desc, e.what());
+    }
     if (op->getOpType() == ceph::io_exerciser::OpType::Done) {
       curseq = seq->getNextSupportedSequenceId();
       if (curseq >= seq_range.second) {
@@ -1482,7 +1554,8 @@ std::string ceph::io_sequence::tester::TestRunner::get_token(bool allow_eof) {
       if (allow_eof) {
         return "done";
       }
-      throw std::runtime_error("End of input");
+      throw std::runtime_error(
+          "Unexpected end of input: the last command is missing arguments");
     }
     if (line.starts_with('#')) {
       dout(0) << line << dendl;
@@ -1684,8 +1757,13 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       while (tok != "end") {
         std::optional<ComposeSubOp> sub = parse_primitive(tok, is_read);
         if (!sub) {
-          dout(0) << fmt::format("Invalid {} sub-op {}. No action performed.",
-                                 op, tok)
+          dout(0) << fmt::format(
+                         "Invalid {} sub-op '{}'. {} accepts {}, terminated "
+                         "by 'end'. No action performed.",
+                         op, tok, op,
+                         is_read ? "read, sparseread and mapext"
+                                 : "write, zero, writezerodata, truncate, "
+                                   "append, create and remove")
                   << dendl;
           valid = false;
           break;
@@ -2057,6 +2135,10 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
         if (ready) {
           try {
             to->next();
+          } catch (const ceph::io_exerciser::IoOpException& e) {
+            harness_errors.push_back(e.error);
+            stop = true;
+            break;
           } catch (const ceph::io_exerciser::IoException& e) {
             harness_errors.push_back(ceph::io_exerciser::IoError{
                 .oid = to->get_oid(), .detail = e.what()});
@@ -2139,9 +2221,22 @@ int main(int argc, char** argv) {
   librados::Rados rados;
   if (!vm.contains("dryrun")) {
     rc = rados.init_with_context(g_ceph_context);
-    ceph_assert(rc == 0);
+    if (rc != 0) {
+      std::cerr << fmt::format("Error: Failed to initialise the RADOS client: "
+                               "{} ({})",
+                               cpp_strerror(rc), rc)
+                << std::endl;
+      return 1;
+    }
     rc = rados.connect();
-    ceph_assert(rc == 0);
+    if (rc != 0) {
+      std::cerr << fmt::format("Error: Failed to connect to the cluster: {} "
+                               "({}). Check the cluster is running and the "
+                               "ceph.conf and keyring are correct.",
+                               cpp_strerror(rc), rc)
+                << std::endl;
+      return 1;
+    }
   }
 
   std::unique_ptr<ceph::io_sequence::tester::TestRunner> runner;

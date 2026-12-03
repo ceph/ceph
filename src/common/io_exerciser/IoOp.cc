@@ -118,19 +118,22 @@ ceph::io_exerciser::ReadWriteOp<opType, numIOs>::ReadWriteOp(
     std::array<uint64_t, numIOs>&& offset,
     std::array<uint64_t, numIOs>&& length)
     : TestOp<opType>(), offset(offset), length(length) {
-  auto compare = [](uint64_t offset1, uint64_t length1, uint64_t offset2,
-                    uint64_t length2) {
-    if (offset1 < offset2) {
-      IOEX_ASSERT(offset1 + length1 <= offset2);
-    } else {
-      IOEX_ASSERT(offset2 + length2 <= offset1);
-    }
+  auto compare = [](int i, uint64_t offset1, uint64_t length1, int j,
+                    uint64_t offset2, uint64_t length2) {
+    const bool disjoint = (offset1 < offset2) ? (offset1 + length1 <= offset2)
+                                              : (offset2 + length2 <= offset1);
+    IOEX_ASSERT(disjoint,
+                fmt::format("{} op has overlapping regions: region {} (offset "
+                            "{}, length {} blocks) overlaps region {} (offset "
+                            "{}, length {} blocks)",
+                            opType, i + 1, offset1, length1, j + 1, offset2,
+                            length2));
   };
 
   if (numIOs > 1) {
     for (int i = 0; i < numIOs - 1; i++) {
       for (int j = i + 1; j < numIOs; j++) {
-        compare(offset[i], length[i], offset[j], length[j]);
+        compare(i, offset[i], length[i], j, offset[j], length[j]);
       }
     }
   }
@@ -209,7 +212,9 @@ std::string ceph::io_exerciser::ReadWriteOp<opType, numIOs>::to_string(
       return fmt::format("Mapext ({})", offset_length_desc);
     default:
       throw ceph::io_exerciser::IoException(
-          fmt::format("Unsupported op type by ReadWriteOp ({})", opType));
+          fmt::format("Internal test error: cannot describe {} op as a "
+                      "read/write op",
+                      opType));
   }
 }
 
@@ -509,7 +514,10 @@ std::string subop_to_string(const ComposeSubOp& s, uint64_t block_size) {
                          value_to_string(s.offset * block_size),
                          value_to_string(s.length * block_size));
     default:
-      throw ceph::io_exerciser::IoException("Unknown ComposeSubOp kind");
+      throw ceph::io_exerciser::IoException(fmt::format(
+          "Internal test error: compose op contains an unknown sub-op type "
+          "({})",
+          static_cast<int>(s.kind)));
       return "";
   }
 }

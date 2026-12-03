@@ -4,6 +4,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 /* Overview
  *
@@ -43,17 +44,27 @@ struct IoError {
   bool primary{true};
 };
 
+// An IoException annotated with the object, sequence position and op that
+// raised it, so the top-level handler can report which op failed.
+class IoOpException : public IoException {
+ public:
+  explicit IoOpException(IoError err)
+      : IoException(err.detail), error(std::move(err)) {}
+  IoError error;
+};
+
 }  // namespace io_exerciser
 }  // namespace ceph
 
-// Main-thread invariant check: on failure, throw IoException carrying the
-// stringified condition instead of aborting. ONLY use this on the main
-// (op-issuing) thread - an exception thrown from an asio completion callback
-// would terminate the process. Those paths must record_error() instead.
-#define IOEX_ASSERT(cond)                                                \
+// Main-thread invariant check: on failure, throw IoException carrying msg
+// instead of aborting. msg must describe the problem in terms a user of the
+// test understands (it is only evaluated if the check fails, so it may be a
+// fmt::format() call). ONLY use this on the main (op-issuing) thread - an
+// exception thrown from an asio completion callback would terminate the
+// process. Those paths must record_error() instead.
+#define IOEX_ASSERT(cond, msg)                                           \
   do {                                                                   \
     if (!(cond)) {                                                       \
-      throw ::ceph::io_exerciser::IoException(                           \
-          std::string("I/O model invariant violated: " #cond));         \
+      throw ::ceph::io_exerciser::IoException(std::string(msg));         \
     }                                                                    \
   } while (0)

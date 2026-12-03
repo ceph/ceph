@@ -1394,7 +1394,9 @@ ceph::io_exerciser::MapextLayoutsSeq::_next() {
           return ZeroAndTruncateOp::generate(
               zero_offset, zero_length, truncate_size);
       }
-      throw ceph::io_exerciser::IoException("Unreachable layout in MapextLayoutsSeq");
+      throw ceph::io_exerciser::IoException(
+          "Internal test error: the MapextLayouts sequence selected an "
+          "unknown object layout");
 
     case Phase::BarrierBeforeMapext:
       phase = Phase::EmitMapext;
@@ -1452,7 +1454,9 @@ ceph::io_exerciser::MapextLayoutsSeq::_next() {
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable phase in MapextLayoutsSeq");
+  throw ceph::io_exerciser::IoException(
+      "Internal test error: the MapextLayouts sequence reached an unexpected "
+      "state");
 }
 
 namespace {
@@ -1556,7 +1560,9 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::WriteComposeSmokeSeq::make_
       sub.length = COMPOSE_APPEND_LENGTH;
       break;
     default:
-      throw ceph::io_exerciser::IoException("Unexpected write-family verb in WriteComposeSmokeSeq");
+      throw ceph::io_exerciser::IoException(
+          "Internal test error: the WriteComposeSmoke sequence tried to add "
+          "a non-write sub-op to a ComposeWrite op");
       break;
   }
   return sub;
@@ -1607,7 +1613,9 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::WriteComposeSmokeS
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable stage in WriteComposeSmokeSeq");
+  throw ceph::io_exerciser::IoException(
+      "Internal test error: the WriteComposeSmoke sequence reached an "
+      "unexpected state");
 }
 
 ceph::io_exerciser::ReadComposeSmokeSeq::ReadComposeSmokeSeq(std::pair<int, int> obj_size_range, int seed,
@@ -1645,7 +1653,9 @@ ceph::io_exerciser::ComposeSubOp ceph::io_exerciser::ReadComposeSmokeSeq::make_s
       sub.length = obj_size;
       break;
     default:
-      throw ceph::io_exerciser::IoException("Unexpected read-family verb in ReadComposeSmokeSeq");
+      throw ceph::io_exerciser::IoException(
+          "Internal test error: the ReadComposeSmoke sequence tried to add a "
+          "non-read sub-op to a ComposeRead op");
       break;
   }
   return sub;
@@ -1687,5 +1697,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::ReadComposeSmokeSe
       return BarrierOp::generate();
   }
 
-  throw ceph::io_exerciser::IoException("Unreachable stage in ReadComposeSmokeSeq");
+  throw ceph::io_exerciser::IoException(
+      "Internal test error: the ReadComposeSmoke sequence reached an "
+      "unexpected state");
 }

@@ -2,6 +2,8 @@
 
 #include "IoException.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <memory>
 
@@ -21,7 +23,10 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     bool check_consistency) {
   const int i = static_cast<int>(sequence);
   if (i < 0 || i >= sequence_count()) {
-    throw ceph::io_exerciser::IoException("Unrecognised sequence");
+    throw ceph::io_exerciser::IoException(fmt::format(
+        "Unrecognised sequence id {} (valid ids are 0 to {}, see "
+        "--listsequence)",
+        i, sequence_count() - 1));
   }
   const SequenceEntry& entry = io_sequence_registry()[i];
 
@@ -75,7 +80,10 @@ void EcIoSequence::select_random_data_shard_to_inject_read_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      IOEX_ASSERT(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos,
+                  fmt::format("Could not find a data shard in the LRC "
+                              "mapping '{}' to inject an error into",
+                              mappinglayers->first));
     }
   }
   setup_inject = true;
@@ -101,7 +109,10 @@ void EcIoSequence::select_random_data_shard_to_inject_write_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      IOEX_ASSERT(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos,
+                  fmt::format("Could not find a data shard in the LRC "
+                              "mapping '{}' to inject an error into",
+                              mappinglayers->first));
     }
   }
   setup_inject = true;
@@ -123,7 +134,10 @@ void EcIoSequence::select_random_shard_to_inject_read_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      IOEX_ASSERT(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos,
+                  fmt::format("Could not find a data shard in the LRC "
+                              "mapping '{}' to inject an error into",
+                              mappinglayers->first));
     }
   }
   setup_inject = true;
@@ -149,7 +163,10 @@ void EcIoSequence::select_random_shard_to_inject_write_error(
           std::distance(std::find(mappinglayers->first.begin(),
                                   mappinglayers->first.end(), *shard_to_inject),
                         mappinglayers->first.begin());
-      IOEX_ASSERT(*shard_to_inject != std::string::npos);
+      IOEX_ASSERT(*shard_to_inject != std::string::npos,
+                  fmt::format("Could not find a data shard in the LRC "
+                              "mapping '{}' to inject an error into",
+                              mappinglayers->first));
     }
   }
   setup_inject = true;
@@ -204,7 +221,10 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
   switch (child_op->getOpType()) {
     case OpType::Remove:
       next_op.swap(child_op);
-      IOEX_ASSERT(shard_to_inject.has_value());
+      IOEX_ASSERT(shard_to_inject.has_value(),
+                  "No shard was selected for error injection; the pool's "
+                  "erasure code profile has neither k/m values nor an LRC "
+                  "mapping");
       switch (inject_op_type) {
         case InjectOpType::ReadEIO:
           return ClearReadErrorInjectOp::generate(*shard_to_inject, 0);
@@ -217,7 +237,10 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
         case InjectOpType::None:
           [[fallthrough]];
         default:
-          throw ceph::io_exerciser::IoException("Unsupported operation");
+          throw ceph::io_exerciser::IoException(fmt::format(
+              "Internal test error: no supported error injection type was "
+              "selected (type {})",
+              static_cast<int>(inject_op_type)));
       }
       break;
     case OpType::Create:
@@ -241,7 +264,10 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
         case InjectOpType::None:
           [[fallthrough]];
         default:
-          throw ceph::io_exerciser::IoException("Unsupported operation");
+          throw ceph::io_exerciser::IoException(fmt::format(
+              "Internal test error: no supported error injection type was "
+              "selected (type {})",
+              static_cast<int>(inject_op_type)));
       }
       break;
     default:
@@ -255,8 +281,8 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
 std::unique_ptr<ceph::io_exerciser::IoOp>
 ceph::io_exerciser::ReadInjectSequence::_next() {
   throw ceph::io_exerciser::IoException(
-      "Should not reach this point, "
-      "this sequence should only consume complete sequences");
+      "Internal test error: the read error injection sequence wraps another "
+      "sequence and cannot generate ops of its own");
 
   return DoneOp::generate();
 }
@@ -352,7 +378,9 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::EcFailedWriteRollb
 
     return BarrierOp::generate();
   } else {
-    throw ceph::io_exerciser::IoException("Sequence in undefined state. Aborting");
+    throw ceph::io_exerciser::IoException(
+        "Internal test error: the EC failed write rollback sequence reached "
+        "an unexpected state");
     return DoneOp::generate();
   }
 }

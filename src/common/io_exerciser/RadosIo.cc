@@ -12,6 +12,7 @@
 #include "common/ceph_json.h"
 #include "common/debug.h"
 #include "common/dout.h"
+#include "common/errno.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "common/json/OSDStructures.h"
 #include "librados/librados_asio.h"
@@ -50,6 +51,38 @@ int send_mon_command(S& s, librados::Rados& rados, const char* name,
   int rc = rados.mon_command(oss.str(), std::move(inbl), outbl, nullptr);
   return rc;
 }
+
+// User-facing name of a compose sub-op, matching the interactive verbs.
+std::string_view subop_kind_name(ceph::io_exerciser::SubOpKind kind) {
+  using SubOpKind = ceph::io_exerciser::SubOpKind;
+  switch (kind) {
+    case SubOpKind::Write:
+      return "write";
+    case SubOpKind::Zero:
+      return "zero";
+    case SubOpKind::WriteZeroData:
+      return "writezerodata";
+    case SubOpKind::Truncate:
+      return "truncate";
+    case SubOpKind::Append:
+      return "append";
+    case SubOpKind::Create:
+      return "create";
+    case SubOpKind::Remove:
+      return "remove";
+    case SubOpKind::Read:
+      return "read";
+    case SubOpKind::SparseRead:
+      return "sparseread";
+    case SubOpKind::Mapext:
+      return "mapext";
+  }
+  return "unknown";
+}
+
+std::string inject_command_error(std::string_view what, int rc) {
+  return fmt::format("Failed to {}: {} ({})", what, cpp_strerror(rc), rc);
+}
 }  // namespace
 
 RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
@@ -79,7 +112,8 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
   rc = rados.ioctx_create(pool.c_str(), io);
   if (rc != 0) {
     throw ceph::io_exerciser::IoException(
-        fmt::format("failed to create ioctx for pool {}, rc={}", pool, rc));
+        fmt::format("Failed to open pool {}: {} ({})", pool, cpp_strerror(rc),
+                    rc));
   }
   io.set_no_version_on_read(true);
   if (!is_replicated_pool) {
@@ -238,7 +272,10 @@ void RadosIo::applyIoOp(IoOp& requested_op) {
       applyInjectOp(op);
       break;
     default:
-      throw ceph::io_exerciser::IoException("Unrecognised Op");
+      throw ceph::io_exerciser::IoException(
+          fmt::format("Internal test error: {} op is not supported by the "
+                      "RADOS I/O model",
+                      op.getOpType()));
       break;
   }
 }
@@ -284,8 +321,8 @@ void RadosIo::add_subop(librados::ObjectWriteOperation& wop,
       break;
     default:
       throw ceph::io_exerciser::IoException(
-          fmt::format("Unsupported sub-op in ComposeWrite ({})",
-                      static_cast<int>(s.kind)));
+          fmt::format("ComposeWrite op cannot contain a {} sub-op",
+                      subop_kind_name(s.kind)));
   }
 }
 
@@ -306,8 +343,8 @@ void RadosIo::add_subop(librados::ObjectReadOperation& rop,
       break;
     default:
       throw ceph::io_exerciser::IoException(
-          fmt::format("Unsupported sub-op in ComposeRead ({})",
-                      static_cast<int>(s.kind)));
+          fmt::format("ComposeRead op cannot contain a {} sub-op",
+                      subop_kind_name(s.kind)));
   }
 }
 
@@ -426,7 +463,8 @@ void RadosIo::validate_mapext(const ComposeSubState& st,
                               const std::string& op_desc) {
   if (st.prval < 0) {
     record_io_error(op_desc,
-                    fmt::format("mapext returned error prval {}", st.prval));
+                    fmt::format("mapext failed: {} ({})",
+                                cpp_strerror(st.prval), st.prval));
     return;
   }
   if (!st.expected_extent_map) {
@@ -667,11 +705,22 @@ void RadosIo::applyInjectOp(IoOp& op) {
   ceph::messaging::osd::OSDMapRequest osdMapRequest{pool, get_primary_oid(), ""};
   int rc = send_mon_command(osdMapRequest, rados, "OSDMapRequest", {},
                             &osdmap_outbl, formatter.get());
-  if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+  if (rc != 0) {
+    throw ceph::io_exerciser::IoException(inject_command_error(
+        fmt::format("look up the OSDs for object {} in pool {} before error "
+                    "injection",
+                    get_primary_oid(), pool),
+        rc));
+  }
 
   JSONParser p;
   bool success = p.parse(osdmap_outbl.c_str(), osdmap_outbl.length());
-  if (!success) { throw ceph::io_exerciser::IoException("failed to parse OSDMap reply"); }
+  if (!success) {
+    throw ceph::io_exerciser::IoException(fmt::format(
+        "Could not parse the monitor's reply when looking up the OSDs for "
+        "object {} in pool {}",
+        get_primary_oid(), pool));
+  }
 
   ceph::messaging::osd::OSDMapReply reply;
   reply.decode_json(&p);
@@ -690,7 +739,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::ReadMissingShard>
@@ -699,9 +753,18 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else {
-        throw ceph::io_exerciser::IoException("Unsupported inject type");
+        throw ceph::io_exerciser::IoException(fmt::format(
+            "Unsupported error type in '{}'. Read errors support types 0 "
+            "(EIO) and 1 (missing shard); write errors support types 0 "
+            "(fail and roll back) and 3 (OSD abort)",
+            op.to_string(block_size)));
       }
       break;
     }
@@ -716,7 +779,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::WriteOSDAbort>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
@@ -724,13 +792,22 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, injectErrorRequest, rados,
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
 
         // This inject is sent directly to the shard we want to inject the error
         // on
         osd = shard_order[errorOp.shard];
       } else {
-        throw ceph::io_exerciser::IoException("Unsupported inject type");
+        throw ceph::io_exerciser::IoException(fmt::format(
+            "Unsupported error type in '{}'. Read errors support types 0 "
+            "(EIO) and 1 (missing shard); write errors support types 0 "
+            "(fail and roll back) and 3 (OSD abort)",
+            op.to_string(block_size)));
       }
 
       break;
@@ -745,7 +822,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::ReadMissingShard>
@@ -753,9 +835,18 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else {
-        throw ceph::io_exerciser::IoException("Unsupported inject type");
+        throw ceph::io_exerciser::IoException(fmt::format(
+            "Unsupported error type in '{}'. Read errors support types 0 "
+            "(EIO) and 1 (missing shard); write errors support types 0 "
+            "(fail and roll back) and 3 (OSD abort)",
+            op.to_string(block_size)));
       }
 
       break;
@@ -771,7 +862,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteOSDAbort>
@@ -779,16 +875,27 @@ void RadosIo::applyInjectOp(IoOp& op) {
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
-        if (rc != 0) { throw ceph::io_exerciser::IoException(fmt::format("inject command failed, rc={}", rc)); }
+        if (rc != 0) {
+          throw ceph::io_exerciser::IoException(inject_command_error(
+              fmt::format("send '{}' to osd.{}", op.to_string(block_size),
+                          osd),
+              rc));
+        }
       } else {
-        throw ceph::io_exerciser::IoException("Unsupported inject type");
+        throw ceph::io_exerciser::IoException(fmt::format(
+            "Unsupported error type in '{}'. Read errors support types 0 "
+            "(EIO) and 1 (missing shard); write errors support types 0 "
+            "(fail and roll back) and 3 (OSD abort)",
+            op.to_string(block_size)));
       }
 
       break;
     }
     default:
       throw ceph::io_exerciser::IoException(
-          fmt::format("Unsupported inject operation ({})", op.getOpType()));
+          fmt::format("Internal test error: {} op is not an error injection "
+                      "op",
+                      op.getOpType()));
       break;
   }
 }

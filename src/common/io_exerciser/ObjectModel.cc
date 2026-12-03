@@ -3,6 +3,8 @@
 
 #include "include/intarith.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <map>
 #include <iterator>
@@ -207,9 +209,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
   auto record_read = [&](uint64_t offset, uint64_t length,
                          bool assert_in_range) {
     if (assert_in_range) {
-      IOEX_ASSERT(offset + length <= primary_contents.size());
+      IOEX_ASSERT(offset + length <= primary_contents.size(),
+                  fmt::format("Read op extends beyond the end of the object "
+                              "(read ends at block {}, object is {} blocks)",
+                              offset + length, primary_contents.size()));
     }
-    IOEX_ASSERT(!writes.intersects(offset, length));
+    IOEX_ASSERT(!writes.intersects(offset, length),
+                fmt::format("Read op (offset {}, length {} blocks) overlaps a "
+                            "write that is still in progress; a barrier is "
+                            "needed between them",
+                            offset, length));
     reads.union_insert(offset, length);
   };
 
@@ -219,8 +228,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
   // in txn_writes and only merged into writes once the transaction is done.
   interval_set<uint64_t> txn_writes;
   auto record_write = [&](uint64_t offset, uint64_t length) {
-    IOEX_ASSERT(!reads.intersects(offset, length));
-    IOEX_ASSERT(!writes.intersects(offset, length));
+    IOEX_ASSERT(!reads.intersects(offset, length),
+                fmt::format("Write op (offset {}, length {} blocks) overlaps a "
+                            "read that is still in progress; a barrier is "
+                            "needed between them",
+                            offset, length));
+    IOEX_ASSERT(!writes.intersects(offset, length),
+                fmt::format("Write op (offset {}, length {} blocks) overlaps "
+                            "another write that is still in progress; a "
+                            "barrier is needed between them",
+                            offset, length));
     txn_writes.union_insert(offset, length);
   };
 
@@ -232,7 +249,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
     for (auto& s : composeOp.subops) {
       switch (s.kind) {
         case SubOpKind::Read:
-          IOEX_ASSERT(primary_created);
+          IOEX_ASSERT(primary_created,
+                      "Read op issued to an object that does not exist");
           record_read(s.offset, s.length, /*assert_in_range=*/true);
           break;
         case SubOpKind::SparseRead:
@@ -241,13 +259,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
           record_read(s.offset, s.length, /*assert_in_range=*/false);
           break;
         case SubOpKind::Mapext:
-          IOEX_ASSERT(primary_created);
+          IOEX_ASSERT(primary_created,
+                      "Mapext op issued to an object that does not exist");
           if (s.length > 0) {
             record_read(s.offset, s.length, /*assert_in_range=*/false);
           }
           break;
         default:
-          throw ceph::io_exerciser::IoException("Read sub-op in ComposeRead");
+          throw ceph::io_exerciser::IoException(
+              "ComposeRead op contains a write sub-op; only read, sparseread "
+              "and mapext sub-ops are allowed");
           break;
       }
     }
@@ -326,7 +347,8 @@ void ObjectModel::applyIoOp(IoOp& op) {
   };
 
   auto apply_create_subop = [&](const ComposeSubOp& s, bool expect_failure) {
-    IOEX_ASSERT(!primary_created);
+    IOEX_ASSERT(!primary_created,
+                "Create op issued for an object that already exists");
     primary_created = true;
     if (expect_failure) {
       // Seed write_seeds so the RadosIo pass can generate the (discarded)
@@ -388,13 +410,19 @@ void ObjectModel::applyIoOp(IoOp& op) {
           has_mutating_write = true;
           break;
         default:
-          throw ceph::io_exerciser::IoException("Read sub-op in ComposeWrite");
+          throw ceph::io_exerciser::IoException(
+              "ComposeWrite op contains a read sub-op; read, sparseread and "
+              "mapext sub-ops must be issued in a ComposeRead op");
           break;
       }
     }
     if (needs_exclusive) {
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
+      IOEX_ASSERT(reads.empty(),
+                  "Truncate, create and remove ops cannot run while a read "
+                  "is still in progress; a barrier is needed before them");
+      IOEX_ASSERT(writes.empty(),
+                  "Truncate, create and remove ops cannot run while a write "
+                  "is still in progress; a barrier is needed before them");
     }
 
     const bool expect_failure = composeOp.expect_failure;
@@ -403,7 +431,10 @@ void ObjectModel::applyIoOp(IoOp& op) {
     // standalone FailedWrite ops) the object must already exist unless the
     // transaction itself creates it.
     if (expect_failure && !has_create) {
-      IOEX_ASSERT(primary_created);
+      IOEX_ASSERT(primary_created,
+                  "Write op that is expected to fail was issued to an object "
+                  "that does not exist; the object must already exist unless "
+                  "the same op creates it");
     }
 
     // Auto-create on first mutating write, mirroring librados, unless the
@@ -438,7 +469,9 @@ void ObjectModel::applyIoOp(IoOp& op) {
           apply_remove_subop(expect_failure);
           break;
         default:
-          throw ceph::io_exerciser::IoException("Read sub-op in ComposeWrite");
+          throw ceph::io_exerciser::IoException(
+              "ComposeWrite op contains a read sub-op; read, sparseread and "
+              "mapext sub-ops must be issued in a ComposeRead op");
           break;
       }
     }
@@ -466,9 +499,16 @@ void ObjectModel::applyIoOp(IoOp& op) {
     } break;
 
     case OpType::Copy:
-      IOEX_ASSERT(primary_created && secondary_created);
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
+      IOEX_ASSERT(primary_created,
+                  "Copy op source object does not exist");
+      IOEX_ASSERT(secondary_created,
+                  "Copy op destination object does not exist");
+      IOEX_ASSERT(reads.empty(),
+                  "Copy op cannot run while a read is still in progress; a "
+                  "barrier is needed before it");
+      IOEX_ASSERT(writes.empty(),
+                  "Copy op cannot run while a write is still in progress; a "
+                  "barrier is needed before it");
       write_seeds.clear();
       // The target object may be larger than the source - however, it will be replaced by a new object rather than overwriting
       // and padding the old object. Therefore, the target object should now be the same size as the source object.
@@ -479,9 +519,14 @@ void ObjectModel::applyIoOp(IoOp& op) {
       break;
 
     case OpType::Remove: {
-      IOEX_ASSERT(primary_created);
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
+      IOEX_ASSERT(primary_created,
+                  "Remove op issued for an object that does not exist");
+      IOEX_ASSERT(reads.empty(),
+                  "Remove op cannot run while a read is still in progress; a "
+                  "barrier is needed before it");
+      IOEX_ASSERT(writes.empty(),
+                  "Remove op cannot run while a write is still in progress; a "
+                  "barrier is needed before it");
       write_seeds.clear();
       if (!delete_objects) {
         const std::string new_primary_oid = primary_oid_base + "_" + std::to_string(++num_objects);

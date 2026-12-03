@@ -31,7 +31,10 @@ std::unique_ptr<DataGenerator> DataGenerator::create_generator(
     case GenerationType::HeaderedSeededRandom:
       return std::make_unique<HeaderedSeededRandomGenerator>(model);
     default:
-      throw std::invalid_argument("Not yet implemented");
+      throw std::invalid_argument(fmt::format(
+          "Data generation type {} is not implemented; use SeededRandom or "
+          "HeaderedSeededRandom",
+          static_cast<int>(generationType)));
   }
 
   return nullptr;
