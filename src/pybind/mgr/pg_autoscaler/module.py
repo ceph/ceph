@@ -3,6 +3,7 @@ Automatically scale pg_num based on how much data is stored in each pool.
 """
 
 from collections import defaultdict
+from copy import copy
 import json
 import mgr_util
 import threading
@@ -22,6 +23,9 @@ Some terminology is made up for the purposes of this module:
 """
 
 INTERVAL = 5
+# Ignore rounding-only differences and small deviations from the root budget.
+CONSTRAINT_CONFLICT_FACTOR = 1.5
+CONSTRAINT_CONFLICT_BUDGET_FRACTION = 0.05
 
 if TYPE_CHECKING:
     import sys
@@ -124,6 +128,7 @@ class CrushRootResourceStatus:
         self.pool_used = 0
         self.total_target_ratio = 0.0
         self.total_target_bytes = 0  # including replication / EC overhead
+        self.constraint_conflicts: List[str] = []
 
 
 class BacktrackNode(NamedTuple):
@@ -162,7 +167,7 @@ class PoolGroup:
         if max_pg is not None:
             self.max_pg = max_pg
 
-        self.pg_target = int(pg_target * bias)
+        self.pg_target = int(pg_target * bias) if autoscale else pg_target
         pg_target_per_replica = self.pg_target / size
         rd_down_per_replica = nearest_power_of_two(pg_target_per_replica, "down")
         rd_up_per_replica = nearest_power_of_two(pg_target_per_replica, "up")
@@ -547,10 +552,10 @@ class PgAutoscaler(MgrModule):
                 final_pool_pg_target_total = backtrack[i].current_pg_sum - backtrack[i].prev_pg_sum + group.rd_down_total
                 final_pool_pg_target = final_pool_pg_target_total / group.size()
                 final_pool_pg_target_per_replica = int(final_pool_pg_target / p['size'])
-                if min_pg > final_pool_pg_target_per_replica:
+                if p['pg_autoscale_mode'] != 'off' and min_pg > final_pool_pg_target_per_replica:
                     final_pool_pg_target_per_replica = min_pg
                     final_pool_pg_target = min_pg * p['size']
-                if max_pg and max_pg < final_pool_pg_target_per_replica:
+                if p['pg_autoscale_mode'] != 'off' and max_pg and max_pg < final_pool_pg_target_per_replica:
                     final_pool_pg_target_per_replica = max_pg
                     final_pool_pg_target = max_pg * p['size']
                 self.log.info("{} final_pool_pg_target_per_replica {}".format(p['pool_name'], final_pool_pg_target_per_replica))
@@ -953,6 +958,112 @@ class PgAutoscaler(MgrModule):
 
             self.log.debug("adding pool {} with target {} size {} bias {} bulk {} autoscale {}".format(pool_name, pg_target, p['size'], bias, bulk, autoscale))
 
+    def _validate_pg_constraints(
+        self,
+        root_map: Dict[int, CrushRootResourceStatus],
+        pools: Dict[str, Dict[str, Any]],
+        pool_groups_by_root: Dict[int, Dict[GroupKey, PoolGroup]],
+        results: List[Dict[str, Any]],
+    ) -> None:
+        for root_id, root in root_map.items():
+            mandatory = 0
+            for name in root.pool_names:
+                p = pools[name]
+                if p['pg_autoscale_mode'] == 'off':
+                    mandatory += p['pg_num_target'] * p['size']
+                else:
+                    mandatory += (p['options'].get('pg_num_min') or
+                                  self.osd_pool_default_pg_num) * p['size']
+            if mandatory > root.pg_target:
+                root.constraint_conflicts.append(
+                    'CRUSH root %s requires %d raw PGs for managed pool minimums '
+                    'and fixed unmanaged pool targets, exceeding its budget of %d raw PGs' %
+                    (root_id, mandatory, root.pg_target))
+
+            groups = pool_groups_by_root.get(root_id, {})
+            if not any(p['pg_autoscale_mode'] != 'off' and
+                       (p['options'].get('pg_num_min') or p['options'].get('pg_num_max'))
+                       for group in groups.values() for p in group.pools.values()):
+                continue
+
+            # Replay the same passes on independent state, removing explicit bounds
+            # from managed pools. Keep default minimums and unmanaged reservations.
+            replay_root = copy(root)
+            replay_root.pg_left = root.pg_target
+            replay_root.pool_used = 0
+            replay_map = {root_id: replay_root}
+            replay_groups: Dict[GroupKey, PoolGroup] = {}
+            for key, group in groups.items():
+                for name, p in group.pools.items():
+                    replay_pool = dict(p)
+                    replay_pool['options'] = dict(p['options'])
+                    if key.autoscale:
+                        replay_pool['options'].pop('pg_num_min', None)
+                        replay_pool['options'].pop('pg_num_max', None)
+                    min_pg = replay_pool['options'].get('pg_num_min') or self.osd_pool_default_pg_num
+                    max_pg = replay_pool['options'].get('pg_num_max') or None
+                    replay_key = key._replace(min_pg=min_pg, max_pg=max_pg)
+                    if replay_key not in replay_groups:
+                        replay_groups[replay_key] = PoolGroup(
+                            key.pg_target, key.size, key.bias, key.autoscale, min_pg, max_pg)
+                    replay_groups[replay_key].add(name, replay_pool)
+
+            preferences: Dict[int, Tuple[int, int]] = {}
+            for func_pass in ('first', 'second', 'third', 'fourth'):
+                _, ideals, finals, replay_pools = self._calculate_final_pool_pg_target(
+                    replay_map, root_id, func_pass, replay_groups)
+                for ideal, final, p in zip(ideals, finals, replay_pools):
+                    preferences[p['pool']] = (ideal, final)
+                    replay_root.pg_left -= final * p['size']
+
+            actual = {p['pool_id']: p for p in results if p['crush_root_id'] == root_id}
+            actual_total = sum(item['pg_num_final'] * pools[item['pool_name']]['size']
+                               for item in actual.values() if item['pg_autoscale_mode'] != 'off')
+            preferred_total = sum(final * pools[actual[pid]['pool_name']]['size']
+                                  for pid, (_, final) in preferences.items()
+                                  if pid in actual and actual[pid]['pg_autoscale_mode'] != 'off')
+            for group in groups.values():
+                for name, p in group.pools.items():
+                    pool_id = p['pool']
+                    if p['pg_autoscale_mode'] == 'off' or pool_id not in preferences or pool_id not in actual:
+                        continue
+                    ideal, preferred_pg = preferences[pool_id]
+                    ideal = max(0, ideal)
+                    size = p['size']
+                    min_pg = p['options'].get('pg_num_min')
+                    max_pg = p['options'].get('pg_num_max')
+                    min_raw = min_pg * size if min_pg else 0
+                    max_raw = max_pg * size if max_pg else 0
+                    min_extra = min_raw - ideal
+                    max_shortfall = ideal - max_raw
+                    budget_delta = root.pg_target * CONSTRAINT_CONFLICT_BUDGET_FRACTION
+                    if (min_pg and min_pg > preferred_pg and
+                            min_raw >= ideal * CONSTRAINT_CONFLICT_FACTOR and
+                            min_extra >= budget_delta and min_extra > 0):
+                        budget_share = ('%.1f%%' % (100.0 * min_raw / root.pg_target)
+                                        if root.pg_target else 'undefined percentage')
+                        other_actual = actual_total - actual[pool_id]['pg_num_final'] * size
+                        other_preferred = preferred_total - preferred_pg * size
+                        root.constraint_conflicts.append(
+                            'CRUSH root %s pool %s pg_num_min %d requires %d raw PGs '
+                            '(%s of budget %d), versus unconstrained preference '
+                            '%d raw PGs (%.1f PGs); %d additional raw PGs. '
+                            'Other managed pools are recommended %d raw PGs versus %d in the '
+                            'replay without explicit bounds' %
+                            (root_id, name, min_pg, min_raw, budget_share,
+                             root.pg_target, ideal, ideal / size, min_extra,
+                             other_actual, other_preferred))
+                    if (max_pg and max_pg < preferred_pg and
+                            ideal >= max_raw * CONSTRAINT_CONFLICT_FACTOR and
+                            max_shortfall >= budget_delta and max_shortfall > 0):
+                        root.constraint_conflicts.append(
+                            'CRUSH root %s pool %s pg_num_max %d permits %d raw PGs, '
+                            'below unconstrained preference %d raw PGs (%.1f PGs), '
+                            'a shortfall of %d raw PGs; budget %d raw PGs, '
+                            '%d raw PGs unallocated in the current recommendation' %
+                            (root_id, name, max_pg, max_raw, ideal, ideal / size,
+                             max_shortfall, root.pg_target, max(0, root.pg_left)))
+
     def  _get_pool_status(
             self,
             osdmap: OSDMap,
@@ -993,11 +1104,22 @@ class PgAutoscaler(MgrModule):
         # }
         self._compute_pool_group_metrics(osdmap, pools, crush_map, root_map, pool_stats, pool_groups_by_root, pool_metrics)
 
+        # The allocation passes consume and update their groups.
+        validation_groups = {root_id: dict(groups) for root_id, groups in pool_groups_by_root.items()}
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'first', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'second', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'third', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'fourth', pool_groups_by_root, pool_metrics)
 
+        self._validate_pg_constraints(root_map, pools, validation_groups, ret)
+
+        for p in ret:
+            if (root_map[p['crush_root_id']].constraint_conflicts and
+                    p['would_adjust'] and p['pg_num_final'] < p['pg_num_target']):
+                self.log.warning(
+                    "pool %s won't scale down because CRUSH root %s has PG autoscaler constraint conflicts",
+                    p['pool_name'], p['crush_root_id'])
+                p['would_adjust'] = False
 
         # If noautoscale flag is set, we set pg_autoscale_mode to off
         if self.has_noautoscale_flag():
@@ -1059,6 +1181,15 @@ class PgAutoscaler(MgrModule):
         too_many = []
         bytes_and_ratio = []
         health_checks: Dict[str, Dict[str, Union[int, str, List[str]]]] = {}
+
+        conflicts = [detail for root in root_map.values() for detail in root.constraint_conflicts]
+        if conflicts:
+            health_checks['PG_AUTOSCALER_CONSTRAINT_CONFLICT'] = {
+                'severity': 'warning',
+                'summary': '%d PG autoscaler constraint conflicts; scale-downs paused on affected roots' % len(conflicts),
+                'count': len(conflicts),
+                'detail': conflicts,
+            }
 
         total_bytes = dict([(r, 0) for r in iter(root_map)])
         total_target_bytes = dict([(r, 0.0) for r in iter(root_map)])
