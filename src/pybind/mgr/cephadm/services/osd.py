@@ -1,6 +1,7 @@
 import json
 import logging
 from asyncio import gather, to_thread
+from collections import Counter
 from threading import Lock
 from typing import List, Dict, Any, Set, Tuple, cast, Optional, TYPE_CHECKING
 
@@ -311,25 +312,25 @@ class OSDService(CephService):
 
         # set osd_id_claims
 
-        def _find_inv_for_host(hostname: str, inventory_dict: dict) -> List[Device]:
-            # This is stupid and needs to be loaded with the host
-            for _host, _inventory in inventory_dict.items():
-                if _host == hostname:
-                    return _inventory
-            raise OrchestratorError("No inventory found for host: {}".format(hostname))
+        def _find_inv_for_host(hostname: str) -> List[Device]:
+            inventory = self.mgr.cache.devices.get(hostname)
+            if inventory is None:
+                raise OrchestratorError("No inventory found for host: {}".format(hostname))
+            return inventory
+
+        # Number of this spec's daemons on each host. Count them in one pass
+        # over the daemon cache instead of one pass per matching host.
+        existing_daemons = Counter(
+            dd.hostname for dd in self.mgr.cache.get_daemons_by_service(drive_group.service_name()))
 
         # 3) iterate over matching_host and call DriveSelection
         logger.debug(f"Checking matching hosts -> {matching_hosts}")
         for host in matching_hosts:
-            inventory_for_host = _find_inv_for_host(host, self.mgr.cache.devices)
+            inventory_for_host = _find_inv_for_host(host)
             logger.debug(f"Found inventory for host {inventory_for_host}")
 
-            # List of Daemons on that host
-            dd_for_spec = self.mgr.cache.get_daemons_by_service(drive_group.service_name())
-            dd_for_spec_and_host = [dd for dd in dd_for_spec if dd.hostname == host]
-
             drive_selection = DriveSelection(drive_group, inventory_for_host,
-                                             existing_daemons=len(dd_for_spec_and_host))
+                                             existing_daemons=existing_daemons.get(host, 0))
             logger.debug(f"Found drive selection {drive_selection}")
             if drive_group.method and drive_group.method == 'raw':
                 # ceph-volume can currently only handle a 1:1 mapping
