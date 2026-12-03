@@ -2688,8 +2688,9 @@ void MDCache::_move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag
   }
 }
 
-ESubtreeMap *MDCache::create_subtree_map() 
+ESubtreeMap *MDCache::create_subtree_map(bool test)
 {
+  utime_t start = ceph_clock_now();
   dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, " 
 	   << num_subtrees_fullauth() << " fullauth"
 	   << dendl;
@@ -2837,6 +2838,10 @@ ESubtreeMap *MDCache::create_subtree_map()
 
   //le->metablob.print(cout);
   le->expire_pos = mds->mdlog->journaler->get_expire_pos();
+  // every subtree map, whatever starts it: a major segment, a journal
+  // flush, a shutdown or a new journal
+  if (!test)
+    mds->mdlog->note_subtree_map(le, ceph_clock_now() - start);
   return le;
 }
 

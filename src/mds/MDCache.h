@@ -572,7 +572,7 @@ class MDCache {
   
   void _move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag_t newparent,
 			       std::map<dirfrag_t,std::vector<dirfrag_t> >& subtrees);
-  ESubtreeMap *create_subtree_map();
+  ESubtreeMap *create_subtree_map(bool test=false);
 
   class QuiesceStatistics {
 public:

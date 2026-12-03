@@ -774,6 +774,19 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_debug_subtree_map_stats
+  type: bool
+  level: dev
+  desc: Log what each part of a new subtree map takes in bytes
+  long_desc: When a subtree map is made (a major log segment, a journal flush,
+    a shutdown or a new journal), encode its parts once more to log the bytes
+    of the subtree list, dirfrags, inodes, xattrs, old inodes and snaprealms.  This holds mds_lock longer and is for
+    debugging only.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced

@@ -17,6 +17,7 @@
 
 #include "common/fair_mutex.h"
 #include "include/common_fwd.h"
+#include "include/utime.h"
 
 enum {
   l_mdl_first = 5000,
@@ -39,6 +40,14 @@ enum {
   l_mdl_rdpos,
   l_mdl_jlat,
   l_mdl_replayed,
+  l_mdl_smap_build,
+  l_mdl_smap_encode,
+  l_mdl_smap_bytes,
+  l_mdl_smap_seg_bytes,
+  l_mdl_smap_subtrees,
+  l_mdl_smap_bounds,
+  l_mdl_smap_dirs,
+  l_mdl_smap_inodes,
   l_mdl_last,
 };
 
@@ -86,6 +95,8 @@ public:
   }
 
   void create_logger();
+  // every subtree map but the debug ones (see MDCache::create_subtree_map)
+  void note_subtree_map(ESubtreeMap *sle, utime_t build);
   void set_write_iohint(unsigned iohint_flags);
 
   LogSegmentRef const& peek_current_segment() {
@@ -366,6 +377,7 @@ private:
   std::set<LogSegmentRef> expired_segments;
   std::set<LogSegmentRef> expiring_segments;
   uint64_t minor_segments_since_last_major_segment = 0;
+  uint64_t last_subtree_map_pos = 0;  // accessed by submit thread
   double log_warn_factor;
 
   // log trimming decay counter
