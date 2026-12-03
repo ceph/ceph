@@ -549,7 +549,7 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   // must be refreshed even for a zero-length write (which truncates the
   // object to 0).  Matches PrimaryLogPG's CEPH_OSD_OP_WRITEFULL, where this
   // is done outside the length check.
-  if (!local_conf().get_val<bool>("osd_skip_data_digest")) {
+  if (!local_conf().get_val<bool>("osd_skip_data_digest"_ckey)) {
     os.oi.set_data_digest(bl.crc32c(-1));
   } else {
     os.oi.clear_data_digest();
@@ -768,7 +768,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
     }
   } else {
     // Compute data digest before the write consumes buf
-    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
     if (offset == 0 && length >= os.oi.size && !skip_data_digest) {
       // Writing whole object from start: fresh digest
       os.oi.set_data_digest(buf.crc32c(-1));
@@ -820,7 +820,7 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   maybe_create_new_object(os, txn, delta_stats);
 
   // Compute data digest before the write consumes repeated_indata
-  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
   const uint64_t offset = op.writesame.offset;
   if (offset == 0 && len >= os.oi.size && !skip_data_digest) {
     // Writing whole object from start: fresh digest
@@ -995,7 +995,7 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
     // Compute data digest before the write consumes osd_op.indata.
     // Append always writes at the current end of the object (offset == os.oi.size),
     // so follow the same branch logic as write() with offset == os.oi.size.
-    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
     if (os.oi.is_data_digest() && !skip_data_digest) {
       // Incrementally extend an existing digest
       os.oi.set_data_digest(osd_op.indata.crc32c(os.oi.data_digest));

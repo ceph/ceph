@@ -19,7 +19,7 @@ namespace crimson::common {
  */
 inline double get_failsafe_full_ratio()
 {
-  double ratio = get_conf<double>("osd_failsafe_full_ratio");
+  double ratio = get_conf<double>("osd_failsafe_full_ratio"_ckey);
   if (ratio > 1.0) {
     ratio /= 100.0;
   }

@@ -4255,7 +4255,7 @@ SeaStore::Shard::omaptree_rm_key(
 // Error injection implementation
 bool SeaStore::Shard::_debug_data_eio(const ghobject_t& o) const
 {
-  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err"_ckey)) {
     return false;
   }
   return debug_data_error_objects.count(o) > 0;
@@ -4263,7 +4263,7 @@ bool SeaStore::Shard::_debug_data_eio(const ghobject_t& o) const
 
 bool SeaStore::Shard::_debug_mdata_eio(const ghobject_t& o) const
 {
-  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err"_ckey)) {
     return false;
   }
   return debug_mdata_error_objects.count(o) > 0;
@@ -4271,7 +4271,7 @@ bool SeaStore::Shard::_debug_mdata_eio(const ghobject_t& o) const
 
 void SeaStore::Shard::_debug_obj_on_delete(const ghobject_t& o)
 {
-  if (crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err"_ckey)) {
     debug_data_error_objects.erase(o);
     debug_mdata_error_objects.erase(o);
   }
