@@ -10,7 +10,7 @@
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
 #include "rgw_xml.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_op.h"
 #include "rgw_auth_s3.h"
 #include <boost/lexical_cast.hpp>

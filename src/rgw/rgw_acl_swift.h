@@ -4,7 +4,7 @@
 #pragma once
 
 #include <string>
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 #include "rgw_user_types.h"
 
 struct ACLOwner;

@@ -11,7 +11,7 @@
 #include "rgw_xml.h"
 #include "rgw_multi.h"
 #include "rgw_op.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
 

@@ -27,7 +27,7 @@
 
 #include "rgw_asio_thread.h"
 #include "rgw_cksum.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
 #include "rgw_acl.h"

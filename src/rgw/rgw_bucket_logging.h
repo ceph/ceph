@@ -5,7 +5,7 @@
 
 #include <string>
 #include <cstdint>
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 #include "rgw_bucket_types.h"
 #include "include/buffer.h"
 #include "include/encoding.h"

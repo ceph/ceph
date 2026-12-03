@@ -20,7 +20,7 @@
 #include "rgw_compression.h"
 #include "services/svc_sys_obj.h"
 #include "services/svc_zone.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 #include "cls/version/cls_version_client.h"
 

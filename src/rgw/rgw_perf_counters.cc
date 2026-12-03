@@ -5,7 +5,7 @@
 #include "common/perf_counters.h"
 #include "common/perf_counters_key.h"
 #include "common/ceph_context.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 using namespace ceph::perf_counters;
 using namespace rgw::op_counters;

@@ -9,7 +9,7 @@
 #include "rgw_rest_conn.h"
 #include "rgw_rados.h"
 #include "rgw_zone.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_cr_rest.h"
 
 #define DEFAULT_MULTIPART_SYNC_PART_SIZE (32 * 1024 * 1024)

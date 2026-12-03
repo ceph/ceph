@@ -30,7 +30,7 @@
 #include "cls/user/cls_user_types.h"
 
 #ifdef WITH_RADOSGW_RADOS
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 
 #define dout_subsys ceph_subsys_rgw

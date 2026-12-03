@@ -23,7 +23,7 @@
 #include "common/ceph_mutex.h"
 
 #include "rgw_common.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_quota.h"
 #include "rgw_bucket.h"
 #include "driver/rados/rgw_user.h"

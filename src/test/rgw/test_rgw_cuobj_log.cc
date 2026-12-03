@@ -11,7 +11,7 @@
 #include "rgw_client_io.h"
 #include "rgw_log.h"
 #include "rgw_process_env.h"
-#include "driver/rados/rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 namespace {
 class TestAccounter : public rgw::io::Accounter, public rgw::io::BasicClient {

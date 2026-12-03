@@ -7,7 +7,7 @@
 #include "rgw_rados.h"
 #include "rgw_usage.h"
 #include "rgw_formats.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 using namespace std;
 

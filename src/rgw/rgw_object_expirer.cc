@@ -32,7 +32,7 @@
 #include "rgw_usage.h"
 #include "rgw_object_expirer_core.h"
 #include "rgw_zone.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 
 #define dout_subsys ceph_subsys_rgw
 

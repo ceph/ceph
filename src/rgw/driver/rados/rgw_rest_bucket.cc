@@ -5,7 +5,7 @@
 #include "driver/rados/rgw_bucket.h"
 #include "rgw_process_env.h"
 #include "rgw_rest_bucket.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #include "include/str_list.h"
 

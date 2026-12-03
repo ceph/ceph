@@ -32,7 +32,7 @@
 #include "rgw_bucket_layout.h"
 #include "rgw_lc.h"
 #include "rgw_string.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_multi_del.h"
 #include "rgw_multipart_meta_filter.h"
 #include "rgw_bucket_logging.h"

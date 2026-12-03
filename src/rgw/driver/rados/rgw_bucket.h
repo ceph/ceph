@@ -18,7 +18,7 @@
 #include "rgw/rgw_bucket.h"
 
 #include "rgw_string.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #include "common/Formatter.h"
 #include "common/lru_map.h"

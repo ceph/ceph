@@ -9,7 +9,7 @@
 #include "common/versioned_variant.h"
 #include <vector>
 #include <fstream>
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 #include "rgw_keystone_scope.h"
 
 class RGWOp;

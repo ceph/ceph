@@ -54,13 +54,13 @@
 #include "rgw_tar.h"
 #include "rgw_client_io.h"
 #include "rgw_compression.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_tag_s3.h"
 #include "rgw_crypt.h"
 #include "rgw_perf_counters.h"
 #include "rgw_process_env.h"
 #include "rgw_notify_event_type.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_torrent.h"
 #include "rgw_cksum_pipe.h"
 #include "rgw_lua_data_filter.h"
@@ -7732,7 +7732,7 @@ try_sum_part_cksums(const DoutPrefixProvider *dpp,
      6. return armored and append "-<nparts>"
      7. verify -- if invalid, fail */
 
-    /* rgw_sal.h says that list_parts is called for the side effect of loading
+    /* sal/rgw_sal.h says that list_parts is called for the side effect of loading
      * the parts of an upload into "cache"--the api is strange and truncated
      * flag suggests that it needs to be called multiple times to handle large
      * uploads--but does not explain how that affects the hidden cache;  I'm

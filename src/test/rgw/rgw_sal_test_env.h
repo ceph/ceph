@@ -26,7 +26,7 @@
 
 #pragma once
 
-#include "rgw/rgw_sal_wrapper.h"
+#include "rgw/sal/bindings/rgw_sal_wrapper.h"
 
 #ifdef __cplusplus
 extern "C" {

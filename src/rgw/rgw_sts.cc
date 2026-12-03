@@ -21,11 +21,11 @@
 #include "rgw_account.h"
 #include "rgw_b64.h"
 #include "rgw_common.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_iam_policy.h"
 #include "rgw_sts.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
 
