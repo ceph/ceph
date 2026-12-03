@@ -180,6 +180,7 @@ bool TempURLEngine::is_disallowed_header_present(const req_info& info) const
     "HTTP_X_OBJECT_MANIFEST",
     "HTTP_X_COPY_FROM",
     "HTTP_X_AMZ_COPY_SOURCE",
+    "HTTP_X_OBJECT_VERSION_ID",
   };
 
   return std::any_of(std::begin(headers), std::end(headers),
