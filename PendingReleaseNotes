@@ -45,6 +45,11 @@
 * RGW: The default value of ``rgw_rest_conn_ip_fail_timeout_secs`` changed
   from ``2`` to ``30`` seconds.
 
+* RGW: A Swift container ``POST`` that sets ``X-Container-Read`` or
+  ``X-Container-Write`` now builds the container's new ACL for the bucket's
+  owner, as the bucket info records it, with full control for that owner. The
+  new ACL was built for the request's owner.
+
 * RGW: RGW can now return free TCMalloc memory to the OS periodically. It is
   off by default. Set ``rgw_heap_release_interval`` to a number of seconds to
   enable it. ``rgw_heap_release_bytes`` (64 MiB by default) sets how much it
