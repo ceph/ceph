@@ -63,6 +63,7 @@
 #include "rgw_bl_rados.h"
 #include "rgw_http_errors.h"
 #include "rgw_multipart_meta_filter.h"
+#include "rgw_metadata_mtime.h"
 
 #undef fork // fails to compile RGWPeriod::fork() below
 
@@ -4498,24 +4499,22 @@ struct obj_time_weight {
     pg_ver = _pg_ver;
   }
 
-  void init(RGWObjState *state, bool use_internal_mtime = true) {
-    mtime = state->mtime;
-    zone_short_id = state->zone_short_id;
-    pg_ver = state->pg_ver;
-    if (!use_internal_mtime) {
-      return;
-    }
-    bufferlist bl;
-    if (state->get_attr(RGW_ATTR_INTERNAL_MTIME, bl)) {
+  void apply_internal_mtime(const map<string, bufferlist>& attrs) {
+    if (auto i = attrs.find(RGW_ATTR_INTERNAL_MTIME); i != attrs.end()) {
       try {
-        auto iter = bl.cbegin();
+        auto iter = i->second.cbegin();
         real_time internal_mtime;
         decode(internal_mtime, iter);
-        if (internal_mtime > mtime) {
-          mtime = internal_mtime;
-        }
+        mtime = std::max(mtime, internal_mtime);
       } catch (buffer::error& err) {
       }
+    }
+  }
+
+  void init(RGWObjState *state, bool use_internal_mtime = true) {
+    init(state->mtime, state->zone_short_id, state->pg_ver);
+    if (use_internal_mtime) {
+      apply_internal_mtime(state->attrset);
     }
   }
 };
@@ -5063,6 +5062,9 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
       }
     }
     set_mtime_weight.init(set_mtime, svc.zone->get_zone_short_id(), pg_ver);
+    // Completion retries must compare the same replication clock used by the
+    // source's conditional read, not just its public Last-Modified.
+    set_mtime_weight.apply_internal_mtime(attrs);
   }
 
   /* Perform ETag verification is we have computed the object's MD5 sum at our end */
@@ -6909,9 +6911,8 @@ static int resync_encrypted_multipart(const DoutPrefixProvider* dpp,
   // only overwrite if the tag hasn't changed
   obj_ctx.set_atomic(state.obj, true);
 
-  // use set_attrs() to update the mtime in a bucket index transaction so the
-  // change is recorded in bilog and datalog entries. this will cause any peer
-  // zones to resync the object
+  // Use set_attrs() to advance internal mtime in a bucket index transaction.
+  // Recording the change in bilog and datalog causes peer zones to resync.
   auto add_attrs = std::map<std::string, bufferlist>{
     { RGW_ATTR_PREFIX "resync-encrypted-multipart", bufferlist{} },
   };
@@ -8072,6 +8073,33 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
     return -ENOENT;
   }
 
+  if (log_op && (!attrs.empty() || (rmattrs && !rmattrs->empty()))) {
+    real_time previous;
+    // Include both the stored clock and one supplied by an internal caller.
+    // Use the state already loaded for the atomic write; no extra read is needed.
+    for (const auto* values : {&state->attrset, &attrs}) {
+      if (auto i = values->find(RGW_ATTR_INTERNAL_MTIME); i != values->end()) {
+        try {
+          real_time timestamp;
+          auto iter = i->second.cbegin();
+          decode(timestamp, iter);
+          previous = std::max(previous, timestamp);
+        } catch (const buffer::error&) {
+          ldpp_dout(dpp, 0) << "ERROR: invalid internal mtime for attribute update" << dendl;
+          return -EIO;
+        }
+      }
+    }
+    const auto timestamp = rgw::metadata::next_internal_mtime(
+        state->mtime, previous, real_clock::now());
+    if (!timestamp) {
+      return -ERANGE;
+    }
+    bufferlist encoded;
+    encode(*timestamp, encoded);
+    attrs[RGW_ATTR_INTERNAL_MTIME] = std::move(encoded);
+  }
+
   map<string, bufferlist>::iterator iter;
   if (rmattrs) {
     for (iter = rmattrs->begin(); iter != rmattrs->end(); ++iter) {
@@ -8144,12 +8172,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
    * the only way for users to modify object metadata is to make a copy of the object and
    * set the metadata.
    * Hence do not update mtime for any other attr changes */
-  real_time mtime = state->mtime;
-  if (log_op) {
-    // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
-    // won't return ERR_NOT_MODIFIED when syncing the modified object
-    mtime += ceph::timespan{std::chrono::nanoseconds{1}};
-  }
+  const real_time mtime = state->mtime;
   struct timespec mtime_ts = real_clock::to_timespec(mtime);
   op.mtime2(&mtime_ts);
   auto& ioctx = ref.ioctx;

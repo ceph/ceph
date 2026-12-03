@@ -381,6 +381,14 @@ target_include_directories(unittest_rgw_object_lock
 target_link_libraries(unittest_rgw_object_lock
   rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
 
+# unittest_rgw_metadata_mtime
+add_executable(unittest_rgw_metadata_mtime test_rgw_metadata_mtime.cc)
+add_ceph_unittest(unittest_rgw_metadata_mtime)
+target_include_directories(unittest_rgw_metadata_mtime
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_metadata_mtime
+  rgw_common ${rgw_libs})
+
 # unittest_rgw_cksum
 add_executable(unittest_rgw_cksum test_rgw_cksum.cc)
 add_ceph_unittest(unittest_rgw_cksum)
