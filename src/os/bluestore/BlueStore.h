@@ -2877,11 +2877,13 @@ public:
     const store_statfs_t& new_statfs);
 
   bool fix_leaked(KeyValueDB *db,
-		  FreelistManager* fm,
-		  uint64_t offset, uint64_t len);
+                  Allocator* alloc,
+                  FreelistManager* fm,
+                  uint64_t offset, uint64_t len);
   bool fix_false_free(KeyValueDB *db,
-		      FreelistManager* fm,
-		      uint64_t offset, uint64_t len);
+                      Allocator* alloc,
+                      FreelistManager* fm,
+                      uint64_t offset, uint64_t len);
   bool fix_spanning_blobs(
     KeyValueDB* db,
     std::function<void(KeyValueDB::Transaction)> f);

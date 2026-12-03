@@ -8077,8 +8077,8 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
       }
     }
 
-    // skip freelist vs allocated compare when we have Null fm
-    if (!fm->is_null_manager()) {
+    // recovered vs allocator stored compare
+    {
       dout(1) << __func__ << " checking freelist vs allocated" << dendl;
       if (!bdev->supported_bdev_label()) {
         // it should be 0 labels if labels are not supported
@@ -8098,9 +8098,9 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
           );
         }
       }
-      fm->enumerate_reset();
-      uint64_t offset, length;
-      while (fm->enumerate_next(db, &offset, &length)) {
+
+      auto mark_free_range = [&](uint64_t offset, uint64_t length) -> void
+      {
         bool intersects = false;
         apply_for_bitset_range(
           offset, length, alloc_size, used_blocks,
@@ -8120,7 +8120,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
               } else {
                 intersects = true;
                 if (repair) {
-                  repairer.fix_false_free(db, fm,
+                  repairer.fix_false_free(db, alloc, fm,
                                           pos * min_alloc_size,
                                           min_alloc_size);
                 }
@@ -8136,12 +8136,33 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
                << " intersects allocated blocks" << dendl;
           ++errors;
         }
+      };
+
+      int restore_code = 0;
+      if (!fm->is_null_manager()) {
+        fm->enumerate_reset();
+        uint64_t offset, length;
+        while (fm->enumerate_next(db, &offset, &length)) {
+          mark_free_range(offset, length);
+        }
+        fm->enumerate_reset();
+      } else {
+        uint64_t num = 0;
+        uint64_t bytes = 0;
+        restore_code = __restore_allocator(
+          [&](uint64_t offset, uint64_t length) {
+            mark_free_range(offset, length);
+            return true;
+          },
+          &num, &bytes);
+        if (restore_code != 0) {
+          dout(5) << "Allocator file not readable, check skipped" << dendl;
+        }
       }
-      fm->enumerate_reset();
 
       // check for leaked extents
       size_t count = used_blocks.count();
-      if (used_blocks.size() != count) {
+      if (used_blocks.size() != count && restore_code == 0) {
         ceph_assert(used_blocks.size() > count);
         used_blocks.flip();
         size_t start = used_blocks.find_first();
@@ -8156,9 +8177,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
                    << ((cur + 1 - start) * fm->get_alloc_size()) << std::dec
                    << dendl;
               if (repair) {
-                repairer.fix_leaked(db,
-                                    fm,
-                                    start * min_alloc_size,
+                repairer.fix_leaked(db, alloc, fm, start * min_alloc_size,
                                     (cur + 1 - start) * min_alloc_size);
               }
               start = next;
@@ -8170,6 +8189,10 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
         used_blocks.flip();
       }
     }
+  }
+  if (repair) {
+    // repair might change allocator state, but is not doing it using transactions
+    _mark_allocator_changed();
   }
   if (repair) {
     if (per_pool_omap != OMAP_PER_PG) {
@@ -16461,32 +16484,34 @@ bool BlueStoreRepairer::fix_statfs(KeyValueDB *db,
   return true;
 }
 
-bool BlueStoreRepairer::fix_leaked(KeyValueDB *db,
-				   FreelistManager* fm,
-				   uint64_t offset, uint64_t len)
+bool BlueStoreRepairer::fix_leaked(
+  KeyValueDB *db, Allocator* alloc, FreelistManager* fm,
+  uint64_t offset, uint64_t len)
 {
   std::lock_guard l(lock);
-  ceph_assert(!fm->is_null_manager());
-
-  if (!fix_fm_leaked_txn) {
-    fix_fm_leaked_txn = db->get_transaction();
+  if (!fm->is_null_manager()) {
+    if (!fix_fm_leaked_txn) {
+      fix_fm_leaked_txn = db->get_transaction();
+    }
+    fm->release(offset, len, fix_fm_leaked_txn);
   }
+  alloc->init_add_free(offset, len);
   ++to_repair_cnt;
-  fm->release(offset, len, fix_fm_leaked_txn);
   return true;
 }
-bool BlueStoreRepairer::fix_false_free(KeyValueDB *db,
-				       FreelistManager* fm,
-				       uint64_t offset, uint64_t len)
+bool BlueStoreRepairer::fix_false_free(
+  KeyValueDB *db, Allocator* alloc, FreelistManager* fm,
+  uint64_t offset, uint64_t len)
 {
   std::lock_guard l(lock);
-  ceph_assert(!fm->is_null_manager());
-
-  if (!fix_fm_false_free_txn) {
-    fix_fm_false_free_txn = db->get_transaction();
+  if (!fm->is_null_manager()) {
+    if (!fix_fm_false_free_txn) {
+      fix_fm_false_free_txn = db->get_transaction();
+    }
+    fm->allocate(offset, len, fix_fm_false_free_txn);
   }
+  alloc->init_rm_free(offset, len);
   ++to_repair_cnt;
-  fm->allocate(offset, len, fix_fm_false_free_txn);
   return true;
 }
 
