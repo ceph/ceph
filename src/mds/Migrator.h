@@ -250,6 +250,7 @@ protected:
 
   void handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m);
   void export_frozen(CDir *dir, uint64_t tid);
+  bool export_try_fast(CDir *dir, export_state_t& stat, const std::set<CDir*>& bounds);
   void handle_export_prep_ack(const cref_t<MExportDirPrepAck> &m);
   void export_sessions_flushed(CDir *dir, uint64_t tid);
   void export_go(CDir *dir);
@@ -274,6 +275,7 @@ protected:
   void handle_export_cancel(const cref_t<MExportDirCancel> &m);
   void handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assim=false);
   void handle_export_dir(const cref_t<MExportDir> &m);
+  void import_fast_prep(const cref_t<MExportDir> &m, import_state_t& stat);
 
   void import_reverse_discovering(dirfrag_t df);
   void import_reverse_discovered(dirfrag_t df, CInode *diri);

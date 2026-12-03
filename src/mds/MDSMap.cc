@@ -67,6 +67,7 @@ CompatSet MDSMap::get_compat_set_all() {
   CompatSet::FeatureSet feature_compat;
   CompatSet::FeatureSet feature_ro_compat;
   CompatSet::FeatureSet feature_incompat;
+  feature_compat.insert(MDS_FEATURE_COMPAT_FAST_EXPORT);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_BASE);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_CLIENTRANGES);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_FILELAYOUT);

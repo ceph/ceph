@@ -55,6 +55,11 @@ static inline const auto MDS_FEATURE_INCOMPAT_SNAPREALM_V2 = CompatSet::Feature(
 static inline const auto MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS = CompatSet::Feature(11, "minor log segments");
 static inline const auto MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES = CompatSet::Feature(12, "quiesce subvolumes");
 
+// Not a feature of a file system: an MDS that has it can import an empty
+// subtree without the prep stage (see Migrator::export_try_fast()), and the
+// exporter looks for it in the importer's mds_info_t::compat.
+static inline const auto MDS_FEATURE_COMPAT_FAST_EXPORT = CompatSet::Feature(1, "fast export of empty subtrees");
+
 #define MDS_FS_NAME_DEFAULT "cephfs"
 
 /*
