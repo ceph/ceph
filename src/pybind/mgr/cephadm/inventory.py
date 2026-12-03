@@ -1653,7 +1653,8 @@ class HostCache():
         if host:
             host = normalize_hostname(host)
         daemons = list(self.daemons[host].values()) if host else self._get_daemons()
-        return [d for d in daemons if d.daemon_type in service_to_daemon_types(service_type)]
+        daemon_types = service_to_daemon_types(service_type)
+        return [d for d in daemons if d.daemon_type in daemon_types]
 
     def get_daemons_by_daemon_type(self, daemon_type: str, host: str = '') -> List[orchestrator.DaemonDescription]:
         """Return all daemons whose ``daemon_type`` matches *daemon_type*.
