@@ -90,8 +90,7 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
                  uint64_t block_size, int seed, int threads, ceph::mutex& lock,
                  ceph::condition_variable& cond, bool is_replicated_pool,
                  bool ec_optimizations, int balanced_read_percentage,
-                 GenerationType data_generation_type,
-                 std::shared_ptr<ceph::io_exerciser::IoSequence> seq, bool delete_objects)
+                 GenerationType data_generation_type, bool delete_objects)
     : Model(primary_oid, secondary_oid, block_size, delete_objects),
       rados(rados),
       asio(asio),
@@ -104,7 +103,6 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
       lock(lock),
       cond(cond),
       outstanding_io(0),
-      seq(seq),
       rng(seed),
       balanced_read_percentage(balanced_read_percentage),
       sparse_read_returns_holes(is_replicated_pool || ec_optimizations) {
@@ -144,19 +142,27 @@ void RadosIo::wait_for_io(int count) {
 
 void RadosIo::wait_for_idle() { wait_for_io(0); }
 
-void RadosIo::record_io_error(const std::string& op_desc,
+RadosIo::OpContext RadosIo::make_op_context(const IoOp& op) const {
+  return OpContext{.desc = op.to_string(block_size),
+                   .seq_id = op_location.seq_id,
+                   .step = op_location.step};
+}
+
+void RadosIo::record_io_error(const OpContext& op_ctx,
                               const std::string& detail) {
   IoError err;
   err.oid = get_primary_oid();
-  err.seq_id = seq ? static_cast<int>(seq->get_id()) : -1;
-  err.step = seq ? seq->get_step() : -1;
-  err.op_desc = op_desc;
+  err.seq_id = op_ctx.seq_id;
+  err.step = op_ctx.step;
+  err.op_desc = op_ctx.desc;
   err.detail = detail;
   // log_errors is set before this model issues any I/O and never changes
   // afterwards, so it is safe to read here without error_lock.
   if (log_errors) {
-    lderr(g_ceph_context) << fmt::format("{} ERROR: {}: {}", err.oid, op_desc,
-                                         detail)
+    // The step is included because errors are detected asynchronously, so
+    // this line may appear after the step lines of later ops.
+    lderr(g_ceph_context) << fmt::format("{} Step {} ERROR: {}: {}", err.oid,
+                                         err.step, op_ctx.desc, detail)
                           << dendl;
   }
   // record_error is thread-safe; the main loop polls should_stop().
@@ -214,10 +220,10 @@ void RadosIo::applyIoOp(IoOp& requested_op) {
       start_io();
       librados::ObjectWriteOperation wop;
       wop.remove();
-      const std::string op_desc = op.to_string(block_size);
-      auto remove_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+      const OpContext op_ctx = make_op_context(op);
+      auto remove_cb = [this, op_ctx](boost::system::error_code ec, version_t ver) {
         if (ec != boost::system::errc::success) {
-          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+          record_io_error(op_ctx, fmt::format("operation failed: {} ({})",
                                                ec.message(), ec.value()));
         }
         finish_io();
@@ -237,7 +243,7 @@ void RadosIo::applyIoOp(IoOp& requested_op) {
         cc->print_results(strstream);
         const std::string results = strstream.str();
         std::cerr << results << std::endl;
-        record_io_error(op.to_string(block_size),
+        record_io_error(make_op_context(op),
                         "consistency check failed: " + results);
       }
       finish_io();
@@ -248,10 +254,10 @@ void RadosIo::applyIoOp(IoOp& requested_op) {
       start_io();
       librados::ObjectWriteOperation wop;
       wop.copy_from(primary_oid.c_str(), io, io.get_last_version(), 0);
-      const std::string op_desc = op.to_string(block_size);
-      auto write_cb = [this, op_desc](boost::system::error_code ec, version_t ver) {
+      const OpContext op_ctx = make_op_context(op);
+      auto write_cb = [this, op_ctx](boost::system::error_code ec, version_t ver) {
         if (ec != boost::system::errc::success) {
-          record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+          record_io_error(op_ctx, fmt::format("operation failed: {} ({})",
                                                ec.message(), ec.value()));
         }
         finish_io();
@@ -263,11 +269,11 @@ void RadosIo::applyIoOp(IoOp& requested_op) {
 
     case OpType::ComposeRead:
       applyComposeReadOp(static_cast<ComposeReadOp&>(op),
-                         requested_op.to_string(block_size));
+                         make_op_context(requested_op));
       break;
     case OpType::ComposeWrite:
       applyComposeWriteOp(static_cast<ComposeWriteOp&>(op),
-                          requested_op.to_string(block_size));
+                          make_op_context(requested_op));
       break;
     case OpType::InjectReadError:
       [[fallthrough]];
@@ -408,7 +414,7 @@ bool RadosIo::check_extent_map(std::string_view what, uint64_t off_bytes,
                                uint64_t len_bytes,
                                const std::map<uint64_t, uint64_t>& actual,
                                const std::map<uint64_t, uint64_t>& expected,
-                               const std::string& op_desc) {
+                               const OpContext& op_ctx) {
   if (actual == expected) {
     return true;
   }
@@ -458,7 +464,7 @@ bool RadosIo::check_extent_map(std::string_view what, uint64_t off_bytes,
   }
 
   lderr(g_ceph_context) << msg << dendl;
-  record_io_error(op_desc,
+  record_io_error(op_ctx,
                   fmt::format("{} result does not match expected extent map: "
                               "actual {} expected {}",
                               what, fmt_extents(actual),
@@ -467,9 +473,9 @@ bool RadosIo::check_extent_map(std::string_view what, uint64_t off_bytes,
 }
 
 void RadosIo::validate_mapext(const ComposeSubState& st,
-                              const std::string& op_desc) {
+                              const OpContext& op_ctx) {
   if (st.prval < 0) {
-    record_io_error(op_desc,
+    record_io_error(op_ctx,
                     fmt::format("mapext failed: {} ({})",
                                 cpp_strerror(st.prval), st.prval));
     return;
@@ -478,11 +484,11 @@ void RadosIo::validate_mapext(const ComposeSubState& st,
     return;
   }
   check_extent_map("Mapext", st.offset * block_size, st.length * block_size,
-                   st.extent_map, *st.expected_extent_map, op_desc);
+                   st.extent_map, *st.expected_extent_map, op_ctx);
 }
 
 void RadosIo::validate_sparse_read(ComposeSubState& st,
-                                   const std::string& op_desc) {
+                                   const OpContext& op_ctx) {
   if (!st.expected_extent_map) {
     return;  // the model knows nothing about this object
   }
@@ -491,7 +497,7 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
 
   // 1. Which extents the OSD reported as allocated.
   check_extent_map("Sparse read", off_bytes, st.length * block_size,
-                   st.extent_map, *st.expected_extent_map, op_desc);
+                   st.extent_map, *st.expected_extent_map, op_ctx);
 
   // 2. Check the shape of the returned map before using it to find each
   // extent's data in the returned buffer (substr_of throws if out of range).
@@ -510,7 +516,7 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
     }
     if (!problem.empty()) {
       record_io_error(
-          op_desc,
+          op_ctx,
           fmt::format("sparse read extent [{}+{}) {} (read range [{}+{}), "
                       "data not validated)",
                       ext_off, ext_len, problem, off_bytes,
@@ -522,7 +528,7 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
   }
   if (total != st.bufferlist.length()) {
     record_io_error(
-        op_desc,
+        op_ctx,
         fmt::format("sparse read returned {} data bytes but its extent map "
                     "covers {} bytes (data not validated)",
                     st.bufferlist.length(), total));
@@ -551,10 +557,9 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
       ceph::bufferlist extent_bl;
       extent_bl.substr_of(st.bufferlist, data_pos, ext_len);
       if (!db->validate(extent_bl, ext_block, ext_blocks, pool,
-                        seq ? seq->get_id() : sequence_end(),
-                        seq ? seq->get_step() : -1)) {
+                        op_ctx.sequence(), op_ctx.step)) {
         record_io_error(
-            op_desc,
+            op_ctx,
             fmt::format("sparse read data mismatch in extent at offset {} "
                         "length {} (block units)",
                         ext_block, ext_blocks));
@@ -575,7 +580,7 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
       blocks += ",...";
     }
     record_io_error(
-        op_desc,
+        op_ctx,
         fmt::format("sparse read reported a hole at {} block(s) the model "
                     "expects to hold data: {}",
                     nonzero_holes.size(), blocks));
@@ -583,23 +588,22 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
 }
 
 void RadosIo::validate_subop(ComposeSubState& st,
-                             const std::string& op_desc) {
+                             const OpContext& op_ctx) {
   switch (st.kind) {
     case SubOpKind::Read:
       if (!db->validate(st.bufferlist, st.offset, st.length, pool,
-                        seq ? seq->get_id() : sequence_end(),
-                        seq ? seq->get_step() : -1)) {
+                        op_ctx.sequence(), op_ctx.step)) {
         record_io_error(
-            op_desc,
+            op_ctx,
             fmt::format("data mismatch at offset {} length {} (block units)",
                         st.offset, st.length));
       }
       break;
     case SubOpKind::SparseRead:
-      validate_sparse_read(st, op_desc);
+      validate_sparse_read(st, op_ctx);
       break;
     case SubOpKind::Mapext:
-      validate_mapext(st, op_desc);
+      validate_mapext(st, op_ctx);
       break;
     default:
       break;
@@ -607,7 +611,7 @@ void RadosIo::validate_subop(ComposeSubState& st,
 }
 
 void RadosIo::applyComposeWriteOp(ComposeWriteOp& composeOp,
-                                  const std::string& op_desc) {
+                                  const OpContext& op_ctx) {
   // The ObjectModel pass (run before this in applyIoOp) has already resolved
   // any Append sub-op's offset to the object size at that point in the
   // transaction, and seeded write_seeds so db->generate_data() produces data
@@ -624,16 +628,16 @@ void RadosIo::applyComposeWriteOp(ComposeWriteOp& composeOp,
   }
 
   const bool expect_failure = composeOp.expect_failure;
-  auto write_cb = [this, expect_failure, state, op_desc](
+  auto write_cb = [this, expect_failure, state, op_ctx](
                       boost::system::error_code ec, version_t ver) {
     if (expect_failure) {
       if (ec == boost::system::errc::success) {
-        record_io_error(op_desc,
+        record_io_error(op_ctx,
                         "operation succeeded but was expected to fail");
       }
     } else {
       if (ec != boost::system::errc::success) {
-        record_io_error(op_desc, fmt::format("operation failed: {} ({})",
+        record_io_error(op_ctx, fmt::format("operation failed: {} ({})",
                                              ec.message(), ec.value()));
       }
     }
@@ -645,7 +649,7 @@ void RadosIo::applyComposeWriteOp(ComposeWriteOp& composeOp,
 }
 
 void RadosIo::applyComposeReadOp(ComposeReadOp& composeOp,
-                                 const std::string& op_desc) {
+                                 const OpContext& op_ctx) {
   start_io();
   auto state = std::make_shared<AsyncComposeInfo>();
   // IMPORTANT: reserve up front. We pass &st.bufferlist / &st.extent_map /
@@ -677,7 +681,7 @@ void RadosIo::applyComposeReadOp(ComposeReadOp& composeOp,
       composeOp.subops.begin(), composeOp.subops.end(),
       [](const ComposeSubOp& s) { return s.kind == SubOpKind::SparseRead; });
 
-  auto read_cb = [this, state, op_desc, sparse_only](
+  auto read_cb = [this, state, op_ctx, sparse_only](
                      boost::system::error_code ec, version_t ver,
                      bufferlist bl) {
     if (sparse_only && (ec == boost::system::errc::io_error ||
@@ -687,13 +691,13 @@ void RadosIo::applyComposeReadOp(ComposeReadOp& composeOp,
       return;
     }
     if (ec != boost::system::errc::success) {
-      record_io_error(op_desc, fmt::format("read failed: {} ({})",
+      record_io_error(op_ctx, fmt::format("read failed: {} ({})",
                                            ec.message(), ec.value()));
       finish_io();
       return;
     }
     for (auto& st : state->subops) {
-      validate_subop(st, op_desc);
+      validate_subop(st, op_ctx);
     }
     finish_io();
   };

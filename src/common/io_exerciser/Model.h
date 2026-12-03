@@ -48,6 +48,16 @@ class Model {
   void set_primary_oid(const std::string& new_oid);
   void set_secondary_oid(const std::string& new_oid);
 
+  // Where the op currently being applied sits in the test: the sequence id
+  // (cast to int) and step within it, or -1 if unknown (e.g. interactive
+  // mode). Only used on the main thread; models that complete ops
+  // asynchronously must copy it when the op is issued.
+  struct OpLocation {
+    int seq_id{-1};
+    int step{-1};
+  };
+  OpLocation op_location;
+
  public:
   Model(const std::string& primary_oid, const std::string& secondary_oid,
         uint64_t block_size, bool delete_objects);
@@ -60,6 +70,10 @@ class Model {
   void swap_primary_secondary_oid();
   const uint64_t get_block_size() const;
   int get_num_io() const;
+
+  // Tell the model which sequence and step the next applyIoOp() call
+  // belongs to, so errors recorded for that op report the right location.
+  void set_op_location(int seq_id, int step) { op_location = {seq_id, step}; }
 
   // Configure how recorded runtime errors are handled for this model (one
   // test object). With continue_on_error == false (the default) the first

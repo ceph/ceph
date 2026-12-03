@@ -1286,7 +1286,7 @@ ceph::io_sequence::tester::TestObject::TestObject(
         rados, asio, pool, primary_oid, secondary_oid, sbs.select(), model_seed,
         threads, lock, cond, spo.is_replicated_pool(),
         spo.get_allow_pool_ec_optimizations(), balanced_read_percentage,
-        data_generation_type, seq, delete_objects);
+        data_generation_type, delete_objects);
     dout(0) << "= " << primary_oid << " pool=" << pool << " threads=" << threads
             << " blocksize=" << exerciser_model->get_block_size() << " ="
             << dendl;
@@ -1348,6 +1348,8 @@ bool ceph::io_sequence::tester::TestObject::next_op() {
       dout(5) << exerciser_model->get_primary_oid() << " Step " << seq->get_step()
               << ": " << op_desc << dendl;
     }
+    exerciser_model->set_op_location(static_cast<int>(seq->get_id()),
+                                     seq->get_step());
     try {
       exerciser_model->applyIoOp(*op);
     } catch (const ceph::io_exerciser::IoException& e) {
@@ -2060,10 +2062,15 @@ namespace {
 // Primary errors (the first observed per object) are the trustworthy ones;
 // errors recorded after a primary may be cascades from a diverged model.
 std::string format_error(size_t n, const ceph::io_exerciser::IoError& e) {
+  std::string seq = "unknown";
+  if (e.seq_id >= 0 && e.seq_id < ceph::io_exerciser::sequence_count()) {
+    seq = fmt::format("{} ({})",
+                      ceph::io_exerciser::io_sequence_registry()[e.seq_id].name,
+                      e.seq_id);
+  }
   return fmt::format(
       "  [{}] oid={} seq={} step={}{}\n        op: {}\n        {}", n, e.oid,
-      e.seq_id, e.step,
-      e.primary ? "" : " (subsequent - model may have diverged)",
+      seq, e.step, e.primary ? "" : " (subsequent - model may have diverged)",
       e.op_desc.empty() ? "(unknown)" : e.op_desc, e.detail);
 }
 

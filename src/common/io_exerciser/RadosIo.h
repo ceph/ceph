@@ -46,7 +46,6 @@ class RadosIo : public Model {
   ceph::condition_variable& cond;
   librados::IoCtx io;
   int outstanding_io;
-  std::shared_ptr<ceph::io_exerciser::IoSequence> seq;
   std::mt19937_64 rng;
   int balanced_read_percentage;
   // True if CEPH_OSD_OP_SPARSE_READ returns real holes (replicated pools and
@@ -66,7 +65,7 @@ class RadosIo : public Model {
           ceph::condition_variable& cond, bool is_replicated_pool,
           bool ec_optimizations, int balanced_read_percentage,
           ceph::io_exerciser::data_generation::GenerationType data_generation_type,
-          std::shared_ptr<ceph::io_exerciser::IoSequence> seq = nullptr, bool delete_objects = true);
+          bool delete_objects = true);
 
   ~RadosIo();
 
@@ -110,10 +109,26 @@ class RadosIo : public Model {
   bool issues_real_io() const override { return true; }
 
  private:
+  // Identifies the op an asynchronous result belongs to: its description and
+  // its position in the sequence. Captured when the op is issued, because by
+  // the time the result arrives the main thread may have moved on to later
+  // steps (or a later sequence).
+  struct OpContext {
+    std::string desc;
+    int seq_id = -1;  // -1 if not running a sequence (interactive mode)
+    int step = -1;
+    Sequence sequence() const {
+      return seq_id >= 0 ? static_cast<Sequence>(seq_id) : sequence_end();
+    }
+  };
+  // Build the OpContext for an op being issued now, using the location set
+  // by Model::set_op_location().
+  OpContext make_op_context(const IoOp& op) const;
+
   // Record a runtime failure observed in an async completion callback (runs on
-  // the asio io_thread). Fills in the current object / sequence location and
-  // forwards to Model::record_error. Must never throw.
-  void record_io_error(const std::string& op_desc, const std::string& detail);
+  // the asio io_thread) against the op described by op_ctx, and forward it to
+  // Model::record_error. Must never throw.
+  void record_io_error(const OpContext& op_ctx, const std::string& detail);
 
   // Pick the librados flags for a read: an explicit balanced_read wins,
   // otherwise balanced_read_percentage decides (consuming one rng() value).
@@ -126,10 +141,10 @@ class RadosIo : public Model {
   void add_subop(librados::ObjectReadOperation& rop, const ComposeSubOp& s,
                  ComposeSubState& st);
   // Validate the result of one completed read-family sub-op, recording any
-  // mismatch against op_desc. Runs on the asio thread; must never throw.
+  // mismatch against op_ctx. Runs on the asio thread; must never throw.
   // (st is non-const because DataGenerator::validate takes a non-const
   // bufferlist&.)
-  void validate_subop(ComposeSubState& st, const std::string& op_desc);
+  void validate_subop(ComposeSubState& st, const OpContext& op_ctx);
   // Fill in st.expected_extent_map / st.expected_end from the current model
   // state for sparse_read and mapext sub-ops. Called on the main thread when
   // the op is issued (after ObjectModel::applyIoOp). Does nothing for other
@@ -146,19 +161,19 @@ class RadosIo : public Model {
                         uint64_t len_bytes,
                         const std::map<uint64_t, uint64_t>& actual,
                         const std::map<uint64_t, uint64_t>& expected,
-                        const std::string& op_desc);
+                        const OpContext& op_ctx);
   // Check a mapext result against the snapshot of the model's extent map.
   // Runs on the asio thread; must never throw.
-  void validate_mapext(const ComposeSubState& st, const std::string& op_desc);
+  void validate_mapext(const ComposeSubState& st, const OpContext& op_ctx);
   // Check a sparse_read result: its extent map against the model snapshot,
   // the extents are in order, do not overlap, are block aligned, stay inside
   // the clamped range and add up to the length of the returned data, each
   // extent's data matches the model, and every gap (hole) is zero in the
   // model. Runs on the asio thread; must never throw.
-  void validate_sparse_read(ComposeSubState& st, const std::string& op_desc);
+  void validate_sparse_read(ComposeSubState& st, const OpContext& op_ctx);
 
-  void applyComposeReadOp(ComposeReadOp& op, const std::string& op_desc);
-  void applyComposeWriteOp(ComposeWriteOp& op, const std::string& op_desc);
+  void applyComposeReadOp(ComposeReadOp& op, const OpContext& op_ctx);
+  void applyComposeWriteOp(ComposeWriteOp& op, const OpContext& op_ctx);
   void applyInjectOp(IoOp& op);
 };
 }  // namespace io_exerciser
