@@ -43,6 +43,20 @@ class CloneProgressReporterHelper(TestVolumesHelper):
         subvols = self.get_ceph_cmd_stdout(f'fs subvolume ls {v} --format '
                                            'json')
         subvols = json.loads(subvols)
+
+        # cancel clones left running by the test (e.g. when it failed before
+        # cancelling them). otherwise "subvolume rm --force" below fails with
+        # EAGAIN and clones keep running while next test recreates the fs.
+        for i in subvols:
+            sv = tuple(i.values())[0]
+            if 'clone' not in sv:
+                continue
+            proc = self.run_ceph_cmd(f'fs clone cancel {v} {sv}',
+                                     stderr=StringIO(), check_status=False)
+            if proc.exitstatus != 0:
+                log.info(f'ignoring failure to cancel clone {sv}: '
+                         f'{proc.stderr.getvalue().strip()}')
+
         for i in subvols:
             sv = tuple(i.values())[0]
             if 'clone' in sv:
