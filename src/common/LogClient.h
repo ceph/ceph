@@ -20,6 +20,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <string_view>
 
 #include "common/LogEntry.h"
 #include "common/ceph_mutex.h"
@@ -170,6 +171,11 @@ public:
 
   void do_log(clog_type prio, std::stringstream& ss) final;
   void do_log(clog_type prio, const std::string& s) final;
+  /**
+   * Log s along with payload, its machine-readable form (see
+   * LogEntry::payload).
+   */
+  void do_log(clog_type prio, std::string_view s, std::string payload);
 
 private:
   CephContext *cct;

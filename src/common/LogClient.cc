@@ -178,6 +178,12 @@ void LogChannel::do_log(clog_type prio, std::stringstream& ss)
 
 void LogChannel::do_log(clog_type prio, const std::string& s)
 {
+  do_log(prio, s, std::string{});
+}
+
+void LogChannel::do_log(clog_type prio, std::string_view s,
+                        std::string payload)
+{
   std::lock_guard l(channel_lock);
   if (CLOG_ERROR == prio) {
     ldout(cct,-1) << "log " << prio << " : " << s << dendl;
@@ -192,6 +198,7 @@ void LogChannel::do_log(clog_type prio, const std::string& s)
   e.rank = parent->get_myrank();
   e.prio = prio;
   e.msg = s;
+  e.payload = std::move(payload);
   e.channel = get_log_channel();
 
   // log to monitor?
