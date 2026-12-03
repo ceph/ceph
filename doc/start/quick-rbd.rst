@@ -116,9 +116,9 @@ Troubleshooting
   the image again.
 - If ``rbd map`` reports ``rbd: failed to get mon address (possible ms_mode
   mismatch)`` before ``rbd: map failed: (2) No such file or directory``,
-  ``mon_host`` in the client's ``ceph.conf`` has no Monitor address of the type
-  that the map uses. From Tentacle, the map uses msgr2, so a ``mon_host`` that
-  lists only msgr1 (v1) addresses fails. Add the v2 addresses, or map with
+  no Monitor has an address of the type that the map uses. From Tentacle, the
+  map uses msgr2 by default, so it fails when no Monitor has a v2 address.
+  Enable msgr2 on the Monitors (see :ref:`msgr2`), or map with
   ``-o ms_mode=legacy``.
 - If ``rbd map`` reports ``rbd: map failed: (2) No such file or directory`` or
   ``modprobe: FATAL: Module rbd not found``, the client kernel has no ``rbd``
