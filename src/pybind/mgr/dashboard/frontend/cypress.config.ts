@@ -27,12 +27,6 @@ export default defineConfig({
   },
 
   chromeWebSecurity: false,
-  eyesIsDisabled: false,
-  eyesFailCypressOnDiff: true,
-  eyesDisableBrowserFetching: false,
-  eyesLegacyHooks: true,
-  eyesTestConcurrency: 5,
-  eyesPort: 35321,
 
   e2e: {
     // We've imported your old cypress plugins here.
