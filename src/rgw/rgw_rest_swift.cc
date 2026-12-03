@@ -1758,16 +1758,24 @@ RGWBulkUploadOp_ObjStore_SWIFT::create_stream()
     const size_t conlen;
     size_t curpos;
     req_state* const s;
+    /* a body that failed to arrive is not read again: a further read can
+     * wait for the request timeout before it fails as well */
+    int read_error;
 
   public:
     SwiftStreamGetter(const DoutPrefixProvider* dpp, req_state* const s, const size_t conlen)
       : dpp(dpp),
         conlen(conlen),
         curpos(0),
-        s(s) {
+        s(s),
+        read_error(0) {
     }
 
     ssize_t get_at_most(size_t want, ceph::bufferlist& dst) override {
+      if (read_error < 0) {
+        return read_error;
+      }
+
       /* maximum requested by a caller */
       /* data provided by client */
       /* RadosGW's limit. */
@@ -1783,6 +1791,7 @@ RGWBulkUploadOp_ObjStore_SWIFT::create_stream()
       const auto read_len = recv_body(s, bp.c_str(), max_to_read);
       //const auto read_len = recv_body(s, dst.c_str(), max_to_read);
       if (read_len < 0) {
+        read_error = read_len;
         return read_len;
       }
       dst.append(bp, 0, read_len);

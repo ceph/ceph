@@ -32,6 +32,8 @@ protected:
   int init_env(CephContext*) override { return 0; }
 
 public:
+  int reads = 0;
+
   ShortBodyClient(std::string body, int error)
     : body(std::move(body)), error(error) {}
 
@@ -47,6 +49,7 @@ public:
   void flush() override {}
 
   size_t recv_body(char* buf, size_t max) override {
+    ++reads;
     const size_t len = std::min(max, body.size() - pos);
     std::memcpy(buf, body.data() + pos, len);
     pos += len;
@@ -116,6 +119,21 @@ TEST_F(BulkUploadStream, ReadErrorAfterSomeBytes)
   ceph::bufferlist rest;
   EXPECT_EQ(-ECONNRESET, stream->get_at_most(512, rest));
   EXPECT_EQ(0u, rest.length());
+}
+
+TEST_F(BulkUploadStream, ReadErrorIsNotRetried)
+{
+  start("", 1024, ECONNRESET);
+  auto stream = op.create_stream();
+  ASSERT_TRUE(stream);
+
+  ceph::bufferlist bl;
+  EXPECT_EQ(-ECONNRESET, stream->get_at_most(512, bl));
+  EXPECT_EQ(1, client->reads);
+  EXPECT_EQ(-ECONNRESET, stream->get_exactly(512, bl));
+  EXPECT_EQ(-ECONNRESET, stream->get_at_most(512, bl));
+  EXPECT_EQ(1, client->reads);
+  EXPECT_EQ(0u, bl.length());
 }
 
 TEST_F(BulkUploadStream, BodyEndsAtContentLength)
