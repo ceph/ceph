@@ -805,9 +805,6 @@ TEST_P(LibRadosIoECPP, AppendRoundTripPP) {
 }
 
 TEST_P(LibRadosIoECPP, TruncTestPP) {
-  // A truncate on an EC pool crashes crimson-osd (SIGSEGV in
-  // ECExtentCache::Object::invalidate()).
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl;

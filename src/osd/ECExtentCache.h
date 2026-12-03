@@ -61,7 +61,10 @@
  * The client must provide a mechanism for the extent cache to read. It does
  * this by extending the ECExtentCache::BackendRead class.
  *
- * Once a read is complete, the client must call cache.read_done().
+ * Once a read is complete, the client must call cache.read_done(). The client
+ * must not call read_done() from inside backend_read(): the read must complete
+ * later. The cache issues reads while it iterates its op lists (for example in
+ * Object::invalidate()), and read_done() can complete and remove those ops.
  *
  * When the cache is ready, it will call back the lambda passed to execute.
  * The client is expected to populate the write data, including any parity
