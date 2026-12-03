@@ -1,16 +1,20 @@
 #include <chrono>
 #include <string>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 #include <seastar/core/app-template.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/smp.hh>
 #include "common/ceph_argparse.h"
 #include "common/config_obs.h"
+#include "common/options.h"
+#include "crimson/common/config_key.h"
 #include "crimson/common/config_proxy.h"
 #include "test/crimson/ctest_utils.h"
 
 using namespace std::literals;
+using namespace crimson::common::literals;
 using Config = crimson::common::ConfigProxy;
 const std::string test_uint_option = "osd_max_pgls";
 const uint64_t INVALID_VALUE = (uint64_t)(-1);
@@ -122,12 +126,131 @@ static seastar::future<> test_parse_argv()
   });
 }
 
+// all the names in the schema must hash to distinct values, as a hashed key
+// is the whole identity of an option in ConfigProxy's cache.
+static void test_hash_uniqueness()
+{
+  std::unordered_map<uint64_t, std::string_view> seen;
+  for (const auto& opt : ceph_options) {
+    const auto [it, inserted] =
+      seen.emplace(crimson::common::conf_name_hash(opt.name), opt.name);
+    if (!inserted && it->second != opt.name) {
+      throw std::runtime_error(
+        fmt::format("config options '{}' and '{}' have the same hash",
+                    it->second, opt.name));
+    }
+  }
+  if (seen.size() < 1000) {
+    throw std::runtime_error("suspiciously few options in the schema");
+  }
+  // the literal and the run-time hash must agree
+  constexpr auto key = "osd_max_pgls"_ckey;
+  static_assert(key.hash == crimson::common::conf_name_hash("osd_max_pgls"));
+  static_assert(key.name == "osd_max_pgls");
+  static_assert("osd_max_pgls"_ckey.hash != "osd_max_pglt"_ckey.hash);
+}
+
+// reads by a hashed key must return what reads by name do
+static void verify_hashed_matches_by_name(const Config& config)
+{
+  // a bool, an integer, and a string. The string one has meta variables
+  // to expand.
+  if (config.get_val<bool>("osd_skip_data_digest"_ckey) !=
+      config.get_val<bool>("osd_skip_data_digest")) {
+    throw std::runtime_error("hashed bool option doesn't match");
+  }
+  if (config.get_val<uint64_t>("osd_max_pgls"_ckey) !=
+      config.get_val<uint64_t>("osd_max_pgls")) {
+    throw std::runtime_error("hashed uint option doesn't match");
+  }
+  if (config.get_val<std::string>("osd_data"_ckey) !=
+      config.get_val<std::string>("osd_data")) {
+    throw std::runtime_error("hashed string option doesn't match");
+  }
+  if (config.get_val<std::string>("osd_data"_ckey).find('$') !=
+      std::string::npos) {
+    throw std::runtime_error("hashed string option was not expanded");
+  }
+}
+
+static seastar::future<> test_hashed_keys()
+{
+  test_hash_uniqueness();
+  return crimson::common::sharded_conf().start(EntityName{}, "ceph"sv).then([] {
+    return crimson::common::sharded_conf().invoke_on(0, &Config::start);
+  }).then([] {
+    return crimson::common::sharded_conf().invoke_on_all([](Config& config) {
+      // twice: the first round fills the cache, the second is served by it
+      verify_hashed_matches_by_name(config);
+      verify_hashed_matches_by_name(config);
+      // the free function flavour
+      if (crimson::common::get_conf<uint64_t>("osd_max_pgls"_ckey) !=
+          crimson::common::get_conf<uint64_t>("osd_max_pgls")) {
+        throw std::runtime_error("get_conf() flavours don't match");
+      }
+      if (config.get_val<uint64_t>("osd_max_pgls"_ckey) == EXPECTED_VALUE ||
+          config.get_val<bool>("osd_skip_data_digest"_ckey)) {
+        throw std::runtime_error("unexpected defaults");
+      }
+      // an unknown option, or the wrong type: as when reading by name
+      try {
+        config.get_val<uint64_t>("no_such_option_at_all"_ckey);
+        throw std::runtime_error("an unknown option was accepted");
+      } catch (const std::bad_variant_access&) {
+      }
+      try {
+        config.get_val<bool>("osd_max_pgls"_ckey);
+        throw std::runtime_error("a wrongly typed read was accepted");
+      } catch (const std::bad_variant_access&) {
+      }
+    });
+  }).then([] {
+    // every shard now holds the old values in its cache. Change them, from
+    // a shard that is not the owner.
+    return crimson::common::sharded_conf().invoke_on(
+      seastar::this_smp_shard_count() - 1, [](Config& config) {
+      return config.set_val(test_uint_option, std::to_string(EXPECTED_VALUE)
+      ).then([&config] {
+        return config.set_val("osd_skip_data_digest", "true");
+      }).then([&config] {
+        return config.set_val("osd_data", "/somewhere/$cluster-else");
+      });
+    });
+  }).then([] {
+    return crimson::common::sharded_conf().invoke_on_all([](Config& config) {
+      if (config.get_val<uint64_t>("osd_max_pgls"_ckey) != EXPECTED_VALUE) {
+        throw std::runtime_error("stale hashed uint option");
+      }
+      if (!config.get_val<bool>("osd_skip_data_digest"_ckey)) {
+        throw std::runtime_error("stale hashed bool option");
+      }
+      if (config.get_val<std::string>("osd_data"_ckey) !=
+          "/somewhere/ceph-else") {
+        throw std::runtime_error("stale hashed string option");
+      }
+      verify_hashed_matches_by_name(config);
+    });
+  }).then([] {
+    return crimson::common::local_conf().rm_val("osd_skip_data_digest");
+  }).then([] {
+    return crimson::common::sharded_conf().invoke_on_all([](Config& config) {
+      if (config.get_val<bool>("osd_skip_data_digest"_ckey)) {
+        throw std::runtime_error("stale hashed bool option after rm_val");
+      }
+    });
+  }).finally([] {
+    return crimson::common::sharded_conf().stop();
+  });
+}
+
 int main(int argc, char** argv)
 {
   seastar::app_template app{get_smp_opts_from_ctest()};
   return app.run(argc, argv, [&] {
     return test_config().then([] {
       return test_parse_argv();
+    }).then([] {
+      return test_hashed_keys();
     }).then([] {
       std::cout << "All tests succeeded" << std::endl;
     }).handle_exception([] (auto eptr) {
