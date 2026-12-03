@@ -602,11 +602,13 @@ void ECBackendL::RecoveryBackend::continue_recovery_op(
           derr << __func__ << ": " << op.hoid << " has inconsistent hinfo"
                << dendl;
           ceph_assert(recovery_ops.count(op.hoid));
-          eversion_t v = recovery_ops[op.hoid].v;
-          recovery_ops.erase(op.hoid);
+          // op is the entry erased below: copy what on_failed_pull() needs.
+          const hobject_t hoid = op.hoid;
+          eversion_t v = recovery_ops[hoid].v;
+          recovery_ops.erase(hoid);
 	  // TODO: not in crimson yet
           get_parent()->on_failed_pull({get_parent()->whoami_shard()},
-                                       op.hoid, v);
+                                       hoid, v);
           return;
         }
 	op.xattrs = op.obc->attr_cache;
