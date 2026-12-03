@@ -1,6 +1,7 @@
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import contextlib
+import errno
 import logging
 import posixpath
 import stat
@@ -48,7 +49,33 @@ class FileSystemAuthorizer:
 
 
 class CephFSSubvolumeResolutionError(KeyError):
-    pass
+    def __init__(self, *args: object, retcode: Optional[int] = None) -> None:
+        super().__init__(*args)
+        # return code of the failed mon command, if known
+        self.retcode = retcode
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (_rebuild_resolution_error, (self.args, self.retcode))
+
+    @property
+    def is_missing(self) -> bool:
+        """True only if the subvolume (or volume) is known not to exist.
+        The volumes module reports a missing volume, subvolume group or
+        subvolume as -ENOENT. Other failures (timeouts, EAGAIN, ...) may be
+        transient.
+        """
+        return self.retcode is not None and abs(self.retcode) == errno.ENOENT
+
+    @property
+    def reason(self) -> str:
+        reason = str(self.args[0]) if self.args else ''
+        return reason or 'subvolume not found'
+
+
+def _rebuild_resolution_error(
+    args: Tuple[Any, ...], retcode: Optional[int]
+) -> CephFSSubvolumeResolutionError:
+    return CephFSSubvolumeResolutionError(*args, retcode=retcode)
 
 
 class _FSHandle:
@@ -85,7 +112,7 @@ class CephFSPathResolver:
         log.debug('Mapping subvolume to path: %r', cmd)
         ret, data, status = self._mgr.mon_command(cmd)
         if ret != 0:
-            raise CephFSSubvolumeResolutionError(status)
+            raise CephFSSubvolumeResolutionError(status, retcode=ret)
         log.info('Mapped subvolume to path: %r', data)
         return data.strip()
 
