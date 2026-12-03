@@ -1,82 +1,89 @@
-<nav
-  ngbNav
-  #nav="ngbNav"
-  class="nav-tabs"
->
-  <ng-container ngbNavItem>
-    <a
-      ngbNavLink
-      i18n
-      >OSDs List</a
-    >
-    <ng-template ngbNavContent>
-      <cd-table
-        [data]="osds"
-        (fetchData)="getOsdList($event)"
-        [columns]="columns"
-        selectionType="multiClick"
-        [hasDetails]="true"
-        (setExpandedRow)="setExpandedRow($event)"
-        (updateSelection)="updateSelection($event)"
-        [updateSelectionOnRefresh]="'never'"
-        [serverSide]="true"
-        [count]="count"
-      >
-        <div class="table-actions">
-          <cd-table-actions
-            [permission]="permissions.osd"
-            [selection]="selection"
-            class="btn-group"
-            id="osd-actions"
-            [tableActions]="tableActions"
-          >
-          </cd-table-actions>
-          <cd-table-actions
-            [permission]="{ read: true }"
-            [selection]="selection"
-            dropDownOnly="Cluster-wide configuration"
-            [dropDownOnlyOffset]="{ x: 110, y: 0 }"
-            [dropDownOnlyBtnColor]="'tertiary'"
-            class="btn-group"
-            id="cluster-wide-actions"
-            [tableActions]="clusterWideActions"
-          >
-          </cd-table-actions>
-        </div>
-
-        <cd-osd-details
-          *cdTableDetail
-          [selection]="expandedRow"
-        >
-        </cd-osd-details>
-      </cd-table>
-    </ng-template>
-  </ng-container>
-
-  <ng-container
-    ngbNavItem
-    *ngIf="permissions.grafana.read"
+<ng-template #osdTableTpl>
+  <cd-table
+    [data]="osds"
+    (fetchData)="getOsdList($event)"
+    [columns]="columns"
+    selectionType="multiClick"
+    [hasDetails]="true"
+    (setExpandedRow)="setExpandedRow($event)"
+    (updateSelection)="updateSelection($event)"
+    [updateSelectionOnRefresh]="'never'"
+    [serverSide]="true"
+    [count]="count"
   >
-    <a
-      ngbNavLink
-      i18n
-      >Overall Performance</a
-    >
-    <ng-template ngbNavContent>
-      <cd-grafana
-        i18n-title
-        title="OSD list"
-        [grafanaPath]="'osd-overview?'"
-        [type]="'metrics'"
-        uid="lo02I1Aiz"
-        grafanaStyle="three"
+    <div class="table-actions">
+      <cd-table-actions
+        [permission]="permissions.osd"
+        [selection]="selection"
+        class="btn-group"
+        id="osd-actions"
+        [tableActions]="tableActions"
       >
-      </cd-grafana>
-    </ng-template>
-  </ng-container>
-</nav>
+      </cd-table-actions>
+      <cd-table-actions
+        [permission]="{ read: true }"
+        [selection]="selection"
+        dropDownOnly="Cluster-wide configuration"
+        [dropDownOnlyOffset]="{ x: 110, y: 0 }"
+        [dropDownOnlyBtnColor]="'tertiary'"
+        class="btn-group"
+        id="cluster-wide-actions"
+        [tableActions]="clusterWideActions"
+      >
+      </cd-table-actions>
+    </div>
 
-<div [ngbNavOutlet]="nav"></div>
+    <cd-osd-details
+      *cdTableDetail
+      [selection]="expandedRow"
+    >
+    </cd-osd-details>
+  </cd-table>
+</ng-template>
+
+@if (showTabs) {
+  <nav
+    ngbNav
+    #nav="ngbNav"
+    class="nav-tabs"
+  >
+    <ng-container ngbNavItem>
+      <a
+        ngbNavLink
+        i18n
+        >OSDs List</a
+      >
+      <ng-template ngbNavContent>
+        <ng-container *ngTemplateOutlet="osdTableTpl"></ng-container>
+      </ng-template>
+    </ng-container>
+
+    @if (permissions.grafana.read) {
+      <ng-container ngbNavItem>
+        <a
+          ngbNavLink
+          i18n
+          >Overall Performance</a
+        >
+        <ng-template ngbNavContent>
+          <cd-grafana
+            i18n-title
+            title="OSD list"
+            [grafanaPath]="'ceph-osds-overview?'"
+            [type]="'metrics'"
+            uid="lo02I1Aiz"
+            grafanaStyle="three"
+          >
+          </cd-grafana>
+        </ng-template>
+      </ng-container>
+    }
+  </nav>
+
+  <div [ngbNavOutlet]="nav"></div>
+} @else {
+  <ng-container *ngTemplateOutlet="osdTableTpl"></ng-container>
+}
 
 <ng-template
   #markOsdConfirmationTpl
@@ -206,3 +213,5 @@
     </ng-container>
   </ng-container>
 </ng-template>
+
+<router-outlet name="modal"></router-outlet>
