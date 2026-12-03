@@ -441,11 +441,11 @@ and then completes the read. In an erasure-coded pool, the primary rebuilds
 the data from the other shards instead, and the damaged shard stays damaged.
 
 Writes do not check for damage. A write that replaces the whole object
-replaces every copy, including the damaged one. A write that changes only
-part of an object changes the same bytes in every copy, and the rest of a
-damaged copy stays damaged. Such a write also removes the data digest from
-the object info, so after it a scrub cannot use the digest to find the
-damaged copy (see `How PG Repair Works`_).
+replaces every copy, including the damaged one. In a replicated pool, a write
+that changes only part of an object changes the same bytes in every copy, and
+the rest of a damaged copy stays damaged. Such a write also removes the data
+digest from the object info, so after it a scrub cannot use the digest to find
+the damaged copy (see `How PG Repair Works`_).
 
 Only a scrub updates the count of scrub errors behind the ``inconsistent``
 flag, so the flag can stay set after the damaged copy is gone, for example
@@ -564,21 +564,31 @@ for a PG that is inconsistent:
    No scrub information available for pg 0.6
    error 2: (2) No such file or directory
 
-The primary OSD of the PG keeps the details of the errors from the most recent
-scrub, but the count of scrub errors is stored with the PG. The primary
-discards the details when it restarts and whenever the PG peers again, for
-example when one of its OSDs goes down or comes back up. The count of errors,
-and with it the ``inconsistent`` flag, remains. To regenerate the details, run
-a deep scrub of the PG, and run ``rados list-inconsistent-obj`` again after the
-PG no longer shows ``scrubbing+deep`` in ``ceph health detail`` output:
+The primary OSD of the PG keeps the details of the errors that scrubs found,
+but the count of scrub errors is stored with the PG. Every scrub replaces the
+details of the errors that a shallow scrub can find, but only a deep scrub
+replaces the details of the errors that only a deep scrub can find, so a
+shallow scrub does not discard the findings of an earlier deep scrub. The
+primary discards all of the details when it restarts and whenever the PG peers
+again, for example when one of its OSDs goes down or comes back up. The count
+of errors, and with it the ``inconsistent`` flag, remains. To regenerate the
+details, run a deep scrub of the PG:
 
 .. prompt:: bash #
 
    ceph pg deep-scrub {pgid}
 
-Additionally, while ``ceph pg repair`` runs, ``rados list-inconsistent-obj``
-returns an empty list until the deep scrub that follows the repair has
-finished.
+Run ``rados list-inconsistent-obj`` again after the deep scrub has finished,
+that is, when the PG is no longer listed by the following command:
+
+.. prompt:: bash #
+
+   ceph pg ls scrubbing
+
+Additionally, a repair does not record the details of the errors that it
+finds. From the start of ``ceph pg repair``, ``rados list-inconsistent-obj``
+returns an empty list until a later deep scrub of the PG, such as the one that
+follows the repair, has finished (see `How PG Repair Works`_).
 
 Repairing an Inconsistent PG
 ----------------------------
@@ -622,30 +632,51 @@ object, and repairs the objects that have errors:
    copies, Ceph prefers the one with the newest version, then the one whose
    object info records more digests, and then the copy on the primary OSD.
    Ceph then compares each copy with the object info of the authoritative
-   copy. The data and omap digests find the copies that differ, but do not
-   choose the authoritative copy.
+   copy. In a replicated pool, the data and omap digests find the copies that
+   differ, but do not choose the authoritative copy. In an erasure-coded pool,
+   the shards hold different data, so their digests are not compared with each
+   other or with the object info. Instead, a deep scrub checks each shard
+   against the checksums that erasure coding keeps for the object.
 
 #. Ceph marks every copy that differs from the authoritative copy as missing,
    and recovers it from the authoritative copy as it would recover any missing
    copy. Meanwhile, the PG shows the ``repair`` state. In an erasure-coded
-   pool, recovery rebuilds the damaged shards from the other shards. If all of
-   the copies match each other but not the digest in their object info, Ceph
-   corrects the digest in the object info and copies no data.
+   pool, recovery rebuilds the damaged shards from the other shards.
 
-#. When recovery finishes, Ceph runs another deep scrub of the PG. If this
-   scrub finds no errors, the ``inconsistent`` flag clears. If errors remain,
-   the PG shows ``failed_repair``.
+   In a replicated pool, if all of the copies match each other but not the
+   data digest in their object info, Ceph writes the digest of the copies to
+   the object info. The other copies also differ from the old digest, so Ceph
+   still marks them as missing and recovers them from the authoritative copy,
+   although their data is the same.
+
+#. When the repair scrub ends, Ceph compares the number of errors that it
+   counted with the number of copies that it marked for recovery. If the two
+   are equal, Ceph treats every error as fixed: the ``inconsistent`` flag
+   clears at that point, while recovery is still running, and Ceph does not
+   scrub the PG again. This is the case, for example, when the only error was
+   a read error or a missing copy, or when one copy of an object differed from
+   the others and the object info had no data digest.
+
+   Otherwise, when recovery finishes, Ceph runs another deep scrub of the PG.
+   If this scrub finds no errors, the ``inconsistent`` flag clears. If errors
+   remain, the PG shows ``failed_repair``. If the PG peers again before
+   recovery finishes, for example because one of its OSDs goes down or comes
+   back up, this deep scrub does not run, and the ``inconsistent`` flag stays
+   set until the next deep scrub of the PG.
+
+   In either case, to confirm the repair, run ``ceph pg deep-scrub {pgid}``
+   after the PG is ``active+clean``.
 
 ``ceph pg repair`` cannot repair an object when none of its copies can be
 authoritative, for example when every copy has a read error. In this case, the
 OSD log says ``failed to pick suitable object info``, and the PG shows
 ``failed_repair``. Errors in snapshot metadata are not repaired.
 
-The object info of an object has no data digest after a write that changes
-only part of the object, other than an append. In that case, Ceph cannot tell
-from the digests which copy is wrong. A deep scrub records the data digest
-again when all of the copies match and the object has not been modified for
-:confval:`osd_deep_scrub_update_digest_min_age`.
+In a replicated pool, the object info of an object has no data digest after a
+write that changes only part of the object, other than an append. In that
+case, Ceph cannot tell from the digests which copy is wrong. A deep scrub
+records the data digest again when all of the copies match and the object has
+not been modified for :confval:`osd_deep_scrub_update_digest_min_age`.
 
 Requesting a Deep Scrub or Repair
 ---------------------------------
@@ -657,11 +688,15 @@ the allowed scrub hours, for a free :confval:`osd_max_scrubs` slot, or for
 recovery on the OSD to finish (see :confval:`osd_scrub_during_recovery`). It
 does wait until the PG is ``active+clean``, and checks again every
 :confval:`osd_scrub_retry_pg_state` seconds, so a PG that is recovering or
-backfilling is scrubbed only after it is clean.
+backfilling is scrubbed only after it is clean. It also waits while the PG is
+trimming snapshots (``snaptrim`` or ``snaptrim_wait``), and checks again every
+:confval:`osd_scrub_retry_trimming` seconds.
 
-The deep scrub that follows a repair waits for the allowed scrub hours and for
-a free :confval:`osd_max_scrubs` slot, and it honors
-:confval:`osd_scrub_during_recovery`.
+The deep scrub that follows a repair does not wait for the ``noscrub`` or
+``nodeep-scrub`` flags to be unset either, and it also waits for the PG to be
+``active+clean`` and to finish trimming snapshots. Unlike a requested scrub,
+it waits for the allowed scrub hours and for a free :confval:`osd_max_scrubs`
+slot, and it honors :confval:`osd_scrub_during_recovery`.
 
 Automatic Repair
 ----------------
