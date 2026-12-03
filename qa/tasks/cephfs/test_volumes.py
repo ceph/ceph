@@ -11271,9 +11271,16 @@ class TestMisc(TestVolumesHelper):
 
         self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
 
+        # reset both options to their defaults at the end, else following
+        # tests in the job inherit a 60s clone delay. "config rm" doesn't
+        # reset them since the MGR keeps the removed value.
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', 60)
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay', 0)
 
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_no_wait', False)
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_no_wait', True)
 
         self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
 
