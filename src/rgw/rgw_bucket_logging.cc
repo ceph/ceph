@@ -3,6 +3,8 @@
 
 #include <time.h>
 #include <random>
+#include <thread>
+#include <boost/asio/steady_timer.hpp>
 #include <fmt/chrono.h>
 #include "common/ceph_time.h"
 #include "rgw_bucket_logging.h"
@@ -248,21 +250,19 @@ std::string full_bucket_name(const rgw::sal::Bucket* bucket) {
   return fmt::format("{}:{}", bucket->get_tenant(), bucket->get_name());
 }
 
-int new_logging_object(const configuration& conf,
-    const std::unique_ptr<rgw::sal::Bucket>& target_bucket,
-    std::string& obj_name,
+static std::string generate_logging_object_name(const configuration& conf,
     const DoutPrefixProvider *dpp,
     const std::string& region,
     rgw::sal::Bucket* source_bucket,
-    optional_yield y,
-    std::optional<std::string> old_name,
-    RGWObjVersionTracker* objv_tracker) {
+    std::optional<std::string> old_name) {
   const auto tt = ceph::coarse_real_time::clock::to_time_t(ceph::coarse_real_time::clock::now());
   std::tm t{};
   localtime_r(&tt, &t);
 
+  // when rolling over "old_name", the counter in the unique part of the name is incremented
   const auto unique = incremental_string<CounterStringLength, RandomStringLength>(dpp, old_name);
 
+  std::string obj_name;
   switch (conf.obj_key_format) {
     case KeyFormat::Simple:
       // [DestinationPrefix][YYYY]-[MM]-[DD]-[hh]-[mm]-[ss]-[UniqueString]
@@ -286,6 +286,19 @@ int new_logging_object(const configuration& conf,
       }
       break;
   }
+  return obj_name;
+}
+
+int new_logging_object(const configuration& conf,
+    const std::unique_ptr<rgw::sal::Bucket>& target_bucket,
+    std::string& obj_name,
+    const DoutPrefixProvider *dpp,
+    const std::string& region,
+    rgw::sal::Bucket* source_bucket,
+    optional_yield y,
+    std::optional<std::string> old_name,
+    RGWObjVersionTracker* objv_tracker) {
+  obj_name = generate_logging_object_name(conf, dpp, region, source_bucket, old_name);
   const auto& target_bucket_id = target_bucket->get_key();
   int ret = target_bucket->set_logging_object_name(obj_name, conf.target_prefix, y, dpp, (old_name == std::nullopt), objv_tracker);
   if (ret == -EEXIST || ret == -ECANCELED) {
@@ -580,8 +593,11 @@ int log_record(rgw::sal::Driver* driver,
   const auto region = driver->get_zone()->get_zonegroup().get_api_name();
   std::string obj_name;
   RGWObjVersionTracker objv_tracker;
-  ret = target_bucket->get_logging_object_name(obj_name, conf.target_prefix, y, dpp, &objv_tracker);
-  if (ret == 0) {
+  if (bucket_deleted) {
+    // last record of the deleted bucket: write it to its own logging object and commit
+    // it below, instead of the pending logging object shared with other source buckets
+    obj_name = generate_logging_object_name(conf, dpp, region, input.bucket, std::nullopt);
+  } else if (ret = target_bucket->get_logging_object_name(obj_name, conf.target_prefix, y, dpp, &objv_tracker); ret == 0) {
     const auto time_to_commit = time_from_name(obj_name, dpp) + ceph::timespan{std::chrono::seconds{conf.obj_roll_time}};
     if (ceph::coarse_real_time::clock::now() > time_to_commit) {
       ldpp_dout(dpp, 20) << "INFO: logging object '" << obj_name << "' exceeded its time, will be committed to logging bucket '" <<
@@ -713,12 +729,29 @@ int log_record(rgw::sal::Driver* driver,
     return ret;
   }
 
+  // For integration testing purposes: inject an artificial delay before writing to the logging object if configured
+  if (bucket_deleted && dpp->get_cct()->_conf->rgw_inject_delay_sec > 0 &&
+      std::string_view(dpp->get_cct()->_conf->rgw_inject_delay_pattern) == "delay_bucket_logging_delete_record") {
+    const auto delay = ceph::make_timespan(dpp->get_cct()->_conf->rgw_inject_delay_sec);
+    ldpp_dout(dpp, 0) << "INFO: injecting a delay of " << delay << " before writing record to logging object '" << obj_name << "'" << dendl;
+    if (y) {
+      boost::asio::steady_timer timer{y.get_yield_context().get_executor(), delay};
+      boost::system::error_code ec;
+      timer.async_wait(y.get_yield_context()[ec]);
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
+  }
+
+  // the dedicated logging object of a deleted bucket holds a single record and is
+  // committed right after it is written, so it is written synchronously and never rolled over
+  const bool async_write = async_completion && !bucket_deleted;
   if (ret = target_bucket->write_logging_object(obj_name,
         record,
         conf.target_prefix,
         y,
         dpp,
-        async_completion); ret < 0 && ret != -EFBIG) {
+        async_write); ret < 0 && (ret != -EFBIG || bucket_deleted)) {
     ldpp_dout(dpp, 1) << "ERROR: failed to write record to logging object '" <<
       obj_name << "'. ret = " << ret << dendl;
     set_journal_err(fmt::format("Failed to write record to logging object of logging bucket {}", target_bucket->get_name()));
@@ -747,11 +780,10 @@ int log_record(rgw::sal::Driver* driver,
   ldpp_dout(dpp, 20) << "INFO: wrote logging record: '" << record << "' to '" << obj_name << "'" << dendl;
 
   if (bucket_deleted) {
-    // Commit the last log record in case the src bucket is being deleted or it will never be accessible
-    if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region,
-                                      input.bucket, y, true, &objv_tracker, false, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
-      ldpp_dout(dpp, 5) << "WARNING: could not commit pending logging object of bucket '" <<
-        input.src_bucket_name << ", ret = " << ret << dendl;
+    // commit the last record now, as the source bucket will never be accessed again
+    if (ret = target_bucket->commit_logging_object(obj_name, y, dpp, conf.target_prefix, nullptr, false); ret < 0) {
+      ldpp_dout(dpp, 5) << "WARNING: could not commit logging object '" << obj_name << "' of deleted bucket '" <<
+        input.bucket->get_key() << "'. ret = " << ret << dendl;
       return ret;
     }
   }

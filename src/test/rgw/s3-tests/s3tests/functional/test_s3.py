@@ -20659,8 +20659,13 @@ def _bucket_logging_cleanup(cleanup_type, logging_type, single_prefix, concurren
     elif single_prefix and logging_type == 'Standard' and cleanup_type == 'disabling':
           # A single shared log record is committed but the PutLogging op is not logged
           assert len(keys) == 1
+    elif single_prefix and logging_type == 'Standard' and cleanup_type == 'deletion':
+          # the shared pending log object is committed by the first deletion, and the record of
+          # each DeleteBucket op is committed in its own log object
+          assert len(keys) == num_buckets + 1
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-          #the log object is rolled over in source_bucket_cleanup() and in the log_record for a DeleteBucket op
+          # the pending log object is committed in source_bucket_cleanup(), and the record of
+          # the DeleteBucket op is committed in its own log object
          assert len(keys) == 2*num_buckets
     else:
         assert len(keys) == num_buckets
@@ -21024,7 +21029,9 @@ def _bucket_logging_partial_cleanup(cleanup_type, logging_type, concurrency):
     elif cleanup_type == 'updating':
         assert len(keys) == num_buckets
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-        assert len(keys) >=  (2* (num_buckets - 1)) + 1 and len(keys) <= 2 * num_buckets
+        # the shared pending log object is committed by the first deletion, the record of each
+        # DeleteBucket op is committed in its own log object, and the last bucket's records are flushed
+        assert len(keys) == (num_buckets - 1) + 2
     else:
         assert len(keys) == 2
 
