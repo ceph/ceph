@@ -512,8 +512,10 @@ class TestObject {
   // Apply the current op and generate the next one. next() wraps this so
   // that any IoException escaping it is reported against the failing op.
   bool next_op();
-  ceph::io_exerciser::IoOpException op_exception(const std::string& op_desc,
-                                                 const std::string& detail);
+  // Wrap an exception from the model or sequence with this object's current
+  // op and sequence position.
+  ceph::io_exerciser::IoOpException op_exception(
+      const std::string& op_desc, const ceph::io_exerciser::IoException& e);
 };
 
 class TestRunner {

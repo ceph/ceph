@@ -40,16 +40,36 @@ std::unique_ptr<DataGenerator> DataGenerator::create_generator(
   return nullptr;
 }
 
+namespace {
+// Fill a block of block_size bytes with the pattern for a pair of random
+// values: 16-byte chunks of (rand1, rand2), incrementing rand1 and
+// decrementing rand2 after each chunk, then as much of one more chunk as
+// fits. The loop stops before a chunk that would run past the end of the
+// buffer, so any block size is safe.
+void fill_block_pattern(char* buffer, uint64_t block_size, uint64_t rand1,
+                        uint64_t rand2) {
+  constexpr size_t generation_length = sizeof(uint64_t);
+  uint64_t i = 0;
+  for (; i + 2 * generation_length <= block_size;
+       i += 2 * generation_length, rand1++, rand2--) {
+    std::memcpy(buffer + i, &rand1, generation_length);
+    std::memcpy(buffer + i + generation_length, &rand2, generation_length);
+  }
+  const uint64_t remaining = block_size - i;
+  if (remaining > generation_length) {
+    std::memcpy(buffer + i, &rand1, generation_length);
+    std::memcpy(buffer + i + generation_length, &rand2,
+                remaining - generation_length);
+  } else if (remaining > 0) {
+    std::memcpy(buffer + i, &rand1, remaining);
+  }
+}
+}  // namespace
+
 bufferlist DataGenerator::generate_wrong_data(uint64_t offset,
                                               uint64_t length) {
   bufferlist retlist;
-  uint64_t block_size = m_model.get_block_size();
-  char buffer[block_size];
-  for (uint64_t block_offset = offset; block_offset < offset + length;
-       block_offset++) {
-    std::memset(buffer, 0, block_size);
-    retlist.append(ceph::bufferptr(buffer, block_size));
-  }
+  retlist.append_zero(length * m_model.get_block_size());
   return retlist;
 }
 
@@ -59,65 +79,33 @@ bool DataGenerator::validate(bufferlist& bufferlist, uint64_t offset,
   return bufferlist.contents_equal(generate_data(offset, length));
 }
 
+// Blocks are built directly in a heap-allocated bufferptr. (They used to be
+// built in a stack array of block_size bytes, which overflowed the stack for
+// large block sizes.)
 ceph::bufferptr SeededRandomGenerator::generate_block(uint64_t block_offset) {
-  uint64_t block_size = m_model.get_block_size();
-  char buffer[block_size];
+  const uint64_t block_size = m_model.get_block_size();
+  ceph::bufferptr block(block_size);
   SeedBytes seed = m_model.get_seed(block_offset);
   if (seed != 0) {
     std::mt19937_64 random_generator(seed);
     uint64_t rand1 = random_generator();
     uint64_t rand2 = random_generator();
-
-    constexpr size_t generation_length = sizeof(uint64_t);
-
-    for (uint64_t i = 0; i < block_size;
-         i += (2 * generation_length), rand1++, rand2--) {
-      std::memcpy(buffer + i, &rand1, generation_length);
-      std::memcpy(buffer + i + generation_length, &rand2, generation_length);
-    }
-
-    size_t remainingBytes = block_size % (generation_length * 2);
-    if (remainingBytes > generation_length) {
-      size_t remainingBytes2 = remainingBytes - generation_length;
-      std::memcpy(buffer + block_size - remainingBytes, &rand1, generation_length);
-      std::memcpy(buffer + block_size - remainingBytes2, &rand2,
-                  remainingBytes2);
-    } else if (remainingBytes > 0) {
-      std::memcpy(buffer + block_size - remainingBytes, &rand1, remainingBytes);
-    }
+    fill_block_pattern(block.c_str(), block_size, rand1, rand2);
   } else {
-    std::memset(buffer, 0, block_size);
+    block.zero();
   }
-  return ceph::bufferptr(buffer, block_size);
+  return block;
 }
 
 ceph::bufferptr SeededRandomGenerator::generate_wrong_block(
     uint64_t block_offset) {
-  uint64_t block_size = m_model.get_block_size();
-  char buffer[block_size];
-
+  const uint64_t block_size = m_model.get_block_size();
+  ceph::bufferptr block(block_size);
   std::mt19937_64 random_generator(m_model.get_seed(block_offset));
   uint64_t rand1 = random_generator() - 1;
   uint64_t rand2 = random_generator() + 1;
-
-  constexpr size_t generation_length = sizeof(uint64_t);
-
-  for (uint64_t i = 0; i < block_size;
-       i += (2 * generation_length), rand1++, rand2--) {
-    std::memcpy(buffer + i, &rand1, generation_length);
-    std::memcpy(buffer + i + generation_length, &rand2, generation_length);
-  }
-
-  size_t remainingBytes = block_size % (generation_length * 2);
-  if (remainingBytes > generation_length) {
-    size_t remainingBytes2 = remainingBytes - generation_length;
-    std::memcpy(buffer + block_size - remainingBytes, &rand1, generation_length);
-    std::memcpy(buffer + block_size - remainingBytes2, &rand2, remainingBytes2);
-  } else if (remainingBytes > 0) {
-    std::memcpy(buffer + block_size - remainingBytes, &rand1, remainingBytes);
-  }
-
-  return ceph::bufferptr(buffer, block_size);
+  fill_block_pattern(block.c_str(), block_size, rand1, rand2);
+  return block;
 }
 
 bufferlist SeededRandomGenerator::generate_data(uint64_t offset,
@@ -147,7 +135,17 @@ bufferlist SeededRandomGenerator::generate_wrong_data(uint64_t offset,
 HeaderedSeededRandomGenerator ::HeaderedSeededRandomGenerator(
     const ObjectModel& model, std::optional<uint64_t> unique_run_id)
     : SeededRandomGenerator(model),
-      unique_run_id(unique_run_id.value_or(generate_unique_run_id())) {}
+      unique_run_id(unique_run_id.value_or(generate_unique_run_id())) {
+  // Every block starts with a header (run id, seed and timestamp), so a block
+  // must be at least big enough to hold one.
+  if (model.get_block_size() < headerLength()) {
+    throw std::invalid_argument(fmt::format(
+        "Block size {} is too small for the HeaderedSeededRandom data "
+        "generator, which needs at least {} bytes per block. Use a larger "
+        "--blocksize or --data_generation_type SeededRandom",
+        model.get_block_size(), static_cast<unsigned>(headerLength())));
+  }
+}
 
 uint64_t HeaderedSeededRandomGenerator::generate_unique_run_id() {
   std::mt19937_64 random_generator =
@@ -222,11 +220,18 @@ bool HeaderedSeededRandomGenerator::validate(bufferlist& bufferlist, uint64_t of
                                              Sequence seq, int step) {
   std::vector<uint64_t> invalid_block_offsets;
 
+  // The read may have returned less data than requested (an OSD bug this test
+  // should report, not crash on). Blocks past the end of the returned data
+  // are invalid; only compare blocks that were fully returned.
+  const uint64_t block_size = m_model.get_block_size();
+  const uint64_t returned = bufferlist.length();
+  const uint64_t expected = length * block_size;
+  const char* data = returned > 0 ? bufferlist.c_str() : nullptr;
   for (uint64_t block_offset = offset; block_offset < offset + length;
        block_offset++) {
-    bool valid_block = validate_block(
-        block_offset, (bufferlist.c_str() +
-                       ((block_offset - offset) * m_model.get_block_size())));
+    const uint64_t start = (block_offset - offset) * block_size;
+    bool valid_block = start + block_size <= returned &&
+                       validate_block(block_offset, data + start);
     if (!valid_block) {
       invalid_block_offsets.push_back(block_offset);
     }
@@ -238,7 +243,11 @@ bool HeaderedSeededRandomGenerator::validate(bufferlist& bufferlist, uint64_t of
       (seq != sequence_end() ? " sequence=" : "") <<
       (seq != sequence_end() ? std::to_string((int)seq) : "") <<
       (step != -1 ? " step=" : "") <<
-      (step != -1 ? std::to_string(step) : "") << dendl;
+      (step != -1 ? std::to_string(step) : "") <<
+      (returned != expected
+           ? fmt::format(" (read returned {} bytes, expected {})", returned,
+                         expected)
+           : "") << dendl;
     printDebugInformationForOffsets(offset, invalid_block_offsets, bufferlist);
   }
 
@@ -261,6 +270,11 @@ bool HeaderedSeededRandomGenerator::validate_block(uint64_t block_offset,
 const HeaderedSeededRandomGenerator::ErrorType
 HeaderedSeededRandomGenerator::getErrorTypeForBlock(
     uint64_t read_offset, uint64_t block_offset, const bufferlist& bufferlist) {
+  // A block the read did not return in full (short read) cannot be compared.
+  if ((block_offset - read_offset + 1) * m_model.get_block_size() >
+      bufferlist.length()) {
+    return ErrorType::DATA_NOT_FOUND;
+  }
   try {
     UniqueIdBytes read_unique_run_id =
         readUniqueRunId(block_offset - read_offset, bufferlist);
@@ -293,10 +307,13 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForBlock(
       getErrorTypeForBlock(read_offset, block_offset, bufferlist);
 
   TimeBytes read_time = 0;
-  std::time_t ttp;
+  std::time_t ttp = 0;
 
-  char read_bytes[m_model.get_block_size()];
-  char generated_bytes[m_model.get_block_size()];
+  // Whole blocks (header and body) as read and as expected, for the hex
+  // dumps below. Heap allocated: block sizes can be too big for the stack.
+  const uint64_t block_size = m_model.get_block_size();
+  std::vector<unsigned char> read_bytes;
+  std::vector<unsigned char> generated_bytes;
 
   if (blockError == ErrorType::DATA_MISMATCH ||
       blockError == ErrorType::UNKNOWN) {
@@ -305,12 +322,13 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForBlock(
         std::chrono::milliseconds{read_time}};
     ttp = std::chrono::system_clock::to_time_t(time_point);
 
-    std::memcpy(
-        &read_bytes,
-        &bufferlist[((block_offset - read_offset) * m_model.get_block_size())],
-        m_model.get_block_size() - bodyStart());
-    std::memcpy(&generated_bytes, generate_block(block_offset).c_str(),
-                m_model.get_block_size() - bodyStart());
+    // getErrorTypeForBlock only returns these types if the whole block was
+    // returned by the read, so these copies stay in bounds.
+    read_bytes.resize(block_size);
+    bufferlist.begin((block_offset - read_offset) * block_size)
+        .copy(block_size, reinterpret_cast<char*>(read_bytes.data()));
+    ceph::bufferptr generated = generate_block(block_offset);
+    generated_bytes.assign(generated.c_str(), generated.c_str() + block_size);
   }
 
   std::string error_string;
@@ -345,7 +363,7 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForBlock(
             " Read data was from a different block(s): {}",
             block_offset, block_offset * m_model.get_block_size(),
             m_model.get_seed(block_offset), read_seed,
-            fmt::join(seed_offsets.begin(), seed_offsets.end(), ""));
+            fmt::join(seed_offsets.begin(), seed_offsets.end(), ", "));
       }
     } break;
 
@@ -353,12 +371,10 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForBlock(
       error_string = fmt::format(
           "Data (Body) mismatch detected at block {}"
           " (byte offset {}). Header data matches, data body does not."
-          " Data written at {}\nExpected data: \n{:02x}\nRead data:{:02x}",
+          " Data written at {}Expected data:\n{:02x}\nRead data:\n{:02x}",
           block_offset, block_offset * m_model.get_block_size(),
-          std::ctime(&ttp),
-          fmt::join(generated_bytes, generated_bytes + m_model.get_block_size(),
-                    ""),
-          fmt::join(read_bytes, read_bytes + m_model.get_block_size(), ""));
+          std::ctime(&ttp), fmt::join(generated_bytes, ""),
+          fmt::join(read_bytes, ""));
     } break;
 
     case ErrorType::DATA_NOT_FOUND: {
@@ -381,9 +397,7 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForBlock(
           "Data mismatch detected at block {}"
           " (byte offset {}).\nExpected data:\n{:02x}\nRead data:\n{:02x}",
           block_offset, block_offset * m_model.get_block_size(),
-          fmt::join(generated_bytes, generated_bytes + m_model.get_block_size(),
-                    ""),
-          fmt::join(read_bytes, read_bytes + m_model.get_block_size(), ""));
+          fmt::join(generated_bytes, ""), fmt::join(read_bytes, ""));
     } break;
   }
   dout(0) << error_string << dendl;
@@ -468,8 +482,8 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForRunIdMismatchRange(
     dout(0) << fmt::format(
                    "Data (Run ID) Mismatch detected from block {}"
                    " ({} bytes) and spanning a range of {} blocks ({} bytes). "
-                   "Expected run id {} for range but found id for all blocks "
-                   "in range. "
+                   "Expected run id {} for range but found id {} for all "
+                   "blocks in range. "
                    "Block data corrupt or not written from this instance of "
                    "this application.",
                    range_start, range_start * m_model.get_block_size(),
@@ -534,10 +548,9 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForSeedMismatchRange(
             << fmt::format(
                    "Data (Seed) Mismatch detected from block {}"
                    " ({} bytes) and spanning a range of {} blocks ({} bytes). "
-                   "Data seed mismatch spanning a range of {} blocks ({} "
-                   "bytes).",
+                   "The data read was not found in any other block of the "
+                   "object.",
                    range_start, range_start * m_model.get_block_size(),
-                   range_length, range_length * m_model.get_block_size(),
                    range_length, range_length * m_model.get_block_size())
             << dendl;
       }
@@ -571,9 +584,9 @@ void HeaderedSeededRandomGenerator ::printDebugInformationForSeedMismatchRange(
     dout(0) << fmt::format(
                    "Data (Seed) Mismatch detected from block {} ({} bytes) "
                    "and spanning a range of {} blocks ({} bytes). "
-                   "and spanning a range of {} blocks ({} bytes).",
+                   "The data read was not found in any other block of the "
+                   "object.",
                    range_start, range_start * m_model.get_block_size(),
-                   range_length, range_length * m_model.get_block_size(),
                    range_length, range_length * m_model.get_block_size())
             << dendl;
   }
@@ -601,9 +614,8 @@ void HeaderedSeededRandomGenerator ::printDebugInformationCorruptRange(
     uint64_t read_offset, uint64_t start_block_offset,
     uint64_t range_length_in_blocks, const bufferlist& bufferlist) {
   dout(0) << fmt::format(
-                 "Data Mismatch detected in blocks from {} to {}. "
-                 "Headers look as expected for range, "
-                 "but generated data body does not match. "
+                 "Data Mismatch detected in blocks from {} to {}, but the "
+                 "type of mismatch could not be identified. "
                  "More information given for individual blocks below.",
                  start_block_offset,
                  start_block_offset + range_length_in_blocks - 1)

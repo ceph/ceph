@@ -39,6 +39,7 @@ class RadosIo : public Model {
   boost::asio::io_context& asio;
   std::unique_ptr<ObjectModel> om;
   std::unique_ptr<ceph::io_exerciser::data_generation::DataGenerator> db;
+  ceph::io_exerciser::data_generation::GenerationType data_generation_type;
   std::unique_ptr<ceph::consistency::ConsistencyChecker> cc;
   std::string pool;
   int threads;
@@ -124,6 +125,9 @@ class RadosIo : public Model {
   // Build the OpContext for an op being issued now, using the location set
   // by Model::set_op_location().
   OpContext make_op_context(const IoOp& op) const;
+  // Text to append to a data-mismatch error pointing at the per-block
+  // details in the log, if the data generator writes any.
+  std::string_view miscompare_log_hint() const;
 
   // Record a runtime failure observed in an async completion callback (runs on
   // the asio io_thread) against the op described by op_ctx, and forward it to

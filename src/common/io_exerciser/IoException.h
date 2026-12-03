@@ -44,13 +44,26 @@ struct IoError {
   bool primary{true};
 };
 
+// Thrown on the main thread when a command the test needs to send to the
+// cluster fails (e.g. an error injection request is rejected by the OSD).
+// Like IoException it stops the test, but it is a problem with the cluster or
+// its configuration, not a bug in the test.
+class IoCommandException : public IoException {
+ public:
+  using IoException::IoException;
+};
+
 // An IoException annotated with the object, sequence position and op that
 // raised it, so the top-level handler can report which op failed.
 class IoOpException : public IoException {
  public:
-  explicit IoOpException(IoError err)
-      : IoException(err.detail), error(std::move(err)) {}
+  IoOpException(IoError err, bool command_failure)
+      : IoException(err.detail),
+        error(std::move(err)),
+        command_failure(command_failure) {}
   IoError error;
+  // True if the original exception was an IoCommandException.
+  bool command_failure;
 };
 
 }  // namespace io_exerciser

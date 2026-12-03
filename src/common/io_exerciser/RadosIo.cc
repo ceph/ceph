@@ -98,6 +98,7 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
                                        is_replicated_pool, delete_objects)),
       db(data_generation::DataGenerator::create_generator(
           data_generation_type, *om)),
+      data_generation_type(data_generation_type),
       pool(pool),
       threads(threads),
       lock(lock),
@@ -141,6 +142,14 @@ void RadosIo::wait_for_io(int count) {
 }
 
 void RadosIo::wait_for_idle() { wait_for_io(0); }
+
+std::string_view RadosIo::miscompare_log_hint() const {
+  // Only the HeaderedSeededRandom generator logs per-block details of a
+  // miscompare (which block, and whether the run id, seed or body differs).
+  return data_generation_type == GenerationType::HeaderedSeededRandom
+             ? " - see the log for per-block details"
+             : "";
+}
 
 RadosIo::OpContext RadosIo::make_op_context(const IoOp& op) const {
   return OpContext{.desc = op.to_string(block_size),
@@ -560,9 +569,11 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
                         op_ctx.sequence(), op_ctx.step)) {
         record_io_error(
             op_ctx,
-            fmt::format("sparse read data mismatch in extent at offset {} "
-                        "length {} (block units)",
-                        ext_block, ext_blocks));
+            fmt::format("sparse read data does not match the data written in "
+                        "the extent at offset {}, length {} bytes (blocks {} "
+                        "to {}){}",
+                        ext_off, ext_len, ext_block,
+                        ext_block + ext_blocks - 1, miscompare_log_hint()));
       }
     }
     data_pos += ext_len;
@@ -590,15 +601,30 @@ void RadosIo::validate_sparse_read(ComposeSubState& st,
 void RadosIo::validate_subop(ComposeSubState& st,
                              const OpContext& op_ctx) {
   switch (st.kind) {
-    case SubOpKind::Read:
-      if (!db->validate(st.bufferlist, st.offset, st.length, pool,
-                        op_ctx.sequence(), op_ctx.step)) {
+    case SubOpKind::Read: {
+      // validate() copes with a short read (it marks the missing blocks as
+      // invalid and logs them), so run it first for its diagnostics, then
+      // report a wrong length in preference to a generic data mismatch.
+      const bool data_ok = db->validate(st.bufferlist, st.offset, st.length,
+                                        pool, op_ctx.sequence(), op_ctx.step);
+      const uint64_t expected_bytes = st.length * block_size;
+      if (st.bufferlist.length() != expected_bytes) {
         record_io_error(
             op_ctx,
-            fmt::format("data mismatch at offset {} length {} (block units)",
-                        st.offset, st.length));
+            fmt::format("read returned {} bytes but {} were requested "
+                        "(offset {}){}",
+                        st.bufferlist.length(), expected_bytes,
+                        st.offset * block_size, miscompare_log_hint()));
+      } else if (!data_ok) {
+        record_io_error(
+            op_ctx,
+            fmt::format("data read back does not match the data written "
+                        "(offset {}, length {} bytes; blocks {} to {}){}",
+                        st.offset * block_size, expected_bytes, st.offset,
+                        st.offset + st.length - 1, miscompare_log_hint()));
       }
       break;
+    }
     case SubOpKind::SparseRead:
       validate_sparse_read(st, op_ctx);
       break;
@@ -717,7 +743,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
   int rc = send_mon_command(osdMapRequest, rados, "OSDMapRequest", {},
                             &osdmap_outbl, formatter.get());
   if (rc != 0) {
-    throw ceph::io_exerciser::IoException(inject_command_error(
+    throw ceph::io_exerciser::IoCommandException(inject_command_error(
         fmt::format("look up the OSDs for object {} in pool {} before error "
                     "injection",
                     get_primary_oid(), pool),
@@ -727,7 +753,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
   JSONParser p;
   bool success = p.parse(osdmap_outbl.c_str(), osdmap_outbl.length());
   if (!success) {
-    throw ceph::io_exerciser::IoException(fmt::format(
+    throw ceph::io_exerciser::IoCommandException(fmt::format(
         "Could not parse the monitor's reply when looking up the OSDs for "
         "object {} in pool {}",
         get_primary_oid(), pool));
@@ -743,7 +769,8 @@ void RadosIo::applyInjectOp(IoOp& op) {
     case OpType::InjectReadError: {
       InjectReadErrorOp& errorOp = static_cast<InjectReadErrorOp&>(op);
 
-      if (errorOp.type == 0) {
+      // No type means type 0, as on the OSD (and in the op's description).
+      if (errorOp.type.value_or(0) == 0) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::ReadEIO>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
@@ -751,12 +778,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
         }
-      } else if (errorOp.type == 1) {
+      } else if (errorOp.type.value_or(0) == 1) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::ReadMissingShard>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
@@ -765,7 +792,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
@@ -782,7 +809,8 @@ void RadosIo::applyInjectOp(IoOp& op) {
     case OpType::InjectWriteError: {
       InjectWriteErrorOp& errorOp = static_cast<InjectWriteErrorOp&>(op);
 
-      if (errorOp.type == 0) {
+      // No type means type 0, as on the OSD (and in the op's description).
+      if (errorOp.type.value_or(0) == 0) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::WriteFailAndRollback>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
@@ -791,12 +819,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
         }
-      } else if (errorOp.type == 3) {
+      } else if (errorOp.type.value_or(0) == 3) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::WriteOSDAbort>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
@@ -804,7 +832,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
@@ -827,19 +855,20 @@ void RadosIo::applyInjectOp(IoOp& op) {
       ClearReadErrorInjectOp& errorOp =
           static_cast<ClearReadErrorInjectOp&>(op);
 
-      if (errorOp.type == 0) {
+      // No type means type 0, as on the OSD (and in the op's description).
+      if (errorOp.type.value_or(0) == 0) {
         ceph::messaging::osd::InjectECClearErrorRequest<InjectOpType::ReadEIO>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
         int rc = send_osd_command(osd, clearErrorInject, rados,
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
         }
-      } else if (errorOp.type == 1) {
+      } else if (errorOp.type.value_or(0) == 1) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::ReadMissingShard>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
@@ -847,7 +876,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
@@ -866,7 +895,8 @@ void RadosIo::applyInjectOp(IoOp& op) {
       ClearReadErrorInjectOp& errorOp =
           static_cast<ClearReadErrorInjectOp&>(op);
 
-      if (errorOp.type == 0) {
+      // No type means type 0, as on the OSD (and in the op's description).
+      if (errorOp.type.value_or(0) == 0) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteFailAndRollback>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
@@ -874,12 +904,12 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));
         }
-      } else if (errorOp.type == 3) {
+      } else if (errorOp.type.value_or(0) == 3) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteOSDAbort>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
@@ -887,7 +917,7 @@ void RadosIo::applyInjectOp(IoOp& op) {
                                   "InjectECClearErrorRequest", {},
                                   &inject_outbl, formatter.get());
         if (rc != 0) {
-          throw ceph::io_exerciser::IoException(inject_command_error(
+          throw ceph::io_exerciser::IoCommandException(inject_command_error(
               fmt::format("send '{}' to osd.{}", op.to_string(block_size),
                           osd),
               rc));

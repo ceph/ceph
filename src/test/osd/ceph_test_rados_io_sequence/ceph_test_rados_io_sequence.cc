@@ -238,8 +238,8 @@ constexpr std::string_view interactive_commands[] = {
     "remove> ... end",
     "\t composeread [balanced] <read <off> <len>|sparseread <off> <len>|"
     "mapext <off> <len>> ... end",
-    "\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
-    "\t clearinject <io_type> <shard> <type>",
+    "\t injecterror <read|write> <shard> [type] [good_count] [fail_count]",
+    "\t clearinject <read|write> <shard> [type]",
     "\t sleep <duration>",
     "\t help|h|?",
     "\t done|q|quit|exit"};
@@ -340,7 +340,7 @@ po::options_description get_options_description() {
       "min,max object size in blocks (default 1,32)")(
       "threads,t", po::value<int>(),
       "number of threads of I/O per object (default 1)")(
-      "parallel,p", po::value<int>()->default_value(1),
+      "parallel", po::value<int>()->default_value(1),
       "number of objects (or object pairs) to exercise in parallel")(
       "testrecovery",
       "Inject errors during sequences to test recovery processes of OSDs")(
@@ -479,10 +479,18 @@ ceph::io_sequence::tester::SelectSeqRange::SelectSeqRange(po::variables_map& vm)
     using SeqPair = std::pair<ceph::io_exerciser::Sequence, ceph::io_exerciser::Sequence>;
     SeqPair s = vm["sequence"].as<SeqPair>();
     if (s.first < ceph::io_exerciser::Sequence::SEQUENCE_BEGIN ||
-        s.second >= ceph::io_exerciser::sequence_end() ||
-        s.first > s.second) {
-      dout(0) << "Sequence argument out of range" << dendl;
-      throw po::validation_error(po::validation_error::invalid_option_value);
+        s.second >= ceph::io_exerciser::sequence_end()) {
+      throw std::invalid_argument(fmt::format(
+          "--sequence {},{} is out of range: sequence ids run from 0 to {} "
+          "(see --listsequence)",
+          static_cast<int>(s.first), static_cast<int>(s.second),
+          ceph::io_exerciser::sequence_count() - 1));
+    }
+    if (s.first > s.second) {
+      throw std::invalid_argument(fmt::format(
+          "--sequence {},{}: the first sequence must not come after the "
+          "second",
+          static_cast<int>(s.first), static_cast<int>(s.second)));
     }
     ++s.second;
     force_value = s;
@@ -1316,13 +1324,16 @@ bool ceph::io_sequence::tester::TestObject::readyForIo() {
 
 ceph::io_exerciser::IoOpException
 ceph::io_sequence::tester::TestObject::op_exception(
-    const std::string& op_desc, const std::string& detail) {
-  return ceph::io_exerciser::IoOpException(ceph::io_exerciser::IoError{
-      .oid = exerciser_model->get_primary_oid(),
-      .seq_id = static_cast<int>(seq->get_id()),
-      .step = seq->get_step(),
-      .op_desc = op_desc,
-      .detail = detail});
+    const std::string& op_desc, const ceph::io_exerciser::IoException& e) {
+  return ceph::io_exerciser::IoOpException(
+      ceph::io_exerciser::IoError{
+          .oid = exerciser_model->get_primary_oid(),
+          .seq_id = static_cast<int>(seq->get_id()),
+          .step = seq->get_step(),
+          .op_desc = op_desc,
+          .detail = e.what()},
+      dynamic_cast<const ceph::io_exerciser::IoCommandException*>(&e) !=
+          nullptr);
 }
 
 bool ceph::io_sequence::tester::TestObject::next() {
@@ -1333,7 +1344,7 @@ bool ceph::io_sequence::tester::TestObject::next() {
   } catch (const ceph::io_exerciser::IoException& e) {
     // Thrown while generating the next op of the sequence rather than while
     // applying one.
-    throw op_exception("(generating the next op of the sequence)", e.what());
+    throw op_exception("(generating the next op of the sequence)", e);
   }
 }
 
@@ -1353,7 +1364,7 @@ bool ceph::io_sequence::tester::TestObject::next_op() {
     try {
       exerciser_model->applyIoOp(*op);
     } catch (const ceph::io_exerciser::IoException& e) {
-      throw op_exception(op_desc, e.what());
+      throw op_exception(op_desc, e);
     }
     if (op->getOpType() == ceph::io_exerciser::OpType::Done) {
       curseq = seq->getNextSupportedSequenceId();
@@ -1441,6 +1452,23 @@ ceph::io_sequence::tester::TestRunner::TestRunner(
           !vm.contains("disable_pool_ec_optimizations")},
       snt{rng, vm, "threads", true},
       ssr{vm} {
+  // Reject option values the test cannot run with. This must happen before
+  // the io_thread is started below: throwing after that would destroy a
+  // joinable std::thread and terminate the process.
+  if (vm.contains("blocksize") && vm["blocksize"].as<uint64_t>() == 0) {
+    throw std::invalid_argument("--blocksize must be greater than 0");
+  }
+  if (vm.contains("threads") && vm["threads"].as<int>() < 1) {
+    throw std::invalid_argument(
+        fmt::format("--threads must be at least 1 (got {})",
+                    vm["threads"].as<int>()));
+  }
+  if (vm["parallel"].as<int>() < 1) {
+    throw std::invalid_argument(
+        fmt::format("--parallel must be at least 1 (got {})",
+                    vm["parallel"].as<int>()));
+  }
+
   dout(0) << "Test using seed " << seed << dendl;
 
   verbose = vm.contains("verbose");
@@ -1605,7 +1633,11 @@ uint64_t ceph::io_sequence::tester::TestRunner::get_numeric_token() {
   std::string token = get_token();
   uint64_t num = strict_iecstrtoll(token, &parse_error);
   if (!parse_error.empty()) {
-    throw std::runtime_error("Invalid number " + token);
+    throw std::runtime_error(fmt::format(
+        "Invalid number '{}': expected a non-negative integer (optionally "
+        "with a K, M or G suffix). Type 'help' to see each command's "
+        "arguments. No action performed.",
+        token));
   }
   return num;
 }
@@ -1617,7 +1649,11 @@ ceph::io_sequence::tester::TestRunner::get_optional_numeric_token() {
   if (token) {
     uint64_t num = strict_iecstrtoll(*token, &parse_error);
     if (!parse_error.empty()) {
-      throw std::runtime_error("Invalid number " + *token);
+      throw std::runtime_error(fmt::format(
+          "Invalid number '{}': expected a non-negative integer (optionally "
+          "with a K, M or G suffix). Type 'help' to see each command's "
+          "arguments. No action performed.",
+          *token));
     }
     return num;
   }
@@ -1931,7 +1967,7 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
         any_op_failed = true;
         derr << fmt::format(
                     "Invalid injecterror io_type '{}'. Expected: injecterror "
-                    "<read|write> <shard> <type> <good_count> <fail_count>. "
+                    "<read|write> <shard> [type] [good_count] [fail_count]. "
                     "No action performed.",
                     inject_type)
              << dendl;
@@ -1952,7 +1988,7 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
         any_op_failed = true;
         derr << fmt::format(
                     "Invalid clearinject io_type '{}'. Expected: clearinject "
-                    "<read|write> <shard> <type>. No action performed.",
+                    "<read|write> <shard> [type]. No action performed.",
                     inject_type)
              << dendl;
       }
@@ -2079,9 +2115,12 @@ struct ObjectResult {
   std::string name;
   std::string outcome;
   int num_io = 0;
-  // An internal test error (IoException) that stopped the run, if this object
-  // raised it. Listed separately from the OSD/data errors below.
+  // The exception that stopped the run, if this object raised it: either an
+  // internal test error, or a cluster command the test needed failing
+  // (harness_error_is_command_failure). Listed separately from the OSD/data
+  // errors below.
   std::optional<ceph::io_exerciser::IoError> harness_error;
+  bool harness_error_is_command_failure = false;
   std::vector<ceph::io_exerciser::IoError> errors;
 };
 
@@ -2104,8 +2143,10 @@ void print_error_summary(const std::vector<ObjectResult>& results) {
                              r.num_io, r.outcome)
               << std::endl;
     if (r.harness_error) {
-      std::cerr << "  Internal test error (a bug in the test, not an OSD "
-                   "failure):"
+      std::cerr << (r.harness_error_is_command_failure
+                        ? "  Cluster command failed (stopped the test):"
+                        : "  Internal test error (a bug in the test, not an "
+                          "OSD failure):")
                 << std::endl;
       std::cerr << format_error(1, *r.harness_error) << std::endl;
     }
@@ -2189,12 +2230,15 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
   // sequences or stopped. Each object runs against its own pool and
   // configuration, so an error in one must not hide results from another.
   //
-  // The exception is an internal test error (IoException from the model or
-  // sequence generator). That is a bug in the test itself, not an OSD
-  // finding, so it stops the whole run.
+  // The exception is an IoException from the model or sequence generator:
+  // either an internal test error (a bug in the test itself, not an OSD
+  // finding) or a cluster command the test needs failing (IoCommandException).
+  // Either way the test cannot carry on as intended, so it stops the whole
+  // run.
   const size_t num_objects = test_objects.size();
   std::vector<std::optional<ceph::io_exerciser::IoError>> harness_errors(
       num_objects);
+  std::vector<bool> harness_command_failure(num_objects, false);
   bool harness_stop = false;
 
   // Whether each object's stop has been announced. The errors themselves are
@@ -2244,11 +2288,15 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
         started_io = true;
       } catch (const ceph::io_exerciser::IoOpException& e) {
         harness_errors[i] = e.error;
+        harness_command_failure[i] = e.command_failure;
         harness_stop = true;
         break;
       } catch (const ceph::io_exerciser::IoException& e) {
         harness_errors[i] = ceph::io_exerciser::IoError{
             .oid = to.get_oid(), .detail = e.what()};
+        harness_command_failure[i] =
+            dynamic_cast<const ceph::io_exerciser::IoCommandException*>(&e) !=
+            nullptr;
         harness_stop = true;
         break;
       }
@@ -2290,9 +2338,12 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
     r.name = object_names[i];
     r.num_io = to.get_num_io();
     r.harness_error = harness_errors[i];
+    r.harness_error_is_command_failure = harness_command_failure[i];
     r.errors = to.get_errors();
     if (r.harness_error) {
-      r.outcome = "stopped by an internal test error";
+      r.outcome = r.harness_error_is_command_failure
+                      ? "stopped because a cluster command failed"
+                      : "stopped by an internal test error";
     } else if (to.finished()) {
       r.outcome = "completed all sequences";
     } else if (to.should_stop()) {
@@ -2301,7 +2352,7 @@ bool ceph::io_sequence::tester::TestRunner::run_automated_test() {
                                     max_errors)
                       : "stopped at its first error";
     } else {
-      r.outcome = "interrupted by an internal test error in another object";
+      r.outcome = "interrupted because another object stopped the test";
     }
     total_io += r.num_io;
     any_errors |= r.harness_error.has_value() || !r.errors.empty();
@@ -2356,9 +2407,7 @@ int main(int argc, char** argv) {
   try {
     runner =
         std::make_unique<ceph::io_sequence::tester::TestRunner>(cct, vm, rados);
-  } catch (const po::error& e) {
-    return 1;
-  } catch (const std::invalid_argument& e) {
+  } catch (const std::exception& e) {
     std::cerr << "Error: " << e.what() << std::endl;
     return 1;
   }
