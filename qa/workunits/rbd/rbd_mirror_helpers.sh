@@ -3279,23 +3279,170 @@ test_group_replay_state_cli()
     fi
 }
 
+# Return one daemon's group/member names and counts in argument 3.
+# Optional argument 4 receives entity-type|group-name|image-name|state records.
+# Entity types are group, member, and standalone.
 query_replayer_assignment()
 {
     local cluster=$1
     local instance=$2
     local -n _result=$3
-
-    local group_replayers
-    local image_replayers
-    local group_replayers_count
-    local image_replayers_count
+    local assignment_records type group image state
+    local group_replayers= image_replayers=
+    local group_replayers_count=0 image_replayers_count=0
 
     admin_daemon "${cluster}:${instance}" rbd mirror status --format xml-pretty || { fail; return 1; }
-    group_replayers=$(xmlstarlet sel -t -v "//mirror_status/pool_replayers/pool_replayer_status/group_replayers/group_replayer/name" < "$CMD_STDOUT") || { group_replayers=''; }
-    image_replayers=$(xmlstarlet sel -t -v "//mirror_status/pool_replayers/pool_replayer_status/group_replayers/group_replayer/image_replayers/image_replayer/name" < "$CMD_STDOUT") || { image_replayers=''; }
-    group_replayers_count=$(xmlstarlet sel -t -v "count(//mirror_status/pool_replayers/pool_replayer_status/group_replayers/group_replayer/name)" < "$CMD_STDOUT") || { group_replayers_count='0'; }
-    image_replayers_count=$(xmlstarlet sel -t -v "count(//mirror_status/pool_replayers/pool_replayer_status/group_replayers/group_replayer/image_replayers/image_replayer/name)" < "$CMD_STDOUT") || { image_replayers_count='0'; }
+    # List groups before members. The empty record handles unassigned daemons.
+    assignment_records=$(xmlstarlet sel -t \
+      -m '//group_replayers/group_replayer' \
+        -o 'group|' -v name -o '||' -v state -n -b \
+      -m '//group_replayers/group_replayer/image_replayers/image_replayer' \
+        -o 'member|' -v ../../name -o '|' -v name -o '|' -v state -n -b \
+      -m '//namespace_replayer_status/image_replayers/image_replayer' \
+        -o 'standalone||' -v name -o '|' -v state -n -b \
+      -o '|||' -n \
+      "${CMD_STDOUT}") || return 1
+    # Build the group/member summary for existing callers.
+    while IFS='|' read -r type group image state; do
+        case "${type}" in
+            group)
+                group_replayers+="${group_replayers:+$'\n'}${group}"
+                group_replayers_count=$((group_replayers_count + 1))
+                ;;
+            member)
+                image_replayers+="${image_replayers:+$'\n'}${image}"
+                image_replayers_count=$((image_replayers_count + 1))
+                ;;
+        esac
+    done <<< "${assignment_records}"
     _result=("${group_replayers}" "${image_replayers}" "${group_replayers_count}" "${image_replayers_count}")
+    # Return detailed records when requested.
+    if [ "$#" -gt 3 ]; then
+        local -n _assignment_records=$4
+        _assignment_records=${assignment_records}
+    fi
+}
+
+# Check one running owner per group/image across live secondary daemons.
+# Members must share their group's daemon. Standalone images may use any daemon.
+# _image_membership maps images to a group name, "standalone", or "disabled".
+# _replayer_daemons returns daemon IDs under "group:<name>" and "image:<name>" keys.
+# stopped_instance is the daemon to skip. Use -1 to check all daemons.
+# min_daemon_count is the minimum number of daemons owning groups.
+test_group_replayer_assignment()
+{
+  local cluster=$1 pool=$2 stopped_instance=${6:--1} min_daemon_count=${7:-0}
+  local -n _expected_groups=$3 _image_membership=$4 _replayer_daemons=$5
+  local instance replayer_status type group image state
+  local -a result=()
+  local -A found_groups=() found_images=() group_daemons=() active_daemons=()
+  _replayer_daemons=()
+
+  # Read assignments from every daemon except the stopped one.
+  for instance in $(seq 0 "${LAST_MIRROR_INSTANCE}"); do
+    [ "${instance}" != "${stopped_instance}" ] || continue
+    query_replayer_assignment "${cluster}" "${instance}" result replayer_status || return 1
+    while IFS='|' read -r type group image state; do
+      [ -n "${type}" ] || continue
+      if [ "${type}" = group ]; then
+        # Require one running replayer for each expected group.
+        [[ ${group} == "${pool}/"* ]] || continue
+        group=${group#"${pool}/"}
+        [ -n "${_expected_groups[${group}]+set}" ] || return 1
+        # Reject duplicate group owners.
+        [ -z "${found_groups[${group}]+set}" ] || return 1
+        [ "${state}" = Replaying ] || return 1
+        found_groups[${group}]=1
+        group_daemons[${group}]=${instance}
+        _replayer_daemons[group:${group}]=${instance}
+        active_daemons[${instance}]=1
+      else
+        # Require one running image replayer with the expected membership.
+        [[ ${image} == "${pool}/"* ]] || continue
+        image=${image#"${pool}/"}
+        [ -n "${_image_membership[${image}]+set}" ] || return 1
+        [ -z "${found_images[${image}]+set}" ] || return 1
+        [ "${state}" = Replaying ] || return 1
+        if [ "${type}" = member ]; then
+          group=${group#"${pool}/"}
+          # Check membership and the group's daemon.
+          [ "${_image_membership[${image}]}" = "${group}" ] || return 1
+          [ "${group_daemons[${group}]:-}" = "${instance}" ] || return 1
+        else
+          [ "${_image_membership[${image}]}" = standalone ] || return 1
+        fi
+        found_images[${image}]=1
+        _replayer_daemons[image:${image}]=${instance}
+      fi
+    done <<< "${replayer_status}"
+  done
+  # Require all expected groups/images and no replayer for disabled images.
+  [ "${#found_groups[@]}" -eq "${#_expected_groups[@]}" ] || return 1
+  for image in "${!_image_membership[@]}"; do
+    if [ "${_image_membership[${image}]}" = disabled ]; then
+      [ -z "${found_images[${image}]+set}" ] || return 1
+    else
+      [ -n "${found_images[${image}]+set}" ] || return 1
+    fi
+  done
+  # Check that groups use enough different daemons.
+  [ "${#active_daemons[@]}" -ge "${min_daemon_count}" ]
+}
+
+# Wait for group and image ownership to settle.
+wait_for_group_replayer_assignment()
+{
+  local delay
+  for delay in 0.1 1 2 4 8 8 8 8 16 16 32 32; do
+    sleep "${delay}"
+    if test_group_replayer_assignment "$@"; then
+      return 0
+    fi
+  done
+  # Show daemon status if ownership does not settle in time.
+  all_admin_daemons "$1" rbd mirror status --format xml-pretty || :
+  fail "group/member assignments did not converge on $1"
+  return 1
+}
+
+# Detach an image, then attach it to the target group. Target "standalone" only detaches.
+# Arguments 6-8 name the expected groups, image membership, and owner maps.
+# Check ownership and data after each change.
+group_image_move()
+{
+  local primary_cluster=$1 secondary_cluster=$2 pool=$3 image=$4 target_group=$5
+  local -n _image_membership=$7
+  local source_group=${_image_membership[${image}]}
+  local group_snap_id
+  [ "${source_group}" != "${target_group}" ] || return 0
+  # Detach from the current group before joining another.
+  if [ "${source_group}" != standalone ]; then
+    get_newest_complete_mirror_group_snapshot_id "${primary_cluster}" "${pool}/${source_group}" group_snap_id
+    group_image_remove "${primary_cluster}" "${pool}/${source_group}" "${pool}/${image}"
+    _image_membership[${image}]=standalone
+    # Sync DETACH and a newer snapshot to release the image on the secondary.
+    # Its standalone replayer may stay on the same daemon or move to another.
+    wait_for_group_synced "${primary_cluster}" "${pool}/${source_group}" "${secondary_cluster}" "${pool}/${source_group}"
+    mirror_group_snapshot_and_wait_for_sync_complete "${secondary_cluster}" "${primary_cluster}" "${pool}/${source_group}"
+    wait_for_replay_complete "${secondary_cluster}" "${primary_cluster}" "${pool}" "${pool}" "${image}"
+    wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" "$6" "$7" "$8"
+    compare_images "${primary_cluster}" "${secondary_cluster}" "${pool}" "${pool}" "${image}"
+
+    # After secondary cleanup, create a checkpoint to remove old primary snapshots.
+    # Wait for cleanup on both sites before attaching elsewhere.
+    mirror_group_snapshot_and_wait_for_sync_complete "${secondary_cluster}" "${primary_cluster}" "${pool}/${source_group}"
+    wait_for_group_snap_not_present "${primary_cluster}" "${pool}/${source_group}" "${group_snap_id}"
+    wait_for_group_snap_not_present "${secondary_cluster}" "${pool}/${source_group}" "${group_snap_id}"
+    wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" "$6" "$7" "$8"
+  fi
+  # Attach must move the image replayer under the destination group's daemon.
+  if [ "${target_group}" != standalone ]; then
+    wait_for_group_image_add "${primary_cluster}" "${pool}/${target_group}" "${pool}/${image}"
+    _image_membership[${image}]=${target_group}
+    wait_for_group_synced "${primary_cluster}" "${pool}/${target_group}" "${secondary_cluster}" "${pool}/${target_group}"
+    wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" "$6" "$7" "$8"
+    compare_images "${primary_cluster}" "${secondary_cluster}" "${pool}" "${pool}" "${image}"
+  fi
 }
 
 wait_for_group_replay_state()
