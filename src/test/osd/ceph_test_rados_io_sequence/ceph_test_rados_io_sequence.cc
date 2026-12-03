@@ -228,11 +228,13 @@ constexpr std::string_view interactive_commands[] = {
     "\t writetruncate2|failedwritetruncate2 <off> <len> <size1> <size2>",
     "\t zero <off> <len>",
     "\t zero2 <off> <len> <off> <len>",
+    "\t writezerodata <off> <len>",
     "\t writeandzero <write_off> <write_len> <zero_off> <zero_len>",
     "\t zeroandtruncate <zero_off> <zero_len> <truncate_size>",
     "\t mapext <off> <len>",
-    "\t compose [fail] <write <off> <len>|zero <off> <len>|truncate <size>|"
-    "append <len>|create <size>|remove> ... end",
+    "\t compose [fail] <write <off> <len>|zero <off> <len>|"
+    "writezerodata <off> <len>|truncate <size>|append <len>|create <size>|"
+    "remove> ... end",
     "\t composeread [balanced] <read <off> <len>|sparseread <off> <len>|"
     "mapext <off> <len>> ... end",
     "\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
@@ -240,6 +242,69 @@ constexpr std::string_view interactive_commands[] = {
     "\t sleep <duration>",
     "\t help|h|?",
     "\t done|q|quit|exit"};
+
+// Primitive verbs: the single source of truth for parsing verbs that are
+// accepted both as standalone interactive commands and as compose sub-ops.
+// Keep the matching entries of interactive_commands above in sync.
+enum class PrimitiveArgs {
+  OffLen,  // <off> <len>
+  Len,     // <len>
+  Size,    // <size>
+  None,
+};
+
+struct PrimitiveVerb {
+  std::string_view name;
+  SubOpKind kind;
+  PrimitiveArgs args;
+};
+
+constexpr PrimitiveVerb primitive_verbs[] = {
+    {"read", SubOpKind::Read, PrimitiveArgs::OffLen},
+    {"sparseread", SubOpKind::SparseRead, PrimitiveArgs::OffLen},
+    {"mapext", SubOpKind::Mapext, PrimitiveArgs::OffLen},
+    {"write", SubOpKind::Write, PrimitiveArgs::OffLen},
+    {"zero", SubOpKind::Zero, PrimitiveArgs::OffLen},
+    {"writezerodata", SubOpKind::WriteZeroData, PrimitiveArgs::OffLen},
+    {"append", SubOpKind::Append, PrimitiveArgs::Len},
+    {"truncate", SubOpKind::Truncate, PrimitiveArgs::Size},
+    {"create", SubOpKind::Create, PrimitiveArgs::Size},
+    {"remove", SubOpKind::Remove, PrimitiveArgs::None},
+};
+
+// Read verbs that accept a trailing "-b"/"balanced" modifier when used as a
+// standalone command. (Mapext does not take one.)
+constexpr bool accepts_balanced_modifier(SubOpKind kind) {
+  return kind == SubOpKind::Read || kind == SubOpKind::SparseRead;
+}
+
+// Build the standalone op equivalent to a single parsed primitive verb.
+std::unique_ptr<ceph::io_exerciser::IoOp> make_single_op(
+    const ComposeSubOp& s, bool balanced) {
+  switch (s.kind) {
+    case SubOpKind::Read:
+      return SingleReadOp::generate(s.offset, s.length, balanced);
+    case SubOpKind::SparseRead:
+      return SingleSparseReadOp::generate(s.offset, s.length, balanced);
+    case SubOpKind::Mapext:
+      return ceph::io_exerciser::MapextOp::generate(s.offset, s.length);
+    case SubOpKind::Write:
+      return SingleWriteOp::generate(s.offset, s.length);
+    case SubOpKind::Zero:
+      return ZeroOp::generate(s.offset, s.length);
+    case SubOpKind::WriteZeroData:
+      return ceph::io_exerciser::WriteZeroDataOp::generate(s.offset, s.length);
+    case SubOpKind::Append:
+      return SingleAppendOp::generate(s.length);
+    case SubOpKind::Truncate:
+      return TruncateOp::generate(s.size);
+    case SubOpKind::Create:
+      return CreateOp::generate(s.size);
+    case SubOpKind::Remove:
+      return RemoveOp::generate();
+  }
+  throw std::logic_error("make_single_op: unhandled SubOpKind");
+}
 
 po::options_description get_options_description() {
   po::options_description desc("ceph_test_rados_io options");
@@ -1475,48 +1540,33 @@ ceph::io_sequence::tester::TestRunner::get_optional_numeric_token() {
 }
 
 std::optional<ceph::io_exerciser::ComposeSubOp>
-ceph::io_sequence::tester::TestRunner::parse_compose_subop(
-    const std::string& token, bool is_read) {
-  ComposeSubOp sub{};
-
-  if (is_read) {
-    // All read-family sub-ops take <offset> <length>.
-    if (token == "read") {
-      sub.kind = SubOpKind::Read;
-    } else if (token == "sparseread") {
-      sub.kind = SubOpKind::SparseRead;
-    } else if (token == "mapext") {
-      sub.kind = SubOpKind::Mapext;
-    } else {
-      return std::nullopt;
-    }
-    sub.offset = get_numeric_token();
-    sub.length = get_numeric_token();
-    return sub;
+ceph::io_sequence::tester::TestRunner::parse_primitive(
+    const std::string& token, std::optional<bool> want_read) {
+  const auto verb =
+      std::find_if(std::begin(primitive_verbs), std::end(primitive_verbs),
+                   [&token](const PrimitiveVerb& v) { return v.name == token; });
+  if (verb == std::end(primitive_verbs)) {
+    return std::nullopt;
+  }
+  if (want_read && *want_read != ceph::io_exerciser::is_read_kind(verb->kind)) {
+    return std::nullopt;
   }
 
-  // Write-family sub-ops.
-  if (token == "write") {
-    sub.kind = SubOpKind::Write;
-    sub.offset = get_numeric_token();
-    sub.length = get_numeric_token();
-  } else if (token == "zero") {
-    sub.kind = SubOpKind::Zero;
-    sub.offset = get_numeric_token();
-    sub.length = get_numeric_token();
-  } else if (token == "append") {
-    sub.kind = SubOpKind::Append;
-    sub.length = get_numeric_token();
-  } else if (token == "truncate") {
-    sub.kind = SubOpKind::Truncate;
-    sub.size = get_numeric_token();
-  } else if (token == "create") {
-    sub.kind = SubOpKind::Create;
-    sub.size = get_numeric_token();
-  } else if (token == "remove") {
-    sub.kind = SubOpKind::Remove;
-  } else {
-    return std::nullopt;
+  ComposeSubOp sub{};
+  sub.kind = verb->kind;
+  switch (verb->args) {
+    case PrimitiveArgs::OffLen:
+      sub.offset = get_numeric_token();
+      sub.length = get_numeric_token();
+      break;
+    case PrimitiveArgs::Len:
+      sub.length = get_numeric_token();
+      break;
+    case PrimitiveArgs::Size:
+      sub.size = get_numeric_token();
+      break;
+    case PrimitiveArgs::None:
+      break;
   }
   return sub;
 }
@@ -1601,20 +1651,15 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       ioop = ceph::io_exerciser::SwapOp::generate();
     } else if (op == "copy") {
       ioop = ceph::io_exerciser::CopyOp::generate();
-    } else if (op == "create") {
-      ioop = ceph::io_exerciser::CreateOp::generate(get_numeric_token());
     } else if (op == "remove" || op == "delete") {
       ioop = ceph::io_exerciser::RemoveOp::generate();
-    } else if (op == "read") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = ceph::io_exerciser::SingleReadOp::generate(offset, length,
-                                                        parse_balanced_modifier());
-    } else if (op == "sparseread") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = ceph::io_exerciser::SingleSparseReadOp::generate(
-          offset, length, parse_balanced_modifier());
+    } else if (auto sub = parse_primitive(op, std::nullopt)) {
+      // Single primitive verb: read, sparseread, mapext, write, zero,
+      // writezerodata, append, truncate, create. Short-circuit so the modifier is only consumed by
+      // verbs that accept it.
+      const bool balanced =
+          accepts_balanced_modifier(sub->kind) && parse_balanced_modifier();
+      ioop = make_single_op(*sub, balanced);
     } else if (op == "compose" || op == "composeread") {
       // Generic combo ops: an ordered list of primitive sub-ops applied in a
       // single RADOS transaction, terminated by "end".
@@ -1637,7 +1682,7 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       }
 
       while (tok != "end") {
-        std::optional<ComposeSubOp> sub = parse_compose_subop(tok, is_read);
+        std::optional<ComposeSubOp> sub = parse_primitive(tok, is_read);
         if (!sub) {
           dout(0) << fmt::format("Invalid {} sub-op {}. No action performed.",
                                  op, tok)
@@ -1681,10 +1726,6 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       const bool balanced = parse_balanced_modifier();
       ioop = TripleReadOp::generate(offset1, length1, offset2, length2, offset3,
                                     length3, balanced);
-    } else if (op == "write") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = SingleWriteOp::generate(offset, length);
     } else if (op == "write2") {
       uint64_t offset1 = get_numeric_token();
       uint64_t length1 = get_numeric_token();
@@ -1700,11 +1741,6 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t length3 = get_numeric_token();
       ioop = TripleWriteOp::generate(offset1, length1, offset2, length2,
                                      offset3, length3);
-    } else if (op == "append") {
-      uint64_t length = get_numeric_token();
-      ioop = SingleAppendOp::generate(length);
-    } else if (op == "truncate") {
-      ioop = TruncateOp::generate(get_numeric_token());
     } else if (op == "truncatewrite") {
       uint64_t size = get_numeric_token();
       uint64_t offset = get_numeric_token();
@@ -1727,14 +1763,6 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t length3 = get_numeric_token();
       ioop = TripleTruncateWriteOp::generate(size, offset1, length1, offset2, length2,
                                              offset3, length3);
-    } else if (op == "writezerodata") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = ceph::io_exerciser::WriteZeroDataOp::generate(offset, length);
-    } else if (op == "zero") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = ZeroOp::generate(offset, length);
     } else if (op == "zero2") {
       uint64_t offset1 = get_numeric_token();
       uint64_t length1 = get_numeric_token();
@@ -1753,10 +1781,6 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t zero_length = get_numeric_token();
       uint64_t truncate_size = get_numeric_token();
       ioop = ZeroAndTruncateOp::generate(zero_offset, zero_length, truncate_size);
-    } else if (op == "mapext") {
-      uint64_t offset = get_numeric_token();
-      uint64_t length = get_numeric_token();
-      ioop = ceph::io_exerciser::MapextOp::generate(offset, length);
     } else if (op == "failedwrite") {
       uint64_t offset = get_numeric_token();
       uint64_t length = get_numeric_token();

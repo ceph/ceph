@@ -6,7 +6,9 @@
 #include "erasure-code/consistency/ConsistencyChecker.h"
 #include "librados/AioCompletionImpl.h"
 #include "common/ceph_mutex.h"
+#include "include/rados/librados.hpp"
 
+#include <optional>
 #include <random>
 
 namespace boost::asio { class io_context; }
@@ -64,18 +66,6 @@ class RadosIo : public Model {
   void allow_ec_overwrites(bool allow);
   void allow_ec_optimizations();
 
-  template <int N>
-  class AsyncOpInfo {
-   public:
-    std::array<ceph::bufferlist, N> bufferlist;
-    std::array<uint64_t, N> offset;
-    std::array<uint64_t, N> length;
-
-    AsyncOpInfo(const std::array<uint64_t, N>& offset = {},
-                const std::array<uint64_t, N>& length = {});
-    ~AsyncOpInfo() = default;
-  };
-
   // Keeps the per-sub-op buffers/output maps alive until the single async
   // callback for a COMPOSE op fires. Written-data bufferlists (for write/append/
   // create sub-ops) and read outputs (data + extent map for read/sparse_read/
@@ -107,11 +97,30 @@ class RadosIo : public Model {
   // forwards to Model::record_error. Must never throw.
   void record_io_error(const std::string& op_desc, const std::string& detail);
 
-  void applyReadWriteOp(IoOp& op);
-  void applyTruncateWriteOp(IoOp& op);
-  void applyWriteTruncateOp(IoOp& op);
-  void applyComposeReadOp(IoOp& op);
-  void applyComposeWriteOp(IoOp& op);
+  // Pick the librados flags for a read: an explicit balanced_read wins,
+  // otherwise balanced_read_percentage decides (consuming one rng() value).
+  int choose_read_flags(std::optional<bool> balanced_read);
+
+  // Append one compose sub-op to a librados operation. st must stay at a
+  // stable address until the operation completes (it may be an output target).
+  void add_subop(librados::ObjectWriteOperation& wop, const ComposeSubOp& s,
+                 ComposeSubState& st);
+  void add_subop(librados::ObjectReadOperation& rop, const ComposeSubOp& s,
+                 ComposeSubState& st);
+  // Validate the result of one completed read-family sub-op, recording any
+  // mismatch against op_desc. Runs on the asio thread; must never throw.
+  // (st is non-const because DataGenerator::validate takes a non-const
+  // bufferlist&.)
+  void validate_subop(ComposeSubState& st, const std::string& op_desc);
+  // Check a mapext result (offset/length in block units) against the model's
+  // expected extent map, clamped to the queried range. Runs on the asio
+  // thread; must never throw.
+  void validate_mapext(uint64_t offset, uint64_t length,
+                       const std::map<uint64_t, uint64_t>& actual_map,
+                       int prval, const std::string& op_desc);
+
+  void applyComposeReadOp(ComposeReadOp& op, const std::string& op_desc);
+  void applyComposeWriteOp(ComposeWriteOp& op, const std::string& op_desc);
   void applyInjectOp(IoOp& op);
 };
 }  // namespace io_exerciser

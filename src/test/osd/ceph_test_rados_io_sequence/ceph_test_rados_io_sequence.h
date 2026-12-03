@@ -578,11 +578,13 @@ class TestRunner {
   // superfluous argument), not silently swallowed.
   bool parse_balanced_modifier();
 
-  // Parse a single compose sub-op given its leading keyword, consuming its
-  // numeric arguments. Returns std::nullopt if the keyword is not a valid
-  // sub-op of the requested family (read vs write).
-  std::optional<ceph::io_exerciser::ComposeSubOp> parse_compose_subop(
-      const std::string& token, bool is_read);
+  // Parse a primitive verb (read, write, zero, ...) given its leading keyword,
+  // consuming its numeric arguments. Used both for standalone interactive
+  // commands and for compose sub-ops. If want_read is set, only verbs of that
+  // family (read vs write) are accepted. Returns std::nullopt, consuming
+  // nothing, if the keyword is not an accepted primitive verb.
+  std::optional<ceph::io_exerciser::ComposeSubOp> parse_primitive(
+      const std::string& token, std::optional<bool> want_read);
 
   bool run_automated_test();
 

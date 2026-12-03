@@ -81,6 +81,15 @@ std::string ObjectModel::to_string(int mask) const {
 bool ObjectModel::readyForIoOp(IoOp& op) { return true; }
 
 void ObjectModel::applyIoOp(IoOp& op) {
+  // Standalone ops are modelled via their compose equivalent (see
+  // to_compose_op). When called from RadosIo the op is already converted,
+  // so this is a no-op there; it matters for --dryrun, where ObjectModel is
+  // used on its own.
+  if (auto converted = to_compose_op(op)) {
+    applyIoOp(*converted);
+    return;
+  }
+
   auto generate_random = [&rng = rng]() {
     constexpr int64_t min = 1;
     constexpr int64_t max = static_cast<int64_t>(std::numeric_limits<int>::max());
@@ -88,22 +97,6 @@ void ObjectModel::applyIoOp(IoOp& op) {
     uint64_t rand_value = rng();
     return static_cast<int64_t>(rand_value % range + min);
   };
-
-  auto verify_and_record_read_op =
-      [&primary_contents = primary_contents,
-       &primary_created = primary_created,
-       &num_io = num_io,
-       &reads = reads,
-       &writes = writes]<OpType opType, int N>(ReadWriteOp<opType, N>& readOp) {
-        IOEX_ASSERT(primary_created);
-        for (int i = 0; i < N; i++) {
-          IOEX_ASSERT(readOp.offset[i] + readOp.length[i] <= primary_contents.size());
-          // Not allowed: read overlapping with parallel write
-          IOEX_ASSERT(!writes.intersects(readOp.offset[i], readOp.length[i]));
-          reads.union_insert(readOp.offset[i], readOp.length[i]);
-        }
-        num_io++;
-      };
 
   auto ensure_size = [&primary_contents = primary_contents,
                       &primary_allocated = primary_allocated](uint64_t size) {
@@ -114,7 +107,6 @@ void ObjectModel::applyIoOp(IoOp& op) {
   };
 
   const uint64_t ec_alloc_unit = std::max<uint64_t>(1, 4096 / block_size);
-  const AllocationMode allocation_mode_local = allocation_mode;
 
   auto mark_allocated = [&primary_allocated = primary_allocated,
                          allocation_mode = allocation_mode,
@@ -175,9 +167,9 @@ void ObjectModel::applyIoOp(IoOp& op) {
       };
 
   // Resize semantics of a truncate, including the EC tail-allocation handling.
-  // Shared by the standalone Truncate op and the Truncate sub-op of a compose
-  // write so the two stay in parity. Does not touch reads/writes/write_seeds -
-  // callers handle those preconditions.
+  // Used by the Truncate sub-op of a compose write (standalone Truncate and the
+  // truncate combos are converted to that). Does not touch
+  // reads/writes/write_seeds - callers handle those preconditions.
   auto apply_truncate = [&primary_contents = primary_contents,
                          &primary_allocated = primary_allocated,
                          allocation_mode = allocation_mode,
@@ -217,11 +209,15 @@ void ObjectModel::applyIoOp(IoOp& op) {
     reads.union_insert(offset, length);
   };
 
-  // Record a write/zero sub-op's range (no overlap with a parallel read/write).
+  // Record a write/zero sub-op's range. It must not overlap a parallel
+  // read/write from another op, but sub-ops of the same transaction may
+  // overlap each other (e.g. write 0+1 then zero 0+1), so ranges are gathered
+  // in txn_writes and only merged into writes once the transaction is done.
+  interval_set<uint64_t> txn_writes;
   auto record_write = [&](uint64_t offset, uint64_t length) {
     IOEX_ASSERT(!reads.intersects(offset, length));
     IOEX_ASSERT(!writes.intersects(offset, length));
-    writes.union_insert(offset, length);
+    txn_writes.union_insert(offset, length);
   };
 
   // Read-family sub-ops only record ranges and assert validity; they do not
@@ -243,7 +239,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
         case SubOpKind::Mapext:
           IOEX_ASSERT(primary_created);
           if (s.length > 0) {
-            record_read(s.offset, s.length, /*assert_in_range=*/true);
+            record_read(s.offset, s.length, /*assert_in_range=*/false);
           }
           break;
         default:
@@ -252,6 +248,105 @@ void ObjectModel::applyIoOp(IoOp& op) {
       }
     }
     num_io++;
+  };
+
+  // Per-primitive write-family model updates for compose sub-ops. Each assumes
+  // the transaction-level checks (exclusivity, auto-create) in
+  // apply_compose_write have already been done. With expect_failure the
+  // transaction rolls back, so object state is left unchanged.
+  auto apply_write_subop = [&](ComposeSubOp& s, bool expect_failure) {
+    if (s.kind == SubOpKind::Append) {
+      // Resolve the append offset to the current object size now, so the
+      // RadosIo pass (which runs after this) writes at the same offset.
+      s.offset = primary_contents.size();
+    }
+    record_write(s.offset, s.length);
+    if (expect_failure) {
+      // Still seed write_seeds so the RadosIo pass can generate the
+      // (ultimately discarded) write data without get_seed() running off the
+      // end of a not-yet-resized object. Do NOT touch primary_contents /
+      // allocation: the transaction rolls back, and write_seeds is cleared at
+      // the start of the next op.
+      for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
+        write_seeds[b] = generate_random();
+      }
+      return;
+    }
+    uint64_t alloc_end = (allocation_mode == AllocationMode::ErasureCoded)
+                             ? p2roundup(s.offset + s.length, ec_alloc_unit)
+                             : s.offset + s.length;
+    ensure_size(alloc_end);
+    for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
+      int seed = generate_random();
+      primary_contents[b] = seed;
+      write_seeds[b] = seed;
+    }
+    mark_allocated(s.offset, s.length);
+  };
+
+  auto apply_zero_subop = [&](const ComposeSubOp& s, bool expect_failure) {
+    record_write(s.offset, s.length);
+    if (expect_failure) {
+      return;
+    }
+    zero_with_allocation(s.offset, s.offset + s.length);
+    if (s.offset + s.length >= primary_contents.size()) {
+      primary_contents.resize(s.offset);
+      primary_allocated.resize(s.offset);
+    }
+  };
+
+  // Writes literal zeros: unlike Zero the range stays allocated, and the data
+  // reads back as seed 0, so no write_seeds are needed (RadosIo does not call
+  // generate_data for it).
+  auto apply_write_zero_data_subop = [&](const ComposeSubOp& s,
+                                         bool expect_failure) {
+    record_write(s.offset, s.length);
+    if (expect_failure) {
+      return;
+    }
+    uint64_t alloc_end = (allocation_mode == AllocationMode::ErasureCoded)
+                             ? p2roundup(s.offset + s.length, ec_alloc_unit)
+                             : s.offset + s.length;
+    ensure_size(alloc_end);
+    std::fill(std::next(primary_contents.begin(), s.offset),
+              std::next(primary_contents.begin(), s.offset + s.length), 0);
+    mark_allocated(s.offset, s.length);
+  };
+
+  auto apply_truncate_subop = [&](const ComposeSubOp& s, bool expect_failure) {
+    if (expect_failure) {
+      return;
+    }
+    apply_truncate(s.size);
+  };
+
+  auto apply_create_subop = [&](const ComposeSubOp& s, bool expect_failure) {
+    IOEX_ASSERT(!primary_created);
+    primary_created = true;
+    if (expect_failure) {
+      // Seed write_seeds so the RadosIo pass can generate the (discarded)
+      // create data without get_seed() running off the end of the
+      // rolled-back object. See apply_write_subop.
+      for (uint64_t b = 0; b < s.size; b++) {
+        write_seeds[b] = generate_random();
+      }
+      return;
+    }
+    primary_contents.resize(s.size);
+    primary_allocated.resize(s.size, true);
+    for (uint64_t b = 0; b < s.size; b++) {
+      primary_contents[b] = generate_random();
+    }
+  };
+
+  auto apply_remove_subop = [&](bool expect_failure) {
+    if (expect_failure) {
+      return;
+    }
+    primary_created = false;
+    primary_contents.resize(0);
+    primary_allocated.resize(0);
   };
 
   auto apply_compose_write = [&](ComposeWriteOp& composeOp) {
@@ -264,8 +359,17 @@ void ObjectModel::applyIoOp(IoOp& op) {
     bool has_mutating_write = false;
     for (auto& s : composeOp.subops) {
       switch (s.kind) {
-        case SubOpKind::Truncate:
         case SubOpKind::Remove:
+          // Standalone Remove with --dont_delete_objects renames the object
+          // instead of removing it; that cannot be expressed inside a single
+          // transaction, so reject it rather than silently deleting.
+          if (!delete_objects) {
+            throw ceph::io_exerciser::IoException(
+                "Remove sub-op in ComposeWrite is not supported with "
+                "dont_delete_objects");
+          }
+          [[fallthrough]];
+        case SubOpKind::Truncate:
           needs_exclusive = true;
           has_mutating_write = true;
           break;
@@ -276,6 +380,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
         case SubOpKind::Write:
         case SubOpKind::Append:
         case SubOpKind::Zero:
+        case SubOpKind::WriteZeroData:
           has_mutating_write = true;
           break;
         default:
@@ -290,6 +395,13 @@ void ObjectModel::applyIoOp(IoOp& op) {
 
     const bool expect_failure = composeOp.expect_failure;
 
+    // A transaction expected to fail must still be a valid one, so (like the
+    // standalone FailedWrite ops) the object must already exist unless the
+    // transaction itself creates it.
+    if (expect_failure && !has_create) {
+      IOEX_ASSERT(primary_created);
+    }
+
     // Auto-create on first mutating write, mirroring librados, unless the
     // compose explicitly creates the object. A failed transaction rolls back,
     // so it must not create the object (matches FailedWrite requiring the
@@ -302,170 +414,34 @@ void ObjectModel::applyIoOp(IoOp& op) {
     for (auto& s : composeOp.subops) {
       switch (s.kind) {
         case SubOpKind::Append:
-          // Resolve the append offset to the current object size now, so the
-          // RadosIo pass (which runs after this) writes at the same offset.
-          s.offset = primary_contents.size();
           [[fallthrough]];
         case SubOpKind::Write:
-          record_write(s.offset, s.length);
-          // A failed transaction rolls back - leave object state unchanged.
-          // The write itself is a valid librados write (it may legitimately
-          // extend the object), so do not assert it lies within the object.
-          if (expect_failure) {
-            // Still seed write_seeds so the RadosIo pass can generate the
-            // (ultimately discarded) write data without get_seed() running off
-            // the end of a not-yet-resized object. Do NOT touch
-            // primary_contents / allocation: the transaction rolls back, and
-            // write_seeds is cleared at the start of the next op.
-            for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
-              write_seeds[b] = generate_random();
-            }
-            break;
-          }
-          {
-            uint64_t alloc_end =
-                (allocation_mode == AllocationMode::ErasureCoded)
-                    ? p2roundup(s.offset + s.length, ec_alloc_unit)
-                    : s.offset + s.length;
-            ensure_size(alloc_end);
-            for (uint64_t b = s.offset; b < s.offset + s.length; b++) {
-              int seed = generate_random();
-              primary_contents[b] = seed;
-              write_seeds[b] = seed;
-            }
-            mark_allocated(s.offset, s.length);
-          }
+          apply_write_subop(s, expect_failure);
           break;
         case SubOpKind::Zero:
-          record_write(s.offset, s.length);
-          if (expect_failure) {
-            break;
-          }
-          zero_with_allocation(s.offset, s.offset + s.length);
-          if (s.offset + s.length >= primary_contents.size()) {
-            primary_contents.resize(s.offset);
-            primary_allocated.resize(s.offset);
-          }
+          apply_zero_subop(s, expect_failure);
+          break;
+        case SubOpKind::WriteZeroData:
+          apply_write_zero_data_subop(s, expect_failure);
           break;
         case SubOpKind::Truncate:
-          if (expect_failure) {
-            break;
-          }
-          apply_truncate(s.size);
+          apply_truncate_subop(s, expect_failure);
           break;
         case SubOpKind::Create:
-          IOEX_ASSERT(!primary_created);
-          primary_created = true;
-          if (expect_failure) {
-            // Seed write_seeds so the RadosIo pass can generate the (discarded)
-            // create data without get_seed() running off the end of the
-            // rolled-back object. See the Write sub-op above.
-            for (uint64_t b = 0; b < s.size; b++) {
-              write_seeds[b] = generate_random();
-            }
-            break;
-          }
-          primary_contents.resize(s.size);
-          primary_allocated.resize(s.size, true);
-          for (uint64_t b = 0; b < s.size; b++) {
-            primary_contents[b] = generate_random();
-          }
+          apply_create_subop(s, expect_failure);
           break;
         case SubOpKind::Remove:
-          if (expect_failure) {
-            break;
-          }
-          primary_created = false;
-          primary_contents.resize(0);
-          primary_allocated.resize(0);
+          apply_remove_subop(expect_failure);
           break;
         default:
           throw ceph::io_exerciser::IoException("Read sub-op in ComposeWrite");
           break;
       }
     }
+    // Make this transaction's ranges visible to conflict checks of later ops.
+    writes.union_of(txn_writes);
     num_io++;
   };
-
-  auto verify_write_and_record_and_generate_seed =
-      [&generate_random, &primary_contents = primary_contents,
-       &write_seeds = write_seeds,
-       &primary_created = primary_created,
-       &num_io = num_io,
-       &reads = reads,
-       &writes = writes,
-       &ensure_size,
-       &mark_allocated,
-       allocation_mode_local,
-       ec_alloc_unit]<OpType opType, int N>(ReadWriteOp<opType, N> writeOp) {
-        // Auto-create the object on first write, mirroring librados semantics.
-        if (!primary_created) {
-          primary_created = true;
-        }
-        for (int i = 0; i < N; i++) {
-          // Not allowed: write overlapping with parallel read or write
-          IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-          IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
-          writes.union_insert(writeOp.offset[i], writeOp.length[i]);
-          uint64_t alloc_end =
-               (allocation_mode_local == AllocationMode::ErasureCoded)
-                   ? p2roundup(writeOp.offset[i] + writeOp.length[i],
-                               ec_alloc_unit)
-                   : writeOp.offset[i] + writeOp.length[i];
-          ensure_size(alloc_end);
-          for (uint64_t b = writeOp.offset[i];
-               b < writeOp.offset[i] + writeOp.length[i]; b++) {
-            int s = generate_random();
-            primary_contents[b] = s;
-            write_seeds[b] = s;
-          }
-          mark_allocated(writeOp.offset[i], writeOp.length[i]);
-        }
-        num_io++;
-      };
-
-  auto verify_zero_and_record =
-      [&primary_created = primary_created,
-       &primary_contents = primary_contents,
-       &primary_allocated = primary_allocated,
-       &num_io = num_io,
-       &reads = reads,
-       &writes = writes,
-       &zero_with_allocation]<OpType opType, int N>(ReadWriteOp<opType, N> writeOp) {
-         if (!primary_created) {
-           primary_created = true;
-         }
-         for (int i = 0; i < N; i++) {
-           IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-           IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
-           writes.union_insert(writeOp.offset[i], writeOp.length[i]);
-           zero_with_allocation(writeOp.offset[i], writeOp.offset[i] + writeOp.length[i]);
-           if (writeOp.offset[i] + writeOp.length[i] >= primary_contents.size()) {
-             primary_contents.resize(writeOp.offset[i]);
-             primary_allocated.resize(writeOp.offset[i]);
-           }
-         }
-         num_io++;
-       };
-
-  auto verify_failed_write_and_record =
-      [&primary_contents = primary_contents,
-       &primary_created = primary_created,
-       &num_io = num_io,
-       &reads = reads,
-       &writes = writes]<OpType opType, int N>(ReadWriteOp<opType, N> writeOp) {
-        // Ensure write should still be valid, even though we are expecting OSD
-        // failure
-        IOEX_ASSERT(primary_created);
-        for (int i = 0; i < N; i++) {
-          // Not allowed: write overlapping with parallel read or write
-          IOEX_ASSERT(!reads.intersects(writeOp.offset[i], writeOp.length[i]));
-          IOEX_ASSERT(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
-          writes.union_insert(writeOp.offset[i], writeOp.length[i]);
-          IOEX_ASSERT(writeOp.offset[i] + writeOp.length[i] <= primary_contents.size());
-        }
-        num_io++;
-      };
 
   switch (op.getOpType()) {
     case OpType::Barrier:
@@ -498,27 +474,6 @@ void ObjectModel::applyIoOp(IoOp& op) {
       std::copy(primary_allocated.begin(), primary_allocated.end(), secondary_allocated.begin());
       break;
 
-    case OpType::Create:
-      IOEX_ASSERT(!primary_created);
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      write_seeds.clear();
-      primary_created = true;
-      primary_contents.resize(static_cast<CreateOp&>(op).size);
-      primary_allocated.resize(static_cast<CreateOp&>(op).size, true);
-      std::generate(primary_contents.begin(), primary_contents.end(),
-                    generate_random);
-      break;
-
-    case OpType::Truncate: {
-      IOEX_ASSERT(primary_created);
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      write_seeds.clear();
-      auto new_size = static_cast<TruncateOp&>(op).size;
-      apply_truncate(new_size);
-    } break;
-
     case OpType::Remove: {
       IOEX_ASSERT(primary_created);
       IOEX_ASSERT(reads.empty());
@@ -531,316 +486,6 @@ void ObjectModel::applyIoOp(IoOp& op) {
       primary_created = false;
       primary_contents.resize(0);
       primary_allocated.resize(0);
-    } break;
-      
-    case OpType::Read: {
-      write_seeds.clear();
-      SingleReadOp& readOp = static_cast<SingleReadOp&>(op);
-      verify_and_record_read_op(readOp);
-    } break;
-    case OpType::SparseRead: {
-      // SparseRead skips primary_created/size assertions because it may target
-      // a pre-existing object of unknown size (e.g. interactive mode).
-      // Still track ranges for concurrent-io conflict detection.
-      write_seeds.clear();
-      SingleSparseReadOp& readOp = static_cast<SingleSparseReadOp&>(op);
-      IOEX_ASSERT(!writes.intersects(readOp.offset[0], readOp.length[0]));
-      reads.union_insert(readOp.offset[0], readOp.length[0]);
-      num_io++;
-    } break;
-    case OpType::Read2: {
-      write_seeds.clear();
-      DoubleReadOp& readOp = static_cast<DoubleReadOp&>(op);
-      verify_and_record_read_op(readOp);
-    } break;
-    case OpType::Read3: {
-      write_seeds.clear();
-      TripleReadOp& readOp = static_cast<TripleReadOp&>(op);
-      verify_and_record_read_op(readOp);
-    } break;
-
-    case OpType::Write: {
-      SingleWriteOp& writeOp = static_cast<SingleWriteOp&>(op);
-      verify_write_and_record_and_generate_seed(writeOp);
-    } break;
-    case OpType::Write2: {
-      DoubleWriteOp& writeOp = static_cast<DoubleWriteOp&>(op);
-      verify_write_and_record_and_generate_seed(writeOp);
-    } break;
-    case OpType::Write3: {
-      TripleWriteOp& writeOp = static_cast<TripleWriteOp&>(op);
-      verify_write_and_record_and_generate_seed(writeOp);
-    } break;
-
-    case OpType::Append: {
-      SingleAppendOp& appendOp = static_cast<SingleAppendOp&>(op);
-      appendOp.offset[0] = primary_contents.size();
-      verify_write_and_record_and_generate_seed(appendOp);
-    } break;
-
-    case OpType::TruncateWrite: {
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      SingleTruncateWriteOp& truncWriteOp = static_cast<SingleTruncateWriteOp&>(op);
-      // Blocks that the truncate adds have seed 0, so they read as zeros.
-      primary_contents.resize(truncWriteOp.size);
-      primary_allocated.resize(truncWriteOp.size, false);
-      // Now apply the write operations
-      for (int i = 0; i < 1; i++) {
-        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
-        if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
-          primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
-          primary_allocated.resize(truncWriteOp.offset[i] + truncWriteOp.length[i], false);
-        }
-        for (uint64_t b = truncWriteOp.offset[i];
-             b < truncWriteOp.offset[i] + truncWriteOp.length[i]; b++) {
-          int s = generate_random();
-          primary_contents[b] = s;
-          write_seeds[b] = s;
-        }
-        mark_allocated(truncWriteOp.offset[i], truncWriteOp.length[i]);
-      }
-      num_io++;
-    } break;
-    case OpType::TruncateWrite2: {
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      DoubleTruncateWriteOp& truncWriteOp = static_cast<DoubleTruncateWriteOp&>(op);
-      // Blocks that the truncate adds have seed 0, so they read as zeros.
-      primary_contents.resize(truncWriteOp.size);
-      primary_allocated.resize(truncWriteOp.size, false);
-      // Now apply the write operations
-      for (int i = 0; i < 2; i++) {
-        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
-        if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
-          primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
-          primary_allocated.resize(truncWriteOp.offset[i] + truncWriteOp.length[i], false);
-        }
-        for (uint64_t b = truncWriteOp.offset[i];
-             b < truncWriteOp.offset[i] + truncWriteOp.length[i]; b++) {
-          int s = generate_random();
-          primary_contents[b] = s;
-          write_seeds[b] = s;
-        }
-        mark_allocated(truncWriteOp.offset[i], truncWriteOp.length[i]);
-      }
-      num_io++;
-    } break;
-    case OpType::TruncateWrite3: {
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      TripleTruncateWriteOp& truncWriteOp = static_cast<TripleTruncateWriteOp&>(op);
-      // Blocks that the truncate adds have seed 0, so they read as zeros.
-      primary_contents.resize(truncWriteOp.size);
-      primary_allocated.resize(truncWriteOp.size, false);
-      // Now apply the write operations
-      for (int i = 0; i < 3; i++) {
-        IOEX_ASSERT(!reads.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        IOEX_ASSERT(!writes.intersects(truncWriteOp.offset[i], truncWriteOp.length[i]));
-        writes.union_insert(truncWriteOp.offset[i], truncWriteOp.length[i]);
-        if (truncWriteOp.offset[i] + truncWriteOp.length[i] > primary_contents.size()) {
-          primary_contents.resize(truncWriteOp.offset[i] + truncWriteOp.length[i]);
-          primary_allocated.resize(truncWriteOp.offset[i] + truncWriteOp.length[i], false);
-        }
-        for (uint64_t b = truncWriteOp.offset[i];
-             b < truncWriteOp.offset[i] + truncWriteOp.length[i]; b++) {
-          int s = generate_random();
-          primary_contents[b] = s;
-          write_seeds[b] = s;
-        }
-        mark_allocated(truncWriteOp.offset[i], truncWriteOp.length[i]);
-      }
-      num_io++;
-    } break;
-
-    case OpType::FailedWrite: {
-      IOEX_ASSERT(primary_created);
-      write_seeds.clear();
-      SingleWriteOp& writeOp = static_cast<SingleWriteOp&>(op);
-      verify_failed_write_and_record(writeOp);
-    } break;
-    case OpType::FailedWrite2: {
-      IOEX_ASSERT(primary_created);
-      write_seeds.clear();
-      DoubleWriteOp& writeOp = static_cast<DoubleWriteOp&>(op);
-      verify_failed_write_and_record(writeOp);
-    } break;
-    case OpType::FailedWrite3: {
-      IOEX_ASSERT(primary_created);
-      write_seeds.clear();
-      TripleWriteOp& writeOp = static_cast<TripleWriteOp&>(op);
-      verify_failed_write_and_record(writeOp);
-    } break;
-    case OpType::WriteTruncate: {
-      // A successful write auto-creates the object, mirroring librados (and
-      // plain Write / TruncateWrite above). The FailedWriteTruncate variants
-      // below still require an existing object, since they roll back.
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      SingleWriteTruncateOp& writeTruncOp = static_cast<SingleWriteTruncateOp&>(op);
-      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
-      writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      if (writeTruncOp.offset + writeTruncOp.length > primary_contents.size()) {
-        primary_contents.resize(writeTruncOp.offset + writeTruncOp.length);
-      }
-      for (uint64_t b = writeTruncOp.offset;
-           b < writeTruncOp.offset + writeTruncOp.length; b++) {
-        int s = generate_random();
-        primary_contents[b] = s;
-        write_seeds[b] = s;
-      }
-      primary_contents.resize(writeTruncOp.size[0]);
-      num_io++;
-    } break;
-    case OpType::WriteTruncate2: {
-      // A successful write auto-creates the object (see WriteTruncate above).
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(reads.empty());
-      IOEX_ASSERT(writes.empty());
-      DoubleWriteTruncateOp& writeTruncOp = static_cast<DoubleWriteTruncateOp&>(op);
-      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
-      writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      if (writeTruncOp.offset + writeTruncOp.length > primary_contents.size()) {
-        primary_contents.resize(writeTruncOp.offset + writeTruncOp.length);
-      }
-      for (uint64_t b = writeTruncOp.offset;
-           b < writeTruncOp.offset + writeTruncOp.length; b++) {
-        int s = generate_random();
-        primary_contents[b] = s;
-        write_seeds[b] = s;
-      }
-      for (int i = 0; i < 2; i++) {
-        primary_contents.resize(writeTruncOp.size[i]);
-      }
-      num_io++;
-    } break;
-    case OpType::FailedWriteTruncate: {
-      IOEX_ASSERT(primary_created);
-      write_seeds.clear();
-      SingleFailedWriteTruncateOp& writeTruncOp = static_cast<SingleFailedWriteTruncateOp&>(op);
-      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
-      writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      IOEX_ASSERT(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
-      num_io++;
-    } break;
-    case OpType::FailedWriteTruncate2: {
-      IOEX_ASSERT(primary_created);
-      write_seeds.clear();
-      DoubleFailedWriteTruncateOp& writeTruncOp = static_cast<DoubleFailedWriteTruncateOp&>(op);
-      IOEX_ASSERT(!reads.intersects(writeTruncOp.offset, writeTruncOp.length));
-      IOEX_ASSERT(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
-      writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
-      IOEX_ASSERT(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
-      num_io++;
-    } break;
-    case OpType::WriteZeroData: {
-      WriteZeroDataOp& wzdOp = static_cast<WriteZeroDataOp&>(op);
-      if (!primary_created) {
-        primary_created = true;
-      }
-      IOEX_ASSERT(!reads.intersects(wzdOp.offset[0], wzdOp.length[0]));
-      IOEX_ASSERT(!writes.intersects(wzdOp.offset[0], wzdOp.length[0]));
-      writes.union_insert(wzdOp.offset[0], wzdOp.length[0]);
-      {
-        uint64_t alloc_end =
-            (allocation_mode == AllocationMode::ErasureCoded)
-                ? p2roundup(wzdOp.offset[0] + wzdOp.length[0], ec_alloc_unit)
-                : wzdOp.offset[0] + wzdOp.length[0];
-        ensure_size(alloc_end);
-      }
-      std::fill(std::next(primary_contents.begin(), wzdOp.offset[0]),
-                std::next(primary_contents.begin(),
-                          wzdOp.offset[0] + wzdOp.length[0]),
-                0);
-      mark_allocated(wzdOp.offset[0], wzdOp.length[0]);
-      num_io++;
-    } break;
-    case OpType::Zero: {
-      ZeroOp& zeroOp = static_cast<ZeroOp&>(op);
-      verify_zero_and_record(zeroOp);
-    } break;
-    case OpType::Zero2: {
-      DoubleZeroOp& zeroOp = static_cast<DoubleZeroOp&>(op);
-      verify_zero_and_record(zeroOp);
-    } break;
-    case OpType::WriteAndZero: {
-      if (!primary_created) {
-        primary_created = true;
-      }
-      WriteAndZeroOp& wzOp = static_cast<WriteAndZeroOp&>(op);
-      IOEX_ASSERT(!reads.intersects(wzOp.write_offset, wzOp.write_length));
-      IOEX_ASSERT(!writes.intersects(wzOp.write_offset, wzOp.write_length));
-      IOEX_ASSERT(!reads.intersects(wzOp.zero_offset, wzOp.zero_length));
-      IOEX_ASSERT(!writes.intersects(wzOp.zero_offset, wzOp.zero_length));
-      writes.union_insert(wzOp.write_offset, wzOp.write_length);
-      writes.union_insert(wzOp.zero_offset, wzOp.zero_length);
-      uint64_t write_end = wzOp.write_offset + wzOp.write_length;
-      {
-        uint64_t alloc_end =
-            (allocation_mode == AllocationMode::ErasureCoded)
-                ? p2roundup(write_end, ec_alloc_unit)
-                : write_end;
-        ensure_size(alloc_end);
-      }
-      std::generate(std::next(primary_contents.begin(), wzOp.write_offset),
-                    std::next(primary_contents.begin(), write_end),
-                    generate_random);
-      mark_allocated(wzOp.write_offset, wzOp.write_length);
-      zero_with_allocation(wzOp.zero_offset, wzOp.zero_offset + wzOp.zero_length);
-      if (wzOp.zero_offset + wzOp.zero_length >= primary_contents.size()) {
-        primary_contents.resize(wzOp.zero_offset);
-        primary_allocated.resize(wzOp.zero_offset);
-      }
-      num_io++;
-    } break;
-    case OpType::ZeroAndTruncate: {
-      if (!primary_created) {
-        primary_created = true;
-      }
-      ZeroAndTruncateOp& ztOp = static_cast<ZeroAndTruncateOp&>(op);
-      IOEX_ASSERT(!reads.intersects(ztOp.zero_offset, ztOp.zero_length));
-      IOEX_ASSERT(!writes.intersects(ztOp.zero_offset, ztOp.zero_length));
-      writes.union_insert(ztOp.zero_offset, ztOp.zero_length);
-      ensure_size(ztOp.zero_offset + ztOp.zero_length);
-      if (ztOp.zero_offset + ztOp.zero_length >= primary_contents.size()) {
-        primary_contents.resize(ztOp.zero_offset);
-        primary_allocated.resize(ztOp.zero_offset);
-      } else {
-        zero_with_allocation(ztOp.zero_offset, ztOp.zero_offset + ztOp.zero_length);
-      }
-      primary_contents.resize(ztOp.truncate_size);
-      primary_allocated.resize(ztOp.truncate_size, false);
-      num_io++;
-    } break;
-    case OpType::Mapext: {
-      MapextOp& mop = static_cast<MapextOp&>(op);
-      IOEX_ASSERT(primary_created);
-      if (mop.length[0] > 0) {
-        IOEX_ASSERT(!writes.intersects(mop.offset[0], mop.length[0]));
-        reads.union_insert(mop.offset[0], mop.length[0]);
-      }
-      num_io++;
     } break;
 
     case OpType::ComposeRead:

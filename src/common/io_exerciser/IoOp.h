@@ -259,6 +259,7 @@ enum class SubOpKind {
   // write-family (ComposeWriteOp)
   Write,
   Zero,
+  WriteZeroData,
   Truncate,
   Append,
   Create,
@@ -269,6 +270,17 @@ enum class SubOpKind {
   Mapext,
 };
 
+constexpr bool is_read_kind(SubOpKind kind) {
+  switch (kind) {
+    case SubOpKind::Read:
+    case SubOpKind::SparseRead:
+    case SubOpKind::Mapext:
+      return true;
+    default:
+      return false;
+  }
+}
+
 struct ComposeSubOp {
   SubOpKind kind;
   uint64_t offset = 0;
@@ -277,10 +289,13 @@ struct ComposeSubOp {
 };
 
 // An ordered list of write-family sub-ops applied in a single transaction via
-// one librados::ObjectWriteOperation. Subsumes the hand-written combo ops
-// (TruncateWrite*, WriteTruncate*, WriteAndZero, ZeroAndTruncate, Zero2,
-// FailedWrite*, ...). expect_failure folds in the Failed* variants: failure is
-// a property of the whole transaction, not of individual sub-ops.
+// one librados::ObjectWriteOperation. The standalone write ops (Write,
+// Append, Zero, WriteZeroData, Create, Truncate, FailedWrite) and the
+// hand-written combo ops (TruncateWrite, WriteTruncate, WriteAndZero,
+// ZeroAndTruncate, ...) are converted to this at apply time (see
+// to_compose_op), so the models only implement each primitive once.
+// expect_failure folds in the Failed variants:
+// failure is a property of the whole transaction, not of individual sub-ops.
 class ComposeWriteOp : public TestOp<OpType::ComposeWrite> {
  public:
   ComposeWriteOp(std::vector<ComposeSubOp>&& subops, bool expect_failure);
@@ -295,7 +310,8 @@ class ComposeWriteOp : public TestOp<OpType::ComposeWrite> {
 // An ordered list of read-family sub-ops applied in a single transaction via
 // one librados::ObjectReadOperation. Lets the harness build heterogeneous
 // read/sparse_read/mapext transactions (and any order permutation) that the
-// single-verb ops cannot express.
+// single-verb ops cannot express. The standalone Read, SparseRead and Mapext
+// ops are converted to this at apply time (see to_compose_op).
 class ComposeReadOp : public TestOp<OpType::ComposeRead> {
  public:
   ComposeReadOp(std::vector<ComposeSubOp>&& subops,
@@ -307,6 +323,16 @@ class ComposeReadOp : public TestOp<OpType::ComposeRead> {
   std::vector<ComposeSubOp> subops;
   std::optional<bool> balanced_read;
 };
+
+// Convert a standalone op into the equivalent ComposeWriteOp/ComposeReadOp
+// so that models only need to implement each primitive once (in the compose
+// path). Returns nullptr for ops that are not converted (including compose
+// ops themselves, so converting an already-converted op is a no-op).
+//
+// Callers must convert once and hand the same converted object to every model
+// that applies it: ObjectModel resolves Append offsets into the converted op
+// and RadosIo reads them back. Use the original op for to_string()/logging.
+std::unique_ptr<IoOp> to_compose_op(const IoOp& op);
 
 class DoubleZeroOp : public ReadWriteOp<OpType::Zero2, 2> {
  public:
