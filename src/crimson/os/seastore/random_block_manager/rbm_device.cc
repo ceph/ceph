@@ -299,6 +299,16 @@ open_ertr::future<> EphemeralRBMDevice::open(
   return open_ertr::now();
 }
 
+// Complete an I/O asynchronously like a real device does, see
+// EphemeralSegmentManager. Tests of the transaction batching depend on it.
+template <typename ertr>
+static typename ertr::template future<> complete_async()
+{
+  return ertr::now().safe_then([] {
+    return seastar::yield();
+  });
+}
+
 write_ertr::future<> EphemeralRBMDevice::write(
   uint64_t offset,
   bufferptr bptr,
@@ -312,7 +322,7 @@ write_ertr::future<> EphemeralRBMDevice::write(
 
   ::memcpy(buf + offset, bptr.c_str(), bptr.length());
 
-  return write_ertr::now();
+  return complete_async<write_ertr>();
 }
 
 read_ertr::future<> EphemeralRBMDevice::_readv(
@@ -330,7 +340,7 @@ read_ertr::future<> EphemeralRBMDevice::_readv(
     offset += ptr.length();
   }
 
-  return read_ertr::now();
+  return complete_async<read_ertr>();
 }
 
 read_ertr::future<> EphemeralRBMDevice::read(
@@ -344,7 +354,7 @@ read_ertr::future<> EphemeralRBMDevice::read(
     bptr.length());
 
   bptr.copy_in(0, bptr.length(), buf + offset);
-  return read_ertr::now();
+  return complete_async<read_ertr>();
 }
 
 Device::close_ertr::future<> EphemeralRBMDevice::close() {
@@ -365,7 +375,7 @@ write_ertr::future<> EphemeralRBMDevice::writev(
     bl.length());
 
   bl.begin().copy(bl.length(), buf + offset);
-  return write_ertr::now();
+  return complete_async<write_ertr>();
 }
 
 EphemeralRBMDevice::mount_ret EphemeralRBMDevice::mount() {
