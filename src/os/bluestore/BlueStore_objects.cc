@@ -279,7 +279,7 @@ void bluestore::Collection::load_shared_blob(SharedBlobRef sb)
     string key;
     auto sbid = sb->get_sbid();
     get_shared_blob_key(sbid, &key);
-    int r = store->get_kv()->get(PREFIX_SHARED_BLOB, key, &v);
+    int r = store->get_db()->get(PREFIX_SHARED_BLOB, key, &v);
     if (r < 0) {
       lderr(store->cct) << __func__ << " sbid 0x" << std::hex << sbid
 	<< std::dec << " not found at key "
@@ -368,7 +368,7 @@ BlueStore::OnodeRef bluestore::Collection::get_onode(
   int r = -ENOENT;
   Onode* on;
   if (!is_createop) {
-    r = store->get_kv()->get(PREFIX_OBJ, key.c_str(), key.size(), &v);
+    r = store->get_db()->get(PREFIX_OBJ, key.c_str(), key.size(), &v);
     ldout(store->cct, 20) << " r " << r << " v.len " << v.length() << dendl;
   }
   if (v.length() == 0) {

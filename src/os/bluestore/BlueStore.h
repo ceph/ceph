@@ -2033,9 +2033,7 @@ public:
   const PerfCounters* get_bluefs_perf_counters() const {
     return bluefs->get_perf_counters();
   }
-  KeyValueDB* get_kv() {
-    return db;
-  }
+
   BlockDevice* get_bdev() {
     return bdev;
   }
