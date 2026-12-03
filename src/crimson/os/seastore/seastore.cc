@@ -16,6 +16,7 @@
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/metrics.hh>
 #include <seastar/core/shared_mutex.hh>
+#include <seastar/core/sleep.hh>
 
 #include "common/JSONFormatter.h"
 #include "common/safe_io.h"
@@ -862,8 +863,23 @@ seastar::future<> SeaStore::umount()
 
 base_ertr::future<> SeaStore::Shard::umount()
 {
+  LOG_PREFIX(SeaStoreS::umount);
   if(!store_active) {
     co_return;
+  }
+  if (batch_in_flight) {
+    // Wait for the submitted transactions to commit: batch_in_flight is
+    // set as long as any are queued or being committed.
+    // This must precede TransactionManager::close(): it first stops the
+    // background processes, which a pending transaction might wait on
+    // (e.g. for space reservation), and closing the journal with a record
+    // write outstanding asserts in RecordSubmitter::close().
+    INFO("waiting for the in-flight transactions ({} still queued)",
+         pending_txns.size());
+    while (batch_in_flight) {
+      co_await seastar::sleep(std::chrono::milliseconds(10));
+    }
+    INFO("in-flight transactions committed");
   }
   if (transaction_manager) {
     co_await transaction_manager->close();
