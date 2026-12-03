@@ -7,7 +7,10 @@
 
 #include "LogEntry.h"
 #include "Formatter.h"
+#include "JSONFormatter.h"
+#include "StackStringStream.h"
 #include "include/stringify.h"
+#include "json_spirit/json_spirit.h"
 
 using std::list;
 using std::map;
@@ -206,7 +209,7 @@ void LogEntry::log_to_syslog(string level, string facility) const
 void LogEntry::encode(bufferlist& bl, uint64_t features) const
 {
   assert(HAVE_FEATURE(features, SERVER_NAUTILUS));
-  ENCODE_START(5, 5, bl);
+  ENCODE_START(6, 5, bl);
   __u16 t = prio;
   encode(name, bl);
   encode(rank, bl);
@@ -216,12 +219,13 @@ void LogEntry::encode(bufferlist& bl, uint64_t features) const
   encode(t, bl);
   encode(msg, bl);
   encode(channel, bl);
+  encode(payload, bl);
   ENCODE_FINISH(bl);
 }
 
 void LogEntry::decode(bufferlist::const_iterator& bl)
 {
-  DECODE_START_LEGACY_COMPAT_LEN(5, 2, 2, bl);
+  DECODE_START_LEGACY_COMPAT_LEN(6, 2, 2, bl);
   if (struct_v < 5) {
     __u16 t;
     entity_inst_t who;
@@ -256,9 +260,87 @@ void LogEntry::decode(bufferlist::const_iterator& bl)
     prio = (clog_type)t;
     decode(msg, bl);
     decode(channel, bl);
+    if (struct_v >= 6) {
+      decode(payload, bl);
+    }
   }
   DECODE_FINISH(bl);
 }
+
+namespace {
+
+// Real payloads nest a few levels at most; don't parse anything deeper.
+constexpr int MAX_PAYLOAD_DEPTH = 64;
+
+bool nests_deeper_than(std::string_view json, int max_depth)
+{
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (char c : json) {
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+    } else if (c == '"') {
+      in_string = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
+        return true;
+      }
+    } else if (c == '}' || c == ']') {
+      --depth;
+    }
+  }
+  return false;
+}
+
+// Dump a parsed JSON value, keeping the order of object members.
+void dump_json_value(std::string_view name, const json_spirit::Value& v,
+                     Formatter *f)
+{
+  switch (v.type()) {
+  case json_spirit::obj_type:
+    f->open_object_section(name);
+    for (const auto& p : v.get_obj()) {
+      dump_json_value(p.name_, p.value_, f);
+    }
+    f->close_section();
+    break;
+  case json_spirit::array_type:
+    f->open_array_section(name);
+    for (const auto& i : v.get_array()) {
+      dump_json_value("item", i, f);
+    }
+    f->close_section();
+    break;
+  case json_spirit::str_type:
+    f->dump_string(name, v.get_str());
+    break;
+  case json_spirit::bool_type:
+    f->dump_bool(name, v.get_bool());
+    break;
+  case json_spirit::int_type:
+    if (v.is_uint64()) {
+      f->dump_unsigned(name, v.get_uint64());
+    } else {
+      f->dump_int(name, v.get_int64());
+    }
+    break;
+  case json_spirit::real_type:
+    f->dump_float(name, v.get_real());
+    break;
+  case json_spirit::null_type:
+    f->dump_null(name);
+    break;
+  }
+}
+
+} // anonymous namespace
 
 void LogEntry::dump(Formatter *f) const
 {
@@ -270,13 +352,49 @@ void LogEntry::dump(Formatter *f) const
   f->dump_string("channel", channel);
   f->dump_stream("priority") << prio;
   f->dump_string("message", msg);
+  if (!payload.empty()) {
+    // dump it as an object, so that consumers don't have to parse it again
+    json_spirit::Value v;
+    if (!nests_deeper_than(payload, MAX_PAYLOAD_DEPTH) &&
+        json_spirit::read(payload, v) &&
+        v.type() == json_spirit::obj_type) {
+      dump_json_value("payload", v, f);
+    } else {
+      // not something make_payload() made; keep it, but apart from
+      // "payload", which is always an object
+      f->dump_string("payload_raw", payload);
+    }
+  }
 }
 
 list<LogEntry> LogEntry::generate_test_instances()
 {
   list<LogEntry> o;
   o.emplace_back();
+  o.emplace_back();
+  o.back().channel = CLOG_CHANNEL_AUDIT;
+  o.back().msg = "from='client.4100' cmd=frob: finished";
+  o.back().payload = make_payload("test", [](Formatter *f) {
+    f->dump_string("cmd", "frob");
+    f->dump_int("cmd_retval", 0);
+  });
   return o;
+}
+
+std::string LogEntry::make_payload(
+  std::string_view type,
+  const std::function<void(Formatter*)>& dump_data)
+{
+  ceph::JSONFormatter f;
+  f.open_object_section("payload");
+  f.dump_string("type", type);
+  f.open_object_section("data");
+  dump_data(&f);
+  f.close_section();
+  f.close_section();
+  CachedStackStringStream css;
+  f.flush(*css);
+  return css->str();
 }
 
 
