@@ -350,6 +350,32 @@ logs to the file ``/var/log/ceph/cephadm.log``.
 This logging destination is configurable and you may choose to log to the
 file, to the syslog/journal, or to both.
 
+Cephadm normally rotates this file through ``/etc/logrotate.d/cephadm``.
+When the Debian ``ceph-common`` or RPM ``ceph-base`` package supplies the
+``/var/log/ceph/*.log`` rule, its rule rotates the file. The package
+post-install script then creates ``/etc/logrotate.d/cephadm`` as a
+comment-only compatibility marker, including on client-only hosts. The marker
+does not rotate any log; it prevents older cephadm versions, which only check
+whether this file exists, from creating a second active rule.
+Ceph preserves administrator-modified rules. If ownership is unclear or
+both rules cover the log, a package transaction warns and continues.
+Review the named files, ensure exactly one rule covers the log, and check
+the configuration with ``logrotate --debug /etc/logrotate.conf``.
+Then run cephadm or reinstall the package that supplies the wildcard rule.
+
+Removing the cephadm package keeps rotation for a retained ``cephadm.log``.
+Erasing RPM ``ceph-base`` restores standalone rotation for a retained log.
+Purging Debian ``ceph-common`` removes its log tree and the generated
+comment. A later cephadm invocation sets up rotation again.
+
+On a mixed-version host, an older ``cephadm rm-cluster`` can delete the
+comment when removing the last cluster. Another older cephadm invocation
+can recreate the duplicate rule. Running a patched cephadm or reinstalling
+the patched package restores the comment. Conversely, if an unpatched
+package removes the wildcard rule and only an older cephadm remains, the
+comment can leave ``cephadm.log`` without rotation. Run a patched cephadm
+to restore standalone rotation, or reinstall a patched wildcard owner.
+
 
 Setting a Cephadm Log Destination During Bootstrap
 --------------------------------------------------
