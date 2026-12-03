@@ -290,6 +290,9 @@ public:
     void _encode_bits(uint64_t features) const {
       using ceph::encode;
       if (!dn_decoded) return;
+      // the decoded dentries are the current ones: an event encoded more
+      // than once (e.g. for mds_debug_subtree_map_stats) gets them once
+      dnbl.clear();
       encode(dfull, dnbl, features);
       encode(dremote, dnbl);
       encode(dnull, dnbl);
