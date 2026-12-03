@@ -1486,13 +1486,7 @@ class HostCache():
         ``_apply_all_specs()`` was called. thus we end up with a hosts
         where daemons might be running, but we have not yet detected them.
         """
-        return [
-            h for h in self.mgr.inventory.all_specs()
-            if (
-                self.host_had_daemon_refresh(h.hostname)
-                and SpecialHostLabels.DRAIN_DAEMONS not in h.labels
-            )
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_schedulable(h)]
 
     def get_conf_keyring_available_hosts(self) -> List[HostSpec]:
         """
@@ -1532,9 +1526,7 @@ class HostCache():
         Returns all hosts that have the drain daemons label (SpecialHostLabels.DRAIN_DAEMONS)
         and therefore should have no daemons placed on them, but are potentially still reachable
         """
-        return [
-            h for h in self.mgr.inventory.all_specs() if SpecialHostLabels.DRAIN_DAEMONS in h.labels
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_draining(h)]
 
     def get_conf_keyring_draining_hosts(self) -> List[HostSpec]:
         """
@@ -1555,25 +1547,45 @@ class HostCache():
         we still want to count daemons that exist on these hosts toward the
         placement so daemons on these hosts aren't just moved elsewhere
         """
-        return [
-            h for h in self.mgr.inventory.all_specs()
-            if (
-                h.status.lower() in ['maintenance', 'offline']
-                or h.hostname in self.mgr.offline_hosts
-            )
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_unreachable(h)]
+
+    def _is_schedulable(self, h: HostSpec) -> bool:
+        return (
+            self.host_had_daemon_refresh(h.hostname)
+            and SpecialHostLabels.DRAIN_DAEMONS not in h.labels
+        )
+
+    def _is_draining(self, h: HostSpec) -> bool:
+        return SpecialHostLabels.DRAIN_DAEMONS in h.labels
+
+    def _is_unreachable(self, h: HostSpec) -> bool:
+        return (
+            h.status.lower() in ['maintenance', 'offline']
+            or h.hostname in self.mgr.offline_hosts
+        )
+
+    def _host_spec(self, hostname: str) -> Optional[HostSpec]:
+        # Look up one host instead of building the full host list: these
+        # checks run once per host in the serve loop and per agent report.
+        spec = self.mgr.inventory.get_spec(hostname)
+        if spec is None or spec.hostname != hostname:
+            return None
+        return spec
 
     def is_host_unreachable(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of an unreachable host
-        return hostname in [h.hostname for h in self.get_unreachable_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_unreachable_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_unreachable(spec)
 
     def is_host_schedulable(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of a schedulable host
-        return hostname in [h.hostname for h in self.get_schedulable_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_schedulable_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_schedulable(spec)
 
     def is_host_draining(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of a draining host
-        return hostname in [h.hostname for h in self.get_draining_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_draining_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_draining(spec)
 
     def get_facts(self, host: str) -> Dict[str, Any]:
         host = normalize_hostname(host)

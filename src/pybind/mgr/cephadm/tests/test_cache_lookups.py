@@ -87,3 +87,44 @@ class TestInventoryGetSpec:
         # known aliases resolve through _get_stored_name() elsewhere, but
         # the list-based lookups this replaces never matched them either
         assert inv.get_spec('host1.example.com') is None
+
+
+def _host_state_cache() -> HostCache:
+    mgr = _inventory_mgr(HOSTS)
+    mgr.offline_hosts = {'host4'}
+    mgr.inventory = Inventory(mgr)
+    cache = HostCache(mgr)
+    # host1, host2 and host5 had a daemon refresh; host3/host4 did not
+    for h in ['host1', 'host2', 'host5']:
+        cache.update_host_daemons(h, {})
+    return cache
+
+
+class TestHostStateLookups:
+
+    NAMES = list(HOSTS) + ['unknown', 'HOST1', 'host1.example.com', '']
+
+    def test_matches_host_lists(self) -> None:
+        cache = _host_state_cache()
+        cache.mgr.inventory.update_known_hostnames('host1', 'host1', 'host1.example.com')
+        unreachable = [h.hostname for h in cache.get_unreachable_hosts()]
+        schedulable = [h.hostname for h in cache.get_schedulable_hosts()]
+        draining = [h.hostname for h in cache.get_draining_hosts()]
+        assert sorted(unreachable) == ['host3', 'host4', 'host5']
+        assert sorted(schedulable) == ['host1']
+        assert sorted(draining) == ['host2', 'host5']
+        for name in self.NAMES:
+            assert cache.is_host_unreachable(name) == (name in unreachable), name
+            assert cache.is_host_schedulable(name) == (name in schedulable), name
+            assert cache.is_host_draining(name) == (name in draining), name
+
+    def test_does_not_scan_inventory(self) -> None:
+        cache = _host_state_cache()
+        with mock.patch.object(cache.mgr.inventory, 'all_specs',
+                               side_effect=AssertionError('full inventory scan')):
+            assert cache.is_host_unreachable('host3')
+            assert not cache.is_host_unreachable('host1')
+            assert cache.is_host_schedulable('host1')
+            assert not cache.is_host_schedulable('host2')
+            assert cache.is_host_draining('host2')
+            assert not cache.is_host_draining('unknown')
