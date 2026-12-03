@@ -33,6 +33,15 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: A new option, ``rgw_default_checksum_algorithm``, makes RGW compute and
+  store a checksum for uploads that carry none, as Amazon S3 does by
+  default with CRC64NVME. Set it to
+  ``crc64nvme`` (or ``crc32``, ``crc32c``) to enable it. Such objects then
+  report the checksum like client-checksummed ones (HeadObject and GetObject
+  with ``x-amz-checksum-mode: ENABLED``, GetObjectAttributes), and a multipart
+  upload created without a checksum algorithm gets a full-object checksum.
+  The default, ``none``, keeps the previous behavior.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a

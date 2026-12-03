@@ -114,6 +114,9 @@ namespace rgw { namespace cksum {
     static constexpr uint16_t FLAG_COMPOSITE =      0x0002;
     static constexpr uint16_t FLAG_FULL_OBJECT =    0x0004;
     static constexpr uint16_t FLAG_COMBINED =       0x0008;
+    /* the checksum type was chosen by RGW (rgw_default_checksum_algorithm),
+     * not requested by the client; set on multipart uploads */
+    static constexpr uint16_t FLAG_SERVER_DEFAULT = 0x0010;
 
     static constexpr uint16_t COMPOSITE_MASK =
       (FLAG_COMBINED|FLAG_COMPOSITE);

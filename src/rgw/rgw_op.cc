@@ -5078,6 +5078,9 @@ void RGWPutObj::execute(optional_yield y)
   /* XXX Cksum::DigestVariant was designed to avoid allocation, but going with
    * factory method to avoid issues with move assignment when wrapped */
   std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
+  /* the upload's checksum, for a part that carries a client checksum of
+   * another type in an upload whose type RGW chose (see below) */
+  std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> part_cksum_filter;
   std::unique_ptr<rgw::sal::DataProcessor> encrypt;
   std::unique_ptr<rgw::sal::DataProcessor> run_lua;
 
@@ -5118,13 +5121,20 @@ void RGWPutObj::execute(optional_yield y)
     if (run_lua) {
       filter = &*run_lua;
     }
-    /* optional streaming checksum */
+    /* optional streaming checksum: the client's if the request carries one,
+     * else the multipart upload's type, else the server default
+     * (rgw_default_checksum_algorithm) */
+    const auto override_cksum_type =
+      multipart ? multipart_cksum_type
+                : rgw::putobj::default_cksum_type(s->cct);
+    const uint16_t part_cksum_flags =
+      multipart_cksum_flags & ~rgw::cksum::Cksum::FLAG_SERVER_DEFAULT;
     try {
       cksum_filter =
 	rgw::putobj::RGWPutObj_Cksum::Factory(
                filter, *s->info.env,
-	       multipart_cksum_type,
-	       multipart_cksum_flags);
+	       override_cksum_type,
+	       part_cksum_flags);
     } catch (const rgw::io::Exception& e) {
       op_ret = -e.code().value();
       return;
@@ -5132,6 +5142,20 @@ void RGWPutObj::execute(optional_yield y)
 
     if (cksum_filter) {
       filter = &*cksum_filter;
+    }
+
+    /* in an upload whose checksum type RGW chose, a part may still carry a
+     * client checksum of another type (SDKs add one by default): verify that
+     * one as usual, and also compute the upload's type, from which the
+     * full-object checksum is combined at completion */
+    if (multipart && cksum_filter &&
+        (multipart_cksum_flags & rgw::cksum::Cksum::FLAG_SERVER_DEFAULT) &&
+        cksum_filter->type() != multipart_cksum_type) {
+      auto part_hdr = rgw::putobj::cksum_algorithm_hdr(multipart_cksum_type);
+      part_cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+        filter, multipart_cksum_type, part_cksum_flags,
+        std::move(part_hdr));
+      filter = &*part_cksum_filter;
     }
   } /* !append */
 
@@ -5369,6 +5393,9 @@ void RGWPutObj::execute(optional_yield y)
   bl.append(etag.c_str(), etag.size());
   emplace_attr(RGW_ATTR_ETAG, std::move(bl));
 
+  /* the checksum stored with the object or part. It is the one returned to
+   * the client (cksum) except for a part that part_cksum_filter covers */
+  std::optional<rgw::cksum::Cksum> stored_cksum;
   if (cksum_filter) {
     const auto& hdr = cksum_filter->header();
 
@@ -5387,7 +5414,14 @@ void RGWPutObj::execute(optional_yield y)
 		    cksum->to_armor(),
 		    (!!expected_ck) ? expected_ck : "(checksum unavailable)");
 
-      cksum->encode(cksum_bl);
+      stored_cksum = cksum;
+      if (part_cksum_filter) {
+        stored_cksum = part_cksum_filter->finalize();
+        ldpp_dout_fmt(this, 16,
+                      "part checksum {} {} stored for the upload's checksum",
+                      stored_cksum->type_string(), stored_cksum->to_armor());
+      }
+      stored_cksum->encode(cksum_bl);
       emplace_attr(RGW_ATTR_CKSUM, std::move(cksum_bl));
     } else {
       /* content checksum mismatch */
@@ -5450,7 +5484,7 @@ void RGWPutObj::execute(optional_yield y)
 
   op_ret =
     processor->complete(s->obj_size, etag, &mtime, real_time(), attrs,
-			cksum, (delete_at ? *delete_at : real_time()),
+			stored_cksum, (delete_at ? *delete_at : real_time()),
 			if_match, if_nomatch,
 			(user_data.empty() ? nullptr : &user_data),
 			nullptr, nullptr, rctx, complete_flags);
@@ -5594,11 +5628,14 @@ void RGWPostObj::execute(optional_yield y)
 
     /* XXX no lua filter? */
 
-    /* optional streaming checksum */
+    /* optional streaming checksum: the client's if the form carries one,
+     * else the server default (rgw_default_checksum_algorithm) */
+    const bool client_cksum =
+      rgw::putobj::cksum_algorithm_hdr(*s->info.env).first != nullptr;
     try {
       cksum_filter =
 	rgw::putobj::RGWPutObj_Cksum::Factory(
-               filter, *s->info.env, rgw::cksum::Type::none /* no override */,
+               filter, *s->info.env, rgw::putobj::default_cksum_type(s->cct),
 	       rgw::cksum::Cksum::FLAG_CKSUM_NONE);
     } catch (const rgw::io::Exception& e) {
       op_ret = -e.code().value();
@@ -5709,7 +5746,8 @@ void RGWPostObj::execute(optional_yield y)
       auto cksum_verify =
           cksum_filter->verify(*s->info.env); // valid or no supplied cksum
       cksum = get<1>(cksum_verify);
-      if (std::get<0>(cksum_verify)) {
+      /* a server-default checksum has no client value to verify against */
+      if (std::get<0>(cksum_verify) || !client_cksum) {
         buffer::list cksum_bl;
         cksum->encode(cksum_bl);
         emplace_attr(RGW_ATTR_CKSUM, std::move(cksum_bl));
@@ -7683,6 +7721,18 @@ void RGWInitMultipart::execute(optional_yield y)
    * FLAG_COMPOSITE is set, the algorithm can be used with a composite/
    * digest checksum (e.g., it's not CRC64NVME) */
   upload->cksum_flags = cksum_flags;
+  if (cksum_algo == rgw::cksum::Type::none) {
+    /* no checksum requested: the parts get the server default
+     * (rgw_default_checksum_algorithm, a CRC type), which combines into a
+     * full-object checksum. Only the upload records it; the response still
+     * reports no checksum algorithm */
+    const auto default_type = rgw::putobj::default_cksum_type(s->cct);
+    if (default_type != rgw::cksum::Type::none) {
+      upload->cksum_type = default_type;
+      upload->cksum_flags = rgw::cksum::Cksum::FLAG_FULL_OBJECT |
+                            rgw::cksum::Cksum::FLAG_SERVER_DEFAULT;
+    }
+  }
 
   op_ret = upload->init(this, s->yield, s->owner, s->dest_placement, attrs);
   if (op_ret == 0) {
@@ -7952,7 +8002,13 @@ void RGWCompleteMultipart::execute(optional_yield y)
     return;
   }
 
-  op_ret = verify_encryption(meta_obj->get_attrs(), upload->cksum_type);
+  /* a checksum RGW chose (rgw_default_checksum_algorithm) must not change
+   * what the client has to send: treat the upload as unchecksummed here */
+  const bool server_default_cksum =
+    upload->cksum_flags & rgw::cksum::Cksum::FLAG_SERVER_DEFAULT;
+  op_ret = verify_encryption(meta_obj->get_attrs(),
+                             server_default_cksum ? rgw::cksum::Type::none
+                                                  : upload->cksum_type);
   if (op_ret < 0) {
     return;
   }
@@ -7965,7 +8021,17 @@ void RGWCompleteMultipart::execute(optional_yield y)
   if (upload->cksum_type != rgw::cksum::Type::none) {
     op_ret = try_sum_part_cksums(this, s->cct, upload.get(), parts, cksum,
 				 armored_cksum, y);
-    if (op_ret < 0) {
+    if (op_ret < 0 && server_default_cksum) {
+      /* e.g. a part written by an RGW without the default (during an
+       * upgrade); the client asked for no checksum, so complete without one */
+      ldpp_dout(this, 1) << "WARNING: could not combine the part checksums of "
+			 << "upload " << upload_id << " (server default "
+			 << to_string(upload->cksum_type) << "), ret=" << op_ret
+			 << "; completing without a checksum" << dendl;
+      cksum.reset();
+      armored_cksum.reset();
+      op_ret = 0;
+    } else if (op_ret < 0) {
       ldpp_dout(this, 16) << "ERROR: try_sum_part_cksums failed, obj="
 			  << meta_obj << " ret=" << op_ret << dendl;
       return;
@@ -8003,9 +8069,13 @@ void RGWCompleteMultipart::execute(optional_yield y)
      * checksum algorithm.
      *
      * [1] https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html
+     *
+     * a checksum of another algorithm than a server-default one is not
+     * comparable; it is ignored, as it would be without the default
      */
 
-    if (! supplied_cksum.empty()) {
+    if (! supplied_cksum.empty() &&
+        !(server_default_cksum && hdr_cksum.type != cksum->type)) {
       const std::string_view acm = *armored_cksum;
       const std::string_view scm = supplied_cksum;
       if (scm != acm) {
