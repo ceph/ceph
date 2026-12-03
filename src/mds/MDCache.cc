@@ -984,6 +984,78 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
  * merge with parent and/or child subtrees, if is it appropriate.
  * merge can ONLY happen if both parent and child have unambiguous auth.
  */
+/*
+ * @dir has just become a subtree root inside @root's subtree: move the
+ * bounds of @root that are nested beneath @dir under @dir.
+ *
+ * Scanning every bound of @root costs O(bounds) for each new subtree,
+ * so adding many bounds one by one (e.g. replaying an ESubtreeMap with
+ * a big bound list) is quadratic.  A new subtree usually has few cached
+ * descendants, so walk the cache below @dir instead, stopping at the
+ * first subtree roots, and fall back to the scan only when the walk
+ * gets longer than the scan would be.
+ */
+void MDCache::claim_nested_bounds(CDir *root, CDir *dir)
+{
+  auto& rbounds = subtrees.at(root);
+  auto& dbounds = subtrees.at(dir);
+
+  std::vector<CDir*> found;
+  std::vector<CDir*> stack{dir};
+  size_t budget = rbounds.size();
+  bool walked = true;
+  while (!stack.empty() && walked) {
+    CDir *d = stack.back();
+    stack.pop_back();
+    for (auto it = d->begin(); it != d->end(); ++it) {
+      if (budget-- == 0) {
+	walked = false;
+	break;
+      }
+      auto dnl = it->second->get_linkage();
+      if (!dnl->is_primary())
+	continue;
+      CInode *in = dnl->get_inode();
+      if (!in->is_dir())
+	continue;
+      for (CDir *sub : in->get_dirfrags()) {
+	if (sub->is_subtree_root())
+	  found.push_back(sub);
+	else
+	  stack.push_back(sub);
+      }
+    }
+  }
+
+  if (walked) {
+    for (auto b : found) {
+      auto p = rbounds.find(b);
+      if (p == rbounds.end())
+	continue;
+      dout(10) << "  claiming child bound " << *b << dendl;
+      dbounds.insert(b);
+      rbounds.erase(p);
+    }
+    if (!g_conf()->mds_debug_subtrees)
+      return;
+    // debug: the scan below must find nothing more to claim.
+    for (auto b : rbounds)
+      ceph_assert(get_subtree_root(b->get_parent_dir()) != dir);
+    return;
+  }
+
+  auto p = rbounds.begin();
+  while (p != rbounds.end()) {
+    if (get_subtree_root((*p)->get_parent_dir()) == dir) {
+      dout(10) << "  claiming child bound " << **p << dendl;
+      dbounds.insert(*p);
+      p = rbounds.erase(p);
+    } else {
+      ++p;
+    }
+  }
+}
+
 void MDCache::adjust_subtree_auth(CDir *dir, mds_authority_t auth, bool adjust_pop)
 {
   dout(7) << "adjust_subtree_auth " << dir->get_dir_auth() << " -> " << auth
@@ -1019,16 +1091,7 @@ void MDCache::adjust_subtree_auth(CDir *dir, mds_authority_t auth, bool adjust_p
     dir->set_dir_auth(auth);
     
     // move items nested beneath me, under me.
-    auto p = subtrees[root].begin();
-    while (p != subtrees[root].end()) {
-      if (get_subtree_root((*p)->get_parent_dir()) == dir) {
-	// move under me
-	dout(10) << "  claiming child bound " << **p << dendl;
-	subtrees[dir].insert(*p); 
-	p = subtrees[root].erase(p);
-      } else
-	++p;
-    }
+    claim_nested_bounds(root, dir);
     
     // i am a bound of the parent subtree.
     subtrees[root].insert(dir); 
@@ -1170,16 +1233,7 @@ void MDCache::adjust_bounded_subtree_auth(CDir *dir, const set<CDir*>& bounds, m
     dir->set_dir_auth(auth);
     
     // move items nested beneath me, under me.
-    auto p = subtrees[root].begin();
-    while (p != subtrees[root].end()) {
-      if (get_subtree_root((*p)->get_parent_dir()) == dir) {
-	// move under me
-	dout(10) << "  claiming child bound " << **p << dendl;
-	subtrees[dir].insert(*p); 
-	p = subtrees[root].erase(p);
-      } else
-	++p;
-    }
+    claim_nested_bounds(root, dir);
     
     // i am a bound of the parent subtree.
     subtrees[root].insert(dir); 
