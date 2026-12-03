@@ -42,6 +42,7 @@
 #include "messages/MClientCaps.h"
 #include "messages/MExportCaps.h"
 #include "messages/MExportCapsAck.h"
+#include "messages/MCacheExpire.h"
 #include "messages/MExportDir.h"
 #include "messages/MExportDirAck.h"
 #include "messages/MExportDirCancel.h"
@@ -1026,6 +1027,55 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
  * check if directory is too large to be export in whole. If it is,
  * choose some subdirs, whose total size is suitable.
  */
+/*
+ * Drop the dentries of the subtree that nothing uses before the export
+ * freezes it.  A dentry is expireable only when neither it nor its inode
+ * is pinned: no client caps or leases, nothing dirty, no replicas, no
+ * auth pins, no open dirfrags beneath it.  Such a dentry is clean, so
+ * the importer loads it from the dirfrag object again when it is needed;
+ * moving it only makes the export longer while the subtree is frozen and
+ * the importer journal it in EImportStart.  This is what the cache trim
+ * would do with these dentries on the exporter after the export anyway.
+ */
+void Migrator::export_trim_unused(CDir *dir)
+{
+  CInode *diri = dir->get_inode();
+  if (diri->is_stray() || diri->is_mdsdir())
+    return;
+
+  vector<CDir*> dirs = {dir};
+  vector<CDentry*> unused;
+  while (!dirs.empty()) {
+    CDir *d = dirs.back();
+    dirs.pop_back();
+    for (auto& p : *d) {
+      CDentry *dn = p.second;
+      CDentry::linkage_t *dnl = dn->get_linkage();
+      if (dnl->is_primary() && dnl->get_inode()->is_dir()) {
+	for (auto& sub : dnl->get_inode()->get_dirfrags()) {
+	  if (!sub->is_subtree_root())  // nested exports stay where they are
+	    dirs.push_back(sub);
+	}
+      }
+      if (dn->lru_is_expireable())
+	unused.push_back(dn);
+    }
+  }
+
+  MDCache::expiremap expiremap;
+  uint64_t trimmed = 0;
+  for (auto& dn : unused) {
+    if (!mdcache->trim_dentry(dn, expiremap))
+      trimmed++;
+  }
+  mdcache->send_expire_messages(expiremap);
+
+  dout(7) << "trimmed " << trimmed << " of " << unused.size()
+	  << " unused dentries of " << *dir << dendl;
+  if (mds->logger)
+    mds->logger->inc(l_mds_export_trimmed, trimmed);
+}
+
 void Migrator::maybe_split_export(CDir* dir, uint64_t max_size, bool null_okay,
 				  vector<pair<CDir*, size_t> >& results)
 {
@@ -1281,6 +1331,9 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
   }
 
   ceph_assert(g_conf()->mds_kill_export_at != 1);
+
+  if (g_conf().get_val<bool>("mds_export_trim_unused"))
+    export_trim_unused(dir);
 
   auto parent = it->second.parent;
 

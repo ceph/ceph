@@ -3860,6 +3860,8 @@ void MDSRank::create_logger()
                             "Imports failed in the prep stage");
     mds_plb.add_u64_counter(l_mds_export_fast, "export_fast",
                             "Empty and clean subtrees exported without the prep stage");
+    mds_plb.add_u64_counter(l_mds_export_trimmed, "export_trimmed",
+                            "Unused dentries dropped from subtrees before exporting them");
     mds_plb.add_time_avg(l_mds_export_frozen_lat, "export_frozen_lat",
                          "Time the subtree of an export stays frozen");
     {
