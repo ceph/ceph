@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <sqlite3.h>
 
