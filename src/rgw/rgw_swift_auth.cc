@@ -187,6 +187,26 @@ bool TempURLEngine::is_disallowed_header_present(const req_info& info) const
                      });
 }
 
+/* The signature covers the method, the expiry and the path, but not the
+ * query. OpenStack Swift drops every query parameter of a TempURL request
+ * but its own; here the query has already chosen the operation when the
+ * request is authenticated, so it is checked for the parameters below. */
+bool is_tempurl_disallowed_param_present(const RGWHTTPArgs& args)
+{
+  /* "put" stores the body as a static large object manifest and "delete"
+   * deletes a manifest together with its segments; "get" reads the manifest
+   * of the signed path itself. */
+  bool exists = false;
+  const std::string& mm = args.get("multipart-manifest", &exists);
+  if (exists && mm != "get") {
+    return true;
+  }
+
+  /* Each archive entry is written as <object>/<entry>. A TempURL for a prefix
+   * already allows those writes, one for a single object does not. */
+  return args.exists("extract-archive") && !args.exists("temp_url_prefix");
+}
+
 std::string extract_swift_subuser(const std::string& swift_user_name)
 {
   size_t pos = swift_user_name.find(':');
@@ -377,6 +397,12 @@ TempURLEngine::authenticate(const DoutPrefixProvider* dpp, const req_state* cons
 
   if (is_disallowed_header_present(s->info)) {
     ldout(cct, 5) << "temp url rejected due to disallowed header" << dendl;
+    return result_t::reject(-EINVAL);
+  }
+
+  if (is_tempurl_disallowed_param_present(s->info.args)) {
+    ldpp_dout(dpp, 5) << "temp url rejected due to disallowed query parameter"
+                      << dendl;
     return result_t::reject(-EINVAL);
   }
 
