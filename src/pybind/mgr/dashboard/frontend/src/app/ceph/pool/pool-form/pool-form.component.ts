@@ -151,7 +151,8 @@ export class PoolFormComponent extends CdForm implements OnInit {
     public actionLabels: ActionLabelsI18n,
     private rbdMirroringService: RbdMirroringService,
     private monitorService: MonitorService,
-    private cdr: ChangeDetectorRef
+    private cdr: ChangeDetectorRef,
+    private location: Location
   ) {
     super();
     this.editing = this.router.url.startsWith(`/pool/${URLVerbs.EDIT}`);
