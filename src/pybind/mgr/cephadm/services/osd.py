@@ -303,10 +303,17 @@ class OSDService(CephService):
         else:
             return "Created no osd(s) on host %s; already created?" % host
 
-    def prepare_drivegroup(self, drive_group: DriveGroupSpec) -> List[Tuple[str, DriveSelection]]:
+    def prepare_drivegroup(self, drive_group: DriveGroupSpec,
+                           only_host: Optional[str] = None) -> List[Tuple[str, DriveSelection]]:
         # 1) use fn_filter to determine matching_hosts
         matching_hosts = drive_group.placement.filter_matching_hostspecs(
             self.mgr.cache.get_schedulable_hosts())
+        if only_host is not None:
+            # e.g. a preview for one host: don't build a DriveSelection for
+            # every other host the spec matches
+            matching_hosts = [h for h in matching_hosts if h == only_host]
+        if not matching_hosts:
+            return []
         # 2) Map the inventory to the InventoryHost object
         host_ds_map = []
 
@@ -396,10 +403,7 @@ class OSDService(CephService):
             osd_id_claims = OsdIdClaims(self.mgr)
 
             # prepare driveselection
-            for host, ds in self.prepare_drivegroup(osdspec):
-                if host != for_host:
-                    continue
-
+            for host, ds in self.prepare_drivegroup(osdspec, only_host=for_host):
                 # driveselection for host
                 cmds: List[str] = self.driveselection_to_ceph_volume(ds,
                                                                      osd_id_claims.filtered_by_host(

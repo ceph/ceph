@@ -63,3 +63,37 @@ class TestPrepareDrivegroup:
             out = OSDService(mgr).prepare_drivegroup(_spec())
         assert [h for h, _ in out] == ['host1']
         assert ds.call_args.args[1] == []
+
+    def test_only_host(self) -> None:
+        mgr = _fake_mgr(HOSTS, {'host3': 2})
+        with mock.patch('cephadm.services.osd.DriveSelection') as ds:
+            out = OSDService(mgr).prepare_drivegroup(_spec(), only_host='host3')
+        assert [h for h, _ in out] == ['host3']
+        assert ds.call_count == 1
+        assert ds.call_args.kwargs['existing_daemons'] == 2
+
+    def test_only_host_not_matching(self) -> None:
+        mgr = _fake_mgr(HOSTS, {})
+        with mock.patch('cephadm.services.osd.DriveSelection') as ds:
+            assert OSDService(mgr).prepare_drivegroup(_spec(), only_host='other') == []
+        assert ds.call_count == 0
+        assert mgr.cache.get_daemons_by_service.call_count == 0
+
+
+class TestGeneratePreviews:
+
+    def test_selection_built_only_for_the_preview_host(self) -> None:
+        mgr = _fake_mgr(HOSTS, {})
+        mgr.cache.devices = {h: [Device(path=f'/dev/{h}', available=True)] for h in HOSTS}
+        # another matching host with no device inventory yet (e.g. just
+        # added) must not break the preview of this host
+        del mgr.cache.devices['host7']
+        svc = OSDService(mgr)
+        with mock.patch('cephadm.services.osd.DriveSelection') as ds, \
+                mock.patch('cephadm.services.osd.OsdIdClaims'), \
+                mock.patch.object(OSDService, 'driveselection_to_ceph_volume',
+                                  return_value=[]) as to_cv:
+            assert svc.generate_previews([_spec()], 'host3') == []
+        assert ds.call_count == 1
+        assert ds.call_args.args[1][0].path == '/dev/host3'
+        assert to_cv.call_count == 1
