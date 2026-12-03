@@ -143,6 +143,7 @@ from cephadmlib.logging import (
     cephadm_init_logging,
     Highlight,
     LogDestination,
+    write_cephadm_logrotate_config,
 )
 from cephadmlib.systemd import (
     check_unit,
@@ -5177,10 +5178,8 @@ def _rm_cluster(ctx: CephadmContext, keep_logs: bool, zap_osds: bool) -> None:
         )
         unlink_file(Path(ctx.unit_dir) / 'ceph.target', ignore_errors=True)
 
-        # rm cephadm logrotate config
-        unlink_file(Path(ctx.logrotate_dir) / 'cephadm', ignore_errors=True)
-
         if not keep_logs:
+            write_cephadm_logrotate_config(ctx, cleanup=True)
             # remove all cephadm logs
             for fname in glob(f'{ctx.log_dir}/cephadm.log*'):
                 os.remove(fname)

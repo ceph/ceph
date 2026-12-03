@@ -24,6 +24,12 @@
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
 
+* Cephadm uses a standalone rule to rotate ``cephadm.log`` unless the
+  Debian ``ceph-common`` or RPM ``ceph-base`` package supplies the wildcard
+  rule that covers it. Those packages now install a comment-only
+  ``/etc/logrotate.d/cephadm`` on client and cluster hosts so older cephadm
+  versions leave rotation to the packaged rule.
+
 * RBD: The Python ``Image.list_lockers()`` method now returns a dictionary
   containing ``tag``, ``exclusive``, and ``lockers`` fields even when no clients
   hold the lock, instead of an empty list. Callers should check the

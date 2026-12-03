@@ -505,6 +505,10 @@ Group:         System/Filesystems
 %endif
 Provides:      ceph-test:/usr/bin/ceph-kvstore-tool
 Requires:      ceph-common = %{_epoch_prefix}%{version}-%{release}
+Requires(post): ceph-common = %{_epoch_prefix}%{version}-%{release}
+Requires(postun): ceph-common
+Requires(post): %{__python3}
+Requires(postun): %{__python3}
 Requires:      librbd1 = %{_epoch_prefix}%{version}-%{release}
 Requires:      librados2 = %{_epoch_prefix}%{version}-%{release}
 Requires:      libcephfs2 = %{_epoch_prefix}%{version}-%{release}
@@ -535,6 +539,8 @@ Summary:        Utility to bootstrap Ceph clusters
 BuildArch:      noarch
 Requires:       lvm2
 Requires:       python3
+Requires(post): %{__python3}
+Requires(preun): %{__python3}
 Requires:       openssh-server
 Requires:       which
 %if 0%{?weak_deps}
@@ -1925,6 +1931,7 @@ install -m 0644 -D systemd/ceph.tmpfiles.d %{buildroot}%{_tmpfilesdir}/ceph-comm
 install -m 0644 -D systemd/50-ceph.preset %{buildroot}%{_presetdir}/50-ceph.preset
 mkdir -p %{buildroot}%{_sbindir}
 install -m 0644 -D src/logrotate.conf %{buildroot}%{_sysconfdir}/logrotate.d/ceph
+install -D -m 0644 src/cephadm/cephadmlib/logrotate.py %{buildroot}%{_datadir}/ceph/cephadm-logrotate/logrotate.py
 chmod 0644 %{buildroot}%{_docdir}/ceph/sample.ceph.conf
 install -m 0644 -D COPYING %{buildroot}%{_docdir}/ceph/COPYING
 install -m 0644 -D etc/sysctl/90-ceph-osd.conf %{buildroot}%{_sysctldir}/90-ceph-osd.conf
@@ -2076,6 +2083,7 @@ fi
 if [ $1 -eq 1 ] ; then
 /usr/bin/systemctl start ceph.target ceph-crash.service >/dev/null 2>&1 || :
 fi
+%{__python3} -I %{_datadir}/ceph/cephadm-logrotate/logrotate.py package %{_sysconfdir}/logrotate.d
 
 %preun base
 %if 0%{?suse_version}
@@ -2088,11 +2096,24 @@ fi
 %postun base
 /sbin/ldconfig
 %systemd_postun ceph.target
+if [ "$1" -eq 0 ]; then
+    %{__python3} -I %{_datadir}/ceph/cephadm-logrotate/logrotate.py remove-owner %{_sysconfdir}/logrotate.d %{_localstatedir}/log/ceph/cephadm.log \
+        || echo "Unable to update log rotation. Verify %{_localstatedir}/log/ceph/cephadm.log rotation after removal." >&2
+fi
 
 %pre -n cephadm
 getent group cephadm >/dev/null || groupadd -r cephadm
 getent passwd cephadm >/dev/null || useradd -r -g cephadm -s /bin/bash -c "cephadm user for mgr/cephadm" -d %{_sharedstatedir}/cephadm cephadm
 exit 0
+
+%post -n cephadm
+(cd / && PYTHONPATH=%{_sbindir}/cephadm %{__python3} -s -m cephadmlib.logrotate cephadm %{_sysconfdir}/logrotate.d)
+
+%preun -n cephadm
+if [ "$1" -eq 0 ]; then
+    (cd / && PYTHONPATH=%{_sbindir}/cephadm %{__python3} -s -m cephadmlib.logrotate remove-cephadm %{_sysconfdir}/logrotate.d %{_localstatedir}/log/ceph/cephadm.log) \
+        || echo "Unable to update log rotation. Verify %{_localstatedir}/log/ceph/cephadm.log rotation after removal." >&2
+fi
 
 %if ! 0%{?suse_version}
 %postun -n cephadm
@@ -2170,6 +2191,7 @@ exit 0
 %{_mandir}/man8/rgw-policy-test.8*
 %{_mandir}/man8/rgw-restore-bucket-index.8*
 %dir %{_datadir}/ceph/
+%{_datadir}/ceph/cephadm-logrotate/
 %{_datadir}/ceph/known_hosts_drop.ceph.com
 %{_datadir}/ceph/id_rsa_drop.ceph.com
 %{_datadir}/ceph/id_rsa_drop.ceph.com.pub

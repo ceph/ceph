@@ -30,6 +30,23 @@ case "$1" in
         rm -rf /var/log/ceph
         rm -rf /etc/ceph
 
+        # On remove the wildcard conffile still rotates the log. On purge
+        # the conffile, the log and possibly Python have already gone.
+        if [ -d /etc/logrotate.d ]; then
+            (
+                flock -x 9 || exit 1
+                rule=/etc/logrotate.d/cephadm
+                if [ -e /etc/logrotate.d/ceph ]; then
+                    echo "Review /etc/logrotate.d/ceph and $rule and ensure exactly one rule rotates cephadm.log." >&2
+                elif [ -f "$rule" ] && [ ! -L "$rule" ] && \
+                   printf '%s\n' '# cephadm.log is rotated by the packaged /var/log/ceph/*.log rule.' | cmp -s - "$rule"; then
+                    rm -f "$rule" && sync /etc/logrotate.d
+                elif [ -e "$rule" ] || [ -L "$rule" ]; then
+                    echo "Preserving $rule. Verify that it rotates /var/log/ceph/cephadm.log after purge." >&2
+                fi
+            ) 9</etc/logrotate.d || echo "Unable to update log rotation. Verify /etc/logrotate.d/cephadm after purge." >&2
+        fi
+
         if [ -f /etc/shadow ]; then
             usermod -L -e 1 $SERVER_USER
         else
