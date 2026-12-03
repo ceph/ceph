@@ -749,6 +749,14 @@ options:
     time the subtree stays frozen.  Older MDS daemons cannot import such an
     export, so enable this only when every MDS daemon in the file system
     supports it.
+- name: mds_debug_subtree_map_stats
+  type: bool
+  level: dev
+  desc: Log what each part of a new subtree map takes in bytes
+  long_desc: When a major log segment starts, encode the parts of its subtree
+    map once more to log the bytes of the subtree list, dirfrags, inodes,
+    xattrs, old inodes and snaprealms.  This holds mds_lock longer and is for
+    debugging only.
   default: false
   services:
   - mds

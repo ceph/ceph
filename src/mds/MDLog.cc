@@ -98,6 +98,19 @@ void MDLog::create_logger()
   plb.add_u64_counter(l_mdl_replayed, "replayed", "Events replayed",
 		      "repl", PerfCountersBuilder::PRIO_INTERESTING);
   plb.add_time_avg(l_mdl_jlat, "jlat", "Journaler flush latency");
+  plb.add_time_avg(l_mdl_smap_build, "smap_build",
+                   "Time to build a subtree map (holding mds_lock)");
+  plb.add_time_avg(l_mdl_smap_encode, "smap_encode",
+                   "Time to encode a subtree map (submit thread)");
+  plb.add_u64(l_mdl_smap_bytes, "smap_bytes",
+              "Size of the last subtree map", NULL, 0, unit_t(UNIT_BYTES));
+  plb.add_u64(l_mdl_smap_seg_bytes, "smap_seg_bytes",
+              "Journal bytes from the previous subtree map to the last one",
+              NULL, 0, unit_t(UNIT_BYTES));
+  plb.add_u64(l_mdl_smap_subtrees, "smap_subtrees", "Subtrees in the last subtree map");
+  plb.add_u64(l_mdl_smap_bounds, "smap_bounds", "Subtree bounds in the last subtree map");
+  plb.add_u64(l_mdl_smap_dirs, "smap_dirs", "Dirfrags in the last subtree map");
+  plb.add_u64(l_mdl_smap_inodes, "smap_inodes", "Inodes in the last subtree map");
   plb.add_u64_counter(l_mdl_evex, "evex", "Total expired events");
   plb.add_u64_counter(l_mdl_evtrm, "evtrm", "Trimmed events");
   plb.add_u64_counter(l_mdl_segadd, "segadd", "Segments added");
@@ -452,7 +465,9 @@ void MDLog::_segment_upkeep()
   // start a new segment?
   if (minor_segments_since_last_major_segment > minor_segments_per_major_segment) {
     dout(10) << __func__ << ": starting new major segment, current " << *ls << dendl;
+    utime_t start = ceph_clock_now();
     auto sle = mds->mdcache->create_subtree_map();
+    note_subtree_map(sle, ceph_clock_now() - start);
     _submit_entry(sle, NULL);
   } else if (ls->end/period != ls->offset/period || ls->num_events >= events_per_segment) {
     dout(10) << __func__ << ": starting new segment, current " << *ls << dendl;
@@ -467,6 +482,102 @@ void MDLog::_segment_upkeep()
     sle->set_type(EVENT_SUBTREEMAP_TEST);
     _submit_entry(sle, NULL);
   }
+}
+
+/*
+ * Count what a subtree map holds.  With mds_debug_subtree_map_stats, also
+ * break its encoded size down by part; this encodes the parts once more,
+ * holding mds_lock, so it is for debugging only.
+ */
+void MDLog::note_subtree_map(ESubtreeMap *sle, utime_t build)
+{
+  const EMetaBlob& mb = sle->metablob;
+  uint64_t nbounds = 0, ninodes = mb.roots.size();
+  for (const auto& [df, bounds] : sle->subtrees)
+    nbounds += bounds.size();
+  for (const auto& [df, lump] : mb.lump_map)
+    ninodes += lump.get_dfull().size();
+
+  logger->tinc(l_mdl_smap_build, build);
+  logger->set(l_mdl_smap_subtrees, sle->subtrees.size());
+  logger->set(l_mdl_smap_bounds, nbounds);
+  logger->set(l_mdl_smap_dirs, mb.lump_map.size());
+  logger->set(l_mdl_smap_inodes, ninodes);
+
+  if (!g_conf().get_val<bool>("mds_debug_subtree_map_stats"))
+    return;
+
+  const uint64_t features = mds->mdsmap->get_up_features();
+  uint64_t fnode = 0, inode = 0, xattrs = 0, old_inodes = 0, srnode = 0;
+  uint64_t fullbit_other = 0, remote = 0, null = 0;
+  uint64_t nxattrs = 0, nold = 0, nsrnode = 0, nremote = 0, nnull = 0;
+  auto count_fullbit = [&](const EMetaBlob::fullbit& fb) {
+    bufferlist all, in, xa, oi;
+    fb.encode(all, features);
+    fb.inode->encode(in, features);
+    if (fb.xattrs && !fb.xattrs->empty()) {
+      encode(*fb.xattrs, xa);
+      nxattrs++;
+    }
+    if (fb.old_inodes && !fb.old_inodes->empty()) {
+      for (const auto& [last, old] : *fb.old_inodes) {
+        encode(last, oi);
+        old.encode(oi, features);
+      }
+      nold++;
+    }
+    if (fb.snapbl.length())
+      nsrnode++;
+    uint64_t parts = in.length() + xa.length() + oi.length() + fb.snapbl.length();
+    inode += in.length();
+    xattrs += xa.length();
+    old_inodes += oi.length();
+    srnode += fb.snapbl.length();
+    fullbit_other += all.length() > parts ? all.length() - parts : 0;
+  };
+  for (const auto& fb : mb.roots)
+    count_fullbit(fb);
+  for (const auto& [df, lump] : mb.lump_map) {
+    bufferlist bl;
+    lump.fnode->encode(bl);
+    fnode += bl.length();
+    for (const auto& fb : lump.get_dfull())
+      count_fullbit(fb);
+    for (const auto& rb : lump.get_dremote()) {
+      bufferlist b;
+      rb.encode(b);
+      remote += b.length();
+      nremote++;
+    }
+    for (const auto& nb : lump.get_dnull()) {
+      bufferlist b;
+      nb.encode(b);
+      null += b.length();
+      nnull++;
+    }
+  }
+  bufferlist total, map;
+  sle->encode(total, features);
+  encode(sle->subtrees, map);
+  encode(sle->ambiguous_subtrees, map);
+
+  dout(1) << "subtree map: " << total.length() << " bytes"
+          << " build " << build
+          << " subtrees " << sle->subtrees.size()
+          << " bounds " << nbounds
+          << " ambiguous " << sle->ambiguous_subtrees.size()
+          << " dirs " << mb.lump_map.size()
+          << " inodes " << ninodes
+          << " | map " << map.length()
+          << " fnode " << fnode
+          << " inode " << inode
+          << " xattrs " << xattrs << "/" << nxattrs
+          << " old_inodes " << old_inodes << "/" << nold
+          << " srnode " << srnode << "/" << nsrnode
+          << " fullbit_other " << fullbit_other
+          << " remote " << remote << "/" << nremote
+          << " null " << null << "/" << nnull
+          << dendl;
 }
 
 /**
@@ -624,9 +735,17 @@ void MDLog::_submit_thread()
       auto&& ls = le->_segment;
       // encode it, with event type
       bufferlist bl;
+      utime_t encode_start = ceph_clock_now();
       le->encode_with_header(bl, features);
 
       uint64_t write_pos = journaler->get_write_pos();
+      if (le->get_type() == EVENT_SUBTREEMAP) {
+        logger->tinc(l_mdl_smap_encode, ceph_clock_now() - encode_start);
+        logger->set(l_mdl_smap_bytes, bl.length());
+        if (last_subtree_map_pos && write_pos > last_subtree_map_pos)
+          logger->set(l_mdl_smap_seg_bytes, write_pos - last_subtree_map_pos);
+        last_subtree_map_pos = write_pos;
+      }
 
       le->set_start_off(write_pos);
       if (dynamic_cast<SegmentBoundary*>(le)) {
