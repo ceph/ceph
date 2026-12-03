@@ -1,4 +1,5 @@
 import dataclasses
+import errno
 import logging
 import time
 
@@ -2334,3 +2335,495 @@ def test_apply_keeps_secrets_out_of_sqlite():
     for key in keys:
         raw = smb.sqlite_store.SqliteStore.get_object(db_store, key)
         assert _SECRET not in repr(raw), key
+
+
+class _SubvolResolver(smb.handler._FakePathResolver):
+    """Fake resolver where subvolumes can be 'deleted' after creation,
+    like `ceph fs subvolume rm`.
+    """
+
+    def __init__(self):
+        self.deleted = set()
+
+    def resolve(self, volume, subvolumegroup, subvolume, path):
+        if subvolume in self.deleted:
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                f'subvolume {subvolume} does not exist',
+                retcode=-errno.ENOENT,
+            )
+        return super().resolve(volume, subvolumegroup, subvolume, path)
+
+    resolve_exists = resolve
+
+
+@pytest.fixture
+def stale_handler():
+    resolver = _SubvolResolver()
+    ext_store = smb.config_store.MemConfigStore()
+    h = smb.handler.ClusterConfigHandler(
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=ext_store,
+        priv_store=ext_store,
+        path_resolver=resolver,
+        mon_cmd_issuer=None,
+        tool_execer=_FakeToolExecer(),
+    )
+    h.resolver = resolver  # test convenience
+    return h
+
+
+def _stale_setup(h):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    rg = h.apply([cluster])
+    assert rg.success, rg.to_simplified()
+    share10 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=_cephfs(volume='mycephfs', subvolume='sv10', path='/'),
+    )
+    rg = h.apply([share10], create_only=True)
+    assert rg.success, rg.to_simplified()
+    h.resolver.deleted.add('sv10')  # subvolume removed behind our back
+    return share10
+
+
+def _public_shares(h):
+    return h.public_store['smb2', 'config.smb'].get()['shares']
+
+
+def _share11():
+    return smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share11',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+
+
+def test_share_create_with_stale_share_publishes_new_share(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    share11 = _share11()
+    rg = h.apply([share11], create_only=True)
+
+    assert rg.success, rg.to_simplified()
+    assert rg.one().src == share11
+    # the new share is published, the stale one is left out
+    assert 'share11' in _public_shares(h)
+    assert 'share10' not in _public_shares(h)
+    # the stale share is still known to the internal store
+    assert ('shares', 'smb2.share10') in h.internal_store.data
+    # the user is told about the stale share
+    extra = rg.one().status['additional_results']
+    assert len(extra) == 1
+    assert extra[0]['success'] is False
+    assert extra[0]['share_id'] == 'share10'
+    assert extra[0]['cluster_id'] == 'smb2'
+    assert extra[0]['subvolume_id'] == 'sv10'
+    assert "Subvolume issue for cluster 'smb2' with share 'share10'" in (
+        extra[0]['msg']
+    )
+    # reported as additional info only: the target itself succeeded
+    assert rg.one().success
+    assert not rg.one().warnings
+
+
+def test_share_rm_with_stale_share_unpublishes_share(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    h.apply([_share11()], create_only=True)
+    assert 'share11' in _public_shares(h)
+
+    rm = smb.resources.RemovedShare(cluster_id='smb2', share_id='share11')
+    rg = h.apply([rm])
+
+    assert rg.success, rg.to_simplified()
+    assert rg.one().src == rm
+    assert ('shares', 'smb2.share11') not in h.internal_store.data
+    assert 'share11' not in _public_shares(h)
+    extra = rg.one().status['additional_results']
+    assert [e['share_id'] for e in extra] == ['share10']
+
+
+def test_stale_share_does_not_block_other_shares(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    h.apply([_share11()], create_only=True)
+    # a later unrelated change still republishes the healthy shares
+    share12 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share12',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+    rg = h.apply([share12], create_only=True)
+    assert rg.success, rg.to_simplified()
+    assert set(_public_shares(h)) == {'share11', 'share12'}
+
+
+def test_apply_without_stale_share_has_no_additional_results(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    h.resolver.deleted.clear()
+    rg = h.apply([_share11()], create_only=True)
+    assert rg.success
+    assert 'additional_results' not in (rg.one().status or {})
+    assert set(_public_shares(h)) == {'share10', 'share11'}
+
+
+def test_transient_resolution_error_does_not_unpublish_share(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    h.resolver.deleted.clear()
+    h.apply([_share11()], create_only=True)
+    assert set(_public_shares(h)) == {'share10', 'share11'}
+    before = h.public_store['smb2', 'config.smb'].get()
+
+    orig = h.resolver.resolve
+
+    def _flaky(volume, subvolumegroup, subvolume, path):
+        if subvolume == 'sv10':
+            # e.g. mon timeout / EAGAIN: not proof that the subvolume is gone
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                'mon busy', retcode=-errno.EAGAIN
+            )
+        return orig(volume, subvolumegroup, subvolume, path)
+
+    h.resolver.resolve = _flaky
+    share12 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share12',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+    # the sync aborts with a clean error instead of treating the share as
+    # gone or raising a raw (quoted) KeyError
+    rg = h.apply([share12], create_only=True)
+    assert not rg.success
+    res = rg.one()
+    assert res.msg == (
+        "share 'share10': unable to resolve subvolume: mon busy"
+    )
+    assert not res.msg.startswith("'")
+    assert res.src == share12
+    assert res.status['hint']['note']
+    # live shares must not have been dropped from the public config
+    assert h.public_store['smb2', 'config.smb'].get() == before
+    # nothing external was written by the failed sync
+    assert h.public_store['smb2', 'config.smb'].get() == before
+    # the change itself was saved and is published by the next good sync
+    assert ('shares', 'smb2.share12') in h.internal_store.data
+    h.resolver.resolve = orig
+    rg = h.apply([share12])
+    assert rg.success, rg.to_simplified()
+    assert set(_public_shares(h)) == {'share10', 'share11', 'share12'}
+
+
+def test_stale_warning_reaches_user_for_non_cluster_result(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    ug = smb.resources.UsersAndGroups(
+        users_groups_id='ug1',
+        values=smb.resources.UserGroupSettings(
+            users=[{'name': 'u1', 'password': 'pw'}],
+            groups=[],
+        ),
+        linked_to_cluster='smb2',
+    )
+    rg = h.apply([ug])
+    assert rg.success, rg.to_simplified()
+    extra = rg.one().status['additional_results']
+    assert [e['share_id'] for e in extra] == ['share10']
+
+
+def test_share_create_with_missing_subvolume_is_clean_error(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    share13 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share13',
+        cephfs=_cephfs(volume='mycephfs', subvolume='sv10', path='/'),
+    )
+    rg = h.apply([share13], create_only=True)
+    assert not rg.success
+    msg = rg.one().msg
+    assert 'unable to resolve subvolume' in msg
+    assert 'sv10' in msg
+    assert not msg.startswith("'")
+    assert ('shares', 'smb2.share13') not in h.internal_store.data
+
+
+def test_stale_report_not_attached_to_unrelated_cluster(stale_handler):
+    h = stale_handler
+    ug = smb.resources.UsersAndGroups(
+        users_groups_id='ug1',
+        values=smb.resources.UserGroupSettings(
+            users=[{'name': 'u1', 'password': 'pw'}],
+            groups=[],
+        ),
+        linked_to_cluster='smb2',
+    )
+    # smb2 references ug1, so changing ug1 re-syncs smb2
+    smb2 = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.RESOURCE,
+                ref='ug1',
+            ),
+        ],
+    )
+    share10 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=_cephfs(volume='mycephfs', subvolume='sv10', path='/'),
+    )
+    rg = h.apply([smb2, ug, share10])
+    assert rg.success, rg.to_simplified()
+    h.resolver.deleted.add('sv10')
+
+    other = _cluster(
+        cluster_id='other1',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    ug2 = smb.resources.UsersAndGroups(
+        users_groups_id='ug1',
+        values=smb.resources.UserGroupSettings(
+            users=[{'name': 'u2', 'password': 'pw'}],
+            groups=[],
+        ),
+        linked_to_cluster='smb2',
+    )
+    # the unrelated cluster result comes first in the batch
+    rg = h.apply([other, ug2])
+    assert rg.success, rg.to_simplified()
+    by_type = {type(r.src).__name__: r for r in rg.resources()}
+    # the stale share belongs to smb2: report it on smb2's linked result
+    # and never on the unrelated cluster's result
+    assert 'additional_results' not in (by_type['Cluster'].status or {})
+    extra = by_type['UsersAndGroups'].status['additional_results']
+    assert [e['share_id'] for e in extra] == ['share10']
+    assert extra[0]['cluster_id'] == 'smb2'
+
+
+def test_missing_subvolume_during_case_sensitivity_check(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+
+    # the subvolume vanishes between resolve_exists and the case
+    # sensitivity lookup
+    def _gone(volume, subvolumegroup, subvolume, path):
+        raise smb.fs.CephFSSubvolumeResolutionError(
+            'subvolume sv20 does not exist', retcode=-errno.ENOENT
+        )
+
+    h.resolver.resolve_case_sensitivity = _gone
+    share20 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share20',
+        cephfs=_cephfs(volume='mycephfs', subvolume='sv20', path='/'),
+    )
+    rg = h.apply([share20], create_only=True)
+    assert not rg.success
+    msg = rg.one().msg
+    assert msg == 'unable to resolve subvolume: subvolume sv20 does not exist'
+    assert ('shares', 'smb2.share20') not in h.internal_store.data
+
+
+def test_empty_resolution_reason_has_fallback():
+    err = smb.fs.CephFSSubvolumeResolutionError('', retcode=-errno.ENOENT)
+    assert err.reason == 'subvolume not found'
+    err = smb.fs.CephFSSubvolumeResolutionError()
+    assert err.reason == 'subvolume not found'
+    assert not err.is_missing
+
+
+def test_resolution_error_is_missing_only_for_enoent():
+    cls = smb.fs.CephFSSubvolumeResolutionError
+    assert cls('x', retcode=-errno.ENOENT).is_missing
+    assert cls('x', retcode=errno.ENOENT).is_missing
+    assert not cls('x', retcode=-errno.EAGAIN).is_missing
+    assert not cls('x', retcode=-errno.EINVAL).is_missing
+    assert not cls('x').is_missing
+
+
+def test_stale_share_without_subvolume_omits_subvolume_id(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    share_nosv = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share30',
+        cephfs=_cephfs(volume='mycephfs', path='/dir'),
+    )
+    h.apply([share_nosv], create_only=True)
+    orig = h.resolver.resolve
+
+    def _vol_gone(volume, subvolumegroup, subvolume, path):
+        if not subvolume and path == '/dir':
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                'volume mycephfs does not exist', retcode=-errno.ENOENT
+            )
+        return orig(volume, subvolumegroup, subvolume, path)
+
+    h.resolver.resolve = _vol_gone
+    rm = smb.resources.RemovedShare(cluster_id='smb2', share_id='share11')
+    rg = h.apply([rm])
+    assert rg.success, rg.to_simplified()
+    extra = {e['share_id']: e for e in rg.one().status['additional_results']}
+    assert set(extra) == {'share10', 'share30'}
+    assert extra['share10']['subvolume_id'] == 'sv10'
+    assert 'subvolume_id' not in extra['share30']
+
+
+def test_stale_share_still_counts_for_persistent_handles(stale_handler):
+    h = stale_handler
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    share10 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=_cephfs(volume='mycephfs', subvolume='sv10', path='/'),
+        availability=smb.resources.ShareAvailability(persistent_handles=True),
+    )
+    rg = h.apply([cluster, share10])
+    assert rg.success, rg.to_simplified()
+    h.resolver.deleted.add('sv10')
+
+    share41 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share41',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+    rg = h.apply([share41], create_only=True)
+    assert rg.success, rg.to_simplified()
+    cfg = h.public_store['smb2', 'config.smb'].get()
+    assert 'share10' not in cfg['shares']
+    # a temporarily stale share must not flip the cluster-wide setting
+    opts = cfg['globals']['smb2']['options']
+    assert opts['persistent handles'] == 'yes'
+
+
+def test_apply_unchanged_stale_share_succeeds(stale_handler):
+    h = stale_handler
+    share10 = _stale_setup(h)
+    # re-apply the full spec: the stale share is unchanged, so it must not
+    # fail the batch. A new share in the same batch is still created.
+    rg = h.apply([share10, _share11()])
+    assert rg.success, rg.to_simplified()
+    assert 'share11' in _public_shares(h)
+    assert 'share10' not in _public_shares(h)
+    extra = [
+        e
+        for r in rg.resources()
+        for e in (r.status or {}).get('additional_results', [])
+    ]
+    assert [e['share_id'] for e in extra] == ['share10']
+
+
+def test_apply_changed_stale_share_is_rejected(stale_handler):
+    h = stale_handler
+    share10 = _stale_setup(h)
+    changed = dataclasses.replace(share10, comment='changed')
+    rg = h.apply([changed])
+    assert not rg.success
+    assert rg.one().msg.startswith('unable to resolve subvolume')
+
+
+def test_apply_new_share_with_missing_subvolume_is_rejected(stale_handler):
+    h = stale_handler
+    share10 = _stale_setup(h)
+    # same definition as the stale share but under a new id
+    clone = dataclasses.replace(share10, share_id='share99', name='share99')
+    rg = h.apply([clone])
+    assert not rg.success
+    assert rg.one().msg.startswith('unable to resolve subvolume')
+    assert ('shares', 'smb2.share99') not in h.internal_store.data
+
+
+def test_failed_config_generation_writes_nothing_external(stale_handler):
+    h = stale_handler
+    _stale_setup(h)
+    h.resolver.deleted.clear()
+    ug = smb.resources.UsersAndGroups(
+        users_groups_id='ug1',
+        values=smb.resources.UserGroupSettings(
+            users=[{'name': 'u1', 'password': 'pw'}],
+            groups=[],
+        ),
+        linked_to_cluster='smb2',
+    )
+    smb2 = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.RESOURCE,
+                ref='ug1',
+            ),
+        ],
+    )
+    assert h.apply([smb2, ug]).success
+    keys_before = set(h.public_store)
+    cfg_before = h.public_store['smb2', 'config.smb'].get()
+
+    orig = h.resolver.resolve
+
+    def _flaky(volume, subvolumegroup, subvolume, path):
+        if subvolume == 'sv10':
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                'mon busy', retcode=-errno.EAGAIN
+            )
+        return orig(volume, subvolumegroup, subvolume, path)
+
+    h.resolver.resolve = _flaky
+    ug2 = dataclasses.replace(
+        ug,
+        values=smb.resources.UserGroupSettings(
+            users=[{'name': 'u2', 'password': 'pw'}], groups=[]
+        ),
+    )
+    rg = h.apply([ug2])
+    assert not rg.success
+    # neither the public config nor any other external object was touched
+    assert set(h.public_store) == keys_before
+    assert h.public_store['smb2', 'config.smb'].get() == cfg_before
+
+
+def test_apply_only_unchanged_stale_share_still_reports(stale_handler):
+    h = stale_handler
+    share10 = _stale_setup(h)
+    rg = h.apply([share10])
+    assert rg.success, rg.to_simplified()
+    res = rg.one()
+    assert res.status['state'] == smb.enums.State.PRESENT
+    extra = res.status['additional_results']
+    assert [e['share_id'] for e in extra] == ['share10']
+
+
+def test_resolution_error_survives_copy_and_pickle():
+    import copy
+    import pickle
+
+    err = smb.fs.CephFSSubvolumeResolutionError('gone', retcode=-errno.ENOENT)
+    for dup in (copy.copy(err), pickle.loads(pickle.dumps(err))):
+        assert dup.retcode == -errno.ENOENT
+        assert dup.is_missing
+        assert dup.reason == 'gone'

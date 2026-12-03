@@ -1,8 +1,10 @@
+import errno
 import json
 
 import pytest
 
 import smb
+from smb.tests.test_handler import _SubvolResolver
 
 
 def _cluster(**kwargs):
@@ -1585,3 +1587,105 @@ def test_overlapping_shares_result_state(tmodule, monkeypatch):
     assert rr1['resource_type'] == 'ceph.smb.share'
     assert rr1['cluster_id'] == 'foo'
     assert rr1['share_id'] == 'sthree'
+
+
+@pytest.fixture
+def stale_module():
+    resolver = _SubvolResolver()
+    mod = smb.module.Module(
+        'smb',
+        '',
+        '',
+        internal_store=smb.config_store.MemConfigStore(),
+        public_store=smb.config_store.MemConfigStore(),
+        priv_store=smb.config_store.MemConfigStore(),
+        path_resolver=resolver,
+        authorizer=smb.handler._FakeAuthorizer(),
+        update_orchestration=False,
+        earmark_resolver=smb.handler._FakeEarmarkResolver(),
+    )
+    mod.resolver = resolver
+    return mod
+
+
+def test_cmd_share_rm_and_create_with_stale_share(stale_module):
+    mod = stale_module
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    share10 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=smb.resources.CephFSStorage(
+            volume='cephfs', subvolume='sv10', path='/'
+        ),
+    )
+    rg = mod._handler.apply([cluster, share10])
+    assert rg.success, rg.to_simplified()
+    mod.resolver.deleted.add('sv10')
+
+    def _shares():
+        return mod._public_store['smb2', 'config.smb'].get()['shares']
+
+    # create must succeed (exit 0, no traceback) and publish the new share
+    res, body, status = mod.share_create.command(
+        cluster_id='smb2',
+        share_id='share11',
+        cephfs_volume='cephfs',
+        path='/',
+    )
+    assert res == 0, (body, status)
+    assert 'share11' in _shares()
+    assert 'share10' not in _shares()
+    bdata = json.loads(body)
+    assert bdata['success'] is True
+    assert [e['share_id'] for e in bdata['additional_results']] == ['share10']
+    assert bdata['additional_results'][0]['subvolume_id'] == 'sv10'
+    assert 'warnings' not in bdata
+
+    # remove must succeed (exit 0, no traceback) and unpublish the share
+    res, body, status = mod.share_rm.command('smb2', 'share11')
+    assert res == 0, (body, status)
+    assert json.loads(body)['state'] == 'removed'
+    assert 'share11' not in _shares()
+
+
+def test_cmd_share_update_qos_with_missing_subvolume(stale_module):
+    mod = stale_module
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    share10 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=smb.resources.CephFSStorage(
+            volume='cephfs', subvolume='sv10', path='/'
+        ),
+    )
+    rg = mod._handler.apply([cluster, share10])
+    assert rg.success, rg.to_simplified()
+    mod.resolver.deleted.add('sv10')
+
+    # must return a normal failed result, not raise a traceback
+    res, body, status = mod.share_update_qos.command(
+        cluster_id='smb2', share_id='share10', read_iops_limit=100
+    )
+    assert res == -errno.EAGAIN
+    bdata = json.loads(body)
+    assert bdata['success'] is False
+    assert bdata['msg'] == (
+        'unable to resolve subvolume: subvolume sv10 does not exist'
+    )
+    assert bdata['resource']['share_id'] == 'share10'
