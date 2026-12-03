@@ -2696,7 +2696,7 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
 
     if (vallen < 0 && errno == ERANGE) {
       vallen = nsfs::fgetxattr(fd, keyptr, nullptr, 0);
-      if (vallen >= 0) {
+      if (vallen > 0) {
 	value.resize(vallen);
 	vp = value.data();
 	vallen = nsfs::fgetxattr(fd, keyptr, vp, vallen);
