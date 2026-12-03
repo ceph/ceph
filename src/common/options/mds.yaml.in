@@ -723,6 +723,21 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_export_trim_unused
+  type: bool
+  level: advanced
+  desc: Drop the unused dentries of a subtree before exporting it
+  long_desc: Before freezing a subtree to export it, drop from the cache the
+    dentries that nothing uses (no client caps or leases, nothing dirty, no
+    replicas, no open dirfrags beneath them).  They are clean, so the new auth
+    loads them from the directory objects when they are needed.  The export
+    then only moves the dentries in use, and the subtree stays frozen for a
+    shorter time.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_export_fast_empty
   type: bool
   level: advanced

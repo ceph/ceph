@@ -250,6 +250,7 @@ protected:
 
   void handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m);
   void export_frozen(CDir *dir, uint64_t tid);
+  void export_trim_unused(CDir *dir);
   bool export_try_fast(CDir *dir, export_state_t& stat, const std::set<CDir*>& bounds);
   void handle_export_prep_ack(const cref_t<MExportDirPrepAck> &m);
   void export_sessions_flushed(CDir *dir, uint64_t tid);
