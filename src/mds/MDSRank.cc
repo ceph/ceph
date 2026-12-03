@@ -3860,6 +3860,35 @@ void MDSRank::create_logger()
                             "Imports failed in the prep stage");
     mds_plb.add_u64_counter(l_mds_export_fast, "export_fast",
                             "Empty and clean subtrees exported without the prep stage");
+    mds_plb.add_time_avg(l_mds_export_frozen_lat, "export_frozen_lat",
+                         "Time the subtree of an export stays frozen");
+    {
+      // values are in usec and exported inodes
+      PerfHistogramCommon::axis_config_d time_axis{
+        "Time (usec)",
+        PerfHistogramCommon::SCALE_LOG2,
+        0,
+        100,  // 100 usec
+        24,   // up to ~7 minutes
+      };
+      PerfHistogramCommon::axis_config_d size_axis{
+        "Exported inodes",
+        PerfHistogramCommon::SCALE_LOG2,
+        0,
+        1,
+        24,
+      };
+      mds_plb.add_u64_counter_histogram(
+        l_mds_export_freeze_hist, "export_freeze_histogram",
+        time_axis, size_axis,
+        "Histogram of the time to freeze the subtree of a finished export"
+        " and its exported inodes");
+      mds_plb.add_u64_counter_histogram(
+        l_mds_export_frozen_hist, "export_frozen_histogram",
+        time_axis, size_axis,
+        "Histogram of the time the subtree of a finished export stays frozen"
+        " and its exported inodes");
+    }
     mds_plb.add_u64_counter(l_mds_openino_backtrace_fetch, "openino_backtrace_fetch",
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",

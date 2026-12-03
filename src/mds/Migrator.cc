@@ -129,6 +129,8 @@ struct Migrator::export_state_t {
   int num_remote_waiters = 0; // number of remote authpin waiters
   std::shared_ptr<export_base_t> parent;
   bool fast = false;  // empty and clean subtree, no prep stage
+  utime_t frozen_stamp;  // when the subtree got frozen
+  uint64_t num_exported_inodes = 0;
 };
 
 struct Migrator::import_state_t {
@@ -1519,9 +1521,10 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
   ceph_assert(it->second.state == EXPORT_FREEZING);
   ceph_assert(dir->is_frozen_tree_root());
 
+  it->second.frozen_stamp = ceph_clock_now();
   if (mds->logger)
     mds->logger->tinc(l_mds_export_freeze_lat,
-                      ceph_clock_now() - it->second.get_start_time(EXPORT_FREEZING));
+                      it->second.frozen_stamp - it->second.get_start_time(EXPORT_FREEZING));
 
   if (!it->second.mut) {
     it->second.mut = new MutationImpl();
@@ -1848,6 +1851,7 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
   encode_export_dir(req->export_data, dir, // recur start point
                     exported_client_map, exported_client_metadata_map,
                     num_exported_inodes);
+  it->second.num_exported_inodes = num_exported_inodes;
   encode(exported_client_map, req->client_map, mds->mdsmap->get_up_features());
   encode(exported_client_metadata_map, req->client_map);
 
@@ -2466,6 +2470,17 @@ void Migrator::export_finish(CDir *dir)
   //  (we do this _after_ removing EXPORTBOUND pins, to allow merges)
   dir->unfreeze_tree();
   mdcache->try_subtree_merge(dir);
+
+  if (mds->logger) {
+    auto& stat = it->second;
+    utime_t freeze = stat.frozen_stamp - stat.get_start_time(EXPORT_FREEZING);
+    utime_t frozen = ceph_clock_now() - stat.frozen_stamp;
+    mds->logger->tinc(l_mds_export_frozen_lat, frozen);
+    mds->logger->hinc(l_mds_export_freeze_hist, freeze.to_nsec() / 1000,
+                      stat.num_exported_inodes);
+    mds->logger->hinc(l_mds_export_frozen_hist, frozen.to_nsec() / 1000,
+                      stat.num_exported_inodes);
+  }
 
   // no more auth subtree? clear scatter dirty
   if (!dir->get_inode()->is_auth() &&
