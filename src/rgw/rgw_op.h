@@ -1534,6 +1534,9 @@ public:
   void execute(optional_yield y) override;
 
   virtual int get_params(optional_yield y) = 0;
+  /// Whether the request sets the container's ACL, which takes more than the
+  /// write grant that the rest of its metadata needs.
+  virtual bool sets_acl() const = 0;
   void send_response() override = 0;
   const char* name() const override { return "put_bucket_metadata"; }
   RGWOpType get_type() override { return RGW_OP_PUT_METADATA_BUCKET; }

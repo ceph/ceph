@@ -5785,6 +5785,23 @@ int RGWPutMetadataBucket::verify_permission(optional_yield y)
     return -EACCES;
   }
 
+  /* A write grant does not cover the container's ACL: as in Swift, only the
+   * owner and the admins of the owner's account may set it. It is also
+   * checked as s3:PutBucketAcl is for a request without a canned ACL, so
+   * that a bucket or identity policy applies. */
+  if (sets_acl()) {
+    if (!rgw::swift::may_set_container_acls(this, *s->auth.identity,
+                                            s->bucket->get_owner(),
+                                            s->user_acl)) {
+      return -EACCES;
+    }
+    rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", "");
+    rgw_iam_add_buckettags(this, s);
+    if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketAcl)) {
+      return -EACCES;
+    }
+  }
+
   return 0;
 }
 

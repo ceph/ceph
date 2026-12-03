@@ -126,6 +126,13 @@ add_executable(unittest_rgw_cors
 add_ceph_unittest(unittest_rgw_cors)
 target_link_libraries(unittest_rgw_cors ${rgw_libs})
 
+# unittest_rgw_swift_container_post_acl
+if(WITH_RADOSGW_RADOS)
+add_executable(unittest_rgw_swift_container_post_acl test_rgw_swift_container_post_acl.cc)
+add_ceph_unittest(unittest_rgw_swift_container_post_acl)
+target_link_libraries(unittest_rgw_swift_container_post_acl unit-main ${rgw_libs})
+endif()
+
 
 # unittest_rgw_frontend_type
 add_executable(unittest_rgw_frontend_type

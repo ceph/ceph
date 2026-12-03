@@ -10,6 +10,7 @@
 struct ACLOwner;
 class DoutPrefixProvider;
 class RGWAccessControlPolicy;
+namespace rgw::auth { class Identity; }
 
 namespace rgw::swift {
 
@@ -27,6 +28,14 @@ int create_container_policy(const DoutPrefixProvider *dpp,
 /// one policy to another.
 void merge_policy(uint32_t rw_mask, const RGWAccessControlPolicy& src,
                   RGWAccessControlPolicy& dest);
+
+/// Whether an identity may set a container's X-Container-Read and
+/// X-Container-Write: the bucket's owner, or a user granted admin in the
+/// owner's Swift account ACL. account_acl counts only if it is that owner's.
+bool may_set_container_acls(const DoutPrefixProvider* dpp,
+                            const rgw::auth::Identity& identity,
+                            const rgw_owner& bucket_owner,
+                            const RGWAccessControlPolicy& account_acl);
 
 /// Format the policy in terms of X-Container-Read/X-Container-Write strings.
 void format_container_acls(const RGWAccessControlPolicy& policy,
