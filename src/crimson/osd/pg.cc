@@ -657,6 +657,14 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
       })
     );
   }).then_interruptible([this, trimmed=to_trim] {
+    // Trim failed (corrupt clone or ENOENT). Leave the snap queued and
+    // stop. Classic snap trimming goes to NotTrimming and keeps the error.
+    if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      logger().debug("{}: snaptrim_error, leaving snap {} queued",
+                     *this, trimmed);
+      return seastar::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::yes);
+    }
     logger().debug("{}: trimmed snap={}", *this, trimmed);
     snap_trimq.erase(trimmed);
     return seastar::make_ready_future<seastar::stop_iteration>(
@@ -673,7 +681,6 @@ void PG::on_active_actmap()
 void PG::initiate_snap_trim()
 {
   logger().debug("{}: {} snap_trimq={}", *this, __func__, snap_trimq);
-  peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
 
   // Kick snap trim if active and clean
   if (peering_state.is_active() && peering_state.is_clean()) {
@@ -691,6 +698,11 @@ void PG::initiate_snap_trim()
     if (snap_trimq.empty()) {
       return;
     }
+    // Clear only when a new trim run starts. A map can arrive while a
+    // failed run is still in trim_snap(), and clearing the flag there
+    // makes that run drop the snap. on_change() is the other clearer,
+    // and it interrupts the run.
+    peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
     Ref<PG> pg_ref = this;
     std::ignore = interruptor::with_interruption([this] {
       return interruptor::repeat(
@@ -710,7 +722,12 @@ void PG::initiate_snap_trim()
         logger().debug("{}: PG::initiate_snap_trim() finished trimming",
                        *this);
         peering_state.state_clear(PG_STATE_SNAPTRIM);
-        peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
+        // Leave SNAPTRIM_ERROR set. It was cleared when this attempt
+        // started, and a clean finish does not set it.
+        if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+          logger().info("{}: snap trimming stopped with snaptrim_error",
+                        *this);
+        }
         return seastar::now();
       });
     }, [this](std::exception_ptr eptr) {
