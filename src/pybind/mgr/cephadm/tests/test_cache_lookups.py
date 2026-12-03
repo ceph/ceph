@@ -1,10 +1,11 @@
+import json
 from typing import Dict, List
 from unittest import mock
 from unittest.mock import MagicMock
 
 from orchestrator import DaemonDescription
 
-from cephadm.inventory import HostCache
+from cephadm.inventory import HostCache, Inventory
 
 
 def _fake_mgr() -> MagicMock:
@@ -48,3 +49,41 @@ class TestGetDaemonsByType:
                         wraps=lambda t: {'osd': ['osd']}.get(t, [])) as m:
             assert len(cache.get_daemons_by_type('osd')) == 40
         assert m.call_count == 1
+
+
+def _inventory_mgr(hosts: Dict[str, dict]) -> MagicMock:
+    mgr = _fake_mgr()
+    mgr.get_store.side_effect = lambda k, *a: json.dumps(hosts) if k == 'inventory' else None
+    mgr.offline_hosts = set()
+    return mgr
+
+
+HOSTS = {
+    'host1': {'hostname': 'host1', 'addr': '10.0.0.1', 'labels': ['_admin'], 'status': ''},
+    'host2': {'hostname': 'host2', 'addr': '10.0.0.2', 'labels': ['_no_schedule'], 'status': ''},
+    'host3': {'hostname': 'host3', 'addr': '10.0.0.3', 'labels': [], 'status': 'maintenance'},
+    'host4': {'hostname': 'host4', 'addr': '10.0.0.4', 'labels': [], 'status': ''},
+    'host5': {'hostname': 'host5', 'addr': '10.0.0.5', 'labels': ['_no_schedule', 'x'],
+              'status': 'Offline'},
+}
+
+
+class TestInventoryGetSpec:
+
+    def test_matches_all_specs(self) -> None:
+        mgr = _inventory_mgr(HOSTS)
+        mgr.offline_hosts = {'host4'}
+        inv = Inventory(mgr)
+        for spec in inv.all_specs():
+            one = inv.get_spec(spec.hostname)
+            assert one is not None
+            assert one.to_json() == spec.to_json()
+            assert one.status == spec.status
+
+    def test_unknown_or_alias_name(self) -> None:
+        inv = Inventory(_inventory_mgr(HOSTS))
+        inv.update_known_hostnames('host1', 'host1', 'host1.example.com')
+        assert inv.get_spec('nope') is None
+        # known aliases resolve through _get_stored_name() elsewhere, but
+        # the list-based lookups this replaces never matched them either
+        assert inv.get_spec('host1.example.com') is None

@@ -343,6 +343,17 @@ class Inventory:
     def all_specs(self) -> List[HostSpec]:
         return [self.spec_from_dict(v) for v in list(self._inventory.values())]
 
+    def get_spec(self, host: str) -> Optional[HostSpec]:
+        """
+        Return the HostSpec of one host: the same spec all_specs() returns
+        for it, without building one for every host. ``host`` must be the
+        name the host is stored under; returns None for any other name.
+        """
+        info = self._inventory.get(host)
+        if info is None:
+            return None
+        return self.spec_from_dict(info)
+
     def get_host_with_state(self, state: str = "") -> List[str]:
         """return a list of host names in a specific state"""
         return [h for h in list(self._inventory) if self._inventory[h].get("status", "").lower() == state]
