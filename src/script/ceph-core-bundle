@@ -2027,16 +2027,34 @@ GDB_WRAPPER = """\
 #   CEPH_SRC=~/ceph ./gdb   map sources to a checkout of {sha1}
 [ -n "$CEPH_SRC" ] && CEPH_SRC=$(cd "$CEPH_SRC" && pwd)
 cd "$(dirname "$0")" || exit 1
+here=$(pwd)
+# gdb reads the paths in gdbinit as words: no way to quote these
+case "$here" in
+  *[[:space:]]*|*\\"*|*\\'*|*\\\\*)
+    echo "ceph-core-bundle: gdb cannot load files from a path containing" \\
+      "spaces or quotes: $here" >&2
+    echo "move or symlink the package to a plain path" >&2
+    exit 1 ;;
+esac
+case "$CEPH_SRC" in
+  *\\"*|*\\\\*)
+    echo "ceph-core-bundle: CEPH_SRC must not contain a double quote or" \\
+      "backslash: $CEPH_SRC" >&2
+    exit 1 ;;
+esac
+# '#' and '&' are special in the sed replacement below
+esc=$(printf '%s\\n' "$here" | sed 's/[#&\\\\]/\\\\&/g')
 # macOS gdb has no libthread_db support: drop that (last) line there
 case "$(uname -s)" in
-  Linux) sed "s#@BUNDLE@#$(pwd)#g" gdbinit ;;
-  *) sed -e "s#@BUNDLE@#$(pwd)#g" -e "/libthread-db/d" gdbinit ;;
+  Linux) sed "s#@BUNDLE@#$esc#g" gdbinit ;;
+  *) sed -e "s#@BUNDLE@#$esc#g" -e "/libthread-db/d" gdbinit ;;
 esac > .gdbinit.run
 if [ "$1" = "--clion" ]; then
   # IDE use: the IDE loads program + core itself, so keep only settings
   grep -vE "^(file|core-file) " .gdbinit.run > clion.gdbinit
   [ -n "$CEPH_SRC" ] && [ "{srcprefix}" != relative ] &&
-    echo "set substitute-path {srcprefix} $CEPH_SRC" >> clion.gdbinit
+    echo "set substitute-path \\"{srcprefix}\\" \\"$CEPH_SRC\\"" \\
+      >> clion.gdbinit
   cat <<CLION
 CLion (or any IDE driving gdb):
  1. Settings > Build, Execution, Deployment > Toolchains > Debugger:
@@ -2058,11 +2076,14 @@ if [ -n "$CEPH_SRC" ]; then
   if [ "{srcprefix}" = relative ]; then
     # deb builds record '<cmake subdir>/./src/<file>'; one rule per subdir
     find "$CEPH_SRC/src" -mindepth 1 -maxdepth 3 -type d -not -path '*/.*' |
-      sed "s|^$CEPH_SRC/src/\\(.*\\)|set substitute-path \\1/. $CEPH_SRC|" \\
-      > .srcmap.gdb
-    echo "set substitute-path ./src $CEPH_SRC/src" >> .srcmap.gdb
+      while IFS= read -r d; do
+        sub=${{d#"$CEPH_SRC/src/"}}
+        echo "set substitute-path \\"$sub/.\\" \\"$CEPH_SRC\\""
+      done > .srcmap.gdb
+    echo "set substitute-path \\"./src\\" \\"$CEPH_SRC/src\\"" >> .srcmap.gdb
   else
-    echo "set substitute-path {srcprefix} $CEPH_SRC" > .srcmap.gdb
+    echo "set substitute-path \\"{srcprefix}\\" \\"$CEPH_SRC\\"" \\
+      > .srcmap.gdb
   fi
   set -- -ix .srcmap.gdb "$@"
 fi
@@ -2455,6 +2476,25 @@ def make_bundle(core_src, args, out, check=None):
         sysroot, mods, c.link_map(exe_base),
         lean={m["path"] for m in sys_mods} if args.lean else (),
         compress=args.compress_debug)
+    sha1s = sorted(t for t in tried if t)
+    if repo:
+        build_error = None
+    elif not sha1s:
+        build_error = ("no ceph sha1 in the core or job config (give "
+                       "--sha1, --image or --debug-repo)")
+    else:
+        build_error = (f"ceph build {', '.join(s[:10] for s in sha1s)} not "
+                       "on shaman (CI builds expire after ~2-3 weeks; "
+                       "downstream builds are never there): ceph frames "
+                       "have no debuginfo unless --debug-repo provides it")
+    # the distro the core's userland came from, when it is not just the
+    # library source (RHEL cores use centos/N packages)
+    if os_id:
+        os_name = f"{os_id} {os_ver}".strip()
+    elif info.get("os_type"):
+        os_name = f"{info['os_type']} {info.get('os_version', '')}".strip()
+    else:
+        os_name = None
     status = {m["path"]: {
         "build_id": m["build_id"],
         "origin": "ceph" if m in ceph_mods else "distro",
@@ -2470,10 +2510,10 @@ def make_bundle(core_src, args, out, check=None):
         "exe": exe, "psargs": c.psargs, "signal": c.signo,
         "signal_name": SIGNALS.get(c.signo), "threads": c.threads,
         "distro": distro,
-        "build_error": None if repo else (
-            f"ceph build {sorted(t for t in tried if t)} for {distro}/"
-            f"{flavor} not available on shaman (chacra builds expire after "
-            "~2-3 weeks): ceph frames will have no debuginfo"),
+        "os": os_name,
+        "image": image_used,
+        "sha1_candidates": sha1s,
+        "build_error": build_error,
         "build": repo and {"sha1": repo.rec["sha1"],
                            "version": repo.rec["extra"].get("version"),
                            "flavor": repo.rec["flavor"], "repo": repo.url},
@@ -2606,21 +2646,50 @@ def detect_src_prefix(out):
     return None
 
 
+def distro_text(m):
+    """'centos/9', or 'centos/9 (os rhel 9.6)' when the OS is named
+    differently from the package source."""
+    os_name = m.get("os")
+    if os_name and os_name.split()[0] != m["distro"].split("/")[0]:
+        return f"{m['distro']} (os {os_name})"
+    return m["distro"]
+
+
+def build_text(m):
+    """One sentence on which ceph build the core is from."""
+    b = m.get("build")
+    if b:
+        return (f"Build {b.get('version') or 'unknown version'} "
+                f"(sha1 {b.get('sha1')}, {b.get('flavor')})")
+    shas = ", ".join(x[:10] for x in m.get("sha1_candidates") or [])
+    return ("Build not found; the core names " +
+            (f"sha1 {shas}" if shas else "no sha1"))
+
+
 def write_report(out, m):
     log("running gdb for report.txt")
+    b = m["build"]
+    build = (f"build   : {b.get('version') or 'unknown version'} sha1 "
+             f"{b.get('sha1')} ({b.get('flavor')})" if b else
+             "build   : none found; core names sha1 " +
+             (", ".join(x[:10] for x in m.get("sha1_candidates") or [])
+              or "none"))
     hdr = [
         "# ceph-core-bundle report",
         f"process : {m['psargs']}",
         f"signal  : {m['signal']} {m['signal_name'] or ''}",
         f"threads : {m['threads']}",
-        f"build   : {(m['build'] or {}).get('version')} "
-        f"sha1 {(m['build'] or {}).get('sha1')} {m['distro']}",
-        f"job     : {m['job'].get('job_dir')}",
+        build,
+        *([f"image   : {m['image']}"] if not b and m.get("image") else []),
+        f"distro  : {distro_text(m)}",
+        *([f"job     : {m['job']['job_dir']}"] if m["job"].get("job_dir")
+          else []),
         *([f"WARNING : {m['build_error']}"] if m.get("build_error") else []),
         *([f"WARNING : executable {m['exe']} not found (not a ceph binary?)"]
           if m["exe"] in m["missing_binary"] or m["exe"] not in m["modules"]
           else []),
-        f"failure : {m['job'].get('failure_reason')}",
+        *([f"failure : {m['job']['failure_reason']}"]
+          if m["job"].get("failure_reason") else []),
         *[f"CORE PROBLEM : {p}" for p in
           (m.get("core_check") or {}).get("problems", [])],
         f"missing binaries : {m['missing_binary']}",
@@ -2639,13 +2708,15 @@ def write_report(out, m):
 
 def write_readme(out, m):
     b = m.get("build") or {}
+    job = "".join(f"{k}: {m['job'][f]}\n" for k, f in (
+        ("Teuthology job", "job_dir"), ("Failure", "failure_reason"))
+        if m["job"].get(f))
+    srcpfx = m.get("source_prefix") or "the build's source paths"
     txt = f"""# Core bundle: {m['psargs']}
 
 Signal {m['signal']} {m['signal_name'] or ''}, {m['threads']} threads.
-Build {b.get('version')} (sha1 {b.get('sha1')}, {m['distro']}, {b.get('flavor')}).
-Teuthology job: {m['job'].get('job_dir')}
-Failure: {m['job'].get('failure_reason')}
-
+{build_text(m)}, distro {distro_text(m)}.
+{job}
 Everything gdb needs is in this directory (core, `sysroot/` holding the
 exact binaries and `sysroot/usr/lib/debug` holding the debuginfo, all
 matched by build-id).  No ceph install or container is needed.
@@ -2666,8 +2737,8 @@ matched by build-id).  No ceph install or container is needed.
     ./gdb -batch -ex 'frame 5' -ex 'p *this'
     ./gdb -batch -ex 'thread find <name>'        # thread by name
     CEPH_SRC=~/git/ceph ./gdb -batch -ex 'frame 5' -ex list
-        # needs `git checkout {b.get('sha1')}` in that tree; maps
-        # {m.get('source_prefix')} -> $CEPH_SRC
+        # needs `git checkout {b.get('sha1') or '<sha1>'}` in that tree; maps
+        # {srcpfx} -> $CEPH_SRC
 
 Batch mode (`-batch -ex ...`) is best for scripts/LLM agents: each call
 re-reads debuginfo (a few seconds up to ~1 min for ceph-osd), so ask for
@@ -3102,7 +3173,10 @@ def write_package_readme(pkg, rows):
         "| # | core | check | signal | process | build |",
         "|---|---|---|---|---|---|"]
     for n, label, r, m, c in rows:
-        b = ((m or {}).get("build") or {}).get("version") or "?"
+        mb = (m or {}).get("build") or {}
+        shas = (m or {}).get("sha1_candidates") or []
+        b = mb.get("version") or (
+            f"sha1 {shas[0][:10]} (not found)" if shas else "?")
         lines.append(
             f"| {n} | `{label}` | {'OK' if r['ok'] else 'DAMAGED'} | "
             f"{(m or {}).get('signal_name') or r.get('signal')} | "
