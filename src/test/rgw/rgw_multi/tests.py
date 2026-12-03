@@ -7717,3 +7717,85 @@ def test_stale_metadata_applied_after_concurrent_updates():
     assert owner == uid_b2, \
         'secondary bucket.instance owner is %r, expected the latest update %r: ' \
         'metadata sync applied the older update after the newer one' % (owner, uid_b2)
+
+# the secondary generates its own version, so each store bumps it
+def instance_ver(zone_conn, key):
+    return meta_entry(zone_conn, 'bucket.instance:' + key).get('ver', {}).get('ver')
+
+class MetaSyncFetchDelay(MetaSyncStoreDelay):
+    """ Like MetaSyncStoreDelay, but sleeps before fetching a bucket.instance
+    entry (delay_meta_sync_bucket_instance_fetch).
+    """
+    def engage(self):
+        self.cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_sec',
+                                 str(self.delay_sec)])
+        self.cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_pattern',
+                                 'delay_meta_sync_bucket_instance_fetch'])
+        time.sleep(self.config_delay)
+
+def test_redundant_metadata_apply_skipped_on_retry():
+    """ Metadata sync does not store the same bucket.instance update twice
+
+    Delay the first update before its fetch
+    (delay_meta_sync_bucket_instance_fetch), apply a second update meanwhile
+    so it is queued as a retry. The delayed fetch returns the second update,
+    and the retry fetches the same version again. Without the fix the retry
+    stores it a second time.
+    """
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    master, secondary, bucket, instance_key, (uid_b1, uid_b2) = \
+        create_bucket_with_two_owners(zonegroup_conns, 'red')
+    delay = MetaSyncFetchDelay(secondary.zone)
+    try:
+        zonegroup_meta_checkpoint(zonegroup)
+        owner_0 = instance_owner(secondary, instance_key)
+        assert owner_0, 'secondary has no owner for bucket.instance:%s' % instance_key
+        base_ver = instance_ver(secondary, instance_key)
+
+        with delay:
+            delay.engage()
+
+            # first update: sleeps before the fetch
+            link_bucket(master, bucket, uid_b1)
+            assert instance_owner(master, instance_key) == uid_b1, \
+                'master did not record the first update'
+
+            # the entrypoint is not delayed: new owner there, old owner on the
+            # instance means the instance entry is sleeping, not just queued
+            def instance_update_delayed():
+                return (entrypoint_owner(secondary, bucket.name) == uid_b1 and
+                        instance_owner(secondary, instance_key) == owner_0)
+
+            delayed = False
+            for _ in range(15):
+                time.sleep(2)
+                if instance_update_delayed():
+                    time.sleep(3)
+                    delayed = instance_update_delayed()
+                    break
+                if instance_owner(secondary, instance_key) == uid_b1:
+                    break # applied without a delay
+            assert delayed, 'could not delay the bucket.instance update on the secondary'
+
+            # the second update and the retry must not be delayed
+            delay.release()
+
+            # queued as a retry of the sleeping entry
+            link_bucket(master, bucket, uid_b2)
+            assert instance_owner(master, instance_key) == uid_b2, \
+                'master did not record the second update'
+
+            # the sleeping entry resumes after delay_sec
+            zone_meta_checkpoint(secondary.zone)
+
+            # read before the cleanup below removes the bucket
+            owner = instance_owner(secondary, instance_key)
+            applies = instance_ver(secondary, instance_key) - base_ver
+    finally:
+        remove_users(master, (uid_b1, uid_b2))
+
+    assert owner == uid_b2, \
+        'secondary bucket.instance owner is %r, expected the latest update %r' % (owner, uid_b2)
+    assert applies == 1, \
+        'secondary applied the entry %d times, expected 1' % applies
