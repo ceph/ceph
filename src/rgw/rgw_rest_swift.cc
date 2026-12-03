@@ -693,6 +693,14 @@ void RGWStatBucket_ObjStore_SWIFT::send_response()
   dump_start(s);
 }
 
+/* Whether a request sets the container's ACL: either header, an empty value
+ * included. */
+static bool sets_container_acl(const req_state* const s)
+{
+  return s->info.env->exists("HTTP_X_CONTAINER_READ") ||
+         s->info.env->exists("HTTP_X_CONTAINER_WRITE");
+}
+
 static int get_swift_container_settings(req_state * const s,
                                         rgw::sal::Driver*  const driver,
                                         const ACLOwner& owner,
@@ -707,7 +715,7 @@ static int get_swift_container_settings(req_state * const s,
 
   *has_policy = false;
 
-  if (read_list || write_list) {
+  if (sets_container_acl(s)) {
     int r = rgw::swift::create_container_policy(s, driver,
                                                 owner,
                                                 read_list,
@@ -1238,6 +1246,11 @@ int RGWPutMetadataBucket_ObjStore_SWIFT::get_params(optional_yield y)
   placement_rule.init(s->info.env->get("HTTP_X_STORAGE_POLICY", ""), s->info.storage_class);
 
   return get_swift_versioning_settings(s, swift_ver_location);
+}
+
+bool RGWPutMetadataBucket_ObjStore_SWIFT::sets_acl() const
+{
+  return sets_container_acl(s);
 }
 
 void RGWPutMetadataBucket_ObjStore_SWIFT::send_response()
