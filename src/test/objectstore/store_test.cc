@@ -402,7 +402,7 @@ public:
   size_t count_shared_blob_trackers()
   {
     BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
-    auto* kv = bstore->get_kv();
+    auto* kv = bstore->get_db();
     // to be inline with BlueStore.cc
     const string PREFIX_SHARED_BLOB = "X";
     size_t cnt = 0;
@@ -4413,7 +4413,7 @@ TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
 
     {
       BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
-      auto* kv = bstore->get_kv();
+      auto* kv = bstore->get_db();
 
       // to be inline with BlueStore.cc
       const string PREFIX_SHARED_BLOB = "X";
@@ -4604,7 +4604,7 @@ TEST_P(StoreTest, BlueStoreUnshareBlobTest) {
 
     {
       BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
-      auto* kv = bstore->get_kv();
+      auto* kv = bstore->get_db();
 
       // to be inline with BlueStore.cc
       const string PREFIX_SHARED_BLOB = "X";
@@ -4789,7 +4789,7 @@ TEST_P(StoreTest, BlueStoreUnshareBlobBugTest) {
 
     {
       BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
-      auto* kv = bstore->get_kv();
+      auto* kv = bstore->get_db();
 
       // to be inline with BlueStore.cc
       const string PREFIX_SHARED_BLOB = "X";
@@ -12206,7 +12206,7 @@ TEST_P(CorruptedOnodesTest, Recover_TolerateMissingHeadShard)
   mount();
   BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
   ceph_assert(bs);
-  KeyValueDB* pdb = bs->get_kv();
+  KeyValueDB* pdb = bs->get_db();
   KeyValueDB::Iterator it = pdb->get_iterator("O");
   it->seek_to_first();
   while (it->valid()) {
@@ -12234,7 +12234,7 @@ TEST_P(CorruptedOnodesTest, Recover_TolerateMissingHeadShard)
 static bool corrupt_onode(BlueStore* bs, const std::string& name,
                           const bufferlist& new_val)
 {
-  KeyValueDB* pdb = bs->get_kv();
+  KeyValueDB* pdb = bs->get_db();
   KeyValueDB::Iterator it = pdb->get_iterator("O");
   auto trans = pdb->get_transaction();
   bool corrupted = false;
@@ -12460,7 +12460,7 @@ TEST_P(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
   mount();
   BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
   ceph_assert(bs);
-  KeyValueDB* pdb = bs->get_kv();
+  KeyValueDB* pdb = bs->get_db();
   KeyValueDB::Iterator it = pdb->get_iterator("O");
   it->seek_to_first();
   while (it->valid()) {
@@ -12491,7 +12491,7 @@ TEST_P(CorruptedOnodesTest, Fsck_FixExtraShard)
   mount();
   BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
   ceph_assert(bs);
-  KeyValueDB* pdb = bs->get_kv();
+  KeyValueDB* pdb = bs->get_db();
   KeyValueDB::Iterator it = pdb->get_iterator("O");
   it->seek_to_first();
   while (it->valid()) {
@@ -12524,7 +12524,7 @@ TEST_P(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
   mount();
   BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
   ceph_assert(bs);
-  KeyValueDB* pdb = bs->get_kv();
+  KeyValueDB* pdb = bs->get_db();
   KeyValueDB::Iterator it = pdb->get_iterator("O");
   it->seek_to_first();
   while (it->valid()) {
