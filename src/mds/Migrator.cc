@@ -128,6 +128,7 @@ struct Migrator::export_state_t {
   int last_cum_auth_pins = 0;
   int num_remote_waiters = 0; // number of remote authpin waiters
   std::shared_ptr<export_base_t> parent;
+  bool fast = false;  // empty and clean subtree, no prep stage
 };
 
 struct Migrator::import_state_t {
@@ -1571,6 +1572,9 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
   set<CDir*> bounds;
   mdcache->get_subtree_bounds(dir, bounds);
 
+  if (export_try_fast(dir, it->second, bounds))
+    return;
+
   // generate prep message, log entry.
   auto prep = make_message<MExportDirPrep>(dir->dirfrag(), it->second.tid);
 
@@ -1629,6 +1633,52 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
     gather.set_finisher(new C_M_ExportSessionsFlushed(this, dir, it->second.tid));
     gather.activate();
   }
+}
+
+/*
+ * An empty and clean subtree has no dentries, inodes, caps or nested
+ * bounds to move and nothing left to journal for it, and when no other
+ * MDS has a replica there are no bystanders to warn.  The prep stage
+ * would then only replicate the base dirfrag to the importer and freeze
+ * it there, so send the replica with MExportDir and skip both the prep
+ * round trip and the journal sync that export_go() waits for.
+ *
+ * The rest of the protocol is unchanged: the importer journals
+ * EImportStart before it acks, we journal EExport after the ack, and the
+ * importer journals EImportFinish.  An export interrupted by a failure
+ * is therefore resolved like any other.
+ */
+bool Migrator::export_try_fast(CDir *dir, export_state_t& stat,
+                               const set<CDir*>& bounds)
+{
+  if (!g_conf().get_val<bool>("mds_export_fast_empty"))
+    return false;
+  if (!bounds.empty())
+    return false;
+  // a version 0 dirfrag has never been fetched or written: its fnode
+  // is not known to be clean
+  if (dir->get_version() == 0 ||
+      dir->is_dirty() || dir->is_dirty_dft() || dir->get_num_dirty() ||
+      dir->get_num_head_items() || dir->get_num_snap_items())
+    return false;
+  const auto& fnode = dir->get_fnode();
+  if (!(fnode->fragstat == fnode->accounted_fragstat) ||
+      !(fnode->rstat == fnode->accounted_rstat))
+    return false;
+  for (const auto& p : dir->get_replicas()) {
+    if (p.first != stat.peer)
+      return false;
+  }
+
+  dout(7) << "empty and clean, fast export " << *dir
+          << " to mds." << stat.peer << dendl;
+  if (mds->logger)
+    mds->logger->inc(l_mds_export_fast);
+
+  stat.fast = true;
+  stat.set_state(EXPORT_WARNING);
+  export_go_synced(dir, stat.tid);
+  return true;
 }
 
 void Migrator::get_export_client_set(CDir *dir, set<client_t>& client_set)
@@ -1778,6 +1828,13 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
 
   ceph_assert(dir->is_frozen_tree_root());
 
+  auto req = make_message<MExportDir>(dir->dirfrag(), it->second.tid);
+  if (it->second.fast) {
+    // the importer got no prep: replicate the base dirfrag to it here
+    req->fast = true;
+    mdcache->encode_replica_dir(dir, dest, req->basedir);
+  }
+
   // set ambiguous auth
   mdcache->adjust_subtree_auth(dir, mds->get_nodeid(), dest);
 
@@ -1785,7 +1842,6 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
   mds->balancer->subtract_export(dir);
   
   // fill export message with cache data
-  auto req = make_message<MExportDir>(dir->dirfrag(), it->second.tid);
   map<client_t,entity_inst_t> exported_client_map;
   map<client_t,client_metadata_t> exported_client_metadata_map;
   uint64_t num_exported_inodes = 0;
@@ -2896,23 +2952,61 @@ public:
   }
 };
 
+void Migrator::import_fast_prep(const cref_t<MExportDir> &m, import_state_t& stat)
+{
+  mds_rank_t oldauth = mds_rank_t(m->get_source().num());
+
+  ceph_assert(stat.state == IMPORT_DISCOVERED);
+  ceph_assert(m->bounds.empty());
+
+  // what handle_export_prep() does for a subtree without bounds
+  CInode *diri = mdcache->get_inode(m->dirfrag.ino);
+  ceph_assert(diri);
+  CDir *dir;
+  MDSContext::vec finished;
+  auto p = m->basedir.cbegin();
+  mdcache->decode_replica_dir(dir, p, diri, oldauth, finished);
+  ceph_assert(!dir->is_auth());
+  dout(7) << "fast import of " << *dir << " from mds." << oldauth << dendl;
+
+  stat.bound_ls.clear();
+  stat.bystanders.clear();
+
+  diri->put(CInode::PIN_IMPORTING);
+  dir->get(CDir::PIN_IMPORTING);
+  dir->state_set(CDir::STATE_IMPORTING);
+
+  if (!finished.empty())
+    mds->queue_waiters(finished);
+
+  // the exporter only takes the fast path when the stats are accounted,
+  // so there are no scatterlocks to wrlock
+  stat.mut = new MutationImpl();
+  mdcache->adjust_bounded_subtree_auth(dir, set<CDir*>(),
+                                       pair<int,int>(oldauth, mds->get_nodeid()));
+  dir->_freeze_tree();
+  stat.state = IMPORT_PREPPED;
+}
+
 void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
 {
   ceph_assert(g_conf()->mds_kill_import_at != 5);
+  mds_rank_t oldauth = mds_rank_t(m->get_source().num());
+
+  map<dirfrag_t,import_state_t>::iterator it = import_state.find(m->dirfrag);
+  ceph_assert(it != import_state.end());
+  ceph_assert(it->second.tid == m->get_tid());
+  ceph_assert(it->second.peer == oldauth);
+  if (m->fast)
+    import_fast_prep(m, it->second);
+  ceph_assert(it->second.state == IMPORT_PREPPED);
+
   CDir *dir = mdcache->get_dirfrag(m->dirfrag);
   ceph_assert(dir);
-
-  mds_rank_t oldauth = mds_rank_t(m->get_source().num());
   dout(7) << "importing " << *dir << " from " << oldauth << dendl;
 
   ceph_assert(!dir->is_auth());
   ceph_assert(dir->freeze_tree_state);
-  
-  map<dirfrag_t,import_state_t>::iterator it = import_state.find(m->dirfrag);
-  ceph_assert(it != import_state.end());
-  ceph_assert(it->second.state == IMPORT_PREPPED);
-  ceph_assert(it->second.tid == m->get_tid());
-  ceph_assert(it->second.peer == oldauth);
 
   if (!dir->get_inode()->dirfragtree.is_leaf(dir->get_frag()))
     dir->get_inode()->dirfragtree.force_to_leaf(g_ceph_context, dir->get_frag());

@@ -89,6 +89,7 @@ enum {
   l_mds_export_trylock_fail,
   l_mds_export_freeze_lat,
   l_mds_import_prep_fail,
+  l_mds_export_fast,
   l_mds_openino_dir_fetch,
   l_mds_openino_backtrace_fetch,
   l_mds_openino_peer_discover,

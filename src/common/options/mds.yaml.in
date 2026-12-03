@@ -723,6 +723,22 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_export_fast_empty
+  type: bool
+  level: advanced
+  desc: Export empty and clean subtrees without the prep stage
+  long_desc: When a subtree to export has no cached dentries, no dirty metadata,
+    no nested subtrees and no replicas on other MDS daemons than the importer,
+    send the base dirfrag with the export itself instead of a separate prep
+    message, and skip the journal sync before the export.  This shortens the
+    time the subtree stays frozen.  Older MDS daemons cannot import such an
+    export, so enable this only when every MDS daemon in the file system
+    supports it.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced

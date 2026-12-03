@@ -3858,6 +3858,8 @@ void MDSRank::create_logger()
                          "Time to freeze the subtree of an export");
     mds_plb.add_u64_counter(l_mds_import_prep_fail, "import_prep_fail",
                             "Imports failed in the prep stage");
+    mds_plb.add_u64_counter(l_mds_export_fast, "export_fast",
+                            "Empty and clean subtrees exported without the prep stage");
     mds_plb.add_u64_counter(l_mds_openino_backtrace_fetch, "openino_backtrace_fetch",
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",
