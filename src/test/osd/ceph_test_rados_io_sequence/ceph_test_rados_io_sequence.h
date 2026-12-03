@@ -478,6 +478,8 @@ class TestObject {
   // this object should stop issuing new I/O (fail-fast, or error limit hit).
   // Only this object stops; other objects in the test keep running.
   bool should_stop();
+  // Number of runtime errors recorded against this object so far.
+  size_t error_count();
   // Block until all outstanding asynchronous I/O for this object completes.
   void drain();
   // Snapshot of runtime errors recorded against this object.

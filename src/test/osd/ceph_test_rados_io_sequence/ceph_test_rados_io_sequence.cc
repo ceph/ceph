@@ -1387,6 +1387,10 @@ bool ceph::io_sequence::tester::TestObject::should_stop() {
   return exerciser_model->should_stop();
 }
 
+size_t ceph::io_sequence::tester::TestObject::error_count() {
+  return exerciser_model->error_count();
+}
+
 void ceph::io_sequence::tester::TestObject::drain() {
   exerciser_model->wait_for_idle();
 }
