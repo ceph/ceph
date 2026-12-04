@@ -1,4 +1,9 @@
 overrides:
+  ceph:
+    conf:
+      client:
+        # tempest's object-storage tests use the Swift API
+        rgw enable apis: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
   rgw:
     client.0:
       # tempest tests expect the swift api at the root
