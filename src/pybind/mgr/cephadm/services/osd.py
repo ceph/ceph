@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from asyncio import gather, to_thread
@@ -31,6 +32,25 @@ logger = logging.getLogger(__name__)
 @register_cephadm_service
 class OSDService(CephService):
     TYPE = 'osd'
+
+    def __init__(self, mgr: "CephadmOrchestrator") -> None:
+        super().__init__(mgr)
+        # Serializes OSD creation and OSD daemon deployment per host.
+        # 'ceph orch daemon add osd' and the serve loop's apply of the same
+        # OSD spec can run concurrently on the cephadm event loop. Without
+        # the lock, both paths list the newly created OSD before either has
+        # deployed it (the daemon cache is updated only once _create_daemon()
+        # completes), and both deploy it: the second deploy restarts the
+        # daemon right after its first boot.
+        # Only accessed from the cephadm event loop thread.
+        self._host_osd_locks: Dict[str, asyncio.Lock] = {}
+
+    def _host_osd_lock(self, host: str) -> asyncio.Lock:
+        lock = self._host_osd_locks.get(host)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._host_osd_locks[host] = lock
+        return lock
 
     def validate_encryption(self, spec: DriveGroupSpec) -> None:
         if spec.method == 'raw' and spec.encrypted and not spec.tpm2:
@@ -166,25 +186,38 @@ class OSDService(CephService):
                                  env_vars: Optional[List[str]] = None,
                                  creation_cfg: Optional[dict[str, str]] = None,
                                  post_create_cfg: Optional[dict[str, str]] = None) -> str:
-        for cmd in cmds:
-            out, err, code = await self._run_ceph_volume_command(host, cmd, env_vars=env_vars, creation_cfg=creation_cfg)
-            if code == 1 and ', it is already prepared' in '\n'.join(err):
-                # HACK: when we create against an existing LV, ceph-volume
-                # returns an error and the above message.  To make this
-                # command idempotent, tolerate this "error" and continue.
-                logger.debug('the device was already prepared; continuing')
-                code = 0
-            if code:
-                raise RuntimeError(
-                    'cephadm exited with an error code: %d, stderr:%s' % (
-                        code, '\n'.join(err)))
-        return await self.deploy_osd_daemons_for_existing_osds(host, drive_group,
-                                                               replace_osd_ids, post_create_cfg=post_create_cfg)
+        # Hold the host lock across both ceph-volume and the daemon deployment,
+        # so that a concurrent apply on this host sees the daemons deployed
+        # here in the cache and does not deploy them again.
+        async with self._host_osd_lock(host):
+            for cmd in cmds:
+                out, err, code = await self._run_ceph_volume_command(host, cmd, env_vars=env_vars, creation_cfg=creation_cfg)
+                if code == 1 and ', it is already prepared' in '\n'.join(err):
+                    # HACK: when we create against an existing LV, ceph-volume
+                    # returns an error and the above message.  To make this
+                    # command idempotent, tolerate this "error" and continue.
+                    logger.debug('the device was already prepared; continuing')
+                    code = 0
+                if code:
+                    raise RuntimeError(
+                        'cephadm exited with an error code: %d, stderr:%s' % (
+                            code, '\n'.join(err)))
+            return await self._deploy_osd_daemons_for_existing_osds(
+                host, drive_group, replace_osd_ids, post_create_cfg=post_create_cfg)
 
     async def deploy_osd_daemons_for_existing_osds(self, host: str, spec: DriveGroupSpec,
                                                    replace_osd_ids: Optional[List[str]] = None,
                                                    post_create_cfg: Optional[dict[str, str]] = None) -> str:
+        async with self._host_osd_lock(host):
+            return await self._deploy_osd_daemons_for_existing_osds(
+                host, spec, replace_osd_ids, post_create_cfg=post_create_cfg)
 
+    async def _deploy_osd_daemons_for_existing_osds(self, host: str, spec: DriveGroupSpec,
+                                                    replace_osd_ids: Optional[List[str]] = None,
+                                                    post_create_cfg: Optional[dict[str, str]] = None) -> str:
+        """
+        Must be called with the host's OSD lock (_host_osd_lock(host)) held.
+        """
         if replace_osd_ids is None:
             replace_osd_ids = OsdIdClaims(self.mgr).filtered_by_host(host)
             assert replace_osd_ids is not None
