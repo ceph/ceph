@@ -716,6 +716,16 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.event = Event()
         # per-name locks, see named_lock()
         self._named_locks: KeyedLock[str] = KeyedLock()
+        # ephemeral D3N device allocations, keyed by (service, host) (see
+        # rgw_d3n.D3NDevicePlanner). Created here rather than on first use:
+        # the per-host lock below cannot guard the creation of the map it
+        # lives in, so two hosts planned concurrently on a fresh mgr would
+        # each build their own map and one set of allocations would be lost.
+        self._d3n_device_alloc: Dict[Tuple[str, str], Dict[str, str]] = {}
+        # guards _d3n_device_alloc. One lock per host: both the conflict check
+        # and the allocations it guards are per host, so daemons on different
+        # hosts can be planned at the same time.
+        self.d3n_alloc_locks: KeyedLock[str] = KeyedLock()
         self.ssh = ssh.SSHManager(self)
 
         if self.get_store('pause'):
