@@ -17,6 +17,7 @@ overrides:
         rgw s3 auth use sts: true
         rgw reshard progress judge interval: 10
         rgw disable s3select: false
+        rgw enable apis: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
   rgw:
     compression type: random
     storage classes:
