@@ -3,9 +3,10 @@ project(libfdb VERSION 0.0.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 option(LIBFDB_BUILD_TESTS "Build the database-independent libfdb tests" OFF)
+option(LIBFDB_BUILD_PROPERTY_TESTS "Add RapidCheck properties to the libfdb tests" OFF)
 option(LIBFDB_BUILD_EXAMPLES "Build the libfdb transaction example" OFF)
 option(LIBFDB_INSTALL "Install libfdb headers and CMake package files" ${PROJECT_IS_TOP_LEVEL})
-option(LIBFDB_FETCH_DEPENDENCIES "Fetch missing header-only dependencies with CPM" ON)
+option(LIBFDB_FETCH_DEPENDENCIES "Fetch missing dependencies with CPM" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(cmake/Dependencies.cmake)

@@ -19,6 +19,8 @@ libfdb_source_file(support/examples/mini_example.cc ../../../examples/libfdb/min
 libfdb_source_file(support/tests/test_fdb_query.cc ../../test/rgw/test_fdb_query.cc libfdb_test_query_source)
 libfdb_source_file(support/tests/test_fdb_query_algebra.cc ../../test/rgw/test_fdb_query_algebra.cc
  libfdb_test_query_algebra_source)
+libfdb_source_file(support/tests/test_fdb_properties.cc ../../test/rgw/test_fdb_properties.cc
+ libfdb_test_properties_source)
 libfdb_source_file(COPYING ../../../COPYING-LGPL2.1 libfdb_license)
 
 file(GLOB libfdb_package_files CONFIGURE_DEPENDS
