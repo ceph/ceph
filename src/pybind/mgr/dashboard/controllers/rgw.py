@@ -1050,11 +1050,8 @@ class RgwUser(RgwRESTController):
                account_policies: Optional[str] = None):
         """Create a new RGW user."""
 
-        account_root_user_bool = str_to_bool(account_root_user) \
-            if account_root_user is not None else False
-
         # Enforce account-level user limit before creating
-        if account_id and not account_root_user_bool:
+        if account_id:
             self._check_account_user_limit(daemon_name, account_id)
 
         params = {'uid': uid, 'display-name': display_name}

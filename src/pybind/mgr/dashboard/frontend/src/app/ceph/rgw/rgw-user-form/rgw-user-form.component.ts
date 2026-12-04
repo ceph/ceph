@@ -4,6 +4,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 
 import _ from 'lodash';
 import { concat as observableConcat, forkJoin as observableForkJoin, Observable } from 'rxjs';
+import { tap } from 'rxjs/operators';
 
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { ActionLabelsI18n, URLVerbs, USER } from '~/app/shared/constants/app.constants';
@@ -375,7 +376,22 @@ export class RgwUserFormComponent extends CdForm implements OnInit {
     } else {
       // Add
       const args = this._getCreateArgs();
-      this.submitObservables.push(this.rgwUserService.create(args));
+      this.submitObservables.push(
+        this.rgwUserService.create(args).pipe(
+          tap({
+            error: (error) => {
+              if (error.status === 400 && error.preventDefault) {
+                error.preventDefault();
+                this.notificationService.show(
+                  NotificationType.error,
+                  $localize`Unable to create user`,
+                  error.error?.detail
+                );
+              }
+            }
+          })
+        )
+      );
       notificationTitle = $localize`Created Object Gateway user '${this.uid}'`;
     }
     // Check if user quota has been modified.
