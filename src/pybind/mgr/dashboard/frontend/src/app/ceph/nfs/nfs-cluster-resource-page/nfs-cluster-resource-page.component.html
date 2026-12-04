@@ -2,8 +2,13 @@
   @switch (section) {
     @case ('overview') {
       @if (selection.error) {
-        <cd-alert-panel type="error">{{ selection.error }}</cd-alert-panel>
-      } @else {
+        <cd-alert-panel
+          type="error"
+          class="cds-mb-5"
+          >{{ selection.error }}</cd-alert-panel
+        >
+      }
+      @if (overviewFields.length) {
         <cd-resource-overview-card
           i18n-title
           title="Cluster settings"

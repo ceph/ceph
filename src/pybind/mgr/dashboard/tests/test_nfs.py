@@ -130,9 +130,11 @@ class NFSGaneshaExportsTest(ControllerTestCase):
                   updated_nfs_export,
                   version=APIVersion(2, 0))
         self.assertStatus(200)
-        self.assertJsonBody(applied_nfs_export.changes[0])
+        expected_body = deepcopy(applied_nfs_export.changes[0])
+        expected_body['qos_block'] = existing_export['qos_block']
+        self.assertJsonBody(expected_body)
         # Existing QoS must be re-sent so export edits do not clear limits.
-        apply_call = mgr.remote.call_args_list[1]
+        apply_call = mgr.remote.call_args_list[-1]
         self.assertEqual(apply_call[0][0], 'nfs')
         self.assertEqual(apply_call[0][1], 'export_apply')
         applied_payload = json.loads(apply_call[0][3])

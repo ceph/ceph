@@ -77,9 +77,11 @@ export class NfsRateLimitComponent implements OnInit {
   bwEnabled = false;
   iopsEnabled = false;
   // Angular disallows i18n-* on attributes whose names start with "on".
-  toggleOnText = $localize`On`;
-  toggleOffText = $localize`Off`;
+  toggleOnText = $localize`Enabled`;
+  toggleOffText = $localize`Disabled`;
   combinedBwCtrl = false;
+  private readonly defaultBwValue = 100;
+  private readonly defaultIopsValue = 1000;
   private combinedExportBw: number | null = null;
   private combinedClientBw: number | null = null;
   bwUnits = BW_UNITS;
@@ -153,6 +155,7 @@ export class NfsRateLimitComponent implements OnInit {
       if (!this.rateLimitForm.get('qos_type')?.value) {
         this.rateLimitForm.get('qos_type')?.setValue(QOSType.PerShare);
       }
+      this.setDefaultIopsValues();
     }
     this.showMaxBwNote();
   }
@@ -163,8 +166,19 @@ export class NfsRateLimitComponent implements OnInit {
     }
     this.qosFieldsMap[this.qosTypeVal].bw.forEach((field) => {
       if (!this.rateLimitForm.get(field)?.value) {
-        this.rateLimitForm.get(field)?.setValue(null);
+        this.rateLimitForm.get(field)?.setValue(this.defaultBwValue);
         this.rateLimitForm.get(field + '_unit')?.setValue(DEFAULT_BW_UNIT);
+      }
+    });
+  }
+
+  private setDefaultIopsValues(): void {
+    if (!this.rateLimitForm) {
+      return;
+    }
+    this.qosFieldsMap[this.qosTypeVal].iops.forEach((field) => {
+      if (!this.rateLimitForm.get(field)?.value) {
+        this.rateLimitForm.get(field)?.setValue(this.defaultIopsValue);
       }
     });
   }
@@ -470,6 +484,9 @@ export class NfsRateLimitComponent implements OnInit {
     this.rateLimitForm?.get('qos_type')?.setValue(qosType, { emitEvent: false });
     if (this.bwEnabled) {
       this.setDefaultBwValues();
+    }
+    if (this.iopsEnabled) {
+      this.setDefaultIopsValues();
     }
     this.setValidation();
     this.rateLimitForm?.get('qos_type').updateValueAndValidity({ onlySelf: true });
