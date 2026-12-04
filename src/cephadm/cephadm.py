@@ -5431,9 +5431,17 @@ def command_add_repo(ctx: CephadmContext) -> None:
     if not ctx.version and not ctx.release and not ctx.dev and not ctx.dev_commit:
         raise Error('please supply a --release, --version, --dev or --dev-commit argument')
     if ctx.version:
-        try:
-            (x, y, z) = ctx.version.split('.')
-        except Exception:
+        # x.y.z with an optional SemVer pre-release part (23.1.0-rc.1)
+        if '+' in ctx.version:
+            raise Error(
+                'version %s has build metadata (+...): no package repository'
+                ' exists for a development build; give a release or a'
+                ' pre-release version (e.g., 23.1.0 or 23.1.0-rc.1)'
+                % ctx.version
+            )
+        if not re.fullmatch(
+            r'\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?', ctx.version
+        ):
             raise Error('version must be in the form x.y.z (e.g., 15.2.0)')
     if ctx.release:
         # Pacific =/= pacific in this case, set to undercase to avoid confusion
@@ -6708,7 +6716,7 @@ def _get_parser():
         help='use latest version of a named release (e.g., {})'.format(LATEST_STABLE_RELEASE))
     parser_add_repo.add_argument(
         '--version',
-        help='use specific upstream version (x.y.z)')
+        help='use specific upstream version (x.y.z or x.y.z-<pre-release>)')
     parser_add_repo.add_argument(
         '--dev',
         help='use specified bleeding edge build from git branch or tag')

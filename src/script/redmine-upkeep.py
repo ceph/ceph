@@ -93,6 +93,45 @@ REDMINE_API_KEY = os.getenv("REDMINE_API_KEY", REDMINE_API_KEY)
 # Global flag for GitHub Actions output format
 IS_GITHUB_ACTION = os.getenv("GITHUB_ACTION") is not None
 
+
+def is_stable_release_tag(tag):
+    """
+    Return True if the git tag names a stable release.
+
+    Up to major version 22, the stable releases are vX.2.Z. From major
+    version 23, the stable releases are vX.Y.Z with Y >= 1 (vX.1.0 is the
+    GA release). A tag with a pre-release part (v23.0.0-stream,
+    v23.1.0-rc.1) is not a stable release.
+    """
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+    if not match:
+        return False
+    major, minor = int(match.group(1)), int(match.group(2))
+    if major <= 22:
+        return minor == 2
+    return minor >= 1
+
+
+# "git describe" arguments that select the stable release tags (see
+# is_stable_release_tag()). "git describe --contains" names the commit
+# relative to the nearest tag that these patterns select, thus exclude the
+# other tags here, not after the call.
+STABLE_RELEASE_DESCRIBE_ARGS = (
+    # vX.2.Z up to major version 22, and also vX.2.Z from 23
+    '--match', 'v*.2.*',
+    # major version 23 and later: 23-29, 30-99, 100 and later
+    '--match', 'v2[3-9].*',
+    '--match', 'v[3-9][0-9].*',
+    '--match', 'v[1-9][0-9][0-9]*.*',
+    # vX.0.Z is not a stable release from major version 23
+    '--exclude', 'v2[3-9].0.*',
+    '--exclude', 'v[3-9][0-9].0.*',
+    '--exclude', 'v[1-9][0-9][0-9]*.0.*',
+    # pre-release tags: v23.0.0-stream, v23.1.0-rc.1
+    '--exclude', 'v*-*',
+)
+
+
 class IssueLoggerAdapter(logging.LoggerAdapter):
     """
     A logging adapter that adds issue ID context to log messages.
@@ -447,18 +486,19 @@ class IssueUpdate:
     def get_released(self, commit):
         """
         Determines the release version a commit is part of.
+
+        Returns the "git describe --contains" name of the commit relative to
+        the nearest stable release tag (see is_stable_release_tag()), for
+        example "v19.2.1~12^2", or None.
         """
         self.logger.debug(f"Checking release status for commit {commit}")
         try:
-            release = self.git_repo.git.describe('--contains', '--match', 'v*.2.*', commit)
+            release = self.git_repo.git.describe(
+                '--contains', *STABLE_RELEASE_DESCRIBE_ARGS, commit)
             self.logger.info("Commit %s is contained in git describe output: %s", commit, release)
-            patt = r"v(\d+)\.(\d+)\.(\d+)"
-            match = re.search(patt, release)
-            if not match:
-                self.logger.warning("Release '%s' is in invalid form, pattern mismatch.", release)
-                return None
-            if int(match.group(2)) != 2:
-                self.logger.warning("Release '%s' is not a valid release (minor version not 2)", release)
+            tag = re.match(r"[^~^]*", release).group(0)
+            if not is_stable_release_tag(tag):
+                self.logger.warning("Release '%s' is not a valid stable release tag", release)
                 return None
             self.logger.info("Found valid release: %s", release)
             return release

@@ -2839,8 +2839,63 @@ Usage:
         orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v15.2.0`.
           Maybe you meant `--ceph-version 15.2.0`?
 
+        Pre-release versions:
+
+        >>> OrchestratorCli._upgrade_check_image_name('v23.1.0-rc.1', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v23.1.0-rc.1`.
+          Maybe you meant `--ceph-version 23.1.0-rc.1`?
+
+        >>> OrchestratorCli._upgrade_check_image_name('23.0.0-stream', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `23.0.0-stream`.
+          Maybe you meant `--ceph-version 23.0.0-stream`?
+
+        >>> OrchestratorCli._upgrade_check_image_name('v22.0.0-dev', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v22.0.0-dev`.
+          Maybe you meant `--ceph-version 22.0.0-dev`?
+
+        A version with build metadata is also a version:
+
+        >>> OrchestratorCli._upgrade_check_image_name('v22.0.0-dev+170123.g0123456ab', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v22.0.0-dev+170123.g0123456ab`.
+          Maybe you meant `--ceph-version 22.0.0-dev+170123.g0123456ab`?
+
+        A hyphen is valid inside an identifier. The image tag of a development
+        build and an old "git describe" version are versions:
+
+        >>> OrchestratorCli._upgrade_check_image_name('v22.0.0-dev-170123.g0123456ab', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v22.0.0-dev-170123.g0123456ab`.
+          Maybe you meant `--ceph-version 22.0.0-dev-170123.g0123456ab`?
+
+        >>> OrchestratorCli._upgrade_check_image_name('v19.3.0-7462-g565e5c65', None)
+        Traceback (most recent call last):
+        orchestrator._interface.OrchestratorValidationError: Error: unable to pull image name `v19.3.0-7462-g565e5c65`.
+          Maybe you meant `--ceph-version 19.3.0-7462-g565e5c65`?
+
+        A version in the image name is valid if the user also gives a version:
+
+        >>> OrchestratorCli._upgrade_check_image_name('v23.1.0-rc.1', '23.1.0-rc.1')
+
+        An image reference is not a version:
+
+        >>> OrchestratorCli._upgrade_check_image_name('quay.io/ceph/ceph:v23.1.0-rc.1', None)
+        >>> OrchestratorCli._upgrade_check_image_name('quay.io/ceph/ceph:v22.0.0-dev-170123.g0123456ab', None)
+        >>> OrchestratorCli._upgrade_check_image_name('ceph/ceph:v19.3.0-7462-g565e5c65', None)
+        >>> OrchestratorCli._upgrade_check_image_name('localhost:5000/ceph:v22.0.0-dev', None)
+        >>> OrchestratorCli._upgrade_check_image_name('quay.io/ceph/ceph', None)
+        >>> OrchestratorCli._upgrade_check_image_name(None, None)
+
         """
-        if image and re.match(r'^v?\d+\.\d+\.\d+$', image) and ceph_version is None:
+        # A version with an optional SemVer pre-release and build metadata.
+        # A hyphen is valid in an identifier, for example in the image tag
+        # "v22.0.0-dev-170123.g0123456ab" or "v19.3.0-7462-g565e5c65".
+        version_re = (r'^v?\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+                      r'(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$')
+        if image and re.match(version_re, image) and ceph_version is None:
             ver = image[1:] if image.startswith('v') else image
             s = f"Error: unable to pull image name `{image}`.\n" \
                 f"  Maybe you meant `--ceph-version {ver}`?"

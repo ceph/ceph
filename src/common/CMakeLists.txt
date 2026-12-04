@@ -110,6 +110,7 @@ set(common_srcs
   reverse.c
   run_cmd.cc
   scrub_types.cc
+  short_version.cc
   signal.cc
   snap_types.cc
   str_list.cc

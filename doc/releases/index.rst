@@ -46,6 +46,16 @@ cycle (e.g., 22 for Vampire).  ``Y`` identifies the release type:
 
 Generally, clusters will always run a ``X.2.Z`` release.
 
+.. note::
+
+   The scheme above applies up to Vampire (22). Starting with Whiplash (23),
+   Ceph plans to use `Semantic Versioning 2.0 <https://semver.org>`_ with an
+   explicit ``VERSION`` file. The planned GA release is ``X.1.0``, and the
+   planned pre-release versions are ``X.0.Z-dev``, ``X.0.Z-rc.N`` and
+   ``X.0.Z-stream``. Upgrades from the two previous major releases stay
+   supported. See :ref:`dev-release-versioning` and
+   `tracker issue 78900 <https://tracker.ceph.com/issues/78900>`_.
+
 Release candidates
 ^^^^^^^^^^^^^^^^^^
 

@@ -9,7 +9,9 @@ test ! -d $p
 mkdir $p
 strings bin/ceph-osd | grep "^$p/%s__%d.%x"
 
-v=`git describe | cut -c 2-`
+# The version of the source tree, as "ceph --version" prints it, for example
+# 22.0.0-dev+169066.gcb03ba2e3. It names the corpus directory.
+v=$("$(dirname "$0")"/../../script/ceph_version.py nice --git)
 echo version $v
 
 echo 'binaries look ok, vstarting'
