@@ -83,6 +83,19 @@
 * RGW: The default value of ``rgw_rest_conn_ip_fail_timeout_secs`` changed
   from ``2`` to ``30`` seconds.
 
+* RGW: The default value of ``rgw_enable_apis`` no longer includes ``swift`` and
+  ``swift_auth``, so RGW serves the Swift API and TempAuth only when the
+  option includes them. A cluster that uses the Swift API or TempAuth and has
+  never set ``rgw_enable_apis`` stops serving them once its gateways run the
+  new release. To keep serving them, set the option, before or after the
+  upgrade, to the new default with ``swift`` and ``swift_auth`` added::
+
+    ceph config set client.rgw rgw_enable_apis "s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors"
+
+  RGW reads the option at startup, so a gateway that is already running
+  serves the Swift API again only after a restart. A cluster that sets
+  ``rgw_enable_apis`` already keeps its value and is not affected.
+
 * RGW: RGW can now return free TCMalloc memory to the OS periodically. It is
   off by default. Set ``rgw_heap_release_interval`` to a number of seconds to
   enable it. ``rgw_heap_release_bytes`` (64 MiB by default) sets how much it
