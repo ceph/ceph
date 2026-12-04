@@ -39,28 +39,45 @@ data pool(s).
 
    ceph auth get-or-create client.mirror mon 'profile cephfs-mirror' mds 'allow r' osd 'allow rw tag cephfs metadata=*, allow r tag cephfs data=*' mgr 'allow r'
 
-Create a user for each file system peer (on the secondary/remote cluster).
-This user needs to have full capabilities on the MDS (to take snapshots) and
-the OSDs:
+.. note::
+
+   Creating a user on the secondary/remote cluster for each peer is **not**
+   required when using peer bootstrap (preferred; ``peer_add`` is deprecated).
+   Bootstrap creates the peer user. See `Bootstrap Peers`_.
+
+For the deprecated ``peer_add`` path only, create a user for each file system
+peer (on the secondary/remote cluster). This user needs full capabilities on
+the MDS (to take snapshots) and the OSDs:
 
 .. prompt:: bash $
 
    ceph fs authorize <fs_name> client.mirror_remote / rwps
 
-This user should be used (as part of peer specification) when adding a peer.
+This user would be used as part of the peer specification when adding a peer
+via ``peer_add``.
 
 Starting Mirror Daemon
 ----------------------
 
-Spawn a mirror daemon by using `systemctl(1)` unit files:
+Deploy ``cephfs-mirror`` with ``cephadm`` (recommended):
+
+.. prompt:: bash $
+
+   ceph orch apply cephfs-mirror
+
+To deploy multiple daemons:
+
+.. prompt:: bash $
+
+   ceph orch apply cephfs-mirror --placement=<placement-spec>
+
+On clusters not managed by cephadm, spawn a mirror daemon with
+`systemctl(1)` or run it in the foreground with ``-f``:
 
 .. prompt:: bash $
 
    systemctl enable cephfs-mirror@mirror
    systemctl start cephfs-mirror@mirror
-
-Run the `cephfs-mirror` daemon in the foreground by running the following
-command with the ``-f`` option:
 
 .. prompt:: bash $
 
@@ -109,10 +126,9 @@ Mirroring Module and Interface
 
 The mirroring module provides an interface for managing directory snapshot
 mirroring. The module is implemented as a Ceph Manager plugin. The mirroring
-module does not manage the spawning of (and terminating of) the mirror
-daemons. `systemctl(1)` is the preferred way to start and stop mirror daemons.
-In the future, mirror daemons will be deployed and managed by `cephadm`
-(Tracker: http://tracker.ceph.com/issues/47261).
+module does not manage spawning or terminating mirror daemons; deploy them with
+``cephadm`` (``ceph orch apply cephfs-mirror``), or with ``systemctl`` on
+non-cephadm clusters.
 
 The manager module is responsible for assigning directories to mirror daemons
 for synchronization. Multiple mirror daemons can be spawned to achieve
