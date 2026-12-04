@@ -1,4 +1,5 @@
 
+import copy
 import json
 import textwrap
 
@@ -15,7 +16,7 @@ from mgr_module import HandleCommandResult
 
 from test_orchestrator import TestOrchestrator as _TestOrchestrator
 
-from orchestrator import InventoryHost, DaemonDescription, ServiceDescription, DaemonDescriptionStatus, OrchResult, OrchestratorError
+from orchestrator import InventoryHost, DaemonDescription, ServiceDescription, DaemonDescriptionStatus, OrchResult, OrchestratorError, OrchestratorEvent
 from orchestrator import OrchestratorValidationError
 from orchestrator.module import to_format, Format, OrchestratorCli, preview_table_osd
 from unittest import mock
@@ -72,6 +73,61 @@ def test_daemon_description():
 
     dd = DaemonDescription.from_json(json_data)
     assert dd.status.value == DaemonDescriptionStatus.error.value
+
+
+def test_daemon_description_copy():
+    # https://tracker.ceph.com/issues/82583: copy() no longer round trips
+    # through JSON, but must give the same result, with lists of its own
+    now = datetime_now()
+    dd = DaemonDescription(
+        daemon_type='osd',
+        daemon_id='3',
+        hostname='host1',
+        service_name='osd.foo',
+        container_image_digests=['quay.io/ceph/ceph@sha256:abc'],
+        status=DaemonDescriptionStatus.running,
+        status_desc='running',
+        last_refresh=now,
+        created=now,
+        started=now,
+        last_deployed=now,
+        last_configured=now,
+        osdspec_affinity='foo',
+        events=[OrchestratorEvent(now, 'daemon', 'osd.3', 'INFO', 'deployed "osd.3"')],
+        is_active=True,
+        memory_usage=1024,
+        memory_request=2048,
+        ports=[6800, 6801],
+        ip='10.0.0.1',
+        deployed_by=['quay.io/ceph/ceph@sha256:abc'],
+        rank=1,
+        rank_generation=2,
+        extra_container_args=['--cpus=2'],
+        extra_entrypoint_args=['--debug'],
+        pending_daemon_config=True,
+        user_stopped=True,
+    )
+    dd_copy = copy.copy(dd)
+
+    assert dd_copy is not dd
+    assert dd_copy.to_json() == dd.to_json()
+    assert dd_copy.to_json() == DaemonDescription.from_json(dd.to_json()).to_json()
+    assert dd_copy.service_name() == 'osd.foo'
+    # fields to_json() leaves out are kept as well
+    assert dd_copy.deployed_by == dd.deployed_by
+    assert dd_copy.extra_container_args == dd.extra_container_args
+    assert dd_copy.extra_entrypoint_args == dd.extra_entrypoint_args
+
+    for attr in ('container_image_digests', 'ports', 'deployed_by',
+                 'extra_container_args', 'extra_entrypoint_args', 'events'):
+        assert getattr(dd_copy, attr) is not getattr(dd, attr), attr
+
+    dd_copy.ports.append(9999)
+    dd_copy.events = []
+    dd_copy.status = DaemonDescriptionStatus.error
+    assert dd.ports == [6800, 6801]
+    assert len(dd.events) == 1
+    assert dd.status == DaemonDescriptionStatus.running
 
 
 def test_apply():

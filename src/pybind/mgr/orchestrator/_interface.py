@@ -1576,8 +1576,20 @@ class DaemonDescription(object):
         return cls(events=events, status=status, **c)
 
     def __copy__(self) -> 'DaemonDescription':
-        # feel free to change this:
-        return DaemonDescription.from_json(self.to_json())
+        # Copy the attributes directly: a to_json()/from_json() round trip
+        # formats and re-parses every timestamp and event, and the cephadm
+        # cache copies every daemon each time daemons are listed. The copy
+        # gets its own lists, so callers may change them without altering
+        # the original. The values are already validated, so __init__ and
+        # __setattr__ are not needed.
+        new = self.__class__.__new__(self.__class__)
+        attrs = self.__dict__.copy()
+        for k in ('container_image_digests', 'ports', 'deployed_by',
+                  'extra_container_args', 'extra_entrypoint_args', 'events'):
+            if attrs.get(k) is not None:
+                attrs[k] = list(attrs[k])
+        new.__dict__.update(attrs)
+        return new
 
     @staticmethod
     def yaml_representer(dumper: 'yaml.Dumper', data: 'DaemonDescription') -> yaml.Node:
