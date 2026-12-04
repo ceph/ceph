@@ -57,6 +57,48 @@ class TestMkdirP(object):
         system.mkdir_p(path, chown=False)
         assert os.path.isdir(path)
 
+    def test_chowns_symlink_itself(self, monkeypatch, tmpdir):
+        monkeypatch.setattr(system, 'get_ceph_user_ids', lambda: (167, 167))
+        calls = []
+        monkeypatch.setattr(system.os, 'chown',
+                            lambda *a, **kw: calls.append((a, kw)))
+        target = os.path.join(str(tmpdir), 'target')
+        os.mkdir(target)
+        link = os.path.join(str(tmpdir), 'link')
+        os.symlink(target, link)
+        system.mkdir_p(link)
+        assert calls == [((link, 167, 167), {'follow_symlinks': False})]
+
+
+class TestChown(object):
+
+    def _setup(self, monkeypatch, fake_run, tmpdir):
+        monkeypatch.setattr(system, 'get_ceph_user_ids', lambda: (167, 167))
+        target = os.path.join(str(tmpdir), 'target')
+        os.mkdir(target)
+        link = os.path.join(str(tmpdir), 'link')
+        os.symlink(target, link)
+        return target, link
+
+    def test_resolves_symlink_by_default(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(link)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-h', 'ceph:ceph', link],
+            ['chown', '-R', 'ceph:ceph', target]]
+
+    def test_does_not_resolve_symlink_without_follow(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(link, follow_symlinks=False)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-h', 'ceph:ceph', link]]
+
+    def test_directory_without_follow(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(target, follow_symlinks=False)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-R', 'ceph:ceph', target]]
+
 
 class TestWriteFileNofollow(object):
 

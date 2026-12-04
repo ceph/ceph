@@ -209,8 +209,17 @@ def mount_tmpfs(path):
     system.set_context(path)
 
 
+def check_osd_path(path):
+    """
+    Refuse an OSD directory path that is a symbolic link.
+    """
+    if os.path.islink(path):
+        raise RuntimeError('OSD directory %s is a symbolic link' % path)
+
+
 def create_osd_path(osd_id, tmpfs=False):
     path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, osd_id)
+    check_osd_path(path)
     system.mkdir_p('/var/lib/ceph/osd/%s-%s' % (conf.cluster, osd_id))
     if tmpfs:
         mount_tmpfs(path)

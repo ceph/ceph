@@ -142,7 +142,7 @@ def mkdir_p(path, chown=True):
             raise
     if chown:
         uid, gid = get_ceph_user_ids()
-        os.chown(path, uid, gid)
+        os.chown(path, uid, gid, follow_symlinks=False)
 
 
 def write_file_nofollow(directory, name, data, owner=None, mode=0o600):
@@ -183,18 +183,24 @@ def write_file_nofollow(directory, name, data, owner=None, mode=0o600):
         os.close(dir_fd)
 
 
-def chown(path, recursive=True):
+def chown(path, recursive=True, follow_symlinks=True):
     """
     ``chown`` a path to the ceph user (uid and guid fetched at runtime)
+
+    A symbolic link at ``path`` is chowned itself and then resolved, and what
+    it resolves to is chowned too. With ``follow_symlinks=False`` only the
+    link itself is chowned, and what it points to is left as it is.
     """
     uid, gid = get_ceph_user_ids()
     if os.path.islink(path):
         process.run(['chown', '-h', 'ceph:ceph', path])
+        if not follow_symlinks:
+            return
         path = os.path.realpath(path)
     if recursive:
         process.run(['chown', '-R', 'ceph:ceph', path])
     else:
-        os.chown(path, uid, gid)
+        os.chown(path, uid, gid, follow_symlinks=follow_symlinks)
 
 
 def is_binary(path):
