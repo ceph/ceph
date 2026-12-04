@@ -782,6 +782,12 @@ public:
     ++get_by_ext(get_by_src(stats.laddr_lookups_by_src_ext, t.get_src()), ext);
   }
 
+  // An omap tree root of type ext was found in t's root table, without
+  // read_extent. Not counted in laddr_lookups.
+  void account_omap_root_txn_hit(Transaction &t, extent_types_t ext) {
+    ++get_by_ext(get_by_src(stats.omap_root_txn_hits_by_src_ext, t.get_src()), ext);
+  }
+
   // laddr index: laddr -> cached metadata extent, to skip the LBA walk.
   // Any change to the mapping invalidates the extent, so a valid entry is safe.
   static constexpr bool is_laddr_indexed(extent_types_t type) {
@@ -2056,6 +2062,8 @@ private:
       laddr_lookups_by_src_ext;
     counter_by_src_t<counter_by_extent_t<uint64_t> >
       laddr_index_hits_by_src_ext;
+    counter_by_src_t<counter_by_extent_t<uint64_t> >
+      omap_root_txn_hits_by_src_ext;
 
     uint64_t onode_tree_depth = 0;
     int64_t onode_tree_extents_num = 0;

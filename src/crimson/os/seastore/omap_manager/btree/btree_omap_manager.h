@@ -41,6 +41,22 @@ class BtreeOMapManager : public OMapManager {
     omap_context_t c,
     const omap_root_t &omap_root);
 
+  /* find_txn_root
+   *
+   * root from the transaction's root table, or null
+   */
+  static OMapNodeRef find_txn_root(
+    omap_context_t c,
+    const omap_root_t &omap_root);
+
+  /* load_omap_root
+   *
+   * read the root by laddr, with an LBA walk
+   */
+  static get_root_ret load_omap_root(
+    omap_context_t c,
+    const omap_root_t &omap_root);
+
   /* handle_root_split
    *
    * root has been split and needs to update omap_root_t
