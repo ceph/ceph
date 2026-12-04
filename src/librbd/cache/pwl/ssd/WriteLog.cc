@@ -587,9 +587,9 @@ void WriteLog<I>::construct_flush_entries(pwl::GenericLogEntryBatch entries_to_f
       }
     }
 
+    // The read submission below still needs these buffer pointers:
     Context *ctx = new LambdaContext(
-      [this, entries_to_flush = std::move(entries_to_flush),
-       read_bls = std::move(read_bls)](int r) {
+      [this, entries_to_flush = std::move(entries_to_flush), read_bls](int r) {
         int i = 0;
 	GuardedRequestFunctionContext *guarded_ctx = nullptr;
 
