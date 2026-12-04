@@ -5489,6 +5489,28 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                          astate->accounted_size);
   }
 
+  if (dp_factory && dp_factory->need_read_data()) {
+    /* the copy shares the source's data, but must still read it (e.g. to
+     * compute a checksum); read it before taking any tail references */
+    ret = dp_factory->set_reader(dpp, y);
+    if (ret < 0) {
+      return ret;
+    }
+    RGWGetObj_Filter* filter = dp_factory->get_filter();
+    if (obj_size > 0) {
+      ret = read_op.iterate(dpp, 0, obj_size - 1, filter, y);
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: failed to read object data ret=" << ret << dendl;
+        return ret;
+      }
+    }
+    ret = filter->flush();
+    if (ret < 0) {
+      return ret;
+    }
+    dp_factory->finalize_attrs(attrs);
+  }
+
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */
   RGWObjManifest::obj_iterator miter = amanifest->obj_begin(dpp);
 

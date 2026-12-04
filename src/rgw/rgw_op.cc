@@ -6482,9 +6482,31 @@ public:
   }
 
   bool need_copy_data() override {
-    if (cksum_type != rgw::cksum::Type::none) return true;
-
     if (need_crypt()) return true;
+
+    /*
+     * A multipart source that already has a checksum also stores per-part
+     * checksums of the old algorithm on its tail objects. Sharing those tail
+     * objects under a different head checksum would leave ObjectParts and
+     * HeadObject(PartNumber=...) reporting the old algorithm; rewrite the
+     * data instead.
+     */
+    if (cksum_type != rgw::cksum::Type::none &&
+        src_attrs.count(RGW_ATTR_CKSUM)) {
+      if (auto miter = src_attrs.find(RGW_ATTR_MANIFEST);
+          miter != src_attrs.end()) {
+        RGWObjManifest m;
+        auto bliter = miter->second.cbegin();
+        try {
+          decode(m, bliter);
+          if (!m.empty() && m.obj_end(s).get_cur_part_id() != 0) {
+            return true;
+          }
+        } catch (const buffer::error&) {
+          return true;
+        }
+      }
+    }
 
     // compression change: preserve fast path for same-codec copies
     bool src_compressed = false;

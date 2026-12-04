@@ -17148,6 +17148,44 @@ def test_copy_object_recomputes_checksum_algorithm():
     assert response['Checksum']['ChecksumType'] == 'FULL_OBJECT'
 
 @pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_copy_object_recomputes_multipart_checksum():
+    bucket = get_new_bucket()
+    client = get_client()
+
+    body = b'A' * 1024
+    sha256sum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key='src',
+                                               ChecksumAlgorithm='SHA256')['UploadId']
+    part = client.upload_part(UploadId=upload_id, Bucket=bucket, Key='src',
+                              PartNumber=1, Body=body,
+                              ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256sum)
+    client.complete_multipart_upload(
+        Bucket=bucket, Key='src', UploadId=upload_id,
+        MultipartUpload={'Parts': [{'PartNumber': 1, 'ETag': part['ETag'],
+                                    'ChecksumSHA256': sha256sum}]})
+
+    crc32sum = base64.b64encode(zlib.crc32(body).to_bytes(4, 'big')).decode()
+    response = client.copy_object(Bucket=bucket, Key='dst',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'},
+                                  ChecksumAlgorithm='CRC32')
+    result = response['CopyObjectResult']
+    assert result['ChecksumCRC32'] == crc32sum
+    assert result['ChecksumType'] == 'FULL_OBJECT'
+
+    # rewriting drops the multipart layout rather than exposing stale SHA256 parts
+    response = client.get_object_attributes(Bucket=bucket, Key='dst',
+                                            ObjectAttributes=['Checksum', 'ObjectParts'])
+    assert response['Checksum']['ChecksumCRC32'] == crc32sum
+    assert response['Checksum']['ChecksumType'] == 'FULL_OBJECT'
+    assert 'ObjectParts' not in response
+
+    response = client.head_object(Bucket=bucket, Key='dst', ChecksumMode='ENABLED')
+    assert response['ChecksumCRC32'] == crc32sum
+    assert response['ChecksumType'] == 'FULL_OBJECT'
+    assert 'ChecksumSHA256' not in response
+
+@pytest.mark.checksum
 def test_object_checksum_sha512():
     bucket = get_new_bucket()
     client = get_client()
