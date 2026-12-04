@@ -424,6 +424,16 @@ def get_pr_info(session, pr):
         _PR_CACHE[pr] = next(get(session, endpoint, paging=False))
     return _PR_CACHE[pr]
 
+def check_pr_not_merged_or_closed(pr, response):
+    """Refuse to merge a PR that GitHub already reports as merged or closed-without-merge."""
+    if response.get('merged'):
+        log.error(f"PR #{pr} is already merged (merged_at={response.get('merged_at')}, "
+                  f"merge_commit_sha={response.get('merge_commit_sha')}). Refusing to merge it again.")
+        sys.exit(1)
+    if response.get('state') == 'closed':
+        log.error(f"PR #{pr} is closed without being merged. Refusing to merge it.")
+        sys.exit(1)
+
 def get_pr_tracker_string(session, pr, response=None):
     if not response:
         response = get_pr_info(session, pr)
@@ -2408,6 +2418,11 @@ def build_branch(args):
         log.info("Merging PR #{pr}".format(pr=pr))
 
         response = get_pr_info(session, pr)
+        if not args.audit:
+            # --audit intentionally inspects PRs regardless of merge state
+            # (e.g. a post-merge CI audit run) and never merges them.
+            check_pr_not_merged_or_closed(pr, response)
+
         detected_base = response.get("base", {}).get("ref")
         if base and detected_base and detected_base != base:
             log.warning(f"Base mismatch! PR #{pr} targets '{detected_base}' but expected '{base}'. Trusting provided --base.")
