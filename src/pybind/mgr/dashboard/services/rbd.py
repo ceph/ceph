@@ -754,6 +754,7 @@ class RbdService(object):
         return rbd_image_call(pool_name, namespace, image_name, _flatten)
 
     @classmethod
+    @ttl_cache_invalidator(RBD_IMAGE_REFS_CACHE_REFERENCE)
     def move_image_to_trash(cls, image_spec, delay):
         pool_name, namespace, image_name = parse_image_spec(image_spec)
         rbd_inst = cls._rbd_inst
