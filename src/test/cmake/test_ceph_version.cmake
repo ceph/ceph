@@ -56,6 +56,60 @@ expect_eq("${v}" "23.1.0" "no sha")
 ceph_nice_version(v "23.1.0" "" "" FALSE)
 expect_eq("${v}" "23.1.0" "no sha and no count")
 
+# Release type
+ceph_release_type(t "-dev")
+expect_eq("${t}" "dev" "type of dev")
+ceph_release_type(t "-dev.2")
+expect_eq("${t}" "dev" "type of dev.2")
+ceph_release_type(t "-rc.1")
+expect_eq("${t}" "rc" "type of rc")
+ceph_release_type(t "-stream")
+expect_eq("${t}" "rc" "type of stream")
+ceph_release_type(t "-devel")
+expect_eq("${t}" "rc" "type of a name that starts with dev")
+ceph_release_type(t "")
+expect_eq("${t}" "stable" "type of release")
+
+# Release name, from a generated header in the work directory
+set(header ${work}/ceph_releases_test.h)
+file(WRITE ${header} "
+enum class ceph_release_t : std::uint8_t {
+  unknown = 0,
+  argonaut, // the first
+  bobtail,
+  cuttlefish,
+  max,
+};
+")
+ceph_release_name(n 1 ${header})
+expect_eq("${n}" "argonaut" "name 1")
+ceph_release_name(n 3 ${header})
+expect_eq("${n}" "cuttlefish" "name 3")
+
+# A release that is not in the enum must fail.
+function(expect_name_fails major)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -DCEPH_SOURCE_DIR=${CEPH_SOURCE_DIR}
+      -DMAJOR=${major} -DHEADER=${header}
+      -P ${CMAKE_CURRENT_LIST_DIR}/release_name.cmake
+    RESULT_VARIABLE rc
+    OUTPUT_QUIET ERROR_QUIET)
+  if(rc EQUAL 0)
+    message(FATAL_ERROR "release ${major} was found in the enum")
+  endif()
+endfunction()
+expect_name_fails(4)  # max
+expect_name_fails(5)
+expect_name_fails(99)
+file(REMOVE ${header})
+
+# The release of VERSION in the tree must have a name.
+ceph_read_version_file(tree_version ${CEPH_SOURCE_DIR}/VERSION)
+ceph_parse_version("${tree_version}" tree_core tree_pre)
+string(REGEX MATCH "^[0-9]+" tree_major "${tree_core}")
+ceph_release_name(tree_name ${tree_major} ${CEPH_SOURCE_DIR}/src/common/ceph_releases.h)
+message(STATUS "release ${tree_major} is ${tree_name}")
+
 # A short sha is not an error.
 ceph_nice_version(v "22.0.0-dev" "abc" "5" FALSE)
 expect_eq("${v}" "22.0.0-dev+5.gabc" "short sha")

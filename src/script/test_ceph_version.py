@@ -800,3 +800,109 @@ def test_nice_version_matches_cmake(tmp_path, ver, sha, count, tagged):
                          capture_output=True, text=True, check=True)
     # "message" writes to stderr
     assert out.stderr.strip() == cv.nice_version(cv.parse(ver), sha, count, tagged)
+
+
+HEADER = os.path.join(ROOT, 'src', 'common', 'ceph_releases.h')
+
+
+def write_header(tmp_path, body):
+    h = tmp_path / 'ceph_releases.h'
+    h.write_text('enum class ceph_release_t : std::uint8_t {\n' + body + '};\n')
+    return str(h)
+
+
+def test_release_names_of_repo():
+    names = cv.release_names(HEADER)
+    assert names[0] == 'unknown'
+    assert names[19] == 'squid'
+    assert names[22] == 'vampire'
+    assert names[-1] == 'max'
+
+
+def test_release_name_of_repo_version():
+    v = cv.read_version(os.path.join(ROOT, 'VERSION'))
+    assert cv.release_name(v, HEADER) not in ('unknown', 'max')
+
+
+@pytest.mark.parametrize('ver, name', [
+    ('20.2.1', 'tentacle'), ('21.0.0-dev', 'umbrella'), ('22.1.0-rc.1', 'vampire'),
+])
+def test_release_name(ver, name):
+    assert cv.release_name(cv.parse(ver), HEADER) == name
+
+
+def test_release_names_ignore_comments_and_values(tmp_path):
+    h = write_header(tmp_path, '  unknown = 0,\n  a, // the first\n  b,\n  max,\n')
+    assert cv.release_names(h) == ['unknown', 'a', 'b', 'max']
+    assert cv.release_name(cv.parse('2.0.0'), h) == 'b'
+
+
+@pytest.mark.parametrize('ver', ['3.0.0', '4.0.0', '99.0.0'])
+def test_release_name_missing(tmp_path, ver):
+    # "max" is not a release and an unknown release is an error.
+    h = write_header(tmp_path, '  unknown = 0,\n  a,\n  b,\n  max,\n')
+    with pytest.raises(ValueError, match='ceph_release_t'):
+        cv.release_name(cv.parse(ver), h)
+
+
+def test_release_names_no_enum(tmp_path):
+    h = tmp_path / 'ceph_releases.h'
+    h.write_text('// nothing\n')
+    with pytest.raises(ValueError, match='ceph_release_t'):
+        cv.release_names(str(h))
+
+
+@pytest.mark.parametrize('ver, expected', [
+    ('22.0.0-dev', 'dev'), ('22.0.0-dev.2', 'dev'), ('22.0.0-devel', 'rc'),
+    ('23.0.0-rc.1', 'rc'), ('23.0.0-stream', 'rc'), ('23.1.0', 'stable'),
+])
+def test_release_type(ver, expected):
+    assert cv.release_type(cv.parse(ver)) == expected
+
+
+@pytest.mark.parametrize('kind, expected', [
+    ('release', '22'), ('release-name', 'vampire'), ('release-type', 'dev'),
+])
+def test_cli_release_kinds(tmp_path, capsys, kind, expected):
+    f = tmp_path / 'VERSION'
+    f.write_text('22.0.0-dev\n')
+    assert cv.main([kind, '--file', str(f), '--releases-header', HEADER]) == 0
+    assert capsys.readouterr().out == expected + '\n'
+
+
+@pytest.mark.parametrize('version, kind, expected', [
+    ('22.1.0-rc.1+170123.g0123456ab', 'release', '22'),
+    ('22.1.0-rc.1+170123.g0123456ab', 'release-name', 'vampire'),
+    ('22.1.0-rc.1+170123.g0123456ab', 'release-type', 'rc'),
+    ('20.2.1', 'release-type', 'stable'),
+])
+def test_cli_release_kinds_explicit_version(capsys, version, kind, expected):
+    assert cv.main([kind, '--version', version, '--releases-header', HEADER]) == 0
+    assert capsys.readouterr().out == expected + '\n'
+
+
+def test_cli_release_name_missing(tmp_path, capsys):
+    f = tmp_path / 'VERSION'
+    f.write_text('99.0.0-dev\n')
+    assert cv.main(['release-name', '--file', str(f), '--releases-header', HEADER]) == 1
+    assert capsys.readouterr().out == ''
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='cmake is not installed')
+@pytest.mark.parametrize('ver', ['20.2.1', '22.0.0-dev', '22.0.0-dev.2', '22.1.0-rc.1',
+                                 '22.1.0-stream', '22.1.0'])
+def test_release_fields_match_cmake(tmp_path, ver):
+    # CMake sets CEPH_RELEASE_NAME and CEPH_RELEASE_TYPE for the C++ code and for
+    # "ceph --version". They must match this script.
+    v = cv.parse(ver)
+    script = tmp_path / 'release.cmake'
+    script.write_text(
+        f'list(APPEND CMAKE_MODULE_PATH "{ROOT}/cmake/modules")\n'
+        'include(CephVersion)\n'
+        f'ceph_parse_version("{ver}" core pre)\n'
+        f'ceph_release_name(name {v.major} "{HEADER}")\n'
+        'ceph_release_type(type "${pre}")\n'
+        'message("${name} ${type}")\n')
+    out = subprocess.run(['cmake', '-P', str(script)],
+                         capture_output=True, text=True, check=True)
+    assert out.stderr.split() == [cv.release_name(v, HEADER), cv.release_type(v)]
