@@ -28,6 +28,22 @@
   ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
+* CephFS: A new MDS option ``mds_subtree_map_checkpoint`` (off by default)
+  keeps the context of the subtree map in omap objects of the metadata pool,
+  ``mds<rank>_subtreemap.*``, and journals only its changes in each major
+  segment, so that file systems with many subtrees journal and replay much
+  less. It takes effect only once the file system has the new MDS incompat
+  feature ``subtree map checkpoint``, which is added only on request
+  (``ceph fs compat <fs_name> add_incompat 13 "subtree map checkpoint"``);
+  older MDS daemons can then no longer join the file system.
+  ``cephfs-journal-tool journal export`` does not include the checkpoint
+  objects. See doc/cephfs/mds-journaling.rst.
+* CephFS: The MDS encodes large subtree maps on several threads
+  (``mds_subtree_map_encode_threads``). Two new options, both off by
+  default, change exports: ``mds_export_trim_unused`` drops the unused
+  dentries of a subtree before exporting it, and ``mds_export_fast_empty``
+  exports an empty and clean subtree without the prep stage; enable the
+  latter only once every MDS daemon of the file system supports it.
 
 * RBD: The Python ``Image.list_lockers()`` method now returns a dictionary
   containing ``tag``, ``exclusive``, and ``lockers`` fields even when no clients
