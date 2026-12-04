@@ -9,7 +9,7 @@ The compiler and standard library must support C++23, including `std::expected`
 and `std::generator`. Dependencies are the FoundationDB C client, fmt, Boost headers,
 threads, and zpp_bits. The package reuses dependency targets supplied
 by its parent. It discovers installed dependencies through CMake. Missing zpp_bits
-headers can be fetched with pinned CPM 0.40.8 and zpp_bits 4.5.1.
+headers can be fetched with pinned CPM 0.43.2 and zpp_bits 4.5.1.
 
 From a Ceph checkout, configure just the library:
 
@@ -74,7 +74,8 @@ target_link_libraries(my_application PRIVATE libfdb::libfdb)
 | `LIBFDB_INSTALL` | `ON` for direct configuration, otherwise `OFF` | Add header and CMake package installation rules. |
 | `LIBFDB_FETCH_DEPENDENCIES` | `ON` | Fetch missing zpp_bits or requested test dependencies through CPM. |
 
-Tests use Catch2 3.8.1 or newer; the fetch fallback pins 3.8.1. Set
+Tests use Catch2 3.8.1 or newer; the fetch fallback pins 3.16.1. Ceph fetches the
+same release, while `WITH_SYSTEM_CATCH2` retains the 3.8.1 installed-package minimum. Set
 `LIBFDB_FETCH_DEPENDENCIES=OFF` to require pre-provisioned dependencies. Existing
 dependency targets and explicit package roots allow offline builds.
 
@@ -117,8 +118,11 @@ and shrinking. To repeat a seeded run:
 
 ```sh
 RC_PARAMS="seed=12345 max_success=1000" \
-  ./build-properties/tests/libfdb_test_properties
+  ./build-properties/tests/libfdb_test_properties --rng-seed 12345
 ```
+
+Fetched Catch2 3.16.1 randomizes test order by default. Its `--rng-seed` controls that order
+independently of RapidCheck's `RC_PARAMS` seed.
 
 On failure, retain the source revision, `RC_PARAMS`, property identifier, and counterexample.
 RapidCheck also prints an `RC_PARAMS="reproduce=..."` command for replaying minimized
