@@ -16,7 +16,7 @@ taken in increasing rank order:
 
 Locks introduced later are added to this list with their rank.
 
-Leaf locks nest with nothing and are outside the order:
+Leaf locks nest with nothing and are outside the order: NodeProxyCache._lock,
 CephadmOrchestrator.d3n_alloc_locks (one per host).
 
 Rank 3 is what keeps a cert and its key consistent: the stores guard one

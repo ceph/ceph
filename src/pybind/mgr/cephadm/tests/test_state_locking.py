@@ -17,6 +17,7 @@ from cephadm.services.agent import CephadmAgent
 from cephadm.services.monitoring.prometheus import PrometheusService
 from cephadm.tests.fixtures import async_side_effect, with_host
 from cephadm.tlsobject_types import Cert, TLSCredentials, TLSObjectScope
+from cephadm.inventory import NodeProxyCache
 
 NUM_THREADS = 8
 
@@ -370,6 +371,12 @@ def test_set_access_info_serializes_with_get_credentials(cephadm_module: Cephadm
     assert seen
     # every observation is a matched pair, never a torn one
     assert all(u[1:] == p[1:] for u, p in seen), [s for s in seen if s[0][1:] != s[1][1:]]
+
+
+def test_node_proxy_update_keyring_concurrent(cephadm_module: CephadmOrchestrator):
+    cache = NodeProxyCache(cephadm_module)
+    _run_in_threads(lambda i: [cache.update_keyring(f'host{i}', f'key{i}') for _ in range(20)])
+    assert cache.keyrings == {f'host{i}': f'key{i}' for i in range(NUM_THREADS)}
 
 
 def test_register_cert_key_pair_concurrent_has_no_duplicates(cephadm_module: CephadmOrchestrator):
