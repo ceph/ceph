@@ -507,7 +507,7 @@ class MDSRank {
     void handle_message(const cref_t<Message> &m);
     void _advance_queues();
     bool _dispatch(const cref_t<Message> &m, bool new_msg);
-    bool is_stale_message(const cref_t<Message> &m) const;
+    bool is_stale_message(const cref_t<Message> &m);
 
     /**
      * Emit clog warnings for any ops reported as warnings by optracker
@@ -637,6 +637,14 @@ class MDSRank {
     int _heartbeat_reset_grace;
 
     std::map<mds_rank_t, version_t> peer_mdsmap_epoch;
+
+    // Connection of each peer mds that passed is_stale_message(), and the
+    // mdsmap epoch it was checked against.
+    struct peer_conn_t {
+      epoch_t epoch = 0;
+      ConnectionRef con;
+    };
+    std::map<mds_rank_t, peer_conn_t> peer_conns;
 
     ceph_tid_t last_tid = 0;    // for mds-initiated requests (e.g. stray rename)
 
