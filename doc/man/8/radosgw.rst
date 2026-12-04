@@ -1,7 +1,7 @@
 :orphan:
 
 ===============================
- radosgw -- RADOS REST gateway
+ radosgw -- rados REST gateway
 ===============================
 
 .. program:: radosgw
@@ -16,9 +16,9 @@ Description
 ===========
 
 :program:`radosgw` is an HTTP REST gateway for the RADOS object store, a part
-of the Ceph distributed storage system. It serves S3-compatible and
-Swift-compatible APIs through its built-in HTTP frontend, Beast, and does not
-need a separate web server.
+of the Ceph distributed storage system. It embeds an HTTP frontend (Beast by
+default; Civetweb is also available) and does not require a separate FastCGI
+capable web server. See :ref:`rgw_frontends` for frontend options.
 
 
 Options
@@ -27,19 +27,19 @@ Options
 .. option:: -c ceph.conf, --conf=ceph.conf
 
    Use ``ceph.conf`` configuration file instead of the default
-   ``/etc/ceph/ceph.conf`` to determine Monitor addresses during startup.
+   ``/etc/ceph/ceph.conf`` to determine monitor addresses during startup.
 
 .. option:: -m monaddress[:port]
 
-   Connect to specified Monitor (instead of looking through ``ceph.conf``).
+   Connect to specified monitor (instead of looking through ``ceph.conf``).
 
 .. option:: -i ID, --id ID
 
-   Set the ID portion of the name for radosgw
+   Set the ID portion of name for radosgw
 
 .. option:: -n TYPE.ID, --name TYPE.ID
 
-   Set the RADOS user name for the gateway (e.g. client.radosgw.gateway)
+   Set the rados user name for the gateway (eg. client.radosgw.gateway)
 
 .. option:: --cluster NAME
 
@@ -53,65 +53,39 @@ Options
 
    Run in foreground, log to usual location
 
-.. option:: -k keyring, --keyring=keyring
-
-   Read the gateway's key from ``keyring`` instead of the default,
-   ``$rgw_data/keyring``, which is
-   ``/var/lib/ceph/radosgw/$cluster-$id/keyring`` unless ``rgw_data`` is set.
-
-.. option:: --setuser USER
-
-   Run as ``USER``, a user name or a UID. :program:`radosgw` switches to this
-   user only after Beast has bound its ports, so it can listen on a port
-   below 1024. If a user name is given, its primary group is used as well,
-   unless :option:`--setgroup` is also given.
-
-.. option:: --setgroup GROUP
-
-   Run as ``GROUP``, a group name or a GID.
-
-.. option:: --rgw-realm=realm
-
-   The realm where radosgw runs
-
-.. option:: --rgw-zonegroup=zonegroup
-
-   The zonegroup where radosgw runs
-
 .. option:: --rgw-zone=zone
 
    The zone where radosgw runs
-
-.. option:: --rgw-region=region
-
-   Obsolete name for :option:`--rgw-zonegroup`. It is used only when
-   ``--rgw-zonegroup`` is not set.
-
-Any other configuration option can also be given on the command line, as
-``--option-name=value``. For example, ``--debug-rgw=20`` raises the gateway's
-log level.
 
 
 Configuration
 =============
 
-The ``rgw_frontends`` option configures the frontend. Its default value,
-``beast port=7480``, makes :program:`radosgw` listen on port 7480. To listen on
-port 8080 instead, put the following in the gateway's section of
-``ceph.conf``::
+Configure the gateway client in ``ceph.conf`` (or via the central config
+store). A minimal Beast example listening on port 8080::
 
-        [client.radosgw.gateway]
-            rgw_frontends = beast port=8080
+	[client.radosgw.gateway]
+	host = {hostname}
+	keyring = /etc/ceph/ceph.client.radosgw.keyring
+	log_file = /var/log/ceph/client.radosgw.gateway.log
+	rgw_frontends = beast port=8080
 
-For the other Beast options, including SSL, see
-https://docs.ceph.com/en/latest/radosgw/frontends/. For the other gateway
-options, see https://docs.ceph.com/en/latest/radosgw/config-ref/.
+See :ref:`rgw_frontends` for Beast and Civetweb options, including SSL
+endpoints.
 
-In a cluster that cephadm manages, run ``ceph orch apply rgw`` to deploy
-gateways instead of starting :program:`radosgw` by hand. See
-https://docs.ceph.com/en/latest/cephadm/services/rgw/. To deploy a gateway by
-hand, including its key and its systemd service, see the RGW section of
-https://docs.ceph.com/en/latest/install/manual-deployment/.
+#. Generate a key for radosgw to use for authentication with the cluster. ::
+
+	ceph-authtool -C -n client.radosgw.gateway --gen-key /etc/ceph/keyring.radosgw.gateway
+	ceph-authtool -n client.radosgw.gateway --cap mon 'profile rgw' --cap osd 'profile rgw' /etc/ceph/keyring.radosgw.gateway
+
+#. Add the key to the auth entries. ::
+
+	ceph auth add client.radosgw.gateway --in-file=keyring.radosgw.gateway
+
+#. Start the radosgw service, for example::
+
+	systemctl start ceph-radosgw@rgw.`hostname -s`
+	systemctl enable ceph-radosgw@rgw.`hostname -s`
 
 Usage Logging
 =============
@@ -137,10 +111,10 @@ Following is an example configuration::
 
 
 The total number of shards determines how many total objects hold the
-usage log information. The per-user number of shards specifies how many
+usage log information. The per-user number of shards specify how many
 objects hold usage information for a single user. The tick interval
 configures the number of seconds between log flushes, and the flush
-threshold specifies how many entries can be kept before resorting to
+threshold specify how many entries can be kept before resorting to
 synchronous flush.
 
 .. warning:: All RGW instances and ``radosgw-admin`` commands must use the
@@ -164,5 +138,5 @@ more information.
 See also
 ========
 
-:doc:`ceph <ceph>`\(8),
+:doc:`ceph <ceph>`\(8)
 :doc:`radosgw-admin <radosgw-admin>`\(8)
