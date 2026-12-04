@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import re
+import threading
 from typing import cast
 from unittest.mock import MagicMock, patch, ANY
 
@@ -2197,3 +2198,99 @@ def test_nfs_choose_next_action_placement_shrink_sighup():
     assert step.action is utils.Action.RECONFIG
     assert step.skip_restart_for_reconfig is True
     assert step.send_signal_to_daemon == 'SIGHUP'
+
+
+# run_grace_tool(): the temporary auth entity is per nodeid, so calls for
+# different daemons of one service can overlap.
+@contextlib.contextmanager
+def _traced_grace_tool(mgr, nfs_svc):
+    """Run run_grace_tool() without touching the mon or the grace binary.
+
+    Yields (created_entities, removed_entities), appended to under a lock so
+    the lists stay usable when the calls run in threads.
+    """
+    completed = MagicMock()
+    completed.returncode = 0
+    completed.stdout = b''
+
+    lock = threading.Lock()
+    created = []
+    removed = []
+
+    def fake_keyring(entity, caps):
+        with lock:
+            created.append(str(entity))
+        return f'[{entity}]\n\tkey = AQ==\n'
+
+    def fake_mon_command(cmd):
+        with lock:
+            removed.append(str(cmd['entity']))
+
+    with patch('cephadm.services.nfs.subprocess.run', return_value=completed), \
+         patch.object(nfs_svc, 'get_keyring_with_caps', side_effect=fake_keyring), \
+         patch.object(mgr, 'get_minimal_ceph_conf', return_value='[global]\n'), \
+         patch.object(mgr, 'check_mon_command', side_effect=fake_mon_command):
+        yield created, removed
+
+
+def test_run_grace_tool_uses_entity_per_nodeid(cephadm_module: CephadmOrchestrator):
+    nfs_svc = service_registry.get_service('nfs')
+    spec = NFSServiceSpec(service_id='mytest')
+
+    with _traced_grace_tool(cephadm_module, nfs_svc) as (created, removed):
+        nfs_svc.run_grace_tool(spec, 'add', '0')
+        nfs_svc.run_grace_tool(spec, 'add', '1')
+
+    assert created == [
+        'client.mgr.nfs.grace.nfs.mytest.0',
+        'client.mgr.nfs.grace.nfs.mytest.1',
+    ]
+    # each call removes the entity it created
+    assert removed == created
+
+
+def test_run_grace_tool_without_nodeid_keeps_shared_entity(cephadm_module: CephadmOrchestrator):
+    """migrations.py calls run_grace_tool(spec, 'dump') with no nodeid; that
+    path keeps the un-suffixed name."""
+    nfs_svc = service_registry.get_service('nfs')
+    spec = NFSServiceSpec(service_id='mytest')
+
+    with _traced_grace_tool(cephadm_module, nfs_svc) as (created, removed):
+        nfs_svc.run_grace_tool(spec, 'dump')
+
+    assert created == ['client.mgr.nfs.grace.nfs.mytest']
+    assert removed == created
+
+
+def test_run_grace_tool_concurrent_calls_do_not_share_an_entity(
+    cephadm_module: CephadmOrchestrator,
+):
+    """The real point of the per-nodeid entity: overlapping calls for the
+    daemons of one service must not remove each other's keyring."""
+    nfs_svc = service_registry.get_service('nfs')
+    spec = NFSServiceSpec(service_id='mytest')
+    num = 8
+    barrier = threading.Barrier(num, timeout=10)
+    errors = []
+
+    with _traced_grace_tool(cephadm_module, nfs_svc) as (created, removed):
+        def worker(i):
+            try:
+                barrier.wait()
+                nfs_svc.run_grace_tool(spec, 'add', str(i))
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(num)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert all(not t.is_alive() for t in threads), 'worker threads did not finish'
+
+    assert not errors, errors
+    expected = {f'client.mgr.nfs.grace.nfs.mytest.{i}' for i in range(num)}
+    # one distinct entity per call, and each one cleaned up exactly once
+    assert set(created) == expected
+    assert len(created) == num
+    assert sorted(removed) == sorted(created)
