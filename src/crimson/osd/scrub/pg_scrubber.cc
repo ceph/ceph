@@ -2352,7 +2352,9 @@ void PGScrubber::emit_scrub_result(
       //   - all fixed: zero error counts so prepare_stats_for_publish()
       //                clears PG_STATE_INCONSISTENT.
       //   - has_error: recovery will be initiated; schedule a deep-scrub
-      //                afterward to get the updated error counts.
+      //                afterward to get the updated error counts. This is
+      //                done even if all errors were counted as fixed, as
+      //                only a scrub can confirm the repair.
       //                "has_error" = objects were marked missing for recovery
       //                (m_objects_repaired > 0), matching classic's
       //                authoritative_peers_count() > 0.
@@ -2368,14 +2370,20 @@ void PGScrubber::emit_scrub_result(
           pg_stats.stats.sum.num_shallow_scrub_errors = 0;
           pg_stats.stats.sum.num_deep_scrub_errors = 0;
           DEBUGDPP("All errors fixed, zeroing scrub error counts", pg);
-        } else if (has_error) {
+        }
+
+        if (has_error) {
           // Recovery will be initiated below. Arrange for a deep-scrub
-          // after recovery to get the updated error counts.
+          // after recovery to get the updated error counts - even if the
+          // counts above balanced, as only a scrub can confirm the repair.
           m_after_repair_scrub_required = true;
           DEBUGDPP("{} errors, {} fixed — scheduling after_repair scrub",
                    pg, total_errors, m_fixed_count);
-        } else if (total_errors > 0) {
+        } else if (pg_stats.stats.sum.num_shallow_scrub_errors +
+                     pg_stats.stats.sum.num_deep_scrub_errors > 0) {
           // We have errors but nothing can be repaired, so flag it.
+          // (checking the current counts, which were zeroed above if
+          // all errors were counted as fixed)
           pg.state_set(PG_STATE_FAILED_REPAIR);
           INFODPP("scrub_finish {} error(s) present with no repair possible",
                   pg, total_errors);
