@@ -4850,6 +4850,14 @@ void Monitor::dispatch_op(MonOpRequestRef op)
       return;
     case MSG_COMMAND:
       op->set_type_command();
+      // a tell is handled before the global_id check below, which would
+      // disconnect a tell client, but never before authentication
+      if (!s->authenticated) {
+	dout(5) << __func__ << " " << op->get_req()->get_source_inst()
+		<< " is not authenticated, dropping " << *(op->get_req())
+		<< dendl;
+	return;
+      }
       try {
 	handle_tell_command(op);
       } catch (const bad_cmd_get& e) {
