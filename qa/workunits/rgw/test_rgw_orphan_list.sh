@@ -14,7 +14,6 @@ huge_obj=/tmp/huge_obj.temp.$$
 big_obj=/tmp/big_obj.temp.$$
 empty_obj=/tmp/empty_obj.temp.$$
 
-fifo=/tmp/orphan-fifo.$$
 awscli_dir=${HOME}/awscli_temp
 export PATH=${PATH}:${awscli_dir}
 
@@ -156,37 +155,6 @@ mys3cmd() {
     fi
 }
 
-mys3uploadkill() {
-    if [ $# -ne 5 ] ;then
-	echo "$0: error expecting 5 arguments"
-	exit 1
-    fi
-
-    local_file="$1"
-    remote_bkt="$2"
-    remote_obj="$3"
-    fifo="$4"
-    stop_part="$5"
-    
-    mkfifo $fifo
-
-    s3cmd --config=${s3config} put $local_file \
-	  s3://${remote_bkt}/${remote_obj} \
-	  --progress \
-	  --multipart-chunk-size-mb=5 >$fifo &
-    set +e # don't allow errors to stop script
-    while read line ;do
-        echo "$line" | grep --quiet "part $stop_part "
-        if [ ${PIPESTATUS[1]} -eq 0 ] ;then
-	    kill -9 $(jobs -p)
-            break
-        fi
-    done <$fifo
-    set -e
-
-    rm -f $fifo
-}
-
 mys3upload() {
     obj=$1
     bucket=$2
@@ -257,18 +225,15 @@ bkt="incomplete-mp-bkt-1"
 
 mys3cmd mb s3://$bkt
 
-mys3uploadkill $huge_obj $bkt incomplete-mp-obj-c $fifo 20
-
-# generate an incomplete multipart with more than 1,000 parts
-mys3uploadkill $huge_obj $bkt incomplete-mp-obj-b $fifo 1005
-
-# Keep one upload with a shadow tail, then cross the 5,000-upload boundary
-# using one-byte parts to keep the data footprint small.
-mys3uploadkill "$huge_obj" "$bkt" incomplete-mp-obj-c-1 "$fifo" 3
+# Cross both pagination boundaries with small parts. Put a shadow tail
+# on the final part of the 1,001-part upload.
 AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
     python3 - "$s3config" "http://${rgw_host}:${rgw_port}" "$bkt" <<'PYTHON'
 import configparser
+import re
+import subprocess
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import boto3
@@ -287,42 +252,53 @@ s3 = boto3.client(
 )
 
 
-def make_upload(number):
-    key = f"incomplete-mp-obj-c-{number}"
-    upload = s3.create_multipart_upload(Bucket=bucket, Key=key)
-    s3.upload_part(Bucket=bucket, Key=key, UploadId=upload["UploadId"],
-                   PartNumber=1, Body=b"x")
+def make_upload(spec):
+    key, part_count = spec
+    upload_id = s3.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+    for part in range(1, part_count + 1):
+        body = b"x" * (5 * 1024 * 1024) if part == part_count == 1001 else b"x"
+        s3.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
+                       PartNumber=part, Body=body)
+    return f"{key}.{upload_id}", part_count
 
 
+specs = [("paged-parts", 1001)]
+specs.extend((f"single-part-{number}", 1) for number in range(5004))
 with ThreadPoolExecutor(max_workers=16) as executor:
-    for _ in executor.map(make_upload, range(2, 5006)):
-        pass
-PYTHON
+    uploads = list(executor.map(make_upload, specs))
 
-# Compare serial and concurrent lookups, including repeated oids and the
-# tail objects of the parts of open uploads.
-radoslist_err=$(mktemp)
-plain_out=$(radosgw-admin bucket radoslist --bucket="$bkt" \
-    --max-concurrent-ios=1 2>"$radoslist_err")
-if grep -E 'stat of head object resulted in ENOENT; oid=.*__multipart_.*\.meta$' "$radoslist_err" ;then
-    echo "ERROR: radoslist reported missing multipart metadata"
-    exit 1
-fi
-rm -f "$radoslist_err"
-fs_out=$(radosgw-admin bucket radoslist --bucket="$bkt" \
-    --rgw-bucket-index-max-aio=8 --rgw-obj-fs=,)
-if ! diff <(sort <<<"$plain_out") <(cut -d, -f1 <<<"$fs_out" | sort) ;then
-    echo "ERROR: serial and concurrent radoslist output differs"
-    exit 1
-fi
-if [[ $(grep -cE "__multipart_incomplete-mp-obj-c-[0-9]+\..*\.meta,${bkt}," <<<"$fs_out") -ne 5005 ]] ;then
-    echo "ERROR: radoslist --rgw-obj-fs did not list all upload metadata"
-    exit 1
-fi
-if ! grep -q "__shadow_incomplete-mp-obj-c-1\..*,${bkt},incomplete-mp-obj-c-1\." <<<"$fs_out" ;then
-    echo "ERROR: radoslist --rgw-obj-fs left out the tail of an open upload"
-    exit 1
-fi
+command = ["radosgw-admin", "bucket", "radoslist", f"--bucket={bucket}"]
+serial = subprocess.run(command + ["--max-concurrent-ios=1"],
+                        text=True, capture_output=True)
+if serial.returncode or re.search(
+        r"stat of head object resulted in ENOENT; oid=.*__multipart_.*\.meta$",
+        serial.stderr, re.MULTILINE):
+    sys.exit(serial.stderr or f"serial radoslist exited {serial.returncode}")
+
+concurrent = subprocess.check_output(
+    command + ["--rgw-bucket-index-max-aio=8", "--rgw-obj-fs=,"], text=True)
+rows = [line.split(",", 2) for line in concurrent.splitlines()]
+if Counter(serial.stdout.splitlines()) != Counter(oid for oid, _, _ in rows):
+    sys.exit("serial and concurrent radoslist output differs")
+
+# The index pass emits each metadata OID and each part head once. The
+# manifest pass emits each part head again, plus any shadow tails.
+expected = Counter()
+for prefix, part_count in uploads:
+    expected[f"{prefix}.meta"] = 1
+    expected.update({f"{prefix}.{part}": 2 for part in range(1, part_count + 1)})
+actual = Counter(oid.split("__multipart_", 1)[1]
+                 for oid, _, _ in rows if "__multipart_" in oid)
+if actual != expected:
+    missing = (expected - actual).most_common(5)
+    extra = (actual - expected).most_common(5)
+    sys.exit(f"unexpected multipart OIDs: missing {missing}, extra {extra}")
+
+last_part = f"{uploads[0][0]}.1001"
+if not any(oid.endswith(f"__shadow_{last_part}_1") and
+           name == bucket and key == last_part for oid, name, key in rows):
+    sys.exit("radoslist --rgw-obj-fs left out the tail of part 1001")
+PYTHON
 
 ####################################
 # resharded bucket

@@ -1294,7 +1294,7 @@ int RGWRadosList::process_bucket(
 	    return ret;
 	  }
 
-	  if (stat_ops.size() >= max_concurrent_ios) {
+	  if (stat_ops.size() >= max_head_stats) {
 	    ret = pop_and_handle_stat_op(dpp, obj_ctx, stat_ops);
 	    if (ret < 0) {
 	      if (ret != -ENOENT) {
@@ -1590,7 +1590,7 @@ int RGWRadosList::do_incomplete_multipart(const DoutPrefixProvider *dpp,
     size_t next_upload = 0;
     int parts_error = 0;
     std::exception_ptr worker_exception;
-    const size_t workers = std::min(max_concurrent_ios, uploads.size());
+    const size_t workers = std::min(max_part_reads, uploads.size());
     // Run the workers on this thread so they can share the upload page
     // and write complete output lines without locks.
     context.restart();

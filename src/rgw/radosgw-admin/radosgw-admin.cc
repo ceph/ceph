@@ -578,7 +578,7 @@ void usage()
   cout << "   --hide-progress               when specified, per-shard progress details are not printed to stderr\n";
   cout << "\nradoslist options:\n";
   cout << "   --rgw-obj-fs                  the field separator that will separate the rados object name from the rgw object name\n";
-  cout << "   --max-concurrent-ios          override rgw_bucket_index_max_aio for object and part lookups\n";
+  cout << "   --max-concurrent-ios          set concurrency for head stats and multipart part lookups\n";
   cout << "\nBucket list objects options:\n";
   cout << "   --max-entries                 max number of entries listed (default 1000)\n";
   cout << "   --marker                      object name marker to specify where listing begins (default: start from beginning)\n";
@@ -7803,11 +7803,12 @@ int main(int argc, const char **argv)
 
 #ifdef WITH_RADOSGW_RADOS
   if (opt_cmd == OPT::BUCKET_RADOS_LIST) {
-    const size_t max_radoslist_ios = max_concurrent_ios_arg
-      ? std::max(1, *max_concurrent_ios_arg)
+    const size_t max_head_stats = std::max(1, max_concurrent_ios);
+    const size_t max_part_reads = max_concurrent_ios_arg
+      ? max_head_stats
       : std::max<size_t>(1, g_conf()->rgw_bucket_index_max_aio);
     RGWRadosList lister(static_cast<rgw::sal::RadosStore*>(driver),
-			max_radoslist_ios, orphan_stale_secs, tenant);
+                      max_head_stats, max_part_reads, orphan_stale_secs, tenant);
     if (rgw_obj_fs) {
       lister.set_field_separator(*rgw_obj_fs);
     }
