@@ -23,11 +23,14 @@
 #include "gtest/gtest.h"
 #include "fmt/format.h"
 
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <string>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include <iostream> // for std::cout
 
@@ -266,6 +269,8 @@ TEST(AdminSocketClient, Ping) {
 #endif /* _WIN32 */
     ASSERT_FALSE(ok);
   }
+  // init() does not replace a file that is not a socket
+  ASSERT_EQ(0, ::unlink(path.c_str()));
   // a daemon is connected to the socket
   {
     AdminSocketTest asoct(asokc.get());
@@ -312,15 +317,12 @@ TEST(AdminSocket, bind_and_listen) {
     ASSERT_EQ(0, ::compat_closesocket(fd));
     ASSERT_EQ(0, ::unlink(path.c_str()));
   }
+#ifdef _WIN32
   // silently discard an existing file
   {
     int fd = 0;
     string message;
-    #ifdef _WIN32
     int fd2 = ::creat(path.c_str(), _S_IREAD | _S_IWRITE);
-    #else
-    int fd2 = ::creat(path.c_str(), 0777);
-    #endif
     ASSERT_TRUE(fd2);
     // On Windows, we won't be able to remove the file unless we close it
     // first.
@@ -331,6 +333,112 @@ TEST(AdminSocket, bind_and_listen) {
     ASSERT_EQ(0, ::compat_closesocket(fd));
     ASSERT_EQ(0, ::unlink(path.c_str()));
   }
+#else
+  // replace a stale socket that nothing listens on
+  {
+    int fd2 = ::socket(PF_UNIX, SOCK_STREAM, 0);
+    ASSERT_LE(0, fd2);
+    struct sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+    ASSERT_EQ(0, ::bind(fd2, (struct sockaddr*)&address, sizeof(address)));
+    ASSERT_EQ(0, ::close(fd2));
+    struct stat st;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &st));
+    ASSERT_TRUE(S_ISSOCK(st.st_mode));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    ASSERT_EQ("", message);
+    ASSERT_NE(0, fd);
+    ASSERT_EQ(0, ::compat_closesocket(fd));
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+  }
+  // keep a socket that another program listens on but never answers on, also
+  // when its queue of connections is full (backlog 0 and one connection, on
+  // Linux), where a blocking connect() would wait until the program accepts
+  for (int backlog : {5, 0}) {
+    int fd2 = ::socket(PF_UNIX, SOCK_STREAM, 0);
+    ASSERT_LE(0, fd2);
+    struct sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+    ASSERT_EQ(0, ::bind(fd2, (struct sockaddr*)&address, sizeof(address)));
+    ASSERT_EQ(0, ::listen(fd2, backlog));
+    int fd3 = ::socket(PF_UNIX, SOCK_STREAM, 0);
+    ASSERT_LE(0, fd3);
+    ASSERT_EQ(0, ::fcntl(fd3, F_SETFL, O_NONBLOCK));
+    ASSERT_EQ(0, ::connect(fd3, (struct sockaddr*)&address, sizeof(address)));
+    struct stat before;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &before));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    EXPECT_NE(std::string::npos, message.find("File exists"));
+    EXPECT_EQ(0, fd);
+    struct stat after;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &after));
+    EXPECT_TRUE(S_ISSOCK(after.st_mode));
+    EXPECT_EQ(before.st_ino, after.st_ino);
+    ASSERT_EQ(0, ::close(fd3));
+    ASSERT_EQ(0, ::close(fd2));
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+  }
+  // keep a regular file
+  {
+    int fd2 = ::creat(path.c_str(), 0600);
+    ASSERT_LE(0, fd2);
+    ASSERT_EQ(1, ::write(fd2, "x", 1));
+    ASSERT_EQ(0, ::close(fd2));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    EXPECT_NE(std::string::npos, message.find("is not a socket"));
+    struct stat st;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &st));
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(1, st.st_size);
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+  }
+  // keep a FIFO
+  {
+    ASSERT_EQ(0, ::mkfifo(path.c_str(), 0600));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    EXPECT_NE(std::string::npos, message.find("is not a socket"));
+    struct stat st;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &st));
+    EXPECT_TRUE(S_ISFIFO(st.st_mode));
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+  }
+  // keep a dangling symbolic link
+  {
+    string target = path + ".missing";
+    ASSERT_EQ(0, ::symlink(target.c_str(), path.c_str()));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    EXPECT_NE(std::string::npos, message.find("is not a socket"));
+    struct stat st;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &st));
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+  }
+  // keep a symbolic link and what it points to
+  {
+    string target = path + ".target";
+    int fd2 = ::creat(target.c_str(), 0600);
+    ASSERT_LE(0, fd2);
+    ASSERT_EQ(0, ::close(fd2));
+    ASSERT_EQ(0, ::symlink(target.c_str(), path.c_str()));
+    int fd = 0;
+    string message = asoct.bind_and_listen(path, &fd);
+    EXPECT_NE(std::string::npos, message.find("is not a socket"));
+    struct stat st;
+    ASSERT_EQ(0, ::lstat(path.c_str(), &st));
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    ASSERT_EQ(0, ::lstat(target.c_str(), &st));
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    ASSERT_EQ(0, ::unlink(path.c_str()));
+    ASSERT_EQ(0, ::unlink(target.c_str()));
+  }
+#endif
   // do not take over a live socket
   {
     ASSERT_TRUE(asoct.init(path));
