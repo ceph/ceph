@@ -3,6 +3,7 @@
  */
 #include <errno.h>
 #include <setjmp.h>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <lua.hpp>
@@ -19,8 +20,16 @@ CLS_NAME(lua)
 
 /*
  * Jump point for recovering from Lua panic.
+ *
+ * Each call has its own jump point, in the stack frame of eval_generic(),
+ * as several calls may be running at the same time. Its address is kept in
+ * the extra space of the Lua state: reading it there needs no memory and
+ * cannot fail, which matters as we may be handling an allocation failure.
  */
-static jmp_buf cls_lua_panic_jump;
+static jmp_buf*& cls_lua_panic_jump(lua_State *L)
+{
+  return *static_cast<jmp_buf**>(lua_getextraspace(L));
+}
 
 /*
  * Handle Lua panic.
@@ -28,7 +37,7 @@ static jmp_buf cls_lua_panic_jump;
 static int cls_lua_atpanic(lua_State *lua)
 {
   CLS_ERR("error: Lua panic: %s", lua_tostring(lua, -1));
-  longjmp(cls_lua_panic_jump, 1);
+  longjmp(*cls_lua_panic_jump(lua), 1);
   return 0;
 }
 
@@ -950,7 +959,7 @@ static int eval_generic(cls_method_context_t hctx, bufferlist *in, bufferlist *o
     InputEncoding in_enc)
 {
   struct clslua_hctx ctx;
-  lua_State *L = NULL;
+  jmp_buf panic_jump;
   int ret = -EIO;
 
   /* stash context for use in Lua VM */
@@ -960,17 +969,23 @@ static int eval_generic(cls_method_context_t hctx, bufferlist *in, bufferlist *o
   ctx.outbl = out;
   ctx.error.error = false;
 
-  /* build lua vm state */
-  L = luaL_newstate();
+  /*
+   * build lua vm state. It is closed on any way out of this function,
+   * including an exception thrown by a cls_cxx_* call made by the script.
+   */
+  auto close_state = [](lua_State *state) { lua_close(state); };
+  std::unique_ptr<lua_State, decltype(close_state)> state{luaL_newstate()};
+  lua_State * const L = state.get();
   if (!L) {
     CLS_ERR("error creating new Lua state");
-    goto out;
+    return ret;
   }
 
   /* panic handler for unhandled errors */
+  cls_lua_panic_jump(L) = &panic_jump;
   lua_atpanic(L, &cls_lua_atpanic);
 
-  if (setjmp(cls_lua_panic_jump) == 0) {
+  if (setjmp(panic_jump) == 0) {
 
     /*
      * Stash the handler context in the register. It contains the objclass
@@ -1020,9 +1035,6 @@ static int eval_generic(cls_method_context_t hctx, bufferlist *in, bufferlist *o
     ret = -EFAULT;
   }
 
-out:
-  if (L)
-    lua_close(L);
   return ret;
 }
 
