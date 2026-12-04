@@ -779,19 +779,19 @@ produces truncated output like:
                         "caps": [
                             {
                                 "service_name": "mds",
-                                "access_spec": "\u0005\u0000\u0000\u0000allow"
+                                "access_spec": "allow"
                             },
                             {
                                 "service_name": "mgr",
-                                "access_spec": "\u0011\u0000\u0000\u0000allow profile mds"
+                                "access_spec": "allow profile mds"
                             },
                             {
                                 "service_name": "mon",
-                                "access_spec": "\u0011\u0000\u0000\u0000allow profile mds"
+                                "access_spec": "allow profile mds"
                             },
                             {
                                 "service_name": "osd",
-                                "access_spec": "\u0017\u0000\u0000\u0000allow rw tag cephfs *=*"
+                                "access_spec": "allow rw tag cephfs *=*"
                             }
                         ]
                     }
@@ -852,8 +852,8 @@ This command only works for format types ``json`` or ``json-pretty``.
 
 You may use this information to monitor the entities in the Monitor auth
 database as well as key types. For example, this information lets the operator
-check if insecure key types are in use. Consider this a low-level API. For
-example, the caps listed are in a binary format that is unsuitable for analysis.
+check if insecure key types are in use. Consider this a low-level API. To
+inspect or edit the caps of an entity, use ``ceph auth get``.
 
 .. note:: Generally, the Monitors will warn you if there is a dangerous situation such as insecure key types are in use.
 
