@@ -15,6 +15,7 @@
 #ifndef CEPH_MDCACHE_H
 #define CEPH_MDCACHE_H
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <string_view>
@@ -71,6 +72,7 @@ class Session;
 class QuarantineTracker;
 
 class ESubtreeMap;
+struct SubtreeMapCkpt;
 
 struct MutationImpl;
 struct MDRequestImpl;
@@ -585,6 +587,34 @@ class MDCache {
   void note_subtree_change() {
     ++subtree_gen;
   }
+
+  /*
+   * Subtree map checkpoint (mds_subtree_map_checkpoint): what each dirfrag
+   * and dentry of the subtree map context looked like when it was last
+   * journaled, so that a subtree map journals only what changed.
+   */
+  struct smap_ckpt_ent {
+    std::string key;
+    std::array<uint64_t, 8> sig{};
+    uint64_t gen = 0;
+  };
+  std::shared_ptr<SubtreeMapCkpt> build_subtree_map_ckpt(
+    const std::vector<CDir*>& dirs, uint64_t seq);
+  // the next checkpointed subtree map replaces all of the context
+  void smap_ckpt_invalidate() {
+    smap_ckpt_dirs.clear();
+    smap_ckpt_dentries.clear();
+    smap_ckpt_prev = 0;
+  }
+  void note_smap_ckpt_journaled(uint64_t seq) {
+    smap_ckpt_prev = seq;
+  }
+  std::unordered_map<const CDir*, smap_ckpt_ent> smap_ckpt_dirs;
+  std::unordered_map<const CDentry*, smap_ckpt_ent> smap_ckpt_dentries;
+  uint64_t smap_ckpt_gen = 0;
+  bool smap_ckpt_warned = false;
+  // the seq of the last checkpointed subtree map; 0: the next one is a reset
+  uint64_t smap_ckpt_prev = 0;
 
   class QuiesceStatistics {
 public:
