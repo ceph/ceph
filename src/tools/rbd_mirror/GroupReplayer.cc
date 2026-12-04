@@ -616,6 +616,9 @@ void GroupReplayer<I>::handle_bootstrap_group(int r) {
     m_destroy_replayers = false;
     finish_start_fail(r, "waiting for image locks to be released");
     return;
+  } else if (r == -EINPROGRESS) {
+    finish_start_fail(r, "waiting for another group to release an image");
+    return;
   } else if (r == -EEXIST) {
     // Bootstrap created stopped image replayers so split-brain status retains
     // the group image list. Reuse them on the next bootstrap attempt.

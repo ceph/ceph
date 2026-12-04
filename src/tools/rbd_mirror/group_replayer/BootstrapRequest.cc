@@ -806,7 +806,17 @@ template <typename I>
 void BootstrapRequest<I>::handle_add_group_member(int r) {
   dout(10) << "r=" << r << dendl;
 
-  if (r < 0) {
+  if (r == -EEXIST) {
+    // EEXIST means the image still belongs to another group. This is expected
+    // on the secondary while the old group prunes snapshots before releasing
+    // the image. It does not mean the groups have conflicting snapshot histories,
+    // so reporting split-brain would be misleading. A user's group image-add
+    // request still returns EEXIST when the image belongs to another group.
+    // During secondary group bootstrap, convert it to EINPROGRESS to report
+    // the membership wait and retry after the old group releases the image.
+    finish(-EINPROGRESS);
+    return;
+  } else if (r < 0) {
     derr << "failed adding missing group member: " << cpp_strerror(r) << dendl;
     // An image operation failure must not be reported as group removal.
     finish(r == -ENOENT ? -EAGAIN : r);
