@@ -530,6 +530,7 @@ Context *DisableFeaturesRequest<I>::handle_set_features(int *result) {
                   << ": re-attempt with a reduced mask" << dendl;
     m_features_mask &= ~RBD_FEATURE_JOURNALING;
     send_set_features();
+    return nullptr;
   }
 
   if (*result < 0) {
