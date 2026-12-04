@@ -1488,6 +1488,70 @@ function test_mon_config_key()
   ceph config-key dump | grep -c $key | grep 0
 }
 
+function blocklist_mon_command()
+{
+  # usage: blocklist_mon_command <entity> <keyring|-> <0|errno name> <json>
+  # The ceph CLI checks a command's arguments against its signature before
+  # sending it; a librados client can send any.
+  python3 - "$@" <<'EOF'
+import errno
+import sys
+import rados
+name, keyring, expected, cmd = sys.argv[1:5]
+conf = {} if keyring == '-' else {'keyring': keyring}
+with rados.Rados(conffile='', name=name, conf=conf) as cluster:
+    ret, _, outs = cluster.mon_command(cmd, b'')
+print(f'{name} {cmd}: {ret} {outs}')
+sys.exit(0 if ret == (0 if expected == '0' else -getattr(errno, expected)) else 1)
+EOF
+}
+
+function test_mon_osd_blocklist_op()
+{
+  # profile rbd may add entries through both spellings; the monitor must
+  # run the op that the spelling's mon cap grant was checked against
+  local keyring=$TEMP_DIR/client.xx-blocklist.keyring
+  ceph auth get-or-create client.xx-blocklist mon 'profile rbd' > $keyring
+  local bl=192.168.0.1:0/1001
+  local range=192.168.0.0:0/24
+  ceph osd blocklist add $bl
+  ceph osd blocklist range add $range
+
+  blocklist_mon_command client.xx-blocklist $keyring 0 \
+    '{"prefix": "osd blacklist", "blacklistop": "add", "blocklistop": "rm", "addr": "'$bl'"}'
+  blocklist_mon_command client.xx-blocklist $keyring 0 \
+    '{"prefix": "osd blacklist", "blacklistop": "add", "blocklistop": "rm", "range": "range", "addr": "'$range'"}'
+  blocklist_mon_command client.xx-blocklist $keyring EACCES \
+    '{"prefix": "osd blacklist", "blacklistop": "rm", "addr": "'$bl'"}'
+  blocklist_mon_command client.xx-blocklist $keyring EACCES \
+    '{"prefix": "osd blocklist", "blocklistop": "rm", "addr": "'$bl'"}'
+  blocklist_mon_command client.xx-blocklist $keyring EACCES \
+    '{"prefix": "osd blocklist", "blacklistop": "add", "addr": "192.168.0.1:0/1002"}'
+  ceph osd blocklist ls | grep $bl
+  ceph osd blocklist ls | grep $range
+
+  ceph -n client.xx-blocklist -k $keyring osd blocklist add 192.168.0.1:0/1003
+  ceph -n client.xx-blocklist -k $keyring osd blacklist add 192.168.0.1:0/1004
+  ceph osd blocklist ls | grep 192.168.0.1:0/1003
+  ceph osd blocklist ls | grep 192.168.0.1:0/1004
+
+  # each spelling takes only its own op argument
+  blocklist_mon_command client.admin - EINVAL \
+    '{"prefix": "osd blocklist", "blacklistop": "rm", "addr": "'$bl'"}'
+  blocklist_mon_command client.admin - EINVAL \
+    '{"prefix": "osd blacklist", "blocklistop": "rm", "addr": "'$bl'"}'
+  ceph osd blocklist ls | grep $bl
+
+  ceph osd blocklist rm $bl
+  ceph osd blocklist rm 192.168.0.1:0/1003
+  ceph osd blacklist rm 192.168.0.1:0/1004
+  ceph osd blocklist range rm $range
+  ceph osd blocklist ls | expect_false grep -e $bl -e $range \
+    -e 192.168.0.1:0/1003 -e 192.168.0.1:0/1004
+  ceph auth del client.xx-blocklist
+  rm -f $keyring
+}
+
 function test_mon_osd()
 {
   #
@@ -2978,6 +3042,7 @@ MON_TESTS+=" auth_profiles"
 MON_TESTS+=" mon_misc"
 MON_TESTS+=" mon_mon"
 MON_TESTS+=" mon_osd"
+MON_TESTS+=" mon_osd_blocklist_op"
 MON_TESTS+=" mon_config_key"
 MON_TESTS+=" mon_crush"
 MON_TESTS+=" mon_osd_create_destroy"
