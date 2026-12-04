@@ -65,6 +65,13 @@
   of bucket policy against user or role principals is unchanged and still does
   not require identity policy.
 
+* RGW: CreateTopic on an existing topic no longer makes the requester the
+  topic's owner. A user that the topic's policy allows ``sns:CreateTopic``, or
+  a user with the admin flag, still updates the topic's attributes this way,
+  its policy included, and the topic keeps its owner. A topic that has no
+  owner recorded keeps none; to record one, delete the topic, create it again,
+  and configure the bucket notifications that name it again.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.
