@@ -95,6 +95,13 @@ protected:
   std::optional<RGWPutObj_Compress> compressor;
   std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
 
+  /* end of the set_reader() chain: the copy shares the data, so drop it */
+  struct Discard : public rgw::sal::DataProcessor {
+    int process(bufferlist&& data, uint64_t logical_offset) override {
+      return 0;
+    }
+  } discard;
+
   virtual int get_decrypt_crypt(const DoutPrefixProvider* dpp,
                                 optional_yield y,
                                 const rgw::sal::Attrs& src_attrs,
@@ -440,6 +447,51 @@ public:
   // LC only constructs DPF when transformation is decided
   bool need_copy_data() override {
     return true;
+  }
+
+  bool need_read_data() override {
+    return get_cksum_type() != rgw::cksum::Type::none;
+  }
+
+  /*
+   * Compute the checksum of a copy that shares the source's data. This is
+   * reached only when need_copy_data() is false: the source is neither
+   * encrypted nor recompressed, so at most decompression stands between
+   * the stored data and the S3-visible data the checksum covers.
+   */
+  int set_reader(const DoutPrefixProvider* dpp, optional_yield y) override
+  {
+    if (src_attrs.count(RGW_ATTR_CRYPT_MODE)) {
+      ldpp_dout(dpp, 0) << "ERROR: cannot read an encrypted source "
+          "without copying it" << dendl;
+      return -EINVAL;
+    }
+    bool src_compressed = false;
+    RGWCompressionInfo cs_info;
+    int ret = rgw_compression_info_from_attrset(src_attrs, src_compressed,
+                                                cs_info);
+    if (ret < 0) return ret;
+
+    /* the copy keeps a multipart source's layout, and a multipart object's
+     * checksum reads as FULL_OBJECT only with FLAG_V2 (see
+     * get_checksum_type()), which the filter's flags replace */
+    cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+        &discard, get_cksum_type(),
+        rgw::cksum::Cksum::FLAG_V2 | rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+        rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+    cb.set_processor(cksum_filter.get());
+
+    if (src_compressed) {
+      decompress_info = std::move(cs_info);
+      decomp.emplace(cct, &decompress_info, false, filter);
+      filter = &*decomp;
+      if (decompress_info.orig_size > 0) {
+        off_t ofs = 0;
+        off_t end = decompress_info.orig_size - 1;
+        decomp->fixup_range(ofs, end);
+      }
+    }
+    return 0;
   }
 
   RGWGetObj_Filter* get_filter() override { return filter; }
