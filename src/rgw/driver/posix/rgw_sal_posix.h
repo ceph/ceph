@@ -877,7 +877,7 @@ public:
   virtual int chown(const DoutPrefixProvider* dpp,
                     const rgw_owner& new_owner,
                     const std::string& new_owner_name,
-                    optional_yield y);
+                    optional_yield y) override;
   virtual std::unique_ptr<Object> clone() override {
     return std::unique_ptr<Object>(new POSIXObject(*this));
   }
