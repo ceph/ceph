@@ -408,7 +408,10 @@ static int do_export_v2(librbd::Image& image, librbd::image_info_t &info, int fd
   // encode features
   tag = RBD_EXPORT_IMAGE_FEATURES;
   uint64_t features;
-  image.features(&features);
+  r = image.features(&features);
+  if (r < 0) {
+    return r;
+  }
   length = 8;
   encode(tag, bl);
   encode(length, bl);
