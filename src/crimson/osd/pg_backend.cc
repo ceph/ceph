@@ -1811,6 +1811,16 @@ PGBackend::get_store_kv_limits()
   });
 }
 
+seastar::future<uint64_t>
+PGBackend::get_store_min_alloc_size()
+{
+  if (!store_min_alloc_size) {
+    store_min_alloc_size = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::get_min_alloc_size>(store);
+  }
+  co_return *store_min_alloc_size;
+}
+
 PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_vals(
   ObjectState& os,

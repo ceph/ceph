@@ -478,6 +478,9 @@ public:
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }
+
+  /// The allocation unit of the store. The store is asked only once.
+  seastar::future<uint64_t> get_store_min_alloc_size();
 protected:
   const pg_shard_t whoami;
   CollectionRef coll;
@@ -490,6 +493,7 @@ protected:
   using store_kv_limits_t = crimson::os::FuturizedStore::Shard::kv_limits_t;
   std::optional<store_kv_limits_t> store_kv_limits;
   seastar::future<store_kv_limits_t> get_store_kv_limits();
+  std::optional<uint64_t> store_min_alloc_size;
   virtual seastar::future<> request_committed(
     const osd_reqid_t& reqid,
     const eversion_t& at_version) = 0;

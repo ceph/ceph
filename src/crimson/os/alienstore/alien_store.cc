@@ -582,6 +582,13 @@ unsigned AlienStore::get_max_attr_name_length() const
   return 256;
 }
 
+uint64_t AlienStore::get_min_alloc_size() const
+{
+  // set when the store is mounted, and constant from then on: no need
+  // to go through the thread pool
+  return store->get_min_alloc_size();
+}
+
 AlienStore::stat_ertr::future<struct stat> AlienStore::stat(
   CollectionRef ch,
   const ghobject_t& oid,
