@@ -8256,7 +8256,13 @@ void MDCache::trim_client_leases()
   }
 }
 
-void MDCache::check_memory_usage()
+/*
+ * Read the process memory usage from /proc.  This parses /proc/self/maps,
+ * which costs time proportional to the number of mappings and takes the
+ * kernel mmap lock, so it must be called without mds_lock held.  Only the
+ * upkeep thread touches upkeep_memory_stats.
+ */
+MemoryModel::mem_snap_t MDCache::sample_memory_usage()
 {
   MemoryModel::mem_snap_t memory_snap;
 
@@ -8267,6 +8273,12 @@ void MDCache::check_memory_usage()
     }
   }
   // else - no access to memory stats. The problem was already reported at thread's init.
+  return memory_snap;
+}
+
+void MDCache::check_memory_usage(const MemoryModel::mem_snap_t& memory_snap)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
 
   // check client caps
   ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
@@ -15060,13 +15072,15 @@ void MDCache::upkeep_main(void)
     auto trim_interval = clock::duration(g_conf().get_val<std::chrono::seconds>("mds_cache_trim_interval"));
     if (since >= trim_interval*.90) {
       lock.unlock(); /* mds_lock -> upkeep_mutex */
+      /* sample /proc before taking mds_lock, see sample_memory_usage() */
+      auto memory_snap = sample_memory_usage();
       std::scoped_lock mds_lock(mds->mds_lock);
       lock.lock();
       if (upkeep_trim_shutdown.load())
         return;
       {
         MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_cache_memory);
-        check_memory_usage();
+        check_memory_usage(memory_snap);
       }
       if (mds->is_cache_trimmable()) {
         dout(20) << "upkeep thread trimming cache; last trim " << since << " ago" << dendl;

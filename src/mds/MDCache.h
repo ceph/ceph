@@ -861,7 +861,8 @@ private:
   bool expire_recursive(CInode *in, expiremap& expiremap);
 
   void trim_client_leases();
-  void check_memory_usage();
+  MemoryModel::mem_snap_t sample_memory_usage();
+  void check_memory_usage(const MemoryModel::mem_snap_t& memory_snap);
 
   void shutdown_start();
   void shutdown_check();

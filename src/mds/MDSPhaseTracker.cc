@@ -138,7 +138,8 @@ MDSPhaseTracker::MDSPhaseTracker(CephContext *cct, ceph::fair_mutex& mds_lock)
   plb.add_time_avg(l_mdsp_balancer_tick, "balancer_tick",
                    "Time in periodic balancer upkeep");
   plb.add_time_avg(l_mdsp_cache_memory, "cache_memory",
-                   "Time sampling memory usage");
+                   "Time publishing memory usage (the /proc sample is taken "
+                   "before mds_lock)");
   plb.add_time_avg(l_mdsp_cache_trim, "cache_trim",
                    "Time trimming the metadata cache");
   plb.add_time_avg(l_mdsp_client_leases, "client_leases",
