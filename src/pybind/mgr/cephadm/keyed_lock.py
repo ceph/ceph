@@ -6,22 +6,24 @@ sections nest, so every lock in the module has a rank and locks are only ever
 taken in increasing rank order:
 
     1. AgentEndpoint._client_ssl_lock  (the cached client TLS context)
-    2. CertMgr._service_locks          (every get/save/renew/remove of a
+    2. CephadmOrchestrator._named_locks (named_lock())
+    3. CertMgr._service_locks          (every get/save/renew/remove of a
                                         cert/key *pair*, keyed by
                                         (service, host))
-    3. TLSObjectStore._target_locks    (save/rm of one TLS object, keyed by
+    4. TLSObjectStore._target_locks    (save/rm of one TLS object, keyed by
                                         (obj_name, target))
-    4. CertMgr._registry_lock          (the known-name/consumer registry)
+    5. CertMgr._registry_lock          (the known-name/consumer registry)
 
 Locks introduced later are added to this list with their rank.
 
-Rank 2 is what keeps a cert and its key consistent: the stores guard one
+Rank 3 is what keeps a cert and its key consistent: the stores guard one
 object each, so anything touching both takes the pair lock around them. Reads
 take it too - a reader that skipped it could see the renewed certificate next
 to the key it replaced.
 
 Blocking I/O under a lock is allowed - the TLS object store writes to the mon
-store under its target lock - but it costs concurrency, so keep the section as
+store under its target lock, the smb cluster-meta section does RADOS I/O
+under a named lock - but it costs concurrency, so keep the section as
 small as the invariant allows.
 
 The locks are reentrant because a section sometimes calls another one on the
