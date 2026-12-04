@@ -2694,7 +2694,7 @@ void MDCache::_move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag
  * inode, xattrs, old inodes, snaprealm, fragtree or place changes.
  */
 std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
-  const std::map<dirfrag_t, CDir*>& dirs, uint64_t seq)
+  const std::vector<CDir*>& dirs, uint64_t seq)
 {
   auto ck = std::make_shared<SubtreeMapCkpt>();
   ck->reset = (smap_ckpt_prev == 0);
@@ -2733,7 +2733,7 @@ std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
   depth_of.reserve(dirs.size() * 2);
   std::vector<CDir*> chain;
 
-  for (const auto& [df, dir] : dirs) {
+  for (CDir *dir : dirs) {
     // walk up to the root, or to a dirfrag already done
     chain.clear();
     uint32_t depth = 0;
@@ -2845,18 +2845,15 @@ std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
   return ck;
 }
 
-ESubtreeMap *MDCache::create_subtree_map(bool test)
+/*
+ * The subtree map as journaled: every auth subtree with its bounds, minus
+ * the auth subtrees nested in another one (folded into it, with their
+ * bounds), and adjusted for projected renames.
+ */
+void MDCache::_create_subtree_list_slow(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::map<dirfrag_t, CDir*>& dirs_to_add)
 {
-  dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, " 
-	   << num_subtrees_fullauth() << " fullauth"
-	   << dendl;
-
-  show_subtrees();
-
-  ESubtreeMap *le = new ESubtreeMap();
-  
-  map<dirfrag_t, CDir*> dirs_to_add;
-
   if (myin) {
     CDir* mydir = myin->get_dirfrag(frag_t());
     dirs_to_add[mydir->dirfrag()] = mydir;
@@ -2878,13 +2875,13 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
     if (migrator->is_ambiguous_import(dir->dirfrag()) ||
 	my_ambiguous_imports.count(dir->dirfrag())) {
       dout(15) << " ambig subtree " << *dir << dendl;
-      le->ambiguous_subtrees.insert(dir->dirfrag());
+      ambig.insert(dir->dirfrag());
     } else {
       dout(15) << " auth subtree " << *dir << dendl;
     }
 
     dirs_to_add[dir->dirfrag()] = dir;
-    le->subtrees[dir->dirfrag()].clear();
+    out[dir->dirfrag()].clear();
 
     // bounds
     size_t nbounds = bounds.size();
@@ -2896,7 +2893,7 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
         dout(15) << "  subtree bound " << *bound << dendl;
       }
       dirs_to_add[bound->dirfrag()] = bound;
-      le->subtrees[dir->dirfrag()].push_back(bound->dirfrag());
+      out[dir->dirfrag()].push_back(bound->dirfrag());
     }
   }
 
@@ -2920,26 +2917,26 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
 	}
 
 	if (dir->is_subtree_root()) {
-	  if (le->subtrees.count(newparent->dirfrag()) &&
+	  if (out.count(newparent->dirfrag()) &&
 	      oldparent->get_dir_auth() != newparent->get_dir_auth())
 	    dirs_to_add[dir->dirfrag()] = dir;
 	  // children are fine.  change parent.
 	  _move_subtree_map_bound(dir->dirfrag(), oldparent->dirfrag(), newparent->dirfrag(),
-				  le->subtrees);
+				  out);
 	} else {
 	  // mid-subtree.
 
 	  if (oldparent->get_dir_auth() != newparent->get_dir_auth()) {
 	    dout(10) << " creating subtree for " << dir->dirfrag() << dendl;
 	    // if oldparent is auth, subtree is mine; include it.
-	    if (le->subtrees.count(oldparent->dirfrag())) {
+	    if (out.count(oldparent->dirfrag())) {
 	      dirs_to_add[dir->dirfrag()] = dir;
-	      le->subtrees[dir->dirfrag()].clear();
+	      out[dir->dirfrag()].clear();
 	    }
 	    // if newparent is auth, subtree is a new bound
-	    if (le->subtrees.count(newparent->dirfrag())) {
+	    if (out.count(newparent->dirfrag())) {
 	      dirs_to_add[dir->dirfrag()] = dir;
-	      le->subtrees[newparent->dirfrag()].push_back(dir->dirfrag());  // newparent is auth; new bound
+	      out[newparent->dirfrag()].push_back(dir->dirfrag());  // newparent is auth; new bound
 	    }
 	    newparent = dir;
 	  }
@@ -2948,7 +2945,7 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
 	  for (auto& bound : subtrees.at(oldparent)) {
 	    if (dir->contains(bound->get_parent_dir()))
 	      _move_subtree_map_bound(bound->dirfrag(), oldparent->dirfrag(), newparent->dirfrag(),
-				      le->subtrees);
+				      out);
 	  }
 	}
       }
@@ -2959,8 +2956,8 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
   // subtrees than needed due to migrations that are just getting
   // started or just completing.  but on replay, the "live" map will
   // be simple and we can do a straight comparison.
-  for (auto& [frag, bfrags] : le->subtrees) {
-    if (le->ambiguous_subtrees.count(frag))
+  for (auto& [frag, bfrags] : out) {
+    if (ambig.count(frag))
       continue;
     // bfrags doubles as the work list: the bounds of a swallowed subtree
     // are appended and checked in turn.  Keep the survivors in a new
@@ -2969,18 +2966,149 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
     kept.reserve(bfrags.size());
     for (size_t i = 0; i < bfrags.size(); ++i) {
       dirfrag_t b = bfrags[i];
-      auto q = le->subtrees.find(b);
-      if (q != le->subtrees.end() &&
-	  le->ambiguous_subtrees.count(b) == 0) {
+      auto q = out.find(b);
+      if (q != out.end() &&
+	  ambig.count(b) == 0) {
 	dout(10) << "simplify: " << frag << " swallowing " << b << " with bounds " << q->second << dendl;
 	bfrags.insert(bfrags.end(), q->second.begin(), q->second.end());
 	dirs_to_add.erase(b);
-	le->subtrees.erase(q);
+	out.erase(q);
       } else {
 	kept.push_back(b);
       }
     }
     bfrags.swap(kept);
+  }
+
+}
+
+/*
+ * The same as _create_subtree_list_slow() when there is no projected rename,
+ * without a map entry for every subtree: an auth subtree is folded into the
+ * auth subtree right above it unless either is ambiguous, and the bounds
+ * left are the subtrees of other MDSs and the ambiguous ones.
+ */
+void MDCache::_create_subtree_list(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::vector<CDir*>& dirs)
+{
+  const mds_rank_t me = mds->get_nodeid();
+  auto ambiguous = [&](CDir *d) {
+    return migrator->is_ambiguous_import(d->dirfrag()) ||
+	   my_ambiguous_imports.count(d->dirfrag());
+  };
+  // the auth subtree that a non-ambiguous auth subtree is folded into
+  auto fold_parent = [&](CDir *dir) -> CDir* {
+    CDir *pd = dir->get_parent_dir();
+    if (!pd)
+      return nullptr;
+    CDir *p = get_subtree_root(pd);
+    if (p->get_dir_auth().first != me || ambiguous(p))
+      return nullptr;
+    return p;
+  };
+
+  if (myin)
+    dirs.push_back(myin->get_dirfrag(frag_t()));
+
+  std::unordered_map<CDir*, std::vector<dirfrag_t>*> kept;
+  // where each auth subtree seen so far is folded into
+  std::unordered_map<CDir*, CDir*> top;
+  CDir *last = nullptr;
+  std::vector<dirfrag_t> *last_bounds = nullptr;
+  for (auto& [dir, bounds] : subtrees) {
+    // journal subtree as "ours" if we are
+    //   me, -2
+    //   me, me
+    //   me, !me (may be importing and ambiguous!)
+    if (dir->get_dir_auth().first != me)
+      continue;
+
+    bool amb = ambiguous(dir);
+    CDir *k = dir;
+    if (!amb) {
+      while (CDir *p = fold_parent(k)) {
+	if (auto it = top.find(p); it != top.end()) {
+	  k = it->second;
+	  break;
+	}
+	k = p;
+      }
+      if (!bounds.empty())
+	top.emplace(dir, k);  // only a subtree with nested ones is looked up
+    }
+
+    std::vector<dirfrag_t> *kb;
+    if (k == last) {
+      kb = last_bounds;
+    } else if (auto it = kept.find(k); it != kept.end()) {
+      kb = it->second;
+    } else {
+      kb = &out[k->dirfrag()];
+      kept.emplace(k, kb);
+    }
+    last = k;
+    last_bounds = kb;
+
+    if (k == dir) {
+      dout(15) << (amb ? " ambig subtree " : " auth subtree ") << *dir << dendl;
+      if (amb)
+	ambig.insert(dir->dirfrag());
+      dirs.push_back(dir);
+    }
+    for (CDir *b : bounds) {
+      if (!amb && b->get_dir_auth().first == me && !ambiguous(b))
+	continue;  // folded, its bounds come with it
+      kb->push_back(b->dirfrag());
+      dirs.push_back(b);
+    }
+  }
+}
+
+ESubtreeMap *MDCache::create_subtree_map(bool test)
+{
+  dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, "
+	   << num_subtrees_fullauth() << " fullauth"
+	   << dendl;
+
+  show_subtrees();
+
+  ESubtreeMap *le = new ESubtreeMap();
+  std::vector<CDir*> dirs;
+
+  if (projected_subtree_renames.empty()) {
+    _create_subtree_list(le->subtrees, le->ambiguous_subtrees, dirs);
+    // Not for the test maps, which mds_debug_subtrees journals after every
+    // other event: building the list the old way each time would keep
+    // mds_lock busy with many subtrees.
+    if (g_conf()->mds_debug_subtrees && !test) {
+      std::map<dirfrag_t, std::vector<dirfrag_t>> s2;
+      std::set<dirfrag_t> a2;
+      std::map<dirfrag_t, CDir*> d2;
+      _create_subtree_list_slow(s2, a2, d2);
+      auto sorted = [](std::map<dirfrag_t, std::vector<dirfrag_t>> m) {
+	for (auto& [k, v] : m)
+	  std::sort(v.begin(), v.end());
+	return m;
+      };
+      std::set<dirfrag_t> d1;
+      for (CDir *d : dirs)
+	d1.insert(d->dirfrag());
+      std::set<dirfrag_t> d2s;
+      for (const auto& [df, d] : d2)
+	d2s.insert(df);
+      if (sorted(le->subtrees) != sorted(s2) || a2 != le->ambiguous_subtrees ||
+	  d1 != d2s) {
+	derr << "create_subtree_map mismatch: " << le->subtrees << " vs " << s2
+	     << ", ambiguous " << le->ambiguous_subtrees << " vs " << a2 << dendl;
+	ceph_abort();
+      }
+    }
+  } else {
+    std::map<dirfrag_t, CDir*> dirs_to_add;
+    _create_subtree_list_slow(le->subtrees, le->ambiguous_subtrees, dirs_to_add);
+    for (const auto& [df, dir] : dirs_to_add)
+      dirs.push_back(dir);
   }
 
   bool use_ckpt = false;
@@ -2998,13 +3126,11 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
     }
   }
   if (use_ckpt) {
-    le->ckpt = build_subtree_map_ckpt(dirs_to_add,
-				      mds->mdlog->get_next_event_seq());
+    le->ckpt = build_subtree_map_ckpt(dirs, mds->mdlog->get_next_event_seq());
   } else {
     if (!test)
       smap_ckpt_invalidate();
-    for (auto &p : dirs_to_add) {
-      CDir *dir = p.second;
+    for (CDir *dir : dirs) {
       le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
       le->metablob.add_dir(dir, false);
     }
