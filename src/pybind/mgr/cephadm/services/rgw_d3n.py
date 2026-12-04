@@ -112,14 +112,12 @@ class D3NDevicePlanner:
         It is not persisted to disk/mon-store; it will be rebuilt after mgr restart
         and also pruned via _d3n_gc_and_prune_alloc() based on currently running
         daemons.
-        """
-        alloc_all = getattr(self.mgr, "_d3n_device_alloc", None)
-        if alloc_all is None:
-            alloc_all = {}
-            setattr(self.mgr, "_d3n_device_alloc", alloc_all)
 
-        assert isinstance(alloc_all, dict)
-        return alloc_all
+        The map is created in CephadmOrchestrator.__init__(), not lazily here:
+        d3n_alloc_locks is keyed by host and so cannot serialize the creation
+        of the map itself.
+        """
+        return self.mgr._d3n_device_alloc
 
     def _d3n_choose_device_for_daemon(
             self,
@@ -163,12 +161,14 @@ class D3NDevicePlanner:
         host: str,
         devs: list[str],
     ) -> None:
-        alloc_all = getattr(self.mgr, "_d3n_device_alloc", {})
-        alloc = alloc_all.get((service_name, host), {}) if isinstance(alloc_all, dict) else {}
-        if isinstance(alloc, dict) and len(alloc) > len(devs):
+        # snapshot for a log message only; the count may be stale by the time
+        # it is formatted
+        with self.mgr.d3n_alloc_locks.hold(host):
+            alloc_count = len(self._d3n_get_allocator().get((service_name, host), {}))
+        if alloc_count > len(devs):
             logger.warning(
                 f'D3N cache sub-optimal on host "{host}" for service "{service_name}": '
-                f'{len(alloc)} RGW daemons but only {len(devs)} devices; devices will be shared.'
+                f'{alloc_count} RGW daemons but only {len(devs)} devices; devices will be shared.'
             )
 
     def plan_device_for_daemon(
@@ -179,5 +179,20 @@ class D3NDevicePlanner:
         daemon_id: str,
         daemon_details: list[DaemonDescription],
     ) -> str:
-        self._d3n_fail_if_devs_used_by_other_rgw_service(host, devs, service_name)
-        return self._d3n_choose_device_for_daemon(service_name, host, devs, daemon_id, daemon_details)
+        # The planner is created per call but works on one allocation map held
+        # by the mgr, so the locks live there too. Check and choose under the
+        # same lock, otherwise two daemons prepared concurrently can both pass
+        # the conflict check and then both allocate.
+        #
+        # The lock is per host, which is all the invariant needs: the check
+        # only looks at RGW daemons on this host and the allocations are keyed
+        # by (service, host). The check does a mon 'config get' per peer
+        # daemon on the host, so the section is not cheap - keeping it per
+        # host means daemons elsewhere are prepared in parallel and a slow mon
+        # holds up one host instead of the whole upgrade.
+        #
+        # This serializes only the allocations made by this mgr; it is not a
+        # cluster-wide reservation of the device.
+        with self.mgr.d3n_alloc_locks.hold(host):
+            self._d3n_fail_if_devs_used_by_other_rgw_service(host, devs, service_name)
+            return self._d3n_choose_device_for_daemon(service_name, host, devs, daemon_id, daemon_details)

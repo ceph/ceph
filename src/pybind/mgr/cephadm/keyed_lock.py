@@ -16,6 +16,9 @@ taken in increasing rank order:
 
 Locks introduced later are added to this list with their rank.
 
+Leaf locks nest with nothing and are outside the order:
+CephadmOrchestrator.d3n_alloc_locks (one per host).
+
 Rank 3 is what keeps a cert and its key consistent: the stores guard one
 object each, so anything touching both takes the pair lock around them. Reads
 take it too - a reader that skipped it could see the renewed certificate next

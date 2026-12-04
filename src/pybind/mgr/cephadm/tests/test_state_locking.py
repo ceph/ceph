@@ -511,6 +511,95 @@ def test_ingress_password_generated_once(cephadm_module: CephadmOrchestrator):
     assert cephadm_module.get_store(pw_key) is None
 
 
+def test_d3n_concurrent_planning_gives_unique_devices(cephadm_module: CephadmOrchestrator):
+    """Each concurrently prepared RGW daemon on a host must get its own
+    cache device while there are enough devices to go round. The conflict
+    check and the choice run under one lock, so no two callers can both pass
+    the check and then land on the same device."""
+    from cephadm.services.rgw_d3n import D3NDevicePlanner
+
+    devs = [f'/dev/sd{c}' for c in 'abcdefgh']
+    planner = D3NDevicePlanner(cephadm_module)
+    # no other rgw service on the host, so the conflict check finds nothing
+    cephadm_module.cache.update_host_daemons('host1', {})
+
+    # _d3n_choose_device_for_daemon() iterates devs (`free = [d for d in devs
+    # if d not in used]`) between snapshotting the devices in use and writing
+    # the new assignment. Slow that iteration down so an unlocked choose
+    # really does hand one device to two callers, rather than leaving it to
+    # the scheduler to interleave a handful of bytecodes.
+    class _SlowList(list):
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            time.sleep(0.02)
+            return super().__iter__()
+
+    devs = _SlowList(devs)
+
+    def plan(i: int) -> str:
+        return planner.plan_device_for_daemon('rgw.foo', 'host1', devs, f'daemon{i}', [])
+
+    chosen = _run_in_threads(plan, count=len(devs))
+    assert len(set(chosen)) == len(devs)
+    assert set(chosen) == set(devs)
+    # re-planning is stable: the same daemon keeps the device it was given
+    assert [planner.plan_device_for_daemon('rgw.foo', 'host1', devs, f'daemon{i}', [])
+            for i in range(len(devs))] == chosen
+
+
+def test_d3n_lock_is_per_mgr_instance(cephadm_module: CephadmOrchestrator):
+    """The allocation map lives on the mgr, so its locks must too - a module
+    global would serialize unrelated orchestrator instances."""
+    from cephadm.services import rgw_d3n
+
+    assert not hasattr(rgw_d3n, '_D3N_ALLOC_LOCK')
+    assert cephadm_module.d3n_alloc_locks is not None
+
+
+def test_d3n_planning_does_not_block_other_hosts(cephadm_module: CephadmOrchestrator):
+    """The conflict check issues a mon 'config get' per RGW daemon on the
+    host, so planning must only serialize the host being planned."""
+    from cephadm.services.rgw_d3n import D3NDevicePlanner
+
+    planner = D3NDevicePlanner(cephadm_module)
+    for h in ('slow-host', 'fast-host'):
+        # no other rgw service on the host, so the conflict check finds nothing
+        cephadm_module.cache.update_host_daemons(h, {})
+    slow_started = threading.Event()
+    fast_planned = threading.Event()
+    slow_result: List[str] = []
+    errors: List[BaseException] = []
+    real_check = planner._d3n_fail_if_devs_used_by_other_rgw_service
+
+    def slow_check(host: str, devs: List[str], service_name: str) -> None:
+        if host == 'slow-host':
+            slow_started.set()
+            # the check only returns once the other host has been planned,
+            # which one lock for the whole mgr would make impossible
+            assert fast_planned.wait(timeout=10), 'fast-host waited for slow-host'
+        real_check(host, devs, service_name)
+
+    def plan_slow() -> None:
+        try:
+            slow_result.append(planner.plan_device_for_daemon(
+                'rgw.foo', 'slow-host', ['/dev/sda'], 'daemon1', []))
+        except BaseException as e:
+            errors.append(e)
+
+    planner._d3n_fail_if_devs_used_by_other_rgw_service = slow_check  # type: ignore[method-assign]
+    slow = threading.Thread(target=plan_slow, daemon=True)
+    slow.start()
+    try:
+        assert slow_started.wait(timeout=10)
+        assert planner.plan_device_for_daemon(
+            'rgw.foo', 'fast-host', ['/dev/sdb'], 'daemon2', []) == '/dev/sdb'
+    finally:
+        fast_planned.set()
+        slow.join(timeout=10)
+    assert not slow.is_alive()
+    assert not errors, errors
+    assert slow_result == ['/dev/sda']
+
+
 def test_smb_cluster_meta_lock_is_per_cluster(cephadm_module: CephadmOrchestrator):
     """Updating the cluster metadata of one smb cluster must not block
     another cluster's update."""
