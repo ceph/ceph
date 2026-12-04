@@ -1,6 +1,6 @@
 import { NFSBackend } from './nfs.model';
 
-export type NFSClusterStatus = 'Running' | 'Degraded' | 'Stopped' | 'Unknown';
+export type NFSClusterStatus = 'Running' | 'Degraded' | 'Stopped' | 'Error' | 'Unknown';
 
 /** Shared by cluster list tags and resource overview status icons. */
 export const NFS_CLUSTER_STATUS_MAP: Record<
@@ -10,6 +10,7 @@ export const NFS_CLUSTER_STATUS_MAP: Record<
   Running: { class: 'tag-success', status: 'success' },
   Degraded: { class: 'tag-warning', status: 'warning' },
   Stopped: { class: 'tag-danger', status: 'danger' },
+  Error: { class: 'tag-danger', status: 'danger' },
   Unknown: { class: 'tag-dark', status: 'info' }
 };
 

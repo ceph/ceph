@@ -22,3 +22,15 @@
     ></cd-table-actions>
   </cd-table>
 }
+
+<ng-template
+  #statusTpl
+  let-column="data.column"
+  let-value="data.value"
+>
+  @let statusMeta = column.customTemplateConfig.map[value].status | overviewStatus;
+  <span class="d-flex align-items-center gap-1">
+    <cd-icon [type]="statusMeta.icon"></cd-icon>
+    {{ value }}
+  </span>
+</ng-template>

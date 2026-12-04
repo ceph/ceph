@@ -86,14 +86,14 @@ describe('NfsClusterComponent', () => {
       ]);
     });
 
-    it('should render Status with the shared cluster status tag mapping', () => {
+    it('should render Status with an icon and text using the shared cluster status mapping', () => {
       const statusColumn = component.columns.find((column) => column.prop === 'status');
-      expect(statusColumn.cellTransformation).toBe(CellTemplate.tag);
-      expect(statusColumn.customTemplateConfig.class).toBe('tag-dark');
+      expect(statusColumn.cellTemplate).toBeTruthy();
       expect(statusColumn.customTemplateConfig.map).toEqual({
         Running: { class: 'tag-success', status: 'success' },
         Degraded: { class: 'tag-warning', status: 'warning' },
         Stopped: { class: 'tag-danger', status: 'danger' },
+        Error: { class: 'tag-danger', status: 'danger' },
         Unknown: { class: 'tag-dark', status: 'info' }
       });
     });
