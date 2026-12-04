@@ -10,3 +10,10 @@ release-notes:
           regular file rather than followed, and a regular file that is replaced keeps
           its owner and permission bits. A `--path` that is itself a symbolic link is
           now refused; pass the OSD directory itself.
+    ceph-volume:
+      notes:
+        - |
+          The keyrings that `ceph-volume` writes into an OSD directory, including
+          `lockbox.keyring` for encrypted OSDs, are now written to a new file that
+          replaces whatever entry has their name. An existing `lockbox.keyring` is
+          kept only if it is a regular file; a symbolic link at that name is replaced.

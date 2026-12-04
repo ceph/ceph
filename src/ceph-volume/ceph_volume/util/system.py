@@ -145,6 +145,44 @@ def mkdir_p(path, chown=True):
         os.chown(path, uid, gid)
 
 
+def write_file_nofollow(directory, name, data, owner=None, mode=0o600):
+    """
+    Write the bytes ``data`` to the entry ``name`` of ``directory`` through a
+    new file that is renamed over it, so that whatever is at ``name`` already
+    (a symbolic link, a hard link) is replaced and never written through. A
+    ``directory`` that is a symbolic link is refused. With ``owner``, a
+    ``(uid, gid)`` pair, the new file gets that owner before it is renamed.
+    """
+    tmp = '.%s.tmp' % name
+    dir_fd = os.open(directory,
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     mode, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+                f.flush()
+                if owner is not None:
+                    os.fchown(f.fileno(), owner[0], owner[1])
+                os.fsync(f.fileno())
+            os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def chown(path, recursive=True):
     """
     ``chown`` a path to the ceph user (uid and guid fetched at runtime)
