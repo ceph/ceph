@@ -1,0 +1,67 @@
+"""Per-key locks, and the lock order the cephadm module keeps between them.
+
+prepare_create() is meant to run for several daemons at once, so the
+components that own shared state guard it themselves. Some of those critical
+sections nest, so every lock in the module has a rank and locks are only ever
+taken in increasing rank order. The ranks, and the leaf locks that nest with
+nothing and are outside the order, are listed here as they are introduced.
+
+Blocking I/O under a lock is allowed - mon store writes, RADOS round-trips -
+but it costs concurrency, so keep the section as small as the invariant
+allows.
+
+The locks are reentrant because a section sometimes calls another one on the
+same key. Re-entering one key is fine; taking a lock of a lower rank while
+holding one is not.
+"""
+from contextlib import contextmanager
+from threading import Lock, RLock
+from typing import Dict, Generic, Hashable, Iterator, TypeVar
+
+K = TypeVar('K', bound=Hashable)
+
+
+class _Entry:
+    def __init__(self) -> None:
+        # reentrant: callers nest hold() on one key (see the module
+        # docstring), and a plain Lock would turn that into a permanent hang
+        # - no timeout, nothing to break the deadlock
+        self.lock = RLock()
+        self.users = 0  # threads holding or waiting for self.lock
+
+
+class KeyedLock(Generic[K]):
+    """A set of mutually exclusive locks, one per key, created on demand.
+
+    hold(key) serializes callers using the same key; callers using other keys
+    do not wait for each other. A key's lock is dropped as soon as no thread
+    holds or waits for it, so only the keys in use right now are kept.
+
+    The locks are reentrant: the same thread may nest hold(key) on a key it
+    already holds. See the module docstring for the order to take different
+    locks in.
+    """
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._entries: Dict[K, _Entry] = {}
+
+    @contextmanager
+    def hold(self, key: K) -> Iterator[None]:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = self._entries[key] = _Entry()
+            entry.users += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._guard:
+                entry.users -= 1
+                if entry.users == 0:
+                    del self._entries[key]
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._entries)
