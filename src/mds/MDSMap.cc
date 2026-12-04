@@ -79,6 +79,7 @@ CompatSet MDSMap::get_compat_set_all() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SNAPREALM_V2);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
@@ -100,6 +101,33 @@ CompatSet MDSMap::get_compat_set_default() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
+}
+
+/*
+ * The journal of a file system without these features can be replayed by
+ * an MDS that does not know them, so older and newer MDS daemons can serve
+ * it together.  A file system therefore gets them only on request, before
+ * the options that use them are enabled, and not when an MDS that supports
+ * them takes a rank, as it gets the other incompat features.
+ */
+static const CompatSet::Feature incompat_on_request[] = {
+  MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT,
+};
+
+const CompatSet::Feature* MDSMap::find_incompat_on_request(uint64_t id)
+{
+  for (const auto& f : incompat_on_request) {
+    if (f.id == id)
+      return &f;
+  }
+  return nullptr;
+}
+
+CompatSet MDSMap::without_incompat_on_request(CompatSet cs)
+{
+  for (const auto& f : incompat_on_request)
+    cs.incompat.remove(f);
+  return cs;
 }
 
 // base (pre v0.20)

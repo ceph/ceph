@@ -54,6 +54,7 @@ static inline const auto MDS_FEATURE_INCOMPAT_FILE_LAYOUT_V2 = CompatSet::Featur
 static inline const auto MDS_FEATURE_INCOMPAT_SNAPREALM_V2 = CompatSet::Feature(10, "snaprealm v2");
 static inline const auto MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS = CompatSet::Feature(11, "minor log segments");
 static inline const auto MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES = CompatSet::Feature(12, "quiesce subvolumes");
+static inline const auto MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT = CompatSet::Feature(13, "subtree map checkpoint");
 
 #define MDS_FS_NAME_DEFAULT "cephfs"
 
@@ -181,6 +182,10 @@ public:
   static CompatSet get_compat_set_default();
   static CompatSet get_compat_set_base(); // pre v0.20
   static CompatSet get_compat_set_v16_2_4(); // pre-v16.2.5 CompatSet in MDS beacon
+  // The incompat features a file system gets only on request, with
+  // "ceph fs compat <fs> add_incompat", never when an MDS takes a rank.
+  static const CompatSet::Feature* find_incompat_on_request(uint64_t id);
+  static CompatSet without_incompat_on_request(CompatSet cs);
 
   MDSMap() noexcept;
   ~MDSMap() noexcept;
