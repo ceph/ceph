@@ -94,6 +94,15 @@ Example: Journal import/export
     It is wise to use the ``journal export <backup file>`` command to make a journal backup
     before any further manipulation.
 
+.. note::
+
+    With ``mds_subtree_map_checkpoint`` enabled, the journal depends on the
+    checkpoint objects ``mds<rank>_subtreemap.*`` in the metadata pool, which
+    ``journal export`` does not include. An imported journal can be replayed
+    only if those objects have not moved on since the export; otherwise the MDS
+    marks the rank damaged. ``event recover_dentries`` does not need the
+    objects, so it can still be run on such a journal.
+
 Header mode
 -----------
 
@@ -187,7 +196,11 @@ parameters, and an output mode:
 Actions:
 
 * ``get`` read the events from the log
-* ``splice`` erase events or regions in the journal
+* ``splice`` erase events or regions in the journal. With
+  ``mds_subtree_map_checkpoint`` enabled, erasing an ``ESubtreeMap`` event
+  breaks the chain of checkpoint deltas: the MDS notices it before it updates
+  the checkpoint, and journals the whole subtree map context again. As without
+  the checkpoint, the journal must still start with an ``ESubtreeMap``.
 * ``recover_dentries`` recover the dentries from the journal. It does a selective offline replay
   which only reads out dentries and writes them to the backing store if their version is greater
   than what is currently in the backing store.
