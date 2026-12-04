@@ -14,3 +14,11 @@ foreach(suite query query_algebra)
  target_link_libraries(libfdb_test_${suite} PRIVATE libfdb::libfdb Catch2::Catch2WithMain)
  add_test(NAME libfdb_${suite} COMMAND libfdb_test_${suite})
 endforeach()
+
+if(LIBFDB_BUILD_PROPERTY_TESTS)
+ libfdb_use_rapidcheck()
+ add_executable(libfdb_test_properties "${libfdb_test_properties_source}")
+ target_link_libraries(libfdb_test_properties PRIVATE
+  libfdb::libfdb Catch2::Catch2WithMain rapidcheck)
+ add_test(NAME libfdb_properties COMMAND libfdb_test_properties)
+endif()

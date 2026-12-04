@@ -70,12 +70,59 @@ target_link_libraries(my_application PRIVATE libfdb::libfdb)
 |---|---|---|
 | `LIBFDB_BUILD_EXAMPLES` | `OFF` | Build the transaction example; running it uses FoundationDB. |
 | `LIBFDB_BUILD_TESTS` | `OFF` | Build and register the two database-independent query suites. |
+| `LIBFDB_BUILD_PROPERTY_TESTS` | `OFF` | Add the database-independent RapidCheck suite when building tests. |
 | `LIBFDB_INSTALL` | `ON` for direct configuration, otherwise `OFF` | Add header and CMake package installation rules. |
-| `LIBFDB_FETCH_DEPENDENCIES` | `ON` | Fetch missing zpp_bits or requested Catch2 through CPM. |
+| `LIBFDB_FETCH_DEPENDENCIES` | `ON` | Fetch missing zpp_bits or requested test dependencies through CPM. |
 
 Tests use Catch2 3.8.1 or newer; the fetch fallback pins 3.8.1. Set
 `LIBFDB_FETCH_DEPENDENCIES=OFF` to require pre-provisioned dependencies. Existing
 dependency targets and explicit package roots allow offline builds.
+
+Enable the optional RapidCheck properties in a standalone build:
+
+```sh
+cmake -S src/rgw/fdb -B build-properties \
+  -DLIBFDB_BUILD_TESTS=ON -DLIBFDB_BUILD_PROPERTY_TESTS=ON
+cmake --build build-properties --parallel 8
+ctest --test-dir build-properties --output-on-failure -j1
+```
+
+The same options work with the extracted source archive. In a Ceph build, enable
+`LIBFDB_BUILD_PROPERTY_TESTS` alongside `WITH_TESTS`, `WITH_CATCH2`, and
+`WITH_RADOSGW_FDB`, then build and run `unittest_fdb_properties`.
+
+CPM fetches RapidCheck at revision `2c3c4365aca21ef4e612768fdc95b1ce8b39a651`.
+Only the property executable links it; installed libfdb consumers do not require it.
+An existing `rapidcheck` target is reused. With `LIBFDB_FETCH_DEPENDENCIES=OFF`,
+provide that target or an installed `rapidcheck` CMake package instead.
+
+The property suite generates NUL bytes explicitly and needs no running database:
+
+| Contract | Independent expectation |
+|---|---|
+| Content-key bytes, ordering, and composition | Tuple byte-string encoding and ordinary byte order. |
+| Query-prefix membership | Binary `starts_with`, restricted to ordinary keyspace. |
+| Query mutation histories and self-aliasing | Direct membership after each operation, canonical bounds, and option retention. |
+| Conflicting query options | Rejection preserves geometry/options; difference retains the left options. |
+| Compound value codecs | Generated values round trip, and every tested truncated prefix is rejected. |
+| Unowned versionstamp histories | A command model for aliases, first resolution, repeats, overwrite rejection, and invalid sizes. |
+
+Mutation inputs include open, closed, empty, reversed, and reserved-key bounds.
+The versionstamp model creates fresh handles for each generated history and
+rechecks command preconditions during shrinking. It tests unowned resolution;
+database-owned commit/recovery and asynchronous scheduling need separate integration tests.
+
+Each property has a stable identifier and uses RapidCheck assertions during generation
+and shrinking. To repeat a seeded run:
+
+```sh
+RC_PARAMS="seed=12345 max_success=1000" \
+  ./build-properties/tests/libfdb_test_properties
+```
+
+On failure, retain the source revision, `RC_PARAMS`, property identifier, and counterexample.
+RapidCheck also prints an `RC_PARAMS="reproduce=..."` command for replaying minimized
+failures. Replay uses the same property implementation and dependency revision.
 
 See [EXAMPLES.md](EXAMPLES.md) for the API cookbook. The optional concurrency
 extension adds backend-specific configuration to this same package.
