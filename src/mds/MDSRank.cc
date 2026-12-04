@@ -1181,7 +1181,6 @@ bool MDSRank::_dispatch(const cref_t<Message> &m, bool new_msg)
   }
   */
 
-  update_mlogger();
   return true;
 }
 
