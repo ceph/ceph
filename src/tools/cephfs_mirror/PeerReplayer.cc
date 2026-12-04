@@ -613,7 +613,8 @@ int PeerReplayer::init() {
     }
   }
 
-  r = connect(remote_client, remote_cluster, &m_remote_cluster, mon_host, cephx_key);
+  r = connect(remote_client, remote_cluster, &m_remote_cluster, mon_host, cephx_key,
+              {}, true);
   if (r < 0) {
     derr << ": error connecting to remote cluster: " << cpp_strerror(r)
          << dendl;
