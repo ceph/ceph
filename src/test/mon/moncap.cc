@@ -362,6 +362,131 @@ TEST(MonCap, CommandRegEx) {
                               true, true, {}));
 }
 
+// Without the breadth-first executor an argument near the bound would
+// overflow the stack, so each case first checks, where the library is
+// libstdc++, that REGEX_FLAGS selects that executor: without it that
+// assertion fails and ends the test before such an argument is tried.
+TEST(MonCap, CommandRegExLongArgument) {
+#ifdef __GLIBCXX__
+  ASSERT_NE(0u, static_cast<unsigned>(StringConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+#endif
+  MonCap cap;
+  ASSERT_TRUE(cap.parse("allow command abc with arg regex \"^[0-9a-z.]*$\"",
+                        NULL));
+  EntityName name;
+  name.from_str("client.foo");
+  auto allowed = [&](size_t len) {
+    return cap.is_capable(nullptr, name, "", "abc",
+                          {{"arg", string(len, 'a')}}, true, true, true, {});
+  };
+  const size_t max = StringConstraint::MAX_REGEX_ARG_LENGTH;
+  ASSERT_TRUE(allowed(max));
+  ASSERT_FALSE(allowed(max + 1));
+  ASSERT_FALSE(allowed(1 << 20));
+}
+
+TEST(MonCap, ProfileRBDBlocklistLongAddr) {
+#ifdef __GLIBCXX__
+  ASSERT_NE(0u, static_cast<unsigned>(StringConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+#endif
+  MonCap cap;
+  ASSERT_TRUE(cap.parse("profile rbd", NULL));
+  EntityName name;
+  name.from_str("client.rbd");
+  auto allowed = [&](const string& addr) {
+    return cap.is_capable(nullptr, name, "", "osd blocklist",
+                          {{"blocklistop", "add"}, {"addr", addr}},
+                          true, true, false, {});
+  };
+  auto addr = [](size_t len) { return string(len - 2, '1') + "/1"; };
+  const size_t max = StringConstraint::MAX_REGEX_ARG_LENGTH;
+  ASSERT_TRUE(allowed("v2:[2001:db8::1]:6800/4294967295"));
+  ASSERT_TRUE(allowed(addr(max)));
+  ASSERT_FALSE(allowed(addr(max + 1)));
+  ASSERT_FALSE(allowed(addr(1 << 20)));
+}
+
+TEST(MonCap, ProfileBootstrapRBDLongCaps) {
+#ifdef __GLIBCXX__
+  ASSERT_NE(0u, static_cast<unsigned>(StringConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+#endif
+  MonCap cap;
+  ASSERT_TRUE(cap.parse("profile bootstrap-rbd", NULL));
+  EntityName name;
+  name.from_str("client.bootstrap-rbd");
+  auto allowed = [&](size_t len) {
+    string caps_osd = "profile rbd pool=";
+    caps_osd += string(len - caps_osd.size(), 'a');
+    return cap.is_capable(nullptr, name, "", "auth get-or-create", {
+                            {"entity", "client.rbd"},
+                            {"caps_mon", "profile rbd"},
+                            {"caps_osd", caps_osd},
+                          }, true, true, true, {});
+  };
+  const size_t max = StringConstraint::MAX_REGEX_ARG_LENGTH;
+  ASSERT_TRUE(allowed(max));
+  ASSERT_FALSE(allowed(max + 1));
+  ASSERT_FALSE(allowed(1 << 20));
+}
+
+// Matched breadth-first, an argument the pattern can split in many ways is
+// refused at once; the backtracking executor tries every split, and its
+// time grows exponentially with the number of grants or repetitions. The
+// first assertion fails without the breadth-first executor and ends each
+// test before such an argument is tried.
+TEST(MonCap, ProfileBootstrapRBDAmbiguousCaps) {
+#ifndef __GLIBCXX__
+  GTEST_SKIP() << "the breadth-first executor is libstdc++'s";
+#else
+  ASSERT_NE(0u, static_cast<unsigned>(StringConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+  MonCap cap;
+  ASSERT_TRUE(cap.parse("profile bootstrap-rbd", NULL));
+  EntityName name;
+  name.from_str("client.bootstrap-rbd");
+  auto allowed = [&](const string& caps_osd) {
+    return cap.is_capable(nullptr, name, "", "auth get-or-create", {
+                            {"entity", "client.rbd"},
+                            {"caps_mon", "profile rbd"},
+                            {"caps_osd", caps_osd},
+                          }, true, true, true, {});
+  };
+  // as many grants separated by spaces as fit within the bound with a
+  // comma after them: each pool value may also take the grants after it
+  const string grant = "profile rbd pool=a";
+  string grants = grant;
+  while (grants.size() + 1 + grant.size() + 1 <=
+         StringConstraint::MAX_REGEX_ARG_LENGTH) {
+    grants += " " + grant;
+  }
+  ASSERT_TRUE(allowed(grants));
+  ASSERT_FALSE(allowed(grants + ","));
+#endif
+}
+
+TEST(MonCap, CommandRegExAmbiguous) {
+#ifndef __GLIBCXX__
+  GTEST_SKIP() << "the breadth-first executor is libstdc++'s";
+#else
+  ASSERT_NE(0u, static_cast<unsigned>(StringConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+  MonCap cap;
+  ASSERT_TRUE(cap.parse("allow command abc with arg regex \"^(a|aa)*$\"",
+                        NULL));
+  EntityName name;
+  name.from_str("client.foo");
+  auto allowed = [&](const string& arg) {
+    return cap.is_capable(nullptr, name, "", "abc", {{"arg", arg}}, true,
+                          true, true, {});
+  };
+  ASSERT_TRUE(allowed(string(100, 'a')));
+  ASSERT_FALSE(allowed(string(100, 'a') + "b"));
+#endif
+}
+
 TEST(MonCap, ProfileBootstrapRBD) {
   MonCap cap;
   ASSERT_FALSE(cap.is_allow_all());

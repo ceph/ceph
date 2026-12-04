@@ -137,6 +137,13 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* MON: An argument longer than 65536 characters no longer meets a ``regex``
+  argument constraint of a monitor capability: it is not matched against the
+  pattern, so the grant does not allow the command. Among the built-in
+  profiles this affects only ``profile bootstrap-rbd`` and
+  ``profile bootstrap-rbd-mirror``, which can no longer create a key whose
+  ``osd`` caps are longer than 65536 characters (about 2,200 pool grants).
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
