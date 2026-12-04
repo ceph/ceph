@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <iosfwd>
 #include <set>
 #include <vector>
@@ -41,6 +42,7 @@ using MDSGather = C_GatherBase<MDSContext, C_MDSInternalNoop>;
 using MDSGatherBuilder = C_GatherBuilderBase<MDSContext, MDSGather>;
 class MDSRank;
 struct MDPeerUpdate;
+struct SubtreeMapCkpt;
 
 class LogSegment {
  public:
@@ -97,6 +99,9 @@ class LogSegment {
   std::map<int,version_t> tablev;
 
   std::vector<MDSContext*> expiry_waiters;
+
+  // the checkpoint delta of the subtree map that starts this segment
+  std::shared_ptr<const SubtreeMapCkpt> smap_ckpt;
 };
 
 std::ostream& operator<<(std::ostream& out, const LogSegment& ls);

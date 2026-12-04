@@ -762,6 +762,61 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_subtree_map_checkpoint_op_max_keys
+  type: uint
+  level: advanced
+  desc: Maximum number of omap keys in one write to a subtree map checkpoint object
+  long_desc: The changes to an object of the subtree map checkpoint are split
+    into several write ops of at most this many keys, and at most
+    mds_subtree_map_checkpoint_op_max_bytes, so one op does not keep its
+    placement group busy for long.  A larger value takes fewer ops.
+  default: 4096
+  min: 1
+  services:
+  - mds
+  see_also:
+  - mds_subtree_map_checkpoint
+  - mds_subtree_map_checkpoint_op_max_bytes
+  flags:
+  - runtime
+- name: mds_subtree_map_checkpoint_op_max_bytes
+  type: size
+  level: advanced
+  desc: Maximum number of bytes of omap keys and values in one write to a
+    subtree map checkpoint object
+  long_desc: The changes to an object of the subtree map checkpoint are split
+    into several write ops of at most this many bytes, and at most
+    mds_subtree_map_checkpoint_op_max_keys keys.  A single key larger than
+    this still goes into an op of its own.
+  default: 4_M
+  min: 4_K
+  services:
+  - mds
+  see_also:
+  - mds_subtree_map_checkpoint
+  - mds_subtree_map_checkpoint_op_max_keys
+  flags:
+  - runtime
+- name: mds_subtree_map_checkpoint
+  type: bool
+  level: advanced
+  desc: Keep the context of the subtree map in omap objects, not in every subtree map
+  long_desc: A subtree map journals the dirfrags and dentries that tie the
+    subtree roots and bounds to the root.  With this option, it journals only
+    those that changed since the previous subtree map, and the whole context
+    is kept in omap objects of the metadata pool that move forward as the
+    journal is trimmed.  An MDS without this support cannot replay a journal
+    written with it, so the option takes effect only once the file system has
+    the incompat feature "subtree map checkpoint".  Unlike the other MDS
+    incompat features, the file system gets it only on request, with ceph
+    fs compat <fs> add_incompat 13 "subtree map checkpoint", which works
+    while it is up once all its MDSs support it; MDSs without it can then no
+    longer join the file system.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced

@@ -29,6 +29,7 @@
 #include "common/ceph_time.h"
 
 #include "events/ESubtreeMap.h"
+#include "osdc/Objecter.h"
 #include "events/ESegment.h"
 #include "events/ELid.h"
 
@@ -111,6 +112,14 @@ void MDLog::create_logger()
   plb.add_u64(l_mdl_smap_bounds, "smap_bounds", "Subtree bounds in the last subtree map");
   plb.add_u64(l_mdl_smap_dirs, "smap_dirs", "Dirfrags in the last subtree map");
   plb.add_u64(l_mdl_smap_inodes, "smap_inodes", "Inodes in the last subtree map");
+  plb.add_u64(l_mdl_smap_ckpt_set, "smap_ckpt_set",
+              "Checkpoint keys set by the last subtree map");
+  plb.add_u64(l_mdl_smap_ckpt_rm, "smap_ckpt_rm",
+              "Checkpoint keys removed by the last subtree map");
+  plb.add_time_avg(l_mdl_smap_ckpt_commit, "smap_ckpt_commit",
+                   "Time to move the subtree map checkpoint forward");
+  plb.add_time_avg(l_mdl_smap_ckpt_load, "smap_ckpt_load",
+                   "Time to load the subtree map checkpoint");
   plb.add_u64_counter(l_mdl_evex, "evex", "Total expired events");
   plb.add_u64_counter(l_mdl_evtrm, "evtrm", "Trimmed events");
   plb.add_u64_counter(l_mdl_segadd, "segadd", "Segments added");
@@ -198,6 +207,14 @@ void MDLog::finish_head_waiters()
       finish_contexts(g_ceph_context, it->second);
     }
     waiting_for_expire.erase(waiting_for_expire.begin(), last);
+  }
+
+  if (smap_ckpt_head_wait) {
+    smap_ckpt_head_wait = false;
+    mds->queue_waiter(new MDSInternalContextWrapper(mds,
+      new LambdaContext([this](int) {
+        maybe_advance_subtree_ckpt();
+      })));
   }
 }
 
@@ -441,6 +458,16 @@ LogSegment::seq_t MDLog::_submit_entry(LogEvent *le, MDSLogContextBase* c)
 
   le->_segment = ls;
   le->update_segment();
+
+  if (le->get_type() == EVENT_SUBTREEMAP) {
+    auto sle = static_cast<ESubtreeMap*>(le);
+    if (sle->ckpt) {
+      ls->smap_ckpt = sle->ckpt;
+      mds->mdcache->note_smap_ckpt_journaled(ls->seq);
+      logger->set(l_mdl_smap_ckpt_set, sle->ckpt->set.size());
+      logger->set(l_mdl_smap_ckpt_rm, sle->ckpt->rm.size());
+    }
+  }
   le->set_stamp(ceph_clock_now());
 
   mdsmap_up_features = mds->mdsmap->get_up_features();
@@ -478,7 +505,7 @@ void MDLog::_segment_upkeep()
     // use a different event id so it doesn't get interpreted as a
     // LogSegment boundary on replay.
     dout(10) << __func__ << ": creating test subtree map" << dendl;
-    auto sle = mds->mdcache->create_subtree_map();
+    auto sle = mds->mdcache->create_subtree_map(true);
     sle->set_type(EVENT_SUBTREEMAP_TEST);
     _submit_entry(sle, NULL);
   }
@@ -1053,6 +1080,8 @@ void MDLog::trim()
   try_to_commit_open_file_table(get_last_segment_seq());
 
   _trim_expired_segments(locker);
+
+  maybe_advance_subtree_ckpt();
 }
 
 class C_MaybeExpiredSegment : public MDSInternalContext {
@@ -1124,6 +1153,8 @@ int MDLog::trim_to(SegmentBoundary::seq_t seq)
 
   _trim_expired_segments(locker);
 
+  maybe_advance_subtree_ckpt();
+
   return 0;
 }
 
@@ -1168,13 +1199,36 @@ void MDLog::_trim_expired_segments(auto& locker, MDSContext* ctx)
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
   ceph_assert(locker.owns_lock());
 
+  // the oldest segment with a checkpoint delta the checkpoint has not taken
+  uint64_t ckpt_behind = 0;
+  for (auto& [seq, ls] : segments) {
+    if (ls->smap_ckpt && !subtree_ckpt_reached(seq)) {
+      ckpt_behind = seq;
+      break;
+    }
+  }
+
   // trim expired segments?
   uint64_t end = 0;
   for (auto it = segments.begin(); it != segments.end(); ++it) {
     auto& [seq, ls] = *it;
     dout(20) << __func__ << ": examining " << *ls << dendl;
 
-    if (auto msit = major_segments.find(seq); msit != major_segments.end() && end > 0) {
+    // a checkpoint delta is dropped with its segment: the checkpoint must
+    // have taken it, unless replay from here needs no checkpoint (a reset
+    // map, or a map with its whole context).  A later major segment of that
+    // kind may still be expired up to: after the chain of deltas broke, the
+    // checkpoint reaches no delta before it.
+    bool wait = false;
+    if (major_segments.count(seq) && end > 0 &&
+        ls->smap_ckpt && !ls->smap_ckpt->reset &&
+        ckpt_behind > 0 && ckpt_behind < seq) {
+      dout(10) << __func__ << ": waiting for the subtree map checkpoint to reach "
+               << ckpt_behind << " before expiring up to seq=" << seq << dendl;
+      wait = true;
+    }
+    if (auto msit = major_segments.find(seq);
+        msit != major_segments.end() && end > 0 && !wait) {
       dout(10) << __func__ << ": expiring up to this major segment seq=" << seq << dendl;
       uint64_t expire_pos = 0;
       for (auto& [seq2, ls2] : segments) {
@@ -1643,6 +1697,7 @@ void MDLog::_replay_thread()
 
   // loop
   int r = 0;
+  int ckpt_err = 0;
   while (1) {
     auto sleep_time = g_conf().get_val<std::chrono::milliseconds>("mds_delay_journal_replay_for_testing");
     if (unlikely(sleep_time > 0ms)) {
@@ -1796,6 +1851,41 @@ void MDLog::_replay_thread()
     num_events++;
     logger->set(l_mdl_ev, num_events);
 
+    if (le->get_type() == EVENT_SUBTREEMAP) {
+      // the first subtree map rebuilds the cache from the checkpoint; read it
+      // without holding mds_lock
+      auto sle = static_cast<ESubtreeMap*>(le.get());
+      if (sle->ckpt && !sle->ckpt->reset) {
+        bool need;
+        {
+          std::lock_guard l(mds->mds_lock);
+          need = !mds->mdcache->is_subtrees();
+        }
+        if (need) {
+          int err = load_subtree_ckpt(sle->ckpt_base, sle->ckpt_base_versions);
+          if (err == 0 && !sle->ckpt_base_usable())
+            err = -ESTALE;
+          if (err < 0 && mds->is_standby_replay()) {
+            // the active moved the checkpoint on after trimming the
+            // journal past this map: start again from the new head
+            dout(1) << "_replay subtree map checkpoint at " << sle->ckpt_base_versions
+                    << " does not fit the subtree map at " << pos << " seq "
+                    << sle->get_seq() << ": " << cpp_strerror(err)
+                    << ", restarting standby replay" << dendl;
+            ckpt_err = -EAGAIN;
+            break;
+          }
+          if (err < 0 && err != -ESTALE) {
+            mds->clog->error() << "failed to load the subtree map checkpoint: "
+                               << cpp_strerror(err);
+            mds->damaged_unlocked();
+            ceph_abort();  // Should be unreachable because damaged() calls respawn()
+          }
+          // a stale checkpoint is reported by ESubtreeMap::replay
+        }
+      }
+    }
+
     {
       std::lock_guard l(mds->mds_lock);
       if (mds->is_daemon_stopping()) {
@@ -1809,6 +1899,8 @@ void MDLog::_replay_thread()
     logger->set(l_mdl_expos, journaler->get_expire_pos());
     logger->set(l_mdl_wrpos, journaler->get_write_pos());
   }
+  if (ckpt_err)
+    r = ckpt_err;
 
   // done!
   if (r == 0) {
@@ -1832,6 +1924,414 @@ void MDLog::_replay_thread()
   }
 
   dout(10) << "_replay_thread finish" << dendl;
+}
+
+/*
+ * Subtree map checkpoint
+ *
+ * With mds_subtree_map_checkpoint, a subtree map journals only the part of
+ * its context that changed since the previous one (SubtreeMapCkpt).  The
+ * whole context lives in SubtreeMapCkpt::SHARDS omap objects, each holding
+ * in its header the seq of the subtree map it is at.  Replay starts at the
+ * oldest major segment, and reads the objects there: each must be at that
+ * subtree map, or at the previous one and then takes its delta.  So the
+ * objects move forward to the oldest major segment once the journal head no
+ * longer points before it, and the journal is not trimmed to the next major
+ * segment until they did.
+ */
+int MDLog::load_subtree_ckpt(std::map<std::string, bufferlist>& ctx,
+                             std::vector<uint64_t>& versions)
+{
+  using ceph::decode;
+  const unsigned n = SubtreeMapCkpt::SHARDS;
+  auto start = ceph_clock_now();
+  object_locator_t oloc(mds->get_metadata_pool());
+  int rank = mds->get_nodeid();
+
+  struct Req {
+    C_SaferCond cond;
+    bufferlist hbl;
+    int hr = 0, vr = 0;
+    bool more = false;
+    std::map<std::string, bufferlist> vals;
+  };
+  versions.assign(n, 0);
+  std::vector<std::string> after(n);
+  std::vector<bool> done(n, false), first(n, true);
+  unsigned left = n;
+  while (left > 0) {
+    std::vector<std::unique_ptr<Req>> reqs(n);
+    for (unsigned i = 0; i < n; i++) {
+      if (done[i])
+        continue;
+      reqs[i] = std::make_unique<Req>();
+      auto& q = *reqs[i];
+      ObjectOperation op;
+      // the header of every page, to see a shard moving on in between
+      op.omap_get_header(&q.hbl, &q.hr);
+      op.omap_get_vals(after[i], "", 100000, &q.vals, &q.more, &q.vr);
+      mds->objecter->read(object_t(SubtreeMapCkpt::object_name(rank, i)), oloc,
+                          op, CEPH_NOSNAP, nullptr, 0, &q.cond);
+    }
+    int err = 0;
+    for (unsigned i = 0; i < n; i++) {
+      if (!reqs[i])
+        continue;
+      auto& q = *reqs[i];
+      int r = q.cond.wait();
+      if (err)
+        continue;
+      if (r == -ENOENT) {
+        if (!first[i]) {
+          // removed between two pages
+          err = -ESTALE;
+          continue;
+        }
+        done[i] = true;
+        left--;
+        continue;
+      }
+      if (r < 0 || q.hr < 0 || q.vr < 0) {
+        err = r < 0 ? r : (q.hr < 0 ? q.hr : q.vr);
+        continue;
+      }
+      uint64_t v = 0;
+      if (q.hbl.length()) {
+        try {
+          auto p = q.hbl.cbegin();
+          decode(v, p);
+        } catch (const ceph::buffer::error&) {
+          err = -EINVAL;
+          continue;
+        }
+      }
+      if (first[i]) {
+        first[i] = false;
+        versions[i] = v;
+      } else if (v != versions[i]) {
+        err = -ESTALE;
+        continue;
+      }
+      if (!q.vals.empty())
+        after[i] = q.vals.rbegin()->first;
+      bool last = !q.more || q.vals.empty();
+      ctx.merge(q.vals);
+      if (last) {
+        done[i] = true;
+        left--;
+      }
+    }
+    if (err)
+      return err;
+  }
+  logger->tinc(l_mdl_smap_ckpt_load, ceph_clock_now() - start);
+  dout(1) << __func__ << " " << ctx.size() << " keys, versions " << versions
+          << " in " << (ceph_clock_now() - start) << dendl;
+  return 0;
+}
+
+class C_IO_MDL_SmapCkptVersions : public MDSIOContextBase {
+public:
+  explicit C_IO_MDL_SmapCkptVersions(MDLog *m)
+    : MDSIOContextBase(true), mdlog(m),
+      hbl(SubtreeMapCkpt::SHARDS), hr(SubtreeMapCkpt::SHARDS, 0),
+      rs(SubtreeMapCkpt::SHARDS, 0) {}
+  void print(std::ostream& out) const override {
+    out << "mdlog_smap_ckpt_versions";
+  }
+  MDLog *mdlog;
+  std::vector<bufferlist> hbl;
+  std::vector<int> hr, rs;
+protected:
+  void finish(int r) override {
+    using ceph::decode;
+    std::vector<uint64_t> versions(SubtreeMapCkpt::SHARDS, 0);
+    for (unsigned i = 0; r == 0 && i < SubtreeMapCkpt::SHARDS; i++) {
+      if (rs[i] == -ENOENT)
+        continue;
+      if (rs[i] < 0) {
+        r = rs[i];
+      } else if (hr[i] < 0) {
+        r = hr[i];
+      } else if (hbl[i].length()) {
+        try {
+          auto p = hbl[i].cbegin();
+          decode(versions[i], p);
+        } catch (const ceph::buffer::error&) {
+          r = -EINVAL;
+        }
+      }
+    }
+    mdlog->_subtree_ckpt_versions_read(r, std::move(versions));
+  }
+  MDSRank *get_mds() override { return mdlog->mds; }
+};
+
+class C_IO_MDL_SmapCkptCommit : public MDSIOContextBase {
+public:
+  C_IO_MDL_SmapCkptCommit(MDLog *m, uint64_t s, utime_t t)
+    : MDSIOContextBase(true), mdlog(m), seq(s), start(t) {}
+  void print(std::ostream& out) const override {
+    out << "mdlog_smap_ckpt_commit(" << seq << ")";
+  }
+protected:
+  void finish(int r) override {
+    mdlog->_subtree_ckpt_committed(r, seq, start);
+  }
+  MDSRank *get_mds() override { return mdlog->mds; }
+  MDLog *mdlog;
+  uint64_t seq;
+  utime_t start;
+};
+
+class C_IO_MDL_SmapCkptReset : public MDSIOContextBase {
+public:
+  C_IO_MDL_SmapCkptReset(MDLog *m, MDSContext *c)
+    : MDSIOContextBase(true), mdlog(m), fin(c) {}
+  void print(std::ostream& out) const override {
+    out << "mdlog_smap_ckpt_reset";
+  }
+protected:
+  void finish(int r) override {
+    mdlog->_subtree_ckpt_reset(r, fin);
+  }
+  MDSRank *get_mds() override { return mdlog->mds; }
+  MDLog *mdlog;
+  MDSContext *fin;
+};
+
+/*
+ * A rank that starts with a new journal (creating, or starting after it
+ * was stopped) counts its seqs from the start again.  Remove the
+ * checkpoint objects an earlier journal of the rank left behind, so their
+ * versions are never taken as ahead of the new journal.
+ */
+void MDLog::reset_subtree_ckpt(MDSContext *c)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+  dout(10) << __func__ << dendl;
+  smap_ckpt_versions.clear();
+  smap_ckpt_busy = true;
+  object_locator_t oloc(mds->get_metadata_pool());
+  int rank = mds->get_nodeid();
+  SnapContext snapc;
+  C_GatherBuilder gather(g_ceph_context,
+                         new C_OnFinisher(new C_IO_MDL_SmapCkptReset(this, c),
+                                          mds->finisher));
+  for (unsigned i = 0; i < SubtreeMapCkpt::SHARDS; i++) {
+    auto sub = gather.new_sub();
+    mds->objecter->remove(object_t(SubtreeMapCkpt::object_name(rank, i)), oloc,
+                          snapc, ceph::real_clock::now(), 0,
+                          new LambdaContext([sub](int r) {
+                            sub->complete(r == -ENOENT ? 0 : r);
+                          }));
+  }
+  gather.activate();
+}
+
+void MDLog::_subtree_ckpt_reset(int r, MDSContext *c)
+{
+  smap_ckpt_busy = false;
+  if (r < 0) {
+    derr << __func__ << " failed to remove the subtree map checkpoint: "
+         << cpp_strerror(r) << dendl;
+    mds->handle_write_error(r);
+  } else {
+    smap_ckpt_versions.assign(SubtreeMapCkpt::SHARDS, 0);
+  }
+  c->complete(r);
+}
+
+void MDLog::_subtree_ckpt_versions_read(int r, std::vector<uint64_t>&& versions)
+{
+  smap_ckpt_busy = false;
+  if (r < 0) {
+    dout(0) << __func__ << " failed to read the subtree map checkpoint: "
+            << cpp_strerror(r) << dendl;
+    return;
+  }
+  dout(10) << __func__ << " " << versions << dendl;
+  smap_ckpt_versions = std::move(versions);
+  maybe_advance_subtree_ckpt();
+}
+
+void MDLog::_subtree_ckpt_committed(int r, uint64_t seq, utime_t start)
+{
+  smap_ckpt_busy = false;
+  if (r < 0) {
+    derr << __func__ << " failed to write the subtree map checkpoint: "
+         << cpp_strerror(r) << dendl;
+    mds->handle_write_error(r);
+    return;
+  }
+  for (auto& v : smap_ckpt_versions)
+    v = std::max(v, seq);
+  logger->tinc(l_mdl_smap_ckpt_commit, ceph_clock_now() - start);
+  dout(10) << __func__ << " at " << seq << " in " << (ceph_clock_now() - start)
+           << dendl;
+  // trim what waited for the checkpoint, and go on with the next segment
+  if (!mds->is_daemon_stopping()) {
+    trim_expired_segments();
+    maybe_advance_subtree_ckpt();
+  }
+}
+
+void MDLog::maybe_advance_subtree_ckpt()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+  if (smap_ckpt_busy || mds->is_any_replay() || mds->mdcache->is_readonly())
+    return;
+
+  LogSegmentRef ls;
+  uint64_t offset;
+  {
+    std::lock_guard l(submit_mutex);
+    if (segments.empty())
+      return;
+    ls = segments.begin()->second;
+    offset = ls->offset;
+  }
+  auto ck = ls->smap_ckpt;
+  if (!ck || subtree_ckpt_reached(ls->seq))
+    return;
+
+  // replay must not start before this segment any more
+  if (journaler->get_last_committed().expire_pos < offset) {
+    dout(10) << __func__ << " waiting for the journal head to reach " << *ls << dendl;
+    smap_ckpt_head_wait = true;
+    write_head(nullptr);
+    return;
+  }
+
+  const unsigned n = SubtreeMapCkpt::SHARDS;
+  object_locator_t oloc(mds->get_metadata_pool());
+  int rank = mds->get_nodeid();
+
+  if (smap_ckpt_versions.empty()) {
+    smap_ckpt_busy = true;
+    auto c = new C_IO_MDL_SmapCkptVersions(this);
+    C_GatherBuilder gather(g_ceph_context, new C_OnFinisher(c, mds->finisher));
+    for (unsigned i = 0; i < n; i++) {
+      ObjectOperation op;
+      op.omap_get_header(&c->hbl[i], &c->hr[i]);
+      auto sub = gather.new_sub();
+      mds->objecter->read(object_t(SubtreeMapCkpt::object_name(rank, i)), oloc,
+                          op, CEPH_NOSNAP, nullptr, 0,
+                          new LambdaContext([c, i, sub](int r) {
+                            c->rs[i] = r;
+                            sub->complete(0);
+                          }));
+    }
+    gather.activate();
+    return;
+  }
+
+  // shards at this map already are done; the others must be at the previous
+  // map, unless the delta is a reset
+  std::vector<bool> todo(n, false);
+  for (unsigned i = 0; i < n; i++) {
+    auto v = smap_ckpt_versions[i];
+    if (v >= ls->seq)
+      continue;
+    if (!ck->reset && v != ck->prev) {
+      if (smap_ckpt_broken_at != ls->seq) {
+        smap_ckpt_broken_at = ls->seq;
+        mds->clog->warn() << "subtree map checkpoint shard " << i << " is at " << v
+                          << ", segment " << ls->seq << " needs " << ck->prev
+                          << "; journaling the whole subtree map context again";
+        mds->mdcache->smap_ckpt_invalidate();
+      }
+      return;
+    }
+    todo[i] = true;
+  }
+
+  std::vector<std::set<std::string>> rms(n);
+  std::vector<std::map<std::string, bufferlist>> sets(n);
+  for (const auto& k : ck->rm) {
+    auto i = SubtreeMapCkpt::shard_of(k);
+    if (todo[i])
+      rms[i].insert(k);
+  }
+  for (const auto& [k, v] : ck->set) {
+    auto i = SubtreeMapCkpt::shard_of(k);
+    if (todo[i])
+      sets[i].emplace_hint(sets[i].end(), k, v);
+  }
+
+  auto start = ceph_clock_now();
+  smap_ckpt_busy = true;
+  SnapContext snapc;
+  C_GatherBuilder gather(g_ceph_context,
+                         new C_OnFinisher(new C_IO_MDL_SmapCkptCommit(this, ls->seq, start),
+                                          mds->finisher));
+  const size_t max_keys = std::max<uint64_t>(1,
+      g_conf().get_val<uint64_t>("mds_subtree_map_checkpoint_op_max_keys"));
+  const size_t max_bytes =
+      g_conf().get_val<Option::size_t>("mds_subtree_map_checkpoint_op_max_bytes");
+  size_t nops = 0;
+  for (unsigned i = 0; i < n; i++) {
+    if (!todo[i])
+      continue;
+    // ops to one object apply in order; the version goes last
+    std::vector<ObjectOperation> ops(1);
+    ops.back().create(false);
+    if (ck->reset)
+      ops.back().omap_clear();
+    size_t keys = 0, bytes = 0;
+    std::set<std::string> rm_part;
+    for (auto& k : rms[i]) {
+      if (keys >= max_keys) {
+        ops.back().omap_rm_keys(rm_part);
+        rm_part.clear();
+        ops.emplace_back();
+        keys = bytes = 0;
+      }
+      rm_part.insert(k);
+      keys++;
+    }
+    if (!rm_part.empty())
+      ops.back().omap_rm_keys(rm_part);
+    std::map<std::string, bufferlist> set_part;
+    for (auto& [k, v] : sets[i]) {
+      size_t b = k.size() + v.length();
+      if (keys >= max_keys || (keys > 0 && bytes + b > max_bytes)) {
+        if (!set_part.empty())
+          ops.back().omap_set(set_part);
+        set_part.clear();
+        ops.emplace_back();
+        keys = bytes = 0;
+      }
+      set_part.emplace_hint(set_part.end(), k, v);
+      keys++;
+      bytes += b;
+    }
+    if (!set_part.empty())
+      ops.back().omap_set(set_part);
+    if (ops.size() > 1) {
+      // a shard written in several ops is at no map until the last one
+      // is done, so a partly written shard is never taken as complete
+      bufferlist zbl;
+      encode(uint64_t(0), zbl);
+      ObjectOperation first;
+      first.omap_set_header(zbl);
+      ops.insert(ops.begin(), std::move(first));
+    }
+    bufferlist hbl;
+    encode(ls->seq, hbl);
+    ops.back().omap_set_header(hbl);
+
+    object_t oid(SubtreeMapCkpt::object_name(rank, i));
+    for (auto& op : ops) {
+      mds->objecter->mutate(oid, oloc, op, snapc, ceph::real_clock::now(), 0,
+                            gather.new_sub());
+      nops++;
+    }
+  }
+  dout(10) << __func__ << " to " << *ls << (ck->reset ? " reset" : "")
+           << " set " << ck->set.size() << " rm " << ck->rm.size()
+           << " in " << nops << " ops" << dendl;
+  gather.activate();
 }
 
 void MDLog::standby_trim_segments()

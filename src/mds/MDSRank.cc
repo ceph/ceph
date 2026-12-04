@@ -1743,10 +1743,14 @@ void MDSRank::boot_start(BootStep step, int r)
       } else {
         dout(2) << "Booting: " << step << ": positioning at end of old mds log" << dendl;
         mdlog->append();
-        auto sle = mdcache->create_subtree_map();
-        mdlog->submit_entry(sle);
-        mdlog->flush();
-        mdlog->wait_for_safe(new C_MDS_VoidFn(this, &MDSRank::starting_done));
+        // the new journal counts its seqs from the start again
+        mdlog->reset_subtree_ckpt(new MDSInternalContextWrapper(this,
+          new LambdaContext([this](int r) {
+            auto sle = mdcache->create_subtree_map();
+            mdlog->submit_entry(sle);
+            mdlog->flush();
+            mdlog->wait_for_safe(new C_MDS_VoidFn(this, &MDSRank::starting_done));
+          })));
       }
       break;
     case MDS_BOOT_REPLAY_DONE:
@@ -2223,6 +2227,7 @@ void MDSRank::boot_create()
   // start with a fresh journal
   dout(10) << "boot_create creating fresh journal" << dendl;
   mdlog->create(fin.new_sub());
+  mdlog->reset_subtree_ckpt(fin.new_sub());
 
   // open new journal segment, but do not journal subtree map (yet)
   auto le = new ELid();

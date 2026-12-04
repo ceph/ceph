@@ -17,6 +17,7 @@
 #include "common/debug.h"
 #include "osdc/Journaler.h"
 #include "events/ESubtreeMap.h"
+#include "include/ceph_hash.h"
 #include "events/ESession.h"
 #include "events/ESessions.h"
 
@@ -2786,21 +2787,105 @@ void EPeerUpdate::replay(MDSRank *mds)
 // -----------------------
 // ESubtreeMap
 
+unsigned SubtreeMapCkpt::shard_of(const std::string& key)
+{
+  return ceph_str_hash_rjenkins(key.data(), key.size()) % SHARDS;
+}
+
+std::string SubtreeMapCkpt::object_name(int rank, unsigned shard)
+{
+  char s[64];
+  snprintf(s, sizeof(s), "mds%d_subtreemap.%x", rank, shard);
+  return s;
+}
+
+std::string SubtreeMapCkpt::dir_key(uint32_t depth, dirfrag_t df)
+{
+  char s[64];
+  snprintf(s, sizeof(s), "%04x|%016llx.%02x.%06x", depth,
+	   (unsigned long long)df.ino.val, df.frag.bits(), df.frag.value());
+  return s;
+}
+
+/*
+ * Rebuild the subtree map context from the checkpoint keys: a dirfrag key
+ * sorts right before the dentries in it, and a lower depth sorts first.
+ */
+int SubtreeMapCkpt::build_metablob(const std::map<std::string, bufferlist>& ctx,
+				   EMetaBlob& mb)
+{
+  EMetaBlob::dirlump *lump = nullptr;
+  std::string lump_key;
+  for (const auto& [key, val] : ctx) {
+    auto bar = key.find('|', 5);
+    try {
+      if (bar == std::string::npos) {
+	unsigned depth, bits, value;
+	unsigned long long ino;
+	if (sscanf(key.c_str(), "%x|%llx.%x.%x", &depth, &ino, &bits, &value) != 4)
+	  return -EINVAL;
+	auto fnode = CDir::allocate_fnode();
+	auto p = val.cbegin();
+	fnode->decode(p);
+	lump = &mb.add_dir(dirfrag_t(inodeno_t(ino), frag_t(value, bits)),
+			   fnode, false);
+	lump_key = key;
+      } else {
+	if (!lump || key.compare(0, bar, lump_key) != 0)
+	  return -EINVAL;
+	auto p = val.cbegin();
+	lump->add_dfull(p);
+	lump->nfull++;
+      }
+    } catch (const ceph::buffer::error&) {
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+void SubtreeMapCkpt::encode(bufferlist& bl) const
+{
+  ENCODE_START(1, 1, bl);
+  encode(reset, bl);
+  encode(prev, bl);
+  encode(set, bl);
+  encode(rm, bl);
+  ENCODE_FINISH(bl);
+}
+
+void SubtreeMapCkpt::decode(bufferlist::const_iterator& bl)
+{
+  DECODE_START(1, bl);
+  decode(reset, bl);
+  decode(prev, bl);
+  decode(set, bl);
+  decode(rm, bl);
+  DECODE_FINISH(bl);
+}
+
 void ESubtreeMap::encode(bufferlist& bl, uint64_t features) const
 {
-  ENCODE_START(6, 5, bl);
+  // A map with a checkpoint delta cannot be replayed without the
+  // checkpoint objects, so an MDS that does not know about them must
+  // refuse it instead of skipping the delta.  Maps without one stay
+  // readable by older MDSs.
+  ENCODE_START(7, ckpt ? 7 : 5, bl);
   encode(stamp, bl);
   encode(metablob, bl, features);
   encode(subtrees, bl);
   encode(ambiguous_subtrees, bl);
   encode(expire_pos, bl);
   encode(seq, bl);
+  encode((bool)ckpt, bl);
+  if (ckpt)
+    encode(*ckpt, bl);
   ENCODE_FINISH(bl);
 }
  
 void ESubtreeMap::decode(bufferlist::const_iterator &bl)
 {
-  DECODE_START_LEGACY_COMPAT_LEN(6, 5, 5, bl);
+  DECODE_START_LEGACY_COMPAT_LEN(7, 5, 5, bl);
   if (struct_v >= 2)
     decode(stamp, bl);
   decode(metablob, bl);
@@ -2811,6 +2896,14 @@ void ESubtreeMap::decode(bufferlist::const_iterator &bl)
     decode(expire_pos, bl);
   if (struct_v >= 6)
     decode(seq, bl);
+  if (struct_v >= 7) {
+    bool has_ckpt;
+    decode(has_ckpt, bl);
+    if (has_ckpt) {
+      ckpt = std::make_shared<SubtreeMapCkpt>();
+      decode(*ckpt, bl);
+    }
+  }
   DECODE_FINISH(bl);
 }
 
@@ -2841,6 +2934,14 @@ void ESubtreeMap::dump(Formatter *f) const
   f->close_section(); // ambiguous subtrees
 
   f->dump_int("expire position", expire_pos);
+  if (ckpt) {
+    f->open_object_section("checkpoint");
+    f->dump_bool("reset", ckpt->reset);
+    f->dump_unsigned("prev", ckpt->prev);
+    f->dump_unsigned("set", ckpt->set.size());
+    f->dump_unsigned("rm", ckpt->rm.size());
+    f->close_section();
+  }
 }
 
 std::list<ESubtreeMap> ESubtreeMap::generate_test_instances()
@@ -2850,10 +2951,26 @@ std::list<ESubtreeMap> ESubtreeMap::generate_test_instances()
   return ls;
 }
 
-void ESubtreeMap::replay(MDSRank *mds) 
+bool ESubtreeMap::ckpt_base_usable() const
+{
+  if (!ckpt || ckpt_base_versions.size() != SubtreeMapCkpt::SHARDS)
+    return false;
+  for (auto v : ckpt_base_versions) {
+    if (v != get_seq() && v != ckpt->prev)
+      return false;
+  }
+  return true;
+}
+
+void ESubtreeMap::replay(MDSRank *mds)
 {
   if (expire_pos && expire_pos > mds->mdlog->journaler->get_expire_pos())
     mds->mdlog->journaler->set_expire_pos(expire_pos);
+
+  // keep the delta: the checkpoint is moved forward with it once the
+  // segments before this one are trimmed
+  if (ckpt)
+    get_segment()->smap_ckpt = ckpt;
 
   // suck up the subtree map?
   if (mds->mdcache->is_subtrees()) {
@@ -2952,7 +3069,53 @@ void ESubtreeMap::replay(MDSRank *mds)
   
   // first, stick the spanning tree in my cache
   //metablob.print(*_dout);
-  metablob.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  if (ckpt) {
+    std::map<std::string, bufferlist> ctx;
+    if (ckpt->reset) {
+      ctx = ckpt->set;
+    } else {
+      if (ckpt_base_versions.size() != SubtreeMapCkpt::SHARDS) {
+	mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			   << " needs the subtree map checkpoint, not loaded";
+	mds->damaged();
+	ceph_abort();  // Should be unreachable because damaged() calls respawn()
+      }
+      // each shard is either at this map already, or at the previous one
+      // and needs this delta
+      for (unsigned i = 0; i < SubtreeMapCkpt::SHARDS; i++) {
+	auto v = ckpt_base_versions[i];
+	if (v != get_seq() && v != ckpt->prev) {
+	  mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			     << " seq " << get_seq() << " prev " << ckpt->prev
+			     << ": subtree map checkpoint shard " << i
+			     << " is at " << v;
+	  mds->damaged();
+	  ceph_abort();  // Should be unreachable because damaged() calls respawn()
+	}
+      }
+      ctx.swap(ckpt_base);
+      for (const auto& k : ckpt->rm) {
+	if (ckpt_base_versions[SubtreeMapCkpt::shard_of(k)] == ckpt->prev)
+	  ctx.erase(k);
+      }
+      for (const auto& [k, v] : ckpt->set) {
+	if (ckpt_base_versions[SubtreeMapCkpt::shard_of(k)] == ckpt->prev)
+	  ctx[k] = v;
+      }
+    }
+    EMetaBlob mb;
+    if (SubtreeMapCkpt::build_metablob(ctx, mb) < 0) {
+      mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			 << ": corrupt subtree map checkpoint";
+      mds->damaged();
+      ceph_abort();  // Should be unreachable because damaged() calls respawn()
+    }
+    dout(10) << "ESubtreeMap.replay -- context from checkpoint, "
+	     << ctx.size() << " keys" << dendl;
+    mb.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  } else {
+    metablob.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  }
   
   // restore import/export maps
   for (map<dirfrag_t, vector<dirfrag_t> >::iterator p = subtrees.begin();

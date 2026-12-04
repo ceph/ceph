@@ -96,6 +96,7 @@
 
 #include "events/EMetaBlob.h"
 #include "events/ESubtreeMap.h"
+#include "include/ceph_hash.h"
 #include "events/ELid.h"
 #include "events/EUpdate.h"
 #include "events/EPeerUpdate.h"
@@ -2684,7 +2685,167 @@ void MDCache::_move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag
   }
 }
 
-ESubtreeMap *MDCache::create_subtree_map() 
+/*
+ * Journal only the part of the subtree map context that changed since the
+ * previous subtree map.  The context is the same as what
+ * EMetaBlob::add_dir_context(TO_ROOT) and add_dir() would journal for each
+ * dir in @dirs: every dirfrag on the way to the root, and the dentry of each
+ * of their inodes.  A dirfrag or dentry is journaled again when its fnode,
+ * inode, xattrs, old inodes, snaprealm, fragtree or place changes.
+ */
+std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
+  const std::map<dirfrag_t, CDir*>& dirs, uint64_t seq)
+{
+  auto ck = std::make_shared<SubtreeMapCkpt>();
+  ck->reset = (smap_ckpt_prev == 0);
+  ck->prev = smap_ckpt_prev;
+  if (ck->reset) {
+    smap_ckpt_dirs.clear();
+    smap_ckpt_dentries.clear();
+  }
+  const uint64_t gen = ++smap_ckpt_gen;
+  const uint64_t features = mds->mdsmap->get_up_features();
+
+  auto mix = [](uint64_t h, uint64_t v) {
+    return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+  };
+  // a changed key of a reused CDir/CDentry address: drop the old key first,
+  // the delta applies the removals before the sets
+  auto update = [&](smap_ckpt_ent& e, bool fresh, std::string&& key,
+		    bufferlist&& val) {
+    if (!fresh && e.key != key)
+      ck->rm.insert(e.key);
+    e.key = std::move(key);
+    ck->set[e.key] = std::move(val);
+  };
+
+  EMetaBlob scratch;
+  EMetaBlob::dirlump slump;
+  // the values share the buffers of one arena: a delta stays in memory with
+  // its log segment, and a buffer of its own per value would be a page each
+  bufferlist arena;
+  auto take = [&arena](size_t off) {
+    bufferlist bl;
+    bl.substr_of(arena, off, arena.length() - off);
+    return bl;
+  };
+  std::unordered_map<const CDir*, uint32_t> depth_of;
+  depth_of.reserve(dirs.size() * 2);
+  std::vector<CDir*> chain;
+
+  for (const auto& [df, dir] : dirs) {
+    // walk up to the root, or to a dirfrag already done
+    chain.clear();
+    uint32_t depth = 0;
+    for (CDir *d = dir; ; ) {
+      if (auto it = depth_of.find(d); it != depth_of.end()) {
+	depth = it->second + 1;
+	break;
+      }
+      chain.push_back(d);
+      CDentry *pdn = d->get_inode()->get_projected_parent_dn();
+      if (!pdn)
+	break;
+      d = pdn->get_dir();
+    }
+
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it, ++depth) {
+      CDir *d = *it;
+      depth_of[d] = depth;
+      CInode *diri = d->get_inode();
+
+      // the dentry of the dir's inode, in its parent dirfrag
+      if (CDentry *pdn = diri->get_projected_parent_dn(); pdn) {
+	ceph_assert(depth > 0);
+	ceph_assert(pdn->get_projected_linkage()->is_primary());
+	CInode *in = pdn->get_projected_linkage()->get_inode();
+	in->last_journaled = seq;  // as if journaled in this map, see add_dir_context()
+	auto [it2, fresh] = smap_ckpt_dentries.try_emplace(pdn);
+	auto& e = it2->second;
+	if (e.gen != gen) {
+	  e.gen = gen;
+	  CDir *pd = pdn->get_dir();
+	  uint64_t place = mix(mix(pd->ino().val, pd->get_frag().value() |
+				   ((uint64_t)pd->get_frag().bits() << 32)),
+			       depth);
+	  place = mix(place, ceph_str_hash_rjenkins(pdn->get_name().data(),
+						    pdn->get_name().size()));
+	  uint64_t misc = mix(mix(pdn->first, pdn->last), in->oldest_snap);
+	  for (const auto& [f, b] : in->dirfragtree._splits)
+	    misc = mix(misc, ((uint64_t)f.value() << 32) ^ (f.bits() << 8) ^ (uint32_t)b);
+	  misc = mix(misc, in->is_ephemeral_rand());
+	  const auto& pi = in->get_projected_inode();
+	  std::array<uint64_t, 8> sig = {
+	    (uint64_t)pi.get(), pi->version,
+	    (uint64_t)in->get_projected_xattrs().get(),
+	    (uint64_t)in->get_old_inodes().get(),
+	    (uint64_t)in->get_projected_srnode(),
+	    pdn->get_projected_version(), misc, place};
+	  if (fresh || e.sig != sig) {
+	    e.sig = sig;
+	    slump._get_dfull().clear();
+	    scratch.add_primary_dentry(slump, pdn, nullptr, 0);
+	    size_t off = arena.length();
+	    slump.get_dfull().back().encode(arena, features);
+	    bufferlist bl = take(off);
+	    std::string key = SubtreeMapCkpt::dir_key(depth - 1, pd->dirfrag());
+	    key += '|';
+	    key += pdn->get_name();
+	    update(e, fresh, std::move(key), std::move(bl));
+	  }
+	}
+      }
+
+      // the dirfrag
+      auto [it3, fresh] = smap_ckpt_dirs.try_emplace(d);
+      auto& e = it3->second;
+      if (e.gen != gen) {
+	e.gen = gen;
+	const auto& pf = d->get_projected_fnode();
+	std::array<uint64_t, 8> sig = {
+	  (uint64_t)pf.get(), pf->version, d->ino().val,
+	  d->get_frag().value() | ((uint64_t)d->get_frag().bits() << 32),
+	  depth, 0, 0, 0};
+	if (fresh || e.sig != sig) {
+	  e.sig = sig;
+	  size_t off = arena.length();
+	  pf->encode(arena);
+	  update(e, fresh, SubtreeMapCkpt::dir_key(depth, d->dirfrag()),
+		 take(off));
+	}
+      }
+    }
+  }
+
+  // whatever was not visited left the context
+  for (auto it = smap_ckpt_dirs.begin(); it != smap_ckpt_dirs.end(); ) {
+    if (it->second.gen != gen) {
+      ck->rm.insert(it->second.key);
+      it = smap_ckpt_dirs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = smap_ckpt_dentries.begin(); it != smap_ckpt_dentries.end(); ) {
+    if (it->second.gen != gen) {
+      ck->rm.insert(it->second.key);
+      it = smap_ckpt_dentries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // a key that is set again stays
+  for (const auto& [k, v] : ck->set)
+    ck->rm.erase(k);
+
+  dout(10) << __func__ << (ck->reset ? " reset" : " prev ") << ck->prev
+	   << " set " << ck->set.size() << " rm " << ck->rm.size()
+	   << " of " << smap_ckpt_dirs.size() << " dirfrags "
+	   << smap_ckpt_dentries.size() << " dentries" << dendl;
+  return ck;
+}
+
+ESubtreeMap *MDCache::create_subtree_map(bool test)
 {
   dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, " 
 	   << num_subtrees_fullauth() << " fullauth"
@@ -2822,10 +2983,31 @@ ESubtreeMap *MDCache::create_subtree_map()
     bfrags.swap(kept);
   }
 
-  for (auto &p : dirs_to_add) {
-    CDir *dir = p.second;
-    le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
-    le->metablob.add_dir(dir, false);
+  bool use_ckpt = false;
+  if (!test && g_conf().get_val<bool>("mds_subtree_map_checkpoint") &&
+      !mds->is_stopping()) {
+    // An MDS without checkpoint support must not take over a journal
+    // written with it, so wait until the file system has the feature.
+    if (mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT)) {
+      use_ckpt = true;
+    } else if (!smap_ckpt_warned) {
+      dout(1) << "mds_subtree_map_checkpoint is on, but the file system lacks"
+	      << " the incompat feature " << MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT
+	      << "; journaling the whole subtree map" << dendl;
+      smap_ckpt_warned = true;
+    }
+  }
+  if (use_ckpt) {
+    le->ckpt = build_subtree_map_ckpt(dirs_to_add,
+				      mds->mdlog->get_next_event_seq());
+  } else {
+    if (!test)
+      smap_ckpt_invalidate();
+    for (auto &p : dirs_to_add) {
+      CDir *dir = p.second;
+      le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
+      le->metablob.add_dir(dir, false);
+    }
   }
 
   dout(15) << " subtrees " << le->subtrees << dendl;
