@@ -12769,8 +12769,8 @@ void Client::C_Write_Finisher::finish_io(int r)
       }
     }
 
-    // As in _write(), account for the write even if its flush failed, but
-    // leave the file position unchanged.
+    // As in _write(), update inode metadata for the cached write even if its
+    // O_SYNC/O_DSYNC flush failed, but pass fpos=0 so f->pos is not advanced.
     r = clnt->_write_success(f, start, flush_r < 0 ? 0 : fpos, req_ofs, req_size, offset, size, in, encrypted);
     if (flush_r < 0)
       r = flush_r;
@@ -13253,15 +13253,6 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     have &= ~(CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO);
 
   bool buffered_write = (cct->_conf->client_oc && (have & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)));
-  if (!buffered_write && (f->flags & O_DIRECT)) {
-    // Flush before setting up encryption, inline conversion or completion
-    // state, so that a failure only has to drop Fw.
-    r = _flush_range(in, offset, size);
-    if (r < 0) {
-      put_cap_ref(in, CEPH_CAP_FILE_WR);
-      return r;
-    }
-  }
   ceph::ref_t<WriteEncMgr> enc_mgr;
 
   if (buffered_write) {
@@ -13280,6 +13271,20 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     ldout(cct, 0) << __func__ << "(): enc_mgr init failed (r=" << r << ")" << dendl;
     put_cap_ref(in, CEPH_CAP_FILE_WR);
     return r;
+  }
+
+  if (f->flags & O_DIRECT) {
+    // Flush after cap acquisition (including WriteEncMgr::init()) so a
+    // blocking cap wait cannot re-dirty the range, and before uninlining or
+    // AIO completion setup so a failure only has to drop caps.
+    r = _flush_range(in, offset, size);
+    if (r < 0) {
+      if (enc_mgr->encrypted()) {
+        put_cap_ref(in, CEPH_CAP_FILE_RD);
+      }
+      put_cap_ref(in, CEPH_CAP_FILE_WR);
+      return r;
+    }
   }
 
   ldout(cct, 10) << __func__ << ": enc_mgr=" << enc_mgr << dendl;
@@ -13446,9 +13451,13 @@ success:
 
   // do not get here if non-blocking caller (onfinish != nullptr)
   ldout(cct, 10) << " _write_filer_succeess" << dendl;
-  // An OSD write error leaves the data dirty in the cache, so account for
-  // the write even if the O_SYNC flush failed. As on Linux, return the
-  // error without moving the file position.
+  // If an O_SYNC/O_DSYNC range flush failed, the new data is already in the
+  // ObjectCacher and stays dirty after the OSD error, so subsequent reads and
+  // future writebacks can still see and commit it. Still call _write_success()
+  // with the write's offset and size so inode metadata (size/effective_size,
+  // mtime/ctime, change_attr, and dirty Fw) stays consistent with the cached
+  // data, while passing fpos=0 leaves f->pos unchanged because the write
+  // returns an error rather than a byte count.
   r = _write_success(f, start, flush_r < 0 ? 0 : fpos, request_offset, request_size, enc_mgr->get_ofs(), enc_mgr->get_size(), in, enc_mgr->encrypted());
   if (flush_r < 0)
     r = flush_r;
