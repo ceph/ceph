@@ -44,12 +44,7 @@ import { CephfsSubvolumeGroup } from '~/app/shared/models/cephfs-subvolume-group
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { RgwExportType } from '../nfs-list/nfs-list.component';
 import { DEFAULT_SUBVOLUME_GROUP } from '~/app/shared/constants/cephfs.constant';
-import {
-  NFSCluster,
-  NFSClusterOption,
-  NfsClient,
-  NfsFormModel
-} from '../models/nfs.model';
+import { NFSCluster, NFSClusterOption, NfsClient, NfsFormModel } from '../models/nfs.model';
 import { NfsRateLimitComponent } from '../nfs-rate-limit/nfs-rate-limit.component';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { NotificationService } from '~/app/shared/services/notification.service';
@@ -238,11 +233,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
   }
 
   getExportData(pseudoPath: string) {
-    this.nfsService
-      .getExportBandwidthOpsConfig(this.cluster_id, pseudoPath)
-      .subscribe((obj) => {
-        this.exportAllConfig = obj;
-      });
+    this.nfsService.getExportBandwidthOpsConfig(this.cluster_id, pseudoPath).subscribe((obj) => {
+      this.exportAllConfig = obj;
+    });
   }
 
   isSelectedClusterRdmaEnabled(): boolean {
@@ -480,9 +473,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     });
 
     res.clients.forEach((client: NfsClient) => {
-      const addresses = Array.isArray(client.addresses)
-        ? client.addresses
-        : [client.addresses];
+      const addresses = Array.isArray(client.addresses) ? client.addresses : [client.addresses];
       client.addresses = addresses.join(', ');
     });
 
@@ -766,9 +757,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
       ((iops.enable_ops && this.clusterAllConfig?.enable_iops_control) ||
         (!iops.enable_ops && this.exportAllConfig?.enable_iops_control))
     ) {
-      rateLimitCalls.push(
-        this.buildRateLimitCall(RateLimitType.Iops, clusterId, pseudoPath, iops)
-      );
+      rateLimitCalls.push(this.buildRateLimitCall(RateLimitType.Iops, clusterId, pseudoPath, iops));
     }
     if (rateLimitCalls.length > 0) {
       concat(...rateLimitCalls)

@@ -87,7 +87,7 @@ export class NfsClusterResourcePageComponent implements OnInit {
 
     this.selection = cluster || undefined;
     this.loadError = !cluster;
-    this.overviewFields = cluster && !cluster.error ? this.buildOverviewFields(cluster) : [];
+    this.overviewFields = cluster ? this.buildOverviewFields(cluster) : [];
   }
 
   openPerformanceLimits(): void {
@@ -139,7 +139,8 @@ export class NfsClusterResourcePageComponent implements OnInit {
   }
 
   private buildOverviewFields(cluster: NFSCluster): OverviewField[] {
-    const clusterStatus = getClusterStatus(cluster.backend);
+    const reportedStatus = getClusterStatus(cluster.backend);
+    const clusterStatus = cluster.error && reportedStatus === 'Unknown' ? 'Error' : reportedStatus;
     const haEnabled =
       !!cluster.ingress_mode ||
       ['active-active', 'active-passive'].includes(cluster.deployment_type || '');
@@ -166,6 +167,12 @@ export class NfsClusterResourcePageComponent implements OnInit {
         type: 'status',
         status: haEnabled ? 'success' : 'danger'
       },
+      ...(haEnabled
+        ? [
+            { label: $localize`Virtual IP address`, value: cluster.virtual_ip || '-' },
+            { label: $localize`Ingress mode`, value: cluster.ingress_mode || '-' }
+          ]
+        : []),
       {
         label: $localize`Monitoring port`,
         value:
@@ -183,12 +190,12 @@ export class NfsClusterResourcePageComponent implements OnInit {
       { label: $localize`Placement`, value: this.formatPlacement(cluster.placement) },
       {
         label: $localize`IOPS Limit`,
-        value: iopsOn ? $localize`On` : $localize`Off`,
+        value: iopsOn ? $localize`Enabled` : $localize`Disabled`,
         tooltip: this.buildIopsTooltip()
       },
       {
         label: $localize`Bandwidth limit`,
-        value: bwOn ? $localize`On` : $localize`Off`,
+        value: bwOn ? $localize`Enabled` : $localize`Disabled`,
         tooltip: this.buildBandwidthTooltip()
       }
     ];
