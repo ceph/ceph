@@ -23,8 +23,8 @@ class TestCephadm(object):
     @mock.patch("mds_autoscaler.module.MDSAutoscaler.get")
     @mock.patch("mds_autoscaler.module.MDSAutoscaler.list_daemons")
     @mock.patch("mds_autoscaler.module.MDSAutoscaler.describe_service")
-    @mock.patch("mds_autoscaler.module.MDSAutoscaler.apply_mds")
-    def test_scale_up(self, _apply_mds, _describe_service, _list_daemons, _get, mds_autoscaler_module: MDSAutoscaler):
+    @mock.patch("mds_autoscaler.module.MDSAutoscaler.apply")
+    def test_scale_up(self, _apply, _describe_service, _list_daemons, _get, mds_autoscaler_module: MDSAutoscaler):
         daemons = OrchResult(result=[
             DaemonDescription(
                 hostname='myhost',
@@ -52,8 +52,8 @@ class TestCephadm(object):
         ])
         _describe_service.return_value = services
 
-        apply = OrchResult(result='')
-        _apply_mds.return_value = apply
+        apply = OrchResult(result=[''])
+        _apply.return_value = apply
 
         _get.return_value = {
             'filesystems': [
@@ -79,10 +79,10 @@ class TestCephadm(object):
         }
         mds_autoscaler_module.notify('fs_map', None)
 
-        _apply_mds.assert_called_with(ServiceSpec(
+        _apply.assert_called_with([ServiceSpec(
             service_type='mds',
             service_id='fs_name',
             placement=PlacementSpec(
                 count=3
             )
-        ))
+        )], continue_on_error=False)

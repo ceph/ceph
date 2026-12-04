@@ -3691,8 +3691,7 @@ class TestNFSClusterIngressPlacement:
         mgr = MagicMock()
         mock_completion = MagicMock()
         mock_completion.serialized_exception = None
-        mgr.apply_nfs.return_value = mock_completion
-        mgr.apply_ingress.return_value = mock_completion
+        mgr.apply.return_value = mock_completion
         cluster = NFSCluster(mgr)
         cluster._call_orch_apply_nfs(
             cluster_id=self.cluster_id,
@@ -3701,12 +3700,14 @@ class TestNFSClusterIngressPlacement:
             ingress_mode=IngressType.haproxy_protocol,
             networks=['10.0.0.0/24'],
         )
-        assert mgr.apply_nfs.called
-        nfs_spec = mgr.apply_nfs.call_args[0][0]
+        assert mgr.apply.call_count == 2
+        [nfs_spec] = mgr.apply.call_args_list[0][0][0]
+        assert nfs_spec.service_type == 'nfs'
         assert nfs_spec.virtual_ip is None
         assert nfs_spec.networks == ['10.0.0.0/24']
         assert nfs_spec.enable_haproxy_protocol is True
-        assert mgr.apply_ingress.called
+        [ingress_spec] = mgr.apply.call_args_list[1][0][0]
+        assert ingress_spec.service_type == 'ingress'
 
 
 @pytest.mark.parametrize(

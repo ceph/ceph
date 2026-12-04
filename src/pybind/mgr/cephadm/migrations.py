@@ -535,7 +535,7 @@ class Migrations:
             )
 
             logger.info("Promtail -> Alloy migration: deploying Alloy service")
-            self.mgr.apply_alloy(alloy_spec)
+            self.mgr.apply([alloy_spec], continue_on_error=False)
 
             logger.info("Promtail -> Alloy migration: removing promtail service spec")
             self.mgr.remove_service("promtail")
