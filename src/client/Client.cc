@@ -9288,10 +9288,14 @@ int Client::_setattr(const InodeRef &in, struct stat *attr, int mask,
   stat_to_statx(attr, &stx);
   mask &= ~CEPH_SETATTR_BTIME;
 
-  if ((mask & CEPH_SETATTR_UID) && attr->st_uid == static_cast<uid_t>(-1)) {
+  // Cast both sides: on Windows st_uid/st_gid are short, while uid_t/gid_t
+  // are unsigned, which otherwise triggers -Wsign-compare.
+  if ((mask & CEPH_SETATTR_UID) &&
+      static_cast<uid_t>(attr->st_uid) == static_cast<uid_t>(-1)) {
     mask &= ~CEPH_SETATTR_UID;
   }
-  if ((mask & CEPH_SETATTR_GID) && attr->st_gid == static_cast<uid_t>(-1)) {
+  if ((mask & CEPH_SETATTR_GID) &&
+      static_cast<gid_t>(attr->st_gid) == static_cast<gid_t>(-1)) {
     mask &= ~CEPH_SETATTR_GID;
   }
 
