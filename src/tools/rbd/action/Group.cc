@@ -394,7 +394,8 @@ int execute_add(const po::variables_map &vm,
   }
 
   librados::IoCtx image_io_ctx;
-  r = utils::init(image_pool_name, group_namespace_name, &rados, &image_io_ctx);
+  r = utils::init_io_ctx(rados, image_pool_name, image_namespace_name,
+                         &image_io_ctx);
   if (r < 0) {
     return r;
   }
@@ -462,7 +463,8 @@ int execute_remove_image(const po::variables_map &vm,
   }
 
   librados::IoCtx image_io_ctx;
-  r = utils::init(image_pool_name, group_namespace_name, &rados, &image_io_ctx);
+  r = utils::init_io_ctx(rados, image_pool_name, image_namespace_name,
+                         &image_io_ctx);
   if (r < 0) {
     return r;
   }
