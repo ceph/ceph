@@ -149,22 +149,24 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
     this.modalService.show(ConfirmationModalComponent, modalVariables);
   }
 
+  /**
+   * Runs while the Create OSDs step is still mounted (before tearsheet caches values).
+   * Ensures Next without an inline create is recorded as skipped in the cached step data.
+   */
+  onValidateStep(event: { step: number }) {
+    if (event.step === this.createOsdsStepIndex) {
+      this.osdStep?.markSkippedIfNotCreated();
+    }
+  }
+
   onStepChanged(event: { current: number }) {
-    // Leaving Create OSDs via Tearsheet Next (not Skip) must behave as skip when
-    // the user did not create OSDs in this step.
+    // Leaving Create OSDs: refresh skip flag from step outcome so Back → configure → submit
+    // can clear a previously set skip.
     if (
       this.previousStepIndex === this.createOsdsStepIndex &&
       event.current !== this.createOsdsStepIndex
     ) {
-      this.osdStep?.markSkippedIfNotCreated();
-      const osdStepData = this.getOsdStepData();
-      if (
-        osdStepData?.skipped ||
-        osdStepData?.created ||
-        !this.hasExplicitOsdCreateIntent(osdStepData)
-      ) {
-        this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
-      }
+      this.syncOsdStepSkipState(this.getOsdStepData());
     }
     this.previousStepIndex = event.current;
   }
@@ -230,7 +232,7 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
   }
 
   private syncOsdStepSkipState(osdStepData: OsdStepData | null) {
-    // No step data, explicit skip, or OSDs already created inline → do not create on submit.
+    // Keep stepsToSkip in sync both ways so Back → configure OSDs can clear a prior skip.
     if (
       !osdStepData ||
       osdStepData.skipped ||
@@ -238,6 +240,8 @@ export class CreateClusterComponent implements OnInit, OnDestroy {
       !this.hasExplicitOsdCreateIntent(osdStepData)
     ) {
       this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = true;
+    } else {
+      this.stepsToSkip[STEP_LABELS.CREATE_OSDS] = false;
     }
   }
 

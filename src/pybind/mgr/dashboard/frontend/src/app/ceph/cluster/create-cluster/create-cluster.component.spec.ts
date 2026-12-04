@@ -173,14 +173,43 @@ describe('CreateClusterComponent', () => {
     expect(stepFixture.debugElement.query(By.css('#skipStepBtn'))).toBeNull();
   });
 
-  it('should mark Create OSDs skipped when leaving step via Next without creating', () => {
+  it('should mark Create OSDs skipped when validating leave without creating', () => {
+    openTearsheet();
+    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
+    stepFixture.detectChanges();
+    const osdStep = stepFixture.componentInstance;
+    osdStep.formGroup.patchValue({
+      skipped: false,
+      created: false,
+      selectedOption: { option: 'cost_capacity', encrypted: false }
+    });
+    component.osdStep = osdStep;
+
+    component.onValidateStep({ step: 1 });
+
+    expect(osdStep.formGroup.get('skipped').value).toBe(true);
+    expect(osdStep.formGroup.get('selectedOption').value).toBeNull();
+  });
+
+  it('should clear Create OSDs skip when step has explicit create intent', () => {
+    openTearsheet();
+    component.stepsToSkip['Create OSDs'] = true;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: false,
+      created: false,
+      simpleDeployment: true,
+      selectedOption: { option: 'cost_capacity', encrypted: false }
+    });
+
+    component['previousStepIndex'] = 1;
+    component.onStepChanged({ current: 2 });
+
+    expect(component.stepsToSkip['Create OSDs']).toBe(false);
+  });
+
+  it('should mark Create OSDs skipped when leaving step without create intent', () => {
     openTearsheet();
     component['previousStepIndex'] = 1;
-    const markSpy = jasmine.createSpy('markSkippedIfNotCreated');
-    component.osdStep = {
-      markSkippedIfNotCreated: markSpy,
-      formGroup: { value: { skipped: true, created: false } }
-    } as any;
     spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
       skipped: true,
       created: false
@@ -188,7 +217,6 @@ describe('CreateClusterComponent', () => {
 
     component.onStepChanged({ current: 2 });
 
-    expect(markSpy).toHaveBeenCalled();
     expect(component.stepsToSkip['Create OSDs']).toBe(true);
   });
 });

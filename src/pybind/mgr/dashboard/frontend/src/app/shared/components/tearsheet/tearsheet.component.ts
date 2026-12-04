@@ -122,7 +122,16 @@ export class TearsheetComponent implements OnInit, AfterViewInit, OnDestroy, OnC
 
   getStepValue<T = any>(index: number): T | null {
     const wrapper = this.stepContents?.toArray()?.[index];
-    return wrapper?.stepComponent?.formGroup?.value ?? null;
+    if (!wrapper) {
+      return null;
+    }
+    // Prefer live form values; fall back to cache when the step content is unmounted
+    // (only the active step template is rendered).
+    const liveValue = wrapper.stepComponent?.formGroup?.value;
+    if (liveValue) {
+      return liveValue as T;
+    }
+    return (this.stepValueCache.get(wrapper) as T) ?? null;
   }
 
   getStepIndexByLabel(label: string): number {
@@ -180,6 +189,12 @@ export class TearsheetComponent implements OnInit, AfterViewInit, OnDestroy, OnC
   onStepSelect(event: { step: Step; index: number }) {
     if (this.isStepNavBlocked(event.index)) {
       return;
+    }
+    // Let the active step finalize state (e.g. mark skipped) before caching/unmounting.
+    this.validateStep.emit({ step: this.currentStep });
+    const previousWrapper = this.stepContents?.toArray()?.[this.currentStep];
+    if (previousWrapper) {
+      this.cacheStepValue(previousWrapper);
     }
     this.currentStep = event.index;
     this.stepChanged.emit({ current: this.currentStep });

@@ -237,6 +237,7 @@
     [isSubmitLoading]="isSubmitLoading"
     (submitRequested)="onSubmit()"
     (stepChanged)="onStepChanged($event)"
+    (validateStep)="onValidateStep($event)"
     [overflowScroll]="'auto'"
   >
     <cd-tearsheet-step>

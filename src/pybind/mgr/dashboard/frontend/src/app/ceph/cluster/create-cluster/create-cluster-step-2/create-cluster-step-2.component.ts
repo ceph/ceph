@@ -62,21 +62,31 @@ export class CreateClusterStep2Component implements OnInit, TearsheetStep {
   }
 
   setDriveGroup(driveGroup: DriveGroup) {
-    this.formGroup.patchValue({ driveGroup });
+    // User configured devices — clear skip so final submit can create if not created inline.
+    this.formGroup.patchValue({ driveGroup, skipped: false });
   }
 
   setDeploymentOptions(option: object) {
-    this.formGroup.patchValue({ selectedOption: option });
+    // User chose a deployment option — clear skip so intent is visible to parent submit.
+    this.formGroup.patchValue({ selectedOption: option, skipped: false });
   }
 
   setDeploymentMode(mode: boolean) {
     this.formGroup.patchValue({ simpleDeployment: mode });
   }
 
-  /** Called when leaving this step via Tearsheet Next without creating OSDs. */
+  /**
+   * Called before the tearsheet caches this step when leaving via Next.
+   * If OSDs were not created inline, treat navigation as skip.
+   */
   markSkippedIfNotCreated() {
     if (!this.formGroup?.get('created')?.value) {
-      this.formGroup.patchValue({ skipped: true });
+      this.formGroup.patchValue({
+        skipped: true,
+        driveGroup: null,
+        selectedOption: null
+      });
+      this.clearPendingOsdFormState();
     }
   }
 }
