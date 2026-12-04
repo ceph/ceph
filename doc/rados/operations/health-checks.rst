@@ -134,8 +134,14 @@ MON_DISK_BIG
 ____________
 
 The database size for one or more Monitors is very large. This health check is
-raised if the size of the Monitor database is larger than
-:confval:`mon_data_size_warn` (default: 15 GiB).
+raised if the size of the Monitor database is larger than an adaptive
+threshold derived from :confval:`mon_data_size_warn` (default: 15 GiB).
+The effective threshold is
+``max(mon_data_size_warn, num_osds * mon_data_size_warn_per_osd)``, then capped
+at :confval:`mon_data_size_warn_fs_fraction` of the filesystem that houses
+``mon_data`` (so this warning cannot outrun ``MON_DISK_LOW`` /
+``MON_DISK_CRIT``). The detail line reports the effective threshold, OSD
+count, and retained osdmap epoch count.
 
 A large database is unusual, but does not necessarily indicate a problem.
 Monitor databases might grow in size when there are placement groups that have
