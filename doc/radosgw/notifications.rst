@@ -85,6 +85,8 @@ which tells the client that it may retry later.
 .. tip:: To minimize the latency added by asynchronous notification, we
    recommend placing the "log" pool on fast media.
 
+.. _Persistent bucket notifications:
+
 Persistent bucket notifications are managed by the following central configuration options:
 
 .. confval:: rgw_bucket_persistent_notif_num_shards
@@ -171,10 +173,30 @@ Notification Performance Statistics
 
 Configuration Options
 ---------------------
-The following are global configuration options for the different endpoints:
+
+The following are the main global configuration options for bucket
+notifications (Kafka, HTTP, and persistent delivery). AMQP endpoints are
+configured per topic (exchange, ack level, and so on); there are no
+AMQP-specific central ``rgw_*`` confvals.
+
+Persistent delivery
+~~~~~~~~~~~~~~~~~~~
+
+Defaults for persistent (asynchronous) topic retry/retention. A value of
+``0`` means indefinite retention / retries / no delay, as noted in each
+option's description. Per-topic ``CreateTopic`` attributes override these
+globals. Queue sharding and ownership refresh are listed under
+`Persistent bucket notifications`_ above
+(``rgw_bucket_persistent_notif_num_shards``,
+``rgw_topic_ownership_update_period``).
+
+.. confval:: rgw_topic_persistency_time_to_live
+.. confval:: rgw_topic_persistency_max_retries
+.. confval:: rgw_topic_persistency_sleep_duration
 
 HTTP
 ~~~~
+
 .. confval:: rgw_http_notif_message_timeout
 .. confval:: rgw_http_notif_connection_timeout
 .. confval:: rgw_http_notif_max_inflight
@@ -204,6 +226,19 @@ brokers:
 .. confval:: rgw_kafka_message_timeout
 .. confval:: rgw_kafka_connection_idle
 .. confval:: rgw_kafka_sleep_timeout
+
+Security
+~~~~~~~~
+
+When a notification endpoint requires secrets (for example a password) over
+plain HTTP, topic creation is rejected unless this option is enabled. Prefer
+HTTPS, or use this only on a trusted private network:
+
+.. confval:: rgw_allow_notification_secrets_in_cleartext
+
+Topic naming and publish-policy options used by the REST API are documented
+with Create a Topic (``rgw_relaxed_topic_names``,
+``rgw_topic_require_publish_policy``).
 
 Bucket Notification REST API
 ----------------------------
