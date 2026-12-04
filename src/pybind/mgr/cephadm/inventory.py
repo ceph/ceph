@@ -1631,11 +1631,18 @@ class HostCache():
             dd.events = self.mgr.events.get_for_daemon(dd.name())
             return dd
 
-        snapshot = {h: dict(dm) for h, dm in list(self.daemons.items())
-                    if host is None or h == host}
+        if host is None:
+            snapshot = {h: dict(dm) for h, dm in list(self.daemons.items())}
+        else:
+            dm = self.daemons.get(host)
+            snapshot = {host: dict(dm)} if dm is not None else {}
         for h, dm in snapshot.items():
-            yield h, {name: alter(h, d) for name, d in dm.items()
-                      if daemon_filter is None or daemon_filter(d)}
+            if daemon_filter is None:
+                yield h, {name: alter(h, d) for name, d in dm.items()}
+                continue
+            matching = {name: alter(h, d) for name, d in dm.items() if daemon_filter(d)}
+            if matching:
+                yield h, matching
 
     def get_daemons_by_service(self, service_name):
         # type: (str) -> List[orchestrator.DaemonDescription]

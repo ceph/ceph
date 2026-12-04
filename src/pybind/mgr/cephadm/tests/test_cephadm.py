@@ -598,6 +598,19 @@ class TestCephadm(object):
                     ('host1', 'rgw.myrgw.foobar'), ('host2', 'rgw.myrgw.foobar')]
                 assert copy_mock.call_count == 2
 
+                # a host with no daemon left after filtering is not listed
+                hosts = [h for h, _ in cephadm_module.cache.get_daemons_with_volatile_status(
+                    daemon_filter=lambda dd: dd.daemon_type == 'rgw' and dd.hostname == 'host1')]
+                assert hosts == ['host1']
+                assert list(cephadm_module.cache.get_daemons_with_volatile_status(
+                    host='unknown')) == []
+
+                with mock.patch('cephadm.inventory.copy', side_effect=copy) as copy_mock:
+                    services = wait(cephadm_module, cephadm_module.describe_service(
+                        service_name='rgw.myrgw.foobar'))
+                assert [s.spec.service_name() for s in services] == ['rgw.myrgw.foobar']
+                assert copy_mock.call_count == 2
+
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm(
         json.dumps([
             dict(
