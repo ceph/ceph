@@ -2,6 +2,11 @@
  Authentication
 ================
 
+.. note:: The gateway serves the authentication described here (TempAuth)
+   only when :confval:`rgw_enable_apis` includes ``swift_auth``, and the Swift
+   API only when it includes ``swift``. Neither is in the default list. See
+   :ref:`radosgw-swift-enable`.
+
 Swift API requests that require authentication must contain an
 ``X-Storage-Token`` authentication token in the request header. 
 The token may be retrieved from RADOS Gateway, or from another authenticator.
