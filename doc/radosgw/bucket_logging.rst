@@ -33,6 +33,11 @@ objects in the log bucket.
       ordered random string that consists of a 10-byte counter and a 6-byte
       random alphanumeric string (or a random alphanumeric string if the
       counter is not available).
+    - There is a configurable limit
+      (``rgw_bucket_logging_max_source_buckets``, default 50000) on how many
+      source buckets may log to one log bucket. Exceeding it returns HTTP 507
+      Insufficient Storage with ``Too many source buckets for log bucket``.
+      The practical upper bound is also constrained by attribute size limits.
 
 
 .. toctree::
