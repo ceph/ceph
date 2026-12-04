@@ -691,10 +691,13 @@ void MDLog::wait_for_safe(Context* c)
   if (!pending_events.empty()) {
     pending_events.rbegin()->second.push_back(PendingEvent(NULL, c));
     no_pending = false;
-    submit_cond.notify_all();
   }
 
   submit_mutex.unlock();
+  // wake the submit thread only after dropping submit_mutex, else it
+  // wakes up just to block on it
+  if (!no_pending)
+    submit_cond.notify_one();
 
   if (no_pending && c)
     journaler->wait_for_flush(new C_IO_Wrapper(mds, c));
@@ -705,14 +708,17 @@ void MDLog::flush()
   submit_mutex.lock();
 
   bool do_flush = unflushed > 0;
+  bool queued = false;
   unflushed = 0;
   if (!pending_events.empty()) {
     pending_events.rbegin()->second.push_back(PendingEvent(NULL, NULL, true));
     do_flush = false;
-    submit_cond.notify_all();
+    queued = true;
   }
 
   submit_mutex.unlock();
+  if (queued)
+    submit_cond.notify_one();
 
   if (do_flush)
     journaler->flush();

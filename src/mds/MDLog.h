@@ -148,10 +148,13 @@ public:
   void finish_head_waiters();
 
   LogSegment::seq_t submit_entry(LogEvent *e, MDSLogContextBase* c = 0) {
-    std::lock_guard l(submit_mutex);
+    std::unique_lock l(submit_mutex);
     auto seq = _submit_entry(e, c);
     _segment_upkeep();
-    submit_cond.notify_all();
+    l.unlock();
+    /* only the submit thread waits on submit_cond; wake it without
+     * submit_mutex held so it does not block on the mutex right away */
+    submit_cond.notify_one();
     return seq;
   }
 
