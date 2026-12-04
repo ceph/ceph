@@ -147,6 +147,10 @@ For example:
         "max_objects": -1},
     "temp_url_keys": []}
 
+.. note:: A subuser reaches the gateway through the Swift API, which the gateway
+   serves only when :confval:`rgw_enable_apis` includes ``swift``. See
+   :ref:`radosgw-swift-enable`.
+
 
 Get User Info
 -------------
