@@ -306,12 +306,10 @@ class SMBService(CephService):
                     self.mgr.cert_mgr.register_cert_key_pair(
                         'smb', cert_name, key_name, self.SCOPE, ca_cert_name
                     )
-                    if cert_pem:
-                        self.mgr.cert_mgr.save_cert(cert_name, cert_pem, svc_name, host, user_made=True)
-                    if key_pem:
-                        self.mgr.cert_mgr.save_key(key_name, key_pem, svc_name, host, user_made=True)
-                    if ca_pem:
-                        self.mgr.cert_mgr.save_cert(ca_cert_name, ca_pem, svc_name, host, user_made=True)
+                    self.mgr.cert_mgr.save_cert_key_pair(
+                        cert_name, key_name, cert_pem, key_pem,
+                        ca_cert_name=ca_cert_name, ca_cert=ca_pem,
+                        service_name=svc_name, host=host)
         for ext_cluster in smb_spec.ceph_cluster_configs or []:
             files = config_blobs.setdefault('files', {})
             c_name = f'{ext_cluster.alias}.ceph.conf'
@@ -541,8 +539,13 @@ class SMBService(CephService):
                 # specific ctdb_ip? (someday?)
             }
         logger.debug("smb daemon map: %r", smb_dmap)
-        with clustermeta.rados_object(self.mgr, uri) as cmeta:
-            cmeta.sync_ranks(rank_map, smb_dmap)
+        # rados_object() reads, mutates and writes back as separate steps, so
+        # concurrent updates of one cluster must not interleave; other
+        # clusters do not wait. This serializes only this mgr's updates, it is
+        # not a cluster-wide lock on the RADOS object.
+        with self.mgr.named_lock(f'smb-cluster-meta/{name}'):
+            with clustermeta.rados_object(self.mgr, uri) as cmeta:
+                cmeta.sync_ranks(rank_map, smb_dmap)
 
     def _ctdb_node_ip(
         self, daemon: Any, addr_src: Optional['AddressPool'] = None

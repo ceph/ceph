@@ -17,6 +17,7 @@ from threading import Event
 
 from ceph.deployment.service_spec import PrometheusSpec
 from cephadm.cert_mgr import CertMgr
+from cephadm.keyed_lock import KeyedLock
 from .utils import get_default_ssh_config
 from cephadm.tlsobject_store import TLSObjectScope, TLSObjectException
 from ceph.deployment.tls_utils import (
@@ -713,6 +714,8 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         # for serve()
         self.run = True
         self.event = Event()
+        # per-name locks, see named_lock()
+        self._named_locks: KeyedLock[str] = KeyedLock()
         self.ssh = ssh.SSHManager(self)
 
         if self.get_store('pause'):
@@ -4265,24 +4268,46 @@ Then run the following:
             self.events.from_orch_error(e)
             raise
 
+    @contextmanager
+    def named_lock(self, key: str) -> Iterator[None]:
+        """Serialize a read-modify-write sequence that is identified by a name.
+
+        The name is just a label agreed between the callers that touch one
+        piece of state: usually a mon store key, but it can name any group of
+        keys or an external object (see the smb cluster-meta section).
+        Unrelated names do not wait for each other.
+
+        Blocking I/O under the lock is expected (mon store writes, RADOS
+        round-trips) - keep the section small. For taking more than one lock,
+        see the lock order in cephadm/keyed_lock.py.
+        """
+        with self._named_locks.hold(key):
+            yield
+
     def _get_alertmanager_credentials(self) -> Tuple[str, str]:
-        user = self.get_store(AlertmanagerService.USER_CFG_KEY)
-        password = self.get_store(AlertmanagerService.PASS_CFG_KEY)
-        if user is None or password is None:
-            user = 'admin'
-            password = 'admin'
-            self.set_store(AlertmanagerService.USER_CFG_KEY, user)
-            self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
+        # defaults are written when missing, so serialize the read-then-write
+        # against the other writers
+        with self.named_lock(AlertmanagerService.WEB_CREDENTIALS_LOCK):
+            user = self.get_store(AlertmanagerService.USER_CFG_KEY)
+            password = self.get_store(AlertmanagerService.PASS_CFG_KEY)
+            if user is None or password is None:
+                user = 'admin'
+                password = 'admin'
+                self.set_store(AlertmanagerService.USER_CFG_KEY, user)
+                self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
         return (user, password)
 
     def _get_prometheus_credentials(self) -> Tuple[str, str]:
-        user = self.get_store(PrometheusService.USER_CFG_KEY)
-        password = self.get_store(PrometheusService.PASS_CFG_KEY)
-        if user is None or password is None:
-            user = 'admin'
-            password = 'admin'
-            self.set_store(PrometheusService.USER_CFG_KEY, user)
-            self.set_store(PrometheusService.PASS_CFG_KEY, password)
+        # defaults are written when missing, so serialize the read-then-write
+        # against the other writers
+        with self.named_lock(PrometheusService.WEB_CREDENTIALS_LOCK):
+            user = self.get_store(PrometheusService.USER_CFG_KEY)
+            password = self.get_store(PrometheusService.PASS_CFG_KEY)
+            if user is None or password is None:
+                user = 'admin'
+                password = 'admin'
+                self.set_store(PrometheusService.USER_CFG_KEY, user)
+                self.set_store(PrometheusService.PASS_CFG_KEY, password)
         return (user, password)
 
     @handle_orch_error
@@ -4304,8 +4329,11 @@ Then run the following:
 
     @handle_orch_error
     def set_prometheus_access_info(self, user: str, password: str) -> str:
-        self.set_store(PrometheusService.USER_CFG_KEY, user)
-        self.set_store(PrometheusService.PASS_CFG_KEY, password)
+        # same lock as _get_prometheus_credentials(), so this CLI handler
+        # cannot interleave with the missing-credential defaults it writes
+        with self.named_lock(PrometheusService.WEB_CREDENTIALS_LOCK):
+            self.set_store(PrometheusService.USER_CFG_KEY, user)
+            self.set_store(PrometheusService.PASS_CFG_KEY, password)
         return 'prometheus credentials updated correctly'
 
     @handle_orch_error
@@ -4411,8 +4439,11 @@ Then run the following:
 
     @handle_orch_error
     def set_alertmanager_access_info(self, user: str, password: str) -> str:
-        self.set_store(AlertmanagerService.USER_CFG_KEY, user)
-        self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
+        # same lock as _get_alertmanager_credentials(), so this CLI handler
+        # cannot interleave with the missing-credential defaults it writes
+        with self.named_lock(AlertmanagerService.WEB_CREDENTIALS_LOCK):
+            self.set_store(AlertmanagerService.USER_CFG_KEY, user)
+            self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
         return 'alertmanager credentials updated correctly'
 
     @handle_orch_error

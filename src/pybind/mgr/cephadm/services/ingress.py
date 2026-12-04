@@ -112,6 +112,26 @@ class IngressService(CephService):
             return self.keepalived_generate_config(daemon_spec)
         assert False, "unexpected daemon type"
 
+    def _get_or_generate_password(self, pw_key: str, from_spec: Optional[str]) -> str:
+        """The password stored under `pw_key`, generated and saved if missing.
+
+        Runs for every daemon of the service, concurrently, so the whole
+        get-then-set sequence is held under the key's lock: without it two
+        daemons of one service can generate different passwords.
+        """
+        with self.mgr.named_lock(pw_key):
+            if from_spec:
+                # the spec wins, drop any previously generated password
+                if self.mgr.get_store(pw_key) is not None:
+                    self.mgr.set_store(pw_key, None)
+                return from_spec
+            password = self.mgr.get_store(pw_key)
+            if password is None:
+                password = ''.join(random.choice(string.ascii_lowercase)
+                                   for _ in range(self.MAX_KEEPALIVED_PASS_LEN))
+                self.mgr.set_store(pw_key, password)
+            return password
+
     def haproxy_prepare_create(
             self,
             daemon_spec: CephadmDaemonDeploySpec,
@@ -179,19 +199,8 @@ class IngressService(CephService):
         backend_spec = self.mgr.spec_store[spec.backend_service].spec
         daemons = self.mgr.cache.get_daemons_by_service(spec.backend_service)
 
-        # generate password?
-        pw_key = f'{spec.service_name()}/monitor_password'
-        password = self.mgr.get_store(pw_key)
-        if password is None:
-            if not spec.monitor_password:
-                password = ''.join(random.choice(string.ascii_lowercase)
-                                   for _ in range(self.MAX_KEEPALIVED_PASS_LEN))
-                self.mgr.set_store(pw_key, password)
-        else:
-            if spec.monitor_password:
-                self.mgr.set_store(pw_key, None)
-        if spec.monitor_password:
-            password = spec.monitor_password
+        password = self._get_or_generate_password(
+            f'{spec.service_name()}/monitor_password', spec.monitor_password)
 
         peer_hosts = {}
         if backend_spec.service_type == 'nfs':
@@ -443,19 +452,8 @@ class IngressService(CephService):
         spec = cast(IngressSpec, self.mgr.spec_store[daemon_spec.service_name].spec)
         assert spec.backend_service
 
-        # generate password?
-        pw_key = f'{spec.service_name()}/keepalived_password'
-        password = self.mgr.get_store(pw_key)
-        if password is None:
-            if not spec.keepalived_password:
-                password = ''.join(random.choice(string.ascii_lowercase)
-                                   for _ in range(self.MAX_KEEPALIVED_PASS_LEN))
-                self.mgr.set_store(pw_key, password)
-        else:
-            if spec.keepalived_password:
-                self.mgr.set_store(pw_key, None)
-        if spec.keepalived_password:
-            password = spec.keepalived_password
+        password = self._get_or_generate_password(
+            f'{spec.service_name()}/keepalived_password', spec.keepalived_password)
 
         if spec.keepalive_only:
             # when keepalive_only instead of haproxy, we have to monitor the backend service daemons

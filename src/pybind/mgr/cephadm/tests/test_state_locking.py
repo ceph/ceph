@@ -4,6 +4,7 @@ prepare_create() can run for several daemons at once during an upgrade, so
 CertMgr and the mon store helpers must be safe against concurrent callers
 without the callers taking any lock themselves.
 """
+import contextlib
 import threading
 import time
 from unittest import mock
@@ -13,6 +14,8 @@ from ceph.deployment.tls_utils import extract_ips_and_fqdns_from_cert
 from cephadm.cert_mgr import CertInfo
 from cephadm.module import CephadmOrchestrator
 from cephadm.services.agent import CephadmAgent
+from cephadm.services.monitoring.prometheus import PrometheusService
+from cephadm.tests.fixtures import async_side_effect, with_host
 from cephadm.tlsobject_types import Cert, TLSCredentials, TLSObjectScope
 
 NUM_THREADS = 8
@@ -325,6 +328,50 @@ def test_saves_for_different_targets_do_not_block_each_other(cephadm_module: Cep
         store._set_target_store = real_set_target_store  # type: ignore[method-assign]
 
 
+def test_named_locks_are_per_key(cephadm_module: CephadmOrchestrator):
+    acquired: List[int] = []
+
+    def take_b() -> None:
+        with cephadm_module.named_lock('b'):
+            acquired.append(1)
+
+    with cephadm_module.named_lock('a'):
+        t = threading.Thread(target=take_b)
+        t.start()
+        t.join(timeout=5)
+    assert acquired == [1]
+
+
+def test_set_access_info_serializes_with_get_credentials(cephadm_module: CephadmOrchestrator):
+    """The CLI setters take the same lock as the missing-credential defaults,
+    so a reader never sees the user of one write with the password of another."""
+    from cephadm.services.monitoring.prometheus import PrometheusService
+
+    cephadm_module.set_store(PrometheusService.USER_CFG_KEY, 'u0')
+    cephadm_module.set_store(PrometheusService.PASS_CFG_KEY, 'p0')
+
+    stop = threading.Event()
+    seen: List[Tuple[str, str]] = []
+
+    def reader() -> None:
+        while not stop.is_set():
+            seen.append(cephadm_module._get_prometheus_credentials())
+
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        for n in range(1, 50):
+            cephadm_module.set_prometheus_access_info(f'u{n}', f'p{n}')
+            cephadm_module.set_alertmanager_access_info(f'u{n}', f'p{n}')
+    finally:
+        stop.set()
+        t.join(timeout=10)
+
+    assert seen
+    # every observation is a matched pair, never a torn one
+    assert all(u[1:] == p[1:] for u, p in seen), [s for s in seen if s[0][1:] != s[1][1:]]
+
+
 def test_register_cert_key_pair_concurrent_has_no_duplicates(cephadm_module: CephadmOrchestrator):
     cert_mgr = cephadm_module.cert_mgr
     initial_certs = len(cert_mgr.known_certs[TLSObjectScope.SERVICE])
@@ -444,3 +491,83 @@ def test_self_signed_cert_helpers_nest_on_one_key(cephadm_module: CephadmOrchest
 
     creds = cert_mgr.get_or_create_self_signed_cert('svc', 'host1', None, 'host1', '1.2.3.4')
     assert (creds.cert, creds.key) == ('c', 'k')
+
+
+def test_ingress_password_generated_once(cephadm_module: CephadmOrchestrator):
+    """All ingress daemons of one service must agree on the generated
+    keepalived password."""
+    from cephadm.services.ingress import IngressService
+
+    svc = IngressService(cephadm_module)
+    pw_key = 'ingress.rgw.foo/keepalived_password'
+
+    results = _run_in_threads(lambda i: svc._get_or_generate_password(pw_key, None))
+    assert len(set(results)) == 1
+    assert len(results[0]) == svc.MAX_KEEPALIVED_PASS_LEN
+    assert cephadm_module.get_store(pw_key) == results[0]
+
+    # a password in the spec wins and clears the generated one
+    assert svc._get_or_generate_password(pw_key, 'from-spec') == 'from-spec'
+    assert cephadm_module.get_store(pw_key) is None
+
+
+def test_smb_cluster_meta_lock_is_per_cluster(cephadm_module: CephadmOrchestrator):
+    """Updating the cluster metadata of one smb cluster must not block
+    another cluster's update."""
+    acquired: List[int] = []
+
+    def take_other() -> None:
+        with cephadm_module.named_lock('smb-cluster-meta/other'):
+            acquired.append(1)
+
+    with cephadm_module.named_lock('smb-cluster-meta/one'):
+        t = threading.Thread(target=take_other)
+        t.start()
+        t.join(timeout=5)
+    assert acquired == [1]
+
+
+def test_concurrent_prepare_create_for_one_service(cephadm_module: CephadmOrchestrator):
+    """End to end: prepare_create() for several daemons of one service at
+    once - the thing all of the locking above exists for. Every call must
+    succeed and produce its own host's cephadm-signed cert."""
+    from cephadm.services.cephadmservice import (
+        CephadmDaemonDeploySpec,
+        DaemonDeployContext,
+    )
+    from cephadm.services.service_registry import service_registry
+    from ceph.deployment.service_spec import (
+        CertificateSource,
+        PlacementSpec,
+        ServiceSpec,
+    )
+
+    hosts = [f'host{i}' for i in range(NUM_THREADS)]
+    spec = ServiceSpec(service_type='grafana', placement=PlacementSpec(hosts=hosts),
+                       certificate_source=CertificateSource.CEPHADM_SIGNED.value)
+
+    with mock.patch("cephadm.serve.CephadmServe._run_cephadm") as _run_cephadm, \
+            contextlib.ExitStack() as stack:
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        for h in hosts:
+            stack.enter_context(with_host(cephadm_module, h, addr=f'1.2.3.{hosts.index(h) + 1}'))
+        cephadm_module.spec_store.save(spec)
+        svc = service_registry.get_service('grafana')
+
+        def prepare(i: int) -> CephadmDaemonDeploySpec:
+            daemon_spec = CephadmDaemonDeploySpec(
+                host=hosts[i], daemon_id=hosts[i], daemon_type='grafana',
+                service_name=spec.service_name(), ports=[3000])
+            return svc.prepare_create(DaemonDeployContext(
+                daemon_spec=daemon_spec, service_spec=spec))
+
+        results = _run_in_threads(prepare)
+        assert all(r is not None for r in results)
+
+        # one distinct cephadm-signed cert per host, none empty
+        certs = [cephadm_module.cert_mgr.get_self_signed_tls_credentials(
+            spec.service_name(), h).cert for h in hosts]
+        assert all(certs)
+        assert len(set(certs)) == NUM_THREADS
+        # the shared prometheus credentials were written exactly once
+        assert cephadm_module.get_store(PrometheusService.USER_CFG_KEY) == 'admin'
