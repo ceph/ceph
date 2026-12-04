@@ -1207,6 +1207,45 @@ list<PGMap::Incremental> PGMap::Incremental::generate_test_instances()
 
 // --
 
+/*
+ * The *_recovered counters in a PG's stats are cumulative over the PG's
+ * lifetime and are reported by whichever OSD is currently the PG's
+ * primary.  Each OSD holding the PG keeps its own copy of these counters,
+ * and the copies on non-primary OSDs are refreshed only occasionally (e.g.
+ * by client writes or backfill progress), so they can lag far behind the
+ * primary's.  A newly elected primary may also adopt the copy of the
+ * authoritative shard while peering.  Hence a change in these counters is
+ * actual recovery progress only if both reports come from the same primary
+ * in the same mapping interval, and that primary had already finished
+ * peering.  Otherwise the difference is just the gap between two copies of
+ * the counters; counting it as recovery produces bogus recovery rates of
+ * many TiB/s (or hides real recovery if the counters went backward).
+ */
+static bool recovery_counters_continuous(const pg_stat_t& from,
+                                         const pg_stat_t& to)
+{
+  return from.acting_primary == to.acting_primary &&
+         from.mapping_epoch == to.mapping_epoch &&
+         (from.state & PG_STATE_ACTIVE);
+}
+
+/*
+ * Adjust @p old_sum, the baseline used to compute a stats delta, so that
+ * the difference between @p from and @p to in the *_recovered counters
+ * does not show up in the delta.
+ */
+static void discount_recovery_counters(object_stat_sum_t& old_sum,
+                                       const object_stat_sum_t& from,
+                                       const object_stat_sum_t& to)
+{
+  old_sum.num_objects_recovered +=
+    to.num_objects_recovered - from.num_objects_recovered;
+  old_sum.num_bytes_recovered +=
+    to.num_bytes_recovered - from.num_bytes_recovered;
+  old_sum.num_keys_recovered +=
+    to.num_keys_recovered - from.num_keys_recovered;
+}
+
 void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
 {
   ceph_assert(inc.version == version+1);
@@ -1215,6 +1254,23 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
   pool_stat_t pg_sum_old = pg_sum;
   mempool::pgmap::unordered_map<int32_t, pool_stat_t> pg_pool_sum_old;
   pg_pool_sum_old = pg_pool_sum;
+
+  // exclude a PG's *_recovered counter change from the deltas computed
+  // below by shifting the old (baseline) sums by the same amount.  a
+  // missing or all-zero baseline means no delta is computed this round
+  // (the sums are not synchronized yet), so leave it alone: making it
+  // non-zero would enable a bogus delta of all the other counters.
+  auto discount_recovery = [&](int64_t pool,
+                               const object_stat_sum_t& from,
+                               const object_stat_sum_t& to) {
+    if (!pg_sum_old.stats.sum.is_zero()) {
+      discount_recovery_counters(pg_sum_old.stats.sum, from, to);
+    }
+    if (auto it = pg_pool_sum_old.find(pool);
+        it != pg_pool_sum_old.end() && !it->second.stats.sum.is_zero()) {
+      discount_recovery_counters(it->second.stats.sum, from, to);
+    }
+  };
 
   for (auto p = inc.pg_stat_updates.begin();
        p != inc.pg_stat_updates.end();
@@ -1226,8 +1282,14 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
     auto pg_stat_iter = pg_stat.find(update_pg);
     pool_stat_t &pool_sum_ref = pg_pool_sum[update_pool];
     if (pg_stat_iter == pg_stat.end()) {
+      discount_recovery(update_pool, object_stat_sum_t(),
+                        update_stat.stats.sum);
       pg_stat.insert(make_pair(update_pg, update_stat));
     } else {
+      if (!recovery_counters_continuous(pg_stat_iter->second, update_stat)) {
+        discount_recovery(update_pool, pg_stat_iter->second.stats.sum,
+                          update_stat.stats.sum);
+      }
       stat_pg_sub(update_pg, pg_stat_iter->second);
       pool_sum_ref.sub(pg_stat_iter->second);
       pg_stat_iter->second = update_stat;
@@ -1280,6 +1342,8 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
     auto s = pg_stat.find(removed_pg);
     bool pool_erased = false;
     if (s != pg_stat.end()) {
+      discount_recovery(removed_pg.pool(), s->second.stats.sum,
+                        object_stat_sum_t());
       pool_erased = stat_pg_sub(removed_pg, s->second);
 
       // decrease pool stats if pg was removed
