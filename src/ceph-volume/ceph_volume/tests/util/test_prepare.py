@@ -1,3 +1,4 @@
+import os
 import pytest
 from textwrap import dedent
 import json
@@ -45,6 +46,37 @@ class TestOSDIDAvailable(object):
         monkeypatch.setattr('ceph_volume.process.call', lambda *a, **kw: (stdout, '', 0))
         result = prepare.osd_id_available(0)
         assert result
+
+
+class TestWriteKeyring(object):
+
+    def test_places_keyring_without_following_links(self, monkeypatch, fake_run):
+        monkeypatch.setattr(conf, 'cluster', 'ceph')
+        monkeypatch.setattr(system, 'get_ceph_user_ids', lambda: (167, 167))
+        commands = []
+
+        def fake_call(command, **kw):
+            commands.append(command)
+            with open(command[1], 'w') as f:
+                f.write('[client.osd-lockbox.fsid]\n\tkey = secret\n')
+            return [], [], 0
+
+        written = []
+        monkeypatch.setattr('ceph_volume.process.call', fake_call)
+        monkeypatch.setattr(system, 'write_file_nofollow',
+                            lambda *a, **kw: written.append((a, kw)))
+        prepare.write_keyring('1', 'secret', keyring_name='lockbox.keyring',
+                              name='client.osd-lockbox.fsid')
+        tmp_keyring = commands[0][1]
+        assert not tmp_keyring.startswith('/var/lib/ceph/osd/')
+        assert not os.path.exists(tmp_keyring)
+        assert commands[0][2:] == ['--create-keyring',
+                                   '--name', 'client.osd-lockbox.fsid',
+                                   '--add-key', 'secret']
+        assert written == [(('/var/lib/ceph/osd/ceph-1', 'lockbox.keyring',
+                             b'[client.osd-lockbox.fsid]\n\tkey = secret\n'),
+                            {'owner': (167, 167)})]
+        assert fake_run.calls == []
 
 
 class TestFormatDevice(object):

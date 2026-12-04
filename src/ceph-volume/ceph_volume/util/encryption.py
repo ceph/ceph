@@ -4,6 +4,7 @@ import logging
 import re
 import json
 import shlex
+import stat
 from ceph_volume import process, conf, terminal
 from ceph_volume.util import constants, system
 from ceph_volume.util.device import Device
@@ -319,9 +320,16 @@ def write_lockbox_keyring(osd_id, osd_fsid, secret):
     For bluestore: A tmpfs filesystem is mounted, so the path can get written
     to, but the files are ephemeral, which requires this file to be created
     every time it is activated.
+
+    Only a regular file counts as an existing keyring: anything else at the
+    name, a symbolic link included, is replaced.
     """
-    if os.path.exists('/var/lib/ceph/osd/%s-%s/lockbox.keyring' % (conf.cluster, osd_id)):
-        return
+    path = '/var/lib/ceph/osd/%s-%s/lockbox.keyring' % (conf.cluster, osd_id)
+    try:
+        if stat.S_ISREG(os.lstat(path).st_mode):
+            return
+    except FileNotFoundError:
+        pass
 
     name = 'client.osd-lockbox.%s' % osd_fsid
     write_keyring(

@@ -7,6 +7,7 @@ the single-call helper
 import os
 import logging
 import json
+import tempfile
 from ceph_volume import process, conf, terminal
 from ceph_volume.util import system, constants, str_to_int, disk
 from typing import Optional
@@ -38,18 +39,26 @@ def write_keyring(osd_id, secret, keyring_name='keyring', name=None):
     :param keyring_name: Alternative keyring name, for supporting other
                          types of keys like for lockbox
     """
-    osd_keyring = '/var/lib/ceph/osd/%s-%s/%s' % (conf.cluster, osd_id, keyring_name)
+    osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, osd_id)
     name = name or 'osd.%s' % str(osd_id)
     mlogger.info(f'Creating keyring file for {name}')
-    process.call(
-        [
-            'ceph-authtool', osd_keyring,
-            '--create-keyring',
-            '--name', name,
-            '--add-key', secret
-        ],
-        logfile_verbose=False)
-    system.chown(osd_keyring)
+    # ceph-authtool follows a symbolic link at the file it writes, so the
+    # keyring is made in a private directory and then put in place without
+    # following an entry already at its name
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_keyring = os.path.join(tmpdir, keyring_name)
+        process.call(
+            [
+                'ceph-authtool', tmp_keyring,
+                '--create-keyring',
+                '--name', name,
+                '--add-key', secret
+            ],
+            logfile_verbose=False)
+        with open(tmp_keyring, 'rb') as f:
+            contents = f.read()
+    system.write_file_nofollow(osd_path, keyring_name, contents,
+                               owner=system.get_ceph_user_ids())
 
 
 def get_block_db_size(lv_format=True):

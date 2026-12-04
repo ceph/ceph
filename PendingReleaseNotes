@@ -118,6 +118,11 @@
   its owner and permission bits. A ``--path`` that is itself a symbolic link is
   now refused; pass the OSD directory itself.
 
+* ceph-volume: The keyrings it writes into an OSD directory, including
+  ``lockbox.keyring`` for encrypted OSDs, are now written to a new file that
+  replaces whatever entry has their name. An existing ``lockbox.keyring`` is
+  kept only if it is a regular file; a symbolic link at that name is replaced.
+
 * RBD: The PMEM backend of the persistent write log cache has been removed,
   together with the ``rwl`` value of the ``rbd_persistent_cache_mode`` option
   and the ``WITH_RBD_RWL`` build option. It targeted the same discontinued
