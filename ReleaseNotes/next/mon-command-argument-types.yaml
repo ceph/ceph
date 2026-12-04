@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          A command or `tell` sent to a monitor whose argument has a JSON
+          type other than the one the monitor reads (for example a number for
+          `format` or a list for `prefix`) is now answered with `EINVAL` and the
+          name of the argument.
