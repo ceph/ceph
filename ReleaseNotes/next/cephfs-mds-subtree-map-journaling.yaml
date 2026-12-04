@@ -14,3 +14,17 @@ release-notes:
           The new option `mds_export_fast_empty` (default `true`) makes the MDS
           export an empty and clean subtree without the prep stage. An
           importer of an older release still gets the prep stage.
+        - |
+          The new option `mds_subtree_map_checkpoint` (default `false`) makes
+          the MDS keep the subtree map in the objects `mds<rank>_subtreemap.*`
+          of the metadata pool and journal only its changes. File systems with
+          many subtrees then journal and replay less. See
+          [MDS journaling](https://docs.ceph.com/en/latest/cephfs/mds-journaling/).
+        - |
+          The option `mds_subtree_map_checkpoint` takes effect only after
+          `ceph fs compat <fs_name> add_incompat 13 "subtree map checkpoint"`.
+          After this command, MDS daemons of older releases cannot join the
+          file system.
+        - |
+          `cephfs-journal-tool journal export` does not export the subtree map
+          checkpoint objects `mds<rank>_subtreemap.*`.

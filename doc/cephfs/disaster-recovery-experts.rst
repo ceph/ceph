@@ -46,6 +46,12 @@ importing from the backed up journal. Import takes one rank at a time:
 
 For a file system with a single rank, the file is ``backup.bin``.
 
+.. note:: With ``mds_subtree_map_checkpoint`` enabled, the journal also depends
+   on the checkpoint objects ``mds<rank>_subtreemap.*`` in the metadata pool,
+   which the export does not include. If they have moved on since the export,
+   the MDS marks the rank damaged when it replays the imported journal. Recover
+   the dentries from the imported journal and reset it, as described below.
+
 Dentry recovery from journal
 ----------------------------
 
@@ -108,6 +114,40 @@ ranks.
    Resetting the journal is likely to leave orphaned objects in the data pool
    and could result in the re-allocation of already-written inodes resulting in
    faulty behavior of the file system (bugs, etc..).
+
+.. note:: The subtree map checkpoint objects ``mds<rank>_subtreemap.*`` need not
+   be removed after a reset, also not after ``reset --force``: a reset journal
+   does not depend on them, and the first subtree map after the MDS starts
+   replaces what they hold.
+
+Subtree map checkpoint
+----------------------
+
+With ``mds_subtree_map_checkpoint`` enabled, an MDS that cannot use the
+checkpoint objects of its rank marks the rank damaged. It logs ``failed to
+load the subtree map checkpoint`` if it cannot read them, and ``replayed
+ESubtreeMap ... subtree map checkpoint shard <n> is at <seq>`` if they hold
+another map than the journal needs. The objects may be missing or
+damaged, or may not match the journal, for example after a ``journal import``
+of an older backup. The checkpoint holds only copies of metadata that is also
+in the backing store or in the journal, so recover the file system this way:
+
+.. prompt:: bash #
+
+   ceph fs fail <fs_name>
+   cephfs-journal-tool --rank=<fs_name>:all journal export backup.bin
+   cephfs-journal-tool --rank=<fs_name>:all event recover_dentries summary
+   cephfs-journal-tool --rank=<fs_name>:all journal reset --yes-i-really-really-mean-it
+   cephfs-table-tool all reset session
+   ceph mds repaired <fs_name>:<rank>
+   ceph fs set <fs_name> joinable true
+
+The export keeps a copy of the journal of every rank. With several active
+ranks, recover and reset the journals of all of them together: a reset
+journal claims the whole tree for its rank, so resetting only the damaged
+rank leaves the ranks in disagreement about the subtrees, and the clients get
+I/O errors. Then run a recursive scrub with ``repair``, as after any journal
+reset.
 
 MDS table wipes
 ---------------
