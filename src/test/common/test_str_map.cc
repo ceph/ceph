@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <gtest/gtest.h>
 
+#include "common/json_nesting.h"
 #include "include/str_map.h"
 
 using namespace std;
@@ -31,6 +32,24 @@ TEST(str_map, json) {
   // well formatted but not a JSON object
   ASSERT_EQ(-EINVAL, get_json_str_map("\"key\"", ss, &str_map));
   ASSERT_NE(string::npos, ss.str().find("must be a JSON object"));
+}
+
+// Past the bound, valid JSON is refused as text that is not JSON is, and
+// read as plain text when the caller allows that. Without the bound that
+// assertion fails and ends the test before the deep text, which would
+// overflow the stack, is parsed.
+TEST(str_map, json_nesting) {
+  const unsigned max = ceph::common::MAX_COMMAND_JSON_DEPTH;
+  auto arrays = [](size_t depth) {
+    return string(depth, '[') + string(depth, ']');
+  };
+  map<string,string> str_map;
+  stringstream ss;
+  ASSERT_EQ(-EINVAL, get_json_str_map(arrays(max), ss, &str_map));
+  ASSERT_EQ(0, get_json_str_map(arrays(max + 1), ss, &str_map));
+  ASSERT_EQ(1u, str_map.size());
+  ASSERT_EQ(-EINVAL, get_json_str_map(arrays(max + 1), ss, &str_map, false));
+  ASSERT_EQ(-EINVAL, get_json_str_map(arrays(1 << 20), ss, &str_map, false));
 }
 
 TEST(str_map, plaintext) {

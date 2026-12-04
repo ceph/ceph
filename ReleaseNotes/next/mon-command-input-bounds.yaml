@@ -9,6 +9,11 @@ release-notes:
           profiles this affects only `profile bootstrap-rbd` and
           `profile bootstrap-rbd-mirror`, which can no longer create a key whose
           `osd` caps are longer than 65536 characters (about 2,200 pool grants).
+        - |
+          The input of `osd new` and the profile string of a layer of an
+          `lrc` erasure-code profile are no longer parsed as JSON when they are
+          nested deeper than eight levels: such text is read as plain `key=value`
+          text, as any other text that is not JSON already is.
     mgr:
       notes:
         - |
