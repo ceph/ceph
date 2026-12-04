@@ -199,7 +199,17 @@ Once you create an I/O context, you can write objects to the cluster. If you
 write to an object that doesn't exist, Ceph creates it. If you write to an
 object that exists, Ceph overwrites it (except when you specify a range, and
 then it only overwrites the range). You may read objects (and object ranges)
-from the cluster. You may also remove objects from the cluster. For example:
+from the cluster. You may also remove objects from the cluster.
+
+.. note::
+
+   Every read requests the object's user version so ``Ioctx.get_last_version()``
+   is set. On erasure-coded pools with balanced or localized reads this can add
+   a sub-read to the primary; the Python API cannot disable it. See
+   :ref:`librados-intro` ("Object version on read"). Use C++
+   ``IoCtx::set_no_version_on_read(true)`` when you need to avoid that cost.
+
+For example:
 
 .. code-block:: python
 	:linenos:

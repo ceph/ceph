@@ -1075,6 +1075,26 @@ replicated pools these flags let a replica serve the read. Since Umbrella,
 ``LIBRADOS_OPERATION_BALANCE_READS`` on an erasure-coded pool sends the read
 to the shard that stores the data.
 
+Object version on read
+~~~~~~~~~~~~~~~~~~~~~~
+
+Every write updates the object's *user version* (the value returned by
+``get_last_version()`` / ``rados_get_last_version()``, and checked by
+``assert_version``). librados (C, C++, and Python) requests that version on
+**every** read so those APIs can expose it, even when the caller ignores it.
+
+On an erasure-coded pool with EC optimizations and
+``BALANCE_READS`` / ``LOCALIZE_READS``, that request can add a sub-read to the
+primary OSD (a data shard that a partial write skipped may still hold an older
+object info). On stretch / multi-zone pools with ``LOCALIZE_READS``, the
+primary is often in another zone, so the sub-read can mean an inter-zone round
+trip. Replicated pools have no such cost.
+
+To skip the version on read in C++, call
+``IoCtx::set_no_version_on_read(true)``. The C and Python bindings have no
+equivalent. neorados requests the version only when the caller passes
+``objver`` to ``execute()``.
+
 To scale I/O, spread frequently accessed data across many objects. The
 :ref:`read balancer <read_balancer>` and :ref:`primary affinity
 <rados_ops_primary_affinity>` spread primaries across OSDs, but not the reads
