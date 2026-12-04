@@ -17543,6 +17543,119 @@ def test_default_checksum_multipart_sse_c():
     # the client asked for no checksum, so completing needs no SSE-C key
     _complete_and_check_default_checksum(client, bucket, key, upload_id, parts, **sse)
 
+def _put_appendable_object(client, bucket, key, body):
+    # RGW's append API stores no checksum, which gives a copy source without one
+    def add_append(**kwargs):
+        kwargs['params']['url'] += '?append&position=0'
+    client.meta.events.register('before-call.s3.PutObject', add_append)
+    try:
+        client.put_object(Bucket=bucket, Key=key, Body=body)
+    finally:
+        client.meta.events.unregister('before-call.s3.PutObject', add_append)
+
+    response = client.head_object(Bucket=bucket, Key=key, ChecksumMode='ENABLED')
+    assert 'ChecksumCRC64NVME' not in response
+
+@pytest.mark.checksum
+@pytest.mark.default_checksum
+@pytest.mark.appendobject
+@pytest.mark.fails_on_dbstore
+def test_default_checksum_copy_object():
+    _require_default_checksum_crc64nvme()
+    bucket = get_new_bucket()
+    client = _get_client_without_checksums()
+    body = b'A' * 1024
+    _put_appendable_object(client, bucket, 'src', body)
+
+    # a copy of a source without a checksum gets the default
+    for key, directive in (('dst', {}),
+                           ('dst-replace', {'MetadataDirective': 'REPLACE',
+                                            'Metadata': {'k': 'v'}})):
+        response = client.copy_object(Bucket=bucket, Key=key,
+                                      CopySource={'Bucket': bucket, 'Key': 'src'},
+                                      **directive)
+        result = response['CopyObjectResult']
+        assert result['ChecksumCRC64NVME'] == _CRC64NVME_1K_OF_A
+        assert result['ChecksumType'] == 'FULL_OBJECT'
+
+        response = client.head_object(Bucket=bucket, Key=key, ChecksumMode='ENABLED')
+        assert response['ChecksumCRC64NVME'] == _CRC64NVME_1K_OF_A
+        assert response['ChecksumType'] == 'FULL_OBJECT'
+        assert client.get_object(Bucket=bucket, Key=key)['Body'].read() == body
+
+    # an algorithm named in the request wins over the default
+    crc32sum = base64.b64encode(zlib.crc32(body).to_bytes(4, 'big')).decode()
+    response = client.copy_object(Bucket=bucket, Key='dst-crc32',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'},
+                                  ChecksumAlgorithm='CRC32')
+    assert response['CopyObjectResult']['ChecksumCRC32'] == crc32sum
+    assert 'ChecksumCRC64NVME' not in response['CopyObjectResult']
+
+@pytest.mark.checksum
+@pytest.mark.default_checksum
+@pytest.mark.fails_on_dbstore
+def test_default_checksum_copy_object_source_checksum_kept():
+    _require_default_checksum_crc64nvme()
+    bucket = get_new_bucket()
+    client = _get_client_without_checksums()
+
+    response = client.put_object(Bucket=bucket, Key='src', Body=b'A' * 1024,
+                                 ChecksumAlgorithm='CRC32')
+    crc32sum = response['ChecksumCRC32']
+
+    # the copy keeps the source's checksum instead of computing the default
+    response = client.copy_object(Bucket=bucket, Key='dst',
+                                  CopySource={'Bucket': bucket, 'Key': 'src'})
+    assert response['CopyObjectResult']['ChecksumCRC32'] == crc32sum
+    assert 'ChecksumCRC64NVME' not in response['CopyObjectResult']
+
+    response = client.head_object(Bucket=bucket, Key='dst', ChecksumMode='ENABLED')
+    assert response['ChecksumCRC32'] == crc32sum
+    assert 'ChecksumCRC64NVME' not in response
+
+@pytest.mark.checksum
+@pytest.mark.default_checksum
+@pytest.mark.appendobject
+@pytest.mark.fails_on_dbstore
+def test_default_checksum_copy_object_shared_tail():
+    _require_default_checksum_crc64nvme()
+    bucket = get_new_bucket()
+    client = _get_client_without_checksums()
+    body = b'A' * _5M
+    expected_crc64 = _CRC64NVME_5M_PARTS[0][1]
+
+    # >4 MiB appendable object has a tail; copying onto itself with REPLACE
+    # takes the shared-tail read path instead of rewriting the data
+    _put_appendable_object(client, bucket, 'self-src', body)
+    response = client.copy_object(Bucket=bucket, Key='self-src',
+                                  CopySource={'Bucket': bucket, 'Key': 'self-src'},
+                                  MetadataDirective='REPLACE',
+                                  Metadata={'backfilled': 'yes'})
+    result = response['CopyObjectResult']
+    assert result['ChecksumCRC64NVME'] == expected_crc64
+    assert result['ChecksumType'] == 'FULL_OBJECT'
+
+    response = client.head_object(Bucket=bucket, Key='self-src', ChecksumMode='ENABLED')
+    assert response['ChecksumCRC64NVME'] == expected_crc64
+    assert response['ChecksumType'] == 'FULL_OBJECT'
+    assert client.get_object(Bucket=bucket, Key='self-src')['Body'].read() == body
+
+    # >4 MiB non-multipart object copied to another key with a different
+    # algorithm also takes the shared-tail read path
+    client.put_object(Bucket=bucket, Key='src-crc32', Body=body,
+                      ChecksumAlgorithm='CRC32')
+    response = client.copy_object(Bucket=bucket, Key='dst-crc64',
+                                  CopySource={'Bucket': bucket, 'Key': 'src-crc32'},
+                                  ChecksumAlgorithm='CRC64NVME')
+    result = response['CopyObjectResult']
+    assert result['ChecksumCRC64NVME'] == expected_crc64
+    assert result['ChecksumType'] == 'FULL_OBJECT'
+
+    response = client.head_object(Bucket=bucket, Key='dst-crc64', ChecksumMode='ENABLED')
+    assert response['ChecksumCRC64NVME'] == expected_crc64
+    assert response['ChecksumType'] == 'FULL_OBJECT'
+    assert client.get_object(Bucket=bucket, Key='dst-crc64')['Body'].read() == body
+
 @pytest.mark.checksum
 @pytest.mark.fails_on_dbstore
 def test_multipart_checksum_sha256():
