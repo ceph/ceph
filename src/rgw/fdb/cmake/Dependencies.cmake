@@ -1,11 +1,11 @@
 macro(libfdb_use_cpm)
  if(NOT COMMAND CPMAddPackage)
-  set(libfdb_cpm "${libfdb_BINARY_DIR}/cmake/CPM_0.40.8_release.cmake")
+  set(libfdb_cpm "${libfdb_BINARY_DIR}/cmake/CPM_0.43.2_release.cmake")
   if(NOT EXISTS "${libfdb_cpm}")
    file(DOWNLOAD
-    "https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.40.8/CPM.cmake"
+    "https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.43.2/CPM.cmake"
     "${libfdb_cpm}"
-    EXPECTED_HASH SHA256=78ba32abdf798bc616bab7c73aac32a17bbd7b06ad9e26a6add69de8f3ae4791
+    EXPECTED_HASH SHA256=49a3bef91ceb65bb66d57255e12d1ffd22abc2f6408fa9fe4534c544a2f232aa
     TLS_VERIFY ON)
   endif()
   include("${libfdb_cpm}")
