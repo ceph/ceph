@@ -348,10 +348,17 @@ options:
   type: str
   level: advanced
   desc: A list of RESTful APIs for RGW to enable
+  long_desc: The list of the RESTful APIs that RGW serves. The Swift API
+    (``swift``) and its TempAuth authentication endpoint (``swift_auth``) are
+    served only when this list includes them, and the default list does not. To
+    serve both, set this option to the default list with ``swift`` and
+    ``swift_auth`` added, for example ``s3, s3control, s3website, swift,
+    swift_auth, admin, sts, iam, notifications, s3vectors``. RGW reads this
+    option at startup.
   note: Enabling the ``s3`` API is a requirement for
     any ``radosgw`` instance that is meant to
     participate in a :ref:`multisite` configuration.
-  default: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
+  default: s3, s3control, s3website, admin, sts, iam, notifications, s3vectors
   services:
   - rgw
   with_legacy: true
