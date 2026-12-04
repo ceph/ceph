@@ -1,0 +1,802 @@
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import ceph_version as cv  # noqa: E402
+
+SHA = '0123456789abcdef0123456789abcdef01234567'
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+
+
+@pytest.mark.parametrize('text', [
+    '', 'v22.0.0', '22.0', '22.0.0+build', '22.0.0-', '01.0.0', '22.0.0-a..b',
+    # the same cases as src/test/cmake/test_ceph_version.cmake
+    '22.0.0.1', '22.0.x', '22.00.0', '22.0.00', '22.0.0-a-b', '22.0.0-.a',
+    '22.0.0-a.', ' 22.0.0',
+    # only ASCII digits
+    '\uff12\uff12.0.0', '22.0.\u0663',
+])
+def test_parse_invalid(text):
+    with pytest.raises(ValueError):
+        cv.parse(text)
+
+
+def test_parse_valid():
+    v = cv.parse('23.1.0-rc.2\n')
+    assert (v.major, v.minor, v.patch, v.pre) == (23, 1, 0, 'rc.2')
+    assert v.core == '23.1.0'
+    assert str(v) == '23.1.0-rc.2'
+
+
+def test_repo_version_file_is_valid():
+    assert cv.read_version(os.path.join(ROOT, 'VERSION')).major >= 22
+
+
+@pytest.mark.parametrize('ver, count, tagged, expected', [
+    # a sha and a commit count: "+<count>.g<sha9>"
+    ('22.0.0-dev', 170123, False, '22.0.0-dev+170123.g012345678'),
+    ('23.0.0-rc.1', 170123, False, '23.0.0-rc.1+170123.g012345678'),
+    ('23.1.0', 170123, False, '23.1.0+170123.g012345678'),
+    # a count of zero is a valid count
+    ('23.1.0', 0, False, '23.1.0+0.g012345678'),
+    # a sha without a commit count: "+g<sha9>"
+    ('22.0.0-dev', None, False, '22.0.0-dev+g012345678'),
+    ('23.1.0', None, False, '23.1.0+g012345678'),
+    # a tagged build has no build metadata
+    ('22.0.0-dev', 170123, True, '22.0.0-dev'),
+    ('22.0.0-dev', None, True, '22.0.0-dev'),
+    ('23.1.0', 170123, True, '23.1.0'),
+])
+def test_nice_version(ver, count, tagged, expected):
+    assert cv.nice_version(cv.parse(ver), SHA, count, tagged) == expected
+
+
+@pytest.mark.parametrize('sha', [None, ''])
+@pytest.mark.parametrize('count', [None, 170123])
+def test_nice_version_without_sha(sha, count):
+    assert cv.nice_version(cv.parse('22.0.0-dev'), sha, count) == '22.0.0-dev'
+
+
+def test_nice_version_build_metadata_is_rpm_release():
+    # The build metadata of "ceph --version" and the RPM release are the same.
+    v = cv.parse('22.0.0-dev')
+    release = cv.rpm_fields(v, SHA, 170123)[1]
+    assert cv.nice_version(v, SHA, 170123) == f'22.0.0-dev+{release}'
+
+
+def test_rpm_fields():
+    assert cv.rpm_fields(cv.parse('22.0.0-dev'), SHA, 142) == (
+        '22.0.0~dev', '142.g012345678')
+    assert cv.rpm_fields(cv.parse('23.1.0-rc.1'), SHA, 5, tagged=True) == (
+        '23.1.0~rc.1', '0')
+    assert cv.rpm_fields(cv.parse('23.1.0'), None, None) == ('23.1.0', '0')
+
+
+def test_deb_version():
+    assert cv.deb_version(cv.parse('22.0.0-dev'), '142.g012345678', '1') == (
+        '22.0.0~dev-142.g012345678.1')
+    assert cv.deb_version(cv.parse('23.1.0'), '', '1jammy') == '23.1.0-1jammy'
+
+
+def test_package_version_precedence():
+    # The packaged versions must keep the SemVer ordering.
+    order = ['23.0.0-dev', '23.0.0-rc.1', '23.0.0-stream', '23.0.0', '23.1.0']
+    # "~" sorts before everything else in dpkg and rpm; emulate with a key.
+
+    def key(s):
+        core, _, pre = s.partition('~')
+        return (tuple(int(x) for x in core.split('.')), 1 if not pre else 0, pre)
+    # 'rc.1' < 'stream' by plain string order, same as SemVer.
+    versions = [cv.rpm_fields(cv.parse(v), None, None)[0] for v in order]
+    assert versions == sorted(versions, key=key)
+
+
+def test_cli(tmp_path):
+    f = tmp_path / 'VERSION'
+    f.write_text('23.0.0-rc.1\n')
+    out = subprocess.run(
+        [sys.executable, os.path.join(os.path.dirname(__file__), 'ceph_version.py'),
+         'nice', '--file', str(f), '--sha', SHA, '--count', '170123'],
+        capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == '23.0.0-rc.1+170123.g012345678'
+
+
+def test_cli_invalid_file(tmp_path):
+    f = tmp_path / 'VERSION'
+    f.write_text('bogus\n')
+    assert cv.main(['full', '--file', str(f)]) == 1
+
+
+@pytest.mark.parametrize('kind, args, expected', [
+    ('full', [], '22.0.0-dev'),
+    ('core', [], '22.0.0'),
+    ('nice', ['--sha', SHA, '--count', '170123'], '22.0.0-dev+170123.g012345678'),
+    ('nice', ['--sha', SHA], '22.0.0-dev+g012345678'),
+    ('nice', ['--sha', SHA, '--count', '170123', '--tagged'], '22.0.0-dev'),
+    ('nice', ['--sha', SHA, '--tagged'], '22.0.0-dev'),
+    ('nice', ['--count', '170123'], '22.0.0-dev'),
+    ('nice', [], '22.0.0-dev'),
+    ('rpm-version', ['--sha', SHA, '--count', '142'], '22.0.0~dev'),
+    ('rpm-release', ['--sha', SHA, '--count', '142'], '142.g012345678'),
+    ('rpm-release', ['--sha', SHA, '--count', '142', '--tagged'], '0'),
+    ('rpm-release', [], '0'),
+    ('deb-upstream', ['--sha', SHA, '--count', '142'], '22.0.0~dev'),
+    ('deb-upstream', [], '22.0.0~dev'),
+    ('deb-version', ['--sha', SHA, '--count', '142', '--deb-revision', '1'],
+     '22.0.0~dev-142.g012345678.1'),
+    ('deb-version', ['--sha', SHA, '--count', '142', '--tagged', '--deb-revision', '1jammy'],
+     '22.0.0~dev-1jammy'),
+])
+def test_cli_kinds(tmp_path, capsys, kind, args, expected):
+    f = tmp_path / 'VERSION'
+    f.write_text('22.0.0-dev\n')
+    assert cv.main([kind, '--file', str(f)] + args) == 0
+    assert capsys.readouterr().out == expected + '\n'
+
+
+@pytest.mark.parametrize('content', [
+    '', '\n', '22.0.0-dev+170123.g012345678\n', '22.0.0-dev+g012345678\n',
+    'v22.0.0\n', '22.0\n',
+])
+def test_cli_rejects_invalid_content(tmp_path, capsys, content):
+    f = tmp_path / 'VERSION'
+    f.write_text(content)
+    assert cv.main(['full', '--file', str(f)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'VERSION' in captured.err
+
+
+def test_cli_missing_file(tmp_path, capsys):
+    assert cv.main(['full', '--file', str(tmp_path / 'nothing')]) == 1
+    assert capsys.readouterr().out == ''
+
+
+def test_read_version_uses_first_line_only(tmp_path):
+    f = tmp_path / 'VERSION'
+    f.write_text('23.0.0-rc.1\nignored\n')
+    assert str(cv.read_version(str(f))) == '23.0.0-rc.1'
+
+
+def test_parse_numeric_identifier_with_leading_zero():
+    assert cv.parse('23.1.0-rc.01').pre == 'rc.01'
+
+
+# VERSION files. Keep these cases in sync with
+# src/test/cmake/test_ceph_version.cmake, so that CMake and this script
+# accept the same files.
+VALID_FILES = [
+    (b'23.1.0-rc.2\n', '23.1.0-rc.2'),
+    (b'23.1.0-rc.2\r\n', '23.1.0-rc.2'),
+    (b'23.1.0-rc.2 \t\r\n', '23.1.0-rc.2'),
+    (b'23.1.0', '23.1.0'),
+    (b'23.1.0\nsecond line\n', '23.1.0'),
+    (b'23.1.0\n\n', '23.1.0'),
+]
+INVALID_FILES = [
+    b'', b'\n', b'\n23.1.0\n', b' 23.1.0\n', b'\t23.1.0\n', b'23.1.0\rfoo\n',
+    b'23.1.0+build\n', b'v23.1.0\n', b'23.1.\xd9\xa3\n',
+]
+
+
+@pytest.mark.parametrize('content, expected', VALID_FILES)
+def test_read_version_file(tmp_path, content, expected):
+    f = tmp_path / 'VERSION'
+    f.write_bytes(content)
+    assert str(cv.read_version(str(f))) == expected
+
+
+@pytest.mark.parametrize('content', INVALID_FILES)
+def test_read_version_file_invalid(tmp_path, capsys, content):
+    f = tmp_path / 'VERSION'
+    f.write_bytes(content)
+    with pytest.raises(ValueError):
+        cv.read_version(str(f))
+    rc, out, err = cli(capsys, 'full', '--file', str(f))
+    assert (rc, out) == (1, '')
+    assert 'VERSION' in err
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='cmake is not installed')
+@pytest.mark.parametrize('content', [c for c, _ in VALID_FILES] + INVALID_FILES)
+def test_read_version_file_matches_cmake(tmp_path, content):
+    # ceph_read_version_file() and ceph_parse_version() in CephVersion.cmake
+    # must accept and refuse the same files as this script.
+    f = tmp_path / 'VERSION'
+    f.write_bytes(content)
+    out = subprocess.run(
+        ['cmake', f'-DCEPH_SOURCE_DIR={ROOT}', f'-DVERSION_FILE={f}', '-P',
+         os.path.join(ROOT, 'src', 'test', 'cmake', 'parse_ceph_version.cmake')],
+        capture_output=True, text=True)
+    try:
+        v = cv.read_version(str(f))
+    except ValueError:
+        assert out.returncode != 0
+    else:
+        assert out.returncode == 0
+        assert f'core={v.core} pre={"-" + v.pre if v.pre else ""}' in out.stdout
+
+
+def test_rpm_and_deb_build_ids():
+    v = cv.parse('23.1.0')
+    # only a count
+    assert cv.rpm_fields(v, None, 7) == ('23.1.0', '7')
+    assert cv.deb_version(v, cv.build_metadata(None, 7), '1') == '23.1.0-7.1'
+    # only a sha
+    assert cv.rpm_fields(v, SHA, None) == ('23.1.0', 'g012345678')
+    assert cv.deb_version(v, cv.build_metadata(SHA, None), '1') == '23.1.0-g012345678.1'
+    # a count of zero is a valid count
+    assert cv.rpm_fields(v, SHA, 0) == ('23.1.0', '0.g012345678')
+
+
+def cli(capsys, *args):
+    """Run ceph_version.py in this process. Return (status, stdout, stderr)."""
+    try:
+        rc = cv.main(list(args))
+    except SystemExit as e:
+        rc = e.code
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+# --version: an explicit version in place of the VERSION file and git
+
+@pytest.mark.parametrize('version, kind, extra, expected', [
+    ('22.0.0-dev+170123.g0123456ab', 'full', [], '22.0.0-dev'),
+    ('22.0.0-dev+170123.g0123456ab', 'core', [], '22.0.0'),
+    ('22.0.0-dev+170123.g0123456ab', 'nice', [], '22.0.0-dev+170123.g0123456ab'),
+    ('22.0.0-dev+170123.g0123456ab', 'rpm-version', [], '22.0.0~dev'),
+    ('22.0.0-dev+170123.g0123456ab', 'rpm-release', [], '170123.g0123456ab'),
+    ('22.0.0-dev+170123.g0123456ab', 'deb-upstream', [], '22.0.0~dev'),
+    ('22.0.0-dev+170123.g0123456ab', 'deb-version', ['--deb-revision', '1jammy'],
+     '22.0.0~dev-170123.g0123456ab.1jammy'),
+    ('22.0.0-dev+g0123456ab', 'rpm-release', [], 'g0123456ab'),
+    # a pre-release without build metadata
+    ('23.1.0-rc.1', 'full', [], '23.1.0-rc.1'),
+    ('23.1.0-rc.1', 'nice', [], '23.1.0-rc.1'),
+    ('23.1.0-rc.1', 'rpm-version', [], '23.1.0~rc.1'),
+    ('23.1.0-rc.1', 'rpm-release', [], '0'),
+    ('23.1.0-rc.1', 'deb-upstream', [], '23.1.0~rc.1'),
+    ('23.1.0-rc.1', 'deb-version', ['--deb-revision', '1'], '23.1.0~rc.1-1'),
+    # a release without build metadata
+    ('23.1.0', 'full', [], '23.1.0'),
+    ('23.1.0', 'nice', [], '23.1.0'),
+    ('23.1.0', 'rpm-version', [], '23.1.0'),
+    ('23.1.0', 'rpm-release', [], '0'),
+    ('23.1.0', 'deb-upstream', [], '23.1.0'),
+    ('23.1.0', 'deb-version', ['--deb-revision', '1jammy'], '23.1.0-1jammy'),
+    # a release with build metadata
+    ('23.1.0+5.gabcdef012', 'nice', [], '23.1.0+5.gabcdef012'),
+    ('23.1.0+5.gabcdef012', 'rpm-version', [], '23.1.0'),
+    ('23.1.0+5.gabcdef012', 'rpm-release', [], '5.gabcdef012'),
+    ('23.1.0+5.gabcdef012', 'deb-version', ['--deb-revision', '1'],
+     '23.1.0-5.gabcdef012.1'),
+    # "-" is valid in SemVer build metadata, but not in an RPM release or a
+    # Debian revision
+    ('23.1.0+build-7.x-y', 'nice', [], '23.1.0+build-7.x-y'),
+    ('23.1.0+build-7.x-y', 'rpm-release', [], 'build.7.x.y'),
+    ('23.1.0+build-7.x-y', 'deb-version', ['--deb-revision', '1noble'],
+     '23.1.0-build.7.x.y.1noble'),
+])
+def test_cli_explicit_version(capsys, version, kind, extra, expected):
+    assert cli(capsys, kind, '--version', version, *extra) == (0, expected + '\n', '')
+
+
+@pytest.mark.parametrize('version', [
+    # an old "git describe" version and downstream versions
+    '19.3.0-7462-g565e5c65', '18.2.4-1-g1234567', '18.2.1-dev-1',
+    'v22.0.0', '22.0', '22.0.0.1', '01.0.0', '', ' ',
+    '22.0.0-', '22.0.0+', '22.0.0-dev+', '22.0.0-a..b', '22.0.0+a..b',
+    '22.0.0-dev+170123.g0123456ab+1', '22.0.0~dev', '22.0.0-dev_1',
+    # SemVer permits a number at the start of the pre-release part, but an
+    # explicit version must start it with a letter. A number there is an old
+    # commit count or a downstream package release.
+    '18.2.1-123.el9', '19.3.0-7462', '23.0.0-1', '23.0.0-1.dev',
+    '23.0.0-0rc', '18.2.1-123.el9+5.gabcdef012',
+])
+@pytest.mark.parametrize('kind', ['nice', 'rpm-version', 'rpm-release',
+                                  'deb-upstream'])
+def test_cli_explicit_version_invalid(capsys, version, kind):
+    rc, out, err = cli(capsys, kind, '--version', version)
+    assert rc == 1
+    assert out == ''
+    assert 'error' in err
+
+
+def test_parse_nice():
+    assert cv.parse_nice('22.0.0-dev+170123.g0123456ab') == (
+        cv.parse('22.0.0-dev'), '170123.g0123456ab')
+    assert cv.parse_nice('23.1.0') == (cv.parse('23.1.0'), '')
+    assert cv.parse_nice('23.1.0-rc.1') == (cv.parse('23.1.0-rc.1'), '')
+    assert cv.parse_nice('23.0.0-stream') == (cv.parse('23.0.0-stream'), '')
+    assert cv.parse_nice('23.0.0-rc.1.2') == (cv.parse('23.0.0-rc.1.2'), '')
+    with pytest.raises(ValueError):
+        cv.parse_nice('19.3.0-7462-g565e5c65')
+
+
+@pytest.mark.parametrize('text', ['18.2.1-123.el9', '19.3.0-7462', '23.0.0-1'])
+def test_parse_nice_rejects_numeric_pre_release(text):
+    with pytest.raises(ValueError):
+        cv.parse_nice(text)
+    # The VERSION file keeps the full SemVer grammar.
+    assert str(cv.parse(text)) == text
+
+
+@pytest.mark.parametrize('args', [
+    ['--version', '23.1.0', '--file', 'VERSION'],
+    ['--version', '23.1.0', '--git'],
+    ['--version', '23.1.0', '--sha', SHA],
+    ['--version', '23.1.0', '--count', '1'],
+    ['--version', '23.1.0', '--tagged'],
+    ['--git', '--sha', SHA],
+    ['--git', '--count', '1'],
+    ['--git', '--tagged'],
+])
+def test_cli_excluded_options(capsys, args):
+    rc, out, err = cli(capsys, 'nice', *args)
+    assert rc not in (0, None)
+    assert out == ''
+    assert 'exclude' in err
+
+
+def test_cli_deb_version_needs_revision(capsys):
+    rc, out, err = cli(capsys, 'deb-version', '--version', '23.1.0')
+    assert rc not in (0, None)
+    assert out == ''
+    assert '--deb-revision' in err
+
+
+@pytest.mark.parametrize('kind', ['nice', 'rpm-release', 'deb-upstream'])
+def test_cli_deb_revision_only_for_deb_version(capsys, kind):
+    rc, out, err = cli(capsys, kind, '--version', '23.1.0', '--deb-revision', '1')
+    assert rc not in (0, None)
+    assert out == ''
+    assert '--deb-revision' in err
+
+
+@pytest.mark.parametrize('revision', ['', '1-2', '1 jammy', '1_jammy'])
+def test_cli_deb_version_invalid_revision(capsys, revision):
+    rc, out, err = cli(capsys, 'deb-version', '--version', '23.1.0',
+                       '--deb-revision', revision)
+    assert rc == 1
+    assert out == ''
+    assert 'revision' in err
+
+
+# --git: the sha, the commit count and the release tag from git
+
+def git(cwd, *args):
+    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def git_env(monkeypatch):
+    """Use git without the configuration of the user, for example tag.gpgSign."""
+    if shutil.which('git') is None:
+        pytest.skip('git is not installed')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    for name in ('AUTHOR', 'COMMITTER'):
+        monkeypatch.setenv(f'GIT_{name}_NAME', 'Test')
+        monkeypatch.setenv(f'GIT_{name}_EMAIL', 'test@example.com')
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch, git_env):
+    """A git repository with a VERSION file and two commits."""
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    d = tmp_path / 'repo'
+    d.mkdir()
+    git(d, 'init', '-q')
+    (d / 'VERSION').write_text('23.1.0-rc.1\n')
+    git(d, 'add', 'VERSION')
+    git(d, 'commit', '-q', '-m', 'one')
+    (d / 'other').write_text('x\n')
+    git(d, 'add', 'other')
+    git(d, 'commit', '-q', '-m', 'two')
+    return d
+
+
+def git_kinds(capsys, version_file):
+    result = {}
+    for kind in ('full', 'nice', 'rpm-version', 'rpm-release', 'deb-upstream'):
+        rc, out, err = cli(capsys, kind, '--file', str(version_file), '--git')
+        assert (rc, err) == (0, '')
+        result[kind] = out.strip()
+    rc, out, err = cli(capsys, 'deb-version', '--file', str(version_file), '--git',
+                       '--deb-revision', '1')
+    assert (rc, err) == (0, '')
+    result['deb-version'] = out.strip()
+    return result
+
+
+def test_cli_git_untagged(capsys, repo):
+    sha9 = git(repo, 'rev-parse', 'HEAD')[:9]
+    assert git_kinds(capsys, repo / 'VERSION') == {
+        'full': '23.1.0-rc.1',
+        'nice': f'23.1.0-rc.1+2.g{sha9}',
+        'rpm-version': '23.1.0~rc.1',
+        'rpm-release': f'2.g{sha9}',
+        'deb-upstream': '23.1.0~rc.1',
+        'deb-version': f'23.1.0~rc.1-2.g{sha9}.1',
+    }
+
+
+def test_cli_git_annotated_tag(capsys, repo):
+    git(repo, 'tag', '-a', '-m', 'release', 'v23.1.0-rc.1')
+    assert git_kinds(capsys, repo / 'VERSION') == {
+        'full': '23.1.0-rc.1',
+        'nice': '23.1.0-rc.1',
+        'rpm-version': '23.1.0~rc.1',
+        'rpm-release': '0',
+        'deb-upstream': '23.1.0~rc.1',
+        'deb-version': '23.1.0~rc.1-1',
+    }
+
+
+@pytest.mark.parametrize('tag_args', [
+    # a lightweight tag is not a release tag
+    ['v23.1.0-rc.1'],
+    # an annotated tag of a different version
+    ['-a', '-m', 'release', 'v23.1.0'],
+    ['-a', '-m', 'release', 'v23.1.0-rc.10'],
+    # an annotated tag of an earlier commit
+    ['-a', '-m', 'release', 'v23.1.0-rc.1', 'HEAD~1'],
+])
+def test_cli_git_not_tagged(capsys, repo, tag_args):
+    git(repo, 'tag', *tag_args)
+    sha9 = git(repo, 'rev-parse', 'HEAD')[:9]
+    result = git_kinds(capsys, repo / 'VERSION')
+    assert result['nice'] == f'23.1.0-rc.1+2.g{sha9}'
+    assert result['rpm-release'] == f'2.g{sha9}'
+
+
+def test_cli_git_uses_directory_of_version_file(capsys, repo, tmp_path, monkeypatch):
+    # The current directory is in a different repository.
+    other = tmp_path / 'other'
+    other.mkdir()
+    git(other, 'init', '-q')
+    (other / 'f').write_text('f\n')
+    git(other, 'add', 'f')
+    git(other, 'commit', '-q', '-m', 'other')
+    monkeypatch.chdir(other)
+    sha9 = git(repo, 'rev-parse', 'HEAD')[:9]
+    assert git_kinds(capsys, repo / 'VERSION')['nice'] == f'23.1.0-rc.1+2.g{sha9}'
+
+
+def test_cli_git_count_is_commit_count(capsys, repo):
+    for i in range(3):
+        git(repo, 'commit', '-q', '--allow-empty', '-m', f'more {i}')
+    count = git(repo, 'rev-list', '--count', 'HEAD')
+    assert count == '5'
+    sha9 = git(repo, 'rev-parse', 'HEAD')[:9]
+    assert git_kinds(capsys, repo / 'VERSION')['rpm-release'] == f'5.g{sha9}'
+
+
+GIT_KINDS = ('full', 'nice', 'rpm-version', 'rpm-release', 'deb-upstream')
+
+
+def git_fails(capsys, version_file):
+    """Check that --git fails with status 1 and prints nothing on stdout."""
+    for kind in GIT_KINDS:
+        rc, out, err = cli(capsys, kind, '--file', str(version_file), '--git')
+        assert (rc, out) == (1, '')
+        assert err.startswith('error: ')
+
+
+def test_cli_git_not_a_repository(capsys, tmp_path, monkeypatch, git_env):
+    # Without git and without src/.git_version, the script cannot know if
+    # HEAD has the release tag. It must not print the bare VERSION.
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    d = tmp_path / 'plain'
+    d.mkdir()
+    (d / 'VERSION').write_text('23.1.0-rc.1\n')
+    git_fails(capsys, d / 'VERSION')
+    rc, out, _ = cli(capsys, 'deb-version', '--file', str(d / 'VERSION'), '--git',
+                     '--deb-revision', '1')
+    assert (rc, out) == (1, '')
+
+
+def test_cli_git_not_a_repository_subprocess(tmp_path, monkeypatch, git_env):
+    # The same through the command line, as make-dist runs the script.
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    (tmp_path / 'VERSION').write_text('23.1.0\n')
+    out = subprocess.run(
+        [sys.executable, os.path.join(os.path.dirname(__file__), 'ceph_version.py'),
+         'rpm-release', '--git', '--file', str(tmp_path / 'VERSION')],
+        capture_output=True, text=True)
+    assert (out.returncode, out.stdout) == (1, '')
+    assert 'error' in out.stderr
+
+
+def test_cli_git_repository_without_commits(capsys, tmp_path, git_env):
+    d = tmp_path / 'empty'
+    d.mkdir()
+    git(d, 'init', '-q')
+    (d / 'VERSION').write_text('23.1.0\n')
+    git_fails(capsys, d / 'VERSION')
+
+
+def test_cli_git_nested_in_unrelated_repository(capsys, repo):
+    # A VERSION file in a subdirectory of a different repository, for
+    # example an unpacked tarball inside some checkout. The script must not
+    # use the sha and the count of that repository.
+    d = repo / 'vendor' / 'ceph'
+    d.mkdir(parents=True)
+    (d / 'VERSION').write_text('24.0.0-dev\n')
+    git_fails(capsys, d / 'VERSION')
+
+
+def test_cli_git_nested_tarball_uses_git_version_file(capsys, repo):
+    d = repo / 'vendor' / 'ceph'
+    (d / 'src').mkdir(parents=True)
+    (d / 'VERSION').write_text('24.0.0-dev\n')
+    (d / 'src' / '.git_version').write_text(
+        f'{SHA}\n24.0.0-dev+170123.g012345678\n')
+    assert git_kinds(capsys, d / 'VERSION') == {
+        'full': '24.0.0-dev',
+        'nice': '24.0.0-dev+170123.g012345678',
+        'rpm-version': '24.0.0~dev',
+        'rpm-release': '170123.g012345678',
+        'deb-upstream': '24.0.0~dev',
+        'deb-version': '24.0.0~dev-170123.g012345678.1',
+    }
+
+
+def tarball(tmp_path, monkeypatch, version, git_version):
+    """A source tree of a make-dist tarball: VERSION and src/.git_version."""
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    d = tmp_path / 'ceph-tarball'
+    (d / 'src').mkdir(parents=True)
+    (d / 'VERSION').write_text(version + '\n')
+    if git_version is not None:
+        (d / 'src' / '.git_version').write_text(git_version)
+    return d / 'VERSION'
+
+
+@pytest.mark.parametrize('version, git_version, expected', [
+    ('23.1.0-rc.1', f'{SHA}\n23.1.0-rc.1+170123.g012345678\n', {
+        'full': '23.1.0-rc.1',
+        'nice': '23.1.0-rc.1+170123.g012345678',
+        'rpm-version': '23.1.0~rc.1',
+        'rpm-release': '170123.g012345678',
+        'deb-upstream': '23.1.0~rc.1',
+        'deb-version': '23.1.0~rc.1-170123.g012345678.1',
+    }),
+    # a tarball of the release tag
+    ('23.1.0', f'{SHA}\n23.1.0\n', {
+        'full': '23.1.0',
+        'nice': '23.1.0',
+        'rpm-version': '23.1.0',
+        'rpm-release': '0',
+        'deb-upstream': '23.1.0',
+        'deb-version': '23.1.0-1',
+    }),
+    # a build without a commit count
+    ('23.1.0', f'{SHA}\n23.1.0+g012345678\n', {
+        'full': '23.1.0',
+        'nice': '23.1.0+g012345678',
+        'rpm-version': '23.1.0',
+        'rpm-release': 'g012345678',
+        'deb-upstream': '23.1.0',
+        'deb-version': '23.1.0-g012345678.1',
+    }),
+])
+def test_cli_git_tarball(capsys, tmp_path, monkeypatch, git_env, version, git_version,
+                         expected):
+    assert git_kinds(capsys, tarball(tmp_path, monkeypatch, version, git_version)) == expected
+
+
+@pytest.mark.parametrize('version, git_version', [
+    # the version of .git_version must agree with VERSION
+    ('23.1.0-rc.1', f'{SHA}\n23.1.0-rc.2+170123.g012345678\n'),
+    ('23.1.0-rc.1', f'{SHA}\n23.1.0+170123.g012345678\n'),
+    ('23.1.0', f'{SHA}\n23.1.1\n'),
+    # an old "git describe" version or a downstream version
+    ('19.3.0', f'{SHA}\n19.3.0-7462-g565e5c65\n'),
+    ('18.2.1', f'{SHA}\n18.2.1-123.el9\n'),
+    # bad build metadata, no second line, an empty file
+    ('23.1.0', f'{SHA}\n23.1.0+a..b\n'),
+    ('23.1.0', f'{SHA}\n23.1.0+\n'),
+    ('23.1.0', f'{SHA}\n'),
+    ('23.1.0', ''),
+])
+def test_cli_git_tarball_invalid(capsys, tmp_path, monkeypatch, git_env, version,
+                                 git_version):
+    git_fails(capsys, tarball(tmp_path, monkeypatch, version, git_version))
+
+
+def test_cli_git_prefers_git_to_git_version_file(capsys, repo):
+    # In a git work tree, git decides. A stale src/.git_version is ignored.
+    (repo / 'src').mkdir()
+    (repo / 'src' / '.git_version').write_text(f'{SHA}\n23.1.0-rc.1\n')
+    sha9 = git(repo, 'rev-parse', 'HEAD')[:9]
+    assert git_kinds(capsys, repo / 'VERSION')['nice'] == f'23.1.0-rc.1+2.g{sha9}'
+
+
+def test_cli_git_worktree(capsys, repo, tmp_path):
+    # A git worktree is a work tree with its own top directory.
+    wt = tmp_path / 'wt'
+    git(repo, 'worktree', 'add', '-q', '-b', 'side', str(wt))
+    git(wt, 'commit', '-q', '--allow-empty', '-m', 'three')
+    sha9 = git(wt, 'rev-parse', 'HEAD')[:9]
+    result = git_kinds(capsys, wt / 'VERSION')
+    assert result['nice'] == f'23.1.0-rc.1+3.g{sha9}'
+    assert result['rpm-release'] == f'3.g{sha9}'
+
+
+def test_cli_git_worktree_tagged(capsys, repo, tmp_path):
+    git(repo, 'tag', '-a', '-m', 'release', 'v23.1.0-rc.1')
+    wt = tmp_path / 'wt'
+    git(repo, 'worktree', 'add', '-q', '--detach', str(wt), 'v23.1.0-rc.1')
+    assert git_kinds(capsys, wt / 'VERSION')['nice'] == '23.1.0-rc.1'
+
+
+def test_cli_git_shallow_clone(capsys, repo, tmp_path):
+    # In a shallow clone, "git rev-list --count" counts only the fetched
+    # commits. The count is unknown, so the build metadata is only g<sha>.
+    clone = tmp_path / 'shallow'
+    git(tmp_path, 'clone', '-q', '--depth', '1', f'file://{repo}', str(clone))
+    assert git(clone, 'rev-parse', '--is-shallow-repository') == 'true'
+    assert git(clone, 'rev-list', '--count', 'HEAD') == '1'
+    sha9 = git(clone, 'rev-parse', 'HEAD')[:9]
+    result = git_kinds(capsys, clone / 'VERSION')
+    assert result['nice'] == f'23.1.0-rc.1+g{sha9}'
+    assert result['rpm-release'] == f'g{sha9}'
+    assert result['deb-version'] == f'23.1.0~rc.1-g{sha9}.1'
+
+
+def test_cli_git_full_clone_has_count(capsys, repo, tmp_path):
+    clone = tmp_path / 'full'
+    git(tmp_path, 'clone', '-q', f'file://{repo}', str(clone))
+    sha9 = git(clone, 'rev-parse', 'HEAD')[:9]
+    assert git_kinds(capsys, clone / 'VERSION')['nice'] == f'23.1.0-rc.1+2.g{sha9}'
+
+
+def test_cli_unexpected_error_is_not_status_1(tmp_path, repo):
+    # Status 1 means "not valid". A bug must give a different status, so
+    # that make-dist does not take it for an argument of the old scheme.
+    site = tmp_path / 'site'
+    site.mkdir()
+    (site / 'sitecustomize.py').write_text(
+        'import subprocess\n'
+        'def run(*args, **kwargs):\n'
+        '    raise RuntimeError("unexpected")\n'
+        'subprocess.run = run\n')
+    env = dict(os.environ, PYTHONPATH=str(site))
+    out = subprocess.run(
+        [sys.executable, os.path.join(os.path.dirname(__file__), 'ceph_version.py'),
+         'nice', '--git', '--file', str(repo / 'VERSION')],
+        capture_output=True, text=True, env=env)
+    assert out.returncode not in (0, 1, 2)
+    assert out.stdout == ''
+    assert 'RuntimeError' in out.stderr
+
+
+def test_cli_git_matches_explicit_version(capsys, repo):
+    # make-debs.sh gives the "nice" version of --git to --version. Both
+    # paths must give the same package versions.
+    result = git_kinds(capsys, repo / 'VERSION')
+    for kind in ('full', 'nice', 'rpm-version', 'rpm-release', 'deb-upstream'):
+        assert cli(capsys, kind, '--version', result['nice'])[1] == result[kind] + '\n'
+    assert deb_of(capsys, result['nice']) == result['deb-version']
+
+
+# Package version ordering. The ticket gives this order of package versions.
+TICKET_ORDER = [
+    ('23.0.0-dev', '23.0.0~dev'),
+    ('23.0.0-rc.1', '23.0.0~rc.1'),
+    ('23.0.0-stream', '23.0.0~stream'),
+    ('23.0.1-dev', '23.0.1~dev'),
+    ('23.0.1-rc.1', '23.0.1~rc.1'),
+    ('23.0.1-stream', '23.0.1~stream'),
+    ('23.1.0-dev', '23.1.0~dev'),
+    ('23.1.0-rc.1', '23.1.0~rc.1'),
+    ('23.1.0', '23.1.0'),
+    ('23.1.1-dev', '23.1.1~dev'),
+    ('23.1.1', '23.1.1'),
+    ('23.1.2', '23.1.2'),
+    ('23.2.0-dev', '23.2.0~dev'),
+    ('23.2.0-rc.1', '23.2.0~rc.1'),
+    ('23.2.0', '23.2.0'),
+    ('24.0.0-dev', '24.0.0~dev'),
+]
+ADJACENT = list(zip(TICKET_ORDER, TICKET_ORDER[1:]))
+
+
+@pytest.mark.parametrize('semver, package', TICKET_ORDER)
+def test_package_version_of_ticket_order(capsys, semver, package):
+    assert cli(capsys, 'rpm-version', '--version', semver)[1] == package + '\n'
+    assert cli(capsys, 'deb-upstream', '--version', semver)[1] == package + '\n'
+
+
+def rpm_cmp(a, b):
+    """Compare two (version, release) tuples with RPM."""
+    rpm = pytest.importorskip('rpm')
+    return rpm.labelCompare(('0', a[0], a[1]), ('0', b[0], b[1]))
+
+
+def deb_lt(a, b):
+    """Return True if Debian version a sorts before Debian version b."""
+    debian_support = pytest.importorskip('debian.debian_support')
+    return debian_support.Version(a) < debian_support.Version(b)
+
+
+def rpm_of(capsys, version):
+    return (cli(capsys, 'rpm-version', '--version', version)[1].strip(),
+            cli(capsys, 'rpm-release', '--version', version)[1].strip())
+
+
+def deb_of(capsys, version, revision='1'):
+    return cli(capsys, 'deb-version', '--version', version,
+               '--deb-revision', revision)[1].strip()
+
+
+@pytest.mark.parametrize('lower, higher', ADJACENT)
+def test_rpm_ticket_order(capsys, lower, higher):
+    assert rpm_cmp(rpm_of(capsys, lower[0]), rpm_of(capsys, higher[0])) == -1
+
+
+@pytest.mark.parametrize('lower, higher', ADJACENT)
+def test_deb_ticket_order(capsys, lower, higher):
+    lo = cli(capsys, 'deb-upstream', '--version', lower[0])[1].strip()
+    hi = cli(capsys, 'deb-upstream', '--version', higher[0])[1].strip()
+    assert deb_lt(lo, hi)
+    assert deb_lt(deb_of(capsys, lower[0]), deb_of(capsys, higher[0]))
+
+
+@pytest.mark.parametrize('lower, higher', ADJACENT)
+def test_rpm_build_metadata_order(capsys, lower, higher):
+    # A build from git sorts after the tagged version and before the next
+    # version. A later commit sorts after an earlier commit.
+    tagged = rpm_of(capsys, lower[0])
+    build = rpm_of(capsys, lower[0] + '+170123.g0123456ab')
+    later = rpm_of(capsys, lower[0] + '+170124.gfedcba987')
+    assert rpm_cmp(tagged, build) == -1
+    assert rpm_cmp(build, later) == -1
+    assert rpm_cmp(later, rpm_of(capsys, higher[0])) == -1
+    assert rpm_cmp(later, rpm_of(capsys, higher[0] + '+1.g0123456ab')) == -1
+
+
+@pytest.mark.parametrize('revision', ['1', '1jammy'])
+@pytest.mark.parametrize('lower, higher', ADJACENT)
+def test_deb_build_metadata_order(capsys, lower, higher, revision):
+    tagged = deb_of(capsys, lower[0], revision)
+    build = deb_of(capsys, lower[0] + '+170123.g0123456ab', revision)
+    later = deb_of(capsys, lower[0] + '+170124.gfedcba987', revision)
+    assert deb_lt(tagged, build)
+    assert deb_lt(build, later)
+    assert deb_lt(later, deb_of(capsys, higher[0], revision))
+    assert deb_lt(later, deb_of(capsys, higher[0] + '+1.g0123456ab', revision))
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='cmake is not installed')
+@pytest.mark.parametrize('ver, sha, count, tagged', [
+    ('22.0.0-dev', SHA, 170123, False),
+    ('22.0.0-dev', SHA, None, False),
+    ('22.0.0-dev', SHA, 170123, True),
+    ('22.0.0-dev', None, 170123, False),
+    ('23.0.0-rc.1', SHA, 170123, False),
+    ('23.1.0', SHA, 0, False),
+    ('23.1.0', SHA, None, True),
+])
+def test_nice_version_matches_cmake(tmp_path, ver, sha, count, tagged):
+    # ceph_nice_version() in CephVersion.cmake and nice_version() must agree.
+    # CMake builds "ceph --version" and make-dist builds the tarball name.
+    script = tmp_path / 'nice.cmake'
+    cmake_count = '' if count is None else str(count)
+    script.write_text(
+        f'list(APPEND CMAKE_MODULE_PATH "{ROOT}/cmake/modules")\n'
+        'include(CephVersion)\n'
+        f'ceph_nice_version(v "{ver}" "{sha or ""}" "{cmake_count}" '
+        f'{"TRUE" if tagged else "FALSE"})\n'
+        'message("${v}")\n')
+    out = subprocess.run(['cmake', '-P', str(script)],
+                         capture_output=True, text=True, check=True)
+    # "message" writes to stderr
+    assert out.stderr.strip() == cv.nice_version(cv.parse(ver), sha, count, tagged)
