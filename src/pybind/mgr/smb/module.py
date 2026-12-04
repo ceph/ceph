@@ -780,7 +780,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
 
     def submit_smb_spec(self, spec: SMBSpec) -> None:
         """Submit a new or updated smb spec object to ceph orchestration."""
-        completion = self.apply_smb(spec)
+        completion = self.apply([spec], continue_on_error=False)
         orchestrator.raise_if_exception(completion)
 
     def remove_smb_service(self, service_name: str) -> None:

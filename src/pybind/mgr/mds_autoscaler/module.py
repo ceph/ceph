@@ -83,7 +83,7 @@ class MDSAutoscaler(orchestrator.OrchestratorClientMixin, MgrModule):
 
             self.log.info(f"fs {fs_name}: adjusting daemon count from {svc.spec.placement.count} to {want}")
             newspec = self.update_daemon_count(svc.spec, fs_name, want)
-            completion = self.apply_mds(newspec)
+            completion = self.apply([newspec], continue_on_error=False)
             orchestrator.raise_if_exception(completion)
         except orchestrator.OrchestratorError as e:
             self.log.exception(f"fs {fs_name}: exception while updating service: {e}")

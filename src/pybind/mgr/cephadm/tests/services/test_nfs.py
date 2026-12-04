@@ -1289,7 +1289,7 @@ class TestNFS:
                     placement=PlacementSpec(hosts=['test']),
                     clients_per_pool=3,
                 )
-                cephadm_module.apply_nfs(changed)
+                wait(cephadm_module, cephadm_module.apply([changed], continue_on_error=False))
                 stored = cephadm_module.spec_store['nfs.foo'].spec
                 assert cast(NFSServiceSpec, stored).clients_per_pool == 3
 
@@ -1299,7 +1299,7 @@ class TestNFS:
                     placement=PlacementSpec(hosts=['test']),
                     clients_per_pool=5,
                 )
-                cephadm_module.apply_nfs(grown)
+                wait(cephadm_module, cephadm_module.apply([grown], continue_on_error=False))
                 stored = cephadm_module.spec_store['nfs.foo'].spec
                 assert cast(NFSServiceSpec, stored).clients_per_pool == 5
 
@@ -1308,7 +1308,7 @@ class TestNFS:
                     service_id="foo",
                     placement=PlacementSpec(hosts=['test']),
                 )
-                cephadm_module.apply_nfs(silent)
+                wait(cephadm_module, cephadm_module.apply([silent], continue_on_error=False))
                 stored = cephadm_module.spec_store['nfs.foo'].spec
                 assert cast(NFSServiceSpec, stored).clients_per_pool == 5
 
@@ -1335,7 +1335,7 @@ class TestNFS:
                     clients_per_pool=3,
                 )
                 with pytest.raises(OrchestratorError, match="cannot be lowered"):
-                    cephadm_module.apply_nfs(shrunk)
+                    wait(cephadm_module, cephadm_module.apply([shrunk], continue_on_error=False))
                 stored = cephadm_module.spec_store['nfs.bar'].spec
                 assert cast(NFSServiceSpec, stored).clients_per_pool == 4
 
