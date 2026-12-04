@@ -6,7 +6,11 @@ declare global {
       text(): Chainable<string>;
       ceph2Login(username?: string, password?: string): Chainable<any>;
       checkAccessibility(subject: any, axeOptions?: any, skip?: boolean): void;
+      softVisit(url: string): Chainable<any>;
     }
+  }
+  interface Window {
+    navigateByUrl?: (url: string) => Promise<boolean>;
   }
 }
 // Disabling tslint rule since cypress-cucumber has
@@ -130,4 +134,19 @@ function a11yErrorLogger(violations: any) {
 
 Cypress.Commands.add('checkAccessibility', (subject: any, axeOptions?: any, skip?: boolean) => {
   cy.checkA11y(subject, axeOptions, a11yErrorLogger, skip);
+});
+
+/**
+ * Navigate via Angular Router when possible (no full browser reload).
+ * Falls back to cy.visit for the initial load or when navigateByUrl is absent.
+ * Hash URLs like "#/overview" are stripped to "/overview" for Router.navigateByUrl.
+ */
+Cypress.Commands.add('softVisit', (url: string) => {
+  const routerUrl = url.startsWith('#') ? url.slice(1) : url;
+  cy.window().then((win) => {
+    if (typeof win.navigateByUrl === 'function') {
+      return cy.wrap(win.navigateByUrl(routerUrl), { log: false });
+    }
+    return cy.visit(url);
+  });
 });
