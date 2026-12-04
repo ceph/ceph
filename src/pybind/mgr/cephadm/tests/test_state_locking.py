@@ -664,6 +664,46 @@ def test_smb_cluster_meta_lock_is_per_cluster(cephadm_module: CephadmOrchestrato
     assert acquired == [1]
 
 
+def test_grace_tool_entity_is_per_nodeid(cephadm_module: CephadmOrchestrator):
+    """run_grace_tool() writes a temporary auth entity and removes it in a
+    finally block. It runs once per daemon of one service, so a single
+    entity for the whole service would let the first call to finish delete
+    the keyring the others are still using: the id carries the nodeid."""
+    from cephadm.services.service_registry import service_registry
+    from ceph.deployment.service_spec import NFSServiceSpec
+
+    svc = service_registry.get_service('nfs')
+    spec = NFSServiceSpec(service_id='foo')
+    # hold every call inside the tool until all of them are there, so the
+    # entities really do have to coexist
+    inside = threading.Barrier(NUM_THREADS, timeout=10)
+    record = threading.Lock()
+    userids: List[str] = []
+    removed: List[str] = []
+
+    def fake_run(cmd: List[str], **kwargs: Any) -> Any:
+        with record:
+            userids.append(cmd[cmd.index('--userid') + 1])
+        inside.wait()
+        return mock.Mock(returncode=0, stdout=b'')
+
+    def fake_mon_command(cmd: dict) -> Tuple[int, str, str]:
+        if cmd.get('prefix') == 'auth rm':
+            with record:
+                removed.append(cmd['entity'])
+        return 0, '', ''
+
+    with mock.patch.object(svc, 'get_keyring_with_caps', return_value='[client.x]\n'), \
+            mock.patch.object(cephadm_module, 'check_mon_command', side_effect=fake_mon_command), \
+            mock.patch('cephadm.services.nfs.subprocess.run', side_effect=fake_run):
+        _run_in_threads(lambda i: svc.run_grace_tool(spec, 'add', f'node{i}'))
+
+    assert len(set(userids)) == NUM_THREADS, f'entity shared between calls: {userids}'
+    assert all(f'node{i}' in u for i, u in enumerate(sorted(userids)))
+    # each call cleans up its own entity and only its own
+    assert sorted(removed) == sorted(f'client.{u}' for u in userids)
+
+
 def test_concurrent_prepare_create_for_one_service(cephadm_module: CephadmOrchestrator):
     """End to end: prepare_create() for several daemons of one service at
     once - the thing all of the locking above exists for. Every call must
