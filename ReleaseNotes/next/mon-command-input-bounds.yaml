@@ -16,3 +16,10 @@ release-notes:
           argument constraint of a manager capability: it is not matched against the
           pattern, so the grant does not allow the command. No built-in manager
           profile carries such a constraint.
+    rados:
+      notes:
+        - |
+          A command for a monitor, a manager, an OSD or an MDS whose JSON is nested
+          deeper than eight levels is now refused with EINVAL before it is parsed.
+          This includes a complete command followed by such nesting, which used to run
+          because the text after the command's JSON object was ignored.
