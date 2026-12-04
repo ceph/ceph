@@ -582,6 +582,12 @@ This deletes the specified topic.
       considered an error.
     - Deleting a topic does not automatically delete all notifications associated
       with it.
+    - If another user then creates a topic of the same name, the notifications
+      that were configured with the deleted topic do not deliver to it. They
+      deliver to a topic of that name again only once the owner of the deleted
+      topic creates it again, or once they are configured again. This does not
+      apply to notifications created while the ``notification_v2`` zone feature
+      was not enabled: configure them again once it is enabled.
 
 The response has the following format:
 

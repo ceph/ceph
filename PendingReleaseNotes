@@ -72,6 +72,17 @@
   owner recorded keeps none; to record one, delete the topic, create it again,
   and configure the bucket notifications that name it again.
 
+* RGW: A bucket notification now delivers events only to a topic with the
+  same owner as the topic it was configured with. When a topic is deleted and
+  another user creates a topic of the same name, the notifications that named
+  the deleted topic no longer deliver to the new one; they deliver again once
+  the bucket owner configures them again with the new topic. A notification
+  whose topic had its owner changed by a ``CreateTopic`` update from a user
+  with the admin flag or a policy grantee, on an earlier release, stops
+  delivering in the same way, and is cured the same way. Notifications created
+  while the ``notification_v2`` zone feature was not enabled are not checked
+  this way; configure them again once the feature is enabled.
+
 * RGW: The STS ``AssumeRole`` and ``AssumeRoleWithWebIdentity`` actions now consult
   identity policy according to the AWS same-account and cross-account policy
   evaluation rules. They had previously only consulted the role's trust policy.
