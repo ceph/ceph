@@ -911,6 +911,7 @@ static int do_import(librados::Rados &rados, librbd::RBD &rbd,
   r = do_import_metadata(import_format, image, imagemetas);
   if (r < 0) {
     std::cerr << "rbd: failed to import image-meta" << std::endl;
+    image.close();
     goto err;
   }
 
