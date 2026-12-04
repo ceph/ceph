@@ -6928,6 +6928,10 @@ void RGWCopyObj::execute(optional_yield y)
     if (!have_matching) {
       copy_cksum_type = req_cksum_type;
     }
+  } else if (!s->src_object->get_attrs().count(RGW_ATTR_CKSUM)) {
+    /* a source without a checksum gets the default, as an upload without
+     * one does (rgw_default_checksum_algorithm) */
+    copy_cksum_type = rgw::putobj::default_cksum_type(s->cct);
   }
 
   bool high_precision_time = (s->system_request);

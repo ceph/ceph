@@ -40,7 +40,9 @@
   report the checksum like client-checksummed ones (HeadObject and GetObject
   with ``x-amz-checksum-mode: ENABLED``, GetObjectAttributes), and a multipart
   upload created without a checksum algorithm gets a full-object checksum.
-  The default, ``none``, keeps the previous behavior.
+  CopyObject of a source without a checksum also computes one, by reading
+  all of the source's data. The default, ``none``, keeps the previous
+  behavior.
 
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
