@@ -1269,6 +1269,11 @@ bool MDSDaemon::ms_handle_fast_authentication(Connection *con)
 void MDSDaemon::ms_handle_accept(Connection *con)
 {
   entity_name_t n(con->get_peer_type(), con->get_peer_global_id());
+
+  // parse the caps before taking mds_lock, like ms_handle_fast_authentication()
+  MDSAuthCaps auth_caps;
+  parse_caps(con->get_peer_caps_info(), auth_caps);
+
   std::lock_guard l(mds_lock);
   if (stopping) {
     return;
@@ -1303,7 +1308,7 @@ void MDSDaemon::ms_handle_accept(Connection *con)
     con->set_priv(RefCountedPtr{s});
   }
 
-  parse_caps(con->get_peer_caps_info(), s->auth_caps);
+  s->auth_caps = std::move(auth_caps);
 
   dout(10) << "ms_handle_accept " << con->get_peer_socket_addr() << " con " << con << " session " << s << dendl;
   if (s) {
