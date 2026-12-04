@@ -441,10 +441,39 @@ options:
   desc: Raise MON_DISK_BIG health warning when a Monitor's database is above this size
   fmt_desc: Raise ``HEALTH_WARN`` status when a Monitor's data
     store grows to be larger than this size, 15GB by default.
+    The effective threshold is adaptive (see ``mon_data_size_warn_per_osd``
+    and ``mon_data_size_warn_fs_fraction``) and is never lowered below this
+    base value.
   default: 15_G
   services:
   - mon
   with_legacy: true
+- name: mon_data_size_warn_per_osd
+  type: size
+  level: advanced
+  desc: Extra MON_DISK_BIG threshold budget per OSD (adaptive mon_data_size_warn)
+  fmt_desc: Added to the adaptive ``MON_DISK_BIG`` threshold as
+    ``num_osds * mon_data_size_warn_per_osd``. The effective threshold is
+    ``max(mon_data_size_warn, num_osds * mon_data_size_warn_per_osd)``, then
+    capped by ``mon_data_size_warn_fs_fraction`` of the mon data filesystem.
+    Set to 0 to disable the per-OSD term. Default (~5 MiB/OSD) is based on
+    measured healthy store growth on large clusters.
+  default: 5_M
+  services:
+  - mon
+- name: mon_data_size_warn_fs_fraction
+  type: float
+  level: advanced
+  desc: Cap adaptive mon_data_size_warn as a fraction of the mon data filesystem
+  fmt_desc: Caps the adaptive ``MON_DISK_BIG`` threshold at this fraction of
+    the filesystem that houses ``mon_data``, so a rising per-OSD threshold
+    cannot outrun ``MON_DISK_LOW`` / ``MON_DISK_CRIT``. The cap never lowers
+    the threshold below ``mon_data_size_warn``. Set to 0 to disable the cap.
+  default: 0.7
+  min: 0.0
+  max: 1.0
+  services:
+  - mon
 - name: mon_daemon_bytes
   type: size
   level: advanced
