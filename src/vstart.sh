@@ -184,6 +184,8 @@ ceph_osd=ceph-osd
 rgw_frontend="beast"
 rgw_compression=""
 rgw_store="rados"
+# with swift and swift_auth for the Swift user that do_rgw_create_users creates
+rgw_enable_apis="s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors"
 lockdep=${LOCKDEP:-1}
 spdk_enabled=0 # disable SPDK by default
 io_uring_enabled=0
@@ -977,6 +979,8 @@ $CCLIENTDEBUG
         ; uncomment the following to set LC days as the value in seconds;
         ; needed for passing lc time based s3-tests (can be verbose)
         ; rgw lc debug interval = 10
+
+        rgw enable apis = $rgw_enable_apis
         $(format_conf "${extra_conf}")
 EOF
     if [ "$rgw_store" == "dbstore" ] ; then
@@ -2054,6 +2058,7 @@ do_rgw()
 
     # Start server
     if [ "$cephadm" -gt 0 ]; then
+        ceph_adm config set client.rgw rgw_enable_apis "$rgw_enable_apis"
         ceph_adm orch apply rgw rgwTest
         return
     fi
