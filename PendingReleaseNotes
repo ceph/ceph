@@ -149,6 +149,11 @@
   pattern, so the grant does not allow the command. No built-in manager
   profile carries such a constraint.
 
+* MON, MGR, OSD, MDS: A command whose JSON is nested deeper than eight levels
+  is now refused with EINVAL before it is parsed. This includes a complete
+  command followed by such nesting, which used to run because the text after
+  the command's JSON object was ignored.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
