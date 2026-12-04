@@ -2948,6 +2948,16 @@ std::list<ESubtreeMap> ESubtreeMap::generate_test_instances()
 {
   std::list<ESubtreeMap> ls;
   ls.emplace_back();
+
+  auto& m = ls.emplace_back();
+  dirfrag_t root(inodeno_t(1), frag_t());
+  dirfrag_t bound(inodeno_t(0x10000000000), frag_t());
+  m.subtrees[root].push_back(bound);
+  m.expire_pos = 4194304;
+  m.ckpt = std::make_shared<SubtreeMapCkpt>();
+  m.ckpt->prev = 7;
+  m.ckpt->set[SubtreeMapCkpt::dir_key(1, bound)].append("fnode");
+  m.ckpt->rm.insert(SubtreeMapCkpt::dir_key(2, dirfrag_t(inodeno_t(0x10000000001), frag_t())));
   return ls;
 }
 
