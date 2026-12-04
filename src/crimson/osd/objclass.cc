@@ -45,6 +45,11 @@ static inline int execute_osd_op(cls_method_context_t hctx, OSDOp& op)
       ret = -err.value();
       return seastar::now();
     })).get(); // we're blocking here which requires `seastar::thread`.
+  // get() does not yield when the result is already there. A method
+  // that loops over such calls would hold the reactor for as long as it
+  // runs, so give way here once the task quota is used up. As with
+  // get(), an interval change during the yield is thrown from here.
+  interruptor::maybe_yield();
   return ret;
 }
 
