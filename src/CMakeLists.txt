@@ -95,16 +95,17 @@ else(ENABLE_GIT_VERSION)
   set(CEPH_GIT_NICE_VER "${CEPH_VERSION_FULL}")
 endif(ENABLE_GIT_VERSION)
 
-# the src/ceph_release file is 3 lines,
-#   <release number, e.g. '12' for luminous>
-#   <release name, e.g. 'luminous'>
-#   <release type: 'dev' for x.0.z, 'rc' or x.1.z, or 'stable' or x.2.z>
-# note that the release name is semi-redundant and must match CEPH_RELEASE_*
-# definitions in include/rados.h and common/ceph_strings.c.
-file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/ceph_release CEPH_RELEASE_FILE)
-list(GET CEPH_RELEASE_FILE 0 CEPH_RELEASE)
-list(GET CEPH_RELEASE_FILE 1 CEPH_RELEASE_NAME)
-list(GET CEPH_RELEASE_FILE 2 CEPH_RELEASE_TYPE)
+# The release number is the major version in the VERSION file. The release
+# type comes from the pre-release part of VERSION: 'dev', 'rc' or 'stable'.
+# The release name comes from ceph_release_t in common/ceph_releases.h. It
+# must match the CEPH_RELEASE_* definitions in include/rados.h and
+# common/ceph_strings.c.
+string(REGEX MATCH "^[0-9]+" CEPH_RELEASE "${CEPH_VERSION_CORE}")
+ceph_release_name(CEPH_RELEASE_NAME ${CEPH_RELEASE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/common/ceph_releases.h)
+ceph_release_type(CEPH_RELEASE_TYPE "${CEPH_VERSION_PRERELEASE}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/common/ceph_releases.h)
 
 configure_file(${CMAKE_SOURCE_DIR}/src/ceph.in
   ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ceph @ONLY)

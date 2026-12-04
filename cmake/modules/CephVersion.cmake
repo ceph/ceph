@@ -69,3 +69,50 @@ function(ceph_nice_version var full sha count tagged)
     endif()
   endif()
 endfunction()
+
+# ceph_release_type(<var> <prerelease>)
+#
+# Compute the release type from the pre-release part of VERSION
+# (including the leading "-", or empty):
+# - "-dev" is "dev".
+# - Any other pre-release, such as "-rc.1", is "rc".
+# - A version without a pre-release is "stable".
+function(ceph_release_type var prerelease)
+  if("${prerelease}" STREQUAL "")
+    set(${var} "stable" PARENT_SCOPE)
+  elseif("${prerelease}" MATCHES "^-dev(\\.|$)")
+    set(${var} "dev" PARENT_SCOPE)
+  else()
+    set(${var} "rc" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# ceph_release_name(<var> <major> <header>)
+#
+# Find the release name for the major version in the ceph_release_t enum of
+# <header> (src/common/ceph_releases.h). The enum starts with "unknown = 0",
+# so the position of a name is its release number. Stop with a fatal error
+# if the enum has no release with that number.
+function(ceph_release_name var major header)
+  file(READ "${header}" content)
+  string(REGEX MATCH "enum class ceph_release_t[^{]*{([^}]*)}" matched "${content}")
+  if(NOT matched)
+    message(FATAL_ERROR "cannot find ceph_release_t in ${header}")
+  endif()
+  set(body "${CMAKE_MATCH_1}")
+  string(REGEX REPLACE "//[^\n]*" "" body "${body}")
+  string(REGEX REPLACE "[ \t\r\n]" "" body "${body}")
+  string(REGEX REPLACE ",$" "" body "${body}")
+  string(REPLACE "," ";" names "${body}")
+  list(LENGTH names count)
+  if(major GREATER_EQUAL count)
+    message(FATAL_ERROR
+      "release ${major} is not in ceph_release_t in ${header}; add the new release name")
+  endif()
+  list(GET names ${major} name)
+  if("${name}" STREQUAL "max")
+    message(FATAL_ERROR
+      "release ${major} is not in ceph_release_t in ${header}; add the new release name")
+  endif()
+  set(${var} "${name}" PARENT_SCOPE)
+endfunction()
