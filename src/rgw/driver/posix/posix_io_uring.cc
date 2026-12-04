@@ -20,7 +20,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -890,8 +889,8 @@ struct UringReadWindow::Impl {
     : dpp(dpp), y(y), fd(fd),
       qd(std::clamp(qd, 1u, POSIX_URING_MAX_IODEPTH)),
       chunk_size(chunk_size > 0 ? chunk_size : 128 * 1024),
-      direct_io(direct_io), nsfs(nsfs), personality(personality),
-      resolve(std::move(resolve)) {}
+      direct_io(direct_io), resolve(std::move(resolve)), nsfs(nsfs),
+      personality(personality) {}
 
   int flush_submit() {
     if (pending_sqes == 0) {

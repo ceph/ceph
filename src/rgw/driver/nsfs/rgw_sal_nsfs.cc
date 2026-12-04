@@ -2445,11 +2445,6 @@ static void fill_demoted_entry(const std::string& obj_name,
   set_dir_entry_owner(bde, d.owner_ret, d.owner, bucket_owner);
 }
 
-static inline int copy_dir_fd(int old_fd)
-{
-  return openat(old_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-}
-
 /* Read an object's attributes, through one format or through two.
  *
  * `alt` is the fallback strategy and is null everywhere but
@@ -11865,7 +11860,6 @@ int NSFSBucket::list_multiparts(const DoutPrefixProvider *dpp,
    * converting. */
   nsfs::MPUStrategy* layouts[2] = { mpu_strategy(), mpu_fallback() };
   std::unique_ptr<nsfs::Directory> roots[2];
-  nsfs::Directory* scans[2] = { nullptr, nullptr };
   int ret = 0;
 
   for (int i = 0; i < 2; ++i) {
@@ -11888,7 +11882,6 @@ int NSFSBucket::list_multiparts(const DoutPrefixProvider *dpp,
       }
       scan = roots[i].get();
     }
-    scans[i] = scan;
 
     ret = scan->for_each(dpp, [&, mpu, scan] (const char* name) {
     /* What upload is here, if any.  The nsfs format returns it from the
