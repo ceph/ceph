@@ -3,16 +3,32 @@
 prepare_create() is meant to run for several daemons at once, so the
 components that own shared state guard it themselves. Some of those critical
 sections nest, so every lock in the module has a rank and locks are only ever
-taken in increasing rank order. The ranks, and the leaf locks that nest with
-nothing and are outside the order, are listed here as they are introduced.
+taken in increasing rank order:
 
-Blocking I/O under a lock is allowed - mon store writes, RADOS round-trips -
-but it costs concurrency, so keep the section as small as the invariant
-allows.
+    1. AgentEndpoint._client_ssl_lock  (the cached client TLS context)
+    2. CertMgr._service_locks          (every get/save/renew/remove of a
+                                        cert/key *pair*, keyed by
+                                        (service, host))
+    3. TLSObjectStore._target_locks    (save/rm of one TLS object, keyed by
+                                        (obj_name, target))
+    4. CertMgr._registry_lock          (the known-name/consumer registry)
+
+Locks introduced later are added to this list with their rank.
+
+Rank 2 is what keeps a cert and its key consistent: the stores guard one
+object each, so anything touching both takes the pair lock around them. Reads
+take it too - a reader that skipped it could see the renewed certificate next
+to the key it replaced.
+
+Blocking I/O under a lock is allowed - the TLS object store writes to the mon
+store under its target lock - but it costs concurrency, so keep the section as
+small as the invariant allows.
 
 The locks are reentrant because a section sometimes calls another one on the
-same key. Re-entering one key is fine; taking a lock of a lower rank while
-holding one is not.
+same key: get_or_create_self_signed_cert() holds the pair lock and then calls
+get_self_signed_tls_credentials() and save_self_signed_cert_key_pair(), which
+take it again. Re-entering one key is fine; taking a lock of a lower rank
+while holding one is not.
 """
 from contextlib import contextmanager
 from threading import Lock, RLock

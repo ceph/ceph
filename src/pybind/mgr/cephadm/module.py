@@ -4612,8 +4612,11 @@ Then run the following:
             self._raise_non_editable_cert_error(cert_name, consumer, service_name, hostname)
 
         key_name = cert_name.replace('_cert', '_key')
-        self.cert_mgr.save_cert(cert_name, cert, service_name, hostname, user_made=True, editable=True)
-        self.cert_mgr.save_key(key_name, key, service_name, hostname, user_made=True, editable=True)
+        # written as a pair, so a daemon being prepared meanwhile never reads
+        # this certificate next to the key it replaces
+        self.cert_mgr.save_cert_key_pair(
+            cert_name, key_name, cert, key,
+            service_name=service_name, host=hostname, user_made=True, editable=True)
         return "Certificate/key pair set correctly"
 
     @handle_orch_error

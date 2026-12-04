@@ -10,6 +10,7 @@ from cephadm.tlsobject_store import (TLSOBJECT_STORE_PREFIX, TLSOBJECT_STORE_TAR
                                      TLSObjectStore, TLSObjectScope)
 from cephadm.module import CephadmOrchestrator
 from cephadm.cert_mgr import CertInfo, CertMgr
+from ceph.deployment.tls_utils import extract_ips_and_fqdns_from_cert
 
 EXPIRED_CERT = """
 -----BEGIN CERTIFICATE-----
@@ -1042,6 +1043,41 @@ class TestCertMgr(object):
         with mock.patch.object(cert_mgr.ssl_certs, "renew_cert", return_value=("mock_new_cert", "mock_new_key")) as renew_mock:
             cert_mgr._renew_self_signed_certificate(cert_info, cert_obj)
             renew_mock.assert_called_once()
+
+    @mock.patch("cephadm.module.CephadmOrchestrator.set_store")
+    def test_get_or_create_self_signed_cert_san_change(self, _set_store, cephadm_module: CephadmOrchestrator):
+        """With regenerate_on_san_change, a cephadm-signed cert is kept while
+        its SANs are the ones generate_cert() would produce now, and replaced
+        when they are not."""
+        cert_mgr = cephadm_module.cert_mgr
+        cert_mgr.register_self_signed_cert_key_pair('svc')
+        fqdn = 'host1.ceph.com'
+        # the fqdn is also given as a custom SAN, and one SAN is upper case:
+        # the cert holds each name once, lower cased, so a comparison that
+        # does not match generate_cert() would regenerate on every call
+        sans = [fqdn, 'ALIAS.ceph.com']
+
+        def get(ips, custom_sans=sans, **kw):
+            return cert_mgr.get_or_create_self_signed_cert(
+                'svc', 'host1', None, [fqdn], ips, custom_san_list=custom_sans, **kw)
+
+        first = get(['1.2.3.4'], regenerate_on_san_change=True)
+        assert extract_ips_and_fqdns_from_cert(first.cert) == (
+            ['1.2.3.4'], ['alias.ceph.com', fqdn, fqdn])
+        # same inputs: the stored pair is reused, although the fqdn is in the
+        # cert twice (as the host fqdn and as a custom SAN) and one SAN was
+        # asked for in upper case
+        assert get(['1.2.3.4'], regenerate_on_san_change=True) == first
+        # a cert issued for one address is replaced when another is asked for
+        changed_ip = get(['1.2.3.5'], regenerate_on_san_change=True)
+        assert changed_ip.cert != first.cert
+        assert extract_ips_and_fqdns_from_cert(changed_ip.cert)[0] == ['1.2.3.5']
+        # ... and so is one whose custom SAN is gone
+        changed_san = get(['1.2.3.5'], custom_sans=[fqdn], regenerate_on_san_change=True)
+        assert changed_san.cert != changed_ip.cert
+        assert extract_ips_and_fqdns_from_cert(changed_san.cert) == (['1.2.3.5'], [fqdn, fqdn])
+        # without the flag the stored pair is reused whatever the SANs are
+        assert get(['9.9.9.9'], custom_sans=[]) == changed_san
 
     @mock.patch("cephadm.module.CephadmOrchestrator.set_store")
     def test_health_errors_appending(self, _set_store, cephadm_module: CephadmOrchestrator):
