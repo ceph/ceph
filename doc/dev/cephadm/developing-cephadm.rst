@@ -412,7 +412,7 @@ the ``--set-version-var`` or ``-S`` option. The values should take the form
 * ``CEPH_RELEASE_NAME``
 * ``CEPH_RELEASE_TYPE``
 
-Example: ``./src/cephadm/build.py -SCEPH_GIT_VER=$(git rev-parse HEAD) -SCEPH_GIT_NICE_VER=$(git describe) /tmp/cephadm``
+Example: ``./src/cephadm/build.py -SCEPH_GIT_VER=$(git rev-parse HEAD) -SCEPH_GIT_NICE_VER=$(./src/script/ceph_version.py nice --git) /tmp/cephadm``
 
 Typically these values will be passed to build.py by other, higher level, build
 tools - such as cmake.

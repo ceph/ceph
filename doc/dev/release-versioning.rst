@@ -1,0 +1,234 @@
+.. _dev-release-versioning:
+
+==================================
+Release version numbers (VERSION)
+==================================
+
+Ceph takes its version from the ``VERSION`` file at the top of the source tree.
+Ceph does not use the ancestry of git tags to find the version.
+See `tracker issue 78900 <https://tracker.ceph.com/issues/78900>`_ for the proposal.
+
+The first line of the ``VERSION`` file holds the version.
+The version follows `Semantic Versioning 2.0 <https://semver.org>`_, with the limits below.
+Examples are ``22.0.0-dev``, ``23.0.0-rc.1`` and ``23.1.0``.
+
+The format is ``X.Y.Z[-P1[.P2]...]``:
+
+* ``X``, ``Y`` and ``Z`` are decimal numbers without leading zeros.
+* Each pre-release identifier ``P`` has one or more characters of ``[0-9A-Za-z]``.
+  An identifier cannot contain ``-``.
+* The file cannot contain build metadata (``+...``).
+* The tools ignore spaces, tabs and carriage returns at the end of the line.
+  The tools also ignore all lines after the first line.
+
+In the Ceph scheme, the first pre-release identifier starts with a letter: ``dev``, ``rc`` or ``stream``.
+A number directly after ``X.Y.Z-`` is not a pre-release.
+It is the commit count of an earlier ``git describe`` version (``19.3.0-7462-g565e5c65``)
+or a downstream package release (``18.2.1-123.el9``).
+The tools keep their earlier behavior for these strings.
+
+How the version is used
+=======================
+
+``CMakeLists.txt``
+  CMake reads ``VERSION`` and checks the format. The build fails if the string is not valid.
+  CMake uses the numeric ``X.Y.Z`` part as the project version.
+  ``cmake/modules/CephVersion.cmake`` has the helper functions.
+
+Release number, name and type
+  The release number is the major version of ``VERSION``.
+  The release type is ``dev`` for ``-dev``, ``rc`` for any other pre-release, and ``stable`` for a release.
+  The release name is the entry of ``ceph_release_t`` in ``src/common/ceph_releases.h`` at the release number.
+  CMake stops if the enum has no entry for the release number.
+  There is no separate release file. Add the new name to the enum when ``VERSION`` moves to a new major version.
+
+``ceph --version``
+  The version string is the content of ``VERSION``.
+  If ``HEAD`` does not have the release tag ``v<VERSION>``, CMake adds build metadata: ``+<N>.g<short sha>``.
+  ``N`` is the number of commits of ``HEAD`` (``git rev-list --count HEAD``).
+  The short sha has 9 characters.
+  Example: ``ceph version 22.0.0-dev+170123.g0123456ab``.
+  If git cannot count the commits, the build metadata is ``+g<short sha>``.
+  This is also the result in a shallow clone, where the count of the fetched commits is too small.
+  Such versions do not sort by age. Use a full clone for builds that you publish.
+  With ``-DENABLE_GIT_VERSION=OFF``, the version string is the content of ``VERSION`` and the sha is ``no_version``.
+  SemVer ignores build metadata when it compares versions.
+  ``make-dist`` puts the same string in the tarball name and in ``src/.git_version``.
+
+``src/script/ceph_version.py``
+  The script prints the version strings for the packaging tools.
+  The commands are ``full``, ``core``, ``nice``, ``rpm-version``, ``rpm-release``,
+  ``deb-upstream``, ``deb-version``, ``release``, ``release-name`` and ``release-type``.
+  With ``--git``, the script reads the sha, the commit count and the release tag from git.
+  The script uses git only if the directory of the ``VERSION`` file is the top directory of a git work tree.
+  If it is not, the script reads ``src/.git_version``, which ``make-dist`` writes into a source tarball.
+  If that file does not exist, the script fails. It does not print a version without a git state.
+  Only an annotated tag ``v<VERSION>`` on ``HEAD`` is a release tag.
+  With ``--version <string>``, the script uses an explicit ``X.Y.Z[-pre][+build]`` string
+  in place of the ``VERSION`` file and git.
+  The first pre-release identifier of an explicit string must start with a letter.
+  The script rejects all other strings, for example ``19.3.0-7462-g565e5c65`` and ``18.2.1-123.el9``.
+  The exit status is ``0`` for success, ``1`` for a version or a git state that is not valid,
+  ``2`` for a usage error and ``3`` for an internal error.
+
+RPM packages
+  ``Version`` is ``X.Y.Z[~pre]``. The ``-`` of the pre-release part becomes ``~``.
+  The ``~`` sorts the pre-release before the release: ``23.0.0~dev`` < ``23.0.0~rc.1`` < ``23.0.0``.
+  ``Release`` is the build metadata, for example ``170123.g0123456ab``.
+  ``Release`` is ``0`` for a build of the release tag, and ``g<short sha>`` for a build without a commit count.
+
+Debian packages
+  The upstream version is ``X.Y.Z[~pre]``, as for RPM.
+  The build metadata goes into the Debian revision, before the packaging revision.
+  Examples are ``22.0.0~dev-170123.g0123456ab.1jammy`` and ``23.1.0-1jammy``.
+  The orig tarball has the name ``ceph_<upstream version>.orig.tar.bz2``.
+
+``make-dist``, ``make-srpm.sh`` and ``make-debs.sh``
+  Without a version argument, ``make-dist`` and ``make-debs.sh`` use ``ceph_version.py --git``.
+  The tarball and its top directory have the name ``ceph-<version>``,
+  for example ``ceph-22.0.0-dev+170123.g0123456ab``.
+  An explicit ``X.Y.Z[-pre][+build]`` argument gives the same package versions.
+  For an argument that ``ceph_version.py`` rejects with exit status ``1``, the scripts keep the earlier rules:
+  ``19.3.0-7462-g565e5c65`` gives the RPM version ``19.3.0`` and the release ``7462.g565e5c65``.
+  The scripts then print a message that they use the old rules.
+  The scripts stop on each other failure of ``ceph_version.py``, and on each failure without a version argument.
+
+``src/script/build-with-container.py``
+  With ``--srpm-match versionglob``, the script finds the SRPM by its file name:
+  ``ceph-<RPM version>-<RPM release>.*.src.rpm``.
+  Without ``--ceph-version``, the script computes the name from ``VERSION`` and git, as ``make-dist`` does.
+  If the script cannot get the git state, it stops. Then give the version with ``--ceph-version``.
+
+Container images
+  A container image tag cannot contain ``+``. The tools replace it with ``-``.
+  ``container/build.sh`` gives a release image the tag ``v<version>-<build date>``.
+  Its default version is the output of ``ceph_version.py nice --git``.
+  If that command fails, the script stops. Then set ``VERSION`` in the environment.
+  An image of a commit without the release tag is a development build.
+  Its tag has a build part, for example ``v23.1.0-5.gabcdef123-20261201``.
+
+  ``container/make-manifest-list.py`` pushes these tags:
+
+  * For a release: ``vX``, ``vX.Y``, ``vX.Y.Z`` and ``vX.Y.Z-<date>``.
+  * For a pre-release: ``vX.Y.Z-<pre>`` and ``vX.Y.Z-<pre>-<date>``.
+  * For a development build: its own tag, with and without the date.
+
+  Thus a pre-release or a development build does not move the tags ``vX``, ``vX.Y`` and ``vX.Y.Z``.
+  ``--version vX.Y.Z`` selects only the release builds of that version.
+  ``--version vX.Y.Z-<pre>`` selects only the builds of that pre-release.
+  A version with a build part selects only that development build.
+  A prefix such as ``v20.2`` selects the newest release that starts with it.
+  The script ignores a tag of an unknown form and prints a warning.
+  It does not select a tag of the earlier ``vX.Y.Z-N-g<sha>-<date>`` form.
+  The exit status is ``1`` if no tag matches.
+
+Daemons
+  ``ceph_version_short`` in the daemon metadata is the version string of ``ceph --version``.
+  ``src/common/short_version.h`` has the functions that check and compare these strings.
+  ``ceph osd ok-to-upgrade`` accepts ``X.Y.Z[-pre][+build]``,
+  the earlier ``X.Y.Z-N-g<sha>`` format and the downstream ``X.Y.Z-N.el<N><text>`` format.
+  The ``DAEMON_OLD_VERSION`` health check finds the newest version with SemVer precedence.
+  For one ``X.Y.Z``, a pre-release is lower than the release,
+  and a build of the earlier format is higher than the release.
+  If two versions differ only in the build metadata, the build metadata gives the order.
+  A string with an unknown suffix after ``X.Y.Z``, for example ``19.2.1.5``, is ordered by its ``X.Y.Z`` part.
+  It is lower than the other versions with the same ``X.Y.Z`` part.
+
+Other tools
+  ``cephadm add-repo --version`` accepts ``X.Y.Z[-pre]`` and refuses build metadata.
+  The dashboard upgrade page shows a development build without its build metadata.
+  ``src/script/redmine-upkeep.py`` sets "Released In" from the stable release tags:
+  ``vX.2.Z`` up to release 22, and ``vX.Y.Z`` with ``Y >= 1`` and no pre-release part from release 23.
+  ``src/test/encoding/generate-corpus-objects.sh`` names the corpus directory after the version,
+  so the directory name can contain ``+``.
+
+cephadm
+  ``CephVersion`` in ``src/pybind/mgr/cephadm/utils.py`` parses and compares versions.
+  The upgrade checks accept ``-dev``, ``-rc.N`` and ``-stream`` versions.
+  The checks also accept the old ``X.Y.Z-N-g<sha>`` strings of earlier releases and downstream strings.
+  A suffix that starts with a digit is not a pre-release. Such a version is higher than its ``X.Y.Z`` release.
+  For a target that is not a valid version, for example ``19.2``, cephadm uses the leading numbers.
+  In one major release, cephadm refuses a downgrade to an earlier minor release
+  and a downgrade to a pre-release that is lower than the current version.
+  See :ref:`cephadm-downgrading`.
+  A container image tag cannot contain ``+``.
+  For ``ceph orch upgrade start --ceph-version`` and ``ceph orch upgrade check --ceph-version``,
+  cephadm replaces the ``+`` of the build metadata with ``-`` in the image tag.
+  Example: ``22.0.0-dev+170123.g0123456ab`` gives the image tag ``v22.0.0-dev-170123.g0123456ab``.
+
+Precedence
+==========
+
+SemVer gives this order::
+
+  23.0.0-dev < 23.0.0-rc.1 < 23.0.0-rc.2 < 23.0.0-stream < 23.0.0 < 23.1.0
+
+Upgrades and the N-2 limit
+==========================
+
+Ceph supports an upgrade from the two previous major releases.
+For example, a cluster on release 20 (tentacle) can upgrade to 22 but not to 23.
+
+The limit comes from the release number, which is the major version of ``VERSION``,
+and from the ``min_mon_release`` and ``require_osd_release`` values of the cluster.
+The limit does not depend on the pre-release part of ``VERSION``.
+A change of ``VERSION`` from ``22.0.0-dev`` to ``22.0.0-rc.1`` does not move the limit.
+A change to ``23.0.0-dev`` moves the limit.
+
+``main`` can be up to three releases ahead of the oldest stable release.
+Upgrade tests from a release older than N-2 must be removed when ``VERSION`` moves.
+
+Test the version logic
+======================
+
+The tests below do not need a cluster:
+
+* ``src/pybind/mgr/cephadm/tests/test_ceph_version.py``: parsing, ordering,
+  and the cephadm upgrade checks for upgrades from tentacle and umbrella.
+* ``src/script/test_ceph_version.py``: ``src/script/ceph_version.py`` and packaging versions.
+  The package order tests need the ``rpm`` and ``debian`` Python modules. Without them, pytest skips these tests.
+* ``src/script/test_build_with_container.py``: the SRPM file name pattern of ``build-with-container.py``.
+* ``container/test_make_manifest_list.py``: the tag rules of ``make-manifest-list.py``.
+* ``src/script/test_redmine_upkeep.py``: the stable release tags.
+* ``src/test/common/test_short_version.cc``: the version check and the version order
+  of the daemons (ctest ``unittest_short_version``).
+* ``src/test/cmake/test_ceph_version.cmake``: CMake helpers (ctest ``cmake_ceph_version``).
+* ``src/script/check_qa_upgrade_suites.py``: ctest ``check_qa_upgrade_suites``.
+  Its unit tests are in ``src/script/test_check_qa_upgrade_suites.py``.
+  The script checks that the ``qa/suites/upgrade/*-x`` suites match ``VERSION``,
+  that ``qa/releases/<name>.yaml`` exists for each release from N-2 up to ``VERSION``,
+  that each start point of the ``fs``, ``orch/cephadm`` and ``rados`` upgrade suites is in the N-2 span,
+  and that each ``ceph osd require-osd-release`` command in an upgrade suite
+  names the release of ``VERSION``.
+
+These standalone tests start daemons and need a build:
+
+* ``qa/standalone/misc/ok-to-upgrade.sh``: ``ceph osd ok-to-upgrade`` with the version formats.
+* ``qa/standalone/misc/ver-health.sh``: the version order of ``DAEMON_OLD_VERSION``.
+
+QA suites
+=========
+
+The upgrade suites write the name of the release on ``main`` in each
+``ceph osd require-osd-release`` command. For example:
+
+.. code-block:: bash
+
+   ceph osd require-osd-release vampire
+
+Change the name in all upgrade suites when ``VERSION`` moves to a new
+major version. Run ``src/script/check_qa_upgrade_suites.py`` to find the commands
+that still name an older release. Run the ``require-osd-release`` command
+only after all monitors run the new release.
+
+Tools outside the tree
+======================
+
+The release jobs of ``ceph-build`` must agree with this scheme:
+
+* A release job changes the ``VERSION`` file. ``CMakeLists.txt`` has no ``VERSION X.Y.Z`` line to edit,
+  and ``src/ceph_release`` does not exist.
+* A build job calls ``make-dist`` without a version, or with the output of ``ceph_version.py nice --git``.
+  A ``git describe`` string as the version selects the earlier rules, and the package version then does not come from ``VERSION``.
+* A build job uses a full clone, so that the build metadata has the commit count.
+* The release tag is the annotated tag ``v<VERSION>`` on the commit that sets ``VERSION``.
