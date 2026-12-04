@@ -6,44 +6,47 @@
 The Gateway Won't Start
 =======================
 
-If you cannot start the gateway (i.e., there is no existing ``pid``), 
-check to see if there is an existing ``.asok`` file from another 
-user. If an ``.asok`` file from another user exists and there is no
-running ``pid``, remove the ``.asok`` file and try to start the
-process again. This may occur when you start the process as a ``root`` user and 
-the startup script is trying to start the process as a 
-``www-data`` or ``apache`` user and an existing ``.asok`` is 
-preventing the script from starting the daemon.
+``radosgw`` embeds its HTTP frontend (Beast by default; see
+:ref:`rgw_frontends`). It does not run behind a separate Apache or NGINX
+process.
 
-The radosgw init script (/etc/init.d/radosgw) also has a verbose argument that
-can provide some insight as to what could be the issue::
+If the gateway will not start (no running ``radosgw`` process), check:
 
-  /etc/init.d/radosgw start -v
+* The daemon log under ``/var/log/ceph`` for frontend bind failures (for
+  example a port already in use) or authentication/keyring errors.
+* That ``rgw_frontends`` is set to a supported frontend such as
+  ``beast port=8080``. The old FastCGI frontend is no longer available.
+* For a leftover admin socket (``.asok``) under ``/var/run/ceph`` from a
+  previous run as a different user. If the socket file exists and there is
+  no process holding it, remove the stale ``.asok`` and start the daemon
+  again.
 
-or ::
+On systemd-based deployments, inspect the unit status for more detail::
 
-  /etc/init.d radosgw start --verbose
+  systemctl status ceph-radosgw@rgw.`hostname -s`
+  journalctl -u ceph-radosgw@rgw.`hostname -s`
 
 HTTP Request Errors
 ===================
 
-Examining the access and error logs for the web server itself is
-probably the first step in identifying what is going on.  If there is
-a 500 error, that usually indicates a problem communicating with the
-``radosgw`` daemon.  Ensure the daemon is running, its socket path is
-configured, and that the web server is looking for it in the proper
-location.
+Start with the ``radosgw`` daemon log under ``/var/log/ceph``. A 500
+response usually means the embedded frontend accepted the HTTP request but
+the gateway failed while handling it, or that no healthy ``radosgw``
+process is listening on the configured endpoint. Confirm the daemon is
+running and that clients are connecting to the Beast (or Civetweb) port
+configured in ``rgw_frontends``.
 
 
 Crashed ``radosgw`` process
 ===========================
 
-If the ``radosgw`` process dies, you will normally see a 500 error
-from the web server (Apache, NGINX, etc.).  In that situation, simply
-restarting radosgw will restore service.
+If the ``radosgw`` process dies, clients typically see connection
+failures or HTTP 500 responses from the gateway itself. Restarting
+``radosgw`` restores service once the process is healthy again.
 
-To diagnose the cause of the crash, check the log in ``/var/log/ceph``
-and/or the core file (if one was generated).
+To diagnose the crash, check the log in ``/var/log/ceph`` and/or the core
+file (if one was generated). The daemon admin socket (see below) is only
+available while the process is running.
 
 
 Blocked ``radosgw`` Requests

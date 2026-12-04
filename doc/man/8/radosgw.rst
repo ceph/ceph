@@ -16,9 +16,9 @@ Description
 ===========
 
 :program:`radosgw` is an HTTP REST gateway for the RADOS object store, a part
-of the Ceph distributed storage system. It is implemented as a FastCGI
-module using libfcgi, and can be used in conjunction with any FastCGI
-capable web server.
+of the Ceph distributed storage system. It embeds an HTTP frontend (Beast by
+default; Civetweb is also available) and does not require a separate FastCGI
+capable web server. See :ref:`rgw_frontends` for frontend options.
 
 
 Options
@@ -53,10 +53,6 @@ Options
 
    Run in foreground, log to usual location
 
-.. option:: --rgw-region=region
-
-   The region where radosgw runs
-
 .. option:: --rgw-zone=zone
 
    The zone where radosgw runs
@@ -65,102 +61,17 @@ Options
 Configuration
 =============
 
-Earlier RADOS Gateway had to be configured with ``Apache`` and ``mod_fastcgi``.
-Now, ``mod_proxy_fcgi`` module is used instead of ``mod_fastcgi``.
-``mod_proxy_fcgi`` works differently than a traditional FastCGI module. This
-module requires the service of ``mod_proxy`` which provides support for the
-FastCGI protocol. So, to be able to handle FastCGI protocol, both ``mod_proxy``
-and ``mod_proxy_fcgi`` have to be present in the server. Unlike ``mod_fastcgi``,
-``mod_proxy_fcgi`` cannot start the application process. Some platforms have
-``fcgistarter`` for that purpose. However, external launching of application
-or process management may be available in the FastCGI application framework
-in use.
-
-``Apache`` must be configured in a way that enables ``mod_proxy_fcgi`` to be
-used with localhost tcp.
-
-The following steps show the configuration in Ceph's configuration file i.e,
-``/etc/ceph/ceph.conf`` and the gateway configuration file i.e,
-``/etc/httpd/conf.d/rgw.conf`` (RPM-based distros) or
-``/etc/apache2/conf-available/rgw.conf`` (Debian-based distros) with localhost
-tcp:
-
-#. For distros with Apache 2.2 and early versions of Apache 2.4 that use
-   localhost TCP, append the following contents to ``/etc/ceph/ceph.conf``::
+Configure the gateway client in ``ceph.conf`` (or via the central config
+store). A minimal Beast example listening on port 8080::
 
 	[client.radosgw.gateway]
 	host = {hostname}
 	keyring = /etc/ceph/ceph.client.radosgw.keyring
 	log_file = /var/log/ceph/client.radosgw.gateway.log
-	rgw_frontends = fastcgi socket_port=9000 socket_host=0.0.0.0
-	rgw_print_continue = false
+	rgw_frontends = beast port=8080
 
-#. Add the following content in the gateway configuration file:
-
-   For Debian/Ubuntu add in ``/etc/apache2/conf-available/rgw.conf``::
-
-		<VirtualHost *:80>
-		ServerName localhost
-		DocumentRoot /var/www/html
-
-		ErrorLog /var/log/apache2/rgw_error.log
-		CustomLog /var/log/apache2/rgw_access.log combined
-
-		# LogLevel debug
-
-		RewriteEngine On
-
-		RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization},L]
-
-		SetEnv proxy-nokeepalive 1
-
-		ProxyPass / fcgi://localhost:9000/
-
-		</VirtualHost>
-
-   For CentOS/RHEL add in ``/etc/httpd/conf.d/rgw.conf``::
-
-		<VirtualHost *:80>
-		ServerName localhost
-		DocumentRoot /var/www/html
-
-		ErrorLog /var/log/httpd/rgw_error.log
-		CustomLog /var/log/httpd/rgw_access.log combined
-
-		# LogLevel debug
-
-		RewriteEngine On
-
-		RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization},L]
-
-		SetEnv proxy-nokeepalive 1
-
-		ProxyPass / fcgi://localhost:9000/
-
-		</VirtualHost>
-
-#. Add the following content in the gateway configuration file:
-
-   For CentOS/RHEL add in ``/etc/httpd/conf.d/rgw.conf``::
-
-		<VirtualHost *:80>
-		ServerName localhost
-		DocumentRoot /var/www/html
-
-		ErrorLog /var/log/httpd/rgw_error.log
-		CustomLog /var/log/httpd/rgw_access.log combined
-
-		# LogLevel debug
-
-		RewriteEngine On
-
-		RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization},L]
-
-		SetEnv proxy-nokeepalive 1
-
-		ProxyPass / unix:///var/run/ceph/ceph.radosgw.gateway.fastcgi.sock|fcgi://localhost:9000/
-
-		</VirtualHost>
+See :ref:`rgw_frontends` for Beast and Civetweb options, including SSL
+endpoints.
 
 #. Generate a key for radosgw to use for authentication with the cluster. ::
 
@@ -171,17 +82,10 @@ tcp:
 
 	ceph auth add client.radosgw.gateway --in-file=keyring.radosgw.gateway
 
-#. Start Apache and radosgw.
+#. Start the radosgw service, for example::
 
-   Debian/Ubuntu::
-
-		sudo /etc/init.d/apache2 start
-		sudo /etc/init.d/radosgw start
-
-   CentOS/RHEL::
-
-		sudo apachectl start
-		sudo /etc/init.d/ceph-radosgw start
+	systemctl start ceph-radosgw@rgw.`hostname -s`
+	systemctl enable ceph-radosgw@rgw.`hostname -s`
 
 Usage Logging
 =============
