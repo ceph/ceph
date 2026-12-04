@@ -112,7 +112,7 @@ from .inventory import (
 from .upgrade import CephadmUpgrade
 from .template import TemplateMgr
 from .utils import CEPH_IMAGE_TYPES, RESCHEDULE_FROM_OFFLINE_HOSTS_TYPES, forall_hosts, \
-    cephadmNoImage, SpecialHostLabels, is_fips_enabled
+    cephadmNoImage, SpecialHostLabels, is_fips_enabled, ceph_version_image_tag
 from .configchecks import CephadmConfigChecks
 from .offline_watcher import OfflineHostWatcher
 from .tuned_profiles import TunedProfileUtils
@@ -5383,7 +5383,7 @@ Then run the following:
             raise OrchestratorError("check aborted - you have hosts in maintenance state")
 
         if version:
-            target_name = self.container_image_base + ':v' + version
+            target_name = self.container_image_base + ':' + ceph_version_image_tag(version)
         elif image:
             target_name = image
         else:
