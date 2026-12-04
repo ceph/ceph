@@ -127,7 +127,7 @@ set(librgw_common_srcs
   sal/driver_manager.cc
   sal/object.cc
   sal/restore.cc
-  sal/filter/driver.cc
+  sal/filter/forwarding_driver.cc
   sal/filter/user.cc
   sal/filter/bucket.cc
   sal/filter/object.cc

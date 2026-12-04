@@ -16,7 +16,7 @@
 #ifndef CEPH_RGW_SAL_STORE_H
  #define CEPH_RGW_SAL_STORE_H
 
-#include "sal/store/driver.h"
+#include "sal/store/store_driver.h"
 #include "sal/store/entities.h"
 #include "sal/store/services.h"
 

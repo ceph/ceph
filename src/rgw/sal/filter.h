@@ -16,7 +16,7 @@
 #ifndef CEPH_RGW_SAL_FILTER_H
  #define CEPH_RGW_SAL_FILTER_H
 
-#include "sal/filter/driver.h"
+#include "sal/filter/forwarding_driver.h"
 #include "sal/filter/user.h"
 #include "sal/filter/bucket.h"
 #include "sal/filter/object.h"

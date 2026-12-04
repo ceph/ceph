@@ -2,7 +2,7 @@
 
 SAL (Store Abstraction Layer) separates RGW protocol handling from storage
 drivers and stacking filters. Its interfaces, common implementations, drivers,
-and C binding live here.
+and LanceDB/Rust foreign function interface (FFI) shim live here.
 
 | Area | Files |
 | --- | --- |
@@ -14,10 +14,12 @@ and C binding live here.
 | Lifecycle and cloud restore | `lifecycle.h`, `restore.h`, `restore.cc` |
 | Notifications, placement, zones, and Lua | `notification.h`, `zone.h`, `lua.h` |
 | Configuration store interface | `config.h` |
-| Common storage defaults and entity state | `store/` |
-| Forwarding filters | `filter/` |
+| Storage driver defaults | `store/store_driver.h` |
+| Common entity state and services | `store/entities.h`, `store/services.h` |
+| Forwarding driver and placement wrappers | `filter/forwarding_driver.h`, `filter/forwarding_driver.cc` |
+| Forwarding users, buckets, objects, multipart, and services | Other files in `filter/` |
 | Backend adapters and their support | `drivers/<backend>/` |
-| C binding | `bindings/rgw_sal_wrapper.h`, `bindings/rgw_sal_wrapper.cc` |
+| Existing LanceDB/Rust FFI shim | `bindings/rgw_sal_wrapper.h`, `bindings/rgw_sal_wrapper.cc` |
 
 Include `sal/rgw_sal.h` for the main storage interfaces, `sal/fwd.h` for forward
 declarations, or the relevant functional header for a narrower dependency.
