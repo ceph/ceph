@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    bluestore:
+      notes:
+        - |
+          `ceph-bluestore-tool prime-osd-dir` now writes each file it
+          populates (`whoami`, `keyring`, `ceph_fsid`, `fsid`, `type` and
+          `ready`) to a new file that replaces the old entry, instead of rewriting
+          the entry in place. A symbolic link at one of these names is replaced by a
+          regular file rather than followed, and a regular file that is replaced keeps
+          its owner and permission bits. A `--path` that is itself a symbolic link is
+          now refused; pass the OSD directory itself.
