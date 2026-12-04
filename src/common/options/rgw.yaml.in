@@ -2772,9 +2772,11 @@ options:
     the object, and returns it as it would a checksum the client supplied (in the upload
     response, in HeadObject and GetObject with x-amz-checksum-mode ENABLED, and in
     GetObjectAttributes). A multipart upload created without a checksum algorithm gets a
-    full-object checksum. Requests that carry a checksum keep it unchanged. This mirrors
-    the default data integrity protections of Amazon S3, which use CRC64NVME. The
-    default, none, stores no checksum for such uploads.
+    full-object checksum. A CopyObject that names no checksum algorithm also gets one
+    when its source has none, which RGW computes by reading all of the source's data.
+    Requests that carry a checksum keep it unchanged, and a copy keeps the source's.
+    This mirrors the default data integrity protections of Amazon S3, which use
+    CRC64NVME. The default, none, stores no checksum for such uploads.
   default: none
   services:
   - rgw
