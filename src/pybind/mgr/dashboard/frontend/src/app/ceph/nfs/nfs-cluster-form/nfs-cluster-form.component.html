@@ -12,7 +12,7 @@
         i18n="form title"
         class="form-header"
       >
-        {{ action | titlecase }}
+        {{ action | titlecase }} service cluster
       </div>
 
       <!-- Details -->
@@ -27,7 +27,7 @@
         <cds-text-label
           labelInputID="cluster_id"
           i18n
-          helperText="Use lowercase letters, numbers, and hyphens. Cannot start or end with a hyphen."
+          helperText="Use lowercase alphanumeric characters and hyphens only (without spaces)."
           i18n-helperText
           cdRequiredField="Name"
           [invalid]="clusterIdRef.isInvalid"
@@ -58,7 +58,7 @@
       ></cd-form-section-toggle>
 
       @if (showDeploymentSettings) {
-        <!-- Service deployment header -->
+        <!-- Service deployment -->
         <p
           class="cds--type-heading-compact-01 cds-mb-1"
           i18n
@@ -85,8 +85,7 @@
             label="Service instances"
             i18n-label
             [min]="1"
-            helperText="Additional instances can provide more capacity and improve service availability."
-            i18n-helperText
+            [helperText]="keepaliveOnly ? keepaliveCountHelp : serviceCountHelp"
           ></cds-number>
         </div>
 
@@ -99,12 +98,6 @@
             i18n-legend
           >
             <cds-radio
-              [value]="PLACEMENT.Auto"
-              [checked]="nfsForm.get('placement').value === PLACEMENT.Auto"
-              i18n
-              >Automatic placement</cds-radio
-            >
-            <cds-radio
               [value]="PLACEMENT.Host"
               [checked]="nfsForm.get('placement').value === PLACEMENT.Host"
               i18n
@@ -114,21 +107,16 @@
               [value]="PLACEMENT.Custom"
               [checked]="nfsForm.get('placement').value === PLACEMENT.Custom"
               i18n
-              >Custom placement rule</cds-radio
+              >Custom rules</cds-radio
+            >
+            <cds-radio
+              [value]="PLACEMENT.Auto"
+              [checked]="nfsForm.get('placement').value === PLACEMENT.Auto"
+              i18n
+              >Automatic</cds-radio
             >
           </cds-radio-group>
         </div>
-
-        <!-- Automatic placement: info -->
-        @if (nfsForm.controls.placement.value === PLACEMENT.Auto) {
-          <cd-alert-panel
-            type="info"
-            i18n
-          >
-            Ceph automatically selects suitable hosts for the NFS service instances based on the
-            configured count and available cluster resources.
-          </cd-alert-panel>
-        }
 
         <!-- Specific hosts: host picker -->
         @if (nfsForm.controls.placement.value === PLACEMENT.Host) {
@@ -402,7 +390,7 @@
             (click)="addNetwork()"
             i18n
           >
-            Add network +
+            Add network
           </button>
         </div>
 
@@ -506,7 +494,7 @@
             (click)="addBindAddr()"
             i18n
           >
-            Add address +
+            Add address
           </button>
         </div>
 
@@ -574,11 +562,13 @@
           i18n
         >
           Enable high availability (ingress)
-          <cd-help-text
-            >Clients connect through one virtual IP. If a host fails, another takes
-            over.</cd-help-text
-          >
         </cds-checkbox>
+        <p
+          class="cds--type-helper-text-01 cds-mt-2"
+          i18n
+        >
+          Clients connect through one virtual IP. If a host fails, another takes over.
+        </p>
       </div>
 
       @if (nfsForm.get('ingress').value) {

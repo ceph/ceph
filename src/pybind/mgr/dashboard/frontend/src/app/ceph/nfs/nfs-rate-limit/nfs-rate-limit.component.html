@@ -100,9 +100,7 @@
                   [formControlName]="field.name + '_unit'"
                   label=" "
                   [id]="field.name + '_unit'"
-                  (change)="
-                    onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()
-                  "
+                  (change)="onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()"
                 >
                   @for (unit of bwUnits; track unit) {
                     <option [value]="unit">{{ unit }}</option>
@@ -170,9 +168,7 @@
                   [formControlName]="field.name + '_unit'"
                   label=" "
                   [id]="field.name + '_unit'"
-                  (change)="
-                    onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()
-                  "
+                  (change)="onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()"
                 >
                   @for (unit of bwUnits; track unit) {
                     <option [value]="unit">{{ unit }}</option>

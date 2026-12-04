@@ -504,32 +504,40 @@ describe('NfsRateLimitComponent', () => {
       component.createForm();
     });
 
-    it('should set PerShare and set empty values on bandwidth toggle on', () => {
+    it('should set PerShare and prefill bandwidth defaults on toggle on', () => {
       expect(component.bwEnabled).toBe(false);
       component.onBandwidthToggle();
       expect(component.bwEnabled).toBe(true);
       expect(component.rateLimitForm.get('qos_type')?.value).toBe(QOSType.PerShare);
-      expect(component.rateLimitForm.get('max_export_write_bw')?.value).toBeNull();
-      expect(component.rateLimitForm.get('max_export_read_bw')?.value).toBeNull();
+      expect(component.rateLimitForm.get('max_export_write_bw')?.value).toBe(100);
+      expect(component.rateLimitForm.get('max_export_read_bw')?.value).toBe(100);
       expect(component.rateLimitForm.get('max_export_write_bw_unit')?.value).toBe('MiB/s');
       expect(component.rateLimitForm.get('max_export_read_bw_unit')?.value).toBe('MiB/s');
     });
 
-    it('should set PerShare and set empty value on IOPS toggle on', () => {
+    it('should set PerShare and prefill the IOPS default on toggle on', () => {
       expect(component.iopsEnabled).toBe(false);
       component.onIopsToggle();
       expect(component.iopsEnabled).toBe(true);
       expect(component.rateLimitForm.get('qos_type')?.value).toBe(QOSType.PerShare);
-      expect(component.rateLimitForm.get('max_export_iops')?.value).toBeNull();
+      expect(component.rateLimitForm.get('max_export_iops')?.value).toBe(1000);
     });
 
-    it('should set empty client values when changing qos type to PerClient', () => {
+    it('should prefill client defaults when changing qos type to PerClient', () => {
       component.onBandwidthToggle();
       component.onIopsToggle();
       component.registerQoSChange(QOSType.PerClient);
-      expect(component.rateLimitForm.get('max_client_write_bw')?.value).toBeNull();
-      expect(component.rateLimitForm.get('max_client_read_bw')?.value).toBeNull();
-      expect(component.rateLimitForm.get('max_client_iops')?.value).toBeNull();
+      expect(component.rateLimitForm.get('max_client_write_bw')?.value).toBe(100);
+      expect(component.rateLimitForm.get('max_client_read_bw')?.value).toBe(100);
+      expect(component.rateLimitForm.get('max_client_write_bw_unit')?.value).toBe('MiB/s');
+      expect(component.rateLimitForm.get('max_client_iops')?.value).toBe(1000);
+    });
+
+    it('should keep an existing value when applying defaults', () => {
+      component.rateLimitForm.get('max_export_write_bw')?.setValue(250);
+      component.onBandwidthToggle();
+      expect(component.rateLimitForm.get('max_export_write_bw')?.value).toBe(250);
+      expect(component.rateLimitForm.get('max_export_read_bw')?.value).toBe(100);
     });
   });
 });
