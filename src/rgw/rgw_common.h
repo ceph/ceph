@@ -1801,18 +1801,33 @@ struct perm_state : public perm_state_base {
 };
 
 /* A Keystone identity whose role tier caps its implicit permissions
- * (a project reader or an implicit-deny role). The identity-type check
- * matters: Swift read-only subusers of local users also carry a reduced
- * perm_mask but must not be treated as capped Keystone identities. */
+ * (a project reader or an implicit-deny role). The Keystone-only refusals
+ * use it; subusers of local users are is_capped_local_identity(). */
 bool is_capped_keystone_identity(uint32_t perm_mask,
                                  const rgw::auth::Identity& identity);
+
+/* An identity of a user stored in radosgw (type none, rgw or ldap) whose
+ * permission mask is not full control: a subuser with an access level below
+ * full, or a session token issued to one (the token keeps the mask it was
+ * issued with). Identities of account users and account roots are
+ * excluded, since their access is decided by policy, as are roles and web
+ * identities, which carry no mask. Subusers of users that Keystone
+ * provisions are capped by is_capped_keystone_identity(). */
+bool is_capped_local_identity(uint32_t perm_mask,
+                              const rgw::auth::Identity& identity);
+
+/* A capped Keystone identity or a capped local identity: its permission
+ * mask limits what ownership and the account-scoped defaults grant it. */
+bool is_capped_identity(uint32_t perm_mask,
+                        const rgw::auth::Identity& identity);
 
 /* Can this owner perform this operation?
  *
  * Returns true when the identity owns the resource and its permission mask
  * allows the requested permission. A normal owner has full control, so
  * anything passes. A capped identity (a Keystone reader or implicit-deny
- * role) is limited to what its mask allows: reads pass, writes do not.
+ * role, or a subuser below full control) is limited to what its mask
+ * allows.
  *
  * This is the one place an owner grant checks the cap. A policy that allows
  * the user runs earlier and can still grant more. */
