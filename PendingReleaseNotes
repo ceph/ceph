@@ -154,6 +154,11 @@
   command followed by such nesting, which used to run because the text after
   the command's JSON object was ignored.
 
+* MON: The input of ``osd new`` and the profile string of a layer of an
+  ``lrc`` erasure-code profile are no longer parsed as JSON when they are
+  nested deeper than eight levels: such text is read as plain ``key=value``
+  text, as any other text that is not JSON already is.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,

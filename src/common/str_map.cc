@@ -20,6 +20,7 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include "common/json_nesting.h"
 #include "json_spirit/json_spirit.h"
 
 #include <sstream>
@@ -36,6 +37,12 @@ int get_json_str_map(
   try {
     // try json parsing first
 
+    // text nested deeper than a flat map can be is not the JSON this
+    // accepts, and is refused before the reader recurses into it
+    if (ceph::common::json_nesting_exceeds(
+          str, ceph::common::MAX_COMMAND_JSON_DEPTH)) {
+      throw json_spirit::Error_position(0, 0, "nested too deeply");
+    }
     json_spirit::read_or_throw(str, json);
 
     if (json.type() != json_spirit::obj_type) {
