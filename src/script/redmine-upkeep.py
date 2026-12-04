@@ -474,10 +474,24 @@ class RedmineUpkeep:
     class Filter:
         PRIORITY = 1000
         NAME = "undefined"
+        PRESELECT = False
 
         @staticmethod
         def disabled():
             return False
+
+        @staticmethod
+        def preselect(upkeep, issue):
+            """
+            Examine an issue that the Redmine query of the filter returns.
+
+            The upkeep calls this method only when PRESELECT is True. Return
+            False to skip the issue. The upkeep then does not run the
+            transformations on the issue and does not count it against the
+            limit. The Redmine query of such a filter has no limit, because
+            the filter must examine all candidates.
+            """
+            return True
 
         @staticmethod
         def get_filters():
@@ -1746,21 +1760,33 @@ h2. Update Payload
                     if limit <= 0:
                         break
                     issue_filter = {**common_filters, **upkeep_failed_filter, **filter_set}
-                    issue_filter['limit'] = limit
+                    if not f.PRESELECT:
+                        # A preselect filter must examine all candidates,
+                        # because it rejects most of them.
+                        issue_filter['limit'] = limit
                     needs_github_api = f.requires_github_api()
                     try:
                         log.info(f"Running filter {f.NAME} with criteria: {issue_filter}")
                         issues = self.R.issue.filter(**issue_filter)
                         issue_count = len(issues)
                         log.info(f"Filter {f.NAME} returned {issue_count} issue(s).")
+                        preselected = 0
+                        skipped = 0
                         for issue in issues:
                             if needs_github_api and self.GITHUB_RATE_LIMITED:
                                 log.warning(f"Stopping filter {f.NAME} due to Github rate limits.")
                                 break
+                            if f.PRESELECT:
+                                if not f.preselect(self, issue):
+                                    skipped += 1
+                                    continue
+                                preselected += 1
                             limit = limit - 1
                             self._process_issue_transformations(issue)
                             if limit <= 0:
                                 break
+                        if f.PRESELECT:
+                            log.info(f"Filter {f.NAME} preselected {preselected} issue(s) and skipped {skipped} issue(s).")
                     except redminelib.exceptions.ResourceAttrError as e:
                         log.warning(f"Redmine API error with filter {issue_filter}: {e}")
 
