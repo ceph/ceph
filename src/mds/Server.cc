@@ -629,6 +629,8 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
   } else if (m->get_op() == CEPH_SESSION_REQUEST_CLOSE) {
     // close requests need to be handled when mds is active
     if (mds->get_state() < MDSMap::STATE_ACTIVE) {
+      if (m->get_seq() == session->get_push_seq())
+	session->set_deferred_close_seq(m->get_seq());
       mds->wait_for_active(new C_MDS_RetryMessage(mds, m));
       return;
     }
@@ -859,15 +861,22 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
       ceph_assert(session->is_open() || 
 	     session->is_stale() || 
 	     session->is_opening());
-      if (m->get_seq() < session->get_push_seq()) {
+      if (session->is_deferred_close_seq(m->get_seq())) {
+	// The seq was current when the close arrived.  Pushes sent while it
+	// waited for up:active (e.g. cap imports during rejoin) must not make
+	// it stale: the client may have given up on the close and gone away,
+	// so it would never resend it.
+	dout(10) << "close deferred until active, push seq " << m->get_seq()
+		 << " was current on arrival (now " << session->get_push_seq()
+		 << ")" << dendl;
+	session->clear_deferred_close_seq();
+      } else if (m->get_seq() < session->get_push_seq()) {
 	dout(10) << "old push seq " << m->get_seq() << " < " << session->get_push_seq() 
 		 << ", dropping" << dendl;
 	return;
-      }
-      // We are getting a seq that is higher than expected.
-      // Handle the same as any other seqn error.
-      //
-      if (m->get_seq() != session->get_push_seq()) {
+      } else if (m->get_seq() != session->get_push_seq()) {
+	// We are getting a seq that is higher than expected.
+	// Handle the same as any other seqn error.
 	dout(0) << "old push seq " << m->get_seq() << " != " << session->get_push_seq()
 		<< ", BUGGY!" << dendl;
 	mds->clog->warn() << "incorrect push seq " << m->get_seq() << " != "
