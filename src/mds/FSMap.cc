@@ -818,7 +818,9 @@ const MDSMap::mds_info_t* FSMap::get_available_standby(
     } else if (!info.compat.writeable(fs.mds_map.compat)) {
       /* standby is not compatible with this fs */
       continue;
-    } else if (!upgradeable && !fs.mds_map.compat.writeable(info.compat)) {
+    } else if (!upgradeable &&
+               !fs.mds_map.compat.writeable(
+                 MDSMap::without_incompat_on_request(info.compat))) {
       /* promotion would change fs.mds_map.compat and we're not upgradeable */
       continue;
     }
@@ -1028,8 +1030,9 @@ void FSMap::promote(
   }
   auto& info = mds_map.mds_info.at(standby_gid);
 
-  // the bits about what the daemon itself can do are not merged
-  auto cs = info.compat;
+  // the features a file system gets only on request are not merged, nor
+  // the bits about what the daemon itself can do
+  auto cs = MDSMap::without_incompat_on_request(info.compat);
   cs.compat.remove(MDS_FEATURE_COMPAT_FAST_EXPORT);
   if (!fs.mds_map.compat.writeable(cs)) {
     ceph_assert(fs.is_upgradeable());
