@@ -1811,6 +1811,20 @@ PGBackend::get_store_kv_limits()
   });
 }
 
+seastar::future<uint64_t>
+PGBackend::get_store_min_alloc_size()
+{
+  if (store_min_alloc_size) {
+    return seastar::make_ready_future<uint64_t>(*store_min_alloc_size);
+  }
+  return crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::get_min_alloc_size
+  >(store).then([this](uint64_t min_alloc_size) {
+    store_min_alloc_size = min_alloc_size;
+    return min_alloc_size;
+  });
+}
+
 PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_vals(
   ObjectState& os,

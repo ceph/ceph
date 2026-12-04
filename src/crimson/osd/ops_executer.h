@@ -459,6 +459,13 @@ public:
 
   uint32_t get_pool_stripe_width() const;
 
+  // the properties of the cluster and of the store that the object
+  // classes ask for
+  uint64_t get_up_osd_features() const;
+  ceph_release_t get_require_osd_release() const;
+  ceph_release_t get_require_min_compat_client() const;
+  seastar::future<uint64_t> get_store_min_alloc_size();
+
   bool has_seen_write() const {
     return num_write > 0;
   }
