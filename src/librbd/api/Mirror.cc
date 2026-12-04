@@ -1470,6 +1470,14 @@ int Mirror<I>::peer_bootstrap_import(librados::IoCtx& io_ctx,
     return -EINVAL;
   }
 
+  // the peer's client id ($name) and site name ($cluster) are expanded into
+  // local paths: a slash would move them into another directory ("rbd mirror
+  // pool peer add" refuses one in a cluster name too)
+  if (remote_client_id.find('/') != std::string::npos) {
+    lderr(cct) << "invalid client id in bootstrap token" << dendl;
+    return -EINVAL;
+  }
+
   // sanity check import process
   std::string local_fsid;
   librados::Rados rados(io_ctx);
@@ -1525,6 +1533,9 @@ int Mirror<I>::peer_bootstrap_import(librados::IoCtx& io_ctx,
     lderr(cct) << "failed to retrieve remote cluster site name: "
                << cpp_strerror(r) << dendl;
     return r;
+  } else if (remote_site_name.find('/') != std::string::npos) {
+    lderr(cct) << "invalid remote cluster site name" << dendl;
+    return -EINVAL;
   } else if (local_site_name == remote_site_name) {
     lderr(cct) << "cannot import token for duplicate site name" << dendl;
     return -EINVAL;
