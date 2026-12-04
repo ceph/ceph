@@ -579,7 +579,8 @@ namespace bluestore {
 
     virtual void maybe_unpin(Onode* o) = 0;
     virtual void add_stats(uint64_t* onodes, uint64_t* pinned_onodes,
-                           uint64_t* probation_onodes) = 0;
+                           uint64_t* probation_onodes,
+                           uint64_t* ghost_onodes) = 0;
     bool empty() {
       return _get_num() == 0;
     }

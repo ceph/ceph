@@ -2704,6 +2704,8 @@ void BlueStore::_init_logger()
             "Number of pinned onodes in cache");
   b.add_u64(l_bluestore_probation_onodes, "onodes_probation",
             "Number of cached onodes on probation (used only once so far)");
+  b.add_u64(l_bluestore_ghost_onodes, "onodes_ghost",
+            "Number of evicted onode keys the cache remembers");
   b.add_u64_counter(l_bluestore_onode_hits, "onode_hits",
 		    "Count of onode cache lookup hits",
 		    "o_ht", PerfCountersBuilder::PRIO_USEFUL);
@@ -9059,12 +9061,14 @@ void BlueStore::refresh_perf_counters()
   uint64_t num_onodes = 0;
   uint64_t num_pinned_onodes = 0;
   uint64_t num_probation_onodes = 0;
+  uint64_t num_ghost_onodes = 0;
   uint64_t num_extents = 0;
   uint64_t num_blobs = 0;
   uint64_t num_buffers = 0;
   uint64_t num_buffer_bytes = 0;
   for (auto c : onode_cache_shards) {
-    c->add_stats(&num_onodes, &num_pinned_onodes, &num_probation_onodes);
+    c->add_stats(&num_onodes, &num_pinned_onodes, &num_probation_onodes,
+                 &num_ghost_onodes);
   }
   for (auto c : buffer_cache_shards) {
     c->add_stats(&num_extents, &num_blobs,
@@ -9073,6 +9077,7 @@ void BlueStore::refresh_perf_counters()
   logger->set(l_bluestore_onodes, num_onodes);
   logger->set(l_bluestore_pinned_onodes, num_pinned_onodes);
   logger->set(l_bluestore_probation_onodes, num_probation_onodes);
+  logger->set(l_bluestore_ghost_onodes, num_ghost_onodes);
   logger->set(l_bluestore_extents, num_extents);
   logger->set(l_bluestore_blobs, num_blobs);
   logger->set(l_bluestore_buffers, num_buffers);

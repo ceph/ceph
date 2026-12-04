@@ -584,12 +584,14 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
     to->_add(o);
   }
   void add_stats(uint64_t *onodes, uint64_t *pinned_onodes,
-                 uint64_t *probation_onodes) override
+                 uint64_t *probation_onodes,
+                 uint64_t *ghost_onodes) override
   {
     std::lock_guard l(lock);
     *onodes += num;
     *pinned_onodes += num - lru.size() - probation.size();
     *probation_onodes += probation.size();
+    *ghost_onodes += ghosts.size();
   }
 #ifdef DEBUG_CACHE
   void _audit(const char *when) override

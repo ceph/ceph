@@ -4785,19 +4785,19 @@ TEST(OnodeCache, maybe_unpin_works_on_the_shard_that_holds_the_onode) {
     BlueStore::OnodeRef o = coll->onode_space.lookup(oid);
     ASSERT_TRUE(o);
   }
-  uint64_t onodes = 0, pinned = 0, probation = 0;
-  new_shard->add_stats(&onodes, &pinned, &probation);
+  uint64_t onodes = 0, pinned = 0, probation = 0, ghosts = 0;
+  new_shard->add_stats(&onodes, &pinned, &probation, &ghosts);
   ASSERT_EQ(1u, onodes);
 
   // as if the caller had read the collection's shard before the split
   old_shard->maybe_unpin(raw);
 
   onodes = pinned = probation = 0;
-  old_shard->add_stats(&onodes, &pinned, &probation);
+  old_shard->add_stats(&onodes, &pinned, &probation, &ghosts);
   EXPECT_EQ(0u, onodes);
   EXPECT_EQ(0u, pinned);
   onodes = pinned = probation = 0;
-  new_shard->add_stats(&onodes, &pinned, &probation);
+  new_shard->add_stats(&onodes, &pinned, &probation, &ghosts);
   EXPECT_EQ(1u, onodes);
   EXPECT_EQ(0u, pinned);
   // the touch stamps the onode into the age bin of the shard whose lists
@@ -4812,7 +4812,7 @@ TEST(OnodeCache, maybe_unpin_works_on_the_shard_that_holds_the_onode) {
   new_shard->flush();
   EXPECT_FALSE(coll->onode_space.lookup(oid));
   onodes = pinned = probation = 0;
-  new_shard->add_stats(&onodes, &pinned, &probation);
+  new_shard->add_stats(&onodes, &pinned, &probation, &ghosts);
   EXPECT_EQ(0u, onodes);
 }
 
@@ -5168,10 +5168,10 @@ struct OnodeCacheFixture {
       oc->trim();
     }
   }
-  struct counts { uint64_t onodes, pinned, probation; };
+  struct counts { uint64_t onodes, pinned, probation, ghosts; };
   counts stats() {
-    counts c{0, 0, 0};
-    oc->add_stats(&c.onodes, &c.pinned, &c.probation);
+    counts c{0, 0, 0, 0};
+    oc->add_stats(&c.onodes, &c.pinned, &c.probation, &c.ghosts);
     return c;
   }
 };
@@ -5219,8 +5219,8 @@ TEST(OnodeCache, shard_starts_with_probation_off) {
     o->exists = true;
     coll->onode_space.add_onode(oid, o);
   }
-  uint64_t onodes = 0, pinned = 0, probation = 0;
-  oc->add_stats(&onodes, &pinned, &probation);
+  uint64_t onodes = 0, pinned = 0, probation = 0, ghosts = 0;
+  oc->add_stats(&onodes, &pinned, &probation, &ghosts);
   EXPECT_EQ(1u, onodes);
   EXPECT_EQ(0u, probation);
   coll->onode_space.clear();
@@ -5546,6 +5546,7 @@ TEST(OnodeCache, ghost_list_is_bounded_by_the_budget) {
   f.oc->set_max(BUDGET);
   f.oc->trim();  // evicts onodes 0..899, oldest first; remembers 800..899
   ASSERT_EQ(BUDGET, f.stats().onodes);
+  EXPECT_EQ(BUDGET, f.stats().ghosts);
 
   f.create(HOT - 2 * BUDGET - 1);  // the newest of the forgotten evictions
   EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";
@@ -5573,9 +5574,11 @@ TEST(OnodeCache, flush_remembers_no_evictions) {
   }
   f.oc->set_max(HOT / 2);
   f.oc->trim();
+  ASSERT_EQ(HOT / 2, f.stats().ghosts) << "the budget's evictions";
   f.oc->flush();
   auto c = f.stats();
   ASSERT_EQ(0u, c.onodes);
+  EXPECT_EQ(0u, c.ghosts);
   f.oc->set_max(HOT);
   for (unsigned i = 0; i < HOT; i++) f.create(i);
   c = f.stats();
@@ -5588,6 +5591,7 @@ TEST(OnodeCache, admission_off_remembers_no_evictions) {
   for (unsigned i = 0; i < 10; i++) f.create(i);  // admitted at once
   f.oc->set_max(5);
   f.oc->trim();  // evicts 0..4 from the LRU
+  EXPECT_EQ(0u, f.stats().ghosts);
   f.oc->probation_ratio = 0.1;
   f.create(0);
   EXPECT_EQ(1u, f.stats().probation) << "evicted with admission off: unknown";
@@ -5604,8 +5608,10 @@ TEST(OnodeCache, admission_turned_off_forgets_the_evictions) {
   }
   f.oc->set_max(5);
   f.oc->trim();  // evicts 0..4: remembered
+  EXPECT_EQ(5u, f.stats().ghosts);
   f.oc->probation_ratio = 0;
   f.oc->trim();  // forgets them
+  EXPECT_EQ(0u, f.stats().ghosts);
   f.oc->probation_ratio = 0.1;
   f.create(0);
   EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";

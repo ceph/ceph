@@ -292,7 +292,8 @@ The onode cache also remembers the keys of the onodes most recently evicted
 from its main part, up to its budget. An onode that is looked up again while
 its key is remembered goes straight back to the main part, so a working set
 larger than the cache keeps as much of itself cached as a plain LRU would. The
-``onodes_probation`` perf counter reports the number of onodes on probation.
+``onodes_probation`` perf counter reports the number of onodes on probation,
+and the ``onodes_ghost`` counter reports the number of remembered keys.
 
 .. confval:: bluestore_onode_cache_probation_ratio
 .. confval:: bluestore_onode_cache_probation_floor
