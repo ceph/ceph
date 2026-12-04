@@ -631,6 +631,7 @@ TEST_F(TestMockPoolReplayer, ConfigKeyOverride) {
   ASSERT_TRUE(remote_cct != nullptr);
   ASSERT_EQ("123", remote_cct->_conf.get_val<std::string>("mon_host"));
   ASSERT_EQ("234", remote_cct->_conf.get_val<std::string>("key"));
+  ASSERT_FALSE(remote_cct->_conf.get_val<bool>("apply_mon_config"));
   remote_cct->put();
 
   expect_leader_watcher_shut_down(*mock_leader_watcher);
