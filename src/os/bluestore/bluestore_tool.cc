@@ -1388,7 +1388,7 @@ int main(int argc, char **argv)
 	exit(EXIT_FAILURE);
       }
     }
-    int r = bluestore.open_db(false, true);
+    int r = bluestore.open_db_half(false);
     if (r < 0) {
       cerr << "error opening db: " << cpp_strerror(r) << std::endl;
       exit(EXIT_FAILURE);

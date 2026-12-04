@@ -63,7 +63,8 @@ void close_delete_bluestore(ObjectStore* store)
 int StoreTool::load_bluestore(const string& path, bool read_only, bool to_repair)
 {
   auto bluestore = new BlueStore(g_ceph_context, path);
-  int r = bluestore->open_db(!read_only, to_repair);
+  int r = to_repair ? bluestore->open_db_half(!read_only)
+                    : bluestore->open_db(!read_only);
   if (r < 0) {
      return -EINVAL;
   }

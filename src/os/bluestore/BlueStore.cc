@@ -4665,11 +4665,24 @@ int BlueStore::create_db()
   return r;
 }
 
-int BlueStore::open_db(bool rw_mode, bool to_repair)
+int BlueStore::open_db(bool rw_mode)
 {
-  dout(5) << __func__ << " " << (rw_mode ? "RW" : "RO")
-	  << " mode:" << (to_repair ? "repair" : "normal") << dendl;
-  int r = _open_db_and_around(!rw_mode, to_repair);
+  dout(5) << __func__ << " " << (rw_mode ? "RW" : "RO") << dendl;
+  int r = _open_db_and_around(!rw_mode, false);
+  return r;
+}
+
+// The special half-open function that only opens BlueFS, reads alloc,
+// reads and applies RocksDB options.
+// The `db` is ready to use, but the db is not yet opened.
+// Important for low level DB manipulaton functions:
+// - ceph-kvstore-tool destructive-repair
+// - ceph-bluestore-tool reshard
+// `rw_mode` is important for BlueStore plumbing, not the DB itself
+int BlueStore::open_db_half(bool rw_mode)
+{
+  dout(5) << __func__ << " " << (rw_mode ? "RW" : "RO") <<dendl;
+  int r = _open_db_and_around(!rw_mode, true);
   return r;
 }
 

@@ -1701,7 +1701,8 @@ public:
   int umount() override;
 
   int create_db();
-  int open_db(bool rw_mode = true, bool to_repair = false);
+  int open_db(bool rw_mode = true);
+  int open_db_half(bool rw_mode = true);
   int close_db();
   KeyValueDB* get_db();
 
