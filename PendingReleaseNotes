@@ -77,6 +77,12 @@
   profile of its own, such as ``mypool-k2-m2``, as does each new pool created
   without a named profile.
 
+* RGW: Bucket logging now enforces
+  ``rgw_bucket_logging_max_source_buckets`` (default 50000). Adding a source
+  beyond that limit fails with HTTP 507 and ``Too many source buckets for log
+  bucket``; other failures updating the log bucket's source list fail the
+  request instead of being ignored.
+
 * RGW: The default value of ``rgw_rest_conn_connect_to_resolved_ips`` changed
   from ``false`` to ``true``.
 

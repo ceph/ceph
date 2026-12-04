@@ -294,8 +294,15 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
       ldpp_dout(this, 20) << "INFO: new logging configuration added to bucket '" << src_bucket_id << "'. configuration: " <<
         configuration.to_json_str() << dendl;
       if (const auto ret = rgw::bucketlogging::update_bucket_logging_sources(this, target_bucket, src_bucket_id, true, y); ret < 0) {
-        ldpp_dout(this, 1) << "WARNING: failed to add source bucket '" << src_bucket_id << "' to logging sources of logging bucket '" <<
+        ldpp_dout(this, 1) << "ERROR: failed to add source bucket '" << src_bucket_id << "' to logging sources of logging bucket '" <<
           target_bucket_id << "', ret = " << ret << dendl;
+        op_ret = ret;
+        if (ret == -ENOSPC) {
+          s->err.message = "Too many source buckets for log bucket";
+        } else {
+          s->err.message = "Failure to update source bucket name on log bucket";
+        }
+        return;
       }
     } else if (*old_conf != configuration) {
       // conf changed - do cleanup
@@ -361,12 +368,20 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
 
       if (target_changed) {
         if (const auto ret = rgw::bucketlogging::update_bucket_logging_sources(this, driver, old_target_bucket_id, src_bucket_id, false, y); ret < 0) {
+          // best-effort cleanup of the previous log bucket's source list
           ldpp_dout(this, 1) << "WARNING: failed to remove source bucket '" << src_bucket_id << "' from logging sources of original logging bucket '" <<
             old_target_bucket_id << "', ret = " << ret << dendl;
         }
         if (const auto ret = rgw::bucketlogging::update_bucket_logging_sources(this, target_bucket, src_bucket_id, true, y); ret < 0) {
-          ldpp_dout(this, 1) << "WARNING: failed to add source bucket '" << src_bucket_id << "' to logging sources of logging bucket '" <<
+          ldpp_dout(this, 1) << "ERROR: failed to add source bucket '" << src_bucket_id << "' to logging sources of logging bucket '" <<
             target_bucket_id << "', ret = " << ret << dendl;
+          op_ret = ret;
+          if (ret == -ENOSPC) {
+            s->err.message = "Too many source buckets for log bucket";
+          } else {
+            s->err.message = "Failure to update source bucket name on log bucket";
+          }
+          return;
         }
       }
       ldpp_dout(this, 20) << "INFO: wrote logging configuration to bucket '" << src_bucket_id << "'. configuration: " <<
@@ -437,8 +452,15 @@ class RGWPostBucketLoggingOp : public RGWDefaultResponseOp {
     const auto& target_bucket_id = target_bucket->get_key();
     // make sure that the logging source attribute is up-to-date
     if (const auto ret = rgw::bucketlogging::update_bucket_logging_sources(this, target_bucket, source_bucket->get_key(), true, y); ret < 0) {
-      ldpp_dout(this, 5) << "WARNING: failed to update logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
+      ldpp_dout(this, 1) << "ERROR: failed to update logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
         << "' in logging target '" << target_bucket_id << "'. error: " << ret << dendl;
+      op_ret = ret;
+      if (ret == -ENOSPC) {
+        s->err.message = "Too many source buckets for log bucket";
+      } else {
+        s->err.message = "Failure to update source bucket name on log bucket";
+      }
+      return;
     }
     std::string obj_name;
     RGWObjVersionTracker objv_tracker;
