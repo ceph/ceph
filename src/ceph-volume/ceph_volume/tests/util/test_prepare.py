@@ -48,6 +48,31 @@ class TestOSDIDAvailable(object):
         assert result
 
 
+class TestCreateOsdPath(object):
+
+    def test_refuses_symlink(self, monkeypatch, fake_run):
+        monkeypatch.setattr(conf, 'cluster', 'ceph')
+        monkeypatch.setattr(prepare.os.path, 'islink',
+                            lambda path: path == '/var/lib/ceph/osd/ceph-1')
+        made = []
+        monkeypatch.setattr(system, 'mkdir_p', lambda *a, **kw: made.append(a))
+        with pytest.raises(RuntimeError):
+            prepare.create_osd_path('1', tmpfs=True)
+        assert made == []
+        assert fake_run.calls == []
+
+    def test_creates_directory(self, monkeypatch, fake_run):
+        monkeypatch.setattr(conf, 'cluster', 'ceph')
+        monkeypatch.setattr(prepare.os.path, 'islink', lambda path: False)
+        made = []
+        monkeypatch.setattr(system, 'mkdir_p', lambda *a, **kw: made.append(a))
+        monkeypatch.setattr(system, 'set_context', lambda *a, **kw: None)
+        prepare.create_osd_path('1', tmpfs=True)
+        assert made == [('/var/lib/ceph/osd/ceph-1',)]
+        assert fake_run.calls[0]['args'][0] == [
+            'mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/ceph/osd/ceph-1']
+
+
 class TestWriteKeyring(object):
 
     def test_places_keyring_without_following_links(self, monkeypatch, fake_run):

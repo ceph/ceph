@@ -364,11 +364,12 @@ class Lvm(BaseObjectStore):
         configuration.load_ceph_conf_path(
             osd_block_lv.tags['ceph.cluster_name'])
         configuration.load()
+        self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, osd_id)
+        prepare_utils.check_osd_path(self.osd_path)
 
         OsdLvmMappers(osd_id, osd_fsid).refresh()
 
         # mount on tmpfs the osd directory
-        self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, osd_id)
         if not system.path_is_mounted(self.osd_path):
             # mkdir -p and mount as tmpfs
             prepare_utils.create_osd_path(osd_id, tmpfs=not no_tmpfs)
@@ -414,7 +415,7 @@ class Lvm(BaseObjectStore):
         # chown first, regardless of what currently exists so that
         # ``prime-osd-dir`` can succeed even if permissions are
         # somehow messed up.
-        system.chown(self.osd_path)
+        system.chown(self.osd_path, follow_symlinks=False)
         objectstore = osd_block_lv.tags.get('ceph.objectstore', 'bluestore')
         if objectstore == 'bluestore':
             prime_command = [
@@ -430,18 +431,20 @@ class Lvm(BaseObjectStore):
                      '-snf',
                      osd_lv_path,
                      os.path.join(self.osd_path, 'block')])
-        system.chown(os.path.join(self.osd_path, 'block'))
-        system.chown(self.osd_path)
+        # chown the device by its own path, not through the link to it in the
+        # OSD directory
+        system.chown(osd_lv_path)
+        system.chown(self.osd_path, follow_symlinks=False)
         if db_device_path:
             destination = os.path.join(self.osd_path, 'block.db')
             process.run(['ln', '-snf', db_device_path, destination])
             system.chown(db_device_path)
-            system.chown(destination)
+            system.chown(destination, follow_symlinks=False)
         if wal_device_path:
             destination = os.path.join(self.osd_path, 'block.wal')
             process.run(['ln', '-snf', wal_device_path, destination])
             system.chown(wal_device_path)
-            system.chown(destination)
+            system.chown(destination, follow_symlinks=False)
 
         if no_systemd is False:
             # enable the ceph-volume unit for this OSD

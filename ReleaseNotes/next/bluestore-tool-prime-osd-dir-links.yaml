@@ -17,3 +17,10 @@ release-notes:
           `lockbox.keyring` for encrypted OSDs, are now written to a new file that
           replaces whatever entry has their name. An existing `lockbox.keyring` is
           kept only if it is a regular file; a symbolic link at that name is replaced.
+        - |
+          Activation no longer resolves symbolic links in an OSD
+          directory when it hands ownership to the ceph user: the directory and its
+          `block`, `block.db` and `block.wal` links are chowned themselves, and
+          each device is chowned through its own path rather than through the link to
+          it. An OSD directory path (`/var/lib/ceph/osd/<cluster>-<id>`) that is a
+          symbolic link is no longer supported.
