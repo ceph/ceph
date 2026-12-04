@@ -40,15 +40,46 @@ BtreeOMapManager::initialize_omap(
   auto new_hint = laddr_hint_t::create_object_md_hint(
     root_laddr.get_clone_prefix(), hint.block_size);
   omap_root.update(root_laddr, 1, new_hint, type);
+  t.set_omap_root(root_laddr, root_extent);
   t.get_omap_tree_stats().depth = 1u;
   t.get_omap_tree_stats().extents_num_delta++;
   co_return omap_root;
+}
+
+OMapNodeRef
+BtreeOMapManager::find_txn_root(omap_context_t oc, const omap_root_t &omap_root)
+{
+  auto view = oc.t.get_omap_root_view(omap_root.get_location());
+  if (!view) {
+    return OMapNodeRef();
+  }
+  auto node = view->cast<OMapNode>();
+  ceph_assert(node->get_node_meta().depth == omap_root.get_depth());
+  oc.tm.get_cache()->account_omap_root_txn_hit(oc.t, view->get_type());
+  return node;
 }
 
 BtreeOMapManager::get_root_ret
 BtreeOMapManager::get_omap_root(omap_context_t oc, const omap_root_t &omap_root)
 {
   assert(omap_root.get_location() != L_ADDR_NULL);
+  laddr_t laddr = omap_root.get_location();
+  if (auto node = find_txn_root(oc, omap_root)) {
+#ifndef NDEBUG
+    // the LBA walk must reach the same extent
+    auto walked = co_await load_omap_root(oc, omap_root);
+    assert(walked == node);
+#endif
+    co_return node;
+  }
+  auto node = co_await load_omap_root(oc, omap_root);
+  oc.t.set_omap_root(laddr, node);
+  co_return node;
+}
+
+BtreeOMapManager::get_root_ret
+BtreeOMapManager::load_omap_root(omap_context_t oc, const omap_root_t &omap_root)
+{
   laddr_t laddr = omap_root.get_location();
   if (omap_root.get_depth() > 1) {
     auto extent = co_await omap_load_extent<OMapInnerNode>(
@@ -68,6 +99,7 @@ BtreeOMapManager::handle_root_split(
 {
   LOG_PREFIX(BtreeOMapManager::handle_root_split);
   DEBUGT("{}", oc.t, omap_root);
+  oc.t.drop_omap_root(omap_root.get_location());
   auto nroot = co_await oc.tm.alloc_non_data_extent<OMapInnerNode>(
     oc.t, omap_root.hint, OMAP_INNER_BLOCK_SIZE
   ).handle_error_interruptible(
@@ -90,6 +122,7 @@ BtreeOMapManager::handle_root_split(
                               pivot, nroot->maybe_get_delta_buffer());
   omap_root.update(nroot->get_laddr(), omap_root.get_depth() + 1, omap_root.hint,
     omap_root.get_type());
+  oc.t.set_omap_root(nroot->get_laddr(), nroot);
   oc.t.get_omap_tree_stats().depth = omap_root.depth;
   ++(oc.t.get_omap_tree_stats().extents_num_delta);
   DEBUGT("l {}, r {}", oc.t, *left, *right);
@@ -104,6 +137,7 @@ BtreeOMapManager::handle_root_merge(
   LOG_PREFIX(BtreeOMapManager::handle_root_merge);
   DEBUGT("{}", oc.t, omap_root);
   auto old_root = *(mresult.need_merge);
+  oc.t.drop_omap_root(omap_root.get_location());
   auto iter = old_root->cast<OMapInnerNode>()->iter_begin();
   omap_root.update(
     omap_root.addr.with_offset_by_blocks(iter->get_val()),
@@ -290,6 +324,7 @@ BtreeOMapManager::omap_clear(
   DEBUGT("{}", t, omap_root);
   auto extent = co_await get_omap_root(get_omap_context(t, omap_root), omap_root);
   co_await extent->clear(get_omap_context(t, omap_root));
+  t.drop_omap_root(omap_root.get_location());
   co_await tm.remove(t, omap_root.get_location()
   ).handle_error_interruptible(
     omap_clear_iertr::pass_further{},

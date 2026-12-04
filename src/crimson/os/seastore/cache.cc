@@ -192,6 +192,8 @@ void Cache::register_metrics(store_index_t store_index)
   /*
    * laddr_lookups: logical extents read by laddr
    * laddr_index_hits: of those, found in the laddr index without an LBA walk
+   * omap_root_txn_hits: omap roots found in the transaction's root table,
+   *   with no read by laddr
    */
   for (auto& [src, src_label] : labels_by_src) {
     auto& lookups_by_ext = get_by_src(stats.laddr_lookups_by_src_ext, src);
@@ -221,6 +223,23 @@ void Cache::register_metrics(store_index_t store_index)
           ),
         }
       );
+      if (ext == extent_types_t::OMAP_INNER ||
+          ext == extent_types_t::OMAP_LEAF) {
+        metrics.add_group(
+          "cache",
+          {
+            sm::make_counter(
+              "omap_root_txn_hits",
+              get_by_ext(
+                get_by_src(stats.omap_root_txn_hits_by_src_ext, src), ext),
+              sm::description("total number of omap tree root reads served "
+                              "by the transaction's root table, not counted "
+                              "in laddr_lookups"),
+              merged_labels
+            ),
+          }
+        );
+      }
     }
   }
 
