@@ -61,10 +61,10 @@ class NodeProxy(CephService):
     ) -> Tuple[Dict[str, Any], List[str]]:
         daemon_spec = deploy_ctx.daemon_spec
         spec = deploy_ctx.service_spec
-        self.agent_endpoint = self.mgr.http_server.agent
+        agent_endpoint = self.mgr.http_server.agent
         try:
-            assert self.agent_endpoint
-            assert self.agent_endpoint.server_port
+            assert agent_endpoint
+            assert agent_endpoint.server_port
         except Exception:
             raise OrchestratorError(
                 'Cannot deploy node-proxy daemons until cephadm endpoint has finished generating certs')
@@ -72,7 +72,7 @@ class NodeProxy(CephService):
         tls_pair = self.get_certificates(daemon_spec)
         cfg = {
             'target_ip': self.mgr.get_mgr_ip(),
-            'target_port': self.agent_endpoint.server_port,
+            'target_port': agent_endpoint.server_port,
             'name': f'node-proxy.{daemon_spec.host}',
             'keyring': daemon_spec.keyring,
             'root_cert.pem': self.mgr.cert_mgr.get_root_ca(),
