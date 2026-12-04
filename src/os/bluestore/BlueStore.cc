@@ -1764,6 +1764,15 @@ void *BlueStore::MempoolThread::entry()
 
       if (pcm != nullptr) {
         pcm->balance();
+      } else {
+        // without the Manager nothing calls commit_cache_size(), which is
+        // where the block caches publish their perf counters
+        if (binned_kv_cache != nullptr) {
+          binned_kv_cache->update_perf_counters();
+        }
+        if (binned_kv_onode_cache != nullptr) {
+          binned_kv_onode_cache->update_perf_counters();
+        }
       }
 
       next_balance = ceph_clock_now();
