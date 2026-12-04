@@ -2030,6 +2030,7 @@ test_create_group_with_large_image()
   fi
 
   remove_image_retry "${primary_cluster}" "${pool0}" "${big_image}"
+  wait_for_image_present "${secondary_cluster}" "${pool0}" "${big_image}" deleted
 
   mirror_group_snapshot_and_wait_for_sync_complete "${secondary_cluster}" "${primary_cluster}" "${pool0}/${group}"
   test_images_in_latest_synced_group "${secondary_cluster}" "${pool0}/${group}" 1
@@ -2612,6 +2613,94 @@ test_create_multiple_groups_do_io()
     wait_for_group_not_present "${secondary_cluster}" "${pool}" "${group_prefix}-b${loop_instance}"
     images_remove "${primary_cluster}" "${pool}/${image_prefix}-b${loop_instance}-" "${group_b_image_count}"
   done
+}
+
+declare -a test_prune_snapshot_after_group_move_1=("${CLUSTER2}" "${CLUSTER1}" "${pool0}" false)
+declare -a test_prune_snapshot_after_group_move_2=("${CLUSTER2}" "${CLUSTER1}" "${pool0}" true)
+test_prune_snapshot_after_group_move_scenarios=2
+
+# Test sequence:
+# 1. Create grp1 with two images and an empty grp2 on the primary, sync both.
+# 2. Gate the moved image's old snapshot pruning on the secondary.
+# 3. Detach on the primary and complete the DETACH snapshot on the secondary.
+# 4. Keep the image in secondary grp1 while old snapshot references remain.
+#    Scenario 2 also kills and restarts the secondary daemon during this wait.
+# 5. Attach to primary grp2, secondary grp2 must wait for grp1's cleanup.
+# 6. Release pruning, wait for membership to move, then compare image data.
+# Expected: grp1 retains cleanup ownership until all its references are gone.
+#   grp2 then syncs without forwarding snapshot removal to another owner.
+test_prune_snapshot_after_group_move()
+{
+  skip_without_dynamic_groups "${FUNCNAME[0]}" && return 0
+  if [ -n "${RBD_MIRROR_USE_RBD_MIRROR}" ]; then
+    echo "Skipping ${FUNCNAME[0]}: requires a daemon started with the test gate"
+    return 0
+  fi
+
+  local primary_cluster=$1 ; shift
+  local secondary_cluster=$1 ; shift
+  local pool=$1 ; shift
+  local restart_secondary=$1 ; shift
+  local old_group=prune-group1 new_group=prune-group2
+  local moved_image=prune-moved keeper_image=prune-keeper
+  local image_id old_snap_id image
+  local -x RBD_MIRROR_TEST_GROUP_SNAPSHOT_PRUNE_FILE="${TEMPDIR}/group-snapshot-prune-gate"
+
+  # Restart the secondary so only this test's daemon inherits the gate path.
+  stop_mirrors "${secondary_cluster}"
+  rm -f "${RBD_MIRROR_TEST_GROUP_SNAPSHOT_PRUNE_FILE}"
+  start_mirrors "${secondary_cluster}"
+  start_mirrors "${primary_cluster}"
+  group_create "${primary_cluster}" "${pool}/${old_group}"
+  group_create "${primary_cluster}" "${pool}/${new_group}"
+  for image in "${keeper_image}" "${moved_image}"; do
+    image_create "${primary_cluster}" "${pool}/${image}" 32M
+    write_image "${primary_cluster}" "${pool}" "${image}" 8 4096
+    group_image_add "${primary_cluster}" "${pool}/${old_group}" "${pool}/${image}"
+  done
+  mirror_group_enable "${primary_cluster}" "${pool}/${old_group}"
+  mirror_group_enable "${primary_cluster}" "${pool}/${new_group}"
+  wait_for_group_synced "${primary_cluster}" "${pool}/${old_group}" "${secondary_cluster}" "${pool}/${old_group}"
+  get_newest_complete_mirror_group_snapshot_id "${secondary_cluster}" "${pool}/${old_group}" old_snap_id
+  get_image_id2 "${secondary_cluster}" "${pool}/${moved_image}" image_id
+  printf '%s\n' "${image_id}" > "${RBD_MIRROR_TEST_GROUP_SNAPSHOT_PRUNE_FILE}"
+
+  group_image_remove "${primary_cluster}" "${pool}/${old_group}" "${pool}/${moved_image}"
+  wait_for_group_synced "${primary_cluster}" "${pool}/${old_group}" "${secondary_cluster}" "${pool}/${old_group}"
+  test_group_present "${secondary_cluster}" "${pool}" "${old_group}" 1 2
+  if [ "${restart_secondary}" = true ]; then
+    stop_mirrors "${secondary_cluster}" -9
+    start_mirrors "${secondary_cluster}"
+    wait_for_group_replay_started "${secondary_cluster}" "${pool}/${old_group}" 2
+    test_group_present "${secondary_cluster}" "${pool}" "${old_group}" 1 2
+    test_group_snap_present "${secondary_cluster}" "${pool}/${old_group}" "${old_snap_id}" 1
+  fi
+  mirror_group_snapshot "${primary_cluster}" "${pool}/${old_group}"
+  wait_for_group_image_add "${primary_cluster}" "${pool}/${new_group}" "${pool}/${moved_image}"
+  # The secondary's old group keeps the image until its snapshots are pruned.
+  # The new group's replayer waits for the old group to release the image.
+  wait_for_group_status_in_pool_dir "${secondary_cluster}" "${pool}/${new_group}" 'up+error' "" "waiting for another group to release an image"
+  test_group_present "${secondary_cluster}" "${pool}" "${old_group}" 1 2
+  test_group_present "${secondary_cluster}" "${pool}" "${new_group}" 1 0
+  test_group_snap_present "${secondary_cluster}" "${pool}/${old_group}" "${old_snap_id}" 1
+  rm "${RBD_MIRROR_TEST_GROUP_SNAPSHOT_PRUNE_FILE}"
+  wait_for_group_snap_not_present "${secondary_cluster}" "${pool}/${old_group}" "${old_snap_id}"
+  wait_for_group_present "${secondary_cluster}" "${pool}" "${old_group}" 1
+  wait_for_group_present "${secondary_cluster}" "${pool}" "${new_group}" 1
+  wait_for_group_synced "${primary_cluster}" "${pool}/${new_group}" "${secondary_cluster}" "${pool}/${new_group}"
+  compare_images "${primary_cluster}" "${secondary_cluster}" "${pool}" "${pool}" "${moved_image}"
+
+  for image in "${old_group}" "${new_group}"; do
+    mirror_group_disable "${primary_cluster}" "${pool}/${image}"
+    wait_for_group_not_present "${secondary_cluster}" "${pool}" "${image}"
+    group_remove "${primary_cluster}" "${pool}/${image}"
+  done
+  image_remove "${primary_cluster}" "${pool}/${keeper_image}"
+  image_remove "${primary_cluster}" "${pool}/${moved_image}"
+  wait_for_no_keys "${primary_cluster}"
+  wait_for_no_keys "${secondary_cluster}"
+  stop_mirrors "${primary_cluster}"
+  stop_mirrors "${secondary_cluster}"
 }
 
 # mirror a group then remove an image from that group and add to a different mirrored group.
@@ -4529,7 +4618,8 @@ test_image_detach_before_image_creation()
   wait_for_group_id_changed "${primary_cluster}" "${pool}/${group0}" "${group_id_before_resync}"
   wait_for_image_present "${primary_cluster}" "${pool}" "${new_image}" deleted "${old_image_id}"
   wait_for_group_snap_sync_complete "${primary_cluster}" "${pool}/${group0}" "${group_snap_id}"
-  test_group_present "${primary_cluster}" "${pool}" "${group0}" 1 2
+  # DETACH completes before historical image snapshot cleanup releases membership.
+  wait_for_group_present "${primary_cluster}" "${pool}" "${group0}" 2
   get_group_snap_name "${primary_cluster}" "${pool}/${group0}" "${group_snap_id}" group_snap_name
   get_images_from_group_snap_info "${primary_cluster}" "${pool}/${group0}@${group_snap_name}" actual_members
   actual_members=$(tr ' ' '\n' <<< "${actual_members}" | sed '/^$/d' | LC_ALL=C sort)
@@ -5339,6 +5429,193 @@ test_combined_membership_failover()
   stop_mirrors "${site_b}"
 }
 
+declare -a test_multi_daemon_group_moves_1=("${CLUSTER2}" "${CLUSTER1}" "${pool0}")
+test_multi_daemon_group_moves_scenarios=1
+
+# Test sequence:
+# 1. Start three daemons per cluster. Create three groups with two images each,
+#    plus three standalone mirrored images. Sync all nine images and check that
+#    at least two daemons own groups. Save each image's global ID.
+# 2. Find a standalone image whose daemon differs from a destination group's
+#    daemon. Attach it and require its replayer to move to that group's daemon.
+# 3. Move two images through all three groups. For each move, check the standalone
+#    replayer after detach and wait for old group snapshots to be removed on both
+#    sites. Attach and check the image replayer on the destination group's daemon.
+# 4. Kill a daemon that owns a group. Check that the group and all its members
+#    recover together on a surviving daemon. Restart the killed daemon and
+#    check all assignments again.
+# 5. Restart every daemon on both clusters. Check recovered assignments, then
+#    move an image to another group and detach it to a standalone replayer again.
+# 6. Write new data to all images, sync it, compare both copies, and check that
+#    group moves and restarts preserved the images' original global IDs.
+# 7. Disable mirroring for a standalone image and check that its secondary copy
+#    and replayer disappear. Write more data, enable mirroring again, and verify
+#    a running standalone replayer and matching data. Remove all test objects.
+#
+# After every attach, detach, failover, and restart, check all live secondary
+# daemons: each group and enabled image has exactly one running replayer, and
+# every attached image runs on its group's daemon. Detached images may stay on
+# their old daemon or move to another live daemon according to load balancing.
+#
+# The runner uses three daemons when RBD_MIRROR_INSTANCES is less than two.
+# Set RBD_MIRROR_INSTANCES to two or more to choose a different instance count.
+test_multi_daemon_group_moves()
+{
+  skip_without_dynamic_groups "${FUNCNAME[0]}" && return 0
+  local primary_cluster=$1 secondary_cluster=$2 pool=$3
+  local group image target_group daemon_instance candidate_group image_daemon target_group_daemon global_id
+  local image_index=0
+  local -a groups=(test-group0 test-group1 test-group2)
+  # Track expected membership, actual daemon assignments, and original global IDs.
+  local -A image_membership=() expected_groups=() replayer_daemons=() image_global_ids=()
+  # Remove the default 300-second wait before normal load balancing can move
+  # a group or standalone image again. Daemon failover bypasses this wait.
+  local RBD_MIRROR_ARGS="${RBD_MIRROR_ARGS} --rbd-mirror-image-policy-migration-throttle=0"
+
+  # Restart both clusters' daemons with the test settings.
+  stop_mirrors "${primary_cluster}"
+  stop_mirrors "${secondary_cluster}"
+  start_mirrors "${primary_cluster}"
+  start_mirrors "${secondary_cluster}"
+
+  # Create and sync three mirrored groups with two images each.
+  for group in "${groups[@]}"; do
+    expected_groups["$group"]=1
+    group_create "${primary_cluster}" "${pool}/${group}"
+    for image in "test-image${image_index}" "test-image$((image_index + 1))"; do
+      image_create "${primary_cluster}" "${pool}/${image}" 32M
+      write_image "${primary_cluster}" "${pool}" "${image}" 8 4096
+      group_image_add "${primary_cluster}" "${pool}/${group}" "${pool}/${image}"
+      image_membership[${image}]=${group}
+    done
+    image_index=$((image_index + 2))
+    mirror_group_enable "${primary_cluster}" "${pool}/${group}"
+    wait_for_group_synced "${primary_cluster}" "${pool}/${group}" "${secondary_cluster}" "${pool}/${group}"
+  done
+  # Create and sync three standalone mirrored images.
+  for image in standalone-image0 standalone-image1 standalone-image2; do
+    image_create "${primary_cluster}" "${pool}/${image}" 32M
+    write_image "${primary_cluster}" "${pool}" "${image}" 8 4096
+    enable_mirror "${primary_cluster}" "${pool}" "${image}" snapshot
+    wait_for_image_present "${secondary_cluster}" "${pool}" "${image}" present
+    wait_for_replay_complete "${secondary_cluster}" "${primary_cluster}" "${pool}" "${pool}" "${image}"
+    image_membership[${image}]=standalone
+  done
+
+  # Check that groups are spread across at least two daemons.
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons -1 2
+
+  # Save image IDs to check that moves and restarts keep the same images.
+  for image in "${!image_membership[@]}"; do
+    get_image_mirroring_global_id "${primary_cluster}" "${pool}/${image}" global_id
+    image_global_ids[${image}]=${global_id}
+  done
+
+  # Choose a destination group on a different daemon from the image.
+  image=standalone-image0
+  image_daemon=${replayer_daemons[image:${image}]}
+  target_group=
+  for candidate_group in "${groups[@]}"; do
+    if [ "${replayer_daemons[group:${candidate_group}]}" != "${image_daemon}" ]; then
+      target_group=${candidate_group}
+      break
+    fi
+  done
+  test -n "${target_group}" || { fail "no cross-daemon attach candidate"; return 1; }
+  # Attach the image and check that its replayer moves to the group's daemon.
+  target_group_daemon=${replayer_daemons[group:${target_group}]}
+  testlog "Attach ${image} from instance ${image_daemon} to ${target_group} on instance ${target_group_daemon}"
+  group_image_move "${primary_cluster}" "${secondary_cluster}" "${pool}" "${image}" "${target_group}" expected_groups image_membership replayer_daemons
+  test "${replayer_daemons[image:${image}]}" = "${target_group_daemon}" || {
+    fail "cross-daemon attach did not move ${image} to instance ${target_group_daemon}"; return 1;
+  }
+
+  # Move two images through all groups, checking detach and attach each time.
+  for image in standalone-image0 test-image0; do
+    for target_group in "${groups[@]}"; do
+      group_image_move "${primary_cluster}" "${secondary_cluster}" "${pool}" "${image}" "${target_group}" expected_groups image_membership replayer_daemons
+    done
+  done
+
+  # Kill a group owner and check recovery on the remaining daemons.
+  daemon_instance=${replayer_daemons[group:${target_group}]}
+  stop_mirror "${secondary_cluster}:${daemon_instance}" -9
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons "${daemon_instance}"
+
+  # Restart the failed daemon and check for duplicate replayers.
+  start_mirror "${secondary_cluster}:${daemon_instance}"
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons
+
+  # Restart all daemons and check group and image ownership.
+  stop_mirrors "${secondary_cluster}"
+  stop_mirrors "${primary_cluster}"
+  start_mirrors "${primary_cluster}"
+  start_mirrors "${secondary_cluster}"
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons
+
+  # Check group moves and standalone detach after restart.
+  group_image_move "${primary_cluster}" "${secondary_cluster}" "${pool}" standalone-image0 "${groups[0]}" expected_groups image_membership replayer_daemons
+  group_image_move "${primary_cluster}" "${secondary_cluster}" "${pool}" standalone-image0 standalone expected_groups image_membership replayer_daemons
+
+  # Write new data to all images and sync standalone images.
+  for image in "${!image_membership[@]}"; do
+    write_image "${primary_cluster}" "${pool}" "${image}" 8 4096
+    if [ "${image_membership[${image}]}" = standalone ]; then
+      wait_for_replay_complete "${secondary_cluster}" "${primary_cluster}" "${pool}" "${pool}" "${image}"
+    fi
+  done
+
+  # Sync the new data in all groups.
+  for group in "${groups[@]}"; do
+    mirror_group_snapshot_and_wait_for_sync_complete "${secondary_cluster}" "${primary_cluster}" "${pool}/${group}"
+  done
+
+  # Check image IDs and data on both clusters.
+  for image in "${!image_membership[@]}"; do
+    test_image_with_global_id_present "${primary_cluster}" "${pool}" "${image}" "${image_global_ids[${image}]}"
+    test_image_with_global_id_present "${secondary_cluster}" "${pool}" "${image}" "${image_global_ids[${image}]}"
+    compare_images "${primary_cluster}" "${secondary_cluster}" "${pool}" "${pool}" "${image}"
+  done
+
+  # Disable standalone mirroring and check that its secondary copy is removed.
+  image=standalone-image0
+  mirror_image_disable "${primary_cluster}" "${pool}/${image}"
+  image_membership[${image}]=disabled
+  wait_for_image_present "${secondary_cluster}" "${pool}" "${image}" deleted
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons
+
+  # Re-enable mirroring and check that new data reaches the secondary.
+  write_image "${primary_cluster}" "${pool}" "${image}" 8 4096
+  enable_mirror "${primary_cluster}" "${pool}" "${image}" snapshot
+  image_membership[${image}]=standalone
+  wait_for_image_present "${secondary_cluster}" "${pool}" "${image}" present
+  wait_for_replay_complete "${secondary_cluster}" "${primary_cluster}" "${pool}" "${pool}" "${image}"
+  wait_for_group_replayer_assignment "${secondary_cluster}" "${pool}" expected_groups image_membership replayer_daemons
+  compare_images "${primary_cluster}" "${secondary_cluster}" "${pool}" "${pool}" "${image}"
+
+  # Disable group mirroring and remove the groups.
+  for group in "${groups[@]}"; do
+    mirror_group_disable "${primary_cluster}" "${pool}/${group}"
+    wait_for_group_not_present "${secondary_cluster}" "${pool}" "${group}"
+    group_remove "${primary_cluster}" "${pool}/${group}"
+  done
+
+  # Remove all images and wait for their secondary copies to disappear.
+  for image in "${!image_membership[@]}"; do
+    if [ "${image_membership[${image}]}" = standalone ]; then
+      mirror_image_disable "${primary_cluster}" "${pool}/${image}"
+    fi
+    image_remove "${primary_cluster}" "${pool}/${image}"
+    wait_for_image_present "${secondary_cluster}" "${pool}" "${image}" deleted
+  done
+
+  # Wait for image-map cleanup and stop all daemons.
+  wait_for_no_keys "${primary_cluster}"
+  wait_for_no_keys "${secondary_cluster}"
+  stop_mirrors "${primary_cluster}"
+  stop_mirrors "${secondary_cluster}"
+}
+
 check_for_no_keys()
 {
   local primary_cluster=$1
@@ -5404,6 +5681,21 @@ run_test()
     return 0;
   fi
 
+  # Limit extra daemons to this test, existing scenarios keep their instance
+  # count. Dynamic scope also makes setup create the necessary credentials.
+  local RBD_MIRROR_INSTANCES=${RBD_MIRROR_INSTANCES}
+  local LAST_MIRROR_INSTANCE=${LAST_MIRROR_INSTANCE}
+  if [ "${test_name}" = test_multi_daemon_group_moves ]; then
+    if [ -n "${RBD_MIRROR_USE_RBD_MIRROR}" ]; then
+      fail "test_multi_daemon_group_moves requires managed daemons"
+      return 1
+    fi
+    if [ "${RBD_MIRROR_INSTANCES}" -lt 2 ]; then
+      RBD_MIRROR_INSTANCES=3
+    fi
+    LAST_MIRROR_INSTANCE=$((RBD_MIRROR_INSTANCES - 1))
+  fi
+
   # If the tmpdir and cluster conf file exist then reuse the existing cluster 
   # but stop the daemon on the primary if it was left running by the last test
   # and check that there are no unexpected objects left
@@ -5433,6 +5725,30 @@ run_test()
     run_admin_cmd "ceph --cluster ${primary_cluster} config set global ${RBD_MIRROR_GLOBAL_DEBUG}" 
     run_admin_cmd "ceph --cluster ${secondary_cluster} config set global ${RBD_MIRROR_GLOBAL_DEBUG}" 
   fi  
+
+  # A reused single-daemon cluster also needs credentials and socket paths
+  # for the additional instances. Keep their keyrings in the test directory.
+  if [ "${test_name}" = test_multi_daemon_group_moves ]; then
+    local cluster instance keyring
+    for cluster in "${primary_cluster}" "${secondary_cluster}"; do
+      for instance in $(seq 0 "${LAST_MIRROR_INSTANCE}"); do
+        if ! grep -Fqx "[client.${MIRROR_USER_ID_PREFIX}${instance}]" "${TEMPDIR}/${cluster}.conf"; then
+          keyring="${TEMPDIR}/rbd-mirror-${cluster}-${instance}.keyring"
+          CEPH_ARGS='' ceph --cluster "${cluster}" auth get-or-create \
+            "client.${MIRROR_USER_ID_PREFIX}${instance}" \
+            mon 'profile rbd-mirror' osd 'profile rbd' mgr 'profile rbd' \
+            -o "${keyring}"
+          cat >> "${TEMPDIR}/${cluster}.conf" <<EOF
+[client.${MIRROR_USER_ID_PREFIX}${instance}]
+    keyring = ${keyring}
+    admin socket = ${TEMPDIR}/rbd-mirror.\$cluster-\$name.asok
+    pid file = ${TEMPDIR}/rbd-mirror.\$cluster-\$name.pid
+    log file = ${TEMPDIR}/rbd-mirror.${cluster}_daemon.${instance}.log
+EOF
+        fi
+      done
+    done
+  fi
 
   # stop mirror daemon if it has been left running on the primary cluster
   stop_mirrors "${primary_cluster}"
@@ -5506,6 +5822,7 @@ run_all_tests()
   run_test_all_scenarios test_stopped_daemon
   run_test_all_scenarios test_create_group_with_regular_snapshots_then_mirror
   run_test_all_scenarios test_image_move_group
+  run_test_all_scenarios test_prune_snapshot_after_group_move
   run_test_all_scenarios test_force_promote
   run_test_all_scenarios test_resync
   run_test_all_scenarios test_multiple_mirror_group_snapshot_whilst_stopped
@@ -5546,6 +5863,7 @@ run_all_tests()
   run_test_all_scenarios test_resync_after_standalone_detach
   run_test_all_scenarios test_resync_after_incremental_attach
   run_test_all_scenarios test_combined_membership_failover
+  run_test_all_scenarios test_multi_daemon_group_moves
 }
 
 if [ -n "${RBD_MIRROR_HIDE_BASH_DEBUGGING}" ]; then

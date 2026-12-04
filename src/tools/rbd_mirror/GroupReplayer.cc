@@ -491,6 +491,13 @@ void GroupReplayer<I>::print_status(Formatter *f) {
     state = STATE_STOPPED;
   }
   f->dump_string("state", state_to_string(state));
+  f->open_array_section("image_replayers");
+  if (m_state == STATE_REPLAYING) {
+    for (auto& [_, image_replayer] : m_image_replayers) {
+      image_replayer->print_status(f);
+    }
+  }
+  f->close_section(); // image_replayers
   f->close_section(); // group_replayer
 }
 
@@ -615,6 +622,9 @@ void GroupReplayer<I>::handle_bootstrap_group(int r) {
     // the stopped group image replayers and retry once the lock is released.
     m_destroy_replayers = false;
     finish_start_fail(r, "waiting for image locks to be released");
+    return;
+  } else if (r == -EINPROGRESS) {
+    finish_start_fail(r, "waiting for another group to release an image");
     return;
   } else if (r == -EEXIST) {
     // Bootstrap created stopped image replayers so split-brain status retains
