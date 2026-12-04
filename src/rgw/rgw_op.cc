@@ -3126,6 +3126,13 @@ int RGWGetUsage::verify_permission(optional_yield y)
     return -EACCES;
   }
 
+  // the usage log names the user's buckets, so a subuser below full control
+  // needs read access, as ListBuckets requires
+  if (is_capped_local_identity(s->perm_mask, *s->auth.identity) &&
+      !(s->perm_mask & RGW_PERM_READ)) {
+    return -EACCES;
+  }
+
   return 0;
 }
 
