@@ -1,5 +1,10 @@
 >=22.0.0
 
+* CephX: In the output of ``ceph auth dump-keys``, the ``access_spec`` of each
+  cap is now the plain cap text, such as ``allow profile mds``. It used to
+  carry the cap's binary length prefix, which made the JSON invalid for some
+  caps longer than 127 bytes. Tools that stripped that prefix must be updated.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
