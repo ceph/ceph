@@ -2447,6 +2447,173 @@ TEST_F(PeeringStateTest, BackfillTooFullInRepWaitBackfillReserved) {
 // Tests for bug fixes
 // ============================================================================
 
+// Single-OSD test of peering for fix for https://tracker.ceph.com/issues/60970
+TEST_F(PeeringStateTest, Issue60970_StaleDeleteReserved) {
+  // Scenario: The delete priority of a stray PG changes while the grant for
+  // its delete reservation is still queued. The problematic sequence is:
+  //
+  // Stray processes DeleteStart, WaitDeleteReserved requests reservation #1
+  // Reservation #1 is granted, DeleteReserved #1 is queued but not processed
+  // New OSDMap marks the OSD nearfull, ToDelete sees the delete priority
+  //   change on ActMap, cancels reservation #1 and requests reservation #2
+  // Stray processes DeleteReserved #1 (same interval) and enters Deleting
+  // Stray processes DeleteReserved #2 while in Deleting
+  //   Without the fix there is no reaction for this event and the OSD aborts
+  //
+  // The mock grants every reservation at once and its cancel only sets a
+  // flag, so both events are always queued. The race was also reproduced on
+  // a vstart cluster; see the tracker. DeleteStart is injected directly, with
+  // the epochs OSD::handle_fast_pg_remove would use.
+  dout(0) << "== Issue60970_StaleDeleteReserved ==" << dendl;
+  // Init - replicated pool, PG [0,1,2]
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  // Full peering cycle
+  test_peering();
+  // Verify that we got to active+clean
+  verify_all_active_clean();
+  // Swap out OSD 2 for OSD 9, only take OSD 2 through the new interval
+  const int stray = 2;
+  PeeringState *ps = get_ps(stray);
+  MockPeeringListener *l = get_listener(stray);
+  auto is_delete_reserved = [](const PGPeeringEventRef &evt) {
+    return dynamic_cast<const PeeringState::DeleteReserved*>(
+      &evt->get_event()) != nullptr;
+  };
+  modify_up_acting(2, 9);
+  EXPECT_TRUE(new_epoch(true));
+  test_event_advance_map(stray);
+  test_event_activate_map(stray);
+  EXPECT_EQ(l->last_state_entered, "Started/Stray");
+  dout(0) << "= DeleteStart, DeleteReserved #1 queued =" << dendl;
+  const epoch_t e1 = osdmap->get_epoch();
+  const epoch_t lpr = ps->get_last_peering_reset();
+  deliver_peering_event(stray, std::make_shared<PGPeeringEvent>(
+    e1, e1, PeeringState::DeleteStart()));
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/WaitDeleteReserved");
+  EXPECT_EQ(l->io_reservations_requested, 1);
+  ASSERT_EQ(l->events.size(), 1u);
+  EXPECT_TRUE(is_delete_reserved(l->events.front()));
+  EXPECT_EQ(l->events.front()->get_epoch_sent(), e1);
+  EXPECT_EQ(l->events.front()->get_epoch_requested(), e1);
+  dout(0) << "= OSD becomes nearfull, delete priority changes =" << dendl;
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.fsid = osdmap->get_fsid();
+  inc.new_state[stray] = CEPH_OSD_NEARFULL; // new_state is XORed into the state
+  apply_incremental(inc);
+  const epoch_t e2 = osdmap->get_epoch();
+  EXPECT_TRUE(osdmap->get_state(stray) & CEPH_OSD_NEARFULL);
+  l->new_interval_called = false;
+  test_event_advance_map(stray);
+  // AdvMap alone does not restart ToDelete
+  EXPECT_EQ(l->io_reservations_requested, 1);
+  test_event_activate_map(stray);
+  // Not a new interval, but ToDelete was exited and entered again
+  EXPECT_FALSE(l->new_interval_called);
+  EXPECT_EQ(ps->get_last_peering_reset(), lpr);
+  EXPECT_EQ(l->last_state_exited, "Started/ToDelete");
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/WaitDeleteReserved");
+  EXPECT_EQ(l->io_reservations_requested, 2);
+  // Both DeleteReserved events are queued, #1 stamped e1 and #2 stamped e2
+  ASSERT_EQ(l->events.size(), 2u);
+  EXPECT_TRUE(is_delete_reserved(l->events.front()));
+  EXPECT_EQ(l->events.front()->get_epoch_sent(), e1);
+  EXPECT_EQ(l->events.front()->get_epoch_requested(), e1);
+  EXPECT_TRUE(is_delete_reserved(l->events.back()));
+  EXPECT_EQ(l->events.back()->get_epoch_sent(), e2);
+  EXPECT_EQ(l->events.back()->get_epoch_requested(), e2);
+  dout(0) << "= DeleteReserved #1 =" << dendl;
+  EXPECT_TRUE(dispatch_events(stray, false, 1));
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/Deleting");
+  EXPECT_TRUE(ps->is_deleting());
+  EXPECT_TRUE(l->removal_called);
+  l->removal_called = false;
+  l->state_entered = false;
+  l->state_exited = false;
+  dout(0) << "= DeleteReserved #2 while Deleting =" << dendl;
+  // Without the fix process_event aborts here
+  EXPECT_TRUE(dispatch_events(stray, false, 1));
+  // Dropped: no state exit, no state entry, no second on_removal()
+  EXPECT_FALSE(l->state_exited);
+  EXPECT_FALSE(l->state_entered);
+  EXPECT_FALSE(l->removal_called);
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/Deleting");
+  EXPECT_STREQ(ps->get_current_state(), "Started/ToDelete/Deleting");
+  EXPECT_TRUE(ps->is_deleting());
+  EXPECT_EQ(l->events.size(), 0u);
+  dout(0) << "= DeleteSome =" << dendl;
+  // The mock's do_delete_work() sets a flag and reports more work to do
+  EXPECT_FALSE(l->delete_work_done);
+  deliver_peering_event(stray, std::make_shared<PGPeeringEvent>(
+    e2, e2, PeeringState::DeleteSome()));
+  EXPECT_TRUE(l->delete_work_done);
+  EXPECT_STREQ(ps->get_current_state(), "Started/ToDelete/Deleting");
+  EXPECT_TRUE(ps->is_deleting());
+}
+
+// Single-OSD test of peering, control for Issue60970_StaleDeleteReserved
+TEST_F(PeeringStateTest, Issue60970_NoPriorityChangeControl) {
+  // Scenario: Same as Issue60970_StaleDeleteReserved, but the new OSDMap does
+  // not change the delete priority. ToDelete must not be restarted, only one
+  // reservation is requested and only one DeleteReserved is processed.
+  dout(0) << "== Issue60970_NoPriorityChangeControl ==" << dendl;
+  // Init - replicated pool, PG [0,1,2]
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  // Full peering cycle
+  test_peering();
+  // Verify that we got to active+clean
+  verify_all_active_clean();
+  // Swap out OSD 2 for OSD 9, only take OSD 2 through the new interval
+  const int stray = 2;
+  PeeringState *ps = get_ps(stray);
+  MockPeeringListener *l = get_listener(stray);
+  modify_up_acting(2, 9);
+  EXPECT_TRUE(new_epoch(true));
+  test_event_advance_map(stray);
+  test_event_activate_map(stray);
+  EXPECT_EQ(l->last_state_entered, "Started/Stray");
+  dout(0) << "= DeleteStart, DeleteReserved #1 queued =" << dendl;
+  const epoch_t e1 = osdmap->get_epoch();
+  const epoch_t lpr = ps->get_last_peering_reset();
+  deliver_peering_event(stray, std::make_shared<PGPeeringEvent>(
+    e1, e1, PeeringState::DeleteStart()));
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/WaitDeleteReserved");
+  EXPECT_EQ(l->io_reservations_requested, 1);
+  ASSERT_EQ(l->events.size(), 1u);
+  dout(0) << "= New epoch, delete priority unchanged =" << dendl;
+  EXPECT_TRUE(new_epoch(true));
+  EXPECT_FALSE(osdmap->get_state(stray) & CEPH_OSD_NEARFULL);
+  l->new_interval_called = false;
+  l->state_entered = false;
+  l->state_exited = false;
+  test_event_advance_map(stray);
+  test_event_activate_map(stray);
+  // Not a new interval and no state was exited or entered
+  EXPECT_FALSE(l->new_interval_called);
+  EXPECT_EQ(ps->get_last_peering_reset(), lpr);
+  EXPECT_FALSE(l->state_exited);
+  EXPECT_FALSE(l->state_entered);
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/WaitDeleteReserved");
+  // Still one reservation request and one DeleteReserved, stamped e1
+  EXPECT_EQ(l->io_reservations_requested, 1);
+  ASSERT_EQ(l->events.size(), 1u);
+  EXPECT_EQ(l->events.front()->get_epoch_sent(), e1);
+  EXPECT_EQ(l->events.front()->get_epoch_requested(), e1);
+  dout(0) << "= DeleteReserved #1 =" << dendl;
+  EXPECT_TRUE(dispatch_events(stray, false, 1));
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/Deleting");
+  EXPECT_TRUE(ps->is_deleting());
+  // Nothing left to process
+  EXPECT_FALSE(dispatch_events(stray));
+  EXPECT_FALSE(dispatch_events(stray, true));
+  EXPECT_EQ(l->last_state_entered, "Started/ToDelete/Deleting");
+}
+
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/71493
 TEST_F(PeeringStateTest, Issue71493) {
   // Scenario: Backfill gets stopped by a remote reservastion being preempted
