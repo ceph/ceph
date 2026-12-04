@@ -80,14 +80,14 @@ describe('NfsClusterComponent', () => {
       ]);
     });
 
-    it('should render Status with the status class mapping', () => {
+    it('should render Status with an icon and text', () => {
       const statusColumn = component.columns.find((column) => column.prop === 'status');
       expect(statusColumn.cellTemplate).toBeTruthy();
       expect(statusColumn.customTemplateConfig.map).toEqual({
-        Running: { class: 'tag-success' },
-        Degraded: { class: 'tag-warning' },
-        Stopped: { class: 'tag-danger' },
-        Unknown: { class: 'tag-default' }
+        Running: { status: 'success' },
+        Degraded: { status: 'warning' },
+        Stopped: { status: 'danger' },
+        Unknown: { status: 'info' }
       });
     });
   });

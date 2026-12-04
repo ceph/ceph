@@ -29,6 +29,7 @@ import { DimlessBinaryPerSecondPipe } from '~/app/shared/pipes/dimless-binary-pe
 import { FormatterService } from '~/app/shared/services/formatter.service';
 import { NFSBwIopConfig } from '../models/nfs-cluster-config';
 import { NFSCluster } from '../models/nfs.model';
+import { IngressMode } from '../nfs.constant';
 
 describe('NfsClusterResourcePageComponent', () => {
   let component: NfsClusterResourcePageComponent;
@@ -145,6 +146,23 @@ describe('NfsClusterResourcePageComponent', () => {
     expect(statusField?.status).toBe('info');
   });
 
+  it('should show ingress details when high availability is enabled', () => {
+    emitCluster({
+      ...activeCluster,
+      virtual_ip: '10.20.0.100',
+      deployment_type: 'active-active',
+      ingress_mode: IngressMode.HaproxyProtocol
+    });
+    fixture.detectChanges();
+
+    expect(component.overviewFields.find((f) => f.label === 'Virtual IP address')?.value).toBe(
+      '10.20.0.100'
+    );
+    expect(component.overviewFields.find((f) => f.label === 'Ingress mode')?.value).toBe(
+      IngressMode.HaproxyProtocol
+    );
+  });
+
   it('should show NFSv3 and NFSv4 when enable_nfsv3 is set', () => {
     emitCluster({ ...activeCluster, enable_nfsv3: true });
     fixture.detectChanges();
@@ -211,7 +229,7 @@ describe('NfsClusterResourcePageComponent', () => {
     expect(fixture.nativeElement.querySelector('cd-nfs-list')).toBeTruthy();
   });
 
-  it('should show a fetch error instead of default cluster settings', () => {
+  it('should show cluster settings when cluster info fails', () => {
     emitCluster({
       name: 'demo-nfs-cluster',
       virtual_ip: null,
@@ -223,20 +241,52 @@ describe('NfsClusterResourcePageComponent', () => {
 
     expect(component.loadError).toBe(false);
     expect(component.selection?.error).toBe('failed to describe service');
-    expect(component.overviewFields).toEqual([]);
-    expect(fixture.nativeElement.querySelector('cd-resource-overview-card')).toBeFalsy();
+    expect(component.overviewFields.find((field) => field.label === 'Status')?.value).toBe('Error');
+    expect(component.overviewFields.find((field) => field.label === 'Protocol')?.value).toBe(
+      'NFSv4'
+    );
+    expect(component.overviewFields.find((field) => field.label === 'Placement')?.value).toBe(
+      'Automatic'
+    );
+    expect(fixture.nativeElement.querySelector('cd-resource-overview-card')).toBeTruthy();
     expect(fixture.nativeElement.textContent).toContain('failed to describe service');
   });
 
-  it('should show IOPS Limit Off when qos is null', () => {
-    expect(component.overviewFields.find((f) => f.label === 'IOPS Limit')?.value).toBe('Off');
-    expect(component.overviewFields.find((f) => f.label === 'Bandwidth limit')?.value).toBe('Off');
+  it('should keep cluster details when cluster info includes an error', () => {
+    emitCluster({
+      ...activeCluster,
+      backend: [{ hostname: 'host1', ip: '1.2.3.4', status: 'error' }],
+      placement: { hosts: ['host1'] },
+      error: 'failed to resolve host2'
+    });
+    fixture.detectChanges();
+
+    expect(component.overviewFields.find((field) => field.label === 'Name')?.value).toBe(
+      'demo-nfs-cluster'
+    );
+    expect(component.overviewFields.find((field) => field.label === 'Status')?.value).toBe(
+      'Stopped'
+    );
+    expect(component.overviewFields.find((field) => field.label === 'Service port')?.value).toBe(
+      2049
+    );
+    expect(component.overviewFields.find((field) => field.label === 'Placement')?.value).toBe(
+      'host1'
+    );
+    expect(fixture.nativeElement.textContent).toContain('failed to resolve host2');
   });
 
-  it('should show IOPS Limit On when enable_iops_control is true', () => {
+  it('should show IOPS Limit Disabled when qos is null', () => {
+    expect(component.overviewFields.find((f) => f.label === 'IOPS Limit')?.value).toBe('Disabled');
+    expect(component.overviewFields.find((f) => f.label === 'Bandwidth limit')?.value).toBe(
+      'Disabled'
+    );
+  });
+
+  it('should show IOPS Limit Enabled when enable_iops_control is true', () => {
     stateSubject.next({ cluster: activeCluster, qos: { enable_iops_control: true } });
     fixture.detectChanges();
-    expect(component.overviewFields.find((f) => f.label === 'IOPS Limit')?.value).toBe('On');
+    expect(component.overviewFields.find((f) => f.label === 'IOPS Limit')?.value).toBe('Enabled');
   });
 
   it('should build IOPS tooltip for PerShare qos_type', () => {
@@ -250,7 +300,7 @@ describe('NfsClusterResourcePageComponent', () => {
     });
     fixture.detectChanges();
     const iopsField = component.overviewFields.find((f) => f.label === 'IOPS Limit');
-    expect(iopsField?.value).toBe('On');
+    expect(iopsField?.value).toBe('Enabled');
     expect(iopsField?.tooltip).toBe('Shares max. IOPs: 5400');
   });
 
@@ -266,14 +316,16 @@ describe('NfsClusterResourcePageComponent', () => {
     });
     fixture.detectChanges();
     const iopsField = component.overviewFields.find((f) => f.label === 'IOPS Limit');
-    expect(iopsField?.value).toBe('On');
+    expect(iopsField?.value).toBe('Enabled');
     expect(iopsField?.tooltip).toBe('Shares max. IOPs: 5400\nClients max. IOPs: 8000');
   });
 
-  it('should show Bandwidth limit On when enable_bw_control is true', () => {
+  it('should show Bandwidth limit Enabled when enable_bw_control is true', () => {
     stateSubject.next({ cluster: activeCluster, qos: { enable_bw_control: true } });
     fixture.detectChanges();
-    expect(component.overviewFields.find((f) => f.label === 'Bandwidth limit')?.value).toBe('On');
+    expect(component.overviewFields.find((f) => f.label === 'Bandwidth limit')?.value).toBe(
+      'Enabled'
+    );
   });
 
   it('should build Bandwidth tooltip for PerShare_PerClient qos_type', () => {
@@ -290,7 +342,7 @@ describe('NfsClusterResourcePageComponent', () => {
     });
     fixture.detectChanges();
     const bwField = component.overviewFields.find((f) => f.label === 'Bandwidth limit');
-    expect(bwField?.value).toBe('On');
+    expect(bwField?.value).toBe('Enabled');
     expect(bwField?.tooltip).toBe(
       'Shares max. bandwidth:\nRead: 500 MiB/s\nWrite: 600 MiB/s\nClients max. bandwidth:\nRead: 500 MiB/s\nWrite: 600 MiB/s'
     );
