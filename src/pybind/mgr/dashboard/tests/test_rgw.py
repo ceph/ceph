@@ -675,6 +675,21 @@ class RgwUserControllerTestCase(ControllerTestCase):
 
     @patch('dashboard.controllers.rgw.RgwAccounts.get_account_user_count')
     @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
+    def test_create_account_root_user_limit_reached(self, mock_proxy, mock_count):
+        """The account root user is subject to the max_users limit as well."""
+        mock_proxy.return_value = {'max_users': 1}
+        mock_count.return_value = 1
+        self._post('/test/api/rgw/user?daemon_name=dummy-daemon', data={
+            'uid': 'root_user',
+            'display_name': 'Root User',
+            'account_id': 'RGW123456789',
+            'account_root_user': True,
+        })
+        self.assertStatus(400)
+        mock_count.assert_called_once_with('RGW123456789')
+
+    @patch('dashboard.controllers.rgw.RgwAccounts.get_account_user_count')
+    @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
     def test_create_user_account_limit_not_reached(self, mock_proxy, mock_count):
         """Creating a user when the account user count is below max_users succeeds."""
         mock_proxy.side_effect = [
