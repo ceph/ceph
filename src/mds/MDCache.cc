@@ -205,6 +205,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   kill_dirfrag_at = static_cast<enum dirfrag_killpoint>(g_conf().get_val<int64_t>("mds_kill_dirfrag_at"));
 
   kill_shutdown_at = g_conf().get_val<uint64_t>("mds_kill_shutdown_at");
+  update_dir_prefetch_config();
   use_global_snaprealm_seq = g_conf().get_val<bool>("mds_use_global_snaprealm_seq_for_subvol");
 
   lru.lru_set_midpoint(g_conf().get_val<double>("mds_cache_mid"));
@@ -225,6 +226,16 @@ MDCache::~MDCache()
     upkeeper.join();
 }
 
+void MDCache::update_dir_prefetch_config()
+{
+  dir_prefetch = g_conf().get_val<bool>("mds_dir_prefetch");
+  dir_prefetch_backend = g_conf().get_val<bool>("mds_dir_prefetch_backend");
+  dir_prefetch_backend_hit_threshold =
+    g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_hit_threshold");
+  dir_prefetch_backend_max =
+    g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_max");
+}
+
 void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mdsmap)
 {
   dout(20) << "config changes: " << changed << dendl;
@@ -232,6 +243,11 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
   if (changed.count("mds_cache_reservation"))
     cache_reservation = g_conf().get_val<double>("mds_cache_reservation");
+  if (changed.count("mds_dir_prefetch") ||
+      changed.count("mds_dir_prefetch_backend") ||
+      changed.count("mds_dir_prefetch_backend_hit_threshold") ||
+      changed.count("mds_dir_prefetch_backend_max"))
+    update_dir_prefetch_config();
 
   bool ephemeral_pin_config_changed = false;
   if (changed.count("mds_export_ephemeral_distributed")) {
@@ -6323,7 +6339,7 @@ bool MDCache::open_undef_inodes_dirfrags()
       mds->heartbeat_reset();
   }
 
-  if (g_conf().get_val<bool>("mds_dir_prefetch")) {
+  if (dir_prefetch) {
     for (auto& in : rejoin_undef_inodes) {
       ceph_assert(!in->is_base());
       ceph_assert(in->get_parent_dir());
