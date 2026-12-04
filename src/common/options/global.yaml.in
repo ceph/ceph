@@ -5928,6 +5928,28 @@ options:
   flags:
   - runtime
   with_legacy: true
+- name: bluestore_sort_read_aios_hdd
+  type: bool
+  level: advanced
+  desc: Submit BlueStore read I/Os in disk offset order on rotational media
+  long_desc: Sorting a batch of reads by disk offset allows the block layer to
+    merge physically adjacent requests.
+  default: true
+  see_also:
+  - bluestore_sort_read_aios_ssd
+  flags:
+  - runtime
+- name: bluestore_sort_read_aios_ssd
+  type: bool
+  level: advanced
+  desc: Submit BlueStore read I/Os in disk offset order on non-rotational media
+  long_desc: Sorting a batch of reads by disk offset allows the block layer to
+    merge physically adjacent requests.
+  default: false
+  see_also:
+  - bluestore_sort_read_aios_hdd
+  flags:
+  - runtime
 - name: bluestore_default_buffered_write
   type: bool
   level: advanced

@@ -3471,6 +3471,8 @@ int BlueStore::_open_bdev(bool create)
   }
   // get block dev optimal io size
   optimal_io_size = bdev->get_optimal_io_size();
+  sort_read_aios.emplace(cct->_conf, _use_rotational_settings() ?
+      "bluestore_sort_read_aios_hdd" : "bluestore_sort_read_aios_ssd");
 
   return 0;
 
@@ -3492,6 +3494,7 @@ void BlueStore::_validate_bdev()
 void BlueStore::_close_bdev()
 {
   ceph_assert(bdev);
+  sort_read_aios.reset();
   bdev->close();
   delete bdev;
   bdev = NULL;
@@ -9395,6 +9398,20 @@ int BlueStore::_prepare_read_ioc(
   return 0;
 }
 
+void BlueStore::_submit_read_aios(IOContext& ioc)
+{
+#if defined(HAVE_LIBAIO) || defined(HAVE_POSIXAIO)
+  if (**sort_read_aios) {
+    // _prepare_read_ioc() visits blobs in BlobRef order. Relink the list
+    // nodes so adjacent reads can merge and each aio keeps its iov array.
+    ioc.pending_aios.sort([](const aio_t& a, const aio_t& b) {
+      return a.offset < b.offset;
+    });
+  }
+#endif
+  bdev->aio_submit(&ioc);
+}
+
 int BlueStore::_generate_read_result_bl(
   OnodeRef& o,
   uint64_t offset,
@@ -9620,7 +9637,7 @@ int BlueStore::_do_read(
       miss_start_time = ceph::mono_clock::now();
     }
 
-    bdev->aio_submit(&ioc);
+    _submit_read_aios(ioc);
     dout(20) << __func__ << " waiting for aio" << dendl;
     ioc.aio_wait();
     if (is_miss) {
@@ -10042,7 +10059,7 @@ int BlueStore::_do_readv(
     num_ios = ioc.get_num_ios();
     ceph::mono_clock::time_point miss_start_time = ceph::mono_clock::now();
 
-    bdev->aio_submit(&ioc);
+    _submit_read_aios(ioc);
     dout(20) << __func__ << " waiting for aio" << dendl;
     ioc.aio_wait();
 
