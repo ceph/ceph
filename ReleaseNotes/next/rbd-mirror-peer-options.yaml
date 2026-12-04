@@ -1,0 +1,40 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          The connections that RBD and CephFS mirroring open to a peer cluster
+          no longer take any option from the peer's monitors. Every value in the
+          peer's configuration database is ignored there, whether it is set for
+          the entity that a bootstrap token or peer definition names, for all
+          clients or globally. Among these options are `admin_socket`,
+          `log_file`, the messenger type, the thread counts and the debug
+          levels. So is `rbd_concurrent_management_ops`, which bounds how many
+          objects `rbd-mirror` copies at once from a peer's image. For example,
+          a logging option that a deployment tool sets globally in every cluster
+          no longer reaches a peer connection. The connection uses what the
+          local side gives it, or the default.
+
+          This applies to `rbd mirror pool peer bootstrap import`, also when it
+          is run from the Dashboard. It also applies to the `rbd-mirror` and
+          `cephfs-mirror` daemons and to the `mirroring` Manager module. To set
+          an option for a peer connection, set it locally, for example in
+          `CEPH_ARGS` or in the configuration file that a mirror daemon reads
+          for the peer. A peer connection cannot be set to take options from the
+          peer again. The new option `apply_mon_config`, set to `false`, does
+          the same for any client.
+
+          `rbd mirror pool peer bootstrap import` now refuses a token whose
+          client id contains `/`. It also refuses a peer whose site name
+          contains `/`.
+    rados:
+      notes:
+        - |
+          A file at an admin socket path is now replaced only when it is a
+          socket that no process listens on. A regular file, a FIFO and a
+          symbolic link are kept. So is a socket that the process may not
+          connect to. A socket that a running process listens on but that does
+          not answer is also kept. Before, it was replaced once the ping timed
+          out. When the file is kept, the process starts without an admin socket
+          and logs why. `ceph daemon` commands and health probes that use that
+          socket then fail until the file is removed.
