@@ -40,16 +40,16 @@ class TestOkToStop(HostManagementTestCase):
         )
 
     def _delete_pool(self, pool: str) -> None:
-        self.run_cmd(['config', 'set', 'mon', 'mon_allow_pool_delete', 'true'])
+        self.ceph('config', 'set', 'mon', 'mon_allow_pool_delete', 'true')
         try:
-            self.run_cmd(['osd', 'pool', 'delete', pool, pool, '--yes-i-really-really-mean-it'])
+            self.ceph('osd', 'pool', 'delete', pool, pool, '--yes-i-really-really-mean-it')
         finally:
             # 'rm' rather than 'set false': this runs as a cleanup, after
             # tearDown's 'config reset', so leave no explicit entry behind
-            self.run_cmd(['config', 'rm', 'mon', 'mon_allow_pool_delete'])
+            self.ceph('config', 'rm', 'mon', 'mon_allow_pool_delete')
 
     def _other_host(self, *exclude: str) -> str:
-        others = [h for h in self.hosts() if h not in exclude]
+        others = [h for h in self.host_names if h not in exclude]
         self.assertEqual(
             len(others),
             1,
@@ -60,7 +60,7 @@ class TestOkToStop(HostManagementTestCase):
     def _host_osds(self, hostname: str) -> List[int]:
         return [
             int(i)
-            for i in self.run_cmd(['osd', 'ls-tree', hostname]).out.split()
+            for i in self.ceph('osd', 'ls-tree', hostname).out.split()
         ]
 
     def _osds_down(self, hostname: str) -> bool:
@@ -76,8 +76,8 @@ class TestOkToStop(HostManagementTestCase):
 
         # positive: healthy cluster, host.c is safe to stop
         self.assertEqual(
-            self.run_cmd(
-                ['orch', 'host', 'ok-to-stop', host_c], check=False
+            self.ceph(
+                'orch', 'host', 'ok-to-stop', host_c, check=False
             ).rc,
             0,
         )
@@ -86,13 +86,13 @@ class TestOkToStop(HostManagementTestCase):
         active_mgr_host = self.active_mgr_host()
 
         # negative: the host running the active mgr is refused
-        res = self.run_cmd(
-            ['orch', 'host', 'ok-to-stop', active_mgr_host], check=False
+        res = self.ceph(
+            'orch', 'host', 'ok-to-stop', active_mgr_host, check=False
         )
         self.assertNotEqual(
             res.rc, 0, f'ok-to-stop unexpectedly succeeded: {res!r}'
         )
-        self.assertIn('Cannot stop active Mgr daemon', res.text)
+        self.assertIn('Cannot stop active Mgr daemon', res.err)
 
     def test_ok_to_stop_reduced_redundancy(self) -> None:
         host_without_mgr = self.host_without_mgr()
@@ -102,12 +102,12 @@ class TestOkToStop(HostManagementTestCase):
         )
 
         # size 3 pool so every PG keeps one replica per host
-        self.run_cmd(['osd', 'pool', 'create', self.POOL, '32'])
+        self.ceph('osd', 'pool', 'create', self.POOL, '32')
         self.addCleanup(self._delete_pool, self.POOL)
-        self.run_cmd(['osd', 'pool', 'set', self.POOL, 'size', '3'])
-        self.run_cmd(['osd', 'pool', 'set', self.POOL, 'min_size', '2'])
-        self.run_cmd(
-            ['osd', 'pool', 'application', 'enable', self.POOL, 'rados']
+        self.ceph('osd', 'pool', 'set', self.POOL, 'size', '3')
+        self.ceph('osd', 'pool', 'set', self.POOL, 'min_size', '2')
+        self.ceph(
+            'osd', 'pool', 'application', 'enable', self.POOL, 'rados'
         )
 
         # wait until ALL PGs across all pools reach active+clean
@@ -115,12 +115,12 @@ class TestOkToStop(HostManagementTestCase):
 
         # negative: with STANDBY_MGR_HOST's OSDs down, stopping
         # host_without_mgr would leave 1/3 replicas < min_size
-        self.run_cmd(['osd', 'set', 'noup'])
+        self.ceph('osd', 'set', 'noup')
         # cleanups also run on failure and run LIFO: unset noup, then
         # delete the pool
-        self.addCleanup(self.run_cmd, ['osd', 'unset', 'noup'])
+        self.addCleanup(self.ceph, 'osd', 'unset', 'noup')
         for osd in self._host_osds(standby_mgr_host):
-            self.run_cmd(['osd', 'down', f'osd.{osd}'])
+            self.ceph('osd', 'down', f'osd.{osd}')
 
         # wait for the OSDs to be marked as down
         self.poll(
@@ -135,8 +135,8 @@ class TestOkToStop(HostManagementTestCase):
             lambda: self._pool_pgs_undersized(self.POOL),
         )
 
-        res = self.run_cmd(
-            ['orch', 'host', 'ok-to-stop', host_without_mgr], check=False
+        res = self.ceph(
+            'orch', 'host', 'ok-to-stop', host_without_mgr, check=False
         )
         self.assertNotEqual(
             res.rc,
@@ -144,18 +144,18 @@ class TestOkToStop(HostManagementTestCase):
             'ok-to-stop unexpectedly succeeded with reduced '
             f'redundancy: {res!r}',
         )
-        self.assertIn('unsafe to stop osd', res.text)
+        self.assertIn('unsafe to stop osd', res.err)
 
         # let the OSDs come back (the cleanup's unset is then a no-op)
-        self.run_cmd(['osd', 'unset', 'noup'])
+        self.ceph('osd', 'unset', 'noup')
 
         # wait until ALL PGs across all pools reach active+clean
         self.poll('all PGs active+clean', self._all_pgs_active_clean)
 
         # restore verified: ok-to-stop flips back to success
         self.assertEqual(
-            self.run_cmd(
-                ['orch', 'host', 'ok-to-stop', host_without_mgr],
+            self.ceph(
+                'orch', 'host', 'ok-to-stop', host_without_mgr,
                 check=False,
             ).rc,
             0,

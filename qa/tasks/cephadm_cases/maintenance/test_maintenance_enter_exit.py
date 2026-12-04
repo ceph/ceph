@@ -10,10 +10,9 @@ from typing import Any, List
 
 from teuthology import misc as teuthology
 
-from .host_management_test_case import (
-    CommandResult,
-    HostManagementTestCase,
-)
+from tasks.cephadm_cases.base import CommandResult
+
+from .host_management_test_case import HostManagementTestCase
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +75,7 @@ class TestMaintenanceEnterExit(HostManagementTestCase):
         and active again.
         """
         remote = self._remote_for_hostname(hostname)
-        fsid = self.run_cmd(['fsid']).out.strip()
+        fsid = self.ceph('fsid').out.strip()
         target = f'ceph-{fsid}.target'
         enabled = self._systemd(remote, ['systemctl', 'is-enabled', target])
         active = self._systemd(remote, ['systemctl', 'is-active', target])
@@ -126,8 +125,8 @@ class TestMaintenanceEnterExit(HostManagementTestCase):
         # maintenance enter on the active mgr host is refused with
         # EBUSY, no failover
         active_mgr_host = self.active_mgr_host()
-        res = self.run_cmd(
-            ['orch', 'host', 'maintenance', 'enter', active_mgr_host],
+        res = self.ceph(
+            'orch', 'host', 'maintenance', 'enter', active_mgr_host,
             check=False,
         )
         self.assertNotEqual(
@@ -136,12 +135,12 @@ class TestMaintenanceEnterExit(HostManagementTestCase):
             'maintenance enter unexpectedly succeeded on the active '
             f'mgr host: {res!r}',
         )
-        self.assertIn('Cannot stop active Mgr daemon', res.text)
+        self.assertIn('Cannot stop active Mgr daemon', res.err)
 
     def test_maintenance_enter_exit(self) -> None:
         host_without_mgr = self.host_without_mgr()
         try:
-            self.run_cmd(['orch', 'host', 'maintenance', 'enter', host_without_mgr])
+            self.ceph('orch', 'host', 'maintenance', 'enter', host_without_mgr)
 
             # the host is flagged with maintenance in orch host ls
             self.poll(
@@ -189,8 +188,8 @@ class TestMaintenanceEnterExit(HostManagementTestCase):
             # is clean for the other test). Don't raise here: if
             # entering failed, exit fails with EINVAL and would mask
             # the original error.
-            exit_res = self.run_cmd(
-                ['orch', 'host', 'maintenance', 'exit', host_without_mgr],
+            exit_res = self.ceph(
+                'orch', 'host', 'maintenance', 'exit', host_without_mgr,
                 check=False,
             )
             if exit_res.rc != 0:
