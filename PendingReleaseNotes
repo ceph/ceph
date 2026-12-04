@@ -78,7 +78,7 @@
   without a named profile.
 
 * RGW: Bucket logging now enforces
-  ``rgw_bucket_logging_max_source_buckets`` (default 50000). Adding a source
+  ``rgw_bucket_logging_max_source_buckets``. Adding a source
   beyond that limit fails with HTTP 507 and ``Too many source buckets for log
   bucket``; other failures updating the log bucket's source list fail the
   request instead of being ignored.
