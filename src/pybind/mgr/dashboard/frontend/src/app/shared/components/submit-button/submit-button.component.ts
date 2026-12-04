@@ -81,7 +81,9 @@ export class SubmitButtonComponent implements OnInit {
       (<FormGroupDirective>this.form).onSubmit($event);
     }
 
-    if (this.form?.invalid) {
+    // Use `valid` (not `invalid`) so PENDING async validators cannot bypass
+    // sync errors on double-click — PENDING makes `invalid === false`.
+    if (!this.form?.valid) {
       this.focusInvalid();
       return;
     }
