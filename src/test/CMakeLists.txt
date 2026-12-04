@@ -1149,3 +1149,8 @@ add_executable(test_nvmeof_gw_utils
 target_link_libraries(test_nvmeof_gw_utils
   mon ceph-common global-static
   )
+
+# CephVersion.cmake helpers
+add_test(NAME cmake_ceph_version
+  COMMAND ${CMAKE_COMMAND} -DCEPH_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/test_ceph_version.cmake)
