@@ -1,5 +1,3 @@
-@use '@carbon/colors';
-
 .overview-health-card {
   &-header {
     display: flex;
@@ -10,10 +8,11 @@
     color: var(--cds-support-success);
   }
 
-  // --cds-support-caution-major (#ff832b) is only 2.46:1 on white; orange-60 is 5.03:1.
-  // Keep this local: the token is also used for icon fills elsewhere.
+  // This class colors text only (the icon fill is set in icon.component.scss).
+  // --cds-support-caution-major is only 2.46:1 on white, so use the text token;
+  // the warning state is conveyed by the icon and its accessible name.
   &-status--warningAltFilled {
-    color: colors.$orange-60;
+    color: var(--cds-text-primary);
   }
 
   &-status--error {
