@@ -2816,6 +2816,49 @@ class TestRmRepo:
         _cephadm.command_rm_repo(ctx)
 
 
+class TestAddRepoVersion:
+
+    @pytest.mark.parametrize('version', [
+        '19.2.1',
+        '23.1.0',
+        '23.0.0-rc.1',
+        '23.0.0-stream',
+    ])
+    @mock.patch('cephadm.logger')
+    def test_valid_version(self, _logger, version):
+        ctx = _cephadm.CephadmContext()
+        ctx.version = version
+        ctx.release = None
+        ctx.dev = None
+        ctx.dev_commit = None
+        with mock.patch('cephadm.create_packager') as _create_packager:
+            _cephadm.command_add_repo(ctx)
+        _create_packager.assert_called_once_with(
+            ctx, stable=None, version=version, branch=None, commit=None)
+        _create_packager.return_value.add_repo.assert_called_once_with()
+
+    @pytest.mark.parametrize('version, err_text', [
+        ('23.1', 'version must be in the form x.y.z'),
+        ('x.y.z', 'version must be in the form x.y.z'),
+        ('23.1.0.1', 'version must be in the form x.y.z'),
+        ('v23.1.0', 'version must be in the form x.y.z'),
+        ('23.0.0-', 'version must be in the form x.y.z'),
+        ('23.0.0-rc..1', 'version must be in the form x.y.z'),
+        ('23.1.0+142.gabcdef1', 'build metadata'),
+        ('24.0.0-dev+142.gabcdef1', 'build metadata'),
+    ])
+    def test_invalid_version(self, version, err_text):
+        ctx = _cephadm.CephadmContext()
+        ctx.version = version
+        ctx.release = None
+        ctx.dev = None
+        ctx.dev_commit = None
+        with mock.patch('cephadm.create_packager') as _create_packager:
+            with pytest.raises(_cephadm.Error, match=err_text):
+                _cephadm.command_add_repo(ctx)
+        _create_packager.assert_not_called()
+
+
 class TestValidateRepo:
 
     @pytest.mark.parametrize('values',
