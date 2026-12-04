@@ -1,0 +1,25 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A subuser's access level now also applies where ownership or the account
+          decides. A subuser below `full` needs `write` to create buckets, Swift
+          containers and vector buckets. It needs `read` to list buckets and
+          vector buckets, and to read the usage log. It needs `full` to read,
+          create, change or delete SNS topics. This includes deleting a topic that
+          does not exist. It also needs `full` to read or change bucket metadata
+          search configuration. Without `write`, it can point a bucket
+          notification only at a topic whose policy allows it. It can no longer
+          assume a role. The same limits apply to a session token issued to such a
+          subuser.
+
+          A client that relies on such a subuser for these operations needs the
+          `full` access level or a user of its own. For every operation except
+          assuming a role, a policy that allows the subuser also suffices. A
+          policy that allows the subuser's user applies to every subuser of that
+          user. Such a policy is an identity policy of the user, or a bucket or
+          topic policy that names `user/<user>`.
+
+          The SNS topic actions other than `sns:Publish` now map to `READ_ACP` and
+          `WRITE_ACP`. The action `sns:Publish` stays `WRITE`.
