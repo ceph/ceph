@@ -474,10 +474,24 @@ class RedmineUpkeep:
     class Filter:
         PRIORITY = 1000
         NAME = "undefined"
+        PRESELECT = False
 
         @staticmethod
         def disabled():
             return False
+
+        @staticmethod
+        def preselect(upkeep, issue):
+            """
+            Examine an issue that the Redmine query of the filter returns.
+
+            The upkeep calls this method only when PRESELECT is True. Return
+            False to skip the issue. The upkeep then does not run the
+            transformations on the issue and does not count it against the
+            limit. The Redmine query of such a filter has no limit, because
+            the filter must examine all candidates.
+            """
+            return True
 
         @staticmethod
         def get_filters():
@@ -510,6 +524,8 @@ class RedmineUpkeep:
         self.filter_name = args.filter
 
         self.remote_url = f"{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}"
+        self.pr_heads = None # PR number -> head SHA, see _get_pr_heads()
+        self.merged_pr_heads = None # see _get_merged_pr_heads()
         self.upkeep_failures = 0
         self.issues_inspected = 0
         self.issues_modified = 0
@@ -588,6 +604,75 @@ class RedmineUpkeep:
                 except ValueError as e:
                     log.error(f"Error: Could not fetch commit {sha}")
                     continue
+
+    def _get_pr_heads(self):
+        """
+        Return a map of PR number to PR head SHA.
+
+        The first call gets all PR heads with one ls-remote command. The
+        next calls use the cached map.
+        """
+        if self.pr_heads is not None:
+            return self.pr_heads
+
+        log.info(f"Fetching pull request heads from {self.remote_url}.")
+        pr_heads = {}
+        output = self.G.git.ls_remote(self.remote_url, 'refs/pull/*/head')
+        for line in output.splitlines():
+            try:
+                (sha, name) = line.split('\t')
+            except ValueError:
+                continue
+            m = re.fullmatch(r'refs/pull/(\d+)/head', name)
+            if m:
+                pr_heads[int(m.group(1))] = sha
+        log.info(f"Found {len(pr_heads)} pull request heads.")
+        self.pr_heads = pr_heads
+        return self.pr_heads
+
+    def _get_merged_pr_heads(self):
+        """
+        Return the set of second parents of all merge commits in the
+        remote branches.
+
+        The first call gets the set with one git log command. The next
+        calls use the cached set.
+        """
+        if self.merged_pr_heads is not None:
+            return self.merged_pr_heads
+
+        merged_pr_heads = set()
+        revs = [head.hexsha for head in self.remote_heads]
+        # Without a revision, git log uses HEAD. Thus do not run it.
+        if revs:
+            log.info("Finding the second parents of merge commits in remote branches.")
+            output = self.G.git.log('--merges', '--pretty=%P', *revs)
+            for line in output.splitlines():
+                parents = line.split()
+                if len(parents) >= 2:
+                    merged_pr_heads.add(parents[1])
+        log.info(f"Found {len(merged_pr_heads)} merged heads.")
+        self.merged_pr_heads = merged_pr_heads
+        return self.merged_pr_heads
+
+    def _is_pr_head_merged(self, pr_id):
+        """
+        Return True if a merge commit in a remote branch merged the PR head.
+
+        The check mirrors _confirm_merge_commit(): the PR head must be the
+        second parent of a merge commit that a remote head can reach. This
+        method does not fetch the PR head, because the fetch is costly.
+        """
+        sha = self._get_pr_heads().get(pr_id)
+        if sha is None:
+            log.debug(f"PR #{pr_id} has no head reference.")
+            return False
+
+        if sha in self._get_merged_pr_heads():
+            log.debug(f"PR #{pr_id} head {sha} is merged into a remote branch.")
+            return True
+        log.debug(f"PR #{pr_id} head {sha} is not the second parent of a merge in a remote branch.")
+        return False
 
     def _redmine_connect(self):
         log.info("Connecting to %s", REDMINE_ENDPOINT)
@@ -803,6 +888,62 @@ class RedmineUpkeep:
         @staticmethod
         def requires_github_api():
             return True
+
+    class FilterMergedOpen(Filter):
+        """
+        Filter issues that are open, have a PR ID and have no merge commit,
+        but the PR head is merged into a remote branch.
+        """
+
+        PRIORITY = 900
+        NAME = "Merged Open"
+        # The Redmine query returns thousands of open issues with a PR ID,
+        # but few of them have a merged PR. For each issue, the merged
+        # transformation fetches the PR head, runs many git log commands
+        # and can query the GitHub API. A closed PR that is not merged
+        # also raises PRClosedException. Thus examine each issue with a
+        # cheap local check first.
+        #
+        # The check accepts a PR only if a merge commit in a remote branch
+        # has the PR head as its second parent. This is the same condition
+        # as in _confirm_merge_commit(). Thus the filter does not select a
+        # PR whose commits are in a branch through a different PR. It also
+        # does not select a PR that was merged by squash or rebase.
+        PRESELECT = True
+
+        @staticmethod
+        def get_filters():
+            statuses = [
+                REDMINE_STATUS_ID_NEW,
+                REDMINE_STATUS_ID_INPROGRESS,
+                REDMINE_STATUS_ID_TRIAGED,
+                REDMINE_STATUS_ID_NEEDINFO,
+                REDMINE_STATUS_ID_FIX_UNDER_REVIEW,
+            ]
+            for status in statuses:
+                yield {
+                    f"cf_{REDMINE_CUSTOM_FIELD_ID_PULL_REQUEST_ID}": '>=0',
+                    f"cf_{REDMINE_CUSTOM_FIELD_ID_MERGE_COMMIT}": '!*',
+                    "status_id": str(status),
+                }
+
+        @staticmethod
+        def requires_github_api():
+            # The merged transformation can fall back to the GitHub API.
+            return True
+
+        @staticmethod
+        def preselect(upkeep, issue):
+            cf = issue.custom_fields.get(REDMINE_CUSTOM_FIELD_ID_PULL_REQUEST_ID)
+            try:
+                value = cf.value if cf else None
+            except redminelib.exceptions.ResourceAttrError:
+                return False
+            try:
+                pr_id = int(value)
+            except (TypeError, ValueError):
+                return False
+            return upkeep._is_pr_head_merged(pr_id)
 
     def _find_merge_commit(self, issue_update, HEAD, BASE):
         """
@@ -1746,21 +1887,33 @@ h2. Update Payload
                     if limit <= 0:
                         break
                     issue_filter = {**common_filters, **upkeep_failed_filter, **filter_set}
-                    issue_filter['limit'] = limit
+                    if not f.PRESELECT:
+                        # A preselect filter must examine all candidates,
+                        # because it rejects most of them.
+                        issue_filter['limit'] = limit
                     needs_github_api = f.requires_github_api()
                     try:
                         log.info(f"Running filter {f.NAME} with criteria: {issue_filter}")
                         issues = self.R.issue.filter(**issue_filter)
                         issue_count = len(issues)
                         log.info(f"Filter {f.NAME} returned {issue_count} issue(s).")
+                        preselected = 0
+                        skipped = 0
                         for issue in issues:
                             if needs_github_api and self.GITHUB_RATE_LIMITED:
                                 log.warning(f"Stopping filter {f.NAME} due to Github rate limits.")
                                 break
+                            if f.PRESELECT:
+                                if not f.preselect(self, issue):
+                                    skipped += 1
+                                    continue
+                                preselected += 1
                             limit = limit - 1
                             self._process_issue_transformations(issue)
                             if limit <= 0:
                                 break
+                        if f.PRESELECT:
+                            log.info(f"Filter {f.NAME} preselected {preselected} issue(s) and skipped {skipped} issue(s).")
                     except redminelib.exceptions.ResourceAttrError as e:
                         log.warning(f"Redmine API error with filter {issue_filter}: {e}")
 
