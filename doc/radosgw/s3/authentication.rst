@@ -251,22 +251,25 @@ access the same resources when things like Swift user ACLs are in
 play. This is one of the many reasons that you should use S3 bucket
 policies rather than S3 ACLs when possible.
 
-The SNS topic actions are mapped the same way, so that the Keystone
-project-reader role (see :ref:`radosgw-keystone`) can inspect topics but
-not modify them:
+The SNS topic actions are mapped the same way. A topic is notification
+configuration, so reading or changing it takes the permissions that
+``s3:GetBucketNotification`` and ``s3:PutBucketNotification`` take. The
+Keystone project-reader role (see :ref:`radosgw-keystone`) can thus
+inspect topics but not modify them, and a subuser needs the ``full``
+access level for either:
 
 +---------------------------------------+---------------+
 | Operation                             | Permission    |
 +=======================================+===============+
-| ``sns:GetTopicAttributes``            | ``READ``      |
+| ``sns:GetTopicAttributes``            | ``READ_ACP``  |
 +---------------------------------------+---------------+
-| ``sns:ListTopics``                    | ``READ``      |
+| ``sns:ListTopics``                    | ``READ_ACP``  |
 +---------------------------------------+---------------+
-| ``sns:CreateTopic``                   | ``WRITE``     |
+| ``sns:CreateTopic``                   | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
-| ``sns:SetTopicAttributes``            | ``WRITE``     |
+| ``sns:SetTopicAttributes``            | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
-| ``sns:DeleteTopic``                   | ``WRITE``     |
+| ``sns:DeleteTopic``                   | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
 | ``sns:Publish``                       | ``WRITE``     |
 +---------------------------------------+---------------+

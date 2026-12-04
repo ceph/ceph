@@ -491,16 +491,51 @@ TEST(CappedIdentity, ShortcutActionsMapped)
 
 // op_to_perm() must classify the SNS actions that reach the owner grant,
 // otherwise they would fall through to RGW_PERM_INVALID and the primitive
-// could not tell a topic read from a topic write.
+// could not tell a topic read from a topic write. A topic is notification
+// configuration, so reading and changing it take the ACP permissions, as
+// s3:GetBucketNotification and s3:PutBucketNotification do.
 TEST(KeystoneOwnerCap, SnsOpsClassified)
 {
   using namespace rgw::IAM;
-  EXPECT_EQ(RGW_PERM_READ,  op_to_perm(snsGetTopicAttributes));
-  EXPECT_EQ(RGW_PERM_READ,  op_to_perm(snsListTopics));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsCreateTopic));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsSetTopicAttributes));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsDeleteTopic));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsPublish));
+  EXPECT_EQ(RGW_PERM_READ_ACP,  op_to_perm(snsGetTopicAttributes));
+  EXPECT_EQ(RGW_PERM_READ_ACP,  op_to_perm(snsListTopics));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsCreateTopic));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsSetTopicAttributes));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsDeleteTopic));
+  EXPECT_EQ(RGW_PERM_WRITE,     op_to_perm(snsPublish));
+  EXPECT_EQ(op_to_perm(s3GetBucketNotification),
+            op_to_perm(snsGetTopicAttributes));
+  EXPECT_EQ(op_to_perm(s3PutBucketNotification),
+            op_to_perm(snsSetTopicAttributes));
+}
+
+// With the permissions op_to_perm() gives the topic actions, the owner grant
+// of verify_owner_permission() lets a subuser read or change a topic only
+// with full control, as only full control reads or changes a bucket's
+// notification configuration; publishing needs write. (The topic API's own
+// check of a subuser compares the same permissions in
+// verify_topic_permission(), which needs a req_state and is not tested here.)
+TEST(KeystoneOwnerCap, SubuserOwnerGrantForTopicActions)
+{
+  using namespace rgw::IAM;
+  const rgw_owner owner;
+  for (uint32_t mask : {RGW_PERM_NONE, RGW_PERM_READ, RGW_PERM_WRITE,
+                        RGW_PERM_READ | RGW_PERM_WRITE}) {
+    CappedKeystoneIdentity sub("u", mask, TYPE_RGW, true /* owns */);
+    for (uint64_t op : {snsGetTopicAttributes, snsCreateTopic,
+                        snsSetTopicAttributes, snsDeleteTopic}) {
+      EXPECT_FALSE(verify_owner_permission(sub, mask, owner, op_to_perm(op)))
+          << mask << " " << op;
+    }
+    // publishing to its user's topic follows the write level
+    EXPECT_EQ(bool(mask & RGW_PERM_WRITE),
+              verify_owner_permission(sub, mask, owner,
+                                      op_to_perm(snsPublish))) << mask;
+  }
+  CappedKeystoneIdentity full("u", RGW_PERM_FULL_CONTROL, TYPE_RGW,
+                              true /* owns */);
+  EXPECT_TRUE(verify_owner_permission(full, RGW_PERM_FULL_CONTROL, owner,
+                                      op_to_perm(snsSetTopicAttributes)));
 }
 
 TEST(KeystoneOwnerCap, ReaderOwnerReadAllowedWriteDenied)
