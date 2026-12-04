@@ -2678,7 +2678,7 @@ test_prune_snapshot_after_group_move()
   mirror_group_snapshot "${primary_cluster}" "${pool}/${old_group}"
   wait_for_group_image_add "${primary_cluster}" "${pool}/${new_group}" "${pool}/${moved_image}"
   # grp2 must try bootstrap before we check that grp1 still owns the image.
-  wait_for_group_status_in_pool_dir "${secondary_cluster}" "${pool}/${new_group}" 'up+error' "" "error bootstrapping replay"
+  wait_for_group_status_in_pool_dir "${secondary_cluster}" "${pool}/${new_group}" 'up+error' "" "waiting for another group to release an image"
   test_group_present "${secondary_cluster}" "${pool}" "${old_group}" 1 2
   test_group_present "${secondary_cluster}" "${pool}" "${new_group}" 1 0
   test_group_snap_present "${secondary_cluster}" "${pool}/${old_group}" "${old_snap_id}" 1
