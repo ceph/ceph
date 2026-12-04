@@ -10,12 +10,17 @@
 
 set -ex
 
-# determine radosgw endpoint if not specified
-if [ -z ${AWS_ENDPOINT_URL} ]
-then
-	# in teuthology, the rgw task stores the radosgw endpoint in ${TESTDIR}/url_file
-	url=$(cat ${TESTDIR}/url_file)
-	export AWS_ENDPOINT_URL=$url
+mydir=$(dirname "$0")
+# shellcheck source=rgw_endpoint.sh
+. "${mydir}/rgw_endpoint.sh"
+
+# AWS_ENDPOINT_URL -> RGW_HOST -> ${TESTDIR}/url_file (see rgw_endpoint.sh / README.md)
+if [ -z "${AWS_ENDPOINT_URL:-}" ]; then
+	if ! AWS_ENDPOINT_URL=$(rgw_resolve_endpoint); then
+		echo "ERROR: could not resolve radosgw endpoint (set AWS_ENDPOINT_URL or RGW_HOST, or provide \${TESTDIR}/url_file)"
+		exit 1
+	fi
+	export AWS_ENDPOINT_URL
 fi
 
 # install awscli with pip
