@@ -42,6 +42,11 @@
 * RGW: The default value of ``rgw_rest_conn_connect_to_resolved_ips`` changed
   from ``false`` to ``true``.
 
+* Monitor: A command or ``tell`` sent to a monitor whose argument has a JSON
+  type other than the one the monitor reads (for example a number for
+  ``format`` or a list for ``prefix``) is now answered with ``EINVAL`` and the
+  name of the argument.
+
 * RGW: The default value of ``rgw_rest_conn_ip_fail_timeout_secs`` changed
   from ``2`` to ``30`` seconds.
 

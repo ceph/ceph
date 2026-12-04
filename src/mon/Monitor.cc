@@ -4850,7 +4850,11 @@ void Monitor::dispatch_op(MonOpRequestRef op)
       return;
     case MSG_COMMAND:
       op->set_type_command();
-      handle_tell_command(op);
+      try {
+	handle_tell_command(op);
+      } catch (const bad_cmd_get& e) {
+	reply_tell_command(op, -EINVAL, e.what());
+      }
       return;
   }
 
@@ -4959,7 +4963,14 @@ void Monitor::dispatch_op(MonOpRequestRef op)
     // handle_command() does its own caps checking
     case MSG_MON_COMMAND:
       op->set_type_command();
-      handle_command(op);
+      try {
+	handle_command(op);
+      } catch (const bad_cmd_get& e) {
+	// as in handle_command(), commands from monitors get no reply
+	if (!op->get_req()->get_source().is_mon()) {
+	  reply_command(op, -EINVAL, e.what(), 0);
+	}
+      }
       return;
   }
 
