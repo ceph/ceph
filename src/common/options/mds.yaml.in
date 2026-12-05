@@ -1605,6 +1605,53 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_rename_peer_freeze_hold
+  type: float
+  level: dev
+  desc: hold the freeze of the renamed inode on the peer for this many seconds
+  long_desc: Testing only. Before the peer of a cross-MDS rename freezes the
+    source inode, take an extra auth pin on it and drop it after this
+    delay, so that the rename prepare stays pending on the peer.
+  default: 0
+  services:
+  - mds
+- name: mds_inject_rename_peer_logged_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the peer rename prepare ack once
+  long_desc: Testing only. After the peer of a cross-MDS rename journals the
+    prepare, delay its completion and the ack to the leader.
+  default: 0
+  services:
+  - mds
+- name: mds_inject_export_snaplock_lock
+  type: bool
+  level: dev
+  desc: export directory inodes with their snaplock in LOCK
+  long_desc: Testing only. Put the snaplock of an exported directory inode from
+    SYNC into LOCK, as a snapshot operation that finishes while the
+    subtree is freezing for export leaves it.
+  default: false
+  services:
+  - mds
+- name: mds_inject_lock_cache_skip_cap_check
+  type: bool
+  level: dev
+  desc: create lock caches even if the client lacks the cap for the operation
+  long_desc: Testing only. Lets a client that does not do asynchronous directory
+    operations (e.g. ceph-fuse) exercise the lock cache paths.
+  default: false
+  services:
+  - mds
+- name: mds_inject_fragment_freeze_hold
+  type: float
+  level: dev
+  desc: keep dirfrags that are about to be fragmented freezing for this many seconds
+  long_desc: Testing only. Takes an extra auth pin on each dirfrag that starts
+    freezing for a split or merge and drops it after this delay.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
