@@ -38,6 +38,12 @@ void ceph_heap_release_free_memory();
 
 void ceph_heap_release_to_system(size_t bytes);
 
+/*
+ * Tell tcmalloc that the calling thread is about to go idle, so that its
+ * thread-local cache may be reclaimed.
+ */
+void ceph_heap_mark_thread_temporarily_idle();
+
 double ceph_heap_get_release_rate();
 
 void ceph_heap_get_release_rate(double value);

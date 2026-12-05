@@ -23,6 +23,7 @@ void ceph_heap_profiler_stats(char *buf, int length) { return; }
 void ceph_heap_release_free_memory() { return; }
 
 void ceph_heap_release_to_system(size_t bytes) { return; }
+void ceph_heap_mark_thread_temporarily_idle() { return; }
 
 double ceph_heap_get_release_rate() { return 0; }
 
