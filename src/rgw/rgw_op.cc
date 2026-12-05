@@ -9975,7 +9975,7 @@ int RGWGetBucketObjectLock::verify_permission(optional_yield y)
 void RGWGetBucketObjectLock::execute(optional_yield y)
 {
   if (!s->bucket->get_info().obj_lock_enabled()) {
-    op_ret = -ERR_NO_SUCH_OBJECT_LOCK_CONFIGURATION;
+    op_ret = -ERR_OBJECT_LOCK_CONFIGURATION_NOT_FOUND;
     return;
   }
 }
@@ -10033,14 +10033,19 @@ void RGWPutObjRetention::execute(optional_yield y)
     return;
   }
 
-  if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < ceph_clock_now()) {
+  const bool remove = obj_retention.is_empty();
+  if (!remove &&
+      ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) <
+          ceph_clock_now()) {
     s->err.message = "the retain-until date must be in the future";
     ldpp_dout(this, 0) << "ERROR: " << s->err.message << dendl;
     op_ret = -EINVAL;
     return;
   }
   bufferlist bl;
-  obj_retention.encode(bl);
+  if (!remove) {
+    obj_retention.encode(bl);
+  }
 
   //check old retention
   op_ret = s->object->get_obj_attrs(s->yield, this);
@@ -10050,6 +10055,10 @@ void RGWPutObjRetention::execute(optional_yield y)
   }
   rgw::sal::Attrs attrs = s->object->get_attrs();
   auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
+  if (remove && aiter == attrs.end()) {
+    // the object has no retention to remove
+    return;
+  }
   if (aiter != attrs.end()) {
     RGWObjectRetention old_obj_retention;
     try {
@@ -10059,20 +10068,37 @@ void RGWPutObjRetention::execute(optional_yield y)
       op_ret = -EIO;
       return;
     }
-    if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < ceph::real_clock::to_time_t(old_obj_retention.get_retain_until_date())) {
-      if (old_obj_retention.get_mode().compare("GOVERNANCE") != 0 || !bypass_perm || !bypass_governance_mode) {
-	  s->err.message = "proposed retain-until date shortens an existing retention period and governance bypass check failed";
+    if (remove) {
+      if (old_obj_retention.get_mode().compare("GOVERNANCE") != 0 ||
+          !bypass_perm || !bypass_governance_mode) {
+        s->err.message =
+            "can't remove retention unless it is in GOVERNANCE mode and "
+            "governance bypass check succeeds";
+        op_ret = -EACCES;
+        return;
+      }
+    } else if (
+        ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) <
+        ceph::real_clock::to_time_t(old_obj_retention.get_retain_until_date())) {
+      if (old_obj_retention.get_mode().compare("GOVERNANCE") != 0 ||
+          !bypass_perm || !bypass_governance_mode) {
+        s->err.message =
+            "proposed retain-until date shortens an existing retention period "
+            "and governance bypass check failed";
         op_ret = -EACCES;
         return;
       }
     } else if (old_obj_retention.get_mode() == obj_retention.get_mode()) {
       // ok if retention mode doesn't change
     } else if (obj_retention.get_mode() == "GOVERNANCE") {
-      s->err.message = "can't change retention mode from COMPLIANCE to GOVERNANCE";
+      s->err.message =
+          "can't change retention mode from COMPLIANCE to GOVERNANCE";
       op_ret = -EACCES;
       return;
     } else if (!bypass_perm || !bypass_governance_mode) {
-      s->err.message = "can't change retention mode from GOVERNANCE without governance bypass";
+      s->err.message =
+          "can't change retention mode from GOVERNANCE without governance "
+          "bypass";
       op_ret = -EACCES;
       return;
     }
@@ -10091,7 +10117,13 @@ void RGWPutObjRetention::execute(optional_yield y)
     return;
   }
 
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield, this);
+  if (remove) {
+    op_ret = s->object->delete_obj_attrs(this, RGW_ATTR_OBJECT_RETENTION,
+                                         s->yield);
+  } else {
+    op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl,
+                                         s->yield, this);
+  }
 
   return;
 }

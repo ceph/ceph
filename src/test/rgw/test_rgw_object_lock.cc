@@ -196,10 +196,18 @@ TEST(ObjectRetention, DecodeXml)
   EXPECT_EQ(ceph::real_clock::from_time_t(1893456000), retention.get_retain_until_date());
 }
 
+TEST(ObjectRetention, DecodeEmptyXml)
+{
+  // an empty Retention element removes the retention
+  RGWObjectRetention retention;
+  decode_xml_doc("Retention", "<Retention></Retention>", retention);
+  EXPECT_TRUE(retention.is_empty());
+  decode_xml_doc("Retention", "<Retention/>", retention);
+  EXPECT_TRUE(retention.is_empty());
+}
+
 TEST(ObjectRetention, RejectInvalid)
 {
-  // retention cannot be removed with an empty element
-  EXPECT_TRUE(xml_doc_rejected<RGWObjectRetention>("Retention", "<Retention></Retention>"));
   EXPECT_TRUE(xml_doc_rejected<RGWObjectRetention>("Retention",
       "<Retention><Mode>COMPLIANCE</Mode></Retention>"));
   EXPECT_TRUE(xml_doc_rejected<RGWObjectRetention>("Retention",
