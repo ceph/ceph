@@ -89,6 +89,28 @@ describe('RbdListComponent', () => {
     });
   });
 
+  describe('usage column', () => {
+    const renderUsage = (diskUsage: number): HTMLElement => {
+      fixture.detectChanges();
+      const row = { name: 'rbd1', size: 1024, features_name: ['fast-diff'], disk_usage: diskUsage };
+      const view = component.imageUsageTpl.createEmbeddedView({ data: { row } });
+      view.detectChanges();
+      const host = document.createElement('div');
+      view.rootNodes.forEach((node: Node) => host.appendChild(node));
+      return host;
+    };
+
+    it('should show - if the usage is not available', () => {
+      const host = renderUsage(null);
+      expect(host.textContent.trim()).toBe('-');
+      expect(host.querySelector('cd-usage-bar')).toBeNull();
+    });
+
+    it('should show the usage bar if the image is empty', () => {
+      expect(renderUsage(0).querySelector('cd-usage-bar')).not.toBeNull();
+    });
+  });
+
   describe('handling of deletion', () => {
     beforeEach(() => {
       fixture.detectChanges();

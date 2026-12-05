@@ -191,6 +191,8 @@
     <span [ngbTooltip]="usageTooltip">
       <span>-</span>
     </span>
+  } @else if (row.disk_usage === null) {
+    <span>-</span>
   } @else {
     @if (row) {
       <cd-usage-bar

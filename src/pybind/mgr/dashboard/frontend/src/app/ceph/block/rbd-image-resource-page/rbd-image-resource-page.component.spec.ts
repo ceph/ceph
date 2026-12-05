@@ -172,6 +172,12 @@ describe('RbdImageResourcePageComponent', () => {
       expect(usageField?.value).toBe('N/A');
     });
 
+    it.each([null, undefined])('should return - for usage if disk_usage is %s', (diskUsage) => {
+      imageSubject.next({ ...baseMockImage, disk_usage: diskUsage } as any);
+      const usageField = component.overviewFields.find((f) => f.label === 'Usage');
+      expect(usageField?.value).toBe('-');
+    });
+
     it('should return 0% for usage if size is 0 or falsy', () => {
       testImage.size = 0;
       imageSubject.next(testImage as RbdFormModel);

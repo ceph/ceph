@@ -13,6 +13,7 @@ from .. import mgr
 from ..exceptions import DashboardException
 from ..plugins.ttl_cache import ttl_cache, ttl_cache_invalidator
 from ._paginate import ListPaginator
+from ._rbd_usage import set_image_usage
 from .ceph_service import CephService, SendCommandError
 
 try:
@@ -288,33 +289,6 @@ class RbdService(object):
                               "journaling"}
 
     @classmethod
-    def _rbd_disk_usage(cls, image, snaps, whole_object=True):
-        class DUCallback(object):
-            def __init__(self):
-                self.used_size = 0
-
-            def __call__(self, offset, length, exists):
-                if exists:
-                    self.used_size += length
-
-        snap_map = {}
-        prev_snap = None
-        total_used_size = 0
-        for _, size, name in snaps:
-            try:
-                image.set_snap(name)
-            except rbd.ImageNotFound:
-                continue
-            du_callb = DUCallback()
-            image.diff_iterate(0, size, prev_snap, du_callb,
-                               whole_object=whole_object)
-            snap_map[name] = du_callb.used_size
-            total_used_size += du_callb.used_size
-            prev_snap = name
-
-        return total_used_size, snap_map
-
-    @classmethod
     def _rbd_image(cls, ioctx, pool_name, namespace, image_name,  # pylint: disable=R0912
                    omit_usage=False):
         with rbd.Image(ioctx, image_name) as img:
@@ -430,21 +404,7 @@ class RbdService(object):
 
             # disk usage
             if not omit_usage and 'fast-diff' in stat['features_name']:
-                snaps = [(s['id'], s['size'], s['name'])
-                         for s in stat['snapshots']]
-                snaps.sort(key=lambda s: s[0])
-                snaps += [(snaps[-1][0] + 1 if snaps else 0, stat['size'], None)]
-                total_prov_bytes, snaps_prov_bytes = cls._rbd_disk_usage(
-                    img, snaps, True)
-                stat['total_disk_usage'] = total_prov_bytes
-                for snap, prov_bytes in snaps_prov_bytes.items():
-                    if snap is None:
-                        stat['disk_usage'] = prov_bytes
-                        continue
-                    for ss in stat['snapshots']:
-                        if ss['name'] == snap:
-                            ss['disk_usage'] = prov_bytes
-                            break
+                set_image_usage(ioctx, img, stat, get_image_spec(pool_name, namespace, image_name))
             else:
                 stat['total_disk_usage'] = None
                 stat['disk_usage'] = None
