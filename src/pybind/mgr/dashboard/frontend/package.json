@@ -120,7 +120,7 @@
     "jest-jasmine2": "30.5.2",
     "jest-preset-angular": "17.0.1",
     "jest-silent-reporter": "0.6.0",
-    "js-yaml": "5.2.2",
+    "js-yaml": "5.5.0",
     "mocha-junit-reporter": "2.1.0",
     "ng-mocks": "14.18.1",
     "npm-run-all": "4.1.5",
