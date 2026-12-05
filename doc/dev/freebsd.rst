@@ -162,7 +162,6 @@ Build system
 FreeBSD builds use clang (the system compiler). Several GNU-ld-specific
 linker flags are automatically disabled when building with clang or lld:
 
-* ``--copy-dt-needed-entries`` is skipped (guarded by ``CMAKE_CXX_COMPILER_ID``).
 * ``--no-undefined-version`` is the lld default; stale version-script entries
   are pruned from ``librados.map``.
 * ``HAVE_ASM_SYMVER`` and ``HAVE_ATTR_SYMVER`` are forced off on FreeBSD to
