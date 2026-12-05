@@ -236,6 +236,7 @@
               placeholder="YYYY-MM-DD"
               ngbDatepicker
               [maxDate]="maxDate"
+              [readonly]="true"
               #d="ngbDatepicker"
               (click)="d.open()"
               [(ngModel)]="selectedDate"
@@ -244,7 +245,7 @@
             <button
               type="button"
               class="btn btn-light"
-              (click)="clearDate()"
+              (click)="$event.stopPropagation(); d.close(); clearDate()"
               title="Clear"
             >
               <svg
