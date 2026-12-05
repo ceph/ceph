@@ -3679,6 +3679,7 @@ int BlueStore::_init_alloc()
 
       if (before_expansion_bdev_size > 0 &&
           before_expansion_bdev_size < bdev_label.size) {
+        // The far hook for expand_devices() call
         // we grow the allocation range, must reflect it in the allocation file
         size_t delta = bdev_label.size - before_expansion_bdev_size;
         dout(10) << __func__ << " expanding allocator with 0x" << std::hex
@@ -3686,6 +3687,7 @@ int BlueStore::_init_alloc()
                  << std::dec << dendl;
         alloc->init_add_free(before_expansion_bdev_size,
                              delta);
+        _mark_allocator_changed();
       }
     } else {
       // This must mean that we had an unplanned shutdown and didn't manage to destage the allocator
@@ -5510,10 +5512,6 @@ int BlueStore::expand_devices(ostream& out)
           << std::dec << "(" << byte_u_t(size) << ")"
           << std::endl;
 
-      // Offline expand needs it, otherwise file allocator does not get saves.
-      // Online expand might need it in very unlinkely scenario that there was no IO.
-      _mark_allocator_changed();
-
       if (need_to_close) {
         _close_db_and_around();
         //
@@ -5543,6 +5541,7 @@ int BlueStore::expand_devices(ostream& out)
         for (auto p = new_free.begin(); p != new_free.end(); ++p) {
           alloc->init_add_free(p.get_start(), p.get_len());
         }
+        _mark_allocator_changed();
       }
 
       dout(1) << __func__
