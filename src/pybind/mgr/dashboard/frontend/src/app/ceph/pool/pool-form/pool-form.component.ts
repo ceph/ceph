@@ -78,7 +78,16 @@ export class PoolFormComponent extends CdForm implements OnInit {
     ['c', { label: $localize`Durability estimator (c)`, plugins: ['shec'] }],
     ['d', { label: $localize`Helper chunks (d)`, plugins: ['clay'] }],
     ['l', { label: $localize`Locality (l)`, plugins: ['lrc'] }],
+    ['technique', { label: $localize`Technique` }],
+    ['packetsize', { label: $localize`Packet size` }],
+    ['w', { label: $localize`Word size (w)`, plugins: ['jerasure'] }],
+    [
+      'jerasure-per-chunk-alignment',
+      { label: $localize`Jerasure per-chunk alignment`, plugins: ['jerasure'] }
+    ],
+    ['crush-root', { label: $localize`CRUSH root` }],
     ['crush-failure-domain', { label: $localize`Crush failure domain` }],
+    ['crush-zone-failure-domain', { label: $localize`CRUSH zone failure domain` }],
     ['crush-num-failure-domains', { label: $localize`Crush num failure domain` }],
     ['crush-osds-per-failure-domain', { label: $localize`Crush osds per failure domain` }],
     ['crush-locality', { label: $localize`Crush locality`, plugins: ['lrc'] }],
