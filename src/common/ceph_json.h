@@ -103,6 +103,15 @@ class JSONParser : public JSONObj
   std::string json_buffer;
   bool success;
 public:
+  /*
+   * Deepest nesting of objects and arrays that parse() accepts.  The
+   * json_spirit reader recurses once per level, and handle_value() and
+   * JSONObj::init() recurse again over the tree it builds, so without a limit
+   * the depth a caller can parse is bounded only by the stack it runs on; an
+   * RGW request on the beast frontend runs on a 512 KiB stack.
+   */
+  static constexpr int max_depth = 200;
+
   JSONParser();
   ~JSONParser() override;
   void handle_data(const char *s, int len);
