@@ -958,6 +958,42 @@ def test_logging_commands_unconfigured_bucket(s3_client):
 
 
 @pytest.mark.basic_test
+def test_bucket_logging_invalid_regex(s3_client, logging_type):
+    """Test that a key filter with an invalid regex is rejected and not stored."""
+    if logging_type != 'Journal':
+        pytest.skip("key filters are Journal-mode-only")
+    source_bucket = gen_bucket_name("regex-source")
+    log_bucket = gen_bucket_name("regex-log")
+
+    try:
+        assert create_bucket_with_logging(s3_client, source_bucket, log_bucket, 'Journal')
+        expected = s3_client.get_bucket_logging(Bucket=source_bucket)['LoggingEnabled']
+
+        with pytest.raises(ClientError) as e:
+            s3_client.put_bucket_logging(Bucket=source_bucket, BucketLoggingStatus={
+                'LoggingEnabled': {
+                    'TargetBucket': log_bucket,
+                    'TargetPrefix': f'{source_bucket}/',
+                    'LoggingType': 'Journal',
+                    'Filter': {
+                        'Key': {
+                            'FilterRules': [{'Name': 'regex', 'Value': '['}]
+                        }
+                    }
+                }
+            })
+        assert e.value.response['ResponseMetadata']['HTTPStatusCode'] == 400
+        assert e.value.response['Error']['Code'] == 'InvalidArgument'
+
+        result = s3_client.get_bucket_logging(Bucket=source_bucket)['LoggingEnabled']
+        assert result == expected
+
+    finally:
+        cleanup_bucket(s3_client, source_bucket)
+        cleanup_bucket(s3_client, log_bucket)
+
+
+@pytest.mark.basic_test
 def test_lc_expiration_logs_journal_record(s3_client, logging_type, lc_fast):
     """LC Expiration on a non-versioned bucket emits LIFECYCLE.DELETE.OBJECT"""
     if logging_type != 'Journal':

@@ -17,6 +17,7 @@ struct rgw_s3_key_filter {
   std::string regex_rule;
 
   bool has_content() const;
+  bool has_valid_regex() const;
 
   void dump(Formatter *f) const;
   bool decode_xml(XMLObj *obj);

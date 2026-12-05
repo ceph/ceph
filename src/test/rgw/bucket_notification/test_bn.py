@@ -1505,6 +1505,36 @@ def test_notification_errors():
     else:
       assert False, 'unknown bucket is expected to fail'
 
+    # create notification with invalid regex in the second entry
+    topic_conf_list = [{'Id': notification_name,
+                        'TopicArn': topic_arn,
+                        'Events': ['s3:ObjectCreated:Put']
+                       }]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    _, status = s3_notification_conf.set_config()
+    assert status == 200
+    expected, _ = s3_notification_conf.get_config()
+    topic_conf_list[0]['Events'] = ['s3:ObjectCreated:Copy']
+    topic_conf_list.append({'Id': notification_name + '_regex',
+                            'TopicArn': topic_arn,
+                            'Events': ['s3:ObjectCreated:Put'],
+                            'Filter': {
+                              'Key': {
+                                'FilterRules': [{'Name': 'regex', 'Value': '['}]
+                              }
+                            }
+                           })
+    try:
+      _, _ = s3_notification_conf.set_config()
+    except ClientError as error:
+      assert error.response['ResponseMetadata']['HTTPStatusCode'] == 400
+      assert error.response['Error']['Code'] == 'InvalidArgument'
+    else:
+      assert False, 'invalid regex is expected to fail'
+    result, _ = s3_notification_conf.get_config()
+    assert result['TopicConfigurations'] == expected['TopicConfigurations']
+    s3_notification_conf.del_config()
+
     topic_conf.del_config()
 
     status = topic_conf.del_config()
