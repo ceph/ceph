@@ -307,6 +307,11 @@ int verify_target_bucket_attributes(const DoutPrefixProvider* dpp,
     rgw::sal::Bucket* target_bucket,
     std::string* err_message = nullptr);
 
+// return true if at least one source bucket logs into this bucket,
+// based on the logging sources attribute of the bucket
+bool is_logging_target(const DoutPrefixProvider* dpp,
+    const rgw::sal::Attrs& attrs);
+
 // given a source bucket this function is parsing the configuration object
 // extracting the target bucket and load it
 // the log bucket tenant is taken from configuration
