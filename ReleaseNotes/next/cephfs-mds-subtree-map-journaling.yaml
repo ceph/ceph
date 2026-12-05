@@ -28,3 +28,14 @@ release-notes:
         - |
           `cephfs-journal-tool journal export` does not export the subtree map
           checkpoint objects `mds<rank>_subtreemap.*`.
+        - |
+          The new option `mds_journal_context_only` (default `false`) makes the
+          MDS journal the inodes that only give the place of an event in the
+          tree without their xattrs and old inodes. After replay, the MDS loads
+          them from the metadata pool or from the other MDS daemons. See
+          [MDS journaling](https://docs.ceph.com/en/latest/cephfs/mds-journaling/).
+        - |
+          The option `mds_journal_context_only` takes effect only after
+          `ceph fs compat <fs_name> add_incompat 14 "context-only journal inodes"`.
+          After this command, MDS daemons of older releases cannot join the
+          file system.
