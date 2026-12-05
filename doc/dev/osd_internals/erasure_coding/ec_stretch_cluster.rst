@@ -2091,12 +2091,12 @@ Common Behavior
 - **Strict ordering**: an operation that needs strict ordering (``rwordered``) is never sent as
   a direct read: the client clears its balance and localize flags and sends it to the Primary.
   An OSD that receives such an operation as a direct read refuses it with ``-EINVAL``.
-- **Object version**: a read within one chunk is not split. It goes whole, as a direct read, to
-  the chosen zone's OSD, even when it needs the object version (``objver``) or carries other
-  operations (for example ``stat``, ``getxattr`` or a class call). A split read that covers more
-  than one chunk sends a sub-read to the Primary, which may be in the other zone, when it needs
-  the version or carries other operations, and always until ``require_osd_release`` is past
-  Umbrella: until then the shards' versions are checked against the Primary's. After that the
+- **Object version**: a read that falls entirely within raw shard 0's chunk is not split; it
+  goes whole, as a direct read, to that shard's OSD, and needs no extra sub-read for
+  ``objver``. A read in any other chunk, or over more than one chunk, that asks for the object
+  version (or carries other operations such as ``stat``, ``getxattr`` or a class call) sends a
+  sub-read to the Primary, which may be in the other zone. Until ``require_osd_release`` is past
+  Umbrella the shards' versions are always checked against the Primary's; after that the
   shards' own versions are compared (direct reads design).
 - **Failure handling (R1)**: an operation that fails as a direct read, for example with ``-EAGAIN``,
   is sent again to the Primary. Later releases send it to the Zone Primary (:ref:`Read from the Zone
