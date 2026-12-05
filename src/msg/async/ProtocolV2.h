@@ -83,6 +83,23 @@ private:
   State state;
   uint64_t peer_supported_features;  // CEPH_MSGR2_FEATURE_*
 
+  // ephemeral key exchange (forward secrecy), see ms_pfs
+  enum class pfs_mode_t { OFF, PREFER, REQUIRE };
+  pfs_mode_t pfs_mode;
+  std::vector<uint16_t> pfs_groups;  // ms_pfs_groups, in order of preference
+  // the key exchange in use; on the client, offered_key_exchanges holds
+  // one per group until the server has picked one
+  std::unique_ptr<ceph::crypto::onwire::KeyExchange> key_exchange;
+  std::vector<std::unique_ptr<ceph::crypto::onwire::KeyExchange>>
+    offered_key_exchanges;
+  ceph::bufferlist peer_key_share;  // client: the server's answer
+  std::vector<ceph::bufferlist> peer_key_shares;  // server: client's offers
+  uint64_t get_supported_features() const;
+  bool is_key_share_negotiated() const;
+  bool answer_key_share();
+  bool pick_key_exchange();
+  bool setup_key_exchange(bool is_client);
+
   uint64_t client_cookie;
   uint64_t server_cookie;
   uint64_t global_seq; // Snapshot of AsyncMessenger::global_seq

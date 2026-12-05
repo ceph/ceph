@@ -100,11 +100,13 @@ struct mode_t {
   bool is_rev1;
   bool is_secure;
   bool is_compress;
+  // secure-aes256 instead of secure; the on-wire layout is the same
+  bool is_aes256 = false;
 };
 
 static std::ostream& operator<<(std::ostream& os, const mode_t& m) {
   os << "msgr2." << (m.is_rev1 ? "1" : "0")
-     << (m.is_secure ? "-secure" : "-crc")
+     << (m.is_secure ? (m.is_aes256 ? "-secure-aes256" : "-secure") : "-crc")
      << (m.is_compress ? "-compress": "-nocompress");
   return os;
 }
@@ -117,7 +119,11 @@ static const mode_t modes[] = {
   {false, false, true},
   {false, true, true},
   {true, false, true},
-  {true, true, true}
+  {true, true, true},
+  {false, true, false, true},
+  {true, true, false, true},
+  {false, true, true, true},
+  {true, true, true, true}
 };
 
 struct round_trip_instance_t {
@@ -188,7 +194,8 @@ protected:
     const auto& m = std::get<1>(GetParam());
     if (m.is_secure) {
       AuthConnectionMeta auth_meta;
-      auth_meta.con_mode = CEPH_CON_MODE_SECURE;
+      auth_meta.con_mode = m.is_aes256 ? CEPH_CON_MODE_SECURE_AES256 :
+                                         CEPH_CON_MODE_SECURE;
       // see AuthConnectionMeta::get_connection_secret_length()
       auth_meta.connection_secret.resize(64);
       g_ceph_context->random()->get_bytes(auth_meta.connection_secret.data(),
