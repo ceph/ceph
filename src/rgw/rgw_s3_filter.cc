@@ -89,6 +89,9 @@ bool rgw_s3_key_filter::has_content() const {
 }
 
 bool rgw_s3_key_filter::has_valid_regex() const {
+  if (regex_rule.size() > max_regex_size) {
+    return false;
+  }
   try {
     const std::regex base_regex(regex_rule);
   } catch (const std::regex_error&) {
