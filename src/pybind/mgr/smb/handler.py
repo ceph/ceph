@@ -55,6 +55,7 @@ from .internal import (
 )
 from .proto import (
     AccessAuthorizer,
+    CephFSSubvolumeResolutionError,
     ConfigEntry,
     ConfigStore,
     EarmarkResolver,
@@ -439,8 +440,11 @@ class ClusterConfigHandler:
                 results = db_results
                 staging.prune_linked_entries()
             _reconcile_store(staging.destination_store)
-            with _store_transaction(staging.destination_store):
-                self._sync_modified(results)
+            try:
+                with _store_transaction(staging.destination_store):
+                    self._sync_modified(results)
+            except ErrorResult as err:
+                results.replace(err)
         return results
 
     def cluster_ids(self) -> List[str]:
@@ -1128,12 +1132,26 @@ def _generate_share(conf: _ShareConf) -> Dict[str, Dict[str, str]]:
     assert cephfs.provider.is_vfs(), "not a vfs provider"
     assert cephx_entity, "cephx entity name missing"
     cephx_entity = cephx_stripped_entity(cephx_entity)
-    path = conf.resolver.resolve(
-        cephfs.volume,
-        cephfs.subvolumegroup,
-        cephfs.subvolume,
-        cephfs.path,
-    )
+    try:
+        path = conf.resolver.resolve(
+            cephfs.volume,
+            cephfs.subvolumegroup,
+            cephfs.subvolume,
+            cephfs.path,
+        )
+    except CephFSSubvolumeResolutionError as err:
+        # A share can outlive its subvolume (the subvolume was removed while
+        # the share still refers to it). Every later change to the cluster
+        # regenerates the config for all of its shares, so report the stale
+        # share by name instead of failing with an unrelated traceback.
+        reason = err.args[0] if err.args else 'not found'
+        raise ErrorResult(
+            share,
+            msg=(
+                f'can not resolve subvolume {cephfs.subvolume!r} of share'
+                f' {share.share_id!r}: {reason}; update or remove the share'
+            ),
+        ) from err
     try:
         ceph_vfs, proxy_val = {
             CephFSStorageProvider.SAMBA_VFS_CLASSIC: ('ceph', ''),
