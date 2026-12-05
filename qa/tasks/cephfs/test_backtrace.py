@@ -1,3 +1,4 @@
+import itertools
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.filesystem import ObjectNotFound
@@ -100,6 +101,82 @@ class TestBacktrace(CephFSTestCase):
         # we don't update the layout in all the old pools whenever it changes
         old_pool_layout = self.fs.read_layout(file_ino, pool=old_data_pool_name)
         self.assertEqual(old_pool_layout['object_size'], 4194304)
+
+    def test_backtrace_of_inode_updated_before_failover(self):
+        """
+        That the backtrace of a new inode is not lost when the inode is
+        updated in a later log segment and the MDS fails after the journal
+        is trimmed past the events that created it.
+        """
+        count = 8
+        dirs = ["bt_dir%d" % i for i in range(count)]
+        files = ["bt_file%d" % i for i in range(count)]
+        max_segments = 20
+        fill_seq = itertools.count()
+
+        def mds_log():
+            return self.fs.rank_asok(['perf', 'dump', 'mds_log'])['mds_log']
+
+        def fill(until):
+            # journal other events until that many log segments were added
+            while mds_log()['segadd'] < until:
+                n = next(fill_seq)
+                self.mount_a.run_shell(
+                    ["mkdir"] + ["bt_fill/%d_%d" % (n, i) for i in range(16)])
+
+        # Short log segments, and a major segment every six segments: the
+        # journal is trimmed up to a major segment only. The MDS reads that
+        # option when it starts. vstart.sh sets mds_debug_subtrees, which
+        # starts a segment for every event.
+        for key, value in (('mds_log_events_per_segment', 32),
+                           ('mds_log_minor_segments_per_major_segment', 4),
+                           ('mds_log_max_segments', max_segments),
+                           ('mds_debug_subtrees', False)):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(["mkdir", "bt_fill"])
+        self.mount_a.run_shell(["mkdir"] + dirs)
+        self.mount_a.run_shell(["touch"] + files)
+        inos = {name: self.mount_a.path_to_ino(name) for name in dirs + files}
+        # Drop the caps: a client that has the exclusive caps does not send
+        # a request to change the mode.
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        created = mds_log()
+
+        # Update the inodes after the next major segment has started, and
+        # before the segments that created them expire. The pin does not
+        # move anything, it is an update that the client cannot do by itself.
+        fill(created['segadd'] + 12)
+        updated = mds_log()
+        for name in dirs:
+            self.mount_a.setfattr(name, "ceph.dir.pin", "-1")
+        self.mount_a.run_shell(["chmod", "0600"] + files)
+
+        # Go on until the segments with the creates have expired and are
+        # trimmed. The ones with the updates must not expire.
+        fill(created['segadd'] + max_segments + 8)
+        self.wait_until_true(
+            lambda: mds_log()['expos'] >= created['wrpos'], timeout=60)
+        trimmed = mds_log()
+        self.assertLessEqual(trimmed['expos'], updated['wrpos'])
+        self.assertLess(trimmed['segadd'] - updated['segadd'], max_segments)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.fs.flush()
+
+        metadata_pool = self.fs.get_metadata_pool_name()
+        for name, ino in inos.items():
+            pool = metadata_pool if name in dirs else None
+            try:
+                backtrace = self.fs.read_backtrace(ino, pool=pool)
+            except ObjectNotFound:
+                self.fail("no backtrace for %s (0x%x)" % (name, ino))
+            self.assertEqual(backtrace['ancestors'][0]['dname'], name)
 
     def test_backtrace_flush_on_deleted_data_pool(self):
         """
