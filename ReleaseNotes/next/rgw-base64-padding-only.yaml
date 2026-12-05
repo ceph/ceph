@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `x-amz-server-side-encryption-customer-key` and
+          `x-amz-server-side-encryption-customer-key-MD5` values that contain only
+          `=` padding are now treated as empty, so the SSE-C request is rejected with
+          `400`. The same applies to `Content-MD5` on
+          `PutBucketLifecycleConfiguration` requests. See
+          [issue 84033](https://tracker.ceph.com/issues/84033).
