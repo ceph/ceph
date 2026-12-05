@@ -26,6 +26,8 @@ def async_side_effect(result):
 
 
 def get_ceph_option(_, key):
+    if key == 'mgr_tls_groups':
+        return ''
     return __file__
 
 

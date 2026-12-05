@@ -35,8 +35,8 @@
 #include "messages/MMgrBeacon.h"
 #include "messages/MMgrMap.h"
 #include "Mgr.h"
-
 #include "MgrStandby.h"
+#include "MgrTlsGroups.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -118,6 +118,7 @@ std::vector<std::string> MgrStandby::get_tracked_keys() const noexcept
     "clog_to_graylog_host"s,
     "clog_to_graylog_port"s,
     "mgr_standby_modules"s,
+    "mgr_tls_groups"s,
     "host"s,
     "fsid"s
   };
@@ -147,6 +148,15 @@ void MgrStandby::handle_conf_change(
 	      << "active, respawning"
 	      << dendl;
       respawn();
+    }
+  }
+  if (changed.count("mgr_tls_groups")) {
+    const auto groups = conf.get_val<std::string>("mgr_tls_groups");
+    if (apply_mgr_tls_groups(cct, groups)) {
+      finisher.queue(new LambdaContext([this](int) {
+        py_module_registry.reload_ssl_contexts();
+        py_module_registry.handle_config_notify();
+      }));
     }
   }
 }
@@ -286,6 +296,8 @@ int MgrStandby::init()
   objecter.init();
   objecter.start();
   timer.init();
+
+  apply_mgr_tls_groups(cct, cct->_conf.get_val<std::string>("mgr_tls_groups"));
 
   py_module_registry.init();
   mgr_perf_start(g_ceph_context);
