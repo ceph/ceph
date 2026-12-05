@@ -55,6 +55,7 @@ static inline const auto MDS_FEATURE_INCOMPAT_SNAPREALM_V2 = CompatSet::Feature(
 static inline const auto MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS = CompatSet::Feature(11, "minor log segments");
 static inline const auto MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES = CompatSet::Feature(12, "quiesce subvolumes");
 static inline const auto MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT = CompatSet::Feature(13, "subtree map checkpoint");
+static inline const auto MDS_FEATURE_INCOMPAT_CONTEXT_ONLY = CompatSet::Feature(14, "context-only journal inodes");
 
 // Not a feature of a file system: an MDS that has it can import an empty
 // subtree without the prep stage (see Migrator::export_try_fast()), and the
