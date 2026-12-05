@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 
 import argparse
+import ctypes
+import ctypes.util
 import datetime
 import importlib
 import ipaddress
@@ -1939,15 +1941,216 @@ def _osd_unit_poststop_commands(
 ##################################
 
 
+class _OpenSSLConfValue(ctypes.Structure):
+    _fields_ = [
+        ('section', ctypes.c_char_p),
+        ('name', ctypes.c_char_p),
+        ('value', ctypes.c_char_p),
+    ]
+
+
+_OPENSSL_TLS_GROUPS_STATE: Dict[str, Any] = {
+    'captured': False,
+    'ever_applied': False,
+    'entries': [],
+    'libssl': None,
+    'libcrypto': None,
+}
+_SSL_CTRL_SET_GROUPS_LIST = 92
+
+
+def _load_openssl_libs() -> Tuple[Any, Any]:
+    if _OPENSSL_TLS_GROUPS_STATE['libssl'] is not None:
+        return _OPENSSL_TLS_GROUPS_STATE['libssl'], _OPENSSL_TLS_GROUPS_STATE['libcrypto']
+
+    # Ensure OpenSSL is initialized by Python's ssl module first.
+    _ = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def _open(names: Sequence[str], fallback_name: str) -> Any:
+        for n in names:
+            try:
+                return ctypes.CDLL(n)
+            except OSError:
+                continue
+        found = ctypes.util.find_library(fallback_name)
+        if found:
+            return ctypes.CDLL(found)
+        raise OSError(f'Unable to load OpenSSL library {fallback_name}')
+
+    libcrypto = _open(('libcrypto.so.3', 'libcrypto.so.1.1', 'libcrypto.dylib'), 'crypto')
+    libssl = _open(('libssl.so.3', 'libssl.so.1.1', 'libssl.dylib'), 'ssl')
+
+    libssl.TLS_method.restype = ctypes.c_void_p
+    libssl.TLS_method.argtypes = []
+    libssl.SSL_CTX_new.restype = ctypes.c_void_p
+    libssl.SSL_CTX_new.argtypes = [ctypes.c_void_p]
+    libssl.SSL_CTX_free.restype = None
+    libssl.SSL_CTX_free.argtypes = [ctypes.c_void_p]
+    libssl.SSL_CTX_ctrl.restype = ctypes.c_long
+    libssl.SSL_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+
+    libcrypto.CONF_get1_default_config_file.restype = ctypes.c_void_p
+    libcrypto.CONF_get1_default_config_file.argtypes = []
+    libcrypto.CRYPTO_free.restype = None
+    libcrypto.CRYPTO_free.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    libcrypto.NCONF_new.restype = ctypes.c_void_p
+    libcrypto.NCONF_new.argtypes = [ctypes.c_void_p]
+    libcrypto.NCONF_free.restype = None
+    libcrypto.NCONF_free.argtypes = [ctypes.c_void_p]
+    libcrypto.NCONF_load.restype = ctypes.c_int
+    libcrypto.NCONF_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_long)]
+    libcrypto.NCONF_load_bio.restype = ctypes.c_int
+    libcrypto.NCONF_load_bio.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+    libcrypto.NCONF_get_string.restype = ctypes.c_char_p
+    libcrypto.NCONF_get_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    libcrypto.NCONF_get_section.restype = ctypes.c_void_p
+    libcrypto.NCONF_get_section.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    libcrypto.OPENSSL_sk_num.restype = ctypes.c_int
+    libcrypto.OPENSSL_sk_num.argtypes = [ctypes.c_void_p]
+    libcrypto.OPENSSL_sk_value.restype = ctypes.c_void_p
+    libcrypto.OPENSSL_sk_value.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libcrypto.BIO_new_mem_buf.restype = ctypes.c_void_p
+    libcrypto.BIO_new_mem_buf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libcrypto.BIO_free.restype = ctypes.c_int
+    libcrypto.BIO_free.argtypes = [ctypes.c_void_p]
+    libcrypto.CONF_modules_load.restype = ctypes.c_int
+    libcrypto.CONF_modules_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong]
+    libcrypto.ERR_clear_error.restype = None
+    libcrypto.ERR_clear_error.argtypes = []
+
+    _OPENSSL_TLS_GROUPS_STATE['libssl'] = libssl
+    _OPENSSL_TLS_GROUPS_STATE['libcrypto'] = libcrypto
+    return libssl, libcrypto
+
+
+def _capture_host_openssl_sysdef(libcrypto: Any) -> None:
+    if _OPENSSL_TLS_GROUPS_STATE['captured']:
+        return
+    _OPENSSL_TLS_GROUPS_STATE['captured'] = True
+    entries: List[Tuple[str, str]] = []
+    cfg_ptr = libcrypto.CONF_get1_default_config_file()
+    if cfg_ptr:
+        try:
+            cfg_path = ctypes.cast(cfg_ptr, ctypes.c_char_p).value
+            conf = libcrypto.NCONF_new(None)
+            if conf and cfg_path:
+                try:
+                    eline = ctypes.c_long(0)
+                    if libcrypto.NCONF_load(conf, cfg_path, ctypes.byref(eline)) == 1:
+                        init_sect = libcrypto.NCONF_get_string(conf, None, b'openssl_conf')
+                        ssl_sect = libcrypto.NCONF_get_string(conf, init_sect, b'ssl_conf') if init_sect else None
+                        sys_def = libcrypto.NCONF_get_string(conf, ssl_sect, b'system_default') if ssl_sect else None
+                        vals = libcrypto.NCONF_get_section(conf, sys_def) if sys_def else None
+                        if vals:
+                            count = libcrypto.OPENSSL_sk_num(vals)
+                            for i in range(count):
+                                vptr = libcrypto.OPENSSL_sk_value(vals, i)
+                                if not vptr:
+                                    continue
+                                val = ctypes.cast(vptr, ctypes.POINTER(_OpenSSLConfValue)).contents
+                                if val.name and val.value:
+                                    entries.append((
+                                        val.name.decode('utf-8', errors='replace'),
+                                        val.value.decode('utf-8', errors='replace'),
+                                    ))
+                finally:
+                    libcrypto.NCONF_free(conf)
+        finally:
+            libcrypto.CRYPTO_free(cfg_ptr, None, 0)
+            libcrypto.ERR_clear_error()
+    _OPENSSL_TLS_GROUPS_STATE['entries'] = entries
+
+
+def _apply_openssl_tls_groups(groups: str) -> bool:
+    """Configure OpenSSL default TLS groups for the cephadm agent process."""
+    if not groups and not _OPENSSL_TLS_GROUPS_STATE['ever_applied']:
+        return True
+    if any(ch in groups for ch in ('\r', '\n', '\x00')):
+        logger.error('OpenSSL rejected tls_groups: contains invalid control characters')
+        return False
+    try:
+        libssl, libcrypto = _load_openssl_libs()
+    except Exception as e:
+        logger.error(f'Failed to load OpenSSL libraries for tls_groups: {e}')
+        return False
+
+    _capture_host_openssl_sysdef(libcrypto)
+
+    if groups:
+        probe = libssl.SSL_CTX_new(libssl.TLS_method())
+        if not probe:
+            libcrypto.ERR_clear_error()
+            logger.error('SSL_CTX_new failed while validating tls_groups')
+            return False
+        try:
+            gbytes = groups.encode('utf-8')
+            ok = libssl.SSL_CTX_ctrl(probe, _SSL_CTRL_SET_GROUPS_LIST, 0, ctypes.c_char_p(gbytes))
+        finally:
+            libssl.SSL_CTX_free(probe)
+        if ok != 1:
+            libcrypto.ERR_clear_error()
+            logger.error(f'OpenSSL rejected tls_groups: {groups}')
+            return False
+
+    lines = [
+        'cephadm_openssl_init = cephadm_init_sect',
+        '[cephadm_init_sect]',
+        'ssl_conf = cephadm_ssl_sect',
+        '[cephadm_ssl_sect]',
+        'system_default = cephadm_sysdef_sect',
+        '[cephadm_sysdef_sect]',
+    ]
+    wrote_groups = False
+    for k, v in _OPENSSL_TLS_GROUPS_STATE['entries']:
+        if k in ('Groups', 'Curves'):
+            if groups:
+                continue
+            wrote_groups = True
+        if any(ch in k or ch in v for ch in ('\r', '\n', '\x00')):
+            continue
+        lines.append(f'{k} = {v}')
+    if groups:
+        lines.append(f'Groups = {groups}')
+    elif not wrote_groups:
+        lines.append('Groups = DEFAULT')
+
+    conf_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
+    conf = libcrypto.NCONF_new(None)
+    bio = libcrypto.BIO_new_mem_buf(conf_bytes, len(conf_bytes))
+    eline = ctypes.c_long(0)
+    try:
+        r1 = libcrypto.NCONF_load_bio(conf, bio, ctypes.byref(eline)) if (conf and bio) else 0
+        r2 = libcrypto.CONF_modules_load(conf, b'cephadm_openssl_init', 0) if r1 == 1 else 0
+    finally:
+        if bio:
+            libcrypto.BIO_free(bio)
+        if conf:
+            libcrypto.NCONF_free(conf)
+
+    if r1 != 1 or r2 != 1:
+        libcrypto.ERR_clear_error()
+        logger.error(f'Failed to apply OpenSSL configuration for tls_groups: {groups}')
+        return False
+
+    _OPENSSL_TLS_GROUPS_STATE['ever_applied'] = True
+    logger.info(f'Applied agent tls_groups={groups or "<default>"}')
+    return True
+
+
 class MgrListener(Thread):
     def __init__(self, agent: 'CephadmAgent') -> None:
         self.agent = agent
         self.stop = False
         self._listen_socket: Optional[ssl.SSLSocket] = None
+        self._reload_ssl = False
         # set if the listener stopped on an unexpected error; the agent
         # exits when it sees it
         self.error: Optional[str] = None
         super(MgrListener, self).__init__(target=self.run)
+
+    def request_ssl_reload(self) -> None:
+        if self._listen_socket is not None:
+            self._reload_ssl = True
 
     def setup(self) -> None:
         """Bind the listen socket and set up TLS.
@@ -1995,6 +2198,12 @@ class MgrListener(Thread):
         assert secureListenSocket is not None
         while not self.stop:
             try:
+                if self._reload_ssl:
+                    self._reload_ssl = False
+                    self._close_listen_socket()
+                    self.setup()
+                    secureListenSocket = self._listen_socket
+                    assert secureListenSocket is not None
                 try:
                     conn, _ = secureListenSocket.accept()
                 except socket.timeout:
@@ -2118,9 +2327,24 @@ class CephadmAgent(DaemonForm):
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         self.cached_ls_values: Dict[str, Dict[str, str]] = {}
+        self.tls_groups: str = ''
         self.ssl_ctx = ssl.create_default_context()
         self.ssl_ctx.check_hostname = True
         self.ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+    def apply_tls_groups(self, tls_groups: str) -> None:
+        if tls_groups == self.tls_groups:
+            return
+        if not _apply_openssl_tls_groups(tls_groups):
+            return
+        self.tls_groups = tls_groups
+        new_ctx = ssl.create_default_context()
+        new_ctx.check_hostname = True
+        new_ctx.verify_mode = ssl.CERT_REQUIRED
+        if os.path.exists(self.ca_path):
+            new_ctx.load_verify_locations(self.ca_path)
+        self.ssl_ctx = new_ctx
+        self.mgr_listener.request_ssl_reload()
 
     # files the agent can't work without: an empty listener cert or key
     # kills the listener, so the mgr can no longer reach the agent
@@ -2238,12 +2462,14 @@ class CephadmAgent(DaemonForm):
                 self.jitter_seconds = int(config.get('jitter_seconds', 0))
                 self.report_timeout = int(config['report_timeout'])
                 self.host = config['host']
+                tls_groups = str(config.get('tls_groups', '') or '')
                 # Older agent.json files do not contain this field. Keep the
                 # existing image inference fallback for upgrade compatibility.
                 if 'container_image' in config:
                     self.ctx.image = config['container_image'] or None
                 use_lsm = config['device_enhanced_scan']
                 logger.info(f'Agent configuration at startup: {config}')
+                self.apply_tls_groups(tls_groups)
         except Exception as e:
             self.shutdown()
             raise Error(f'Failed to get agent target ip and port from config: {e}')
@@ -2365,6 +2591,8 @@ class CephadmAgent(DaemonForm):
                     self.jitter_seconds = int(response_json['jitter_seconds'])
                 if 'report_timeout' in response_json:
                     self.report_timeout = int(response_json['report_timeout'])
+                if 'tls_groups' in response_json:
+                    self.apply_tls_groups(str(response_json['tls_groups'] or ''))
                 total_request_time = datetime.timedelta(seconds=(time.monotonic() - send_time)).total_seconds()
                 logger.info(f'Received mgr response: "{response_json["result"]}" {total_request_time} seconds after sending request.')
             except Exception as e:

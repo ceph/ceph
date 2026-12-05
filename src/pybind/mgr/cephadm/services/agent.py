@@ -49,6 +49,7 @@ class CephadmAgent(CephService):
         # additions/removals invalidate every agent's deps and trigger a
         # cluster-wide config push.
         agent_static_cfg_opts = [f"{opt}: {mgr.get_module_option(opt)}" for opt in agent_options]
+        tls_groups = str(mgr.get_ceph_option('mgr_tls_groups') or '')
 
         return sorted(
             [
@@ -57,6 +58,7 @@ class CephadmAgent(CephService):
                 mgr.cert_mgr.get_root_ca(),
                 str(mgr.get_module_option("device_enhanced_scan")),
                 container_image,
+                f"mgr_tls_groups: {tls_groups}",
                 *agent_static_cfg_opts,
             ]
         )
@@ -107,7 +109,8 @@ class CephadmAgent(CephService):
                'refresh_period': agent.compute_agents_refrsh_rate(),
                'initial_startup_delay_max': agent.get_initial_delay(),
                'jitter_seconds': agent.get_jitter(),
-               'report_timeout': agent.get_report_timeout()}
+               'report_timeout': agent.get_report_timeout(),
+               'tls_groups': str(self.mgr.get_ceph_option('mgr_tls_groups') or '')}
 
         tls_creds = self.get_certificates(daemon_spec)
         if not tls_creds.cert or not tls_creds.key:

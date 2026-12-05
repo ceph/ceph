@@ -286,6 +286,7 @@ def test_host_data_store_writes_are_attributed_to_agent_request() -> None:
         assert response['refresh_period'] == agent.compute_agents_refrsh_rate()
         assert response['jitter_seconds'] == agent.get_jitter()
         assert response['report_timeout'] == agent.get_report_timeout()
+        assert response['tls_groups'] == ''
 
         result = mgr.agent_metadata_stats.snapshot('mgr.a')
         assert result['reports']['total'] == 1

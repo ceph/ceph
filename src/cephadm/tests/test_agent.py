@@ -1261,3 +1261,45 @@ class TestVersionStatusUpdaterAgent:
 
         _gav.assert_not_called()
         assert val.get('version') is None
+
+
+class TestAgentTlsGroups:
+    """Unit tests for OpenSSL TLS groups configuration in the cephadm agent."""
+
+    def tearDown(self):
+        _cephadm._apply_openssl_tls_groups('')
+
+    def test_apply_openssl_tls_groups_valid_invalid_and_restore(self):
+        try:
+            assert _cephadm._apply_openssl_tls_groups('secp384r1') is True
+            assert _cephadm._apply_openssl_tls_groups('not_a_valid_tls_group') is False
+            assert _cephadm._apply_openssl_tls_groups('secp384r1\nMinProtocol = TLSv1') is False
+            assert _cephadm._apply_openssl_tls_groups('') is True
+        finally:
+            _cephadm._apply_openssl_tls_groups('')
+
+    def test_agent_apply_tls_groups_rebuilds_contexts_and_triggers_reload(self):
+        with with_cephadm_ctx([]) as ctx:
+            agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+            orig_ctx = agent.ssl_ctx
+            agent.mgr_listener._listen_socket = mock.MagicMock()
+            try:
+                agent.apply_tls_groups('secp384r1')
+                assert agent.tls_groups == 'secp384r1'
+                assert agent.ssl_ctx is not orig_ctx
+                assert agent.mgr_listener._reload_ssl is True
+
+                # Re-applying the same value is a no-op
+                agent.mgr_listener._reload_ssl = False
+                cur_ctx = agent.ssl_ctx
+                agent.apply_tls_groups('secp384r1')
+                assert agent.ssl_ctx is cur_ctx
+                assert agent.mgr_listener._reload_ssl is False
+
+                # Invalid group is rejected without mutating state
+                agent.apply_tls_groups('not_a_valid_tls_group')
+                assert agent.tls_groups == 'secp384r1'
+                assert agent.ssl_ctx is cur_ctx
+                assert agent.mgr_listener._reload_ssl is False
+            finally:
+                agent.apply_tls_groups('')
