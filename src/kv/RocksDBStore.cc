@@ -1008,6 +1008,9 @@ int RocksDBStore::apply_block_cache_options(const std::string& column_name,
     require_new_block_cache = true;
   }
   size_t cache_size = cct->_conf->rocksdb_cache_size;
+  if (auto it = cf_cache_sizes.find(column_name); it != cf_cache_sizes.end()) {
+    cache_size = it->second;
+  }
   if (auto it = cache_options_map.find("size"); it != cache_options_map.end()) {
     std::string error;
     cache_size = strict_iecstrtoll(it->second.c_str(), &error);
@@ -1056,6 +1059,8 @@ int RocksDBStore::apply_block_cache_options(const std::string& column_name,
 	dout(5) << __func__ << " failed to create block cache for params: " << block_cache_opt << dendl;
 	return -EINVAL;
       }
+      dout(10) << __func__ << " column " << column_name << " block cache "
+	       << cache_type << " size " << byte_u_t(cache_size) << dendl;
     } else {
       block_cache = bbt_opts.block_cache;
     }
