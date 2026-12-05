@@ -1347,6 +1347,8 @@ void Objecter::handle_osd_map(MOSDMap *m)
   for (auto it = osdmap->get_pools().begin();
        it != osdmap->get_pools().end(); ++it)
     pool_full_map[it->first] = _osdmap_pool_full(it->second);
+  for (auto& [id, vp] : osdmap->get_vpools())
+    pool_full_map[id] = _osdmap_pool_full(id);
 
   list<LingerOp*> need_resend_linger;
   map<ceph_tid_t, Op*> need_resend;
@@ -3115,13 +3117,16 @@ bool Objecter::is_pg_changed(
 
 bool Objecter::target_should_be_paused(op_target_t *t)
 {
-  const pg_pool_t *pi = osdmap->get_pg_pool(t->base_oloc.pool);
+  // the base pool, for a virtual pool
+  const pg_pool_t *pi = osdmap->get_pg_pool(
+    osdmap->get_data_pool(t->base_oloc.pool));
   bool pauserd = osdmap->test_flag(CEPH_OSDMAP_PAUSERD);
   bool pausewr = osdmap->test_flag(CEPH_OSDMAP_PAUSEWR);
   // Not only writes: an RWORDERED read must wait behind the writes that a
   // full pool pauses.
   bool pausefull = t->respects_full() &&
-    (_osdmap_full_flag() || _osdmap_pool_full(*pi));
+    (_osdmap_full_flag() || _osdmap_pool_full(*pi) ||
+     (honor_pool_full && osdmap->is_vpool_full(t->base_oloc.pool)));
 
   return (t->flags & CEPH_OSD_FLAG_READ && pauserd) ||
     (t->flags & CEPH_OSD_FLAG_WRITE && pausewr) ||
@@ -3152,7 +3157,11 @@ bool Objecter::osdmap_pool_full(const int64_t pool_id) const
 
 bool Objecter::_osdmap_pool_full(const int64_t pool_id) const
 {
-  const pg_pool_t *pool = osdmap->get_pg_pool(pool_id);
+  // a virtual pool is full if it is over its quota or its base pool is full
+  if (honor_pool_full && osdmap->is_vpool_full(pool_id)) {
+    return true;
+  }
+  const pg_pool_t *pool = osdmap->get_pg_pool(osdmap->get_data_pool(pool_id));
   if (pool == NULL) {
     ldout(cct, 4) << __func__ << ": DNE pool " << pool_id << dendl;
     return false;
@@ -3168,7 +3177,7 @@ bool Objecter::_osdmap_has_pool_full() const
     if (_osdmap_pool_full(it->second))
       return true;
   }
-  return false;
+  return honor_pool_full && osdmap->has_vpool_full();
 }
 
 /**
@@ -3191,6 +3200,9 @@ void Objecter::update_pool_full_map(map<int64_t, bool>& pool_full_map)
       pool_full_map[it->first] = _osdmap_pool_full(it->second) ||
 	pool_full_map[it->first];
     }
+  }
+  for (auto& [id, vp] : osdmap->get_vpools()) {
+    pool_full_map[id] = _osdmap_pool_full(id) || pool_full_map[id];
   }
 }
 
@@ -3256,7 +3268,10 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
 		<< (is_write ? " is_write" : "")
 		<< dendl;
 
-  const pg_pool_t *pi = osdmap->get_pg_pool(t->base_oloc.pool);
+  // a virtual pool is a namespace of its base pool
+  const int64_t vpool_base = osdmap->get_vpool_base(t->base_oloc.pool);
+  const pg_pool_t *pi = osdmap->get_pg_pool(
+    vpool_base >= 0 ? vpool_base : t->base_oloc.pool);
   if (!pi) {
     t->osd = -1;
     return RECALC_OP_TARGET_POOL_DNE;
@@ -3282,6 +3297,11 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
   // apply tiering
   t->target_oid = t->base_oid;
   t->target_oloc = t->base_oloc;
+  if (vpool_base >= 0) {
+    t->target_oloc.pool = vpool_base;
+    t->target_oloc.nspace =
+      OSDMap::vpool_nspace_prefix(t->base_oloc.pool) + t->base_oloc.nspace;
+  }
   if ((t->flags & CEPH_OSD_FLAG_IGNORE_OVERLAY) == 0) {
     if (is_read && pi->has_read_tier())
       t->target_oloc.pool = pi->read_tier;
@@ -4881,6 +4901,7 @@ void Objecter::allocate_selfmanaged_snap(
   asio::any_completion_handler<void(bs::error_code, snapid_t)> onfinish)
 {
   unique_lock wl(rwlock);
+  pool = osdmap->get_data_pool(pool);  // a virtual pool uses its base pool's snaps
   ldout(cct, 10) << "allocate_selfmanaged_snap; pool: " << pool << dendl;
   auto op = new PoolOp;
   op->tid = ++last_tid;
@@ -4935,6 +4956,7 @@ void Objecter::delete_selfmanaged_snap(int64_t pool, snapid_t snap,
 				       decltype(PoolOp::onfinish)&& onfinish)
 {
   unique_lock wl(rwlock);
+  pool = osdmap->get_data_pool(pool);  // a virtual pool uses its base pool's snaps
   ldout(cct, 10) << "delete_selfmanaged_snap; pool: " << pool << "; snap: "
 		 << snap << dendl;
   auto op = new PoolOp;
