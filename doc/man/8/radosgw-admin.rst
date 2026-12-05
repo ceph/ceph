@@ -133,6 +133,12 @@ as follows:
 :command:`account list`
   List the IDs of all accounts.
 
+:command:`account suspend`
+  Suspend an account and its owned buckets.
+
+:command:`account enable`
+  Re-enable an account after suspension.
+
 :command:`bucket list`
   List buckets, or, if a bucket is specified with --bucket=<bucket>,
   list its objects. Adding --allow-unordered
