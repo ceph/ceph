@@ -32,6 +32,36 @@ from ._version import APIVersion
 
 logger = logging.getLogger("controllers.rgw")
 
+
+# radosgw-admin updates a limit only when its flag is present. 0 disables that
+# limit; omit the field to leave the current value unchanged. uid is supplied
+# per endpoint (bucket name or user ID).
+_RATE_LIMIT_UNCHANGED = (
+    '0 disables this limit. Omit to leave the current value unchanged.')
+RATE_LIMIT_SET_PARAMS = {
+    'enabled': (bool, 'Enable or disable the rate limit.', True, False),
+    'max_read_ops': (
+        int, 'Max read ops per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'max_write_ops': (
+        int, 'Max write ops per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'max_read_bytes': (
+        int, 'Max read bytes per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'max_write_bytes': (
+        int, 'Max write bytes per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'max_list_ops': (
+        int, 'Max list ops per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'max_delete_ops': (
+        int, 'Max delete ops per interval per RGW. ' + _RATE_LIMIT_UNCHANGED,
+        True),
+    'daemon_name': (str, 'RGW daemon name.', True),
+}
+
+
 RGW_SCHEMA = {
     "available": (bool, "Is RGW available?"),
     "message": (str, "Descriptions")
@@ -914,14 +944,21 @@ class RgwBucket(RgwRESTController):
     @Endpoint(method='PUT', path='{uid}/ratelimit')
     @UpdatePermission
     @allow_empty_body
-    @EndpointDoc("Update the bucket rate limit")
-    def set_rate_limit(self, enabled: bool, uid: str, max_read_ops: int,
-                       max_write_ops: int, max_read_bytes: int, max_write_bytes: int,
+    @EndpointDoc("Update the bucket rate limit",
+                 parameters={'uid': (str, 'Bucket name'), **RATE_LIMIT_SET_PARAMS})
+    def set_rate_limit(self, uid: str, enabled: bool = False,
+                       max_read_ops: Optional[int] = None,
+                       max_write_ops: Optional[int] = None,
+                       max_read_bytes: Optional[int] = None,
+                       max_write_bytes: Optional[int] = None,
+                       max_list_ops: Optional[int] = None,
+                       max_delete_ops: Optional[int] = None,
                        daemon_name: Optional[str] = None):
         rgwBucketRateLimit_instance = RgwRateLimit()
         return rgwBucketRateLimit_instance.set_rateLimit('bucket', enabled, uid,
                                                          max_read_ops, max_write_ops,
                                                          max_read_bytes, max_write_bytes,
+                                                         max_list_ops, max_delete_ops,
                                                          daemon_name=daemon_name)
 
 
@@ -1291,14 +1328,21 @@ class RgwUser(RgwRESTController):
     @Endpoint(method='PUT', path='{uid}/ratelimit')
     @UpdatePermission
     @allow_empty_body
-    @EndpointDoc("Update the user rate limit")
-    def set_rate_limit(self, uid: str, enabled: bool = False, max_read_ops: int = 0,
-                       max_write_ops: int = 0, max_read_bytes: int = 0, max_write_bytes: int = 0,
+    @EndpointDoc("Update the user rate limit",
+                 parameters={'uid': (str, 'User ID'), **RATE_LIMIT_SET_PARAMS})
+    def set_rate_limit(self, uid: str, enabled: bool = False,
+                       max_read_ops: Optional[int] = None,
+                       max_write_ops: Optional[int] = None,
+                       max_read_bytes: Optional[int] = None,
+                       max_write_bytes: Optional[int] = None,
+                       max_list_ops: Optional[int] = None,
+                       max_delete_ops: Optional[int] = None,
                        daemon_name: Optional[str] = None):
         rgwUserRateLimit_instance = RgwRateLimit()
         return rgwUserRateLimit_instance.set_rateLimit('user', enabled,
                                                        uid, max_read_ops, max_write_ops,
                                                        max_read_bytes, max_write_bytes,
+                                                       max_list_ops, max_delete_ops,
                                                        daemon_name=daemon_name)
 
 
