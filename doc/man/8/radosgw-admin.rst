@@ -250,6 +250,18 @@ as follows:
 :command:`bucket logging flush`
   Flush pending log objects to the log bucket immediately.
 
+:command:`bucket platform-policy get`
+  Show the operator-managed platform policy of a bucket. Fails with
+  ``ENOENT`` if the bucket has none.
+
+:command:`bucket platform-policy set`
+  Set the platform policy of a bucket from ``--infile`` or ``--policy-doc``.
+  The document may contain only ``Deny`` statements. The bucket owner cannot
+  read or change it through the S3 API.
+
+:command:`bucket platform-policy rm`
+  Remove the platform policy of a bucket.
+
 :command:`bi get`
   Retrieve bucket index object entries.
 
