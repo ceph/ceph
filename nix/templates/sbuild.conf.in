@@ -1,0 +1,11 @@
+$build_environment = {
+    'SOURCE_DATE_EPOCH' => '@SOURCE_DATE_EPOCH@',
+    'CEPH_EXTRA_CMAKE_ARGS' => '@CEPH_EXTRA_CMAKE_ARGS@',
+    'CC' => 'gcc',
+    'CXX' => 'g++',
+};
+# jammy/noble sbuild (0.81/0.85) ignore $TMPDIR for unshare unpack; they only
+# gained TMPDIR→template defaulting in 0.88.4. Pin the chroot unpack onto the
+# packaging volume (BUILD_DIR/tmp), not the container/pod /tmp layer.
+$unshare_tmpdir_template = '@UNSHARE_TMPDIR_TEMPLATE@';
+1;
