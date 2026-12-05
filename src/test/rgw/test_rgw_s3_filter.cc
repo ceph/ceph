@@ -27,3 +27,14 @@ TEST(TestS3KeyFilter, InvalidRegex)
   EXPECT_FALSE(filter.has_valid_regex());
   EXPECT_FALSE(match(filter, "a.txt"));
 }
+
+TEST(TestS3KeyFilter, LongRegex)
+{
+  rgw_s3_key_filter filter;
+  filter.regex_rule = std::string(rgw_s3_key_filter::max_regex_size, 'a');
+  EXPECT_TRUE(filter.has_valid_regex());
+  filter.regex_rule += 'a';
+  EXPECT_FALSE(filter.has_valid_regex());
+  // a stored rule over the limit is still matched
+  EXPECT_TRUE(match(filter, filter.regex_rule));
+}
