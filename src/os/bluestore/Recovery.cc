@@ -476,6 +476,7 @@ int BlueStore::store_allocator(Allocator* src_allocator)
   dout(5) <<"p_handle->pos=" << p_handle->get_pos() << " WRITE-duration=" << duration << " seconds" << dendl;
 
   bluefs->close_writer(p_handle);
+  // reset flag in case we reuse BlueStore instance for remount
   need_to_destage_allocation_file = false;
   return 0;
 }
@@ -525,16 +526,10 @@ int calc_allocator_image_trailer_size()
 }
 
 //-----------------------------------------------------------------------------------
-int BlueStore::__restore_allocator(Allocator* allocator, uint64_t *num, uint64_t *bytes)
+int BlueStore::__restore_allocator(
+  std::function<bool(uint64_t offset, uint64_t length)> notify_is_free,
+  uint64_t *num, uint64_t *bytes)
 {
-  if (cct->_conf->bluestore_debug_inject_allocation_from_file_failure > 0) {
-     boost::mt11213b rng(time(NULL));
-    boost::uniform_real<> ur(0, 1);
-    if (ur(rng) < cct->_conf->bluestore_debug_inject_allocation_from_file_failure) {
-      derr << __func__ << " failure injected." << dendl;
-      return -1;
-    }
-  }
   utime_t start_time = ceph_clock_now();
   BlueFS::FileReader *p_temp_handle = nullptr;
   int ret = bluefs->open_for_read(allocator_dir, allocator_file, &p_temp_handle, false);
@@ -613,7 +608,11 @@ int BlueStore::__restore_allocator(Allocator* allocator, uint64_t *num, uint64_t
       read_alloc_size += length;
 
       if (length > 0) {
-	allocator->init_add_free(offset, length);
+        bool do_cont = notify_is_free(offset, length);
+        if (!do_cont) {
+          dout(0) << "Stopped by consumer." << dendl;
+          return -1;
+        }
 	extent_count ++;
       } else {
 	derr << "extent with zero length at idx=" << extent_count << dendl;
@@ -686,7 +685,21 @@ int BlueStore::restore_allocator(Allocator* dest_allocator, uint64_t *num, uint6
 {
   utime_t    start = ceph_clock_now();
   auto temp_allocator = unique_ptr<Allocator>(create_bitmap_allocator(bdev->get_size()));
-  int ret = __restore_allocator(temp_allocator.get(), num, bytes);
+  if (cct->_conf->bluestore_debug_inject_allocation_from_file_failure > 0) {
+    std::random_device rd;
+    std::mt19937 rng(rd());
+    std::uniform_real_distribution<> ur(0.0, 1.0);
+    if (ur(rng) < cct->_conf->bluestore_debug_inject_allocation_from_file_failure) {
+      derr << __func__ << " failure injected." << dendl;
+      return -1;
+    }
+  }
+  auto notify_is_free = [&] (uint64_t offset, uint64_t length) -> bool
+  {
+    temp_allocator->init_add_free(offset, length);
+    return true;
+  };
+  int ret = __restore_allocator(notify_is_free, num, bytes);
   if (ret != 0) {
     return ret;
   }
@@ -1694,3 +1707,17 @@ int BlueStore::commit_to_real_manager()
 
 //================================================================================================================
 //================================================================================================================
+
+// Called when BlueStore does its first transaction.
+// It invalidates stored allocator state and in future other
+// volatile data whose state becomes invalid - like statfs from file.
+void BlueStore::_mark_allocator_changed() {
+  if (!need_to_destage_allocation_file) {
+    allocator_changed_lock.lock();
+    if (freelist_type == "null") {
+      invalidate_allocation_file_on_bluefs();
+    }
+    need_to_destage_allocation_file = true;
+    allocator_changed_lock.unlock();
+  }
+}
