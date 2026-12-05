@@ -155,6 +155,15 @@
   limits the number of concurrent background fetches.  This reduces latency in
   large directories while retaining cache warmth for hot directories.
 
+* CephFS: A new MDS option, ``mds_null_dentry_lease_duration`` (default and
+  minimum: ``30``, the usual dentry lease; maximum: ``86400``), sets how long a
+  client may cache the lookup of a name that does not exist while another
+  client changes the directory.  The first lease on a missing name still lasts
+  30 seconds; a later lookup of the name, while it is still missing, gets a
+  lease of this length.  This saves the repeated lookups of optional files
+  that are checked now and then but never created, e.g. by web applications.
+  Creating the name revokes the lease, so the new file is seen at once.
+
 * BlueStore: The experimental PMEM device backend has been removed, together
   with the ``pmem`` value of the ``bdev_type`` option and the DML/DSA offload
   path. The hardware it targeted, Intel Optane DC persistent memory, was
