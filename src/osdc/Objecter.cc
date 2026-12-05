@@ -3060,9 +3060,16 @@ epoch_t Objecter::op_cancel_writes(int r, int64_t pool)
   std::vector<ceph_tid_t> to_cancel;
   bool found = false;
 
-  for (auto siter = osd_sessions.begin();
-       siter != osd_sessions.end(); ++siter) {
-    OSDSession *s = siter->second;
+  // The ops without a target OSD (their PG has no primary, ...) too: they
+  // are sent as soon as the PG becomes active.
+  std::vector<OSDSession*> sessions;
+  sessions.reserve(osd_sessions.size() + 1);
+  for (auto& [osd, s] : osd_sessions) {
+    sessions.push_back(s);
+  }
+  sessions.push_back(homeless_session);
+
+  for (OSDSession *s : sessions) {
     shared_lock sl(s->lock);
     for (auto op_i = s->ops.begin();
 	 op_i != s->ops.end(); ++op_i) {
