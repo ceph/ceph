@@ -64,5 +64,6 @@ with ``--pool`` when running a command of the following form:
 The custom-named pool must be created before you deploy the gateways. The pool
 must support OMAP: use a replicated pool. Vampire and later releases may allow an erasure-coded
 pool on which ``allow_ec_optimizations`` is enabled, but a replicated pool is still
-advised.  Enabling ``allow_ec_optimizations`` requires all OSDs to run Umbrella or later,
-and erasure-coded pools on Crimson OSDs do not support OMAP.
+advised.  Such a pool supports OMAP only once all OSDs run Umbrella or later
+(``require_osd_release`` set to ``umbrella`` or later), and erasure-coded pools
+on Crimson OSDs do not support OMAP.
