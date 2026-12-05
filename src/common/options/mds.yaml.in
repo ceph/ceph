@@ -1605,6 +1605,16 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_clientreplay_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) each replayed client request once
+  long_desc: Testing only. A request replayed in the clientreplay state is
+    handled only after this delay, so that the client session can go
+    stale or be closed meanwhile.
+  default: 0
+  services:
+  - mds
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
