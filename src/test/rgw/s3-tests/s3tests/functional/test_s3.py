@@ -8467,6 +8467,22 @@ def test_versioning_obj_list_marker_null_delete_marker():
 
 @pytest.mark.fails_on_dbstore
 @pytest.mark.versioning
+def test_versioning_list_key_marker_without_version_id():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    for i in range(3):
+        client.put_object(Bucket=bucket_name, Key='a', Body=f'a{i}'.encode())
+    client.put_object(Bucket=bucket_name, Key='b', Body=b'b')
+
+    # a key marker without a version marker continues after every version
+    # of the marked key
+    response = client.list_object_versions(Bucket=bucket_name, KeyMarker='a')
+    assert [v['Key'] for v in response.get('Versions', [])] == ['b']
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
 def test_versioning_copy_obj_version():
     bucket_name = get_new_bucket()
     client = get_client()
