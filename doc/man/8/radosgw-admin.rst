@@ -1339,7 +1339,9 @@ Options
    Maximum concurrent bucket operations. Affects operations that
    scan the bucket index, e.g., listing, deletion, and all scan/search
    operations such as finding orphans or checking the bucket index.
-   The default is 32.
+   The default is 32. For ``bucket radoslist``, this option sets the limit
+   for both object head stats and multipart part lookups. When omitted,
+   head stats default to 32 and part lookups use ``rgw_bucket_index_max_aio``.
 
 .. option:: --restore-status
 
