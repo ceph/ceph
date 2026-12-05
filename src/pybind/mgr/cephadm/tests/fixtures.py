@@ -208,15 +208,11 @@ def _scheduled_update_msg(spec: ServiceSpec) -> str:
 
 
 @contextmanager
-def with_service(cephadm_module: CephadmOrchestrator, spec: ServiceSpec, meth=None, host: str = '', status_running=False) -> Iterator[List[str]]:
+def with_service(cephadm_module: CephadmOrchestrator, spec: ServiceSpec, host: str = '', status_running=False) -> Iterator[List[str]]:
     if spec.placement.is_empty() and host:
         spec.placement = PlacementSpec(hosts=[host], count=1)
-    if meth is not None:
-        c = meth(cephadm_module, spec)
-        assert wait(cephadm_module, c) == _scheduled_update_msg(spec)
-    else:
-        c = cephadm_module.apply([spec])
-        assert wait(cephadm_module, c) == [_scheduled_update_msg(spec)]
+    c = cephadm_module.apply([spec])
+    assert wait(cephadm_module, c) == [_scheduled_update_msg(spec)]
 
     specs = [d.spec for d in wait(cephadm_module, cephadm_module.describe_service())]
     assert spec in specs

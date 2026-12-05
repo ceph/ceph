@@ -350,7 +350,7 @@ def test_upgrade_run(use_repo_digest, cephadm_module: CephadmOrchestrator):
             cephadm_module.set_container_image('global', 'from_image')
             cephadm_module.use_repo_digest = use_repo_digest
             with with_service(cephadm_module, ServiceSpec('mgr', placement=PlacementSpec(host_pattern='*', count=2)),
-                              CephadmOrchestrator.apply_mgr, '', status_running=True), \
+                              status_running=True), \
                 mock.patch("cephadm.module.CephadmOrchestrator.lookup_release_name",
                            return_value='foo'), \
                 mock.patch("cephadm.module.CephadmOrchestrator.version",
@@ -1552,7 +1552,7 @@ def test_pg_autoscale_revert_after_upgrade(
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
 def test_not_enough_mgrs(cephadm_module: CephadmOrchestrator):
     with with_host(cephadm_module, 'host1'):
-        with with_service(cephadm_module, ServiceSpec('mgr', placement=PlacementSpec(count=1)), CephadmOrchestrator.apply_mgr, ''):
+        with with_service(cephadm_module, ServiceSpec('mgr', placement=PlacementSpec(count=1))):
             with pytest.raises(OrchestratorError):
                 wait(cephadm_module, cephadm_module.upgrade_start('image_id', None))
 
