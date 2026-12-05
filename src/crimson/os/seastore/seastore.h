@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/metrics_types.hh>
 
@@ -307,6 +308,12 @@ public:
     };
     std::deque<batch_entry_t> pending_txns;
     bool batch_in_flight = false;
+
+    // held by each transaction from do_transaction_no_callbacks() until it
+    // commits. umount() closes it - waiting for the submitted transactions,
+    // and refusing new ones - before closing the TransactionManager.
+    // Reopened by init_managers().
+    seastar::gate txn_gate;
 
     uint64_t batch_max_txns = 0;
     uint64_t batch_max_bytes = 0;
