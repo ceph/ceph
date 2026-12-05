@@ -12,6 +12,8 @@ void RootBlock::on_replace_prior(Transaction &t) {
   if (!lba_root_node ||
       // for rewrite transactions, we keep the prior extents instead of
       // the new ones.
+      // A rewritten root is a fresh extent, so this link is stale, see
+      // RootChildNode::set_root_parent_from_rewritten_prior().
       is_rewrite_transaction(t.get_src())) {
     auto &prior = static_cast<RootBlock&>(*get_prior_instance());
     if (prior.lba_root_node) {
