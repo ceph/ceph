@@ -27,6 +27,7 @@ public:
   using Blocker = PGActivationBlocker;
 
   PGActivationBlocker(PG *pg) : pg(pg) {}
+  /// wakes the waiters - which check the PG's state, and may wait again
   void unblock();
   seastar::future<> wait(PGActivationBlocker::BlockingEvent::TriggerI&&);
   seastar::future<> stop();

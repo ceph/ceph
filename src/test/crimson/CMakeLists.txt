@@ -10,6 +10,12 @@ add_ceph_unittest(unittest-crimson-backfill
   --memory 256M --smp 1)
 target_link_libraries(unittest-crimson-backfill crimson GTest::Main Boost::MPL)
 
+# the OSD's backoff registry: no seastar
+add_executable(unittest-crimson-backoff-registry
+  test_backoff_registry.cc)
+add_ceph_unittest(unittest-crimson-backoff-registry)
+target_link_libraries(unittest-crimson-backoff-registry crimson GTest::Main)
+
 add_executable(unittest-crimson-cyan-object
   test_cyan_object.cc
   ${PROJECT_SOURCE_DIR}/src/crimson/os/cyanstore/cyan_object.cc)

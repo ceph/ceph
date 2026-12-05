@@ -43,6 +43,14 @@ add_executable(unittest_objecter_direct_reads
 add_ceph_unittest(unittest_objecter_direct_reads)
 target_link_libraries(unittest_objecter_direct_reads osdc global ${BLKID_LIBRARIES})
 
+# unittest_objecter_backoff
+add_executable(unittest_objecter_backoff
+  test_objecter_backoff.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_objecter_backoff)
+target_link_libraries(unittest_objecter_backoff osdc global ${BLKID_LIBRARIES})
+
 # unittest_crimson_core_route
 # SessionRoutes on its own; crimson_core_route/session_routes.cc is
 # compiled into libcommon (see src/CMakeLists.txt)

@@ -66,6 +66,7 @@
 #include "crimson/osd/watch.h"
 #include "crimson/osd/pg_backend.h"
 #include "crimson/osd/pg_meta.h"
+#include "crimson/osd/osd_operations/backoff_request.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/ecrep_request.h"
 #include "crimson/osd/osd_operations/peering_event.h"
@@ -1068,6 +1069,8 @@ OSD::do_ms_dispatch(
     return handle_osd_map(boost::static_pointer_cast<MOSDMap>(m));
   case CEPH_MSG_OSD_OP:
     return handle_osd_op(conn, boost::static_pointer_cast<MOSDOp>(m));
+  case CEPH_MSG_OSD_BACKOFF:
+    return handle_backoff(conn, boost::static_pointer_cast<MOSDBackoff>(m));
   case CEPH_MSG_PING:
     // clients ping connections with laggy ops, only to detect their reset
     return seastar::now();
@@ -1171,6 +1174,24 @@ void OSD::ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace)
     return;
   }
   auto& priv = get_osd_priv(&*conn);
+  // The backoffs sent on this connection: the client forgot them, as did
+  // the classic OSD's Session. Forget them on their PGs' reactors (they are
+  // told apart by the connection's address; their references keep it
+  // alive until then)
+  for (const auto& pgid : std::exchange(priv.backoff_pgs, {})) {
+    if (pg_shard_manager.get_pg_to_shard_mapping().get_pg_mapping(pgid) ==
+        NULL_CORE) {
+      // the PG is gone, with its backoffs
+      continue;
+    }
+    std::ignore = pg_shard_manager.with_pg(
+      pgid, [key=static_cast<const void*>(&*conn)](Ref<PG> pg) {
+        if (pg) {
+          pg->forget_backoffs_of(key);
+        }
+        return seastar::now();
+      });
+  }
   if (!priv.watch_conn_state) {
     INFO("{} has no watch connection state - nothing to reset", *conn);
     return;
@@ -1729,6 +1750,21 @@ seastar::future<> OSD::handle_update_log_missing_reply(
   Ref<MOSDPGUpdateLogMissingReply> m)
 {
   return pg_shard_manager.start_pg_operation_active<LogMissingRequestReply>(
+    std::move(conn),
+    std::move(m));
+}
+
+seastar::future<> OSD::handle_backoff(
+  crimson::net::ConnectionRef conn,
+  Ref<MOSDBackoff> m)
+{
+  if (m->op != CEPH_OSD_BACKOFF_OP_ACK_BLOCK) {
+    // clients send acks only
+    LOG_PREFIX(OSD::handle_backoff);
+    WARN("unexpected {} from {}", *m, *conn);
+    return seastar::now();
+  }
+  return pg_shard_manager.start_pg_operation_active<BackoffRequest>(
     std::move(conn),
     std::move(m));
 }
