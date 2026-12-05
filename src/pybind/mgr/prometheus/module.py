@@ -915,6 +915,17 @@ class Module(MgrModule, OrchestratorClientMixin):
             'MGR module status (0=disabled, 1=enabled, 2=auto-enabled)',
             MGR_MODULE_STATUS
         )
+        metrics['balancer_active'] = Metric(
+            'gauge',
+            'balancer_active',
+            'Balancer is on with a mode other than none (0=inactive, 1=active)'
+        )
+        metrics['balancer_info'] = Metric(
+            'gauge',
+            'balancer_info',
+            'Balancer configuration',
+            ('mode',)
+        )
         metrics['mgr_module_can_run'] = Metric(
             'gauge',
             'mgr_module_can_run',
@@ -1420,6 +1431,16 @@ class Module(MgrModule, OrchestratorClientMixin):
             self.metrics['mon_quorum_status'].set(in_quorum, (
                 'mon.{}'.format(id_),
             ))
+
+    @profile_method()
+    def get_balancer_status(self) -> None:
+        try:
+            state = self.remote('balancer', 'get_balancer_state')
+        except Exception as e:
+            self.log.debug(f'balancer state not available: {e}')
+            return
+        self.metrics['balancer_active'].set(int(state['active']))
+        self.metrics['balancer_info'].set(1, (state['mode'],))
 
     @profile_method()
     def get_mgr_status(self) -> None:
@@ -2397,6 +2418,7 @@ class Module(MgrModule, OrchestratorClientMixin):
         self.get_osd_stats()
         self.get_quorum_status()
         self.get_mgr_status()
+        self.get_balancer_status()
         self.get_metadata_and_osd_status()
         self.get_pg_status()
         self.get_pool_repaired_objects()
