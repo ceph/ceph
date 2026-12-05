@@ -4102,6 +4102,10 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     if (!attrs[RGW_ATTR_ETAG].length()) {
       attrs[RGW_ATTR_ETAG] = src_attrs[RGW_ATTR_ETAG];
     }
+    // the checksum describes the data, which the copy does not change
+    if (auto citer = src_attrs.find(RGW_ATTR_CKSUM); citer != src_attrs.end()) {
+      attrs[RGW_ATTR_CKSUM] = citer->second;
+    }
     if (!attrs[RGW_ATTR_TAIL_TAG].length()) {
       auto ttiter = src_attrs.find(RGW_ATTR_TAIL_TAG);
       if (ttiter != src_attrs.end()) {
@@ -5483,6 +5487,28 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                          mtime, real_time(), attrs, olh_epoch, delete_at, petag,
                          dest_if_match, dest_if_nomatch, dp_factory, dpp, y,
                          astate->accounted_size);
+  }
+
+  if (dp_factory && dp_factory->need_read_data()) {
+    /* the copy shares the source's data, but must still read it (e.g. to
+     * compute a checksum); read it before taking any tail references */
+    ret = dp_factory->set_reader(dpp, y);
+    if (ret < 0) {
+      return ret;
+    }
+    RGWGetObj_Filter* filter = dp_factory->get_filter();
+    if (obj_size > 0) {
+      ret = read_op.iterate(dpp, 0, obj_size - 1, filter, y);
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: failed to read object data ret=" << ret << dendl;
+        return ret;
+      }
+    }
+    ret = filter->flush();
+    if (ret < 0) {
+      return ret;
+    }
+    dp_factory->finalize_attrs(attrs);
   }
 
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */

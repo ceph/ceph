@@ -1657,6 +1657,10 @@ protected:
   std::string source_zone;
   std::string etag;
 
+  // checksum to recompute for the copy, and the result to return
+  rgw::cksum::Type req_cksum_type{rgw::cksum::Type::none};
+  std::optional<rgw::cksum::Cksum> result_cksum;
+
   off_t last_ofs;
 
   std::string version_id;
