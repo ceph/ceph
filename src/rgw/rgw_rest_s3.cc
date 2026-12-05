@@ -3172,17 +3172,15 @@ void RGWPutObj_ObjStore_S3::send_response()
       dump_header_if_nonempty(s, "x-amz-version-id", version_id);
       dump_header_if_nonempty(s, "x-amz-expiration", expires);
       if (cksum && cksum->aws()) {
-	dump_header(s, "x-amz-checksum-type", "FULL_OBJECT");
-	dump_header(s, cksum->header_name(), cksum->to_armor());
+        if (multipart_upload_id.empty()) {
+          dump_header(s, "x-amz-checksum-type", "FULL_OBJECT");
+        }
+        dump_header(s, cksum->header_name(), cksum->to_armor());
       }
     } else {
       dump_errno(s);
       dump_header_if_nonempty(s, "x-amz-version-id", version_id);
       dump_header_if_nonempty(s, "x-amz-expiration", expires);
-      if (cksum && cksum->aws()) {
-	dump_header(s, "x-amz-checksum-type", "FULL_OBJECT");
-	dump_header(s, cksum->header_name(), cksum->to_armor());
-      }
       end_header(s, this, to_mime_type(s->format));
       dump_start(s);
       struct tm tmp;
@@ -3196,6 +3194,9 @@ void RGWPutObj_ObjStore_S3::send_response()
         s->formatter->dump_string("LastModified", buf);
       }
       s->formatter->dump_format("ETag", "\"%s\"", etag.c_str());
+      if (cksum && cksum->aws()) {
+        s->formatter->dump_string(cksum->element_name(), cksum->to_armor());
+      }
       s->formatter->close_section();
       rgw_flush_formatter_and_reset(s, s->formatter);
       return;
