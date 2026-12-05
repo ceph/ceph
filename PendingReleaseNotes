@@ -78,9 +78,8 @@
   without a named profile.
 
 * RADOS: ``MON_DISK_BIG`` uses an adaptive threshold:
-  ``max(mon_data_size_warn, num_osds * mon_data_size_warn_per_osd)``, capped
-  at ``mon_data_size_warn_fs_fraction`` of the mon data filesystem, and never
-  below ``mon_data_size_warn``.
+  ``max(mon_data_size_warn, num_osds * mon_data_size_warn_per_osd)``, and
+  never below ``mon_data_size_warn``.
 
 * RGW: The default value of ``rgw_rest_conn_connect_to_resolved_ips`` changed
   from ``false`` to ``true``.
