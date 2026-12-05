@@ -572,11 +572,13 @@ if(WITH_CATCH2)
   # Save pre-existing definitions (if any):
   set(ORIG_CPM_LOCAL_PACKAGES_ONLY ${CPM_LOCAL_PACKAGES_ONLY})
 
+  # Keep the installed-package minimum separate from the fetched release:
   if(WITH_SYSTEM_CATCH2)
     set(CPM_LOCAL_PACKAGES_ONLY ON)
+    CPMAddPackage("gh:catchorg/Catch2@3.8.1")
+  else()
+    CPMAddPackage("gh:catchorg/Catch2@3.16.1")
   endif()
-
-  CPMAddPackage("gh:catchorg/Catch2@3.8.1")
 
   # Restore the original CPM settings in case someone else wants to use the module:
   set(CPM_LOCAL_PACKAGES_ONLY ${ORIG_CPM_LOCAL_PACKAGES_ONLY})
@@ -608,6 +610,7 @@ option(WITH_RADOSGW_KAFKA_ENDPOINT "RADOS Gateway's pubsub support for Kafka pus
 option(WITH_SYSTEM_RDKAFKA "build against system librdkafka instead of the bundled submodule" OFF)
 option(WITH_RADOSGW_LUA_PACKAGES "RADOS Gateway's support for dynamically adding lua packagess" ON)
 option(WITH_RADOSGW_FDB "FoundationDB support for RADOS Gateway (experimental)" OFF)
+include(cmake/modules/LibfdbConcurrency.cmake)
 option(WITH_RADOSGW_DBSTORE "DBStore backend for RADOS Gateway" ON)
 option(WITH_RADOSGW_DAOS "DAOS backend for RADOS Gateway" OFF)
 if(WITH_RADOSGW_DAOS)
@@ -692,15 +695,6 @@ if(WITH_RADOSGW)
     endif()
   endif(WITH_RADOSGW_LANCEDB)
 endif (WITH_RADOSGW)
-
-if(WITH_RADOSGW_FDB)
- find_package(FoundationDB REQUIRED)
- include(CPM)
-
- CPMAddPackage("gh:eyalz800/zpp_bits@4.5.1")
- message("-- enabled zpp_bits")
-
-endif()
 
 #option for CephFS
 option(WITH_CEPHFS "CephFS is enabled" ON)
