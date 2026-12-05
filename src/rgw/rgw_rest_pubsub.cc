@@ -1302,6 +1302,14 @@ int RGWPSCreateNotifOp::verify_permission(optional_yield y) {
 }
 
 void RGWPSCreateNotifOp::execute(optional_yield y) {
+  for (const auto& c : configurations.list) {
+    if (!c.filter.key_filter.has_valid_regex()) {
+      s->err.message = "Invalid regex filter rule: " + c.id;
+      op_ret = -EINVAL;
+      return;
+    }
+  }
+
   if (should_forward_request_to_master(s, driver)) {
     op_ret = rgw_forward_request_to_master(
         this, *s->penv.site, s->owner.id, &data, nullptr, s->info, s->err, y);

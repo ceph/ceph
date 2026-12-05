@@ -88,6 +88,15 @@ bool rgw_s3_key_filter::has_content() const {
   return !(prefix_rule.empty() && suffix_rule.empty() && regex_rule.empty());
 }
 
+bool rgw_s3_key_filter::has_valid_regex() const {
+  try {
+    const std::regex base_regex(regex_rule);
+  } catch (const std::regex_error&) {
+    return false;
+  }
+  return true;
+}
+
 void rgw_s3_key_value_filter::dump(Formatter *f) const {
   if (!has_content()) {
     return;
@@ -190,8 +199,13 @@ bool match(const rgw_s3_key_filter& filter, const std::string& key) {
   }
   if (!filter.regex_rule.empty()) {
     // TODO add regex caching in the filter
-    const std::regex base_regex(filter.regex_rule);
-    if (!std::regex_match(key, base_regex)) {
+    try {
+      const std::regex base_regex(filter.regex_rule);
+      if (!std::regex_match(key, base_regex)) {
+        return false;
+      }
+    } catch (const std::regex_error&) {
+      // a stored rule that was never validated matches nothing
       return false;
     }
   }
