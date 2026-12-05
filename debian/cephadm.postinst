@@ -59,6 +59,7 @@ case "$1" in
            chmod 0600 ~cephadm/.ssh/authorized_keys
        fi
 
+       (cd / && PYTHONPATH=/usr/sbin/cephadm /usr/bin/python3 -s -m cephadmlib.logrotate cephadm /etc/logrotate.d)
     ;;
     abort-upgrade|abort-remove|abort-deconfigure)
        :
