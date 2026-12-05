@@ -2179,13 +2179,13 @@ protected:
   RGWAccessControlPolicy policy;
   bool truncated;
   rgw_placement_rule* placement;
-  std::optional<rgw::cksum::Cksum> cksum;
 
 public:
   RGWListMultipart() {
     max_parts = 1000;
     marker = 0;
     truncated = false;
+    placement = nullptr;
   }
 
   int verify_permission(optional_yield y) override;
