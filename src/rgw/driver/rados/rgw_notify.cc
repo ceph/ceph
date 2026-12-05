@@ -65,6 +65,7 @@ auto make_stack_allocator() {
 }
 
 const std::string Q_LIST_OBJECT_NAME = "queues_list_object";
+constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
 
 struct PublishCommitCompleteArg {
     PublishCommitCompleteArg(const std::string& _queue_name, CephContext* _cct)
@@ -95,7 +96,6 @@ class Manager : public DoutPrefixProvider {
   boost::asio::io_context io_context;
   boost::asio::executor_work_guard<Executor> work_guard;
   std::thread worker;
-  static constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
   static constexpr auto reservations_cleanup_period = std::chrono::seconds(30); // 30s
   queues_persistency_tracker topics_persistency_tracker;
   const SiteConfig& site;
@@ -1115,6 +1115,7 @@ int publish_reserve(const DoutPrefixProvider* dpp,
                     const EventTypeList& event_types,
                     reservation_t& res,
                     const RGWObjTags* req_tags) {
+  res.reserve_time = ceph::coarse_mono_clock::now();
   rgw_pubsub_bucket_topics bucket_topics;
   if (all_zonegroups_support(site, zone_features::notification_v2) &&
       res.store->stat_topics_v1(res.user_tenant, res.yield, res.dpp) == -ENOENT) {
@@ -1245,6 +1246,36 @@ int publish_commit(rgw::sal::Object* obj,
       uint64_t target_shard = topic.shard_id;
       const auto shard_name = get_shard_name(topic.cfg.dest.persistent_queue, target_shard);  
       ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;   
+      const auto age = ceph::coarse_mono_clock::now() - res.reserve_time;
+      if (age > stale_reservations_period / 2 && bl.length() <= res.size) {
+        librados::ObjectWriteOperation op;
+        cls_2pc_queue_commit(op, {bl}, topic.res_id);
+        auto ret = rgw_rados_operate(
+            dpp, res.store->getRados()->get_notif_pool_ctx(),
+            shard_name, std::move(op), res.yield);
+        if (ret == 0) {
+          topic.res_id = cls_2pc_reservation::NO_ID;
+          continue;
+        }
+        if (ret == -ENOENT) {
+          buffer::list obl;
+          int rval;
+          op = librados::ObjectWriteOperation();
+          cls_2pc_queue_reserve(op, bl.length(), 1, &obl, &rval);
+          ret = rgw_rados_operate(
+              dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+              std::move(op), res.yield, librados::OPERATION_RETURNVEC);
+          if (ret == 0) {
+            ret = cls_2pc_queue_reserve_result(obl, topic.res_id);
+          }
+          if (ret < 0) {
+            ldpp_dout(dpp, 1) << "ERROR: failed to reserve again on queue: "
+                              << shard_name << ". error: " << ret << dendl;
+            topic.res_id = cls_2pc_reservation::NO_ID;
+            continue;
+          }
+        }
+      }
       if (bl.length() > res.size) {
         // try to make a larger reservation, fail only if this is not possible
         ldpp_dout(dpp, 5) << "WARNING: committed size: " << bl.length()

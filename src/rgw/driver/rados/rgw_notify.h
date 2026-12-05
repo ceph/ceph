@@ -81,6 +81,7 @@ struct reservation_t {
   const std::string user_tenant;
   const std::string req_id;
   optional_yield yield;
+  ceph::coarse_mono_time reserve_time;
 
   /* ctor for rgw_op callers */
   reservation_t(const DoutPrefixProvider* _dpp,
