@@ -357,21 +357,6 @@
 	...
 }
 {
-	rocksdb thread local singletons
-	Memcheck:Leak
-	...
-	fun:rocksdb::Env::Default()
-	...
-}
-{
-	rocksdb column thread local leaks
-	Memcheck:Leak
-	...
-	fun:rocksdb::ThreadLocalPtr::StaticMeta::SetHandler*
-	fun:rocksdb::ColumnFamilyData::ColumnFamilyData*
-	...
-}
-{
 	rocksdb thread crap
 	Memcheck:Leak
 	...
@@ -437,6 +422,14 @@
 	Memcheck:Leak
 	...
 	fun:*BGThreadWrapper*
+	...
+}
+{
+	rocksdb thread pool queue node still queued at shutdown
+	Memcheck:Leak
+	match-leak-kinds: reachable
+	...
+	fun:*rocksdb*ThreadPoolImpl*Submit*
 	...
 }
 {
