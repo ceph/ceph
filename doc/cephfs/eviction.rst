@@ -107,10 +107,11 @@ has been blocklisted. For example, to turn this on for all clients:
 
 When such a client finds that it has been blocklisted, it reconnects with a new
 client address, which the blocklist entry made by the eviction does not match.
-It does this at most once every 30 minutes: a client that is evicted again
-within 30 minutes of an automatic reconnection waits until those 30 minutes
-have passed before it reconnects again. The reconnected client does not get
-back what it lost in the eviction:
+It does this at most once per :confval:`client_reconnect_stale_interval`: a
+client that is evicted again within that interval of an automatic reconnection
+waits until the interval has passed before it reconnects again. Set it to 0 for
+no limit. The reconnected client does not get back what it lost in the
+eviction:
 
 - Data that the client had buffered but not yet written to the OSDs is lost.
 - File descriptors that were open for writing before the eviction no longer
