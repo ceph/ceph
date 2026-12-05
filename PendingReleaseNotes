@@ -57,6 +57,14 @@
   subtree before exporting it, and ``mds_export_fast_empty`` (on by default)
   exports an empty and clean subtree without the prep stage to an MDS that
   supports it; an older importer still gets the prep stage.
+* CephFS: A new MDS option ``mds_journal_context_only`` (off by default)
+  journals the inodes that an event or a subtree map carries only for their
+  place in the tree without their xattrs and old inodes; after replay the MDS
+  loads them from the backing store or the other MDS daemons. It takes effect
+  only once the file system has the new MDS incompat feature ``context-only
+  journal inodes``, which is added only on request (``ceph fs compat
+  <fs_name> add_incompat 14 "context-only journal inodes"``). See
+  doc/cephfs/mds-journaling.rst.
 
 * Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
   each OSD of the host instead of on the host's CRUSH bucket, so it no longer
