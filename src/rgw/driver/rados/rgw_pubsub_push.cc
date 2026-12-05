@@ -212,7 +212,7 @@ public:
         exchange(get_exchange(args)),
         ack_level(get_ack_level(args)) {
     if (!amqp::connect(conn_id, endpoint, exchange, (ack_level == ack_level_t::Broker), get_verify_ssl(args), args.get_optional("ca-location"))) {
-      throw configuration_error("AMQP: failed to create connection to: " + endpoint);
+      throw configuration_error("AMQP: failed to create connection for topic: " + topic);
     }
   }
 
@@ -319,8 +319,8 @@ public:
            args.get_optional("sasl-kerberos-service-name"),
            args.get_optional("sasl-kerberos-principal"),
            args.get_optional("sasl-kerberos-keytab"))) {
-     throw configuration_error("Kafka: failed to create connection to: " +
-                               _endpoint);
+     throw configuration_error("Kafka: failed to create connection for topic: " +
+                               topic);
    }
  }
 
@@ -436,7 +436,7 @@ RGWPubSubEndpoint::Ptr RGWPubSubEndpoint::create(const std::string& endpoint,
 #endif
   }
 
-  throw configuration_error("unknown schema in: " + endpoint);
+  throw configuration_error("unknown schema for topic: " + topic);
   return nullptr;
 }
 
