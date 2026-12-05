@@ -5,19 +5,15 @@
 
 #include <vector>
 
-#include "crimson/common/config_proxy.h"
 #include "crimson/osd/pg_map.h"
 
 using crimson::core_id_t;
 using crimson::NULL_CORE;
-using crimson::NULL_STORE_INDEX;
 using crimson::osd::PGShardMapping;
 
 namespace {
 
 constexpr unsigned NUM_CORES = 4;
-constexpr const char *REQUIRE_MATCH_OPT =
-  "seastore_require_partition_count_match_reactor_count";
 
 spg_t make_pgid(uint32_t seed)
 {
@@ -28,8 +24,8 @@ spg_t make_pgid(uint32_t seed)
 struct mapping_t {
   seastar::sharded<PGShardMapping> sharded;
 
-  explicit mapping_t(uint32_t store_shard_nums) {
-    sharded.start(core_id_t{0}, core_id_t{NUM_CORES}, store_shard_nums).get();
+  mapping_t() {
+    sharded.start(core_id_t{0}, core_id_t{NUM_CORES}).get();
   }
   ~mapping_t() {
     sharded.stop().get();
@@ -37,12 +33,12 @@ struct mapping_t {
 
   core_id_t add(uint32_t seed, bool is_primary) {
     return sharded.local().get_or_create_pg_mapping(
-      make_pgid(seed), NULL_CORE, NULL_STORE_INDEX, is_primary).get().first;
+      make_pgid(seed), NULL_CORE, is_primary).get();
   }
   // pin a pg to core, as load_pgs() does
   void add_on(uint32_t seed, core_id_t core, bool is_primary) {
     sharded.local().get_or_create_pg_mapping(
-      make_pgid(seed), core, 0, is_primary).get();
+      make_pgid(seed), core, is_primary).get();
   }
   void set_primary(uint32_t seed, bool is_primary) {
     sharded.local().set_pg_primary(make_pgid(seed), is_primary).get();
@@ -64,7 +60,7 @@ TEST_F(pg_shard_mapping_test_t, primaries_spread_across_cores)
     if (seastar::this_smp_shard_count() != NUM_CORES) {
       GTEST_SKIP() << "needs --smp " << NUM_CORES;
     }
-    mapping_t m(NUM_CORES);
+    mapping_t m;
     uint32_t seed = 0;
     for (core_id_t core = 1; core < NUM_CORES; ++core) {
       for (int i = 0; i < 6; ++i) {
@@ -88,7 +84,7 @@ TEST_F(pg_shard_mapping_test_t, promoted_pg_is_counted)
     if (seastar::this_smp_shard_count() != NUM_CORES) {
       GTEST_SKIP() << "needs --smp " << NUM_CORES;
     }
-    mapping_t m(NUM_CORES);
+    mapping_t m;
     core_id_t promoted_core = NULL_CORE;
     for (uint32_t seed = 0; seed < NUM_CORES; ++seed) {
       auto core = m.add(seed, false);
@@ -113,7 +109,7 @@ TEST_F(pg_shard_mapping_test_t, demoted_and_removed_pg_are_not_counted)
     if (seastar::this_smp_shard_count() != NUM_CORES) {
       GTEST_SKIP() << "needs --smp " << NUM_CORES;
     }
-    mapping_t m(NUM_CORES);
+    mapping_t m;
     std::vector<core_id_t> cores;
     for (uint32_t seed = 0; seed < NUM_CORES; ++seed) {
       cores.push_back(m.add(seed, true));
@@ -122,37 +118,5 @@ TEST_F(pg_shard_mapping_test_t, demoted_and_removed_pg_are_not_counted)
     EXPECT_EQ(m.add(10, true), cores[1]);
     m.remove(3);
     EXPECT_EQ(m.add(11, true), cores[3]);
-  });
-}
-
-// With more cores than store shards, a pg is remapped to an alien core, which
-// is counted under the core it came from. Demoting such a pg must lower
-// that core's count: after demoting pg 3, its core is the least loaded.
-TEST_F(pg_shard_mapping_test_t, alien_core_primaries_are_counted)
-{
-  run_async([] {
-    if (seastar::this_smp_shard_count() != NUM_CORES) {
-      GTEST_SKIP() << "needs --smp " << NUM_CORES;
-    }
-    constexpr uint32_t store_shard_nums = NUM_CORES / 2;
-    // the test main() only starts the sharded conf; make its config
-    // visible on the other shards so that set_val() can propagate
-    crimson::common::sharded_conf().invoke_on(
-      0, &crimson::common::ConfigProxy::start).get();
-    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "false").get();
-    {
-      mapping_t m(store_shard_nums);
-      std::vector<core_id_t> cores;
-      for (uint32_t seed = 0; seed < NUM_CORES; ++seed) {
-        cores.push_back(m.add(seed, true));
-      }
-      // 2 pgs per store shard, the second one of each on an alien core
-      ASSERT_GE(cores[2], store_shard_nums);
-      ASSERT_GE(cores[3], store_shard_nums);
-      m.set_primary(3, false);
-      EXPECT_EQ(m.add(10, true) % store_shard_nums,
-                cores[3] % store_shard_nums);
-    }
-    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
   });
 }

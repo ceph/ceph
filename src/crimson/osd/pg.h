@@ -106,7 +106,6 @@ class PG
   spg_t pgid;
   pg_shard_t pg_whoami;
   crimson::os::CollectionRef coll_ref;
-  store_index_t store_index;
   ghobject_t pgmeta_oid;
 
   seastar::timer<seastar::lowres_clock> check_readable_timer;
@@ -120,7 +119,6 @@ public:
 
   PG(spg_t pgid,
      pg_shard_t pg_shard,
-     store_index_t store_index,
      crimson::os::CollectionRef coll_ref,
      pg_pool_t&& pool,
      std::string&& name,
@@ -243,11 +241,11 @@ public:
 
   // nullopt when this PG's data lives on another reactor.
   std::optional<bool> resident_store_full() const {
-    return shard_services.resident_storage_full(get_store_index());
+    return shard_services.resident_storage_full(coll_ref);
   }
   // May submit to the reactor that owns the store.
   seastar::future<bool> is_store_full() const {
-    return shard_services.is_storage_full(get_store_index());
+    return shard_services.is_storage_full(coll_ref);
   }
 
   epoch_t get_last_peering_reset_epoch() const final {
@@ -279,9 +277,6 @@ public:
     return pgid;
   }
 
-  unsigned get_store_index() const {
-    return store_index;
-  }
   PGBackend& get_backend() {
     return *backend;
   }
@@ -366,7 +361,6 @@ public:
     std::swap(o, orderer);
     return seastar::when_all(
       shard_services.dispatch_context(
-        store_index,
 	get_collection_ref(),
 	std::move(rctx)),
       shard_services.run_orderer(std::move(o))
@@ -900,7 +894,7 @@ public:
     const PastIntervals& pim,
     ceph::os::Transaction &t);
 
-  seastar::future<> read_state(crimson::os::BackendStore store);
+  seastar::future<> read_state(crimson::os::FuturizedStore::Shard& store);
 
   void do_peering_event(PGPeeringEvent& evt, PeeringCtx &rctx);
 
@@ -935,8 +929,7 @@ public:
       seed,
       target);
     init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
+    return shard_services.get_store().do_transaction(
       coll_ref, std::move(t));
   }
 

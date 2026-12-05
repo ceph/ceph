@@ -63,7 +63,7 @@ PGBackend::create(pg_t pgid,
 					       coll, shard_services,
 					       dpp);
   case pg_pool_t::TYPE_ERASURE:
-    return std::make_unique<ECBackend>(whoami, coll, shard_services, pg.get_store_index(),
+    return std::make_unique<ECBackend>(whoami, coll, shard_services,
                                        std::move(ec_profile),
                                        pool.stripe_width,
 				       pool.fast_read,
@@ -79,13 +79,12 @@ PGBackend::create(pg_t pgid,
 PGBackend::PGBackend(pg_shard_t whoami,
                      CollectionRef coll,
                      crimson::osd::ShardServices &shard_services,
-                     store_index_t store_index,
 		     DoutPrefixProvider &dpp)
   : whoami{whoami},
     coll{coll},
     shard_services{shard_services},
     dpp{dpp},
-    store{shard_services.get_store(store_index)}
+    store{shard_services.get_store()}
 {
 }
 
@@ -149,7 +148,7 @@ PGBackend::decode_metadata2(
   // A store that keeps the omap header with the xattrs gives it to us
   // here. Keep it apart from the xattrs: on replicated pools,
   // update_attr_cache() keeps it up to date.
-  if (const auto header_attr = store.f_store.get_omap_header_attr_name();
+  if (const auto header_attr = store.get_omap_header_attr_name();
       header_attr && !is_erasure()) {
     if (auto it = attrs.find(*header_attr); it != attrs.end()) {
       ret->omap_header = std::move(it->second);
@@ -167,10 +166,9 @@ PGBackend::load_metadata_iertr::future
 PGBackend::load_metadata(const hobject_t& oid)
 {
   return interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attrs>(
-    store,
-    coll,
-    ghobject_t{oid, ghobject_t::NO_GEN, get_shard()}, 0)).safe_then_interruptible(
+    store.get_attrs(
+      coll,
+      ghobject_t{oid, ghobject_t::NO_GEN, get_shard()})).safe_then_interruptible(
       [oid, this](auto &&attrs) -> load_metadata_iertr::future<PGBackend::loaded_object_md_t::ref> {
         if (auto maybe_decoded = decode_metadata2(oid, std::move(attrs));
             maybe_decoded.has_value()) {
@@ -330,17 +328,17 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
   }
 
   return interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::fiemap>(
-    store, coll, ghobject_t{os.oi.soid},
-    static_cast<uint64_t>(offset),
-    static_cast<uint64_t>(adjusted_length),static_cast<uint32_t>(0))).safe_then_interruptible(
+    store.fiemap(
+      coll, ghobject_t{os.oi.soid},
+      static_cast<uint64_t>(offset),
+      static_cast<uint64_t>(adjusted_length))).safe_then_interruptible(
     [&delta_stats, &os, &osd_op, this](auto&& m) {
     return seastar::do_with(interval_set<uint64_t>{std::move(m)},
 			    [&delta_stats, &os, &osd_op, this](auto&& extents) {
       return interruptor::make_interruptible(
-        crimson::os::with_store<&crimson::os::FuturizedStore::Shard::readv>(
-          store, coll, ghobject_t{os.oi.soid},
-          std::ref(extents), osd_op.op.flags)).safe_then_interruptible_tuple(
+        store.readv(
+          coll, ghobject_t{os.oi.soid},
+          extents, osd_op.op.flags)).safe_then_interruptible_tuple(
         [&delta_stats, &os, &osd_op, &extents](auto&& bl) -> read_errorator::future<> {
         if (_read_verify_data(os.oi, bl)) {
           osd_op.op.extent.length = bl.length();
@@ -672,7 +670,7 @@ bool PGBackend::is_offset_and_length_valid(
     const std::uint64_t offset,
     const std::uint64_t length) const
 {
-  if (const std::uint64_t max = store.f_store.get_max_object_size();
+  if (const std::uint64_t max = store.get_max_object_size();
       offset >= max || length > max || offset + length > max) {
     logger().debug("{} max_object_size: {}, offset: {}, len: {}; "
         "Hard limit of object size is 4GB",
@@ -1188,8 +1186,7 @@ PGBackend::list_objects(
   auto gstart = start.is_min() ? ghobject_t{} : ghobject_t{start, 0, get_shard()};
   auto gend = end.is_max() ? ghobject_t::get_max() : ghobject_t{end, 0, get_shard()};
   auto [gobjects, next] = co_await interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
-      store, coll, gstart, gend, limit, 0));
+    store.list_objects(coll, gstart, gend, limit));
 
   std::vector<hobject_t> objects;
   objects.reserve(gobjects.size());
@@ -1218,39 +1215,35 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
       osd_op.op.xattr.value_len > local_conf()->osd_max_attr_size) {
     return crimson::ct_error::file_too_large::make();
   }
-  return interruptor::make_interruptible(
-    setxattr_errorator::future<store_kv_limits_t>(get_store_kv_limits())
-  ).safe_then_interruptible([this, &os, &osd_op, &txn, &delta_stats](
-      store_kv_limits_t limits) -> setxattr_ierrorator::future<> {
-    const auto max_name_len = std::min<uint64_t>(
-      limits.max_attr_name_len, local_conf()->osd_max_attr_name_len);
-    if (osd_op.op.xattr.name_len > max_name_len) {
-      return setxattr_ierrorator::future<>(crimson::ct_error::enametoolong::make());
-    }
-    // The store keeps the name with a "_" prefix. A store transaction
-    // cannot fail, so reject an entry that the store cannot keep here.
-    const uint64_t kv_len =
-      uint64_t(1) + osd_op.op.xattr.name_len + osd_op.op.xattr.value_len;
-    if (kv_len > limits.max_kv_len) {
-      logger().info("setxattr on obj={}: name + value {} > store limit {}",
-                    os.oi.soid, kv_len, limits.max_kv_len);
-      return setxattr_ierrorator::future<>(crimson::ct_error::file_too_large::make());
-    }
+  const auto limits = store.get_kv_limits();
+  const auto max_name_len = std::min<uint64_t>(
+    limits.max_attr_name_len, local_conf()->osd_max_attr_name_len);
+  if (osd_op.op.xattr.name_len > max_name_len) {
+    return crimson::ct_error::enametoolong::make();
+  }
+  // The store keeps the name with a "_" prefix. A store transaction
+  // cannot fail, so reject an entry that the store cannot keep here.
+  const uint64_t kv_len =
+    uint64_t(1) + osd_op.op.xattr.name_len + osd_op.op.xattr.value_len;
+  if (kv_len > limits.max_kv_len) {
+    logger().info("setxattr on obj={}: name + value {} > store limit {}",
+                  os.oi.soid, kv_len, limits.max_kv_len);
+    return crimson::ct_error::file_too_large::make();
+  }
 
-    maybe_create_new_object(os, txn, delta_stats);
+  maybe_create_new_object(os, txn, delta_stats);
 
-    std::string name{"_"};
-    ceph::bufferlist val;
-    {
-      auto bp = osd_op.indata.cbegin();
-      bp.copy(osd_op.op.xattr.name_len, name);
-      bp.copy(osd_op.op.xattr.value_len, val);
-    }
-    logger().debug("setxattr on obj={} for attr={}", os.oi.soid, name);
-    txn.setattr(coll->get_cid(), ghobject_t{os.oi.soid}, name, val);
-    delta_stats.num_wr++;
-    return setxattr_ierrorator::future<>(seastar::now());
-  });
+  std::string name{"_"};
+  ceph::bufferlist val;
+  {
+    auto bp = osd_op.indata.cbegin();
+    bp.copy(osd_op.op.xattr.name_len, name);
+    bp.copy(osd_op.op.xattr.value_len, val);
+  }
+  logger().debug("setxattr on obj={} for attr={}", os.oi.soid, name);
+  txn.setattr(coll->get_cid(), ghobject_t{os.oi.soid}, name, val);
+  delta_stats.num_wr++;
+  return seastar::now();
 }
 
 PGBackend::get_attr_ierrorator::future<ceph::bufferlist>
@@ -1479,14 +1472,13 @@ static
 get_omap_iertr::future<
   crimson::os::FuturizedStore::Shard::omap_values_t>
 maybe_get_omap_vals_by_keys(
-  crimson::os::BackendStore store,
+  crimson::os::FuturizedStore::Shard& store,
   const crimson::os::CollectionRef& coll,
   const object_info_t& oi,
   const std::set<std::string>& keys_to_get)
 {
   if (oi.is_omap()) {
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{oi.soid}, keys_to_get, 0);
+    return store.omap_get_values(coll, ghobject_t{oi.soid}, keys_to_get);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
@@ -1500,15 +1492,15 @@ using omap_iterate_cb_t = crimson::os::FuturizedStore::Shard::omap_iterate_cb_t;
 static
 get_omap_iterate_ertr::future<ObjectStore::omap_iter_ret_t>
 maybe_do_omap_iterate(
-  crimson::os::BackendStore store,
+  crimson::os::FuturizedStore::Shard& store,
   const crimson::os::CollectionRef& coll,
   const object_info_t& oi,
   ObjectStore::omap_iter_seek_t start_from,
   omap_iterate_cb_t callback)
 {
   if (oi.is_omap()) {
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
-      store, coll, ghobject_t{oi.soid}, start_from, callback, 0, nullptr);
+    return store.omap_iterate(
+      coll, ghobject_t{oi.soid}, start_from, callback);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
@@ -1521,8 +1513,7 @@ PGBackend::omap_get_header(
   const ghobject_t& oid,
   uint32_t op_flags) const
 {
-  return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_header>(
-    store, c, oid, op_flags)
+  return store.omap_get_header(c, oid, op_flags)
     .handle_error(
       crimson::ct_error::enodata::handle([] {
 	return seastar::make_ready_future<bufferlist>();
@@ -1681,8 +1672,7 @@ PGBackend::omap_cmp(
     for (auto &i: assertions) {
       to_get.insert(i.first);
     }
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{os.oi.soid}, to_get, 0)
+    return store.omap_get_values(coll, ghobject_t{os.oi.soid}, to_get)
       .safe_then([=, &osd_op] (auto&& out) -> omap_cmp_iertr::future<> {
       osd_op.rval = 0;
       return  do_omap_val_cmp(out, assertions);
@@ -1797,20 +1787,6 @@ PGBackend::omap_get_vals_by_keys(
     );
 }
 
-seastar::future<PGBackend::store_kv_limits_t>
-PGBackend::get_store_kv_limits()
-{
-  if (store_kv_limits) {
-    return seastar::make_ready_future<store_kv_limits_t>(*store_kv_limits);
-  }
-  return crimson::os::with_store<
-    &crimson::os::FuturizedStore::Shard::get_kv_limits
-  >(store).then([this](store_kv_limits_t limits) {
-    store_kv_limits = limits;
-    return limits;
-  });
-}
-
 PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_vals(
   ObjectState& os,
@@ -1845,37 +1821,31 @@ PGBackend::omap_set_vals(
     throw crimson::osd::invalid_argument{};
   }
 
-  return interruptor::make_interruptible(
-    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
-  ).safe_then_interruptible([this, &os, &txn, &osd_op_params, &delta_stats,
-                             max_key_len, max_kv_len,
-                             to_set_bl=std::move(to_set_bl)](
-      store_kv_limits_t limits) mutable -> omap_set_ierrorator::future<> {
-    // A store transaction cannot fail, so reject an entry that the
-    // store cannot keep here, before the transaction has any of it.
-    if (max_key_len > limits.max_omap_key_len) {
-      logger().info("omap_set_vals on obj={}: key {} > store limit {}",
-                    os.oi.soid, max_key_len, limits.max_omap_key_len);
-      return crimson::ct_error::enametoolong::make();
-    }
-    if (max_kv_len > limits.max_kv_len) {
-      logger().info("omap_set_vals on obj={}: key + value {} > store limit {}",
-                    os.oi.soid, max_kv_len, limits.max_kv_len);
-      return crimson::ct_error::file_too_large::make();
-    }
+  const auto limits = store.get_kv_limits();
+  // A store transaction cannot fail, so reject an entry that the
+  // store cannot keep here, before the transaction has any of it.
+  if (max_key_len > limits.max_omap_key_len) {
+    logger().info("omap_set_vals on obj={}: key {} > store limit {}",
+                  os.oi.soid, max_key_len, limits.max_omap_key_len);
+    return crimson::ct_error::enametoolong::make();
+  }
+  if (max_kv_len > limits.max_kv_len) {
+    logger().info("omap_set_vals on obj={}: key + value {} > store limit {}",
+                  os.oi.soid, max_kv_len, limits.max_kv_len);
+    return crimson::ct_error::file_too_large::make();
+  }
 
-    maybe_create_new_object(os, txn, delta_stats);
-    txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
-    osd_op_params.clean_regions.mark_omap_dirty();
-    delta_stats.num_wr++;
-    delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
-    if (!os.oi.is_omap()) {
-      os.oi.set_flag(object_info_t::FLAG_OMAP);
-      delta_stats.num_objects_omap++;
-    }
-    os.oi.clear_omap_digest();
-    return omap_set_ierrorator::future<>(seastar::now());
-  });
+  maybe_create_new_object(os, txn, delta_stats);
+  txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
+  osd_op_params.clean_regions.mark_omap_dirty();
+  delta_stats.num_wr++;
+  delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
+  if (!os.oi.is_omap()) {
+    os.oi.set_flag(object_info_t::FLAG_OMAP);
+    delta_stats.num_objects_omap++;
+  }
+  os.oi.clear_omap_digest();
+  return seastar::now();
 }
 
 PGBackend::omap_set_ierrorator::future<>
@@ -1886,30 +1856,25 @@ PGBackend::omap_set_header(
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats)
 {
-  return interruptor::make_interruptible(
-    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
-  ).safe_then_interruptible([this, &os, &osd_op, &txn, &osd_op_params,
-                             &delta_stats](
-      store_kv_limits_t limits) -> omap_set_ierrorator::future<> {
-    // A store transaction cannot fail, so reject a header that the
-    // store cannot keep here.
-    if (osd_op.indata.length() > limits.max_omap_header_len) {
-      logger().info("omap_set_header on obj={}: header {} > store limit {}",
-                    os.oi.soid, osd_op.indata.length(),
-                    limits.max_omap_header_len);
-      return crimson::ct_error::file_too_large::make();
-    }
-    maybe_create_new_object(os, txn, delta_stats);
-    txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
-    osd_op_params.clean_regions.mark_omap_dirty();
-    delta_stats.num_wr++;
-    if (!os.oi.is_omap()) {
-      os.oi.set_flag(object_info_t::FLAG_OMAP);
-      delta_stats.num_objects_omap++;
-    }
-    os.oi.clear_omap_digest();
-    return omap_set_ierrorator::future<>(seastar::now());
-  });
+  const auto limits = store.get_kv_limits();
+  // A store transaction cannot fail, so reject a header that the
+  // store cannot keep here.
+  if (osd_op.indata.length() > limits.max_omap_header_len) {
+    logger().info("omap_set_header on obj={}: header {} > store limit {}",
+                  os.oi.soid, osd_op.indata.length(),
+                  limits.max_omap_header_len);
+    return crimson::ct_error::file_too_large::make();
+  }
+  maybe_create_new_object(os, txn, delta_stats);
+  txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
+  osd_op_params.clean_regions.mark_omap_dirty();
+  delta_stats.num_wr++;
+  if (!os.oi.is_omap()) {
+    os.oi.set_flag(object_info_t::FLAG_OMAP);
+    delta_stats.num_objects_omap++;
+  }
+  os.oi.clear_omap_digest();
+  return seastar::now();
 }
 
 PGBackend::interruptible_future<> PGBackend::omap_remove_range(
@@ -1981,8 +1946,7 @@ PGBackend::stat(
   CollectionRef c,
   const ghobject_t& oid) const
 {
-  return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::stat>(
-    store, c, oid, 0);
+  return store.stat(c, oid);
 }
 
 PGBackend::read_errorator::future<std::map<uint64_t, uint64_t>>
@@ -1993,8 +1957,7 @@ PGBackend::fiemap(
   uint64_t len,
   uint32_t op_flags)
 {
-  return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::fiemap>(
-    store, c, oid, off, len, 0);
+  return store.fiemap(c, oid, off, len, 0);
 }
 
 PGBackend::write_iertr::future<> PGBackend::tmapput(

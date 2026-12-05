@@ -6,6 +6,7 @@
 #ifdef WITH_BLUESTORE
 #include "alienstore/alien_store.h"
 #endif
+#include "relaystore/relay_store.h"
 #include "seastore/seastore.h"
 
 namespace crimson::os {
@@ -15,14 +16,14 @@ FuturizedStore::create(const std::string& type,
                        const std::string& data,
                        const ConfigValues& values)
 {
+  const bool same_no_shards =
+    crimson::common::get_conf<bool>("seastore_require_partition_count_match_reactor_count");
+  std::unique_ptr<FuturizedStore> store;
   if (type == "cyanstore") {
-    using crimson::os::CyanStore;
-    return std::make_unique<CyanStore>(data);
+    store = std::make_unique<CyanStore>(data);
   } else if (type == "seastore") {
-    return crimson::os::seastore::make_seastore(
-      data);
+    store = crimson::os::seastore::make_seastore(data);
   } else {
-    using crimson::os::AlienStore;
 #ifdef WITH_BLUESTORE
     // use AlienStore as a fallback. It adapts e.g. BlueStore.
     return std::make_unique<AlienStore>(type, data, values);
@@ -31,37 +32,11 @@ FuturizedStore::create(const std::string& type,
     return {};
 #endif
   }
-}
-
-seastar::future<> with_store_do_transaction(
-  BackendStore store,
-  FuturizedStore::Shard::CollectionRef ch,
-  ceph::os::Transaction&& txn)
-{
-  std::unique_ptr<Context> on_commit(
-    ceph::os::Transaction::collect_all_contexts(txn));
-  const auto original_core = seastar::this_shard_id();
-  if (is_store_local(store)) {
-    return store.f_store.get_sharded_store(store.store_index).do_transaction_no_callbacks(
-      std::move(ch), std::move(txn)
-    ).then([on_commit=std::move(on_commit)]() mutable {
-      auto c = on_commit.release();
-      if (c) c->complete(0);
-      return seastar::now();
-    });
+  if (same_no_shards) {
+    return store;
   } else {
-    return seastar::smp::submit_to(
-      store.shard_id,
-      [store, ch=std::move(ch), txn=std::move(txn)]() mutable {
-      return store.f_store.get_sharded_store(store.store_index).do_transaction_no_callbacks(
-        std::move(ch), std::move(txn));
-    }).then([original_core, on_commit=std::move(on_commit)]() mutable {
-      return seastar::smp::submit_to(original_core, [on_commit=std::move(on_commit)]() mutable {
-        auto c = on_commit.release();
-        if (c) c->complete(0);
-        return seastar::now();
-      });
-    });
+    return std::make_unique<_RelayStore>(std::move(store));
   }
 }
+
 }
