@@ -5,6 +5,9 @@ import time
 import logging as log
 import json
 import os
+import subprocess
+import tempfile
+import threading
 from common import exec_cmd, boto_connect, create_user, put_objects, create_unlinked_objects
 
 """
@@ -154,6 +157,142 @@ def calc_reshardlog_count(json_op):
     for shard in json_op:
         cnt += len(shard['shard_entries'])
     return cnt
+
+def test_reshard_stale_recovery_race(conn, name):
+    """
+    Reproduce the stale-snapshot recovery race from
+    https://tracker.ceph.com/issues/68749.
+
+    A writer blocked on the IN_PROGRESS index flags takes the reshard
+    lock after it expires past the commit, and fetches a stale
+    InProgress+target bucket info snapshot through the gateway's bucket
+    info cache. The commit's cache invalidation notify is still held
+    in flight inside the admin process, so the recovery runs
+    clear_resharding -> cancel_reshard -> revert_target_layout against
+    the stale snapshot, and the revert's version-checked metadata put
+    loses to the commit with -ECANCELED. The committed index generation
+    must survive that losing revert.
+
+    Scheduling, all knobs on the single admin command line:
+      - --inject-delay-at=commit_target_layout sleeps 20s between the
+        blocked-writer window and the commit
+      - --rgw-inject-delay-sec/pattern=delay_distribute_cache holds
+        every cache invalidation notify in flight for 30s, keeping the
+        gateway's cached bucket info stale past the commit
+      - --rgw-reshard-bucket-lock-duration=35 lets the lock expire
+        after the commit but before the delayed notify is delivered
+    The PUT below is issued 35s (notify delay + 5s) after the metadata
+    flips to InProgress, so it reads a fresh InProgress+target snapshot
+    (the change put's delayed notify has just been delivered) and then
+    blocks on the flags until the lock expires.
+    """
+    bucket = conn.create_bucket(Bucket=name)
+    keys = ['race-obj%d' % i for i in range(4)]
+    for key in keys:
+        bucket.put_object(Key=key, Body=b'some_data')
+    # warm the gateway's bucket info cache with the pre-reshard layout
+    assert sorted(o.key for o in bucket.objects.all()) == sorted(keys)
+
+    num_shards_expected = get_bucket_stats(name).num_shards + 16
+
+    commit_fault_ms = 20000
+    notify_delay_sec = 30
+    lock_duration = 35
+
+    cmd = ('radosgw-admin'
+           ' --inject-delay-at=commit_target_layout'
+           ' --inject-delay-ms={ms}'
+           ' --rgw-inject-delay-sec={d}'
+           ' --rgw-inject-delay-pattern=delay_distribute_cache'
+           ' --rgw-reshard-bucket-lock-duration={l}'
+           ' bucket reshard --bucket {b} --num-shards {s}'
+           .format(ms=commit_fault_ms, d=notify_delay_sec,
+                   l=lock_duration, b=name, s=num_shards_expected))
+    log.info(cmd)
+    # send the admin output to a file: it must not go to a pipe that is
+    # never drained, because with the verify suite's debug levels the
+    # command can emit more than the 64 KiB pipe buffer and block in
+    # write() instead of finishing the reshard
+    admin_log = tempfile.NamedTemporaryFile(
+        prefix='reshard-race-admin.', suffix='.log', delete=False)
+    log.info('admin output: %s', admin_log.name)
+    admin = subprocess.Popen(cmd, shell=True, stdout=admin_log,
+                             stderr=subprocess.STDOUT)
+
+    # wait for the metadata to flip to InProgress (change_reshard_state)
+    deadline = time.time() + 90
+    while get_bucket_reshard_status(name) != 'InProgress':
+        assert time.time() < deadline, 'timed out waiting for InProgress'
+        time.sleep(0.25)
+
+    # sleep past the change put's delayed notify so the PUT reads a
+    # fresh InProgress+target snapshot; the PUT then blocks on the
+    # IN_PROGRESS flags
+    time.sleep(notify_delay_sec + 5)
+    put_result = {}
+
+    def do_put():
+        start = time.time()
+        try:
+            bucket.put_object(Key='race-obj-blocked', Body=b'race')
+            put_result['rc'] = 0
+        except Exception as e:
+            put_result['rc'] = 1
+            put_result['err'] = str(e)
+        put_result['dur'] = time.time() - start
+
+    put_thread = threading.Thread(target=do_put)
+    put_thread.start()
+
+    admin_rc = admin.wait(timeout=300)
+    admin_log.close()
+    assert admin_rc == 0, 'admin reshard failed, see %s' % admin_log.name
+    put_thread.join(timeout=120)
+    assert not put_thread.is_alive(), 'PUT never returned'
+    put_ok = put_result.get('rc') == 0
+    log.info('blocked PUT rc=%s after %.1fs %s', put_result.get('rc'),
+             put_result.get('dur', -1), put_result.get('err', ''))
+    # a PUT that slips through before the flags are set returns in well
+    # under a second; the test only means anything if the PUT actually
+    # blocked in block_while_resharding until the lock expired
+    assert put_result.get('dur', 0) > commit_fault_ms / 1000.0, (
+        'PUT returned after %.1fs, the reshard block was not entered'
+        % put_result.get('dur', 0))
+
+    # the commit's delayed notify has been delivered by now; give the
+    # gateway a moment to process the cache invalidation
+    time.sleep(3)
+
+    try:
+        # the committed index generation must be fully present
+        assert get_bucket_reshard_status(name) == 'None'
+        assert get_bucket_stats(name).num_shards == num_shards_expected
+        bucket_id = get_bucket_stats(name).bucket_id
+        index_gen = get_bucket_layout(name)['layout']['current_index']['gen']
+        for shard in range(num_shards_expected):
+            exec_cmd('rados -p {} stat .dir.{}.{}.{}'.format(
+                INDEX_POOL, bucket_id, index_gen, shard))
+        # all resharded entries are readable through the new index; the
+        # blocked PUT's entry is there too when the PUT succeeded
+        cmd = exec_cmd('radosgw-admin bi list --bucket %s' % name)
+        json_op = json.loads(cmd.decode('utf-8', 'ignore'))
+        assert len(json_op) == len(keys) + (1 if put_ok else 0)
+        # the gateway's stale cache entry was invalidated by the
+        # commit's (delayed) notify: a fresh PUT must succeed and land
+        # in the committed index
+        bucket.put_object(Key='race-obj-heal', Body=b'heal')
+        cmd = exec_cmd('radosgw-admin bi list --bucket %s' % name)
+        json_op = json.loads(cmd.decode('utf-8', 'ignore'))
+        assert len(json_op) == len(keys) + (1 if put_ok else 0) + 1
+    finally:
+        # do not let cleanup raise over a failed assert: when the race
+        # damages the bucket, deletes or the listing fail with
+        # ClientError and would mask the real failure
+        try:
+            bucket.objects.all().delete()
+            bucket.delete()
+        except Exception as e:
+            log.warning('cleanup of bucket %s failed: %s', name, e)
 
 def main():
     """
@@ -392,6 +531,10 @@ def main():
     log.debug('put object successful')
     # waiter for delay reshard to finish
     time.sleep(5)
+
+    # TESTCASE 'stale-recovery-race','reshard','race','blocked writer with a stale bucket info cache cannot destroy the committed index','succeeds'
+    log.debug('TEST: reshard race between stale recovery and commit\n')
+    test_reshard_stale_recovery_race(connection, 'reshard-stale-recovery-race')
 
     # TESTCASE 'check that bucket stats are correct after reshard with unlinked entries'
     log.debug('TEST: check that bucket stats are correct after reshard with unlinked entries\n')
