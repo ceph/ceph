@@ -4,6 +4,7 @@ import time
 import json
 from collections import defaultdict
 from datetime import datetime
+from io import StringIO
 from textwrap import dedent
 from gevent.event import Event
 from gevent.greenlet import Greenlet
@@ -452,9 +453,9 @@ class NvmeofThrasher(Thrasher, Greenlet):
                 self.log('switch_task: done waiting for the other thrasher')
                 other_thrasher.switch_thrasher.clear()
 
-    def kill_daemon(self, daemon):
+    def kill_daemon(self, daemon, force=False):
         kill_methods = [
-            "ceph_daemon_stop", 
+            "ceph_daemon_stop",
             # "systemctl_stop",
             "daemon_remove",
         ]
@@ -462,10 +463,11 @@ class NvmeofThrasher(Thrasher, Greenlet):
         d_name = '%s.%s' % (daemon.type_, daemon.id_)
         self.log('kill {dname} by {method}'.format(
             dname=d_name, method=chosen_method))
-        if chosen_method == "ceph_daemon_stop": 
-            daemon.remote.run(args=[
-                "ceph", "orch", "daemon", "stop", d_name
-            ])
+        if chosen_method == "ceph_daemon_stop":
+            stop_cmd = ["ceph", "orch", "daemon", "stop", d_name]
+            if force:
+                stop_cmd.append("--force")
+            daemon.remote.run(args=stop_cmd)
         elif chosen_method == "systemctl_stop":
             # To bypass is_started logic of CephadmUnit
             daemon.remote.sh(daemon.stop_cmd, check_status=False)
@@ -544,7 +546,8 @@ class NvmeofThrasher(Thrasher, Greenlet):
                                  f'in {self.daemon_max_thrash_period} seconds.')
                         continue
 
-                kill_method = self.kill_daemon(daemon)
+                killed_count = sum(len(d) for d in killed_daemons.values())
+                kill_method = self.kill_daemon(daemon, force=killed_count >= 1)
 
                 killed_daemons[kill_method].append(daemon)
                 daemons_thrash_history[daemon.id_] += [datetime.now()]
@@ -618,6 +621,52 @@ class ThrashTest(Nvmeof):
 
     def teardown(self):
         log.info('tearing down nvmeof thrasher...')
+
+
+def _daemons_started(ctx, cluster_name, service):
+    r = _shell(
+        ctx=ctx,
+        cluster_name=cluster_name,
+        remote=ctx.ceph[cluster_name].bootstrap_remote,
+        args=['ceph', 'orch', 'ps', '--service-name', service,
+              '--refresh', '--format', 'json'],
+        stdout=StringIO(),
+    )
+    return {d['daemon_name']: (d.get('started'), d.get('status_desc'))
+            for d in json.loads(r.stdout.getvalue())}
+
+
+def redeploy_and_wait(ctx, config):
+    """
+    Redeploy an NVMe-oF service and wait until every daemon has restarted
+    and is running. 
+
+      tasks:
+        - nvmeof.redeploy_and_wait:
+            service: nvmeof.mypool.mygroup0
+            timeout: 1800    # seconds, default 1800
+    """
+    cluster_name = config.get('cluster', 'ceph')
+    service = config['service']
+    timeout = config.get('timeout', 1800)
+
+    nvmeof_daemons_prev = _daemons_started(ctx, cluster_name, service)
+    _shell(ctx, cluster_name, ctx.ceph[cluster_name].bootstrap_remote,
+           ['ceph', 'orch', 'redeploy', service])
+
+    with contextutil.safe_while(sleep=10, tries=timeout // 10) as proceed:
+        while proceed():
+            nvmeof_daemons = _daemons_started(ctx, cluster_name, service)
+            redeployed_successful = []
+            for name, (started, status) in nvmeof_daemons.items():
+                if name not in nvmeof_daemons_prev:
+                    continue
+                started_prev, _ = nvmeof_daemons_prev[name]
+                if started != started_prev and status == 'running':
+                    redeployed_successful.append(name)
+            log.info(f'{service}: redeployed {redeployed_successful}')
+            if len(redeployed_successful) == len(nvmeof_daemons_prev):
+                break
 
 
 task = Nvmeof

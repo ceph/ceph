@@ -12,15 +12,21 @@ if [ -z "$GATEWAYS" ]; then
     exit 1
 fi
 
+# cephadm adds/removes gateways one at a time (ok-to-stop)
 status_checks() {
-    status_checks_ $1
-    if [ $? -eq 0 ]; then
-        echo "[nvmeof.scale] Verified successfully that everything is working with $1 gateways"
-    else
-        echo "[nvmeof.scale] Verification failed!"
-        sudo dmesg -T > $TESTDIR/archive/dmesg-scalability_test.log
-        exit 1
-    fi
+    local i
+    for ((i=1; i<=30; i++)); do
+        ceph orch ls --refresh
+        if status_checks_ $1; then
+            echo "[nvmeof.scale] Verified successfully that everything is working with $1 gateways"
+            return 0
+        fi
+        echo "[nvmeof.scale] Not yet working with $1 gateways (attempt $i/30), retrying in 10s..."
+        sleep 10
+    done
+    echo "[nvmeof.scale] Verification failed!"
+    sudo dmesg -T > $TESTDIR/archive/dmesg-scalability_test.log
+    exit 1
 }
 
 status_checks_() {
@@ -61,7 +67,7 @@ status_checks_() {
             echo "[nvmeof.scale] Gateway $gw_id has num-namespaces ($num_namespaces), expected around $expected_avg_ns. Indicates a problem in ns load-balancing."
             return 1
         fi
-    done
+    done || return 1
 
     orch_ls=$(ceph orch ls)
     if ! echo "$orch_ls" | grep -q "$expected_count/$expected_count"; then
