@@ -784,6 +784,10 @@ class RGWPSSetTopicAttributesOp : public RGWOp {
                            rgw::notify::DEFAULT_GLOBAL_VALUE);
     } else if (attribute_name == "push-endpoint") {
       dest.push_endpoint = s->info.args.get("AttributeValue");
+      if (dest.push_endpoint.empty()) {
+        s->err.message = "push-endpoint cannot be empty";
+        return -EINVAL;
+      }
       if (!validate_and_update_endpoint_secret(dest, s->cct, s->info, s->err.message)) {
         return -EINVAL;
       }
