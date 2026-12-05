@@ -679,12 +679,12 @@ class LocalCephFSMount():
 
     def setup_netns(self):
         if opt_use_ns:
-            super(type(self), self).setup_netns()
+            super(LocalCephFSMount, self).setup_netns()
 
     @property
     def _nsenter_args(self):
             if opt_use_ns:
-                return super(type(self), self)._nsenter_args
+                return super(LocalCephFSMount, self)._nsenter_args
             else:
                 return []
 
@@ -774,7 +774,14 @@ class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
             # XXX: Passing ceph-fuse option above makes using sudo command
             # redunant. Plus, we prefer that vstart_runner.py doesn't use sudo
             # command as far as possbile.
-            mount_cmd.remove('sudo')
+            if opt_use_ns:
+                # nsenter needs root; switch back to this user inside the
+                # netns so that ceph-fuse and its admin socket stay ours
+                i = mount_cmd.index('nsenter') + 2
+                mount_cmd[i:i] = ['setpriv', f'--reuid={os.getuid()}',
+                                  f'--regid={os.getgid()}', '--init-groups']
+            else:
+                mount_cmd.remove('sudo')
 
         return mount_cmd
 
@@ -1079,8 +1086,17 @@ class LocalContext(object):
     def __del__(self):
         test_path = self.teuthology_config['test_path']
         # opt_create_cluster_only does not create the test path
-        if test_path:
-            shutil.rmtree(test_path)
+        if not test_path:
+            return
+        # A context can be collected while a test still has its file system
+        # mounted under test_path, and rmtree would then empty that file
+        # system in the middle of the test.
+        with open('/proc/self/mounts') as f:
+            mounts = [l.split()[1] for l in f]
+        prefix = os.path.realpath(test_path) + os.sep
+        if any(m.startswith(prefix) for m in mounts):
+            return
+        shutil.rmtree(test_path)
 
 
 #########################################
