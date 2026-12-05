@@ -13,6 +13,7 @@
  */
 
 
+#include <optional>
 #include <sstream>
 
 #include "common/ceph_argparse.h"
@@ -918,9 +919,15 @@ int JournalTool::recover_dentries(
       dout(4) << "inspecting fullbit " << frag_oid.name << "/" << fb.dn
         << dendl;
       bool write_dentry = false;
+      // what a context-only fullbit leaves out: keep it from the disk
+      std::optional<InodeStore> on_disk;
       if (read_vals.find(key) == read_vals.end()) {
         dout(4) << "dentry did not already exist, will create" << dendl;
         write_dentry = true;
+        if (fb.is_context_only())
+          dout(0) << "context-only fullbit " << frag_oid.name << "/" << fb.dn
+                  << " has no dentry on disk, writing it without xattrs"
+                  << " and old inodes" << dendl;
       } else {
         dout(4) << "dentry " << key << " existed already" << dendl;
         dout(4) << "dentry exists, checking versions..." << dendl;
@@ -962,6 +969,8 @@ int JournalTool::recover_dentries(
           if (inode.inode->version < fb.inode->version) {
             write_dentry = true;
           }
+          if (fb.is_context_only())
+            on_disk = std::move(inode);
         } else {
           dout(4) << "corrupt dentry in backing store, overwriting from "
             "journal" << dendl;
@@ -987,7 +996,8 @@ int JournalTool::recover_dentries(
         encode('i', dentry_bl);
         ENCODE_START(2, 1, dentry_bl);
         encode(fb.alternate_name, dentry_bl);
-        encode_fullbit_as_inode(fb, &dentry_bl);
+        encode_fullbit_as_inode(fb, &dentry_bl,
+                                on_disk ? &*on_disk : nullptr);
         ENCODE_FINISH(dentry_bl);
 
         // Record for writing to RADOS
@@ -1286,10 +1296,12 @@ int JournalTool::erase_region(JournalScanner const &js, uint64_t const pos, uint
  * @param fb a fullbit extracted from a journal entry
  * @param bare if true, leave out [EN|DE]CODE_START decoration
  * @param out_bl output, write serialized inode to this bufferlist
+ * @param keep if set, take the xattrs and old inodes from it
  */
 void JournalTool::encode_fullbit_as_inode(
   const EMetaBlob::fullbit &fb,
-  bufferlist *out_bl)
+  bufferlist *out_bl,
+  const InodeStore *keep)
 {
   ceph_assert(out_bl != NULL);
 
@@ -1301,6 +1313,11 @@ void JournalTool::encode_fullbit_as_inode(
   new_inode.snap_blob = fb.snapbl;
   new_inode.symlink = fb.symlink;
   new_inode.old_inodes = fb.old_inodes;
+  if (keep) {
+    // a context-only fullbit has no xattrs and old inodes
+    new_inode.xattrs = keep->xattrs;
+    new_inode.old_inodes = keep->old_inodes;
+  }
 
   // Serialize InodeStore
   new_inode.encode(*out_bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
