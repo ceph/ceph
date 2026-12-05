@@ -675,7 +675,8 @@ int RGWOwnerStatsCache::sync_owner(const DoutPrefixProvider *dpp,
 
   ret = rgw_sync_all_stats(dpp, y, driver, owner, tenant);
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed user stats sync, ret=" << ret << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed user stats sync, owner=" << owner
+        << " ret=" << ret << dendl;
     return ret;
   }
 

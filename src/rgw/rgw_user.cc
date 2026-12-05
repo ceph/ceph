@@ -33,12 +33,14 @@ int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
       if (ret < 0) {
-        ldpp_dout(dpp, 0) << "ERROR: could not read bucket info: bucket=" << bucket << " ret=" << ret << dendl;
+        ldpp_dout(dpp, 0) << "ERROR: could not read bucket info: bucket=" << ent.bucket
+            << " ret=" << ret << dendl;
         continue;
       }
       ret = bucket->sync_owner_stats(dpp, y, &ent);
       if (ret < 0) {
-        ldpp_dout(dpp, 0) << "ERROR: could not sync bucket stats: ret=" << ret << dendl;
+        ldpp_dout(dpp, 0) << "ERROR: could not sync bucket stats: bucket=" << ent.bucket
+            << " ret=" << ret << dendl;
         return ret;
       }
       ret = bucket->check_bucket_shards(dpp, ent.count, y);
