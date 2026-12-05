@@ -923,13 +923,9 @@ private:
 
   // store open_db options:
   bool db_was_opened_read_only = true;
-  bool need_to_destage_allocation_file = false;
-  std::once_flag first_bluestore_transaction;
-  void _mark_allocator_changed() {
-    std::call_once(first_bluestore_transaction, [this]() {
-      _on_bluestore_first_transaction();
-    });
-  }
+  std::atomic<bool> need_to_destage_allocation_file = false;
+  ceph::mutex allocator_changed_lock = ceph::make_mutex("first_transaction");
+  void _mark_allocator_changed();
   alloc_recovery_policy_t alloc_recovery_policy = alloc_recovery_policy_t::strict;
   std::atomic<uint64_t> alloc_recovery_skipped_onodes = {0};
   bool _alloc_recovery_tolerates_corruption() const;

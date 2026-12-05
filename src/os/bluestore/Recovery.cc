@@ -476,10 +476,8 @@ int BlueStore::store_allocator(Allocator* src_allocator)
   dout(5) <<"p_handle->pos=" << p_handle->get_pos() << " WRITE-duration=" << duration << " seconds" << dendl;
 
   bluefs->close_writer(p_handle);
-  need_to_destage_allocation_file = false;
   // reset flag in case we reuse BlueStore instance for remount
-  first_bluestore_transaction.~once_flag();
-  new (&first_bluestore_transaction) std::once_flag();
+  need_to_destage_allocation_file = false;
   return 0;
 }
 
@@ -1713,9 +1711,13 @@ int BlueStore::commit_to_real_manager()
 // Called when BlueStore does its first transaction.
 // It invalidates stored allocator state and in future other
 // volatile data whose state becomes invalid - like statfs from file.
-void BlueStore::_on_bluestore_first_transaction()
-{
-  if (freelist_type == "null") {
-    invalidate_allocation_file_on_bluefs();
+void BlueStore::_mark_allocator_changed() {
+  if (!need_to_destage_allocation_file) {
+    allocator_changed_lock.lock();
+    if (freelist_type == "null") {
+      invalidate_allocation_file_on_bluefs();
+    }
+    need_to_destage_allocation_file = true;
+    allocator_changed_lock.unlock();
   }
 }
