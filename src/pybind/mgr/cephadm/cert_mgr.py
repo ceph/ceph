@@ -1,11 +1,14 @@
 from typing import TYPE_CHECKING, Tuple, Union, List, Dict, Optional, cast, Any, Callable
 import logging
+from threading import Lock
 from fnmatch import fnmatch
 from enum import Enum
 
 from cephadm.ssl_certs import SSLCerts
+from cephadm.keyed_lock import KeyedLock
 from mgr_util import verify_tls, certificate_days_to_expire, ServerConfigException
 from ceph.deployment.tls_utils import (
+    extract_ips_and_fqdns_from_cert,
     get_certificate_info,
     get_private_key_info,
     parse_tls_pem_bundle,
@@ -175,6 +178,22 @@ class CertMgr:
 
     def __init__(self, mgr: "CephadmOrchestrator") -> None:
         self.mgr = mgr
+        # CertMgr is used from several threads at once (parallel
+        # prepare_create() during an upgrade, the serve loop, CLI handlers).
+        # One lock per (service, host), so the daemons of one service end up
+        # with the same credentials while other services are not blocked. The
+        # stores protect their own writes, but a cert and its key are two
+        # objects: every read, write, renewal and removal of a cert/key pair
+        # takes this lock (see _self_signed_lock_key()) so that no caller ever
+        # sees the new cert next to the old key.
+        self._service_locks: KeyedLock[Tuple[Optional[str], Optional[str]]] = KeyedLock()
+        # known_certs/known_keys/consumers_by_scope are updated with
+        # check-then-append from concurrent register_cert_key_pair() callers.
+        # known_certs/known_keys are also handed to the TLSObjectStores by
+        # reference and become their scope lists, so register_object_name()
+        # appends to the very same lists - hence one lock, owned here and
+        # passed to both stores.
+        self._registry_lock = Lock()
         self.certificates_health_report: List[CertInfo] = []
         self.known_certs: Dict[TLSObjectScope, List[str]] = {
             TLSObjectScope.SERVICE: [],
@@ -220,9 +239,15 @@ class CertMgr:
         return 'unknown-service'
 
     def init_tlsobject_store(self) -> None:
-        self.cert_store = TLSObjectStore(self.mgr, Cert, self.known_certs, self.is_cephadm_signed_object)
+        # the stores alias known_certs/known_keys, so they take our registry
+        # lock rather than each inventing one (see _registry_lock)
+        self.cert_store = TLSObjectStore(self.mgr, Cert, self.known_certs,
+                                         self.is_cephadm_signed_object,
+                                         registry_lock=self._registry_lock)
         self.cert_store.load()
-        self.key_store = TLSObjectStore(self.mgr, PrivKey, self.known_keys, self.is_cephadm_signed_object)
+        self.key_store = TLSObjectStore(self.mgr, PrivKey, self.known_keys,
+                                        self.is_cephadm_signed_object,
+                                        registry_lock=self._registry_lock)
         self.key_store.load()
         self._initialize_root_ca(self.mgr.get_mgr_ip())
 
@@ -293,14 +318,15 @@ class CertMgr:
         """
         storage = self.known_certs if obj_type == "certs" else self.known_keys
 
-        if obj_name and obj_name not in storage[scope]:
-            storage[scope].append(obj_name)
+        with self._registry_lock:
+            if obj_name and obj_name not in storage[scope]:
+                storage[scope].append(obj_name)
 
-        if consumer not in self.consumers_by_scope[scope]:
-            self.consumers_by_scope[scope][consumer] = {"certs": [], "keys": []}
+            if consumer not in self.consumers_by_scope[scope]:
+                self.consumers_by_scope[scope][consumer] = {"certs": [], "keys": []}
 
-        if obj_name not in self.consumers_by_scope[scope][consumer][obj_type]:
-            self.consumers_by_scope[scope][consumer][obj_type].append(obj_name)
+            if obj_name not in self.consumers_by_scope[scope][consumer][obj_type]:
+                self.consumers_by_scope[scope][consumer][obj_type].append(obj_name)
 
     def get_associated_service(self, cert_info: CertInfo) -> Optional[str]:
         """
@@ -355,9 +381,22 @@ class CertMgr:
         key_obj = cast(PrivKey, self.key_store.get_tlsobject(key_name, service_name, host))
         return key_obj.key if key_obj else None
 
+    def _self_signed_lock_key(self, service_name: Optional[str], host: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """The key guarding the cert/key pair of one service on one host.
+
+        The label is deliberately not part of the key: a service's labelled
+        pairs are few and are usually touched together (nvmeof server/client),
+        so one key per (service, host) keeps the pairs of one daemon
+        serialized among themselves without blocking other hosts.
+        """
+        return (service_name, host)
+
     def get_self_signed_tls_credentials(self, service_name: str, hostname: str, label: Optional[str] = None) -> TLSCredentials:
-        cert_obj = cast(Cert, self.cert_store.get_tlsobject(self.self_signed_cert(service_name, label), host=hostname))
-        key_obj = cast(PrivKey, self.key_store.get_tlsobject(self.self_signed_key(service_name, label), host=hostname))
+        # the pair is read under the lock, so a concurrent renewal, removal or
+        # generation cannot be observed half-applied
+        with self._service_locks.hold(self._self_signed_lock_key(service_name, hostname)):
+            cert_obj = cast(Cert, self.cert_store.get_tlsobject(self.self_signed_cert(service_name, label), host=hostname))
+            key_obj = cast(PrivKey, self.key_store.get_tlsobject(self.self_signed_key(service_name, label), host=hostname))
         cert = cert_obj.cert if cert_obj else ''
         key = key_obj.key if key_obj else ''
         ca_cert = self.mgr.cert_mgr.get_root_ca()
@@ -437,18 +476,127 @@ class CertMgr:
             cert_chain = pem_data
             private_key = ''
 
-        self.cert_store.save_tlsobject(cert_name, cert_chain, service_name, host, user_made, editable)
-        if private_key:
-            self.key_store.save_tlsobject(key_name, private_key, service_name, host, user_made, editable)
+        # the chain and the key it was split from go in under the pair lock,
+        # so a reader of the pair never sees one without the other
+        with self._service_locks.hold(self._pair_lock_key(cert_name, service_name, host)):
+            self.cert_store.save_tlsobject(cert_name, cert_chain, service_name, host, user_made, editable)
+            if private_key:
+                self.key_store.save_tlsobject(key_name, private_key, service_name, host, user_made, editable)
 
         return cert_chain, private_key
+
+    @staticmethod
+    def _sans_match(creds: TLSCredentials,
+                    host_fqdn: Union[str, List[str]],
+                    ip: Union[str, List[str]],
+                    custom_san_list: Optional[List[str]]) -> bool:
+        """True when the cert's SANs are exactly the ones generate_cert()
+        would produce for these inputs.
+
+        Kept next to generate_cert() on purpose: the two must agree on how
+        the SANs are built (lowercased names, the custom SANs merged in). If
+        they drift apart no stored cert ever matches, so every check
+        regenerates the pair and redeploys the daemon.
+        """
+        fqdns = [host_fqdn] if isinstance(host_fqdn, str) else host_fqdn
+        ips = [ip] if isinstance(ip, str) else ip
+        want_fqdns = sorted({s.lower() for s in list(fqdns) + (custom_san_list or [])})
+        try:
+            cert_ips, cert_fqdns = extract_ips_and_fqdns_from_cert(creds.cert)
+        except ValueError as e:
+            # a stored certificate that cannot be read is replaced, not raised
+            # over: this runs while a daemon is being prepared
+            logger.warning(f'Cannot read the SANs of the stored certificate, regenerating it: {e}')
+            return False
+        # compared as sets: generate_cert() emits a name once per input, so a
+        # name given both as fqdn and as a custom SAN lands in the cert twice
+        return sorted(set(cert_ips)) == sorted(set(ips)) and sorted(set(cert_fqdns)) == want_fqdns
+
+    def get_or_create_self_signed_cert(
+        self,
+        service_name: str,
+        host: str,
+        label: Optional[str],
+        host_fqdn: Union[str, List[str]],
+        ip: Union[str, List[str]],
+        custom_san_list: Optional[List[str]] = None,
+        regenerate_on_san_change: bool = False,
+        duration_in_days: Optional[int] = None,
+    ) -> TLSCredentials:
+        """Get a cephadm-signed per-host cert, generating and saving it if needed.
+
+        The get/check/generate/save sequence runs under a per-(service, host)
+        lock, so all daemons of a service on a host end up with the same
+        credentials while other services are not blocked.
+
+        :param regenerate_on_san_change: set for server certs, whose SANs are
+            what peers verify; leave unset for client certs, where SANs do not
+            matter and regenerating would only cause redeploys.
+        """
+        with self._service_locks.hold(self._self_signed_lock_key(service_name, host)):
+            creds = self.get_self_signed_tls_credentials(service_name, host, label)
+            if creds and (not regenerate_on_san_change
+                          or self._sans_match(creds, host_fqdn, ip, custom_san_list)):
+                return creds
+            creds = self.generate_cert(host_fqdn, ip, custom_san_list, duration_in_days=duration_in_days)
+            self.save_self_signed_cert_key_pair(service_name, creds, host=host, label=label)
+            return creds
+
+    def save_cert_key_pair(
+        self,
+        cert_name: str,
+        key_name: str,
+        cert: Optional[str],
+        key: Optional[str],
+        ca_cert_name: Optional[str] = None,
+        ca_cert: Optional[str] = None,
+        service_name: Optional[str] = None,
+        host: Optional[str] = None,
+        user_made: bool = True,
+    ) -> None:
+        """Save a cert, its key and optionally its CA cert together.
+
+        The three objects are written under one pair lock, keyed on
+        `cert_name` - the key get_cert_key_pair() reads them back under. Each
+        save is a separate mon store write, so without it a reader can land
+        between them and see the new certificate next to the key it replaces,
+        or a certificate with no key at all.
+        """
+        with self._service_locks.hold(self._pair_lock_key(cert_name, service_name, host)):
+            if ca_cert_name and ca_cert:
+                self.save_cert(ca_cert_name, ca_cert, service_name, host, user_made=user_made)
+            if cert:
+                self.save_cert(cert_name, cert, service_name, host, user_made=user_made)
+            if key:
+                self.save_key(key_name, key, service_name, host, user_made=user_made)
+
+    def get_cert_key_pair(
+        self,
+        cert_name: str,
+        key_name: str,
+        service_name: Optional[str] = None,
+        host: Optional[str] = None,
+        ca_cert_name: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Read a cert, its key and optionally its CA cert together.
+
+        The counterpart of save_cert_key_pair(): the objects are read under
+        the same lock, so a save in progress is seen either not at all or
+        whole.
+        """
+        with self._service_locks.hold(self._pair_lock_key(cert_name, service_name, host)):
+            cert = self.get_cert(cert_name, service_name, host)
+            key = self.get_key(key_name, service_name, host)
+            ca_cert = self.get_cert(ca_cert_name, service_name, host) if ca_cert_name else ''
+        return cert, key, ca_cert
 
     def save_self_signed_cert_key_pair(self, service_name: str, tls_creds: TLSCredentials, host: str,
                                        label: Optional[str] = None) -> None:
         ss_cert_name = self.self_signed_cert(service_name, label)
         ss_key_name = self.self_signed_key(service_name, label)
-        self.cert_store.save_tlsobject(ss_cert_name, tls_creds.cert, host=host, user_made=False)
-        self.key_store.save_tlsobject(ss_key_name, tls_creds.key, host=host, user_made=False)
+        with self._service_locks.hold(self._self_signed_lock_key(service_name, host)):
+            self.cert_store.save_tlsobject(ss_cert_name, tls_creds.cert, host=host, user_made=False)
+            self.key_store.save_tlsobject(ss_key_name, tls_creds.key, host=host, user_made=False)
 
     def _is_inline_saved_tlsobject(self, obj: Optional[TLSObjectProtocol]) -> bool:
         # Inline-saved credentials are persisted as user_made=True but editable=False.
@@ -497,8 +645,9 @@ class CertMgr:
         return self.key_store.rm_tlsobject(key_name, service_name, host)
 
     def rm_self_signed_cert_key_pair(self, service_name: str, host: str, label: Optional[str] = None) -> None:
-        self.rm_cert(self.self_signed_cert(service_name, label), service_name, host)
-        self.rm_key(self.self_signed_key(service_name, label), service_name, host)
+        with self._service_locks.hold(self._self_signed_lock_key(service_name, host)):
+            self.rm_cert(self.self_signed_cert(service_name, label), service_name, host)
+            self.rm_key(self.self_signed_key(service_name, label), service_name, host)
 
     def rm_cert_if_present(self, cert_name: str, service_name: Optional[str] = None, host: Optional[str] = None) -> bool:
         try:
@@ -513,8 +662,9 @@ class CertMgr:
             return False
 
     def try_rm_self_signed_cert_key_pair(self, service_name: str, host: str, label: Optional[str] = None) -> None:
-        cert_removed = self.rm_cert_if_present(self.self_signed_cert(service_name, label), service_name, host)
-        key_removed = self.rm_key_if_present(self.self_signed_key(service_name, label), service_name, host)
+        with self._service_locks.hold(self._self_signed_lock_key(service_name, host)):
+            cert_removed = self.rm_cert_if_present(self.self_signed_cert(service_name, label), service_name, host)
+            key_removed = self.rm_key_if_present(self.self_signed_key(service_name, label), service_name, host)
         if cert_removed or key_removed:
             logger.info(
                 f"Removing cephadm-signed cert/key for service: {service_name}, host: {host}: "
@@ -800,14 +950,49 @@ class CertMgr:
 
         return problematics_certs
 
+    def _cert_pair_lock_key(self, cert_name: str, target: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """The _service_locks key guarding the pair of `cert_name` for `target`.
+
+        For cephadm-signed names this is the key
+        get_or_create_self_signed_cert() uses, so the maintenance paths
+        (renewal, invalidation) serialize against daemon preparation.
+        """
+        tlsobj_target = self.cert_store.determine_tlsobject_target(cert_name, target)
+        if self.is_cephadm_signed_object(cert_name):
+            return self._self_signed_lock_key(self.service_name_from_cert(cert_name), tlsobj_target.host)
+        return self._self_signed_lock_key(tlsobj_target.service, tlsobj_target.host)
+
+    def _pair_lock_key(self, cert_name: str, service_name: Optional[str],
+                       host: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """_cert_pair_lock_key() for callers holding both scope candidates.
+
+        Most callers pass service_name and host together and let the store
+        pick the one `cert_name` is actually scoped to; do the same here so
+        they derive the same key as the maintenance paths, which only ever
+        have the single target.
+        """
+        _, target = self.cert_store.get_tlsobject_scope_and_target(cert_name, service_name, host)
+        return self._cert_pair_lock_key(cert_name, target)
+
     def _renew_self_signed_certificate(self, cert_info: CertInfo, cert_obj: Cert) -> bool:
         try:
-            logger.info(f'Renewing cephadm-signed certificate for {cert_info.cert_name}')
-            new_cert, new_key = self.ssl_certs.renew_cert(cert_obj.cert, self.mgr.certificate_duration_days)
             tlsobj_target = self.cert_store.determine_tlsobject_target(cert_info.cert_name, cert_info.target)
-            self.cert_store.save_tlsobject(cert_info.cert_name, new_cert, service_name=tlsobj_target.service, host=tlsobj_target.host)
-            key_name = cert_info.cert_name.replace('_cert', '_key')
-            self.key_store.save_tlsobject(key_name, new_key, service_name=tlsobj_target.service, host=tlsobj_target.host)
+            # cert and key are saved under the pair lock: a reader either sees
+            # the old pair or the renewed one, never one of each. cert_obj was
+            # read before the lock, so re-check it is still the stored one -
+            # if another thread replaced the pair meanwhile, renewing from the
+            # stale certificate would undo its work.
+            with self._service_locks.hold(self._cert_pair_lock_key(cert_info.cert_name, cert_info.target)):
+                stored = cast(Cert, self.cert_store.get_tlsobject_if_exists(
+                    cert_info.cert_name, tlsobj_target.service, tlsobj_target.host))
+                if stored and stored.cert != cert_obj.cert:
+                    logger.info(f'Certificate {cert_info.cert_name} was replaced while being checked, skipping renewal')
+                    return False
+                logger.info(f'Renewing cephadm-signed certificate for {cert_info.cert_name}')
+                new_cert, new_key = self.ssl_certs.renew_cert(cert_obj.cert, self.mgr.certificate_duration_days)
+                self.cert_store.save_tlsobject(cert_info.cert_name, new_cert, service_name=tlsobj_target.service, host=tlsobj_target.host)
+                key_name = cert_info.cert_name.replace('_cert', '_key')
+                self.key_store.save_tlsobject(key_name, new_key, service_name=tlsobj_target.service, host=tlsobj_target.host)
             return True
         except SSLConfigException as e:
             logger.error(f'Error while trying to renew cephadm-signed certificate for {cert_info.cert_name}: {e}')
@@ -842,7 +1027,10 @@ class CertMgr:
                     f'Removing invalid certificate for {cert_info.cert_name} to trigger regeneration '
                     f'(service: {tlsobj_target.service}, host: {tlsobj_target.host}).'
                 )
-                self.cert_store.rm_tlsobject(cert_info.cert_name, tlsobj_target.service, tlsobj_target.host)
+                # under the pair lock, so that a daemon being prepared does
+                # not pick up the key of the certificate being dropped
+                with self._service_locks.hold(self._cert_pair_lock_key(cert_info.cert_name, cert_info.target)):
+                    self.cert_store.rm_tlsobject(cert_info.cert_name, tlsobj_target.service, tlsobj_target.host)
                 return True
             elif cert_info.is_close_to_expiration:
                 return self._renew_self_signed_certificate(cert_info, cert_obj)

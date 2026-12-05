@@ -9,6 +9,7 @@ import logging
 import math
 import socket
 import time
+from threading import Lock
 from typing import TYPE_CHECKING, Dict, List, Iterator, Optional, Any, Tuple, Set, Mapping, cast, \
     NamedTuple, Type, ValuesView, Union
 
@@ -1991,6 +1992,12 @@ class NodeProxyCache:
         self.data: Dict[str, Any] = {}
         self.oob: Dict[str, Any] = {}
         self.keyrings: Dict[str, str] = {}
+        # guards oob and keyrings: both are rewritten into the mon store as a
+        # whole, so a read-modify-write of either must not interleave with
+        # another one or with load() rebinding them. update_keyring() runs
+        # from node-proxy prepare_create(), which can run in parallel, and
+        # load() runs on every serve loop iteration.
+        self._lock = Lock()
 
     @staticmethod
     def _host_firmware(host_data: Dict[str, Any]) -> Any:
@@ -1999,33 +2006,41 @@ class NodeProxyCache:
         return host_data.get('firmwares', {})
 
     def load(self) -> None:
-        _oob = self.mgr.get_store(f'{NODE_PROXY_CACHE_PREFIX}/oob', '{}')
-        raw_oob = json.loads(_oob)
-        self.oob = {normalize_hostname(h): v for h, v in raw_oob.items()}
+        # the whole reload is under the lock: it both reads the stored oob and
+        # keyrings and rebinds the attributes holding them, so an
+        # update_keyring() or update_oob() interleaved with it would either be
+        # dropped on the floor (its entry written into a dict that is about to
+        # be replaced) or lost from the mon store (the whole dict serialized
+        # from a binding that no longer has the entry). save() is called from
+        # here and must not take the lock.
+        with self._lock:
+            _oob = self.mgr.get_store(f'{NODE_PROXY_CACHE_PREFIX}/oob', '{}')
+            raw_oob = json.loads(_oob)
+            self.oob = {normalize_hostname(h): v for h, v in raw_oob.items()}
 
-        _keyrings = self.mgr.get_store(f'{NODE_PROXY_CACHE_PREFIX}/keyrings', '{}')
-        raw_keyrings = json.loads(_keyrings)
-        self.keyrings = {normalize_hostname(h): v for h, v in raw_keyrings.items()}
+            _keyrings = self.mgr.get_store(f'{NODE_PROXY_CACHE_PREFIX}/keyrings', '{}')
+            raw_keyrings = json.loads(_keyrings)
+            self.keyrings = {normalize_hostname(h): v for h, v in raw_keyrings.items()}
 
-        for k, v in self.mgr.get_store_prefix(f'{NODE_PROXY_CACHE_PREFIX}/data').items():
-            original_host = k.split('/')[-1:][0]
-            host = normalize_hostname(original_host)
+            for k, v in self.mgr.get_store_prefix(f'{NODE_PROXY_CACHE_PREFIX}/data').items():
+                original_host = k.split('/')[-1:][0]
+                host = normalize_hostname(original_host)
 
-            if host not in self.mgr.inventory:
-                self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/data/{original_host}', None)
-                try:
-                    self.oob.pop(host, None)
-                    self.data.pop(host, None)
-                    self.keyrings.pop(host, None)
-                except KeyError:
-                    pass
-                continue
+                if host not in self.mgr.inventory:
+                    self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/data/{original_host}', None)
+                    try:
+                        self.oob.pop(host, None)
+                        self.data.pop(host, None)
+                        self.keyrings.pop(host, None)
+                    except KeyError:
+                        pass
+                    continue
 
-            self.data[host] = json.loads(v)
-            if original_host != host:
-                self.save(host=host, data=self.data[host])
-                self.mgr.set_store(
-                    f'{NODE_PROXY_CACHE_PREFIX}/data/{original_host}', None)
+                self.data[host] = json.loads(v)
+                if original_host != host:
+                    self.save(host=host, data=self.data[host])
+                    self.mgr.set_store(
+                        f'{NODE_PROXY_CACHE_PREFIX}/data/{original_host}', None)
 
     def save(self,
              host: str = '',
@@ -2037,12 +2052,18 @@ class NodeProxyCache:
         self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/data/{host}', json.dumps(data))
 
     def update_oob(self, host: str, host_oob_info: Dict[str, str]) -> None:
-        self.oob[host] = host_oob_info
-        self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/oob', json.dumps(self.oob))
+        # the whole oob dict is rewritten into the mon store, so concurrent
+        # updates and load() must not interleave
+        with self._lock:
+            self.oob[host] = host_oob_info
+            self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/oob', json.dumps(self.oob))
 
     def update_keyring(self, host: str, key: str) -> None:
-        self.keyrings[host] = key
-        self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/keyrings', json.dumps(self.keyrings))
+        # the whole keyrings dict is rewritten into the mon store, so
+        # concurrent updates and load() must not interleave
+        with self._lock:
+            self.keyrings[host] = key
+            self.mgr.set_store(f'{NODE_PROXY_CACHE_PREFIX}/keyrings', json.dumps(self.keyrings))
 
     def _get_health_value(self, status: Any) -> str:
         return get_node_proxy_status_value(status, 'health', lower=True)

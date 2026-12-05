@@ -269,6 +269,18 @@ class NFSService(CephService):
             self,
             deploy_ctx: DaemonDeployContext,
     ) -> CephadmDaemonDeploySpec:
+        # May run concurrently for the other daemons of this service.
+        # Everything reached from here is either per call (deploy_ctx,
+        # daemon_spec), read-only (mgr.cache, mgr.inventory, mgr.spec_store,
+        # mgr.template, the nfs_services_with_old_{nodeid,userid} store keys)
+        # or guarded by its owner (the cert store, by CertMgr).
+        #
+        # The mon auth entities are per daemon except create_keyring()'s:
+        # get_daemon_user() returns the bare service name unless the service
+        # is in nfs_services_with_old_userid, so every daemon of a service
+        # shares one entity. That is safe only because 'auth get-or-create' is
+        # idempotent and the caps depend on the spec, not on the daemon - caps
+        # differing per daemon would make concurrent calls fight over it.
         daemon_spec = deploy_ctx.daemon_spec
         assert self.TYPE == daemon_spec.daemon_type
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
@@ -315,9 +327,11 @@ class NFSService(CephService):
         """
         from cephadm.serve import CephadmServe
 
-        # During a cluster upgrade, prepare_create run on the asyncio
+        # During a cluster upgrade, prepare_create() runs on the asyncio
         # event-loop thread; a nested wait_async(cephadm list-rdma) there would
-        # block the loop. Skip the check while upgrade_state is set.
+        # block the loop. Skip the check while upgrade_state is set. Revisit
+        # this with the change that moves prepare_create() to worker threads:
+        # off the event-loop thread the reason no longer applies.
         if self.mgr.upgrade.upgrade_state is not None:
             self.mgr.log.info('NFS: RDMA list-rdma skipped (cluster upgrade in progress)')
             return
@@ -670,7 +684,12 @@ class NFSService(CephService):
         # because the ganesha-grace-tool can only authenticate as a client (and
         # not a mgr).  Also, it doesn't allow you to pass a keyring location via
         # the command line, nor does it parse the CEPH_ARGS env var.
+        # The id includes the nodeid because this runs concurrently for the
+        # daemons of one service (one nodeid each) and every call removes its
+        # own temporary entity when it ends.
         tmp_id = f'mgr.nfs.grace.{spec.service_name()}'
+        if nodeid:
+            tmp_id += f'.{nodeid}'
         entity = AuthEntity(f'client.{tmp_id}')
         keyring = self.get_keyring_with_caps(
             entity,
