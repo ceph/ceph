@@ -45,7 +45,11 @@ def load(abspath: Optional[str] = None):
     parser = Conf()
 
     try:
-        ceph_file = open(abspath)
+        # ceph.conf is UTF-8 for the C++ parser regardless of locale. Read it
+        # the same way here, otherwise a non-ASCII character (even inside a
+        # comment) raises UnicodeDecodeError under an ASCII locale, which
+        # is common inside containers.
+        ceph_file = open(abspath, encoding='utf-8')
         trimmed_conf = _TrimIndentFile(ceph_file)
         with contextlib.closing(ceph_file):
             parser.read_conf(trimmed_conf)
