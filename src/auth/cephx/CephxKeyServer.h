@@ -197,7 +197,6 @@ public:
   bool get_active_rotating_secret(const EntityName& name, CryptoKey& secret) const;
 
   void note_used_pending_key(const EntityName& name, const CryptoKey& key);
-  void clear_used_pending_keys();
   std::map<EntityName,CryptoKey> get_used_pending_keys();
 
   int start_server();
