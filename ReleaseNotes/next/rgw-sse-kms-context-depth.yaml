@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          When a request encrypts a new object with SSE-KMS, the JSON in
+          `x-amz-server-side-encryption-context` can now have at most 32 levels
+          of nested objects and arrays. A request with a deeper context is
+          rejected with `400 InvalidRequest`. See
+          [issue 84027](https://tracker.ceph.com/issues/84027).
