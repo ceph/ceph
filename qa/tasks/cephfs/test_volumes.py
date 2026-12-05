@@ -2729,6 +2729,30 @@ class TestSubvolumes(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
+    def test_subvolume_rm_non_utf8_dir_names(self):
+        """
+        That a subvolume containing non-empty directories with non-UTF-8 (Latin-1)
+        names must be fully purged from the trash.
+        """
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        subvolpath = self._get_subvolume_path(self.volname, subvolume)
+
+        # The shell has to produce the raw non-UTF-8 bytes (printf), since
+        # a str argument would be encoded as valid UTF-8. run_shell_payload()
+        # wraps the payload in single quotes, so only double quotes are used.
+        self.mount_a.run_shell_payload(
+            f'cd {subvolpath} && '
+            'sudo mkdir -p "$(printf "dir\\xaa/sub/x\\xa2y/z")" && '
+            'sudo touch "$(printf "dir\\xaa/S\\xaa Menera.xls")" '
+            '"$(printf "dir\\xaa/sub/x\\xa2y/z/f")"',
+            omit_sudo=False)
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # times out if the purge job is stuck retrying on this subtree
+        self._wait_for_trash_empty()
+
     def test_subvolume_create_and_rm_in_group(self):
         subvolume = self._gen_subvol_name()
         group = self._gen_subvol_grp_name()
