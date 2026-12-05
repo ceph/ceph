@@ -1,0 +1,14 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - MDS_TRIM
+      - behind on trimming
+      - MDS_DAMAGE
+      - Metadata damage detected
+      - could not load the xattrs and old inodes
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_journal_context_only
