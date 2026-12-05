@@ -1,6 +1,6 @@
 import { Component, EventEmitter, OnDestroy, OnInit, Output } from '@angular/core';
 import { AbstractControl, FormControl, Validators } from '@angular/forms';
-import { Router } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
 import { Subscription } from 'rxjs';
@@ -43,7 +43,8 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
     public actionLabels: ActionLabelsI18n,
     public notificationService: NotificationService,
     private multiClusterService: MultiClusterService,
-    private router: Router
+    private router: Router,
+    private route: ActivatedRoute
   ) {
     this.subs.add(
       this.multiClusterService.subscribe((resp: any) => {
@@ -55,12 +56,15 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.createForm();
-    const clusterName = this.router.url.split('/').pop();
+    const clusterName = this.route.snapshot.paramMap.get('name');
+    const clusterUser = this.route.snapshot.paramMap.get('user');
     this.subs.add(
       this.multiClusterService.subscribe((resp: any) => {
         if (resp && resp['config']) {
           this.clustersData = Object.values(resp['config']).flat() as MultiCluster[];
-          this.cluster = this.clustersData.find((c) => c.name === clusterName);
+          this.cluster = this.clustersData.find(
+            (c) => c.name === clusterName && c.user === clusterUser
+          );
           [this.clusterAliasNames, this.clusterUrls, this.clusterUsers] = [
             'cluster_alias',
             'url',
@@ -86,7 +90,7 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
   checkClusterConnectionStatus() {
     if (this.clusterTokenStatus && this.clustersData) {
       this.clustersData.forEach((cluster: MultiCluster) => {
-        const clusterStatus = this.clusterTokenStatus[cluster.name];
+        const clusterStatus = this.clusterTokenStatus[`${cluster.name}-${cluster.user}`];
         if (clusterStatus !== undefined) {
           cluster.cluster_connection_status = clusterStatus.status;
           cluster.ttl = clusterStatus.time_left;
@@ -182,7 +186,6 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
           })
         ]
       }),
-      ttl: new FormControl(15),
       ssl: new FormControl(false),
       ssl_cert: new FormControl('', {
         validators: [
@@ -233,10 +236,6 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
     this.multiClusterService.isClusterAdded(true);
   }
 
-  convertToHours(value: number): number {
-    return value * 24; // Convert days to hours
-  }
-
   onSubmit() {
     const url = this.remoteClusterForm.getValue('remoteClusterUrl');
     const updatedUrl = url.endsWith('/') ? url.slice(0, -1) : url;
@@ -244,7 +243,6 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
     const username = this.remoteClusterForm.getValue('username');
     const password = this.remoteClusterForm.getValue('password');
     const ssl = this.remoteClusterForm.getValue('ssl');
-    const ttl = this.convertToHours(this.remoteClusterForm.getValue('ttl'));
     const ssl_certificate = this.remoteClusterForm.getValue('ssl_cert')?.trim();
 
     const commonSubscribtion = {
@@ -277,7 +275,14 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
       case 'Reconnect':
         this.subs.add(
           this.multiClusterService
-            .reConnectCluster(updatedUrl, username, password, ssl, ssl_certificate, ttl)
+            .reConnectCluster(
+              updatedUrl,
+              username,
+              password,
+              ssl,
+              ssl_certificate,
+              this.cluster?.name
+            )
             .subscribe(commonSubscribtion)
         );
         break;
@@ -291,8 +296,7 @@ export class MultiClusterFormComponent implements OnInit, OnDestroy {
               password,
               window.location.origin,
               ssl,
-              ssl_certificate,
-              ttl
+              ssl_certificate
             )
             .subscribe(commonSubscribtion)
         );

@@ -90,12 +90,6 @@
                         {{ queriesResults.HEALTH_WARNING_COUNT[0][1] }}
                       </h3>
                     }
-                    @if (queriesResults.HEALTH_ERROR_COUNT[0][1] !== '0') {
-                      <h3 class="text-danger">
-                        <i [ngClass]="icons.danger"></i>
-                        {{ queriesResults.HEALTH_ERROR_COUNT[0][1] }}
-                      </h3>
-                    }
                     @if (queriesResults.HEALTH_OK_COUNT[0][1] !== '0') {
                       <h3 class="text-success">
                         <i [ngClass]="icons.success"></i>
@@ -320,7 +314,7 @@
           <div class="row h-100 justify-content-center align-items-center">
             <div class="blank-page">
               <cds-loading
-                class="mx-auto d-block"
+                class="d-flex justify-content-center"
                 [isActive]="true"
                 [overlay]="false"
                 size="lg"

@@ -1,8 +1,8 @@
-import { ChangeDetectorRef, Component, NgZone, OnInit, ViewChild } from '@angular/core';
+import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { Location } from '@angular/common';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
-import { Observable, forkJoin } from 'rxjs';
+import { Observable, Subscription, forkJoin } from 'rxjs';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
 import { RgwDaemon } from '../models/rgw-daemon';
@@ -16,6 +16,7 @@ import { Step } from 'carbon-components-angular';
 import { TearsheetComponent } from '~/app/shared/components/tearsheet/tearsheet.component';
 import { SummaryService } from '~/app/shared/services/summary.service';
 import { ExecutingTask } from '~/app/shared/models/executing-task';
+import { Summary } from '~/app/shared/models/summary.model';
 import {
   STEP_TITLES_EXISTING_REALM,
   STEP_TITLES_MULTI_CLUSTER_CONFIGURED,
@@ -58,7 +59,7 @@ enum ConfigType {
   styleUrls: ['./rgw-multisite-wizard.component.scss'],
   standalone: false
 })
-export class RgwMultisiteWizardComponent implements OnInit {
+export class RgwMultisiteWizardComponent implements OnInit, OnDestroy {
   @ViewChild(TearsheetComponent) tearsheet!: TearsheetComponent;
 
   multisiteSetupForm!: CdFormGroup;
@@ -70,6 +71,8 @@ export class RgwMultisiteWizardComponent implements OnInit {
   daemons: RgwDaemon[] = [];
   selectedCluster = '';
   clusterDetailsArray: MultiCluster[] = [];
+  primaryCluster: MultiCluster;
+  primaryClusterMissing = false;
   isMultiClusterConfigured = false;
   exportTokenForm!: CdFormGroup;
   realms: Array<{ realm: string; token: string }> = [];
@@ -78,6 +81,9 @@ export class RgwMultisiteWizardComponent implements OnInit {
   zoneEndpointsOptions: ComboBoxItem[] = [];
   rgwEndpoints: { value: any[] };
   executingTask: ExecutingTask | undefined;
+  private selectedClusterTask: ExecutingTask | undefined;
+  private hubTask: ExecutingTask | undefined;
+  private hubSummarySubscription: Subscription | undefined;
   setupCompleted = false;
   showConfigType = false;
   realmList: string[] = [];
@@ -111,10 +117,30 @@ export class RgwMultisiteWizardComponent implements OnInit {
     this.loadRGWEndpoints();
     (this.multiClusterService.getCluster() as Observable<MultiClusterConfig>).subscribe(
       (clusters: MultiClusterConfig) => {
-        const currentUrl = clusters['current_url'];
-        this.clusterDetailsArray = Object.values(clusters['config'])
-          .flat()
-          .filter((cluster) => cluster['url'] !== currentUrl);
+        // The primary is the cluster selected in *this* browser. The selection kept by the
+        // server is shared by every administrator, so it is not used to pick the primary.
+        const allClusters = Object.values(clusters['config']).flat();
+        const apiUrl = localStorage.getItem('cluster_api_url');
+        const remoteSelected = !!apiUrl && !apiUrl.includes(window.location.origin);
+        this.primaryCluster = remoteSelected
+          ? allClusters.find(
+              (cluster) =>
+                `${cluster['name']}-${cluster['user']}` ===
+                  localStorage.getItem('current_cluster_name') &&
+                cluster['cluster_alias'] !== 'local-cluster'
+            )
+          : undefined;
+        // The selected remote connection may have been removed meanwhile: never fall back
+        // to the hub as the primary, a new cluster has to be selected.
+        this.primaryClusterMissing = remoteSelected && !this.primaryCluster;
+        this.watchHubProgress();
+        const hubUrl = clusters['hub_url'] || clusters['current_url'];
+        // every connection to the primary cluster is excluded, whichever the user
+        this.clusterDetailsArray = allClusters.filter((cluster) =>
+          this.primaryCluster
+            ? cluster['name'] !== this.primaryCluster.name
+            : cluster['url'] !== hubUrl
+        );
         this.isMultiClusterConfigured = this.clusterDetailsArray.length > 0;
         this.stepTitles = (
           this.isMultiClusterConfigured
@@ -122,11 +148,13 @@ export class RgwMultisiteWizardComponent implements OnInit {
             : STEP_TITLES_SINGLE_CLUSTER
         ).map((label) => ({ label }));
         this.selectedCluster = this.isMultiClusterConfigured
-          ? this.clusterDetailsArray[0]['name']
+          ? this.clusterLabel(this.clusterDetailsArray[0])
           : '';
 
         if (this.isMultiClusterConfigured) {
-          this.multisiteSetupForm.get('cluster').setValue(this.clusterDetailsArray[0]['name']);
+          this.multisiteSetupForm
+            .get('cluster')
+            .setValue(this.clusterKey(this.clusterDetailsArray[0]));
         }
 
         if (!this.isMultiClusterConfigured) {
@@ -139,16 +167,13 @@ export class RgwMultisiteWizardComponent implements OnInit {
     );
 
     this.multisiteSetupForm.get('cluster').valueChanges.subscribe((v: string) => {
-      this.selectedCluster = v;
+      const detail = this.clusterDetailsArray.find((c) => this.clusterKey(c) === v);
+      this.selectedCluster = detail ? this.clusterLabel(detail) : v;
     });
 
     this.summaryService.subscribe((summary) => {
-      this.zone.run(() => {
-        this.executingTask = summary?.executing_tasks?.find((task) =>
-          task.name.includes('progress/Multisite-Setup')
-        );
-        this.cdr.detectChanges();
-      });
+      this.selectedClusterTask = this.findSetupTask(summary);
+      this.updateExecutingTask();
     });
 
     this.stepTitles.forEach((step) => {
@@ -167,6 +192,46 @@ export class RgwMultisiteWizardComponent implements OnInit {
     this.rgwMultisiteService.getRgwModuleStatus().subscribe((status: boolean) => {
       this.rgwModuleStatus = status;
     });
+  }
+
+  // Identifies a connection: several users may be connected to the same cluster
+  clusterKey(cluster: MultiCluster): string {
+    return `${cluster.name}-${cluster.user}`;
+  }
+
+  clusterLabel(cluster: MultiCluster): string {
+    return `${cluster.cluster_alias} - ${cluster.name} (${cluster.user})`;
+  }
+
+  ngOnDestroy(): void {
+    this.hubSummarySubscription?.unsubscribe();
+  }
+
+  private findSetupTask(summary: Summary): ExecutingTask | undefined {
+    return summary?.executing_tasks?.find((task) => task.name.includes('progress/Multisite-Setup'));
+  }
+
+  private updateExecutingTask(): void {
+    this.zone.run(() => {
+      this.executingTask = this.hubTask ?? this.selectedClusterTask;
+      this.cdr.detectChanges();
+    });
+  }
+
+  /**
+   * With a remote primary, the selected cluster reports the progress of the primary side,
+   * while the hub, which sets up the secondary, publishes its own progress.
+   */
+  private watchHubProgress(): void {
+    if (this.hubSummarySubscription || !this.primaryCluster) {
+      return;
+    }
+    this.hubSummarySubscription = this.summaryService
+      .pollHubSummary()
+      .subscribe((summary: Summary) => {
+        this.hubTask = this.findSetupTask(summary);
+        this.updateExecutingTask();
+      });
   }
 
   private loadRGWEndpoints(): void {
@@ -361,6 +426,14 @@ export class RgwMultisiteWizardComponent implements OnInit {
       return;
     }
 
+    if (this.primaryClusterMissing) {
+      this.notificationService.show(
+        NotificationType.error,
+        $localize`The selected cluster connection is no longer available. Select a cluster again to continue.`
+      );
+      return;
+    }
+
     this.multisiteSetupForm.markAllAsTouched();
     Object.values(this.multisiteSetupForm.controls).forEach((c) => c.markAsDirty());
     if (this.multisiteSetupForm.invalid) {
@@ -390,7 +463,14 @@ export class RgwMultisiteWizardComponent implements OnInit {
             zonegroupEndpoints,
             zoneName,
             zoneEndpoints,
-            username
+            username,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            this.primaryCluster?.name,
+            this.primaryCluster?.user
           )
           .subscribe((data: object) => {
             this.setupCompleted = true;
@@ -404,7 +484,12 @@ export class RgwMultisiteWizardComponent implements OnInit {
             this.showSuccessNotification();
           });
       } else {
-        const cluster = values['cluster'];
+        // The selection is a connection (cluster and user): several users may be connected to
+        // the same cluster.
+        const selectedClusterDetail = this.clusterDetailsArray.find(
+          (c) => this.clusterKey(c) === values['cluster']
+        );
+        const cluster = selectedClusterDetail?.name;
         const replicationZoneName = values['replicationZoneName'];
         const secondaryTierType = values['secondary_archive_zone'] ? 'archive' : '';
         let selectedRealmName = '';
@@ -424,24 +509,24 @@ export class RgwMultisiteWizardComponent implements OnInit {
             cluster,
             replicationZoneName,
             secondaryTierType,
-            this.clusterDetailsArray,
-            selectedRealmName
+            selectedClusterDetail ? [selectedClusterDetail] : [],
+            selectedRealmName,
+            this.primaryCluster?.name,
+            this.primaryCluster?.user,
+            selectedClusterDetail?.user
           )
           .subscribe(
             () => {
               this.setupCompleted = true;
               this.rgwMultisiteService.setRestartGatewayMessage(false);
               this.loading = false;
-              const selectedClusterDetail = this.clusterDetailsArray.find(
-                (c) => c['name'] === values['cluster']
-              );
               this.completionSummary = {
                 realm:
                   this.multisiteSetupForm.get('configType').value === 'existingRealm'
                     ? values['selectedRealm']
                     : realmName,
                 secondaryCluster: selectedClusterDetail
-                  ? `${selectedClusterDetail['cluster_alias']} - ${selectedClusterDetail['name']}`
+                  ? `${selectedClusterDetail['cluster_alias']} - ${selectedClusterDetail['name']} (${selectedClusterDetail['user']})`
                   : values['cluster'],
                 secondaryZone: values['replicationZoneName']
               };

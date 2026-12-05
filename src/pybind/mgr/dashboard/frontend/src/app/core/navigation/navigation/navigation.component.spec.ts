@@ -15,6 +15,7 @@ import {
 } from '~/app/shared/services/feature-toggles.service';
 import { PrometheusAlertService } from '~/app/shared/services/prometheus-alert.service';
 import { SummaryService } from '~/app/shared/services/summary.service';
+import { MultiClusterService } from '~/app/shared/api/multi-cluster.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { NavigationComponent } from './navigation.component';
@@ -290,6 +291,39 @@ describe('NavigationComponent', () => {
       component.permissions = permissions;
       fixture.detectChanges();
       expect(fixture.debugElement.query(By.css('.tc_administration'))).toBeTruthy();
+    });
+  });
+
+  describe('Cluster selection', () => {
+    it('should send the identity (name, url, user) of the selected cluster', () => {
+      const multiClusterService = TestBed.inject(MultiClusterService);
+      const setCluster = spyOn(multiClusterService, 'setCluster').and.returnValue(of({}));
+      spyOn(multiClusterService, 'refreshMultiCluster');
+      const cluster = { name: 'fsid', url: 'https://remote:8443', user: 'admin' };
+      component.onClusterSelection(cluster);
+      expect(setCluster).toHaveBeenCalledWith(cluster);
+      localStorage.removeItem('cluster_api_url');
+      localStorage.removeItem('current_cluster_name');
+    });
+
+    it('should select the cluster by name when several share the URL and user', () => {
+      const multiClusterService = TestBed.inject(MultiClusterService);
+      const shared = { url: 'https://remote:8443', user: 'admin', cluster_alias: 'remote' };
+      spyOn(multiClusterService, 'subscribe').and.callFake((next: any) => {
+        next({
+          current_name: 'fsid-b',
+          current_url: shared.url,
+          current_user: shared.user,
+          config: {
+            'fsid-a': [{ ...shared, name: 'fsid-a' }],
+            'fsid-b': [{ ...shared, name: 'fsid-b' }]
+          }
+        });
+        return of().subscribe();
+      });
+      component.ngOnInit();
+      expect(component.clustersMap.size).toBe(2);
+      expect(component.selectedCluster['name']).toBe('fsid-b');
     });
   });
 });
