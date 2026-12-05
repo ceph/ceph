@@ -407,6 +407,31 @@ class SubvolumeBase(object):
                 raise VolumeException(-errno.EINVAL,
                                       "invalid fscrypt_file specified: '{0}'".format(fscrypt_file))
 
+    def template_data_pool(self, pool_layout):
+        """Pool for a template create. An explicit layout wins; otherwise inherit."""
+        if pool_layout:
+            return pool_layout
+        return get_ancestor_xattr(self.fs, os.fsdecode(self.group.path),
+                                  'ceph.dir.layout.pool')
+
+    def apply_template_attrs(self, spec, pool):
+        """Set the vxattrs and snapshot visibility recorded in a template.
+
+        ``pool`` is applied only when it is not None, so a refresh can leave
+        an existing data pool in place. A quota of 0 means no quota xattr.
+        """
+        attrs = {
+            'uid': spec['uid'],
+            'gid': spec['gid'],
+            'mode': spec['mode'],
+            'data_pool': pool,
+            'pool_namespace': spec['pool_namespace'],
+            'quota': spec['quota_bytes'] or None,
+        }
+        self.set_attrs(self.path, attrs)
+        visible = 'true' if spec['snaps_visible'] else 'false'
+        self.snapshot_visibility_set(visible)
+
     def convert_to_bytes(self, subvol_size):
         import re
         unit_map = {"B": 1,
