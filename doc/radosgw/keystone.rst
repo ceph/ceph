@@ -139,6 +139,10 @@ Configuring Keystone Service and Endpoints
 Keystone itself needs to be configured to point to the Ceph Object Gateway as
 an object storage endpoint:
 
+.. note:: The endpoints created below point at the gateway's Swift API, which
+   the gateway serves only when :confval:`rgw_enable_apis` includes ``swift``.
+   ``swift`` is not in the default list. See :ref:`radosgw-swift-enable`.
+
 .. prompt:: bash #
 
    openstack service create --name=swift \
