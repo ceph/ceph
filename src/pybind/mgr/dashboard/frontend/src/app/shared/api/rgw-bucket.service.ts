@@ -8,10 +8,8 @@ import { RgwRateLimitConfig } from '~/app/ceph/rgw/models/rgw-rate-limit';
 
 import { ApiClient } from '~/app/shared/api/api-client';
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
-import { cdEncode, cdEncodeNot } from '~/app/shared/decorators/cd-encode';
 import { KmipConfig, VaultConfig } from '../models/rgw-encryption-config-keys';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -47,10 +45,7 @@ export class RgwBucketService extends ApiClient {
     this.bucketRateLimitCache.clear();
   }
 
-  // The callers already pass the URI-encoded bucket id (see @cdEncode), which is how
-  // the caches are keyed. Encoding it again would never match a tenanted bucket id
-  // such as 'tenant%2Fbucket' and leave stale entries behind.
-  private invalidateBucketCache(@cdEncodeNot bucket: string) {
+  private invalidateBucketCache(bucket: string) {
     this.bucketDetailsCache.delete(bucket);
     this.bucketRateLimitCache.delete(bucket);
   }
@@ -134,7 +129,7 @@ export class RgwBucketService extends ApiClient {
 
     const request$ = this.rgwDaemonService
       .request((params: HttpParams) => {
-        return this.http.get(`${this.url}/${bucket}`, { params: params });
+        return this.http.get(`${this.url}/${encodeURIComponent(bucket)}`, { params: params });
       })
       .pipe(
         shareReplay(1),
@@ -242,7 +237,7 @@ export class RgwBucketService extends ApiClient {
           paramsObject['versioning_state'] = versioningState;
         }
         params = params.appendAll(paramsObject);
-        return this.http.put(`${this.url}/${bucket}`, null, { params: params });
+        return this.http.put(`${this.url}/${encodeURIComponent(bucket)}`, null, { params: params });
       })
       .pipe(tap(() => this.invalidateBucketCache(bucket)));
   }
@@ -250,7 +245,7 @@ export class RgwBucketService extends ApiClient {
   delete(bucket: string) {
     return this.rgwDaemonService
       .request((params: HttpParams) => {
-        return this.http.delete(`${this.url}/${bucket}`, { params: params });
+        return this.http.delete(`${this.url}/${encodeURIComponent(bucket)}`, { params: params });
       })
       .pipe(tap(() => this.invalidateBucketCache(bucket)));
   }
@@ -265,7 +260,7 @@ export class RgwBucketService extends ApiClient {
   exists(bucket: string) {
     return this.rgwDaemonService
       .request((params: HttpParams) => {
-        return this.http.get(`${this.url}/${bucket}`, { params: params });
+        return this.http.get(`${this.url}/${encodeURIComponent(bucket)}`, { params: params });
       })
       .pipe(
         map(() => true),
@@ -298,13 +293,17 @@ export class RgwBucketService extends ApiClient {
 
   getEncryption(bucket: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.get(`${this.url}/${bucket}/getEncryption`, { params: params });
+      return this.http.get(`${this.url}/${encodeURIComponent(bucket)}/getEncryption`, {
+        params: params
+      });
     });
   }
 
   deleteEncryption(bucket: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.get(`${this.url}/${bucket}/deleteEncryption`, { params: params });
+      return this.http.get(`${this.url}/${encodeURIComponent(bucket)}/deleteEncryption`, {
+        params: params
+      });
     });
   }
 
@@ -315,9 +314,7 @@ export class RgwBucketService extends ApiClient {
   }
 
   setLifecycle(bucket_name: string, lifecycle: string, owner: string, tenant: string) {
-    // tenant and bucket_name are already encoded by @cdEncode, so only the separator
-    // needs encoding to build the same key that get() uses.
-    const bid = tenant ? `${tenant}${encodeURIComponent('/')}${bucket_name}` : bucket_name;
+    const bid = tenant ? `${tenant}/${bucket_name}` : bucket_name;
     return this.rgwDaemonService
       .request((params: HttpParams) => {
         params = params.appendAll({
@@ -344,7 +341,7 @@ export class RgwBucketService extends ApiClient {
   updateBucketRateLimit(bid: string, bucketRateLimitArgs: RgwRateLimitConfig) {
     return this.rgwDaemonService.request((params: HttpParams) => {
       return this.http
-        .put(`${this.url}/${bid}/ratelimit`, bucketRateLimitArgs, { params })
+        .put(`${this.url}/${encodeURIComponent(bid)}/ratelimit`, bucketRateLimitArgs, { params })
         .pipe(tap(() => this.bucketRateLimitCache.delete(bid)));
     });
   }
@@ -361,7 +358,7 @@ export class RgwBucketService extends ApiClient {
 
     const request$ = this.rgwDaemonService
       .request((params: HttpParams) => {
-        return this.http.get(`${this.url}/${uid}/ratelimit`, { params });
+        return this.http.get(`${this.url}/${encodeURIComponent(uid)}/ratelimit`, { params });
       })
       .pipe(
         shareReplay(1),

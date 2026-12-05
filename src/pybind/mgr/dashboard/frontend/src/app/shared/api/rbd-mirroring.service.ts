@@ -4,11 +4,9 @@ import { Injectable } from '@angular/core';
 import { BehaviorSubject, Observable, Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
 
-import { cdEncode, cdEncodeNot } from '../decorators/cd-encode';
 import { MirroringSummary } from '../models/mirroring-summary';
 import { TimerService } from '../services/timer.service';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -56,18 +54,20 @@ export class RbdMirroringService {
   }
 
   getPool(poolName: string) {
-    return this.http.get(`api/block/mirroring/pool/${poolName}`);
+    return this.http.get(`api/block/mirroring/pool/${encodeURIComponent(poolName)}`);
   }
 
   updatePool(poolName: string, request: any) {
-    return this.http.put(`api/block/mirroring/pool/${poolName}`, request, { observe: 'response' });
+    return this.http.put(`api/block/mirroring/pool/${encodeURIComponent(poolName)}`, request, {
+      observe: 'response'
+    });
   }
 
   getSiteName() {
     return this.http.get(`api/block/mirroring/site_name`);
   }
 
-  setSiteName(@cdEncodeNot siteName: string) {
+  setSiteName(siteName: string) {
     return this.http.put(
       `api/block/mirroring/site_name`,
       { site_name: siteName },
@@ -76,46 +76,62 @@ export class RbdMirroringService {
   }
 
   createBootstrapToken(poolName: string) {
-    return this.http.post(`api/block/mirroring/pool/${poolName}/bootstrap/token`, {});
+    return this.http.post(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/bootstrap/token`,
+      {}
+    );
   }
 
-  importBootstrapToken(
-    poolName: string,
-    @cdEncodeNot direction: string,
-    @cdEncodeNot token: string
-  ) {
+  importBootstrapToken(poolName: string, direction: string, token: string) {
     const request = {
       direction: direction,
       token: token
     };
-    return this.http.post(`api/block/mirroring/pool/${poolName}/bootstrap/peer`, request, {
-      observe: 'response'
-    });
+    return this.http.post(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/bootstrap/peer`,
+      request,
+      {
+        observe: 'response'
+      }
+    );
   }
 
   getPeer(poolName: string, peerUUID: string) {
-    return this.http.get(`api/block/mirroring/pool/${poolName}/peer/${peerUUID}`);
+    return this.http.get(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/peer/${encodeURIComponent(peerUUID)}`
+    );
   }
 
   getPeerForPool(poolName: string) {
-    return this.http.get(`api/block/mirroring/pool/${poolName}/peer`);
+    return this.http.get(`api/block/mirroring/pool/${encodeURIComponent(poolName)}/peer`);
   }
 
   addPeer(poolName: string, request: any) {
-    return this.http.post(`api/block/mirroring/pool/${poolName}/peer`, request, {
-      observe: 'response'
-    });
+    return this.http.post(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/peer`,
+      request,
+      {
+        observe: 'response'
+      }
+    );
   }
 
   updatePeer(poolName: string, peerUUID: string, request: any) {
-    return this.http.put(`api/block/mirroring/pool/${poolName}/peer/${peerUUID}`, request, {
-      observe: 'response'
-    });
+    return this.http.put(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/peer/${encodeURIComponent(peerUUID)}`,
+      request,
+      {
+        observe: 'response'
+      }
+    );
   }
 
   deletePeer(poolName: string, peerUUID: string) {
-    return this.http.delete(`api/block/mirroring/pool/${poolName}/peer/${peerUUID}`, {
-      observe: 'response'
-    });
+    return this.http.delete(
+      `api/block/mirroring/pool/${encodeURIComponent(poolName)}/peer/${encodeURIComponent(peerUUID)}`,
+      {
+        observe: 'response'
+      }
+    );
   }
 }

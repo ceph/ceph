@@ -2,10 +2,8 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 
-import { cdEncode } from '~/app/shared/decorators/cd-encode';
 import { Daemon } from '../models/daemon.interface';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -22,7 +20,7 @@ export class DaemonService {
     if (force !== undefined) {
       body['force'] = force;
     }
-    return this.http.put(`${this.url}/${daemonName}`, body, {
+    return this.http.put(`${this.url}/${encodeURIComponent(daemonName)}`, body, {
       headers: { Accept: 'application/vnd.ceph.api.v0.1+json' },
       observe: 'response'
     });
