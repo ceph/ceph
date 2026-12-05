@@ -215,6 +215,40 @@ logs ``failed to load the subtree map checkpoint`` and marks the rank damaged
 instead of replaying without the context. See
 :ref:`disaster-recovery-experts` for how to recover.
 
+Context-only inodes
+~~~~~~~~~~~~~~~~~~~
+
+Every journal event carries the inodes of the directories on the way to the
+dentries it changes, and every ``ESubtreeMap`` carries those of the subtree roots
+and bounds and of the directories above them. Replay needs them to rebuild the
+path, not their xattrs or old inodes (one per snapshot that changed a
+directory), yet these can make up most of the subtree map: large xattrs on the
+directories of many export pins, for example.
+
+With :confval:`mds_journal_context_only` enabled, these inodes are journaled
+without their xattrs and old inodes, in the journal and in the subtree map
+checkpoint. Replay keeps those of an inode that is already in its cache. For an
+inode that replay adds, the MDS loads them before it serves requests: from the
+dentry in the parent dirfrag object for an inode of its own, which is current
+because any later change is journaled with the whole inode, and from the rejoin
+of the other MDSs for a replica. An inode that cannot be loaded is counted in
+the ``mds_cache`` counter ``context_only_failed`` and logged in the cluster log.
+
+As with the checkpoint, the option takes effect only once the file system has
+the incompat feature ``context-only journal inodes``, which it gets only on
+request:
+
+.. prompt:: bash #
+
+   ceph fs compat <fs_name> add_incompat 14 "context-only journal inodes"
+   ceph config set mds mds_journal_context_only true
+
+``cephfs-journal-tool event recover_dentries`` keeps the xattrs and old
+inodes of the dentries on disk when it writes such an inode. To go back to MDS
+daemons of the same release that lack this support, turn the option off, take
+the file system down, and remove the feature with
+``ceph fs compat <fs_name> rm_incompat 14``.
+
 
 Configurations
 --------------
