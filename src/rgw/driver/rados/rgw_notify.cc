@@ -1172,7 +1172,8 @@ int publish_reserve(const DoutPrefixProvider* dpp,
 
       cls_2pc_reservation::id_t res_id = cls_2pc_reservation::NO_ID;
       uint64_t target_shard = 0; 
-      if (topic_cfg.dest.persistent) {
+      // clearing the endpoint removes the queues
+      if (topic_cfg.dest.persistent && !topic_cfg.dest.push_endpoint.empty()) {
         // TODO: take default reservation size from conf
         constexpr auto DEFAULT_RESERVATION = 4 * 1024U;  // 4K
         res.size = DEFAULT_RESERVATION;
@@ -1181,7 +1182,8 @@ int publish_reserve(const DoutPrefixProvider* dpp,
         int rval;
         const std::string bucket_name = res.bucket->get_name(); 
         const std::string object_key = res.object_name ? *res.object_name : res.object->get_name();
-        const uint64_t num_shards = topic_cfg.dest.num_shards; 
+        // json without num_shards decodes as 0; those topics have one queue
+        const uint64_t num_shards = std::max<uint64_t>(topic_cfg.dest.num_shards, 1);
         target_shard = get_target_shard(
             dpp, bucket_name, object_key, num_shards); 
         const auto shard_name = get_shard_name(topic_cfg.dest.persistent_queue, target_shard);
