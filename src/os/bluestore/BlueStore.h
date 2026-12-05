@@ -26,6 +26,7 @@
 #include <chrono>
 #include <ratio>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <shared_mutex> // for std::shared_lock
 #include <unordered_map>
@@ -50,6 +51,7 @@
 #include "common/bloom_filter.hpp"
 #include "common/Finisher.h"
 #include "common/ceph_mutex.h"
+#include "common/config_cacher.h"
 #include "common/Throttle.h"
 #include "common/perf_counters.h"
 #include "common/PriorityCache.h"
@@ -902,6 +904,7 @@ private:
 
   KeyValueDB *db = nullptr;
   BlockDevice *bdev = nullptr;
+  std::optional<md_config_cacher_t<bool>> sort_read_aios;
   std::string freelist_type;
   FreelistManager *fm = nullptr;
 
@@ -1859,6 +1862,8 @@ private:
     blobs2read_t& blobs2read,
     std::vector<ceph::buffer::list>* compressed_blob_bls,
     IOContext* ioc);
+
+  void _submit_read_aios(IOContext& ioc);
 
   int _generate_read_result_bl(
     OnodeRef& o,
