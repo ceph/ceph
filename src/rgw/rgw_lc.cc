@@ -1364,7 +1364,16 @@ public:
       }
     } else {
       /* ! o.is_delete_marker() */
-      r = remove_expired_obj(oc.dpp, y, oc, !oc.bucket->versioning_enabled(),
+      const bool remove_indeed = !oc.bucket->versioning_enabled();
+      // unless versioning is enabled, the version is removed rather than
+      // hidden behind a delete marker, so its retention or legal hold applies
+      if (remove_indeed &&
+          !pass_object_lock_check(oc.driver, oc.obj.get(), oc.dpp, y)) {
+        ldpp_dout(oc.dpp, 10) << "skipping current expiration of locked object "
+                 << oc.bucket << ":" << o.key << dendl;
+        return 0;
+      }
+      r = remove_expired_obj(oc.dpp, y, oc, remove_indeed,
                              {rgw::notify::ObjectExpirationCurrent,
                               rgw::notify::LifecycleExpirationDelete},
                              lifecycle_delete_object_op);
