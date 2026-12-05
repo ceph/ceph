@@ -476,8 +476,8 @@ private:
             << "INFO: push endpoint created: " << topic_info.dest.push_endpoint
             << dendl;
       } catch (const RGWPubSubEndpoint::configuration_error& e) {
-        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint: "
-                           << topic_info.dest.push_endpoint
+        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint for topic: "
+                           << topic_info.dest.arn_topic
                            << ". error: " << e.what()
                            << " (will retry sending events) " << dendl;
         continue;
