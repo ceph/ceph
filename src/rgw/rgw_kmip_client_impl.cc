@@ -460,7 +460,7 @@ RGWKmipHandles::do_one_entry(RGWKMIPTransceiver &element)
 
   if (!h) {
     element.ret = -ERR_SERVICE_UNAVAILABLE;
-    return element.ret;
+    goto Done;
   }
   memset(a, 0, sizeof *a);
   for (i = 0; i < (int)(sizeof a/sizeof *a); ++i)
@@ -689,7 +689,8 @@ Done:
     kmip_free_response_message(h->kmip_ctx, resp_m);
   element.done = true;
   element.cond.notify_all();
-  release_kmip_handle(h);
+  if (h)
+    release_kmip_handle(h);
   return element.ret;
 }
 
