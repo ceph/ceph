@@ -1738,6 +1738,8 @@ fi
 
 [ "$cephx" -eq 1 ] && [ "$new" -eq 1 ] && [ -e $keyring_fn ] && rm $keyring_fn
 
+# ask for sudo during cephadm teardown in stop.sh
+[ "$cephadm" -gt 0 ] && touch $CEPH_DEV_DIR/sudo
 
 # figure machine's ip
 HOSTNAME=`hostname -s`
