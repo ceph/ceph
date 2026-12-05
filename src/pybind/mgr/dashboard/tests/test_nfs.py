@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-lines
 import errno
+import json
 from copy import deepcopy
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
@@ -113,6 +114,12 @@ class NFSGaneshaExportsTest(ControllerTestCase):
         applied_nfs_export = deepcopy(self._applied_export)
 
         existing_export['fsal']['user_id'] = 'dashboard'
+        existing_export['qos_block'] = {
+            'enable_qos': True,
+            'enable_bw_control': True,
+            'max_export_write_bw': '100MB',
+            'max_export_read_bw': '200MB',
+        }
 
         updated_nfs_export['pseudo'] = 'updated-pseudo'
         applied_nfs_export.append(updated_nfs_export)
@@ -123,7 +130,15 @@ class NFSGaneshaExportsTest(ControllerTestCase):
                   updated_nfs_export,
                   version=APIVersion(2, 0))
         self.assertStatus(200)
-        self.assertJsonBody(applied_nfs_export.changes[0])
+        expected_body = deepcopy(applied_nfs_export.changes[0])
+        expected_body['qos_block'] = existing_export['qos_block']
+        self.assertJsonBody(expected_body)
+        # Existing QoS must be re-sent so export edits do not clear limits.
+        apply_call = mgr.remote.call_args_list[-1]
+        self.assertEqual(apply_call[0][0], 'nfs')
+        self.assertEqual(apply_call[0][1], 'export_apply')
+        applied_payload = json.loads(apply_call[0][3])
+        self.assertEqual(applied_payload['qos_block'], existing_export['qos_block'])
 
     def test_delete_export(self):
         mgr.remote = Mock(side_effect=[self._nfs_module_export, None])
@@ -425,3 +440,37 @@ class NFSGaneshaClusterTest(ControllerTestCase):
         self._get('/api/nfs-ganesha/cluster/nonexistent', version=APIVersion.EXPERIMENTAL)
         self.assertStatus(200)
         self.assertJsonBody(None)
+
+    def test_get_cluster_qos(self):
+        mgr.remote = Mock(return_value={
+            'enable_qos': False,
+            'enable_bw_control': False,
+            'enable_iops_control': False,
+            'combined_rw_bw_control': False,
+        })
+
+        self._get('/api/nfs-ganesha/cluster/qos?cluster_id=test1',
+                  version=APIVersion(1, 0))
+        self.assertStatus(200)
+        mgr.remote.assert_called_with('nfs', 'get_cluster_qos', 'test1', True)
+
+    def test_apply_cluster_qos(self):
+        mgr.remote = Mock(return_value=None)
+
+        self._request('/api/nfs-ganesha/cluster/qos', 'PATCH', {
+            'cluster_id': 'test1',
+            'qos_type': 'PerShare',
+            'enable_bw': True,
+            'enable_ops': True,
+            'max_export_write_bw': 1024,
+            'max_export_read_bw': 2048,
+            'max_export_iops': 100,
+        })
+        self.assertStatus(200)
+        mgr.remote.assert_called_with(
+            'nfs', 'apply_cluster_qos', 'test1', 'PerShare',
+            True, True, False, False, False,
+            max_export_write_bw='1024',
+            max_export_read_bw='2048',
+            max_export_iops=100,
+        )
