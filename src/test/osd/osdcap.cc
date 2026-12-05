@@ -80,6 +80,8 @@ const char *parse_good[] = {
   "allow rwx tag application key= value",
   "allow rwx tag application key  =   value",
   "allow all tag application all=all",
+  "allow rw tag cephfs data=allfs",
+  "allow rw tag cephfs all_data=all",
   "allow rwx network 127.0.0.1/8",
   "allow rwx network ::1/128",
   "allow rwx network [ff::1]/128",
@@ -865,6 +867,18 @@ TEST(OSDCap, PoolTagWildKV)
   ASSERT_TRUE(cap.is_capable("foo", "", {{"application", {{"foo", "bar"}, {"key2", "value"}}}, {"app2", {{"foo", "bar"}}}}, "foo", true, true, {}, addr));
 }
 
+TEST(OSDCap, PoolTagValueStartsWithAll)
+{
+  // "all" is the wildcard only as a whole word; "allfs" is a literal value
+  entity_addr_t addr;
+  OSDCap cap;
+  ASSERT_TRUE(cap.parse("allow rwx tag cephfs data=allfs", NULL));
+
+  ASSERT_TRUE(cap.is_capable("foo", "", {{"cephfs", {{"data", "allfs"}}}}, "foo", true, true, {}, addr));
+  ASSERT_FALSE(cap.is_capable("foo", "", {{"cephfs", {{"data", "otherfs"}}}}, "foo", true, true, {}, addr));
+  ASSERT_FALSE(cap.is_capable("foo", "", {{"cephfs", {{"data", "all"}}}}, "foo", true, true, {}, addr));
+}
+
 TEST(OSDCap, NSPool)
 {
   entity_addr_t addr;
@@ -953,6 +967,10 @@ TEST(OSDCap, OutputParsed)
      "osdcap[grant(*)]"},
     {"allow rwx tag application all=all",
      "osdcap[grant(app application key * val * rwx)]"},
+    {"allow rw tag cephfs data=allfs",
+     "osdcap[grant(app cephfs key data val allfs rw)]"},
+    {"allow rwx tag application allkey=all",
+     "osdcap[grant(app application key allkey val * rwx)]"},
     {"allow rwx network 1.2.3.4/24",
      "osdcap[grant(rwx network 1.2.3.4/24)]"},
   };
