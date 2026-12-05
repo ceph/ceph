@@ -25,6 +25,7 @@ export interface NvmeofSubsystem {
   initiator_count?: number;
   has_dhchap_key: boolean;
   network_mask?: string[];
+  use_group_config_network_masks?: boolean;
 }
 
 export interface NvmeofSubsystemData extends NvmeofSubsystem {
@@ -186,6 +187,11 @@ export enum RbdImageCreation {
   EXTERNALLY_MANAGED = 'externally_managed'
 }
 
+export enum LISTENER_MODE {
+  AUTO_FETCH = 'auto-fetch',
+  MANUAL = 'manual'
+}
+
 export type NvmeofNamespaceListResponse =
   NvmeofSubsystemNamespace[] | { namespaces: NvmeofSubsystemNamespace[] };
 
@@ -214,4 +220,6 @@ export type DetailsStepType = {
   listeners: Array<string>;
   listenerMode?: string;
   subnetMask?: string;
+  useGroupNetworkMask?: boolean;
+  groupNetworkMasks?: string[];
 };
