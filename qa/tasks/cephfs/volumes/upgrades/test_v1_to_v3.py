@@ -1,0 +1,338 @@
+'''
+Test subvolume auto-upgrades from subvolume v1 to subvolume v3 with and without
+IO load on subvolume.
+'''
+from io import StringIO
+from logging import getLogger
+from uuid import uuid4
+
+from tasks.cephfs.helpers.subvolumes import SubvolAutoUpgrade
+from tasks.cephfs.helpers.subvolumes import  SubvolV3Helper, SubvolV1Helper
+from tasks.cephfs.helpers.gen_io_load import GenIoLoad
+
+
+log = getLogger(__name__)
+
+
+class TestBasic(SubvolAutoUpgrade):
+    '''
+    Test subvol upgrade from v1 to v3 without IO load.
+    '''
+
+    def test_subvol(self):
+        '''
+        Test subvol upgrade from v1 to v3 when subvol is located in the
+        default subvol group.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        v1_subvol.verify_custom_made_subvol()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        # building v3 object, nothing else.
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
+    def test_custom_group_subvol(self):
+        '''
+        Test subvol upgrade from v1 to v3 when subvol is located in a
+        non-default subvol group.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, grp_name=True, uuid=True)
+        v1_subvol.custom_create()
+        v1_subvol.verify_custom_made_subvol()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        # building v3 object, nothing more.
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
+    def test_subvol_with_v1_snap(self):
+        '''
+        Test subvol upgrade from v1 to v3 when it has a snap.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        snap_name = v1_subvol.custom_create_snap()
+        v1_subvol.verify_custom_made_subvol()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        # building v3 object, nothing more.
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+        v3_subvol.verify_snap_ls_cmd(snap_name)
+        v3_subvol.verify_snap_getpath_cmd(snap_name, version=1)
+
+        v3_subvol.snap_rm(snap_name)
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
+
+class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
+    '''
+    Test that subvol upgrade from v1 to v3 is skipped and deferred while subvol
+    is involved in an ongoing clone, and done once cloning is over.
+    '''
+
+    def setUp(self):
+        super().setUp()
+        # keep the cloner from picking up hand-made clones till test lets it.
+        self.config_set('mgr', 'mgr/volumes/pause_cloning', True)
+
+    def tearDown(self):
+        self.config_set('mgr', 'mgr/volumes/pause_cloning', False)
+        super().tearDown()
+
+    def list_files(self, path):
+        return self.admin_mount.run_shell(
+            f"find {path} -mindepth 1 -printf '%P\\n' | sort", sudo=True,
+            stdout=StringIO()).stdout.getvalue()
+
+    def test_pending_clone(self):
+        '''
+        Test that subvol upgrade from v1 to v3 is skipped and deferred when
+        subvol is a clone in pending state.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        self.make_pending_clone(v1_subvol)
+
+        # XXX: auto-upgrade is attempted here and deferred
+        status = v1_subvol.clone_status()
+        self.assertEqual(status['status']['state'], 'pending')
+        self.assert_not_upgraded(v1_subvol)
+
+        v1_subvol.rm('--force')
+        self.wait_till_trash_is_empty()
+
+    def test_subvol_with_snap_being_cloned(self):
+        '''
+        Test that subvol upgrade from v1 to v3 is skipped and deferred for
+        both, a v1 subvol whose snap is being cloned and the v1 clone, until
+        cloning is complete.
+        '''
+        src = SubvolV1Helper(self.mon_manager, self.admin_mount, self.fs.name,
+                             uuid=True)
+        src.custom_create()
+        snap_name = src.custom_create_snap()
+        src.verify_custom_made_subvol()
+
+        clone = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                               self.fs.name, uuid=True)
+        clone.custom_create(populate_files=False)
+        self.make_pending_clone(clone, src, snap_name, track_id=str(uuid4()))
+
+        # XXX: auto-upgrade is attempted here for both and deferred
+        self.assertEqual(src.getpath(), src.gen_mnt_path())
+        status = clone.clone_status()
+        self.assertEqual(status['status']['state'], 'pending')
+        self.assert_not_upgraded(src)
+        self.assert_not_upgraded(clone)
+
+        self.config_set('mgr', 'mgr/volumes/pause_cloning', False)
+        self.wait_for_clone(clone)
+
+        # XXX: triggering auto-upgrade, cloning is over now
+        v3_src_path = src.getpath()
+        v3_clone_path = clone.getpath()
+
+        # building v3 objects, nothing more.
+        v3_src = SubvolV3Helper(subvol=src)
+        v3_clone = SubvolV3Helper(subvol=clone)
+        # verify the paths returned by last getpath cmds
+        self.assertEqual(v3_src_path, v3_src.gen_mnt_path())
+        self.assertEqual(v3_clone_path, v3_clone.gen_mnt_path())
+
+        v3_src.verify_uuid()
+        v3_src.verify_layout()
+        v3_src.verify_meta_file()
+        v3_src.verify_snap_getpath_cmd(snap_name, version=1)
+        v3_clone.verify_uuid()
+        v3_clone.verify_layout()
+
+        snap_path = src.gen_pre_v3_snap_path(snap_name, upgraded=True)
+        self.assertEqual(self.list_files(snap_path.lstrip('/')),
+                         self.list_files(v3_clone_path.lstrip('/')))
+
+        v3_src.snap_rm(snap_name)
+        v3_src.rm()
+        v3_clone.rm()
+        self.wait_till_trash_is_empty()
+
+
+class TestWithIoLoad(SubvolAutoUpgrade):
+    '''
+    Test subvol upgrade from v1 to v3 while IO is being performed on the subvol.
+    '''
+
+    INITIAL_WAIT = 5
+    CLIENT_ID = 'x1'
+    IO_CRASHED_MSG = ('writer threads crashed without causing test to fail! '
+                      'this should be impossible!')
+
+    def test_with_fs_client(self):
+        '''
+        Test subvol upgrade from v1 to v3 when subvol is located in the
+        default subvol group and the subvol is under IO load.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        v1_subvol.verify_custom_made_subvol()
+
+        # default client of this mount has caps for entire FS.
+        self.user_mount.remount(cephfs_mntpt=v1_subvol.gen_mnt_path())
+        self.writer = GenIoLoad(self.user_mount, '/',
+                                initial_wait=self.INITIAL_WAIT,
+                                raise_method=self.raise_method)
+        self.writer.start()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        self.assertEqual(self.writer.is_alive(), True, self.IO_CRASHED_MSG)
+        # building v3 object, nothing more.
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+
+        self.writer.stop()
+        # verify number of files written to ensure nothing was lost
+        self.writer.verify_num_of_files_written()
+
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
+    def test_with_subvol_client(self):
+        '''
+        Test subvol upgrade from v1 to v3 when subvol is located in the default
+        subvol group and is under IO load via a client that has caps only for
+        the data path of the subvol that is being upgraded.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        v1_subvol.verify_custom_made_subvol()
+
+        keyring = v1_subvol.custom_subvol_auth(self.CLIENT_ID,
+                                               self.fs.data_pool_name)
+        self.user_mount.remount(client_id=self.CLIENT_ID,
+                                client_keyring=keyring,
+                                cephfs_mntpt=v1_subvol.gen_mnt_path())
+        self.writer = GenIoLoad(self.user_mount, '/',
+                                initial_wait=self.INITIAL_WAIT,
+                                raise_method=self.raise_method)
+        self.writer.start()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        # building v3 object, nothing more.
+        self.assertEqual(self.writer.is_alive(), True, self.IO_CRASHED_MSG)
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+
+        self.writer.stop()
+        # verify number of files written to ensure nothing was lost
+        self.writer.verify_num_of_files_written()
+
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
+    def test_with_subvol_client_with_snap(self):
+        '''
+        Test subvol upgrade from v1 to v3 when subvol is located in the default
+        subvol group, contains a snapshot and is under IO load via a client that
+        has caps only for the data path of the subvolume that is being upgraded.
+        '''
+        v1_subvol = SubvolV1Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v1_subvol.custom_create()
+        snap_name = v1_subvol.custom_create_snap()
+        v1_subvol.verify_custom_made_subvol()
+        v1_subvol.verify_custom_made_snap(snap_name)
+
+        keyring = v1_subvol.custom_subvol_auth(self.CLIENT_ID,
+                                               self.fs.data_pool_name)
+        self.user_mount.remount(client_id=self.CLIENT_ID,
+                                client_keyring=keyring,
+                                cephfs_mntpt=v1_subvol.gen_mnt_path())
+        self.writer = GenIoLoad(self.user_mount, '/',
+                                initial_wait=self.INITIAL_WAIT,
+                                raise_method=self.raise_method)
+        self.writer.start()
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v1_subvol.getpath()
+
+        # building v3 object, nothing more.
+        self.assertEqual(self.writer.is_alive(), True, self.IO_CRASHED_MSG)
+        v3_subvol = SubvolV3Helper(subvol=v1_subvol)
+        # verify the path returned by last getpath cmd
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        v3_subvol.verify_uuid()
+        v3_subvol.verify_layout()
+        v3_subvol.verify_meta_file()
+        v3_subvol.verify_subvol_ls_cmd()
+        v3_subvol.verify_subvol_getpath_cmd()
+        v3_subvol.verify_snap_ls_cmd(snap_name)
+        v3_subvol.verify_snap_getpath_cmd(snap_name, version=1)
+
+        self.writer.stop()
+        # verify number of files written to ensure nothing was lost
+        self.writer.verify_num_of_files_written()
+
+        v3_subvol.snap_rm(snap_name)
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()

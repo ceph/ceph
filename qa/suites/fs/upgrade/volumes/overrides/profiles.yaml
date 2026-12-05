@@ -1,0 +1,10 @@
+# Optional overrides for cephfs_volumes_upgrade. Subvolume create options are set
+# in qa/tasks/cephfs_volumes_upgrade.py on each helper (not via profile maps).
+overrides:
+  install:
+    # setfacl/getfacl, for ACL attrs on data dirs
+    extra_system_packages:
+      rpm:
+        - acl
+      deb:
+        - acl
