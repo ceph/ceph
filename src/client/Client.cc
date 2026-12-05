@@ -17442,6 +17442,11 @@ int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
 {
   std::scoped_lock lock(client_lock);
 
+  // the layout comes from the caller; a zeroed or bogus one would make
+  // the stripe math below divide by zero
+  if (!layout->is_valid())
+    return -EINVAL;
+
   inodeno_t ino = in->ino;
   uint32_t object_size = layout->object_size;
   uint32_t su = layout->stripe_unit;
