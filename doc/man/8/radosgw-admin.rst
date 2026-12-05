@@ -496,7 +496,9 @@ as follows:
 
 :command:`sync status`
   Show a summary of the multisite sync of this zone: its metadata sync, and its
-  data sync from each source zone.
+  data sync from each source zone. With ``--format=json`` (or another
+  formatter), emit a structured summary with typed shard counts and
+  behind-shard lists instead of the human-readable text.
 
 :command:`sync error list`
   List sync errors.
