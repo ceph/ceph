@@ -148,7 +148,7 @@ class HeaderedSeededRandomGenerator : public SeededRandomGenerator {
   void printDebugInformationDataBodyMismatchRange(
       uint64_t read_offset, uint64_t start_block_offset,
       uint64_t range_length_in_blocks, const bufferlist& bufferlist);
-  void printDebugInformationDataNotFoundRange(uint64_t ßread_offset,
+  void printDebugInformationDataNotFoundRange(uint64_t read_offset,
                                               uint64_t start_block_offset,
                                               uint64_t range_length_in_blocks,
                                               const bufferlist& bufferlist);

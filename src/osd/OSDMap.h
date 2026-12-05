@@ -727,6 +727,9 @@ public:
   /// the upgrade to pools over zones is committed: stretch pools follow
   /// this release's peering rules, and every OSD has OSD_STRETCH_ZONES
   bool stretch_zones() const { return test_flag(CEPH_OSDMAP_STRETCH_ZONES); }
+  /// sparse reads are committed: pools may carry FLAG_SUPPORTS_SPARSE_READS
+  /// and FLAG_PRESERVE_ALLOCATION, and every OSD has SPARSE_READS
+  bool sparse_reads() const { return test_flag(CEPH_OSDMAP_SPARSE_READS); }
   void set_flag(int f) { flags |= f; }
   void clear_flag(int f) { flags &= ~f; }
 
