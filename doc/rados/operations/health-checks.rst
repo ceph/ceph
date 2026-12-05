@@ -648,6 +648,29 @@ that the cluster can be monitored (for example, so that ``ceph -s`` information
 is available and up to date, and so that metrics can be scraped by Prometheus).
 
 
+BALANCER_INACTIVE
+_________________
+
+The balancer has been inactive for longer than
+``mgr/balancer/warn_inactive_after`` (default one day). The balancer is
+inactive when it is off or when its mode is ``none``. While it is inactive,
+PGs are not rebalanced and OSDs can slowly drift toward full.
+
+To turn the balancer back on, run the following commands:
+
+.. prompt:: bash $
+
+   ceph balancer mode <mode>
+   ceph balancer on
+
+If the balancer is kept off on purpose, disable the warning by running the
+following command:
+
+.. prompt:: bash $
+
+   ceph config set mgr mgr/balancer/warn_inactive_after 0
+
+
 MGR_MODULE_DEPENDENCY
 _____________________
 
