@@ -8319,6 +8319,7 @@ void BlueStore::inject_leaked(uint64_t len)
 					   min_alloc_size * 256, -1, &exts);
   ceph_assert(alloc_len >= 0); // generally we do not expect any errors
   if (fm->is_null_manager()) {
+    _mark_allocator_changed();
     return;
   }
 
@@ -8334,8 +8335,6 @@ void BlueStore::inject_leaked(uint64_t len)
 
 void BlueStore::inject_false_free(coll_t cid, ghobject_t oid)
 {
-  ceph_assert(!fm->is_null_manager());
-
   KeyValueDB::Transaction txn;
   OnodeRef o;
   CollectionRef c = _get_collection(cid);
@@ -8366,7 +8365,14 @@ void BlueStore::inject_false_free(coll_t cid, ghobject_t oid)
 	if (p->is_valid()) {
 	  dout(20) << __func__ << " release 0x" << std::hex << p->offset
 	           << "~" << p->length << std::dec << dendl;
-	  fm->release(p->offset, p->length, txn);
+          if (fm->is_null_manager()) {
+            interval_set<uint64_t> to_release;
+            to_release.insert(p->offset, p->length);
+            alloc->release(to_release);
+            _mark_allocator_changed();
+          } else {
+            fm->release(p->offset, p->length, txn);
+          }
 	  injected = true;
 	  break;
 	}
