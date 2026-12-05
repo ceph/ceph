@@ -3265,12 +3265,44 @@ SeaStore::Shard::_rmattrs(
   internal_context_t &ctx,
   Onode &onode)
 {
+  LOG_PREFIX(SeaStoreS::_rmattrs);
   onode.clear_object_info(*ctx.transaction);
   onode.clear_snapset(*ctx.transaction);
-  return omaptree_clear(
+
+  // The omap header is stored in the XATTR tree under
+  // OMAP_HEADER_XATTR_KEY (see _omap_set_header()), but it is not an
+  // xattr. RMATTRS must keep it, like the other ObjectStores do.
+  std::optional<ceph::bufferlist> header;
+  co_await omaptree_get_value(
+    *ctx.transaction,
+    get_omap_root(omap_type_t::XATTR, onode),
+    OMAP_HEADER_XATTR_KEY
+  ).si_then([&header](auto bl) {
+    header = std::move(bl);
+  }).handle_error_interruptible(
+    tm_iertr::pass_further{},
+    crimson::ct_error::enodata::handle([] {
+      // no omap header
+      return seastar::now();
+    })
+  );
+
+  co_await omaptree_clear(
     *ctx.transaction,
     get_omap_root(omap_type_t::XATTR, onode),
     onode);
+
+  if (header) {
+    DEBUGT("keep omap header, length=0x{:x}",
+           *ctx.transaction, header->length());
+    std::map<std::string, ceph::bufferlist> kvs;
+    kvs.emplace(OMAP_HEADER_XATTR_KEY, std::move(*header));
+    co_await omaptree_set_keys(
+      *ctx.transaction,
+      get_omap_root(omap_type_t::XATTR, onode),
+      onode,
+      std::move(kvs));
+  }
 }
 
 SeaStore::Shard::tm_ret
