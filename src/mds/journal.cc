@@ -476,10 +476,9 @@ void EMetaBlob::add_dir_context(CDir *dir, int mode)
   parents.splice(parents.begin(), maybe);
 
   dout(20) << "EMetaBlob::add_dir_context final: " << parents << dendl;
-  for (const auto& dentry : parents) {
-    ceph_assert(dentry->get_projected_linkage()->is_primary());
-    add_dentry(dentry, false);
-  }
+  const bool context_only = mds->mdcache->journal_context_only();
+  for (const auto& dentry : parents)
+    add_context_dentry(dentry, context_only);
 }
 
 void EMetaBlob::update_segment(LogSegmentRef const &ls)
@@ -505,7 +504,9 @@ void EMetaBlob::update_segment(LogSegmentRef const &ls)
 // EMetaBlob::fullbit
 
 void EMetaBlob::fullbit::encode(bufferlist& bl, uint64_t features) const {
-  ENCODE_START(9, 5, bl);
+  // a decoder that does not know STATE_CONTEXT_ONLY would replay the
+  // missing xattrs and old inodes as removed
+  ENCODE_START(10, is_context_only() ? 10 : 5, bl);
   encode(dn, bl);
   encode(dnfirst, bl);
   encode(dnlast, bl);
@@ -537,7 +538,7 @@ void EMetaBlob::fullbit::encode(bufferlist& bl, uint64_t features) const {
 }
 
 void EMetaBlob::fullbit::decode(bufferlist::const_iterator &bl) {
-  DECODE_START(9, bl);
+  DECODE_START(10, bl);
   decode(dn, bl);
   decode(dnfirst, bl);
   decode(dnlast, bl);
@@ -631,13 +632,19 @@ std::list<EMetaBlob::fullbit> EMetaBlob::fullbit::generate_test_instances()
   ls.emplace_back("/testdn", "", 0, 0, 0,
 		  _inode, fragtree, _xattrs, "", 0, empty_snapbl,
 		  false, nullptr);
+  ls.emplace_back("/testdn", "", 0, 0, 0,
+		  _inode, fragtree, nullptr, "", 0, empty_snapbl,
+		  STATE_CONTEXT_ONLY, nullptr);
   return ls;
 }
 
 void EMetaBlob::fullbit::update_inode(MDSRank *mds, CInode *in)
 {
   in->reset_inode(std::move(inode));
-  in->reset_xattrs(std::move(xattrs));
+  // a context-only fullbit has no xattrs and old inodes: keep those in
+  // the cache, the caller deals with an inode that has none yet
+  if (!is_context_only())
+    in->reset_xattrs(std::move(xattrs));
   if (in->is_dir()) {
     if (is_export_ephemeral_random()) {
       dout(15) << "random ephemeral pin on " << *in << dendl;
@@ -663,7 +670,11 @@ void EMetaBlob::fullbit::update_inode(MDSRank *mds, CInode *in)
   } else if (in->is_symlink()) {
     in->symlink = symlink;
   }
-  in->reset_old_inodes(std::move(old_inodes));
+  if (!is_context_only()) {
+    in->reset_old_inodes(std::move(old_inodes));
+    if (in->state_test(CInode::STATE_CONTEXTONLY))
+      mds->mdcache->context_only_inode_filled(in);
+  }
   if (in->is_any_old_inodes()) {
     snapid_t min_first = in->get_old_inodes()->rbegin()->first + 1;
     if (min_first > in->first)
@@ -1387,6 +1398,8 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	in = new CInode(mds->mdcache, dn->is_auth(), fb.dnfirst, fb.dnlast);
 	fb.update_inode(mds, in);
 	mds->mdcache->add_inode(in);
+	if (fb.is_context_only())
+	  mds->mdcache->add_context_only_inode(in);
 	if (!dn->get_linkage()->is_null()) {
 	  if (dn->get_linkage()->is_primary()) {
 	    unlinked[dn->get_linkage()->get_inode()] = dir;

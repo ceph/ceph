@@ -222,6 +222,7 @@ ostream& operator<<(ostream& out, const CInode& in)
   if (in.state_test(CInode::STATE_MISSINGOBJS)) out << " MISSINGOBJS";
   if (in.is_ephemeral_dist()) out << " DISTEPHEMERALPIN";
   if (in.is_ephemeral_rand()) out << " RANDEPHEMERALPIN";
+  if (in.state_test(CInode::STATE_CONTEXTONLY)) out << " CONTEXTONLY";
   if (in.is_freezing_inode()) out << " FREEZING=" << in.auth_pin_freeze_allowance;
   if (in.is_frozen_inode()) out << " FROZEN";
   if (in.is_frozen_auth_pin()) out << " FROZEN_AUTHPIN";
@@ -4542,6 +4543,8 @@ void CInode::_decode_base(bufferlist::const_iterator& p)
   decode(damage_flags, p);
   decode_snap(p);
   DECODE_FINISH(p);
+  if (state_test(STATE_CONTEXTONLY))
+    mdcache->context_only_inode_filled(this);
 }
 
 void CInode::_encode_locks_full(bufferlist& bl)
@@ -5459,6 +5462,8 @@ void CInode::dump(Formatter *f, int flags) const
       f->dump_string("state", "orphan");
     if (state_test(STATE_MISSINGOBJS))
       f->dump_string("state", "missingobjs");
+    if (state_test(STATE_CONTEXTONLY))
+      f->dump_string("state", "contextonly");
     f->close_section();
   }
 

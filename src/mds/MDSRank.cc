@@ -1956,6 +1956,10 @@ void MDSRank::replay_done()
   mdlog->get_journaler()->set_writeable();
   mdlog->get_journaler()->trim_tail();
 
+  // read back what context-only fullbits left out, while resolve and
+  // reconnect go on
+  mdcache->start_context_only_fill();
+
   if (mdsmap->get_tableserver() == whoami &&
       snapserver->upgrade_format()) {
     dout(1) << "upgrading snaptable format" << dendl;
@@ -2083,6 +2087,9 @@ void MDSRank::rejoin_done()
     mdcache->wait_for_uncommitted_fragments(new C_MDS_VoidFn(this, &MDSRank::rejoin_done));
     return;
   }
+
+  if (mdcache->wait_context_only_fill(new C_MDS_VoidFn(this, &MDSRank::rejoin_done)))
+    return;
 
   // funny case: is our cache empty?  no subtrees?
   if (!mdcache->is_subtrees()) {
@@ -4274,6 +4281,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_inject_journal_corrupt_dentry_first",
     "mds_inject_migrator_session_race",
     "mds_inject_rename_corrupt_dentry_first",
+    "mds_journal_context_only",
     "mds_kill_dirfrag_at",
     "mds_kill_shutdown_at",
     "mds_log_event_large_threshold",

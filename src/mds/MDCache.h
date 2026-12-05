@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -131,6 +132,17 @@ enum {
 
   l_mdc_cache_trim_throttle,
 
+  // inodes replay added from context-only fullbits
+  l_mdc_context_only_added,
+  // ... whose xattrs and old inodes were loaded from their dirfrag
+  l_mdc_context_only_loaded,
+  // ... that could not be loaded
+  l_mdc_context_only_failed,
+  // time from the first read to the last one done, at the last failover
+  l_mdc_context_only_fill_time,
+  // ... of which rejoin waited for the inodes the rejoin acks need
+  l_mdc_context_only_rejoin_wait,
+
   l_mdc_last,
 };
 
@@ -156,6 +168,8 @@ static const int PREDIRTY_DIR = 2;     // update parent dir mtime/size
 static const int PREDIRTY_SHALLOW = 4; // only go to immediate parent (for easier rollback)
 
 using namespace std::literals::chrono_literals;
+
+class C_IO_MDC_ContextOnlyFetched;
 
 class MDCache {
  public:
@@ -583,6 +597,37 @@ class MDCache {
   std::unordered_map<const CDentry*, smap_ckpt_ent> smap_ckpt_dentries;
   uint64_t smap_ckpt_gen = 0;
   bool smap_ckpt_warned = false;
+
+  /* mds_journal_context_only: the inodes on the path of an event, and the
+   * context of a subtree map, are journaled without xattrs and old inodes.
+   * Replay adds the inodes that are not in the cache yet without them, and
+   * they are filled in before the MDS answers any request: by the rejoin
+   * ack for a replica, from the parent dirfrag object for an auth inode.
+   */
+  bool journal_context_only();
+  void add_context_only_inode(CInode *in);
+  void context_only_inode_filled(CInode *in);
+  void start_context_only_fill();
+  bool wait_context_only_must();
+  bool wait_context_only_fill(MDSContext *c);
+  void _context_only_issue();
+  void _context_only_fetched(C_IO_MDC_ContextOnlyFetched *f, int r);
+  void _context_only_kick();
+  // flagged inodes; of them, the auth ones with a read queued or in flight
+  std::set<CInode*> context_only_inodes;
+  std::set<CInode*> context_only_requested;
+  // the ones the rejoin acks or cap imports need
+  std::set<CInode*> context_only_must;
+  bool context_only_must_computed = false;
+  bool context_only_must_waiting = false;
+  std::deque<C_IO_MDC_ContextOnlyFetched*> context_only_queue;
+  uint64_t context_only_inflight = 0;
+  MDSContext::vec context_only_waiters;
+  utime_t context_only_fill_start, context_only_must_since;
+  utime_t context_only_must_wait;
+  uint64_t context_only_fill_inodes = 0, context_only_fill_reads = 0;
+  bool journal_context_only_config = false;
+  bool context_only_warned = false;
   // the seq of the last checkpointed subtree map; 0: the next one is a reset
   uint64_t smap_ckpt_prev = 0;
 

@@ -200,6 +200,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
   export_ephemeral_random_config =  g_conf().get_val<bool>("mds_export_ephemeral_random");
   export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
+  journal_context_only_config = g_conf().get_val<bool>("mds_journal_context_only");
 
   symlink_recovery = g_conf().get_val<bool>("mds_symlink_recovery");
   kill_dirfrag_at = static_cast<enum dirfrag_killpoint>(g_conf().get_val<int64_t>("mds_kill_dirfrag_at"));
@@ -240,6 +241,8 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     /* copy to vector to avoid removals during iteration */
     ephemeral_pin_config_changed = true;
   }
+  if (changed.count("mds_journal_context_only"))
+    journal_context_only_config = g_conf().get_val<bool>("mds_journal_context_only");
   if (changed.count("mds_export_ephemeral_random")) {
     export_ephemeral_random_config = g_conf().get_val<bool>("mds_export_ephemeral_random");
     dout(10) << "Migrating any ephemeral random pinned inodes" << dendl;
@@ -376,6 +379,9 @@ void MDCache::remove_inode(CInode *o)
     ceph_assert(!dn->is_dirty());
     dn->dir->unlink_inode(dn);   // leave dentry ... FIXME?
   }
+
+  if (o->state_test(CInode::STATE_CONTEXTONLY))
+    context_only_inode_filled(o);
 
   if (o->is_dirty())
     o->mark_clean();
@@ -2705,6 +2711,7 @@ std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
   }
   const uint64_t gen = ++smap_ckpt_gen;
   const uint64_t features = mds->mdsmap->get_up_features();
+  const bool context_only = journal_context_only();
 
   auto mix = [](uint64_t h, uint64_t v) {
     return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
@@ -2775,16 +2782,18 @@ std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
 	    misc = mix(misc, ((uint64_t)f.value() << 32) ^ (f.bits() << 8) ^ (uint32_t)b);
 	  misc = mix(misc, in->is_ephemeral_rand());
 	  const auto& pi = in->get_projected_inode();
+	  // a context-only entry does not change with the xattrs or old inodes
 	  std::array<uint64_t, 8> sig = {
 	    (uint64_t)pi.get(), pi->version,
-	    (uint64_t)in->get_projected_xattrs().get(),
-	    (uint64_t)in->get_old_inodes().get(),
+	    context_only ? 1 : (uint64_t)in->get_projected_xattrs().get(),
+	    context_only ? 1 : (uint64_t)in->get_old_inodes().get(),
 	    (uint64_t)in->get_projected_srnode(),
 	    pdn->get_projected_version(), misc, place};
 	  if (fresh || e.sig != sig) {
 	    e.sig = sig;
 	    slump._get_dfull().clear();
-	    scratch.add_primary_dentry(slump, pdn, nullptr, 0);
+	    scratch.add_primary_dentry(slump, pdn, nullptr, context_only ?
+				       EMetaBlob::fullbit::STATE_CONTEXT_ONLY : 0);
 	    size_t off = arena.length();
 	    slump.get_dfull().back().encode(arena, features);
 	    bufferlist bl = take(off);
@@ -5929,6 +5938,11 @@ void MDCache::rejoin_gather_finish()
     return;
   }
 
+  // before the acks carry the inodes to the other MDSs
+  start_context_only_fill();
+  if (wait_context_only_must())
+    return;
+
   if (open_undef_inodes_dirfrags())
     return;
 
@@ -6622,6 +6636,305 @@ void MDCache::open_snaprealms()
   ceph_assert(rejoin_done);
   rejoin_done.release()->complete(0);
   reconnected_caps.clear();
+}
+
+bool MDCache::journal_context_only()
+{
+  if (!journal_context_only_config)
+    return false;
+  // An MDS that does not know context-only fullbits would replay them as
+  // inodes without xattrs, so wait until the file system has the feature.
+  if (mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_CONTEXT_ONLY))
+    return true;
+  if (!context_only_warned) {
+    dout(1) << "mds_journal_context_only is on, but the file system lacks"
+	    << " the incompat feature " << MDS_FEATURE_INCOMPAT_CONTEXT_ONLY
+	    << "; journaling whole inodes" << dendl;
+    context_only_warned = true;
+  }
+  return false;
+}
+
+void MDCache::add_context_only_inode(CInode *in)
+{
+  dout(20) << __func__ << " " << *in << dendl;
+  in->state_set(CInode::STATE_CONTEXTONLY);
+  context_only_inodes.insert(in);
+  if (logger)
+    logger->inc(l_mdc_context_only_added);
+}
+
+void MDCache::context_only_inode_filled(CInode *in)
+{
+  dout(20) << __func__ << " " << *in << dendl;
+  in->state_clear(CInode::STATE_CONTEXTONLY);
+  context_only_inodes.erase(in);
+  // a read that is queued or in flight for it still completes, and
+  // _context_only_kick() runs then
+  context_only_requested.erase(in);
+  context_only_must.erase(in);
+}
+
+class C_IO_MDC_ContextOnlyFetched : public MDCacheIOContext {
+public:
+  dirfrag_t df;
+  object_t oid;
+  std::vector<vinodeno_t> inos;
+  std::set<std::string> keys;
+  std::map<std::string, bufferlist> vals;
+  int rval = 0;
+  C_IO_MDC_ContextOnlyFetched(MDCache *c, dirfrag_t d, object_t o) :
+    MDCacheIOContext(c), df(d), oid(std::move(o)) {}
+  void finish(int r) override {
+    mdcache->_context_only_fetched(this, r < 0 ? r : rval);
+  }
+  void print(std::ostream& out) const override {
+    out << "context_only_fetch(" << df << ")";
+  }
+};
+
+/*
+ * Fill in the xattrs and old inodes of the auth inodes that replay added
+ * from context-only fullbits.  Every change of them since the inode was
+ * last stored is journaled in a whole fullbit, which replay applies and
+ * which clears the flag, so the copy in the parent dirfrag object is the
+ * current one.  Replicas get theirs with the rejoin ack.
+ *
+ * The reads start when replay is done, so that they overlap with resolve,
+ * reconnect and the exchange of the rejoin messages.  Only the inodes the
+ * rejoin acks or cap imports carry hold up rejoin_gather_finish(); the
+ * others are waited for before the MDS goes active, see
+ * wait_context_only_fill().  Called again from rejoin_gather_finish() for
+ * the inodes that became ours in resolve.
+ */
+void MDCache::start_context_only_fill()
+{
+  if (context_only_inodes.size() == context_only_requested.size())
+    return;
+
+  std::map<CDir*, C_IO_MDC_ContextOnlyFetched*> fetch;
+  size_t n = 0, nonauth = 0, deferred = 0;
+  for (CInode *in : context_only_inodes) {
+    if (context_only_requested.count(in))
+      continue;
+    CDentry *dn = in->get_parent_dn();
+    if (!in->is_auth() || !dn || !dn->get_dir()->is_auth()) {
+      ++nonauth;
+      continue;
+    }
+    CDir *dir = dn->get_dir();
+    if (mds->is_replay() && !uncommitted_fragments.empty()) {
+      // an uncommitted fragment op is rolled back when resolve or
+      // reconnect starts: read after that, from the frags it leaves
+      bool busy = false;
+      for (const auto& [df, uf] : uncommitted_fragments) {
+	if (df.ino == dir->ino()) {
+	  busy = true;
+	  break;
+	}
+      }
+      if (busy) {
+	++deferred;
+	continue;
+      }
+    }
+    auto& fin = fetch[dir];
+    if (!fin)
+      fin = new C_IO_MDC_ContextOnlyFetched(this, dir->dirfrag(),
+					    dir->get_ondisk_object());
+    std::string key;
+    dn->key().encode(key);
+    fin->keys.insert(std::move(key));
+    fin->inos.push_back(in->vino());
+    context_only_requested.insert(in);
+    ++n;
+  }
+  dout(10) << __func__ << " " << n << " auth inodes in " << fetch.size()
+	   << " dirfrags, " << nonauth << " replicas wait for the rejoin ack, "
+	   << deferred << " wait for a fragment rollback" << dendl;
+  if (fetch.empty())
+    return;
+  if (context_only_fill_start == utime_t())
+    context_only_fill_start = ceph_clock_now();
+  context_only_fill_inodes += n;
+  context_only_fill_reads += fetch.size();
+  for (auto& [dir, fin] : fetch)
+    context_only_queue.push_back(fin);
+  _context_only_issue();
+}
+
+void MDCache::_context_only_issue()
+{
+  // at most half of the objecter throttle: a full one would block in
+  // op_submit with mds_lock held
+  uint64_t window = g_conf().get_val<uint64_t>(
+      "mds_journal_context_only_fill_max_inflight");
+  if (auto ops = g_conf().get_val<uint64_t>("objecter_inflight_ops"); ops)
+    window = std::min<uint64_t>(window, std::max<uint64_t>(1, ops / 2));
+  window = std::max<uint64_t>(1, window);
+  int count = 0;
+  while (context_only_inflight < window && !context_only_queue.empty()) {
+    auto fin = context_only_queue.front();
+    context_only_queue.pop_front();
+    ObjectOperation rd;
+    rd.omap_get_vals_by_keys(fin->keys, &fin->vals, &fin->rval);
+    ++context_only_inflight;
+    mds->objecter->read(fin->oid, object_locator_t(mds->get_metadata_pool()),
+			rd, CEPH_NOSNAP, nullptr, 0,
+			new C_OnFinisher(fin, mds->finisher));
+    if (!(++count % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+  }
+}
+
+void MDCache::_context_only_fetched(C_IO_MDC_ContextOnlyFetched *f, int r)
+{
+  dout(10) << __func__ << " " << f->df << " " << f->inos.size()
+	   << " inodes, " << f->vals.size() << " found, r=" << r << dendl;
+  ceph_assert(context_only_inflight > 0);
+  --context_only_inflight;
+  for (const auto& vino : f->inos) {
+    CInode *in = get_inode(vino);
+    if (!in || !in->state_test(CInode::STATE_CONTEXTONLY))
+      continue;  // trimmed, or filled meanwhile
+    CDentry *dn = in->get_parent_dn();
+    std::string key;
+    if (dn)
+      dn->key().encode(key);
+    auto it = dn ? f->vals.find(key) : f->vals.end();
+    bool ok = false;
+    if (r >= 0 && it != f->vals.end()) {
+      try {
+	auto q = it->second.cbegin();
+	snapid_t first;
+	char type;
+	decode(first, q);
+	decode(type, q);
+	if (type == 'i' || type == 'I') {
+	  InodeStore st;
+	  if (type == 'i') {
+	    mempool::mds_co::string alternate_name;
+	    DECODE_START(2, q);
+	    if (struct_v >= 2)
+	      decode(alternate_name, q);
+	    st.decode(q);
+	    DECODE_FINISH(q);
+	  } else {
+	    st.decode_bare(q);
+	  }
+	  if (st.inode->ino == in->ino()) {
+	    in->reset_xattrs(std::move(st.xattrs));
+	    in->reset_old_inodes(std::move(st.old_inodes));
+	    if (in->is_any_old_inodes()) {
+	      snapid_t min_first = in->get_old_inodes()->rbegin()->first + 1;
+	      if (min_first > in->first)
+		in->first = min_first;
+	    }
+	    ok = true;
+	  }
+	}
+      } catch (const ceph::buffer::error& e) {
+	dout(0) << __func__ << " bad dentry in " << f->df << ": " << e.what()
+		<< dendl;
+      }
+    }
+    context_only_inode_filled(in);
+    if (ok) {
+      dout(15) << __func__ << " filled " << *in << dendl;
+      logger->inc(l_mdc_context_only_loaded);
+    } else {
+      // The stored dentry is gone or broken: the same as a dentry that
+      // cannot be loaded, so record it in the damage table.
+      logger->inc(l_mdc_context_only_failed);
+      CachedStackStringStream css;
+      *css << "could not load the xattrs and old inodes of " << in->ino()
+	   << " (journaled as path context) from " << f->df << ", r=" << r;
+      dout(0) << css->strv() << dendl;
+      mds->clog->error() << css->strv();
+      if (dn)
+	dn->get_dir()->go_bad_dentry(dn->last, dn->get_name());
+    }
+  }
+  _context_only_issue();
+  _context_only_kick();
+}
+
+void MDCache::_context_only_kick()
+{
+  if (context_only_must_waiting && context_only_must.empty()) {
+    context_only_must_waiting = false;
+    context_only_must_wait += ceph_clock_now() - context_only_must_since;
+    if (mds->is_rejoin() && rejoin_gather.empty() &&
+	rejoin_ack_gather.count(mds->get_nodeid()))
+      rejoin_gather_finish();
+  }
+  if (context_only_requested.empty() && context_only_inflight == 0 &&
+      context_only_queue.empty() && context_only_fill_start != utime_t()) {
+    dout(1) << "context-only fill: " << context_only_fill_inodes
+	    << " inodes from " << context_only_fill_reads << " dirfrags in "
+	    << (ceph_clock_now() - context_only_fill_start)
+	    << " s, rejoin waited " << context_only_must_wait << " s" << dendl;
+    logger->tset(l_mdc_context_only_fill_time,
+		 ceph_clock_now() - context_only_fill_start);
+    logger->tset(l_mdc_context_only_rejoin_wait, context_only_must_wait);
+    context_only_fill_start = utime_t();
+    finish_contexts(g_ceph_context, context_only_waiters);
+  }
+}
+
+/*
+ * Called by rejoin_gather_finish(): the rejoin acks carry the replicated
+ * inodes whole, and the cap imports send the xattrs to the clients, so
+ * those inodes must be filled first.  Their reads go to the head of the
+ * queue.
+ */
+bool MDCache::wait_context_only_must()
+{
+  if (!context_only_must_computed) {
+    context_only_must_computed = true;
+    for (CInode *in : context_only_requested) {
+      if (in->is_replicated() || cap_imports.count(in->ino()) ||
+	  rejoin_peer_exports.count(in->ino()))
+	context_only_must.insert(in);
+    }
+    if (!context_only_must.empty()) {
+      std::stable_partition(context_only_queue.begin(),
+			    context_only_queue.end(),
+	  [this](C_IO_MDC_ContextOnlyFetched *f) {
+	    for (const auto& vino : f->inos) {
+	      CInode *in = get_inode(vino);
+	      if (in && context_only_must.count(in))
+		return true;
+	    }
+	    return false;
+	  });
+    }
+    dout(10) << __func__ << " " << context_only_must.size() << " of "
+	     << context_only_requested.size() << " inodes needed before the"
+	     << " rejoin acks" << dendl;
+  }
+  if (context_only_must.empty())
+    return false;
+  if (!context_only_must_waiting) {
+    context_only_must_waiting = true;
+    context_only_must_since = ceph_clock_now();
+  }
+  return true;
+}
+
+/*
+ * Called by MDSRank::rejoin_done(): no request may see an inode without
+ * its xattrs, and nothing may store one.
+ */
+bool MDCache::wait_context_only_fill(MDSContext *c)
+{
+  if (context_only_requested.empty() && context_only_inflight == 0 &&
+      context_only_queue.empty())
+    return false;
+  dout(1) << " waiting for " << context_only_requested.size()
+	  << " context-only inodes to be filled" << dendl;
+  context_only_waiters.push_back(c);
+  return true;
 }
 
 bool MDCache::open_undef_inodes_dirfrags()
@@ -14599,6 +14912,17 @@ void MDCache::register_perfcounters()
     pcb.add_u64_counter(l_mdc_cache_trim_throttle, "cache_trim_throttle",
                         "Cache trim throttle counter", "ctt",
                         PerfCountersBuilder::PRIO_INTERESTING);
+
+    pcb.add_u64_counter(l_mdc_context_only_added, "context_only_added",
+                        "Inodes added by replay from context-only fullbits");
+    pcb.add_u64_counter(l_mdc_context_only_loaded, "context_only_loaded",
+                        "Context-only inodes filled in from their dirfrag");
+    pcb.add_u64_counter(l_mdc_context_only_failed, "context_only_failed",
+                        "Context-only inodes that could not be filled in");
+    pcb.add_time(l_mdc_context_only_fill_time, "context_only_fill_time",
+                 "Time to fill in the context-only inodes at the last failover");
+    pcb.add_time(l_mdc_context_only_rejoin_wait, "context_only_rejoin_wait",
+                 "Time rejoin waited for context-only inodes at the last failover");
 
     logger.reset(pcb.create_perf_counters());
     g_ceph_context->get_perfcounters_collection()->add(logger.get());

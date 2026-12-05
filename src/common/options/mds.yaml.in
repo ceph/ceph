@@ -817,6 +817,48 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_journal_context_only_fill_max_inflight
+  type: uint
+  level: advanced
+  desc: Maximum number of dirfrag reads in flight to fill in context-only inodes
+  long_desc: Before the MDS serves requests after replay, the xattrs and old
+    inodes of context-only inodes are read from their dirfrag objects, with
+    at most this many reads in flight.  The value is capped at half of
+    objecter_inflight_ops, so the reads never block on the objecter throttle
+    with mds_lock held.
+  default: 512
+  min: 1
+  services:
+  - mds
+  see_also:
+  - mds_journal_context_only
+  - objecter_inflight_ops
+  flags:
+  - runtime
+- name: mds_journal_context_only
+  type: bool
+  level: advanced
+  desc: Journal the inodes that only give an event its path, and the context
+    of a subtree map, without their xattrs and old inodes
+  long_desc: Every journal event, and every subtree map, carries the inodes of
+    the dirs on the way to the dirs it changes, or to the subtree roots and
+    bounds.  Their xattrs and old inodes (one per snapshot that changed the
+    dir) can be most of the subtree map.  With this option they are left out
+    of these inodes.  Replay keeps the xattrs and old inodes of an inode that
+    is in the cache already, and fills them in for the others before the MDS
+    serves requests, from the dirfrag objects for its own inodes and from the
+    rejoin of the other MDSs for replicas.  An MDS without this support
+    cannot replay such a journal, so the option takes effect only once the
+    file system has the incompat feature "context-only journal inodes", which
+    it gets only on request, with ceph fs compat <fs> add_incompat 14
+    "context-only journal inodes".
+  default: false
+  services:
+  - mds
+  see_also:
+  - mds_subtree_map_checkpoint
+  flags:
+  - runtime
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced

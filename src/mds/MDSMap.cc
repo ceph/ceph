@@ -80,6 +80,7 @@ CompatSet MDSMap::get_compat_set_all() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_CONTEXT_ONLY);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
@@ -112,6 +113,7 @@ CompatSet MDSMap::get_compat_set_default() {
  */
 static const CompatSet::Feature incompat_on_request[] = {
   MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT,
+  MDS_FEATURE_INCOMPAT_CONTEXT_ONLY,
 };
 
 const CompatSet::Feature* MDSMap::find_incompat_on_request(uint64_t id)
