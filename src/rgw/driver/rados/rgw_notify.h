@@ -81,6 +81,7 @@ struct reservation_t {
   const std::string user_tenant;
   const std::string req_id;
   std::string source_ip;
+  ceph::coarse_mono_time reserve_time;
   optional_yield yield;
 
   /* ctor for rgw_op callers */
