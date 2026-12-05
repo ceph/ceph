@@ -976,7 +976,10 @@ class RgwBucketUi(RgwBucket):
 class RgwUser(RgwRESTController):
     @staticmethod
     def _keys_allowed():
-        permissions = AuthManager.get_user(JwtManager.get_username()).permissions_dict()
+        user = AuthManager.get_current_user()
+        if user is None:
+            return False
+        permissions = user.permissions_dict()
         edit_permissions = [Permission.CREATE, Permission.UPDATE, Permission.DELETE]
         return Scope.RGW in permissions and Permission.READ in permissions[Scope.RGW] \
             and len(set(edit_permissions).intersection(set(permissions[Scope.RGW]))) > 0

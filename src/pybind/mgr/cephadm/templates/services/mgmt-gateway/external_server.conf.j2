@@ -98,6 +98,9 @@ server {
         auth_request_set $token $upstream_http_x_auth_request_access_token;
         proxy_set_header X-Access-Token $token;
 
+        auth_request_set $id_token $upstream_http_authorization;
+        proxy_set_header X-Id-Token $id_token;
+
         auth_request_set $auth_cookie $upstream_http_set_cookie;
         add_header Set-Cookie $auth_cookie;
 

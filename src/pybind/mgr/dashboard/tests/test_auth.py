@@ -30,6 +30,28 @@ class JwtManagerTest(unittest.TestCase):
         self.assertEqual(decoded_token['iss'], 'ceph-dashboard')
         self.assertEqual(decoded_token['username'], 'my-username')
 
+    def test_gen_token_extra_claims(self):
+        mgr.get_module_option.return_value = JwtManager.JWT_TOKEN_TTL
+        mgr.get_store.return_value = 'jwt_secret'
+        token = JwtManager.gen_token(
+            'sso-user',
+            extra_claims={'sso': 'oauth2', 'idp': 'https://idp.example', 'roles': ['read-only']}
+        )
+        decoded = JwtManager.decode_token(token)
+        self.assertEqual(decoded['sso'], 'oauth2')
+        self.assertEqual(decoded['idp'], 'https://idp.example')
+        self.assertEqual(decoded['roles'], ['read-only'])
+
+    def test_tampered_token_rejected(self):
+        mgr.get_module_option.return_value = JwtManager.JWT_TOKEN_TTL
+        mgr.get_store.return_value = 'jwt_secret'
+        token = JwtManager.gen_token('my-username')
+        parts = token.split('.')
+        forged = f'{parts[0]}.{parts[1]}.{parts[2][:-4]}xxxx'
+        from dashboard.exceptions import InvalidTokenError
+        with self.assertRaises(InvalidTokenError):
+            JwtManager.decode_token(forged)
+
 
 class AuthTest(ControllerTestCase):
 

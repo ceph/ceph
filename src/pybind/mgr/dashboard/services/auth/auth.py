@@ -134,31 +134,28 @@ class JwtManager(object):
 
     @classmethod
     def decode(cls, message, secret):
-        oauth2_sso_protocol = mgr.SSO_DB.protocol == AuthType.OAUTH2
         split_message = message.split(".")
+        if len(split_message) != 3:
+            raise InvalidTokenError()
         base64_header = split_message[0]
         base64_message = split_message[1]
         base64_secret = split_message[2]
 
         decoded_header = decode_jwt_segment(base64_header)
 
-        if decoded_header['alg'] != cls.JWT_ALGORITHM and not oauth2_sso_protocol:
+        if decoded_header['alg'] != cls.JWT_ALGORITHM:
             raise InvalidAlgorithmError()
 
-        incoming_secret = ''
-        if decoded_header['alg'] == cls.JWT_ALGORITHM:
-            incoming_secret = base64.urlsafe_b64encode(hmac.new(
-                bytes(secret, 'UTF-8'),
-                msg=bytes(base64_header + "." + base64_message, 'UTF-8'),
-                digestmod=hashlib.sha256
-            ).digest()).decode('UTF-8').replace("=", "")
+        incoming_secret = base64.urlsafe_b64encode(hmac.new(
+            bytes(secret, 'UTF-8'),
+            msg=bytes(base64_header + "." + base64_message, 'UTF-8'),
+            digestmod=hashlib.sha256
+        ).digest()).decode('UTF-8').replace("=", "")
 
-        if base64_secret != incoming_secret and not oauth2_sso_protocol:
+        if not hmac.compare_digest(base64_secret, incoming_secret):
             raise InvalidTokenError()
 
         decoded_message = decode_jwt_segment(base64_message)
-        if oauth2_sso_protocol:
-            decoded_message['username'] = decoded_message['sub']
         now = int(time.time())
         if decoded_message['exp'] < now:
             raise ExpiredSignatureError()
@@ -166,7 +163,7 @@ class JwtManager(object):
         return decoded_message
 
     @classmethod
-    def gen_token(cls, username, ttl: Optional[int] = None):
+    def gen_token(cls, username, ttl: Optional[int] = None, extra_claims: Optional[dict] = None):
         if not cls._secret:
             cls.init()
         if ttl is None:
@@ -181,6 +178,8 @@ class JwtManager(object):
             'iat': now,
             'username': username
         }
+        if extra_claims:
+            payload.update(extra_claims)
         return cls.encode(payload, cls._secret)  # type: ignore
 
     @classmethod
@@ -192,10 +191,6 @@ class JwtManager(object):
     @classmethod
     # pylint: disable=protected-access
     def get_token(cls, request: cherrypy._ThreadLocalProxy):
-        if mgr.SSO_DB.protocol == AuthType.OAUTH2:
-            # Avoids circular import
-            from .oauth2 import OAuth2
-            return OAuth2.get_token(request)
         auth_cookie_name = 'token'
         try:
             # use cookie
@@ -224,22 +219,47 @@ class JwtManager(object):
         return getattr(cls.LOCAL_USER, 'username', None)
 
     @classmethod
+    def _user_from_sso_token(cls, dtoken):
+        # Avoid circular import
+        from .oauth2 import OAuth2
+
+        if mgr.SSO_DB.protocol != AuthType.OAUTH2:
+            cls.logger.debug('SSO session rejected: OAuth2 protocol not active')  # type: ignore
+            return None
+        configured_issuer = OAuth2.configured_issuer()
+        token_idp = (dtoken.get('idp') or '').rstrip('/')
+        if not configured_issuer or token_idp != configured_issuer.rstrip('/'):
+            cls.logger.debug(  # type: ignore
+                'SSO session rejected: idp mismatch (token=%s configured=%s)',
+                token_idp, configured_issuer
+            )
+            return None
+        return OAuth2.build_transient_user(
+            username=dtoken['username'],
+            role_names=list(dtoken.get('roles') or []),
+            name=dtoken.get('name'),
+        )
+
+    @classmethod
     def get_user(cls, token):
         try:
             dtoken = cls.decode_token(token)
-            if 'jti' in dtoken:
-                if not cls.is_blocklisted(dtoken['jti']):
-                    user = AuthManager.get_user(dtoken['username'])
-                    if 'iat' in dtoken and user.last_update <= dtoken['iat']:
-                        return user
-                    cls.logger.debug(  # type: ignore
-                        "user info changed after token was issued, iat=%s last_update=%s",
-                        dtoken['iat'], user.last_update
-                    )
-                else:
-                    cls.logger.debug('Token is block-listed')  # type: ignore
-            else:
+            if 'jti' not in dtoken:
                 cls.logger.debug('Missing jti claim in token')  # type: ignore
+                return None
+            if cls.is_blocklisted(dtoken['jti']):
+                cls.logger.debug('Token is block-listed')  # type: ignore
+                return None
+            if dtoken.get('sso') == 'oauth2':
+                return cls._user_from_sso_token(dtoken)
+
+            user = AuthManager.get_user(dtoken['username'])
+            if 'iat' in dtoken and user.last_update <= dtoken['iat']:
+                return user
+            cls.logger.debug(  # type: ignore
+                "user info changed after token was issued, iat=%s last_update=%s",
+                dtoken['iat'], user.last_update
+            )
         except ExpiredSignatureError:
             cls.logger.debug("Token has expired")  # type: ignore
         except InvalidTokenError:
@@ -293,6 +313,11 @@ class AuthManager(object):
         return cls.AUTH_PROVIDER.get_user(username)  # type: ignore
 
     @classmethod
+    def get_current_user(cls):
+        """Return the User resolved for this request (local or transient SSO)."""
+        return getattr(cherrypy.request, 'user', None)
+
+    @classmethod
     def authenticate(cls, username, password):
         return cls.AUTH_PROVIDER.authenticate(username, password)  # type: ignore
 
@@ -309,11 +334,17 @@ class AuthManagerTool(cherrypy.Tool):
 
     def _check_authentication(self):
         JwtManager.reset_user()
+        if hasattr(cherrypy.request, 'user'):
+            try:
+                delattr(cherrypy.request, 'user')
+            except AttributeError:
+                pass
         token = JwtManager.get_token(cherrypy.request)
         if token:
             user = JwtManager.get_user(token)
             if user:
-                self._check_authorization(user.username)
+                cherrypy.request.user = user
+                self._check_authorization(user)
                 return
 
         resp_head = cherrypy.response.headers
@@ -330,13 +361,13 @@ class AuthManagerTool(cherrypy.Tool):
         raise cherrypy.HTTPError(401, 'You are not authorized to access '
                                       'that resource')
 
-    def _check_authorization(self, username):
+    def _check_authorization(self, user):
         self.logger.debug("checking authorization...")
         handler = cherrypy.request.handler.callable
         controller = handler.__self__
         sec_scope = getattr(controller, '_security_scope', None)
         sec_perms = getattr(handler, '_security_permissions', None)
-        JwtManager.set_user(username)
+        JwtManager.set_user(user.username)
 
         if not sec_scope:
             # controller does not define any authorization restrictions
@@ -351,7 +382,7 @@ class AuthManagerTool(cherrypy.Tool):
             raise cherrypy.HTTPError(403, "You don't have permissions to "
                                           "access that resource")
 
-        if not AuthManager.authorize(username, sec_scope, sec_perms):
+        if not user.authorize(sec_scope, sec_perms):
             raise cherrypy.HTTPError(403, "You don't have permissions to "
                                           "access that resource")
 
