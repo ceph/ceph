@@ -3891,31 +3891,13 @@ bool CDir::should_split_fast() const
   auto fragment_fast_factor = balancer->get_bal_fragment_fast_factor();
   int64_t fast_limit = split_size * fragment_fast_factor;
 
-  // Fast path: the sum of accounted size and null dentries does not
-  // exceed threshold: we definitely are not over it.
-  if (get_frag_size() + get_num_head_null() <= fast_limit) {
-    return false;
-  }
-
-  // Fast path: the accounted size of the frag exceeds threshold: we
-  // definitely are over it
-  if (get_frag_size() > fast_limit) {
-    return true;
-  }
-
-  int64_t effective_size = 0;
-
-  for (const auto &p : items) {
-    const CDentry *dn = p.second;
-    if (!dn->get_projected_linkage()->is_null()) {
-      effective_size++;
-
-      if (effective_size > fast_limit) [[unlikely]]
-	return true;
-    }
-  }
-
-  return false;
+  // The projected fragstat already counts every head dentry with a
+  // projected primary or remote linkage, including the ones whose
+  // create or link is still waiting for the journal.  Only the linked
+  // snapshot dentries are not in it.  Do not walk the dentries: this
+  // runs for every write completion in the directory, and with a split
+  // pending the walk covers the whole (big) fragment each time.
+  return get_frag_size() + get_num_snap_items() > fast_limit;
 }
 
 bool CDir::should_merge() const
