@@ -594,6 +594,7 @@ public:
     read_hit_hot = 0;
     read_hit_cold = 0;
     root.reset();
+    omap_roots.clear();
     offset = 0;
     delayed_temp_offset = 0;
     clear_read_set();
@@ -798,6 +799,43 @@ public:
   RootBlockRef peek_root() {
     return root;
   }
+
+  /*
+   * omap_roots
+   *
+   * Roots of the omap and xattr trees that this transaction loaded or made,
+   * by laddr. The OSD sends one store op for each xattr, and each op looks
+   * up the same root again; this saves an LBA walk for each lookup after
+   * the first. Cleared when the transaction is reset, like root.
+   *
+   * The table holds the extent as the transaction first saw it, so
+   * get_omap_root_view() returns its view in this transaction: the private
+   * copy after a change, or null after this transaction retired it. An
+   * insert on the stored stable extent would ask duplicate_for_write for a
+   * second copy.
+   */
+  CachedExtentRef get_omap_root_view(laddr_t laddr) {
+    auto it = omap_roots.find(laddr);
+    if (it == omap_roots.end()) {
+      return CachedExtentRef();
+    }
+    auto view = it->second->maybe_get_transactional_view(*this);
+    if (!view || !view->is_valid()) {
+      // retired by a split, a merge or a clear in this transaction
+      omap_roots.erase(it);
+      return CachedExtentRef();
+    }
+    return CachedExtentRef(view);
+  }
+  void set_omap_root(laddr_t laddr, CachedExtentRef extent) {
+    omap_roots[laddr] = std::move(extent);
+  }
+  void drop_omap_root(laddr_t laddr) {
+    omap_roots.erase(laddr);
+  }
+  size_t get_num_omap_roots() const {
+    return omap_roots.size();
+  }
 private:
   friend class Cache;
   friend Ref make_test_transaction();
@@ -927,6 +965,9 @@ private:
   const bool weak;
 
   RootBlockRef root;        ///< ref to root if read or written by transaction
+
+  /// omap/xattr tree roots by laddr, see find_omap_root()
+  std::unordered_map<laddr_t, CachedExtentRef> omap_roots;
 
   device_off_t offset = 0; ///< relative offset of next block
   device_off_t delayed_temp_offset = 0;
