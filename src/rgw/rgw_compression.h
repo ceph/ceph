@@ -13,6 +13,7 @@
 #include "rgw_op.h"
 #include "rgw_compression_types.h"
 #include "rgw_crypt.h"
+#include "rgw_cksum_pipe.h"
 
 int rgw_compression_info_from_attr(const bufferlist& attr,
                                    bool& need_decompress,
@@ -92,6 +93,7 @@ protected:
   std::unique_ptr<RGWPutObj_BlockEncrypt> encrypt_filter;
   CompressorRef compressor_plugin;
   std::optional<RGWPutObj_Compress> compressor;
+  std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
 
   virtual int get_decrypt_crypt(const DoutPrefixProvider* dpp,
                                 optional_yield y,
@@ -112,6 +114,11 @@ protected:
 
   virtual void mark_compressed() = 0;
   virtual void on_obj_size_changed(uint64_t new_size) {}
+
+  /* a checksum to compute over the S3-visible data of the copy */
+  virtual rgw::cksum::Type get_cksum_type() const {
+    return rgw::cksum::Type::none;
+  }
 
 public:
   RGWRecompressDPF(CephContext* cct_,
@@ -211,6 +218,15 @@ public:
         dest_comp != "random" &&
         ((!src_compressed && dest_comp == "none") ||
          (src_compressed && src_comp_type == dest_comp));
+
+    /*
+     * A checksum covers the S3-visible data, so it can only be computed
+     * after decompression. Force the decompress/recompress path even when
+     * the codec is unchanged.
+     */
+    if (src_compressed && get_cksum_type() != rgw::cksum::Type::none) {
+      compression_matches = false;
+    }
 
     /*
      * Decompress decision — must happen after decrypt and
@@ -339,6 +355,15 @@ public:
       attrs.erase(RGW_ATTR_COMPRESSION);
     }
 
+    const rgw::cksum::Type cksum_type = get_cksum_type();
+    if (cksum_type != rgw::cksum::Type::none) {
+      /* outermost filter: sees the S3-visible data before compression */
+      cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+          processor, cksum_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+          rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+      processor = cksum_filter.get();
+    }
+
     cb.set_processor(processor);
 
     // skip fixup for empty objects — size-1 underflows to max uint
@@ -397,6 +422,12 @@ public:
       sz_bl.append(std::to_string(orig_size));
       attrs[RGW_ATTR_CRYPT_ORIGINAL_SIZE] = std::move(sz_bl);
       attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
+    }
+    if (cksum_filter) {
+      const auto& cksum = cksum_filter->finalize();
+      bufferlist bl;
+      cksum.encode(bl);
+      attrs[RGW_ATTR_CKSUM] = std::move(bl);
     }
   }
 
