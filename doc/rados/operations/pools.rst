@@ -482,8 +482,8 @@ Associating a Pool with an Application
 Each pool must be associated with an application before it can be used. Pools
 that are intended for use with CephFS and pools that are created automatically
 by RGW are associated automatically. Pools that are intended for use with RBD
-should be initialized via the dashboard or the ``rbd`` CLI tool (see `Block Device Commands`_ for
-more information).
+should be initialized via the dashboard or the ``rbd`` CLI tool (see :ref:`Block
+Device Commands <rbd-create-pool>` for more information).
 
 For unusual use cases you can associate a free-form application name to a
 pool by running the following command:
@@ -931,7 +931,7 @@ You may set values for the following keys:
 
 .. describe:: allow_ec_overwrites
    
-   :Description: Determines whether writes to an erasure-coded pool are allowed to update only part of a RADOS object. This allows CephFS and RBD to use an EC (erasure-coded) pool for user data (but not for metadata). For more details, see `Erasure Coding with Overwrites`_.
+   :Description: Determines whether writes to an erasure-coded pool are allowed to update only part of a RADOS object. This allows CephFS and RBD to use an EC (erasure-coded) pool for user data (but not for metadata). For more details, see :ref:`Erasure Coding with Overwrites <rados_ops_erasure_coding_overwrites>`.
    :Type: Boolean
 
    .. versionadded:: 12.2.0
@@ -1452,7 +1452,5 @@ Here are the breakdowns of the argument:
    :Required: Yes.
 
 .. _Bloom Filter: https://en.wikipedia.org/wiki/Bloom_filter
-.. _Erasure Coding with Overwrites: ../erasure-code#erasure-coding-with-overwrites
-.. _Block Device Commands: ../../../rbd/rados-rbd-cmds/#create-a-block-device-pool
 .. _pgcalc: ../pgcalc
 

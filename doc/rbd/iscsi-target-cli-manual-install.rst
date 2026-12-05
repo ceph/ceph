@@ -190,6 +190,4 @@ ceph-iscsi
       systemctl start rbd-target-api
 
 Installation is complete. Proceed to the setup section in the
-`main ceph-iscsi CLI page`_.
-
-.. _`main ceph-iscsi CLI page`: ../iscsi-target-cli
+:doc:`main ceph-iscsi CLI page <iscsi-target-cli>`.

@@ -35,7 +35,7 @@ Manual Tuning
 In some cases, it might be advisable to override some of the defaults. For
 example, you might determine that it is wise to set a pool's replica size and
 to override the default number of placement groups in the pool. You can set
-these values when running `pool`_ commands. 
+these values when running :doc:`pool </rados/operations/pools>` commands.
 
 See Also
 --------
@@ -80,6 +80,4 @@ See :ref:`pg-autoscaler`.
 .. confval:: osd_max_pg_per_osd_hard_ratio
 .. confval:: osd_pool_default_flag_ec_optimizations
 
-.. _pool: ../../operations/pools
 .. _Monitoring OSDs and PGs: ../../operations/monitoring-osd-pg#peering
-.. _Weighting Bucket Items: ../../operations/crush-map#weightingbucketitems

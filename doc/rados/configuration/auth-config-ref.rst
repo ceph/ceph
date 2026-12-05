@@ -33,9 +33,12 @@ Manual Deployment
 
 When you deploy a cluster manually, it is necessary to bootstrap the Monitors
 manually and to create the ``client.admin`` user and keyring. To bootstrap
-Monitors, follow the steps in `Monitor Bootstrapping`_. Follow these steps when
-using third-party deployment tools (for example, Chef, Puppet, and Juju).
+Monitors, follow the steps in :ref:`Monitor
+Bootstrapping <manual-deployment-monitor-bootstrapping>`. Follow these steps
+when using third-party deployment tools (for example, Chef, Puppet, and Juju).
 
+
+.. _cephx-enable-disable:
 
 Enabling/Disabling CephX
 ========================
@@ -119,9 +122,11 @@ generated the keys, you may skip the steps related to generating keys.
       auth_service_required = cephx
       auth_client_required = cephx
 
-#. Start or restart the Ceph cluster. For details, see `Operating a Cluster`_.
+#. Start or restart the Ceph cluster. For details, see :doc:`Operating a
+   Cluster </rados/operations/operating>`.
 
-For details on bootstrapping a monitor manually, see `Manual Deployment`_.
+For details on bootstrapping a monitor manually, see :doc:`Manual
+Deployment </install/manual-deployment>`.
 
 
 
@@ -145,7 +150,8 @@ temporarily disabled and subsequently re-enabled.
       auth_service_required = none
       auth_client_required = none
 
-#. Start or restart the Ceph cluster. For details, see `Operating a Cluster`_.
+#. Start or restart the Ceph cluster. For details, see :doc:`Operating a
+   Cluster </rados/operations/operating>`.
 
 
 Configuration Settings
@@ -856,9 +862,3 @@ check if insecure key types are in use. Consider this a low-level API. For
 example, the caps listed are in a binary format that is unsuitable for analysis.
 
 .. note:: Generally, the Monitors will warn you if there is a dangerous situation such as insecure key types are in use.
-
-
-
-.. _Monitor Bootstrapping: ../../../install/manual-deployment#monitor-bootstrapping
-.. _Operating a Cluster: ../../operations/operating
-.. _Manual Deployment: ../../../install/manual-deployment

@@ -110,8 +110,9 @@ Perform the following steps on the Ansible installer node.
       gwcli ls
 
    .. note::
-    See the `Configuring the iSCSI Target using the Command Line Interface`_
-    section to create gateways, LUNs, and clients using the `gwcli` tool.
+    See the :doc:`Configuring the iSCSI Target using the Command Line
+    Interface <iscsi-target-cli>` section to create gateways, LUNs, and clients
+    using the `gwcli` tool.
 
    .. important::
     Attempting to use the ``targetcli`` tool to change the configuration will
@@ -223,6 +224,3 @@ correct mode is chosen, this operation will delete data.
     ceph-igw-1                 : ok=3    changed=2    unreachable=0    failed=0
     ceph-igw-2                 : ok=3    changed=2    unreachable=0    failed=0
     localhost                  : ok=2    changed=0    unreachable=0    failed=0
-
-
-.. _Configuring the iSCSI Target using the Command Line Interface: ../iscsi-target-cli

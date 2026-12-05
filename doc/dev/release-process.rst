@@ -51,8 +51,8 @@ Security Release Process Deviation
 
 A security/CVE release is similar to a hotfix release with two differences:
 
-#. The fix is pushed to the `ceph-private
-   <https://github.com/ceph/ceph-private>`_ repo instead of ceph.git (requires
+#. The fix is pushed to the ``ceph-private`` repo
+   (``https://github.com/ceph/ceph-private``) instead of ceph.git (requires
    GitHub Admin Role or membership in the `ceph/security
    <https://github.com/orgs/ceph/teams/security>`_ GitHub team).
 #. The tags (e.g., v19.2.3) must be manually pushed to ceph.git by the CRM.
@@ -168,7 +168,9 @@ If your build fails during the "package build" stage, troubleshoot the child cep
     ARCHS=arm64
     TAG=false <-- VERY IMPORTANT
 
-This will leave the version commit and previously-created tag intact in `ceph-releases.git <https://github.com/ceph/ceph-releases>`_.  You will want the subsequent ceph-dev-pipeline job to reuse that SHA1/tag.
+This will leave the version commit and previously-created tag intact in
+``ceph-releases.git`` (``https://github.com/ceph/ceph-releases``).  You will
+want the subsequent ceph-dev-pipeline job to reuse that SHA1/tag.
 
 .. note:: The ceph-releases repository is private and used to host release tags in case tags need to be recreated.
 

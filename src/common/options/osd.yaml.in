@@ -902,7 +902,8 @@ options:
     sets that explicit weight. See the Weighting Bucket Items documentation for details.
   fmt_desc: The initial CRUSH weight for a newly added OSD. A negative value (the default)
     sets the weight to the OSD's device size in TiB; a non-negative value sets that
-    explicit weight. See `Weighting Bucket Items`_ for details.
+    explicit weight. See :ref:`Weighting Bucket Items <weightingbucketitems>`
+    for details.
   default: -1
   with_legacy: true
 # Allows the "peered" state for recovery and backfill below min_size
