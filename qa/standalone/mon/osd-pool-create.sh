@@ -685,6 +685,49 @@ function creating() {
     pool_field $1 flags_names | tr , '\n' | grep -qx creating
 }
 
+# once clients that can follow a pool migration are required, the requirement
+# is a feature in use and cannot be lowered again
+function TEST_pool_migration_requirement_stays() {
+    local dir=$1
+    run_mon_for_pool_migration $dir || return 1
+    ! ceph osd set-require-min-compat-client umbrella 2> $dir/lower.out || return 1
+    grep "features that require vampire" $dir/lower.out || return 1
+}
+
+# Older Monitors and OSDs do not refuse the clients the requirement turns away,
+# so it waits until the upgrade is finished, whatever the clients
+function TEST_pool_migration_requirement_waits_for_upgrade() {
+    local dir=$1
+    run_mon $dir a --mon_debug_no_require_vampire=true || return 1
+    ! ceph osd set-require-min-compat-client vampire --yes-i-really-mean-it 2> $dir/early.out || return 1
+    grep "finish the upgrade first" $dir/early.out || return 1
+    ! ceph osd dump | grep -q require_pool_migration || return 1
+    ceph osd require-osd-release vampire --yes-i-really-mean-it || return 1
+    ceph osd set-require-min-compat-client vampire || return 1
+    ceph osd dump | grep -q require_pool_migration || return 1
+}
+
+# Completing the upgrade to a release with pools over zones changes the pool
+# format for clients with OSD_STRETCH_ZONES alone, so every pool is sent
+# again and optimized EC pools make such clients resend their ops
+function TEST_upgrade_to_zones_resends_ec_pools() {
+    local dir=$1
+    run_mon $dir a --mon_debug_no_require_vampire=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 || return 1
+    wait_for_osd up 0 || return 1
+    test "$(ceph osd dump -f json | jq -r .require_osd_release)" = umbrella || return 1
+    ceph osd pool create rep 4 4 replicated || return 1
+    ceph osd pool create ec 4 4 erasure --k 2 --m 1 || return 1
+    ceph osd pool set ec allow_ec_optimizations true || return 1
+    local ec_before=$(pool_field ec last_force_op_resend)
+    local rep_before=$(pool_field rep last_force_op_resend)
+
+    ceph osd require-osd-release vampire --yes-i-really-mean-it || return 1
+    test "$(pool_field ec last_force_op_resend)" -gt "$ec_before" || return 1
+    test "$(pool_field rep last_force_op_resend)" = "$rep_before" || return 1
+}
+
 function TEST_pool_migrate_copies_pool() {
     local dir=$1
     run_mon_for_pool_migration $dir || return 1
