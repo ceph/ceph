@@ -1834,6 +1834,41 @@ For more information, see :ref:`choosing-number-of-placement-groups` and
 :ref:`pg-autoscaler`.
 
 
+PG_AUTOSCALER_CONSTRAINT_CONFLICT
+_________________________________
+
+The PG autoscaler found a material conflict between a pool's explicit
+``pg_num_min`` or ``pg_num_max`` and its allocation preference, or the sum
+of mandatory reservations exceeds a CRUSH root's raw PG budget. Raw PGs
+include replicas or erasure-coded shards. The budget for overlapping roots
+is shared between those roots.
+
+To estimate preferences, the autoscaler repeats its allocation with explicit
+pool bounds removed, retaining default minimums and fixed targets for pools
+with autoscaling disabled. A pool-bound warning requires a different rounded
+recommendation, a ratio of at least 1.5 between the higher and lower of the
+bound and the unrounded preference, and a difference of at least 5% of the
+root budget.
+Mandatory overcommitment is reported regardless of these thresholds. The
+comparison of other pools' allocations removes all explicit bounds together;
+it does not attribute their changes to one constraint in isolation.
+
+A minimum can consume budget that other pools would otherwise receive.
+A maximum limits the pool's allocation but might leave budget unused or
+available to other pools. Review the pool constraints, target sizes, CRUSH
+root layout, and PG budget before changing settings. The autoscaler does not
+change the configured bounds or the PG budget in response to this warning.
+While a root has this warning, the autoscaler does not initiate PG scale-downs
+for pools on that root, including when a maximum constraint or mandatory
+overcommitment caused the warning. Scale-ups remain subject to the existing
+checks. Scale-downs become eligible again when the warning clears; this
+protection does not cancel PG merges already in progress or prevent manual
+pool changes.
+The existing allocator can also recommend more than the budget when its
+rounded-down candidates do not fit, even if mandatory reservations do fit;
+in that case it suppresses adjustments for the affected allocation pass.
+
+
 POOL_TARGET_SIZE_BYTES_OVERCOMMITTED
 ____________________________________
 
