@@ -1,6 +1,7 @@
 """
 Test for Ceph clusters with multiple FSs.
 """
+import json
 import logging
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -61,6 +62,24 @@ class TestMONCaps(TestMultiFS):
         self.create_client(self.client_id, moncap)
 
         self.captester.run_mon_cap_tests(self.fs1, self.client_id)
+
+    def test_mds_metadata_with_fsname_for_non_default_fs(self):
+        """
+        "mds metadata" run by a client whose MON cap names only a file
+        system other than the default one must not crash the MONs.
+        """
+        self.run_ceph_cmd(f'fs set-default {self.fs1.name}')
+        moncap = gen_mon_cap_str((('r', self.fs2.name),))
+        keyring = self.create_client(self.client_id, moncap)
+        keyring_path = self.mds_cluster.admin_remote.mktemp(data=keyring)
+
+        out = self.get_ceph_cmd_stdout(
+            f'mds metadata --id {self.client_id} -k {keyring_path} '
+            '--format=json')
+        names = {m['name'] for m in json.loads(out)}
+        # Only fs2's MDSs (plus standbys, which filter() keeps) are visible.
+        self.assertTrue(set(self.fs2.get_active_names()) <= names)
+        self.assertFalse(names & set(self.fs1.get_daemon_names()))
 
 
 #TODO: add tests for capsecs 'p' and 's'.
