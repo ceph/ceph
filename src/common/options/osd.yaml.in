@@ -88,8 +88,14 @@ options:
   level: advanced
   desc: how frequently to retry pool migration reservations after being denied (e.g., due
     to a full OSD)
-  fmt_desc: The number of seconds to wait before retrying pool migration requests.
+  fmt_desc: The number of seconds a placement group waits before it retries a pool
+    migration that was refused or stopped, for example because an OSD is too full.
+    If copies are still in flight when it stops, the wait starts once they finish.
   default: 30
+  services:
+  - osd
+  see_also:
+  - osd_backfill_retry_interval
 - name: osd_backfill_retry_interval
   type: float
   level: advanced
