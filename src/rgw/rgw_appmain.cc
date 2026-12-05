@@ -32,8 +32,8 @@
 #include "rgw_main.h"
 #include "rgw_asio_thread.h"
 #include "rgw_common.h"
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
 #include "rgw_period_pusher.h"
 #include "rgw_realm_reloader.h"
 #include "rgw_rest.h"
@@ -77,7 +77,7 @@
 #include "rgw_dedup.h"
 #endif
 #ifdef WITH_RADOSGW_DBSTORE
-#include "rgw_sal_dbstore.h"
+#include "sal/drivers/dbstore/rgw_sal_dbstore.h"
 #endif
 #include "rgw_cuobj.h"
 #include "rgw_lua_background.h"

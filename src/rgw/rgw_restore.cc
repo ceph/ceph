@@ -31,7 +31,7 @@
 #include "rgw_zone.h"
 #include "rgw_string.h"
 #include "rgw_multi.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "common/dout.h"
 
 #include "fmt/format.h"

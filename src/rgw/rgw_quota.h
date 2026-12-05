@@ -22,7 +22,7 @@
 #include "rgw/rgw_quota_types.h"
 #include "rgw/rgw_user_types.h"
 #include "common/async/yield_context.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 struct rgw_bucket;
 

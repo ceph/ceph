@@ -5,7 +5,7 @@
 #include "rgw_xml.h"
 #include "rgw_s3_filter.h"
 #include "common/errno.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include <regex>
 #include <algorithm>
 

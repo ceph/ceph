@@ -19,7 +19,7 @@
 #include <string>
 #include "include/rados/librados_fwd.hpp"
 #include "include/encoding.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 namespace ceph { class Formatter; }
 class DoutPrefixProvider;

@@ -16,7 +16,7 @@
 #pragma once
 
 #include "include/buffer.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 namespace rgw::putobj {
 

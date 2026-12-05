@@ -15,7 +15,7 @@
 #include "rgw_coroutine.h"
 #include "rgw_cr_rados.h"
 #include "rgw_http_client.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 #include "rgw_datalog.h"
 #include "rgw_sync.h"

@@ -18,10 +18,10 @@
 #include "rgw_cuobj.h"
 #include "rgw_process_env.h"
 #include "rgw_rest_s3.h"
-#include "rgw_sal_filter.h"
+#include "sal/filter.h"
 #include "rgw_tracer.h"
 #include "rgw_zone.h"
-#include "driver/rados/rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 namespace {
 struct FakeRdma {

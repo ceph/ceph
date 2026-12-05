@@ -24,7 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_common.h"
 #include "rgw_acl.h"
 #include "common/ceph_json.h"
