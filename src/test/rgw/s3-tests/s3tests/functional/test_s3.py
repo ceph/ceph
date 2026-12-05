@@ -8467,6 +8467,30 @@ def test_versioning_obj_list_marker_null_delete_marker():
 
 @pytest.mark.fails_on_dbstore
 @pytest.mark.versioning
+def test_versioning_nonexistent_version():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    client.put_object(Bucket=bucket_name, Key='obj', Body=b'data')
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name,
+                      Key='obj', VersionId='nonexistent')
+    assert (404, 'NoSuchVersion') == _get_status_and_error_code(e.response)
+
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket_name,
+                      Key='obj', VersionId='nonexistent')
+    assert 404 == _get_status(e.response)
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name,
+                      Key='missing')
+    assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+
+    response = client.delete_objects(Bucket=bucket_name, Delete={'Objects': [
+        {'Key': 'obj', 'VersionId': 'nonexistent'}]})
+    assert 'NoSuchVersion' == response['Errors'][0]['Code']
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
 def test_versioning_copy_obj_version():
     bucket_name = get_new_bucket()
     client = get_client()
