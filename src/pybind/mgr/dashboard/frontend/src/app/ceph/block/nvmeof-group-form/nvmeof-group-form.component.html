@@ -90,10 +90,13 @@
           cdsCol
           class="cds-pt-3 cds-pb-3"
         >
-          <cd-nvmeof-gateway-node
-            [preSelectedHostnames]="preSelectedHostnames"
-            (hostsLoaded)="onHostsLoaded($event)"
-          ></cd-nvmeof-gateway-node>
+          @if (!editing || groupLoaded) {
+            <cd-nvmeof-gateway-node
+              [groupName]="gatewayGroupName"
+              [preSelectedHostnames]="preSelectedHostnames"
+              (hostsLoaded)="onHostsLoaded($event)"
+            ></cd-nvmeof-gateway-node>
+          }
         </div>
       </div>
       <!-- Encryption — same cdsRow/cdsCol layout as the nodes table for horizontal alignment -->
