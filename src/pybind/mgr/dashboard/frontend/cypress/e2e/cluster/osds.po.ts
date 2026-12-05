@@ -1,8 +1,7 @@
 import { PageHelper } from '../page-helper.po';
 
 const pages = {
-  index: { url: '#/osd', id: 'cd-osd-list' },
-  create: { url: '#/osd/create', id: 'cd-osd-form' }
+  index: { url: '#/osd', id: 'cd-osd-list' }
 };
 
 export class OSDsPageHelper extends PageHelper {
@@ -13,39 +12,24 @@ export class OSDsPageHelper extends PageHelper {
     status: 5
   };
 
-  create(deviceType: 'hdd' | 'ssd', hostname?: string, expandCluster = false) {
-    cy.get('[aria-label="toggle advanced mode"]').click();
-    cy.get('[aria-label="toggle advanced mode"]').then(($button) => {
-      if ($button.hasClass('collapsed')) {
-        cy.wrap($button).click();
-      }
-    });
-    // Click Primary devices Add button
-    cy.get('cd-osd-devices-selection-groups[name="Primary"]').as('primaryGroups');
-    cy.get('@primaryGroups').find('button').click();
-
-    // Select all devices with `deviceType`
-    cy.get('cd-osd-devices-selection-modal').within(() => {
-      cy.get('.modal-footer .tc_submitButton').as('addButton').should('be.disabled');
-      this.filterTable('Type', deviceType);
-      if (hostname) {
-        this.filterTable('Hostname', hostname);
-      }
-
-      if (expandCluster) {
-        this.getTableCount('total').should('be.gte', 1);
-      }
-      cy.get('@addButton').click({ force: true });
-    });
-
-    if (!expandCluster) {
-      cy.get('@primaryGroups').within(() => {
-        this.getTableCount('total').as('newOSDCount');
+  create(deviceType: 'hdd' | 'ssd', hostname?: string) {
+    cy.contains('#osd-actions [data-testid="primary-action"]', 'Create').click();
+    cy.get('cd-osd-form').within(() => {
+      cy.get('input[type="radio"][value="manual"]').should('be.enabled');
+      cy.contains('cds-radio label', 'Manual selection').click();
+      cy.contains('button', 'Next').click();
+      cy.get('cd-osd-devices-selection-groups[name="Primary"]').within(() => {
+        if (hostname) {
+          cy.get('[data-testid="device-filter-hostname"] select').select(hostname);
+        }
+        cy.get('[data-testid="device-filter-human_readable_type"] select').select(deviceType);
+        this.getTableCount('total').should('be.gte', 1).as('newOSDCount');
       });
-
-      cy.get(`${pages.create.id} .card-footer .tc_submitButton`).click();
-      cy.get(`cd-osd-creation-preview-modal .modal-footer .tc_submitButton`).click();
-    }
+      cy.contains('button', 'Next').click();
+      cy.contains('button', 'Next').click();
+      cy.get('.tearsheet-footer-submit').click();
+    });
+    cy.get('cd-osd-form').should('not.exist');
   }
 
   @PageHelper.restrictTo(pages.index.url)
