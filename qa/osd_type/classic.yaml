@@ -1,0 +1,2 @@
+# Classic ceph-osd. Intentionally empty: the default for every suite.
+# Paired with crimson/ as the osd_type dimension of the job matrix.
