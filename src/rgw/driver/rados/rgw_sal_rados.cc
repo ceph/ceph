@@ -3665,6 +3665,32 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
   return ret;
 }
 
+namespace {
+
+// The object expirer should check an expired object that object lock protects
+// again when its retention ends. Releasing a legal hold queues the object
+// again (see RGWPutObjLegalHold), so while it is under legal hold only fall
+// back to a daily check, in case that is missed
+constexpr auto legal_hold_recheck_interval = std::chrono::hours(24);
+
+ceph::real_time get_object_lock_retry_time(const ObjectLockAttrs& lock)
+{
+  const auto now = ceph::real_clock::now();
+  ceph::real_time retry_at;
+  if (lock.legal_hold && lock.legal_hold->is_enabled()) {
+    retry_at = now + legal_hold_recheck_interval;
+  }
+  if (lock.retention) {
+    retry_at = std::max(retry_at, lock.retention->get_retain_until_date());
+  }
+  if (retry_at <= now) {
+    retry_at = now + legal_hold_recheck_interval;
+  }
+  return retry_at;
+}
+
+} // anonymous namespace
+
 /*
  * If the object is restored temporarily and is expired, delete the data and
  * reset the HEAD object as cloud-transitioned.
@@ -3684,6 +3710,12 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
   }
 
   ret = get_obj_attrs(y, dpp);
+  if (ret == -ENOENT) {
+    // already deleted. this hint is stale
+    ldpp_dout(dpp, 15) << "handle_obj_expiry Obj:" << get_key()
+        << " no longer exists, ignoring its expiration hint" << dendl;
+    return -ERR_PRECONDITION_FAILED;
+  }
   if (ret < 0) {
     ldpp_dout(dpp, -1) << "handle_obj_expiry Obj:" << get_key() << 
 	    ", getting object attrs failed ret=" << ret << dendl;
@@ -3795,10 +3827,39 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
       return ret;
     }
   }
-  // object is not restored/temporary; go for regular deletion
-    ldpp_dout(dpp, 10) << "Deleting expired obj:" << get_key() << dendl;
 
-    ret = obj->delete_object(dpp, null_yield, rgw::sal::FLAG_LOG_OP, nullptr, nullptr);
+  // object is not restored/temporary; go for regular deletion, unless an
+  // object lock retention or legal hold still protects it
+  ObjectLockAttrs lock;
+  ret = decode_object_lock_attrs(dpp, attrs, lock);
+  if (ret < 0) {
+    return ret;
+  }
+  ret = verify_object_lock(dpp, lock, false, false);
+  if (ret == -EACCES) {
+    // the expirer drops this hint, so add a new one to try again once the
+    // retention ends; releasing a legal hold queues it again earlier. keeping
+    // the version is intended, so report success once the new hint is added
+    const ceph::real_time retry_at = get_object_lock_retry_time(lock);
+    int r = store->getRados()->objexp_hint_add(dpp, retry_at, get_obj());
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to re-add expiration hint for obj:"
+          << get_key() << ", it will not be expired: r=" << r << dendl;
+      return r;
+    }
+    ldpp_dout(dpp, 5) << "Not deleting expired obj:" << get_key()
+        << ", it is protected by object lock retention or legal hold, "
+        << "retrying at " << retry_at << dendl;
+    return 0;
+  }
+  if (ret < 0) {
+    // don't delete a version whose object lock state can't be checked
+    return ret;
+  }
+
+  ldpp_dout(dpp, 10) << "Deleting expired obj:" << get_key() << dendl;
+
+  ret = obj->delete_object(dpp, null_yield, rgw::sal::FLAG_LOG_OP, nullptr, nullptr);
 
   return ret;
 }

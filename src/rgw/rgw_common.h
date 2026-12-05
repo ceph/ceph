@@ -1946,6 +1946,22 @@ extern int verify_object_lock(
   const bool bypass_perm,
   const bool bypass_governance_mode);
 
+/** The object lock attributes of an object version, decoded. */
+struct ObjectLockAttrs {
+  std::optional<RGWObjectRetention> retention;
+  std::optional<RGWObjectLegalHold> legal_hold;
+};
+/** Decode the object lock attributes; -EIO if one of them is corrupt. */
+extern int decode_object_lock_attrs(
+  const DoutPrefixProvider* dpp,
+  const rgw::sal::Attrs& attrs,
+  ObjectLockAttrs& lock);
+extern int verify_object_lock(
+  const DoutPrefixProvider* dpp,
+  const ObjectLockAttrs& lock,
+  const bool bypass_perm,
+  const bool bypass_governance_mode);
+
 /** Convert an input URL into a sane object name
  * by converting %-escaped std::strings into characters, etc*/
 extern void rgw_uri_escape_char(char c, std::string& dst);
