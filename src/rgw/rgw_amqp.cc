@@ -56,6 +56,7 @@ static const int RGW_AMQP_STATUS_Q_DECLARE_FAILED =       -0x2007;
 static const int RGW_AMQP_STATUS_CONFIRM_DECLARE_FAILED = -0x2008;
 static const int RGW_AMQP_STATUS_CONSUME_DECLARE_FAILED = -0x2009;
 static const int RGW_AMQP_STATUS_SOCKET_CACERT_FAILED =   -0x2010;
+static const int RGW_AMQP_STATUS_SOCKET_TLS_GROUPS_FAILED = -0x2011;
 
 static const int RGW_AMQP_RESPONSE_SOCKET_ERROR =         -0x3008;
 static const int RGW_AMQP_NO_REPLY_CODE =                 0x0;
@@ -345,6 +346,8 @@ std::string status_to_string(int s) {
       return "RGW_AMQP_STATUS_CONSUME_DECLARE_FAILED";
     case RGW_AMQP_STATUS_SOCKET_CACERT_FAILED:
       return "RGW_AMQP_STATUS_SOCKET_CACERT_FAILED";
+    case RGW_AMQP_STATUS_SOCKET_TLS_GROUPS_FAILED:
+      return "RGW_AMQP_STATUS_SOCKET_TLS_GROUPS_FAILED";
   }
   return to_string((amqp_status_enum)s);
 }
@@ -391,22 +394,7 @@ bool new_state(connection_t* conn, const connection_id_t& conn_id) {
   amqp_socket_t *socket = nullptr;
   if (conn->use_ssl) {
     socket = amqp_ssl_socket_new(state);
-#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 10, 0, 1)
-    SSL_CTX* ssl_ctx = reinterpret_cast<SSL_CTX*>(amqp_ssl_socket_get_context(socket));
-#else
-    // taken from https://github.com/alanxz/rabbitmq-c/pull/560
-    struct hack {
-		  const struct amqp_socket_class_t *klass;
-		  SSL_CTX *ctx;
-	  };
-
-	  struct hack *h = reinterpret_cast<struct hack*>(socket);
-    SSL_CTX* ssl_ctx = h->ctx;
-#endif
-    // ensure system CA certificates get loaded
-    SSL_CTX_set_default_verify_paths(ssl_ctx);
-  }
-  else {
+  } else {
     socket = amqp_tcp_socket_new(state);
   }
 
@@ -415,6 +403,29 @@ bool new_state(connection_t* conn, const connection_id_t& conn_id) {
     return false;
   }
   if (conn->use_ssl) {
+#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 10, 0, 1)
+    SSL_CTX* ssl_ctx = reinterpret_cast<SSL_CTX*>(amqp_ssl_socket_get_context(socket));
+#else
+    // taken from https://github.com/alanxz/rabbitmq-c/pull/560
+    struct hack {
+      const struct amqp_socket_class_t *klass;
+      SSL_CTX *ctx;
+    };
+
+    struct hack *h = reinterpret_cast<struct hack*>(socket);
+    SSL_CTX* ssl_ctx = h->ctx;
+#endif
+    // ensure system CA certificates get loaded
+    SSL_CTX_set_default_verify_paths(ssl_ctx);
+    const auto tls_groups = conn->cct->_conf.get_val<std::string>("rgw_tls_groups");
+    if (!tls_groups.empty()) {
+      if (!ssl_ctx || SSL_CTX_set1_groups_list(ssl_ctx, tls_groups.c_str()) != 1) {
+        ldout(conn->cct, 1) << "AMQP connect: openssl rejected rgw_tls_groups: "
+                            << tls_groups << dendl;
+        conn->status = RGW_AMQP_STATUS_SOCKET_TLS_GROUPS_FAILED;
+        return false;
+      }
+    }
     if (!conn->verify_ssl) {
       amqp_ssl_socket_set_verify_peer(socket, 0);
       amqp_ssl_socket_set_verify_hostname(socket, 0);

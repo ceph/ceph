@@ -127,6 +127,8 @@ class RGWHTTPClient : public RGWIOProvider,
 
   std::string client_key;
 
+  std::string tls_groups;
+
   std::atomic<unsigned> stopped { 0 };
 
 protected:
@@ -284,6 +286,10 @@ public:
 
   void set_client_key(const std::string& _client_key) {
     client_key = _client_key;
+  }
+
+  void set_tls_groups(const std::string& _tls_groups) {
+    tls_groups = _tls_groups;
   }
 };
 

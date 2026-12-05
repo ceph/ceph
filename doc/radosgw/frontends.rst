@@ -121,13 +121,15 @@ Options
 ``tls_groups``
 
 :Description: Optional list of one or more `TLS Group`_ strings separated by colons.
+              If omitted, the value of :confval:`rgw_tls_groups` is used as a default.
               The pseudo group name ``DEFAULT`` can be used to select the OpenSSL
-              built-in default list of groups. Other valid group names will depend on
-              OpenSSL version. As of OpenSSL 3.5, names can be listed with commands
-              ``openssl list -tls-groups`` and ``openssl list -all-tls-groups``.
+              built-in default list of groups (and to override :confval:`rgw_tls_groups`).
+              Other valid group names will depend on OpenSSL version. As of OpenSSL 3.5,
+              names can be listed with commands ``openssl list -tls-groups`` and
+              ``openssl list -all-tls-groups``.
 
 :Type: String
-:Default: None
+:Default: None (falls back to :confval:`rgw_tls_groups`)
 
 ``tcp_nodelay``
 

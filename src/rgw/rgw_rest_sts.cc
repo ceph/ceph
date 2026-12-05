@@ -448,6 +448,15 @@ WebTokenEngine::connect_to_host_get_cert_chain(const DoutPrefixProvider* dpp, co
     throw std::runtime_error("Failed to create SSL context");
   }
 
+  const auto tls_groups = cct->_conf.get_val<std::string>("rgw_tls_groups");
+  if (!tls_groups.empty() &&
+      SSL_CTX_set1_groups_list(ctx, tls_groups.c_str()) != 1) {
+    ldpp_dout(dpp, 0) << "ERROR: openssl rejected rgw_tls_groups: "
+                      << tls_groups << dendl;
+    SSL_CTX_free(ctx);
+    throw std::runtime_error("OpenSSL rejected rgw_tls_groups: " + tls_groups);
+  }
+
   // Create SSL connection
   SSL* ssl = SSL_new(ctx);
   if (!ssl) {
