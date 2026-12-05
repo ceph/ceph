@@ -117,15 +117,17 @@ without waiting for the MDS, but only while the MDS has given it exclusive
 capabilities on that directory, including the capability to create or to
 unlink files there. This needs no configuration: the MDS gives a client these
 capabilities after its first create or unlink in a directory that no other
-client is using, and revokes them when another client looks up or lists the
-directory. The client sends the request to the MDS at once, but the call can
-return before the MDS has made the change. Until then, a process on another
-host might not see the change, and it might see a later change in another
-directory first. Other namespace operations, such as mkdir(2), rmdir(2), and
-rename(2), always wait for the MDS. Before you tell a process on another host
-that such a change has been made, call fsync(2) on the directory, which waits
-until the MDS has journaled the pending changes in it, or mount with
-``wsync``.
+client is using. The client sends the request to the MDS at once, and the call
+can return before the MDS has made the change. This does not change what
+processes on other hosts see. When one of them looks up or lists the
+directory, the MDS revokes the first client's capabilities, and the lookup or
+the listing does not return until the revocation and all of that client's
+pending creates and unlinks are complete. Other namespace operations, such as
+mkdir(2), rmdir(2), and rename(2), always wait for the MDS. An application
+that needs its creates and unlinks to be journaled by the MDS before it goes
+on, for its own data safety, can call fsync(2) on the directory, which waits
+for them, or mount with ``wsync``. Other clients do not need either to see the
+changes.
 
 .. note:: MDSes since Squid (19.1.0) do not give clients the capabilities to
    create or to unlink files in a directory, so with these releases a
