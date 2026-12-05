@@ -328,6 +328,10 @@ struct rgw_pubsub_dest {
     if (struct_v >= 8) {
       // for struct_v < 8, num_shards defaults to 1 (single shard for pre-sharding persistent topics)
       decode(num_shards, bl);
+      if (num_shards == 0 && persistent && !push_endpoint.empty()) {
+        // stored from json without num_shards. these topics have one queue
+        num_shards = 1;
+      }
     }
 
     DECODE_FINISH(bl);

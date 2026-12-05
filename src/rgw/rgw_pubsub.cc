@@ -360,9 +360,9 @@ void rgw_pubsub_dest::decode_json(JSONObj* f) {
                                                      : std::stoul(sleep_dur);
 
   // if no "num_shards" field found in the JSON blob, num_shards defaults to 1
-  // (in the member initializer) for backward compatibility with pre-sharding
-  // persistent topics. Non-persistent topics don't use "num_shards".
-  JSONDecoder::decode_json("num_shards", num_shards, f);
+  // for backward compatibility with pre-sharding persistent topics.
+  // Non-persistent topics don't use "num_shards".
+  JSONDecoder::decode_json("num_shards", num_shards, uint64_t{1}, f);
 }
 
 ShardNamesView rgw_pubsub_dest::get_shard_names() const {
