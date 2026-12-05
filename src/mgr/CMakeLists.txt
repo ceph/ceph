@@ -21,6 +21,7 @@ if(WITH_MGR)
     Mgr.cc
     mgr_perf_counters.cc
     MgrStandby.cc
+    MgrTlsGroups.cc
     MetricCollector.cc
     OSDPerfMetricTypes.cc
     OSDPerfMetricCollector.cc
@@ -53,6 +54,8 @@ if(WITH_MGR)
     global-static ceph-common
     Boost::python${MGR_PYTHON_VERSION_MAJOR}${MGR_PYTHON_VERSION_MINOR}
     Python3::Python
+    OpenSSL::SSL
+    OpenSSL::Crypto
     ${ALLOC_LIBS}
     ${CMAKE_DL_LIBS}
     ${GSSAPI_LIBRARIES})

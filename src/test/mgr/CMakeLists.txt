@@ -73,6 +73,18 @@ target_link_libraries(unittest_mgr_servicemap
   ceph-common
 )
 
+# unittest_mgr_tls_groups
+add_executable(unittest_mgr_tls_groups
+  test_mgr_tls_groups.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/MgrTlsGroups.cc
+)
+add_ceph_unittest(unittest_mgr_tls_groups)
+target_link_libraries(unittest_mgr_tls_groups
+  ceph-common
+  OpenSSL::SSL
+  OpenSSL::Crypto
+)
+
 # unittest_mgr_map_cache
 add_executable(unittest_mgr_map_cache
   test_mgrmapcache.cc
