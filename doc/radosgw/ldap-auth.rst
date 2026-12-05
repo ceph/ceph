@@ -194,6 +194,11 @@ Requests made with the temporary credentials from
   the ID ``<tenant>$oidc$<sub>``, where ``<sub>`` is the ``sub`` claim of the
   web token. The identity provider chooses this claim, and it is usually not
   the LDAP user name. Keycloak, for example, uses its own ID for the user.
+  If a user whose ID is the ``sub`` claim already exists in the tenant of the
+  role, for example the LDAP user when the identity provider puts the LDAP user
+  name in ``sub``, the Ceph Object Gateway uses that user instead of creating a
+  shadow user. Role sessions then own buckets and objects as that user, and the
+  optional ownership step below is not needed.
 - Buckets that a role session creates, and objects that it writes, are owned
   by the shadow user.
 - ``ListBuckets`` requires ``s3:ListAllMyBuckets`` in a policy of the role,
@@ -210,8 +215,9 @@ Migration Procedure
    client so that ``aud`` contains its ID.
 
 #. Enable STS on every Ceph Object Gateway in the zone, and leave LDAP
-   authentication enabled for now. All of the gateways in a zone must use the
-   same :confval:`rgw_sts_key`:
+   authentication enabled for now. All of the gateways in a zone, and in a
+   multisite configuration all of the zones in the realm, must use the same
+   :confval:`rgw_sts_key`:
 
    .. prompt:: bash #
 
@@ -219,6 +225,11 @@ Migration Procedure
       ceph config set client.rgw rgw_s3_auth_use_sts true
 
    Then restart the gateways.
+
+   In a multisite configuration, generate the key in one cluster only. Read it
+   there with ``ceph config get client.rgw rgw_sts_key``, and set the same
+   value in the cluster of each other zone with
+   ``ceph config set client.rgw rgw_sts_key <key>``.
 
 #. Give an RGW user the capabilities to manage OIDC providers and roles:
 
@@ -242,8 +253,10 @@ Migration Procedure
         --url https://keycloak.example.com/realms/example \
         --client-id-list ceph --thumbprint-list <thumbprint>
 
-   When the provider rotates its signing key, add the thumbprint of the new
-   certificate. A provider can have up to five thumbprints.
+   When the provider rotates its signing key, run
+   ``aws iam update-open-id-connect-provider-thumbprint`` with the thumbprints
+   of both the current and the new certificate, because this call replaces the
+   whole list. A provider can have up to five thumbprints.
 
 #. Create a role for each LDAP user, or for each group of users that share
    buckets (see :doc:`role`). In the trust policy, require the client ID in
@@ -311,6 +324,10 @@ Migration Procedure
    .. prompt:: bash #
 
       ceph config set client.rgw rgw_s3_auth_use_ldap false
+
+   If ``rgw_s3_auth_use_ldap`` is set in ``ceph.conf`` on the gateway hosts,
+   remove it there as well, because a value in ``ceph.conf`` overrides one set
+   with ``ceph config set``.
 
    The gateways then refuse requests that use LDAP tokens. The users that were
    created for LDAP users remain, and they still own their buckets and objects
