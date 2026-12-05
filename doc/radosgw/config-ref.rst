@@ -80,6 +80,7 @@ differently:
 .. confval:: rgw_account_default_quota_max_objects
 .. confval:: rgw_account_default_quota_max_size
 .. confval:: rgw_verify_ssl
+.. confval:: rgw_tls_groups
 .. confval:: rgw_rest_conn_connect_to_resolved_ips
 .. confval:: rgw_rest_conn_ip_fail_timeout_secs
 .. confval:: rgw_max_chunk_size

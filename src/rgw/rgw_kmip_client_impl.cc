@@ -38,6 +38,7 @@ struct RGWKmipHandle {
   int need_to_free_kmip;
   size_t buffer_blocks, buffer_block_size, buffer_total_size;
   uint8 *encoding;
+  std::string tls_groups;
 
   explicit RGWKmipHandle() :
     uses(0), ctx(0), ssl(0), bio(0),
@@ -87,6 +88,7 @@ private:
   const char *portstring = 0;
   const char *username = 0;
   const char *password = 0;
+  std::string tls_groups;
 public:
   RGWKmipHandleBuilder(CephContext *cct) : cct(cct) {};
   RGWKmipHandleBuilder& set_clientcert(const std::string &v) {
@@ -132,6 +134,10 @@ public:
     }
     return *this;
   }
+  RGWKmipHandleBuilder& set_tls_groups(std::string v) {
+    tls_groups = std::move(v);
+    return *this;
+  }
   RGWKmipHandle *build() const;
 };
 
@@ -158,6 +164,11 @@ RGWKmipHandleBuilder::build() const
 	size_t ns;
 
   r->ctx = SSL_CTX_new(TLS_client_method());
+  if (!r->ctx) {
+    lderr(cct) << "ERROR: SSL_CTX_new failed" << dendl;
+    ERR_print_errors_ceph(cct);
+    goto Done;
+  }
 
   if (!clientcert)
     ;
@@ -186,6 +197,15 @@ RGWKmipHandleBuilder::build() const
     ERR_print_errors_ceph(cct);
     goto Done;
   }
+
+  if (!tls_groups.empty() &&
+      SSL_CTX_set1_groups_list(r->ctx, tls_groups.c_str()) != 1) {
+    lderr(cct) << "ERROR: openssl rejected rgw_tls_groups: "
+      << tls_groups << dendl;
+    ERR_print_errors_ceph(cct);
+    goto Done;
+  }
+  r->tls_groups = tls_groups;
   r->bio = BIO_new_ssl_connect(r->ctx);
   if (!r->bio) {
     lderr(cct) << "BIO_new_ssl_connect failed" << dendl;
@@ -276,11 +296,17 @@ RGWKmipHandles::get_kmip_handle()
 {
   RGWKmipHandle* kmip = 0;
   const char *hostaddr = cct->_conf->rgw_crypt_kmip_addr.c_str();
+  const auto tls_groups = cct->_conf.get_val<std::string>("rgw_tls_groups");
   {
     std::lock_guard lock{cleaner_lock};
-    if (!saved_kmip.empty()) {
-      kmip = *saved_kmip.begin();
+    while (!saved_kmip.empty()) {
+      RGWKmipHandle* candidate = *saved_kmip.begin();
       saved_kmip.erase(saved_kmip.begin());
+      if (candidate->tls_groups == tls_groups) {
+        kmip = candidate;
+        break;
+      }
+      release_kmip_handle_now(candidate);
     }
   }
   if (!kmip && hostaddr) {
@@ -296,6 +322,7 @@ RGWKmipHandles::get_kmip_handle()
       .set_portstring(port ? port : "5696")
       .set_username(cct->_conf->rgw_crypt_kmip_username)
       .set_password(cct->_conf->rgw_crypt_kmip_password)
+      .set_tls_groups(tls_groups)
       .build();
     free(hosttemp);
   }

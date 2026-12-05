@@ -312,6 +312,7 @@ RGWHTTPClient::RGWHTTPClient(CephContext *cct,
       http_status(HTTP_STATUS_NOSTATUS),
       req_data(nullptr),
       verify_ssl(cct->_conf->rgw_verify_ssl),
+      tls_groups(cct->_conf.get_val<std::string>("rgw_tls_groups")),
       cct(cct),
       method(_method),
       endpoint(_endpoint) {
@@ -680,6 +681,27 @@ int RGWHTTPClient::init_request(rgw_http_req_data *_req_data)
 	dout(5) << "private key is missing for client certificate" << dendl;
       }
     }
+  }
+  if (!tls_groups.empty()) {
+#if LIBCURL_VERSION_NUM >= 0x074900
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_EC_CURVES, tls_groups.c_str());
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_SSL_EC_CURVES=" << tls_groups
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    dout(20) << "using custom tls groups " << tls_groups << " for ssl" << dendl;
+#else
+    dout(0) << "ERROR: rgw_tls_groups=" << tls_groups
+            << " requires libcurl >= 7.73.0" << dendl;
+    req_data->finish(-ENOTSUP);
+    req_data->put();
+    req_data = nullptr;
+    return -ENOTSUP;
+#endif
   }
   curl_easy_setopt(easy_handle, CURLOPT_PRIVATE, (void *)req_data);
   curl_easy_setopt(easy_handle, CURLOPT_TIMEOUT, req_timeout);
@@ -1202,7 +1224,9 @@ void *RGWHTTPManager::reqs_thread_entry()
 
           status = rgw_http_error_to_errno(http_status);
           if (result != CURLE_OK && status == 0) {
-            dout(0) << "ERROR: curl error: " << curl_easy_strerror((CURLcode)result) << ", maybe network unstable" << dendl;
+            dout(0) << "ERROR: curl error: " << curl_easy_strerror((CURLcode)result)
+                    << (req_data->error_buf[0] ? std::string(" (") + req_data->error_buf + ")" : "")
+                    << ", maybe network unstable" << dendl;
             status = -EAGAIN;
           }
         } else {
@@ -1214,6 +1238,11 @@ void *RGWHTTPManager::reqs_thread_entry()
         int id = req_data->id;
         switch (result) {
           case CURLE_OK:
+            break;
+          case CURLE_SSL_CIPHER:
+            dout(0) << "ERROR: curl SSL error: " << curl_easy_strerror((CURLcode)result)
+                    << (req_data->error_buf[0] ? std::string(" (") + req_data->error_buf + ")" : "")
+                    << dendl;
             break;
           case CURLE_OPERATION_TIMEDOUT:
             dout(0) << "WARNING: curl operation timed out, network average transfer speed less than " 

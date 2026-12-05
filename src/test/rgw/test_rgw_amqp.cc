@@ -123,6 +123,42 @@ TEST_F(TestAMQP, SSLConnectionOK)
   amqp_mock::set_valid_port(5672);
 }
 
+TEST_F(TestAMQP, SSLConnectionTLSGroupsValid)
+{
+  callback_invoked = false;
+  const int port = 5671;
+  amqp_mock::set_valid_port(port);
+  cct->_conf.set_val("rgw_tls_groups", "secp384r1");
+  cct->_conf.apply_changes(nullptr);
+  auto rc = amqp::connect(conn_id, "amqps://localhost", "ex1", false, false, boost::none);
+  EXPECT_TRUE(rc);
+  rc = publish_with_confirm(conn_id, "topic", "message", my_callback_expect_ack);
+  EXPECT_EQ(rc, 0);
+  wait_until_drained();
+  EXPECT_TRUE(callback_invoked);
+  cct->_conf.set_val("rgw_tls_groups", "");
+  cct->_conf.apply_changes(nullptr);
+  amqp_mock::set_valid_port(5672);
+}
+
+TEST_F(TestAMQP, SSLConnectionTLSGroupsInvalid)
+{
+  callback_invoked = false;
+  const int port = 5671;
+  amqp_mock::set_valid_port(port);
+  cct->_conf.set_val("rgw_tls_groups", "not_a_valid_tls_group");
+  cct->_conf.apply_changes(nullptr);
+  auto rc = amqp::connect(conn_id, "amqps://localhost", "ex1", false, false, boost::none);
+  EXPECT_TRUE(rc);
+  rc = publish_with_confirm(conn_id, "topic", "message", my_callback_expect_nack);
+  EXPECT_EQ(rc, 0);
+  wait_until_drained();
+  EXPECT_TRUE(callback_invoked);
+  cct->_conf.set_val("rgw_tls_groups", "");
+  cct->_conf.apply_changes(nullptr);
+  amqp_mock::set_valid_port(5672);
+}
+
 TEST_F(TestAMQP, PlainAndSSLConnectionsOK)
 {
   const int port = 5671;

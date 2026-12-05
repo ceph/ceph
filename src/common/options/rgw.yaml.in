@@ -1452,7 +1452,31 @@ options:
   - rgw
   see_also:
   - rgw_keystone_verify_ssl
+  - rgw_tls_groups
   with_legacy: true
+- name: rgw_tls_groups
+  type: str
+  level: advanced
+  desc: Optional colon-separated list of OpenSSL TLS groups for RGW TLS connections
+  long_desc: Optional colon-separated list of OpenSSL TLS group names (such as
+    MLKEM1024, SecP384r1MLKEM1024, or secp384r1) to use for RGW TLS connections.
+    Applies to all outgoing RGW TLS clients—including libcurl HTTP clients
+    (Vault, multisite, cloud tiering, Keystone, OPA, OIDC, HTTP notifications),
+    KMIP, OIDC thumbprint verification, AMQP, and Kafka—and acts as the default
+    for the Beast HTTPS frontend unless overridden by the per-frontend
+    tls_groups option in rgw_frontends. The pseudo group name DEFAULT selects
+    the OpenSSL built-in default list of groups. Valid group names depend on the
+    OpenSSL version; as of OpenSSL 3.5, names can be listed with
+    "openssl list -tls-groups" and "openssl list -all-tls-groups". Leave empty
+    to use the default groups configured by OpenSSL. A runtime change applies
+    to newly established connections.
+  services:
+  - rgw
+  flags:
+  - runtime
+  see_also:
+  - rgw_verify_ssl
+  - rgw_frontends
 - name: rgw_enable_jwks_url_verification
   type: bool
   level: advanced

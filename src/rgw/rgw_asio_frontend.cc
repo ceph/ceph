@@ -35,7 +35,9 @@
 #include "rgw_asio_thread.h"
 
 #ifdef WITH_RADOSGW_BEAST_OPENSSL
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
+#include "common/config_obs.h"
 #endif
 
 #include "common/split.h"
@@ -414,7 +416,11 @@ using rgw::asio::Connection;
 using rgw::asio::ConnectionList;
 
 namespace dmc = rgw::dmclock;
-class AsioFrontend {
+class AsioFrontend
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  : public md_config_obs_t
+#endif
+{
   RGWProcessEnv& env;
   boost::intrusive_ptr<CephContext> cct{env.driver->ctx()};
   RGWFrontendConfig* conf;
@@ -437,6 +443,12 @@ class AsioFrontend {
   int ssl_init();
   int ssl_reload();
   int ssl_reload_timer_start();
+  bool observing_tls_groups = false;
+  std::vector<std::string> get_tracked_keys() const noexcept override {
+    return {"rgw_tls_groups"};
+  }
+  void handle_conf_change(const ConfigProxy& conf,
+                          const std::set<std::string>& changed) override;
 #endif
   SharedMutex pause_mutex;
   std::unique_ptr<rgw::dmclock::Scheduler> scheduler;
@@ -494,6 +506,19 @@ class AsioFrontend {
       scheduler.reset(new dmc::SimpleThrottler(ctx()));
 
     }
+  }
+
+  ~AsioFrontend()
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  override
+#endif
+  {
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+    if (observing_tls_groups) {
+      ctx()->_conf.remove_observer(this);
+      observing_tls_groups = false;
+    }
+#endif
   }
 
   int init();
@@ -672,6 +697,10 @@ int AsioFrontend::init()
     r = ssl_reload_timer_start();
     if (r < 0) {
       return r;
+    }
+    if (!conf->get_val("tls_groups")) {
+      ctx()->_conf.add_observer(this);
+      observing_tls_groups = true;
     }
   }
 #endif
@@ -1084,6 +1113,15 @@ int AsioFrontend::ssl_reload() {
       lderr(ctx()) << "openssl rejected tls_groups: " << *groups << dendl;
       return -EINVAL;
     }
+  } else if (cert) {
+    const auto default_groups = ctx()->_conf.get_val<std::string>("rgw_tls_groups");
+    if (!default_groups.empty()) {
+      int r = SSL_CTX_set1_groups_list(ssl_ctx->native_handle(), default_groups.c_str());
+      if (r == 0) {
+        lderr(ctx()) << "openssl rejected rgw_tls_groups: " << default_groups << dendl;
+        return -EINVAL;
+      }
+    }
   }
 
   bool key_is_cert = false;
@@ -1161,6 +1199,25 @@ int AsioFrontend::ssl_reload_timer_start() {
   });
 
   return 0;
+}
+
+void AsioFrontend::handle_conf_change(const ConfigProxy&,
+                                      const std::set<std::string>& changed) {
+  if (going_down || !changed.count("rgw_tls_groups")) {
+    return;
+  }
+  boost::asio::post(context, [this] {
+    if (going_down) {
+      return;
+    }
+    ldout(ctx(), 4) << "rgw_tls_groups changed, triggering ssl reload" << dendl;
+    if (ssl_reload() < 0) {
+      lderr(ctx()) << "ssl reload failed, continuing with existing context"
+                   << dendl;
+    } else {
+      ldout(ctx(), 4) << "ssl reload successful" << dendl;
+    }
+  });
 }
 #endif // WITH_RADOSGW_BEAST_OPENSSL
 
@@ -1264,6 +1321,12 @@ void AsioFrontend::stop()
   ldout(ctx(), 4) << "frontend initiating shutdown..." << dendl;
 
   going_down = true;
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  if (observing_tls_groups) {
+    ctx()->_conf.remove_observer(this);
+    observing_tls_groups = false;
+  }
+#endif
 
   boost::system::error_code ec;
   // close all listeners
