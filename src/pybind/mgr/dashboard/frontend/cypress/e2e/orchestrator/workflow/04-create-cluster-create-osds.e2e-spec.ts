@@ -29,6 +29,7 @@ describe('Add storage - create osds page', () => {
         // because the drive group spec is only stored
         // in frontend and will be lost when refreshed
         onboarding.selectStep('Review');
+        cy.get('cd-create-cluster-review').should('exist');
         onboarding.submitStorage();
         cy.get('cd-overview').should('exist');
         onboarding.navigateTo();
