@@ -67,8 +67,10 @@ bool validate_and_update_endpoint_secret(rgw_pubsub_dest& dest, CephContext *cct
     password = topic_password.get();
   }
 
-  // this should be verified inside parse_url()
-  ceph_assert(user.empty() == password.empty());
+  if (user.empty() != password.empty()) {
+    message = "Username and password must be provided together";
+    return false;
+  }
   if (!user.empty()) {
     dest.stored_secret = true;
     if (!verify_transport_security(cct, *ri.env)) {
