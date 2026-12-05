@@ -242,6 +242,83 @@ HEALTH_CHECKS_WITH_MESSAGE = (
     BLUESTORE_FREE_FRAGMENTATION,
 )
 
+# ceph_osd_crush_location takes its label names from the cluster's CRUSH
+# bucket types, which must not take these: ceph_daemon is the join key, and
+# Prometheus (job, instance) and the cephadm scrape config (cluster) attach
+# the others to every series. cephadm scrapes the Manager with honor_labels,
+# so an exported label with one of these names would replace the target's.
+OSD_CRUSH_LOCATION_RESERVED_LABELS = ('ceph_daemon', 'cluster', 'instance', 'job')
+
+# CrushWrapper::is_valid_crush_name(). A bucket whose name fails it is a
+# shadow item to CrushWrapper (the device-class shadow trees, named with ~).
+VALID_CRUSH_NAME = re.compile(r'[-_.0-9A-Za-z]+')
+
+
+def crush_location_labels(crush: Dict[str, Any]) -> List[Tuple[int, str]]:
+    """
+    Return a (type id, label name) pair for each CRUSH type that a bucket
+    outside the device-class shadow trees uses, in type id order.
+
+    Each character of a type name that a Prometheus label name may not
+    contain becomes ``_``. A name that is then still invalid, starts with
+    the reserved ``__``, is in OSD_CRUSH_LOCATION_RESERVED_LABELS, or is
+    already taken by another type gets a ``crush_`` prefix, and then
+    trailing ``_`` until it is unique.
+    """
+    in_use = {b['type_id'] for b in crush.get('buckets', [])
+              if VALID_CRUSH_NAME.fullmatch(b['name'])}
+    taken = set(OSD_CRUSH_LOCATION_RESERVED_LABELS)
+    labels: List[Tuple[int, str]] = []
+    for crush_type in sorted(crush.get('types', []), key=lambda t: t['type_id']):
+        if crush_type['type_id'] not in in_use:
+            continue
+        label = re.sub(r'[^a-zA-Z0-9_]', '_', crush_type['name'])
+        if (not re.match(r'[a-zA-Z_]', label) or label.startswith('__')
+                or label in taken):
+            label = 'crush_' + label
+        while label in taken:
+            label += '_'
+        taken.add(label)
+        labels.append((crush_type['type_id'], label))
+    return labels
+
+
+def crush_locations(crush: Dict[str, Any],
+                    items: List[int]) -> Dict[int, Dict[int, str]]:
+    """
+    Return the CRUSH location of each item as {type id: bucket name}.
+
+    This is the location that CrushWrapper::get_full_location(), and so
+    ``ceph osd find``, reports. Buckets whose names are not valid CRUSH
+    names are skipped, as shadow items are there: these are the
+    device-class shadow trees, and skipping them also keeps label values
+    free of anything that would need escaping. An item linked under more
+    than one bucket is placed under the one with the highest bucket id,
+    which is the one get_immediate_parent() finds first. If a type occurs
+    twice on the path, the bucket nearest the item wins. An item in no
+    bucket gets an empty location.
+    """
+    parents: Dict[int, Dict[str, Any]] = {}
+    for bucket in sorted(crush.get('buckets', []), key=lambda b: -b['id']):
+        if not VALID_CRUSH_NAME.fullmatch(bucket['name']):
+            continue
+        for child in bucket.get('items', []):
+            parents.setdefault(child['id'], bucket)
+
+    locations: Dict[int, Dict[int, str]] = {}
+    for item in items:
+        location: Dict[int, str] = {}
+        seen: Set[int] = set()
+        bucket = parents.get(item)
+        # The monitors refuse a link that would make a loop, so seen only
+        # bounds the walk.
+        while bucket is not None and bucket['id'] not in seen:
+            seen.add(bucket['id'])
+            location.setdefault(bucket['type_id'], bucket['name'])
+            bucket = parents.get(bucket['id'])
+        locations[item] = location
+    return locations
+
 
 class Severity(enum.Enum):
     ok = "HEALTH_OK"
@@ -927,6 +1004,14 @@ class Module(MgrModule, OrchestratorClientMixin):
             'OSD Metadata',
             OSD_METADATA
         )
+        # The labels after ceph_daemon are the cluster's CRUSH bucket types,
+        # so get_osd_crush_location() replaces this on every collection.
+        metrics['osd_crush_location'] = Metric(
+            'untyped',
+            'osd_crush_location',
+            'OSD CRUSH location, one label per CRUSH bucket type',
+            ('ceph_daemon',)
+        )
         metrics['osd_nearfull_ratio'] = Metric(
             'gauge',
             'osd_nearfull_ratio',
@@ -1542,7 +1627,10 @@ class Module(MgrModule, OrchestratorClientMixin):
                 int(flag in osd_flags)
             )
 
-        osd_devices = self.get('osd_map_crush')['devices']
+        osd_map_crush = self.get('osd_map_crush')
+        self.get_osd_crush_location(osd_map, osd_map_crush)
+
+        osd_devices = osd_map_crush['devices']
         servers = self.get_service_list()
         for osd in osd_map['osds']:
             # id can be used to link osd metrics and metadata
@@ -1760,6 +1848,32 @@ class Module(MgrModule, OrchestratorClientMixin):
                             )
         except Exception as e:
             self.log.error(f"Failed to collect RBD image metadata: {e}")
+
+    def get_osd_crush_location(self, osd_map: Dict[str, Any],
+                               osd_map_crush: Dict[str, Any]) -> None:
+        """
+        Export one series per OSD in the OSD map, labeled with the bucket of
+        each CRUSH type above it, so that any series with a ceph_daemon
+        label can be joined to its location. Down, out, and unplaced OSDs
+        are included, so that such a join never drops an OSD. A failure is
+        logged and leaves the metric without samples, so that the other
+        metrics are still collected.
+        """
+        try:
+            types = crush_location_labels(osd_map_crush)
+            osd_ids = [osd['osd'] for osd in osd_map['osds']]
+            locations = crush_locations(osd_map_crush, osd_ids)
+        except Exception as e:
+            self.log.error(f'Failed to collect OSD CRUSH locations: {e}')
+            return
+        static = self.metrics['osd_crush_location']
+        metric = Metric(static.mtype, static.name, static.desc,
+                        ('ceph_daemon',) + tuple(label for _, label in types))
+        for osd_id in osd_ids:
+            location = locations[osd_id]
+            metric.set(1, ('osd.{}'.format(osd_id),)
+                       + tuple(location.get(type_id, '') for type_id, _ in types))
+        self.metrics['osd_crush_location'] = metric
 
     @profile_method()
     def get_num_objects(self) -> None:
