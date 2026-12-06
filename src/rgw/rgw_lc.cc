@@ -157,6 +157,13 @@ bool LCRule::valid() const
   if (id.length() > MAX_ID_LEN) {
     return false;
   }
+  // the ID is echoed in the x-amz-expiration and x-amz-abort-rule-id
+  // response headers, so it must not carry control characters
+  else if (std::any_of(id.begin(), id.end(), [](unsigned char c) {
+             return c < 0x20 || c == 0x7f;
+           })) {
+    return false;
+  }
   else if(expiration.empty() && noncur_expiration.empty() &&
 	  mp_expiration.empty() && !dm_expiration &&
           transitions.empty() && noncur_transitions.empty()) {
