@@ -17,8 +17,6 @@
 #include <sstream>
 #include <errno.h>
 #include <signal.h>
-#include "osd/ECCommon.h"
-#include "osd/ECBackend.h"
 #include "osd/ECMsgTypes.h"
 #include "osd/osd_perf_counters.h"
 #include "messages/MOSDECSubOpWrite.h"
@@ -27,284 +25,9 @@
 #include "common/ceph_argparse.h"
 #include "erasure-code/ErasureCode.h"
 #include "test/osd/MockErasureCode.h"
+#include "test/osd/ECListenerStub.h"
 
 using namespace std;
-
-class ECListenerStub : public ECListener {
-
-
-private:
-  OSDMapRef osd_map_ref;
-  pg_info_t pg_info;
-  shard_id_set backfill_shard_id_set;
-  pg_missing_set<false> shard_not_missing_const;
-  PGLog pg_log;
-  pg_info_t shard_pg_info;
-  std::string dbg_prefix = "stub";
-  std::unique_ptr<PerfCounters> perf_logger;
-
-public:
-  set<pg_shard_t> acting_shards;
-  set<pg_shard_t> backfill_shards;
-  // Peers absent from shard_missing are treated as not missing anything.
-  map<pg_shard_t, pg_missing_t> shard_missing;
-  map<pg_shard_t, pg_info_t> shard_info;
-  set<pg_shard_t> should_not_send_peers;
-  vector<std::pair<int, MessageRef>> sent_messages;
-  shard_id_set acting_recovery_backfill_shard_id_set;
-  // Settable candidate-location map used by get_missing_loc_shards();
-  // tests can populate this directly to simulate an object whose
-  // pg_missing_loc lists more than one candidate pg_shard for the same
-  // hoid (e.g. several historical owners of the same EC shard slot).
-  map<hobject_t, set<pg_shard_t>> missing_loc_shards;
-  // Settable pg_shard_t set backing get_acting_recovery_backfill_shards();
-  // tests that drive RMWPipeline::cache_ready() directly need this (the
-  // full pg_shard_t set), not just the shard_id_set below.
-  set<pg_shard_t> acting_recovery_backfill_shards;
-  // Settable pool used by get_pool(); tests can set flags (e.g. FLAG_OMAP)
-  // and nonprimary_shards on it directly.
-  pg_pool_t pg_pool;
-  // Settable "self" shard used by whoami_shard(); defaults to the old
-  // hard-coded pg_shard_t() (relative shard NO_SHARD, zone 0) so existing
-  // tests are unaffected. Tests that need to simulate a primary living in
-  // a non-zero zone can set this before constructing/using a ReadPipeline.
-  pg_shard_t whoami = pg_shard_t();
-
-  ECListenerStub()
-    : pg_log(NULL) {}
-
-  const OSDMapRef &pgb_get_osdmap() const override {
-    return osd_map_ref;
-  }
-
-  epoch_t pgb_get_osdmap_epoch() const override {
-    return 0;
-  }
-
-  const pg_info_t &get_info() const override {
-    return pg_info;
-  }
-
-  void cancel_pull(const hobject_t &soid) override {
-
-  }
-
-  pg_shard_t primary_shard() const override {
-    return pg_shard_t();
-  }
-
-  bool pgb_is_primary() const override {
-    return false;
-  }
-
-  void on_failed_pull(const set<pg_shard_t> &from, const hobject_t &soid, const eversion_t &v) override {
-
-  }
-
-  void
-  on_local_recover(const hobject_t &oid, const ObjectRecoveryInfo &recovery_info, ObjectContextRef obc, bool is_delete,
-		   ceph::os::Transaction *t) override {
-
-  }
-
-  void on_global_recover(const hobject_t &oid, const object_stat_sum_t &stat_diff, bool is_delete) override {
-
-  }
-
-  void on_peer_recover(pg_shard_t peer, const hobject_t &oid, const ObjectRecoveryInfo &recovery_info) override {
-
-  }
-
-  void begin_peer_recover(pg_shard_t peer, const hobject_t oid) override {
-
-  }
-
-  bool pg_is_repair() const override {
-    return false;
-  }
-
-  ObjectContextRef
-  get_obc(const hobject_t &hoid, const map<std::string, ceph::buffer::list, std::less<>> &attrs) override {
-    return ObjectContextRef();
-  }
-
-  bool check_failsafe_full() override {
-    return false;
-  }
-
-  hobject_t get_temp_recovery_object(const hobject_t &target, eversion_t version) override {
-    return hobject_t();
-  }
-
-  bool pg_is_remote_backfilling() override {
-    return false;
-  }
-
-  void pg_add_local_num_bytes(int64_t num_bytes) override {
-
-  }
-
-  void pg_add_num_bytes(int64_t num_bytes) override {
-
-  }
-
-  void inc_osd_stat_repaired() override {
-
-  }
-
-  void add_temp_obj(const hobject_t &oid) override {
-
-  }
-
-  void clear_temp_obj(const hobject_t &oid) override {
-
-  }
-
-  epoch_t get_last_peering_reset_epoch() const override {
-    return 0;
-  }
-
-  GenContext<ThreadPool::TPHandle &> *bless_unlocked_gencontext(GenContext<ThreadPool::TPHandle &> *c) override {
-    return nullptr;
-  }
-
-  void schedule_recovery_work(GenContext<ThreadPool::TPHandle &> *c, uint64_t cost) override {
-
-  }
-
-  epoch_t get_interval_start_epoch() const override {
-    return 0;
-  }
-
-  const set<pg_shard_t> &get_acting_shards() const override {
-    return acting_shards;
-  }
-
-  const set<pg_shard_t> &get_backfill_shards() const override {
-    return backfill_shards;
-  }
-
-  const map<hobject_t, std::set<pg_shard_t>> &get_missing_loc_shards() const override {
-    return missing_loc_shards;
-  }
-
-  const map<pg_shard_t, pg_missing_t> &get_shard_missing() const override {
-    return shard_missing;
-  }
-
-  const pg_missing_const_i &get_shard_missing(pg_shard_t peer) const override {
-    auto it = shard_missing.find(peer);
-    if (it != shard_missing.end()) {
-      return it->second;
-    }
-    return shard_not_missing_const;
-  }
-
-  const pg_missing_const_i *maybe_get_shard_missing(pg_shard_t peer) const override {
-    return nullptr;
-  }
-
-  const pg_info_t &get_shard_info(pg_shard_t peer) const override {
-    return shard_pg_info;
-  }
-
-  ceph_tid_t get_tid() override {
-    return 0;
-  }
-
-  pg_shard_t whoami_shard() const override {
-    return whoami;
-  }
-
-  void send_message_osd_cluster(vector<std::pair<int, Message *>> &messages, epoch_t from_epoch) override {
-    for (auto &[osd, msg] : messages) {
-      sent_messages.emplace_back(osd, MessageRef(msg, false));
-    }
-  }
-
-  void send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch) override {
-
-  }
-
-  ostream &gen_dbg_prefix(ostream &out) const override {
-    out << dbg_prefix;
-    return out;
-  }
-
-  const pg_pool_t &get_pool() const override {
-    return pg_pool;
-  }
-
-  const set<pg_shard_t> &get_acting_recovery_backfill_shards() const override {
-    return acting_recovery_backfill_shards;
-  }
-
-  const shard_id_set &get_acting_recovery_backfill_shard_id_set() const override {
-    return acting_recovery_backfill_shard_id_set;
-  }
-
-  // Settable result for should_send_op(); defaults to false to preserve
-  // the stub's original hard-coded behavior for existing tests.
-  bool should_send_op_result = false;
-
-  bool should_send_op(pg_shard_t peer, const hobject_t &hoid) override {
-    return should_send_op_result && !should_not_send_peers.contains(peer);
-  }
-
-  const map<pg_shard_t, pg_info_t> &get_shard_info() const override {
-    return shard_info;
-  }
-
-  spg_t primary_spg_t() const override {
-    return spg_t();
-  }
-
-  const PGLog &get_log() const override {
-    return pg_log;
-  }
-
-  PerfCounters &get_perf_logger() override {
-    if (!perf_logger) {
-      perf_logger.reset(build_osd_logger(g_ceph_context));
-    }
-    return *perf_logger;
-  }
-
-  DoutPrefixProvider *get_dpp() override {
-    return nullptr;
-  }
-
-  void apply_stats(const hobject_t &soid, const object_stat_sum_t &delta_stats) override {
-
-  }
-
-  bool is_missing_object(const hobject_t &oid) const override {
-    return false;
-  }
-
-  void add_local_next_event(const pg_log_entry_t &e) override {
-
-  }
-
-  void log_operation(vector<pg_log_entry_t> &&logv, const optional<pg_hit_set_history_t> &hset_history,
-		     const eversion_t &trim_to, const eversion_t &roll_forward_to,
-		     const eversion_t &min_last_complete_ondisk, bool transaction_applied, os::Transaction &t,
-		     bool async) override {
-
-  }
-
-  void op_applied(const eversion_t &applied_version) override {
-
-  }
-
-  uint64_t min_peer_features() const {
-    return 0;
-  }
-
-  std::optional<hobject_t> consider_updating_migration_watermark(std::set<hobject_t> &deleted) override {
-    return {};
-  }
-};
 
 namespace {
 
@@ -2680,4 +2403,182 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
 
   ASSERT_TRUE(read_request.shard_reads.contains(shard_id_t(1)));
   EXPECT_EQ(read_request.shard_reads.at(shard_id_t(1)).pg_shard, local_backfill);
+}
+
+// ---------------------------------------------------------------------------
+// Direct-read completer lifecycle on interval change.
+//
+// Normal EC client reads go through objects_read_and_reconstruct(), whose
+// callback is owned by in_progress_client_reads and freed by
+// in_progress_client_reads.clear() in ReadPipeline::on_change().
+//
+// The Fast-EC sparse-read / mapext / copy-get reads instead build an
+// ECBackend::SparseReadCompleter (mapext uses the same completer with a null
+// out_bl) and call start_read_op() directly.  That completer is owned by the
+// ReadOp in tid_to_read_map, and ReadPipeline::on_change() tears those down with
+// tid_to_read_map.clear() *without* calling complete_read_op(), so the completer
+// is destroyed without its finish() ever running.
+//
+// These tests pin down the resulting contract on the real completer: a
+// direct-read completer MUST free the client Context it carries (here a
+// TrackedContext standing in for ECSparseReadResult / C_CopyFrom_AsyncReadCb)
+// when it is destroyed on an interval change, otherwise that Context is leaked.
+// ---------------------------------------------------------------------------
+namespace {
+
+// A client callback whose live count we can observe, standing in for the
+// ECSparseReadResult / C_CopyFrom_AsyncReadCb that the real completer carries.
+// Context::complete() runs finish() then deletes this, so a correctly-handled
+// callback ends with live == 0.
+struct TrackedContext : public Context {
+  static int live;
+  bool *completed;
+  explicit TrackedContext(bool *completed) : completed(completed) { ++live; }
+  ~TrackedContext() override { --live; }
+  void finish(int) override {
+    if (completed) {
+      *completed = true;
+    }
+  }
+};
+int TrackedContext::live = 0;
+
+// Build a populated read_request and dispatch it through start_read_op(), the
+// same low-level entry the sparse-read / mapext / copy-get paths use.  Leaves
+// one ReadOp (plus its completer) live in the pipeline's tid_to_read_map.
+void start_one_direct_read(ECCommon::ReadPipeline &pipeline,
+                           const ECUtil::stripe_info_t &s,
+                           unsigned k,
+                           uint64_t align_size,
+                           uint64_t object_size,
+                           std::unique_ptr<ECCommon::ReadCompleter> completer) {
+  hobject_t hoid;
+  ECUtil::shard_extent_set_t to_read_list(s.get_k_plus_m());
+  for (shard_id_t i; i < k; ++i) {
+    to_read_list[i].insert(0, align_size);
+  }
+  ECCommon::read_request_t read_request(
+      to_read_list, ECCommon::WantAttrs::No, ECCommon::WantOmapHeader::No,
+      ECCommon::WantOmapKeys::No, "", 0, object_size);
+  ASSERT_EQ(
+      pipeline.get_min_avail_to_read_shards(hoid, false, false, read_request),
+      0);
+  std::map<hobject_t, ECCommon::read_request_t> for_read_op;
+  for_read_op.emplace(hoid, std::move(read_request));
+  pipeline.start_read_op(CEPH_MSG_PRIO_DEFAULT, for_read_op, false, false,
+                         std::move(completer));
+}
+
+} // namespace
+
+// An in-flight SparseReadCompleter must not leak its client callback when an
+// interval change tears the read op down.  Dispatch a real
+// ECBackend::SparseReadCompleter through start_read_op(), then call on_change():
+// it destroys the owning ReadOp without running finish(), so the only thing that
+// can free the callback is the completer's own (unique_ptr) ownership.
+//
+// Before the fix the completer held on_complete as a raw Context* with no
+// destructor, so TrackedContext::live stayed at 1 here (leak).
+TEST(ECCommon, on_change_frees_sparse_read_completer_callback)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t object_size = swidth * 1024;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+  for (int i = 0; i < int(k + m); i++) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+  }
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  bufferlist out_bl;
+  ASSERT_EQ(TrackedContext::live, 1);
+
+  start_one_direct_read(
+      pipeline, s, k, align_size, object_size,
+      std::make_unique<ECBackend::SparseReadCompleter>(
+          pipeline, s, 0, align_size, &out_map, &out_bl, cb,
+          interval_set<uint64_t>{}, false));
+
+  pipeline.on_change();
+
+  // Freed by the completer's destructor (no leak), and not "completed" because
+  // on_change() does not run finish() -- the OpContext it belonged to is torn
+  // down separately by PrimaryLogPG::on_change().
+  EXPECT_FALSE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
+}
+
+// Same contract for the mapext variant (a SparseReadCompleter with a null
+// out_bl).
+TEST(ECCommon, on_change_frees_mapext_completer_callback)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t object_size = swidth * 1024;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+  for (int i = 0; i < int(k + m); i++) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+  }
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  ASSERT_EQ(TrackedContext::live, 1);
+
+  start_one_direct_read(
+      pipeline, s, k, align_size, object_size,
+      std::make_unique<ECBackend::SparseReadCompleter>(
+          pipeline, s, 0, align_size, &out_map, /*out_bl=*/nullptr, cb,
+          interval_set<uint64_t>{}, false));
+
+  pipeline.on_change();
+
+  EXPECT_FALSE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
+}
+
+// On the normal (success) path finish() must still run the callback and free it
+// exactly once -- i.e. owning the callback by unique_ptr does not double-free or
+// drop the completion.
+TEST(ECCommon, sparse_read_completer_runs_and_frees_callback_on_finish)
+{
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64 * align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+
+  TrackedContext::live = 0;
+  bool completed = false;
+  auto *cb = new TrackedContext(&completed);
+  std::map<uint64_t, uint64_t> out_map;
+  bufferlist out_bl;
+
+  auto completer = std::make_unique<ECBackend::SparseReadCompleter>(
+      pipeline, s, 0, align_size, &out_map, &out_bl, cb,
+      interval_set<uint64_t>{}, false);
+  std::move(*completer).finish(CEPH_MSG_PRIO_DEFAULT);
+
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(TrackedContext::live, 0);
 }
