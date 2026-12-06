@@ -33,6 +33,7 @@ target_link_libraries(unittest_cls_user_reset PRIVATE
   cls_user_client librados global Catch2::Catch2 ceph-common ${FMT_LIB}
   RapidJSON::RapidJSON)
 target_include_directories(unittest_cls_user_reset PRIVATE
+  "${LUA_INCLUDE_DIR}"
   "${user_test_dir}/../../rgw"
   "${user_test_dir}/../../rgw/services"
   "${user_test_dir}/../../rgw/driver/rados")
