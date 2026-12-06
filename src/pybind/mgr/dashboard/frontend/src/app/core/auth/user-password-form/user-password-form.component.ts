@@ -97,7 +97,17 @@ export class UserPasswordFormComponent {
             )
           ]
         ],
-        confirmnewpassword: [null, [Validators.required]]
+        confirmnewpassword: [
+          null,
+          [
+            Validators.required,
+            // CdValidators.custom() errors when the callback is truthy, so use !==.
+            CdValidators.custom('match', () => {
+              const confirmPassword = this.userForm?.getValue('confirmnewpassword');
+              return !!confirmPassword && this.userForm.getValue('newpassword') !== confirmPassword;
+            })
+          ]
+        ]
       },
       {
         validators: [CdValidators.match('newpassword', 'confirmnewpassword')]
@@ -116,6 +126,12 @@ export class UserPasswordFormComponent {
     if (this.userForm.pristine) {
       return;
     }
+
+    if (this.userForm.invalid) {
+      this.userForm.setErrors({ cdSubmitButton: true });
+      return;
+    }
+
     const username = this.authStorageService.getUsername();
     const oldPassword = this.userForm.getValue('oldpassword');
     const newPassword = this.userForm.getValue('newpassword');
