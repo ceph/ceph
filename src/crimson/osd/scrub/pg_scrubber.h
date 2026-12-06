@@ -97,10 +97,18 @@ public:
     const hobject_t &on_object,
     object_stat_sum_t delta_stats);
 
-  /// maybe block an op trying to mutate hoid until chunk is complete
+  /**
+   * wait_scrub
+   *
+   * The scrub 'gate' every client op passes before locking its object.
+   * A write-ordered op targeting an object in the chunk being scrubbed
+   * is blocked until that chunk is done. Other ops (i.e. reads) are not
+   * checked, as in the classic OSD (see PrimaryLogPG::do_op()).
+   */
   ifut<> wait_scrub(
     PGScrubber::BlockingEvent::TriggerI&& trigger,
-    const hobject_t &hoid);
+    const hobject_t &hoid,
+    bool write_ordered);
 
 private:
   DoutPrefixProvider &get_dpp() final { return dpp; }
