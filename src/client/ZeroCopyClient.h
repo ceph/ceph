@@ -22,6 +22,7 @@
 #include "include/buffer.h"
 
 class Client;
+class Inode;
 struct Fh;
 
 namespace ceph {
@@ -143,6 +144,9 @@ private:
   /// callers often construct a stack ZeroCopyClient for a single submit).
   static void queue_user_cb(Client* clnt, IoCallback cb, int64_t result,
                             bufferlist data);
+
+  /// Refresh inline_data attr if unknown; -EOPNOTSUPP when still inlined.
+  static int reject_if_inline_data(Client* client, Inode* in, Fh* fh);
 };
 
 } // namespace ceph

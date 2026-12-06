@@ -512,6 +512,27 @@ int ZeroCopyClient::bufferlist_to_iovec(const bufferlist& bl, struct iovec* iov,
   return n;
 }
 
+
+
+// ZeroCopyClient talks Filer/Objecter only and does not implement the classic
+// inline_data path. Match Client::_read/_write: refresh when unknown, then
+// refuse inlined files (deprecated) with -EOPNOTSUPP. Requires client_lock.
+// Private static so we can call Client::_getattr (friend of ZeroCopyClient).
+int ZeroCopyClient::reject_if_inline_data(Client* client, Inode* in, Fh* fh)
+{
+  if (in->inline_version == 0) {
+    int r = client->_getattr(in, CEPH_STAT_CAP_INLINE_DATA, fh->actor_perms, true);
+    if (r < 0) {
+      return r;
+    }
+    ceph_assert(in->inline_version > 0);
+  }
+  if (in->inline_version < CEPH_INLINE_NONE) {
+    return -EOPNOTSUPP;
+  }
+  return 0;
+}
+
 int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb)
 {
   if (!client || !cb) {
@@ -543,9 +564,16 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
   }
 
   Inode* in = fh->inode.get();
+  int r = reject_if_inline_data(client, in, fh);
+  if (r < 0) {
+    lock.unlock();
+    queue_user_cb(client, std::move(cb), r, {});
+    return 0;
+  }
+
   int have = 0;
   // Prefer CACHE for issue; still always use Filer (no ObjectCacher).
-  int r = client->get_caps(fh, CEPH_CAP_FILE_RD, CEPH_CAP_FILE_CACHE, &have, -1);
+  r = client->get_caps(fh, CEPH_CAP_FILE_RD, CEPH_CAP_FILE_CACHE, &have, -1);
   if (r < 0) {
     lock.unlock();
     queue_user_cb(client, std::move(cb), r, {});
@@ -621,6 +649,15 @@ int ZeroCopyClient::async_write(Fh* fh, uint64_t off, bufferlist data,
     lock.unlock();
     queue_user_cb(client, std::move(cb), -EROFS, {});
     return 0;
+  }
+
+  {
+    int ir = reject_if_inline_data(client, in, fh);
+    if (ir < 0) {
+      lock.unlock();
+      queue_user_cb(client, std::move(cb), ir, {});
+      return 0;
+    }
   }
 
   uint64_t offset = off;
