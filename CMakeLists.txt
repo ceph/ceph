@@ -619,6 +619,10 @@ if(WITH_CATCH2)
     CPMAddPackage("gh:catchorg/Catch2@3.8.1")
   else()
     CPMAddPackage("gh:catchorg/Catch2@3.16.1")
+    if(Catch2_ADDED AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+      # libstdc++ 12's std::stable_sort uses deprecated get_temporary_buffer().
+      target_compile_options(Catch2 PRIVATE -Wno-error=deprecated-declarations)
+    endif()
   endif()
 
   # Restore the original CPM settings in case someone else wants to use the module:
