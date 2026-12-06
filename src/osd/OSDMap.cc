@@ -2042,12 +2042,18 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
       if (crush->is_v5_rule(ruleid))
 	features |= CEPH_FEATURE_CRUSH_TUNABLES5;
     }
-    if (pool.second.is_migrating()) {
-      features |= CEPH_FEATUREMASK_SERVER_VAMPIRE;
-    }
+  }
+  // once the operator requires clients that can follow a pool migration,
+  // the others stay out, after a migration too: a client that holds a
+  // migrated pool's old id cannot follow the redirect. MDSs are clients of
+  // the OSDs, which require this of everything but mons and OSDs
+  if ((entity_type == CEPH_ENTITY_TYPE_CLIENT ||
+       entity_type == CEPH_ENTITY_TYPE_MDS) &&
+      test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
+    features |= CEPH_FEATUREMASK_POOL_MIGRATION;
   }
   mask |= CEPH_FEATURE_OSDHASHPSPOOL | CEPH_FEATURE_OSD_CACHEPOOL |
-          CEPH_FEATUREMASK_SERVER_VAMPIRE;
+          CEPH_FEATUREMASK_POOL_MIGRATION;
 
   if (osd_primary_affinity) {
     for (int i = 0; i < max_osd; ++i) {
@@ -2106,6 +2112,9 @@ ceph_release_t OSDMap::get_min_compat_client() const
 
   if (HAVE_FEATURE(f, SERVER_VAMPIRE)) {
     return ceph_release_t::vampire;
+  }
+  if (HAVE_FEATURE(f, POOL_MIGRATION)) {
+    return POOL_MIGRATION_MIN_COMPAT_CLIENT;
   }
   if (HAVE_FEATURE(f, CRUSH_MSR)) {
     return ceph_release_t::squid;        // v19.2.0
@@ -3329,6 +3338,23 @@ bool OSDMap::undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const
   return true;
 }
 
+bool OSDMap::pool_format_changes(const OSDMap& from, const OSDMap& to)
+{
+  return HAVE_FEATURE(from.get_encoding_features(), OSD_STRETCH_ZONES) !=
+    HAVE_FEATURE(to.get_encoding_features(), OSD_STRETCH_ZONES);
+}
+
+void OSDMap::Incremental::resend_pools(const OSDMap& next)
+{
+  for (const auto& [id, pool] : next.get_pools()) {
+    pg_pool_t& p = new_pools[id];
+    p = pool;
+    if (p.is_erasure() && p.allows_ecoptimizations()) {
+      p.set_last_force_op_resend(epoch);
+    }
+  }
+}
+
 bool OSDMap::undo_pre_tentacle_primaryfirst(spg_t *pgid) const
 {
   const pg_pool_t *pool = get_pg_pool(pgid->pool());
@@ -3613,6 +3639,9 @@ bool OSDMap::primary_changed_broken(
 uint64_t OSDMap::get_encoding_features() const
 {
   uint64_t f = SIGNIFICANT_FEATURES;
+  // The flag is set at the release whose monitors all have the bit, and
+  // only then: a client's map is encoded with no more than this, and the
+  // monitors must be able to encode it among themselves.
   if (!stretch_zones()) {
     f &= ~CEPH_FEATURE_OSD_STRETCH_ZONES;
   }
@@ -4804,6 +4833,8 @@ string OSDMap::get_flag_string(unsigned f)
     s += ",noautoscale";
   if (f & CEPH_OSDMAP_STRETCH_ZONES)
     s += ",stretch_zones";
+  if (f & CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)
+    s += ",require_pool_migration";
   if (s.length())
     s.erase(0, 1);
   return s;
