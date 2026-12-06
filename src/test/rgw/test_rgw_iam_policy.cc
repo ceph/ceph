@@ -119,6 +119,7 @@ using rgw::IAM::iamListAttachedGroupPolicies;
 using rgw::IAM::iamSimulateCustomPolicy;
 using rgw::IAM::iamSimulatePrincipalPolicy;
 using rgw::IAM::iamGetAccountSummary;
+using rgw::IAM::iamPassRole;
 using rgw::IAM::snsGetTopicAttributes;
 using rgw::IAM::snsListTopics;
 using rgw::Service;
@@ -620,6 +621,7 @@ TEST_F(PolicyTest, Eval5) {
 		       "", arbitrary_tenant, "role/example_role");
   EXPECT_EQ(p.eval(e, none, iamCreateRole, arn1, principal),
             Effect::Allow);
+  EXPECT_EQ(p.eval(e, none, iamPassRole, arn1, principal), Effect::Allow);
   EXPECT_FALSE(principal);
 
   ARN arn2(Partition::aws, Service::iam,

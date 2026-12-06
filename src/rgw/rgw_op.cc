@@ -1759,7 +1759,7 @@ void RGWPutBucketReplication::execute(optional_yield y) {
   if (op_ret < 0) 
     return;
 
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
+  op_ret = rgw_forward_request_to_master(this, *s->penv.site, replication_user,
                                          &in_data, nullptr, s->info, s->err, y);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;

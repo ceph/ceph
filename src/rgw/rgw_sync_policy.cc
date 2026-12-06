@@ -749,6 +749,18 @@ void rgw_sync_data_flow_group::decode_json(JSONObj *obj)
   JSONDecoder::decode_json("directional", directional, obj);
 }
 
+void rgw_s3_replication_role::dump(Formatter *f) const
+{
+  encode_json("arn", arn, f);
+  encode_json("id", id, f);
+}
+
+void rgw_s3_replication_role::decode_json(JSONObj *obj)
+{
+  JSONDecoder::decode_json("arn", arn, obj, true);
+  JSONDecoder::decode_json("id", id, obj, true);
+}
+
 void rgw_sync_policy_group::dump(Formatter *f) const
 {
   encode_json("id", id, f);
@@ -769,6 +781,7 @@ void rgw_sync_policy_group::dump(Formatter *f) const
       s = "unknown";
   }
   encode_json("status", s, f);
+  encode_json("s3_replication_role", s3_replication_role, f);
 }
 
 void rgw_sync_policy_group::decode_json(JSONObj *obj)
@@ -779,6 +792,7 @@ void rgw_sync_policy_group::decode_json(JSONObj *obj)
   string s;
   JSONDecoder::decode_json("status", s, obj);
   set_status(s);
+  JSONDecoder::decode_json("s3_replication_role", s3_replication_role, obj);
 }
 
 void rgw_sync_policy_info::dump(Formatter *f) const

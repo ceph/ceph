@@ -595,6 +595,28 @@ struct rgw_sync_data_flow_group {
 };
 WRITE_CLASS_ENCODER(rgw_sync_data_flow_group)
 
+struct rgw_s3_replication_role {
+  std::string arn;
+  std::string id;
+
+  void encode(bufferlist& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(arn, bl);
+    encode(id, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(bufferlist::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(arn, bl);
+    decode(id, bl);
+    DECODE_FINISH(bl);
+  }
+
+  void dump(ceph::Formatter *f) const;
+  void decode_json(JSONObj *obj);
+};
+WRITE_CLASS_ENCODER(rgw_s3_replication_role)
 
 struct rgw_sync_policy_group {
   std::string id;
@@ -611,23 +633,31 @@ struct rgw_sync_policy_group {
     ENABLED     = 3,  /* sync should happen */
   } status;
 
+  std::optional<rgw_s3_replication_role> s3_replication_role;
+
   void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(id, bl);
     encode(data_flow, bl);
     encode(pipes, bl);
     encode((uint32_t)status, bl);
-    ENCODE_FINISH(bl);
+    encode(s3_replication_role, bl);
+    ENCODE_FINISH_NEW_COMPAT(bl, s3_replication_role ? 2 : 1);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(id, bl);
     decode(data_flow, bl);
     decode(pipes, bl);
     uint32_t s;
     decode(s, bl);
     status = (Status)s;
+    if (struct_v >= 2) {
+      decode(s3_replication_role, bl);
+    } else {
+      s3_replication_role.reset();
+    }
     DECODE_FINISH(bl);
   }
 
