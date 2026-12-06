@@ -791,6 +791,13 @@ to a multi-site system, follow these steps:
 
       radosgw-admin zonegroup modify --api-name=<name> --rgw-zonegroup=<name>
 
+   After this change, S3 clients that send the old API name ``default`` as
+   the location constraint cannot create buckets: ``CreateBucket`` fails
+   with ``InvalidLocationConstraint``. For example, ``aws s3 mb`` sends the
+   AWS CLI's region as the location constraint, unless the region is
+   ``us-east-1``. Set the region of such clients to the new API name.
+   Existing buckets and objects remain accessible.
+
 4. Configure the master zonegroup. Replace ``<name>`` with the realm name or
    zonegroup name. Replace ``<fqdn>`` with the fully qualified domain name(s)
    in the zonegroup:
@@ -801,7 +808,9 @@ to a multi-site system, follow these steps:
 
 5. Configure the master zone. Replace ``<name>`` with the realm name, zone
    name, or zonegroup name. Replace ``<fqdn>`` with the fully qualified domain
-   name(s) in the zonegroup:
+   name(s) in the zonegroup. Choose an access key and a secret key for the
+   system user that you create in the next step, and replace ``<access-key>``
+   and ``<secret-key>`` with them:
 
    .. prompt:: bash #
 
@@ -810,16 +819,26 @@ to a multi-site system, follow these steps:
                                   --access-key=<access-key> --secret=<secret-key> \
                                   --master --default
 
-6. Create a system user. Replace ``<user-id>`` with the username.  Replace
-   ``<display-name>`` with a display name. The display name is allowed to
-   contain spaces:
+   The zone's gateways sign their requests to other zones with these keys.
+   You need the same keys again to pull the realm and to create each
+   secondary zone.
+
+6. Create the system user in the master zone with the same keys. Replace
+   ``<name>`` with the zone name. Replace ``<user-id>`` with the username.
+   Replace ``<display-name>`` with a display name. The display name is allowed
+   to contain spaces. Replace ``<access-key>`` and ``<secret-key>`` with the
+   keys from the previous step:
 
    .. prompt:: bash #
 
-      radosgw-admin user create --uid=<user-id> \
+      radosgw-admin user create --rgw-zone=<name> --uid=<user-id> \
                                   --display-name="<display-name>" \
                                   --access-key=<access-key> \
                                   --secret=<secret-key> --system
+
+   Without ``--rgw-zone``, if the realm has no default zone, ``radosgw-admin``
+   creates the user in a zone named ``default`` instead of the master zone,
+   and creates that zone if it does not exist.
 
 7. Commit the updated configuration:
 
