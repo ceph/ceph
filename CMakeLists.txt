@@ -630,6 +630,11 @@ if(WITH_CATCH2)
     message(WARNING "Catch2 unavailable, disabling Catch2 tests")
     set(WITH_CATCH2 OFF)
   else()
+    if(Catch2_ADDED AND NOT COMPILER_IGNORES_DEPRECATED_DECL_IN_SYSTEM_HEADERS)
+      # libstdc++-12 uses deprecated get_temporary_buffer<> in stable_sort().
+      # See https://github.com/llvm/llvm-project/issues/76515
+      target_compile_options(Catch2 PRIVATE "-Wno-deprecated-declarations")
+    endif()
     message(STATUS "Enabled Catch2 support")
   endif()
 endif()
