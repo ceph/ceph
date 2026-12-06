@@ -490,6 +490,18 @@ bool new_producer(connection_t* conn) {
                           sizeof(errstr)) != RD_KAFKA_CONF_OK) goto conf_error;
   }
 
+  if (conn->use_ssl) {
+    const auto tls_groups = conn->cct->_conf.get_val<std::string>("rgw_tls_groups");
+    if (!tls_groups.empty()) {
+      if (rd_kafka_conf_set(conf.get(), "ssl.curves.list", tls_groups.c_str(), errstr,
+                            sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+        goto conf_error;
+      }
+      ldout(conn->cct, 20) << "Kafka connect: successfully configured ssl.curves.list="
+                           << tls_groups << dendl;
+    }
+  }
+
   // set the global callback for delivery success/fail
   rd_kafka_conf_set_dr_msg_cb(conf.get(), message_callback);
   // set the global opaque pointer to be the connection itself
