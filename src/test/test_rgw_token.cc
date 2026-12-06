@@ -82,6 +82,12 @@ TEST(TOKEN, EMPTY) {
     ASSERT_FALSE(token.valid());
 }
 
+TEST(TOKEN, DECODE_EMPTY) {
+    for (const auto& enc : {"", "=", "=="}) {
+        ASSERT_EQ(from_base64(enc), "");
+    }
+}
+
 TEST(TOKEN, BADINPUT) {
     RGWToken token{from_base64(non_base64)}; // decode ctor
     ASSERT_FALSE(token.valid());
