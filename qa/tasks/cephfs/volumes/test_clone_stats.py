@@ -594,7 +594,8 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         # the clone in pending long enough that the bar is still up at the
         # second sample. 0% progress still reports "1 ongoing clones".
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
-        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay', 0)
 
         self.run_ceph_cmd(f'fs subvolume snapshot clone {v} {sv} {ss} {c}')
 
@@ -767,7 +768,8 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         # ongoing+pending average down. Without this they start copying
         # during the launch loop and the average may not fall.
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
-        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay', 0)
 
         # this should cause onpen progress bar to go back
         for i in c[5:]:
