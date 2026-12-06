@@ -1624,9 +1624,9 @@ private:
   // asynchronous. it just uses condition variables to wait. Now instead, we use
   // this Context class to synchronize the steps.
   //
-  // The steps will be accomplished by complete/finish being called to complete
-  // each step, with complete only releasing this object once all is finally
-  // complete.
+  // The steps will be accomplished by complete/finish_step being called to
+  // complete each step, with complete only deleting this once finish_step
+  // returns true (short-read retries keep the object alive).
   public:
     client_t const whoami;
     C_Read_Sync_NonBlocking(Client *clnt, Context *onfinish, Fh *f, Inode *in,
@@ -1639,7 +1639,6 @@ private:
       wanted = len;
       read = 0;
       pos = off;
-      fini = false;
     }
 
     void start();
@@ -1664,15 +1663,15 @@ private:
     utime_t start_time;
     int read;
     uint64_t pos;
-    bool fini;
-
     void retry();
+    // Returns true when complete() should delete this; false after a short-read
+    // re-submit (do not touch members after that return).
+    bool finish_step(int r);
     void finish(int r) override;
 
     void complete(int r) override
     {
-      finish(r);
-      if (fini)
+      if (finish_step(r))
         delete this;
     }
   };

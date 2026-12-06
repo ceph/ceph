@@ -53,8 +53,12 @@ void ZeroCopyClient::queue_user_cb(Client* clnt, IoCallback cb, int64_t result,
 /**
  * Filer read completion. Objecter may invoke without client_lock; we take it for
  * size/cap/short-read bookkeeping, drop it for buffer assembly / decrypt and
- * for Filer submit, then run the user callback. Context::complete() deletes
- * this after finish returns (unless a short-read retry keeps the object alive).
+ * for Filer submit, then run the user callback.
+ *
+ * Ownership: complete() deletes this only when finish_step() returns true.
+ * A short-read retry path returns false after submit() and must not touch any
+ * member afterward — Objecter may complete inline (or on another worker) and
+ * delete this once client_lock is released.
  *
  * API payload is always plaintext: ciphertext from Filer is decrypted in place
  * via decrypt_bl before the user callback (copy into a new bufferlist).
@@ -78,7 +82,6 @@ public:
   snapid_t snapid;
   uint64_t truncate_size;
   uint32_t truncate_seq;
-  bool fini = false; // like C_Read_Sync_NonBlocking: survive short-read retries
   utime_t start_time;
   uint64_t read_start = 0;
   uint64_t read_len = 0;
@@ -104,8 +107,8 @@ public:
   ~C_ZC_Read() override
   {
     delete bl;
-    // finish() unlocks before the user callback, then complete() deletes us
-    // without client_lock. fh->put() alone never deletes; need _put_fh under
+    // finish_step() unlocks before the user callback, then complete() deletes
+    // us without client_lock. fh->put() alone never deletes; need _put_fh under
     // lock or the Fh (and InodeRef) leaks and unmount hangs on inode_map.
     std::lock_guard lock(clnt->client_lock);
     clnt->_put_fh(fh);
@@ -140,16 +143,26 @@ public:
   }
 
   // Default Context::complete always deletes this; short-read retries re-submit
-  // the same object to Filer, so only destroy when finish sets fini.
+  // the same object to Filer. Capture destroy-or-not as a local from
+  // finish_step() so we never re-read members after unlock (UAF if another
+  // worker completed and deleted us meanwhile).
   void complete(int r) override
   {
-    finish(r);
-    if (fini) {
+    if (finish_step(r)) {
       delete this;
     }
   }
 
   void finish(int r) override
+  {
+    // Context pure virtual; ownership is handled in complete() via finish_step().
+    ceph_abort_msg("C_ZC_Read::finish should not be called");
+  }
+
+  // Returns true when this completion is finished and complete() should delete
+  // this. Returns false after a short-read re-submit; caller must not touch
+  // members after that (submit may complete inline once unlocked).
+  bool finish_step(int r)
   {
     std::unique_lock lock(clnt->client_lock);
 
@@ -222,11 +235,15 @@ public:
       wanted = left;
       truncate_size = in->truncate_size;
       truncate_seq = in->truncate_seq;
-      // Submit under client_lock like C_Read_Sync_NonBlocking so an inline
-      // Objecter completion cannot re-enter finish() on this object. Initial
-      // submits from async_read() run unlocked after prepare().
+      // Drop client_lock before submit. Holding it across Filer/Objecter submit
+      // can deadlock if Objecter completes this Context inline (e.g.
+      // _check_op_pool_dne) and finish_step tries to re-take client_lock.
+      // Initial submits from async_read() are also unlocked after prepare().
+      lock.unlock();
       submit();
-      return;
+      // Do not touch members after submit — an inline or concurrent completion
+      // may delete this once client_lock is released.
+      return false;
     }
 
   success:
@@ -268,7 +285,6 @@ public:
     }
 
   done:
-    fini = true;
     clnt->put_cap_ref(in.get(), CEPH_CAP_FILE_RD);
     clnt->logger->inc(l_c_aio_completions);
     clnt->dec_aio_in_flight();
@@ -279,6 +295,7 @@ public:
     }
     lock.unlock();
     user_cb(IoResult{r, std::move(out)});
+    return true;
   }
 };
 

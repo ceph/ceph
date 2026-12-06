@@ -11918,6 +11918,12 @@ void Client::C_Read_Sync_NonBlocking::retry()
  */
 void Client::C_Read_Sync_NonBlocking::finish(int r)
 {
+  // Context pure virtual; ownership is handled in complete() via finish_step().
+  ceph_abort_msg("C_Read_Sync_NonBlocking::finish should not be called");
+}
+
+bool Client::C_Read_Sync_NonBlocking::finish_step(int r)
+{
   clnt->client_lock.lock();
 
   auto effective_size = in->effective_size();
@@ -11978,9 +11984,13 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
         in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
       in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
       wanted = left;
-      retry();
+      // Drop client_lock before Filer submit. Holding it across retry() can
+      // deadlock if Objecter completes this Context inline and finish_step tries
+      // to re-take client_lock.
       clnt->client_lock.unlock();
-      return;
+      retry();
+      // Do not touch members after retry/submit — completion may delete this.
+      return false;
     }
 
     // eof, or Fr was revoked meanwhile: a short read.
@@ -12025,9 +12035,9 @@ error:
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
-  fini = true;
 
   clnt->client_lock.unlock();
+  return true;
 }
 
 int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
