@@ -873,6 +873,11 @@ void CInode::close_dirfrag(frag_t fg)
   ceph_assert(dirfrags.count(fg));
   
   CDir *dir = dirfrags[fg];
+  if (dir->state_test(CDir::STATE_REJOINUNDEF)) {
+    // a split, merge or trim during rejoin must not leave a freed
+    // dirfrag in MDCache::rejoin_undef_dirfrags
+    mdcache->opened_undef_dirfrag(dir);
+  }
   dir->remove_null_dentries();
   
   // clear dirty flag
