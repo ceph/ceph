@@ -10728,6 +10728,10 @@ def test_lifecycle_cloud_transition_sse_kms():
         assert response['Metadata']['rgwx-source-encrypted'] == 'true'
         assert response['Body'].read() != expected
         _restore_permanent(client, bucket, key, expected)
+    for boundary in (17*1024*1024, 32*1024*1024):
+        response = client.get_object(Bucket=bucket, Key='multipart',
+                                     Range='bytes=%d-%d' % (boundary - 50, boundary + 49))
+        assert response['Body'].read() == multipart_data.encode()[boundary - 50:boundary + 50]
 
 # The test harness for lifecycle is configured to treat days as 10 second intervals.
 @pytest.mark.lifecycle
