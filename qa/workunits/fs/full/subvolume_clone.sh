@@ -100,7 +100,9 @@ done
 # Hard cleanup
 ignore_failure sudo rm -rf $CEPH_MNT/_index/clone/*
 ignore_failure sudo rm -rf $CEPH_MNT/volumes/_nogroup/clone_*
-ignore_failure sudo rmdir $CEPH_MNT/volumes/_nogroup/sub_0/.snap/snap_0
+# snaps are taken at subvol root, which for v3 is incar dir, the parent of
+# the path that getpath returns
+ignore_failure sudo rmdir $CEPH_MNT$(dirname $subvol_path_0)/.snap/snap_0
 ignore_failure sudo rm -rf $CEPH_MNT/volumes/_nogroup/sub_0
 
 #Set the ratios back for other full tests to run

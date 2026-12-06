@@ -181,7 +181,9 @@ def vc():
     v.mgr = mock.Mock()
     v.cloner = mock.Mock()
     v.purge_queue = mock.Mock()
-    with mock.patch('volumes.fs.volume.get_mds_map', return_value={}):
+    with mock.patch('volumes.fs.volume.get_mds_map', return_value={}), \
+         mock.patch.object(VolumeClient, '_get_quarantine_path',
+                           return_value='/volumes/_nogroup/sv'):
         yield v
 
 

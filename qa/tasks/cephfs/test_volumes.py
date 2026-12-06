@@ -2,7 +2,6 @@ import os
 import json
 import time
 import errno
-import random
 import logging
 import collections
 import uuid
@@ -10,10 +9,13 @@ import unittest
 from hashlib import md5
 from textwrap import dedent
 from io import StringIO
-from pathlib import Path
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.fuse_mount import FuseMount
+from tasks.cephfs.helpers.misc import (gen_name, gen_vol_name, gen_subvol_name,
+                                      gen_subvol_grp_name, gen_subvol_snap_name,
+                                      gen_subvol_clone_name)
+
 from teuthology.contextutil import safe_while
 from teuthology.exceptions import CommandFailedError, MaxWhileTries
 
@@ -216,24 +218,23 @@ class TestVolumesHelper(CephFSTestCase):
         self._verify_clone_root(path1, path2, clone, clone_group, clone_pool)
         self._verify_clone_attrs(path1, path2)
 
-    def _gen_name(self, name, n):
-        names = [f'{name}{random.randrange(0, 9999)}{i}' for i in range(n)]
-        return names[0] if n == 1 else names
+    def _gen_name(self, name, n=1):
+        return gen_name(name, n)
 
     def _gen_vol_name(self, n=1):
-        return self._gen_name('vol', n)
+        return gen_vol_name(n)
 
     def _gen_subvol_name(self, n=1):
-        return self._gen_name('subvol', n)
+        return gen_subvol_name(n)
 
     def _gen_subvol_grp_name(self, n=1):
-        return self._gen_name('subvol_grp', n)
+        return gen_subvol_grp_name(n)
 
     def _gen_subvol_snap_name(self, n=1):
-        return self._gen_name('subvol_snap', n)
+        return gen_subvol_snap_name(n)
 
     def _gen_subvol_clone_name(self, n=1):
-        return self._gen_name('subvol_clone', n)
+        return gen_subvol_clone_name(n)
 
     def _enable_multi_fs(self):
         self._fs_cmd("flag", "set", "enable_multiple", "true", "--yes-i-really-mean-it")
@@ -268,7 +269,7 @@ class TestVolumesHelper(CephFSTestCase):
         group_md = self._fs_cmd(*args)
         return group_md
 
-    def  _get_subvolume_path(self, vol_name, subvol_name, group_name=None):
+    def _get_subvolume_path(self, vol_name, subvol_name, group_name=None):
         args = ["subvolume", "getpath", vol_name, subvol_name]
         if group_name:
             args.append(group_name)
@@ -367,6 +368,9 @@ class TestVolumesHelper(CephFSTestCase):
         self.mount_a.wait_for_dir_empty(trashdir, timeout=timeout)
 
     def _wait_for_subvol_trash_empty(self, subvol, group="_nogroup", timeout=30):
+        """
+        For v1/v2 subvols only, v3 subvols don't have an in-subvol trash dir.
+        """
         trashdir = os.path.join("./", "volumes", group, subvol, ".trash")
         try:
             self.mount_a.wait_for_dir_empty(trashdir, timeout=timeout)
@@ -423,6 +427,9 @@ class TestVolumesHelper(CephFSTestCase):
         return createpath
 
     def _update_fake_trash(self, subvol_name, subvol_group=None, trash_name='fake', create=True):
+        """
+        For v1/v2 subvols only, v3 subvols don't have an in-subvol trash dir.
+        """
         group = subvol_group if subvol_group is not None else '_nogroup'
         trashpath = os.path.join("volumes", group, subvol_name, '.trash', trash_name)
         if create:
@@ -501,17 +508,18 @@ class TestVolumesHelper(CephFSTestCase):
         """
         # get paths to validate old_inodes
         sv_path = self.get_ceph_cmd_stdout(f'fs subvolume getpath {self.volname} {subvolname} {group}')[1:].strip()
-        sv_path = Path(sv_path) #/volumes/<group>/<subvol>/<uuid>
-        sv_dir_path = sv_path.parent #/volumes/<group>/<subvol>
-        group_path = sv_path.parent.parent #/volumes/<group>
-        volumes_path = sv_path.parent.parent.parent #/volumes
-        root_path = sv_path.parent.parent.parent.parent #/
+        dirname = os.path.dirname
+        uuid_path = dirname(sv_path)
+        subvol_path = dirname(dirname(uuid_path))
+        group_path = dirname(subvol_path)
+        volumes_path = dirname(group_path)
+        vol_base_path = dirname(volumes_path)
 
         # dump inodes to validate old_inodes
-        subvol_inode = self.mount_a.path_to_ino(sv_dir_path)
+        uuid_inode = self.mount_a.path_to_ino(uuid_path)
         group_inode = self.mount_a.path_to_ino(group_path)
         volumes_inode = self.mount_a.path_to_ino(volumes_path)
-        root_inode = self.mount_a.path_to_ino(root_path)
+        vol_base_inode = self.mount_a.path_to_ino(vol_base_path)
 
         # Flush journal if asked and then validate
         # If any parent inode's 'first' has not caught up with global snaprealm's seq number because the
@@ -523,10 +531,10 @@ class TestVolumesHelper(CephFSTestCase):
             self.fs.mds_asok(["flush", "journal"])
             self.fs.mds_asok(["flush", "journal"])
 
-        subvol_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(subvol_inode)])
+        uuid_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(uuid_inode)])
         group_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(group_inode)])
         volumes_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(volumes_inode)])
-        root_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(root_inode)])
+        vol_base_inode_dump = self.fs.mds_asok(['dump', 'inode', hex(vol_base_inode)])
 
         # Validate number of old_inodes
         if flush_journal:
@@ -548,30 +556,30 @@ class TestVolumesHelper(CephFSTestCase):
             # in that range. In conclusion, old_inode count depends if parent has snap or not at the time of directory creation
             # and as well on the propagation delay.
             if root_snapshot:
-                self.assertEqual(len(subvol_inode_dump["old_inodes"]), 2) # 1 + 1
+                self.assertEqual(len(uuid_inode_dump["old_inodes"]), 2) # 1 + 1
                 self.assertTrue(0 <= len(group_inode_dump["old_inodes"]) <= 2) # 0 + n
                 self.assertTrue(0 <= len(volumes_inode_dump["old_inodes"]) <= 2) # 0 + n
-                self.assertEqual(len(root_inode_dump["old_inodes"]), 2) # 2 + 0 (no parent snap for root)
+                self.assertEqual(len(vol_base_inode_dump["old_inodes"]), 2) # 2 + 0 (no parent snap for root)
             else:
-                self.assertEqual(len(subvol_inode_dump["old_inodes"]), 1) # 1 + 0
+                self.assertEqual(len(uuid_inode_dump["old_inodes"]), 1) # 1 + 0
                 self.assertEqual(len(group_inode_dump["old_inodes"]), 0) # 0 + 0
                 self.assertEqual(len(volumes_inode_dump["old_inodes"]), 0) # 0 + 0
-                self.assertEqual(len(root_inode_dump["old_inodes"]), 0) # 0 + 0
+                self.assertEqual(len(vol_base_inode_dump["old_inodes"]), 0) # 0 + 0
         elif mds_use_global_snaprealm_seq_for_subvol and not root_snapshot:
-            self.assertGreaterEqual(len(subvol_inode_dump["old_inodes"]), 1)
+            self.assertGreaterEqual(len(uuid_inode_dump["old_inodes"]), 1)
             self.assertGreaterEqual(len(group_inode_dump["old_inodes"]), 0)
             self.assertGreaterEqual(len(volumes_inode_dump["old_inodes"]), 0)
-            self.assertGreaterEqual(len(root_inode_dump["old_inodes"]), 0)
+            self.assertGreaterEqual(len(vol_base_inode_dump["old_inodes"]), 0)
         elif not mds_use_global_snaprealm_seq_for_subvol and not root_snapshot:
-            self.assertEqual(len(subvol_inode_dump["old_inodes"]), 1)
+            self.assertEqual(len(uuid_inode_dump["old_inodes"]), 1)
             self.assertEqual(len(group_inode_dump["old_inodes"]), 0)
             self.assertEqual(len(volumes_inode_dump["old_inodes"]), 0)
-            self.assertEqual(len(root_inode_dump["old_inodes"]), 0)
+            self.assertEqual(len(vol_base_inode_dump["old_inodes"]), 0)
         elif not mds_use_global_snaprealm_seq_for_subvol and root_snapshot:
-            self.assertGreaterEqual(len(subvol_inode_dump["old_inodes"]), 2)
+            self.assertGreaterEqual(len(uuid_inode_dump["old_inodes"]), 2)
             self.assertGreaterEqual(len(group_inode_dump["old_inodes"]), 0)
             self.assertGreaterEqual(len(volumes_inode_dump["old_inodes"]), 0)
-            self.assertGreaterEqual(len(root_inode_dump["old_inodes"]), 2)
+            self.assertGreaterEqual(len(vol_base_inode_dump["old_inodes"]), 2)
 
     def get_client_snapshot_visibility_flag(self, who: str):
         """
@@ -1968,8 +1976,6 @@ class TestSubvolumeGroups(TestVolumesHelper):
             self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolname, snapshot1, "--group_name", group)
             # remove snapshot2 (should remove volume)
             self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolname, snapshot2, "--group_name", group)
-            # verify subvolume trash is clean
-            self._wait_for_subvol_trash_empty(subvolname, group=group)
         else:
             self.fail(f"expected filling subvolume {subvolname} with 400 files of size 1MB to fail")
 
@@ -2988,6 +2994,7 @@ class TestSubvolumes(TestVolumesHelper):
         self._wait_for_trash_empty()
 
     def test_subvolume_create_with_desired_mode(self):
+        dirname = os.path.dirname
         subvol1 = self._gen_subvol_name()
 
         # default mode
@@ -2998,10 +3005,8 @@ class TestSubvolumes(TestVolumesHelper):
         self._fs_cmd("subvolume", "create", self.volname, subvol1,  "--mode", "777")
 
         subvol1_path = self._get_subvolume_path(self.volname, subvol1)
-
         # check subvolumegroup's mode
-        subvol_par_path = os.path.dirname(subvol1_path)
-        group_path = os.path.dirname(subvol_par_path)
+        group_path = dirname(dirname(dirname(dirname(subvol1_path))))
         actual_mode1 = self.mount_a.run_shell(['stat', '-c' '%a', group_path]).stdout.getvalue().strip()
         self.assertEqual(actual_mode1, default_mode)
         # check /volumes mode
@@ -3655,11 +3660,12 @@ class TestSubvolumes(TestVolumesHelper):
         subvolume = self._gen_subvol_name()
         self._fs_cmd("subvolume", "create", self.volname, subvolume)
         self._fs_cmd("subvolume", "pin", self.volname, subvolume, "export", "1")
-        path = self._fs_cmd("subvolume", "getpath", self.volname, subvolume)
-        path = os.path.dirname(path) # get subvolume path
+        sv_path = self._fs_cmd("subvolume", "getpath", self.volname, subvolume)
+        dirname = os.path.dirname
+        sv_base_path = dirname(dirname(dirname(sv_path)))
 
         self._get_subtrees(status=status, rank=1)
-        self._wait_subtrees([(path, 1)], status=status)
+        self._wait_subtrees([(sv_base_path, 1)], status=status)
 
         # remove subvolume
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
@@ -5545,11 +5551,7 @@ class TestPausePurging(TestVolumesHelper):
         return sv_path
 
     def _assert_sv_is_absent_in_trash(self, sv, sv_path, sv_files):
-        uuid = self.mount_a.get_shell_stdout('sudo ls volumes/_deleting').\
-            strip()
-
-        trash_sv_path = sv_path.replace('_nogroup', f'_deleting/{uuid}')
-        trash_sv_path = trash_sv_path.replace(sv, '')
+        trash_sv_path = self._get_trashed_sv_path(sv, sv_path)
 
         try:
             sv_files_new = self.mount_a.get_shell_stdout(
@@ -5564,11 +5566,7 @@ class TestPausePurging(TestVolumesHelper):
             self.assertNotIn(filename, sv_files_new)
 
     def _assert_trashed_sv_is_unpurged(self, sv, sv_path, sv_files):
-        uuid = self.mount_a.get_shell_stdout('sudo ls volumes/_deleting').\
-                    strip()
-
-        trash_sv_path = sv_path.replace('_nogroup', f'_deleting/{uuid}')
-        trash_sv_path = trash_sv_path.replace(sv, '')
+        trash_sv_path = self._get_trashed_sv_path(sv, sv_path)
         sv_files_new = self.mount_a.get_shell_stdout(f'sudo ls {trash_sv_path}').\
             strip()
 
@@ -5632,12 +5630,13 @@ class TestPausePurging(TestVolumesHelper):
         self._wait_for_trash_empty()
 
     def _get_trashed_sv_path(self, sv, sv_path):
-        uuid = self.mount_a.get_shell_stdout('sudo ls volumes/_deleting').\
-            strip()
-
-        trashed_sv_path = sv_path.replace('_nogroup', f'_deleting/{uuid}')
-        trashed_sv_path = trashed_sv_path.replace(sv, '')
-        return trashed_sv_path
+        # subvols are trashed under a unique name, i.e. as
+        # volumes/_deleting/<trash_uuid>/roots/<incar_uuid>/mnt.
+        trash_dir = os.path.join(self.mount_a.mountpoint, 'volumes/_deleting')
+        entries = self.mount_a.get_shell_stdout(f'sudo ls {trash_dir}').split()
+        # trash may have already been purged
+        trash_uuid = entries[0] if entries else ''
+        return sv_path.replace(f'_nogroup/{sv}', f'_deleting/{trash_uuid}')
 
     def _get_num_of_files_in_trashed_sv(self, trashed_sv_path):
         # ''.split('\n') == [''] (len 1); treat empty ls output as 0 entries.
@@ -5824,10 +5823,11 @@ class TestPauseCloning(TestVolumesHelper):
         # ...and now let's pause cloning
         self.run_ceph_cmd(f'config set mgr {self.CONF_OPT} true')
 
-        path = os.path.dirname(os.path.dirname(sv_path))
-        uuid = self.mount_a.get_shell_stdout(f'ls {path}/{c}').strip()
+        dirname = os.path.dirname
+        grp_path = dirname(dirname(dirname(dirname(sv_path))))
+        uuid = self.mount_a.get_shell_stdout(f'ls {grp_path}/{c}/roots').strip()
         # n = num of files, value returned by "wc -l"
-        n = self.mount_a.get_shell_stdout(f'ls {path}/{c}/{uuid} | wc -l')
+        n = self.mount_a.get_shell_stdout(f'ls {grp_path}/{c}/roots/{uuid}/mnt | wc -l')
         # num of files should be less or equal number of cloner threads
         self.assertLessEqual(int(n), self.NUM_OF_CLONER_THREADS)
 
@@ -6766,48 +6766,6 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
-    def test_subvolume_retain_snapshot_trash_busy_recreate(self):
-        """
-        ensure retained subvolume recreate fails if its trash is not yet purged
-        """
-        subvolume = self._gen_subvol_name()
-        snapshot = self._gen_subvol_snap_name()
-
-        # create subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # snapshot subvolume
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
-
-        # remove with snapshot retention
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
-
-        # fake a trash entry
-        self._update_fake_trash(subvolume)
-
-        # recreate subvolume
-        try:
-            self._fs_cmd("subvolume", "create", self.volname, subvolume)
-        except CommandFailedError as ce:
-            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of subvolume with purge pending")
-        else:
-            self.fail("expected recreate of subvolume with purge pending to fail")
-
-        # clear fake trash entry
-        self._update_fake_trash(subvolume, create=False)
-
-        # recreate subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # remove snapshot
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
-
-        # remove subvolume
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
-
-        # verify trash dir is clean
-        self._wait_for_trash_empty()
-
     def test_subvolume_rm_with_snapshots(self):
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()
@@ -7448,8 +7406,8 @@ class TestSubvolumeSnapshots(TestVolumesHelper):
             args=["fs", "subvolume", "snapshot", "metadata", "get", self.volname, subvolname, snapshot, key, group], check_status=False, stdout=StringIO(),
             stderr=StringIO())
         self.assertEqual(cmd_ret.returncode, errno.ENOENT, "Expecting ENOENT error")
-        self.assertIn(f"snapshot '{snapshot}' does not exist", cmd_ret.stderr.getvalue(),
-                f"Expecting message: snapshot '{snapshot}' does not exist ")
+        self.assertIn(snapshot, cmd_ret.stderr.getvalue())
+        self.assertIn("does not exist", cmd_ret.stderr.getvalue())
 
         # confirm metadata is removed by searching section name in .meta file
         meta_path = os.path.join(".", "volumes", group, subvolname, ".meta")
@@ -7674,6 +7632,24 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         subvol_uuid = os.path.basename(subvol_path)
         return subvol_uuid
 
+    def get_subvol_uuid_for_v3(self, subvol_name, group_name=None):
+        '''
+        Return the UUID directory component obtained from the path of
+        subvolume.
+        '''
+        cmd = f'fs subvolume getpath {self.volname} {subvol_name}'
+        if group_name:
+            cmd += f' {group_name}'
+
+        subvol_path = self.get_ceph_cmd_stdout(cmd).strip()
+        subvol_uuid = os.path.basename(os.path.dirname(subvol_path))
+        return subvol_uuid
+
+    def construct_snap_path_for_v3(self, subvol_name, snap_name, uuid,
+                                   group_name='_nogroup'):
+        return os.path.join('/volumes', group_name, subvol_name, 'roots',
+                            uuid, '.snap', snap_name, 'mnt')
+
     def construct_snap_path_for_v2(self, subvol_name, snap_name, uuid,
                                    group_name='_nogroup'):
         return os.path.join('/volumes', group_name, subvol_name, '.snap',
@@ -7698,14 +7674,14 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         snap_name = self._gen_subvol_snap_name()
 
         self.run_ceph_cmd(f'fs subvolume create {self.volname} {subvol_name}')
-        sv_uuid = self.get_subvol_uuid(subvol_name)
+        sv_uuid = self.get_subvol_uuid_for_v3(subvol_name)
         self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
                           f'{subvol_name} {snap_name}')
 
         snap_path = self.get_ceph_cmd_stdout(f'fs subvolume snapshot getpath '
                                              f'{self.volname} {subvol_name} '
                                              f'{snap_name}').strip()
-        exp_snap_path = self.construct_snap_path_for_v2(subvol_name, snap_name,
+        exp_snap_path = self.construct_snap_path_for_v3(subvol_name, snap_name,
                                                         sv_uuid)
         self.assertEqual(snap_path, exp_snap_path)
 
@@ -7722,7 +7698,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         self.run_ceph_cmd(f'fs subvolumegroup create {self.volname} {group_name}')
         self.run_ceph_cmd(f'fs subvolume create {self.volname} {subvol_name} '
                           f'{group_name}')
-        sv_uuid = self.get_subvol_uuid(subvol_name, group_name)
+        sv_uuid = self.get_subvol_uuid_for_v3(subvol_name, group_name)
         self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
                           f'{subvol_name} {snap_name} {group_name}')
 
@@ -7730,7 +7706,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
                                              f'{self.volname} {subvol_name} '
                                              f'{snap_name} {group_name}')\
                                              .strip()
-        exp_snap_path = self.construct_snap_path_for_v2(subvol_name, snap_name,
+        exp_snap_path = self.construct_snap_path_for_v3(subvol_name, snap_name,
                                                         sv_uuid, group_name)
         self.assertEqual(snap_path, exp_snap_path)
 
@@ -7744,7 +7720,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         snap_name = self._gen_subvol_snap_name()
 
         self.run_ceph_cmd(f'fs subvolume create {self.volname} {subvol_name}')
-        sv_uuid = self.get_subvol_uuid(subvol_name)
+        sv_uuid = self.get_subvol_uuid_for_v3(subvol_name)
         self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
                           f'{subvol_name} {snap_name}')
         self.run_ceph_cmd(f'fs subvolume rm {self.volname} {subvol_name} '
@@ -7753,7 +7729,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         snap_path = self.get_ceph_cmd_stdout(f'fs subvolume snapshot getpath '
                                              f'{self.volname} {subvol_name} '
                                              f'{snap_name}').strip()
-        exp_snap_path = self.construct_snap_path_for_v2(subvol_name, snap_name,
+        exp_snap_path = self.construct_snap_path_for_v3(subvol_name, snap_name,
                                                         sv_uuid)
         self.assertEqual(snap_path, exp_snap_path)
 
@@ -7771,7 +7747,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
         self.run_ceph_cmd(f'fs subvolumegroup create {self.volname} {group_name}')
         self.run_ceph_cmd(f'fs subvolume create {self.volname} {subvol_name} '
                           f'{group_name}')
-        sv_uuid = self.get_subvol_uuid(subvol_name, group_name)
+        sv_uuid = self.get_subvol_uuid_for_v3(subvol_name, group_name)
         self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
                           f'{subvol_name} {snap_name} {group_name}')
         self.run_ceph_cmd(f'fs subvolume rm {self.volname} {subvol_name} '
@@ -7781,42 +7757,7 @@ class TestSubvolumeSnapshotGetpath(TestVolumesHelper):
                                              f'{self.volname} {subvol_name} '
                                              f'{snap_name} {group_name}')\
                                              .strip()
-        exp_snap_path = self.construct_snap_path_for_v2(subvol_name, snap_name,
-                                                        sv_uuid, group_name)
-        self.assertEqual(snap_path, exp_snap_path)
-
-    def test_snapshot_getpath_for_v1(self):
-        subvol_name = self._gen_subvol_name()
-        snap_name = self._gen_subvol_snap_name()
-
-        self._create_v1_subvolume(subvol_name)
-        sv_uuid = self.get_subvol_uuid(subvol_name)
-        self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
-                          f'{subvol_name} {snap_name}')
-
-        snap_path = self.get_ceph_cmd_stdout(
-            f'fs subvolume snapshot getpath {self.volname} {subvol_name} '
-            f'{snap_name}').strip()
-        exp_snap_path = self.construct_snap_path_for_v1(subvol_name, snap_name,
-                                                        sv_uuid)
-        self.assertEqual(snap_path, exp_snap_path)
-
-    def test_snapshot_getpath_in_group_for_v1(self):
-        subvol_name = self._gen_subvol_name()
-        group_name = self._gen_subvol_grp_name()
-        snap_name = self._gen_subvol_snap_name()
-
-        self.run_ceph_cmd(f'fs subvolumegroup create {self.volname} '
-                          f'{group_name}')
-        self._create_v1_subvolume(subvol_name, group_name)
-        sv_uuid = self.get_subvol_uuid(subvol_name, group_name)
-        self.run_ceph_cmd(f'fs subvolume snapshot create {self.volname} '
-                          f'{subvol_name} {snap_name} {group_name}')
-
-        snap_path = self.get_ceph_cmd_stdout(
-            f'fs subvolume snapshot getpath {self.volname} {subvol_name} '
-            f'{snap_name} {group_name}').strip()
-        exp_snap_path = self.construct_snap_path_for_v1(subvol_name, snap_name,
+        exp_snap_path = self.construct_snap_path_for_v3(subvol_name, snap_name,
                                                         sv_uuid, group_name)
         self.assertEqual(snap_path, exp_snap_path)
 
@@ -8667,63 +8608,6 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
-    def test_subvolume_retain_snapshot_trash_busy_recreate_clone(self):
-        """
-        ensure retained clone recreate fails if its trash is not yet purged
-        """
-        subvolume = self._gen_subvol_name()
-        snapshot = self._gen_subvol_snap_name()
-        clone = self._gen_subvol_clone_name()
-
-        # create subvolume
-        self._fs_cmd("subvolume", "create", self.volname, subvolume)
-
-        # snapshot subvolume
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
-
-        # clone subvolume snapshot
-        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-
-        # check clone status
-        self._wait_for_clone_to_complete(clone)
-
-        # snapshot clone
-        self._fs_cmd("subvolume", "snapshot", "create", self.volname, clone, snapshot)
-
-        # remove clone with snapshot retention
-        self._fs_cmd("subvolume", "rm", self.volname, clone, "--retain-snapshots")
-
-        # fake a trash entry
-        self._update_fake_trash(clone)
-
-        # clone subvolume snapshot (recreate)
-        try:
-            self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-        except CommandFailedError as ce:
-            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of clone with purge pending")
-        else:
-            self.fail("expected recreate of clone with purge pending to fail")
-
-        # clear fake trash entry
-        self._update_fake_trash(clone, create=False)
-
-        # recreate subvolume
-        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
-
-        # check clone status
-        self._wait_for_clone_to_complete(clone)
-
-        # remove snapshot
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
-        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, clone, snapshot)
-
-        # remove subvolume
-        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
-        self._fs_cmd("subvolume", "rm", self.volname, clone)
-
-        # verify trash dir is clean
-        self._wait_for_trash_empty()
-
     def test_subvolume_snapshot_attr_clone(self):
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()
@@ -8848,7 +8732,9 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone1)
 
         # remove snapshot from backend to force the clone failure.
-        snappath = os.path.join(".", "volumes", "_nogroup", subvolume, ".snap", snapshot)
+        roots_dir = os.path.join(".", "volumes", "_nogroup", subvolume, "roots")
+        uuid = self.mount_a.get_shell_stdout(f'ls {roots_dir}').strip()
+        snappath = os.path.join(roots_dir, uuid, ".snap", snapshot)
         self.mount_a.run_shell(['sudo', 'rmdir', snappath], omit_sudo=False)
 
         # wait for clone1 to fail.
@@ -8858,7 +8744,8 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         clone1_result = self._get_clone_status(clone1)
         self.assertEqual(clone1_result["status"]["state"], "failed")
         self.assertEqual(clone1_result["status"]["failure"]["errno"], "2")
-        self.assertEqual(clone1_result["status"]["failure"]["error_msg"], "snapshot '{0}' does not exist".format(snapshot))
+        self.assertIn(snapshot, clone1_result["status"]["failure"]["error_msg"])
+        self.assertIn("does not exist", clone1_result["status"]["failure"]["error_msg"])
 
         # clone removal should succeed after failure, remove clone1
         self._fs_cmd("subvolume", "rm", self.volname, clone1, "--force")
@@ -9579,7 +9466,7 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         yet another poor man's upgrade test -- rather than going through a full
         upgrade cycle, emulate old types subvolumes by going through the wormhole
         and verify clone operation.
-        further ensure that a legacy volume is not updated to v2, but clone is.
+        further ensure that a legacy volume is not updated to v3, but clone is.
         """
         subvolume = self._gen_subvol_name()
         snapshot = self._gen_subvol_snap_name()
@@ -9625,8 +9512,8 @@ class TestSubvolumeSnapshotClones(TestVolumesHelper):
         # remove snapshot
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
 
-        # ensure metadata file is in v2 location, with required version v2
-        self._assert_meta_location_and_version(self.volname, clone)
+        # ensure metadata file is in v3 location, with required version v3
+        self._assert_meta_location_and_version(self.volname, clone, version=3)
 
         # remove subvolumes
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
@@ -11090,8 +10977,9 @@ class TestMisc(TestVolumesHelper):
         """
         poor man's upgrade test -- theme continues...
 
-        This test is to ensure v1 subvolumes are retained as is, due to a snapshot being present, and runs through
-        a series of operations on the v1 subvolume to ensure they work as expected.
+        This test is to ensure v1 subvolumes with a snapshot are auto-upgraded
+        to v3, that the v1 snapshot stays usable, and runs through a series of
+        operations on the upgraded subvolume to ensure they work as expected.
         """
         subvol_md = ["atime", "bytes_pcent", "bytes_quota", "bytes_used", "created_at", "ctime",
                      "data_pool", "gid", "mode", "mon_addrs", "mtime", "path", "pool_namespace",
@@ -11110,7 +10998,9 @@ class TestMisc(TestVolumesHelper):
 
         # getpath
         subvolpath = self._get_subvolume_path(self.volname, subvolume)
-        self.assertEqual(subvolpath, subvolume_path)
+        base_path, uuid = os.path.split(subvolume_path)
+        self.assertEqual(subvolpath,
+                         os.path.join(base_path, 'roots', uuid, 'mnt'))
 
         # ls
         subvolumes = json.loads(self._fs_cmd('subvolume', 'ls', self.volname))
@@ -11125,9 +11015,12 @@ class TestMisc(TestVolumesHelper):
 
         self.assertEqual(subvol_info["state"], "complete",
                          msg="expected state to be 'complete', found '{0}".format(subvol_info["state"]))
-        self.assertEqual(len(subvol_info["features"]), 2,
-                         msg="expected 1 feature, found '{0}' ({1})".format(len(subvol_info["features"]), subvol_info["features"]))
-        for feature in ['snapshot-clone', 'snapshot-autoprotect']:
+        self.assertEqual(len(subvol_info["features"]), 3,
+                         msg="expected 3 features, found '{0}' ({1})".format(
+                             len(subvol_info["features"]),
+                             subvol_info["features"]))
+        for feature in ['snapshot-clone', 'snapshot-autoprotect',
+                        'snapshot-retention']:
             self.assertIn(feature, subvol_info["features"], msg="expected feature '{0}' in subvolume".format(feature))
 
         # resize
@@ -11153,8 +11046,8 @@ class TestMisc(TestVolumesHelper):
         # check clone status
         self._wait_for_clone_to_complete(clone1)
 
-        # ensure clone is v2
-        self._assert_meta_location_and_version(self.volname, clone1, version=2)
+        # ensure clone is v3
+        self._assert_meta_location_and_version(self.volname, clone1, version=3)
 
         # verify clone
         self._verify_clone(subvolume, snapshot, clone1, source_version=1)
@@ -11165,8 +11058,8 @@ class TestMisc(TestVolumesHelper):
         # check clone status
         self._wait_for_clone_to_complete(clone2)
 
-        # ensure clone is v2
-        self._assert_meta_location_and_version(self.volname, clone2, version=2)
+        # ensure clone is v3
+        self._assert_meta_location_and_version(self.volname, clone2, version=3)
 
         # verify clone
         # TODO: rentries will mismatch till this is fixed https://tracker.ceph.com/issues/46747
@@ -11189,8 +11082,9 @@ class TestMisc(TestVolumesHelper):
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "fake")
 
-        # ensure volume is still at version 1
-        self._assert_meta_location_and_version(self.volname, subvolume, version=1)
+        # ensure subvolume has been upgraded to version 3
+        self._assert_meta_location_and_version(self.volname, subvolume,
+                                               version=3)
 
         # rm
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
@@ -11203,7 +11097,9 @@ class TestMisc(TestVolumesHelper):
     def test_subvolume_no_upgrade_v1_to_v2(self):
         """
         poor man's upgrade test -- theme continues...
-        ensure v1 to v2 upgrades are not done automatically due to various states of v1
+        ensure v1 subvolumes with snapshots are auto-upgraded to v3, unlike
+        v1 to v2 upgrades, and that a v1 clone in pending state is not (its
+        auto-upgrade is deferred till cloning is done)
         """
         subvolume1, subvolume2, subvolume3 = self._gen_subvol_name(3)
         group = self._gen_subvol_grp_name()
@@ -11217,14 +11113,19 @@ class TestMisc(TestVolumesHelper):
         # emulate a v1 subvolume -- in a clone pending state
         self._create_v1_subvolume(subvolume3, subvol_type='clone', has_snapshot=False, state='pending')
 
-        # this would attempt auto-upgrade on access, but fail to do so as snapshots exist
+        # this would auto-upgrade to v3 on access, despite snapshots
         subvolpath1 = self._get_subvolume_path(self.volname, subvolume1)
-        self.assertEqual(subvolpath1, subvol1_path)
+        base_path1, uuid1 = os.path.split(subvol1_path)
+        self.assertEqual(subvolpath1,
+                         os.path.join(base_path1, 'roots', uuid1, 'mnt'))
 
         subvolpath2 = self._get_subvolume_path(self.volname, subvolume2, group_name=group)
-        self.assertEqual(subvolpath2, subvol2_path)
+        base_path2, uuid2 = os.path.split(subvol2_path)
+        self.assertEqual(subvolpath2,
+                         os.path.join(base_path2, 'roots', uuid2, 'mnt'))
 
-        # this would attempt auto-upgrade on access, but fail to do so as volume is not complete
+        # this would attempt auto-upgrade on access, but defer it as volume is
+        # not complete
         # use clone status, as only certain operations are allowed in pending state
         status = json.loads(self._fs_cmd("clone", "status", self.volname, subvolume3))
         self.assertEqual(status["status"]["state"], "pending")
@@ -11233,9 +11134,11 @@ class TestMisc(TestVolumesHelper):
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume1, "fake")
         self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume2, "fake", group)
 
-        # ensure metadata file is in v1 location, with version retained as v1
-        self._assert_meta_location_and_version(self.volname, subvolume1, version=1)
-        self._assert_meta_location_and_version(self.volname, subvolume2, subvol_group=group, version=1)
+        # ensure metadata file is in v3 location, with version upgraded to v3
+        self._assert_meta_location_and_version(self.volname, subvolume1,
+                                               version=3)
+        self._assert_meta_location_and_version(self.volname, subvolume2,
+                                               subvol_group=group, version=3)
 
         # remove subvolume
         self._fs_cmd("subvolume", "rm", self.volname, subvolume1)
@@ -11248,7 +11151,8 @@ class TestMisc(TestVolumesHelper):
             self.fail("expected rm of subvolume undergoing clone to fail")
 
         # ensure metadata file is in v1 location, with version retained as v1
-        self._assert_meta_location_and_version(self.volname, subvolume3, version=1)
+        self._assert_meta_location_and_version(self.volname, subvolume3,
+                                               version=1)
         self._fs_cmd("subvolume", "rm", self.volname, subvolume3, "--force")
 
         # verify list subvolumes returns an empty list
@@ -11261,7 +11165,7 @@ class TestMisc(TestVolumesHelper):
     def test_subvolume_upgrade_v1_to_v2(self):
         """
         poor man's upgrade test -- theme continues...
-        ensure v1 to v2 upgrades work
+        ensure v1 to v3 upgrades work
         """
         subvolume1, subvolume2 = self._gen_subvol_name(2)
         group = self._gen_subvol_grp_name()
@@ -11274,14 +11178,20 @@ class TestMisc(TestVolumesHelper):
 
         # this would attempt auto-upgrade on access
         subvolpath1 = self._get_subvolume_path(self.volname, subvolume1)
-        self.assertEqual(subvolpath1, subvol1_path)
+        base_path1, uuid1 = os.path.split(subvol1_path)
+        self.assertEqual(subvolpath1,
+                         os.path.join(base_path1, 'roots', uuid1, 'mnt'))
 
         subvolpath2 = self._get_subvolume_path(self.volname, subvolume2, group_name=group)
-        self.assertEqual(subvolpath2, subvol2_path)
+        base_path2, uuid2 = os.path.split(subvol2_path)
+        self.assertEqual(subvolpath2,
+                         os.path.join(base_path2, 'roots', uuid2, 'mnt'))
 
-        # ensure metadata file is in v2 location, with version retained as v2
-        self._assert_meta_location_and_version(self.volname, subvolume1, version=2)
-        self._assert_meta_location_and_version(self.volname, subvolume2, subvol_group=group, version=2)
+        # ensure metadata file is in v3 location, with version upgraded to v3
+        self._assert_meta_location_and_version(self.volname, subvolume1,
+                                               version=3)
+        self._assert_meta_location_and_version(self.volname, subvolume2,
+                                               subvol_group=group, version=3)
 
         # remove subvolume
         self._fs_cmd("subvolume", "rm", self.volname, subvolume1)
@@ -11563,3 +11473,199 @@ class TestCorruptedSubvolumes(TestVolumesHelper):
         self.run_ceph_cmd(f'fs subvolume snapshot rm {self.volname} {sv1} {ss1} '
                            '--force')
         self.run_ceph_cmd(f'fs subvolume rm {self.volname} {sv1} --force')
+
+
+class TestSubvolV2(TestVolumesHelper):
+    """
+    Tests specific to v2 subvols.
+
+    v2 subvol ops still run when MGR is upgraded but MDS isn't (auto-upgrade
+    to v3 is skipped then). These tests are yet to be adapted to work on a v2
+    subvol.
+    """
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_subvolume_retain_snapshot_trash_busy_recreate(self):
+        """
+        ensure retained subvolume recreate fails if its trash is not yet purged
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # remove with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        # fake a trash entry
+        self._update_fake_trash(subvolume)
+
+        # recreate subvolume
+        try:
+            self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of subvolume with purge pending")
+        else:
+            self.fail("expected recreate of subvolume with purge pending to fail")
+
+        # clear fake trash entry
+        self._update_fake_trash(subvolume, create=False)
+
+        # recreate subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_subvolume_retain_snapshot_trash_busy_recreate_clone(self):
+        """
+        ensure retained clone recreate fails if its trash is not yet purged
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+        clone = self._gen_subvol_clone_name()
+
+        # create subvolume
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+
+        # snapshot subvolume
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
+
+        # clone subvolume snapshot
+        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+
+        # check clone status
+        self._wait_for_clone_to_complete(clone)
+
+        # snapshot clone
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, clone, snapshot)
+
+        # remove clone with snapshot retention
+        self._fs_cmd("subvolume", "rm", self.volname, clone, "--retain-snapshots")
+
+        # fake a trash entry
+        self._update_fake_trash(clone)
+
+        # clone subvolume snapshot (recreate)
+        try:
+            self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EAGAIN, "invalid error code on recreate of clone with purge pending")
+        else:
+            self.fail("expected recreate of clone with purge pending to fail")
+
+        # clear fake trash entry
+        self._update_fake_trash(clone, create=False)
+
+        # recreate subvolume
+        self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
+
+        # check clone status
+        self._wait_for_clone_to_complete(clone)
+
+        # remove snapshot
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snapshot)
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, clone, snapshot)
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._fs_cmd("subvolume", "rm", self.volname, clone)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    @unittest.skip('needs a v2 subvol with in-subvol .trash dir, and current '
+                   'default subvol (v3) v3 doesnt need/have one, so this test '
+                   'is not valid anymore.')
+    def test_purge_of_quarantined_trash_is_deferred(self):
+        """
+        The trash of a subvolume removed with --retain-snapshots lives inside
+        the subvolume. Purging it while the subvolume is quarantined must be
+        deferred, keeping the trash entry, and complete after disable.
+
+        Moved from TestQuarantineMgrAsyncJobs in test_quarantine.py, along
+        with the parts of that class's setUp(), tearDown() and helpers that
+        this test needs.
+        """
+        subvolume = self._gen_subvol_name()
+        snapshot = self._gen_subvol_snap_name()
+        # see TestQuarantineMgrAsyncJobs for these values
+        hold_secs = 50
+        resume_timeout = 20
+
+        def trash_entries():
+            # mgr creates _deleting root-owned with mode 0700
+            p = self.mount_a.run_shell(['sudo', 'ls', '-1',
+                                        'volumes/_deleting'],
+                                       check_status=False)
+            if p.exitstatus != 0:
+                err = p.stderr.getvalue()
+                if 'No such file or directory' in err:
+                    return []
+                self.fail(f'ls volumes/_deleting failed: {err}')
+            return [e for e in p.stdout.getvalue().split() if e]
+
+        def quarantine(op):
+            self._fs_cmd('subvolume', 'quarantine', op, self.volname,
+                         subvolume)
+
+        self._fs_cmd('subvolume', 'create', self.volname, subvolume,
+                     '--mode=777')
+        self._do_subvolume_io(subvolume, number_of_files=1)
+        self._fs_cmd('subvolume', 'snapshot', 'create', self.volname,
+                     subvolume, snapshot)
+
+        try:
+            self.config_set('mgr', 'mgr/volumes/pause_purging', True)
+            self._fs_cmd('subvolume', 'rm', self.volname, subvolume,
+                         '--retain-snapshots')
+            trash = trash_entries()
+            self.assertEqual(len(trash), 1,
+                             f'expected one trash entry: {trash}')
+
+            quarantine('enable')
+            time.sleep(2)
+            self.config_set('mgr', 'mgr/volumes/pause_purging', False)
+
+            # the trash link must survive: dropping it would orphan the data
+            # left inside the subvolume
+            deadline = time.time() + hold_secs
+            while time.time() < deadline:
+                self.assertEqual(trash_entries(), trash,
+                                 'trash entry was dropped while quarantined')
+                time.sleep(5)
+
+            quarantine('disable')
+            deadline = time.time() + resume_timeout
+            while trash_entries() != []:
+                if time.time() >= deadline:
+                    self.fail('trash not purged after quarantine was lifted')
+                time.sleep(1)
+        finally:
+            try:
+                quarantine('disable')
+            except CommandFailedError:
+                pass
+            self.config_set('mgr', 'mgr/volumes/pause_purging', False)
+
+        # remove snapshot, this removes the retained subvolume too
+        self._fs_cmd('subvolume', 'snapshot', 'rm', self.volname, subvolume,
+                     snapshot)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()

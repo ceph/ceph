@@ -167,7 +167,7 @@ if os.path.exists("./CMakeCache.txt") and os.path.exists("./bin"):
 
 
 try:
-    from tasks.ceph_manager import CephManager
+    from tasks.ceph_manager import CephManager, RunCephCmd
     import tasks.cephfs.fuse_mount
     import tasks.cephfs.kernel_mount
     import tasks.cephfs.filesystem
@@ -428,7 +428,7 @@ ceph-coverage() {
         # XXX: should sudo be omitted/allowed by default in cases similar to
         # that of "exec sudo" as well?
         if 'sudo' in args:
-            for x in ('passwd', 'chown'):
+            for x in ('passwd', 'chown', 'dd'):
                 if x == first_arg or x == last_arg or f' {x} ' in args:
                     omit_sudo = False
 
@@ -735,7 +735,7 @@ class LocalKernelMount(LocalCephFSMount, tasks.cephfs.kernel_mount.KernelMountBa
                 self.inst = c['inst']
                 return self.inst
 
-tasks.cephfs.kernel_mount.KernelMount = LocalKernelMount
+tasks.cephfs.kernel_mount.KernelMount = LocalKernelMount # type: ignore
 
 class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
     def __init__(self, ctx, test_dir, client_id, client_remote=LocalRemote(),
@@ -806,7 +806,7 @@ class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
             else:
                 pass
 
-tasks.cephfs.fuse_mount.FuseMount = LocalFuseMount
+tasks.cephfs.fuse_mount.FuseMount = LocalFuseMount # type: ignore
 
 # XXX: this class has nothing to do with the Ceph daemon (ceph-mgr) of
 # the same name.
@@ -860,11 +860,12 @@ class LocalCephManager(CephManager):
                                    timeout=timeout, stdout=stdout)
 
 
-class LocalCephCluster(tasks.cephfs.filesystem.CephClusterBase):
+class LocalCephCluster(tasks.cephfs.filesystem.CephClusterBase, RunCephCmd):
     def __init__(self, ctx, cluster_name='ceph'):
         # Deliberately skip calling CephCluster constructor
         self._ctx = ctx
         self.mon_manager = LocalCephManager(ctx=self._ctx, cluster_name=cluster_name)
+        RunCephCmd.__init__(self, self.mon_manager)
         self._conf = defaultdict(dict)
 
     @property
@@ -1206,13 +1207,10 @@ class LogStream(object):
         self.buffer = ''
 
     def flush(self):
-        pass
+        self._write()
 
-    def __del__(self):
-        try:
-            self._write()
-        except Exception:
-            pass
+    def __exit__(self):
+        self._write()
 
 
 class InteractiveFailureResult(unittest.TextTestResult):
