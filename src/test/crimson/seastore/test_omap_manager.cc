@@ -751,6 +751,130 @@ TEST_P(omap_manager_test_t, clear)
 
 
 
+// The OSD sends one store op for each xattr, so one transaction looks up
+// the same omap root many times. The transaction keeps each root it loads or
+// makes in a root table. Grow the tree to depth 2 and shrink it back, one key
+// for each call, in one transaction: every root change happens while the
+// table holds an older root. Debug builds also walk the LBA tree on each
+// table hit and assert that it reaches the same extent.
+TEST_P(omap_manager_test_t, txn_root_table_split_merge)
+{
+  run_async([this] {
+    auto t = create_mutate_transaction();
+    omap_root_t omap_root = with_trans_intr(*t, [this](auto &t) {
+      return omap_manager->initialize_omap(
+        t, laddr_hint_t::create_global_md_hint(), omap_type_t::OMAP);
+    }).unsafe_get();
+    // the new root is in the table before any key is set
+    EXPECT_EQ(t->get_num_omap_roots(), 1U);
+
+    logger().debug("== grow to depth 2 in one transaction");
+    while (omap_root.get_depth() < 2) {
+      auto key = rand_name(STR_LEN);
+      set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+    }
+    check_mappings(omap_root, *t);
+
+    logger().debug("== shrink to depth 1 in the same transaction");
+    while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+    }
+    EXPECT_EQ(omap_root.get_depth(), 1U);
+    check_mappings(omap_root, *t);
+    // more keys on the root that a merge made
+    for (int i = 0; i < 16; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    logger().debug("== same again on the committed (stable) root");
+    t = create_mutate_transaction();
+    while (omap_root.get_depth() < 2) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+  });
+}
+
+// An RGW overwrite clears the xattr tree and makes a new one in the same
+// transaction. The new root can get the laddr of the old one; the table
+// must not return the retired root.
+TEST_P(omap_manager_test_t, txn_root_table_clear_and_recreate)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(omap_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    auto t = create_mutate_transaction();
+    // the stable root gets a private copy in this transaction
+    set_random_key(omap_root, *t);
+    clear(omap_root, *t);
+    test_omap_mappings.clear();
+    omap_root = with_trans_intr(*t, [this](auto &t) {
+      return omap_manager->initialize_omap(
+        t, laddr_hint_t::create_global_md_hint(), omap_type_t::OMAP);
+    }).unsafe_get();
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+    EXPECT_EQ(count_live_omap_extents(), 1U);
+  });
+}
+
+// A conflict resets the transaction and runs the store ops again from the
+// first one. The roots of the first attempt must not be used.
+TEST_P(omap_manager_test_t, txn_root_table_reset)
+{
+  run_async([this] {
+    omap_root_t committed_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(committed_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+    auto committed_mappings = test_omap_mappings;
+
+    auto t = create_mutate_transaction();
+    auto omap_root = committed_root;
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    EXPECT_GE(t->get_num_omap_roots(), 1U);
+
+    tm->reset_transaction_preserve_handle(*t);
+    EXPECT_EQ(t->get_num_omap_roots(), 0U);
+
+    // second attempt starts again from the committed root
+    test_omap_mappings = committed_mappings;
+    omap_root = committed_root;
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+  });
+}
+
 TEST_P(omap_manager_test_t, replay)
 {
   run_async([this] {
