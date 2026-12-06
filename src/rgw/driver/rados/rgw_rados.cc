@@ -9584,6 +9584,10 @@ int RGWRados::block_while_resharding(RGWRados::BucketShard *bs,
     auto& ref = bs->bucket_obj;
     ret = get_reshard_status(dpp, y, ref.ioctx, ref.obj.oid, entry);
     if (ret == -ENOENT) {
+      // the shard object is gone, so any flags read in an earlier
+      // iteration are stale. don't act on them; refresh the bucket info
+      // and let the caller retry on the current shard generation.
+      entry = cls_rgw_bucket_instance_entry();
       ret = fetch_new_bucket_info("get_bucket_resharding_failed");
       if (ret < 0) {
 	ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
