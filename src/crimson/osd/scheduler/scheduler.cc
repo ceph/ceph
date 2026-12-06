@@ -130,19 +130,19 @@ private:
   }
 
 public:
-  void enqueue(item_t &&item) final {
+  void enqueue(item_t &&item) override {
     enqueue(std::move(item), false);
   }
 
-  void enqueue_front(item_t &&item) final {
+  void enqueue_front(item_t &&item) override {
     enqueue(std::move(item), true);
   }
 
-  bool empty() const final {
+  bool empty() const override {
     return waiting.empty();
   }
 
-  WorkItem dequeue(throttle_level_t max_level) final {
+  WorkItem dequeue(throttle_level_t max_level) override {
     auto next = queue.dequeue_eligible([max_level](LevelQueue *pending)
         -> std::optional<unsigned> {
       if (auto *candidate = pending->front(max_level)) {
@@ -164,7 +164,7 @@ public:
     return item;
   }
 
-  void abort(std::exception_ptr error) final {
+  void abort(std::exception_ptr error) override {
     for (auto &[key, pending] : waiting) {
       queue.remove_by_class(key);
       pending.abort(error);
@@ -172,11 +172,11 @@ public:
     waiting.clear();
   }
 
-  void dump(ceph::Formatter &f) const final {
+  void dump(ceph::Formatter &f) const override {
     return queue.dump(&f);
   }
 
-  void print(std::ostream &out) const final {
+  void print(std::ostream &out) const override {
     out << "ClassedOpQueueScheduler(queue=";
     queue.print(out);
     out << ", cutoff=" << cutoff << ")";
