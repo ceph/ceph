@@ -613,8 +613,10 @@ BtreeBackrefManager::retrieve_backref_extents_in_range(
     return trans_intr::parallel_for_each(
       backref_extents,
       [this, &extents, &t](auto &ent) {
-      // only the gc fiber which is single can rewrite backref extents,
-      // so it must be alive
+      // only the gc fiber which is single can rewrite backref extents, but
+      // the backref extents can also be retired by the concurrent trimmer
+      // (e.g. a node split during the merge of the cached backrefs), in which
+      // case the transaction is conflicted and has to be retried.
       assert(is_backref_node(ent.type));
       LOG_PREFIX(BtreeBackrefManager::retrieve_backref_extents_in_range);
       DEBUGT("getting backref extent of type {} at {}, key {}",
@@ -636,8 +638,13 @@ BtreeBackrefManager::retrieve_backref_extents_in_range(
 	  return btree.get_leaf_if_live(
 	    c, ent.paddr, ent.key, BACKREF_NODE_SIZE);
 	}
-      }).si_then([&extents](auto ext) {
-	ceph_assert(ext);
+      }).si_then([&extents, &t](auto ext) {
+	if (!ext) {
+	  // retired by a concurrent transaction after the range is queried
+	  ceph_assert(!t.is_weak());
+	  t.test_set_conflict();
+	  return;
+	}
 	extents.emplace_back(std::move(ext));
       });
     }).si_then([&extents] {
