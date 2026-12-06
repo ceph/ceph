@@ -1052,7 +1052,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     MOSDRepScrub &m = *static_cast<MOSDRepScrub*>(&_m);
     DEBUGDPP("MOSDRepScrub: {}", pg, m);
     handle_event(events::replica_scan_t{
- m.start, m.end, m.scrub_to, m.deep
+	m.start, m.end, m.scrub_to, m.deep, m.allow_preemption
       });
     break;
   }
@@ -1063,7 +1063,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     auto iter = m.get_data().cbegin();
     ::decode(map, iter);
     handle_event(scan_range_complete_t{
-	m.from, std::move(map)
+	m.from, std::move(map), m.preempted
       });
     break;
   }
@@ -1243,6 +1243,49 @@ PGScrubber::ifut<> PGScrubber::wait_scrub(
     *this);
 }
 
+void PGScrubber::on_replica_scan_request(
+  const hobject_t &begin,
+  const hobject_t &end,
+  eversion_t version,
+  bool allow_preemption)
+{
+  LOG_PREFIX(PGScrubber::on_replica_scan_request);
+  m_replica_chunk = replica_chunk_t{begin, end, version};
+  m_preemption_data.reset();
+  m_preemption_data.force_preemptability(allow_preemption);
+  DEBUGDPP("[{}, {}) as of {}. is_preemptable? {}",
+	   pg, begin, end, version, m_preemption_data.is_preemptable());
+}
+
+void PGScrubber::on_replica_scan_done()
+{
+  m_replica_chunk.reset();
+  m_preemption_data.reset();
+}
+
+void PGScrubber::maybe_preempt_replica_scrub(
+  const hobject_t &soid,
+  eversion_t version)
+{
+  if (!m_replica_chunk ||
+      soid < m_replica_chunk->begin || soid >= m_replica_chunk->end) {
+    return;
+  }
+  LOG_PREFIX(PGScrubber::maybe_preempt_replica_scrub);
+  DEBUGDPP("{} ({}) can preempt? {} already preempted? {} (scanning as of {})",
+	   pg, soid, version, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted(), m_replica_chunk->version);
+
+  if (version <= m_replica_chunk->version) {
+    // one of the writes the scan is waiting for
+    return;
+  }
+  if (m_preemption_data.do_preempt()) {
+    INFODPP("{} ({}) preempted the replica scrub of [{}, {})",
+	    pg, soid, version, m_replica_chunk->begin, m_replica_chunk->end);
+  }
+}
+
 void PGScrubber::notify_scrub_start(bool deep)
 {
   LOG_PREFIX(PGScrubber::notify_scrub_start);
@@ -1388,7 +1431,9 @@ void PGScrubber::scan_range(
 	start,
 	end,
 	deep,
-	false /* allow preemption -- irrelevant for replicas TODO */,
+	// the replica may abandon its scan (if a write to the range reaches
+	// it) only as long as we, too, are allowed to do so
+	m_preemption_data.is_preemptable(),
 	64 /* priority, TODO */,
 	false /* high_priority TODO */),
       pg.get_osdmap_epoch());
