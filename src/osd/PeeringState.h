@@ -1547,11 +1547,21 @@ public:
 				       ToDelete>, NamedState {
     typedef boost::mpl::list <
       boost::statechart::custom_reaction< DeleteSome >,
+      boost::statechart::custom_reaction< DeleteReserved >,
       boost::statechart::transition<DeleteInterrupted, WaitDeleteReserved>
       > reactions;
     ghobject_t next;
     explicit Deleting(my_context ctx);
     boost::statechart::result react(const DeleteSome &evt);
+    boost::statechart::result react(const DeleteReserved&) {
+      // More than one DeleteReserved can be delivered while we are in
+      // ToDelete: when the delete priority changes, ToDelete restarts and
+      // requests a new reservation although the callback of an earlier
+      // grant may already be queued, and
+      // AsyncReserver::cancel_reservation cannot recall it. One of them
+      // moved us here; any further one is redundant.
+      return discard_event();
+    }
     void exit();
   };
 
