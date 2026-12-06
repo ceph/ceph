@@ -171,6 +171,16 @@ void ShardServices::register_metrics()
       {sm::label("role")("non_primary")}),
     sm::make_gauge("client_ops_in_flight", client_ops_in_flight,
       sm::description("client ops being processed by PGs on this shard")),
+    sm::make_counter("backoffs_sent", backoffs_sent,
+      sm::description("backoffs (BLOCK) sent to clients by PGs on this shard")),
+    sm::make_counter("backoffs_lifted", backoffs_lifted,
+      sm::description("backoffs lifted (UNBLOCK) by PGs on this shard")),
+    sm::make_counter("backoffs_forgotten", backoffs_forgotten,
+      sm::description("backoffs dropped without an UNBLOCK (their connection "
+                      "reset, or their PG stopped)")),
+    sm::make_counter("backoff_ops_dropped", backoff_ops_dropped,
+      sm::description("client ops dropped as covered by a backoff (the "
+                      "client sends them again once it is lifted)")),
     sm::make_counter("cpu_user_ms", [thread_cpu_ms] { return thread_cpu_ms(false); },
       sm::description("user CPU time of this reactor thread")),
     sm::make_counter("cpu_sys_ms", [thread_cpu_ms] { return thread_cpu_ms(true); },

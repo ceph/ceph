@@ -44,6 +44,7 @@
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/osdop_params.h"
 #include "crimson/osd/osd_operations/peering_event.h"
+#include "crimson/osd/osd_connection_priv.h"
 #include "crimson/osd/osd_operations/background_recovery.h"
 #include "crimson/osd/osd_operations/snaptrim_event.h"
 #include "crimson/osd/pg_recovery.h"
@@ -445,8 +446,15 @@ void PG::on_activate_complete(HBHandle *handle)
   /* Confusingly, on_activate_complete is invoked when the primary and replicas
    * have recorded the current interval.  At that point, the PG may either become
    * ACTIVE or PEERED, depending on whether the acting set is eligible for client
-   * IO.  Only unblock wait_for_active_blocker if we actually became ACTIVE */
+   * IO.  The ops waiting on wait_for_active_blocker check which it is. */
   if (peering_state.is_active()) {
+    wait_for_active_blocker.unblock();
+    // as the classic OSD: the clients send their ops again
+    release_pg_backoffs();
+  } else {
+    // only peered: as the classic OSD (requeueing its ops waiting for the
+    // PG to peer), the ops waiting check again whether to back off, and
+    // wait again otherwise
     wait_for_active_blocker.unblock();
   }
 
@@ -823,6 +831,140 @@ PG::interruptible_future<bool> PG::do_recover_missing(
         soid, ver, this, shard_services, get_osdmap_epoch());
     co_await PG::interruptor::make_interruptible(std::move(fut));
     co_return false;
+  }
+}
+
+void PG::kick_recovery(const hobject_t& soid)
+{
+  LOG_PREFIX(PG::kick_recovery);
+  eversion_t ver;
+  auto &missing_loc = peering_state.get_missing_loc();
+  if (!missing_loc.needs_recovery(soid, &ver) ||
+      missing_loc.is_unfound(soid) ||
+      recovery_backend->is_recovering(soid)) {
+    return;
+  }
+  DEBUGDPP("starting recovery of {} version {}", *this, soid, ver);
+  std::ignore = shard_services.start_operation<UrgentRecovery>(
+    soid, ver, this, shard_services, get_osdmap_epoch());
+}
+
+void PG::add_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                     const hobject_t& begin, const hobject_t& end)
+{
+  LOG_PREFIX(PG::add_backoff);
+  const auto key = BackoffRegistry::key_of(conn);
+  const bool first_of_conn = !backoffs.has(key);
+  const auto b = backoffs.add(conn, pgid, next_backoff_id(), begin, end);
+  if (!b) {
+    DEBUGDPP("[{},{}) already backed off on {}", *this, begin, end, *conn);
+    return;
+  }
+  DEBUGDPP("backoff id {} [{},{}) on {}", *this, b->id, begin, end, *conn);
+  shard_services.backoff_sent();
+  std::ignore = conn->send(crimson::make_message<MOSDBackoff>(
+    pgid, get_osdmap_epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b->id, begin, end));
+  if (!first_of_conn) {
+    return;
+  }
+  // File this PG in the connection's backoff index, on the connection's
+  // reactor, for OSD::ms_handle_reset() to forget the connection's
+  // backoffs. If the connection is already gone, forget them now. (`conn`,
+  // kept by the continuation, keeps `raw_conn` alive.)
+  auto* const raw_conn = &*conn;
+  std::ignore = seastar::smp::submit_to(
+    conn.get_owner_shard(), [raw_conn, pgid=pgid] {
+      if (!raw_conn->is_connected()) {
+        return false;
+      }
+      get_osd_priv(raw_conn).backoff_pgs.insert(pgid);
+      return true;
+    }).then([this, ref=Ref<PG>(this), conn, key](bool registered) {
+      if (!registered) {
+        forget_backoffs_of(key);
+      }
+    });
+}
+
+bool PG::back_off_client_op(const crimson::net::ConnectionXcoreRef& conn,
+                            const hobject_t& head)
+{
+  LOG_PREFIX(PG::back_off_client_op);
+  if (!can_back_off(*conn)) {
+    return false;
+  }
+  if (const auto b = backoffs.find(BackoffRegistry::key_of(conn), head); b) {
+    DEBUGDPP("{} under backoff id {}: dropping the op", *this, head, b->id);
+    shard_services.backoff_op_dropped();
+    return true;
+  }
+  bool back_off =
+    peering_state.is_down() ||
+    peering_state.is_incomplete() ||
+    (!peering_state.is_active() && peering_state.is_peered());
+  if (!back_off && peering_state.is_peering() &&
+      local_conf().get_val<bool>("osd_backoff_on_peering")) {
+    back_off = true;
+  }
+  if (!back_off) {
+    return false;
+  }
+  add_backoff(conn, pgid.pgid.get_hobj_start(),
+              pgid.pgid.get_hobj_end(get_pgpool().info.get_pg_num()));
+  shard_services.backoff_op_dropped();
+  return true;
+}
+
+void PG::add_object_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                            const hobject_t& head)
+{
+  add_backoff(conn, head, head);
+}
+
+void PG::release_backoffs(const hobject_t& begin, const hobject_t& end)
+{
+  LOG_PREFIX(PG::release_backoffs);
+  auto lifted = backoffs.release(begin, end);
+  if (lifted.empty()) {
+    return;
+  }
+  DEBUGDPP("[{},{}): {} backoffs", *this, begin, end, lifted.size());
+  shard_services.backoffs_were_lifted(lifted.size());
+  for (auto& b : lifted) {
+    std::ignore = b.conn->send(crimson::make_message<MOSDBackoff>(
+      pgid, get_osdmap_epoch(), CEPH_OSD_BACKOFF_OP_UNBLOCK, b.id, b.begin,
+      b.end));
+  }
+}
+
+void PG::release_pg_backoffs()
+{
+  if (!backoffs.empty()) {
+    release_backoffs(hobject_t(), hobject_t::get_max());
+  }
+}
+
+void PG::release_object_backoffs(const hobject_t& soid)
+{
+  if (!backoffs.empty()) {
+    release_backoffs(soid, soid);
+  }
+}
+
+void PG::handle_backoff_ack(const crimson::net::Connection& conn,
+                            const MOSDBackoff& m)
+{
+  LOG_PREFIX(PG::handle_backoff_ack);
+  if (!backoffs.ack(&conn, m.id)) {
+    // lifted and forgotten meanwhile (e.g. a new interval)
+    DEBUGDPP("no backoff id {} of {}", *this, m.id, conn);
+  }
+}
+
+void PG::forget_backoffs_of(BackoffRegistry::conn_key_t conn)
+{
+  if (const auto n = backoffs.forget(conn); n) {
+    shard_services.backoffs_were_forgotten(n);
   }
 }
 
@@ -1851,6 +1993,11 @@ seastar::future<> PG::stop()
   stopping = true;
 
   context_registry_on_change();
+  // forgotten, not lifted (no UNBLOCK while stopping): as the classic
+  // OSD's on_shutdown(), cleared before clear_primary_state()
+  if (const auto n = backoffs.clear(); n) {
+    shard_services.backoffs_were_forgotten(n);
+  }
   clear_primary_state();
   if (is_primary()) {
     clear_ready_to_merge();
@@ -2296,6 +2443,8 @@ void PG::merge_from(
   std::map<spg_t, PeeringState*> source_states;
   for (auto& [pgid, entry] : sources) {
     auto& src_pg = entry.second;
+    // as the classic OSD: the clients send their ops again, to the target
+    src_pg->release_pg_backoffs();
     source_states.emplace(pgid, &src_pg->peering_state);
   }
 
