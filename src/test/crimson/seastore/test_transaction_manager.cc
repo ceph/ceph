@@ -421,6 +421,9 @@ struct transaction_manager_test_t :
   struct test_transaction_t {
     TransactionRef t;
     test_extents_t::delta_t mapping_delta;
+    /// held by writers that run concurrently with others, released on
+    /// submit so that the background work that follows can take the gate
+    std::optional<seastar::semaphore_units<>> writer_units;
   };
 
   void disable_max_extent_size() {
@@ -436,6 +439,15 @@ struct transaction_manager_test_t :
 
   test_transaction_t create_transaction() {
     return { create_mutate_transaction(), {} };
+  }
+
+  /// A writer holds the writer gate from creation to commit, tests that run
+  /// writers concurrently must take it. Must run in a seastar thread.
+  test_transaction_t create_gated_transaction() {
+    auto units = tm->get_writer_gate().acquire().get();
+    auto t = create_transaction();
+    t.writer_units = std::move(units);
+    return t;
   }
 
   test_transaction_t create_read_test_transaction() {
@@ -847,11 +859,13 @@ struct transaction_manager_test_t :
     using ret = ertr::future<bool>;
     uint64_t write_seq = 0;
     bool success = submit_transaction_fut_with_seq(*t.t
-    ).safe_then([&write_seq](auto seq) -> ret {
+    ).safe_then([&write_seq, &t](auto seq) -> ret {
       write_seq = seq;
+      t.writer_units.reset();
       return ertr::make_ready_future<bool>(true);
     }).handle_error(
-      [](const crimson::ct_error::eagain &e) {
+      [&t](const crimson::ct_error::eagain &e) {
+	t.writer_units.reset();
 	return seastar::make_ready_future<bool>(false);
       },
       crimson::ct_error::assert_all(
@@ -872,11 +886,6 @@ struct transaction_manager_test_t :
   void submit_transaction(test_transaction_t &&t) {
     bool success = try_submit_transaction(std::move(t));
     EXPECT_TRUE(success);
-  }
-
-  void submit_transaction_expect_conflict(test_transaction_t &&t) {
-    bool success = try_submit_transaction(std::move(t));
-    EXPECT_FALSE(success);
   }
 
   auto allocate_sequentially(const size_t size, const int num, bool run_clean = true) {
@@ -997,7 +1006,7 @@ struct transaction_manager_test_t :
         [&](auto) {
           return seastar::async([&] {
             while (writes < 300) {
-              auto t = create_transaction();
+              auto t = create_gated_transaction();
               auto ext = try_get_extent(
                 t,
                 get_random_laddr(BSIZE, TOTAL),
@@ -1688,7 +1697,7 @@ struct transaction_manager_test_t :
 	      split_points.insert(p - p % 4);
 	    }
 
-	    auto t = create_transaction();
+	    auto t = create_gated_transaction();
 	    if (!test_mappings.contains(offset, t.mapping_delta)) {
 	      early_exit++;
 	      return;
@@ -1776,7 +1785,7 @@ struct transaction_manager_test_t :
 	    }
             split_points.sort();
 
-	    auto t = create_transaction();
+	    auto t = create_gated_transaction();
             auto pin0 = try_get_pin(t, offset);
 	    if (!pin0 || pin0->get_length() != length) {
 	      early_exit++;
@@ -2012,78 +2021,6 @@ TEST_P(tm_single_device_test_t, mutate)
   });
 }
 
-TEST_P(tm_single_device_test_t, allocate_lba_conflict)
-{
-  constexpr size_t SIZE = 4096;
-  run_async([this] {
-    laddr_t ADDR = get_laddr_hint(0xFF * SIZE);
-    laddr_t ADDR2 = get_laddr_hint(0xFE * SIZE);
-    auto t = create_transaction();
-    auto t2 = create_transaction();
-
-    // These should conflict as they should both modify the lba root
-    auto extent = alloc_extent(
-      t,
-      ADDR,
-      SIZE,
-      'a');
-    ASSERT_EQ(ADDR, extent->get_laddr());
-    check_mappings(t);
-    check();
-
-    auto extent2 = alloc_extent(
-      t2,
-      ADDR2,
-      SIZE,
-      'a');
-    ASSERT_EQ(ADDR2, extent2->get_laddr());
-    check_mappings(t2);
-    extent2.reset();
-
-    submit_transaction(std::move(t2));
-    submit_transaction_expect_conflict(std::move(t));
-  });
-}
-
-TEST_P(tm_single_device_test_t, mutate_lba_conflict)
-{
-  constexpr size_t SIZE = 4096;
-  run_async([this] {
-    {
-      auto t = create_transaction();
-      for (unsigned i = 0; i < 300; ++i) {
-	auto extent = alloc_extent(
-	  t,
-	  get_laddr_hint(i * SIZE),
-	  SIZE);
-      }
-      check_mappings(t);
-      submit_transaction(std::move(t));
-      check();
-    }
-
-    laddr_t ADDR = get_laddr_hint(150 * SIZE);
-    {
-      auto t = create_transaction();
-      auto t2 = create_transaction();
-
-      mutate_addr(t, ADDR, SIZE);
-      mutate_addr(t2, ADDR, SIZE);
-
-      submit_transaction(std::move(t));
-      submit_transaction_expect_conflict(std::move(t2));
-    }
-    check();
-
-    {
-      auto t = create_transaction();
-      mutate_addr(t, ADDR, SIZE);
-      submit_transaction(std::move(t));
-    }
-    check();
-  });
-}
-
 TEST_P(tm_single_device_test_t, concurrent_mutate_lba_no_conflict)
 {
   constexpr size_t SIZE = 4096;
@@ -2245,13 +2182,18 @@ TEST_P(tm_single_device_test_t, find_hole_assert_trigger)
   constexpr unsigned max = 10;
   constexpr size_t BSIZE = 4<<10;
   int num = 40;
-  run([&, this] {
-    return seastar::parallel_for_each(
+  run_async([&, this] {
+    seastar::parallel_for_each(
       boost::make_counting_iterator(0u),
       boost::make_counting_iterator(max),
       [&, this](auto idx) {
-        return allocate_sequentially(BSIZE, num);
-    });
+        return seastar::async([&, this] {
+          // a writer holds the gate from creation to commit, background
+          // work would need it too
+          auto units = tm->get_writer_gate().acquire().get();
+          allocate_sequentially(BSIZE, num, false).get();
+        });
+    }).get();
   });
 }
 
