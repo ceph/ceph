@@ -3292,8 +3292,8 @@ void RGWGetUsage::execute(optional_yield y)
 
   ceph::real_time synced; // ignored
   ceph::real_time updated; // ignored
-  op_ret = driver->load_stats(this, y, s->user->get_id(),
-                              stats, synced, updated);
+  op_ret = rgw_load_owner_stats(this, y, driver, s->user->get_id(),
+                                stats, synced, updated);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: can't read user header"  << dendl;
     return;
