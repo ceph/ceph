@@ -116,4 +116,36 @@ describe('OverviewAlertsCardComponent', () => {
     expect(badgeEls[0].classList.contains('border-subtle-right')).toBe(true);
     expect(badgeEls[1].classList.contains('border-subtle-right')).toBe(false);
   });
+
+  it('should name the severity of each compact badge link', async () => {
+    mockSvc.emitCounts(3, 1, 2);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const links = Array.from(
+      fixture.nativeElement.querySelectorAll('.overview-alerts-card-badge a')
+    ) as HTMLElement[];
+
+    expect(links.map((a) => a.querySelector('svg')?.getAttribute('aria-label'))).toEqual([
+      'Critical',
+      'Warning'
+    ]);
+    expect(links.map((a) => a.textContent.trim())).toEqual(['1', '2']);
+  });
+
+  it('should not duplicate the severity in the non-compact badge links', async () => {
+    component.compact = false;
+    mockSvc.emitCounts(3, 1, 2);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const svgs = Array.from(
+      fixture.nativeElement.querySelectorAll('.overview-alerts-card-badge a svg')
+    ) as SVGElement[];
+
+    expect(svgs.length).toBe(2);
+    svgs.forEach((svg) => expect(svg.getAttribute('aria-hidden')).toBe('true'));
+  });
 });
