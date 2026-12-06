@@ -398,6 +398,19 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
     [FNAME, this, &progress, &obj, &entry, &pg]()
     -> interruptible_future<seastar::stop_iteration>
   {
+    if (const auto debug_sleep =
+          local_conf().get_val<double>("osd_debug_deep_scrub_sleep");
+        debug_sleep > 0) {
+      // (a test aid) slow down the deep scrub, making it easier to induce
+      // preemptions. As in the classic OSD: the delay is injected before
+      // each deep-scrub step.
+      DEBUGDPP("op: {}, obj: {} sleeping for {}", pg, *this, obj, debug_sleep);
+      co_await interruptor::make_interruptible(
+        seastar::sleep(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::duration<double>(debug_sleep))));
+    }
+
     if (pg.scrubber.m_preemption_data.was_preempted()) {
       // The chunk was preempted. The object's entry is left incomplete, as
       // the whole map is to be discarded. See ScrubScan::run().
