@@ -543,6 +543,11 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
   if (!client || !cb) {
     return -EINVAL;
   }
+  // Filer-only today: concurrent classic ll_read/ll_write can leave ObjectCacher
+  // dirty/stale vs ZC. Refuse until a later change routes ZC through OC.
+  if (client->cct->_conf->client_oc) {
+    return -EOPNOTSUPP;
+  }
 
   Client::RWRef_t mref_reader(client->mount_state, Client::CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -619,6 +624,10 @@ int ZeroCopyClient::async_write(Fh* fh, uint64_t off, bufferlist data,
 {
   if (!client || !cb) {
     return -EINVAL;
+  }
+  // See async_read: Filer-only ZC is incompatible with client_oc.
+  if (client->cct->_conf->client_oc) {
+    return -EOPNOTSUPP;
   }
 
   const uint64_t size = data.length();

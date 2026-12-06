@@ -131,6 +131,9 @@ enum {
 /**
  * Zero-copy async read/write (ceph::ZeroCopyClient, Filer → Objecter).
  *
+ * Incompatible with @c client_oc (default true): returns -EOPNOTSUPP. Disable
+ * object cache on the mount for ZC (Ganesha already requires this).
+ *
  * Bufferlists at this API are plaintext. On FSCrypt-enabled inodes the client
  * encrypts/decrypts internally (buffer copies); callers still put/fill
  * plaintext handles as usual.

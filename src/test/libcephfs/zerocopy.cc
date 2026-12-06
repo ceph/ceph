@@ -61,15 +61,22 @@ void zc_io_cb(int64_t result, ceph_bufferlist* data, void* priv)
   w->cv.notify_one();
 }
 
+// ZC refuses client_oc; disable before mount (matches Ganesha / cephfs-tool).
+void zc_mount(struct ceph_mount_info** cmount)
+{
+  ASSERT_EQ(0, ceph_create(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(*cmount, "client_oc", "false"));
+  ASSERT_EQ(0, ceph_mount(*cmount, "/"));
+}
+
 } // namespace
 
 TEST(LibCephFS, ZeroCopyAsyncRoundTrip)
 {
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_mount(cmount, "/"));
+  zc_mount(&cmount);
 
   UserPerm* perms = ceph_mount_perms(cmount);
   Inode* root = nullptr;
@@ -133,10 +140,7 @@ TEST(LibCephFS, ZeroCopyUpperLayerAllocWrite)
   // Primary upper-layer WRITE path: Ceph allocates pages, caller fills via
   // to_iovec, async_write consumes — no wrap/claim.
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_mount(cmount, "/"));
+  zc_mount(&cmount);
 
   UserPerm* perms = ceph_mount_perms(cmount);
   Inode* root = nullptr;
@@ -200,10 +204,7 @@ TEST(LibCephFS, ZeroCopyUpperLayerAllocWrite)
 TEST(LibCephFS, ZeroCopyWrapIovWrite)
 {
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_mount(cmount, "/"));
+  zc_mount(&cmount);
 
   UserPerm* perms = ceph_mount_perms(cmount);
   Inode* root = nullptr;
@@ -263,10 +264,7 @@ TEST(LibCephFS, ZeroCopyWrapIovWrite)
 TEST(LibCephFS, ZeroCopyReadEmptyFile)
 {
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_mount(cmount, "/"));
+  zc_mount(&cmount);
 
   UserPerm* perms = ceph_mount_perms(cmount);
   Inode* root = nullptr;
@@ -291,6 +289,45 @@ TEST(LibCephFS, ZeroCopyReadEmptyFile)
     EXPECT_EQ(0u, ceph_bufferlist_length(rwait.data));
     ceph_bufferlist_put(rwait.data);
   }
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, filename, perms));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
+TEST(LibCephFS, ZeroCopyRejectsObjectCacher)
+{
+  struct ceph_mount_info* cmount = nullptr;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  // Default client_oc=true; leave it on and expect -EOPNOTSUPP.
+  ASSERT_EQ(0, ceph_mount(cmount, "/"));
+
+  UserPerm* perms = ceph_mount_perms(cmount);
+  Inode* root = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+
+  char filename[256];
+  sprintf(filename, "test_libcephfs_zc_oc_%u", getpid());
+
+  Inode* file = nullptr;
+  Fh* fh = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, filename, 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
+                              0, perms));
+
+  ceph_bufferlist* wbl = ceph_bufferlist_alloc(64);
+  ASSERT_NE(nullptr, wbl);
+  ZcWait wwait;
+  struct ceph_io_completion wcomp{zc_io_cb, &wwait};
+  ASSERT_EQ(-EOPNOTSUPP, ceph_ll_async_write(cmount, fh, 0, wbl, 0, &wcomp));
+
+  ZcWait rwait;
+  struct ceph_io_completion rcomp{zc_io_cb, &rwait};
+  ASSERT_EQ(-EOPNOTSUPP, ceph_ll_async_read(cmount, fh, 0, 64, &rcomp));
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
   ASSERT_EQ(0, ceph_ll_unlink(cmount, root, filename, perms));

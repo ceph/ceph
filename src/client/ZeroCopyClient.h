@@ -57,13 +57,16 @@ using IoCallback = std::function<void(IoResult&&)>;
  * not extend @c ceph_ll_io_info with zerocopy/release fields; callers that need
  * a C ABI should use the opaque @c ceph_bufferlist helpers in ceph_buffer.h.
  *
- * Data path is Filer → Objecter only today (ObjectCacher routing is separate).
+ * Data path is Filer → Objecter only today. When @c client_oc is enabled
+ * (the default), @c async_read / @c async_write return @c -EOPNOTSUPP so ZC
+ * cannot race classic ll I/O that dirties ObjectCacher. Callers (e.g. Ganesha)
+ * should disable @c client_oc for the ZC mount; ObjectCacher routing is a
+ * later change.
  *
  * FSCrypt: the API is always plaintext. On encrypted inodes, @c async_write
  * runs WriteEncMgr RMW + @c encrypt_bl (allocates a ciphertext bufferlist —
  * a copy) before Filer; @c async_read expands to FSCrypt block bounds, reads
  * ciphertext, then @c decrypt_bl (another copy) before the user callback.
- * ObjectCacher, when wired later, caches ciphertext under the same boundary.
  *
  * Write ownership rule: @c async_write consumes the caller's @c bufferlist at
  * submit (including empty payloads, which complete as 0 via the callback).
