@@ -1,0 +1,50 @@
+Updating vendored CPM
+====================
+
+Ceph keeps the complete upstream CPM.cmake script in cmake/modules/CPM.cmake.
+This makes CPM available from the source tree, including in offline builds.
+Updates are explicit, reviewed dependency bumps; configuration uses the
+committed script.
+
+Choose a named upstream release and review its release notes and CMake
+requirements:
+
+    https://github.com/cpm-cmake/CPM.cmake/releases
+
+Obtain the expected SHA-256 from CPM_HASH_SUM in that release's get_cpm.cmake
+asset. Read the asset as text. For example, the 0.40.8 loader is available at:
+
+    https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.40.8/get_cpm.cmake
+
+Run the following Bash recipe from the Ceph source root. The example values
+reproduce release 0.40.8; replace both cpm_release and cpm_sha256 with the chosen
+release's values when upgrading. The download is verified before replacing the
+vendored file, and the temporary directory is removed when the subshell exits.
+The recipe requires curl, sha256sum, mktemp, and Git.
+
+    (
+      set -euo pipefail
+      cpm_release=0.40.8
+      cpm_sha256=78ba32abdf798bc616bab7c73aac32a17bbd7b06ad9e26a6add69de8f3ae4791
+      cpm_update_dir=$(mktemp -d)
+      trap 'rm -rf "$cpm_update_dir"' EXIT
+
+      curl --fail --location --silent --show-error \
+        "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${cpm_release}/CPM.cmake" \
+        --output "$cpm_update_dir/CPM.cmake"
+      printf '%s  %s\n' "$cpm_sha256" "$cpm_update_dir/CPM.cmake" | sha256sum --check -
+      cp "$cpm_update_dir/CPM.cmake" cmake/modules/CPM.cmake
+
+      git diff --check -- cmake/modules/CPM.cmake
+      git diff -- cmake/modules/CPM.cmake
+    )
+
+Review the upstream changes, preserving the complete script and its license.
+Record the selected release and SHA-256 in a separate update commit.
+Arrange CI validation of the affected CPM consumers: Catch2 (including its
+system-package mode), Glaze (fetched and bundled sources), and FDB-enabled
+zpp_bits. Record the configurations and results with the update.
+
+Upstream maintenance instructions:
+
+    https://github.com/cpm-cmake/CPM.cmake#updating-cpm
