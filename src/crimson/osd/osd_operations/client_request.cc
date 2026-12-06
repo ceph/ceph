@@ -473,9 +473,10 @@ ClientRequest::process_op(
 
   DEBUGDPP("{}.{}: not completed, about to wait_scrub",
 	   *pg, *this, this_instance_id);
+  const bool write_ordered = op_info.rwordered();
   co_await ihref.enter_blocker(
     *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
-    m->get_hobj());
+    m->get_hobj(), write_ordered);
 
   DEBUGDPP("{}.{}: past scrub blocker, getting obc",
 	   *pg, *this, this_instance_id);
