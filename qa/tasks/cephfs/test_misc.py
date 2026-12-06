@@ -90,6 +90,50 @@ class TestMisc(CephFSTestCase):
         # code will check if lookup/open reply contains xattrs
         self.mount_b.run_shell(["cat", "testfile"])
 
+    def test_readonly_open_sends_no_cap_update(self):
+        """
+        That opening and closing read-only a file this client wrote
+        earlier sends no cap message to the MDS once the MDS has taken
+        the client's max_size back to 0.
+
+        https://tracker.ceph.com/issues/84041
+        """
+
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Require FUSE client")
+
+        nfiles = 8
+        rounds = 25
+
+        # The first write to an empty file leaves wanted_max_size set on
+        # the client.  Closing the files drops the wanted write caps and
+        # the MDS takes the client's max_size back to 0.
+        self.mount_a.run_shell_payload(f"""
+set -e
+mkdir dir
+for i in $(seq 1 {nfiles}); do echo data > dir/file$i; done
+""")
+        # Make the MDS revoke Fs on the directory from mount_a, so that
+        # mount_a's next readdir goes to the MDS and the reply carries
+        # each file's max_size of 0.
+        self.mount_b.run_shell(["touch", "dir/other"])
+        time.sleep(10)
+        self.mount_a.run_shell(["ls", "-l", "dir"])
+
+        before = self.perf_dump()['mds']['handle_client_caps']
+        self.mount_a.run_shell_payload(f"""
+set -e
+for r in $(seq 1 {rounds}); do
+  for i in $(seq 1 {nfiles}); do cat dir/file$i > /dev/null; done
+done
+""")
+        after = self.perf_dump()['mds']['handle_client_caps']
+        opens = nfiles * rounds
+        log.info(f"{after - before} cap messages for {opens} read-only opens")
+        # Without the fix each open and each close sends one cap update
+        # asking for max_size: 2 * opens messages.
+        self.assertLess(after - before, opens // 4)
+
     def test_client_kick_stale_sessions(self):
         """
         That the kick_stale_sessions client command returns while the client
