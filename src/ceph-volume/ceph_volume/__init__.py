@@ -1,11 +1,15 @@
 import os
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 @dataclass
 class SysInfo:
     devices: dict[str, list]
+    # What the run knows about ZFS pools, keyed by pool name; filled by
+    # ceph_volume.util.zfs.zpool.get_pools() on FreeBSD and left empty
+    # everywhere else.
+    pools: dict[str, Any] = field(default_factory=dict)
 
 sys_info = SysInfo(devices={})
 sys_info.devices = dict()
