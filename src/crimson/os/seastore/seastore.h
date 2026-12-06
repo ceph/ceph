@@ -869,7 +869,7 @@ public:
   uint64_t get_max_object_size() const override final {
     return std::min<uint64_t>(
       crimson::common::local_conf()->osd_max_object_size,
-      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
+      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"_ckey));
   }
 
   std::optional<std::string_view> get_omap_header_attr_name() const override {
