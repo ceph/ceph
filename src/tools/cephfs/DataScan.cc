@@ -1544,17 +1544,33 @@ int DataScan::scan_links()
 
     dout(10) << "handling dup " << p.first << dendl;
 
-    link_info_t newest;
+    /*
+     * Keep a primary dentry outside the stray directories if there is
+     * one, whatever the versions. The copies have diverged, so their
+     * versions are not comparable: a stray dirfrag is written more
+     * often, and its copy can be newer even if it is the stale one.
+     * Keeping a stray copy instead removes the file's name and can
+     * leave the inode to be purged by the MDS.
+     */
+    const link_info_t* keep = nullptr;
     for (auto& q : p.second) {
       dout(10) << " primary: " << q << dendl;
-      if (q.version > newest.version) {
-        newest = q;
-      } else if (
-          q.version == newest.version && !MDS_INO_IS_STRAY(q.dirino) &&
-          MDS_INO_IS_STRAY(newest.dirino)) {
-        newest = q;
+      if (!keep) {
+        keep = &q;
+        continue;
+      }
+      bool q_stray = MDS_INO_IS_STRAY(q.dirino);
+      bool keep_stray = MDS_INO_IS_STRAY(keep->dirino);
+      if (q_stray != keep_stray) {
+        if (!q_stray)
+          keep = &q;
+      } else if (q.version > keep->version) {
+        keep = &q;
       }
     }
+    if (!keep)
+      continue;
+    link_info_t newest = *keep;
     dout(10) << "newest is: " << newest << dendl;
 
     for (auto& q : p.second) {
@@ -1572,6 +1588,10 @@ int DataScan::scan_links()
       to_remove[q.dirfrag()].insert(key);
       derr << "Remove duplicated ino 0x" << p.first << " from " << q.dirfrag()
            << "/" << q.name << dendl;
+      if (q.version > newest.version) {
+        derr << "Removed copy of ino " << p.first << " had a newer version "
+             << q.version << " than the kept one " << newest.version << dendl;
+      }
       {
         /* we've removed the injected linkage: don't fix it later */
         auto range = injected_inos.equal_range(p.first);
