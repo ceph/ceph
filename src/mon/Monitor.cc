@@ -1082,6 +1082,9 @@ int Monitor::preinit()
   // add ourselves as a conf observer
   g_conf().add_observer(this);
 
+  // Re-apply the clog_* settings
+  update_log_clients();
+
   messenger->set_auth_client(this);
   messenger->set_auth_server(this);
   mgr_messenger->set_auth_client(this);
