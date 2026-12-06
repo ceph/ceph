@@ -491,9 +491,9 @@ options:
   type: bool
   level: advanced
   desc: Automatically repair damaged objects detected during scrub
-  fmt_desc: Setting this to ``true`` will enable automatic PG repair when errors
+  long_desc: Setting this to true will enable automatic PG repair when errors
     are found by scrubs or deep-scrubs.  However, if more than
-    ``osd_scrub_auto_repair_num_errors`` damaged objects are found
+    osd_scrub_auto_repair_num_errors damaged objects are found
     a repair is NOT performed.
   default: false
   with_legacy: true
@@ -502,12 +502,30 @@ options:
   type: uint
   level: advanced
   desc: Maximum number of damaged objects to automatically repair
-  fmt_desc: Scrub will not perform automatic repair if more than this many
+  long_desc: Scrub will not perform automatic repair if more than this many
     damaged objects are found.
   default: 5
   see_also:
   - osd_scrub_auto_repair
   with_legacy: true
+- name: osd_scrub_repair_digest_from_single_copy
+  type: bool
+  level: advanced
+  desc: When repairing, accept the data of an object for which only one copy
+    exists, even if it does not match the recorded data digest
+  long_desc: Applies to replicated pools. When a repair (including an automatic
+    one, see osd_scrub_auto_repair) finds that the data digests of all the
+    available copies of an object agree with each other, but do not match
+    the data digest recorded in the object info, the recorded digest is
+    updated. If only one copy of the object is available, there is nothing
+    to corroborate that copy, and its data might be corrupted. Setting this
+    to true will have the recorded digest updated in that case, too, which
+    allows the object to be recovered onto the other OSDs. If false, the
+    object is left as inconsistent.
+  default: false
+  see_also:
+  - osd_scrub_auto_repair
+  with_legacy: false
 - name: osd_scrub_max_preemptions
   type: uint
   level: advanced
