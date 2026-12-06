@@ -1282,7 +1282,8 @@ void Server::find_idle_sessions()
 
       if (defer_session_stale &&
 	  !session->is_any_flush_waiter() &&
-	  !mds->locker->is_revoking_any_caps_from(session->get_client())) {
+	  !mds->locker->is_revoking_any_caps_from(session->get_client()) &&
+	  !mds->locker->is_revoking_any_leases_from(session)) {
 	dout(20) << "deferring marking session " << session->info.inst << " stale "
 		    "since it holds no caps" << dendl;
 	continue;

@@ -45,6 +45,7 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_scatter_nudge_interval
 .. confval:: mds_client_prealloc_inos
 .. confval:: mds_early_reply
+.. confval:: mds_null_dentry_lease_duration
 .. confval:: mds_default_dir_hash
 .. confval:: mds_bal_sample_interval
 .. confval:: mds_bal_replicate_threshold
