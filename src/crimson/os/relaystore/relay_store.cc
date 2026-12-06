@@ -1,0 +1,274 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#include "crimson/os/relaystore/relay_store.h"
+
+#include <ranges>
+#include <seastar/core/coroutine.hh>
+
+namespace crimson::os {
+
+seastar::future<uint32_t> _RelayStore::start()
+{
+  storage_shards = co_await decorated_store.start();
+  max_attr_name_length =
+    decorated_store.get_sharded_store(0).get_max_attr_name_length();
+  kv_limits = decorated_store.get_sharded_store(0).get_kv_limits();
+  co_await shards.start(std::ref(*this));
+  co_return storage_shards;
+}
+
+seastar::future<> _RelayStore::stop()
+{
+  co_await shards.stop();
+  co_await decorated_store.stop();
+}
+
+seastar::future<> _RelayStore::umount()
+{
+  colls_discovered = false;
+  coll_locations.clear();
+  return decorated_store.umount();
+}
+
+seastar::future<> _RelayStore::discover_collections(
+  std::vector<coll_core_t>* out)
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  std::unordered_map<coll_t, coll_loc_t> discovered;
+  const auto smp_count = seastar::this_smp_shard_count();
+  std::vector<uint32_t> per_owner_idx(smp_count, 0);
+
+  for (uint32_t g = 0; g < storage_shards; ++g) {
+    const core_id_t owner_core = g % smp_count;
+    const store_index_t local_index = g / smp_count;
+    auto colls = co_await crimson::submit_to(
+      owner_core, [&decorated_store = this->decorated_store, local_index] {
+        return decorated_store.get_sharded_store(local_index).list_shard_collections();
+      });
+    for (const auto& cid : colls) {
+      discovered.emplace(cid, coll_loc_t{owner_core, local_index});
+      if (!out) {
+        continue;
+      }
+      core_id_t exposed_core = owner_core;
+      if (cid == coll_t::meta()) {
+        exposed_core = 0;
+      } else if (storage_shards < smp_count) {
+        // When reactor count exceeds storage shards (storage_shards < smp_count),
+        // disk collections exist only on cores [0, storage_shards). Spread them
+        // round-robin across congruent reactors (owner_core + k * storage_shards)
+        // so PGShardManager::load_pgs() distributes PGs across all reactors while
+        // RelayCollection transparently tunnels store ops back to owner_core.
+        //
+        // Note: per_owner_idx depends on iteration order and the current set of
+        // collections, so a collection's exposed_core may change between separate
+        // list_collections() calls (e.g., after creating/removing collections or
+        // in CyanStore's unordered coll_map). This matches the contract where
+        // OSD queries list_collections() once at startup; if cross-call stability
+        // is ever required, derive the index from std::hash<coll_t>{}(cid) %
+        // num_mapped instead (trading off even balance for small PG counts).
+        const auto num_mapped = (smp_count - 1 - owner_core) / storage_shards + 1;
+        exposed_core = owner_core + (per_owner_idx[owner_core]++ % num_mapped) * storage_shards;
+      }
+      out->emplace_back(cid, exposed_core);
+    }
+  }
+  coll_locations = std::move(discovered);
+  colls_discovered = true;
+}
+
+seastar::future<std::vector<FuturizedStore::coll_core_t>>
+_RelayStore::list_collections()
+{
+  std::vector<coll_core_t> ret;
+  co_await discover_collections(&ret);
+  co_return ret;
+}
+
+seastar::future<CollectionRef>
+_RelayStore::Shard::create_collection_on(
+  coll_t cid,
+  core_id_t owner_core,
+  store_index_t local_index)
+{
+  const auto calling_core = seastar::this_shard_id();
+  auto open_on_owner = [&decorated_store = parent.decorated_store,
+                        cid, owner_core, local_index]() {
+    auto& target_shard = decorated_store.get_sharded_store(local_index);
+    return target_shard.create_new_collection(cid).then(
+      [owner_core, local_index, &target_shard](CollectionRef inner) {
+        return std::make_shared<RelayCollection::TargetState>(
+          seastar::foreign_ptr<CollectionRef>(std::move(inner)),
+          owner_core,
+          local_index,
+          target_shard);
+      });
+  };
+
+  std::shared_ptr<RelayCollection::TargetState> state;
+  if (owner_core == calling_core) {
+    state = co_await open_on_owner();
+  } else {
+    state = co_await seastar::smp::submit_to(owner_core, std::move(open_on_owner));
+  }
+
+  auto loc = coll_loc_t{owner_core, local_index};
+  if (calling_core == parent.primary_core) {
+    parent.coll_locations[cid] = loc;
+  } else {
+    co_await seastar::smp::submit_to(
+      parent.primary_core, [&parent = this->parent, cid, loc] {
+        parent.coll_locations[cid] = loc;
+      });
+  }
+
+  co_return CollectionRef(new RelayCollection(cid, std::move(state)));
+}
+
+seastar::future<CollectionRef>
+_RelayStore::Shard::create_new_collection(const coll_t& cid)
+{
+  const auto calling_core = seastar::this_shard_id();
+  const auto smp_count = seastar::this_smp_shard_count();
+  core_id_t owner_core = 0;
+  store_index_t local_index = 0;
+
+  if (cid == coll_t::meta()) {
+    owner_core = 0;
+    local_index = 0;
+  } else if (parent.storage_shards <= smp_count) {
+    owner_core = calling_core % parent.storage_shards;
+    local_index = 0;
+  } else {
+    owner_core = calling_core;
+    const auto n_local = parent.local_shard_count_on(calling_core);
+    ceph_assert(n_local > 0);
+    local_index = next_local_index;
+    next_local_index = (next_local_index + 1) % n_local;
+  }
+
+  return create_collection_on(cid, owner_core, local_index);
+}
+
+seastar::future<CollectionRef>
+_RelayStore::Shard::create_split_collection(
+  const coll_t& cid,
+  CollectionRef parent_coll)
+{
+  ceph_assert(parent_coll);
+  auto* parent_relay = static_cast<RelayCollection*>(parent_coll.get());
+  const auto& pstate = parent_relay->get_state();
+  return create_collection_on(cid, pstate->owner_core, pstate->local_index);
+}
+
+seastar::future<CollectionRef>
+_RelayStore::Shard::open_collection(const coll_t& cid)
+{
+  const auto calling_core = seastar::this_shard_id();
+  std::optional<coll_loc_t> loc;
+
+  if (cid == coll_t::meta()) {
+    loc = coll_loc_t{0, 0};
+  } else {
+    auto lookup = [&parent = this->parent, cid]() -> seastar::future<std::optional<coll_loc_t>> {
+      if (!parent.colls_discovered) {
+        co_await parent.discover_collections();
+      }
+      if (auto it = parent.coll_locations.find(cid); it != parent.coll_locations.end()) {
+        co_return it->second;
+      }
+      co_return std::nullopt;
+    };
+    if (calling_core == parent.primary_core) {
+      loc = co_await lookup();
+    } else {
+      loc = co_await seastar::smp::submit_to(parent.primary_core, std::move(lookup));
+    }
+  }
+
+  if (!loc) {
+    co_return CollectionRef{};
+  }
+
+  auto open_on_owner = [&decorated_store = parent.decorated_store,
+                        cid, loc = *loc]()
+    -> seastar::future<std::shared_ptr<RelayCollection::TargetState>> {
+    auto& target_shard = decorated_store.get_sharded_store(loc.local_index);
+    auto inner = co_await target_shard.open_collection(cid);
+    if (!inner) {
+      co_return nullptr;
+    }
+    co_return std::make_shared<RelayCollection::TargetState>(
+      seastar::foreign_ptr<CollectionRef>(std::move(inner)),
+      loc.owner_core,
+      loc.local_index,
+      target_shard);
+  };
+
+  std::shared_ptr<RelayCollection::TargetState> state;
+  if (loc->owner_core == calling_core) {
+    state = co_await open_on_owner();
+  } else {
+    state = co_await seastar::smp::submit_to(loc->owner_core, std::move(open_on_owner));
+  }
+
+  if (!state) {
+    co_return CollectionRef{};
+  }
+  co_return CollectionRef(new RelayCollection(cid, std::move(state)));
+}
+
+seastar::future<> _RelayStore::Shard::do_transaction_no_callbacks(
+  CollectionRef ch,
+  ceph::os::Transaction&& txn)
+{
+  auto* relay_coll = static_cast<RelayCollection*>(ch.get());
+  auto state = relay_coll->get_state();
+  const auto owner_core = state->owner_core;
+  if (owner_core == seastar::this_shard_id()) {
+    return state->target_shard->do_transaction_no_callbacks(
+      state->inner.get(), std::move(txn));
+  }
+  return seastar::smp::submit_to(
+    owner_core,
+    [state = std::move(state), txn = std::move(txn)]() mutable {
+      return state->target_shard->do_transaction_no_callbacks(
+        state->inner.get(), std::move(txn));
+    });
+}
+
+template <auto Method>
+seastar::future<> _RelayStore::Shard::fan_out_inject(const ghobject_t& o)
+{
+  const auto calling_core = seastar::this_shard_id();
+  const auto smp_count = seastar::this_smp_shard_count();
+  if (parent.storage_shards <= smp_count) {
+    const core_id_t owner_core = calling_core % parent.storage_shards;
+    if (owner_core == calling_core) {
+      return (parent.decorated_store.get_sharded_store(0).*Method)(o);
+    }
+    return crimson::submit_to(
+      owner_core, [&decorated_store = parent.decorated_store, o] {
+        return (decorated_store.get_sharded_store(0).*Method)(o);
+      });
+  }
+  const auto n_local = parent.local_shard_count_on(calling_core);
+  return seastar::parallel_for_each(
+    std::views::iota(store_index_t{0}, n_local),
+    [&decorated_store = parent.decorated_store, o](store_index_t idx) {
+      return (decorated_store.get_sharded_store(idx).*Method)(o);
+    });
+}
+
+seastar::future<> _RelayStore::Shard::inject_data_error(const ghobject_t& o)
+{
+  return fan_out_inject<&FuturizedStore::Shard::inject_data_error>(o);
+}
+
+seastar::future<> _RelayStore::Shard::inject_mdata_error(const ghobject_t& o)
+{
+  return fan_out_inject<&FuturizedStore::Shard::inject_mdata_error>(o);
+}
+
+} // namespace crimson::os
