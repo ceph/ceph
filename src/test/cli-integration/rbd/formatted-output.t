@@ -1154,7 +1154,93 @@ For now, use a more inclusive regex.
     <total_used_size>4194304</total_used_size>
   </stats>
 
+named disk usage
+================
+  $ rbd snap create rbd_other/child@written --no-progress
+  $ rbd du foo@snap --format json 2>/dev/null | python3 -mjson.tool --sort-keys
+  {
+      "images": [
+          {
+              "id": "",
+              "name": "foo",
+              "provisioned_size": 1073741824,
+              "snapshot": "snap",
+              "snapshot_id": [0-9]+, (re)
+              "used_size": 0
+          }
+      ]
+  }
+  $ child_id=$(rbd info rbd_other/child --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+  $ test -n "$child_id"
+  $ rbd du rbd_other/child --from-snap snap --format json | python3 -c 'import json, sys
+  > stats = json.load(sys.stdin)
+  > for image in stats["images"]:
+  >     assert image.pop("id") == sys.argv[1], image
+  > print(json.dumps(stats, indent=4, sort_keys=True))
+  > ' "$child_id"
+  {
+      "images": [
+          {
+              "name": "child",
+              "provisioned_size": 536870912,
+              "snapshot": "written",
+              "snapshot_id": [0-9]+, (re)
+              "used_size": 4194304
+          },
+          {
+              "name": "child",
+              "provisioned_size": 536870912,
+              "used_size": 0
+          }
+      ]
+  }
+  $ rbd du rbd_other/child@written --from-snap snap --format xml | xmlstarlet format -s 2 -o
+  <stats>
+    <images>
+      <image>
+        <name>child</name>
+        <id>*</id> (glob)
+        <snapshot>written</snapshot>
+        <snapshot_id>[0-9]+</snapshot_id> (re)
+        <provisioned_size>536870912</provisioned_size>
+        <used_size>4194304</used_size>
+      </image>
+    </images>
+  </stats>
+  $ rbd du rbd_other/child --merge-snapshots --format json | python3 -mjson.tool --sort-keys
+  {
+      "images": [
+          {
+              "id": "[0-9a-f]+", (re)
+              "name": "child",
+              "provisioned_size": 536870912,
+              "used_size": 4194304
+          }
+      ]
+  }
+  $ rbd namespace create rbd_other/du-ns
+  $ rbd create --image-format 2 --image-feature layering,exclusive-lock,object-map,fast-diff -s 8 rbd_other/du-ns/child
+  $ rbd du rbd_other/du-ns/child --format json | python3 -mjson.tool --sort-keys
+  {
+      "images": [
+          {
+              "id": "[0-9a-f]+", (re)
+              "name": "child",
+              "provisioned_size": 8388608,
+              "used_size": 0
+          }
+      ]
+  }
+  $ rbd du rbd_other/du-ns/missing --format json > missing-du.json
+  specified image missing is not found.
+  rbd: du failed: (2) No such file or directory
+  [2]
+  $ test ! -s missing-du.json
+
 # cleanup
+  $ rbd rm --no-progress rbd_other/du-ns/child
+  $ rbd namespace remove rbd_other/du-ns
+  $ rbd snap remove --no-progress rbd_other/child@written
   $ rbd snap remove --no-progress rbd_other/deep-flatten-child@snap
   $ rbd snap remove --no-progress rbd_other/child@snap
   $ rbd snap unprotect bar@snap

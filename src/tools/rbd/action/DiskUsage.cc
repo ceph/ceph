@@ -105,11 +105,16 @@ static int do_disk_usage(librbd::RBD &rbd, librados::IoCtx &io_ctx,
                          const char *from_snapname, bool exact, Formatter *f,
                          bool merge_snap) {
   std::vector<librbd::image_spec_t> images;
-  int r = rbd.list2(io_ctx, &images);
-  if (r == -ENOENT) {
-    r = 0;
-  } else if (r < 0) {
-    return r;
+  int r = 0;
+  if (imgname != nullptr) {
+    images.push_back({"", imgname});
+  } else {
+    r = rbd.list2(io_ctx, &images);
+    if (r == -ENOENT) {
+      r = 0;
+    } else if (r < 0) {
+      return r;
+    }
   }
 
   TextTable tbl;
@@ -128,21 +133,24 @@ static int do_disk_usage(librbd::RBD &rbd, librados::IoCtx &io_ctx,
   uint64_t total_used = 0;
   uint64_t snap_id = CEPH_NOSNAP;
   uint64_t from_id = CEPH_NOSNAP;
-  bool found = false;
   for (auto& image_spec : images) {
-    if (imgname != NULL && image_spec.name != imgname) {
-      continue;
-    }
-    found = true;
-
     librbd::Image image;
     r = rbd.open_read_only(io_ctx, image, image_spec.name.c_str(), NULL);
     if (r < 0) {
       if (r != -ENOENT) {
         std::cerr << "rbd: error opening " << image_spec.name << ": "
                   << cpp_strerror(r) << std::endl;
+      } else if (imgname != nullptr) {
+        std::cerr << "specified image " << imgname << " is not found."
+                  << std::endl;
+      }
+      if (imgname != nullptr) {
+        return r;
       }
       continue;
+    }
+    if (imgname != nullptr) {
+      image_spec.id = utils::image_id(image);
     }
 
     uint64_t features;
@@ -279,11 +287,6 @@ static int do_disk_usage(librbd::RBD &rbd, librados::IoCtx &io_ctx,
       ++count;
     }
   }
-  if (imgname != nullptr && !found) {
-    std::cerr << "specified image " << imgname << " is not found." << std::endl;
-    return -ENOENT;
-  }
-
 out:
   if (f) {
     f->close_section();
