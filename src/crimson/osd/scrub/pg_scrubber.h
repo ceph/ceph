@@ -218,10 +218,18 @@ public:
   /// delay next retry of this PG after a replica reservation failure
   void flag_reservations_failure();
 
-  /// maybe block an op trying to mutate hoid until chunk is complete
+  /**
+   * wait_scrub
+   *
+   * The scrub 'gate' every client op passes before locking its object.
+   * A write-ordered op targeting an object in the chunk being scrubbed
+   * is blocked until that chunk is done. Other ops (i.e. reads) are not
+   * checked, as in the classic OSD (see PrimaryLogPG::do_op()).
+   */
   ifut<> wait_scrub(
     PGScrubber::BlockingEvent::TriggerI&& trigger,
-    const hobject_t &hoid);
+    const hobject_t &hoid,
+    bool write_ordered);
 
   /// Update scrub job scheduling (called when config changes or pool info changes)
   void update_scrub_job();
