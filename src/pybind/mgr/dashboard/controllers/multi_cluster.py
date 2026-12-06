@@ -5,15 +5,19 @@ import ipaddress
 import json
 import logging
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+import cherrypy
 import requests
 
 from .. import mgr
 from ..exceptions import DashboardException
 from ..security import Scope
+from ..services.auth import JwtManager
+from ..services.multicluster_config import ClusterConfig, MultiClusterConfig
 from ..services.orchestrator import OrchClient
 from ..settings import Settings
 from ..tools import configure_cors
@@ -27,6 +31,10 @@ logger = logging.getLogger(__name__)
 @APIDoc('Multi-cluster Management API', 'Multi-cluster')
 # pylint: disable=R0904
 class MultiCluster(RESTController):
+    # Serializes deletions: the cleanup shared by the connections to one cluster depends
+    # on whether another connection remains, which concurrent requests would misjudge.
+    _delete_lock = threading.Lock()
+
     def _proxy(self, method, base_url, path, params=None, payload=None, verify=False,
                token=None, cert=None):
         if not base_url.endswith('/'):
@@ -69,7 +77,7 @@ class MultiCluster(RESTController):
     @CreatePermission
     @EndpointDoc("Authenticate to a remote cluster")
     def auth(self, url: str, cluster_alias: str, username: str,
-             password=None, hub_url=None, ssl_verify=False, ssl_certificate=None, ttl=None):
+             password=None, hub_url=None, ssl_verify=False, ssl_certificate=None):
         try:
             hub_fsid = mgr.get('config')['fsid']
         except KeyError:
@@ -78,8 +86,7 @@ class MultiCluster(RESTController):
         if password:
             payload = {
                 'username': username,
-                'password': password,
-                'ttl': ttl
+                'password': password
             }
             cluster_token = self.check_cluster_connection(url, payload, username,
                                                           ssl_verify, ssl_certificate,
@@ -122,7 +129,7 @@ class MultiCluster(RESTController):
 
             self.set_multi_cluster_config(fsid, username, url, cluster_alias,
                                           cluster_token, prometheus_url, ssl_verify,
-                                          ssl_certificate, prometheus_access_info)
+                                          ssl_certificate, prometheus_access_info, hub_url)
             return True
         return False
 
@@ -228,166 +235,193 @@ class MultiCluster(RESTController):
 
     def set_multi_cluster_config(self, fsid, username, url, cluster_alias, token,
                                  prometheus_url=None, ssl_verify=False, ssl_certificate=None,
-                                 prometheus_access_info=None):
-        multi_cluster_config = self.load_multi_cluster_config()
-        if fsid in multi_cluster_config['config']:
-            existing_entries = multi_cluster_config['config'][fsid]
-            if not any(entry['user'] == username for entry in existing_entries):
-                existing_entries.append({
-                    "name": fsid,
-                    "url": url,
-                    "cluster_alias": cluster_alias,
-                    "user": username,
-                    "token": token,
-                    "prometheus_url": prometheus_url if prometheus_url else '',
-                    "ssl_verify": ssl_verify,
-                    "ssl_certificate": ssl_certificate if ssl_certificate else '',
-                    "prometheus_access_info": prometheus_access_info
-                })
-        else:
-            multi_cluster_config['current_user'] = username
-            multi_cluster_config['config'][fsid] = [{
-                "name": fsid,
-                "url": url,
-                "cluster_alias": cluster_alias,
-                "user": username,
-                "token": token,
-                "prometheus_url": prometheus_url if prometheus_url else '',
-                "ssl_verify": ssl_verify,
-                "ssl_certificate": ssl_certificate if ssl_certificate else '',
-                "prometheus_access_info": prometheus_access_info
-            }]
-        Settings.MULTICLUSTER_CONFIG = json.dumps(multi_cluster_config)
+                                 prometheus_access_info=None, hub_url=None):
+        config = MultiClusterConfig.load()
+        config.set_hub_url(hub_url)
+        if config.find_by_name(fsid, username) is None:
+            config.save_cluster(ClusterConfig(
+                name=fsid, url=url, user=username, cluster_alias=cluster_alias, token=token,
+                prometheus_url=prometheus_url or '', ssl_verify=ssl_verify,
+                ssl_certificate=ssl_certificate or '',
+                prometheus_access_info=prometheus_access_info))
 
-    def load_multi_cluster_config(self):
-        if isinstance(Settings.MULTICLUSTER_CONFIG, str):
-            try:
-                itemw_to_dict = json.loads(Settings.MULTICLUSTER_CONFIG)
-            except json.JSONDecodeError:
-                itemw_to_dict = {}
-            multi_cluster_config = itemw_to_dict.copy()
-        else:
-            multi_cluster_config = Settings.MULTICLUSTER_CONFIG.copy()
-
-        return multi_cluster_config
+    @staticmethod
+    def _to_response(config: MultiClusterConfig,
+                     reveal_token_for: Optional[Tuple[str, str, str]] = None) -> Dict[str, Any]:
+        """
+        The only way to return the configuration to API clients: it never
+        includes credentials, but for the token of ``reveal_token_for``.
+        """
+        # the browser does not send an Origin header on same-origin GET requests
+        default_hub_url = cherrypy.request.headers.get('Origin') or cherrypy.request.base
+        return config.to_dict(JwtManager.get_username() or '', default_hub_url,
+                              reveal_token_for)
 
     @Endpoint('PUT')
     @UpdatePermission
     def set_config(self, config: Dict[str, Any]):
-        multicluster_config = self.load_multi_cluster_config()
-        multicluster_config.update({'current_url': config['url']})
-        multicluster_config.update({'current_user': config['user']})
-        Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
-        return multicluster_config
+        if not all(isinstance(config.get(key), str) and config[key]
+                   for key in ('name', 'url', 'user')):
+            raise DashboardException('The cluster to select must be identified by its name, '
+                                     'url and user', http_status_code=400, component='multicluster')
+        multicluster_config = MultiClusterConfig.load()
+        name, url, user = config['name'], config['url'], config['user']
+        # Only the local cluster or a stored connection, with its stored URL, can be selected:
+        # the browser sends the selected cluster's token to the selected URL.
+        stored = multicluster_config.find_by_name(name, user)
+        if stored is not None:
+            valid = url.rstrip('/') == stored.url.rstrip('/')
+        else:
+            default_hub_url = cherrypy.request.headers.get('Origin') or cherrypy.request.base
+            hub_url = multicluster_config.hub_url or default_hub_url
+            valid = (name == MultiClusterConfig.local_fsid()
+                     and user == (JwtManager.get_username() or '')
+                     and url.rstrip('/') == hub_url.rstrip('/'))
+        if not valid:
+            raise DashboardException('The cluster to select is not a known connection',
+                                     http_status_code=400, component='multicluster')
+        multicluster_config.select(name, url, user)
+        # The browser talks directly to the selected cluster, so it needs the
+        # token of that cluster (and only that one: the URL and user may be shared
+        # with the connection to another cluster).
+        return self._to_response(
+            multicluster_config,
+            reveal_token_for=(config['name'], config['url'], config['user']))
 
     @Endpoint('PUT')
     @UpdatePermission
-    # pylint: disable=W0613
     def reconnect_cluster(self, url: str, username=None, password=None,
-                          ssl_verify=False, ssl_certificate=None, ttl=None,
-                          cluster_token=None):
-        multicluster_config = self.load_multi_cluster_config()
-        if username and password and cluster_token is None:
+                          ssl_verify=False, ssl_certificate=None, name=None):
+        multicluster_config = MultiClusterConfig.load()
+        if name:
+            cluster = multicluster_config.find_by_name(name, username)
+        else:
+            # several connections may share a URL and user: do not pick one of them
+            candidates = [c for c in multicluster_config.clusters
+                          if c.url == url and c.user == username]
+            if len(candidates) > 1:
+                raise DashboardException(
+                    msg='Several clusters match the URL and user: the cluster name is required',
+                    http_status_code=400, component='multi-cluster')
+            cluster = candidates[0] if candidates else None
+        if password:
+            # The token is stored in the identified connection: it must be issued by its URL.
+            if cluster and url.rstrip('/') != cluster.url.rstrip('/'):
+                raise DashboardException(
+                    msg='The URL does not match the one of the cluster to reconnect',
+                    http_status_code=400, component='multi-cluster')
             payload = {
                 'username': username,
-                'password': password,
-                'ttl': ttl
+                'password': password
             }
-
             cluster_token = self.check_cluster_connection(url, payload, username,
                                                           ssl_verify, ssl_certificate,
                                                           'reconnect')
         else:
+            # Tokens are not sent to the browser, so reconnecting without a
+            # password uses the one stored on the server.
+            cluster_token = cluster.token if cluster else None
+            if not cluster_token:
+                raise DashboardException(msg='A password is required to reconnect the cluster',
+                                         code='invalid_credentials', component='multi-cluster')
+            # The stored token must only be sent where it was issued: the URL and the TLS
+            # settings of the request are not trusted, the stored connection's are used.
+            url = cluster.url
+            ssl_verify = cluster.ssl_verify
+            ssl_certificate = cluster.ssl_certificate
             self.check_connection_errors(url, cluster_token, ssl_verify, ssl_certificate,
                                          'reconnect')
 
-        if cluster_token:
-            prometheus_url = self._proxy('GET', url, 'api/multi-cluster/get_prometheus_api_url',
-                                         token=cluster_token, verify=ssl_verify,
-                                         cert=ssl_certificate)
+        prometheus_url = self._proxy('GET', url, 'api/multi-cluster/get_prometheus_api_url',
+                                     token=cluster_token, verify=ssl_verify,
+                                     cert=ssl_certificate)
+        prometheus_access_info = self._proxy('GET', url,
+                                             'ui-api/multi-cluster/get_prometheus_access_info',  # noqa E501 #pylint: disable=line-too-long
+                                             token=cluster_token, verify=ssl_verify,
+                                             cert=ssl_certificate)
 
-            prometheus_access_info = self._proxy('GET', url,
-                                                 'ui-api/multi-cluster/get_prometheus_access_info',  # noqa E501 #pylint: disable=line-too-long
-                                                 token=cluster_token, verify=ssl_verify,
-                                                 cert=ssl_certificate)
-
-        if username and cluster_token and prometheus_url and prometheus_access_info:
-            if "config" in multicluster_config:
-                for _, cluster_details in multicluster_config["config"].items():
-                    for cluster in cluster_details:
-                        if cluster["url"] == url and cluster["user"] == username:
-                            cluster['token'] = cluster_token
-                            cluster['ssl_verify'] = ssl_verify
-                            cluster['ssl_certificate'] = ssl_certificate
-                            cluster['prometheus_access_info'] = prometheus_access_info
-                            _remove_prometheus_targets(cluster['prometheus_url'])
-                            time.sleep(5)
-                            cluster['prometheus_url'] = prometheus_url
-                            _set_prometheus_targets(prometheus_url)
-            Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
+        # a malformed answer must not be stored: the record would be rejected when loaded
+        if cluster and isinstance(prometheus_url, str) and prometheus_url \
+                and isinstance(prometheus_access_info, dict) and prometheus_access_info:
+            _remove_prometheus_targets(cluster.prometheus_url)
+            time.sleep(5)
+            # The remote calls above are slow: the cluster may have been deleted meanwhile.
+            # Check it still exists, with the lock of the deletions, before restoring anything.
+            with self._delete_lock:
+                multicluster_config = MultiClusterConfig.load()
+                current = multicluster_config.find_by_name(cluster.name, cluster.user)
+                if current is None:
+                    raise DashboardException(
+                        msg='The cluster was removed while it was being reconnected',
+                        http_status_code=404, component='multi-cluster')
+                current.token = cluster_token
+                current.ssl_verify = ssl_verify
+                current.ssl_certificate = ssl_certificate
+                current.prometheus_access_info = prometheus_access_info
+                current.prometheus_url = prometheus_url
+                _set_prometheus_targets(prometheus_url)
+                multicluster_config.save_cluster(current)
         return True
 
     @Endpoint('PUT')
     @UpdatePermission
-    # pylint: disable=unused-variable
     def edit_cluster(self, name, url, cluster_alias, username, verify=False, ssl_certificate=None):
-        multicluster_config = self.load_multi_cluster_config()
-        if "config" in multicluster_config:
-            for key, cluster_details in multicluster_config["config"].items():
-                for cluster in cluster_details:
-                    if cluster["name"] == name and cluster["user"] == username:
-                        cluster['url'] = url
-                        cluster['cluster_alias'] = cluster_alias
-                        cluster['ssl_verify'] = verify
-                        cluster['ssl_certificate'] = ssl_certificate if verify else ''
-        Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
-        return multicluster_config
+        multicluster_config = MultiClusterConfig.load()
+        cluster = multicluster_config.find_by_name(name, username)
+        if cluster:
+            if url.rstrip('/') != cluster.url.rstrip('/'):
+                # the stored token was issued by the previous endpoint: never send it to
+                # another one, a password is required to reconnect
+                cluster.token = ''
+            cluster.url = url
+            cluster.cluster_alias = cluster_alias
+            cluster.ssl_verify = verify
+            cluster.ssl_certificate = ssl_certificate if verify else ''
+            multicluster_config.save_cluster(cluster)
+        return self._to_response(multicluster_config)
 
     @Endpoint(method='DELETE')
     @DeletePermission
     def delete_cluster(self, cluster_name, cluster_user):
-        multicluster_config = self.load_multi_cluster_config()
+        with self._delete_lock:
+            return self._delete_cluster(cluster_name, cluster_user)
+
+    def _delete_cluster(self, cluster_name, cluster_user):
+        multicluster_config = MultiClusterConfig.load()
         try:
             hub_fsid = mgr.get('config')['fsid']
         except KeyError:
             hub_fsid = ''
-        if "config" in multicluster_config:
-            for key, value in list(multicluster_config['config'].items()):
-                if value[0]['name'] == cluster_name and value[0]['user'] == cluster_user:
-                    cluster_url = value[0]['url']
-                    cluster_token = value[0]['token']
-                    cluster_ssl_certificate = value[0]['ssl_certificate']
-                    cluster_ssl_verify = value[0]['ssl_verify']
-                    cluster_prometheus_url = value[0]['prometheus_url']
+        cluster = multicluster_config.find_by_name(cluster_name, cluster_user)
+        if cluster:
+            # The Prometheus target and the managed-by metadata are shared by every
+            # connection (user) to the same cluster: keep them while another one remains.
+            others = [c for c in multicluster_config.clusters if c is not cluster]
+            if not any(c.prometheus_url == cluster.prometheus_url for c in others):
+                _remove_prometheus_targets(cluster.prometheus_url)
 
-                    _remove_prometheus_targets(cluster_prometheus_url)
+            if not any(c.name == cluster.name for c in others):
+                managed_by_clusters_content = self._proxy('GET', cluster.url,
+                                                          'api/settings/MANAGED_BY_CLUSTERS',
+                                                          token=cluster.token,
+                                                          verify=cluster.ssl_verify,
+                                                          cert=cluster.ssl_certificate)
 
-                    managed_by_clusters_content = self._proxy('GET', cluster_url,
-                                                              'api/settings/MANAGED_BY_CLUSTERS',
-                                                              token=cluster_token,
-                                                              verify=cluster_ssl_verify,
-                                                              cert=cluster_ssl_certificate)
+                managed_by_clusters_config = [
+                    managed_by for managed_by in managed_by_clusters_content['value']
+                    if managed_by['fsid'] != hub_fsid]
 
-                    managed_by_clusters_config = managed_by_clusters_content['value']
-                    for cluster in managed_by_clusters_config:
-                        if cluster['fsid'] == hub_fsid:
-                            managed_by_clusters_config.remove(cluster)
+                self._proxy('PUT', cluster.url, 'api/settings/MANAGED_BY_CLUSTERS',
+                            payload={'value': managed_by_clusters_config}, token=cluster.token,
+                            verify=cluster.ssl_verify, cert=cluster.ssl_certificate)
 
-                    self._proxy('PUT', cluster_url, 'api/settings/MANAGED_BY_CLUSTERS',
-                                payload={'value': managed_by_clusters_config}, token=cluster_token,
-                                verify=cluster_ssl_verify, cert=cluster_ssl_certificate)
-
-                    del multicluster_config['config'][key]
-                    break
-
-        Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
-        return multicluster_config
+            multicluster_config.remove_cluster(cluster)
+        return self._to_response(multicluster_config)
 
     @Endpoint()
     @ReadPermission
     def get_config(self):
-        multi_cluster_config = self.load_multi_cluster_config()
-        return multi_cluster_config
+        return self._to_response(MultiClusterConfig.load())
 
     def is_token_expired(self, jwt_token):
         split_message = jwt_token.split(".")
@@ -412,22 +446,19 @@ class MultiCluster(RESTController):
         return 0
 
     def check_token_status_array(self):
+        """Token status per connection, keyed by '<fsid>-<user>'."""
         token_status_map = {}
-        multi_cluster_config = self.load_multi_cluster_config()
-
-        if 'config' in multi_cluster_config:
-            for _, config in multi_cluster_config['config'].items():
-                cluster_name = config[0]['name']
-                token = config[0]['token']
-                user = config[0]['user']
-                status = self.check_token_status_expiration(token)
-                time_left = self.get_time_left(token)
-                token_status_map[cluster_name] = {
-                    'status': status,
-                    'user': user,
-                    'time_left': time_left
-                }
-
+        for cluster in MultiClusterConfig.load().clusters:
+            try:
+                status = self.check_token_status_expiration(cluster.token)
+                time_left = self.get_time_left(cluster.token)
+            except (ValueError, KeyError, IndexError):
+                status, time_left = 1, 0
+            token_status_map[f'{cluster.name}-{cluster.user}'] = {
+                'status': status,
+                'user': cluster.user,
+                'time_left': time_left
+            }
         return token_status_map
 
     @Endpoint()
@@ -496,38 +527,28 @@ class MultiCluster(RESTController):
                 prometheus_url = f"{scheme}://{node_ip if node_ip else hostname}"
         return prometheus_url
 
-    def find_prometheus_credentials(self, multicluster_config: Dict[str, Any],
+    def find_prometheus_credentials(self, multicluster_config: MultiClusterConfig,
                                     target: str) -> Optional[Dict[str, Any]]:
-        for _, clusters in multicluster_config['config'].items():
-            for cluster in clusters:
-                prometheus_url = cluster.get('prometheus_url')
-                if prometheus_url:
-                    endpoint = (
-                        prometheus_url.replace("https://", "").replace("http://", "")
-                    )  # since target URLs are without scheme
+        for cluster in multicluster_config.clusters:
+            if cluster.prometheus_url:
+                endpoint = (
+                    cluster.prometheus_url.replace("https://", "").replace("http://", "")
+                )  # since target URLs are without scheme
 
-                    if endpoint == target:
-                        return cluster.get('prometheus_access_info')
+                if endpoint == target:
+                    return cluster.prometheus_access_info
         return None
 
     def get_cluster_credentials(self, targets: List[str]) -> Dict[str, Any]:
         clusters_credentials: Dict[str, Dict[str, Any]] = {}
-        multi_cluster_config = self.load_multi_cluster_config()
+        multicluster_config = MultiClusterConfig.load()
 
-        # Return early if no multi_cluster_config is loaded
-        if not multi_cluster_config:
-            return clusters_credentials
-
-        try:
-            for target in targets:
-                credentials = self.find_prometheus_credentials(multi_cluster_config, target)
-                if credentials:
-                    clusters_credentials[target] = credentials
-                    clusters_credentials[target]['cert_file_name'] = ''
-                else:
-                    logger.error('Credentials not found for target: %s', target)
-        except json.JSONDecodeError as e:
-            logger.error('Invalid JSON format for multi-cluster config: %s', e)
+        for target in targets:
+            credentials = self.find_prometheus_credentials(multicluster_config, target)
+            if credentials:
+                clusters_credentials[target] = dict(credentials, cert_file_name='')
+            else:
+                logger.error('Credentials not found for target: %s', target)
 
         return clusters_credentials
 

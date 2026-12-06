@@ -100,7 +100,7 @@ class Rgw(BaseController):
         return status
 
 
-@UIRouter('/rgw/multisite')
+@UIRouter('/rgw/multisite', Scope.RGW)
 class RgwMultisiteStatus(RESTController):
     @Endpoint()
     @ReadPermission
@@ -134,7 +134,19 @@ class RgwMultisiteStatus(RESTController):
                                     zonegroup_endpoints=None, zone_name=None,
                                     zone_endpoints=None, username=None, cluster_fsid=None,
                                     replication_zone_name=None, cluster_details=None,
-                                    selectedRealmName=None, secondary_tier_type=None):
+                                    selectedRealmName=None, secondary_tier_type=None,
+                                    primary_cluster=None, primary_user=None,
+                                    cluster_user=None):
+        # The primary is the one this request names, never the cluster selected
+        # in the UI, which is shared and may change at any moment. The same
+        # resolved cluster is authorized and then used.
+        primary = RgwMultisiteAutomation.resolve_primary(primary_cluster, primary_user)
+        # A remote primary or secondary is reached with the credentials stored
+        # in the multi-cluster configuration: only who can update it may do it.
+        if RgwMultisiteAutomation.uses_stored_credentials(primary, cluster_fsid) and \
+                not self._has_permissions(Permission.UPDATE, Scope.CONFIG_OPT):
+            raise cherrypy.HTTPError(403, "You don't have permissions to "
+                                          "access that resource")
         multisite_instance = RgwMultisiteAutomation()
         result = multisite_instance.setup_multisite_replication(realm_name, zonegroup_name,
                                                                 zonegroup_endpoints, zone_name,
@@ -143,8 +155,13 @@ class RgwMultisiteStatus(RESTController):
                                                                 replication_zone_name,
                                                                 cluster_details,
                                                                 selectedRealmName,
-                                                                secondary_tier_type)
+                                                                secondary_tier_type,
+                                                                primary, cluster_user)
         return result
+
+    @RESTController.Collection(method='GET', path='/realm-system-user')
+    def get_realm_system_user(self, realm_name):
+        return RgwServiceManager().get_username_from_realm_name(realm_name)
 
     @RESTController.Collection(method='PUT', path='/setup-rgw-credentials')
     @allow_empty_body

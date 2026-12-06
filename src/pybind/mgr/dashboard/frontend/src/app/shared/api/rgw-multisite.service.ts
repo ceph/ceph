@@ -103,7 +103,10 @@ export class RgwMultisiteService {
     replicationZoneName?: string,
     secondaryTierType?: string,
     clusterDetailsArray?: any,
-    selectedRealmName?: string
+    selectedRealmName?: string,
+    primaryCluster?: string,
+    primaryUser?: string,
+    clusterUser?: string
   ) {
     let params = new HttpParams()
       .set('realm_name', realmName)
@@ -115,6 +118,9 @@ export class RgwMultisiteService {
 
     if (cluster) {
       params = params.set('cluster_fsid', cluster);
+      if (clusterUser) {
+        params = params.set('cluster_user', clusterUser);
+      }
     }
 
     if (clusterDetailsArray) {
@@ -131,6 +137,10 @@ export class RgwMultisiteService {
 
     if (secondaryTierType) {
       params = params.set('secondary_tier_type', secondaryTierType);
+    }
+
+    if (primaryCluster) {
+      params = params.set('primary_cluster', primaryCluster).set('primary_user', primaryUser);
     }
 
     return this.http.post(`${this.uiUrl}/multisite-replications`, null, { params: params });
