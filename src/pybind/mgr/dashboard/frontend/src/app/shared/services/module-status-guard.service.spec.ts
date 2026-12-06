@@ -131,3 +131,4 @@ describe('ModuleStatusGuardService', () => {
     expect(httpClient.get).not.toHaveBeenCalled();
   }));
 });
+
