@@ -431,25 +431,18 @@ The following options apply only when :confval:`rgw_d4n_io_backend_type` is set 
 .. confval:: rgw_d4n_libaio_aio_threads
 .. confval:: rgw_d4n_libaio_aio_num
 
-Topic Persistency Settings
-==========================
+Bucket Notification Settings
+============================
 
-Topic persistency will repeatedly push notifications until they succeed.
-For more information, see `Bucket Notifications`_.
+HTTP, Kafka, persistency, security, and related notification confvals are
+documented under Configuration Options in `Bucket Notifications`_. AMQP
+endpoints are configured per topic; there are no AMQP-specific central
+confvals.
 
-The default behavior is to push indefinitely and as frequently as possible.
-With these settings you can control how long and how often to retry an
-unsuccessful notification by configuring the maximum retention time and/or
-maximum number of retries.
-The interval between push retries can be configured via the sleep duration
-parameter.
-
-All of these options default to the value `0`, which means that persistent
-retention is indefinite, and notifications are retried as frequently as possible.
-
-.. confval:: rgw_topic_persistency_time_to_live
-.. confval:: rgw_topic_persistency_max_retries
-.. confval:: rgw_topic_persistency_sleep_duration
+Topic persistency defaults (``rgw_topic_persistency_time_to_live``,
+``rgw_topic_persistency_max_retries``,
+``rgw_topic_persistency_sleep_duration``) use ``0`` for indefinite retention /
+retries / no delay between retries unless overridden per topic.
 
 .. _Bucket Notifications: ../notifications
    
