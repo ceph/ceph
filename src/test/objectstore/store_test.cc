@@ -198,21 +198,37 @@ public:
   void doCompressionTest();
 };
 
+class BlueStoreTest : public StoreTestBase {
+public:
+  BlueStoreTest()
+    : StoreTestBase("bluestore")
+  {}
+};
+
 class StoreTestDeferredSetup : public StoreTest {
   void SetUp() override {
     //do nothing
   }
-
 protected:
   void DeferredSetup() {
     StoreTest::SetUp();
   }
 };
 
+class BlueStoreTestDeferredSetup : public BlueStoreTest {
+  void SetUp() override {
+    //do nothing
+  }
+protected:
+  void DeferredSetup() {
+    BlueStoreTest::SetUp();
+  }
+};
+
 #ifdef WITH_BLUESTORE
 
 
-class CheckedUmount: public StoreTestDeferredSetup {
+class CheckedUmount: public BlueStoreTestDeferredSetup {
 public:
   bool mounted = false;
   virtual int mount() {
@@ -228,21 +244,33 @@ public:
 
 protected:
   void DeferredSetup() {
-    StoreTest::SetUp();
+    BlueStoreTest::SetUp();
     mounted = true;
   }
   void TearDown() override {
     if (mounted) {
       store->umount();
     }
-    StoreTest::RemoveTestObjectStore();
+    BlueStoreTest::RemoveTestObjectStore();
     store = nullptr;
-    StoreTest::TearDown();
+    BlueStoreTest::TearDown();
   }
 };
 
-class MultiLabelTest : public CheckedUmount {
+enum AllocatorStoreMode {
+  InDB,
+  InFile
+};
+
+class MultiLabelTest : public CheckedUmount,
+                       public ::testing::WithParamInterface<AllocatorStoreMode>
+ {
   public:
+  void SetUp() override {
+    SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd"); // so we toggle on/off NCB
+    SetVal(g_conf(), "bluestore_allocation_from_file",
+      GetParam() == InDB ? "false" : "true");
+  }
   std::string get_data_dir() {
     return data_dir;
   }
@@ -7906,23 +7934,19 @@ INSTANTIATE_TEST_SUITE_P(
   ::testing::Values(
     "bluestore"));
 
+
+
+
+std::string PrintAllocatorStoreName(const testing::TestParamInfo<AllocatorStoreMode>& info)
+{
+  return info.param == InDB ? "DB" : "File";
+}
 INSTANTIATE_TEST_SUITE_P(
-  ObjectStore,
+  BlueStore,
   MultiLabelTest,
-  ::testing::Values(
-    "bluestore"));
-
-INSTANTIATE_TEST_SUITE_P(
-  BlueStore,
-  CorruptedOnodesTest,
-  ::testing::Values("bluestore")
-);
-
-INSTANTIATE_TEST_SUITE_P(
-  BlueStore,
-  UnsharingBlobsOnRemove,
-  ::testing::Values("bluestore")
-);
+  ::testing::Values(InDB, InFile),
+    PrintAllocatorStoreName
+  );
 
 #endif // WITH_BLUESTORE
 
@@ -12353,7 +12377,7 @@ TEST_P(MultiLabelTest, OnlineExpandSingleLabelWritesNoCopy) {
   EXPECT_EQ(2 * _1G, label.size);
 }
 
-TEST_P(CorruptedOnodesTest, Recover_TolerateMissingHeadShard)
+TEST_F(CorruptedOnodesTest, Recover_TolerateMissingHeadShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12460,7 +12484,7 @@ static bufferlist make_bad_onode_val(BadKind kind)
 
 // One victim object per corruption shape, all in one store: fsck reports
 // them all without aborting.
-TEST_P(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
+TEST_F(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   // deterministic onode encoding: segment_size==0 => FLAG_DEBUG_FORCE_V2
@@ -12497,7 +12521,7 @@ TEST_P(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
 
 // Regular I/O has no tolerant_guard: the same corruption must still abort
 // via ceph_assert (coredump/backtrace preserved).
-TEST_P(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
+TEST_F(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
@@ -12529,7 +12553,7 @@ TEST_P(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
 }
 
 
-TEST_P(CorruptedOnodesTest, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
+TEST_F(CorruptedOnodesTest, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store(); mount();
@@ -12547,7 +12571,7 @@ TEST_P(CorruptedOnodesTest, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
+TEST_F(CorruptedOnodesTest, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store(); mount();
@@ -12565,7 +12589,7 @@ TEST_P(CorruptedOnodesTest, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
+TEST_F(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
 {
   g_ceph_context->_conf._clear_safe_to_start_threads();
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
@@ -12585,7 +12609,7 @@ TEST_P(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
+TEST_F(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
 {
   g_ceph_context->_conf._clear_safe_to_start_threads();
   GTEST_FLAG_SET(death_test_style, "threadsafe");   // mount() leaves threads running
@@ -12607,7 +12631,7 @@ TEST_P(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
+TEST_F(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12639,7 +12663,7 @@ TEST_P(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, Fsck_FixExtraShard)
+TEST_F(CorruptedOnodesTest, Fsck_FixExtraShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12672,7 +12696,7 @@ TEST_P(CorruptedOnodesTest, Fsck_FixExtraShard)
   cleanup_store();
 }
 
-TEST_P(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
+TEST_F(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
 
@@ -12709,7 +12733,7 @@ TEST_P(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
   cleanup_store();
 }
 
-TEST_P(UnsharingBlobsOnRemove, FullCloneAndErase) {
+TEST_F(UnsharingBlobsOnRemove, FullCloneAndErase) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
 
@@ -12745,7 +12769,7 @@ TEST_P(UnsharingBlobsOnRemove, FullCloneAndErase) {
   cleanup_store();
 }
 
-TEST_P(UnsharingBlobsOnRemove, UnshareOnPartial) {
+TEST_F(UnsharingBlobsOnRemove, UnshareOnPartial) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   SetVal(g_conf(), "bluestore_min_alloc_size", "16384");
   prepare_store();
