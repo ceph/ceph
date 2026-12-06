@@ -428,6 +428,11 @@ public:
     /// propagate update pools' (snap and other) metadata to any of their tiers
     int propagate_base_properties_to_tiers(CephContext *cct, const OSDMap &base);
 
+    /// every pool of next, so a client decodes them all again in the format
+    /// next's encoding features promise; optimized EC pools, whose shards a
+    /// client computes from that format, also make it resend their ops
+    void resend_pools(const OSDMap& next);
+
     /// filter out osds with any pending state changing
     size_t get_pending_state_osds(std::vector<int> *osds) {
       ceph_assert(osds);
@@ -894,7 +899,8 @@ public:
                             std::ostream *out = nullptr) const;
 
   /// Whether up keeps each zone block of an erasure coded pool over zones in
-  /// one zone of its own, as peering needs.
+  /// one zone of its own, and puts no more than a zone's share of a
+  /// replicated pool's PG in one zone, as peering needs.
   bool keeps_zone_blocks(const pg_pool_t& pool, int crush_rule,
                          const std::vector<int>& up) const;
 
@@ -995,6 +1001,12 @@ public:
                                      int limit, // how many
                                      std::set<int> skip,
                                      std::set<int> *want) const;
+
+  /// the first release whose clients can all follow a pool migration:
+  /// set-require-min-compat-client sets require_pool_migration from it.
+  /// A backport names its own release.
+  static constexpr ceph_release_t POOL_MIGRATION_MIN_COMPAT_CLIENT =
+    ceph_release_t::vampire;
 
   /**
    * get feature bits required by the current structure
@@ -1233,6 +1245,10 @@ public:
   /// position in primary-first order as if the pool had one zone. False as
   /// undo_pre_tentacle_primaryfirst().
   bool undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const;
+
+  /// whether a client of an earlier release with OSD_STRETCH_ZONES decodes
+  /// pools in a different format from one map to the next
+  static bool pool_format_changes(const OSDMap& from, const OSDMap& to);
 
   bool in_removed_snaps_queue(int64_t pool, snapid_t snap) const {
     auto p = removed_snaps_queue.find(pool);
