@@ -491,6 +491,30 @@ class Module(MgrModule, CherryPyConfig):
         except Exception as error:
             return -errno.EINVAL, '', str(error)
 
+    @DBCLICommand.Write("dashboard set-rgw-endpoint")
+    def set_rgw_endpoint(self, daemon_name: str, url: str):
+        '''
+        Set the URL (http[s]://<host>[:<port>]) used for the RGW daemon
+        '''
+        try:
+            rgw_service_manager = RgwServiceManager()
+            rgw_service_manager.set_rgw_endpoint(daemon_name, url)
+            return 0, f'RGW endpoint for daemon {daemon_name} configured', ''
+        except Exception as error:
+            return -errno.EINVAL, '', str(error)
+
+    @DBCLICommand.Write("dashboard unset-rgw-endpoint")
+    def unset_rgw_endpoint(self, daemon_name: str):
+        '''
+        Remove the URL set for the RGW daemon
+        '''
+        try:
+            rgw_service_manager = RgwServiceManager()
+            rgw_service_manager.unset_rgw_endpoint(daemon_name)
+            return 0, f'RGW endpoint for daemon {daemon_name} removed', ''
+        except Exception as error:
+            return -errno.EINVAL, '', str(error)
+
     @DBCLICommand.Write("dashboard set-login-banner")
     def set_login_banner(self, inbuf: str):
         '''

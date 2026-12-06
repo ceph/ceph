@@ -2,6 +2,7 @@ import json
 import logging
 import time
 from subprocess import SubprocessError
+from urllib.parse import urlsplit
 
 try:
     from typing import Optional, Tuple
@@ -22,6 +23,39 @@ class NoCredentialsException(Exception):
             'No RGW credentials found, '
             'please consult the documentation on how to enable RGW for '
             'the dashboard.')
+
+
+def parse_rgw_endpoint(url: str) -> Tuple[str, int, bool]:
+    """
+    Split an RGW endpoint URL of the form ``http[s]://<host>[:<port>]``.
+
+    >>> parse_rgw_endpoint('http://rgw.example.com')
+    ('rgw.example.com', 80, False)
+
+    >>> parse_rgw_endpoint('https://[2001:db8::1]:8443/')
+    ('2001:db8::1', 8443, True)
+
+    >>> parse_rgw_endpoint('rgw.example.com:8080')
+    Traceback (most recent call last):
+    ...
+    ValueError: Invalid RGW endpoint 'rgw.example.com:8080', expected http[s]://<host>[:<port>]
+
+    :return: The host, the port and whether SSL is used.
+    :raises ValueError: if the URL is not of that form.
+    """
+    msg = f"Invalid RGW endpoint '{url}', expected http[s]://<host>[:<port>]"
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(msg) from error
+    extra = parsed.username is not None or parsed.password is not None \
+        or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+    if parsed.scheme not in ('http', 'https') or not host or port == 0 or extra:
+        raise ValueError(msg)
+    ssl = parsed.scheme == 'https'
+    return host, port or (443 if ssl else 80), ssl
 
 
 def verify_service_restart(service_type: str, service_id: str):
@@ -221,6 +255,20 @@ class RgwServiceManager:
         rgw_hostname_setting = Settings.RGW_HOSTNAME_PER_DAEMON
         rgw_hostname_setting.pop(daemon_name, None)
         Settings.RGW_HOSTNAME_PER_DAEMON = rgw_hostname_setting
+
+    def set_rgw_endpoint(self, daemon_name: str, url: str):
+        parse_rgw_endpoint(url)
+        endpoints = Settings.RGW_API_ENDPOINTS or {}
+        endpoints[daemon_name] = url
+        Settings.RGW_API_ENDPOINTS = endpoints
+
+    def unset_rgw_endpoint(self, daemon_name: str):
+        endpoints = Settings.RGW_API_ENDPOINTS
+        if not endpoints:
+            return
+
+        endpoints.pop(daemon_name, None)
+        Settings.RGW_API_ENDPOINTS = endpoints
 
     def get_username_from_realm_name(self, realm_name: str) -> str:
         realm_period_info = {}
