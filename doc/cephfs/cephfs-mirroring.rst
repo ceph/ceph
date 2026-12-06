@@ -28,9 +28,9 @@ for watch/notify operation and read capability on the data pool(s)::
 .. note::
 
    Creating a Ceph user on the secondary/remote cluster for each peer is
-   **not** required when using peer bootstrap (the preferred way to add a
-   peer; ``peer_add`` is deprecated). Bootstrap creates the peer user and
-   stores the remote cluster details for you. See
+   **not** required when using peer bootstrap. Peer bootstrap is the preferred
+   way to add a peer; ``peer_add`` is deprecated. Bootstrap creates the peer
+   user and stores the remote cluster details for you. See
    :ref:`Bootstrap Peers<cephfs_mirroring_bootstrap_peers>`.
 
 For the deprecated ``peer_add`` path only, create a Ceph user for each file
