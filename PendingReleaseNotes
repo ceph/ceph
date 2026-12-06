@@ -1,5 +1,22 @@
 >=22.0.0
 
+* Messenger: A new msgr2 connection mode, ``secure-aes256``, encrypts with
+  AES-256-GCM instead of the AES-128-GCM of ``secure`` mode.  It can be
+  added to the ``ms_*_mode`` options (e.g. ``secure-aes256 secure crc``)
+  once every daemon and client has been upgraded.  Kernel clients use
+  ``ms_mode=secure-aes256`` or ``ms_mode=prefer-secure-aes256``.
+
+* Messenger: The new ``ms_pfs`` option (``off``, ``prefer``, ``require``;
+  default ``off``) adds forward secrecy to secure msgr2 connections: an
+  ephemeral key exchange is mixed into the stream key, so that a later
+  compromise of CephX keys does not reveal recorded traffic.  The new
+  ``ms_pfs_groups`` option (default ``xwing x25519``) lists the key
+  exchange groups in order of preference: the post-quantum hybrids
+  ``xwing`` (X25519 + ML-KEM-768), ``secp256r1mlkem768`` (P-256 +
+  ML-KEM-768) and ``secp384r1mlkem1024`` (P-384 + ML-KEM-1024), and
+  ``mlkem1024`` (ML-KEM-1024 alone, as in CNSA 2.0), which need OpenSSL
+  3.5 or later, and ``x25519``.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

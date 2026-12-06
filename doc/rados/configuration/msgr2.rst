@@ -83,7 +83,7 @@ Similarly, two options control whether IPv4 and IPv6 addresses are used:
 Connection modes
 ----------------
 
-The v2 protocol supports two connection modes:
+The v2 protocol supports three connection modes:
 
 * *crc* mode provides:
 
@@ -114,6 +114,21 @@ The v2 protocol supports two connection modes:
   which is generally very fast on modern processors (e.g., faster than
   a SHA-256 cryptographic hash).
 
+* *secure-aes256* mode is *secure* mode with AES-256-GCM instead of
+  AES-128-GCM.  The frame format is the same; only the key is longer.
+  Use it where policy requires 256-bit keys for data in transit.
+
+  The stream key is sent to the peer encrypted with the CephX session
+  key, so for 256-bit strength end to end the CephX keys of the
+  entities involved must be ``aes256k`` keys as well (see
+  ``auth_allowed_ciphers``).  With legacy ``aes`` CephX keys the
+  effective strength stays at 128 bits.
+
+  Daemons that predate *secure-aes256* skip it in a mode list, so a
+  client configured with ``secure-aes256 secure crc`` still connects to
+  them with *secure* or *crc*.  Do not configure *secure-aes256* as the
+  only allowed mode until every daemon and client has been upgraded.
+
 Connection mode configuration options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -130,6 +145,70 @@ secure) requirements on communication with the monitors.
 .. confval:: ms_mon_cluster_mode
 .. confval:: ms_mon_service_mode
 .. confval:: ms_mon_client_mode
+
+Forward secrecy
+^^^^^^^^^^^^^^^
+
+In *secure* and *secure-aes256* modes the stream key is derived from a
+connection secret that is sent encrypted with the CephX session key, and
+the session keys are in turn protected by the CephX keys of the
+entities.  Somebody who records the traffic and later obtains a CephX
+key can therefore decrypt the recorded traffic.
+
+With forward secrecy enabled, every secure connection additionally runs
+an ephemeral key exchange, and the stream key is derived from both the
+connection secret and the shared secret of that exchange.  The ephemeral
+keys are discarded as soon as the connection is established, so a later
+compromise of the CephX keys no longer reveals past traffic.  CephX
+still authenticates both ends; the key shares are covered by the msgr2
+pre-auth signature, so a man-in-the-middle cannot replace them.
+
+.. confval:: ms_pfs
+
+``prefer`` uses the key exchange with every peer that supports it and
+has a group in common, and falls back to the plain secure modes
+otherwise; ``require`` refuses secure connections without it.  *crc*
+connections are not affected.  Kernel clients use the ``ms_pfs`` mount
+and map option with the same values.
+
+Forward secrecy protects recorded traffic only.  Somebody who holds a
+CephX key can still impersonate that entity on new connections.
+
+.. confval:: ms_pfs_groups
+
+The key exchange groups are:
+
+* ``xwing``: the X-Wing hybrid KEM (X25519 combined with ML-KEM-768).
+* ``secp256r1mlkem768``: the P-256 + ML-KEM-768 hybrid that TLS 1.3 also
+  uses under the same name.  It is built from FIPS-approved algorithms
+  only, for deployments that must not use X25519.
+* ``mlkem1024``: ML-KEM-1024 alone, the key establishment algorithm that
+  CNSA 2.0 names.
+* ``secp384r1mlkem1024``: the P-384 + ML-KEM-1024 hybrid that TLS 1.3
+  also uses under the same name, built from FIPS-approved algorithms
+  only.
+* ``x25519``: X25519 alone.
+
+The hybrids stay secure as long as either of their halves does, so they
+and ML-KEM-1024 also protect recorded traffic against a future quantum
+computer; X25519 alone does not.  CephX itself only uses symmetric keys, so even
+with X25519 a quantum computer alone does not reveal the traffic; it
+would only take away the forward secrecy.  All groups but ``x25519``
+need OpenSSL 3.5 or later; groups that are not available are skipped.
+In ``secure-aes256`` mode the key exchange is mixed into the stream key
+with HKDF-SHA384, in ``secure`` mode with HKDF-SHA256.
+
+A client offers a key share of every group in its list, and a server
+picks the first group of its own list that the client offered, so the
+choice never costs an extra round trip.  The default, ``xwing x25519``,
+uses X-Wing with every peer that supports it and X25519 with the others.
+To accept only post-quantum key exchanges, list only the hybrids and set
+:confval:`ms_pfs` to ``require``.  For FIPS deployments, use
+``secp256r1mlkem768``.  For CNSA 2.0, use ``secure-aes256`` with
+``mlkem1024`` (or ``secp384r1mlkem1024``) and set :confval:`ms_pfs` to
+``require``.  Kernel clients use the ``ms_pfs_groups`` mount
+and map option with the groups separated by ``:``, if the kernel
+supports them.
 
 
 Compression modes
