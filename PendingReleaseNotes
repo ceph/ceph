@@ -33,6 +33,12 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: Operators can attach a platform policy to a bucket with
+  ``radosgw-admin bucket platform-policy get|set|rm``. The platform policy
+  may contain only ``Deny`` statements, is evaluated before the user bucket
+  policy, and cannot be read or changed by the bucket owner through
+  the S3 bucket policy APIs. See :ref:`radosgw-platform-bucket-policy`.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
