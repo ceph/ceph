@@ -91,7 +91,15 @@ spg_t PGScrubber::get_pg_id() const
   return pg.get_pgid();
 }
 
-PGScrubber::PGScrubber(PG &pg) : pg(pg), dpp(pg), machine(*this, this), m_mode_desc("inactive")
+PGScrubber::PGScrubber(PG &pg)
+  : pg(pg),
+    dpp(pg),
+    machine(*this, this),
+    m_preemption_data([] {
+      return crimson::common::local_conf().get_val<uint64_t>(
+        "osd_scrub_max_preemptions");
+    }),
+    m_mode_desc("inactive")
 {
   m_scrub_job.emplace(pg.pgid, pg.pg_whoami.osd);
 
@@ -1196,6 +1204,7 @@ void PGScrubber::notify_scrub_start(bool deep)
   DEBUGDPP("deep: {}", pg, deep);
   m_is_deep = deep;
   update_op_mode_text();
+  m_preemption_data.reset();
 
   // Dual-store approach matching classic OSD:
   // - Always clear shallow_errors (both shallow and deep scrubs recreate it)
@@ -2729,6 +2738,7 @@ void PGScrubber::reset_internal_state()
 {
   ++m_digest_updates_generation;
   m_digest_updates_pending = 0;
+  m_preemption_data.reset();
   clear_queued_or_active();
   m_objects_scrubbed_in_chunk = 0;
   m_fixed_count = 0;

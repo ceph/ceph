@@ -136,6 +136,10 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
 
   std::optional<blocked_range_t> blocked;
 
+  /// the preemption state of the chunk being scrubbed (primary), or of the
+  /// chunk scan requested by the primary (replica).
+  preemption_data_t m_preemption_data;
+
   /// the serial number given to the last reservation of a range
   uint64_t m_last_range_serial{0};
 
@@ -460,6 +464,7 @@ public:
 
 private:
   DoutPrefixProvider &get_dpp() override { return dpp; }
+  preemption_data_t &get_preemptor() override { return m_preemption_data; }
 
   void schedule_scrub_with_osd() override;
   void rm_from_osd_scrubbing() override;
