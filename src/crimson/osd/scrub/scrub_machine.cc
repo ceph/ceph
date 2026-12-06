@@ -671,11 +671,23 @@ sc::result ReplicaIdle::react(const events::replica_scan_t &event)
 sc::result ReplicaChunkState::react(const events::replica_scan_t &event) {
     LOG_PREFIX(ScrubState::ReplicaChunkState::react(events::replica_scan_t));
     SUBDEBUGDPP(osd, "event.value: {}", get_scrub_context().get_dpp(), event.value);
+    DECLARE_LOCALS;
     to_scan = event.value;
+    // Must be noted before we (possibly) start waiting for updates: a
+    // replicated write to the range that arrives while we are waiting
+    // preempts the scan just as one arriving later would.
+    m_scrbr->on_replica_scan_request(
+      to_scan.start, to_scan.end, to_scan.version, to_scan.allow_preemption);
     if (get_scrub_context().await_update(event.value.version)) {
       post_event(ScrubContext::await_update_complete_t{});
     }
     return discard_event();
+}
+
+void ReplicaChunkState::exit()
+{
+  DECLARE_LOCALS;
+  m_scrbr->on_replica_scan_done();
 }
 sc::result ReplicaChunkState::react(const events::replica_release_t& event)
 {

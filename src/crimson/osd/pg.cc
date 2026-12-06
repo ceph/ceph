@@ -1518,6 +1518,9 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   LOG_PREFIX(PG::handle_rep_op);
   DEBUGDPP("{}", *this, *req);
 
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(req->poid, req->version);
+
   ceph::os::Transaction txn;
   auto encoded_txn_p = req->get_middle().cbegin();
   auto encoded_txn_d = req->get_data().cbegin();
@@ -1671,6 +1674,9 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
       return false;
     });
   }
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
+
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;

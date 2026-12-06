@@ -147,6 +147,20 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   /// chunk scan requested by the primary (replica).
   preemption_data_t m_preemption_data;
 
+  /**
+   * Replica only: the chunk scan requested by the primary, from the moment
+   * the request was received (i.e. possibly before the scan itself has
+   * started) and until that scan is done.
+   */
+  struct replica_chunk_t {
+    hobject_t begin;
+    hobject_t end;
+    /// the scan is of the range as of this version: all writes up to it
+    /// are waited for before scanning.
+    eversion_t version;
+  };
+  std::optional<replica_chunk_t> m_replica_chunk;
+
   /// the serial number given to the last reservation of a range
   uint64_t m_last_range_serial{0};
 
@@ -346,6 +360,35 @@ public:
     const hobject_t &hoid,
     bool write_ordered,
     write_admission_t *admission);
+
+  /// replica: the primary has requested a scan of [begin, end) as of
+  /// 'version'
+  void on_replica_scan_request(
+    const hobject_t &begin,
+    const hobject_t &end,
+    eversion_t version,
+    bool allow_preemption);
+
+  /// replica: the requested chunk scan was completed (or dropped)
+  void on_replica_scan_done();
+
+  /**
+   * maybe_preempt_replica_scrub
+   *
+   * Replica only. To be called for each replicated write, before it is
+   * applied. If the object written is in the range the primary has asked us
+   * to scan, and the primary allowed that scan to be preempted, the scan
+   * is marked as preempted. It will stop at its next step, and will tell the
+   * primary so (MOSDRepScrubMap::preempted).
+   *
+   * Only a write that is newer than the version the scan was requested for
+   * preempts it: the older ones are those the scan is told to wait for, and
+   * may reach us after the scan request did (the two travel through
+   * different pipelines).
+   *
+   * The write itself is never held back.
+   */
+  void maybe_preempt_replica_scrub(const hobject_t &soid, eversion_t version);
 
   /// Update scrub job scheduling (called when config changes or pool info changes)
   void update_scrub_job();

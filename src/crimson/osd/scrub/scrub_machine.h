@@ -315,6 +315,8 @@ struct replica_scan_event_t {
   hobject_t end;
   eversion_t version;
   bool deep = false;
+  /// may the scan be abandoned if a write to the range arrives?
+  bool allow_preemption = false;
 
   replica_scan_event_t() = default;
 
@@ -322,12 +324,16 @@ struct replica_scan_event_t {
     hobject_t start,
     hobject_t end,
     eversion_t version,
-    bool deep) : start(start), end(end), version(version), deep(deep) {}
+    bool deep,
+    bool allow_preemption)
+    : start(start), end(end), version(version), deep(deep),
+      allow_preemption(allow_preemption) {}
 
   auto fmt_print_ctx(auto &ctx) const -> decltype(ctx.out()) {
     return fmt::format_to(
-      ctx.out(), "start: {}, end: {}, version: {}, deep: {}",
-      start, end, version, deep);
+      ctx.out(),
+      "start: {}, end: {}, version: {}, deep: {}, allow_preemption: {}",
+      start, end, version, deep, allow_preemption);
   }
 };
 VALUE_EVENT(replica_scan_t, replica_scan_event_t);
@@ -1071,6 +1077,8 @@ struct ReplicaChunkState : ScrubState<ReplicaChunkState, ReplicaActive, ReplicaW
   sc::result react(const events::replica_scan_t &event);
   sc::result react(const events::replica_release_t &event);
 
+  /// the chunk scan requested by the primary is done with
+  void exit();
 };
 
 struct ReplicaScanChunk;
