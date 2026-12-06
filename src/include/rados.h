@@ -174,6 +174,7 @@ extern const char *ceph_osd_state_name(int s);
 #define CEPH_OSDMAP_PGLOG_HARDLIMIT  (1<<22) /* put a hard limit on pg log length */
 #define CEPH_OSDMAP_NOAUTOSCALE      (1<<23)  /* block pg autoscale */
 #define CEPH_OSDMAP_STRETCH_ZONES    (1<<24)  /* pools may span zones; set at the upgrade commit */
+#define CEPH_OSDMAP_SIMPLEAUTOSCALE  (1<<25)  /* simple (ratio-driven) autoscaling: plan from effective_ratio, learn missing ratios, reject legacy autoscaler knobs */
 
 /* these are hidden in 'ceph status' view */
 #define CEPH_OSDMAP_SEMIHIDDEN_FLAGS (CEPH_OSDMAP_REQUIRE_JEWEL|	\
