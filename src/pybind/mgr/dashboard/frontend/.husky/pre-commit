@@ -2,6 +2,8 @@
 
 echo "Running husky pre-commit hook..."
 
+REPO_ROOT=$(git rev-parse --show-toplevel) || exit 1
+
 cd src/pybind/mgr/dashboard/frontend || exit 1
 
 HTML_FILES=$(git diff --cached --name-only --diff-filter=ACMRTUXB -- "*.html" | wc -l)
@@ -23,6 +25,38 @@ if [[ "$SCSS_FILES" -gt 0 || "$TS_FILES" -gt 0 || "$GHERKIN_FILES" -gt 0 ]]; the
 
     echo 'Running "npm lint"...'
     npm run lint
+fi
+
+# Python checks on staged .py files under src/pybind/mgr (all checks run, then the hook fails if any failed):
+#  - flake8 for the mgr modules listed in src/pybind/mgr/tox.ini
+#  - flake8-dashboard (dashboard/tox.ini rules) and mypy-hook, only for staged dashboard files
+# tox creates its own venvs (first run is slow, later runs reuse src/pybind/mgr/.tox)
+PY_FILES=$(git diff --cached --name-only --diff-filter=ACMRTUXB -- ":(top)src/pybind/mgr/*.py" | wc -l)
+mapfile -t DASHBOARD_PY_FILES < <(git diff --cached --name-only --relative="src/pybind/mgr" \
+    --diff-filter=ACMRTUXB -- ":(top)src/pybind/mgr/dashboard/*.py")
+
+if [[ "$PY_FILES" -gt 0 ]]; then
+    if ! command -v tox >/dev/null 2>&1; then
+        echo 'WARNING: "tox" not found, skipping flake8/mypy. Install with: pip install --user tox'
+    else
+        PY_FAILED=0
+
+        echo 'Running "tox -e flake8"...'
+        (cd "$REPO_ROOT/src/pybind/mgr" && tox -e flake8) || PY_FAILED=1
+
+        if [[ "${#DASHBOARD_PY_FILES[@]}" -gt 0 ]]; then
+            echo 'Running "tox -e flake8-dashboard" on staged dashboard files...'
+            (cd "$REPO_ROOT/src/pybind/mgr" && tox -e flake8-dashboard -- "${DASHBOARD_PY_FILES[@]}") || PY_FAILED=1
+
+            echo 'Running "tox -e mypy-hook" (dashboard)...'
+            (cd "$REPO_ROOT/src/pybind/mgr" && tox -e mypy-hook) || PY_FAILED=1
+        fi
+
+        if [[ "$PY_FAILED" -ne 0 ]]; then
+            echo 'Python checks failed (see errors above).'
+            exit 1
+        fi
+    fi
 fi
 
 echo 'Pre-commit hook finished.'
