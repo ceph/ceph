@@ -368,6 +368,7 @@ class CephadmServe:
         self._write_all_client_files()
 
         self.mgr.agent_helpers._update_agent_down_healthcheck(agents_down)
+        self.mgr.agent_helpers._update_agent_metadata_failed_healthcheck(agents_down)
         self.mgr.http_server.config_update()
 
         if self.mgr.config_checks_enabled:
@@ -2272,6 +2273,7 @@ class CephadmServe:
             ['--registry-json', '-'], stdin=json.dumps(registry_json), error_ok=True)
         if code:
             return f"Host {host} failed to login to all registries"
+        self.mgr.cache.mark_registry_login_done(host, registry_json)
         return None
 
     async def _deploy_file_via_cephadm(
