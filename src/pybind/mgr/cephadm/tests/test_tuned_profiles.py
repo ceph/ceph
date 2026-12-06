@@ -2,6 +2,7 @@ import asyncio
 import pytest
 import json
 from contextlib import contextmanager
+from multiprocessing.pool import ThreadPool
 from tests import mock
 from cephadm.tuned_profiles import TunedProfileUtils, SYSCTL_DIR
 from cephadm.utils import cephadmNoImage
@@ -94,6 +95,19 @@ class FakeMgr:
                                                      PlacementSpec(hosts=['y']),
                                                      {'y': 'y'}).to_json()})
         return ''
+
+
+@pytest.fixture(autouse=True)
+def worker_pool():
+    # _write_all_tuned_profiles() reconciles hosts through forall_hosts(),
+    # which needs CephadmOrchestrator.instance._worker_pool
+    pool = ThreadPool(4)
+    try:
+        with mock.patch('cephadm.module.CephadmOrchestrator.instance',
+                        mock.Mock(_worker_pool=pool)):
+            yield
+    finally:
+        pool.terminate()
 
 
 class TestTunedProfiles:
@@ -296,6 +310,33 @@ class TestTunedProfiles:
         tp._reconcile_host('a', self.profiles_to_calls(tp, [self.tspec1]))
         assert _rm_profiles.call_count == 2
         assert mgr.cache.tuned_profile_names['a'] == ['p1']
+
+    @mock.patch("cephadm.tuned_profiles.TunedProfileUtils._remove_stray_tuned_profiles")
+    @mock.patch("cephadm.tuned_profiles.TunedProfileUtils._write_tuned_profiles")
+    def test_failing_host_does_not_block_others(self, _write_profiles, _rm_profiles):
+        profiles = {'p1': TunedProfileSpec('p1', PlacementSpec(host_pattern='*'), {'k': 'v'})}
+        mgr = FakeMgr(['a', 'b', 'c'],
+                      ['a', 'b', 'c'],
+                      [],
+                      profiles)
+        tp = TunedProfileUtils(mgr)
+
+        def fail_on_b(host, profiles):
+            if host == 'b':
+                raise Exception('boom')
+        _rm_profiles.side_effect = fail_on_b
+
+        # the error on "b" doesn't escape and the other hosts are reconciled
+        tp._write_all_tuned_profiles()
+        assert sorted(c.args[0] for c in _write_profiles.call_args_list) == ['a', 'c']
+        assert mgr.cache.tuned_profile_names == {'a': ['p1'], 'c': ['p1']}
+
+        # "b" has no record, so it is the only host scanned on the next pass
+        _rm_profiles.side_effect = None
+        _rm_profiles.reset_mock()
+        tp._write_all_tuned_profiles()
+        assert [c.args[0] for c in _rm_profiles.call_args_list] == ['b']
+        assert mgr.cache.tuned_profile_names['b'] == ['p1']
 
     def test_store(self):
         mgr = FakeMgr(['a', 'b', 'c'],
