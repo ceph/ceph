@@ -7304,6 +7304,47 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
     cmd_getval(cmdmap, "pool", pool_name);
 
     int64_t poolid = osdmap.lookup_pg_pool_name(pool_name);
+    if (int64_t vid = osdmap.lookup_vpool_name(pool_name);
+	poolid < 0 && vid >= 0) {
+      // a virtual pool: what it holds is summed from the PGs of its base pool
+      auto [max_objects, max_bytes] = osdmap.get_vpool_quota(vid);
+      int64_t objects = 0, bytes = 0;
+      auto& sums = mon.mgrstatmon()->get_digest().vpool_sum;
+      if (auto q = sums.find(vid); q != sums.end()) {
+	objects = std::max<int64_t>(q->second.first, 0);
+	bytes = std::max<int64_t>(q->second.second, 0);
+      }
+      if (f) {
+	f->open_object_section("pool_quotas");
+	f->dump_string("pool_name", pool_name);
+	f->dump_unsigned("pool_id", vid);
+	f->dump_unsigned("quota_max_objects", max_objects);
+	f->dump_int("current_num_objects", objects);
+	f->dump_unsigned("quota_max_bytes", max_bytes);
+	f->dump_int("current_num_bytes", bytes);
+	f->close_section();
+	f->flush(rdata);
+      } else {
+	stringstream rs;
+	rs << "quotas for virtual pool '" << pool_name << "':\n"
+	   << "  max objects: ";
+	if (max_objects == 0)
+	  rs << "N/A";
+	else
+	  rs << si_u_t(max_objects) << " objects  (current num objects: "
+	     << objects << " objects)";
+	rs << "\n  max bytes  : ";
+	if (max_bytes == 0)
+	  rs << "N/A";
+	else
+	  rs << byte_u_t(max_bytes) << "  (current num bytes: "
+	     << bytes << " bytes)";
+	rdata.append(rs.str());
+      }
+      rdata.append("\n");
+      r = 0;
+      goto reply;
+    }
     if (poolid < 0) {
       ceph_assert(poolid == -ENOENT);
       ss << "unrecognized pool '" << pool_name << "'";
@@ -8084,6 +8125,51 @@ bool OSDMonitor::update_pools_status()
       clear_pool_flags(it->first,
                        pg_pool_t::FLAG_NEARFULL |
                        pg_pool_t::FLAG_BACKFILLFULL);
+      ret = true;
+    }
+  }
+
+  // virtual pools: what they hold is summed from the PGs of the base pool
+  auto& vpool_sum = mon.mgrstatmon()->get_digest().vpool_sum;
+  for (auto& [id, vp] : osdmap.get_vpools()) {
+    auto [max_objects, max_bytes] = osdmap.get_vpool_quota(id);
+    int64_t objects = 0, bytes = 0;
+    if (auto p = vpool_sum.find(id); p != vpool_sum.end()) {
+      objects = std::max<int64_t>(p->second.first, 0);
+      bytes = std::max<int64_t>(p->second.second, 0);
+    }
+    bool full =
+      (max_bytes > 0 && (uint64_t)bytes >= max_bytes) ||
+      (max_objects > 0 && (uint64_t)objects >= max_objects);
+    if (full == osdmap.is_vpool_full(id) ||
+	pending_inc.new_vpool_full.count(id)) {
+      continue;
+    }
+    if (full) {
+      mon.clog->warn() << "virtual pool '" << vp.second << "' is full"
+		       << " (" << objects << " objects, " << byte_u_t(bytes)
+		       << "; quota max_objects " << max_objects
+		       << ", max_bytes " << byte_u_t(max_bytes) << ")";
+    } else {
+      mon.clog->info() << "virtual pool '" << vp.second
+		       << "' no longer out of quota";
+    }
+    pending_inc.new_vpool_full[id] = full;
+    ret = true;
+  }
+
+  // removed virtual pools: forget them once every PG of the base pool
+  // has deleted their objects
+  auto& purged = mon.mgrstatmon()->get_digest().vpool_purged_epoch;
+  for (auto& [id, vp] : osdmap.get_vpools_purging()) {
+    if (pending_inc.old_vpools_purging.count(id)) {
+      continue;
+    }
+    auto p = purged.find(vp.first);
+    if (!osdmap.have_pg_pool(vp.first) ||
+	(p != purged.end() && p->second >= vp.second)) {
+      mon.clog->info() << "removed virtual pool " << id << " is purged";
+      pending_inc.old_vpools_purging.insert(id);
       ret = true;
     }
   }
@@ -9585,6 +9671,13 @@ int OSDMonitor::prepare_new_pool(string& name,
         *ss << "invalid fast_read setting: " << fast_read;
         return -EINVAL;
     }
+  }
+
+  // virtual pools share the name space of pools
+  if (osdmap.lookup_vpool_name(name) >= 0) {
+    // not EEXIST: the callers take that as "this pool is already there"
+    *ss << "the name '" << name << "' is used by a virtual pool";
+    return -EINVAL;
   }
 
   for (map<int64_t,string>::iterator p = pending_inc.new_pool_names.begin();
@@ -17048,6 +17141,68 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err < 0)
       goto reply_no_propose;
     goto update;
+  } else if (prefix == "osd pool create-virtual") {
+    string poolstr, basestr;
+    cmd_getval(cmdmap, "pool", poolstr);
+    cmd_getval(cmdmap, "base", basestr);
+    int64_t base = osdmap.lookup_pg_pool_name(basestr);
+    if (base < 0) {
+      ss << "unrecognized pool '" << basestr << "'";
+      err = -ENOENT;
+      goto reply_no_propose;
+    }
+    if (osdmap.lookup_pg_pool_name(poolstr) >= 0) {
+      ss << "pool '" << poolstr << "' already exists";
+      err = -EEXIST;
+      goto reply_no_propose;
+    }
+    if (int64_t id = osdmap.lookup_vpool_name(poolstr); id >= 0) {
+      if (osdmap.get_vpool_base(id) == base) {
+	ss << "virtual pool '" << poolstr << "' already exists";
+	err = 0;
+      } else {
+	ss << "virtual pool '" << poolstr << "' already exists on another pool";
+	err = -EEXIST;
+      }
+      goto reply_no_propose;
+    }
+    for (auto& [id, vp] : pending_inc.new_vpools) {
+      if (vp.second == poolstr) {
+	goto wait;
+      }
+    }
+    // ids come from the same space as pool ids
+    if (pending_inc.new_pool_max == -1) {
+      pending_inc.new_pool_max = osdmap.pool_max;
+    }
+    int64_t id = ++pending_inc.new_pool_max;
+    pending_inc.new_vpools[id] = {base, poolstr};
+    ss << "virtual pool '" << poolstr << "' created with id " << id
+       << " on pool '" << basestr << "'";
+    getline(ss, rs);
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+					      get_last_committed() + 1));
+    return true;
+
+  } else if (prefix == "osd pool rm-virtual") {
+    string poolstr;
+    cmd_getval(cmdmap, "pool", poolstr);
+    int64_t id = osdmap.lookup_vpool_name(poolstr);
+    if (id < 0) {
+      ss << "virtual pool '" << poolstr << "' does not exist";
+      err = 0;
+      goto reply_no_propose;
+    }
+    pending_inc.old_vpools.insert(id);
+    // the PGs of the base pool delete its objects
+    pending_inc.new_vpools_purging[id] = {osdmap.get_vpool_base(id),
+					  pending_inc.epoch};
+    ss << "virtual pool '" << poolstr << "' removed";
+    getline(ss, rs);
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+					      get_last_committed() + 1));
+    return true;
+
   } else if (prefix == "osd pool rename") {
     string srcpoolstr, destpoolstr;
     cmd_getval(cmdmap, "srcpool", srcpoolstr);
@@ -17576,7 +17731,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
     int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
-    if (pool_id < 0) {
+    int64_t vpool_id = pool_id < 0 ? osdmap.lookup_vpool_name(poolstr) : -1;
+    if (pool_id < 0 && vpool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
       goto reply_no_propose;
@@ -17608,13 +17764,25 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
-    pg_pool_t *pi = pending_inc.get_new_pool(pool_id, osdmap.get_pg_pool(pool_id));
-    if (field == "max_objects") {
-      pi->quota_max_objects = value;
-    } else if (field == "max_bytes") {
-      pi->quota_max_bytes = value;
+    if (vpool_id >= 0) {
+      auto p = pending_inc.new_vpool_quotas.find(vpool_id);
+      auto quota = p != pending_inc.new_vpool_quotas.end() ?
+	p->second : osdmap.get_vpool_quota(vpool_id);
+      if (field == "max_objects") {
+	quota.first = value;
+      } else {
+	quota.second = value;
+      }
+      pending_inc.new_vpool_quotas[vpool_id] = quota;
     } else {
-      ceph_abort_msg("unrecognized option");
+      pg_pool_t *pi = pending_inc.get_new_pool(pool_id, osdmap.get_pg_pool(pool_id));
+      if (field == "max_objects") {
+	pi->quota_max_objects = value;
+      } else if (field == "max_bytes") {
+	pi->quota_max_bytes = value;
+      } else {
+	ceph_abort_msg("unrecognized option");
+      }
     }
     ss << "set-quota " << field << " = " << value << " for pool " << poolstr;
     rs = ss.str();
@@ -18416,6 +18584,14 @@ int OSDMonitor::_check_remove_pool(int64_t pool_id, const pg_pool_t& pool,
     return -EBUSY;
   }
 
+  for (auto& [id, vp] : osdmap.get_vpools()) {
+    if (vp.first == pool_id) {
+      *ss << "pool '" << poolstr << "' has virtual pools; remove them first"
+	  << " (e.g. '" << vp.second << "')";
+      return -EBUSY;
+    }
+  }
+
   if (!g_conf()->mon_allow_pool_delete) {
     *ss << "pool deletion is disabled; you must first set the mon_allow_pool_delete config option to true before you can destroy a pool";
     return -EPERM;
@@ -18901,6 +19077,9 @@ int OSDMonitor::_prepare_rename_pool(int64_t pool, string newname)
     if (p->second == newname && p->first != pool) {
       return -EEXIST;
     }
+  }
+  if (osdmap.lookup_vpool_name(newname) >= 0) {
+    return -EEXIST;
   }
 
   pending_inc.new_pool_names[pool] = newname;
