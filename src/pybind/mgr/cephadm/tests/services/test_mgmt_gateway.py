@@ -502,6 +502,9 @@ class TestMgmtGateway:
                                                      auth_request_set $token $upstream_http_x_auth_request_access_token;
                                                      proxy_set_header X-Access-Token $token;
 
+                                                     auth_request_set $id_token $upstream_http_authorization;
+                                                     proxy_set_header X-Id-Token $id_token;
+
                                                      auth_request_set $auth_cookie $upstream_http_set_cookie;
                                                      add_header Set-Cookie $auth_cookie;
 
@@ -830,7 +833,12 @@ class TestMgmtGateway:
                                       ssl_key=ceph_generated_key,
                                       allowlist_domains=[allowed_domain])
 
-        whitelist_domains = f"{allowed_domain},1::4,ceph-node" if virtual_ip is None else f"{allowed_domain},{virtual_ip},1::4,ceph-node"
+        issuer_host = "192.168.10.10:8888"
+        whitelist_domains = (
+            f"{allowed_domain},{issuer_host},1::4,ceph-node"
+            if virtual_ip is None
+            else f"{allowed_domain},{issuer_host},{virtual_ip},1::4,ceph-node"
+        )
         redirect_url = f"https://{virtual_ip if virtual_ip else 'host_fqdn'}:5555/oauth2/callback"
         expected = {
             "fsid": "fsid",
@@ -879,6 +887,7 @@ class TestMgmtGateway:
                                          pass_basic_auth= true
                                          pass_user_headers= true
                                          set_xauthrequest= true
+                                         set_authorization_header= true
 
                                          # Secret value for encrypting cookies.
                                          cookie_secret= "kbAEM9opAmuHskQvt0AW8oeJRaOM2BYy5Loba0kZ0SQ="

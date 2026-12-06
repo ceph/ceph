@@ -1,6 +1,7 @@
 import logging
 from typing import List, Any, Tuple, Dict, cast, Optional, TYPE_CHECKING
 from copy import copy
+from urllib.parse import urlparse
 
 from orchestrator import DaemonDescription, DaemonDescriptionStatus
 from ceph.deployment.service_spec import OAuth2ProxySpec, MgmtGatewaySpec, ServiceSpec
@@ -43,6 +44,17 @@ class OAuth2ProxyService(CephadmService):
         ]
         return sorted(deps)
 
+    @staticmethod
+    def _issuer_allowlist_entry(oidc_issuer_url: Optional[str]) -> Optional[str]:
+        if not oidc_issuer_url:
+            return None
+        parsed = urlparse(oidc_issuer_url)
+        if not parsed.hostname:
+            return None
+        if parsed.port:
+            return f'{parsed.hostname}:{parsed.port}'
+        return parsed.hostname
+
     def get_service_ips_and_hosts(self, service_name: str) -> List[str]:
         entries = set()
         if 'mgmt-gateway' in self.mgr.spec_store:
@@ -74,6 +86,10 @@ class OAuth2ProxyService(CephadmService):
         assert self.TYPE == daemon_spec.daemon_type
         svc_spec = cast(OAuth2ProxySpec, self.mgr.spec_store[daemon_spec.service_name].spec)
         allowlist_domains = copy(svc_spec.allowlist_domains) or []
+        # Include the IdP host so oauth2-proxy will honor rd= to end_session_endpoint.
+        issuer_host = self._issuer_allowlist_entry(svc_spec.oidc_issuer_url)
+        if issuer_host and issuer_host not in allowlist_domains:
+            allowlist_domains.append(issuer_host)
         allowlist_domains += self.get_service_ips_and_hosts('mgmt-gateway')
         email_domains = copy(svc_spec.email_domains) or []
         context = {

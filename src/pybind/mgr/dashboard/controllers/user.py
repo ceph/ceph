@@ -27,6 +27,16 @@ USER_SCHEMA = ([{
 }], '')
 
 
+def _is_sso_session() -> bool:
+    token = JwtManager.get_token(cherrypy.request)
+    if not token:
+        return False
+    try:
+        return JwtManager.decode_token(token).get('sso') == 'oauth2'
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 def validate_password_policy(password, username=None, old_password=None):
     """
     :param password: The password to validate.
@@ -113,8 +123,8 @@ class User(RESTController):
         return User._user_to_dict(user)
 
     def delete(self, username):
-        session_username = JwtManager.get_username()
-        if session_username == username:
+        # Self-delete guard applies only to local sessions, not SSO principals.
+        if not _is_sso_session() and JwtManager.get_username() == username:
             raise DashboardException(msg='Cannot delete current user',
                                      code='cannot_delete_current_user',
                                      component='user')
@@ -126,7 +136,9 @@ class User(RESTController):
 
     def set(self, username, password=None, name=None, email=None, roles=None,
             enabled=None, pwdExpirationDate=None, pwdUpdateRequired=False):
-        if JwtManager.get_username() == username and enabled is False:
+        if (not _is_sso_session()
+                and JwtManager.get_username() == username
+                and enabled is False):
             raise DashboardException(msg='You are not allowed to disable your user',
                                      code='cannot_disable_current_user',
                                      component='user')
@@ -196,6 +208,11 @@ class UserChangePassword(BaseController):
 
     @Endpoint('POST')
     def change_password(self, username, old_password, new_password):
+        if _is_sso_session():
+            raise DashboardException(msg='Password change is not available for SSO users',
+                                     code='sso_password_change_forbidden',
+                                     component='user',
+                                     http_status_code=403)
         session_username = JwtManager.get_username()
         if username != session_username:
             raise DashboardException(msg='Invalid user context',
