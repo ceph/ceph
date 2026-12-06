@@ -124,17 +124,7 @@
         <ng-template ngbNavContent>
           @if (showDaemonLogs && lokiServiceStatus$ | async; as lokiServiceStatus) {
             @if (alloyServiceStatus$ | async; as alloyServiceStatus) {
-              <div>
-                <cd-grafana
-                  i18n-title
-                  title="Service instance logs"
-                  [grafanaPath]="'explore?'"
-                  [type]="'logs'"
-                  uid="CrAHE0iZz"
-                  grafanaStyle="three"
-                >
-                </cd-grafana>
-              </div>
+              <cd-services-log></cd-services-log>
             } @else {
               <cd-alert-panel
                 type="info"
