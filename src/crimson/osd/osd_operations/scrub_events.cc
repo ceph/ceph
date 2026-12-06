@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <seastar/util/defer.hh>
+
 #include "crimson/common/log.h"
 #include "crimson/common/coroutine.h"
 #include "crimson/osd/pg.h"
@@ -110,33 +112,57 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   LOG_PREFIX(ScrubReserveRange::run);
   DEBUGDPP("", pg);
   DEBUGDPP("waiting for pg background_process_lock", pg);
-  return pg.background_process_lock.lock(
-  ).then_interruptible([FNAME, this, &pg] {
-    DEBUGDPP("pg_background_io_mutex locked", pg);
-    auto &scrubber = pg.scrubber;
-    ceph_assert(!scrubber.blocked);
-    scrubber.blocked = scrub::blocked_range_t{begin, end};
-    blocked_set = true;
-    auto& log = pg.peering_state.get_pg_log().get_log().log;
-    auto p = find_if(
-      log.crbegin(), log.crend(),
-      [this](const auto& e) -> bool {
-	return e.soid >= begin && e.soid < end;
-      });
-
-    if (p == log.crend()) {
-      return scrubber.machine.process_event(
-	scrub::ScrubContext::reserve_range_complete_t{eversion_t{}});
-    } else {
-      return scrubber.machine.process_event(
-	scrub::ScrubContext::reserve_range_complete_t{p->version});
-    }
-  }).finally([FNAME, &pg, this] {
+  // must be in place before waiting for the lock: an interval change is
+  // only noticed after the lock was granted to us.
+  auto unlock = seastar::defer([FNAME, &pg, this] {
     if (!blocked_set) {
       DEBUGDPP("releasing pg background_process_lock (reserve not set)", pg);
       pg.background_process_lock.unlock();
     }
   });
+  co_await pg.background_process_lock.lock();
+  DEBUGDPP("pg_background_io_mutex locked", pg);
+  auto &scrubber = pg.scrubber;
+  ceph_assert(!scrubber.blocked);
+  scrubber.blocked = scrub::blocked_range_t{begin, end};
+  const uint64_t serial =
+    scrubber.blocked->serial = ++scrubber.m_last_range_serial;
+  blocked_set = true;
+
+  // No new write to the range is let through the scrub gate from here on.
+  // But a write that had passed the gate before the range was reserved
+  // might not have had its log entry created yet. Such a write would be
+  // missed by the log search below, and the shards might then scan its
+  // object on either side of it. Wait for those writes to be logged (or
+  // to give up). See scrub::write_admission_t.
+  while (scrubber.is_range_reserved(serial) &&
+         scrubber.has_inflight_writes(begin, end)) {
+    DEBUGDPP("waiting for in-flight writes to [{}, {})", pg, begin, end);
+    co_await interruptor::make_interruptible(
+      scrubber.m_inflight_writes_cv.wait());
+  }
+  if (!scrubber.is_range_reserved(serial)) {
+    // The chunk was abandoned (e.g. the scrub was aborted) while we were
+    // waiting, and the range - and the background_process_lock - were
+    // released then.
+    DEBUGDPP("[{}, {}) is no longer reserved", pg, begin, end);
+    co_return;
+  }
+
+  auto& log = pg.peering_state.get_pg_log().get_log().log;
+  auto p = find_if(
+    log.crbegin(), log.crend(),
+    [this](const auto& e) -> bool {
+	return e.soid >= begin && e.soid < end;
+    });
+
+  if (p == log.crend()) {
+    scrubber.machine.process_event(
+	scrub::ScrubContext::reserve_range_complete_t{eversion_t{}});
+  } else {
+    scrubber.machine.process_event(
+	scrub::ScrubContext::reserve_range_complete_t{p->version});
+  }
 }
 
 template class ScrubAsyncOpT<ScrubReserveRange>;
