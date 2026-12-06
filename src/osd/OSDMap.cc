@@ -2082,6 +2082,11 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
       features |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
     }
     mask |= CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+    // an OSD that cannot do sparse reads must not take part
+    if (sparse_reads()) {
+      features |= CEPH_FEATUREMASK_SPARSE_READS;
+    }
+    mask |= CEPH_FEATUREMASK_SPARSE_READS;
   }
 
   if (require_min_compat_client >= ceph_release_t::nautilus) {
@@ -4804,6 +4809,8 @@ string OSDMap::get_flag_string(unsigned f)
     s += ",noautoscale";
   if (f & CEPH_OSDMAP_STRETCH_ZONES)
     s += ",stretch_zones";
+  if (f & CEPH_OSDMAP_SPARSE_READS)
+    s += ",sparse_reads";
   if (s.length())
     s.erase(0, 1);
   return s;
@@ -5289,6 +5296,7 @@ int OSDMap::build_simple_optioned(CephContext *cct, epoch_t e, uuid_d &fsid,
   set_fsid(fsid);
   // a cluster of this release, unless the monitor creates it for an upgrade
   set_flag(CEPH_OSDMAP_STRETCH_ZONES);
+  set_flag(CEPH_OSDMAP_SPARSE_READS);
   created = modified = ceph_clock_now();
 
   if (nosd >=  0) {
@@ -8476,6 +8484,38 @@ void OSDMap::check_health(CephContext *cct,
        << " require_osd_release < " << *require_release;
     auto& d = checks->add("OSD_UPGRADE_FINISHED", HEALTH_WARN, ss.str(), 0);
     d.detail.push_back(ss.str());
+  }
+
+  // OSD_SPARSE_READS_NOT_ENABLED
+  // Sparse reads turn on automatically once every OSD supports them. Warn
+  // while some OSDs do and others do not, so an operator can see which OSD
+  // (often one that is down and not yet upgraded, or dead and awaiting
+  // 'ceph osd purge') is holding the feature back. Stays quiet before the
+  // upgrade starts (no OSD supports it) and after it finishes (flag is set).
+  if (!test_flag(CEPH_OSDMAP_SPARSE_READS)) {
+    list<string> detail;
+    bool any_supported = false;
+    for (int osd = 0; osd < get_max_osd(); ++osd) {
+      if (!exists(osd) || is_destroyed(osd)) {
+        continue;
+      }
+      if (HAVE_FEATURE(get_xinfo(osd).features, SPARSE_READS)) {
+        any_supported = true;
+      } else {
+        ostringstream ss;
+        ss << "osd." << osd << " does not support sparse reads";
+        detail.push_back(ss.str());
+      }
+    }
+    if (any_supported && !detail.empty()) {
+      ostringstream ss;
+      ss << detail.size() << " OSD(s) do not support sparse reads; the "
+         << "sparse_reads flag is set automatically once every OSD does "
+         << "(remove a dead OSD with 'ceph osd purge')";
+      auto& d = checks->add("OSD_SPARSE_READS_NOT_ENABLED", HEALTH_WARN,
+                            ss.str(), detail.size());
+      d.detail.swap(detail);
+    }
   }
 
   // POOL_NEARFULL/BACKFILLFULL/FULL

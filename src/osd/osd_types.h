@@ -1273,6 +1273,16 @@ struct pg_pool_t {
     // Allow decreasing pg_num/pgp_num (PG merge) for crimson pools.
     // Note: requires that the pool is currently all bluestore.
     FLAG_CRIMSON_ALLOW_PG_MERGE = 1<<22,
+    // When set, the OSD tracks which 4K-aligned extents in each EC object
+    // contain only zeroes (force-allocated extents).  This enables sparse
+    // reads (MAPEXT / SPARSE_READ) and avoids unnecessary I/O for
+    // all-zero stripe units.  Only meaningful on EC pools with
+    // FLAG_EC_OPTIMIZATIONS; can be toggled without rebuilding existing data.
+    FLAG_PRESERVE_ALLOCATION = 1<<23,
+    // Set by the mon (never by the user) once every OSD understands sparse
+    // reads, mapext and sparse copy-get.  Independent of
+    // FLAG_PRESERVE_ALLOCATION, which only decides whether FAE is modified.
+    FLAG_SUPPORTS_SPARSE_READS = 1<<24,
   };
 
   static const char *get_flag_name(uint64_t f) {
@@ -1300,6 +1310,8 @@ struct pg_pool_t {
     case FLAG_CLIENT_SPLIT_READS: return "split_reads";
     case FLAG_OMAP: return "supports_omap";
     case FLAG_CRIMSON_ALLOW_PG_MERGE: return "crimson_allow_pg_merge";
+    case FLAG_PRESERVE_ALLOCATION: return "preserve_allocation";
+    case FLAG_SUPPORTS_SPARSE_READS: return "supports_sparse_reads";
     default: return "???";
     }
   }
@@ -1364,6 +1376,10 @@ struct pg_pool_t {
       return FLAG_CLIENT_SPLIT_READS;
     if (name == "supports_omap")
       return FLAG_OMAP;
+    if (name == "preserve_allocation")
+      return FLAG_PRESERVE_ALLOCATION;
+    if (name == "supports_sparse_reads")
+      return FLAG_SUPPORTS_SPARSE_READS;
     return 0;
   }
 
@@ -1819,6 +1835,12 @@ public:
     return has_flag(FLAG_OMAP) || is_replicated();
   }
 
+  // Replicated pools always support sparse reads (via fiemap), including
+  // before the mon sets the flag at upgrade commit.
+  bool supports_sparse_reads() const {
+    return has_flag(FLAG_SUPPORTS_SPARSE_READS) || is_replicated();
+  }
+
   bool requires_aligned_append() const {
     return is_erasure() && !has_flag(FLAG_EC_OVERWRITES);
   }
@@ -1842,6 +1864,20 @@ public:
 
   bool is_bulk() const {
     return has_flag(FLAG_BULK);
+  }
+
+  /// Returns true when the pool is configured to track force-allocated
+  /// (all-zero) extents per object, enabling sparse read support.
+  /// Only meaningful for FastEC pools.
+  bool tracks_zero_blocks() const {
+    return is_erasure() && allows_ecoptimizations() &&
+           has_flag(FLAG_PRESERVE_ALLOCATION);
+  }
+  void enable_track_zero_blocks() {
+    set_flag(FLAG_PRESERVE_ALLOCATION);
+  }
+  void disable_track_zero_blocks() {
+    unset_flag(FLAG_PRESERVE_ALLOCATION);
   }
 
   bool can_shift_osds() const {
@@ -5469,6 +5505,118 @@ struct object_copy_cursor_t {
 };
 WRITE_CLASS_ENCODER(object_copy_cursor_t)
 
+// Block granularity for force-allocated extent tracking (4 KiB, aligned with
+// EC operations, LUKS2, and fscrypt block sizes).
+static constexpr uint64_t FAE_BLOCK_SIZE = 4096;
+
+// Approximate byte cost of one std::map node used by the bitmap merge/split
+// heuristic (key + value + 3 pointers + colour, rounded to a cache line).
+static constexpr uint32_t FAE_MAP_NODE_BYTES = 48;
+
+// One bitmap entry in the bitmap map.  The map key is the FAE_BLOCK_SIZE-
+// aligned byte offset of the first block; `span_blocks` is how many blocks
+// this bitmap covers; `words` is the packed bitmap (one bit per block, LSB =
+// lowest block).  An empty `words` vector is the single-block fast-path:
+// it represents exactly one set block at the key offset.
+struct fae_bitmap_t {
+  uint64_t span_blocks = 0;
+  std::vector<uint64_t> words;
+
+  // Number of set bits.
+  uint32_t popcount() const;
+  // True when every bit in [bit_start, bit_start+bit_len) is clear.
+  bool range_empty(const uint64_t bit_start, const uint64_t bit_len) const;
+};
+
+// Tracks which 4 KiB blocks of an erasure-coded object must be treated as
+// force-allocated (non-sparse) even though they contain only zeroes.
+//
+// Internally the set is a std::map<uint64_t, fae_bitmap_t> where each key is
+// a block-aligned byte offset and each value is a bitmap covering one
+// or more contiguous blocks.  The map stays locally optimal: adjacent bitmaps
+// are merged when the merge costs fewer bytes than two separate map nodes,
+// and a bitmap is split when a gap inside it is large enough to justify the
+// extra map node.
+//
+// Encode cache: decode() parses the bytes into bitmaps_ and also keeps the raw
+// encoded bytes with dirty_=false, so encode() can reuse them verbatim while
+// the set is unmodified (zero-copy fast path).  Any mutation sets dirty_=true
+// and drops the cache.  bitmaps_ is always authoritative.
+//
+// All byte offsets/lengths accepted by the mutating methods are rounded
+// outward to FAE_BLOCK_SIZE boundaries internally.
+struct force_allocated_extents_t {
+  void remove(const uint64_t offset, const uint64_t length);
+  void truncate(const uint64_t new_size);
+  void clear() { dirty_ = true; raw_.clear(); bitmaps_.clear(); }
+  void insert_exact(const uint64_t offset, const uint64_t length);
+  void union_of(const force_allocated_extents_t& o);
+
+  bool empty() const { return bitmaps_.empty(); }
+  bool operator==(const force_allocated_extents_t& o) const;
+  bool operator!=(const force_allocated_extents_t& o) const {
+    return !(*this == o);
+  }
+  bool intersects(const uint64_t offset, const uint64_t length) const;
+  uint32_t num_intervals() const;
+  uint64_t size() const;
+  bool contains(const uint64_t pos) const;
+  bool contains(const uint64_t offset, const uint64_t length) const;
+
+  struct const_iterator {
+    using value_type        = std::pair<uint64_t, uint64_t>;
+    using difference_type   = std::ptrdiff_t;
+    using pointer           = const value_type*;
+    using reference         = const value_type&;
+    using iterator_category = std::forward_iterator_tag;
+
+    const_iterator() = default;
+    explicit const_iterator(
+      std::map<uint64_t, fae_bitmap_t>::const_iterator map_it,
+      std::map<uint64_t, fae_bitmap_t>::const_iterator map_end);
+
+    reference operator*()  const { return current_; }
+    pointer   operator->() const { return &current_; }
+    const_iterator& operator++();
+    const_iterator  operator++(int) { auto t = *this; ++(*this); return t; }
+    bool operator==(const const_iterator& o) const {
+      return map_it_ == o.map_it_ && bit_ == o.bit_;
+    }
+    bool operator!=(const const_iterator& o) const { return !(*this == o); }
+
+  private:
+    void advance_to_set_bit();
+    std::map<uint64_t, fae_bitmap_t>::const_iterator map_it_;
+    std::map<uint64_t, fae_bitmap_t>::const_iterator map_end_;
+    uint64_t   bit_ = 0;
+    value_type current_{};
+  };
+
+  const_iterator begin() const;
+  const_iterator end()   const;
+
+  interval_set<uint64_t> get_intervals() const;
+
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& p);
+  void dump(ceph::Formatter *f) const;
+  static std::list<force_allocated_extents_t> generate_test_instances();
+
+private:
+  std::map<uint64_t, fae_bitmap_t> bitmaps_;  ///< always authoritative
+  mutable ceph::buffer::list raw_;   ///< cached encoded bytes (encode fast path)
+  mutable bool dirty_ = true;        ///< true when raw_ cache is stale
+
+  static uint32_t bitmap_cost(const fae_bitmap_t& c);
+  std::map<uint64_t, fae_bitmap_t>::iterator
+    try_merge_with_right(std::map<uint64_t, fae_bitmap_t>::iterator it);
+  std::map<uint64_t, fae_bitmap_t>::iterator
+    try_split_at(std::map<uint64_t, fae_bitmap_t>::iterator it);
+};
+WRITE_CLASS_ENCODER(force_allocated_extents_t)
+
+std::ostream& operator<<(std::ostream&, const force_allocated_extents_t&);
+
 /**
  * object_copy_data_t
  *
@@ -5489,6 +5637,7 @@ struct object_copy_data_t {
   enum {
     FLAG_DATA_DIGEST = 1<<0,
     FLAG_OMAP_DIGEST = 1<<1,
+    FLAG_SPARSE_READ = 1<<2,
   };
   object_copy_cursor_t cursor;
   uint64_t size;
@@ -5515,6 +5664,9 @@ struct object_copy_data_t {
   uint64_t truncate_size;
 
   std::map<std::pair<uint64_t, entity_name_t>, watch_info_t> watchers;
+
+  /// sparse extent map of the source data (offset -> length); empty = not provided
+  std::map<uint64_t, uint64_t> extent_map;
 
 public:
   object_copy_data_t() :
@@ -6135,6 +6287,8 @@ struct object_info_t {
 
   std::map<shard_id_t,eversion_t> shard_versions;
 
+  force_allocated_extents_t force_allocated_extents;
+
   void copy_user_bits(const object_info_t& other);
 
   bool test_flag(flag_t f) const {
@@ -6189,6 +6343,7 @@ struct object_info_t {
   void new_object() {
     clear_data_digest();
     clear_omap_digest();
+    force_allocated_extents.clear();
   }
 
   eversion_t get_version_for_shard(shard_id_t shard) const {

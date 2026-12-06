@@ -474,6 +474,19 @@ class TestObject {
   bool next();
   bool finished();
 
+  // True once the underlying model has recorded a runtime error that means
+  // this object should stop issuing new I/O (fail-fast, or error limit hit).
+  // Only this object stops; other objects in the test keep running.
+  bool should_stop();
+  // Number of runtime errors recorded against this object so far.
+  size_t error_count();
+  // Block until all outstanding asynchronous I/O for this object completes.
+  void drain();
+  // Snapshot of runtime errors recorded against this object.
+  std::vector<ceph::io_exerciser::IoError> get_errors();
+  std::string get_oid();
+  void configure_error_handling(bool continue_on_error, uint64_t max_errors);
+
  protected:
   std::unique_ptr<ceph::io_exerciser::Model> exerciser_model;
   std::pair<int, int> obj_size_range;
@@ -494,6 +507,15 @@ class TestObject {
   bool delete_objects;
   int balanced_read_percentage;
   GenerationType data_generation_type;
+
+ private:
+  // Apply the current op and generate the next one. next() wraps this so
+  // that any IoException escaping it is reported against the failing op.
+  bool next_op();
+  // Wrap an exception from the model or sequence with this object's current
+  // op and sequence position.
+  ceph::io_exerciser::IoOpException op_exception(
+      const std::string& op_desc, const ceph::io_exerciser::IoException& e);
 };
 
 class TestRunner {
@@ -529,6 +551,8 @@ class TestRunner {
   bool verbose;
   bool dryrun;
   bool delete_objects;
+  bool continue_on_error;
+  uint64_t max_errors;
   std::optional<int> seqseed;
   bool interactive;
 
@@ -560,6 +584,19 @@ class TestRunner {
   std::optional<std::string> get_optional_token();
   uint64_t get_numeric_token();
   std::optional<uint64_t> get_optional_numeric_token();
+
+  // Consume a trailing "-b"/"balanced" read modifier if present and return
+  // true. A non-modifier token is left in place (so it is reported as a
+  // superfluous argument), not silently swallowed.
+  bool parse_balanced_modifier();
+
+  // Parse a primitive verb (read, write, zero, ...) given its leading keyword,
+  // consuming its numeric arguments. Used both for standalone interactive
+  // commands and for compose sub-ops. If want_read is set, only verbs of that
+  // family (read vs write) are accepted. Returns std::nullopt, consuming
+  // nothing, if the keyword is not an accepted primitive verb.
+  std::optional<ceph::io_exerciser::ComposeSubOp> parse_primitive(
+      const std::string& token, std::optional<bool> want_read);
 
   bool run_automated_test();
 

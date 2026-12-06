@@ -1,7 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include "IoException.h"
 
 /* Overview
  *
@@ -27,8 +33,30 @@ class Model {
   bool delete_objects;
   int num_objects{0};
 
+  // Runtime-error accumulation. Written from both the main thread and the
+  // asio io_thread, so protected by its own lock (independent of the RADOS
+  // completion lock). See IoException.h for the record/throw split.
+  mutable std::mutex error_lock;
+  std::vector<IoError> errors;
+  bool continue_on_error{false};
+  size_t max_errors{0};  // 0 == unlimited
+  // Log each error as soon as it is recorded (verbose mode), in addition to
+  // the summary printed at the end of the test.
+  bool log_errors{false};
+  bool stop_requested{false};
+
   void set_primary_oid(const std::string& new_oid);
   void set_secondary_oid(const std::string& new_oid);
+
+  // Where the op currently being applied sits in the test: the sequence id
+  // (cast to int) and step within it, or -1 if unknown (e.g. interactive
+  // mode). Only used on the main thread; models that complete ops
+  // asynchronously must copy it when the op is issued.
+  struct OpLocation {
+    int seq_id{-1};
+    int step{-1};
+  };
+  OpLocation op_location;
 
  public:
   Model(const std::string& primary_oid, const std::string& secondary_oid,
@@ -42,6 +70,40 @@ class Model {
   void swap_primary_secondary_oid();
   const uint64_t get_block_size() const;
   int get_num_io() const;
+
+  // Tell the model which sequence and step the next applyIoOp() call
+  // belongs to, so errors recorded for that op report the right location.
+  void set_op_location(int seq_id, int step) { op_location = {seq_id, step}; }
+
+  // Configure how recorded runtime errors are handled for this model (one
+  // test object). With continue_on_error == false (the default) the first
+  // recorded error sets the stop flag; otherwise this model keeps running
+  // until max_errors is reached (0 == unlimited). The stop flag only stops
+  // this object; other objects in a parallel run carry on. With log_errors,
+  // models that issue real I/O log each error at the moment it is detected.
+  void configure_error_handling(bool continue_on_error, size_t max_errors,
+                                bool log_errors = false);
+
+  // Record a runtime failure observed against librados/the OSD. Thread-safe.
+  // Returns true if the caller should keep issuing I/O, false if the test
+  // should stop.
+  bool record_error(IoError err);
+
+  // True once a recorded error (or error-count limit) means this object
+  // should stop issuing new I/O.
+  bool should_stop() const;
+  bool has_errors() const;
+  size_t error_count() const;
+  std::vector<IoError> get_errors() const;
+
+  // Block until all outstanding asynchronous I/O for this model has
+  // completed. No-op for models that do not issue async I/O.
+  virtual void wait_for_idle() {}
+
+  // True for models that issue real RADOS I/O, so an op's success/failure is
+  // actually observed. False for the pure in-memory model used by --dryrun,
+  // where the expected-failure distinction cannot be evaluated.
+  virtual bool issues_real_io() const { return false; }
 };
 
 /* Simple RADOS I/O generator */
