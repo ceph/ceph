@@ -1,7 +1,6 @@
 import logging
 import os
 import yaml
-from tasks.cbt_performance import CBTperformance
 
 from teuthology import misc
 from teuthology.orchestra import run
@@ -258,8 +257,5 @@ class CBT(Task):
                 ]
             )
 
-        # Collect cbt performance data
-        cbt_performance = CBTperformance()
-        cbt_performance.collect(self.ctx, self.config)
 
 task = CBT
