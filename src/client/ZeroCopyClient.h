@@ -61,7 +61,8 @@ using IoCallback = std::function<void(IoResult&&)>;
  * ObjectCacher, when wired later, caches ciphertext under the same boundary.
  *
  * Write ownership rule: @c async_write consumes the caller's @c bufferlist at
- * submit. Prefer @c alloc_buffers (upper-layer / Ceph-owned pages) so the
+ * submit (including empty payloads, which complete as 0 via the callback).
+ * Prefer @c alloc_buffers (upper-layer / Ceph-owned pages) so the
  * payload can live in ObjectCacher later without claim/donate. @c claim_iov is
  * the fallback when memory was already allocated by the RPC layer. For
  * @c wrap_static buffers, the wrapped memory must remain valid until the write
@@ -123,7 +124,7 @@ public:
   /// Async read: on success, callback receives owned @c IoResult::data.
   int async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb);
 
-  /// Async write: consumes @p data at submit.
+  /// Async write: consumes @p data at submit (empty → callback with 0).
   int async_write(Fh* fh, uint64_t off, bufferlist data, IoCallback cb,
                   bool fsync = false, bool syncdataonly = false);
 

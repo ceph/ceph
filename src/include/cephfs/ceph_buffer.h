@@ -34,8 +34,12 @@ struct Fh;
  * - create / alloc / wrap_iov / claim_iov / async_read completion: caller owns
  *   the handle and must call ceph_bufferlist_put() when done (e.g. after
  *   socket send), unless the handle was consumed by ceph_ll_async_write.
- * - ceph_ll_async_write: consumes the handle at submit (do not put after a
- *   successful submit; put only if submit fails and you still own it).
+ * - ceph_ll_async_write: always consumes @p data when @p data != NULL,
+ *   including on every error return from the call. Do not put after calling
+ *   (success or failure). A NULL @p data returns -EINVAL and is not owned.
+ *   An empty payload is accepted: submit returns 0 and the completion
+ *   callback reports 0 bytes written (write(2)-like), same as other
+ *   async_write validation errors delivered via callback.
  * - ceph_bufferlist_to_iovec(): fills iovec views into the handle's pages;
  *   the handle must outlive use of those iovecs (no byte copy). Views are
  *   writable so the caller may readv/memcpy the NFS payload into alloc'd
@@ -124,8 +128,8 @@ enum {
  * plaintext handles as usual.
  *
  * async_read: on success, @c cb receives an owned @p data handle (put after use).
- * async_write: consumes @p data on successful submit. @p flags is a bitwise-OR
- * of @c CEPH_LL_WRITE_* (0 = no post-write fsync).
+ * async_write: always consumes @p data when non-NULL (every return path).
+ * @p flags is a bitwise-OR of @c CEPH_LL_WRITE_* (0 = no post-write fsync).
  */
 int ceph_ll_async_read(struct ceph_mount_info* cmount, struct Fh* fh,
                        uint64_t off, uint64_t len,

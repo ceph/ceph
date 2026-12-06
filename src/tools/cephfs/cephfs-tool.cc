@@ -1806,7 +1806,7 @@ bench_zerocopy_write_worker(
       }
 
       active_callbacks.fetch_add(1, std::memory_order_relaxed);
-      // ceph_ll_async_write consumes wbl at submit (even on early -errno).
+      // ceph_ll_async_write always consumes wbl when non-NULL (every return).
       const int write_flags = do_fsync ? CEPH_LL_WRITE_FSYNC : 0;
       int submit_rc = ceph_ll_async_write(cmount, fh, io_offset, wbl,
                                           write_flags, &available_ctx->comp);

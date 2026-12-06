@@ -180,7 +180,7 @@ TEST(ZeroCopyClientBuffer, AsyncRequiresClient)
   EXPECT_EQ(-EINVAL, zc.async_write(
                          nullptr, 0, ceph::bufferlist{},
                          [](ceph::IoResult&&) {}, false, false));
-  // empty write payload rejected before client check
+  // null client still -EINVAL (empty payload would otherwise CB-complete as 0)
   EXPECT_EQ(-EINVAL, zc.write(nullptr, 0, ceph::bufferlist{}, false));
   EXPECT_EQ(-EINVAL, zc.read(nullptr, 0, 0, nullptr));
 }

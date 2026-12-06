@@ -590,7 +590,11 @@ int ZeroCopyClient::async_write(Fh* fh, uint64_t off, bufferlist data,
 
   const uint64_t size = data.length();
   if (size < 1) {
-    return -EINVAL;
+    // Empty payload: complete as 0 bytes written (write(2)-like) via the
+    // callback, matching other validation errors. Avoids a synchronous
+    // -EINVAL after C ABI already consumed the ceph_bufferlist handle.
+    queue_user_cb(client, std::move(cb), 0, {});
+    return 0;
   }
 
   Client::RWRef_t mref_reader(client->mount_state, Client::CLIENT_MOUNTING);

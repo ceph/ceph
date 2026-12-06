@@ -2442,16 +2442,22 @@ extern "C" int ceph_ll_async_write(struct ceph_mount_info* cmount,
                                    ceph_bufferlist* data, int flags,
                                    struct ceph_io_completion* c)
 {
-  if (!cmount || !fh || !data || !c || !c->cb) {
+  // Ownership: always consume @p data when non-NULL, including every error
+  // return from this function. Callers must not ceph_bufferlist_put(data)
+  // after calling (see ceph_buffer.h).
+  if (!data) {
+    return -EINVAL;
+  }
+  ceph::bufferlist payload = std::move(data->bl);
+  delete data;
+
+  if (!cmount || !fh || !c || !c->cb) {
     return -EINVAL;
   }
   const bool fsync = (flags & CEPH_LL_WRITE_FSYNC) != 0;
   const bool syncdataonly = fsync &&
                             ((flags & CEPH_LL_WRITE_SYNCDATAONLY) != 0);
   ceph::ZeroCopyClient zc(cmount->get_client());
-  // Consume handle at submit: move bl out, then delete the opaque wrapper.
-  ceph::bufferlist payload = std::move(data->bl);
-  delete data;
   return zc.async_write(
       fh, off, std::move(payload),
       [c](ceph::IoResult&& r) { c->cb(r.result, nullptr, c->priv); }, fsync,
