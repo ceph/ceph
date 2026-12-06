@@ -354,6 +354,7 @@ class MDCache {
       c.push_back(p.first);
     }
   }
+  void claim_nested_bounds(CDir *root, CDir *dir);
   void adjust_subtree_auth(CDir *root, mds_authority_t auth, bool adjust_pop=true);
   void adjust_subtree_auth(CDir *root, mds_rank_t a, mds_rank_t b=CDIR_AUTH_UNKNOWN) {
     adjust_subtree_auth(root, mds_authority_t(a,b));
