@@ -4705,10 +4705,6 @@ Then run the following:
             raise OrchestratorError("Cannot delete the key. Please use 'ceph orch certmgr key ls' to list available keys. \n"
                                     "Note: for keys with host/service scope use --service-name or --hostname to specify the target.")
 
-    @handle_orch_error
-    def apply_mon(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
     def _apply(self, spec: GenericSpec) -> str:
         if spec.service_type == 'host':
             return self._add_host(cast(HostSpec, spec))
@@ -5246,30 +5242,6 @@ Then run the following:
                     raise e
         return results
 
-    @handle_orch_error
-    def apply_mgr(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_mds(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_rgw(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_ingress(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_iscsi(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_rbd_mirror(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
     def _check_nfs_clients_per_pool(self, spec: NFSServiceSpec) -> None:
         """clients_per_pool may be enabled or grown, never shrunk or removed.
 
@@ -5301,77 +5273,9 @@ Then run the following:
                 "requires deleting the cluster and creating a new one."
             )
 
-    @handle_orch_error
-    def apply_nfs(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
     def _get_dashboard_url(self):
         # type: () -> str
         return self.get('mgr_map').get('services', {}).get('dashboard', '')
-
-    @handle_orch_error
-    def apply_prometheus(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_loki(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_promtail(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_alloy(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_pushgateway(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_node_exporter(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_ceph_exporter(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_rgw_gap_list(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_crash(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_grafana(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_alertmanager(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_container(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_snmp_gateway(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_smb(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_mgmt_gateway(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
-
-    @handle_orch_error
-    def apply_oauth2_proxy(self, spec: ServiceSpec) -> str:
-        return self._apply(spec)
 
     @handle_orch_error
     def set_unmanaged(self, service_name: str, value: bool) -> str:

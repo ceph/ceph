@@ -83,7 +83,7 @@ class RGWAMOrchMgr(RGWAMEnvMgr):
         return cmd, rc, stdout, stderr
 
     def apply_rgw(self, spec: RGWSpec) -> None:
-        completion = self.mgr.apply_rgw(spec)
+        completion = self.mgr.apply([spec], continue_on_error=False)
         orchestrator.raise_if_exception(completion)
 
     def list_daemons(self, service_name: Optional[str] = None,
