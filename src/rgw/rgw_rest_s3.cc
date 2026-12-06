@@ -2452,25 +2452,29 @@ void RGWListBucket_ObjStore_S3v2::send_response()
 }
 
 
+static std::string get_bucket_location_name(rgw::sal::Driver* driver,
+                                            rgw::sal::Bucket* bucket)
+{
+  std::unique_ptr<rgw::sal::ZoneGroup> zonegroup;
+  int ret = driver->get_zonegroup(bucket->get_info().zonegroup, &zonegroup);
+  if (ret >= 0) {
+    return zonegroup->get_api_name();
+  }
+  if (bucket->get_info().zonegroup != "default") {
+    return bucket->get_info().zonegroup;
+  }
+  return {};
+}
+
 void RGWGetBucketLocation_ObjStore_S3::send_response()
 {
   dump_errno(s);
-  dump_header(s, "x-rgw-bucket-placement-target", 
+  dump_header(s, "x-rgw-bucket-placement-target",
     s->bucket->get_info().placement_rule.name);
   end_header(s, this, to_mime_type(s->format));
   dump_start(s);
 
-  std::unique_ptr<rgw::sal::ZoneGroup> zonegroup;
-  string api_name;
-
-  int ret = driver->get_zonegroup(s->bucket->get_info().zonegroup, &zonegroup);
-  if (ret >= 0) {
-    api_name = zonegroup->get_api_name();
-  } else  {
-    if (s->bucket->get_info().zonegroup != "default") {
-      api_name = s->bucket->get_info().zonegroup;
-    }
-  }
+  const std::string api_name = get_bucket_location_name(driver, s->bucket.get());
 
   s->formatter->dump_format_ns("LocationConstraint", XMLNS_AWS_S3,
 			       "%s", api_name.c_str());
@@ -2722,6 +2726,8 @@ void RGWStatBucket_ObjStore_S3::send_response()
     if (report_stats) {
       dump_bucket_metadata(s, stats);
     }
+    dump_header_if_nonempty(s, "x-amz-bucket-region",
+                            get_bucket_location_name(driver, s->bucket.get()));
     // only bucket's owner is allowed to get the quota settings of the account
     if (s->auth.identity->is_owner_of(s->bucket->get_owner())) {
       const auto& user_info = s->user->get_info();
