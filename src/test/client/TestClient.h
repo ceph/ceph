@@ -26,6 +26,7 @@
 #include "client/Client.h"
 #include "client/Inode.h"
 #include "client/FSCrypt.h"
+#include "client/Inode.h"
 #include "messages/MClientReclaim.h"
 #include "messages/MClientSession.h"
 #include "common/Cond.h"
@@ -154,6 +155,24 @@ public:
 
     int walk(std::string_view path, struct walk_dentry_result* result, const UserPerm& perms, bool followsym=true) {
       return Client::walk(path, result, perms, followsym);
+    }
+    /* Pretend that a writeback on this file failed with err, the way
+     * C_Client_FlushComplete or _handle_full_flag would report it.
+     */
+    int inject_async_err(const char *path, int err, const UserPerm& perms) {
+      RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+      if (!mref_reader.is_state_satisfied()) {
+        return -ENOTCONN;
+      }
+      std::scoped_lock l(client_lock);
+      // Release wdr's dentry reference before unlocking client_lock.
+      struct walk_dentry_result wdr;
+      int r = path_walk(cwd, path, &wdr, perms, {.followsym = true});
+      if (r < 0) {
+        return r;
+      }
+      wdr.target->set_async_err(err);
+      return 0;
     }
 #if defined(__linux__)
     bool encrypt(const UserPerm& myperm) {
@@ -395,7 +414,7 @@ public:
 #if defined(__linux__)
       do {
 #endif
-        client = new ClientScaffold(messenger, mc, objecter, &fse);
+        client = create_client();
         client->init();
 #if defined(__linux__)
       } while (encrypt());
@@ -422,6 +441,10 @@ public:
     }
     // TODO expose altname versions
 protected:
+    virtual ClientScaffold* create_client() {
+      return new ClientScaffold(messenger, mc, objecter, &fse);
+    }
+
     static inline ceph::async::io_context_pool icp;
     static inline UserPerm myperm{0,0};
     static inline fscrypt_env fse;
