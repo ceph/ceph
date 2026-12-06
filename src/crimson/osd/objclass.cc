@@ -50,7 +50,7 @@ int cls_call(cls_method_context_t hctx, const char *cls, const char *method,
 {
 // FIXME, HACK: this is for testing only. Let's use dynamic linker to verify
 // our depedencies
-  return 0;
+  return -EOPNOTSUPP;
 }
 
 int cls_getxattr(cls_method_context_t hctx,
@@ -58,7 +58,8 @@ int cls_getxattr(cls_method_context_t hctx,
                  char **outdata,
                  int *outdatalen)
 {
-  return 0;
+  // not implemented
+  return -EOPNOTSUPP;
 }
 
 int cls_setxattr(cls_method_context_t hctx,
@@ -66,7 +67,8 @@ int cls_setxattr(cls_method_context_t hctx,
                  const char *value,
                  int val_len)
 {
-  return 0;
+  // not implemented
+  return -EOPNOTSUPP;
 }
 
 int cls_read(cls_method_context_t hctx,
@@ -74,7 +76,8 @@ int cls_read(cls_method_context_t hctx,
              char **outdata,
              int *outdatalen)
 {
-  return 0;
+  // not implemented
+  return -EOPNOTSUPP;
 }
 
 int cls_get_request_origin(cls_method_context_t hctx, entity_inst_t *origin)
@@ -540,12 +543,14 @@ int cls_cxx_chunk_write_and_set(cls_method_context_t hctx,
                                 bufferlist *set_inbl,
                                 int set_len)
 {
-  return 0;
+  // not implemented
+  return -EOPNOTSUPP;
 }
 
 int cls_get_manifest_ref_count(cls_method_context_t hctx, string fp_oid)
 {
-  return 0;
+  // not implemented
+  return -EOPNOTSUPP;
 }
 
 uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
