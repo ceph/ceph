@@ -294,6 +294,18 @@ class DataProcessorFactory {
   virtual void finalize_attrs(Attrs& attrs) { /* default implementation does nothing */ }
 
   /*
+   * A copy that shares the source's data instead of rewriting it
+   * (need_copy_data() is false) may still have to read that data, e.g. to
+   * compute a checksum. set_reader() then prepares get_filter() to consume
+   * the source data without writing it, and finalize_attrs() adds what it
+   * computed.
+   */
+  virtual bool need_read_data() { return false; }
+  virtual int set_reader(const DoutPrefixProvider *dpp, optional_yield y) {
+    return -ENOTSUP;
+  }
+
+  /*
    * Override the accounted size for the bucket index.  Called after
    * finalize_attrs().  Returns the logical object size when the
    * factory knows better than the default heuristic, e.g. after
