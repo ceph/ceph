@@ -348,3 +348,4 @@ Configuration
 .. confval:: mgr_stats_period
 .. confval:: mgr_stats_period_autotune
 .. confval:: mgr_stats_period_autotune_queue_threshold
+.. confval:: mgr_tls_groups

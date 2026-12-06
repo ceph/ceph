@@ -43,6 +43,17 @@ def test_client_ssl_context_is_rebuilt_when_credentials_change():
         assert agent.get_client_ssl_context() is second
 
 
+def test_client_ssl_context_is_rebuilt_when_tls_groups_change():
+    """Changing mgr_tls_groups invalidates and rebuilds the cached client TLS context."""
+    with with_cephadm_module() as mgr:
+        agent = mgr.http_server.agent
+        first = agent.get_client_ssl_context()
+        with patch.object(mgr, 'get_ceph_option', return_value='secp384r1'):
+            second = agent.get_client_ssl_context()
+            assert second is not first
+            assert agent.get_client_ssl_context() is second
+
+
 def test_agent_message_uses_shared_client_context():
     """Sending a message to an agent takes the shared context and generates no certificate."""
     with with_cephadm_module() as mgr:
