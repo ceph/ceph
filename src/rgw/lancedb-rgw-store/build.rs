@@ -10,7 +10,7 @@
 
 fn main() {
     // The rgw_sal_wrapper_* functions this crate calls are provided by
-    // rgw_sal_wrapper.cc, compiled into rgw_common. This crate is built
+    // sal/bindings/rgw_sal_wrapper.cc, compiled into rgw_common. This crate is built
     // into librgw_lancedb.so (see the rgw-lancedb umbrella crate), which
     // leaves them undefined. The executables and shared libraries that
     // load it export them, because of the --undefined=rgw_sal_wrapper_version

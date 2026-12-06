@@ -19,8 +19,8 @@
 #include "common/ceph_json.h"
 #include "common/dout.h"
 #include "cls/user/cls_user_client.h"
-#include "rgw_role.h"
-#include "rgw_sal.h"
+#include "sal/role.h"
+#include "sal/rgw_sal.h"
 
 namespace rgwrados::roles {
 

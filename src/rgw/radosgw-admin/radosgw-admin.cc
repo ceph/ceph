@@ -80,15 +80,15 @@ extern "C" {
 #endif
 #include "rgw_rest_conn.h"
 #include "rgw_realm_watcher.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_reshard.h"
 #include "rgw_http_client_curl.h"
 #include "rgw_zone.h"
 #include "rgw_pubsub.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_lua.h"
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
 #include "rgw_data_access.h"
 #include "rgw_account.h"
 #include "rgw_oidc_provider.h"
@@ -104,7 +104,7 @@ extern "C" {
 
 #include "driver/rados/rgw_bucket.h"
 #ifdef WITH_RADOSGW_RADOS
-#include "driver/rados/rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 #include "driver/rados/rgw_bl_rados.h"
 

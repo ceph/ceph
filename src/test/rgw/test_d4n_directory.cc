@@ -5,7 +5,7 @@
 #include "gtest/gtest.h"
 #include "common/ceph_argparse.h"
 #include "rgw_auth_registry.h"
-#include "driver/d4n/d4n_directory.h"
+#include "sal/drivers/d4n/d4n_directory.h"
 
 #define dout_subsys ceph_subsys_rgw
 
