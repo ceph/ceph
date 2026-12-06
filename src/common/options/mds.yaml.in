@@ -1995,6 +1995,17 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_inject_rejoin_stale_undef_dirfrag
+  type: bool
+  level: dev
+  desc: Leave the first undefined dirfrag a recovering MDS fetches during rejoin
+    on its list of undefined dirfrags, as if it were still undefined. Used by qa
+    to exercise the handling of loaded dirfrags in that list. Developers only.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_debug_rejoin_ack_delay
   type: float
   level: dev

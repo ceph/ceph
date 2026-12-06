@@ -6349,6 +6349,17 @@ bool MDCache::open_undef_inodes_dirfrags()
   return true;
 }
 
+bool MDCache::inject_stale_undef_dirfrag(CDir *dir)
+{
+  if (rejoin_stale_undef_injected ||
+      !g_conf().get_val<bool>("mds_inject_rejoin_stale_undef_dirfrag"))
+    return false;
+  rejoin_stale_undef_injected = true;
+  dout(0) << __func__ << " leaving loaded " << *dir
+	  << " on rejoin_undef_dirfrags" << dendl;
+  return true;
+}
+
 void MDCache::opened_undef_inode(CInode *in) {
   dout(10) << "opened_undef_inode " << *in << dendl;
   rejoin_undef_inodes.erase(in);
