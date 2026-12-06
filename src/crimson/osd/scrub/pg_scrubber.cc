@@ -2595,13 +2595,12 @@ void PGScrubber::emit_scrub_result(
     pg.kick_snap_trim();
 }
 
-void PGScrubber::scan_snaps(const ScrubMap &map)
+std::vector<PGScrubber::clone_snaps_t> PGScrubber::clones_to_check(
+  const ScrubMap &map) const
 {
-  LOG_PREFIX(PGScrubber::scan_snaps);
+  LOG_PREFIX(PGScrubber::clones_to_check);
   INFODPP("_scan_snaps start", pg);
-  // Parse the scrub map and spawn one ScrubSnapMapperRepair per clone.
-  // The repair op does the blocking KV read + compare + write inside
-  // interruptor::async(), keeping this reactor-thread function non-blocking.
+  std::vector<clone_snaps_t> clones;
 
   hobject_t head;
   SnapSet snapset;
@@ -2640,15 +2639,39 @@ void PGScrubber::scan_snaps(const ScrubMap &map)
         DEBUGDPP("no clone_snaps for {} in {}", pg, hoid, snapset);
         continue;
       }
-      std::set<snapid_t> obj_snaps{p->second.begin(), p->second.end()};
-
-      DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
-               pg, hoid, obj_snaps);
-      std::ignore = pg.get_shard_services().start_operation_may_interrupt<
-        interruptor, ScrubSnapMapperRepair>(
-          &pg, hoid, obj_snaps);
+      clones.emplace_back(
+        hoid, std::set<snapid_t>{p->second.begin(), p->second.end()});
     }
   }
+  return clones;
+}
+
+void PGScrubber::scan_snaps(const ScrubMap &map)
+{
+  LOG_PREFIX(PGScrubber::scan_snaps);
+  // Start one ScrubSnapMapperRepair per clone. The repair op does the
+  // blocking KV read + compare + write inside interruptor::async(), keeping
+  // this reactor-thread function non-blocking.
+  const auto clones = clones_to_check(map);
+
+  // The chunk must wait for these operations: its range, and the PG's
+  // background_process_lock, are held until WaitDigestUpdate is done. That
+  // keeps both the client writes to the chunk's objects and the snap trimmer
+  // away from the mapper entries being checked.
+  // All are accounted for before any is started. The extra one makes sure
+  // the count cannot drop to zero - and the scrub machine be notified, while
+  // it is still processing the event that got us here - should operations
+  // complete before we are done here. WaitDigestUpdate checks the count on
+  // entry.
+  m_digest_updates_pending += clones.size() + 1;
+  for (const auto &[hoid, obj_snaps] : clones) {
+    DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
+             pg, hoid, obj_snaps);
+    std::ignore = pg.get_shard_services().start_operation_may_interrupt<
+      interruptor, ScrubSnapMapperRepair>(
+        &pg, hoid, obj_snaps, m_digest_updates_generation);
+  }
+  --m_digest_updates_pending;
 }
 
 std::string_view PGScrubber::registration_state() const
