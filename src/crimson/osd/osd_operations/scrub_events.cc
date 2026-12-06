@@ -151,11 +151,37 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
       pg.background_process_lock.unlock();
     }
   });
-  auto throttle = co_await get_scrub_throttle(pg, scheduler::throttle_level_t::leaf);
   auto &scrubber = pg.scrubber;
-  ceph_assert(!scrubber.blocked);
-  scrubber.blocked = scrub::blocked_range_t{begin, end};
-  blocked_set = true;
+  uint64_t serial = 0;
+  {
+    auto throttle = co_await get_scrub_throttle(
+      pg, scheduler::throttle_level_t::leaf);
+    ceph_assert(!scrubber.blocked);
+    scrubber.blocked = scrub::blocked_range_t{begin, end};
+    serial = scrubber.blocked->serial = ++scrubber.m_last_range_serial;
+    blocked_set = true;
+    // the throttle slot is not held across the wait below
+  }
+
+  // No new write to the range is let through the scrub gate from here on.
+  // But a write that had passed the gate before the range was reserved
+  // might not have had its log entry created yet. Such a write would be
+  // missed by the log search below, and the shards might then scan its
+  // object on either side of it. Wait for those writes to be logged (or
+  // to give up). See scrub::write_admission_t.
+  while (scrubber.is_range_reserved(serial) &&
+         scrubber.has_inflight_writes(begin, end)) {
+    DEBUGDPP("waiting for in-flight writes to [{}, {})", pg, begin, end);
+    co_await interruptor::make_interruptible(
+      scrubber.m_inflight_writes_cv.wait());
+  }
+  if (!scrubber.is_range_reserved(serial)) {
+    // The chunk was abandoned (e.g. the scrub was aborted) while we were
+    // waiting, and the range - and the background_process_lock - were
+    // released then.
+    DEBUGDPP("[{}, {}) is no longer reserved", pg, begin, end);
+    co_return;
+  }
 
   // Search projected_log first (in-flight writes whose log entries have been
   // assigned but whose transactions haven't yet committed), then fall back to

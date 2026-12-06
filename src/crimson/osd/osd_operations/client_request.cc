@@ -474,9 +474,14 @@ ClientRequest::process_op(
   DEBUGDPP("{}.{}: not completed, about to wait_scrub",
 	   *pg, *this, this_instance_id);
   const bool write_ordered = op_info.rwordered();
+  // The registration of this op, if a write, with the scrubber. Kept until
+  // the op's log entry is in the projected log, where a scrub chunk that is
+  // about to start would find it. Must not outlive this frame: a completed
+  // (or interrupted) request must not hold back the scrub.
+  scrub::write_admission_t scrub_admission;
   co_await ihref.enter_blocker(
     *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
-    m->get_hobj(), write_ordered);
+    m->get_hobj(), write_ordered, &scrub_admission);
 
   DEBUGDPP("{}.{}: past scrub blocker, getting obc",
 	   *pg, *this, this_instance_id);
@@ -501,7 +506,7 @@ ClientRequest::process_op(
   DEBUGDPP("{}.{}: obc {} loaded and locked, calling do_process",
 	   *pg, *this, this_instance_id, obc_manager.get_obc()->obs);
   co_await do_process(
-    ihref, pg, obc_manager.get_obc(), this_instance_id
+    ihref, pg, obc_manager.get_obc(), this_instance_id, scrub_admission
   );
 }
 
@@ -509,7 +514,8 @@ ClientRequest::interruptible_future<>
 ClientRequest::do_process(
   instance_handle_t &ihref,
   Ref<PG> pg, crimson::osd::ObjectContextRef obc,
-  unsigned this_instance_id)
+  unsigned this_instance_id,
+  scrub::write_admission_t &scrub_admission)
 {
   LOG_PREFIX(ClientRequest::do_process);
   if (m->has_flag(CEPH_OSD_FLAG_PARALLELEXEC)) {
@@ -618,12 +624,17 @@ ClientRequest::do_process(
 	all_completed = pg->complete_error_log(
 	  rep_tid, version);
       }
+      // a failed op modifies no object
+      scrub_admission.release();
       // simply return the error below, leaving all_completed alone
     } else {
       auto submitted = interruptor::now();
       inb = ox.get_bytes_written();
       std::tie(submitted, all_completed) = co_await pg->submit_executer(
 	std::move(ox), m->ops);
+      // the log entries created for this op, if any, are now in the
+      // projected log. The scrubber no longer needs to wait for us.
+      scrub_admission.release();
       co_await std::move(submitted);
     }
     co_await ihref.enter_stage<interruptor>(
