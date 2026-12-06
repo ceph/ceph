@@ -23,8 +23,9 @@ depth:
     The total size in bytes of the files in the subtree. A regular file
     counts with its size (``st_size``), which is its logical size: holes in
     sparse files count, and replication, erasure coding, and compression do
-    not change it. A symbolic link counts with the length of the path that
-    it points to. Directories add nothing.
+    not change it. A file encrypted with fscrypt counts with its size rounded
+    up to a multiple of 4096 bytes. A symbolic link counts with the length of
+    the path that it points to. Directories add nothing.
 
 ``ceph.dir.rfiles``
     The number of files in the subtree: regular files, symbolic links, and
@@ -171,11 +172,11 @@ Repairing the statistics
 ------------------------
 
 If the recursive statistics of a directory are wrong, for example after a
-metadata recovery, a recursive scrub with the ``repair`` option recalculates
-them:
+metadata recovery, a recursive scrub with the ``repair`` and ``force``
+options recalculates them:
 
 .. prompt:: bash #
 
-   ceph tell mds.<fs_name>:0 scrub start /path/to/dir recursive,repair
+   ceph tell mds.<fs_name>:0 scrub start /path/to/dir recursive,repair,force
 
 See :doc:`/cephfs/scrub`.

@@ -130,6 +130,8 @@ Next Steps
 ==========
 
 - :ref:`Create and mount a block device <quick-rbd>` on the new cluster.
+- :ref:`Store objects with the Ceph Object Gateway <quick-rgw>` on the new
+  cluster.
 - :ref:`Deploy a production cluster <cephadm_deploying_new_cluster>` across
   several hosts.
 
