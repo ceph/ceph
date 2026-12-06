@@ -271,11 +271,15 @@ namespace rgw::dedup {
                 uint32_t seq_number,
                 const DoutPrefixProvider* dpp);
 
+  // holds the epoch of the scan that wrote the SLAB
+  constexpr const char* RGW_DEDUP_ATTR_SLAB_EPOCH = "rgw.dedup.attr.slab_epoch";
+
   int store_slab(librados::IoCtx &ioctx,
                  bufferlist &bl,
                  md5_shard_t md5_shard,
                  work_shard_t worker_id,
                  uint32_t seq_number,
+                 const utime_t &epoch_time,
                  const DoutPrefixProvider* dpp);
 
   class disk_block_array_t;
@@ -292,6 +296,7 @@ namespace rgw::dedup {
                      disk_block_t *p_arr_in,
                      work_shard_t worker_id,
                      md5_shard_t md5_shard,
+                     const utime_t &epoch_time,
                      worker_stats_t *p_worker_stats_in);
     int flush_disk_records(librados::IoCtx &ioctx, md5_stats_t *p_md5_stats);
     md5_shard_t get_md5_shard() { return d_md5_shard; }
@@ -306,6 +311,7 @@ namespace rgw::dedup {
                   disk_block_t *_p_arr,
                   work_shard_t worker_id,
                   md5_shard_t md5_shard,
+                  const utime_t &epoch_time,
                   worker_stats_t *p_worker_stats);
     inline const disk_block_t* last_block() { return &p_arr[DISK_BLOCK_COUNT-1]; }
     int flush(librados::IoCtx &ioctx, md5_stats_t *p_md5_stats);
@@ -321,6 +327,7 @@ namespace rgw::dedup {
     uint32_t        d_seq_number  = 0;
     work_shard_t    d_worker_id   = NULL_WORK_SHARD;
     md5_shard_t     d_md5_shard   = NULL_MD5_SHARD;
+    utime_t         d_epoch_time;
   };
 
   class disk_block_array_t
@@ -331,7 +338,8 @@ namespace rgw::dedup {
                        uint64_t raw_mem_size,
                        work_shard_t worker_id,
                        worker_stats_t *p_worker_stats,
-                       md5_shard_t num_md5_shards);
+                       md5_shard_t num_md5_shards,
+                       const utime_t &epoch_time);
     void flush_output_buffers(const DoutPrefixProvider* dpp,
                               librados::IoCtx &ioctx);
     disk_block_seq_t* get_shard_block_seq(uint64_t md5_low) {

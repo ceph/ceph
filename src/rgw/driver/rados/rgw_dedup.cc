@@ -357,6 +357,8 @@ namespace rgw::dedup {
     bool truncated = false;
     rgw::AccessListFilter filter{};
     unsigned deleted_count = 0, failed_count = 0;
+    bufferlist epoch_bl;
+    encode(epoch_time, epoch_bl);
     do {
       std::vector<std::string> oids;
       int ret = rgw_list_pool(dpp, ioctx, max, filter, marker, &oids, &truncated);
@@ -374,11 +376,19 @@ namespace rgw::dedup {
           continue;
         }
         librados::ObjectWriteOperation op;
-        // check and remove in one op, a SLAB can be rewritten by the current run
-        cls_rgw_obj_check_mtime(op, epoch_time.to_real_time(), true,
-                                CLS_RGW_CHECK_TIME_MTIME_LE);
+        // check and remove in one op, a SLAB can be rewritten by the current run.
+        // a SLAB without the attr compares as stale
+        op.cmpxattr(RGW_DEDUP_ATTR_SLAB_EPOCH, CEPH_OSD_CMPXATTR_OP_NE, epoch_bl);
         op.remove();
         ret = ioctx.operate(oid, &op);
+        if (ret == -ECANCELED) {
+          // not every OSD compares a missing attr as stale, EQ to empty works on all
+          librados::ObjectWriteOperation untagged_op;
+          untagged_op.cmpxattr(RGW_DEDUP_ATTR_SLAB_EPOCH, CEPH_OSD_CMPXATTR_OP_EQ,
+                               bufferlist());
+          untagged_op.remove();
+          ret = ioctx.operate(oid, &untagged_op);
+        }
         if (ret == -ECANCELED || ret == -ENOENT) {
           // written by the current run or removed by another RGW
           continue;
@@ -3110,7 +3120,8 @@ namespace rgw::dedup {
     {
       disk_block_t arr[DISK_BLOCK_COUNT];
       worker_stats_t wstat;
-      disk_block_seq_t disk_block_seq(dpp, arr, num_work_shards, md5_shard, &wstat);
+      disk_block_seq_t disk_block_seq(dpp, arr, num_work_shards, md5_shard,
+                                      d_cluster.get_epoch_time(), &wstat);
       for (work_shard_t worker_id = 0; worker_id < num_work_shards; worker_id++) {
         process_all_slabs(p_table, STEP_READ_ATTRIBUTES, md5_shard, worker_id,
                           slab_count_arr.data()+worker_id, p_stats, &disk_block_seq, &remapper);
@@ -3277,7 +3288,8 @@ namespace rgw::dedup {
     constexpr int max_keys = 1000;
 
     disk_block_array_t disk_arr(dpp, raw_mem, raw_mem_size, worker_id,
-                                p_worker_stats, num_md5_shards);
+                                p_worker_stats, num_md5_shards,
+                                d_cluster.get_epoch_time());
     bool has_more = true;
     while (has_more) {
       if (unlikely(d_ctl.should_stop())) {

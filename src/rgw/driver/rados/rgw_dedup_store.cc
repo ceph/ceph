@@ -422,9 +422,10 @@ namespace rgw::dedup {
                                      disk_block_t *p_arr_in,
                                      work_shard_t worker_id,
                                      md5_shard_t md5_shard,
+                                     const utime_t &epoch_time,
                                      worker_stats_t *p_worker_stats_in)
   {
-    activate(dpp_in, p_arr_in, worker_id, md5_shard, p_worker_stats_in);
+    activate(dpp_in, p_arr_in, worker_id, md5_shard, epoch_time, p_worker_stats_in);
   }
 
   //---------------------------------------------------------------------------
@@ -432,12 +433,14 @@ namespace rgw::dedup {
                                   disk_block_t *p_arr_in,
                                   work_shard_t worker_id,
                                   md5_shard_t md5_shard,
+                                  const utime_t &epoch_time,
                                   worker_stats_t *p_worker_stats_in)
   {
     dpp            = dpp_in;
     p_arr          = p_arr_in;
     d_worker_id    = worker_id;
     d_md5_shard    = md5_shard;
+    d_epoch_time   = epoch_time;
     p_worker_stats = p_worker_stats_in;
     p_curr_block   = nullptr;
     d_seq_number   = 0;
@@ -650,6 +653,7 @@ namespace rgw::dedup {
                  md5_shard_t md5_shard,
                  work_shard_t worker_id,
                  uint32_t seq_number,
+                 const utime_t &epoch_time,
                  const DoutPrefixProvider* dpp)
   {
     disk_block_id_t block_id(worker_id, seq_number);
@@ -658,7 +662,12 @@ namespace rgw::dedup {
                        << bl.length() << dendl;
     ceph_assert(bl.length());
 
-    int ret = ioctx.write_full(oid, bl);
+    bufferlist epoch_bl;
+    encode(epoch_time, epoch_bl);
+    librados::ObjectWriteOperation op;
+    op.write_full(bl);
+    op.setxattr(RGW_DEDUP_ATTR_SLAB_EPOCH, epoch_bl);
+    int ret = ioctx.operate(oid, &op);
     if (ret == 0) {
       ldpp_dout(dpp, 20) << __func__ << "::SLAB was written successfully" << dendl;
     }
@@ -675,7 +684,8 @@ namespace rgw::dedup {
   {
     unsigned len = (p_curr_block + 1 - p_arr) * sizeof(disk_block_t);
     bufferlist bl = bufferlist::static_from_mem((char*)p_arr, len);
-    int ret = store_slab(ioctx, bl, d_md5_shard, d_worker_id, d_seq_number, dpp);
+    int ret = store_slab(ioctx, bl, d_md5_shard, d_worker_id, d_seq_number,
+                         d_epoch_time, dpp);
     if (unlikely(ret != 0)) {
       if (p_md5_stats) {
         p_md5_stats->write_slab_failure++;
@@ -795,7 +805,8 @@ namespace rgw::dedup {
                                          uint64_t raw_mem_size,
                                          work_shard_t worker_id,
                                          worker_stats_t *p_worker_stats,
-                                         md5_shard_t num_md5_shards)
+                                         md5_shard_t num_md5_shards,
+                                         const utime_t &epoch_time)
   {
     d_num_md5_shards = num_md5_shards;
     d_worker_id = worker_id;
@@ -805,7 +816,8 @@ namespace rgw::dedup {
     for (unsigned md5_shard = 0; md5_shard < d_num_md5_shards; md5_shard++) {
       ldpp_dout(dpp, 20) << __func__ << "::p=" << p << "::p_end=" << p_end << dendl;
       if (p + DISK_BLOCK_COUNT <= p_end) {
-        d_disk_arr[md5_shard].activate(dpp, p, d_worker_id, md5_shard, p_worker_stats);
+        d_disk_arr[md5_shard].activate(dpp, p, d_worker_id, md5_shard, epoch_time,
+                                       p_worker_stats);
         p += DISK_BLOCK_COUNT;
       }
       else {
