@@ -1,18 +1,14 @@
 if(${WITH_CEPHFS})
-  add_executable(ceph_test_zerocopy_client_buffer
-    main.cc
+  add_executable(unittest_zerocopy_client_buffer
     zerocopy_client_buffer.cc
+    $<TARGET_OBJECTS:unit-main>
     )
-  target_link_libraries(ceph_test_zerocopy_client_buffer
+  add_ceph_unittest(unittest_zerocopy_client_buffer)
+  target_link_libraries(unittest_zerocopy_client_buffer
     client
     global
     ceph-common
-    ${UNITTEST_LIBS}
-    ${EXTRALIBS}
-    ${CMAKE_DL_LIBS}
     )
-  install(TARGETS ceph_test_zerocopy_client_buffer
-    DESTINATION ${CMAKE_INSTALL_BINDIR})
 
   add_executable(ceph_test_client
     main.cc
