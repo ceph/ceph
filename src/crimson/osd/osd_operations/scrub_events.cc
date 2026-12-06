@@ -316,6 +316,14 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
       spg_t(pg.get_pgid().pgid, pg.get_primary().shard),
       pg.get_osdmap_epoch(),
       pg.get_pg_whoami());
+    // must be set from our own copy: the scrubber's flag is cleared by the
+    // notification that follows.
+    // Note that the (incomplete) map is still sent, as is done by the
+    // classic OSD. The primary discards it.
+    m->preempted = preempted;
+    if (preempted) {
+      DEBUGDPP("replica scrub job preempted", pg);
+    }
     encode(ret, m->get_data());
     pg.scrubber.handle_event(
       scrub::ScrubContext::generate_and_submit_chunk_result_complete_t{});

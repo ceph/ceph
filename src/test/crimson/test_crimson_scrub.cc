@@ -2170,6 +2170,7 @@ sc::result ReplicaChunkState::react(const events::replica_scan_t &)
 { return discard_event(); }
 sc::result ReplicaChunkState::react(const events::replica_release_t &)
 { return discard_event(); }
+void ReplicaChunkState::exit() {}
 
 } // namespace crimson::osd::scrub
 
