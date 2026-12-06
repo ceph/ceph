@@ -31,6 +31,7 @@ import pdb
 from collections import namedtuple
 from collections import defaultdict
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from .utils import assert_raises
 from .utils import generate_random
@@ -7431,6 +7432,100 @@ def test_cors_presigned_put_object_tenant_with_acl():
         method='put_object',
         cannedACL='private',
     )
+
+def _http_get_until_close(url, headers):
+    """
+    Send a GET on a connection of its own, ask the server to close it and
+    read until it does. Return the status code, the Content-Length header
+    and every byte that followed the response headers.
+
+    boto3 and requests stop reading at Content-Length, so they do not show
+    whether the server sent less or more than that.
+    """
+    parsed = urlsplit(url)
+    is_secure = parsed.scheme == 'https'
+    port = parsed.port or (443 if is_secure else 80)
+    resource = parsed.path or '/'
+    if parsed.query:
+        resource += '?' + parsed.query
+
+    lines = [
+        'GET {resource} HTTP/1.1'.format(resource=resource),
+        'Host: {host}'.format(host=parsed.netloc),
+        'Accept-Encoding: identity',
+        'Connection: close',
+    ]
+    lines += ['{k}: {v}'.format(k=k, v=v) for k, v in headers.items()]
+    req = bytes('\r\n'.join(lines) + '\r\n\r\n', 'utf-8')
+
+    s = socket.create_connection((parsed.hostname, port), timeout=30)
+    if is_secure:
+        ctx = ssl.create_default_context()
+        if not get_config_ssl_verify():
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=parsed.hostname)
+
+    data = b''
+    with s:
+        s.sendall(req)
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+
+    head, _, sent = data.partition(b'\r\n\r\n')
+    status_line, *header_lines = head.decode('iso-8859-1').split('\r\n')
+    assert status_line.startswith('HTTP/1.1 ')
+    resp_headers = {}
+    for line in header_lines:
+        k, _, v = line.partition(':')
+        resp_headers[k.strip().lower()] = v.strip()
+
+    return int(status_line.split(' ')[1]), int(resp_headers['content-length']), sent
+
+def test_cors_origin_no_cors_config_response_body():
+    """
+    An Origin header on a request to a bucket without CORS configuration
+    must not change the response: a GET returns the whole object.
+    """
+    client = get_client()
+    bucket_name = get_new_bucket(client)
+    body = b'a' * 4096
+    client.put_object(Bucket=bucket_name, Key='foo', Body=body)
+
+    url = client.generate_presigned_url(
+        ClientMethod='get_object',
+        Params={'Bucket': bucket_name, 'Key': 'foo'},
+    )
+
+    for headers in ({}, {'Origin': 'http://example.com'}):
+        status, content_length, sent = _http_get_until_close(url, headers)
+        assert status == 200
+        assert content_length == len(body)
+        assert sent == body
+
+def test_cors_origin_no_cors_config_error_response_body():
+    """
+    An Origin header on a request that fails must not change the response
+    either: the error document is all that the server sends.
+    """
+    client = get_client()
+    bucket_name = get_new_bucket(client)
+
+    # no lifecycle configuration is set, so this GET fails inside the op
+    url = client.generate_presigned_url(
+        ClientMethod='get_bucket_lifecycle_configuration',
+        Params={'Bucket': bucket_name},
+    )
+
+    for headers in ({}, {'Origin': 'http://example.com'}):
+        status, content_length, sent = _http_get_until_close(url, headers)
+        assert status == 404
+        assert b'<Code>NoSuchLifecycleConfiguration</Code>' in sent
+        # nothing follows the error document
+        assert len(sent) == content_length
 
 @pytest.mark.tagging
 def test_set_bucket_tagging():
