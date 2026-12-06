@@ -132,7 +132,8 @@ auto entry(const std::string& key, const std::uint64_t size)
 
 auto effect_names(const storage& state)
 {
-    return state.effects | std::views::keys | std::ranges::to<std::vector<std::string>>();
+    const auto names = state.effects | std::views::keys;
+    return std::vector<std::string>(names.begin(), names.end());
 }
 
 auto header(const storage& state)

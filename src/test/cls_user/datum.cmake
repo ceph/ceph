@@ -30,7 +30,8 @@ add_executable(unittest_cls_user_reset
   "${user_test_dir}/../../rgw/driver/rados/buckets.cc"
   "${user_test_dir}/../cls_rgw/bi_wire_main.cc")
 target_link_libraries(unittest_cls_user_reset PRIVATE
-  cls_user_client librados global Catch2::Catch2 ceph-common ${FMT_LIB})
+  cls_user_client librados global Catch2::Catch2 ceph-common ${FMT_LIB}
+  RapidJSON::RapidJSON)
 target_include_directories(unittest_cls_user_reset PRIVATE
   "${user_test_dir}/../../rgw"
   "${user_test_dir}/../../rgw/services"
