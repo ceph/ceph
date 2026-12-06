@@ -668,15 +668,41 @@ bool HealthMonitor::check_member_health()
 	<< "% avail";
     d.detail.push_back(ss2.str());
   }
-  if (stats.store_stats.bytes_total >= g_conf()->mon_data_size_warn) {
-    stringstream ss, ss2;
-    ss << "mon%plurals% %names% %isorare% using a lot of disk space";
-    auto& d = next.add("MON_DISK_BIG", HEALTH_WARN, ss.str(), 1);
-    ss2 << "mon." << mon.name << " is "
-	<< byte_u_t(stats.store_stats.bytes_total)
-	<< " >= mon_data_size_warn ("
-	<< byte_u_t(g_conf()->mon_data_size_warn) << ")";
-    d.detail.push_back(ss2.str());
+  // Adaptive MON_DISK_BIG threshold: large clusters retain more osdmap
+  // history and a fixed 15 GiB warn is too low. Scale with OSD count, but
+  // never below mon_data_size_warn. Filesystem free-space pressure remains
+  // the job of MON_DISK_LOW / MON_DISK_CRIT.
+  // Read osdmap without an is_readable() gate: that is false during every
+  // osdmap proposal and would flap the threshold back to the base.
+  {
+    const uint64_t base_warn = g_conf()->mon_data_size_warn;
+    const uint64_t per_osd =
+      g_conf().get_val<Option::size_t>("mon_data_size_warn_per_osd");
+    const unsigned num_osds = mon.osdmon()->osdmap.get_num_osds();
+    uint64_t warn_threshold = base_warn;
+    if (per_osd > 0) {
+      const uint64_t adaptive = static_cast<uint64_t>(num_osds) * per_osd;
+      if (adaptive > warn_threshold) {
+	warn_threshold = adaptive;
+      }
+    }
+    if (stats.store_stats.bytes_total >= warn_threshold) {
+      stringstream ss, ss2;
+      ss << "mon%plurals% %names% %isorare% using a lot of disk space";
+      auto& d = next.add("MON_DISK_BIG", HEALTH_WARN, ss.str(), 1);
+      const version_t first = mon.osdmon()->get_first_committed();
+      const version_t last = mon.osdmon()->get_last_committed();
+      const version_t retained =
+	(last >= first) ? (last - first + 1) : 0;
+      ss2 << "mon." << mon.name << " is "
+	  << byte_u_t(stats.store_stats.bytes_total)
+	  << " >= mon_data_size_warn ("
+	  << byte_u_t(warn_threshold) << ")"
+	  << " [base " << byte_u_t(base_warn)
+	  << ", osds " << num_osds
+	  << ", retained osdmap epochs " << retained << "]";
+      d.detail.push_back(ss2.str());
+    }
   }
 
   // OSD_NO_DOWN_OUT_INTERVAL
