@@ -304,6 +304,13 @@ public:
       encode(dremote, dnbl);
       encode(dnull, dnbl);
     }
+    // Encode the dentries now and keep only the encoded form, so a later
+    // encode() just copies it.  The lump is not used after this except to
+    // be encoded (or decoded again on demand).
+    void encode_bits_ahead(uint64_t features) const {
+      _encode_bits(features);
+      dn_decoded = false;
+    }
     void _decode_bits() const { 
       using ceph::decode;
       if (dn_decoded) return;
@@ -357,6 +364,10 @@ private:
 
  public:
   void encode(bufferlist& bl, uint64_t features) const;
+  // Encode the dentries of every lump ahead of encode(), spread over
+  // nthreads threads; encode() then gives the same bytes as without it.
+  void encode_lumps_parallel(uint64_t features, unsigned nthreads) const;
+  size_t num_lumps() const { return lump_map.size(); }
   void decode(bufferlist::const_iterator& bl);
   void get_inodes(std::set<inodeno_t> &inodes) const;
   const auto& get_touched_inodes(void) const {

@@ -859,6 +859,44 @@ options:
   - mds_subtree_map_checkpoint
   flags:
   - runtime
+- name: mds_subtree_map_encode_threads
+  type: uint
+  level: advanced
+  desc: Maximum number of threads that encode a large subtree map
+  long_desc: The journal submit thread encodes one event at a time, so every
+    event submitted after a subtree map waits until the map is encoded, which
+    takes a second or more with hundreds of thousands of subtree bounds.  The
+    dentries of the dirfrags of a subtree map are encoded before the event on
+    one thread per mds_subtree_map_encode_lumps_per_thread dirfrags, the
+    submit thread included, up to this many threads, so a smaller map is
+    encoded on the submit thread alone.  The encoded bytes are the same, so
+    the journal format does not change.  0 or 1 encodes every map on the
+    submit thread alone.
+  default: 4
+  min: 0
+  max: 64
+  services:
+  - mds
+  see_also:
+  - mds_subtree_map_encode_lumps_per_thread
+  flags:
+  - runtime
+- name: mds_subtree_map_encode_lumps_per_thread
+  type: uint
+  level: advanced
+  desc: Number of dirfrags of a subtree map for each thread that encodes it
+  long_desc: A subtree map is encoded on one thread per this many dirfrags,
+    the journal submit thread included, up to mds_subtree_map_encode_threads.
+    A map with fewer dirfrags than this is encoded on the submit thread alone.
+    A smaller value starts the extra threads for smaller maps.
+  default: 4096
+  min: 1
+  services:
+  - mds
+  see_also:
+  - mds_subtree_map_encode_threads
+  flags:
+  - runtime
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced

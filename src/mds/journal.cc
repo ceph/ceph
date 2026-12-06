@@ -45,6 +45,10 @@
 #include "include/denc.h"
 #include "include/random.h" // for ceph::util::generate_random_number()
 #include "include/stringify.h"
+#include "common/Thread.h"
+
+#include <atomic>
+#include <thread>
 
 #include "messages/MMDSTableRequest.h"
 
@@ -912,6 +916,36 @@ auto EMetaBlob::dirlump::generate_test_instances() -> std::list<dirlump>
 /**
  * EMetaBlob proper
  */
+void EMetaBlob::encode_lumps_parallel(uint64_t features,
+                                      unsigned nthreads) const
+{
+  std::vector<const dirlump*> lumps;
+  lumps.reserve(lump_map.size());
+  for (const auto& [df, lump] : lump_map)
+    lumps.push_back(&lump);
+
+  // Each lump is encoded on its own, so the threads share nothing but
+  // the index of the next batch.
+  constexpr size_t batch = 64;
+  std::atomic<size_t> next{0};
+  auto work = [&] {
+    for (;;) {
+      size_t i = next.fetch_add(batch);
+      if (i >= lumps.size())
+        break;
+      size_t end = std::min(i + batch, lumps.size());
+      for (; i < end; i++)
+        lumps[i]->encode_bits_ahead(features);
+    }
+  };
+  std::vector<std::thread> threads;
+  for (unsigned t = 1; t < nthreads; t++)
+    threads.push_back(make_named_thread("md_lump_enc", work));
+  work();
+  for (auto& t : threads)
+    t.join();
+}
+
 void EMetaBlob::encode(bufferlist& bl, uint64_t features) const
 {
   ENCODE_START(8, 5, bl);

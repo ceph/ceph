@@ -763,6 +763,21 @@ void MDLog::_submit_thread()
       // encode it, with event type
       bufferlist bl;
       utime_t encode_start = ceph_clock_now();
+      if (le->get_type() == EVENT_SUBTREEMAP) {
+        // A subtree map can hold hundreds of thousands of dentries and
+        // take a second or more to encode, and every event submitted
+        // after it waits for that.  Encode its lumps on one thread per
+        // mds_subtree_map_encode_lumps_per_thread dirfrags, this one
+        // included, up to mds_subtree_map_encode_threads.
+        auto& mb = static_cast<ESubtreeMap*>(le)->metablob;
+        auto per_thread = std::max<uint64_t>(1,
+          g_conf().get_val<uint64_t>("mds_subtree_map_encode_lumps_per_thread"));
+        uint64_t nthreads = std::min<uint64_t>(
+          1 + mb.num_lumps() / per_thread,
+          g_conf().get_val<uint64_t>("mds_subtree_map_encode_threads"));
+        if (nthreads > 1)
+          mb.encode_lumps_parallel(features, nthreads);
+      }
       le->encode_with_header(bl, features);
 
       uint64_t write_pos = journaler->get_write_pos();
