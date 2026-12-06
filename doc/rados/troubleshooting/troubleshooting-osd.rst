@@ -23,9 +23,9 @@ Obtaining Data About OSDs
 
 When troubleshooting OSDs, it is useful to collect different kinds of
 information about the OSDs. Some information comes from the practice of
-`monitoring OSDs`_ (for example, by running the ``ceph osd tree`` command).
-Additional information concerns the topology of your cluster, and is discussed
-in the following sections.
+:ref:`monitoring OSDs <monitoring-osds>` (for example, by running the
+``ceph osd tree`` command). Additional information concerns the topology of your
+cluster, and is discussed in the following sections.
 
 
 Ceph Logs
@@ -41,8 +41,8 @@ command:
    ls /var/log/ceph
 
 If there is not enough log detail, change the logging level. To ensure that
-Ceph performs adequately under high logging volume, see `Logging and
-Debugging`_.
+Ceph performs adequately under high logging volume, see :doc:`Logging and
+Debugging <log-and-debug>`.
 
 
 
@@ -244,9 +244,10 @@ If the cluster has started but an OSD isn't starting, check the following:
 - **Kernel Version:** Identify the kernel version and distribution that are in
   use. By default, Ceph uses third-party tools that might be buggy or come into
   conflict with certain distributions or kernel versions (for example, Google's
-  ``gperftools`` and ``TCMalloc``). Check the `OS recommendations`_ and the
-  release notes for each Ceph version in order to make sure that you have
-  addressed any issues related to your kernel.
+  ``gperftools`` and ``TCMalloc``). Check the :doc:`OS
+  recommendations </start/os-recommendations>` and the release notes for each
+  Ceph version in order to make sure that you have addressed any issues related
+  to your kernel.
 
 - **Segmentation Fault:** If there is a segmentation fault, increase log levels and
   restart the problematic daemon(s). If segmentation faults recur, search the Ceph
@@ -1052,7 +1053,8 @@ Flapping OSDs
 recognize flapping, and how to mitigate it.
 
 When OSDs peer and check heartbeats, they use the cluster (back-end) network
-when it is available. See `Monitor/OSD Interaction`_ for details.
+when it is available. See :doc:`Monitor/OSD
+Interaction </rados/configuration/mon-osd-interaction>` for details.
 
 The upstream Ceph community has traditionally recommended separate *public*
 (front-end) and *private* (cluster / back-end / replication) networks. This
@@ -1136,15 +1138,10 @@ being marked ``out`` (regardless of the current value of
 
 
 .. _iostat: https://en.wikipedia.org/wiki/Iostat
-.. _Logging and Debugging: ../log-and-debug
-.. _Monitor/OSD Interaction: ../../configuration/mon-osd-interaction
 .. _monitoring your OSDs: ../../operations/monitoring-osd-pg
-
-.. _monitoring OSDs: ../../operations/monitoring-osd-pg/#monitoring-osds
 
 .. _subscribe to the ceph-devel email list: mailto:majordomo@vger.kernel.org?body=subscribe+ceph-devel
 .. _unsubscribe from the ceph-devel email list: mailto:majordomo@vger.kernel.org?body=unsubscribe+ceph-devel
 .. _subscribe to the ceph-users email list: mailto:ceph-users-join@ceph.io
 .. _unsubscribe from the ceph-users email list: mailto:ceph-users-leave@ceph.io
-.. _OS recommendations: ../../../start/os-recommendations
 .. _ceph-devel: ceph-devel@vger.kernel.org

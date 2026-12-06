@@ -43,9 +43,10 @@ illustrates how ``libvirt`` and QEMU use Ceph block devices via ``librbd``.
 The most common ``libvirt`` use case involves providing Ceph block devices to
 cloud solutions like OpenStack, OpenNebula or CloudStack. The cloud solution uses
 ``libvirt`` to  interact with QEMU/KVM, and QEMU/KVM interacts with Ceph block
-devices via  ``librbd``. See `Block Devices and OpenStack`_,
-`Block Devices and OpenNebula`_ and `Block Devices and CloudStack`_ for details.
-See :doc:`/install/install-vm-cloud` for installation details.
+devices via  ``librbd``. See :doc:`Block Devices and OpenStack <rbd-openstack>`,
+`Block Devices and OpenNebula`_ and :doc:`Block Devices and
+CloudStack <rbd-cloudstack>` for details. See :doc:`/install/install-vm-cloud`
+for installation details.
 
 You can also use Ceph block devices with ``libvirt``, ``virsh`` and the
 ``libvirt`` API. See `libvirt Virtualization API`_ for details.
@@ -87,11 +88,11 @@ To configure Ceph for use with ``libvirt``, perform the following steps:
 
    **NOTE**: ``libvirt`` will access Ceph using the ID ``libvirt``,
    not the Ceph name ``client.libvirt``. See :ref:`User Management - User <rados-ops-user>` and
-   `User Management - CLI`_ for a detailed explanation of the difference
-   between ID and name.
+   :ref:`User Management - CLI <user-management-cli>` for a detailed explanation
+   of the difference between ID and name.
 
-#. Use QEMU to `create an image`_ in your RBD pool.
-   The following example uses the image name ``new-libvirt-image``
+#. Use QEMU to :ref:`create an image <qemu-rbd-creating-images>` in your RBD
+   pool. The following example uses the image name ``new-libvirt-image``
    and references ``libvirt-pool``. ::
 
 	qemu-img create -f rbd rbd:libvirt-pool/new-libvirt-image 2G
@@ -100,8 +101,8 @@ To configure Ceph for use with ``libvirt``, perform the following steps:
 
 	rbd -p libvirt-pool ls
 
-   **NOTE:** You can also use `rbd create`_ to create an image, but we
-   recommend ensuring that QEMU is working properly.
+   **NOTE:** You can also use :ref:`rbd create <rbd-create-image>` to create an
+   image, but we recommend ensuring that QEMU is working properly.
 
 .. tip:: Optionally, if you wish to enable debug logs and the admin socket for
    this client, you can add the following section to ``/etc/ceph/ceph.conf``::
@@ -308,13 +309,8 @@ within your VM.
 
 
 .. _libvirt Virtualization API: https://www.libvirt.org
-.. _Block Devices and OpenStack: ../rbd-openstack
 .. _Block Devices and OpenNebula: https://docs.opennebula.io/stable/product/cluster_configuration/storage_system/ceph_ds/#datastore-internals
-.. _Block Devices and CloudStack: ../rbd-cloudstack
-.. _create an image: ../qemu-rbd#creating-images-with-qemu
 .. _Virsh Command Reference: https://libvirt.org/manpages/virsh.html
 .. _KVM/VirtManager: https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/
 .. _Disks: https://www.libvirt.org/formatdomain.html#hard-drives-floppy-disks-cdroms
-.. _rbd create: ../rados-rbd-cmds#creating-a-block-device-image
-.. _User Management - CLI: ../../rados/operations/user-management#command-line-usage
 .. _Virtio: https://www.linux-kvm.org/page/Virtio

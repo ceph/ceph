@@ -339,8 +339,6 @@ KMS Secrets Cache Settings
 .. confval:: rgw_crypt_s3_kms_cache_transient_error_ttl
 .. confval:: rgw_crypt_s3_kms_cache_negative_ttl
 
-.. _Encryption: ../encryption
-
 QoS Settings
 ============
 
@@ -370,14 +368,9 @@ implementation of the *dmclock_client* op queue divides RGW ops into admin, auth
 .. confval:: rgw_dmclock_metadata_wgt
 .. confval:: rgw_dmclock_metadata_lim
 
-.. _Architecture: ../../architecture/ceph-protocol#data-striping
 .. _Pool Configuration: ../../rados/configuration/pool-pg-config-ref/
 .. _Cluster Pools: ../../rados/operations/pools
 .. _Rados cluster handles: ../../rados/api/librados-intro/#step-2-configuring-a-cluster-handle
-.. _Barbican: ../barbican
-.. _Encryption: ../encryption
-.. _HTTP Frontends: ../frontends
-.. _RGW_SMB Frontends: ../smb
 
 D4N Settings
 ============
@@ -435,7 +428,7 @@ Topic Persistency Settings
 ==========================
 
 Topic persistency will repeatedly push notifications until they succeed.
-For more information, see `Bucket Notifications`_.
+For more information, see :doc:`Bucket Notifications <notifications>`.
 
 The default behavior is to push indefinitely and as frequently as possible.
 With these settings you can control how long and how often to retry an
@@ -451,7 +444,6 @@ retention is indefinite, and notifications are retried as frequently as possible
 .. confval:: rgw_topic_persistency_max_retries
 .. confval:: rgw_topic_persistency_sleep_duration
 
-.. _Bucket Notifications: ../notifications
    
 Cloud Restore Settings
 ======================

@@ -19,7 +19,8 @@ Prerequisites
 Complete General Prerequisites
 ------------------------------
 Go through the prerequisites required by both kernel and FUSE mounts,
-as described on the `Mount CephFS: Prerequisites`_ page.
+as described on the :doc:`Mount CephFS: Prerequisites <mount-prerequisites>`
+page.
 
 Is mount helper present?
 ------------------------
@@ -184,11 +185,9 @@ If the ``secret`` or ``secretfile`` options are not specified, the mount
 helper will attempt to find a secret for the given ``name`` in one of the
 configured keyrings.
 
-See `User Management`_ for details on CephX user management and the mount.ceph_
-manual for a list of the options it recognizes, including the ``lazyio`` mount
-option. For troubleshooting, see :ref:`kernel_mount_debugging`.
+See :doc:`User Management </rados/operations/user-management>` for details on
+CephX user management and the :doc:`mount.ceph </man/8/mount.ceph>` manual for a
+list of the options it recognizes, including the ``lazyio`` mount option. For
+troubleshooting, see :ref:`kernel_mount_debugging`.
 
 .. _fstab: ../fstab/#kernel-driver
-.. _Mount CephFS\: Prerequisites: ../mount-prerequisites
-.. _mount.ceph: ../../man/8/mount.ceph/
-.. _User Management: ../../rados/operations/user-management/

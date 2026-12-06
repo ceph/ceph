@@ -42,10 +42,9 @@ preparations for your storage drives have been carried out.
 
 Next, add your OSD host to a rack in your cluster, connect the host to the
 network, and ensure that the host has network connectivity. For details, see
-`Network Configuration Reference`_.
+:doc:`Network Configuration
+Reference </rados/configuration/network-config-ref>`.
 
-
-.. _Network Configuration Reference: ../../configuration/network-config-ref
 
 Installing the Required Software
 --------------------------------
@@ -299,7 +298,7 @@ Observing the Data Migration
 
 After the new OSD has been added to the CRUSH map, Ceph begins rebalancing the
 cluster by migrating placement groups (PGs) to the new OSD. To observe this
-process by using the `ceph`_ tool, run the following command:
+process by using the :doc:`ceph <monitoring>` tool, run the following command:
 
 .. prompt:: bash $
 
@@ -316,8 +315,6 @@ The PG states change from ``active+clean`` to states such as
 ``ceph status`` reports misplaced objects while the data moves. The PGs return
 to ``active+clean`` when migration completes. When you are finished observing,
 press Ctrl-C to exit.
-
-.. _ceph: ../monitoring
 
 
 Removing OSDs (Manual)
@@ -353,7 +350,8 @@ Observing the Data Migration
 
 After the OSD has been taken ``out`` of the cluster, Ceph begins rebalancing
 the cluster by migrating placement groups out of the OSD that was removed. To
-observe this process by using the `ceph`_ tool, run the following command:
+observe this process by using the :doc:`ceph <monitoring>` tool, run the
+following command:
 
 .. prompt:: bash $
 

@@ -5,6 +5,8 @@ JAEGER- DISTRIBUTED TRACING
 
 Jaeger provides ready-to-use tracing services for distributed systems. 
 
+.. _jaegertracing-architecture:
+
 BASIC ARCHITECTURE AND TERMINOLOGY
 ----------------------------------
 
@@ -33,7 +35,7 @@ Jaeger can be deployed using cephadm, or manually.
 CEPHADM BASED DEPLOYMENT AS A SERVICE
 -------------------------------------
 
-`Cephadm Jaeger Services Deployment <../cephadm/services/tracing/>`_
+:doc:`Cephadm Jaeger Services Deployment </cephadm/services/tracing>`
 
 
 MANUAL TEST DEPLOYMENT FOR JAEGER OPENTELEMETRY ALL IN ONE CONTAINER

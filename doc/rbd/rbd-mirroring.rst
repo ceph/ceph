@@ -66,8 +66,8 @@ from a single host for clarity.
 The pool must have the same name on both peer clusters. See :ref:`Renaming a
 Pool<rados_renaming_a_pool>` for instructions on renaming pools.
 
-See the `rbd`_ manpage for additional details of how to connect to different
-Ceph clusters.
+See the :doc:`rbd </man/8/rbd>` manpage for additional details of how to connect
+to different Ceph clusters.
 
 .. _rbd-mirroring-cluster-names:
 
@@ -383,6 +383,8 @@ For example::
 
         $ rbd --cluster site-a mirror image enable image-pool/image-1 snapshot
         $ rbd --cluster site-a mirror image enable image-pool/image-2 journal
+
+.. _rbd-mirroring-enable-journaling:
 
 Enable Image Journaling Feature
 -------------------------------
@@ -766,7 +768,6 @@ the files::
    in the monitor ``config-key`` store and is not part of the service
    specification.
 
-.. _rbd: ../../man/8/rbd
 .. _explicitly enabled: #enable-image-mirroring
 .. _configured separately: #namespace-configuration
 .. _bootstrap token: #bootstrap-peers
