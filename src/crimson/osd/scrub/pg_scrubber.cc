@@ -1147,13 +1147,58 @@ bool PGScrubber::has_inflight_writes(
   return it != m_inflight_writes.end() && it->hoid < end;
 }
 
+bool PGScrubber::write_blocked_by_scrub(const hobject_t &soid)
+{
+  LOG_PREFIX(PGScrubber::write_blocked_by_scrub);
+  // no chunk is reserved, or the chunk's range was already freed (by an
+  // earlier write preempting the chunk), or the object is not in it
+  if (!blocked || blocked->freed ||
+      soid < blocked->begin || soid >= blocked->end) {
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_intersects();
+  }
+  DEBUGDPP("{} can preempt? {} already preempted? {}",
+	   pg, soid, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted());
+
+  if (m_preemption_data.was_preempted()) {
+    // the chunk is already doomed (a replica reported its scan as
+    // preempted). No reason to hold the write back.
+    return false;
+  }
+
+  if (m_preemption_data.is_preemptable()) {
+    INFODPP("{} preempted (chunk: {}, {})",
+	    pg, soid, *blocked, m_preemption_data);
+
+    // signal the preemption. The scrub machine, and the chunk scans, will
+    // notice at their next step.
+    m_preemption_data.do_preempt();
+
+    // free the range we were scrubbing. Note that the range remains
+    // 'reserved' until the scrub machine is done with the chunk.
+    blocked->freed = true;
+    blocked->p.set_value();
+    // ScrubReserveRange might be waiting for in-flight writes. No need to.
+    m_inflight_writes_cv.broadcast();
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_blocked();
+  }
+  DEBUGDPP("{} blocked, waiting for scrub (chunk: {})", pg, soid, *blocked);
+  return true;
+}
+
 bool PGScrubber::try_admit_write(
   const hobject_t &hoid,
   write_admission_t &admission)
 {
-  LOG_PREFIX(PGScrubber::try_admit_write);
-  if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
-    DEBUGDPP("blocked: {}, hoid: {}", pg, *blocked, hoid);
+  if (write_blocked_by_scrub(hoid)) {
     return false;
   }
   // there must be no suspension point between the check above and the
@@ -1308,7 +1353,11 @@ void PGScrubber::release_range()
   DEBUGDPP("blocked: {}, releasing pg background_process_lock (range {} .. {})",
 	   pg, *blocked, blocked->begin, blocked->end);
   pg.background_process_lock.unlock();
-  blocked->p.set_value();
+  if (!blocked->freed) {
+    // (otherwise - the promise was already resolved, when the chunk was
+    // preempted)
+    blocked->p.set_value();
+  }
   blocked = std::nullopt;
   // the reserve op might still be waiting for in-flight writes
   m_inflight_writes_cv.broadcast();

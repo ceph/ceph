@@ -2126,6 +2126,10 @@ ScanRange::ScanRange(my_context ctx) : ScrubState(ctx) {}
 sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &)
 { return discard_event(); }
 
+DrainReplMaps::DrainReplMaps(my_context ctx) : ScrubState(ctx) {}
+sc::result DrainReplMaps::react(const ScrubContext::scan_range_complete_t &)
+{ return discard_event(); }
+
 WaitDigestUpdate::WaitDigestUpdate(my_context ctx) : ScrubState(ctx) {}
 sc::result WaitDigestUpdate::react(const ScrubContext::digest_updates_complete_t &)
 { return discard_event(); }

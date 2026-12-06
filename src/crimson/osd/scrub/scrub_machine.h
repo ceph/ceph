@@ -212,15 +212,21 @@ struct ScrubContext {
   struct scan_range_value_t {
     pg_shard_t from;
     ScrubMap map;
+    /// the scan was cut short, as the chunk was preempted. The map is
+    /// not to be used.
+    bool preempted;
 
     template <typename Map>
     scan_range_value_t(
       pg_shard_t from,
-      Map &&map) : from(from), map(std::forward<Map>(map)) {}
+      Map &&map,
+      bool preempted = false)
+      : from(from), map(std::forward<Map>(map)), preempted(preempted) {}
 
     auto to_pair() const { return std::make_pair(from, map); }
     auto fmt_print_ctx(auto &ctx) const -> decltype(ctx.out()) {
-      return fmt::format_to(ctx.out(), "from: {}", from);
+      return fmt::format_to(
+        ctx.out(), "from: {}{}", from, preempted ? " (preempted)" : "");
     }
   };
   VALUE_EVENT(scan_range_complete_t, scan_range_value_t);
@@ -458,6 +464,7 @@ struct Inactive : ScrubState<Inactive, ScrubMachine> {
     //   - ScrubReserveRange   -> reserve_range_complete_t
     //   - await_update        -> await_update_complete_t
     //   - ScrubScan (local)   -> scan_range_complete_t
+    //   - MSG_OSD_REP_SCRUBMAP -> scan_range_complete_t
     //   - ScrubDigestUpdate   -> digest_updates_complete_t
     //   - replica ScrubScan   -> generate_and_submit_chunk_result_complete_t
     //   - async reserver      -> reserver_granted_t
@@ -829,6 +836,20 @@ struct ChunkState : ScrubState<ChunkState, Scrubbing, GetRange> {
   /// version of last update for the reserved chunk
   eversion_t version;
 
+  /// the number of chunk scans requested (one per shard, the primary
+  /// included) that have not reported yet.
+  /// As a scan result does not identify the chunk it was created for, a
+  /// chunk - even a preempted one - must not be left (to be re-tried, or
+  /// for the next chunk) before all of its scans have reported.
+  unsigned waiting_on = 0;
+
+  /// note the preemption of this attempt at scrubbing the chunk
+  void on_preempted() {
+    if (auto *metrics = context<Scrubbing>().get_metrics()) {
+      metrics->inc_preempted();
+    }
+  }
+
   void exit() {
     if (range_reserved) {
       get_scrub_context().release_range();
@@ -873,6 +894,7 @@ struct GetRange : ScrubState<GetRange, ChunkState> {
 };
 
 struct ScanRange;
+struct DrainReplMaps;
 struct WaitUpdate : ScrubState<WaitUpdate, ChunkState> {
   static constexpr std::string_view state_name = "WaitUpdate";
   explicit WaitUpdate(my_context ctx);
@@ -891,7 +913,28 @@ struct ScanRange : ScrubState<ScanRange, ChunkState> {
   explicit ScanRange(my_context ctx);
 
   scrub_map_set_t maps;
-  unsigned waiting_on = 0;
+
+  using reactions = boost::mpl::list<
+    sc::custom_reaction<ScrubContext::scan_range_complete_t>
+    >;
+
+  sc::result react(const ScrubContext::scan_range_complete_t &);
+};
+
+/**
+ * DrainReplMaps
+ *
+ * The chunk was preempted while some of its scans were still in progress.
+ * The chunk is to be re-tried, but not before all the outstanding scans
+ * have reported: their maps (which are discarded here) would otherwise be
+ * taken for the results of the next scans requested.
+ *
+ * The equivalent of the classic scrubber's state of the same name. Note
+ * that here the scan we are waiting for might be the primary's own.
+ */
+struct DrainReplMaps : ScrubState<DrainReplMaps, ChunkState> {
+  static constexpr std::string_view state_name = "DrainReplMaps";
+  explicit DrainReplMaps(my_context ctx);
 
   using reactions = boost::mpl::list<
     sc::custom_reaction<ScrubContext::scan_range_complete_t>

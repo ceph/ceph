@@ -66,6 +66,17 @@ sc::result WaitUpdate::react(const ScrubContext::reserve_range_complete_t &e)
     return discard_event();
   }
 
+  if (get_scrub_context().get_preemptor().was_preempted()) {
+    // A client write to an object in the chunk was let through while the
+    // range was being reserved. The version reported is of no use: this
+    // attempt at the chunk is abandoned (to be re-tried after the write
+    // was logged).
+    LOG_PREFIX(WaitUpdate::react(reserve_range_complete_t));
+    SUBDEBUGDPP(osd, "PREEMPTED! (while reserving the range)", dpp);
+    context<ChunkState>().on_preempted();
+    return transit<PendingTimer>();
+  }
+
   context<ChunkState>().version = e.value;
 
   // Don't scan until every write in the reserved range (including in-flight
@@ -87,6 +98,15 @@ sc::result WaitUpdate::react(const ScrubContext::await_update_complete_t &)
     post_event(events::abort_t{});
     return discard_event();
   }
+
+  if (get_scrub_context().get_preemptor().was_preempted()) {
+    // preempted while we were waiting for the last update to be applied.
+    // No scan was requested yet. Re-try the chunk.
+    LOG_PREFIX(WaitUpdate::react(await_update_complete_t));
+    SUBDEBUGDPP(osd, "PREEMPTED! (while waiting for updates)", dpp);
+    context<ChunkState>().on_preempted();
+    return transit<PendingTimer>();
+  }
   return transit<ScanRange>();
 }
 
@@ -102,7 +122,7 @@ ScanRange::ScanRange(my_context ctx) : ScrubState(ctx)
   }
 
   ceph_assert(context<ChunkState>().range);
-  const auto &cs = context<ChunkState>();
+  auto &cs = context<ChunkState>();
   const auto &range = cs.range.value();
   get_scrub_context(
   ).foreach_id_to_scrub([this, &range, &cs](const auto &id) {
@@ -110,20 +130,39 @@ ScanRange::ScanRange(my_context ctx) : ScrubState(ctx)
       id, cs.version,
       context<Scrubbing>().deep,
       range.start, range.end);
-    waiting_on++;
+    cs.waiting_on++;
   });
 }
 
 sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &event)
 {
   DECLARE_LOCALS;
+  LOG_PREFIX(ScanRange::react(scan_range_complete_t));
+  auto &cs = context<ChunkState>();
+  auto &preemptor = get_scrub_context().get_preemptor();
+
+  if (event.value.preempted) {
+    // The scan was cut short. Whatever our own state is, the chunk cannot
+    // be completed. (if it was the local scan - the flag is already set)
+    SUBDEBUGDPP(
+      osd, "the scan by {} was preempted, setting flag",
+      dpp, event.value.from);
+    preemptor.replica_preempted();
+  }
 
   auto [_, inserted] = maps.insert(event.value.to_pair());
   ceph_assert(inserted);
-  ceph_assert(waiting_on > 0);
-  --waiting_on;
+  ceph_assert(cs.waiting_on > 0);
+  --cs.waiting_on;
 
-  if (waiting_on > 0) {
+  if (cs.waiting_on > 0) {
+    if (preemptor.was_preempted()) {
+      // we were preempted, either directly or by a replica. The maps
+      // collected are of no use, but we must wait for the scans still in
+      // progress.
+      SUBDEBUGDPP(osd, "preempted!!!", dpp);
+      return transit<DrainReplMaps>();
+    }
     return discard_event();
   } else {
     // Check if scrub should abort after completing a chunk
@@ -131,6 +170,16 @@ sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &event)
       // Abort detected, post abort event to transition to AwaitScrub
       post_event(events::abort_t{});
       return discard_event();
+    }
+
+    // Got all the maps. Were we preempted? If not - no write will be
+    // allowed to preempt this chunk from now on (a test & set)
+    if (preemptor.disable_and_test()) {
+      SUBDEBUGDPP(osd, "got all maps. PREEMPTED!", dpp);
+      cs.on_preempted();
+      // GetRange will handle the preemption: the same chunk (but smaller)
+      // is re-tried
+      return transit<PendingTimer>();
     }
 
     ceph_assert(context<ChunkState>().range);
@@ -153,6 +202,43 @@ sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &event)
     }
     return transit<WaitDigestUpdate>();
   }
+}
+
+DrainReplMaps::DrainReplMaps(my_context ctx) : ScrubState(ctx)
+{
+  LOG_PREFIX(DrainReplMaps::DrainReplMaps);
+  auto &cs = context<ChunkState>();
+  SUBDEBUGDPP(
+    osd, "the chunk was preempted. Waiting for {} scan(s) still in progress",
+    dpp, cs.waiting_on);
+  cs.on_preempted();
+}
+
+sc::result DrainReplMaps::react(const ScrubContext::scan_range_complete_t &event)
+{
+  DECLARE_LOCALS;
+  LOG_PREFIX(DrainReplMaps::react(scan_range_complete_t));
+  auto &cs = context<ChunkState>();
+
+  // the map itself is discarded
+  ceph_assert(cs.waiting_on > 0);
+  --cs.waiting_on;
+
+  if (cs.waiting_on > 0) {
+    SUBDEBUGDPP(
+      osd, "got a map from {}. Still draining incoming maps: {} to go",
+      dpp, event.value.from, cs.waiting_on);
+    return discard_event();
+  }
+
+  if (!m_scrbr->verify_against_abort(pg.get_osdmap_epoch())) {
+    post_event(events::abort_t{});
+    return discard_event();
+  }
+
+  SUBDEBUGDPP(osd, "got the last map (from {})", dpp, event.value.from);
+  // GetRange will handle the preemption that brought us to this state
+  return transit<PendingTimer>();
 }
 
 WaitDigestUpdate::WaitDigestUpdate(my_context ctx) : ScrubState(ctx)
