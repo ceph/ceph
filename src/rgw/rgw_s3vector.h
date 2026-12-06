@@ -744,6 +744,8 @@ LanceDBConnection* connect(const DoutPrefixProvider* dpp, rgw::sal::Driver* driv
 LanceDBTable* open_table(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver, const bucket_namespace_t& ns, const std::string& vector_bucket_name, const std::string& index_name, int& result);
 DistanceMetric get_distance_metric(const LanceDBTable* table, DoutPrefixProvider* dpp);
 LanceDBDistanceType to_lancedb_distance(DistanceMetric metric);
+// Extract the vector dimension from the table's Arrow schema (used for memory estimation).
+int get_vector_dimension(const std::string& index_name, LanceDBTable* table, DoutPrefixProvider* dpp, unsigned int& dimension);
 
 }
 
