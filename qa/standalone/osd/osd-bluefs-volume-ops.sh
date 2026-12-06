@@ -16,7 +16,21 @@ function run() {
     done
 }
 
-function TEST_bluestore() {
+# BlueStore allocator stored in BlueFS file
+function TEST_bluestore_file_alloc() {
+  EXTRA_CEPH_ARGS="--bluestore_debug_enforce_settings=ssd "
+  EXTRA_CEPH_ARGS+="--bluestore_allocation_from_file=true "
+  BASE_bluestore $*
+}
+
+# BlueStore allocator stored in RocksDB
+function TEST_bluestore_db_alloc() {
+  EXTRA_CEPH_ARGS="--bluestore_debug_enforce_settings=hybrid "
+  EXTRA_CEPH_ARGS+="--bluestore_allocation_from_file=false "
+  BASE_bluestore $*
+}
+
+function BASE_bluefs_volume_ops() {
     local dir=$1
 
     export CEPH_MON="127.0.0.1:7146" # git grep '\<7146\>' : there must be only one
@@ -29,8 +43,8 @@ function TEST_bluestore() {
     CEPH_ARGS+="--bluestore_block_wal_size=1G "
     CEPH_ARGS+="--bluestore_block_wal_create=true "
     CEPH_ARGS+="--bluestore_fsck_on_mount=true "
-    #choosing randomly allocation from file
-    CEPH_ARGS+="--bluestore_allocation_from_file=$((RANDOM % 2)) "
+    CEPH_ARGS+="--log-to-stderr=false "
+    CEPH_ARGS+=$EXTRA_CEPH_ARGS
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1
@@ -353,6 +367,7 @@ function TEST_bluestore2() {
     CEPH_ARGS+="--osd_pool_default_size=1 "
     CEPH_ARGS+="--osd_pool_default_min_size=1 "
     CEPH_ARGS+="--bluestore_debug_enforce_settings=ssd "
+    CEPH_ARGS+="--log-to-stderr=false "
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1
@@ -415,6 +430,7 @@ function TEST_bluestore_expand() {
     CEPH_ARGS+="--osd_pool_default_size=1 "
     CEPH_ARGS+="--osd_pool_default_min_size=1 "
     CEPH_ARGS+="--bluestore_debug_enforce_settings=ssd "
+    CEPH_ARGS+="--log-to-stderr=false "
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1
@@ -496,6 +512,7 @@ function TEST_bluestore_expand_online() {
     CEPH_ARGS+="--bluestore_block_wal_create=true "
     CEPH_ARGS+="--bluestore_block_wal_size=268435456 "
     CEPH_ARGS+="--bluestore_fsck_on_mount=true "
+    CEPH_ARGS+="--log-to-stderr=false "
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1
@@ -582,6 +599,7 @@ function TEST_bluestore_expand_with_allocmap_recovery() {
     CEPH_ARGS+="--osd_pool_default_min_size=1 "
     CEPH_ARGS+="--bluestore_debug_enforce_settings=ssd "
     CEPH_ARGS+="--bluestore_allocation_from_file=1 "
+    CEPH_ARGS+="--log-to-stderr=false "
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1

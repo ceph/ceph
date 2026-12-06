@@ -924,8 +924,9 @@ private:
 
   // store open_db options:
   bool db_was_opened_read_only = true;
-  bool need_to_destage_allocation_file = false;
-
+  std::atomic<bool> need_to_destage_allocation_file = false;
+  ceph::mutex allocator_changed_lock = ceph::make_mutex("first_transaction");
+  void _mark_allocator_changed();
   alloc_recovery_policy_t alloc_recovery_policy = alloc_recovery_policy_t::strict;
   std::atomic<uint64_t> alloc_recovery_skipped_onodes = {0};
   bool _alloc_recovery_tolerates_corruption() const;
@@ -1510,7 +1511,6 @@ private:
   int _write_out_fm_meta(uint64_t target_size);
   int _create_alloc();
   int _init_alloc();
-  void _post_init_alloc();
   void _close_alloc();
   int _open_collections();
   void _fsck_collections(int64_t* errors);
@@ -2646,6 +2646,8 @@ public:
     mempool::bluestore_fsck::list<std::string>* expecting_shards,
     std::map<BlobRef, bluestore_blob_t::unused_t>* referenced,
     BlueStore::FSCK_ObjectCtx& ctx);
+
+  void _on_bluestore_first_transaction();
 #ifdef CEPH_BLUESTORE_TOOL_RESTORE_ALLOCATION
   int  push_allocation_to_rocksdb();
   int  read_allocation_from_drive_for_bluestore_tool();
@@ -2691,7 +2693,9 @@ private:
   int  copy_allocator(Allocator* src_alloc, Allocator *dest_alloc, uint64_t* p_num_entries);
   int  store_allocator(Allocator* allocator);
   int  invalidate_allocation_file_on_bluefs();
-  int  __restore_allocator(Allocator* allocator, uint64_t *num, uint64_t *bytes);
+  int  __restore_allocator(
+    std::function<bool(uint64_t offset, uint64_t length)> notify_is_free,
+    uint64_t *num, uint64_t *bytes);
   int  restore_allocator(Allocator* allocator, uint64_t *num, uint64_t *bytes);
   int  read_allocation_from_drive_on_startup();
   int  reconstruct_allocations(SimpleBitmap *smbmp, read_alloc_stats_t &stats);
@@ -2874,11 +2878,13 @@ public:
     const store_statfs_t& new_statfs);
 
   bool fix_leaked(KeyValueDB *db,
-		  FreelistManager* fm,
-		  uint64_t offset, uint64_t len);
+                  Allocator* alloc,
+                  FreelistManager* fm,
+                  uint64_t offset, uint64_t len);
   bool fix_false_free(KeyValueDB *db,
-		      FreelistManager* fm,
-		      uint64_t offset, uint64_t len);
+                      Allocator* alloc,
+                      FreelistManager* fm,
+                      uint64_t offset, uint64_t len);
   bool fix_spanning_blobs(
     KeyValueDB* db,
     std::function<void(KeyValueDB::Transaction)> f);
