@@ -66,13 +66,21 @@
                 autocomplete="new-password"
               />
 
-              <button
+              <cds-icon-button
+                kind="ghost"
+                size="md"
                 type="button"
-                class="btn btn-light"
+                description="Toggle password visibility"
+                i18n-description
                 cdPasswordButton="password"
-                aria-label="Toggle visibility"
-                i18n-aria-label
-              ></button>
+                #passwordVisibility="cdPasswordButton"
+              >
+                <svg
+                  [cdsIcon]="passwordVisibility.passwordVisible ? 'view--off' : 'view'"
+                  size="16"
+                  class="cds--btn__icon"
+                ></svg>
+              </cds-icon-button>
               <cd-copy-2-clipboard-button source="password"> </cd-copy-2-clipboard-button>
             </div>
             @if (discoveryForm.showError('password', formDir, 'required')) {
@@ -148,13 +156,21 @@
                 autocomplete="new-password"
               />
 
-              <button
+              <cds-icon-button
+                kind="ghost"
+                size="md"
                 type="button"
-                class="btn btn-light"
+                description="Toggle password visibility"
+                i18n-description
                 cdPasswordButton="mutual_password"
-                aria-label="Toggle visibility"
-                i18n-aria-label
-              ></button>
+                #mutualPasswordVisibility="cdPasswordButton"
+              >
+                <svg
+                  [cdsIcon]="mutualPasswordVisibility.passwordVisible ? 'view--off' : 'view'"
+                  size="16"
+                  class="cds--btn__icon"
+                ></svg>
+              </cds-icon-button>
               <cd-copy-2-clipboard-button source="mutual_password"> </cd-copy-2-clipboard-button>
             </div>
             @if (discoveryForm.showError('mutual_password', formDir, 'required')) {
