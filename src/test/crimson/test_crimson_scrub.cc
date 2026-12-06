@@ -2380,7 +2380,13 @@ public:
     const request_range_result_t &,
     crimson::osd::scrub::chunk_result_t &&) final {}
   void emit_scrub_result(bool, object_stat_sum_t) final {}
+  crimson::osd::scrub::preemption_data_t &get_preemptor() final {
+    return preemptor;
+  }
   DoutPrefixProvider &get_dpp() final { return dpp; }
+
+private:
+  crimson::osd::scrub::preemption_data_t preemptor{[] { return 5; }};
 };
 
 using crimson::osd::scrub::Inactive;
@@ -2431,4 +2437,147 @@ TEST(TestScrubMachine, ScrubEndStartsSnapTrimWhenNotStopping) {
   EXPECT_TRUE(machine.state_downcast<const Inactive *>());
   EXPECT_EQ(ctx.notify_end, 1);
   EXPECT_TRUE(ctx.snaptrim_started);
+}
+
+namespace {
+
+using crimson::osd::scrub::preemption_data_t;
+
+/// simulate one preempted attempt at a chunk. Returns whether the chunk
+/// was indeed preempted.
+bool preempted_attempt(preemption_data_t &pd) {
+  pd.adjust_parameters();
+  const bool preempted = pd.do_preempt();
+  EXPECT_EQ(pd.disable_and_test(), preempted);
+  return preempted;
+}
+
+} // namespace
+
+TEST(TestScrubPreemption, NotPreemptableBeforeFirstChunk) {
+  preemption_data_t pd{[] { return 5; }};
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, FreshChunkIsPreemptable) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+
+  EXPECT_TRUE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+  // only the first write is the one preempting the chunk
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+}
+
+TEST(TestScrubPreemption, BudgetIsPerChunkAndDivisorDoubles) {
+  static constexpr uint64_t budget = 3;
+  preemption_data_t pd{[] { return budget; }};
+
+  size_t expected_divisor = 1;
+  for (uint64_t i = 0; i < budget; ++i) {
+    EXPECT_TRUE(preempted_attempt(pd)) << "attempt " << i;
+    // the preemption is charged when the next attempt starts
+    EXPECT_EQ(pd.chunk_divisor(), expected_divisor);
+    expected_divisor *= 2;
+  }
+
+  // the budget is spent: this attempt cannot be preempted
+  pd.adjust_parameters();
+  EXPECT_EQ(pd.chunk_divisor(), 8u);
+  EXPECT_EQ(pd.preemptions_left(), 0u);
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.disable_and_test());
+
+  // the chunk is done. The next one starts with a full budget
+  pd.reset();
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+  EXPECT_EQ(pd.preemptions_left(), budget);
+  EXPECT_FALSE(pd.is_preemptable());
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+}
+
+TEST(TestScrubPreemption, ZeroBudgetIsNeverPreemptable) {
+  preemption_data_t pd{[] { return 0; }};
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, DisableAndTestClosesTheWindow) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  ASSERT_TRUE(pd.is_preemptable());
+
+  // all maps are in, and no write showed up
+  EXPECT_FALSE(pd.disable_and_test());
+  EXPECT_FALSE(pd.is_preemptable());
+  // too late to preempt
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+}
+
+TEST(TestScrubPreemption, UnpreemptedAttemptIsNotCharged) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.disable_and_test());
+  // e.g. the chunk was dropped for another reason, and is re-tried
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_EQ(pd.preemptions_left(), 5u);
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, ResetReadsTheCurrentLimit) {
+  uint64_t limit = 1;
+  preemption_data_t pd{[&limit] { return limit; }};
+  EXPECT_TRUE(preempted_attempt(pd));
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.is_preemptable());
+
+  limit = 2;
+  pd.reset();
+  EXPECT_EQ(pd.preemptions_left(), 2u);
+  EXPECT_TRUE(preempted_attempt(pd));
+  EXPECT_TRUE(preempted_attempt(pd));
+  EXPECT_FALSE(preempted_attempt(pd));
+}
+
+TEST(TestScrubPreemption, ReplicaPreemptedIsUnconditional) {
+  preemption_data_t pd{[] { return 0; }};
+  pd.adjust_parameters();
+  ASSERT_FALSE(pd.is_preemptable());
+  // a replica reporting a preempted scan dooms the chunk, whatever our state
+  pd.replica_preempted();
+  EXPECT_TRUE(pd.was_preempted());
+  EXPECT_TRUE(pd.disable_and_test());
+}
+
+TEST(TestScrubPreemption, ForcePreemptability) {
+  preemption_data_t pd{[] { return 5; }};
+  // on a replica: as instructed by the primary
+  pd.force_preemptability(false);
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+
+  pd.force_preemptability(true);
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_TRUE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+
+  // a new request clears the previous state
+  pd.force_preemptability(true);
+  EXPECT_FALSE(pd.was_preempted());
 }

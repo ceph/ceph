@@ -173,6 +173,10 @@ sc::result WaitDigestUpdate::react(
   LOG_PREFIX(WaitDigestUpdate::react);
   bool is_last = context<ChunkState>().range->end.is_max();
   SUBDEBUGDPP(osd, "digest updates complete, is_last_chunk={}", dpp, is_last);
+
+  // the chunk is done. The preemptions budget is per chunk: reload it.
+  get_scrub_context().get_preemptor().reset();
+
   if (is_last) {
     SUBDEBUGDPP(osd, "last chunk, completing scrub", dpp);
     auto& scrubbing = context<Scrubbing>();

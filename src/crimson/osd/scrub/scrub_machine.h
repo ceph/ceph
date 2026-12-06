@@ -27,6 +27,7 @@
 #include "crimson/osd/scrub/scrub_reservations.h"
 #include "scrub_validator.h"
 #include "scrub_metrics.h"
+#include "scrub_preemption.h"
 
 namespace crimson::osd {
   class PG;
@@ -56,7 +57,6 @@ inline void on_event_discard(const char*) {}
  * - Leaving SnapMapper validation to later work
  *   - Note, each replica should validate and repair locally as the SnapMapper
  *     is meant to be a local index of the local object contents
- * - Leaving preemption for later
  * - Leaving scheduling for later, for now the only way to trigger a scrub
  *   is via the ceph tell <pgid> [deep_]scrub command
  */
@@ -249,6 +249,9 @@ struct ScrubContext {
   virtual void emit_scrub_result(
     bool deep,
     object_stat_sum_t scrub_stats) = 0;
+
+  /// the preemption state (and budget) of the chunk being scrubbed
+  virtual preemption_data_t &get_preemptor() = 0;
 
   /// get dpp instance for logging
   virtual DoutPrefixProvider &get_dpp() = 0;
@@ -847,6 +850,15 @@ struct WaitUpdate;
 struct GetRange : ScrubState<GetRange, ChunkState> {
   static constexpr std::string_view state_name = "GetRange";
   explicit GetRange(my_context ctx) : ScrubState(ctx) {
+    LOG_PREFIX(GetRange::GetRange);
+    // A new attempt at a chunk: either a new chunk, or - following a
+    // preemption - a second go at the one just abandoned. In the latter
+    // case, the preemption is now charged to the chunk's budget, and the
+    // chunk to be selected will be smaller.
+    // (the classic scrubber does the same in its NewChunk state)
+    auto &preemptor = get_scrub_context().get_preemptor();
+    preemptor.adjust_parameters();
+    SUBDEBUGDPP(osd, "preemption data: {}", dpp, preemptor);
     get_scrub_context().request_range(context<Scrubbing>().current);
   }
 
