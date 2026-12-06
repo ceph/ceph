@@ -1296,6 +1296,12 @@ class VolumeClient(CephfsClient["Module"]):
                                  src_subvol:
                     src_path = src_subvol.snapshot_data_path(src_snap_name).decode('utf-8')
         except VolumeException as e:
+            if is_quarantined_error(e):
+                log.debug(f'source subvolume "{src_subvol_name}" of clone '
+                          f'"{dst_subvol.subvolname}" is quarantined. '
+                          'skipping adding progress report to "clone '
+                          'status" output.')
+                return None
             if e.errno != -errno.ENOENT:
                 raise
 

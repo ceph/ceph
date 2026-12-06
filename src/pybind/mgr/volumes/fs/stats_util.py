@@ -15,7 +15,7 @@ from .operations.subvolume import open_clone_subvol_pair_in_vol, open_subvol_in_
 from .operations.template import SubvolumeOpType
 from .operations.clone_index import open_clone_index, PATH_MAX
 from .operations.resolver import resolve_group_and_subvolume_name
-from .exception import VolumeException
+from .exception import VolumeException, is_quarantined_error
 from .async_cloner import get_clone_state
 from .operations.versions.subvolume_attrs import SubvolumeStates
 
@@ -236,6 +236,11 @@ class CloneProgressReporter:
                                  f'Printing the exception: {e}')
                         continue
                     except VolumeException as e:
+                        if is_quarantined_error(e):
+                            log.info('Skipping progress report for clone '
+                                     'whose source or target is '
+                                     f'quarantined: {e}')
+                            continue
                         # v3 raises ENOENT for a snap that is already
                         # removed.
                         if e.errno not in (-errno.EINVAL, -errno.ENOENT):
