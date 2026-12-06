@@ -2639,6 +2639,14 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
     def complete_progress_event(self, evid: str) -> None:
         return self._ceph_complete_progress_event(evid)
 
+    def set_service_summary(self, summary: str) -> None:
+        """
+        Show a one line status for this module under ``services:`` in
+        ``ceph -s``, e.g. ``balancer: active (upmap)``. An empty string
+        removes the line.
+        """
+        self._ceph_set_service_summary(summary)
+
     @API.perm('w')
     @API.expose
     def clear_all_progress_events(self) -> None:

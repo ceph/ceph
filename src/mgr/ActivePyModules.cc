@@ -1566,6 +1566,13 @@ void ActivePyModules::complete_progress_event(const std::string& evid)
   progress_events.erase(evid);
 }
 
+void ActivePyModules::set_service_summary(const std::string& module_name,
+					  const std::string& summary)
+{
+  // takes DaemonServer::lock only, so don't hold this->lock here
+  server.set_service_summary(module_name, summary);
+}
+
 void ActivePyModules::clear_all_progress_events()
 {
   std::lock_guard l(lock);

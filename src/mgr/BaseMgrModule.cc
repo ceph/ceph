@@ -839,6 +839,20 @@ ceph_complete_progress_event(BaseMgrModule *self, PyObject *args)
 }
 
 static PyObject*
+ceph_set_service_summary(BaseMgrModule *self, PyObject *args)
+{
+  char *summary = nullptr;
+  if (!PyArg_ParseTuple(args, "s:ceph_set_service_summary", &summary)) {
+    return nullptr;
+  }
+  without_gil([&] {
+    self->py_modules->set_service_summary(self->this_module->get_name(),
+					  summary);
+  });
+  Py_RETURN_NONE;
+}
+
+static PyObject*
 ceph_clear_all_progress_events(BaseMgrModule *self, PyObject *args)
 {
   without_gil([&] {
@@ -1707,6 +1721,8 @@ PyMethodDef BaseMgrModule_methods[] = {
    METH_VARARGS, "Update status of a progress event"},
   {"_ceph_complete_progress_event", (PyCFunction)ceph_complete_progress_event,
    METH_VARARGS, "Complete a progress event"},
+  {"_ceph_set_service_summary", (PyCFunction)ceph_set_service_summary,
+   METH_VARARGS, "Set this module's status line under services in 'ceph -s'"},
   {"_ceph_clear_all_progress_events", (PyCFunction)ceph_clear_all_progress_events,
    METH_NOARGS, "Clear all progress events"},
 

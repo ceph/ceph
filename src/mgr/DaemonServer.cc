@@ -1742,7 +1742,8 @@ bool DaemonServer::_handle_command(
     // only include state from services that are in the persisted service map
     f->open_object_section("service_status");
     for (auto& [type, service] : pending_service_map.services) {
-      if (ServiceMap::is_normal_ceph_entity(type)) {
+      // no daemons: a mgr module status line, which has no daemon status
+      if (ServiceMap::is_normal_ceph_entity(type) || service.daemons.empty()) {
         continue;
       }
 
@@ -3308,7 +3309,8 @@ void DaemonServer::_prune_pending_service_map()
 	++q;
       }
     }
-    if (p->second.daemons.empty()) {
+    // a service with only a summary is a module status line for 'ceph -s'
+    if (p->second.daemons.empty() && p->second.summary.empty()) {
       p = pending_service_map.services.erase(p);
       pending_service_map_dirty = pending_service_map.epoch;
     } else {
@@ -3748,6 +3750,29 @@ void DaemonServer::adjust_pgs()
      monc->start_mon_command({cmd}, {}, nullptr, nullptr, nullptr);
    }
   }
+}
+
+void DaemonServer::set_service_summary(const std::string& service,
+				       const std::string& summary)
+{
+  std::lock_guard l(lock);
+  auto pending_service = pending_service_map.services.find(service);
+  if (pending_service == pending_service_map.services.end()) {
+    if (summary.empty()) {
+      return;
+    }
+    pending_service = pending_service_map.services.emplace(service, ServiceMap::Service{}).first;
+  } else if (!pending_service->second.daemons.empty()) { // second element of the pair is the Service struct
+    // would replace the daemon count of a real service in 'ceph -s'
+    dout(1) << "not setting summary of daemon service " << service << dendl;
+    return;
+  } else if (pending_service->second.summary == summary) {
+    return;
+  }
+  dout(10) << "service " << service << " summary '" << summary << "'" << dendl;
+  // an empty summary on a service without daemons is pruned in send_report
+  pending_service->second.summary = summary;
+  pending_service_map_dirty = pending_service_map.epoch;
 }
 
 void DaemonServer::got_service_map()

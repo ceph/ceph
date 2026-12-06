@@ -333,6 +333,14 @@ class Module(MgrModule):
                type='bool',
                default=False,
                desc='Updates pg_upmap activity stats to be used in `balancer status detail`',
+               runtime=True),
+        Option(name='warn_inactive_after',
+               type='secs',
+               default=86400,
+               min=0,
+               desc='raise BALANCER_INACTIVE after the balancer is inactive this long',
+               long_desc='The balancer is inactive when it is off or its mode is none. '
+                         'Set to 0 to disable the health warning.',
                runtime=True)
     ]
 
@@ -436,6 +444,7 @@ class Module(MgrModule):
                 warn = ('Unable to apply mode {} due to unknown min_compat_client {}.'.format(mode, min_compat_client))
                 return (-errno.EPERM, '', warn)
         self.set_module_option('mode', mode.value)
+        self.event.set()
         return (0, '', '')
 
     @BalancerCLICommand('balancer on')
@@ -731,6 +740,44 @@ class Module(MgrModule):
 
         return True
 
+    def get_balancer_active(self) -> bool:
+        """True when the balancer is on and has a mode that balances."""
+        return self.active and self.get_module_option('mode') != 'none'
+
+    def get_balancer_state(self) -> Dict[str, Any]:
+        """Balancer state for other modules, e.g. prometheus."""
+        return {'active': self.get_balancer_active(),
+                'mode': self.get_module_option('mode')}
+
+    def update_inactive_health(self, effective_active: bool) -> None:
+        since = self.get_store('inactive_since')
+        if effective_active:
+            if since is not None:
+                self.set_store('inactive_since', None)
+            self.set_health_checks({})
+            return
+        now = time.time()
+        if since is None:
+            # kept in the store so the grace period survives mgr failover
+            self.set_store('inactive_since', str(now))
+            since = str(now)
+        grace = cast(float, self.get_module_option('warn_inactive_after'))
+        inactive_for = now - float(since)
+        if not grace or inactive_for < grace:
+            self.set_health_checks({})
+            return
+        started = time.strftime(TIME_FORMAT, time.gmtime(float(since)))
+        self.set_health_checks({
+            'BALANCER_INACTIVE': {
+                'severity': 'warning',
+                # static text: a changing summary is logged by the mon on every update
+                'summary': 'Balancer has been inactive since %s UTC' % started,
+                'count': 1,
+                'detail': ['balancer is %s, mode %s' % (
+                    'on' if self.active else 'off', self.get_module_option('mode'))],
+            }
+        })
+
     def serve(self) -> None:
         self.log.info('Starting')
         while self.run:
@@ -739,6 +786,13 @@ class Module(MgrModule):
             self.log.debug('Waking up [%s, now %s]',
                            "active" if self.active else "inactive",
                            time.strftime(TIME_FORMAT, time.localtime()))
+            effective_active = self.get_balancer_active()
+            self.update_inactive_health(effective_active)
+            if effective_active:
+                self.set_service_summary('active (%s)' % self.get_module_option('mode'))
+            else:
+                self.set_service_summary('inactive (%s)' % (
+                    'mode none' if self.active else 'off'))
             if self.active and self.time_permit():
                 self.log.debug('Running')
                 name = 'auto_%s' % time.strftime(TIME_FORMAT, time.gmtime())
@@ -761,6 +815,7 @@ class Module(MgrModule):
                 self.optimizing = True
                 self.last_optimize_started = time.asctime(time.localtime())
                 self.optimize_result = self.in_progress_string
+                self.no_optimization_needed = False
                 start = time.time()
                 r, detail = self.optimize(plan)
                 end = time.time()
