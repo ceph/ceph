@@ -45,6 +45,9 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_scatter_nudge_interval
 .. confval:: mds_client_prealloc_inos
 .. confval:: mds_early_reply
+.. confval:: mds_group_commit_enable
+.. confval:: mds_group_commit_max_entries
+.. confval:: mds_group_commit_max_interval
 .. confval:: mds_default_dir_hash
 .. confval:: mds_bal_sample_interval
 .. confval:: mds_bal_replicate_threshold
