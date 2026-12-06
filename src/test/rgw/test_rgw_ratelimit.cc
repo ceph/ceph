@@ -3,6 +3,11 @@
 
 #include <gtest/gtest.h>
 #include "rgw_ratelimit.h"
+#include "rgw_auth.h"
+#include "rgw_process.h"
+#include "rgw_process_env.h"
+#include "rgw_sal_filter.h"
+#include "rgw_sal_store.h"
 
 
 using namespace std::chrono_literals;
@@ -1130,5 +1135,176 @@ TEST(RGWRateLimitEntry, delete_limit_does_not_affect_writes)
   time = ceph::coarse_real_clock::now().time_since_epoch();
   delay = entry.should_rate_limit(OpType::Write, &info, time);
   EXPECT_EQ(0, delay);
+}
+
+namespace {
+
+// serves rate_limit() its global limits, and gives every account it loads
+// the same rate limit
+class RateLimitDriver : public rgw::sal::FilterDriver {
+public:
+  RGWRateLimitInfo user_limit;
+  RGWRateLimitInfo anon_limit;
+  RGWRateLimitInfo account_limit;
+
+  RateLimitDriver() : FilterDriver(nullptr) {}
+
+  void get_ratelimit(RGWRateLimitInfo& bucket_ratelimit,
+                     RGWRateLimitInfo& user_ratelimit,
+                     RGWRateLimitInfo& account_ratelimit,
+                     RGWRateLimitInfo& anon_ratelimit) override {
+    bucket_ratelimit = RGWRateLimitInfo{};
+    user_ratelimit = user_limit;
+    account_ratelimit = RGWRateLimitInfo{};
+    anon_ratelimit = anon_limit;
+  }
+
+  int load_account_by_id(const DoutPrefixProvider* dpp, optional_yield y,
+                         std::string_view id, RGWAccountInfo& info,
+                         rgw::sal::Attrs& attrs,
+                         RGWObjVersionTracker& objv) override {
+    info.id = id;
+    encode(account_limit, attrs[RGW_ATTR_RATELIMIT]);
+    return 0;
+  }
+};
+
+class RateLimitUser : public rgw::sal::StoreUser {
+public:
+  using StoreUser::StoreUser;
+  std::unique_ptr<User> clone() override {
+    return std::make_unique<RateLimitUser>(*this);
+  }
+  int read_attrs(const DoutPrefixProvider*, optional_yield) override {
+    return 0;
+  }
+  int merge_and_store_attrs(const DoutPrefixProvider*, rgw::sal::Attrs&,
+                            optional_yield) override {
+    return -ENOTSUP;
+  }
+  int read_usage(const DoutPrefixProvider*, uint64_t, uint64_t, uint32_t,
+                 bool*, RGWUsageIter&,
+                 std::map<rgw_user_bucket, rgw_usage_log_entry>&) override {
+    return -ENOTSUP;
+  }
+  int trim_usage(const DoutPrefixProvider*, uint64_t, uint64_t,
+                 optional_yield) override {
+    return -ENOTSUP;
+  }
+  int load_user(const DoutPrefixProvider*, optional_yield) override {
+    return -ENOTSUP;
+  }
+  int store_user(const DoutPrefixProvider*, optional_yield, bool,
+                 RGWUserInfo*) override {
+    return -ENOTSUP;
+  }
+  int remove_user(const DoutPrefixProvider*, optional_yield) override {
+    return -ENOTSUP;
+  }
+  int verify_mfa(const std::string&, bool*, const DoutPrefixProvider*,
+                 optional_yield) override {
+    return -ENOTSUP;
+  }
+  int list_groups(const DoutPrefixProvider*, optional_yield,
+                  std::string_view, uint32_t,
+                  rgw::sal::GroupList&) override {
+    return -ENOTSUP;
+  }
+};
+
+// runs one GET from the given user through rate_limit(); user_limit, when
+// set, is stored on the user
+bool get_is_refused(RateLimitDriver& driver,
+                    const std::shared_ptr<RateLimiter>& limiter,
+                    const RGWUserInfo& info,
+                    const RGWRateLimitInfo* user_limit,
+                    ceph::coarse_real_time now)
+{
+  NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+  RGWProcessEnv penv;
+  RGWEnv env;
+  req_state s(g_ceph_context, penv, &env, 0);
+  s.info.method = "GET";
+  s.time = now;
+  s.ratelimit_data = limiter;
+
+  auto user = std::make_unique<RateLimitUser>(info);
+  if (user_limit) {
+    encode(*user_limit, user->get_attrs()[RGW_ATTR_RATELIMIT]);
+  }
+  auto identity = rgw::auth::transform_old_authinfo(&dpp, null_yield, &driver,
+                                                    user.get());
+  EXPECT_TRUE(identity.has_value());
+  if (!identity) {
+    return false;
+  }
+  s.auth.identity = std::move(*identity);
+  s.user = std::move(user);
+  return rate_limit(&driver, &s);
+}
+
+RGWRateLimitInfo read_limit(int64_t ops)
+{
+  RGWRateLimitInfo info;
+  info.enabled = true;
+  info.max_read_ops = ops;
+  return info;
+}
+
+} // anonymous namespace
+
+TEST(RGWRateLimitRequest, user_limit_refuses_user_without_account)
+{
+  std::atomic_bool replacing;
+  std::condition_variable cv;
+  auto limiter = std::make_shared<RateLimiter>(g_ceph_context, replacing, cv);
+  RateLimitDriver driver;
+  RGWUserInfo user;
+  user.user_id = rgw_user("tenant", "user");
+  const RGWRateLimitInfo user_limit = read_limit(1);
+  const auto now = ceph::coarse_real_clock::now();
+
+  EXPECT_FALSE(get_is_refused(driver, limiter, user, &user_limit, now));
+  EXPECT_TRUE(get_is_refused(driver, limiter, user, &user_limit, now));
+}
+
+TEST(RGWRateLimitRequest, anonymous_limit_refuses_anonymous)
+{
+  std::atomic_bool replacing;
+  std::condition_variable cv;
+  auto limiter = std::make_shared<RateLimiter>(g_ceph_context, replacing, cv);
+  RateLimitDriver driver;
+  driver.anon_limit = read_limit(1);
+  RGWUserInfo anonymous;
+  anonymous.user_id = rgw_user("", RGW_USER_ANON_ID);
+  const auto now = ceph::coarse_real_clock::now();
+
+  EXPECT_FALSE(get_is_refused(driver, limiter, anonymous, nullptr, now));
+  EXPECT_TRUE(get_is_refused(driver, limiter, anonymous, nullptr, now));
+}
+
+TEST(RGWRateLimitRequest, user_limit_gives_account_token_back)
+{
+  // the account allows two reads. The first user's own limit refuses its
+  // second read, whose account token goes back to the account, so the
+  // second user still gets a read
+  std::atomic_bool replacing;
+  std::condition_variable cv;
+  auto limiter = std::make_shared<RateLimiter>(g_ceph_context, replacing, cv);
+  RateLimitDriver driver;
+  driver.account_limit = read_limit(2);
+  RGWUserInfo limited;
+  limited.user_id = rgw_user("", "limited");
+  limited.account_id = "RGW11111111111111111";
+  RGWUserInfo other;
+  other.user_id = rgw_user("", "other");
+  other.account_id = limited.account_id;
+  const RGWRateLimitInfo user_limit = read_limit(1);
+  const auto now = ceph::coarse_real_clock::now();
+
+  EXPECT_FALSE(get_is_refused(driver, limiter, limited, &user_limit, now));
+  EXPECT_TRUE(get_is_refused(driver, limiter, limited, &user_limit, now));
+  EXPECT_FALSE(get_is_refused(driver, limiter, other, nullptr, now));
+  EXPECT_TRUE(get_is_refused(driver, limiter, other, nullptr, now));
 }
 
