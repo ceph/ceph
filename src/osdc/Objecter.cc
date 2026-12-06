@@ -235,6 +235,7 @@ std::vector<std::string> Objecter::get_tracked_keys() const noexcept
     "rados_osd_op_timeout"s,
     "osd_min_split_replica_read_size"s,
     "rados_replica_read_policy"s,
+    "rados_replica_read_policy_on_objclass"s,
   };
 }
 
@@ -266,6 +267,10 @@ void Objecter::handle_conf_change(const ConfigProxy& conf,
     } else {
       extra_read_flags = 0;
     }
+  }
+  if (changed.count("rados_replica_read_policy_on_objclass")) {
+    replica_read_policy_on_objclass
+      = conf.get_val<bool>("rados_replica_read_policy_on_objclass");
   }
 }
 
@@ -6013,6 +6018,8 @@ Objecter::Objecter(CephContext *cct,
     = cct->_conf.get_val<uint64_t>("osd_min_split_replica_read_size");
   ceph_assert(min_split_replica_read_size >= SplitOp::REPLICA_MIN_SPLIT_SIZE ||
               min_split_replica_read_size == 0);
+  replica_read_policy_on_objclass
+    = cct->_conf.get_val<bool>("rados_replica_read_policy_on_objclass");
 
   auto read_policy = cct->_conf.get_val<std::string>("rados_replica_read_policy");
   if (read_policy == "localize") {
