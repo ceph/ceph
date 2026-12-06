@@ -384,6 +384,9 @@ using OperationRef = boost::intrusive_ptr<Operation>;
 
 std::ostream &operator<<(std::ostream &, const Operation &op);
 
+/// logs the dump of an operation that a shutdown is waiting for
+void log_pending_operation(const Operation &op);
+
 /**
  * Maintains a set of lists of all active ops.
  */
@@ -402,6 +405,8 @@ protected:
   virtual void do_register(Operation *op) = 0;
   virtual bool registries_empty() const = 0;
   virtual void do_stop() = 0;
+  /// logs the operations still registered (up to a limit)
+  virtual void log_pending_ops() const = 0;
 
 public:
   using op_list = boost::intrusive::list<
@@ -419,10 +424,17 @@ public:
   seastar::future<> stop() {
     crimson::get_logger(ceph_subsys_osd).info("OperationRegistryI::{}", __func__);
     do_stop();
-    shutdown_timer.set_callback([this] {
+    shutdown_timer.set_callback([this, ticks = 0u]() mutable {
       if (registries_empty()) {
 	shutdown.set_value();
 	shutdown_timer.cancel();
+	return;
+      }
+      // still waiting: name the operations it is waiting for, after 5s
+      // and every 30s from then on
+      ++ticks;
+      if (ticks == 50 || (ticks > 50 && (ticks - 50) % 300 == 0)) {
+        log_pending_ops();
       }
     });
     shutdown_timer.arm_periodic(
@@ -453,6 +465,25 @@ protected:
 		       [](auto& opl) {
 			 return opl.empty();
 		       });
+  }
+
+  void log_pending_ops() const final {
+    constexpr size_t max_logged = 32;
+    size_t total = 0;
+    for (const auto& opl : registries) {
+      total += std::distance(opl.begin(), opl.end());
+    }
+    crimson::get_logger(ceph_subsys_osd).warn(
+      "OperationRegistryI::stop: still waiting for {} operations", total);
+    size_t logged = 0;
+    for (const auto& opl : registries) {
+      for (const auto& op : opl) {
+        if (logged++ == max_logged) {
+          return;
+        }
+        log_pending_operation(op);
+      }
+    }
   }
 
 protected:
