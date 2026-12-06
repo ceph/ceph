@@ -180,7 +180,14 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   // missed by the log search below, and the shards might then scan its
   // object on either side of it. Wait for those writes to be logged (or
   // to give up). See scrub::write_admission_t.
+  //
+  // A write arriving while we are waiting here preempts the chunk (or - if
+  // the chunk cannot be preempted - is held at the gate, which is what
+  // guarantees this wait is bounded). There is no point in going on waiting
+  // for a preempted chunk.
+  auto &preemptor = scrubber.m_preemption_data;
   while (scrubber.is_range_reserved(serial) &&
+         !preemptor.was_preempted() &&
          scrubber.has_inflight_writes(begin, end)) {
     DEBUGDPP("waiting for in-flight writes to [{}, {})", pg, begin, end);
     co_await interruptor::make_interruptible(
@@ -191,6 +198,14 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
     // waiting, and the range - and the background_process_lock - were
     // released then.
     DEBUGDPP("[{}, {}) is no longer reserved", pg, begin, end);
+    co_return;
+  }
+  if (preemptor.was_preempted()) {
+    // the scrub machine will abandon this attempt at the chunk. The
+    // version we report is of no importance.
+    DEBUGDPP("[{}, {}) preempted while being reserved", pg, begin, end);
+    scrubber.machine.process_event(
+      scrub::ScrubContext::reserve_range_complete_t{eversion_t{}});
     co_return;
   }
 
@@ -239,10 +254,33 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   auto [objects, _] = co_await pg.backend->list_objects(begin, end);
 
   DEBUGDPP("listed {} objects", pg, objects);
+
+  // The chunk might be preempted while we are scanning it: on the primary -
+  // by a client write passing the scrub gate (PGScrubber::wait_scrub());
+  // on a replica - by a replicated write to an object in the range. Neither
+  // can stop us, as both can only run while this operation is suspended,
+  // waiting for the object store. They set a flag, which is polled here
+  // (and in deep_scan_object(), before each of its steps). Once it is set,
+  // the map being built is of no use.
+  auto &preemptor = pg.scrubber.m_preemption_data;
+  unsigned scanned = 0;
   for (const auto &object: objects) {
+    if (preemptor.was_preempted()) {
+      break;
+    }
     co_await scan_object(
       pg,
       ghobject_t(object, ghobject_t::NO_GEN, pg.get_pgid().shard));
+    ++scanned;
+  }
+
+  // The flag is latched here: it is the scrubber's, and - on a replica - is
+  // cleared as soon as the scrubber is notified, below, that the scan is
+  // done.
+  const bool preempted = preemptor.was_preempted();
+  if (preempted) {
+    DEBUGDPP("preempted!!! ({} of the {} objects in [{}, {}) were scanned)",
+	     pg, scanned, objects.size(), begin, end);
   }
 
   // The SnapMapper is a local index, and is to be verified (and repaired)
@@ -256,7 +294,8 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   // being fixed. The repairs are performed one by one, as part of this
   // operation: waiting for separately-throttled operations, while holding
   // on to our throttle slot, might deadlock.
-  if (!local) {
+  // The map of a preempted scan is incomplete, and is not to be used.
+  if (!local && !preempted) {
     auto clones = pg.scrubber.clones_to_check(ret);
     for (auto &[clone, snaps] : clones) {
       co_await ScrubSnapMapperRepair::check_and_repair(
@@ -269,7 +308,8 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
     pg.scrubber.handle_event(
       scrub::ScrubContext::scan_range_complete_t(
         pg.get_pg_whoami(),
-        std::move(ret)));
+        std::move(ret),
+        preempted));
   } else {
     DEBUGDPP("complete, sending response to primary", pg);
     auto m = crimson::make_message<MOSDRepScrubMap>(
@@ -350,6 +390,14 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
     [FNAME, this, &progress, &obj, &entry, &pg]()
     -> interruptible_future<seastar::stop_iteration>
   {
+    if (pg.scrubber.m_preemption_data.was_preempted()) {
+      // The chunk was preempted. The object's entry is left incomplete, as
+      // the whole map is to be discarded. See ScrubScan::run().
+      DEBUGDPP("op: {}, obj: {}, progress: {} preempted",
+                pg, *this, obj, progress);
+      co_return seastar::stop_iteration::yes;
+    }
+
     auto store_read = [FNAME, this, &progress, &obj, &entry, &pg]()
       -> interruptible_future<seastar::stop_iteration>
     {
