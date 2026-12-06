@@ -533,6 +533,11 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     // the object doesn't exist, but we can't expose that information to clients
     // that don't have permission to list the bucket and learn that for
     // themselves. in that case, return -EACCES instead
+    //
+    // a missing multipart meta object means the upload itself doesn't exist
+    // (never initiated, or already completed or aborted), which S3 reports as
+    // NoSuchUpload rather than NoSuchKey
+    const int not_found = mpobj ? -ERR_NO_SUCH_UPLOAD : -ENOENT;
     RGWAccessControlPolicy bucket_policy;
     ret = rgw_op_get_bucket_policy_from_attr(dpp, s->cct, driver, bucket_info.owner,
                                              bucket_attrs, bucket_policy, y);
@@ -541,7 +546,7 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     }
 
     if (s->auth.identity->is_admin()) {
-      return -ENOENT;
+      return not_found;
     }
 
     s->env.emplace("s3:prefix", object->get_name());
@@ -549,7 +554,7 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
                                  bucket_policy, policy, s->iam_identity_policies,
                                  s->session_policies, rgw::IAM::s3ListBucket)) {
-      return -ENOENT;
+      return not_found;
     } else {
       return -EACCES;
     }
