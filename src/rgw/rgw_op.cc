@@ -6357,6 +6357,7 @@ class RGWCopyObjDPF : public RGWRecompressDPF {
   req_state* s;
   std::string normalized_dest_compression;
   std::map<std::string, std::string>& crypt_http_responses;
+  const rgw::cksum::Type cksum_type;
 
 protected:
   int get_decrypt_crypt(const DoutPrefixProvider* dpp,
@@ -6419,16 +6420,22 @@ protected:
     return copy_dest_requests_encryption(s);
   }
 
+  rgw::cksum::Type get_cksum_type() const override {
+    return cksum_type;
+  }
+
 public:
   RGWCopyObjDPF(req_state* s_,
                 uint64_t& obj_size,
                 const rgw::sal::Attrs& src_attrs,
                 const std::string& dest_compression,
-                std::map<std::string, std::string>& crypt_http_responses_)
+                std::map<std::string, std::string>& crypt_http_responses_,
+                rgw::cksum::Type cksum_type_)
     : RGWRecompressDPF(s_->cct, obj_size, src_attrs),
       s(s_),
       normalized_dest_compression(dest_compression),
-      crypt_http_responses(crypt_http_responses_)
+      crypt_http_responses(crypt_http_responses_),
+      cksum_type(cksum_type_)
   {}
 
   bool need_crypt() override {
@@ -6437,6 +6444,8 @@ public:
   }
 
   bool need_copy_data() override {
+    if (cksum_type != rgw::cksum::Type::none) return true;
+
     if (need_crypt()) return true;
 
     // compression change: preserve fast path for same-codec copies
@@ -6841,6 +6850,26 @@ void RGWCopyObj::execute(optional_yield y)
     }
   }
 
+  /* The destination keeps the source checksum by default; recompute it only
+   * when the request asks for a different algorithm. */
+  rgw::cksum::Type copy_cksum_type = rgw::cksum::Type::none;
+  if (req_cksum_type != rgw::cksum::Type::none) {
+    bool have_matching = false;
+    if (auto iter = s->src_object->get_attrs().find(RGW_ATTR_CKSUM);
+        iter != s->src_object->get_attrs().end()) {
+      try {
+        rgw::cksum::Cksum src_cksum;
+        decode(src_cksum, iter->second);
+        have_matching = (src_cksum.type == req_cksum_type);
+      } catch (const buffer::error&) {
+        ldpp_dout(this, 4) << "failed to decode source checksum" << dendl;
+      }
+    }
+    if (!have_matching) {
+      copy_cksum_type = req_cksum_type;
+    }
+  }
+
   bool high_precision_time = (s->system_request);
 
   /* Handle object versioning of Swift API. In case of copying to remote this
@@ -6881,7 +6910,8 @@ void RGWCopyObj::execute(optional_yield y)
   }
 
   RGWCopyObjDPF copy_obj_dpf(s, obj_size, s->src_object->get_attrs(),
-                              dest_compression, crypt_http_responses);
+                             dest_compression, crypt_http_responses,
+                             copy_cksum_type);
 
   op_ret = s->src_object->copy_object(s->owner,
 	   s->user->get_id(),
@@ -6920,6 +6950,33 @@ void RGWCopyObj::execute(optional_yield y)
   }
   if (op_ret < 0) {
     return;
+  }
+
+  if (auto iter = attrs.find(RGW_ATTR_CKSUM); iter != attrs.end()) {
+    try {
+      rgw::cksum::Cksum cksum;
+      decode(cksum, iter->second);
+      result_cksum = std::move(cksum);
+    } catch (const buffer::error&) {
+      ldpp_dout(this, 4) << "failed to decode copied checksum" << dendl;
+    }
+  }
+
+  /*
+   * Composite and pre-v2 checksums are formatted according to whether the
+   * destination is multipart. Read that from the destination manifest rather
+   * than inferring it from the ETag, which still carries the source's
+   * multipart suffix after a flattening copy.
+   */
+  if (result_cksum && (!result_cksum->v2() || result_cksum->composite())) {
+    std::unique_ptr<rgw::sal::Object::ReadOp> read_op = s->object->get_read_op();
+    int r = read_op->prepare(y, this);
+    if (r < 0) {
+      ldpp_dout(this, 4) << "failed to read copied object state: "
+                         << cpp_strerror(r) << dendl;
+    } else {
+      result_parts_count = read_op->params.parts_count.value_or(0);
+    }
   }
 
   // send request to notification manager
