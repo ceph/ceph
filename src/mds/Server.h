@@ -405,6 +405,8 @@ public:
 
 private:
   friend class MDSContinuation;
+  std::set<metareqid_t> inject_rename_freeze_held; // mds_inject_rename_peer_freeze_hold
+  std::set<metareqid_t> inject_rename_logged_delayed; // mds_inject_rename_peer_logged_delay
   friend class ServerContext;
   friend class ServerLogContext;
   friend class Batch_Getattr_Lookup;

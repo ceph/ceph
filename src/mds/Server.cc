@@ -3399,7 +3399,7 @@ void Server::handle_peer_auth_pin(const MDRequestRef& mdr)
     /* freeze authpin wrong inode */
     if (mdr->has_more() && mdr->more()->is_freeze_authpin &&
 	mdr->more()->rename_inode != auth_pin_freeze)
-      mdr->unfreeze_auth_pin(true);
+      mdr->unfreeze_auth_pin();
 
     /* handle_peer_rename_prep() call freeze_inode() to wait for all other operations
      * on the source inode to complete. This happens after all locks for the rename
@@ -10648,6 +10648,7 @@ void Server::_rename_apply(const MDRequestRef& mdr, CDentry *srcdn, CDentry *des
       // hack: fix auth bit
       in->state_set(CInode::STATE_AUTH);
 
+      ceph_assert(mdr->more()->is_ambiguous_auth);
       mdr->clear_ambiguous_auth();
     }
 
@@ -10799,17 +10800,22 @@ void Server::handle_peer_rename_prep(const MDRequestRef& mdr)
       //  - avoid concurrent updates to the inode
       //     (this could also be accomplished with the versionlock)
       int allowance = 3; // 1 for the mdr auth_pin, 1 for the link lock, 1 for the snap lock
-      dout(10) << " freezing srci " << *srcdnl->get_inode() << " with allowance " << allowance << dendl;
-      bool frozen_inode = srcdnl->get_inode()->freeze_inode(allowance);
-
-      if (!frozen_inode) {
-        srcdnl->get_inode()->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
-        return;
+      if (auto hold = g_conf().get_val<double>("mds_inject_rename_peer_freeze_hold");
+	  unlikely(hold > 0) && inject_rename_freeze_held.insert(mdr->reqid).second) {
+	CInode *srci = srcdnl->get_inode();
+	srci->auth_pin(this);
+	dout(0) << __func__ << " holding the freeze of " << *srci << " for " << hold
+		<< "s (injected)" << dendl;
+	mds->timer.add_event_after(hold, new LambdaContext([this, srci](int r) {
+	      dout(0) << "releasing the injected freeze hold on " << *srci << dendl;
+	      srci->auth_unpin(this);
+	    }));
       }
-
-      // unfreeze auth pin after freezing the inode to avoid queueing waiters
-      if (srcdnl->get_inode()->is_frozen_auth_pin())
-        mdr->unfreeze_auth_pin();
+      dout(10) << " freezing srci " << *srcdnl->get_inode() << " with allowance " << allowance << dendl;
+      if (!srcdnl->get_inode()->freeze_inode(allowance)) {
+	srcdnl->get_inode()->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
+	return;
+      }
 
       /*
        * set ambiguous auth for srci
@@ -10961,6 +10967,15 @@ void Server::_logged_peer_rename(const MDRequestRef& mdr,
 {
   dout(10) << "_logged_peer_rename " << *mdr << dendl;
 
+  if (auto delay = g_conf().get_val<double>("mds_inject_rename_peer_logged_delay");
+      unlikely(delay > 0) && inject_rename_logged_delayed.insert(mdr->reqid).second) {
+    dout(0) << __func__ << " delaying " << *mdr << " by " << delay << "s (injected)" << dendl;
+    mds->timer.add_event_after(delay, new LambdaContext([this, mdr, srcdn, destdn, straydn](int r) {
+	  _logged_peer_rename(mdr, srcdn, destdn, straydn);
+	}));
+    return;
+  }
+
   // prepare ack
   ref_t<MMDSPeerRequest> reply;
   if (!mdr->aborted) {
@@ -10999,11 +11014,11 @@ void Server::_logged_peer_rename(const MDRequestRef& mdr,
       encode(exported_client_metadata_map, reply->inode_export);
       reply->inode_export.claim_append(inodebl);
       reply->inode_export_v = srcdnl->get_inode()->get_version();
+      mdr->more()->is_inode_exporter = true;
     }
 
     // remove mdr auth pin
     mdr->auth_unpin(srcdnl->get_inode());
-    mdr->more()->is_inode_exporter = true;
 
     if (srcdnl->get_inode()->is_dirty())
       srcdnl->get_inode()->mark_clean();
@@ -11039,14 +11054,13 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
 {
   dout(10) << "_commit_peer_rename " << *mdr << " r=" << r << dendl;
 
-  CInode *in = destdn->get_linkage()->get_inode();
-
   inodeno_t migrated_stray;
-  if (srcdn->is_auth() && srcdn->get_dir()->inode->is_stray())
-    migrated_stray = in->ino();
-
   MDSContext::vec finished;
   if (r == 0) {
+    CInode *in = destdn->get_linkage()->get_inode();
+    if (srcdn->is_auth() && srcdn->get_dir()->inode->is_stray())
+      migrated_stray = in->ino();
+
     // unfreeze+singleauth inode
     //  hmm, do i really need to delay this?
     if (mdr->more()->is_inode_exporter) {
@@ -11073,16 +11087,20 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
       mdcache->migrator->finish_export_inode(in, mdr->peer_to_mds, peer_imported, finished);
       mds->queue_waiters(finished);   // this includes SINGLEAUTH waiters.
 
+      // singleauth
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
+
       // unfreeze
       ceph_assert(in->is_frozen_inode());
-      in->unfreeze_inode(finished);
+      ceph_assert(mdr->more()->is_freeze_authpin);
+      mdr->unfreeze_auth_pin(finished);
+    } else {
+      // singleauth
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
     }
 
-    // singleauth
-    if (mdr->more()->is_ambiguous_auth) {
-      mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-      mdr->more()->is_ambiguous_auth = false;
-    }
 
     if (straydn && mdr->more()->peer_update_journaled) {
       CInode *strayin = straydn->get_projected_linkage()->get_inode();
@@ -11109,6 +11127,7 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     //  rollback_bl may be empty if we froze the inode but had to provide an expanded
     // witness list from the leader, and they failed before we tried prep again.
     if (mdr->more()->rollback_bl.length()) {
+      CInode *in = destdn->get_linkage()->get_inode();
       if (mdr->more()->is_inode_exporter) {
 	dout(10) << " reversing inode export of " << *in << dendl;
 	in->abort_export();
@@ -11123,13 +11142,10 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     } else {
       dout(10) << " rollback_bl empty, not rollback back rename (leader failed after getting extra witnesses?)" << dendl;
       // singleauth
-      if (mdr->more()->is_ambiguous_auth) {
-	if (srcdn->is_auth())
-	  mdr->more()->rename_inode->unfreeze_inode(finished);
-
-	mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-	mdr->more()->is_ambiguous_auth = false;
-      }
+      if (mdr->more()->is_ambiguous_auth)
+	mdr->clear_ambiguous_auth(finished);
+      if (mdr->more()->is_freeze_authpin)
+	mdr->unfreeze_auth_pin(finished);
       mds->queue_waiters(finished);
       mdcache->request_finish(mdr);
     }
@@ -11570,13 +11586,10 @@ void Server::_rename_rollback_finish(MutationRef& mut, const MDRequestRef& mdr, 
 
   if (mdr) {
     MDSContext::vec finished;
-    if (mdr->more()->is_ambiguous_auth) {
-      if (srcdn->is_auth())
-	mdr->more()->rename_inode->unfreeze_inode(finished);
-
-      mdr->more()->rename_inode->clear_ambiguous_auth(finished);
-      mdr->more()->is_ambiguous_auth = false;
-    }
+    if (mdr->more()->is_ambiguous_auth)
+      mdr->clear_ambiguous_auth(finished);
+    if (mdr->more()->is_freeze_authpin)
+      mdr->unfreeze_auth_pin(finished);
     mds->queue_waiters(finished);
     if (finish_mdr || mdr->aborted)
       mdcache->request_finish(mdr);
