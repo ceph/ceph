@@ -35,6 +35,7 @@ from tasks.daemonwatchdog import DaemonWatchdog
 
 CEPH_ROLE_TYPES = ['mon', 'mgr', 'osd', 'mds', 'rgw']
 DATA_PATH = '/var/lib/ceph/{type_}/{cluster}-{id_}'
+CRIMSON_OSD_BIN = '/usr/bin/ceph-osd-crimson'
 
 log = logging.getLogger(__name__)
 
@@ -938,6 +939,35 @@ def create_simple_monmap(ctx, remote, conf, mons, monmaptool_extra_args,
 
 def is_crimson(config):
     return config.get('crimson_compat', False)
+
+@contextlib.contextmanager
+def select_osd_binary(ctx, config):
+    """
+    Point the ceph-osd alternative at crimson-osd on every OSD host when
+    crimson_compat is set, so any suite can run crimson through an
+    overrides-only fragment (qa/osd_type/crimson/) instead of an extra
+    install/pexec task. Restore the automatic choice on teardown.
+    """
+    if not is_crimson(config):
+        yield
+        return
+    cluster_name = config['cluster']
+    osds = ctx.cluster.only(teuthology.is_type('osd', cluster_name))
+    log.info('select_osd_binary: switching ceph-osd to %s', CRIMSON_OSD_BIN)
+    for remote in osds.remotes.keys():
+        if remote.run(args=['test', '-x', CRIMSON_OSD_BIN],
+                      check_status=False).exitstatus != 0:
+            raise RuntimeError(
+                f'{CRIMSON_OSD_BIN} not found on {remote.shortname}: '
+                'crimson_compat is set but ceph-osd-crimson is not installed')
+    osds.run(args=['sudo', 'update-alternatives', '--set', 'ceph-osd',
+                   CRIMSON_OSD_BIN])
+    try:
+        yield
+    finally:
+        log.info('select_osd_binary: restoring ceph-osd alternative')
+        osds.run(args=['sudo', 'update-alternatives', '--auto', 'ceph-osd'],
+                 check_status=False)
 
 def maybe_redirect_stderr(config, type_, args, log_path):
     if type_ == 'osd' and is_crimson(config):
@@ -2450,6 +2480,7 @@ def task(ctx, config):
         ]
 
     subtasks += [
+        lambda: select_osd_binary(ctx=ctx, config=config),
         lambda: cluster(ctx=ctx, config=dict(
             conf=config.get('conf', {}),
             cluster_conf=config.get('cluster-conf', {}),

@@ -1,0 +1,30 @@
+# Run the OSDs as crimson-osd in a suite written for classic; used by
+# qa/osd_type/crimson/ together with crimson_qa_overrides.yaml.
+#
+# Must stay overrides-only (no tasks:) so it can join any suite's matrix
+# without changing its task order. With the ceph task, qa/tasks/ceph.py
+# switches the ceph-osd alternative to ceph-osd-crimson when crimson_compat
+# is true. The rpm ceph-osd package already requires ceph-osd-crimson, so
+# no extra install.
+#
+# The objectstore comes from the suite's own objectstore facet: with the
+# bluestore variants crimson runs BlueStore through alienstore.
+overrides:
+  # cephadm-deployed suites: cephadm.py passes --osd-type to
+  # `ceph orch daemon add osd` / `ceph orch apply osd`, and cephadmlib then
+  # starts ceph-osd-crimson. crimson_compat (from crimson_qa_overrides,
+  # merged in via overrides.ceph) runs check_enable_crimson.
+  cephadm:
+    osd_type: crimson
+  ceph:
+    conf:
+      global:
+        crimson_allow_pg_merge: true
+      osd:
+        # generic suites may co-locate more OSDs per host than crimson-rados
+        crimson cpu num: 3
+        # alienstore (BlueStore under crimson) logs through stderr
+        log to stderr: true
+        err to stderr: true
+        log flush on exit: true
+        log to file: false
