@@ -1264,6 +1264,10 @@ public:
   void handle_conf_change(const ConfigProxy& conf,
                           const std::set <std::string> &changed) override;
   void update_log_config();
+  /// Lower the defaults of osd_target_pg_log_entries_per_osd and
+  /// osd_pg_log_dups_tracked for an osd_memory_target below 4 GiB; a value
+  /// set explicitly is kept.
+  static void scale_memory_target_defaults(CephContext *cct, bool startup);
   void check_config();
 
 protected:
