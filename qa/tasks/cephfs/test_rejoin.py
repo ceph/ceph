@@ -1,7 +1,8 @@
 """
 Regressions for MDS rejoin across rank recovery:
-https://tracker.ceph.com/issues/80402 (TestRejoinGather) and
-https://tracker.ceph.com/issues/80407 (TestCacheRejoin).
+https://tracker.ceph.com/issues/80402 (TestRejoinGather),
+https://tracker.ceph.com/issues/80407 and
+https://tracker.ceph.com/issues/77786 (TestCacheRejoin).
 """
 import logging
 from io import StringIO
@@ -216,36 +217,13 @@ class TestCacheRejoin(CephFSTestCase):
         inode = self._cached_dir(path, ino, rank)
         return 0 if inode is None else len(inode['dirfrags'])
 
-    def test_rejoin_ack_isolated_inode(self):
+    def _setup_unjournaled_replica(self, S_RANK, R_RANK):
         """
-        Regression test for https://tracker.ceph.com/issues/80407
-
-        A surviving (active) MDS must not crash in
-        handle_cache_rejoin_ack() on ceph_assert(isolated_inodes.empty())
-        when a recovering rank acks dirfrags of an inode the recovering
-        rank no longer records as replicated to the survivor.
-
-        The scenario: a fragmented directory X authoritative on rank R is
-        replicated on survivor S (inode plus one of its leaf frags). R is
-        failed; on rejoin it has no X in cache, invents it from S's strong
-        rejoin, then learns the real fragtree and splits the invented
-        dirfrag -- CDir::split() copies the replica map onto every leaf.
-        S then trims X and sends a cache expire for X and the one leaf it
-        held before R sends its acks; R drops S from X and that leaf but
-        keeps S on the other leaves, and used to ack those orphan leaves,
-        crashing S.
-
-        R only invents X if nothing it replays or reopens names X: no
-        subtree root at or below X (every auth subtree is journaled with
-        its full path) and no client caps on X or its files (reconnected
-        caps are opened from disk before rejoins are sent).  The race is
-        widened deterministically with mds_debug_rejoin_ack_delay.
+        Leave a fragmented directory P/X, authoritative on R_RANK, replicated
+        on S_RANK (inode plus one leaf frag) but neither in R_RANK's journal
+        nor held by a client, so that a new R_RANK invents X from S_RANK's
+        strong rejoin.  Unmounts mount_a.  Returns X's inode number.
         """
-
-        # rank 0 is the survivor S, rank 2 is the recovering auth R of X.
-        S_RANK = 0
-        R_RANK = 2
-
         self.fs.set_max_mds(3)
         status = self.fs.wait_for_daemons()
 
@@ -295,6 +273,38 @@ class TestCacheRejoin(CephFSTestCase):
         # so the new R neither replays X nor reopens it for a client.
         self.mount_a.umount_wait()
         self.fs.rank_asok(['flush', 'journal'], rank=R_RANK)
+        return x_ino
+
+    def test_rejoin_ack_isolated_inode(self):
+        """
+        Regression test for https://tracker.ceph.com/issues/80407
+
+        A surviving (active) MDS must not crash in
+        handle_cache_rejoin_ack() on ceph_assert(isolated_inodes.empty())
+        when a recovering rank acks dirfrags of an inode the recovering
+        rank no longer records as replicated to the survivor.
+
+        The scenario: a fragmented directory X authoritative on rank R is
+        replicated on survivor S (inode plus one of its leaf frags). R is
+        failed; on rejoin it has no X in cache, invents it from S's strong
+        rejoin, then learns the real fragtree and splits the invented
+        dirfrag -- CDir::split() copies the replica map onto every leaf.
+        S then trims X and sends a cache expire for X and the one leaf it
+        held before R sends its acks; R drops S from X and that leaf but
+        keeps S on the other leaves, and used to ack those orphan leaves,
+        crashing S.
+
+        R only invents X if nothing it replays or reopens names X: no
+        subtree root at or below X (every auth subtree is journaled with
+        its full path) and no client caps on X or its files (reconnected
+        caps are opened from disk before rejoins are sent).  The race is
+        widened deterministically with mds_debug_rejoin_ack_delay.
+        """
+
+        # rank 0 is the survivor S, rank 2 is the recovering auth R of X.
+        S_RANK = 0
+        R_RANK = 2
+        x_ino = self._setup_unjournaled_replica(S_RANK, R_RANK)
         self.assertIsNotNone(self._cached_dir("/P/X", x_ino, S_RANK),
                              "S no longer has X cached before the failover")
         s_gid = self.fs.get_rank(rank=S_RANK)['gid']
@@ -351,6 +361,52 @@ class TestCacheRejoin(CephFSTestCase):
         # replica it drops instead of acking (debug mds >= 10).
         self.assertGreater(self._mds_log_count(R_RANK, "dropping stale replica"),
                            0, "R never dropped a stale replica, so the race was missed")
+
+    def test_rejoin_loaded_undef_dirfrag(self):
+        """
+        Regression test for https://tracker.ceph.com/issues/77786
+
+        A recovering MDS must not abort in open_undef_inodes_dirfrags() on
+        ceph_assert(dir->get_version() == 0) when a dirfrag on its list of
+        undefined dirfrags has been loaded already.
+
+        R invents X and its dirfrags from S's strong rejoin and fetches them
+        during rejoin.  mds_inject_rejoin_stale_undef_dirfrag leaves the
+        first fetched dirfrag on the list, so the next fetch round finds a
+        loaded dirfrag there.  R must skip it and go active.
+        """
+
+        # rank 0 is the survivor S, rank 2 is the recovering auth R of X.
+        S_RANK = 0
+        R_RANK = 2
+        self._setup_unjournaled_replica(S_RANK, R_RANK)
+
+        # every daemon, so the standby that takes over R has it too
+        self._configure_mds({'mds_inject_rejoin_stale_undef_dirfrag': True})
+        try:
+            self.fs.rank_fail(rank=R_RANK)
+            # Without the fix R aborts, and so does every standby that
+            # takes over the rank after it.
+            self.wait_until_true(
+                lambda: self.fs.get_rank(rank=R_RANK)['state'] == 'up:active',
+                timeout=180)
+            self.assertGreater(self._mds_log_count(R_RANK, "leaving loaded"),
+                               0, "the injection did not fire")
+            self.assertGreater(
+                self._mds_log_count(R_RANK, "is already loaded, skipping"), 0,
+                "R did not skip the loaded dirfrag")
+        finally:
+            self.config_rm('mds', 'mds_inject_rejoin_stale_undef_dirfrag')
+
+        status = self.fs.wait_for_daemons(timeout=180)
+        self.assertEqual(len(list(self.fs.get_ranks(status=status))), 3)
+        self.assertEqual(len(self.fs.get_damaged(status=status)), 0)
+
+        # X is intact
+        self.mount_a.mount_wait()
+        entries = self.mount_a.ls("P/X")
+        self.assertEqual(len(entries), 201)
+        self.assertIn("child", entries)
 
     def _mds_log_count(self, rank, pattern):
         """
