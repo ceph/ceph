@@ -484,12 +484,13 @@ namespace rgw::dedup {
     return out;
   }
 
+  // SLAB.MD5_ID.WORKER_ID.SLAB_SEQ_ID
+  static constexpr const char *SLAB_NAME_FORMAT = "SLB.%03X.%02X.%04X";
+  static constexpr uint32_t SLAB_NAME_SIZE = 16;
+
   //---------------------------------------------------------------------------
   std::string disk_block_id_t::get_slab_name(md5_shard_t md5_shard) const
   {
-    // SLAB.MD5_ID.WORKER_ID.SLAB_SEQ_ID
-    const char *SLAB_NAME_FORMAT = "SLB.%03X.%02X.%04X";
-    static constexpr uint32_t SLAB_NAME_SIZE = 16;
     char name_buf[SLAB_NAME_SIZE];
     slab_id_t slab_id = get_slab_id();
     work_shard_t work_id = get_work_shard_id();
@@ -497,6 +498,19 @@ namespace rgw::dedup {
                           md5_shard, work_id, slab_id);
     std::string oid(name_buf, n);
     return oid;
+  }
+
+  //---------------------------------------------------------------------------
+  bool disk_block_id_t::legal_slab_name(const std::string& oid)
+  {
+    unsigned md5_shard, work_id, slab_id;
+    if (sscanf(oid.c_str(), SLAB_NAME_FORMAT, &md5_shard, &work_id, &slab_id) != 3) {
+      return false;
+    }
+    // the pool can hold other objects, accept the exact name only
+    char name_buf[SLAB_NAME_SIZE];
+    snprintf(name_buf, sizeof(name_buf), SLAB_NAME_FORMAT, md5_shard, work_id, slab_id);
+    return oid == name_buf;
   }
 
   //---------------------------------------------------------------------------

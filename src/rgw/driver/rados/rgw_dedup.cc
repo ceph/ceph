@@ -293,6 +293,10 @@ namespace rgw::dedup {
                               int64_t                   expected_pool_id)
   {
     const rgw_pool& dedup_pool = store->svc()->zone->get_zone_params().dedup_pool;
+    if (!dedup_pool.ns.empty()) {
+      // the pool holds other namespaces, the scan already removed its SLABs
+      return 0;
+    }
     auto rados_handle = store->getRados()->get_rados_handle();
     int64_t pool_id = rados_handle->pool_lookup(dedup_pool.name.c_str());
     if (pool_id < 0) {
@@ -317,9 +321,81 @@ namespace rgw::dedup {
       return -ESTALE;
     }
 
+    // delete the pool only when no object is left in any namespace
+    librados::IoCtx ioctx;
+    int ret = rados_handle->ioctx_create2(pool_id, ioctx);
+    if (ret < 0) {
+      return ret;
+    }
+    ioctx.set_namespace(librados::all_nspaces);
+    try {
+      if (ioctx.nobjects_begin() != ioctx.nobjects_end()) {
+        ldpp_dout(dpp, 5) << __func__ << "::pool " << dedup_pool.name
+                          << " is not empty, skip pool_delete()" << dendl;
+        return -ENOTEMPTY;
+      }
+    } catch (const std::exception& e) {
+      ldpp_dout(dpp, 5) << __func__ << "::failed listing pool " << dedup_pool.name
+                        << "::" << e.what() << dendl;
+      return -EIO;
+    }
+
     ldpp_dout(dpp, 10) <<__func__ << "::calling delete pool(" << dedup_pool.name
                        << ") pool_id=" << pool_id << dendl;
     return rados_handle->pool_delete(dedup_pool.name.c_str());
+  }
+
+  //---------------------------------------------------------------------------
+  // the dedup pool can be shared, remove only the SLABs left by previous runs
+  static void remove_stale_slabs(const DoutPrefixProvider *dpp,
+                                 librados::IoCtx          &ioctx,
+                                 const control_t          &ctl,
+                                 const utime_t            &epoch_time)
+  {
+    constexpr uint32_t max = 100;
+    std::string marker;
+    bool truncated = false;
+    rgw::AccessListFilter filter{};
+    unsigned deleted_count = 0, failed_count = 0;
+    do {
+      std::vector<std::string> oids;
+      int ret = rgw_list_pool(dpp, ioctx, max, filter, marker, &oids, &truncated);
+      if (ret == -ENOENT) {
+        break;
+      }
+      if (ret < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: failed rgw_list_pool() ret=" << ret
+                          << "::" << cpp_strerror(-ret) << dendl;
+        return;
+      }
+
+      for (const std::string& oid : oids) {
+        if (!disk_block_id_t::legal_slab_name(oid)) {
+          continue;
+        }
+        librados::ObjectWriteOperation op;
+        // check and remove in one op, a SLAB can be rewritten by the current run
+        cls_rgw_obj_check_mtime(op, epoch_time.to_real_time(), true,
+                                CLS_RGW_CHECK_TIME_MTIME_LE);
+        op.remove();
+        ret = ioctx.operate(oid, &op);
+        if (ret == -ECANCELED || ret == -ENOENT) {
+          // written by the current run or removed by another RGW
+          continue;
+        }
+        if (ret != 0) {
+          ldpp_dout(dpp, 5) << __func__ << "::failed to remove " << oid
+                            << "::" << cpp_strerror(-ret) << dendl;
+          failed_count++;
+          continue;
+        }
+        deleted_count++;
+      }
+      // a pause closes the ioctx, leave the rest for the next scan
+    } while (truncated && !ctl.should_stop() && !ctl.should_pause());
+
+    ldpp_dout(dpp, 10) << __func__ << "::deleted=" << deleted_count
+                       << "::failed=" << failed_count << dendl;
   }
 
   //---------------------------------------------------------------------------
@@ -3528,6 +3604,7 @@ namespace rgw::dedup {
       ldpp_dout(dpp, 1) << __func__ << "::ERR: failed cluster.init()" << dendl;
       return ret;
     }
+    remove_stale_slabs(dpp, d_dedup_cluster_ioctx, d_ctl, d_cluster.get_epoch_time());
 
     if (unlikely(p_epoch->num_work_shards > MAX_WORK_SHARD)) {
       ldpp_dout(dpp, 1) << __func__ << "::ERR: p_epoch->num_work_shards="

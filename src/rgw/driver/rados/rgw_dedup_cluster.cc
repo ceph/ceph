@@ -1326,13 +1326,6 @@ namespace rgw::dedup {
     if (ret != 0) {
       return ret;
     }
-#if 0
-    // then delete dedup-pool to ensure a clean start
-    const rgw_pool& dedup_pool = store->svc()->zone->get_zone_params().dedup_pool;
-    auto rados_handle = store->getRados()->get_rados_handle();
-    ldpp_dout(dpp, 5) <<__func__ << "::delete pool: " << dedup_pool.name << dendl;
-    rados_handle->pool_delete(dedup_pool.name.c_str());
-#endif
 
     ldpp_dout(dpp, 10) << __func__ << dedup_type << dendl;
 #ifdef FULL_DEDUP_SUPPORT

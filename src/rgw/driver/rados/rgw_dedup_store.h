@@ -89,6 +89,7 @@ namespace rgw::dedup {
     friend std::ostream& operator<<(std::ostream& os, const disk_block_id_t& block_id);
 
     std::string get_slab_name(md5_shard_t md5_shard) const;
+    static bool legal_slab_name(const std::string& oid);
 
     static inline slab_id_t seq_num_to_slab_id(uint32_t seq_number) {
       return (seq_number & SLAB_ID_MASK) >> SLAB_ID_SHIFT;
