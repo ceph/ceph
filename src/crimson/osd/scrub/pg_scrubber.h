@@ -42,6 +42,13 @@ struct blocked_range_t {
   /// identifies this specific reservation of the range. See
   /// PGScrubber::is_range_reserved().
   uint64_t serial{0};
+  /**
+   * Set when the chunk is preempted by a client write: client writes are
+   * no longer held back by the range ('p' was already resolved).
+   * The range is still 'reserved', though: the chunk still holds the PG's
+   * background_process_lock, and may still have scans in progress.
+   */
+  bool freed{false};
 };
 
 class PGScrubber;
@@ -166,9 +173,25 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   }
 
   /**
+   * write_blocked_by_scrub
+   *
+   * Must the write-ordered op targeting 'soid' wait for the chunk being
+   * scrubbed? Mirrors the classic PgScrubber::write_blocked_by_scrub():
+   * - the op is not affected if its object is not in the chunk;
+   * - if the chunk may still be preempted, the op preempts it. The chunk
+   *   is marked as preempted, and its range is freed: this op, and all the
+   *   following ones, may proceed. The scrub will discard whatever was
+   *   collected for the chunk, and re-try it (as a smaller chunk);
+   * - otherwise (the number of preemptions allowed for the chunk was
+   *   exhausted, or its scrub maps were already collected) - the op waits.
+   */
+  bool write_blocked_by_scrub(const hobject_t &soid);
+
+  /**
    * the scrub-gate check performed for a write-ordered op. If the op may
-   * proceed, it is registered as an in-flight write, and 'true' is
-   * returned. Never suspends: the check and the registration are one step.
+   * proceed (see write_blocked_by_scrub()), it is registered as an
+   * in-flight write, and 'true' is returned.
+   * Never suspends: the check and the registration are one step.
    */
   bool try_admit_write(const hobject_t &hoid, write_admission_t &admission);
 
@@ -310,7 +333,8 @@ public:
    *
    * The scrub 'gate' every client op passes before locking its object.
    * A write-ordered op targeting an object in the chunk being scrubbed
-   * is blocked until that chunk is done. Other ops (i.e. reads) are not
+   * either preempts that chunk, or is blocked until that chunk is done
+   * (see write_blocked_by_scrub()). Other ops (i.e. reads) are not
    * checked, as in the classic OSD (see PrimaryLogPG::do_op()).
    *
    * A write-ordered op that is let through is registered in 'admission'.
@@ -606,9 +630,10 @@ struct formatter<crimson::osd::scrub::blocked_range_t> {
               FormatContext& ctx) const {
     return fmt::format_to(
         ctx.out(),
-        "blocked_range[{} -> {}]",
+        "blocked_range[{} -> {}{}]",
         r.begin,
-        r.end);
+        r.end,
+        r.freed ? " (freed)" : "");
   }
 };
 

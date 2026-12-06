@@ -77,6 +77,9 @@ void ScrubMetrics::register_metrics(
     sm::make_counter("write_blocked", write_blocked,
       sm::description("write op did not preempt the scrub"),
       labels),
+    sm::make_counter("preempted_cnt", preempted_cnt,
+      sm::description("chunk scrubs preempted by client writes"),
+      labels),
 
     // Reservation process metrics
     sm::make_counter("rsv_successful_cnt", rsv_successful_cnt,
@@ -129,6 +132,7 @@ void ScrubMetrics::dump(ceph::Formatter* f) const
   f->dump_unsigned("failed_elapsed", failed_elapsed);
   f->dump_unsigned("write_intersects", write_intersects);
   f->dump_unsigned("write_blocked", write_blocked);
+  f->dump_unsigned("preempted_cnt", preempted_cnt);
   f->close_section();
 
   f->open_object_section("reservation_metrics");
