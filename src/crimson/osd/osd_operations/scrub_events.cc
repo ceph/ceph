@@ -120,12 +120,23 @@ ScrubFindRange::ifut<> ScrubFindRange::run(PG &pg)
   LOG_PREFIX(ScrubFindRange::run);
   using crimson::common::local_conf;
 
-  // Use osd_shallow_scrub_chunk_max for shallow scrubs, osd_scrub_chunk_max for deep scrubs
-  // This matches classic OSD behavior
-  const char* chunk_config = pg.scrubber.m_is_deep ? "osd_scrub_chunk_max" : "osd_shallow_scrub_chunk_max";
-  auto [_, next] = co_await pg.backend->list_objects(
-    begin,
-    local_conf().get_val<int64_t>(chunk_config));
+  // As in the classic OSD: the chunk size limits depend on the scrub level
+  // (osd_scrub_chunk_{min,max} for deep scrubs, osd_shallow_scrub_chunk_*
+  // for shallow ones). The maximum is halved each time the chunk is
+  // preempted, down to the minimum.
+  const bool is_deep = pg.scrubber.m_is_deep;
+  const auto min_from_conf = local_conf().get_val<int64_t>(
+    is_deep ? "osd_scrub_chunk_min" : "osd_shallow_scrub_chunk_min");
+  const auto max_from_conf = local_conf().get_val<int64_t>(
+    is_deep ? "osd_scrub_chunk_max" : "osd_shallow_scrub_chunk_max");
+  const auto divisor = static_cast<int64_t>(
+    pg.scrubber.m_preemption_data.chunk_divisor());
+  const auto min_chunk_sz = std::max<int64_t>(3, min_from_conf);
+  const auto max_chunk_sz = std::max(min_chunk_sz, max_from_conf / divisor);
+  DEBUGDPP("select_range: Min: {} Max: {} Div: {}",
+	   pg, min_chunk_sz, max_chunk_sz, divisor);
+
+  auto [_, next] = co_await pg.backend->list_objects(begin, max_chunk_sz);
 
   // We rely on seeing an entire set of snapshots in a single chunk
   auto end = next.get_max_object_boundary();
