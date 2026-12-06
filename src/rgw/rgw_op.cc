@@ -6798,6 +6798,17 @@ void RGWCopyObj::execute(optional_yield y)
 
   uint64_t obj_size = 0;
   {
+    /* resolve the source version that will be copied, so the response can
+     * report it even when the request did not name a version */
+    if (s->src_object->get_instance().empty() && s->local_source &&
+        source_zone.empty() && src_bucket->versioned()) {
+      auto read_op = s->src_object->get_read_op();
+      op_ret = read_op->prepare(s->yield, this);
+      if (op_ret < 0) {
+        return;
+      }
+    }
+
     // get src object size (cached in obj_ctx from verify_permission())
     op_ret = s->src_object->load_obj_state(this, s->yield, true);
     if (op_ret < 0) {
