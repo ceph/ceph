@@ -3973,6 +3973,25 @@ def test_bucket_get_location():
     assert response['LocationConstraint'] == location_constraint
 
 @pytest.mark.fails_on_dbstore
+def test_bucket_list_region():
+    location_constraint = get_main_api_name()
+    if not location_constraint:
+        pytest.skip('no api_name configured')
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+
+    client.create_bucket(Bucket=bucket_name, CreateBucketConfiguration={'LocationConstraint': location_constraint})
+
+    response = client.list_buckets(MaxBuckets=1000)
+    buckets = {bucket['Name']: bucket for bucket in response['Buckets']}
+    assert buckets[bucket_name]['BucketRegion'] == location_constraint
+
+    # S3 includes BucketRegion only for paginated requests
+    response = client.list_buckets()
+    buckets = {bucket['Name']: bucket for bucket in response['Buckets']}
+    assert 'BucketRegion' not in buckets[bucket_name]
+
+@pytest.mark.fails_on_dbstore
 def test_bucket_create_exists_nonowner():
     # Names are shared across a global namespace. As such, no two
     # users can create a bucket with that same name.
