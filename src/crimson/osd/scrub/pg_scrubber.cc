@@ -1117,9 +1117,16 @@ void PGScrubber::send_granted_by_reserver(const AsyncScrubResData& res_data)
 
 PGScrubber::ifut<> PGScrubber::wait_scrub(
   PGScrubber::BlockingEvent::TriggerI&& trigger,
-  const hobject_t &hoid)
+  const hobject_t &hoid,
+  bool write_ordered)
 {
   LOG_PREFIX(PGScrubber::wait_scrub);
+  if (!write_ordered) {
+    // only ops that must be ordered with writes are held back by the
+    // scrubber. The scan itself only reads the store, and the scrubber's
+    // own object updates take the object lock.
+    return seastar::now();
+  }
   if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
     DEBUGDPP("blocked: {}, hoid: {}", pg, *blocked, hoid);
     return trigger.maybe_record_blocking(
