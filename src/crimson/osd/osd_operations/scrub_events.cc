@@ -120,12 +120,23 @@ ScrubFindRange::ifut<> ScrubFindRange::run(PG &pg)
   LOG_PREFIX(ScrubFindRange::run);
   using crimson::common::local_conf;
 
-  // Use osd_shallow_scrub_chunk_max for shallow scrubs, osd_scrub_chunk_max for deep scrubs
-  // This matches classic OSD behavior
-  const char* chunk_config = pg.scrubber.m_is_deep ? "osd_scrub_chunk_max" : "osd_shallow_scrub_chunk_max";
-  auto [_, next] = co_await pg.backend->list_objects(
-    begin,
-    local_conf().get_val<int64_t>(chunk_config));
+  // As in the classic OSD: the chunk size limits depend on the scrub level
+  // (osd_scrub_chunk_{min,max} for deep scrubs, osd_shallow_scrub_chunk_*
+  // for shallow ones). The maximum is halved each time the chunk is
+  // preempted, down to the minimum.
+  const bool is_deep = pg.scrubber.m_is_deep;
+  const auto min_from_conf = local_conf().get_val<int64_t>(
+    is_deep ? "osd_scrub_chunk_min" : "osd_shallow_scrub_chunk_min");
+  const auto max_from_conf = local_conf().get_val<int64_t>(
+    is_deep ? "osd_scrub_chunk_max" : "osd_shallow_scrub_chunk_max");
+  const auto divisor = static_cast<int64_t>(
+    pg.scrubber.m_preemption_data.chunk_divisor());
+  const auto min_chunk_sz = std::max<int64_t>(3, min_from_conf);
+  const auto max_chunk_sz = std::max(min_chunk_sz, max_from_conf / divisor);
+  DEBUGDPP("select_range: Min: {} Max: {} Div: {}",
+	   pg, min_chunk_sz, max_chunk_sz, divisor);
+
+  auto [_, next] = co_await pg.backend->list_objects(begin, max_chunk_sz);
 
   // We rely on seeing an entire set of snapshots in a single chunk
   auto end = next.get_max_object_boundary();
@@ -151,11 +162,52 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
       pg.background_process_lock.unlock();
     }
   });
-  auto throttle = co_await get_scrub_throttle(pg, scheduler::throttle_level_t::leaf);
   auto &scrubber = pg.scrubber;
-  ceph_assert(!scrubber.blocked);
-  scrubber.blocked = scrub::blocked_range_t{begin, end};
-  blocked_set = true;
+  uint64_t serial = 0;
+  {
+    auto throttle = co_await get_scrub_throttle(
+      pg, scheduler::throttle_level_t::leaf);
+    ceph_assert(!scrubber.blocked);
+    scrubber.blocked = scrub::blocked_range_t{begin, end};
+    serial = scrubber.blocked->serial = ++scrubber.m_last_range_serial;
+    blocked_set = true;
+    // the throttle slot is not held across the wait below
+  }
+
+  // No new write to the range is let through the scrub gate from here on.
+  // But a write that had passed the gate before the range was reserved
+  // might not have had its log entry created yet. Such a write would be
+  // missed by the log search below, and the shards might then scan its
+  // object on either side of it. Wait for those writes to be logged (or
+  // to give up). See scrub::write_admission_t.
+  //
+  // A write arriving while we are waiting here preempts the chunk (or - if
+  // the chunk cannot be preempted - is held at the gate, which is what
+  // guarantees this wait is bounded). There is no point in going on waiting
+  // for a preempted chunk.
+  auto &preemptor = scrubber.m_preemption_data;
+  while (scrubber.is_range_reserved(serial) &&
+         !preemptor.was_preempted() &&
+         scrubber.has_inflight_writes(begin, end)) {
+    DEBUGDPP("waiting for in-flight writes to [{}, {})", pg, begin, end);
+    co_await interruptor::make_interruptible(
+      scrubber.m_inflight_writes_cv.wait());
+  }
+  if (!scrubber.is_range_reserved(serial)) {
+    // The chunk was abandoned (e.g. the scrub was aborted) while we were
+    // waiting, and the range - and the background_process_lock - were
+    // released then.
+    DEBUGDPP("[{}, {}) is no longer reserved", pg, begin, end);
+    co_return;
+  }
+  if (preemptor.was_preempted()) {
+    // the scrub machine will abandon this attempt at the chunk. The
+    // version we report is of no importance.
+    DEBUGDPP("[{}, {}) preempted while being reserved", pg, begin, end);
+    scrubber.machine.process_event(
+      scrub::ScrubContext::reserve_range_complete_t{eversion_t{}});
+    co_return;
+  }
 
   // Search projected_log first (in-flight writes whose log entries have been
   // assigned but whose transactions haven't yet committed), then fall back to
@@ -202,29 +254,76 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   auto [objects, _] = co_await pg.backend->list_objects(begin, end);
 
   DEBUGDPP("listed {} objects", pg, objects);
+
+  // The chunk might be preempted while we are scanning it: on the primary -
+  // by a client write passing the scrub gate (PGScrubber::wait_scrub());
+  // on a replica - by a replicated write to an object in the range. Neither
+  // can stop us, as both can only run while this operation is suspended,
+  // waiting for the object store. They set a flag, which is polled here
+  // (and in deep_scan_object(), before each of its steps). Once it is set,
+  // the map being built is of no use.
+  auto &preemptor = pg.scrubber.m_preemption_data;
+  unsigned scanned = 0;
   for (const auto &object: objects) {
+    if (preemptor.was_preempted()) {
+      break;
+    }
     co_await scan_object(
       pg,
       ghobject_t(object, ghobject_t::NO_GEN, pg.get_pgid().shard));
+    ++scanned;
   }
 
-  // Always run scan_snaps on every OSD (both primary and replica) so that
-  // snap-mapper inconsistencies are detected and repaired locally regardless
-  // of which shard holds the corrupt mapper entries.
-  pg.scrubber.scan_snaps(ret);
+  // The flag is latched here: it is the scrubber's, and - on a replica - is
+  // cleared as soon as the scrubber is notified, below, that the scan is
+  // done.
+  const bool preempted = preemptor.was_preempted();
+  if (preempted) {
+    DEBUGDPP("preempted!!! ({} of the {} objects in [{}, {}) were scanned)",
+	     pg, scanned, objects.size(), begin, end);
+  }
+
+  // The SnapMapper is a local index, and is to be verified (and repaired)
+  // by each shard, against the snapsets in that shard's map.
+  // The primary does that only when it has all the maps of the chunk (see
+  // ScanRange::react()), and then waits for the repairs to complete before
+  // it releases the chunk.
+  // A replica must do it here, and must not reply to the primary before
+  // the repairs are done: the primary does not know of them, and nothing
+  // else would keep, for example, the snap trimmer away from the entries
+  // being fixed. The repairs are performed one by one, as part of this
+  // operation: waiting for separately-throttled operations, while holding
+  // on to our throttle slot, might deadlock.
+  // The map of a preempted scan is incomplete, and is not to be used.
+  if (!local && !preempted) {
+    auto clones = pg.scrubber.clones_to_check(ret);
+    for (auto &[clone, snaps] : clones) {
+      co_await ScrubSnapMapperRepair::check_and_repair(
+        pg, std::move(clone), std::move(snaps));
+    }
+  }
 
   if (local) {
     DEBUGDPP("complete, submitting local event", pg);
     pg.scrubber.handle_event(
       scrub::ScrubContext::scan_range_complete_t(
         pg.get_pg_whoami(),
-        std::move(ret)));
+        std::move(ret),
+        preempted));
   } else {
     DEBUGDPP("complete, sending response to primary", pg);
     auto m = crimson::make_message<MOSDRepScrubMap>(
       spg_t(pg.get_pgid().pgid, pg.get_primary().shard),
       pg.get_osdmap_epoch(),
       pg.get_pg_whoami());
+    // must be set from our own copy: the scrubber's flag is cleared by the
+    // notification that follows.
+    // Note that the (incomplete) map is still sent, as is done by the
+    // classic OSD. The primary discards it.
+    m->preempted = preempted;
+    if (preempted) {
+      DEBUGDPP("replica scrub job preempted", pg);
+    }
     encode(ret, m->get_data());
     pg.scrubber.handle_event(
       scrub::ScrubContext::generate_and_submit_chunk_result_complete_t{});
@@ -299,6 +398,27 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
     [FNAME, this, &progress, &obj, &entry, &pg]()
     -> interruptible_future<seastar::stop_iteration>
   {
+    if (const auto debug_sleep =
+          local_conf().get_val<double>("osd_debug_deep_scrub_sleep");
+        debug_sleep > 0) {
+      // (a test aid) slow down the deep scrub, making it easier to induce
+      // preemptions. As in the classic OSD: the delay is injected before
+      // each deep-scrub step.
+      DEBUGDPP("op: {}, obj: {} sleeping for {}", pg, *this, obj, debug_sleep);
+      co_await interruptor::make_interruptible(
+        seastar::sleep(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::duration<double>(debug_sleep))));
+    }
+
+    if (pg.scrubber.m_preemption_data.was_preempted()) {
+      // The chunk was preempted. The object's entry is left incomplete, as
+      // the whole map is to be discarded. See ScrubScan::run().
+      DEBUGDPP("op: {}, obj: {}, progress: {} preempted",
+                pg, *this, obj, progress);
+      co_return seastar::stop_iteration::yes;
+    }
+
     auto store_read = [FNAME, this, &progress, &obj, &entry, &pg]()
       -> interruptible_future<seastar::stop_iteration>
     {
@@ -592,7 +712,19 @@ template class ScrubAsyncOpT<ScrubDigestUpdate>;
 
 ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::run(PG &pg)
 {
-  LOG_PREFIX(ScrubSnapMapperRepair::run);
+  // the chunk being scrubbed is waiting for us
+  auto notify_complete = seastar::defer([&pg, generation = generation] {
+    pg.scrubber.on_digest_update_complete(generation);
+  });
+  co_await check_and_repair(pg, hoid, expected_snaps);
+}
+
+ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::check_and_repair(
+  PG &pg,
+  hobject_t hoid,
+  std::set<snapid_t> expected_snaps)
+{
+  LOG_PREFIX(ScrubSnapMapperRepair::check_and_repair);
   DEBUGDPP("snap mapper check for {} expected: {}", pg, hoid, expected_snaps);
 
   // All blocking KV I/O happens inside interruptor::async so it never

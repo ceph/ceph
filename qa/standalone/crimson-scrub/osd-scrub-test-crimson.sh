@@ -1053,6 +1053,159 @@ function TEST_abort_periodic_for_operator() {
     echo "Done"
 }
 
+# Fetch one of the scrub session counters published in the 'scrubber'
+# section of the 'pg query' output
+function scrub_session_metric() {
+    local pgid=$1
+    local name=$2
+    ceph pg $pgid query -f json 2>/dev/null | \
+        jq -r ".scrubber.scrub_metrics.session_metrics.$name // 0"
+}
+
+# Keep overwriting the test objects, until the 'stop' file is created.
+# The data written alternates between two payloads ($datafile and
+# $datafile.alt): two copies of an object that are one write apart differ
+# in their contents, not only in their versions.
+# Fails if any of the writes failed.
+function overwrite_objects_until_stopped() {
+    local poolname=$1
+    local objects=$2
+    local datafile=$3
+    local stopfile=$4
+    local round=0
+
+    while [ ! -e $stopfile ]; do
+        local data=$datafile
+        (( round % 2 == 0 )) && data=${datafile}.alt
+        for i in $(seq 1 $objects); do
+            [ -e $stopfile ] && break
+            rados -p $poolname put obj${i} $data || return 1
+        done
+        round=$((round + 1))
+    done
+    return 0
+}
+
+# Deep-scrub the PG while its objects are being overwritten.
+# Fails if the scrub did not complete, if a write failed, or if the scrub
+# reported any error.
+function deep_scrub_under_writes() {
+    local dir=$1
+    local poolname=$2
+    local pgid=$3
+    local objects=$4
+    local datafile=$5
+    local stopfile=$dir/stop_writes
+
+    rm -f $stopfile
+    overwrite_objects_until_stopped $poolname $objects $datafile $stopfile &
+    local writer=$!
+
+    pg_deep_scrub $pgid
+    local scrub_rc=$?
+
+    touch $stopfile
+    if ! wait $writer ; then
+        echo "A client write failed during the scrub"
+        return 1
+    fi
+    if [ $scrub_rc -ne 0 ]; then
+        echo "The deep scrub of $pgid did not complete"
+        return 1
+    fi
+
+    # a write preempting (or blocked by) the scrub must never cause the
+    # scrub to compare object copies of different versions
+    rados list-inconsistent-obj $pgid > $dir/json || return 1
+    test "$(jq '.inconsistents | length' $dir/json)" = "0" || return 1
+    test "$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_scrub_errors')" = "0" || return 1
+    return 0
+}
+
+# Client writes should preempt the chunk being scrubbed - but only up to
+# osd_scrub_max_preemptions times per chunk. Once that 'budget' is exhausted
+# (here: set to 0), writes are blocked until the chunk is done.
+function TEST_scrub_preemption() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=60
+
+    TESTDATA="testdata.$$"
+
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    apply_crimson_config || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+        # osd_debug_deep_scrub_sleep slows down the deep scrub (a delay is
+        # injected before each of its reads), making sure the writes
+        # performed below hit the chunk being scrubbed.
+        run_crimson_osd $dir $osd --osd_objectstore=seastore \
+            --osd_pool_default_pg_autoscale_mode=off \
+            --osd_deep_scrub_randomize_ratio=0 \
+            --osd_scrub_interval_randomize_ratio=0 \
+            --osd_scrub_backoff_ratio=0.0 \
+            --osd_debug_deep_scrub_sleep=0.05 || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    wait_for_clean || return 1
+    local poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+
+    dd if=/dev/urandom of=$TESTDATA bs=1032 count=1
+    dd if=/dev/urandom of=$TESTDATA.alt bs=1032 count=1
+    for i in `seq 1 $objects`
+    do
+        rados -p $poolname put obj${i} $TESTDATA || return 1
+    done
+
+    local primary=$(get_primary $poolname obj1)
+    local pgid="${poolid}.0"
+
+    # Part 1: with the default configuration, writes preempt the scrub
+
+    local preempted_before=$(scrub_session_metric $pgid preempted_cnt)
+    local intersects_before=$(scrub_session_metric $pgid write_intersects)
+
+    deep_scrub_under_writes $dir $poolname $pgid $objects $TESTDATA || return 1
+
+    local preempted_after=$(scrub_session_metric $pgid preempted_cnt)
+    local intersects_after=$(scrub_session_metric $pgid write_intersects)
+    echo "Preemptions allowed: preempted_cnt $preempted_before -> $preempted_after," \
+         "write_intersects $intersects_before -> $intersects_after"
+    (( preempted_after > preempted_before )) || return 1
+    (( intersects_after > intersects_before )) || return 1
+    if ! grep -q "write_blocked_by_scrub.* preempted" $dir/osd.${primary}.log
+    then
+        echo "No preemption seen in the log of osd.$primary"
+        return 1
+    fi
+
+    # Part 2: no preemptions allowed. Writes must wait for the chunk
+
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+        ceph tell osd.$osd config set osd_scrub_max_preemptions 0 || return 1
+    done
+
+    preempted_before=$(scrub_session_metric $pgid preempted_cnt)
+    local blocked_before=$(scrub_session_metric $pgid write_blocked)
+
+    deep_scrub_under_writes $dir $poolname $pgid $objects $TESTDATA || return 1
+
+    preempted_after=$(scrub_session_metric $pgid preempted_cnt)
+    local blocked_after=$(scrub_session_metric $pgid write_blocked)
+    echo "No preemptions allowed: preempted_cnt $preempted_before -> $preempted_after," \
+         "write_blocked $blocked_before -> $blocked_after"
+    (( preempted_after == preempted_before )) || return 1
+    (( blocked_after > blocked_before )) || return 1
+
+    rm -f $TESTDATA $TESTDATA.alt
+    dump_scrub_metrics $dir $poolname
+}
+
 # Note: Some tests from the original osd-scrub-test.sh may not be fully compatible
 # with Crimson yet. Tests that rely on features not yet implemented in Crimson
 # have been omitted or will need adaptation.

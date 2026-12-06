@@ -38,6 +38,7 @@ public:
   uint64_t failed_elapsed = 0;
   uint64_t write_intersects = 0;
   uint64_t write_blocked = 0;
+  uint64_t preempted_cnt = 0;
 
   // Reservation process metrics
   uint64_t rsv_successful_cnt = 0;
@@ -69,6 +70,7 @@ public:
   }
   void inc_write_intersects() { ++write_intersects; }
   void inc_write_blocked() { ++write_blocked; }
+  void inc_preempted() { ++preempted_cnt; }
 
   void inc_getattr() { ++getattr_cnt; }
   void inc_stats() { ++stats_cnt; }
