@@ -234,10 +234,24 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
       ghobject_t(object, ghobject_t::NO_GEN, pg.get_pgid().shard));
   }
 
-  // Always run scan_snaps on every OSD (both primary and replica) so that
-  // snap-mapper inconsistencies are detected and repaired locally regardless
-  // of which shard holds the corrupt mapper entries.
-  pg.scrubber.scan_snaps(ret);
+  // The SnapMapper is a local index, and is to be verified (and repaired)
+  // by each shard, against the snapsets in that shard's map.
+  // The primary does that only when it has all the maps of the chunk (see
+  // ScanRange::react()), and then waits for the repairs to complete before
+  // it releases the chunk.
+  // A replica must do it here, and must not reply to the primary before
+  // the repairs are done: the primary does not know of them, and nothing
+  // else would keep, for example, the snap trimmer away from the entries
+  // being fixed. The repairs are performed one by one, as part of this
+  // operation: waiting for separately-throttled operations, while holding
+  // on to our throttle slot, might deadlock.
+  if (!local) {
+    auto clones = pg.scrubber.clones_to_check(ret);
+    for (auto &[clone, snaps] : clones) {
+      co_await ScrubSnapMapperRepair::check_and_repair(
+        pg, std::move(clone), std::move(snaps));
+    }
+  }
 
   if (local) {
     DEBUGDPP("complete, submitting local event", pg);
@@ -618,7 +632,19 @@ template class ScrubAsyncOpT<ScrubDigestUpdate>;
 
 ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::run(PG &pg)
 {
-  LOG_PREFIX(ScrubSnapMapperRepair::run);
+  // the chunk being scrubbed is waiting for us
+  auto notify_complete = seastar::defer([&pg, generation = generation] {
+    pg.scrubber.on_digest_update_complete(generation);
+  });
+  co_await check_and_repair(pg, hoid, expected_snaps);
+}
+
+ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::check_and_repair(
+  PG &pg,
+  hobject_t hoid,
+  std::set<snapid_t> expected_snaps)
+{
+  LOG_PREFIX(ScrubSnapMapperRepair::check_and_repair);
   DEBUGDPP("snap mapper check for {} expected: {}", pg, hoid, expected_snaps);
 
   // All blocking KV I/O happens inside interruptor::async so it never

@@ -144,6 +144,13 @@ sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &event)
         *(context<ChunkState>().range),
         std::move(results));
     }
+    // The chunk's maps were found to be usable. Verify the local SnapMapper
+    // against the snapsets in the primary's map. As is the case for the
+    // digest updates initiated by emit_chunk_result(), WaitDigestUpdate
+    // waits for these checks (and the repairs they may perform).
+    if (auto it = maps.find(pg.get_pg_whoami()); it != maps.end()) {
+      m_scrbr->scan_snaps(it->second);
+    }
     return transit<WaitDigestUpdate>();
   }
 }
