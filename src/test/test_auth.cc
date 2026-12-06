@@ -13,6 +13,7 @@
 #include "auth/cephx/CephxClientHandler.h"
 #include "auth/cephx/CephxProtocol.h"
 #include "common/Clock.h"
+#include "common/JSONFormatter.h"
 
 #include <chrono>
 #include <memory>
@@ -20,6 +21,39 @@
 #include <string>
 #include <thread>
 #include <utility>
+
+// The caps of an entity are stored as encoded strings, so the raw buffer
+// starts with a 4-byte length.  dump() must show the cap text alone: a
+// length byte of 0x80 or more (a 172-byte cap here) is not valid UTF-8
+// and would make the JSON output of "auth dump-keys" unparseable.
+TEST(EntityAuth, dump_caps_as_text)
+{
+  const std::string cap =
+    "allow rwx pool=default.rgw.control, allow rwx pool=default.rgw.log, "
+    "allow rwx pool=default.rgw.meta, allow class-read "
+    "pool=default.rgw.buckets.index, allow r pool=.rgw.root";
+  ASSERT_EQ(172u, cap.size());
+
+  EntityAuth auth;
+  encode(cap, auth.caps["osd"]);
+  encode(std::string("allow r"), auth.caps["mon"]);
+
+  ceph::JSONFormatter f;
+  f.open_object_section("auth");
+  auth.dump(&f);
+  f.close_section();
+  std::ostringstream os;
+  f.flush(os);
+  const std::string out = os.str();
+
+  for (unsigned char c : out) {
+    ASSERT_LT(c, 0x80) << out;
+  }
+  ASSERT_NE(std::string::npos,
+            out.find("\"access_spec\":\"" + cap + "\"")) << out;
+  ASSERT_NE(std::string::npos,
+            out.find("\"access_spec\":\"allow r\"")) << out;
+}
 
 TEST(AuthRegistry, con_modes)
 {
