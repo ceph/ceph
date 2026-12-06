@@ -1056,6 +1056,26 @@ uint32_t OpsExecuter::get_pool_stripe_width() const {
 }
 
 // Defined here because there is a circular dependency between OpsExecuter and PG
+uint64_t OpsExecuter::get_up_osd_features() const {
+  return pg->get_osdmap()->get_up_osd_features();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+ceph_release_t OpsExecuter::get_require_osd_release() const {
+  return pg->get_osdmap()->require_osd_release;
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+ceph_release_t OpsExecuter::get_require_min_compat_client() const {
+  return pg->get_osdmap()->get_require_min_compat_client();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+seastar::future<uint64_t> OpsExecuter::get_store_min_alloc_size() {
+  return pg->get_backend().get_store_min_alloc_size();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
 version_t OpsExecuter::get_last_user_version() const
 {
   return pg->get_last_user_version();

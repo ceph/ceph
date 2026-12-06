@@ -203,6 +203,10 @@ public:
       return 256;
     }
 
+    uint64_t get_min_alloc_size() const override final {
+      return primary_device->get_block_size();
+    }
+
     kv_limits_t get_kv_limits() const override final {
       const uint64_t max_kv_len = omap_manager::get_max_kv_length();
       return kv_limits_t{
