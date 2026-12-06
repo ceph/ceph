@@ -357,11 +357,26 @@ public:
   pg_scrubbing_status_t get_schedule() const;
   ceph::timespan get_time_scrubbing() const;
 
+  /// are any of the chunk's SnapMapper checks, or of its digest updates,
+  /// still in progress?
   bool has_pending_digest_updates() const {
     return m_digest_updates_pending != 0;
   }
 
+  /// called by each SnapMapper check, and by each digest update, when done
   void on_digest_update_complete(uint64_t generation);
+
+  /**
+   * start_digest_updates
+   *
+   * Start the digest updates recorded by emit_chunk_result() for the
+   * current chunk. Must only be called when none of the chunk's SnapMapper
+   * checks is still in progress: a digest update of a clone modifies the
+   * SnapMapper entry of that clone.
+   *
+   * @return whether there are digest updates to wait for
+   */
+  bool start_digest_updates();
 
   /// Check if scrub should abort due to noscrub/nodeep-scrub flags
   bool should_abort() const;
@@ -372,12 +387,34 @@ public:
   /// Handle mid-scrub abort by re-enqueuing the job
   void on_mid_scrub_abort(delay_cause_t issue);
 
+  /// a clone, and the snaps it should be mapped to in the SnapMapper
+  using clone_snaps_t = std::pair<hobject_t, std::set<snapid_t>>;
+
+  /**
+   * clones_to_check
+   *
+   * Extract, from the local scrub map of a chunk, the clones in that
+   * chunk and the snaps each of them belongs to - according to the
+   * snapset stored in the SS_ATTR of the matching head object. These are
+   * the entries the local SnapMapper is expected to hold.
+   */
+  std::vector<clone_snaps_t> clones_to_check(const ScrubMap &map) const;
+
   /**
    * scan_snaps
    *
-   * Validate the local SnapMapper against the authoritative snapset stored
-   * in each head object's SS_ATTR, and repair any discrepancies.
-   * Called on the primary after each local scrub map is built.
+   * Primary only. Validate the local SnapMapper against the chunk's
+   * snapsets (see clones_to_check()), repairing any discrepancy.
+   *
+   * Called once all the maps of the chunk are in, and the chunk can no
+   * longer be discarded. One ScrubSnapMapperRepair operation is started
+   * per clone. The chunk is not done until all of them are. Moreover: the
+   * chunk's digest updates, recorded by emit_chunk_result(), are only
+   * started once all the checks are done (must be called after
+   * emit_chunk_result(), which resets the count of operations in progress).
+   *
+   * (a replica checks its SnapMapper as part of its chunk scan - see
+   * ScrubScan::run())
    *
    * @param map  The local shard's scrub map for the current chunk
    */
@@ -393,8 +430,15 @@ public:
   /// Track the total number of objects scrubbed across all chunks
   int64_t m_objects_scrubbed_in_chunk{0};
 
+  /// the number of operations started for the current chunk and not yet
+  /// completed. These are, first, the SnapMapper checks & repairs; then,
+  /// once all of those are done, the digest updates.
   unsigned m_digest_updates_pending{0};
   uint64_t m_digest_updates_generation{0};
+
+  /// the digest updates of the current chunk, waiting for the chunk's
+  /// SnapMapper checks to complete
+  std::vector<digest_update_t> m_digest_updates_to_start;
 
   /// Track the total number of items fixed during repair scrub (object copies + stat corrections)
   int m_fixed_count{0};

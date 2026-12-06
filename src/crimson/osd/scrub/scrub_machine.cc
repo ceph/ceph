@@ -144,6 +144,14 @@ sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &event)
         *(context<ChunkState>().range),
         std::move(results));
     }
+    // The chunk's maps were found to be usable. Verify the local SnapMapper
+    // against the snapsets in the primary's map. WaitDigestUpdate waits for
+    // these checks (and the repairs they may perform), and then for the
+    // digest updates recorded by emit_chunk_result(). Those are started
+    // only when the checks are done, as they, too, modify the SnapMapper.
+    if (auto it = maps.find(pg.get_pg_whoami()); it != maps.end()) {
+      m_scrbr->scan_snaps(it->second);
+    }
     return transit<WaitDigestUpdate>();
   }
 }
@@ -152,7 +160,13 @@ WaitDigestUpdate::WaitDigestUpdate(my_context ctx) : ScrubState(ctx)
 {
   DECLARE_LOCALS;
 
-  if (!m_scrbr->has_pending_digest_updates()) {
+  if (m_scrbr->has_pending_digest_updates()) {
+    // SnapMapper checks are in progress. The digest updates are started
+    // when the last of them completes.
+    return;
+  }
+  if (!m_scrbr->start_digest_updates()) {
+    // nothing to wait for
     post_event(ScrubContext::digest_updates_complete_t{});
   }
 }

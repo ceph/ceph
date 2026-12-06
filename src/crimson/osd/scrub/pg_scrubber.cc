@@ -1910,7 +1910,7 @@ void PGScrubber::emit_chunk_result(
 {
   LOG_PREFIX(PGScrubber::emit_chunk_result);
   ++m_digest_updates_generation;
-  const auto digest_updates_generation = m_digest_updates_generation;
+  m_digest_updates_to_start.clear();
   m_digest_updates_pending = 0;
   if (result.has_errors()) {
     ERRORDPP("Scrub errors found. range: {}, result: {}", pg, range, result);
@@ -2073,15 +2073,13 @@ void PGScrubber::emit_chunk_result(
   // object_info_t attrs.  This mirrors classic OSD's submit_digest_fixes /
   // PrimaryLogScrub path: after deep scan the authoritative digest is stored
   // persistently in oi so future scrubs (and repair) can compare against it.
+  // The updates are not started here: a digest update of a clone rewrites
+  // that clone's SnapMapper entry, and must not run while the entry is
+  // being checked (see scan_snaps()). start_digest_updates() is called once
+  // the chunk's SnapMapper checks are done.
   if (m_is_deep && pg.is_primary() && !result.missing_digest.empty()) {
-    DEBUGDPP("submitting {} digest write-backs", pg, result.missing_digest.size());
-    m_digest_updates_pending = result.missing_digest.size();
-    for (auto &du : result.missing_digest) {
-      std::ignore = pg.shard_services.start_operation_may_interrupt<
-        interruptor, ScrubDigestUpdate>(
-          &pg, du.oid, du.data_digest, du.omap_digest,
-          digest_updates_generation);
-    }
+    DEBUGDPP("{} digest write-backs to submit", pg, result.missing_digest.size());
+    m_digest_updates_to_start = std::move(result.missing_digest);
   }
 
   // Track the number of objects scrubbed in this chunk
@@ -2096,9 +2094,37 @@ void PGScrubber::on_digest_update_complete(uint64_t generation)
   }
 
   ceph_assert(m_digest_updates_pending > 0);
-  if (--m_digest_updates_pending == 0) {
+  if (--m_digest_updates_pending > 0) {
+    return;
+  }
+
+  // Either the last of the chunk's SnapMapper checks is done, and the
+  // digest updates can now be started; or the digest updates, too, are done.
+  if (!start_digest_updates()) {
     handle_event(ScrubContext::digest_updates_complete_t{});
   }
+}
+
+bool PGScrubber::start_digest_updates()
+{
+  LOG_PREFIX(PGScrubber::start_digest_updates);
+  ceph_assert(m_digest_updates_pending == 0);
+  if (m_digest_updates_to_start.empty()) {
+    return false;
+  }
+
+  const auto updates = std::exchange(m_digest_updates_to_start, {});
+  DEBUGDPP("submitting {} digest write-backs", pg, updates.size());
+  // as in scan_snaps(): the extra one keeps the count from dropping to zero
+  // while we are still here.
+  m_digest_updates_pending = updates.size() + 1;
+  for (const auto &du : updates) {
+    std::ignore = pg.shard_services.start_operation_may_interrupt<
+      interruptor, ScrubDigestUpdate>(
+        &pg, du.oid, du.data_digest, du.omap_digest,
+        m_digest_updates_generation);
+  }
+  return --m_digest_updates_pending > 0;
 }
 
 int PGScrubber::scrub_process_inconsistent(
@@ -2595,13 +2621,12 @@ void PGScrubber::emit_scrub_result(
     pg.kick_snap_trim("scrub results emitted");
 }
 
-void PGScrubber::scan_snaps(const ScrubMap &map)
+std::vector<PGScrubber::clone_snaps_t> PGScrubber::clones_to_check(
+  const ScrubMap &map) const
 {
-  LOG_PREFIX(PGScrubber::scan_snaps);
+  LOG_PREFIX(PGScrubber::clones_to_check);
   INFODPP("_scan_snaps start", pg);
-  // Parse the scrub map and spawn one ScrubSnapMapperRepair per clone.
-  // The repair op does the blocking KV read + compare + write inside
-  // interruptor::async(), keeping this reactor-thread function non-blocking.
+  std::vector<clone_snaps_t> clones;
 
   hobject_t head;
   SnapSet snapset;
@@ -2640,15 +2665,43 @@ void PGScrubber::scan_snaps(const ScrubMap &map)
         DEBUGDPP("no clone_snaps for {} in {}", pg, hoid, snapset);
         continue;
       }
-      std::set<snapid_t> obj_snaps{p->second.begin(), p->second.end()};
-
-      DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
-               pg, hoid, obj_snaps);
-      std::ignore = pg.get_shard_services().start_operation_may_interrupt<
-        interruptor, ScrubSnapMapperRepair>(
-          &pg, hoid, obj_snaps);
+      clones.emplace_back(
+        hoid, std::set<snapid_t>{p->second.begin(), p->second.end()});
     }
   }
+  return clones;
+}
+
+void PGScrubber::scan_snaps(const ScrubMap &map)
+{
+  LOG_PREFIX(PGScrubber::scan_snaps);
+  // Start one ScrubSnapMapperRepair per clone. The repair op does the
+  // blocking KV read + compare + write inside interruptor::async(), keeping
+  // this reactor-thread function non-blocking.
+  const auto clones = clones_to_check(map);
+
+  // The chunk must wait for these operations: its range, and the PG's
+  // background_process_lock, are held until WaitDigestUpdate is done. That
+  // keeps both the client writes to the chunk's objects and the snap trimmer
+  // away from the mapper entries being checked. The one other writer of
+  // those entries is the scrub itself: the digest update of a clone goes
+  // through SnapMapper::update_snaps(). That is why the chunk's digest
+  // updates are held back until all the checks are done (see
+  // on_digest_update_complete()).
+  // All are accounted for before any is started. The extra one makes sure
+  // the count cannot drop to zero - and the digest updates be started, or
+  // the scrub machine be notified, while it is still processing the event
+  // that got us here - should operations complete before we are done here.
+  // WaitDigestUpdate checks the count on entry.
+  m_digest_updates_pending += clones.size() + 1;
+  for (const auto &[hoid, obj_snaps] : clones) {
+    DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
+             pg, hoid, obj_snaps);
+    std::ignore = pg.get_shard_services().start_operation_may_interrupt<
+      interruptor, ScrubSnapMapperRepair>(
+        &pg, hoid, obj_snaps, m_digest_updates_generation);
+  }
+  --m_digest_updates_pending;
 }
 
 std::string_view PGScrubber::registration_state() const
@@ -2705,6 +2758,7 @@ void PGScrubber::clear_pgscrub_state()
 void PGScrubber::reset_internal_state()
 {
   ++m_digest_updates_generation;
+  m_digest_updates_to_start.clear();
   m_digest_updates_pending = 0;
   clear_queued_or_active();
   m_objects_scrubbed_in_chunk = 0;
