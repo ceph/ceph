@@ -3,7 +3,7 @@ import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
-import { AUTHENTICATION, HOST_TYPE, NO_AUTH } from '~/app/shared/models/nvmeof';
+import { AUTHENTICATION, HOST_TYPE, LISTENER_MODE, NO_AUTH } from '~/app/shared/models/nvmeof';
 import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
 
 @Component({
@@ -16,6 +16,10 @@ export class NvmeofSubsystemsStepFourComponent implements OnInit, TearsheetStep 
   @Input() group!: string;
   @Input() nqn: string = '';
   @Input() listeners: any[] = [];
+  @Input() listenerMode: string = '';
+  @Input() useGroupNetworkMask = false;
+  @Input() subnetMask: string = '';
+  @Input() groupNetworkMasks: string[] = [];
   @Input() hostType: string = HOST_TYPE.SPECIFIC;
   @Input() addedHosts: string[] = [];
   @Input() authType: string = AUTHENTICATION.Unidirectional;
@@ -37,6 +41,25 @@ export class NvmeofSubsystemsStepFourComponent implements OnInit, TearsheetStep 
 
   get listenerCount(): number {
     return this.listeners?.length || 0;
+  }
+
+  get listenersSummary(): string {
+    if (this.listenerCount > 0) {
+      return $localize`${this.listenerCount} listener(s) added`;
+    }
+    if (this.listenerMode === LISTENER_MODE.AUTO_FETCH) {
+      if (this.useGroupNetworkMask) {
+        const masks = (this.groupNetworkMasks || []).filter((mask) => !!mask?.trim());
+        return masks.length
+          ? $localize`Auto-fetched using gateway group discovery networks (${masks.join(', ')})`
+          : $localize`Auto-fetched using gateway group discovery networks`;
+      }
+      if (this.subnetMask?.trim()) {
+        return $localize`Auto-fetched using network mask ${this.subnetMask.trim()}`;
+      }
+      return $localize`Auto-fetched listeners`;
+    }
+    return $localize`None selected`;
   }
 
   get hostAccessLabel(): string {
