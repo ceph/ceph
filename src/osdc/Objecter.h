@@ -194,12 +194,20 @@ struct ObjectOperation {
     osd_op.op.writesame.data_length = bl.length();
     osd_op.indata.claim_append(bl);
   }
+  // indata is still empty here, and append() to an empty bufferlist
+  // allocates a whole append buffer (about 4 KiB) however short the name,
+  // which the op then keeps: copy the name into a buffer of its size.
+  static void add_xattr_name(ceph::buffer::list& indata, const char *name,
+			     unsigned len) {
+    if (len)
+      indata.push_back(ceph::buffer::copy(name, len));
+  }
   void add_xattr(int op, const char *name, const ceph::buffer::list& data) {
     OSDOp& osd_op = add_op(op);
     osd_op.op.xattr.name_len = (name ? strlen(name) : 0);
     osd_op.op.xattr.value_len = data.length();
     if (name)
-      osd_op.indata.append(name, osd_op.op.xattr.name_len);
+      add_xattr_name(osd_op.indata, name, osd_op.op.xattr.name_len);
     osd_op.indata.append(data);
   }
   void add_xattr_cmp(int op, const char *name, uint8_t cmp_op,
@@ -210,14 +218,14 @@ struct ObjectOperation {
     osd_op.op.xattr.cmp_op = cmp_op;
     osd_op.op.xattr.cmp_mode = cmp_mode;
     if (name)
-      osd_op.indata.append(name, osd_op.op.xattr.name_len);
+      add_xattr_name(osd_op.indata, name, osd_op.op.xattr.name_len);
     osd_op.indata.append(data);
   }
   void add_xattr(int op, std::string_view name, const ceph::buffer::list& data) {
     OSDOp& osd_op = add_op(op);
     osd_op.op.xattr.name_len = name.size();
     osd_op.op.xattr.value_len = data.length();
-    osd_op.indata.append(name.data(), osd_op.op.xattr.name_len);
+    add_xattr_name(osd_op.indata, name.data(), osd_op.op.xattr.name_len);
     osd_op.indata.append(data);
   }
   void add_xattr_cmp(int op, std::string_view name, uint8_t cmp_op,
@@ -228,7 +236,7 @@ struct ObjectOperation {
     osd_op.op.xattr.cmp_op = cmp_op;
     osd_op.op.xattr.cmp_mode = cmp_mode;
     if (!name.empty())
-      osd_op.indata.append(name.data(), osd_op.op.xattr.name_len);
+      add_xattr_name(osd_op.indata, name.data(), osd_op.op.xattr.name_len);
     osd_op.indata.append(data);
   }
   void add_call(int op, std::string_view cname, std::string_view method,
