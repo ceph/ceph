@@ -53,7 +53,8 @@ void ZeroCopyClient::queue_user_cb(Client* clnt, IoCallback cb, int64_t result,
 /**
  * Filer read completion. Objecter may invoke without client_lock; we take it for
  * size/cap/short-read bookkeeping, drop it for buffer assembly / decrypt and
- * for Filer submit, then run the user callback.
+ * for Filer submit, then queue the user callback on objecter_finisher (never
+ * invoke @c cb inline on a messenger worker).
  *
  * Ownership: complete() deletes this only when finish_step() returns true.
  * A short-read retry path returns false after submit() and must not touch any
@@ -61,7 +62,9 @@ void ZeroCopyClient::queue_user_cb(Client* clnt, IoCallback cb, int64_t result,
  * delete this once client_lock is released.
  *
  * API payload is always plaintext: ciphertext from Filer is decrypted in place
- * via decrypt_bl before the user callback (copy into a new bufferlist).
+ * via decrypt_bl before the user callback is queued (copy into a new
+ * bufferlist). Decrypt may still run on the messenger thread; only @c cb is
+ * deferred to the finisher.
  */
 class C_ZC_Read : public Context {
 public:
@@ -294,7 +297,9 @@ public:
       out = std::move(*bl);
     }
     lock.unlock();
-    user_cb(IoResult{r, std::move(out)});
+    // Match early-error / write paths: never call the user callback on the
+    // Objecter messenger worker (blocking cb would stall OSD replies).
+    ZeroCopyClient::queue_user_cb(clnt, std::move(user_cb), r, std::move(out));
     return true;
   }
 };

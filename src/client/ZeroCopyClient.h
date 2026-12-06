@@ -44,6 +44,10 @@ struct IoResult {
   bufferlist data; ///< read payload; empty on write
 };
 
+/**
+ * User I/O completion. Always delivered on Client::objecter_finisher — never
+ * invoked inline on an OSD messenger worker. Must not block.
+ */
 using IoCallback = std::function<void(IoResult&&)>;
 
 /**

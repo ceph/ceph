@@ -104,6 +104,14 @@ ceph_bufferlist* ceph_bufferlist_claim_iov(const struct iovec* iov, int iovcnt,
                                            ceph_buffer_deleter_t del,
                                            void* priv);
 
+/**
+ * Completion for @c ceph_ll_async_read / @c ceph_ll_async_write.
+ *
+ * @p c must remain valid until @c cb runs: the submit path captures the
+ * pointer. @c cb is delivered on the client's objecter_finisher thread (not
+ * an OSD messenger worker) and must not block or call blocking libcephfs
+ * APIs that can wait on further OSD traffic.
+ */
 struct ceph_io_completion {
   void (*cb)(int64_t result, ceph_bufferlist* data, void* priv);
   void* priv;
@@ -127,9 +135,16 @@ enum {
  * encrypts/decrypts internally (buffer copies); callers still put/fill
  * plaintext handles as usual.
  *
- * async_read: on success, @c cb receives an owned @p data handle (put after use).
+ * Completions: @p c must stay valid until @c cb runs. @c cb runs on
+ * objecter_finisher and must not block.
+ *
+ * async_read: on success with a non-empty payload, @c cb receives an owned
+ * @p data handle (put after use). For a successful 0-byte read (EOF / zero
+ * length), @p data is NULL — there is no handle to put. On error, @p data is
+ * also NULL.
  * async_write: always consumes @p data when non-NULL (every return path).
  * @p flags is a bitwise-OR of @c CEPH_LL_WRITE_* (0 = no post-write fsync).
+ * Write @c cb always receives @p data == NULL.
  */
 int ceph_ll_async_read(struct ceph_mount_info* cmount, struct Fh* fh,
                        uint64_t off, uint64_t len,
