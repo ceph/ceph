@@ -6778,6 +6778,7 @@ void RGWCopyObj::execute(optional_yield y)
     s->object->set_instance(version_id);
   } else if (s->bucket->versioning_enabled()) {
     s->object->gen_rand_obj_instance_name();
+    version_id = s->object->get_instance();
   }
 
   s->src_object->set_atomic(true);
@@ -6804,6 +6805,24 @@ void RGWCopyObj::execute(optional_yield y)
       return;
     }
     obj_size = s->src_object->get_size();
+
+    // remember which version of the source is copied. without a versionId
+    // in x-amz-copy-source, resolve the current version and copy exactly
+    // that one, so the response names the version that was copied
+    if (s->src_object->get_bucket()->versioned()) {
+      if (s->src_object->get_instance().empty()) {
+        std::unique_ptr<rgw::sal::Object::ReadOp> read_op =
+          s->src_object->get_read_op();
+        op_ret = read_op->prepare(s->yield, this);
+        if (op_ret < 0) {
+          return;
+        }
+      }
+      copy_source_version_id = s->src_object->get_instance();
+      if (copy_source_version_id.empty()) {
+        copy_source_version_id = "null";
+      }
+    }
 
     /* Check if the src object is cloud-tiered */
     bufferlist bl;
