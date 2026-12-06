@@ -123,6 +123,12 @@ SnapTrimEvent::start()
     logger().debug("{}: awaiting completion ({} subevent(s))", *this, to_trim.size());
     co_await subop_blocker.interruptible_wait_completion();
     logger().debug("{}: all subevents completed this round", *this);
+    // The corrupt clone is still in the mapper. Another pass would select
+    // it again and the trim operation would never finish.
+    if (pg->get_peering_state().state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      logger().debug("{}: snaptrim_error set, stopping", *this);
+      co_return seastar::stop_iteration::yes;
+    }
   }
 
   if (needs_pause) {
