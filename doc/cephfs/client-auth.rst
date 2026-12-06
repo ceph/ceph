@@ -51,8 +51,8 @@ This results in::
 
  client.foo
    key: *key*
-   caps: [mds] allow r, allow rw path=/bar
-   caps: [mon] allow r
+   caps: [mds] allow r fsname=cephfs_a, allow rw fsname=cephfs_a path=/bar
+   caps: [mon] allow r fsname=cephfs_a
    caps: [osd] allow rw tag cephfs data=cephfs_a
 
 To completely restrict the client to the ``bar`` directory, omit the
@@ -298,7 +298,7 @@ Client ``someuser`` is authorized for only one file system:
     [client.someuser]
         key = AQBPSARfg8hCJRAAEegIxjlm7VkHuiuntm6wsA==
         caps mds = "allow rw fsname=cephfs"
-        caps mon = "allow r"
+        caps mon = "allow r fsname=cephfs"
         caps osd = "allow rw tag cephfs data=cephfs"
 
 Mounting ``cephfs1`` on the already-created mount point  ``/mnt/cephfs1``  with
@@ -324,7 +324,9 @@ Mounting ``cephfs1`` on the already-created mount point  ``/mnt/cephfs1``  with
 
     ceph-fuse on /mnt/cephfs1 type fuse.ceph-fuse (rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other)
 
-Mounting ``cephfs2`` with ``someuser`` does not work:
+Mounting ``cephfs2`` with ``someuser`` does not work. The Monitor capability
+names only ``cephfs``, so the client cannot see ``cephfs2``, and the mount
+fails as though ``cephfs2`` does not exist:
 
 .. prompt:: bash #
 
@@ -333,7 +335,7 @@ Mounting ``cephfs2`` with ``someuser`` does not work:
 ::
 
    ceph-fuse[96599]: starting ceph client
-   ceph-fuse[96599]: ceph mount failed with (1) Operation not permitted
+   ceph-fuse[96599]: ceph mount failed with (2) No such file or directory
 
 Root squash
 ===========
