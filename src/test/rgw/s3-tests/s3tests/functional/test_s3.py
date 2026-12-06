@@ -6361,6 +6361,34 @@ def test_multipart_copy_small():
     assert size == response['ContentLength']
     _check_key_content(src_key, src_bucket_name, dest_key, dest_bucket_name)
 
+def test_multipart_upload_id_with_dot():
+    # key 'a' with upload id 'b.<id>' is not the upload <id> of key 'a.b'
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    response = client.create_multipart_upload(Bucket=bucket_name, Key='a.b')
+    upload_id = response['UploadId']
+    response = client.upload_part(Bucket=bucket_name, Key='a.b', UploadId=upload_id, PartNumber=1, Body='x')
+    parts = [{'ETag': response['ETag'].strip('"'), 'PartNumber': 1}]
+    other_id = 'b.' + upload_id
+
+    def check_no_such_upload(fn, **kwargs):
+        e = assert_raises(ClientError, fn, Bucket=bucket_name, Key='a', UploadId=other_id, **kwargs)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 404
+        assert error_code == 'NoSuchUpload'
+
+    check_no_such_upload(client.list_parts)
+    check_no_such_upload(client.upload_part, PartNumber=2, Body='y')
+    check_no_such_upload(client.complete_multipart_upload, MultipartUpload={'Parts': parts})
+    check_no_such_upload(client.abort_multipart_upload)
+
+    response = client.list_parts(Bucket=bucket_name, Key='a.b', UploadId=upload_id)
+    assert [part['PartNumber'] for part in response['Parts']] == [1]
+    client.complete_multipart_upload(Bucket=bucket_name, Key='a.b', UploadId=upload_id, MultipartUpload={'Parts': parts})
+    response = client.get_object(Bucket=bucket_name, Key='a.b')
+    assert _get_body(response) == 'x'
+
 def test_multipart_copy_invalid_range():
     client = get_client()
     src_key = 'source'
