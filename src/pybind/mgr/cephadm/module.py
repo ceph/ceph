@@ -32,6 +32,7 @@ from typing import List, Dict, Optional, Callable, Tuple, TypeVar, \
     Awaitable, Iterator
 
 import datetime
+import time
 import os
 import random
 import multiprocessing.pool
@@ -256,6 +257,17 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             type='secs',
             default=30 * 60,
             desc='How frequently cephadm should check for the presence of stray daemons',
+        ),
+        Option(
+            'osd_restart_settle_time',
+            type='secs',
+            default=30,
+            min=0,
+            desc='How long to wait after an OSD is restarted before restarting '
+            'another OSD for a spec or config change',
+            long_desc='Right after an OSD restarts, the PG statistics in the mgr can '
+            'still show its PGs as active, so `osd ok-to-stop` can pass for '
+            'another OSD of the same PGs. 0 disables the wait.',
         ),
         Option(
             'mode',
@@ -705,6 +717,9 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         super(CephadmOrchestrator, self).__init__(*args, **kwargs)
         self._cluster_fsid: str = self.get('mon_map')['fsid']
         self.last_monmap: Optional[datetime.datetime] = None
+        # time.monotonic() of the last time cephadm restarted, stopped or
+        # started an OSD
+        self.last_osd_restart: Optional[float] = None
         # cephadm module always needs access to the real cryptography module
         # for asyncssh. It is always permitted to use the internal
         # cryptocaller.
@@ -734,6 +749,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.host_check_interval = 0
             self.upgrade_cpu_isa_check = True
             self.stray_daemon_check_interval = 0
+            self.osd_restart_settle_time = 0
             self.max_count_per_host = 0
             self.mode = ''
             self.container_image_base = ''
@@ -3491,12 +3507,39 @@ Then run the following:
         self.log.debug(f'mon.{daemon_spec.daemon_id} public network changed, redeploy instead of restart')
         return True
 
+    def _osd_clock(self) -> float:
+        return time.monotonic()
+
+    def seconds_since_osd_restart(self) -> Optional[float]:
+        if self.last_osd_restart is None:
+            return None
+        return self._osd_clock() - self.last_osd_restart
+
     def _daemon_action(self,
                        daemon_spec: CephadmDaemonDeploySpec,
                        action: str,
                        image: Optional[str] = None,
                        skip_restart_for_reconfig: bool = False,
                        send_signal_to_daemon: Optional[str] = None) -> str:
+        restarts_osd = daemon_spec.daemon_type == 'osd' and not (
+            action == 'reconfig' and skip_restart_for_reconfig)
+        try:
+            return self._run_daemon_action(daemon_spec, action, image,
+                                           skip_restart_for_reconfig,
+                                           send_signal_to_daemon)
+        finally:
+            # Taken once the action returns (or fails, as the OSD may have
+            # stopped anyway), so a slow redeploy does not use up the settle
+            # time that follows it.
+            if restarts_osd:
+                self.last_osd_restart = self._osd_clock()
+
+    def _run_daemon_action(self,
+                           daemon_spec: CephadmDaemonDeploySpec,
+                           action: str,
+                           image: Optional[str],
+                           skip_restart_for_reconfig: bool,
+                           send_signal_to_daemon: Optional[str]) -> str:
         self._daemon_action_set_image(action, image, daemon_spec.daemon_type,
                                       daemon_spec.daemon_id)
 
