@@ -270,6 +270,39 @@ describe('NfsClusterFormComponent', () => {
     expect(payload.ingress_mode).toBe(IngressMode.KeepaliveOnly);
   });
 
+  it('should force one service instance when keepalive-only is selected', () => {
+    const count = component.nfsForm.get('count');
+    count.setValue(3);
+    component.nfsForm.get('ingress').setValue(true);
+    component.nfsForm.get('ingress_mode').setValue(IngressMode.KeepaliveOnly);
+
+    expect(count.value).toBe(1);
+    expect(count.disabled).toBe(true);
+
+    component.nfsForm.get('ingress_mode').setValue(IngressMode.HaproxyProtocol);
+    expect(count.disabled).toBe(false);
+  });
+
+  it('should submit a service count of 1 for keepalive-only', () => {
+    spyOn(nfsService, 'createCluster').and.returnValue(of(new HttpResponse<null>()));
+    spyOn(taskWrapper, 'wrapTaskAroundCall').and.callFake(
+      (opts: { call: Observable<HttpResponse<null>> }) => opts.call
+    );
+
+    component.nfsForm.get('cluster_id').setValue('nfs-ko');
+    component.nfsForm.get('count').setValue(3);
+    component.nfsForm.get('ingress').setValue(true);
+    component.nfsForm.get('virtual_ip').setValue('10.20.0.100/24');
+    component.nfsForm.get('ingress_mode').setValue(IngressMode.KeepaliveOnly);
+    component.nfsForm.get('ingress_placement_mode').setValue('custom');
+    component.selectedIngressHosts = ['node1', 'node2'];
+    component.submitAction();
+
+    const payload = (nfsService.createCluster as jasmine.Spy).calls.mostRecent().args[0];
+    expect(payload.placement.count).toBe(1);
+    expect(payload.ingress_placement.count).toBe(1);
+  });
+
   it('should exclude networks and bind_addrs from the payload when keepalive-only is selected', () => {
     spyOn(nfsService, 'createCluster').and.returnValue(of(new HttpResponse<null>()));
     spyOn(taskWrapper, 'wrapTaskAroundCall').and.callFake(

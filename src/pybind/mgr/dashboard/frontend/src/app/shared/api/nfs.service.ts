@@ -2,8 +2,8 @@ import { HttpClient, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 
 import { Observable, throwError } from 'rxjs';
-import { NFSCluster, NFSClusterPayload } from '~/app/ceph/nfs/models/nfs.model';
-
+import { NFSCluster, NFSClusterPayload, NfsFormModel } from '~/app/ceph/nfs/models/nfs.model';
+import { NFSBwIopConfig, QOSTypeItem } from '~/app/ceph/nfs/models/nfs-cluster-config';
 import { NfsFSAbstractionLayer, SUPPORTED_FSAL } from '~/app/ceph/nfs/models/nfs.fsal';
 import { ApiClient } from '~/app/shared/api/api-client';
 
@@ -45,13 +45,30 @@ export class NfsService extends ApiClient {
       disabled: false
     }
   ];
+  qosType: QOSTypeItem[] = [
+    {
+      key: $localize`Shares only`,
+      value: 'PerShare',
+      help: $localize`Allows individual per share setting of export and client bandwidth`
+    },
+    {
+      key: $localize`Clients only`,
+      value: 'PerClient',
+      help: $localize`Allows individual per client setting of export and client bandwidth`
+    },
+    {
+      key: $localize`Shares and clients both`,
+      value: 'PerShare_PerClient',
+      help: $localize`Allows individual per share and per client setting of export and client bandwidth`
+    }
+  ];
+
   nfsSquash = {
     no_root_squash: ['no_root_squash', 'noidsquash', 'none'],
     root_id_squash: ['root_id_squash', 'rootidsquash', 'rootid'],
     root_squash: ['root_squash', 'rootsquash', 'root'],
     all_squash: ['all_squash', 'allsquash', 'all', 'allanonymous', 'all_anonymous']
   };
-
   constructor(private http: HttpClient) {
     super();
   }
@@ -62,8 +79,8 @@ export class NfsService extends ApiClient {
     });
   }
 
-  get(clusterId: string, exportId: string) {
-    return this.http.get(`${this.apiPath}/export/${clusterId}/${exportId}`);
+  get(clusterId: string, exportId: string): Observable<NfsFormModel> {
+    return this.http.get<NfsFormModel>(`${this.apiPath}/export/${clusterId}/${exportId}`);
   }
 
   create(nfs: any) {
@@ -126,6 +143,41 @@ export class NfsService extends ApiClient {
     return this.http.delete<null>(`${this.apiPath}/cluster/${clusterId}`, {
       headers: { Accept: this.getVersionHeaderValue(1, 0) },
       observe: 'response'
+    });
+  }
+
+  applyClusterQos(obj: NFSBwIopConfig) {
+    return this.http.patch(`${this.apiPath}/cluster/qos`, obj, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      observe: 'response'
+    });
+  }
+
+  getClusterBandwidthOpsConfig(clusterId: string): Observable<NFSBwIopConfig> {
+    return this.http.get<NFSBwIopConfig>(`${this.apiPath}/cluster/qos`, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      params: { cluster_id: clusterId }
+    });
+  }
+
+  enableQosForExports(exportObj: NFSBwIopConfig) {
+    return this.http.patch(`${this.apiPath}/export/qos`, exportObj, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      observe: 'response'
+    });
+  }
+
+  enableQosOpsForExports(exportObj: NFSBwIopConfig) {
+    return this.http.patch(`${this.apiPath}/export/qos/ops`, exportObj, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      observe: 'response'
+    });
+  }
+
+  getExportBandwidthOpsConfig(clusterId: string, pseudoPath: string): Observable<NFSBwIopConfig> {
+    return this.http.get<NFSBwIopConfig>(`${this.apiPath}/export/qos`, {
+      headers: { Accept: this.getVersionHeaderValue(1, 0) },
+      params: { cluster_id: clusterId, pseudo_path: pseudoPath }
     });
   }
 }
