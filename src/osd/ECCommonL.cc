@@ -440,13 +440,14 @@ void ECCommonL::ReadPipeline::do_read_op(ReadOp &op)
     bool need_attrs = i->second.want_attrs;
 
     for (auto j = i->second.need.begin();
-	 j != i->second.need.end();
-	 ++j) {
+         j != i->second.need.end();
+         ++j) {
+      auto &request = messages[j->first].requests[i->first];
       if (need_attrs) {
-	messages[j->first].attrs_to_read.insert(i->first);
-	need_attrs = false;
+        request.want_attrs = true;
+        need_attrs = false;
       }
-      messages[j->first].subchunks[i->first] = j->second;
+      request.subchunks = j->second;
       op.obj_to_source[i->first].insert(j->first);
       op.source_to_obj[j->first].insert(i->first);
     }
@@ -454,13 +455,14 @@ void ECCommonL::ReadPipeline::do_read_op(ReadOp &op)
       auto p = make_pair(read.offset, read.size);
       pair<uint64_t, uint64_t> chunk_off_len = sinfo.chunk_aligned_offset_len_to_chunk(p);
       for (auto k = i->second.need.begin();
-	   k != i->second.need.end();
-	   ++k) {
-	messages[k->first].to_read[i->first].push_back(
-	  boost::make_tuple(
-	    chunk_off_len.first,
-	    chunk_off_len.second,
-	    read.flags));
+           k != i->second.need.end();
+           ++k) {
+        auto &request = messages[k->first].requests[i->first];
+        request.to_read.push_back(
+          boost::make_tuple(
+            chunk_off_len.first,
+            chunk_off_len.second,
+            read.flags));
       }
       ceph_assert(!need_attrs);
     }
