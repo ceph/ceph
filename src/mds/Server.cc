@@ -10799,6 +10799,17 @@ void Server::handle_peer_rename_prep(const MDRequestRef& mdr)
       //  - avoid concurrent updates to the inode
       //     (this could also be accomplished with the versionlock)
       int allowance = 3; // 1 for the mdr auth_pin, 1 for the link lock, 1 for the snap lock
+      if (auto hold = g_conf().get_val<double>("mds_inject_rename_peer_freeze_hold");
+	  unlikely(hold > 0) && inject_rename_freeze_held.insert(mdr->reqid).second) {
+	CInode *srci = srcdnl->get_inode();
+	srci->auth_pin(this);
+	dout(0) << __func__ << " holding the freeze of " << *srci << " for " << hold
+		<< "s (injected)" << dendl;
+	mds->timer.add_event_after(hold, new LambdaContext([this, srci](int r) {
+	      dout(0) << "releasing the injected freeze hold on " << *srci << dendl;
+	      srci->auth_unpin(this);
+	    }));
+      }
       dout(10) << " freezing srci " << *srcdnl->get_inode() << " with allowance " << allowance << dendl;
       bool frozen_inode = srcdnl->get_inode()->freeze_inode(allowance);
 
@@ -10960,6 +10971,15 @@ void Server::_logged_peer_rename(const MDRequestRef& mdr,
 				  CDentry *srcdn, CDentry *destdn, CDentry *straydn)
 {
   dout(10) << "_logged_peer_rename " << *mdr << dendl;
+
+  if (auto delay = g_conf().get_val<double>("mds_inject_rename_peer_logged_delay");
+      unlikely(delay > 0) && inject_rename_logged_delayed.insert(mdr->reqid).second) {
+    dout(0) << __func__ << " delaying " << *mdr << " by " << delay << "s (injected)" << dendl;
+    mds->timer.add_event_after(delay, new LambdaContext([this, mdr, srcdn, destdn, straydn](int r) {
+	  _logged_peer_rename(mdr, srcdn, destdn, straydn);
+	}));
+    return;
+  }
 
   // prepare ack
   ref_t<MMDSPeerRequest> reply;

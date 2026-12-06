@@ -12279,6 +12279,15 @@ void MDCache::fragment_freeze_dirs(const std::vector<CDir*>& dirs)
     dir->state_set(CDir::STATE_FRAGMENTING);
     dir->freeze_dir();
     ceph_assert(dir->is_freezing_dir());
+    if (auto hold = g_conf().get_val<double>("mds_inject_fragment_freeze_hold");
+	unlikely(hold > 0)) {
+      dir->auth_pin(this);
+      dout(0) << "holding " << *dir << " freezing for " << hold << "s (injected)" << dendl;
+      mds->timer.add_event_after(hold, new LambdaContext([this, dir](int r) {
+	    dout(0) << "releasing the injected freeze hold on " << *dir << dendl;
+	    dir->auth_unpin(this);
+	  }));
+    }
 
     if (dir->is_subtree_root())
       any_subtree = true;
