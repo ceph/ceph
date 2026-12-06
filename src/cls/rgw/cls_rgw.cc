@@ -2109,21 +2109,51 @@ static int rgw_bucket_refresh_instance(cls_method_context_t hctx, bufferlist *in
    * change and no stats change; complete_op already accounted the size
    * delta.
    */
+  if (!entry.exists) {
+    CLS_LOG(10, "%s: key=%s has no data (exists=false), skipping",
+            __func__, op.key.to_string().c_str());
+    return 0;
+  }
   if (!(entry.flags & rgw_bucket_dir_entry::FLAG_VER)) {
     CLS_LOG(10, "%s: key=%s is not a versioned instance, skipping",
             __func__, op.key.to_string().c_str());
     return 0;
   }
 
+  /*
+   * Update only an existing list entry: a missing one belongs to a version
+   * whose list entry was removed (unlinked, or by a racing op). Keep its
+   * flags, as complete_op resets the data entry's flags and so clears
+   * FLAG_CURRENT on it. Drop its pending ops: prepare_op and complete_op
+   * maintain those on the data entry, and nothing ever completes or cancels
+   * a tag on the list entry, so a copied one would stay forever and make
+   * every listing check the object's head.
+   */
   string list_idx;
   get_list_index_key(entry, &list_idx);
-  if (idx != list_idx) {
-    rc = write_entry(hctx, entry, list_idx, header);
-    if (rc < 0) {
-      CLS_LOG(0, "ERROR: %s: write_entry key=%s rc=%d",
-              __func__, op.key.to_string().c_str(), rc);
-      return rc;
-    }
+  rgw_bucket_dir_entry list_entry;
+  rc = read_index_entry(hctx, list_idx, &list_entry);
+  if (rc == -ENOENT) {
+    CLS_LOG(10, "%s: no list entry for key=%s, nothing to refresh", __func__,
+            op.key.to_string().c_str());
+    return 0;
+  }
+  if (rc < 0) {
+    CLS_LOG(1, "ERROR: %s: read list entry key=%s rc=%d", __func__,
+            op.key.to_string().c_str(), rc);
+    return rc;
+  }
+  // the key and versioned epoch are the same, as list_idx was built from them
+  const auto flags = list_entry.flags;
+  list_entry = std::move(entry);
+  list_entry.flags = flags;
+  list_entry.pending_map.clear();
+
+  rc = write_entry(hctx, list_entry, list_idx, header);
+  if (rc < 0) {
+    CLS_LOG(0, "ERROR: %s: write_entry key=%s rc=%d", __func__,
+            op.key.to_string().c_str(), rc);
+    return rc;
   }
 
   return write_bucket_header(hctx, &header); /* updates header version */

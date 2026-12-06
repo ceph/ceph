@@ -69,10 +69,15 @@ void index_prepare(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_
   ASSERT_EQ(0, ioctx.operate(oid, &op));
 }
 
+// olh_tag defaults to the op tag. every version linked to one olh must use
+// the same olh tag, or link_olh fails with ECANCELED. link = false completes
+// the op on an instance entry without linking it, as a rewrite of a version
+// does
 void index_complete(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_op,
                     const string& tag, int epoch, const cls_rgw_obj_key& key,
                     rgw_bucket_dir_entry_meta& meta, uint16_t bi_flags = 0,
-                    bool log_op = true)
+                    bool log_op = true, const string& olh_tag = "",
+                    bool link = true)
 {
   ObjectWriteOperation op;
   rgw_bucket_entry_ver ver;
@@ -81,11 +86,11 @@ void index_complete(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index
   meta.accounted_size = meta.size;
   cls_rgw_bucket_complete_op(op, index_op, tag, ver, key, meta, nullptr, log_op, bi_flags, nullptr);
   ASSERT_EQ(0, ioctx.operate(oid, &op));
-  if (!key.instance.empty()) {
-    bufferlist olh_tag;
-    olh_tag.append(tag);
+  if (link && !key.instance.empty()) {
+    bufferlist olh_tag_bl;
+    olh_tag_bl.append(olh_tag.empty() ? tag : olh_tag);
     rgw_zone_set zone_set;
-    ASSERT_EQ(0, cls_rgw_bucket_link_olh(ioctx, oid, key, olh_tag,
+    ASSERT_EQ(0, cls_rgw_bucket_link_olh(ioctx, oid, key, olh_tag_bl,
                                          false, tag, &meta, epoch,
                                          ceph::real_time{}, true, true, zone_set));
   }
@@ -827,6 +832,369 @@ TEST_P(TestClsRgw, index_list_resume_after_null_version)
   // "null" past an unversioned entry moves on to the next name
   ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"e", "null"}, entry));
   EXPECT_EQ(cls_rgw_obj_key("f"), entry.key);
+}
+
+static void complete_unlinked(librados::IoCtx& ioctx, const string& oid,
+                              RGWModifyOp index_op, const string& tag,
+                              int epoch, const cls_rgw_obj_key& key,
+                              rgw_bucket_dir_entry_meta& meta)
+{
+  index_complete(ioctx, oid, index_op, tag, epoch, key, meta, 0, true, "",
+                 false);
+}
+
+static void refresh_instance(librados::IoCtx& ioctx, const string& oid,
+                             const cls_rgw_obj_key& key)
+{
+  ObjectWriteOperation op;
+  cls_rgw_bucket_refresh_instance(op, key);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+}
+
+// the listed entries of a key's versions, newest first
+static void list_versions(librados::IoCtx& ioctx, const string& oid,
+                          const string& name,
+                          vector<rgw_bucket_dir_entry>& entries)
+{
+  rgw_cls_list_ret listing;
+  list_entries(ioctx, oid, 100, listing);
+  entries.clear();
+  for (const auto& [idx, entry] : listing.dir.m) {
+    if (entry.key.name == name) {
+      entries.push_back(entry);
+    }
+  }
+}
+
+static void read_bi_entry(librados::IoCtx& ioctx, const string& oid,
+                          BIIndexType type, const cls_rgw_obj_key& key,
+                          rgw_cls_bi_entry& bi_entry,
+                          rgw_bucket_dir_entry& entry)
+{
+  ASSERT_EQ(0, cls_rgw_bi_get(ioctx, oid, type, key, &bi_entry));
+  auto p = bi_entry.data.cbegin();
+  decode(entry, p);
+}
+
+static void write_bi_entry(librados::IoCtx& ioctx, const string& oid,
+                           rgw_cls_bi_entry bi_entry,
+                           const rgw_bucket_dir_entry& entry)
+{
+  bi_entry.data.clear();
+  encode(entry, bi_entry.data);
+  ASSERT_EQ(0, cls_rgw_bi_put(ioctx, oid, bi_entry));
+}
+
+// a rewrite of a version writes its instance entry without relinking it.
+// the refresh copies the instance entry into the list entry that the
+// listings read, keeping the list entry's flags (complete_op clears
+// FLAG_CURRENT on the instance entry) and its place
+TEST_P(TestClsRgw, index_refresh_instance)
+{
+  string bucket_oid = str_int("bucket", 130);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+
+  cls_rgw_obj_key v1("obj", "v1"), v2("obj", "v2");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", v1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", 1, v1, meta,
+                 0, true, "olh-obj");
+  // v2's list entry takes a copy of the pending op of a racing write, which
+  // is canceled after v2 is linked
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v2", v2, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-race", v2, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v2", 2, v2, meta,
+                 0, true, "olh-obj");
+  ASSERT_NO_FATAL_FAILURE(complete_unlinked(ioctx, bucket_oid, CLS_RGW_OP_CANCEL,
+                                            "tag-race", 2, v2, meta));
+
+  vector<rgw_bucket_dir_entry> before;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", before));
+  ASSERT_EQ(2u, before.size());
+  ASSERT_EQ(v2, before[0].key);
+  ASSERT_TRUE(before[0].is_current());
+  ASSERT_EQ(1u, before[0].pending_map.count("tag-race"));
+  ASSERT_EQ(v1, before[1].key);
+  ASSERT_FALSE(before[1].is_current());
+
+  // rewrite both versions to another storage class
+  rgw_bucket_dir_entry_meta cold = meta;
+  cold.storage_class = "COLD";
+  cold.size = 2048;
+  for (const auto& v : {v1, v2}) {
+    const string tag = "tag-rewrite-" + v.instance;
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, v, loc);
+    ASSERT_NO_FATAL_FAILURE(complete_unlinked(ioctx, bucket_oid, CLS_RGW_OP_ADD,
+                                              tag, 3, v, cold));
+  }
+  rgw_cls_bi_entry bi_entry;
+  rgw_bucket_dir_entry instance;
+  ASSERT_NO_FATAL_FAILURE(read_bi_entry(ioctx, bucket_oid, BIIndexType::Instance,
+                                        v2, bi_entry, instance));
+  ASSERT_FALSE(instance.is_current());
+
+  // the listings still show the old metadata
+  vector<rgw_bucket_dir_entry> entries;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", entries));
+  ASSERT_EQ(2u, entries.size());
+  ASSERT_EQ("", entries[0].meta.storage_class);
+  ASSERT_EQ("", entries[1].meta.storage_class);
+
+  for (const auto& v : {v1, v2}) {
+    ASSERT_NO_FATAL_FAILURE(refresh_instance(ioctx, bucket_oid, v));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", entries));
+  ASSERT_EQ(2u, entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = entries[i];
+    EXPECT_EQ(before[i].key, entry.key);
+    EXPECT_EQ(before[i].flags, entry.flags);
+    EXPECT_EQ(before[i].versioned_epoch, entry.versioned_epoch);
+    EXPECT_EQ("COLD", entry.meta.storage_class);
+    EXPECT_EQ(2048u, entry.meta.size);
+    EXPECT_EQ("tag-rewrite-" + entry.key.instance, entry.tag);
+    EXPECT_EQ(3u, entry.ver.epoch);
+    // the stale pending op isn't kept
+    EXPECT_TRUE(entry.pending_map.empty());
+  }
+  EXPECT_TRUE(entries[0].is_current());
+  EXPECT_FALSE(entries[1].is_current());
+}
+
+// the null version of a key with an olh lives in the null instance entry
+// behind the key's version marker, which the refresh must leave as it is
+TEST_P(TestClsRgw, index_refresh_null_instance)
+{
+  string bucket_oid = str_int("bucket", 131);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+
+  cls_rgw_obj_key v1("obj", "v1"), null_version("obj");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", v1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", 1, v1, meta,
+                 0, true, "olh-obj");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-null", null_version, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-null", 1, null_version, meta,
+                 0, true, "olh-obj");
+  ASSERT_NO_FATAL_FAILURE(
+      link_null_version(ioctx, bucket_oid, "obj", "olh-obj", false, meta));
+
+  vector<rgw_bucket_dir_entry> before;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", before));
+  ASSERT_EQ(2u, before.size());
+  ASSERT_EQ(null_version, before[0].key);
+  ASSERT_TRUE(before[0].is_current());
+  ASSERT_EQ(v1, before[1].key);
+
+  rgw_bucket_dir_entry_meta cold = meta;
+  cold.storage_class = "COLD";
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-rewrite", null_version, loc);
+  ASSERT_NO_FATAL_FAILURE(complete_unlinked(ioctx, bucket_oid, CLS_RGW_OP_ADD,
+                                            "tag-rewrite", 2, null_version, cold));
+  ASSERT_NO_FATAL_FAILURE(refresh_instance(ioctx, bucket_oid, null_version));
+
+  vector<rgw_bucket_dir_entry> entries;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", entries));
+  ASSERT_EQ(2u, entries.size());
+  EXPECT_EQ(null_version, entries[0].key);
+  EXPECT_EQ(before[0].flags, entries[0].flags);
+  EXPECT_EQ(before[0].versioned_epoch, entries[0].versioned_epoch);
+  EXPECT_EQ("COLD", entries[0].meta.storage_class);
+  EXPECT_EQ("tag-rewrite", entries[0].tag);
+  // v1 is untouched
+  EXPECT_EQ(v1, entries[1].key);
+  EXPECT_EQ(before[1].flags, entries[1].flags);
+  EXPECT_EQ(before[1].tag, entries[1].tag);
+  EXPECT_EQ("", entries[1].meta.storage_class);
+
+  rgw_cls_bi_entry bi_entry;
+  rgw_bucket_dir_entry marker;
+  ASSERT_NO_FATAL_FAILURE(read_bi_entry(ioctx, bucket_oid, BIIndexType::Plain,
+                                        null_version, bi_entry, marker));
+  EXPECT_EQ(rgw_bucket_dir_entry::FLAG_VER_MARKER, marker.flags);
+}
+
+// an op in flight on a version (or one left over by a killed writer) is
+// pending on its instance entry, where its completion removes it. the
+// refresh doesn't copy it into the list entry, where nothing would remove it
+// and every listing would check the object's head
+TEST_P(TestClsRgw, index_refresh_instance_pending)
+{
+  string bucket_oid = str_int("bucket", 132);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+
+  cls_rgw_obj_key v1("obj", "v1"), null_version("obj");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", v1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", 1, v1, meta,
+                 0, true, "olh-obj");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-null", null_version, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-null", 1, null_version, meta,
+                 0, true, "olh-obj");
+  ASSERT_NO_FATAL_FAILURE(
+      link_null_version(ioctx, bucket_oid, "obj", "olh-obj", false, meta));
+
+  vector<rgw_bucket_dir_entry> before;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", before));
+  ASSERT_EQ(2u, before.size());
+  ASSERT_EQ(null_version, before[0].key);
+  ASSERT_EQ(v1, before[1].key);
+
+  rgw_bucket_dir_header header_before;
+  ASSERT_EQ(0, read_header(ioctx, bucket_oid, header_before));
+
+  // ops that are prepared but never completed
+  for (const auto& v : {v1, null_version}) {
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-inflight", v, loc);
+    ASSERT_NO_FATAL_FAILURE(refresh_instance(ioctx, bucket_oid, v));
+  }
+
+  vector<rgw_bucket_dir_entry> entries;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", entries));
+  ASSERT_EQ(2u, entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    EXPECT_EQ(before[i].key, entries[i].key);
+    EXPECT_EQ(before[i].flags, entries[i].flags);
+    EXPECT_TRUE(entries[i].pending_map.empty());
+  }
+
+  // the null version's version marker is left as it is
+  rgw_cls_bi_entry bi_entry;
+  rgw_bucket_dir_entry marker;
+  ASSERT_NO_FATAL_FAILURE(read_bi_entry(ioctx, bucket_oid, BIIndexType::Plain,
+                                        null_version, bi_entry, marker));
+  EXPECT_EQ(rgw_bucket_dir_entry::FLAG_VER_MARKER, marker.flags);
+  EXPECT_TRUE(marker.pending_map.empty());
+
+  // a guard: the refresh leaves the stats as they are
+  rgw_bucket_dir_header header;
+  ASSERT_EQ(0, read_header(ioctx, bucket_oid, header));
+  ASSERT_EQ(header_before.stats.size(), header.stats.size());
+  for (const auto& [category, stats] : header_before.stats) {
+    EXPECT_EQ(stats.num_entries, header.stats[category].num_entries);
+    EXPECT_EQ(stats.total_size, header.stats[category].total_size);
+    EXPECT_EQ(stats.actual_size, header.stats[category].actual_size);
+  }
+
+  // the ops are still pending on the instance entries: completing an op
+  // whose tag isn't pending fails with EINVAL
+  for (const auto& v : {v1, null_version}) {
+    ASSERT_NO_FATAL_FAILURE(complete_unlinked(ioctx, bucket_oid,
+                                              CLS_RGW_OP_CANCEL,
+                                              "tag-inflight", 1, v, meta));
+  }
+}
+
+// the refresh leaves the index as it is for an instance entry that isn't a
+// linked version, or that has no list entry
+TEST_P(TestClsRgw, index_refresh_instance_skips)
+{
+  string bucket_oid = str_int("bucket", 133);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+  rgw_bucket_dir_entry_meta cold = meta;
+  cold.storage_class = "COLD";
+
+  cls_rgw_obj_key v1("obj", "v1"), v2("obj", "v2"), v3("obj", "v3");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", v1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", 1, v1, meta,
+                 0, true, "olh-obj");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v2", v2, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v2", 2, v2, meta,
+                 0, true, "olh-obj");
+
+  // an instance entry without FLAG_VER: a version that is written but never
+  // linked, as link_olh sets FLAG_VER. a regression check of the FLAG_VER
+  // skip
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v3", v3, loc);
+  ASSERT_NO_FATAL_FAILURE(complete_unlinked(ioctx, bucket_oid, CLS_RGW_OP_ADD,
+                                            "tag-v3", 3, v3, cold));
+
+  // an instance entry that doesn't exist, with new metadata
+  rgw_cls_bi_entry bi_entry;
+  rgw_bucket_dir_entry instance;
+  ASSERT_NO_FATAL_FAILURE(read_bi_entry(ioctx, bucket_oid, BIIndexType::Instance,
+                                        v1, bi_entry, instance));
+  ASSERT_TRUE(instance.flags & rgw_bucket_dir_entry::FLAG_VER);
+  instance.exists = false;
+  instance.meta = cold;
+  ASSERT_NO_FATAL_FAILURE(write_bi_entry(ioctx, bucket_oid, bi_entry, instance));
+
+  // a version whose list entry is gone, with new metadata
+  ASSERT_NO_FATAL_FAILURE(read_bi_entry(ioctx, bucket_oid, BIIndexType::Instance,
+                                        v2, bi_entry, instance));
+  instance.meta = cold;
+  ASSERT_NO_FATAL_FAILURE(write_bi_entry(ioctx, bucket_oid, bi_entry, instance));
+  {
+    list<rgw_cls_bi_entry> bi_entries;
+    bool is_truncated = false;
+    ASSERT_EQ(0, cls_rgw_bi_list(ioctx, bucket_oid, "obj", "", 100,
+                                 &bi_entries, &is_truncated));
+    bool removed = false;
+    for (auto& e : bi_entries) {
+      if (e.type != BIIndexType::Plain) {
+        continue;
+      }
+      rgw_bucket_dir_entry entry;
+      auto p = e.data.cbegin();
+      decode(entry, p);
+      if (entry.key == v2) {
+        e.type = BIIndexType::ReshardDeleted;
+        ASSERT_EQ(0, cls_rgw_bi_put(ioctx, bucket_oid, e));
+        removed = true;
+      }
+    }
+    ASSERT_TRUE(removed);
+  }
+
+  vector<rgw_bucket_dir_entry> before;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", before));
+  ASSERT_EQ(1u, before.size());
+  ASSERT_EQ(v1, before[0].key);
+
+  for (const auto& v : {v1, v2, v3}) {
+    ASSERT_NO_FATAL_FAILURE(refresh_instance(ioctx, bucket_oid, v));
+  }
+  // and for a key without an instance entry
+  ASSERT_NO_FATAL_FAILURE(refresh_instance(ioctx, bucket_oid,
+                                           cls_rgw_obj_key("obj", "v4")));
+
+  vector<rgw_bucket_dir_entry> entries;
+  ASSERT_NO_FATAL_FAILURE(list_versions(ioctx, bucket_oid, "obj", entries));
+  ASSERT_EQ(1u, entries.size());
+  EXPECT_EQ(v1, entries[0].key);
+  EXPECT_EQ(before[0].flags, entries[0].flags);
+  EXPECT_EQ(before[0].tag, entries[0].tag);
+  EXPECT_EQ("", entries[0].meta.storage_class);
 }
 
 TEST_P(TestClsRgw, bi_list)

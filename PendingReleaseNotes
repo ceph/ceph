@@ -43,6 +43,21 @@
   Elasticsearch can populate it with bucket notifications. The
   upcoming S3 Inventory feature also covers some of the use case.
 
+* RGW: ``radosgw-admin object rewrite`` and ``bucket rewrite`` no longer make
+  a noncurrent version current, and rewrite a null version in place. In a
+  versioned bucket, ``object rewrite`` without ``--object-version`` rewrites
+  the current version instead of writing its data as the null version.
+  Rewrites no longer trigger multisite sync of the object, so run them in
+  each zone. ``bucket rewrite`` no longer checks each listed entry against
+  its head, and skips delete markers. Cloud tiered and temporarily restored
+  objects (EOPNOTSUPP), and versioned objects in a bucket that isn't
+  versioned, e.g. a sync policy destination (EINVAL), aren't rewritten;
+  ``bucket rewrite`` reports them as ``Skipped`` with a reason. A rewrite may
+  fail with ECANCELED if the object is overwritten or removed while it runs.
+  If refreshing a rewritten version's listing entry fails (OSDs without the
+  updated cls_rgw, or an error), listings show its old metadata, e.g. its
+  storage class, until it is rewritten again.
+
 * RADOS: Erasure-coded (FastEC) and replicated pools can be stretched over two
   zones, one pool at a time, with ``ceph osd pool create --num_zones 2`` or
   ``ceph osd pool set <pool> num_zones 2``. See "Upgrading from Earlier
