@@ -9,9 +9,9 @@ export class HostsPageHelper extends PageHelper {
   pages = pages;
 
   columnIndex = {
-    hostname: 2,
-    labels: 3,
-    status: 4
+    hostname: 1,
+    labels: 2,
+    status: 3
   };
 
   check_for_host() {
@@ -92,8 +92,7 @@ export class HostsPageHelper extends PageHelper {
   checkLabelExists(hostname: string, labels: string[], add: boolean) {
     // Verify labels are added or removed from Labels column
     // First find row with hostname, then find labels in the row
-    this.getTableCell(this.columnIndex.hostname, hostname, true).as('row').click();
-    cy.get('@row')
+    this.getTableCell(this.columnIndex.hostname, hostname, true)
       .parent()
       .find(`[cdstabledata]:nth-child(${this.columnIndex.labels}) cds-tag span`)
       .should(($ele) => {
@@ -128,7 +127,6 @@ export class HostsPageHelper extends PageHelper {
     }
     if (exit) {
       this.getTableCell(this.columnIndex.hostname, hostname, true)
-        .click()
         .parent()
         .find(`[cdstabledata]:nth-child(${this.columnIndex.status})`)
         .then(($ele) => {
@@ -158,14 +156,33 @@ export class HostsPageHelper extends PageHelper {
     }
   }
 
+  /**
+   * Open a host resource page section. "Daemons" and "Physical Disks" are the
+   * legacy expanded-row tab names.
+   */
+  openDetails(hostname: string, section: string) {
+    const sidebarLabel =
+      section === 'Daemons'
+        ? 'Service instances'
+        : section === 'Physical Disks'
+          ? 'Storage Devices'
+          : section;
+
+    this.navigateTo();
+    cy.contains('[data-testid="hostname"] a', hostname).click({ force: true });
+    cy.get('cd-host-sidebar').should('exist');
+    cy.contains('cds-sidenav a.cds--side-nav__link', sidebarLabel).click({ force: true });
+    cy.get('cd-host-resource-page').should('exist');
+  }
+
   @PageHelper.restrictTo(pages.index.url)
   drain(hostname: string) {
     this.clickRowActionButton(hostname, 'start-drain');
     cy.wait(1000);
     this.checkLabelExists(hostname, ['_no_schedule'], true);
 
-    this.clickTab('cd-host-details', hostname, 'Daemons');
-    cy.get('cd-host-details').within(() => {
+    this.openDetails(hostname, 'Daemons');
+    cy.get('cd-host-resource-page').within(() => {
       cy.wait(20000);
       this.expectTableCount('total', 0);
     });
