@@ -4577,7 +4577,8 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	     << " implemented " << ccap_string(cap.implemented)
 	     << " revoking " << ccap_string(revoking) << dendl;
 
-    if (in->wanted_max_size > in->max_size &&
+    if ((wanted & CEPH_CAP_ANY_FILE_WR) &&
+	in->wanted_max_size > in->max_size &&
 	in->wanted_max_size > in->requested_max_size &&
 	&cap == in->auth_cap)
       goto ack;
