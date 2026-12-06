@@ -341,9 +341,11 @@ auto with_store(BackendStore store, Args&&... args)
   constexpr bool is_seastar_future = seastar::is_future<raw_return_type>::value && !is_errorator;
   constexpr bool is_plain = !is_errorator && !is_seastar_future;
   const auto original_core = seastar::this_shard_id();
-  if(crimson::common::get_conf<bool>("seastore_require_partition_count_match_reactor_count") &&
-     !is_store_local(store) &&
-     store.shard_id != GLOBAL_STORE) {
+  // the option is looked up by name: only do that for a non-local store,
+  // not on every store call
+  if(!is_store_local(store) &&
+     store.shard_id != GLOBAL_STORE &&
+     crimson::common::get_conf<bool>("seastore_require_partition_count_match_reactor_count")) {
     ceph_assert(store.shard_id == seastar::this_shard_id());
   }
   if (is_store_local(store)) {
