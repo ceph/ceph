@@ -15,7 +15,7 @@
 #include "test/librados_test_stub/MockTestMemIoCtxImpl.h"
 #include "test/librbd/mock/MockImageCtx.h"
 #include "test/librbd/test_support.h"
-#include <boost/scope_exit.hpp>
+#include <memory>
 
 namespace librbd {
 
@@ -47,20 +47,25 @@ namespace deep_copy {
 
 template <>
 struct ObjectCopyRequest<librbd::MockTestImageCtx> {
+  struct ObjectCopy {
+    Context *on_finish;
+    std::weak_ptr<const SnapMap> snap_map;
+  };
+
   static ObjectCopyRequest* s_instance;
   static ObjectCopyRequest* create(
       librbd::MockTestImageCtx *src_image_ctx,
       librbd::MockTestImageCtx *dst_image_ctx,
       librados::snap_t src_snap_id_start,
       librados::snap_t dst_snap_id_start,
-      const SnapMap &snap_map,
+      std::shared_ptr<const SnapMap> snap_map,
       uint64_t object_number, uint32_t flags, Handler* handler,
       Context *on_finish) {
     ceph_assert(s_instance != nullptr);
     std::lock_guard locker{s_instance->lock};
-    s_instance->snap_map = &snap_map;
     s_instance->flags = flags;
-    s_instance->object_contexts[object_number] = on_finish;
+    s_instance->object_copies.emplace(object_number,
+                                      ObjectCopy{on_finish, snap_map});
     s_instance->cond.notify_all();
     return s_instance;
   }
@@ -70,8 +75,7 @@ struct ObjectCopyRequest<librbd::MockTestImageCtx> {
   ceph::mutex lock = ceph::make_mutex("lock");
   ceph::condition_variable cond;
 
-  const SnapMap *snap_map = nullptr;
-  std::map<uint64_t, Context *> object_contexts;
+  std::map<uint64_t, ObjectCopy> object_copies;
   uint32_t flags = 0;
 
   ObjectCopyRequest() {
@@ -185,31 +189,47 @@ public:
   bool complete_object_copy(MockObjectCopyRequest &mock_object_copy_request,
                             uint64_t object_num, Context **object_ctx, int r) {
     std::unique_lock locker{mock_object_copy_request.lock};
-    while (mock_object_copy_request.object_contexts.count(object_num) == 0) {
+    auto &object_copies = mock_object_copy_request.object_copies;
+    while (object_copies.count(object_num) == 0) {
       if (mock_object_copy_request.cond.wait_for(locker, 10s) ==
 	  std::cv_status::timeout) {
         return false;
       }
     }
 
+    auto on_finish = object_copies.at(object_num).on_finish;
     if (object_ctx != nullptr) {
-      *object_ctx = mock_object_copy_request.object_contexts[object_num];
+      *object_ctx = on_finish;
     } else {
-      m_work_queue->queue(mock_object_copy_request.object_contexts[object_num],
-                          r);
+      m_work_queue->queue(on_finish, r);
     }
     return true;
   }
 
   SnapMap wait_for_snap_map(MockObjectCopyRequest &mock_object_copy_request) {
     std::unique_lock locker{mock_object_copy_request.lock};
-    while (mock_object_copy_request.snap_map == nullptr) {
+    auto &object_copies = mock_object_copy_request.object_copies;
+    while (object_copies.empty()) {
       if (mock_object_copy_request.cond.wait_for(locker, 10s) ==
 	  std::cv_status::timeout) {
         return SnapMap();
       }
     }
-    return *mock_object_copy_request.snap_map;
+    auto snap_map = object_copies.begin()->second.snap_map.lock();
+    return snap_map ? *snap_map : SnapMap{};
+  }
+
+  void expect_shared_snap_map(MockObjectCopyRequest &mock_object_copy_request,
+                              size_t object_count) {
+    std::lock_guard locker{mock_object_copy_request.lock};
+    const auto &object_copies = mock_object_copy_request.object_copies;
+    ASSERT_EQ(object_count, object_copies.size());
+    auto snap_map = object_copies.begin()->second.snap_map.lock();
+    ASSERT_TRUE(snap_map);
+    EXPECT_EQ(m_snap_map, *snap_map);
+    for (const auto &[object_num, object_copy] : object_copies) {
+      EXPECT_EQ(snap_map, object_copy.snap_map.lock()) << "object " << object_num;
+    }
   }
 
   int create_snap(librbd::ImageCtx *image_ctx, const char* snap_name,
@@ -473,14 +493,6 @@ TEST_F(TestMockDeepCopyImageCopyRequest, FastDiffMix) {
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, OutOfOrder) {
-  std::string max_ops_str;
-  ASSERT_EQ(0, _rados.conf_get("rbd_concurrent_management_ops", max_ops_str));
-  ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops", "10"));
-  BOOST_SCOPE_EXIT( (max_ops_str) ) {
-    ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops",
-                                 max_ops_str.c_str()));
-  } BOOST_SCOPE_EXIT_END;
-
   librados::snap_t snap_id_end;
   ASSERT_EQ(0, create_snap("copy", &snap_id_end));
 
@@ -488,6 +500,8 @@ TEST_F(TestMockDeepCopyImageCopyRequest, OutOfOrder) {
 
   librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
   librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  ASSERT_EQ(0, mock_src_image_ctx.config.set_val("rbd_concurrent_management_ops",
+                                               "10"));
   MockObjectCopyRequest mock_object_copy_request;
 
   MockDiffRequest mock_diff_request;
@@ -529,22 +543,24 @@ TEST_F(TestMockDeepCopyImageCopyRequest, OutOfOrder) {
   request->send();
 
   std::map<uint64_t, Context*> copy_contexts;
-  ASSERT_EQ(m_snap_map, wait_for_snap_map(mock_object_copy_request));
   for (uint64_t i = 0; i < object_count; ++i) {
     if (i % 10 == 0) {
       ASSERT_TRUE(complete_object_copy(mock_object_copy_request, i,
                   &copy_contexts[i], 0));
     } else {
       ASSERT_TRUE(complete_object_copy(mock_object_copy_request, i, nullptr,
-                                       0));
+                                       i == 1 ? -ENOENT : 0));
     }
   }
+  expect_shared_snap_map(mock_object_copy_request, object_count);
 
   for (auto& pair : copy_contexts) {
     pair.second->complete(0);
   }
 
   ASSERT_EQ(0, ctx.wait());
+  ASSERT_TRUE(handler.expected_object_number);
+  ASSERT_EQ(object_count - 1, handler.expected_object_number.get());
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, SnapshotSubset) {
@@ -613,19 +629,13 @@ TEST_F(TestMockDeepCopyImageCopyRequest, RestartPartialSync) {
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, Cancel) {
-  std::string max_ops_str;
-  ASSERT_EQ(0, _rados.conf_get("rbd_concurrent_management_ops", max_ops_str));
-  ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops", "1"));
-  BOOST_SCOPE_EXIT( (max_ops_str) ) {
-    ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops",
-                                 max_ops_str.c_str()));
-  } BOOST_SCOPE_EXIT_END;
-
   librados::snap_t snap_id_end;
   ASSERT_EQ(0, create_snap("copy", &snap_id_end));
 
   librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
   librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  ASSERT_EQ(0, mock_src_image_ctx.config.set_val("rbd_concurrent_management_ops",
+                                               "1"));
   MockObjectCopyRequest mock_object_copy_request;
 
   InSequence seq;
@@ -651,25 +661,19 @@ TEST_F(TestMockDeepCopyImageCopyRequest, Cancel) {
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, Cancel_Inflight_Sync) {
-  std::string max_ops_str;
-  ASSERT_EQ(0, _rados.conf_get("rbd_concurrent_management_ops", max_ops_str));
-  ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops", "3"));
-  BOOST_SCOPE_EXIT( (max_ops_str) ) {
-    ASSERT_EQ(0, _rados.conf_set("rbd_concurrent_management_ops",
-                                 max_ops_str.c_str()));
-  } BOOST_SCOPE_EXIT_END;
-
   librados::snap_t snap_id_end;
   ASSERT_EQ(0, create_snap("copy", &snap_id_end));
 
   librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
   librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  ASSERT_EQ(0, mock_src_image_ctx.config.set_val("rbd_concurrent_management_ops",
+                                               "3"));
   MockObjectCopyRequest mock_object_copy_request;
 
   InSequence seq;
   MockDiffRequest mock_diff_request;
   expect_diff_send(mock_diff_request, {}, -EINVAL);
-  expect_get_image_size(mock_src_image_ctx, 6 * (1 << m_src_image_ctx->order));
+  expect_get_image_size(mock_src_image_ctx, 7 * (1 << m_src_image_ctx->order));
   expect_get_image_size(mock_src_image_ctx, m_image_size);
 
   EXPECT_CALL(mock_object_copy_request, send()).Times(6);
@@ -690,22 +694,69 @@ TEST_F(TestMockDeepCopyImageCopyRequest, Cancel_Inflight_Sync) {
                                           m_snap_seqs, &handler, &ctx);
   request->send();
 
-  ASSERT_EQ(m_snap_map, wait_for_snap_map(mock_object_copy_request));
-
-  Context *cancel_ctx = nullptr;
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 0, nullptr, 0));
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 1, nullptr, 0));
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 2, nullptr, 0));
-  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 3, &cancel_ctx,
-                                   0));
-  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 4, nullptr, 0));
-  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 5, nullptr, 0));
+  Context *object_ctxs[3] = {};
+  for (uint64_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(complete_object_copy(mock_object_copy_request, i + 3,
+                                     &object_ctxs[i], 0));
+  }
 
   request->cancel();
-  cancel_ctx->complete(0);
+  object_ctxs[0]->complete(0);
+  ASSERT_EQ(ETIMEDOUT, ctx.wait_for(0));
+  expect_shared_snap_map(mock_object_copy_request, 6);
+  object_ctxs[1]->complete(0);
+  object_ctxs[2]->complete(0);
 
-  ASSERT_EQ(-ECANCELED, ctx.wait());
+  ASSERT_EQ(-ECANCELED, ctx.wait_for(0));
   ASSERT_EQ(5u, handler.object_number.get());
+}
+
+TEST_F(TestMockDeepCopyImageCopyRequest, ObjectCopyError) {
+  librados::snap_t snap_id_end;
+  ASSERT_EQ(0, create_snap("copy", &snap_id_end));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  ASSERT_EQ(0, mock_src_image_ctx.config.set_val("rbd_concurrent_management_ops",
+                                               "2"));
+  MockObjectCopyRequest mock_object_copy_request;
+
+  InSequence seq;
+  expect_get_image_size(mock_src_image_ctx, 3 * (1 << m_src_image_ctx->order));
+  expect_get_image_size(mock_src_image_ctx, 0);
+  EXPECT_CALL(mock_object_copy_request, send()).Times(2);
+
+  librbd::deep_copy::NoOpHandler no_op;
+  struct : public C_SaferCond {
+    unsigned completions = 0;
+
+    void complete(int r) override {
+      ++completions;
+      C_SaferCond::complete(r);
+    }
+  } ctx;
+  auto request = new MockImageCopyRequest(&mock_src_image_ctx,
+                                          &mock_dst_image_ctx,
+                                          0, snap_id_end, 0, true, boost::none,
+                                          m_snap_seqs, &no_op, &ctx);
+  request->send();
+
+  Context *first_ctx = nullptr;
+  Context *second_ctx = nullptr;
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 0, &first_ctx, 0));
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 1, &second_ctx, 0));
+
+  first_ctx->complete(-EIO);
+  ASSERT_EQ(0u, ctx.completions);
+  expect_shared_snap_map(mock_object_copy_request, 2);
+
+  request->cancel();
+  second_ctx->complete(0);
+  EXPECT_EQ(1u, ctx.completions);
+  EXPECT_EQ(-EIO, ctx.wait_for(0));
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, CancelBeforeSend) {
@@ -774,6 +825,8 @@ TEST_F(TestMockDeepCopyImageCopyRequest, EmptySnapMap) {
 
   librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
   librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  MockObjectCopyRequest mock_object_copy_request;
+  EXPECT_CALL(mock_object_copy_request, send()).Times(0);
 
   librbd::deep_copy::NoOpHandler no_op;
   C_SaferCond ctx;
