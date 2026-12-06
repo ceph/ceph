@@ -26,6 +26,7 @@ from ceph.deployment.service_spec import (
     YamlLiteralString,
     TunedProfileSpec,
     MgmtGatewaySpec,
+    TracingSpec,
 )
 from ceph.deployment.drive_group import DriveGroupSpec
 from ceph.deployment.hostspec import SpecValidationError
@@ -2253,7 +2254,6 @@ def test_rgw_ssl_related_extra_args_without_ssl_still_validate(extra_args):
     loaded = ServiceSpec.from_json(spec.to_json())
     assert loaded.rgw_frontend_extra_args == extra_args
 
-
 @pytest.mark.parametrize("spec_json", [
     # hand-written spec (QE agent.yaml) and specs stored by tentacle
     {'service_type': 'agent', 'placement': {'host_pattern': '*'}},
@@ -2308,3 +2308,47 @@ def test_agent_spec_constructors():
 def test_agent_spec_rejects_other_tls_settings(spec_json, error_match):
     with pytest.raises(SpecValidationError, match=error_match):
         ServiceSpec.from_json(spec_json)
+        
+@pytest.mark.parametrize(
+    "yaml_str, expected_types, es_nodes",
+    [
+        (
+            """
+service_type: jaeger-tracing
+service_id: tracing
+placement:
+  count: 1
+""",
+            ['elasticsearch', 'jaeger'],
+            None,
+        ),
+        (
+            """
+service_type: jaeger-tracing
+service_id: tracing
+placement:
+  count: 1
+spec:
+  es_nodes: 10.0.0.1:9200
+""",
+            ['jaeger'],
+            '10.0.0.1:9200',
+        ),
+    ],
+)
+
+def test_jaeger_tracing_yaml_expands_to_tracing_specs(yaml_str, expected_types, es_nodes):
+    spec = ServiceSpec.from_json(yaml.safe_load(yaml_str))
+
+    assert isinstance(spec, TracingSpec)
+    assert spec.service_type == 'jaeger-tracing'
+    assert spec.es_nodes == es_nodes
+
+    specs = spec.get_tracing_specs()
+    assert [s.service_type for s in specs] == expected_types
+    assert all(isinstance(s, TracingSpec) for s in specs)
+    # placement from the parent must be propagated to every sub-service so
+    # that it survives serialisation between the orchestrator and cephadm
+    # modules (in-place mutations done inside cephadm are not visible to the
+    # orchestrator caller).
+    assert all(s.placement == spec.placement for s in specs)

@@ -55,9 +55,7 @@ container image. See :ref:`cephadm_default_images`.
 .. confval:: container_image_nvmeof
 .. confval:: container_image_snmp_gateway
 .. confval:: container_image_elasticsearch
-.. confval:: container_image_jaeger_collector
-.. confval:: container_image_jaeger_agent
-.. confval:: container_image_jaeger_query
+.. confval:: container_image_jaeger
 .. confval:: container_image_samba
 .. confval:: container_image_samba_metrics
 .. confval:: container_image_nginx
