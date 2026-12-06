@@ -11089,6 +11089,44 @@ def test_restore_object_temporary():
 @pytest.mark.cloud_restore
 @pytest.mark.fails_on_aws
 @pytest.mark.fails_on_dbstore
+def test_restore_object_temporary_compressed_sse_kms():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+    sc1 = get_cloud_regular_storage_class()
+    if sc1 is None:
+        pytest.skip('[s3 cloud] section missing storage_class')
+
+    bucket = get_new_bucket()
+    client = get_client()
+    key = 'test_restore_temp_compressed_sse_kms'
+    data = ''.join('%d\n' % i for i in range(1000000)).encode()
+
+    client.put_object(Bucket=bucket, Key=key, Body=data, StorageClass=sc1,
+                      ServerSideEncryption='aws:kms', SSEKMSKeyId=get_main_kms_keyid())
+
+    rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}], 'Prefix': '', 'Status': 'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(10 * get_lc_debug_interval())
+    verify_transition(client, bucket, key, cloud_sc)
+
+    # delete lifecycle to prevent re-transition before restore check
+    client.delete_bucket_lifecycle(Bucket=bucket)
+
+    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={'Days': 20})
+    time.sleep(3 * get_restore_processor_period())
+
+    response = client.head_object(Bucket=bucket, Key=key)
+    assert response['ContentLength'] == len(data)
+    for start in (4*1024*1024 - 50, len(data) - 100):
+        response = client.get_object(Bucket=bucket, Key=key,
+                                     Range='bytes=%d-%d' % (start, start + 99))
+        assert response['Body'].read() == data[start:start + 100]
+    assert client.get_object(Bucket=bucket, Key=key)['Body'].read() == data
+
+@pytest.mark.cloud_restore
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
 def test_restore_object_permanent():
     cloud_sc = get_cloud_storage_class()
     if cloud_sc is None:
