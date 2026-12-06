@@ -21,7 +21,10 @@
 #include "common/JSONFormatter.h"
 #include "common/StackStringStream.h"
 
+#include <cstdio>
+#include <fstream>
 #include <sstream>
+#include <utility>
 
 using namespace std;
 
@@ -127,4 +130,75 @@ TEST(formatter, dump_large_item) {
 
   EXPECT_TRUE(parser.parse(bl.c_str(), bl.length()));
   EXPECT_EQ(parser.find_obj("Location")->get_data(), full_url);
+}
+
+// {"a":[[...]]}: an object holding nested arrays, depth levels in all
+static std::string nested_doc(int depth)
+{
+  return "{\"a\":" + std::string(depth - 1, '[') +
+         std::string(depth - 1, ']') + "}";
+}
+
+static const std::pair<std::string, bool> depth_cases[] = {
+  {nested_doc(JSONParser::max_depth), true},
+  {nested_doc(JSONParser::max_depth + 1), false},
+};
+
+TEST(parser, nesting_depth_limit)
+{
+  for (const auto& [doc, accepted] : depth_cases) {
+    JSONParser parser;
+    EXPECT_EQ(accepted, parser.parse(doc.c_str(), doc.size()));
+  }
+}
+
+TEST(parser, nesting_depth_limit_internal_buffer)
+{
+  for (const auto& [doc, accepted] : depth_cases) {
+    JSONParser whole;
+    whole.handle_data(doc.c_str(), doc.size());
+    EXPECT_EQ(accepted, whole.parse());
+
+    JSONParser prefix;
+    prefix.handle_data(doc.c_str(), doc.size());
+    EXPECT_EQ(accepted, prefix.parse(static_cast<int>(doc.size())));
+  }
+}
+
+TEST(parser, nesting_depth_limit_file)
+{
+  const std::string path =
+    ::testing::TempDir() + "unittest_json_formatter_nesting_depth.json";
+  for (const auto& [doc, accepted] : depth_cases) {
+    {
+      std::ofstream out(path);
+      out << doc;
+    }
+    JSONParser parser;
+    EXPECT_EQ(accepted, parser.parse(path.c_str()));
+  }
+  std::remove(path.c_str());
+}
+
+TEST(parser, nesting_depth_brackets_in_strings)
+{
+  const std::string brackets(JSONParser::max_depth + 1, '[');
+
+  const std::string in_string = "{\"a\":\"" + brackets + "\"}";
+  JSONParser parser;
+  ASSERT_TRUE(parser.parse(in_string.c_str(), in_string.size()));
+  EXPECT_EQ(brackets, parser.find_obj("a")->get_data());
+
+  // an escaped quote does not end the string
+  const std::string after_quote = "{\"a\":\"\\\"" + brackets + "\"}";
+  JSONParser quote;
+  EXPECT_TRUE(quote.parse(after_quote.c_str(), after_quote.size()));
+
+  // an escaped backslash does not escape the quote after it, so the arrays
+  // that follow the string count
+  const std::string after_backslash = "{\"a\":[\"\\\\\"," +
+    std::string(JSONParser::max_depth - 1, '[') +
+    std::string(JSONParser::max_depth - 1, ']') + "]}";
+  JSONParser backslash;
+  EXPECT_FALSE(backslash.parse(after_backslash.c_str(), after_backslash.size()));
 }
