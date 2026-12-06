@@ -1484,7 +1484,14 @@ bool AuthMonitor::valid_caps(const string& entity, const string& caps,
   }
 
   if (entity == "mgr") {
-    return _was_parsing_fine<MgrCap>(entity, caps, out);
+    MgrCap cap;
+    if (!cap.parse(caps, out)) {
+      dout(20) << "Parsing " << entity << " caps failed. " << entity <<
+		" cap: " << caps << dendl;
+      return false;
+    }
+    // the mgr tolerates a network it cannot use, so check it here
+    return cap.validate_networks(out);
   } else if (entity == "osd") {
     return _was_parsing_fine<OSDCap>(entity, caps, out);
   } else if (entity == "mds") {
