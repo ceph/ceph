@@ -317,10 +317,12 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   if (!is_seastore_objectstore()) {
     co_return true;
   }
-  const core_id_t target_core = co_await get_pg_mapping(target);
+  const auto target_mapping = co_await get_pg_core_and_store(target);
   std::optional<pg_t> cross_shard_source;
   for (const auto& src : merge_sources) {
-    if (co_await get_pg_mapping(src) != target_core) {
+    // merge_collection only works inside one store, so the source must be
+    // on the same core AND the same store shard as the target.
+    if (co_await get_pg_core_and_store(src) != target_mapping) {
       cross_shard_source = src.pgid;
       break;
     }
@@ -333,6 +335,23 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   co_await abort_seastore_cross_shard_merge(
     target, *cross_shard_source, &merge_sources, true);
   co_return false;
+}
+
+seastar::future<bool> ShardServices::seastore_pending_merge_shards_ok(
+  spg_t pgid,
+  unsigned pg_num,
+  unsigned pg_num_pending)
+{
+  // Both PGs in a merge call this, so first work out which merge we are in.
+  // Example: pg_num 16 -> 15, so 2.f merges into 2.7.
+  //   called by 2.f: is_merge_source() says yes and sets target = 2.7
+  //   called by 2.7: is_merge_source() says no, target stays 2.7
+  // Then is_split(15 -> 16) on 2.7 gives the sources: {2.f}.
+  spg_t target = pgid;
+  pgid.is_merge_source(pg_num, pg_num_pending, &target);
+  std::set<spg_t> merge_sources;
+  target.is_split(pg_num_pending, pg_num, &merge_sources);
+  co_return co_await seastore_merge_shards_ok(target, merge_sources);
 }
 
 Ref<PG> PerShardState::get_pg(spg_t pgid)
