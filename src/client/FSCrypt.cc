@@ -946,9 +946,17 @@ int FSCryptFDataDenc::decrypt_bl(uint64_t off, uint64_t len, uint64_t pos, const
     }
 
     uint64_t needed_pos = (pos > off ? pos : off);
-    void *data_pos = bl->c_str() + needed_pos - start_block_off;
-    if (!has_hole && *(uint64_t *)data_pos == 0) {
-      has_hole = true;
+
+    /*
+     * A hole covers a whole block, so probe the block's first word: the
+     * buffer may end fewer than sizeof(word) bytes past needed_pos.
+     */
+    if (!has_hole) {
+      uint64_t word;
+      memcpy(&word, bl->c_str() + pos - start_block_off, sizeof(word));
+      if (word == 0) {
+        has_hole = true;
+      }
     }
 
     uint64_t read_end = std::min(end, block_off + FSCRYPT_BLOCK_SIZE);
