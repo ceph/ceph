@@ -7363,6 +7363,10 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 
   std::vector<uint64_t> bdev_labels_broken;
   std::vector<uint64_t> bdev_labels_in_repair;
+  // We are setting used_blocks to detect misreferences.
+  // But when collision is detected we should still keep block on,
+  // otherwise later 'fm' and 'used_blocks' compare will fail.
+  std::set<uint64_t> bdev_labels_used_blocks_to_unset;
   uint64_t_btree_t used_omap_head;
   uint64_t_btree_t used_sbids;
 
@@ -7475,12 +7479,13 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
     for (size_t i = 0; i < bdev_label_positions.size(); i++) {
       uint64_t position = bdev_label_positions[i];
       uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
-      if (position + length <= bdev_label.size) {
+      if (position != BDEV_FIRST_LABEL_POSITION && position + length <= bdev_label.size) {
         apply_for_bitset_range(position, length, alloc_size, used_blocks,
           [&](uint64_t pos, mempool_dynamic_bitset& bs) {
             bs.set(pos);
           }
         );
+        bdev_labels_used_blocks_to_unset.emplace(position);
       }
     }
   }
@@ -7921,9 +7926,20 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 	fm->release(it.get_start(), it.get_len(), txn);
       }
       alloc->release(to_release);
+      {
+        interval_set<uint64_t> to_remove;
+        uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
+        for (auto& offset : bdev_labels_broken) {
+          to_remove.insert(offset, length);
+        }
+        to_remove.intersection_of(to_release);
+        for (auto& e : to_remove) {
+          bdev_labels_used_blocks_to_unset.erase(e.first);
+        }
+      }
       to_release.clear();
     } // if (it) {
-  } //if (repair && repairer.preprocess_misreference()) {
+  } //if (repair && repairer.preprocess_misreference())
   sb_info.clear();
   sb_ref_counts.reset();
 
@@ -8085,20 +8101,14 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
         ceph_assert(bdev_label_valid_locations.empty());
       }
       //unmark extra bdev copies, will collide with the check
-
-      std::vector<uint64_t> sum = bdev_label_valid_locations;
-      sum.insert(sum.end(), bdev_labels_in_repair.begin(), bdev_labels_in_repair.end());
-      for (uint64_t location : sum) {
+      for (uint64_t location : bdev_labels_used_blocks_to_unset) {
         uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
-        if (location != BDEV_FIRST_LABEL_POSITION) {
-          apply_for_bitset_range(location, length, alloc_size, used_blocks,
-            [&](uint64_t pos, mempool_dynamic_bitset& bs) {
-              bs.reset(pos);
-            }
-          );
-        }
+        apply_for_bitset_range(location, length, alloc_size, used_blocks,
+          [&](uint64_t pos, mempool_dynamic_bitset& bs) {
+            bs.reset(pos);
+          }
+        );
       }
-
       auto mark_free_range = [&](uint64_t offset, uint64_t length) -> void
       {
         bool intersects = false;
