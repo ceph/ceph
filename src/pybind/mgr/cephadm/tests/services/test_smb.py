@@ -572,3 +572,42 @@ def test_pool_caps_from_uri(cephadm_module):
         'allow r pool=.smb namespace=',
         'allow rwx pool=.smb namespace= object_prefix cluster.meta.',
     ]
+
+
+# the spec is not in the spec store here, and saving the rank map is not
+# what this test is about.
+@patch('cephadm.inventory.SpecStore.save_rank_map')
+def test_fence_old_ranks_logs_only_when_dropping_stale_entries(
+    _save_rank_map, cephadm_module, caplog
+):
+    from cephadm.services.smb import SMBService
+
+    smb_service = SMBService(cephadm_module)
+    spec = SMBSpec(
+        cluster_id='foxtrot',
+        config_uri='rados://.smb/foxtrot/config.json',
+        features=['clustered'],
+    )
+
+    # a rank map with nothing stale must not put anything in the
+    # cluster log.
+    rank_map = {0: {0: 'foxtrot.0.0.host1.abcdef'}}
+    with caplog.at_level(logging.INFO, logger='cephadm.services.smb'):
+        smb_service.fence_old_ranks(spec, rank_map, 1)
+    assert rank_map == {0: {0: 'foxtrot.0.0.host1.abcdef'}}
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO]
+
+    # an old generation and a rank past num_ranks are dropped, and each
+    # one is reported.
+    caplog.clear()
+    rank_map = {
+        0: {0: 'foxtrot.0.0.host1.abcdef', 1: 'foxtrot.0.1.host2.ghijkl'},
+        1: {0: 'foxtrot.1.0.host3.mnopqr'},
+    }
+    with caplog.at_level(logging.INFO, logger='cephadm.services.smb'):
+        smb_service.fence_old_ranks(spec, rank_map, 1)
+    assert rank_map == {0: {1: 'foxtrot.0.1.host2.ghijkl'}}
+    info = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert len(info) == 2
+    assert 'Dropping stale rank 0 generation 0 from smb.foxtrot' in info
+    assert 'Dropping stale rank 1 from smb.foxtrot' in info

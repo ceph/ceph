@@ -95,9 +95,16 @@ class SMBService(CephService):
         num_ranks: int,
     ) -> None:
         smb_spec = cast(SMBSpec, spec)
-        logger.info('Fencing called for smb.%s', smb_spec.cluster_id)
+        # Callers may invoke this when nothing in the rank map is stale,
+        # so only log at info level when a rank or generation is dropped.
+        logger.debug('Fencing called for smb.%s', smb_spec.cluster_id)
         for rank, m in list(rank_map.items()):
             if rank >= num_ranks:
+                logger.info(
+                    'Dropping stale rank %d from smb.%s',
+                    rank,
+                    smb_spec.cluster_id,
+                )
                 for daemon_id in m.values():
                     if daemon_id is not None:
                         self.fence(smb_spec.cluster_id)
@@ -107,6 +114,12 @@ class SMBService(CephService):
                 max_gen = max(m.keys())
                 for gen, daemon_id in list(m.items()):
                     if gen < max_gen:
+                        logger.info(
+                            'Dropping stale rank %d generation %d from smb.%s',
+                            rank,
+                            gen,
+                            smb_spec.cluster_id,
+                        )
                         if daemon_id is not None:
                             self.fence(smb_spec.cluster_id)
                         del rank_map[rank][gen]
