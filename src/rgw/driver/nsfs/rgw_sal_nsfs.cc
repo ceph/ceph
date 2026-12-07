@@ -3404,8 +3404,48 @@ int FSEnt::read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& at
     return get_x_attrs(y, dpp, afd, attrs, get_name(),
 		       own_xattr_strategy, nullptr, aid, {}, unknown);
   }
+
+  /* Under rgw_nsfs_exclusive_access, what an earlier read of this file
+   * returned, while the file is unchanged (ObjectAttrCache):  only through
+   * this entry's own open, which the kernel granted its identity. */
+  if ((use_fd < 0) && opened_here && ctx->_conf->rgw_nsfs_exclusive_access) {
+    auto& cache = object_attr_cache();
+    const struct timespec before = ObjectAttrCache::now();
+    struct statx st;
+    if (nsfs::statx(afd, "", AT_EMPTY_PATH, STATX_INO | STATX_CTIME,
+		    &st) == 0) {
+      if (cache.find(st, xattr_strategy, xattr_fallback, attrs, unknown)) {
+	return 0;
+      }
+      Attrs fresh;
+      std::vector<std::string> fresh_unknown;
+      const int ret = get_x_attrs(y, dpp, afd, fresh, get_name(),
+				  xattr_strategy, xattr_fallback, aid, {},
+				  &fresh_unknown);
+      if (ret < 0) {
+	return ret;
+      }
+      if (cache.settled(st, before)) {
+	cache.put(st, xattr_strategy, xattr_fallback, fresh, fresh_unknown);
+      }
+      for (auto& [k, v] : fresh) {
+	attrs.emplace(k, std::move(v));
+      }
+      if (unknown) {
+	unknown->insert(unknown->end(), fresh_unknown.begin(),
+			fresh_unknown.end());
+      }
+      return 0;
+    }
+  }
   return get_x_attrs(y, dpp, afd, attrs, get_name(), xattr_strategy,
 		    xattr_fallback, aid, {}, unknown);
+}
+
+ObjectAttrCache& object_attr_cache()
+{
+  static ObjectAttrCache cache;
+  return cache;
 }
 
 int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix, file::listing::FillRecorder* rec)
@@ -3583,6 +3623,7 @@ int File::create(const DoutPrefixProvider *dpp, optional_yield y,
   fd = ret;
   need_fsync = true;
   forget_written_attrs();
+  opened_here = true;
 
   /* Made by the gateway, so its mode is the gateway's to set, and then
    * the object is the authenticated user's (DECISIONS.md 2026-10-20).
@@ -3670,6 +3711,7 @@ int File::open(const DoutPrefixProvider* dpp)
     }
 
   fd = ret;
+  opened_here = true;
 
   if (!direct_io) {
     /* fadvise only tunes buffered-read readahead; O_DIRECT bypasses the
@@ -3710,6 +3752,7 @@ int File::close()
     return ret;
   }
   fd = -1;
+  opened_here = false;
 
   return 0;
 }
@@ -21347,6 +21390,33 @@ int NSFSDriver::driver_hint(const DoutPrefixProvider* dpp,
       (*out)["attr_read"] =
 	std::to_string(hops[size_t(nsfs::HopKind::attr_read)]);
       (*out)["other"] = std::to_string(hops[size_t(nsfs::HopKind::other)]);
+    }
+    return 0;
+  }
+
+  if (hint == "object-attr-cache") {
+    /* ObjectAttrCache (rgw_nsfs_exclusive_access):  how many attribute
+     * reads it served and how many it kept;  `settle_ms` and `clear` as
+     * for bucket-dir-cache */
+    auto& c = nsfs::object_attr_cache();
+    if (auto it = params.find("settle_ms"); it != params.end()) {
+      int64_t v = 0;
+      const auto [p, ec] = std::from_chars(
+	it->second.data(), it->second.data() + it->second.size(), v);
+      if ((ec != std::errc{}) || (p != it->second.data() + it->second.size()) ||
+	  (v < 0)) {
+	return -EINVAL;
+      }
+      c.settle_ms = v;
+    }
+    if (auto it = params.find("clear");
+	(it != params.end()) && (it->second == "true")) {
+      c.clear();
+    }
+    if (out) {
+      (*out)["hits"] = std::to_string(c.hits.load());
+      (*out)["stores"] = std::to_string(c.stores.load());
+      (*out)["settle_ms"] = std::to_string(c.settle_ms.load());
     }
     return 0;
   }
