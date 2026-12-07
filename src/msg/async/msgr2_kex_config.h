@@ -1,0 +1,25 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#ifndef CEPH_MSG_ASYNC_MSGR2_KEX_CONFIG_H
+#define CEPH_MSG_ASYNC_MSGR2_KEX_CONFIG_H
+
+#include <cstdint>
+#include <vector>
+
+#include "include/common_fwd.h"
+
+// The msgr2 key exchange options (ms_pfs, ms_pfs_groups).  They are
+// startup options, so an AsyncMessenger parses them once, on its first
+// connection, and its connections share the result.
+struct Msgr2KexConfig {
+  enum class pfs_mode_t { OFF, PREFER, REQUIRE };
+  pfs_mode_t pfs_mode = pfs_mode_t::OFF;
+  // ms_pfs_groups that this OpenSSL offers, in order of preference;
+  // empty only if pfs_mode is OFF, or REQUIRE with no usable group
+  std::vector<uint16_t> pfs_groups;
+
+  explicit Msgr2KexConfig(CephContext* cct);
+};
+
+#endif

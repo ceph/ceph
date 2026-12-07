@@ -159,6 +159,9 @@ struct AuthConnectionMeta {
     return 0;
   }
   std::string connection_secret;   ///< per-connection key
+  /// group of the ephemeral key exchange (PFS) that connection_secret was
+  /// mixed with, 0 if none; see crypto::onwire::KeyExchange
+  uint16_t key_exchange = 0;
 
   std::unique_ptr<AuthAuthorizer> authorizer;
   std::unique_ptr<AuthAuthorizerChallenge> authorizer_challenge;
