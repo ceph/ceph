@@ -158,7 +158,10 @@ struct AuthConnectionMeta {
     }
     return 0;
   }
-  std::string connection_secret;   ///< per-connection key
+  /// per-connection key: the auth method's secret, mixed with the
+  /// ephemeral key exchange if any; wiped once the stream handlers are
+  /// set up, see wipe_connection_secret()
+  std::string connection_secret;
   /// group of the ephemeral key exchange (PFS) that connection_secret was
   /// mixed with, 0 if none; see crypto::onwire::KeyExchange
   uint16_t key_exchange = 0;
@@ -168,6 +171,15 @@ struct AuthConnectionMeta {
 
   ///< set if msgr1 peer doesn't support CEPHX_V2
   bool skip_authorizer_challenge = false;
+
+  AuthConnectionMeta() = default;
+  ~AuthConnectionMeta();
+  AuthConnectionMeta(const AuthConnectionMeta&) = delete;
+  AuthConnectionMeta& operator=(const AuthConnectionMeta&) = delete;
+
+  /// zeroizes and clears connection_secret: the stream handlers keep
+  /// their own copy of the key, which the key update replaces
+  void wipe_connection_secret();
 };
 
 /*

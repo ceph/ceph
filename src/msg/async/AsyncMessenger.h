@@ -403,7 +403,7 @@ public:
     return nonce;
   }
 
-  /// the msgr2 key exchange options, parsed on first use
+  /// the key exchange and key update options, parsed on first use
   const Msgr2KexConfig& get_msgr2_kex_config() {
     std::call_once(msgr2_kex_config_once, [this] {
       msgr2_kex_config.emplace(cct);
