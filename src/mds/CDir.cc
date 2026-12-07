@@ -3166,6 +3166,7 @@ void CDir::set_dir_auth(const mds_authority_t &a)
 
   // set it.
   dir_auth = a;
+  mdcache->note_subtree_change();
 
   // new subtree root?
   if (!was_subtree && is_subtree_root()) {
