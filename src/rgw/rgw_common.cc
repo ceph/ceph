@@ -2383,8 +2383,13 @@ bool match_policy(const std::string& pattern, const std::string& input,
     auto cur_pos_input = input.find(":", last_pos_input);
     auto cur_pos_pattern = pattern.find(":", last_pos_pattern);
 
-    auto substr_input = input.substr(last_pos_input, cur_pos_input);
-    auto substr_pattern = pattern.substr(last_pos_pattern, cur_pos_pattern);
+    auto len_input = cur_pos_input == input.npos ?
+        input.npos : cur_pos_input - last_pos_input;
+    auto len_pattern = cur_pos_pattern == pattern.npos ?
+        pattern.npos : cur_pos_pattern - last_pos_pattern;
+
+    auto substr_input = input.substr(last_pos_input, len_input);
+    auto substr_pattern = pattern.substr(last_pos_pattern, len_pattern);
 
     if (!match_wildcards(substr_pattern, substr_input, flag2))
       return false;
