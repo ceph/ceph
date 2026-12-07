@@ -219,4 +219,33 @@ describe('ServicesLogComponent', () => {
     expect(component.extractServiceInstanceFromFilename(undefined)).toBe('-');
     expect(component.extractServiceInstanceFromFilename('/tmp/unrelated.txt')).toBe('-');
   });
+  it('should refresh logs via toolbar refresh by calling query_range again', () => {
+    flushInitialRequests();
+
+    const refreshedMessage = 'refreshed mgr log line';
+    component.refresh();
+
+    const refreshReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
+    expect(refreshReq.request.method).toBe('GET');
+    expect(refreshReq.request.params.get('query')).toBe('{component="mgr"}');
+    refreshReq.flush({
+      resultType: 'streams',
+      result: [
+        {
+          stream: {
+            component: 'mgr',
+            host: 'node-1',
+            level: 'info',
+            filename: '/var/log/ceph/ceph-mgr.x.log'
+          },
+          values: [['1609459400000000000', refreshedMessage]]
+        }
+      ]
+    });
+
+    expect(component.data.length).toBe(1);
+    expect(component.data[0].message).toBe(refreshedMessage);
+    expect(component.data[0].serviceInstance).toBe('mgr.x');
+  });
+
 });

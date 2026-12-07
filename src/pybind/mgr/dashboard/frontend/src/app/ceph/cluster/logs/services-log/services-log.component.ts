@@ -159,6 +159,14 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
   }
 
   /**
+   * Toolbar refresh (same control as pools table): re-query Loki via
+   * query_range and replace the table rows with the newly fetched logs.
+   */
+  refresh() {
+    this.fetchLogs();
+  }
+
+  /**
    * Build a LogQL stream selector from label filters.
    * Uses {@link defaultValues} when none are provided.
    */

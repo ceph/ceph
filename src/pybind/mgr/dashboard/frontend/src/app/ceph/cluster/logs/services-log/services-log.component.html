@@ -2,8 +2,9 @@
   [data]="data"
   [columns]="columns"
   columnMode="flex"
-  [autoReload]="false"
+  [autoReload]="-1"
   [hasDetails]="true"
+  (fetchData)="refresh()"
   (setExpandedRow)="setExpandedRow($event)"
 >
   @if (expandedRow) {
