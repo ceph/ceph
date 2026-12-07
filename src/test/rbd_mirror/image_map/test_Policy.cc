@@ -148,8 +148,8 @@ TEST_F(TestImageMapPolicy, UnmapImage) {
 // Test sequence:
 // 1. Map and acquire a group with weight two.
 // 2. Decrease to one, increase to two, then force a restart while decreasing.
-// Expected: Normal decrease updates in place; increase and forced restart
-//   release and reacquire the group with the requested weight.
+// Expected: Increases and decreases update in place. A forced restart
+//   releases and reacquires the group with the requested weight.
 TEST_F(TestImageMapPolicy, ModifyEntityWeight) {
   auto global_id = image_map::GlobalId(MIRROR_ENTITY_TYPE_GROUP,
     "global group id 1");
@@ -161,29 +161,25 @@ TEST_F(TestImageMapPolicy, ModifyEntityWeight) {
   ASSERT_FALSE(m_policy->finish_action(global_id, 0));
 
   auto original_info = m_policy->lookup(global_id);
-  ASSERT_TRUE(m_policy->modify_entity(global_id, 1));
-
-  // A decreasing group weight must persist the new policy data without
-  // releasing and reacquiring the running group replayer.
-  ASSERT_EQ(ACTION_TYPE_MAP_UPDATE, m_policy->start_action(global_id));
-  ASSERT_FALSE(m_policy->finish_action(global_id, 0));
-
-  auto updated_info = m_policy->lookup(global_id);
-  ASSERT_EQ(original_info.instance_id, updated_info.instance_id);
-  ASSERT_EQ(original_info.mapped_time, updated_info.mapped_time);
-  ASSERT_EQ(1U, updated_info.weight);
-
-  // Increasing the weight or explicitly restarting must reacquire ownership.
-  for (auto [weight, restart] : {std::pair{2U, false}, std::pair{1U, true}}) {
-    ASSERT_TRUE(m_policy->modify_entity(global_id, weight, restart));
-    ASSERT_EQ(ACTION_TYPE_RELEASE, m_policy->start_action(global_id));
-    ASSERT_TRUE(m_policy->finish_action(global_id, 0));
+  for (auto weight : {1U, 2U}) {
+    ASSERT_TRUE(m_policy->modify_entity(global_id, weight));
     ASSERT_EQ(ACTION_TYPE_MAP_UPDATE, m_policy->start_action(global_id));
-    ASSERT_TRUE(m_policy->finish_action(global_id, 0));
-    ASSERT_EQ(ACTION_TYPE_ACQUIRE, m_policy->start_action(global_id));
     ASSERT_FALSE(m_policy->finish_action(global_id, 0));
-    ASSERT_EQ(weight, m_policy->lookup(global_id).weight);
+
+    auto updated_info = m_policy->lookup(global_id);
+    ASSERT_EQ(original_info.instance_id, updated_info.instance_id);
+    ASSERT_EQ(original_info.mapped_time, updated_info.mapped_time);
+    ASSERT_EQ(weight, updated_info.weight);
   }
+
+  ASSERT_TRUE(m_policy->modify_entity(global_id, 1, true));
+  ASSERT_EQ(ACTION_TYPE_RELEASE, m_policy->start_action(global_id));
+  ASSERT_TRUE(m_policy->finish_action(global_id, 0));
+  ASSERT_EQ(ACTION_TYPE_MAP_UPDATE, m_policy->start_action(global_id));
+  ASSERT_TRUE(m_policy->finish_action(global_id, 0));
+  ASSERT_EQ(ACTION_TYPE_ACQUIRE, m_policy->start_action(global_id));
+  ASSERT_FALSE(m_policy->finish_action(global_id, 0));
+  ASSERT_EQ(1U, m_policy->lookup(global_id).weight);
 }
 
 // Test sequence:
