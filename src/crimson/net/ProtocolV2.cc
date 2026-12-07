@@ -5,6 +5,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <openssl/crypto.h>
 #include <seastar/core/coroutine.hh>
 #include "include/msgr.h"
 #include "include/random.h"
@@ -1841,10 +1842,9 @@ seastar::future<> ProtocolV2::finish_auth()
 
     const auto actual_tx_sig = auth_meta->session_key.empty() ?
       sha256_digest_t() : auth_meta->session_key.hmac_sha256(nullptr, txbuf);
-    if (sig_frame.signature() != actual_tx_sig) {
-      logger().warn("{} pre-auth signature mismatch actual_tx_sig={}"
-                    " sig_frame.signature()={}",
-                    conn, actual_tx_sig, sig_frame.signature());
+    const auto sig = sig_frame.signature();
+    if (CRYPTO_memcmp(sig.v, actual_tx_sig.v, sig.SIZE) != 0) {
+      logger().warn("{} pre-auth signature mismatch", conn);
       abort_in_fault();
     }
   });

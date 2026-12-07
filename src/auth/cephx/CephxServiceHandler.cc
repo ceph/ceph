@@ -21,7 +21,6 @@
 #include <sstream>
 #include <shared_mutex>
 
-#include "include/random.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/config.h"
 #include "common/debug.h"
@@ -59,9 +58,11 @@ int CephxServiceHandler::do_start_session(
   global_id_status = is_new_global_id ? global_id_status_t::NEW_PENDING :
 					global_id_status_t::RECLAIM_PENDING;
 
-  uint64_t min = 1; // always non-zero
-  uint64_t max = std::numeric_limits<uint64_t>::max();
-  server_challenge = ceph::util::generate_random_number<uint64_t>(min, max);
+  // always non-zero
+  do {
+    cct->random()->get_bytes(reinterpret_cast<char*>(&server_challenge),
+			     sizeof(server_challenge));
+  } while (!server_challenge);
   ldout(cct, 10) << "start_session server_challenge "
 		 << hex << server_challenge << dec << dendl;
 
@@ -245,11 +246,8 @@ int CephxServiceHandler::handle_request(
 	break;
       }
 
-      ldout(cct, 20) << " checking key: req.key=" << hex << req.key
-	       << " expected_key=" << expected_key << dec << dendl;
       if (req.key != expected_key) {
-        ldout(cct, 0) << " unexpected key: req.key=" << hex << req.key
-		<< " expected_key=" << expected_key << dec << dendl;
+        ldout(cct, 0) << " unexpected key from " << entity_name << dendl;
         ret = -EACCES;
 	break;
       }
