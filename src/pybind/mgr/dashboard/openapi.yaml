@@ -11510,7 +11510,8 @@ paths:
         \ name of the host to be processed.\n        :param update_labels: To update\
         \ the labels.\n        :param labels: List of labels.\n        :param maintenance:\
         \ Enter/Exit maintenance mode.\n        :param force: Force enter maintenance\
-        \ mode.\n        :param drain: Drain host\n        "
+        \ mode.\n        :param drain: Drain host\n        :param zap_osd_devices:\
+        \ Wipe the disks of the host's OSDs while draining\n        "
       parameters:
       - description: Hostname
         in: path
@@ -11543,6 +11544,10 @@ paths:
                 update_labels:
                   default: false
                   description: Update Labels
+                  type: boolean
+                zap_osd_devices:
+                  default: false
+                  description: Wipe the disks of the host's OSDs while draining
                   type: boolean
               type: object
       responses:
@@ -19449,6 +19454,11 @@ paths:
       - allowEmptyValue: true
         in: query
         name: force
+        schema:
+          type: string
+      - allowEmptyValue: true
+        in: query
+        name: zap
         schema:
           type: string
       responses:

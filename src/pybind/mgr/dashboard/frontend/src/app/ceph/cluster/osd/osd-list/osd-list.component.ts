@@ -5,7 +5,8 @@ import {
   TemplateRef,
   ViewChild,
   Output,
-  EventEmitter
+  EventEmitter,
+  signal
 } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 import { Router } from '@angular/router';
@@ -59,6 +60,8 @@ const BASE_URL = 'osd';
   standalone: false
 })
 export class OsdListComponent extends ListWithDetails implements OnInit {
+  readonly wipeOsdDisks = signal(false);
+
   @Input() showTabs = true;
   @Input() inlineCreate = false;
   @Output() createAction = new EventEmitter<void>();
@@ -548,8 +551,10 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
 
   delete() {
     const deleteFormGroup = new CdFormGroup({
-      preserve: new UntypedFormControl(false)
+      preserve: new UntypedFormControl(false),
+      zap: new UntypedFormControl(false)
     });
+    deleteFormGroup.get('zap').valueChanges.subscribe((zap: boolean) => this.wipeOsdDisks.set(zap));
 
     this.showCriticalConfirmationModal(
       $localize`delete`,
@@ -565,7 +570,12 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
           task: new FinishedTask('osd/' + URLVerbs.DELETE, {
             svc_id: id
           }),
-          call: this.osdService.delete(id, deleteFormGroup.value.preserve, true)
+          call: this.osdService.delete(
+            id,
+            deleteFormGroup.value.preserve,
+            true,
+            deleteFormGroup.value.zap
+          )
         });
       },
       true,
@@ -597,6 +607,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     childFormGroup?: CdFormGroup,
     childFormGroupTemplate?: TemplateRef<any>
   ): void {
+    this.wipeOsdDisks.set(false);
     check(this.getSelectedOsdIds()).subscribe((result) => {
       const osdIds = this.getSelectedOsdIds();
       this.cdsModalService.show(DeleteConfirmationModalComponent, {

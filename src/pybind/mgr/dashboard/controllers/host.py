@@ -457,13 +457,14 @@ class Host(RESTController):
                      'labels': ([str], 'Host Labels'),
                      'maintenance': (bool, 'Enter/Exit Maintenance'),
                      'force': (bool, 'Force Enter Maintenance'),
-                     'drain': (bool, 'Drain Host')
+                     'drain': (bool, 'Drain Host'),
+                     'zap_osd_devices': (bool, "Wipe the disks of the host's OSDs while draining")
                  },
                  responses={200: None, 204: None})
     @RESTController.MethodMap(version=APIVersion.EXPERIMENTAL)
     def set(self, hostname: str, update_labels: bool = False,
             labels: List[str] = None, maintenance: bool = False,
-            force: bool = False, drain: bool = False):
+            force: bool = False, drain: bool = False, zap_osd_devices: bool = False):
         """
         Update the specified host.
         Note, this is only supported when Ceph Orchestrator is enabled.
@@ -473,6 +474,7 @@ class Host(RESTController):
         :param maintenance: Enter/Exit maintenance mode.
         :param force: Force enter maintenance mode.
         :param drain: Drain host
+        :param zap_osd_devices: Wipe the disks of the host's OSDs while draining
         """
         orch = OrchClient.instance()
         host = get_host(hostname)
@@ -486,7 +488,7 @@ class Host(RESTController):
                 orch.hosts.exit_maintenance(hostname)
 
         if drain:
-            orch.hosts.drain(hostname)
+            orch.hosts.drain(hostname, zap_osd_devices)
 
         if update_labels:
             # only allow List[str] type for labels

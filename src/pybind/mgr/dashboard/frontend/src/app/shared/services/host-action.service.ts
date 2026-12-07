@@ -105,10 +105,33 @@ export class HostActionService {
       return;
     }
 
-    this.hostService.update(host.hostname, false, [], false, false, true).subscribe(() => {
+    this.cdsModalService.show(FormModalComponent, {
+      titleText: $localize`Drain Host: ${host.hostname}`,
+      message: $localize`All daemons will be removed from "${host.hostname}".`,
+      fields: [
+        {
+          type: 'checkbox',
+          name: 'wipeOsdDisks',
+          value: false,
+          validators: [],
+          label: $localize`Wipe OSD disks`,
+          typeConfig: {
+            checkedWarningTitle: $localize`OSD disks will be wiped`,
+            checkedWarning: $localize`All data and LVM and partition information on the disks of the OSDs removed by the drain is erased so the disks can be reused.`
+          }
+        }
+      ],
+      submitButtonText: this.actionLabels.START_DRAIN,
+      onSubmit: (values: { wipeOsdDisks: boolean }) =>
+        this.startHostDrain(host.hostname, values.wipeOsdDisks, onSuccess)
+    });
+  }
+
+  private startHostDrain(hostname: string, wipeOsdDisks: boolean, onSuccess: () => void): void {
+    this.hostService.update(hostname, false, [], false, false, true, wipeOsdDisks).subscribe(() => {
       this.notificationService.show(
         NotificationType.info,
-        $localize`"${host.hostname}" started draining`
+        $localize`"${hostname}" started draining`
       );
       onSuccess();
     });

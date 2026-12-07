@@ -235,6 +235,81 @@ describe('HostActionService', () => {
     });
   });
 
+  describe('hostDrain', () => {
+    beforeEach(() => {
+      (hostService.update as jasmine.Spy).and.returnValue(of({}));
+    });
+
+    const submitDrainModal = (values: { wipeOsdDisks: boolean }) => {
+      const modalConfig = (cdsModalService.show as jasmine.Spy).calls.mostRecent().args[1];
+      modalConfig.onSubmit(values);
+      return modalConfig;
+    };
+
+    it('should open the drain modal with the wipe OSD disks option unchecked', () => {
+      service.hostDrain(mockHost, false, () => undefined);
+
+      const modalConfig = (cdsModalService.show as jasmine.Spy).calls.mostRecent().args[1];
+      expect(modalConfig.submitButtonText).toBe(actionLabels.START_DRAIN);
+      expect(modalConfig.fields).toEqual([
+        jasmine.objectContaining({
+          type: 'checkbox',
+          name: 'wipeOsdDisks',
+          value: false,
+          typeConfig: {
+            checkedWarningTitle: 'OSD disks will be wiped',
+            checkedWarning: jasmine.any(String)
+          }
+        })
+      ]);
+      expect(hostService.update).not.toHaveBeenCalled();
+    });
+
+    it('should start draining without wiping disks by default', () => {
+      const onSuccess = jasmine.createSpy('onSuccess');
+      service.hostDrain(mockHost, false, onSuccess);
+      submitDrainModal({ wipeOsdDisks: false });
+
+      expect(hostService.update).toHaveBeenCalledWith(
+        mockHost.hostname,
+        false,
+        [],
+        false,
+        false,
+        true,
+        false
+      );
+      expect(notificationService.show).toHaveBeenCalledWith(
+        NotificationType.info,
+        `"${mockHost.hostname}" started draining`
+      );
+      expect(onSuccess).toHaveBeenCalled();
+    });
+
+    it('should start draining with wipe OSD disks when checked', () => {
+      service.hostDrain(mockHost, false, () => undefined);
+      submitDrainModal({ wipeOsdDisks: true });
+
+      expect(hostService.update).toHaveBeenCalledWith(
+        mockHost.hostname,
+        false,
+        [],
+        false,
+        false,
+        true,
+        true
+      );
+    });
+
+    it('should stop draining without opening a modal', () => {
+      const host = { ...mockHost, labels: ['mon', '_no_schedule'] } as Host;
+      service.hostDrain(host, true, () => undefined);
+
+      expect(cdsModalService.show).not.toHaveBeenCalled();
+      expect(hostService.update).toHaveBeenCalledWith(host.hostname, true, ['mon']);
+    });
+  });
+
   describe('deleteAction', () => {
     it('should open delete confirmation modal', () => {
       const hostname = 'test-host';
