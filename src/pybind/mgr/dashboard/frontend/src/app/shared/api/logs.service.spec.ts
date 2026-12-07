@@ -34,9 +34,7 @@ describe('LogsService', () => {
 
   it('should call getLokiQuery', () => {
     service.getLokiQuery({ params: 'sum(rate({job="varlogs"}[10m]))', limit: 100 }).subscribe();
-    const req = httpTesting.expectOne(
-      (r) => r.url === 'api/loki/query' && r.method === 'GET'
-    );
+    const req = httpTesting.expectOne((r) => r.url === 'api/loki/query' && r.method === 'GET');
     expect(req.request.params.get('params')).toBe('sum(rate({job="varlogs"}[10m]))');
     expect(req.request.params.get('limit')).toBe('100');
   });
@@ -61,16 +59,12 @@ describe('LogsService', () => {
 
   it('should call getLokiLabels', () => {
     service.getLokiLabels({ since: '6h' }).subscribe();
-    const req = httpTesting.expectOne(
-      (r) => r.url === 'api/loki/labels' && r.method === 'GET'
-    );
+    const req = httpTesting.expectOne((r) => r.url === 'api/loki/labels' && r.method === 'GET');
     expect(req.request.params.get('since')).toBe('6h');
   });
 
   it('should call getLokiLabelValues', () => {
-    service
-      .getLokiLabelValues('job', { params: '{job="Cluster Logs"}', since: '24h' })
-      .subscribe();
+    service.getLokiLabelValues('job', { params: '{job="Cluster Logs"}', since: '24h' }).subscribe();
     const req = httpTesting.expectOne(
       (r) => r.url === 'api/loki/label/job/values' && r.method === 'GET'
     );
@@ -92,7 +86,7 @@ describe('LogsService', () => {
     );
     expect(req.request.params.get('query')).toBe('{job="varlogs"}');
     expect(req.request.params.get('since')).toBe('1h');
-    expect(req.request.params.has('start')).toBeFalse();
-    expect(req.request.params.has('end')).toBeFalse();
+    expect(req.request.params.has('start')).toBe(false);
+    expect(req.request.params.has('end')).toBe(false);
   });
 });

@@ -45,9 +45,7 @@ describe('ServicesLogComponent', () => {
     labelsReq.flush(labels);
 
     labels.forEach((label) => {
-      const valuesReq = httpTesting.expectOne(
-        (r) => r.url === `api/loki/label/${label}/values`
-      );
+      const valuesReq = httpTesting.expectOne((r) => r.url === `api/loki/label/${label}/values`);
       expect(valuesReq.request.method).toBe('GET');
       valuesReq.flush(labelValues[label] || []);
     });
@@ -197,26 +195,50 @@ describe('ServicesLogComponent', () => {
   });
 
   it('should extract service instance from filename paths', () => {
-    expect(
-      component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-osd.12.log')
-    ).toBe('osd.12');
+    expect(component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-osd.12.log')).toBe(
+      'osd.12'
+    );
     expect(
       component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-client.rgw.foo.bar.log')
     ).toBe('rgw.foo.bar');
-    expect(component.extractServiceInstanceFromFilename('/var/log/ceph/ceph.log')).toBe(
-      'cluster'
-    );
+    expect(component.extractServiceInstanceFromFilename('/var/log/ceph/ceph.log')).toBe('cluster');
     // Generic: newly introduced daemon types must work without hardcoded keywords.
+    expect(component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-nvmeof.gw0.log')).toBe(
+      'nvmeof.gw0'
+    );
     expect(
-      component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-nvmeof.gw0.log')
-    ).toBe('nvmeof.gw0');
-    expect(
-      component.extractServiceInstanceFromFilename(
-        '/var/log/ceph/ceph-client.smb.cluster1.log'
-      )
+      component.extractServiceInstanceFromFilename('/var/log/ceph/ceph-client.smb.cluster1.log')
     ).toBe('smb.cluster1');
     expect(component.extractServiceInstanceFromFilename('')).toBe('-');
     expect(component.extractServiceInstanceFromFilename(undefined)).toBe('-');
     expect(component.extractServiceInstanceFromFilename('/tmp/unrelated.txt')).toBe('-');
+  });
+  it('should refresh logs via toolbar refresh by calling query_range again', () => {
+    flushInitialRequests();
+
+    const refreshedMessage = 'refreshed mgr log line';
+    component.refresh();
+
+    const refreshReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
+    expect(refreshReq.request.method).toBe('GET');
+    expect(refreshReq.request.params.get('query')).toBe('{component="mgr"}');
+    refreshReq.flush({
+      resultType: 'streams',
+      result: [
+        {
+          stream: {
+            component: 'mgr',
+            host: 'node-1',
+            level: 'info',
+            filename: '/var/log/ceph/ceph-mgr.x.log'
+          },
+          values: [['1609459400000000000', refreshedMessage]]
+        }
+      ]
+    });
+
+    expect(component.data.length).toBe(1);
+    expect(component.data[0].message).toBe(refreshedMessage);
+    expect(component.data[0].serviceInstance).toBe('mgr.x');
   });
 });

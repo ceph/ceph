@@ -159,6 +159,14 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
   }
 
   /**
+   * Toolbar refresh (same control as pools table): re-query Loki via
+   * query_range and replace the table rows with the newly fetched logs.
+   */
+  refresh() {
+    this.fetchLogs();
+  }
+
+  /**
    * Build a LogQL stream selector from label filters.
    * Uses {@link defaultValues} when none are provided.
    */
@@ -183,8 +191,7 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
    * - /var/log/ceph/ceph-client.ceph-exporter.foo.log -> ceph-exporter.foo
    */
   getServiceInstancesForComponent(component?: string): string[] {
-    const selected =
-      component || this.selectedComponent || this.defaultValues.component;
+    const selected = component || this.selectedComponent || this.defaultValues.component;
     const filenames = this.labelValues['filename'] || [];
     const instances = filenames
       .map((filename) => this.extractServiceInstanceFromFilename(filename))
@@ -246,12 +253,7 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
    * 3. Hardcoded default ({@link defaultValues})
    */
   private resolveComponent(streamComponent?: string): string {
-    return (
-      streamComponent ||
-      this.selectedComponent ||
-      this.defaultValues.component ||
-      '-'
-    );
+    return streamComponent || this.selectedComponent || this.defaultValues.component || '-';
   }
 
   /**
