@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 
 import argparse
+import ctypes
+import ctypes.util
 import datetime
 import importlib
 import ipaddress
@@ -1939,15 +1941,300 @@ def _osd_unit_poststop_commands(
 ##################################
 
 
+class _OpenSSLConfValue(ctypes.Structure):
+    _fields_ = [
+        ('section', ctypes.c_char_p),
+        ('name', ctypes.c_char_p),
+        ('value', ctypes.c_char_p),
+    ]
+
+
+_OPENSSL_TLS_POLICY_STATE: Dict[str, Any] = {
+    'captured': False,
+    'ever_applied': False,
+    'entries': [],
+    'libssl': None,
+    'libcrypto': None,
+}
+_SSL_CTRL_SET_GROUPS_LIST = 92
+_SSL_CTRL_SET_SIGALGS_LIST = 98
+_SSL_CTRL_SET_MIN_PROTO_VERSION = 123
+_TLS_MIN_VERSION_MAP = {
+    'TLSv1.2': 0x0303,
+    'TLSv1.3': 0x0304,
+}
+
+
+def _load_openssl_libs() -> Tuple[Any, Any]:
+    if _OPENSSL_TLS_POLICY_STATE['libssl'] is not None:
+        return _OPENSSL_TLS_POLICY_STATE['libssl'], _OPENSSL_TLS_POLICY_STATE['libcrypto']
+
+    # Ensure OpenSSL is initialized by Python's ssl module first.
+    _ = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def _open(names: Sequence[str], fallback_name: str) -> Any:
+        for n in names:
+            try:
+                return ctypes.CDLL(n)
+            except OSError:
+                continue
+        found = ctypes.util.find_library(fallback_name)
+        if found:
+            return ctypes.CDLL(found)
+        raise OSError(f'Unable to load OpenSSL library {fallback_name}')
+
+    libcrypto = _open(('libcrypto.so.3', 'libcrypto.so.1.1', 'libcrypto.dylib'), 'crypto')
+    libssl = _open(('libssl.so.3', 'libssl.so.1.1', 'libssl.dylib'), 'ssl')
+
+    libssl.TLS_method.restype = ctypes.c_void_p
+    libssl.TLS_method.argtypes = []
+    libssl.SSL_CTX_new.restype = ctypes.c_void_p
+    libssl.SSL_CTX_new.argtypes = [ctypes.c_void_p]
+    libssl.SSL_CTX_free.restype = None
+    libssl.SSL_CTX_free.argtypes = [ctypes.c_void_p]
+    libssl.SSL_CTX_ctrl.restype = ctypes.c_long
+    libssl.SSL_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    libssl.SSL_CTX_set_ciphersuites.restype = ctypes.c_int
+    libssl.SSL_CTX_set_ciphersuites.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    libssl.SSL_CTX_set_cipher_list.restype = ctypes.c_int
+    libssl.SSL_CTX_set_cipher_list.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+
+    libcrypto.CONF_get1_default_config_file.restype = ctypes.c_void_p
+    libcrypto.CONF_get1_default_config_file.argtypes = []
+    libcrypto.CRYPTO_free.restype = None
+    libcrypto.CRYPTO_free.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    libcrypto.NCONF_new.restype = ctypes.c_void_p
+    libcrypto.NCONF_new.argtypes = [ctypes.c_void_p]
+    libcrypto.NCONF_free.restype = None
+    libcrypto.NCONF_free.argtypes = [ctypes.c_void_p]
+    libcrypto.NCONF_load.restype = ctypes.c_int
+    libcrypto.NCONF_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_long)]
+    libcrypto.NCONF_load_bio.restype = ctypes.c_int
+    libcrypto.NCONF_load_bio.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+    libcrypto.NCONF_get_string.restype = ctypes.c_char_p
+    libcrypto.NCONF_get_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    libcrypto.NCONF_get_section.restype = ctypes.c_void_p
+    libcrypto.NCONF_get_section.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    libcrypto.OPENSSL_sk_num.restype = ctypes.c_int
+    libcrypto.OPENSSL_sk_num.argtypes = [ctypes.c_void_p]
+    libcrypto.OPENSSL_sk_value.restype = ctypes.c_void_p
+    libcrypto.OPENSSL_sk_value.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libcrypto.BIO_new_mem_buf.restype = ctypes.c_void_p
+    libcrypto.BIO_new_mem_buf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libcrypto.BIO_free.restype = ctypes.c_int
+    libcrypto.BIO_free.argtypes = [ctypes.c_void_p]
+    libcrypto.CONF_modules_load.restype = ctypes.c_int
+    libcrypto.CONF_modules_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong]
+    libcrypto.ERR_clear_error.restype = None
+    libcrypto.ERR_clear_error.argtypes = []
+
+    _OPENSSL_TLS_POLICY_STATE['libssl'] = libssl
+    _OPENSSL_TLS_POLICY_STATE['libcrypto'] = libcrypto
+    return libssl, libcrypto
+
+
+def _capture_host_openssl_sysdef(libcrypto: Any) -> None:
+    if _OPENSSL_TLS_POLICY_STATE['captured']:
+        return
+    _OPENSSL_TLS_POLICY_STATE['captured'] = True
+    entries: List[Tuple[str, str]] = []
+    cfg_ptr = libcrypto.CONF_get1_default_config_file()
+    if cfg_ptr:
+        try:
+            cfg_path = ctypes.cast(cfg_ptr, ctypes.c_char_p).value
+            conf = libcrypto.NCONF_new(None)
+            if conf and cfg_path:
+                try:
+                    eline = ctypes.c_long(0)
+                    if libcrypto.NCONF_load(conf, cfg_path, ctypes.byref(eline)) == 1:
+                        init_sect = libcrypto.NCONF_get_string(conf, None, b'openssl_conf')
+                        ssl_sect = libcrypto.NCONF_get_string(conf, init_sect, b'ssl_conf') if init_sect else None
+                        sys_def = libcrypto.NCONF_get_string(conf, ssl_sect, b'system_default') if ssl_sect else None
+                        vals = libcrypto.NCONF_get_section(conf, sys_def) if sys_def else None
+                        if vals:
+                            count = libcrypto.OPENSSL_sk_num(vals)
+                            for i in range(count):
+                                vptr = libcrypto.OPENSSL_sk_value(vals, i)
+                                if not vptr:
+                                    continue
+                                val = ctypes.cast(vptr, ctypes.POINTER(_OpenSSLConfValue)).contents
+                                if val.name and val.value:
+                                    entries.append((
+                                        val.name.decode('utf-8', errors='replace'),
+                                        val.value.decode('utf-8', errors='replace'),
+                                    ))
+                finally:
+                    libcrypto.NCONF_free(conf)
+        finally:
+            libcrypto.CRYPTO_free(cfg_ptr, None, 0)
+            libcrypto.ERR_clear_error()
+    _OPENSSL_TLS_POLICY_STATE['entries'] = entries
+
+
+def _apply_openssl_tls_policy(groups: str = '',
+                              ciphersuites: str = '',
+                              ciphers: str = '',
+                              sigalgs: str = '',
+                              min_version: str = '') -> bool:
+    """Configure OpenSSL default TLS policy for the cephadm agent process."""
+    if (not groups and not ciphersuites and not ciphers and not sigalgs and not min_version
+            and not _OPENSSL_TLS_POLICY_STATE['ever_applied']):
+        return True
+    for field_name, value in (
+        ('tls_groups', groups),
+        ('tls_ciphersuites', ciphersuites),
+        ('tls_ciphers', ciphers),
+        ('tls_sigalgs', sigalgs),
+        ('tls_min_version', min_version),
+    ):
+        if any(ch in value for ch in ('\r', '\n', '\x00')):
+            logger.error(f'OpenSSL rejected {field_name}: contains invalid control characters')
+            return False
+
+    min_proto = 0
+    if min_version and min_version != 'DEFAULT':
+        if min_version not in _TLS_MIN_VERSION_MAP:
+            logger.error(f'Invalid tls_min_version: {min_version}')
+            return False
+        min_proto = _TLS_MIN_VERSION_MAP[min_version]
+
+    try:
+        libssl, libcrypto = _load_openssl_libs()
+    except Exception as e:
+        logger.error(f'Failed to load OpenSSL libraries for TLS policy: {e}')
+        return False
+
+    _capture_host_openssl_sysdef(libcrypto)
+
+    set_groups = bool(groups)
+    set_ciphersuites = bool(ciphersuites) and ciphersuites != 'DEFAULT'
+    set_ciphers = bool(ciphers) and ciphers != 'DEFAULT'
+    set_sigalgs = bool(sigalgs) and sigalgs != 'DEFAULT'
+    set_min_version = bool(min_proto)
+
+    if set_groups or set_ciphersuites or set_ciphers or set_sigalgs or set_min_version:
+        probe = libssl.SSL_CTX_new(libssl.TLS_method())
+        if not probe:
+            libcrypto.ERR_clear_error()
+            logger.error('SSL_CTX_new failed while validating TLS policy')
+            return False
+        try:
+            if set_min_version:
+                ok = libssl.SSL_CTX_ctrl(probe, _SSL_CTRL_SET_MIN_PROTO_VERSION, min_proto, None)
+                if ok != 1:
+                    libcrypto.ERR_clear_error()
+                    logger.error(f'OpenSSL rejected tls_min_version: {min_version}')
+                    return False
+            if set_groups:
+                gbytes = groups.encode('utf-8')
+                ok = libssl.SSL_CTX_ctrl(probe, _SSL_CTRL_SET_GROUPS_LIST, 0, ctypes.c_char_p(gbytes))
+                if ok != 1:
+                    libcrypto.ERR_clear_error()
+                    logger.error(f'OpenSSL rejected tls_groups: {groups}')
+                    return False
+            if set_ciphersuites:
+                ok = libssl.SSL_CTX_set_ciphersuites(probe, ciphersuites.encode('utf-8'))
+                if ok != 1:
+                    libcrypto.ERR_clear_error()
+                    logger.error(f'OpenSSL rejected tls_ciphersuites: {ciphersuites}')
+                    return False
+            if set_ciphers:
+                ok = libssl.SSL_CTX_set_cipher_list(probe, ciphers.encode('utf-8'))
+                if ok != 1:
+                    libcrypto.ERR_clear_error()
+                    logger.error(f'OpenSSL rejected tls_ciphers: {ciphers}')
+                    return False
+            if set_sigalgs:
+                sbytes = sigalgs.encode('utf-8')
+                ok = libssl.SSL_CTX_ctrl(probe, _SSL_CTRL_SET_SIGALGS_LIST, 0, ctypes.c_char_p(sbytes))
+                if ok != 1:
+                    libcrypto.ERR_clear_error()
+                    logger.error(f'OpenSSL rejected tls_sigalgs: {sigalgs}')
+                    return False
+        finally:
+            libssl.SSL_CTX_free(probe)
+
+    lines = [
+        'cephadm_openssl_init = cephadm_init_sect',
+        '[cephadm_init_sect]',
+        'ssl_conf = cephadm_ssl_sect',
+        '[cephadm_ssl_sect]',
+        'system_default = cephadm_sysdef_sect',
+        '[cephadm_sysdef_sect]',
+    ]
+    wrote_groups = False
+    for k, v in _OPENSSL_TLS_POLICY_STATE['entries']:
+        if k in ('Groups', 'Curves'):
+            if set_groups:
+                continue
+            wrote_groups = True
+        if k == 'Ciphersuites' and set_ciphersuites:
+            continue
+        if k == 'CipherString' and set_ciphers:
+            continue
+        if k == 'SignatureAlgorithms' and set_sigalgs:
+            continue
+        if k == 'MinProtocol' and set_min_version:
+            continue
+        if any(ch in k or ch in v for ch in ('\r', '\n', '\x00')):
+            continue
+        lines.append(f'{k} = {v}')
+    if set_groups:
+        lines.append(f'Groups = {groups}')
+    elif not wrote_groups:
+        lines.append('Groups = DEFAULT')
+    if set_min_version:
+        lines.append(f'MinProtocol = {min_version}')
+    if set_ciphersuites:
+        lines.append(f'Ciphersuites = {ciphersuites}')
+    if set_ciphers:
+        lines.append(f'CipherString = {ciphers}')
+    if set_sigalgs:
+        lines.append(f'SignatureAlgorithms = {sigalgs}')
+
+    conf_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
+    conf = libcrypto.NCONF_new(None)
+    bio = libcrypto.BIO_new_mem_buf(conf_bytes, len(conf_bytes))
+    eline = ctypes.c_long(0)
+    try:
+        r1 = libcrypto.NCONF_load_bio(conf, bio, ctypes.byref(eline)) if (conf and bio) else 0
+        r2 = libcrypto.CONF_modules_load(conf, b'cephadm_openssl_init', 0) if r1 == 1 else 0
+    finally:
+        if bio:
+            libcrypto.BIO_free(bio)
+        if conf:
+            libcrypto.NCONF_free(conf)
+
+    if r1 != 1 or r2 != 1:
+        libcrypto.ERR_clear_error()
+        logger.error('Failed to apply OpenSSL configuration for agent TLS policy')
+        return False
+
+    _OPENSSL_TLS_POLICY_STATE['ever_applied'] = True
+    logger.info(
+        f'Applied agent TLS policy: groups={groups or "<default>"} '
+        f'ciphersuites={ciphersuites or "<default>"} '
+        f'ciphers={ciphers or "<default>"} '
+        f'sigalgs={sigalgs or "<default>"} '
+        f'min_version={min_version or "<default>"}'
+    )
+    return True
+
+
 class MgrListener(Thread):
     def __init__(self, agent: 'CephadmAgent') -> None:
         self.agent = agent
         self.stop = False
         self._listen_socket: Optional[ssl.SSLSocket] = None
+        self._reload_ssl = False
         # set if the listener stopped on an unexpected error; the agent
         # exits when it sees it
         self.error: Optional[str] = None
         super(MgrListener, self).__init__(target=self.run)
+
+    def request_ssl_reload(self) -> None:
+        if self._listen_socket is not None:
+            self._reload_ssl = True
 
     def setup(self) -> None:
         """Bind the listen socket and set up TLS.
@@ -1995,7 +2282,14 @@ class MgrListener(Thread):
         assert secureListenSocket is not None
         while not self.stop:
             try:
+                if self._reload_ssl:
+                    self._reload_ssl = False
+                    self._close_listen_socket()
+                    self.setup()
+                    secureListenSocket = self._listen_socket
+                    assert secureListenSocket is not None
                 try:
+                    assert secureListenSocket is not None
                     conn, _ = secureListenSocket.accept()
                 except socket.timeout:
                     continue
@@ -2118,9 +2412,50 @@ class CephadmAgent(DaemonForm):
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         self.cached_ls_values: Dict[str, Dict[str, str]] = {}
+        self.tls_groups: str = ''
+        self.tls_ciphersuites: str = ''
+        self.tls_ciphers: str = ''
+        self.tls_sigalgs: str = ''
+        self.tls_min_version: str = ''
         self.ssl_ctx = ssl.create_default_context()
         self.ssl_ctx.check_hostname = True
         self.ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+    def apply_tls_policy(self,
+                         tls_groups: str = '',
+                         tls_ciphersuites: str = '',
+                         tls_ciphers: str = '',
+                         tls_sigalgs: str = '',
+                         tls_min_version: str = '') -> None:
+        if (
+            tls_groups,
+            tls_ciphersuites,
+            tls_ciphers,
+            tls_sigalgs,
+            tls_min_version,
+        ) == (
+            self.tls_groups,
+            self.tls_ciphersuites,
+            self.tls_ciphers,
+            self.tls_sigalgs,
+            self.tls_min_version,
+        ):
+            return
+        if not _apply_openssl_tls_policy(
+                tls_groups, tls_ciphersuites, tls_ciphers, tls_sigalgs, tls_min_version):
+            return
+        self.tls_groups = tls_groups
+        self.tls_ciphersuites = tls_ciphersuites
+        self.tls_ciphers = tls_ciphers
+        self.tls_sigalgs = tls_sigalgs
+        self.tls_min_version = tls_min_version
+        new_ctx = ssl.create_default_context()
+        new_ctx.check_hostname = True
+        new_ctx.verify_mode = ssl.CERT_REQUIRED
+        if os.path.exists(self.ca_path):
+            new_ctx.load_verify_locations(self.ca_path)
+        self.ssl_ctx = new_ctx
+        self.mgr_listener.request_ssl_reload()
 
     # files the agent can't work without: an empty listener cert or key
     # kills the listener, so the mgr can no longer reach the agent
@@ -2238,12 +2573,20 @@ class CephadmAgent(DaemonForm):
                 self.jitter_seconds = int(config.get('jitter_seconds', 0))
                 self.report_timeout = int(config['report_timeout'])
                 self.host = config['host']
+                tls_groups = str(config.get('tls_groups', '') or '')
+                tls_ciphersuites = str(config.get('tls_ciphersuites', '') or '')
+                tls_ciphers = str(config.get('tls_ciphers', '') or '')
+                tls_sigalgs = str(config.get('tls_sigalgs', '') or '')
+                tls_min_version = str(config.get('tls_min_version', '') or '')
                 # Older agent.json files do not contain this field. Keep the
                 # existing image inference fallback for upgrade compatibility.
                 if 'container_image' in config:
                     self.ctx.image = config['container_image'] or None
                 use_lsm = config['device_enhanced_scan']
                 logger.info(f'Agent configuration at startup: {config}')
+                self.apply_tls_policy(
+                    tls_groups, tls_ciphersuites, tls_ciphers, tls_sigalgs, tls_min_version
+                )
         except Exception as e:
             self.shutdown()
             raise Error(f'Failed to get agent target ip and port from config: {e}')
@@ -2365,6 +2708,16 @@ class CephadmAgent(DaemonForm):
                     self.jitter_seconds = int(response_json['jitter_seconds'])
                 if 'report_timeout' in response_json:
                     self.report_timeout = int(response_json['report_timeout'])
+                if any(k in response_json for k in (
+                        'tls_groups', 'tls_ciphersuites', 'tls_ciphers',
+                        'tls_sigalgs', 'tls_min_version')):
+                    self.apply_tls_policy(
+                        str(response_json.get('tls_groups', self.tls_groups) or ''),
+                        str(response_json.get('tls_ciphersuites', self.tls_ciphersuites) or ''),
+                        str(response_json.get('tls_ciphers', self.tls_ciphers) or ''),
+                        str(response_json.get('tls_sigalgs', self.tls_sigalgs) or ''),
+                        str(response_json.get('tls_min_version', self.tls_min_version) or ''),
+                    )
                 total_request_time = datetime.timedelta(seconds=(time.monotonic() - send_time)).total_seconds()
                 logger.info(f'Received mgr response: "{response_json["result"]}" {total_request_time} seconds after sending request.')
             except Exception as e:

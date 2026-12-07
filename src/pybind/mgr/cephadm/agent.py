@@ -132,7 +132,7 @@ class AgentEndpoint:
         # root CA or the mgr agent credentials change.
         self._client_ssl_lock = threading.Lock()
         self._client_ssl_ctx: Optional[ssl.SSLContext] = None
-        self._client_ssl_ctx_key: Optional[Tuple[str, str, str]] = None
+        self._client_ssl_ctx_key: Optional[Tuple[str, ...]] = None
 
     def get_cherrypy_config(self) -> Dict:
         config = {
@@ -208,7 +208,15 @@ class AgentEndpoint:
             self.mgr.cert_mgr.register_self_signed_cert_key_pair(CephadmAgent.TYPE)
             root_ca = self.mgr.cert_mgr.get_root_ca()
             tls_creds = self._get_agent_certificates()
-            ctx_key = (root_ca, tls_creds.cert, tls_creds.key)
+            tls_policy = self.mgr.get_tls_policy()
+            ctx_key = (
+                root_ca, tls_creds.cert, tls_creds.key,
+                str(tls_policy.get('groups', '') or ''),
+                str(tls_policy.get('ciphersuites', '') or ''),
+                str(tls_policy.get('ciphers', '') or ''),
+                str(tls_policy.get('sigalgs', '') or ''),
+                str(tls_policy.get('min_version', '') or ''),
+            )
             if self._client_ssl_ctx is not None and self._client_ssl_ctx_key == ctx_key:
                 return self._client_ssl_ctx
 
@@ -1002,6 +1010,12 @@ class HostData:
             results['refresh_period'] = refresh_period
             results['jitter_seconds'] = jitter_seconds
             results['report_timeout'] = self.mgr.http_server.agent.get_report_timeout()
+            tls_policy = self.mgr.get_tls_policy()
+            results['tls_groups'] = str(tls_policy.get('groups', '') or '')
+            results['tls_ciphersuites'] = str(tls_policy.get('ciphersuites', '') or '')
+            results['tls_ciphers'] = str(tls_policy.get('ciphers', '') or '')
+            results['tls_sigalgs'] = str(tls_policy.get('sigalgs', '') or '')
+            results['tls_min_version'] = str(tls_policy.get('min_version', '') or '')
             if stats:
                 stats.record_pacing(
                     host_count=len(self.mgr.cache.get_hosts()),
