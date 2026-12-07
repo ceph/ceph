@@ -13704,6 +13704,81 @@ def test_bucket_policy_put_obj_grant():
     assert acl2_response['Grants'][0]['Grantee']['ID'] == alt_user_id
 
 
+def _put_acl_deny_policy(client, bucket_name):
+    """deny s3:PutObject for the canned ACL public-read or any read grant"""
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    p = Policy()
+    p.add_statement(Statement("s3:PutObject", resource, effect="Deny",
+                              condition={"StringEquals": {"s3:x-amz-acl": "public-read"}}))
+    p.add_statement(Statement("s3:PutObject", resource, effect="Deny",
+                              condition={"StringLike": {"s3:x-amz-grant-read": "*"}}))
+    client.put_bucket_policy(Bucket=bucket_name, Policy=p.to_json())
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_acl_keys_multipart():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_acl_deny_policy(client, bucket_name)
+    key = 'testobj'
+    grant = 'id=' + get_alt_user_id()
+
+    # the policy refuses these on PutObject, and must on CreateMultipartUpload
+    check_access_denied(client.put_object, Bucket=bucket_name, Key=key, Body='x', ACL='public-read')
+    check_access_denied(client.create_multipart_upload, Bucket=bucket_name, Key=key, ACL='public-read')
+    check_access_denied(client.create_multipart_upload, Bucket=bucket_name, Key=key, GrantRead=grant)
+
+    response = client.create_multipart_upload(Bucket=bucket_name, Key=key, ACL='private')
+    client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=response['UploadId'])
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_acl_keys_copy():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='src', Body='x')
+    _put_acl_deny_policy(client, bucket_name)
+    copy_source = {'Bucket': bucket_name, 'Key': 'src'}
+    grant = 'id=' + get_alt_user_id()
+
+    check_access_denied(client.copy_object, Bucket=bucket_name, Key='dst', CopySource=copy_source, ACL='public-read')
+    check_access_denied(client.copy_object, Bucket=bucket_name, Key='dst', CopySource=copy_source, GrantRead=grant)
+
+    client.copy_object(Bucket=bucket_name, Key='dst', CopySource=copy_source, ACL='private')
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_acl_keys_post():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_acl_deny_policy(client, bucket_name)
+
+    url = _get_post_url(bucket_name)
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "conditions": [
+        {"bucket": bucket_name},
+        ["starts-with", "$key", "foo"],
+        ["starts-with", "$acl", ""],
+        ["content-length-range", 0, 1024]
+    ]}
+    policy = base64.b64encode(bytes(json.JSONEncoder().encode(policy_document), 'utf-8'))
+    signature = base64.b64encode(hmac.new(bytes(get_main_aws_secret_key(), 'utf-8'), policy, hashlib.sha1).digest())
+
+    def post(acl):
+        payload = OrderedDict([
+            ("key", "foo.txt"),
+            ("AWSAccessKeyId", get_main_aws_access_key()),
+            ("acl", acl),
+            ("signature", signature),
+            ("policy", policy),
+            ('file', ('bar'))])
+        return requests.post(url, files=payload, verify=get_config_ssl_verify())
+
+    assert post('public-read').status_code == 403
+    assert post('private').status_code == 204
+
+
 @pytest.mark.encryption
 def test_put_obj_enc_conflict_c_s3():
     bucket_name = get_new_bucket()
