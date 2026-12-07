@@ -82,7 +82,8 @@ describe('HostService', () => {
       labels: ['foo', 'bar'],
       maintenance: true,
       update_labels: true,
-      drain: false
+      drain: false,
+      zap_osd_devices: false
     });
   }));
 
@@ -95,7 +96,22 @@ describe('HostService', () => {
       labels: null,
       maintenance: false,
       update_labels: false,
-      drain: true
+      drain: true,
+      zap_osd_devices: false
+    });
+  }));
+
+  it('should test host drain call with zap OSD devices', fakeAsync(() => {
+    service.update('host0', false, [], false, false, true, true).subscribe();
+    const req = httpTesting.expectOne('api/host/host0');
+    expect(req.request.method).toBe('PUT');
+    expect(req.request.body).toEqual({
+      force: false,
+      labels: [],
+      maintenance: false,
+      update_labels: false,
+      drain: true,
+      zap_osd_devices: true
     });
   }));
 

@@ -134,6 +134,36 @@ describe('OsdListComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  describe('wipe OSD disks', () => {
+    it('should track the wipe checkbox of the delete dialog', () => {
+      const showSpy = spyOn(component, 'showCriticalConfirmationModal').and.stub();
+      component.delete();
+      const deleteForm = showSpy.calls.mostRecent().args[7];
+
+      deleteForm.get('zap').setValue(true);
+      expect(component.wipeOsdDisks()).toBe(true);
+
+      deleteForm.get('zap').setValue(false);
+      expect(component.wipeOsdDisks()).toBe(false);
+    });
+
+    it('should reset the wipe state when a critical dialog opens', () => {
+      spyOn(TestBed.inject(ModalCdsService), 'show').and.stub();
+      component.wipeOsdDisks.set(true);
+
+      component.showCriticalConfirmationModal(
+        'destroy',
+        'OSD',
+        'destroyed',
+        () => of({}),
+        'is_safe_to_destroy',
+        () => of(null)
+      );
+
+      expect(component.wipeOsdDisks()).toBe(false);
+    });
+  });
+
   it('should set OSD edit modal submit label to Save changes', () => {
     const modalService = TestBed.inject(ModalCdsService);
     const actionLabels = TestBed.inject(ActionLabelsI18n);

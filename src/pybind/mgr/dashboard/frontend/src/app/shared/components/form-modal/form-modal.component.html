@@ -102,6 +102,24 @@
               }
             </cds-select>
           }
+          @if (field.type === 'checkbox') {
+            <cds-checkbox
+              [id]="field.name"
+              [formControlName]="field.name"
+              >{{ field.label }}</cds-checkbox
+            >
+            @if (field?.typeConfig?.helperText) {
+              <div class="cds--form__helper-text">{{ field.typeConfig.helperText }}</div>
+            }
+            @if (field?.typeConfig?.checkedWarning && formGroup.get(field.name).value) {
+              <cd-alert-panel
+                type="warning"
+                spacingClass="cds-mt-3"
+                [alertTitle]="field.typeConfig.checkedWarningTitle"
+                >{{ field.typeConfig.checkedWarning }}</cd-alert-panel
+              >
+            }
+          }
           @if (field.type === 'select-badges') {
             <cds-combo-box
               cdComboBoxSearchReset

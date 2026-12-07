@@ -86,8 +86,8 @@ class HostManger(ResourceManager):
         return self.api.remove_host_label(host, label)
 
     @wait_api_result
-    def drain(self, hostname: str):
-        return self.api.drain_host(hostname)
+    def drain(self, hostname: str, zap_osd_devices: bool = False):
+        return self.api.drain_host(hostname, zap_osd_devices=zap_osd_devices)
 
 
 class InventoryManager(ResourceManager):
@@ -156,8 +156,8 @@ class OsdManager(ResourceManager):
         return self.api.apply_drivegroups(drive_group_specs)
 
     @wait_api_result
-    def remove(self, osd_ids, replace=False, force=False):
-        return self.api.remove_osds(osd_ids, replace, force)
+    def remove(self, osd_ids, replace=False, force=False, zap=False):
+        return self.api.remove_osds(osd_ids, replace=replace, force=force, zap=zap)
 
     @wait_api_result
     def removing_status(self):
