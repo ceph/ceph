@@ -3287,6 +3287,22 @@ class TestMirroring(CephFSTestCase):
 
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
+    def test_cephfs_mirror_disable_allows_reverse_peer(self):
+        """
+        Disabling mirroring with a peer still configured should release the
+        peer, so that it can later mirror back to the old primary.
+        """
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+
+        # no peer_remove: disable has to clear ceph.mirror.info on the peer
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+        self.enable_mirroring(self.secondary_fs_name, self.secondary_fs_id)
+        self.run_ceph_cmd("fs", "snapshot", "mirror", "peer_add", self.secondary_fs_name,
+                          "client.mirror_remote@ceph", self.primary_fs_name)
+        self.disable_mirroring(self.secondary_fs_name, self.secondary_fs_id)
+
     def test_cephfs_mirror_cancel_mirroring_and_readd(self):
         """
         Test adding a directory path for synchronization post removal of already added directory paths
