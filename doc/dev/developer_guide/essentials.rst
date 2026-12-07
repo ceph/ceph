@@ -1,14 +1,16 @@
 Essentials (tl;dr)
 ==================
 
-This chapter presents essential information that every Ceph developer needs
+This chapter presents essential information that every Ceph contributor needs
 to know.
 
 Leads
 -----
 
-The Ceph project was created by Sage Weil and is led by the Ceph Leadership
-Team (CLT). Each major component of the Ceph project has its own lead. The
+The Ceph project was created by Sage Weil and is led by the Ceph Steering
+Committee (CSC) and Ceph Executive Council (CEC).
+
+Each major component of the Ceph project has its own lead. The
 `team list`_ on the Ceph community website shows all the leads and their nicks
 on `GitHub`_:
 
@@ -65,8 +67,12 @@ The tracker has a Ceph project with a number of subprojects loosely
 corresponding to the various architectural components (see
 :doc:`/architecture/index`).
 
-Mere `registration`_ in the tracker automatically grants permissions
-sufficient to open new issues and comment on existing ones.
+Tracker `registration`_ automatically grants permissions
+sufficient to open new issues and comment on existing ones. Contributors
+can register for a native tracker account at the above URL. Note that
+approval of native tracker accounts will not be immediate. GitHub
+credentials may also be used to log into the tracker site; a button
+to do so is on the login page.
 
 .. _registration: http://tracker.ceph.com/account/register
 
