@@ -16,6 +16,8 @@
 #include "librbd/api/Utils.h"
 #include "librbd/group/ListSnapshotsRequest.h"
 #include "librbd/mirror/GroupGetInfoRequest.h"
+#include "librbd/group/RemoveGroupUserSnapshotRequest.h"
+#include "librbd/mirror/snapshot/RemoveGroupSnapshotRequest.h"
 #include "librbd/internal.h"
 #include "librbd/io/AioCompletion.h"
 
@@ -311,6 +313,26 @@ bool is_user_snapshot(const cls::rbd::GroupSnapshot &group_snap) {
   return ns != nullptr;
 }
 
+// Removes a group snapshot together with its image snapshots: a user snapshot
+// (CREATING or CREATED) with RemoveGroupUserSnapshotRequest, any other (mirror)
+// snapshot with the mirror group snapshot request.
+int remove_group_snapshot(librados::IoCtx& group_ioctx,
+                          const std::string& group_id,
+                          cls::rbd::GroupSnapshot* group_snap) {
+  C_SaferCond ctx;
+  if (is_user_snapshot(*group_snap)) {
+    auto req = group::RemoveGroupUserSnapshotRequest<>::create(
+      group_ioctx, group_id, *group_snap, &ctx);
+    req->send();
+  } else {
+    std::vector<ImageCtx*> image_ctxs;
+    auto req = mirror::snapshot::RemoveGroupSnapshotRequest<>::create(
+      group_ioctx, group_id, group_snap, &image_ctxs, &ctx);
+    req->send();
+  }
+  return ctx.wait();
+}
+
 int validate_mirror_group_attach(librados::IoCtx& image_ioctx,
                                  const std::string& image_id,
                                  const cls::rbd::GroupSpec& group_spec) {
@@ -528,7 +550,7 @@ int Group<I>::remove(librados::IoCtx& io_ctx, const char *group_name)
   }
 
   for (auto &snap : snaps) {
-    r = util::group_snap_remove(io_ctx, group_id, snap);
+    r = remove_group_snapshot(io_ctx, group_id, &snap);
     if (r < 0) {
       return r;
     }
@@ -1332,8 +1354,7 @@ int Group<I>::snap_remove(librados::IoCtx& group_ioctx, const char *group_name,
     return -ENOENT;
   }
 
-  r = util::group_snap_remove(group_ioctx, group_id, *group_snap);
-  return r;
+  return remove_group_snapshot(group_ioctx, group_id, group_snap);
 }
 
 template <typename I>
