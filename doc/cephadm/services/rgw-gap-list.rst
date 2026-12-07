@@ -91,6 +91,14 @@ Service specification
 ``extra_opts``
     Extra arguments passed to ``rgw-gap-list``, for example ``-vv``.
 
+Metrics
+=======
+
+When a Pushgateway service is deployed, each successful scan posts
+``rgw-gap-list --promexport`` to ``/metrics/job/rgw-gap-list``.
+Prometheus scrapes that job from Pushgateway. The scan still finishes
+when Pushgateway is absent or the post fails.
+
 Scan status
 ===========
 
