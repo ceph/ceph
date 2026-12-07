@@ -173,6 +173,8 @@ class DeferredHandshakeConnection(HTTPConnection):
 
 class CherryPyMgr:
     _trees: Dict[str, Tree] = {}
+    _ssl_adapters: Dict[str, Tuple[ServerAdapter, Dict[str, Any]]] = {}
+    _ssl_lock = threading.Lock()
 
     @classmethod
     def mount(
@@ -220,6 +222,18 @@ class CherryPyMgr:
 
         cls.configure_logging()
         adapter = cls.create_adapter(tree, bind_addr, ssl_info, server_options)
+        with cls._ssl_lock:
+            if ssl_info:
+                tracked_info = dict(ssl_info)
+                explicit_ctx = tracked_info.get('context')
+                if isinstance(explicit_ctx, ssl.SSLContext):
+                    tracked_info['_explicit_min_version'] = explicit_ctx.minimum_version
+                    tracked_info['_explicit_max_version'] = explicit_ctx.maximum_version
+                    tracked_info['_explicit_verify_mode'] = explicit_ctx.verify_mode
+                    tracked_info['_explicit_options'] = explicit_ctx.options
+                cls._ssl_adapters[name] = (adapter, tracked_info)
+            else:
+                cls._ssl_adapters.pop(name, None)
         cls.subscribe_adapter(adapter)
         adapter.start()
 
@@ -245,6 +259,47 @@ class CherryPyMgr:
     @classmethod
     def unregister(cls, name: str) -> None:
         cls._trees.pop(name, None)
+        with cls._ssl_lock:
+            cls._ssl_adapters.pop(name, None)
+
+    @classmethod
+    def reload_ssl_contexts(cls) -> int:
+        """Rebuild and atomically swap SSLContext objects on all mounted HTTPS
+        adapters so newly configured OpenSSL defaults (from security_profile
+        or custom tls_* options) take effect without restarting CherryPy.
+        """
+        with cls._ssl_lock:
+            items = list(cls._ssl_adapters.items())
+
+        reloaded = 0
+        for name, (adapter, ssl_info) in items:
+            httpserver = getattr(adapter, 'httpserver', None)
+            ssl_adapter = getattr(httpserver, 'ssl_adapter', None)
+            if ssl_adapter is None:
+                continue
+            try:
+                factory = ssl_info.get('context_factory')
+                if factory is not None:
+                    new_ctx = factory()
+                else:
+                    new_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                    new_ctx.load_cert_chain(ssl_info['cert'], ssl_info['key'])
+                    if '_explicit_min_version' in ssl_info:
+                        explicit_min = ssl_info['_explicit_min_version']
+                        if new_ctx.minimum_version < explicit_min:
+                            new_ctx.minimum_version = explicit_min
+                        new_ctx.maximum_version = ssl_info['_explicit_max_version']
+                        new_ctx.verify_mode = ssl_info['_explicit_verify_mode']
+                        new_ctx.options |= ssl_info['_explicit_options']
+                ssl_adapter.context = new_ctx
+                reloaded += 1
+                logger.info('Reloaded SSL context for CherryPy server %s', name)
+            except Exception as e:
+                logger.error(
+                    'Failed to reload SSL context for CherryPy server %s: %s',
+                    name, e,
+                )
+        return reloaded
 
     @staticmethod
     def configure_logging() -> None:
