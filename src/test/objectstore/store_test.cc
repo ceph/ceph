@@ -10809,7 +10809,32 @@ namespace {
   }
 }
 
-TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
+using CustomConfig = std::map<std::string, std::string>;
+
+struct BlueStore_Repair : public BlueStore_SpecificAUSize,
+                          public ::testing::WithParamInterface<CustomConfig>
+{};
+
+INSTANTIATE_TEST_SUITE_P(
+  BlueStore,
+  BlueStore_Repair,
+  ::testing::Values(
+    CustomConfig{
+      {"bluestore_allocation_from_file","false"},
+      {"bluestore_debug_inject_allocation_from_file_failure", "0"}
+    },
+    CustomConfig{
+      {"bluestore_allocation_from_file","true"},
+      {"bluestore_debug_inject_allocation_from_file_failure", "0"}
+    },
+    CustomConfig{
+      {"bluestore_allocation_from_file","true"},
+      {"bluestore_debug_inject_allocation_from_file_failure", "100"}
+    }
+  )
+);
+
+TEST_P(BlueStore_Repair, BluestoreRepairTest)
 {
   const size_t offs_base = 65536 / 2;
 
@@ -10818,9 +10843,13 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   // it might cause "false free" blob overwrite by BlueFS/DB stuff
   // and hence fail the test case and corrupt data.
   //
+  for (auto &c : GetParam()) {
+    SetVal(g_conf(), c.first.c_str(), c.second.c_str());
+  }
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
+  SetVal(g_conf(), "bluefs_allocator", "btree"); // makes debug nicer
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "4294967296");
-
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
   SetVal(g_conf(), "bluestore_max_blob_size", 
@@ -10873,11 +10902,9 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   ASSERT_EQ(bstore->fsck(false), 0);
   ASSERT_EQ(bstore->repair(false), 0);
   bstore->mount();
-  if (!bstore->has_null_manager()) {
-    bstore->inject_leaked(0x30000);
-    err_was_injected = true;
-  }
 
+  bstore->inject_leaked(0x10000);
+  err_was_injected = g_conf()->bluestore_debug_inject_allocation_from_file_failure == 0;
   bstore->umount();
   if (err_was_injected) {
     ASSERT_EQ(bstore->fsck(false), 1);
@@ -10888,10 +10915,8 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   //////////// false free fix ////////////
   cerr << "fix false free pextents" << std::endl;
   bstore->mount();
-  if (!bstore->has_null_manager()) {
-    bstore->inject_false_free(cid, hoid);
-    err_was_injected = true;
-  }
+  bstore->inject_false_free(cid, hoid);
+  err_was_injected = g_conf()->bluestore_debug_inject_allocation_from_file_failure == 0;
   bstore->umount();
   if (err_was_injected) {
     ASSERT_EQ(bstore->fsck(false), 2);
@@ -10919,8 +10944,13 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   bstore->inject_misreference(cid, hoid, cid, hoid_dup, 0);
   bstore->inject_misreference(cid, hoid, cid, hoid_dup, (offs_base * repeats) / 2);
   bstore->inject_misreference(cid, hoid, cid, hoid_dup, offs_base * (repeats -1) );
-  int expected_errors = bstore->has_null_manager() ? 3 : 6;
   bstore->umount();
+  int expected_errors = 3 + 3;
+  if (g_conf()->bluestore_debug_inject_allocation_from_file_failure == 100) {
+    // when there is no allocator file, we only get misref errors, no allocator diff
+    // TODO: it feels like in properly working fsck, there is for misref to cause allocator diff
+    expected_errors = 3;
+  }
   ASSERT_EQ(bstore->fsck(false), expected_errors);
   ASSERT_EQ(bstore->repair(false), 0);
 
@@ -10961,9 +10991,6 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   //////////// verify invalid statfs ///////////
   cerr << "fix invalid statfs" << std::endl;
   SetVal(g_conf(), "bluestore_fsck_error_on_no_per_pool_stats", "false");
-  // disable allocation recovery - it will fix statfs too
-  SetVal(g_conf(),
-    "bluestore_debug_inject_allocation_from_file_failure", "0");
   store_statfs_t statfs0;
   store_statfs_t statfs;
   bstore->mount();
@@ -10976,9 +11003,12 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   bstore->inject_global_statfs(statfs);
   bstore->umount();
 
-  ASSERT_GE(bstore->fsck(false), 1); // global stats mismatch might omitted when
-                                     // NCB restore is applied. Hence using >= for
-                                     // error count
+  expected_errors = 1;
+  if (g_conf()->bluestore_debug_inject_allocation_from_file_failure == 100) {
+     // global stats mismatch will get fixed on recovery
+    expected_errors = 0;
+  }
+  ASSERT_EQ(bstore->fsck(false), expected_errors);
   ASSERT_EQ(bstore->repair(false), 0);
   ASSERT_EQ(bstore->fsck(false), 0);
   ASSERT_EQ(bstore->mount(), 0);
@@ -10988,8 +11018,6 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   statfs0.internal_metadata = statfs.internal_metadata;
   ASSERT_EQ(statfs0, statfs);
 
-  SetVal(g_conf(),
-    "bluestore_debug_inject_allocation_from_file_failure", "0");
   cerr << "fix invalid statfs2" << std::endl;
   ASSERT_EQ(bstore->statfs(&statfs0), 0);
   statfs = statfs0;
@@ -11000,7 +11028,12 @@ TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
   bstore->inject_global_statfs(statfs);
   bstore->umount();
 
-  ASSERT_EQ(bstore->fsck(false), 1);
+  expected_errors = 1;
+  if (g_conf()->bluestore_debug_inject_allocation_from_file_failure == 100) {
+     // global stats mismatch will get fixed on recovery
+    expected_errors = 0;
+  }
+  ASSERT_EQ(bstore->fsck(false), expected_errors);
   ASSERT_EQ(bstore->repair(false), 0);
   ASSERT_EQ(bstore->fsck(false), 0);
   ASSERT_EQ(bstore->mount(), 0);
