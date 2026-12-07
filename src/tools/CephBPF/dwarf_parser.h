@@ -57,6 +57,13 @@ public:
 
 private:
   std::vector<Dwfl *> dwfls;
+  std::string debuginfo_path;
+  char *debuginfo_path_ptr = nullptr;
+  Dwfl_Callbacks dwfl_callbacks = {
+      .find_elf = dwfl_linux_proc_find_elf,
+      .find_debuginfo = dwfl_standard_find_debuginfo,
+      .section_address = dwfl_offline_section_address,
+      .debuginfo_path = nullptr};
   Dwfl_Module *cur_mod = nullptr;
   std::string cur_mod_name;
   Dwarf_Die *cur_cu = nullptr;
@@ -73,6 +80,7 @@ public:
   DwarfParser &operator=(const DwarfParser &) = delete;
 
   ~DwarfParser();
+  void set_debuginfo_path(const std::string &);
   void add_module(const std::string &);
   bool die_has_loclist(Dwarf_Die *) const;
   bool has_loclist() const;
