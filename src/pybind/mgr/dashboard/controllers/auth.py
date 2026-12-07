@@ -10,7 +10,7 @@ import cherrypy
 
 from .. import mgr
 from ..exceptions import InvalidCredentialsError, UserDoesNotExist
-from ..services.auth import AuthManager, AuthType, BaseAuth, JwtManager, OAuth2
+from ..services.auth import AuthManager, AuthType, BaseAuth, JwtManager
 from ..services.cluster import ClusterModel
 from ..settings import Settings
 from . import APIDoc, APIRouter, ControllerAuthMixin, EndpointDoc, RESTController, allow_empty_body
@@ -165,11 +165,30 @@ class Auth(RESTController, ControllerAuthMixin):
     def logout(self):
         logger.debug('Logout started')
         token = JwtManager.get_token(cherrypy.request)
-        JwtManager.blocklist_token(token)
-        self._delete_token_cookie(token)
+        is_sso_session = False
+        if token:
+            try:
+                dtoken = JwtManager.decode_token(token)
+                is_sso_session = dtoken.get('sso') == 'oauth2'
+                JwtManager.blocklist_token(token)
+            except Exception:  # pylint: disable=broad-except
+                logger.debug('Failed to decode token during logout', exc_info=True)
+            try:
+                self._delete_token_cookie(token)
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+        if is_sso_session and mgr.SSO_DB.protocol == AuthType.OAUTH2:
+            auth_cls = BaseAuth.from_db(mgr.SSO_DB)
+            return {
+                'redirect_url': auth_cls.LOGOUT_URL,
+                'protocol': auth_cls.get_auth_name()
+            }
+        # Local sessions (including break-glass on an SSO-enabled dashboard)
+        # stay on the local login page.
         return {
-            'redirect_url': BaseAuth.from_db(mgr.SSO_DB).LOGOUT_URL,
-            'protocol': BaseAuth.from_db(mgr.SSO_DB).get_auth_name()
+            'redirect_url': '#/login',
+            'protocol': 'local'
         }
 
     @RESTController.Collection('POST', query_params=['token'])
@@ -177,11 +196,11 @@ class Auth(RESTController, ControllerAuthMixin):
                  parameters={'token': (str, 'Authentication Token')},
                  responses={201: AUTH_CHECK_SCHEMA})
     def check(self, token):
+        # Fall back to the session cookie when no token parameter is given
+        # (OAuth2 cookie-based handover). Never decode IdP tokens here.
+        token = token or JwtManager.get_token(cherrypy.request)
         if token:
-            if mgr.SSO_DB.protocol == AuthType.OAUTH2:
-                user = OAuth2.get_user(token)
-            else:
-                user = JwtManager.get_user(token)
+            user = JwtManager.get_user(token)
             if user:
                 return {
                     'username': user.username,

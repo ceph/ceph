@@ -9,7 +9,7 @@ helpers live in common.py.
 import urllib.parse
 from typing import Any, Dict, List, Tuple
 
-from tasks.cephadm_cases.services.base import WORKDIR
+from tasks.cephadm_cases.services.base import ROOT_CA_FILE, WORKDIR
 from tasks.cephadm_cases.services.mgmt_gateway.common import (
     Check, GatewayTestCase, GW, OAUTH2, IDP_CLIENT_ID, IDP_EMAIL, IDP_USER, SSO_ROUTES,
 )
@@ -114,6 +114,53 @@ class TestOAuth2Proxy(GatewayTestCase):
         # and back
         self.deploy_oauth2()
         self.wait_mode('oauth2')
+
+    def test_dashboard_login_via_sso(self) -> None:
+        """After an IdP login, /auth/oauth2/login sets a dashboard session
+        cookie and /api/auth/check returns the administrator permissions."""
+        self.wait_mode('oauth2')
+        self.ceph('dashboard', 'sso', 'enable', 'oauth2')
+        jar = f'{WORKDIR}/oauth2-dash-login.cookies'
+        res = self.login('/auth/oauth2/login', jar)
+        self.assert_logged_in(res)
+        origin = res['origin']
+        check = self.http(
+            f'{origin}/api/auth/check',
+            method='POST',
+            jar=jar,
+            form={'token': ''},
+            cacert=ROOT_CA_FILE,
+        )
+        self.assertEqual(check['status'], 201, check)
+        body = check.get('json') or {}
+        perms = body.get('permissions') or {}
+        self.assertTrue(perms, f'expected administrator permissions: {body}')
+        # administrator role grants create on user scope among others
+        self.assertIn('create', [p.lower() for p in perms.get('user', [])], body)
+
+    def test_forged_token_rejected_on_mgr(self) -> None:
+        """A forged HS256/unsigned token presented directly to the active
+        mgr dashboard port is rejected (no session, no elevated access)."""
+        self.wait_mode('oauth2')
+        self.ceph('dashboard', 'sso', 'enable', 'oauth2')
+        services = self.ceph_json('mgr', 'services') or {}
+        dash = services.get('dashboard')
+        self.assertTrue(dash, f'no dashboard URL in mgr services: {services}')
+        # Compact JWT with alg=none (three segments, empty signature).
+        forged = (
+            'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.'
+            'eyJzdWIiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0.'
+        )
+        check = self.http(
+            f'{dash.rstrip("/")}/api/auth/check',
+            method='POST',
+            form={'token': forged},
+            cacert=ROOT_CA_FILE,
+        )
+        self.assertIn(check['status'], (201, 200), check)
+        body = check.get('json') or {}
+        self.assertIn('login_url', body, body)
+        self.assertNotIn('permissions', body)
 
     # ------------------------------------------------------------------
     # one component down (no redundancy in this facet)

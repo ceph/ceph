@@ -1,25 +1,38 @@
+# -*- coding: utf-8 -*-
 
 import importlib
-import json
 import logging
+import threading
 import time
-from typing import Dict, List
-from urllib.parse import quote
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 
 import cherrypy
-import requests
 
 from ... import mgr
-from ...services.auth import BaseAuth, SSOAuth, decode_jwt_segment
+from ...services.auth import AuthType, BaseAuth, SSOAuth, JwtManager
 from ...tools import prepare_url_prefix
-from ..access_control import Role, User, UserAlreadyExists
+from ..access_control import Role, SYSTEM_ROLES, User
+from .oidc import JwksCache, TokenError, verify_bound_access_token, verify_id_token
 
 try:
     jmespath = importlib.import_module("jmespath")
 except ModuleNotFoundError:
+    jmespath = None  # type: ignore
     logging.error("Module 'jmespath' is not installed.")
 
 logger = logging.getLogger(__name__)
+
+_IDP_CACHE_TTL = 60
+_idp_cache_lock = threading.Lock()
+_idp_cache: Dict[str, Any] = {
+    'fetched_at': 0.0,
+    'issuer_url': None,
+    'client_id': None,
+    'ssl_verify': True,
+}
+_jwks_cache: Optional[JwksCache] = None
+_jwks_cache_key: Optional[Tuple[str, bool]] = None
 
 
 class OAuth2(SSOAuth):
@@ -40,151 +53,276 @@ class OAuth2(SSOAuth):
     def enabled():
         return mgr.get_module_option('sso_oauth2')
 
-    def to_dict(self) -> 'OAuth2Config':
+    def to_dict(self) -> 'OAuth2.OAuth2Config':
         return {
             'roles_path': self.roles_path
         }
 
     @classmethod
-    def from_dict(cls, s_dict: OAuth2Config) -> 'OAuth2':
+    def from_dict(cls, s_dict: 'OAuth2.OAuth2Config') -> 'OAuth2':
         try:
             return OAuth2(s_dict['roles_path'])
         except KeyError:
-            return OAuth2({})
+            return OAuth2(None)
 
     @classmethod
     def get_auth_name(cls):
         return cls.__name__.lower()
 
     @classmethod
+    def resolve_idp_settings(cls) -> Dict[str, Any]:
+        """Resolve issuer_url, client_id, ssl_verify from the oauth2-proxy orch spec."""
+        now = time.time()
+        with _idp_cache_lock:
+            if _idp_cache['issuer_url'] and now - _idp_cache['fetched_at'] < _IDP_CACHE_TTL:
+                return {
+                    'issuer_url': _idp_cache['issuer_url'],
+                    'client_id': _idp_cache['client_id'],
+                    'ssl_verify': _idp_cache['ssl_verify'],
+                }
+
+        from ..orchestrator import OrchClient
+
+        try:
+            orch = OrchClient.instance()
+            services = orch.services.get('oauth2-proxy')
+            if not services:
+                raise cherrypy.HTTPError(
+                    500, 'OAuth2 SSO misconfigured: oauth2-proxy service not found'
+                )
+            if isinstance(services, list):
+                spec = services[0].spec
+            else:
+                spec = services.spec
+        except cherrypy.HTTPError:
+            raise
+        except Exception as exc:
+            logger.error('Failed to resolve oauth2-proxy settings: %s', exc)
+            raise cherrypy.HTTPError(
+                500,
+                'OAuth2 SSO misconfigured: cannot read oauth2-proxy settings from orchestrator'
+            ) from exc
+
+        issuer_url = getattr(spec, 'oidc_issuer_url', None)
+        client_id = getattr(spec, 'client_id', None)
+        ssl_insecure = bool(getattr(spec, 'ssl_insecure_skip_verify', False))
+        if not issuer_url or not client_id:
+            raise cherrypy.HTTPError(
+                500, 'OAuth2 SSO misconfigured: oauth2-proxy missing issuer or client_id'
+            )
+
+        settings = {
+            'issuer_url': issuer_url.rstrip('/'),
+            'client_id': client_id,
+            'ssl_verify': not ssl_insecure,
+        }
+        with _idp_cache_lock:
+            _idp_cache.update(fetched_at=now, **settings)
+        return settings
+
+    @classmethod
+    def clear_idp_cache(cls) -> None:
+        global _jwks_cache, _jwks_cache_key
+        with _idp_cache_lock:
+            _idp_cache.update(
+                fetched_at=0.0, issuer_url=None, client_id=None, ssl_verify=True
+            )
+            _jwks_cache = None
+            _jwks_cache_key = None
+
+    @classmethod
+    def get_jwks_cache(cls, issuer_url: str, ssl_verify: bool) -> JwksCache:
+        global _jwks_cache, _jwks_cache_key
+        key = (issuer_url.rstrip('/'), ssl_verify)
+        if _jwks_cache is None or _jwks_cache_key != key:
+            _jwks_cache = JwksCache(issuer_url, ssl_verify=ssl_verify)
+            _jwks_cache_key = key
+        return _jwks_cache
+
+    @classmethod
     # pylint: disable=protected-access
-    def get_token(cls, request: cherrypy._ThreadLocalProxy) -> str:
-        try:
-            return request.cookie['token'].value
-        except KeyError:
-            return request.headers.get('X-Access-Token')
+    def get_id_token(cls, request: cherrypy._ThreadLocalProxy) -> Optional[str]:
+        """Read the ID token only from the trusted X-Id-Token proxy header."""
+        raw = request.headers.get('X-Id-Token')
+        if not raw:
+            return None
+        if raw.lower().startswith('bearer '):
+            return raw.split(' ', 1)[1].strip() or None
+        return raw.strip() or None
 
     @classmethod
-    def set_token(cls, token: str):
-        cherrypy.request.jwt = token
-        cherrypy.request.jwt_payload = cls.get_token_payload()
-        cherrypy.request.user = cls.get_user(token)
+    # pylint: disable=protected-access
+    def get_access_token(cls, request: cherrypy._ThreadLocalProxy) -> Optional[str]:
+        return request.headers.get('X-Access-Token') or None
 
     @classmethod
-    def get_token_payload(cls) -> Dict:
-        try:
-            return cherrypy.request.jwt_payload
-        except AttributeError:
-            pass
-        try:
-            return decode_jwt_segment(cherrypy.request.jwt.split(".")[1])
-        except AttributeError:
-            return {}
-
-    @classmethod
-    def set_token_payload(cls, token):
-        cherrypy.request.jwt_payload = decode_jwt_segment(token.split(".")[1])
-
-    @classmethod
-    def get_user_roles(cls):
+    def resolve_roles_from_claims(cls, claims: Dict[str, Any]) -> List[Role]:
+        """Legacy role resolution (roles_path / Keycloak heuristics / roles claim)."""
         roles: List[str] = []
-        user_roles: List[Role] = []
-        try:
-            jwt_payload = cherrypy.request.jwt_payload
-        except AttributeError:
-            raise cherrypy.HTTPError(401)
+        roles_path = getattr(mgr.SSO_DB.config, 'roles_path', None)
 
-        if jmespath and getattr(mgr.SSO_DB.config, 'roles_path', None):
+        if jmespath and roles_path:
             logger.debug("Using 'roles_path' to fetch roles")
-            roles = jmespath.search(mgr.SSO_DB.config.roles_path, jwt_payload)
-        # e.g Keycloak
-        elif 'resource_access' in jwt_payload or 'realm_access' in jwt_payload:
+            roles = jmespath.search(roles_path, claims) or []
+        elif 'resource_access' in claims or 'realm_access' in claims:
+            if not jmespath:
+                raise cherrypy.HTTPError(
+                    500, "Module 'jmespath' is required for OAuth2 role mapping"
+                )
             logger.debug("Using 'resource_access' or 'realm_access' to fetch roles")
             roles = jmespath.search(
                 "resource_access.*[?@!='account'].roles[] || realm_access.roles[]",
-                jwt_payload)
-        elif 'roles' in jwt_payload:
+                claims) or []
+        elif 'roles' in claims:
             logger.debug("Using 'roles' to fetch roles")
-            roles = jwt_payload['roles']
+            roles = claims['roles']
             if isinstance(roles, str):
                 roles = [roles]
         else:
-            raise cherrypy.HTTPError(403)
-        user_roles = Role.map_to_system_roles(roles or [])
-        return user_roles
+            return []
+
+        if isinstance(roles, str):
+            roles = [roles]
+        return Role.map_to_system_roles(roles or [])
 
     @classmethod
-    def get_user(cls, token: str) -> User:
-        try:
-            return cherrypy.request.user
-        except AttributeError:
-            cls.set_token_payload(token)
-            cls._create_user()
-        return cherrypy.request.user
+    def resolve_legacy_roles(
+            cls,
+            access_claims: Optional[Dict[str, Any]],
+            id_claims: Dict[str, Any],
+    ) -> List[Role]:
+        """Evaluate legacy role extraction on access-token claims first, then ID token."""
+        for claims in (access_claims, id_claims):
+            if not claims:
+                continue
+            roles = cls.resolve_roles_from_claims(claims)
+            if roles:
+                return roles
+        return []
 
     @classmethod
-    def _create_user(cls):
-        try:
-            jwt_payload = cherrypy.request.jwt_payload
-        except AttributeError:
-            raise cherrypy.HTTPError()
-        try:
-            user = mgr.ACCESS_CTRL_DB.create_user(
-                jwt_payload['sub'], None,
-                jwt_payload.get('name', None), jwt_payload.get('email', None))
-        except UserAlreadyExists:
-            logger.debug("User already exists")
-            user = mgr.ACCESS_CTRL_DB.get_user(jwt_payload['sub'])
-        except KeyError as e:
-            raise cherrypy.HTTPError(500, f'Invalid token payload: {e}')
-
-        user.set_roles(cls.get_user_roles())
-        # set user last update to token time issued
-        user.last_update = jwt_payload.get('iat', 0)
-        cherrypy.request.user = user
+    def build_transient_user(
+            cls,
+            username: str,
+            role_names: List[str],
+            name: Optional[str] = None,
+            email: Optional[str] = None,
+    ) -> User:
+        roles = set()
+        for role_name in role_names:
+            if role_name in SYSTEM_ROLES:
+                roles.add(SYSTEM_ROLES[role_name])
+                continue
+            try:
+                roles.add(mgr.ACCESS_CTRL_DB.get_role(role_name))
+            except Exception:
+                logger.debug('Skipping unknown role %r in SSO session', role_name)
+        return User(
+            username=username,
+            password=None,
+            name=name,
+            email=email,
+            roles=roles,
+            last_update=0,
+            enabled=True,
+            pwd_update_required=False,
+        )
 
     @classmethod
-    def reset_user(cls):
-        try:
-            mgr.ACCESS_CTRL_DB.delete_user(cherrypy.request.user.username)
-            cherrypy.request.user = None
-        except AttributeError:
-            raise cherrypy.HTTPError()
+    def issue_sso_session_token(
+            cls,
+            id_claims: Dict[str, Any],
+            roles: List[Role],
+            issuer_url: str,
+    ) -> str:
+        username = id_claims['sub']
+        display_name = (
+            id_claims.get('name')
+            or id_claims.get('preferred_username')
+            or id_claims.get('email')
+        )
+        extra_claims = {
+            'sso': 'oauth2',
+            'idp': issuer_url.rstrip('/'),
+            'roles': [r.name for r in roles],
+        }
+        if display_name:
+            extra_claims['name'] = display_name
+        return JwtManager.gen_token(username, extra_claims=extra_claims)
 
     @classmethod
-    def is_token_expired(cls, token: str) -> bool:
+    def verify_and_login(cls, id_token: str, access_token: Optional[str] = None) -> str:
+        """Verify the ID token, resolve roles, and return a dashboard SSO session token."""
+        settings = cls.resolve_idp_settings()
+        jwks = cls.get_jwks_cache(settings['issuer_url'], settings['ssl_verify'])
         try:
-            payload = decode_jwt_segment(token.split(".")[1])
-            return time.time() > payload.get('exp', 0)
+            id_claims = verify_id_token(
+                id_token,
+                settings['issuer_url'],
+                settings['client_id'],
+                jwks,
+            )
+        except TokenError as exc:
+            if exc.reason == 'expired':
+                raise
+            logger.warning('OIDC ID token verification failed: %s (%s)', exc.reason, exc)
+            raise cherrypy.HTTPError(401, 'Invalid identity token') from exc
+
+        access_claims = None
+        if access_token:
+            access_claims = verify_bound_access_token(
+                access_token, id_claims, settings['issuer_url'], jwks
+            )
+
+        roles = cls.resolve_legacy_roles(access_claims, id_claims)
+        return cls.issue_sso_session_token(id_claims, roles, settings['issuer_url'])
+
+    @classmethod
+    def get_login_redirect_url(cls) -> str:
+        url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
+        return f"{url_prefix}/#/login"
+
+    @classmethod
+    def get_oauth2_start_url(cls, retry: bool = False) -> str:
+        url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
+        rd = f'{url_prefix}/auth/oauth2/login'
+        if retry:
+            rd = f'{rd}?retry=1'
+        return f'{url_prefix}/oauth2/start?rd={quote(rd, safe="")}'
+
+    @classmethod
+    def get_logout_redirect_url(cls, id_token: Optional[str] = None) -> str:
+        url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
+        sign_out = f'{url_prefix}/oauth2/sign_out'
+        try:
+            settings = cls.resolve_idp_settings()
+            jwks = cls.get_jwks_cache(settings['issuer_url'], settings['ssl_verify'])
+            discovery = jwks.get_discovery()
+            end_session = discovery.get('end_session_endpoint')
+            if not end_session:
+                return sign_out
+            # Build end-session URL from configured issuer only (never from token iss).
+            parsed = urlparse(end_session)
+            issuer_host = urlparse(settings['issuer_url']).netloc.lower()
+            if parsed.netloc.lower() != issuer_host:
+                logger.warning(
+                    'Ignoring end_session_endpoint host %s (issuer host is %s)',
+                    parsed.netloc, issuer_host
+                )
+                return sign_out
+            params = [f"client_id={quote(settings['client_id'], safe='')}"]
+            if id_token:
+                params.append(f'id_token_hint={quote(id_token, safe="")}')
+            sep = '&' if '?' in end_session else '?'
+            end_session_url = f'{end_session}{sep}{"&".join(params)}'
+            return f'{sign_out}?rd={quote(end_session_url, safe="")}'
+        except Exception as exc:
+            logger.warning('Logout discovery failed, falling back to sign_out: %s', exc)
+            return sign_out
+
+    @classmethod
+    def configured_issuer(cls) -> Optional[str]:
+        try:
+            return cls.resolve_idp_settings()['issuer_url']
         except Exception:
-            raise cherrypy.HTTPError(500, 'Failed to verify session')
-
-    @classmethod
-    def get_token_iss(cls, token=''):
-        if token:
-            cls.set_token_payload(token)
-        return cls.get_token_payload()['iss']
-
-    @classmethod
-    def get_openid_config(cls, iss):
-        msg = 'Failed to logout: could not contact IDP'
-        try:
-            response = requests.get(f'{iss}/.well-known/openid-configuration')
-        except requests.exceptions.RequestException:
-            raise cherrypy.HTTPError(500, message=msg)
-        if response.status_code != 200:
-            raise cherrypy.HTTPError(500, message=msg)
-        return json.loads(response.text)
-
-    @classmethod
-    def get_login_redirect_url(cls, token) -> str:
-        url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
-        return f"{url_prefix}/#/login?access_token={token}"
-
-    @classmethod
-    def get_logout_redirect_url(cls, token) -> str:
-        openid_config = OAuth2.get_openid_config(OAuth2.get_token_iss(token))
-        end_session_url = openid_config.get('end_session_endpoint')
-        encoded_end_session_url = quote(end_session_url, safe="")
-        url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
-        return f'{url_prefix}/oauth2/sign_out?rd={encoded_end_session_url}'
+            return None
