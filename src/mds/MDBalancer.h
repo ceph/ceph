@@ -26,6 +26,7 @@
 #include "include/cephfs/types.h" // for mds_rank_t
 #include "common/Clock.h"
 #include "common/ref.h"
+#include "mdstypes.h" // for max_mds_bitset_t
 
 struct dirfrag_t;
 struct mds_load_t;
