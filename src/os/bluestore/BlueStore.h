@@ -927,6 +927,10 @@ private:
   std::atomic<bool> need_to_destage_allocation_file = false;
   ceph::mutex allocator_changed_lock = ceph::make_mutex("first_transaction");
   void _mark_allocator_changed();
+  // When "bluestore_debug_inject_allocation_from_file_failure" kicks in,
+  // we need fsck's check succeed/fail in sync with retrieval.
+  bool allocator_restored = false;
+
   alloc_recovery_policy_t alloc_recovery_policy = alloc_recovery_policy_t::strict;
   std::atomic<uint64_t> alloc_recovery_skipped_onodes = {0};
   bool _alloc_recovery_tolerates_corruption() const;
