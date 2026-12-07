@@ -1021,6 +1021,9 @@ class MgrStandbyModule(ceph_module.BaseMgrStandbyModule, MgrModuleLoggingMixin):
     def get_ceph_option(self, key: str) -> OptionValue:
         return self._ceph_get_option(key)
 
+    def get_tls_policy(self) -> Dict[str, str]:
+        return self._ceph_get_tls_policy()
+
     def get_store(self, key: str) -> Optional[str]:
         """
         Retrieve the value of a persistent KV store entry
@@ -2182,6 +2185,10 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
     @API.expose
     def get_ceph_option(self, key: str) -> OptionValue:
         return self._ceph_get_option(key)
+
+    @API.expose
+    def get_tls_policy(self) -> Dict[str, str]:
+        return self._ceph_get_tls_policy()
 
     @API.expose
     def get_foreign_ceph_option(self, entity: str, key: str) -> OptionValue:
