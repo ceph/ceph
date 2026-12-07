@@ -20,7 +20,6 @@
 #include "CephxProtocol.h"
 
 #include "auth/KeyRing.h"
-#include "include/random.h"
 #include "common/ceph_context.h"
 #include "common/config.h"
 #include "common/dout.h"
@@ -79,7 +78,8 @@ int CephxClientHandler::build_request(bufferlist& bl) const
     }
 
     CephXAuthenticate req;
-    req.client_challenge = ceph::util::generate_random_number<uint64_t>();
+    cct->random()->get_bytes(reinterpret_cast<char*>(&req.client_challenge),
+			     sizeof(req.client_challenge));
     std::string error;
     cephx_calc_client_server_challenge(cct, secret, server_challenge,
 				       req.client_challenge, &req.key, error);
