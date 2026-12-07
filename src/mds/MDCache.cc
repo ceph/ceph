@@ -7947,12 +7947,60 @@ std::pair<bool, uint64_t> MDCache::trim_lru(uint64_t count, expiremap& expiremap
 }
 
 /*
+ * Trim a non-auth, non-bound subtree, drop an empty pinned subtree or
+ * export an empty import.
+ *
+ * @return true if the subtree was trimmed or exported
+ */
+bool MDCache::trim_subtree(CDir *dir, expiremap& expiremap)
+{
+  CInode *diri = dir->get_inode();
+  if (dir->is_auth()) {
+    if (diri->is_auth() && !diri->is_base()) {
+      /* this situation should correspond to an export pin */
+      if (dir->get_num_head_items() == 0 && dir->get_num_ref() == 1) {
+        /* pinned empty subtree, try to drop */
+        if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
+          dout(20) << "trimming empty pinned subtree " << *dir << dendl;
+          dir->state_clear(CDir::STATE_AUXSUBTREE);
+          remove_subtree(dir);
+          diri->close_dirfrag(dir->dirfrag().frag);
+        }
+      }
+    } else if (!diri->is_auth() && !diri->is_base() && dir->get_num_head_items() == 0) {
+      if (dir->state_test(CDir::STATE_EXPORTING) ||
+         !(mds->is_active() || mds->is_stopping()) ||
+         dir->is_freezing() || dir->is_frozen())
+        return false;
+
+      migrator->export_empty_import(dir);
+      return true;
+    }
+  } else if (!diri->is_auth() && dir->get_num_ref() <= 1) {
+    // only subtree pin
+    if (diri->get_num_ref() > diri->get_num_subtree_roots()) {
+      return false;
+    }
+
+    // don't trim subtree root if its auth MDS is recovering.
+    // This simplify the cache rejoin code.
+    if (dir->is_subtree_root() && rejoin_ack_gather.count(dir->get_dir_auth().first))
+      return false;
+    trim_dirfrag(dir, 0, expiremap);
+    return true;
+  }
+  return false;
+}
+
+/*
  * note: only called while MDS is active or stopping... NOT during recovery.
  * however, we may expire a replica whose authority is recovering.
  *
  * @param count is number of dentries to try to expire
+ * @param subtree if set, only this subtree is checked for trimming instead
+ *                of all of them
  */
-std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
+std::pair<bool, uint64_t> MDCache::trim(uint64_t count, CDir *subtree)
 {
   uint64_t used = cache_size();
   uint64_t limit = cache_memory_limit;
@@ -7970,43 +8018,19 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
   auto& trimmed = result.second;
 
   // trim non-auth, non-bound subtrees
-  for (auto p = subtrees.begin(); p != subtrees.end();) {
-    CDir *dir = p->first;
-    ++p;
-    CInode *diri = dir->get_inode();
-    if (dir->is_auth()) {
-      if (diri->is_auth() && !diri->is_base()) {
-        /* this situation should correspond to an export pin */
-        if (dir->get_num_head_items() == 0 && dir->get_num_ref() == 1) {
-          /* pinned empty subtree, try to drop */
-          if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
-            dout(20) << "trimming empty pinned subtree " << *dir << dendl;
-            dir->state_clear(CDir::STATE_AUXSUBTREE);
-            remove_subtree(dir);
-            diri->close_dirfrag(dir->dirfrag().frag);
-          }
-        }
-      } else if (!diri->is_auth() && !diri->is_base() && dir->get_num_head_items() == 0) {
-        if (dir->state_test(CDir::STATE_EXPORTING) ||
-           !(mds->is_active() || mds->is_stopping()) ||
-           dir->is_freezing() || dir->is_frozen())
-          continue;
-
-        migrator->export_empty_import(dir);
-        ++trimmed;
-      }
-    } else if (!diri->is_auth() && dir->get_num_ref() <= 1) {
-      // only subtree pin
-      if (diri->get_num_ref() > diri->get_num_subtree_roots()) {
-        continue;
-      }
-
-      // don't trim subtree root if its auth MDS is recovering.
-      // This simplify the cache rejoin code.
-      if (dir->is_subtree_root() && rejoin_ack_gather.count(dir->get_dir_auth().first))
-        continue;
-      trim_dirfrag(dir, 0, expiremap);
+  if (subtree) {
+    /*
+     * Only look at the given subtree: walking every subtree costs a lot
+     * with many of them, and the periodic trim walks them all anyway.
+     */
+    if (subtrees.count(subtree) && trim_subtree(subtree, expiremap))
       ++trimmed;
+  } else {
+    for (auto p = subtrees.begin(); p != subtrees.end();) {
+      CDir *dir = p->first;
+      ++p;
+      if (trim_subtree(dir, expiremap))
+        ++trimmed;
     }
   }
 

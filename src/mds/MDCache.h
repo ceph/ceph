@@ -905,7 +905,8 @@ private:
   size_t get_cache_size() { return lru.lru_get_size(); }
 
   // trimming
-  std::pair<bool, uint64_t> trim(uint64_t count=0);
+  std::pair<bool, uint64_t> trim(uint64_t count=0, CDir *subtree=nullptr);
+  bool trim_subtree(CDir *dir, expiremap& expiremap);
 
   bool trim_non_auth_subtree(CDir *directory);
   void standby_trim_segment(LogSegmentRef const& ls);
