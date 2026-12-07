@@ -487,6 +487,79 @@ function TEST_pg_dump_objects_scrubbed() {
 
     teardown $dir || return 1
 }
+# A PG that holds more entries than one object-store listing batch
+# (osd_objectstore_ideal_list_max, 64 by default), on BlueStore.
+# The scrub must scan every head and every clone. When the store capped the
+# listing regardless of the limit it was asked for, each scrub chunk lost the
+# entries past the cap: 'objects_scrubbed' came out short and, when the cut
+# fell between a clone and its head, the clone was reported as unexpected.
+function TEST_scrub_large_pg_bluestore() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=150
+    local clones=0
+
+    TESTDATA="testdata.$$"
+
+    setup $dir || return 1
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    apply_crimson_config || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+      run_crimson_osd $dir $osd --osd_objectstore=bluestore || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    wait_for_clean || return 1
+    poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+
+    dd if=/dev/urandom of=$TESTDATA bs=1032 count=1
+    for i in `seq 1 $objects`
+    do
+        rados -p $poolname put obj${i} $TESTDATA || return 1
+    done
+
+    # clone two out of every three objects, so that the entries of the PG
+    # are a mix of lone heads and of clone+head pairs
+    rados -p $poolname mksnap snap1 || return 1
+    for i in `seq 1 $objects`
+    do
+        if [ $(expr $i % 3) -ne 0 ]; then
+            rados -p $poolname put obj${i} $TESTDATA || return 1
+            clones=$(expr $clones + 1)
+        fi
+    done
+    rm -f $TESTDATA
+    local expected=$(expr $objects + $clones)
+
+    local pgid="${poolid}.0"
+    pg_scrub $pgid || return 1
+    local scrubbed=$(ceph pg $pgid query | jq '.info.stats.objects_scrubbed')
+    echo "shallow scrub: objects_scrubbed $scrubbed (expected $expected)"
+    test "$scrubbed" '=' $expected || return 1
+    ceph pg $pgid query | jq -r '.state' | grep -q inconsistent && return 1
+
+    pg_deep_scrub $pgid || return 1
+    scrubbed=$(ceph pg $pgid query | jq '.info.stats.objects_scrubbed')
+    echo "deep scrub: objects_scrubbed $scrubbed (expected $expected)"
+    test "$scrubbed" '=' $expected || return 1
+    ceph pg $pgid query | jq -r '.state' | grep -q inconsistent && return 1
+    dump_scrub_metrics $dir $poolname
+
+    # the same listing interface serves the clients' object listing: with
+    # the listing batch limited by the OSD, the client must still get
+    # every object
+    ceph tell osd.* config set osd_max_pgls 20 || return 1
+    local listed=$(rados -p $poolname ls | sort -u | wc -l)
+    echo "rados ls: $listed objects (expected $objects)"
+    test "$listed" '=' $objects || return 1
+
+    teardown $dir || return 1
+}
+
 # Test that deep scrubs can be scheduled even when noscrub is set
 # but nodeep-scrub is not set. This verifies that the scrubber
 # correctly distinguishes between regular scrubs and deep scrubs.
