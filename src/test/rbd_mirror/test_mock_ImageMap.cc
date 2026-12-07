@@ -833,103 +833,102 @@ TEST_F(TestMockImageMap, GroupMembershipUpdatesImageWeight) {
 }
 
 // Test sequence:
-// 1. Discover a local group member with weight zero.
-// 2. Discover the same image remotely as standalone with weight one.
-// Expected: The remote standalone state causes the image replayer to be
-//   acquired.
-TEST_F(TestMockImageMap, RemoteStandaloneImageOverridesLocalGroupMember) {
+// 1. Discover a local group member and a remote standalone image.
+// 2. Report the remote image's standalone weight as a membership update.
+// 3. Report the local image's standalone weight as a membership update.
+// Expected: The local update triggers image acquisition.
+TEST_F(TestMockImageMap, RemoteDetachWaitsForLocalDetach) {
   MockThreads mock_threads(m_threads);
   expect_work_queue(mock_threads);
-
   InSequence seq;
-
   MockLoadRequest mock_load_request;
   expect_load_request(mock_load_request, 0);
-
   MockListener mock_listener(this);
-
   std::unique_ptr<MockImageMap> mock_image_map{
     MockImageMap::create(m_local_io_ctx, &mock_threads, m_local_instance_id,
                          mock_listener)};
-
   C_SaferCond cond;
   mock_image_map->init(&cond);
   ASSERT_EQ(0, cond.wait());
-
-  std::set<std::string> global_image_ids{"global image id"};
   MockUpdateRequest mock_update_request;
-  std::map<std::string, Context*> image_acquire_ack_ctxs;
-
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
-
-  MirrorEntities entities{
-    {MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
+  MirrorEntities entities{{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
   mock_image_map->update_entities("", std::move(entities), {}, {});
   ASSERT_TRUE(wait_for_map_update(1));
   wait_for_scheduled_task();
 
+  EXPECT_CALL(mock_listener, mock_acquire_image(_, _)).Times(0);
+  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
+  mock_image_map->update_entities("uuid1", std::move(entities), {}, {});
+  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
+  mock_image_map->update_entities("uuid1", {}, {}, std::move(entities));
+  wait_for_scheduled_task();
+  ASSERT_TRUE(::testing::Mock::VerifyAndClearExpectations(&mock_listener));
+
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
   expect_add_event(mock_threads);
-  listener_acquire_images(mock_listener, global_image_ids,
-                          &image_acquire_ack_ctxs);
-
+  std::set<std::string> ids{"global image id"};
+  std::map<std::string, Context*> ack_ctxs;
+  listener_acquire_images(mock_listener, ids, &ack_ctxs);
   entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
-  mock_image_map->update_entities("uuid1", std::move(entities), {}, {});
+  mock_image_map->update_entities("", {}, {}, std::move(entities));
   ASSERT_TRUE(wait_for_map_update(1));
   ASSERT_TRUE(wait_for_listener_notify(1));
-  remote_peer_ack_nowait(mock_image_map.get(), global_image_ids, 0,
-                         &image_acquire_ack_ctxs);
-
+  remote_peer_ack_nowait(mock_image_map.get(), ids, 0, &ack_ctxs);
   wait_for_scheduled_task();
   ASSERT_EQ(0, when_shut_down(mock_image_map.get()));
 }
 
 // Test sequence:
-// 1. Discover a remote group member with weight zero.
-// 2. Discover the same image locally as standalone.
-// Expected: The local state does not override remote group ownership.
-TEST_F(TestMockImageMap, LocalStandaloneImageDoesNotOverrideRemoteGroupMember) {
+// 1. Discover a remote group member, then its local standalone image.
+// 2. Report another remote group membership update.
+// Expected: The remote update leaves the local standalone replayer acquired.
+TEST_F(TestMockImageMap, LocalStandaloneImageOverridesRemoteGroupMember) {
   MockThreads mock_threads(m_threads);
   expect_work_queue(mock_threads);
-
   InSequence seq;
-
   MockLoadRequest mock_load_request;
   expect_load_request(mock_load_request, 0);
-
   MockListener mock_listener(this);
-
   std::unique_ptr<MockImageMap> mock_image_map{
     MockImageMap::create(m_local_io_ctx, &mock_threads, m_local_instance_id,
                          mock_listener)};
-
   C_SaferCond cond;
   mock_image_map->init(&cond);
   ASSERT_EQ(0, cond.wait());
-
   MockUpdateRequest mock_update_request;
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
-
-  MirrorEntities entities{
-    {MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
+  MirrorEntities entities{{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
   mock_image_map->update_entities("uuid1", std::move(entities), {}, {});
   ASSERT_TRUE(wait_for_map_update(1));
   wait_for_scheduled_task();
 
+  expect_add_event(mock_threads);
+  expect_update_request(mock_update_request, 0);
+  expect_add_event(mock_threads);
+  std::set<std::string> ids{"global image id"};
+  std::map<std::string, Context*> ack_ctxs;
+  listener_acquire_images(mock_listener, ids, &ack_ctxs);
   entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
   mock_image_map->update_entities("", std::move(entities), {}, {});
-
+  ASSERT_TRUE(wait_for_map_update(1));
+  ASSERT_TRUE(wait_for_listener_notify(1));
+  remote_peer_ack_nowait(mock_image_map.get(), ids, 0, &ack_ctxs);
+  EXPECT_CALL(mock_listener, mock_release_image("global image id", _)).Times(0);
+  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
+  mock_image_map->update_entities("uuid1", {}, {}, std::move(entities));
+  wait_for_scheduled_task();
   ASSERT_EQ(0, when_shut_down(mock_image_map.get()));
 }
 
 // Test sequence:
 // 1. Map and acquire a group.
 // 2. Increase its member weight, then decrease it.
-// Expected: Increase restarts ownership through release and acquire; decrease
-//   updates the saved weight.
+// 3. Discover the local group, then report different remote weights.
+// Expected: Weight changes update the saved weight without restarting replay.
 TEST_F(TestMockImageMap, GroupModifiedUpdatesWeight) {
   MockThreads mock_threads(m_threads);
   expect_work_queue(mock_threads);
@@ -952,7 +951,6 @@ TEST_F(TestMockImageMap, GroupModifiedUpdatesWeight) {
   std::set<std::string> global_group_ids{"global group id"};
   MockUpdateRequest mock_update_request;
   std::map<std::string, Context*> group_acquire_ack_ctxs;
-  std::map<std::string, Context*> group_release_ack_ctxs;
 
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
@@ -968,25 +966,16 @@ TEST_F(TestMockImageMap, GroupModifiedUpdatesWeight) {
   remote_peer_ack_nowait(mock_image_map.get(), global_group_ids, 0,
                          &group_acquire_ack_ctxs);
 
-  expect_add_event(mock_threads);
-  expect_listener_release_group(mock_listener, "global group id",
-                                &group_release_ack_ctxs);
+  EXPECT_CALL(mock_listener, mock_release_group("global group id", _)).Times(0);
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
-  expect_add_event(mock_threads);
-  expect_listener_acquire_group(mock_listener, "global group id",
-                                &group_acquire_ack_ctxs);
 
   MirrorEntities modified_entities{
     {MIRROR_ENTITY_TYPE_GROUP, "global group id", 2}};
   mock_image_map->update_entities("uuid1", {}, {},
                                   std::move(modified_entities));
-  ASSERT_TRUE(wait_for_listener_notify(1));
-  remote_peer_ack_wait(mock_image_map.get(), global_group_ids, 0,
-                       &group_release_ack_ctxs);
-  ASSERT_TRUE(wait_for_listener_notify(1));
-  remote_peer_ack_nowait(mock_image_map.get(), global_group_ids, 0,
-                         &group_acquire_ack_ctxs);
+  ASSERT_TRUE(wait_for_map_update(1));
+  wait_for_scheduled_task();
 
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
@@ -996,6 +985,17 @@ TEST_F(TestMockImageMap, GroupModifiedUpdatesWeight) {
   mock_image_map->update_entities("uuid1", {}, {},
                                   std::move(modified_entities));
   ASSERT_TRUE(wait_for_map_update(1));
+  wait_for_scheduled_task();
+
+  // Once the local group is known, neither peer discovery nor a remote
+  // membership change should update its weight.
+  entities = {{MIRROR_ENTITY_TYPE_GROUP, "global group id", 1}};
+  mock_image_map->update_entities("", std::move(entities), {}, {});
+  entities = {{MIRROR_ENTITY_TYPE_GROUP, "global group id", 3}};
+  mock_image_map->update_entities("uuid2", std::move(entities), {}, {});
+  modified_entities = {{MIRROR_ENTITY_TYPE_GROUP, "global group id", 2}};
+  mock_image_map->update_entities("uuid1", {}, {},
+                                  std::move(modified_entities));
 
   wait_for_scheduled_task();
   ASSERT_EQ(0, when_shut_down(mock_image_map.get()));
@@ -1030,12 +1030,6 @@ TEST_F(TestMockImageMap, RemoteRemovalRestoresLocalStandaloneWeight) {
   ASSERT_TRUE(wait_for_map_update(1));
   wait_for_scheduled_task();
 
-  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
-  mock_image_map->update_entities("", std::move(entities), {}, {});
-
-  EXPECT_CALL(mock_listener,
-              mock_remove_image("uuid1", "global image id", _))
-    .WillOnce(WithArg<2>(Invoke([](Context* ctx) { ctx->complete(0); })));
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
   expect_add_event(mock_threads);
@@ -1043,12 +1037,19 @@ TEST_F(TestMockImageMap, RemoteRemovalRestoresLocalStandaloneWeight) {
   std::map<std::string, Context*> image_acquire_ack_ctxs;
   listener_acquire_images(mock_listener, global_image_ids,
                           &image_acquire_ack_ctxs);
-  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
-  mock_image_map->update_entities("uuid1", {}, std::move(entities), {});
+  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 1}};
+  mock_image_map->update_entities("", std::move(entities), {}, {});
   ASSERT_TRUE(wait_for_map_update(1));
   ASSERT_TRUE(wait_for_listener_notify(1));
   remote_peer_ack_nowait(mock_image_map.get(), global_image_ids, 0,
                          &image_acquire_ack_ctxs);
+  wait_for_scheduled_task();
+
+  EXPECT_CALL(mock_listener,
+              mock_remove_image("uuid1", "global image id", _))
+    .WillOnce(WithArg<2>(Invoke([](Context* ctx) { ctx->complete(0); })));
+  entities = {{MIRROR_ENTITY_TYPE_IMAGE, "global image id", 0}};
+  mock_image_map->update_entities("uuid1", {}, std::move(entities), {});
 
   wait_for_scheduled_task();
   std::map<std::string, Context*> image_release_ack_ctxs;
@@ -1069,7 +1070,8 @@ TEST_F(TestMockImageMap, RemoteRemovalRestoresLocalStandaloneWeight) {
 
 // Test sequence:
 // 1. Discover a remote group with weight two and a local group with weight three.
-// 2. Make the local weight current, then delete only the local group.
+// 2. Save the local weight without restarting replay.
+// 3. Delete only the local group.
 // Expected: Restore the remote weight and release and reacquire the replayer.
 TEST_F(TestMockImageMap, RemoveLocalGroupWithSmallerRemoteWeight) {
   MockThreads mock_threads(m_threads);
@@ -1109,28 +1111,13 @@ TEST_F(TestMockImageMap, RemoveLocalGroupWithSmallerRemoteWeight) {
   remote_peer_ack_nowait(mock_image_map.get(), global_group_ids, 0,
                          &group_acquire_ack_ctxs);
 
-  entities = {{MIRROR_ENTITY_TYPE_GROUP, "global group id", 3}};
-  mock_image_map->update_entities("", std::move(entities), {}, {});
-
-  expect_add_event(mock_threads);
-  expect_listener_release_group(mock_listener, "global group id",
-                                &group_release_ack_ctxs);
   expect_add_event(mock_threads);
   expect_update_request(mock_update_request, 0);
-  expect_add_event(mock_threads);
-  expect_listener_acquire_group(mock_listener, "global group id",
-                                &group_acquire_ack_ctxs);
 
-  MirrorEntities modified_entities{
-    {MIRROR_ENTITY_TYPE_GROUP, "global group id", 3}};
-  mock_image_map->update_entities("", {}, {},
-                                  std::move(modified_entities));
-  ASSERT_TRUE(wait_for_listener_notify(1));
-  remote_peer_ack_wait(mock_image_map.get(), global_group_ids, 0,
-                       &group_release_ack_ctxs);
-  ASSERT_TRUE(wait_for_listener_notify(1));
-  remote_peer_ack_nowait(mock_image_map.get(), global_group_ids, 0,
-                         &group_acquire_ack_ctxs);
+  entities = {{MIRROR_ENTITY_TYPE_GROUP, "global group id", 3}};
+  mock_image_map->update_entities("", std::move(entities), {}, {});
+  ASSERT_TRUE(wait_for_map_update(1));
+  wait_for_scheduled_task();
 
   expect_add_event(mock_threads);
   expect_listener_release_group(mock_listener, "global group id",
