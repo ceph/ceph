@@ -5905,6 +5905,13 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
 	r_target = mdcache->hash_into_rank_bucket(in->ino());
     }
 
+    /* The nearest policy up the tree wins: a ceph.dir.bal.mask hides the
+     * export pins of the directories above it. A pin on the directory
+     * that carries the mask was returned above and wins over the mask. */
+    if (r_target == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+      break;
+    }
+
     if (!inherit)
       break;
     dir = pdn->get_dir();

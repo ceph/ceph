@@ -156,42 +156,40 @@ void MDBalancer::handle_rank_mask(void)
 {
   dout(20) << " start " << dendl;
   mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
+  const mds_rank_t whoami = mds->get_nodeid();
+  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   std::vector<CDir*> authsubs = mds->mdcache->get_auth_subtrees();
   for (auto &cd : authsubs) {
     if (cd->inode->is_system() || cd->inode->is_root()) {
       continue;
     }
 
-    mds_rank_t export_pin = cd->inode->get_export_pin(false);
-    dout(7) << "export_pin " << export_pin << " " << cd->get_path() << dendl;
-
-    if (export_pin != MDS_RANK_NONE && export_pin != MDS_RANK_MASK)
-      continue;
-
     max_mds_bitset_t rank_mask_bitset;
     int r = get_rank_mask_bitset(cd, rank_mask_bitset);
     if (r != 0) {
+      // placed by an export pin, or no usable mask
       continue;
     }
 
     dout(7) << "rank_mask_bitset " << bitmask_to_str(rank_mask_bitset) << " " << cd->get_path() << dendl;
-    ceph_assert(rank_mask_bitset.count());
+    if (rank_mask_bitset.test(whoami)) {
+      continue;
+    }
 
-    mds_rank_t target = -1;
-    for (mds_rank_t mds_rank = 0; mds_rank < mds->mdsmap->get_max_mds(); mds_rank++) {
+    // not allowed here: send it to the lowest rank of its mask
+    mds_rank_t target = MDS_RANK_NONE;
+    for (mds_rank_t mds_rank = 0; mds_rank < max_mds && mds_rank < MAX_MDS; mds_rank++) {
       if (rank_mask_bitset.test(mds_rank)) {
         target = mds_rank;
         break;
       }
     }
+    if (target == MDS_RANK_NONE) {
+      continue;
+    }
 
-    if (rank_mask_bitset.test(cd->authority().first) == false && 
-        target != mds->get_nodeid() && 
-        target >= 0 && 
-        target < mds->mdsmap->get_max_mds()) { 
-      dout(7) << "try to export nicely " << cd->get_path() << " auth " << cd->authority().first << " to " << target << " mask " << bitmask_to_str(rank_mask_bitset) << dendl;
-      mds->mdcache->migrator->export_dir_nicely(cd, target);
-    } 
+    dout(7) << "try to export nicely " << cd->get_path() << " to " << target << " mask " << bitmask_to_str(rank_mask_bitset) << dendl;
+    mds->mdcache->migrator->export_dir_nicely(cd, target);
   }
 }
 
@@ -316,8 +314,6 @@ void MDBalancer::handle_export_pins(void)
       export_pin = mdcache->hash_into_rank_bucket(cd->ino(), cd->get_frag());
     } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
       export_pin = mdcache->hash_into_rank_bucket(cd->ino());
-    } else if (export_pin == MDS_RANK_MASK) {
-      export_pin = MDS_RANK_MASK;
     }
 
     if (print_auth_subtrees)
@@ -596,9 +592,19 @@ int MDBalancer::rank_mask_list_str_to_bitset(CInode *cur, std::string& rank_mask
   return 0;
 }
 
-int MDBalancer::get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bitset, bool inherit)
+/*
+ * The ranks the subtree at dir may be balanced to. Fails if the subtree is
+ * placed by an export pin instead (its own, or one inherited with no
+ * ceph.dir.bal.mask in between), or if no usable mask applies.
+ */
+int MDBalancer::get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bitset)
 {
-  CInode *in = dir->inode->get_rank_mask_inode(inherit);
+  CInode *diri = dir->get_inode();
+  if (diri->get_export_pin() != MDS_RANK_NONE) {
+    return -ENOENT;
+  }
+
+  CInode *in = diri->get_rank_mask_inode();
   std::string bal_rank_mask = in->get_bal_rank_mask_from_xattrs();
   int r;
 
@@ -616,7 +622,7 @@ int MDBalancer::get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bits
   } else {
     dout(7) << dir->get_path() << " " << bal_rank_mask << dendl;
     CachedStackStringStream css;
-    r = rank_mask_list_str_to_bitset(dir->get_inode(), bal_rank_mask, rank_mask_bitset, *css);
+    r = rank_mask_list_str_to_bitset(in, bal_rank_mask, rank_mask_bitset, *css);
     dout(10) << css->str() << dendl;
   }
   return r;
@@ -1160,8 +1166,7 @@ void MDBalancer::try_rebalance(balance_state_t& state)
     CInode *diri = dir->get_inode();
     if (diri->is_mdsdir())
       continue;
-    mds_rank_t export_pin = diri->get_export_pin(false);
-    if (export_pin != MDS_RANK_NONE && export_pin != MDS_RANK_MASK)
+    if (diri->get_export_pin(false) != MDS_RANK_NONE)
       continue;
     if (dir->is_freezing() || dir->is_frozen())
       continue;  // export pbly already in progress
