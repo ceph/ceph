@@ -5680,17 +5680,13 @@ void CInode::maybe_export_pin(bool update)
   dout(15) << __func__ << " update=" << update << " " << *this << dendl;
 
   mds_rank_t export_pin = get_export_pin(false);
-  if (export_pin == MDS_RANK_NONE && !update) {
-    return;
-  }
-
   if (export_pin == MDS_RANK_NONE) {
-    CInode *in = get_rank_mask_inode(false);
-    std::string bal_rank_mask = in->get_bal_rank_mask_from_xattrs();
-    if (bal_rank_mask.size() == 0 && !update) {
-     return;
+    if (has_bal_rank_mask()) {
+      // no pin of its own: the mask makes it an aux subtree
+      export_pin = MDS_RANK_MASK;
+    } else if (!update) {
+      return;
     }
-    export_pin = MDS_RANK_MASK;
   }
 
   check_pin_policy(export_pin);
@@ -5802,6 +5798,13 @@ std::string CInode::get_bal_rank_mask_from_xattrs(bool projected_node)
   return "";
 }
 
+bool CInode::has_bal_rank_mask() const
+{
+  static const mempool::mds_co::string name("ceph.dir.bal.mask");
+  const auto& px = get_xattrs();
+  return px && !px->empty() && px->count(name) > 0;
+}
+
 CInode *CInode::get_rank_mask_inode(bool inherit)
 {
   if (!mdcache->get_bal_export_pin())
@@ -5809,7 +5812,6 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
 
   CInode *in = this;
   const CDir *dir = nullptr;
-  std::string bal_rank_mask;
 
   while (true) {
     if (in->is_system()) {
@@ -5826,8 +5828,7 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
       break;
     }
 
-    bal_rank_mask = in->get_bal_rank_mask_from_xattrs();
-    if (bal_rank_mask.size()) {
+    if (in->has_bal_rank_mask()) {
       break;
     }
 

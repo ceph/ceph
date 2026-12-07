@@ -209,11 +209,8 @@ void MDBalancer::handle_export_pins(void)
     ceph_assert(in->is_dir());
 
     mds_rank_t export_pin = in->get_export_pin(false);
-    if (export_pin == MDS_RANK_NONE) {
-      CInode *pin = in->get_rank_mask_inode(false);
-      std::string bal_rank_mask = pin->get_bal_rank_mask_from_xattrs();
-      if (bal_rank_mask.size())
-        export_pin = MDS_RANK_MASK;
+    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+      export_pin = MDS_RANK_MASK;
     }
     in->check_pin_policy(export_pin);
 
