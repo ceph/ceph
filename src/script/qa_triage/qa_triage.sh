@@ -82,7 +82,11 @@ if [ ! -d "$checkout/.git" ]; then
             echo "qa_triage: could not clone $repo, which is private: its owner adds" \
                  "people as collaborators. If you are one, and your ssh key for GitHub" \
                  "is not your own (a deploy key, say), sign in with gh auth login, or" \
-                 "set QA_TRIAGE_REPO=$https" >&2
+                 "set QA_TRIAGE_REPO=$https and give git a classic token with the repo" \
+                 "scope as its password: GitHub's fine-grained tokens cannot reach a" \
+                 "repository you are a collaborator on. Clone it, not a fork of it:" \
+                 "qa_triage brings itself up to date from, and shares what you teach" \
+                 "it to, the repository it was cloned from." >&2
             exit 2
         fi
     fi

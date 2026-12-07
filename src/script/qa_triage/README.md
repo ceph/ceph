@@ -25,4 +25,10 @@ signed in (`gh auth login`), for its own git commands only. Where GitHub takes n
 ssh key from the host and gh is installed but not signed in, it stops and asks you
 to run `gh auth login` first, as qa_triage could neither stay up to date nor share
 what you teach it. `QA_TRIAGE_REPO=https://github.com/aainscow/qa-triage.git` clones over https from the
-start. Its README, `qa-triage/README.md` once it is cloned, says the rest.
+start. Over https without gh, git asks for a password: give it a classic token with the
+`repo` scope, with a short expiry. GitHub's fine-grained tokens cannot reach a
+repository you are a collaborator on, so its page for making one does not offer this
+one. Clone this repository, not a fork of it: qa_triage brings itself up to date from
+the repository it was cloned from, and shares what you teach it there, so a fork would
+get neither updates nor what others teach it, and nobody else would get what you teach
+it. Its README, `qa-triage/README.md` once it is cloned, says the rest.
