@@ -5442,6 +5442,113 @@ TEST(OnodeCache, scan_and_push_at_budget_are_not_promoted) {
   EXPECT_EQ(HOT / 20, c.probation);
 }
 
+// A working set that shifts to more onodes than probation can hold misses
+// faster than probation keeps them. The evicted keys are remembered with
+// what they had earned, so the misses count as uses and the new set
+// replaces the old one, as in a plain LRU.
+TEST(OnodeCache, working_set_larger_than_probation_gets_promoted) {
+  const unsigned HOT = 1000, NEW = 200, PER_BIN = 100;
+  OnodeCacheFixture f(0.1);  // probation keeps 50 beside a full lru
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  unsigned next = 0, hits = 0;
+  for (unsigned b = 0; b < 8; b++) {
+    f.oc->shift_bins();
+    if (b == 6) hits = 0;  // three passes over the new set are done
+    for (unsigned i = 0; i < PER_BIN; i++) hits += f.access(HOT + next++ % NEW);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(2 * PER_BIN, hits) << "every use of the fourth pass is a hit";
+  EXPECT_EQ(0u, c.probation) << "the new set is promoted";
+  EXPECT_EQ(HOT, c.onodes) << "at budget";
+  EXPECT_FALSE(f.cached(0)) << "the least recently used old onodes made room";
+  EXPECT_TRUE(f.cached(HOT - 1));
+}
+
+// The same misses within one age bin are one use, as for a cached onode.
+TEST(OnodeCache, re_misses_within_one_bin_do_not_promote) {
+  const unsigned HOT = 1000, NEW = 200;
+  OnodeCacheFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (int pass = 0; pass < 5; pass++) {
+    for (unsigned i = HOT; i < HOT + NEW; i++) f.access(i);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(HOT / 20, c.probation);
+  EXPECT_EQ(HOT - HOT / 20, c.onodes - c.probation);
+  EXPECT_TRUE(f.cached(HOT / 20)) << "nothing promoted: the old set is intact";
+}
+
+// An onode evicted in a bin later than the one it came in was not used in
+// that bin: a miss there is a use in a later bin.
+TEST(OnodeCache, re_miss_in_the_bin_of_the_eviction_is_a_later_use) {
+  const unsigned HOT = 1000, N = 50;  // N: what probation keeps here
+  OnodeCacheFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  for (unsigned i = HOT + N; i < HOT + 2 * N; i++) f.create(i);  // evicts the first N
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted + N, c.onodes - c.probation)
+      << "promoted at the second later use";
+}
+
+// What an evicted onode had earned lasts as long as the age bins count its
+// last use (64 bins here): a miss after that is a first use again.
+TEST(OnodeCache, re_miss_after_the_age_bins_is_a_first_use) {
+  const unsigned HOT = 1000, N = 50;
+  OnodeCacheFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  // evict the first N: one more arrival than that, since an arrival is
+  // trimmed for at the next one
+  for (unsigned i = HOT + N; i <= HOT + 2 * N; i++) f.create(i);
+  for (int b = 0; b < 64; b++) f.oc->shift_bins();
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted, c.onodes - c.probation) << "one later use: not promoted";
+}
+
 // A trim pops a pinned onode off its list but cannot evict it. When its use
 // ends it re-enters probation as a new arrival: the use that was in progress
 // is not a later use, whatever bins rotated meanwhile.

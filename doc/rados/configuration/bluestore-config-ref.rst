@@ -289,9 +289,12 @@ first. Setting a ratio to ``0`` admits every entry to that cache at once, as
 in earlier releases.
 
 The onode cache also remembers the keys of the onodes most recently evicted
-from its main part, up to its budget. An onode that is looked up again while
-its key is remembered goes straight back to the main part, so a working set
-larger than the cache keeps as much of itself cached as a plain LRU would. The
+from each part, up to its budget for each. An onode evicted from the main
+part that is looked up again while its key is remembered goes straight back
+to the main part, so a working set larger than the cache keeps as much of
+itself cached as a plain LRU would. An onode evicted from the probation part
+keeps the uses it had, so a working set larger than the probation part is
+still admitted. The
 ``onodes_probation`` perf counter reports the number of onodes on probation,
 and the ``onodes_ghost`` counter reports the number of remembered keys.
 

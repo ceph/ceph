@@ -277,9 +277,11 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
   /// would grow by the hot set under a scan and the shard, once over
   /// budget, would evict the hot set to keep that much scan residue.
   std::array<uint64_t, PROBATION_BINS> probation_arrivals = {};
+  uint32_t bin_seq = 0;  ///< number of the newest age bin
   void shift_bins() override
   {
     std::lock_guard l(lock);
+    ++bin_seq;
     for (uint32_t i = PROBATION_BINS - 1; i > 0; i--) {
       probation_arrivals[i] = probation_arrivals[i - 1];
     }
@@ -299,19 +301,36 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
     return std::max<uint64_t>({probation_floor.load(), (uint64_t)(max.load() * std::min(r, 1.0)),
                                recent});
   }
-  /// The keys of the onodes lru evicted most recently, as many as the
-  /// shard's budget, oldest first. A miss on one of them is a hot onode the
-  /// budget could not hold: it goes back to lru rather than through
-  /// probation, where under a budget below the hot set it would be evicted
-  /// before its second later use, so that lru never grew back. A key
-  /// evicted again moves to the back. The keys are hashes: a collision
-  /// promotes a stranger, which lru then ages out as any other.
+  /// The keys of the onodes evicted most recently, oldest first: one list
+  /// for lru's and one for probation's, as many each as the shard holds
+  /// onodes, within its budget.
+  /// A miss on a key lru evicted is a hot onode the budget could not hold:
+  /// it goes back to lru rather than through probation, where under a
+  /// budget below the hot set it would be evicted before its second later
+  /// use, so that lru never grew back. A key probation evicted keeps what
+  /// the onode had earned, so a miss counts as the use it is: a working set
+  /// that misses faster than probation can hold it still gets promoted, on
+  /// its uses in two later bins, and a scan's onodes, used once or twice,
+  /// still are not. The keys are hashes: a collision gives a stranger the
+  /// credit, which lru then ages out as any other.
+  enum ghost_kind_t : uint8_t {
+    GHOST_LRU,        ///< evicted from lru
+    GHOST_PROBATION,  ///< evicted from probation, not used in a later bin
+    GHOST_LATER_HIT,  ///< evicted from probation, used in one later bin
+  };
   using ghost_list_t = mempool::bluestore_cache_other::list<uint64_t>;
-  ghost_list_t ghosts;
-  /// key -> its place in ghosts
-  mempool::bluestore_cache_other::unordered_map<uint64_t, ghost_list_t::iterator>
-    ghost_pos;
+  struct ghost_t {
+    ghost_list_t::iterator pos;  ///< its place in its list
+    uint32_t seq;                ///< the age bin of its last counted use
+    ghost_kind_t kind;
+  };
+  ghost_list_t ghosts[2];  ///< [0] lru's evictions, [1] probation's
+  mempool::bluestore_cache_other::unordered_map<uint64_t, ghost_t> ghost_pos;
 
+  ghost_list_t& _ghost_list(ghost_kind_t kind)
+  {
+    return ghosts[kind != GHOST_LRU];
+  }
   /// 64 bits of the whole object id. std::hash<ghobject_t> is the 32-bit
   /// placement hash, which same-named objects of two pools share.
   static uint64_t _ghost_key(const bluestore::Onode* o)
@@ -331,32 +350,48 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
     mix(o->oid.shard_id.id);
     return k;
   }
-  /// remember an onode lru evicts
-  void _ghost_add(const bluestore::Onode* o)
+  /// remember an evicted onode
+  void _ghost_add(const bluestore::Onode* o, ghost_kind_t kind, uint32_t seq)
   {
-    auto [it, fresh] = ghost_pos.try_emplace(_ghost_key(o), ghosts.end());
+    ghost_list_t& l = _ghost_list(kind);
+    auto [it, fresh] = ghost_pos.try_emplace(_ghost_key(o));
     if (!fresh) {
-      ghosts.erase(it->second);
+      // a collision: every arrival takes its own key
+      _ghost_list(it->second.kind).erase(it->second.pos);
     }
-    ghosts.push_back(it->first);
-    it->second = std::prev(ghosts.end());
-    // a few at a time, as _trim_to does: a budget cut may leave many over
-    uint64_t cap = std::max<uint64_t>(1, max.load());
-    for (int i = 0; i < 4 && ghosts.size() > cap; i++) {
-      ghost_pos.erase(ghosts.front());
-      ghosts.pop_front();
+    l.push_back(it->first);
+    it->second = {std::prev(l.end()), seq, kind};
+    _ghost_trim(l);
+  }
+  /// As many keys as the shard holds onodes, within its budget: a set
+  /// larger than the cache cannot be kept anyway, and a scan under a roomy
+  /// budget must not leave that many keys behind. A few at a time, as
+  /// _trim_to does: a budget cut may leave many over.
+  void _ghost_trim(ghost_list_t& l)
+  {
+    uint64_t cap = std::max<uint64_t>(1, std::min<uint64_t>(max.load(), num));
+    for (int i = 0; i < 4 && l.size() > cap; i++) {
+      ghost_pos.erase(l.front());
+      l.pop_front();
     }
   }
-  /// was the arriving onode evicted from lru lately? forget it either way
-  bool _ghost_take(const bluestore::Onode* o)
+  /// was the arriving onode evicted lately? forget it either way
+  bool _ghost_take(const bluestore::Onode* o, ghost_t* g)
   {
     auto it = ghost_pos.find(_ghost_key(o));
     if (it == ghost_pos.end()) {
       return false;
     }
-    ghosts.erase(it->second);
+    *g = it->second;
+    _ghost_list(g->kind).erase(g->pos);
     ghost_pos.erase(it);
     return true;
+  }
+  void _ghost_clear()
+  {
+    ghosts[0].clear();
+    ghosts[1].clear();
+    ghost_pos.clear();
   }
   list_t& _list_of(bluestore::Onode* o)
   {
@@ -408,14 +443,28 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
           _stamp(o);
         }
         if (!linked) {
-          if (!popped && _ghost_take(o)) {
-            // an arrival that lru evicted lately: a hot onode the budget
-            // could not hold, back to lru as a plain LRU would have it
-            o->cache_promoted = true;
-            _link_front(lru, o);
-            dout(20) << __func__ << " " << this << " " << o->oid
-                     << " promoted, evicted lately" << dendl;
-            return;
+          ghost_t g;
+          if (!popped && _ghost_take(o, &g)) {
+            // what probation's onode had earned lasts as long as the age
+            // bins would count its last use: a scan's onode must not be
+            // promoted by one more pass much later
+            bool later_miss = g.seq != bin_seq;
+            bool stale = g.kind != GHOST_LRU &&
+              bin_seq - g.seq >= std::max<uint32_t>(age_bins.capacity(), PROBATION_BINS);
+            if (g.kind == GHOST_LRU ||
+                (g.kind == GHOST_LATER_HIT && later_miss && !stale)) {
+              // an arrival that lru evicted lately: a hot onode the budget
+              // could not hold, back to lru as a plain LRU would have it.
+              // Or one that probation evicted, at its second later use.
+              o->cache_promoted = true;
+              _link_front(lru, o);
+              dout(20) << __func__ << " " << this << " " << o->oid
+                       << " promoted, evicted lately" << dendl;
+              return;
+            }
+            // back on probation with what it had earned
+            o->cache_later_hit =
+              !stale && (g.kind == GHOST_LATER_HIT || later_miss);
           }
           _link_front(probation, o);
           if (!popped) {
@@ -506,11 +555,14 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
 
   void _trim_to(uint64_t new_size) override
   {
-    if ((!_admission() || new_size == 0) && !ghosts.empty()) {
+    if ((!_admission() || new_size == 0) && !ghost_pos.empty()) {
       // nothing takes them with admission off; a flush (cache drop) leaves
       // a cold cache, which remembers nothing
-      ghosts.clear();
-      ghost_pos.clear();
+      _ghost_clear();
+    } else {
+      // a list nothing is evicted into any more must shrink too
+      _ghost_trim(ghosts[0]);
+      _ghost_trim(ghosts[1]);
     }
     uint64_t linked = lru.size() + probation.size();
     uint64_t pmax = _probation_max();
@@ -552,6 +604,8 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
       dout(20) << __func__ << "  rm " << o->oid << " "
                << o->nref << " " << o->cached << dendl;
 
+      // the bin of its last counted use: the newest, or an earlier one
+      uint32_t seq = o->cache_age_bin == age_bins.front() ? bin_seq : bin_seq - 1;
       *(o->cache_age_bin) -= 1;
       if (o->pin_nref > 1) {
         // still in use: it returns to its list when that use ends. The use
@@ -567,8 +621,9 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
         o->cache_age_bin.reset();  // unlinked onodes carry no stamp
         // a deleted object's name may be reused; a flush evicts
         // everything, which says nothing about the budget
-        if (&l == &lru && o->exists && _admission() && new_size > 0) {
-          _ghost_add(o);
+        if (o->exists && _admission() && new_size > 0) {
+          _ghost_add(o, &l == &lru ? GHOST_LRU :
+                     o->cache_later_hit ? GHOST_LATER_HIT : GHOST_PROBATION, seq);
         }
         o->c->onode_space._remove(o->oid);
       }
@@ -591,7 +646,7 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
     *onodes += num;
     *pinned_onodes += num - lru.size() - probation.size();
     *probation_onodes += probation.size();
-    *ghost_onodes += ghosts.size();
+    *ghost_onodes += ghost_pos.size();
   }
 #ifdef DEBUG_CACHE
   void _audit(const char *when) override
