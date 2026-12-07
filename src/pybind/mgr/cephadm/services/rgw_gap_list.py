@@ -1,5 +1,6 @@
 from typing import List, Optional, Dict, Any, cast, TYPE_CHECKING
 
+from mgr_util import build_url
 from ceph.deployment.service_spec import (
     RGWGapListSpec, ServiceSpec, SpecValidationError)
 from .service_registry import register_cephadm_service
@@ -78,9 +79,31 @@ class RgwGapListService(CephService):
         if spec.extra_opts:
             gap_list_config['extra_opts'] = spec.extra_opts
 
+        # No Pushgateway means the scan still runs and nothing is posted.
+        pushgateway_url = self._get_pushgateway_url()
+        if pushgateway_url:
+            gap_list_config['pushgateway_url'] = pushgateway_url
+
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         daemon_spec.final_config['gap_list'] = gap_list_config
         return daemon_spec
+
+    def _get_pushgateway_url(self) -> str:
+        """Return the URL of a pushgateway daemon.
+
+        Daemon status is ignored so a daemon that is still starting does
+        not leave the URL empty.
+        """
+        daemons = sorted(
+            self.mgr.cache.get_daemons_by_type('pushgateway'),
+            key=lambda d: d.name(),
+        )
+        for dd in daemons:
+            if dd.hostname:
+                port = dd.ports[0] if dd.ports else 9091
+                host = dd.ip or self.mgr.inventory.get_addr(dd.hostname)
+                return build_url(scheme='http', host=host, port=port)
+        return ''
 
     @classmethod
     def _get_service_dependencies(
@@ -108,4 +131,11 @@ class RgwGapListService(CephService):
                 deps.append(f'exclude_list:{s.exclude_list}')
             if s.extra_opts:
                 deps.append(f'extra_opts:{s.extra_opts}')
+        # Reconfigure the timer when Pushgateway appears or moves.
+        for dd in mgr.cache.get_daemons_by_type('pushgateway'):
+            host = dd.ip or (
+                mgr.inventory.get_addr(dd.hostname) if dd.hostname else ''
+            )
+            port = dd.ports[0] if dd.ports else 9091
+            deps.append(f'pushgateway:{dd.name()}:{host}:{port}')
         return deps
