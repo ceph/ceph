@@ -8,11 +8,13 @@
 #include <curl/curl.h>
 #include <curl/easy.h>
 #include <curl/multi.h>
+#include <openssl/ssl.h>
 
 #include "rgw_asio_thread.h"
 #include "rgw_common.h"
 #include "rgw_http_client.h"
 #include "rgw_http_errors.h"
+#include "common/TlsOpenSSL.h"
 #include "common/async/completion.h"
 #include "common/RefCountedObj.h"
 
@@ -45,6 +47,7 @@ struct rgw_http_req_data : public RefCountedObject {
   bool registered{false};
   RGWHTTPManager *mgr{nullptr};
   char error_buf[CURL_ERROR_SIZE];
+  std::string tls_sigalgs;
   bool write_paused{false};
   bool read_paused{false};
 
@@ -304,6 +307,22 @@ void RGWIOProvider::assign_io(RGWIOIDProvider& io_id_provider, int io_type)
   }
 }
 
+static CURLcode rgw_curl_ssl_ctx_cb(CURL* /*curl*/, void* ssl_ctx, void* userptr)
+{
+  auto* req = static_cast<rgw_http_req_data*>(userptr);
+  if (!req || req->tls_sigalgs.empty()) {
+    return CURLE_OK;
+  }
+  if (!ssl_ctx ||
+      SSL_CTX_set1_sigalgs_list(static_cast<SSL_CTX*>(ssl_ctx),
+                                req->tls_sigalgs.c_str()) != 1) {
+    dout(0) << "ERROR: openssl rejected tls_sigalgs: "
+            << req->tls_sigalgs << dendl;
+    return CURLE_SSL_CIPHER;
+  }
+  return CURLE_OK;
+}
+
 RGWHTTPClient::RGWHTTPClient(CephContext *cct,
                              const string& _method,
                              const RGWEndpoint& _endpoint)
@@ -312,6 +331,7 @@ RGWHTTPClient::RGWHTTPClient(CephContext *cct,
       http_status(HTTP_STATUS_NOSTATUS),
       req_data(nullptr),
       verify_ssl(cct->_conf->rgw_verify_ssl),
+      tls_policy(ceph::tls::resolve_policy(cct->_conf, cct)),
       cct(cct),
       method(_method),
       endpoint(_endpoint) {
@@ -680,6 +700,120 @@ int RGWHTTPClient::init_request(rgw_http_req_data *_req_data)
 	dout(5) << "private key is missing for client certificate" << dendl;
       }
     }
+  }
+  if (!tls_policy.valid) {
+    dout(0) << "ERROR: invalid security_profile=" << tls_policy.profile << dendl;
+    req_data->finish(-EINVAL);
+    req_data->put();
+    req_data = nullptr;
+    return -EINVAL;
+  }
+  if (!tls_policy.min_version.empty() && tls_policy.min_version != "DEFAULT") {
+    long curl_sslver = 0;
+    if (tls_policy.min_version == "TLSv1.2") {
+      curl_sslver = CURL_SSLVERSION_TLSv1_2;
+    } else if (tls_policy.min_version == "TLSv1.3") {
+      curl_sslver = CURL_SSLVERSION_TLSv1_3;
+    } else {
+      dout(0) << "ERROR: invalid tls_min_version=" << tls_policy.min_version << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSLVERSION, curl_sslver);
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_SSLVERSION=" << tls_policy.min_version
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    dout(20) << "using tls min version " << tls_policy.min_version << " for ssl" << dendl;
+  }
+  if (!tls_policy.groups.empty()) {
+#if LIBCURL_VERSION_NUM >= 0x074900
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_EC_CURVES, tls_policy.groups.c_str());
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_SSL_EC_CURVES=" << tls_policy.groups
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    dout(20) << "using tls groups " << tls_policy.groups << " for ssl" << dendl;
+#else
+    dout(0) << "ERROR: tls_groups=" << tls_policy.groups
+            << " requires libcurl >= 7.73.0" << dendl;
+    req_data->finish(-ENOTSUP);
+    req_data->put();
+    req_data = nullptr;
+    return -ENOTSUP;
+#endif
+  }
+  if (!tls_policy.ciphersuites.empty() && tls_policy.ciphersuites != "DEFAULT") {
+#if LIBCURL_VERSION_NUM >= 0x073d00
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_TLS13_CIPHERS, tls_policy.ciphersuites.c_str());
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_TLS13_CIPHERS=" << tls_policy.ciphersuites
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    dout(20) << "using tls ciphersuites " << tls_policy.ciphersuites << " for ssl" << dendl;
+#else
+    dout(0) << "ERROR: tls_ciphersuites=" << tls_policy.ciphersuites
+            << " requires libcurl >= 7.61.0" << dendl;
+    req_data->finish(-ENOTSUP);
+    req_data->put();
+    req_data = nullptr;
+    return -ENOTSUP;
+#endif
+  }
+  if (!tls_policy.ciphers.empty() && tls_policy.ciphers != "DEFAULT") {
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_CIPHER_LIST, tls_policy.ciphers.c_str());
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_SSL_CIPHER_LIST=" << tls_policy.ciphers
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+    dout(20) << "using tls ciphers " << tls_policy.ciphers << " for ssl" << dendl;
+  }
+  if (!tls_policy.sigalgs.empty() && tls_policy.sigalgs != "DEFAULT") {
+#if defined(CURLOPT_SSL_SIGNATURE_ALGORITHMS) && LIBCURL_VERSION_NUM >= 0x080e00
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_SIGNATURE_ALGORITHMS,
+                                   tls_policy.sigalgs.c_str());
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to set CURLOPT_SSL_SIGNATURE_ALGORITHMS=" << tls_policy.sigalgs
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-EINVAL);
+      req_data->put();
+      req_data = nullptr;
+      return -EINVAL;
+    }
+#else
+    req_data->tls_sigalgs = tls_policy.sigalgs;
+    CURLcode rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_CTX_FUNCTION, rgw_curl_ssl_ctx_cb);
+    if (rc == CURLE_OK) {
+      rc = curl_easy_setopt(easy_handle, CURLOPT_SSL_CTX_DATA, (void *)req_data);
+    }
+    if (rc != CURLE_OK) {
+      dout(0) << "ERROR: failed to configure tls_sigalgs=" << tls_policy.sigalgs
+              << ": " << curl_easy_strerror(rc) << dendl;
+      req_data->finish(-ENOTSUP);
+      req_data->put();
+      req_data = nullptr;
+      return -ENOTSUP;
+    }
+#endif
+    dout(20) << "using tls sigalgs " << tls_policy.sigalgs << " for ssl" << dendl;
   }
   curl_easy_setopt(easy_handle, CURLOPT_PRIVATE, (void *)req_data);
   curl_easy_setopt(easy_handle, CURLOPT_TIMEOUT, req_timeout);
@@ -1202,7 +1336,9 @@ void *RGWHTTPManager::reqs_thread_entry()
 
           status = rgw_http_error_to_errno(http_status);
           if (result != CURLE_OK && status == 0) {
-            dout(0) << "ERROR: curl error: " << curl_easy_strerror((CURLcode)result) << ", maybe network unstable" << dendl;
+            dout(0) << "ERROR: curl error: " << curl_easy_strerror((CURLcode)result)
+                    << (req_data->error_buf[0] ? std::string(" (") + req_data->error_buf + ")" : "")
+                    << ", maybe network unstable" << dendl;
             status = -EAGAIN;
           }
         } else {
@@ -1214,6 +1350,11 @@ void *RGWHTTPManager::reqs_thread_entry()
         int id = req_data->id;
         switch (result) {
           case CURLE_OK:
+            break;
+          case CURLE_SSL_CIPHER:
+            dout(0) << "ERROR: curl SSL error: " << curl_easy_strerror((CURLcode)result)
+                    << (req_data->error_buf[0] ? std::string(" (") + req_data->error_buf + ")" : "")
+                    << dendl;
             break;
           case CURLE_OPERATION_TIMEDOUT:
             dout(0) << "WARNING: curl operation timed out, network average transfer speed less than " 

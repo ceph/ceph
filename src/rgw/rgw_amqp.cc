@@ -26,6 +26,8 @@
 #include <boost/lockfree/queue.hpp>
 #include <boost/functional/hash.hpp>
 #include "common/Clock.h" // for ceph_clock_now()
+#include "common/TlsOpenSSL.h"
+#include "common/TlsPolicy.h"
 #include "common/dout.h"
 #include <openssl/ssl.h>
 
@@ -56,6 +58,7 @@ static const int RGW_AMQP_STATUS_Q_DECLARE_FAILED =       -0x2007;
 static const int RGW_AMQP_STATUS_CONFIRM_DECLARE_FAILED = -0x2008;
 static const int RGW_AMQP_STATUS_CONSUME_DECLARE_FAILED = -0x2009;
 static const int RGW_AMQP_STATUS_SOCKET_CACERT_FAILED =   -0x2010;
+static const int RGW_AMQP_STATUS_SOCKET_TLS_POLICY_FAILED = -0x2011;
 
 static const int RGW_AMQP_RESPONSE_SOCKET_ERROR =         -0x3008;
 static const int RGW_AMQP_NO_REPLY_CODE =                 0x0;
@@ -345,6 +348,8 @@ std::string status_to_string(int s) {
       return "RGW_AMQP_STATUS_CONSUME_DECLARE_FAILED";
     case RGW_AMQP_STATUS_SOCKET_CACERT_FAILED:
       return "RGW_AMQP_STATUS_SOCKET_CACERT_FAILED";
+    case RGW_AMQP_STATUS_SOCKET_TLS_POLICY_FAILED:
+      return "RGW_AMQP_STATUS_SOCKET_TLS_POLICY_FAILED";
   }
   return to_string((amqp_status_enum)s);
 }
@@ -391,22 +396,7 @@ bool new_state(connection_t* conn, const connection_id_t& conn_id) {
   amqp_socket_t *socket = nullptr;
   if (conn->use_ssl) {
     socket = amqp_ssl_socket_new(state);
-#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 10, 0, 1)
-    SSL_CTX* ssl_ctx = reinterpret_cast<SSL_CTX*>(amqp_ssl_socket_get_context(socket));
-#else
-    // taken from https://github.com/alanxz/rabbitmq-c/pull/560
-    struct hack {
-		  const struct amqp_socket_class_t *klass;
-		  SSL_CTX *ctx;
-	  };
-
-	  struct hack *h = reinterpret_cast<struct hack*>(socket);
-    SSL_CTX* ssl_ctx = h->ctx;
-#endif
-    // ensure system CA certificates get loaded
-    SSL_CTX_set_default_verify_paths(ssl_ctx);
-  }
-  else {
+  } else {
     socket = amqp_tcp_socket_new(state);
   }
 
@@ -415,6 +405,27 @@ bool new_state(connection_t* conn, const connection_id_t& conn_id) {
     return false;
   }
   if (conn->use_ssl) {
+#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 10, 0, 1)
+    SSL_CTX* ssl_ctx = reinterpret_cast<SSL_CTX*>(amqp_ssl_socket_get_context(socket));
+#else
+    // taken from https://github.com/alanxz/rabbitmq-c/pull/560
+    struct hack {
+      const struct amqp_socket_class_t *klass;
+      SSL_CTX *ctx;
+    };
+
+    struct hack *h = reinterpret_cast<struct hack*>(socket);
+    SSL_CTX* ssl_ctx = h->ctx;
+#endif
+    // ensure system CA certificates get loaded
+    SSL_CTX_set_default_verify_paths(ssl_ctx);
+    const auto tls_policy = ceph::tls::resolve_policy(conn->cct->_conf, conn->cct);
+    std::string tls_err;
+    if (!ceph::tls::apply_openssl_policy(ssl_ctx, tls_policy, &tls_err)) {
+      ldout(conn->cct, 1) << "AMQP connect: " << tls_err << dendl;
+      conn->status = RGW_AMQP_STATUS_SOCKET_TLS_POLICY_FAILED;
+      return false;
+    }
     if (!conn->verify_ssl) {
       amqp_ssl_socket_set_verify_peer(socket, 0);
       amqp_ssl_socket_set_verify_hostname(socket, 0);

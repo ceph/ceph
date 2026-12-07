@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/TlsPolicy.h"
 #include "common/async/yield_context.h"
 #include "common/Cond.h"
 #include "rgw_common.h"
@@ -126,6 +127,8 @@ class RGWHTTPClient : public RGWIOProvider,
   std::string client_cert;
 
   std::string client_key;
+
+  ceph::tls::Policy tls_policy;
 
   std::atomic<unsigned> stopped { 0 };
 
@@ -284,6 +287,10 @@ public:
 
   void set_client_key(const std::string& _client_key) {
     client_key = _client_key;
+  }
+
+  void set_tls_policy(ceph::tls::Policy _tls_policy) {
+    tls_policy = std::move(_tls_policy);
   }
 };
 
