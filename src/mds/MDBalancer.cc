@@ -1168,6 +1168,14 @@ void MDBalancer::try_rebalance(balance_state_t& state)
   // make a sorted list of my imports
   multimap<double, CDir*> import_pop_map;
   multimap<mds_rank_t, pair<CDir*, double> > import_from_map;
+  // the ranks each subtree below may be sent to
+  std::map<CDir*, max_mds_bitset_t> subtree_masks;
+  auto may_export_to = [&subtree_masks](CDir *dir, mds_rank_t target) {
+    auto it = subtree_masks.find(dir);
+    return it != subtree_masks.end() &&
+	   target >= 0 && target < MAX_MDS &&
+	   it->second.test(target);
+  };
 
   for (auto& dir : mds->mdcache->get_fullauth_subtrees()) {
     CInode *diri = dir->get_inode();
@@ -1180,12 +1188,15 @@ void MDBalancer::try_rebalance(balance_state_t& state)
 
     max_mds_bitset_t rank_mask_bitset;
     int r = get_rank_mask_bitset(dir, rank_mask_bitset);
-    if (r != 0)
-      continue;
-
-    if (!rank_mask_bitset.test(mds->get_nodeid())) {
+    if (r != 0) {
       continue;
     }
+
+    if (!rank_mask_bitset.test(mds->get_nodeid())) {
+      // handle_rank_mask() moves it
+      continue;
+    }
+    subtree_masks[dir] = rank_mask_bitset;
 
     mds_rank_t from = diri->authority().first;
     double pop = dir->pop_auth_subtree.meta_load();
@@ -1193,7 +1204,8 @@ void MDBalancer::try_rebalance(balance_state_t& state)
     if (bal_idle_threshold > 0 &&
 	pop < bal_idle_threshold &&
 	diri != mds->mdcache->get_root() &&
-	from != mds->get_nodeid()) {
+	from != mds->get_nodeid() &&
+	may_export_to(dir, from)) {
       dout(5) << " exporting idle (" << pop << ") import " << *dir
 	      << " back to mds." << from << dendl;
       mds->mdcache->migrator->export_dir_nicely(dir, from);
@@ -1240,6 +1252,9 @@ void MDBalancer::try_rebalance(balance_state_t& state)
 
 	if (dir->inode->is_base())
 	  continue;
+	if (!may_export_to(dir, target)) {
+	  continue;
+	}
 	ceph_assert(dir->inode->authority().first == target);  // cuz that's how i put it in the map, dummy
 
 	if (pop <= amount-have) {
@@ -1279,7 +1294,7 @@ void MDBalancer::try_rebalance(balance_state_t& state)
     for (auto p = import_pop_map.begin();
 	 p != import_pop_map.end(); ) {
       CDir *dir = p->second;
-      if (dir->inode->is_base()) {
+      if (dir->inode->is_base() || !may_export_to(dir, target)) {
 	++p;
 	continue;
       }
@@ -1318,6 +1333,9 @@ void MDBalancer::try_rebalance(balance_state_t& state)
 	 p != import_pop_map.rend();
 	 ++p) {
       CDir *dir = p->second;
+      if (!may_export_to(dir, target)) {
+	continue;
+      }
       find_exports(dir, amount, &exports, have, already_exporting);
       if (amount-have < MIN_OFFLOAD)
 	break;
@@ -1376,6 +1394,13 @@ void MDBalancer::find_exports(CDir *dir,
 
     ceph_assert(in->is_dir());
     ceph_assert(in->get_parent_dir() == dir);
+
+    if (in->has_bal_rank_mask()) {
+      // It has a ceph.dir.bal.mask of its own and becomes its own subtree
+      // (see handle_export_pins()). Do not hand it out under the mask of
+      // the subtree it is still part of.
+      continue;
+    }
 
     auto&& dfls = in->get_nested_dirfrags();
 
