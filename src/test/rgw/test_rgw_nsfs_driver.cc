@@ -8763,6 +8763,56 @@ TEST_F(NSFSImpersonatedRenameTest, UnderExclusiveAccessAPutReadsNothingBack)
   inject_no_ring(alice, false);
 }
 
+/* rgw_nsfs_exclusive_access:  a read takes the attributes an earlier read
+ * of the same unchanged file returned (ObjectAttrCache), only after its
+ * own open of the file as its identity succeeded -- so another identity
+ * that may not read the object is still refused -- and a changed file is
+ * read again. */
+TEST_F(NSFSImpersonatedRenameTest, UnderExclusiveAccessAReadReusesAttributesOfAnUnchangedFile)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  ConfSetting setting("rgw_nsfs_exclusive_access", "true");
+  const auto cache = [&](const std::map<std::string, std::string>& params) {
+    std::map<std::string, std::string> out;
+    EXPECT_EQ(driver->driver_hint(env->dpp, "object-attr-cache", params, &out), 0);
+    return out;
+  };
+  const auto hits = [&]() { return std::stoull(cache({})["hits"]); };
+  cache({{"settle_ms", "0"}, {"clear", "true"}});
+  auto restore = make_scope_guard([&] { cache({{"settle_ms", "2000"}, {"clear", "true"}}); });
+
+  /* a ctime is kept once it is older than the coarse clock's reading,
+   * even with no settle:  past one tick of it */
+  const auto past_a_tick = [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  };
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "oc/k", "first"));
+  past_a_tick();
+  const auto prepare = [&](const rgw_user& who) {
+    int r = 0;
+    std::thread reader([&] {
+      r = bucket->get_object(rgw_obj_key("oc/k"))->get_read_op(who)
+	->prepare(null_yield, env->dpp);
+    });
+    reader.join();
+    return r;
+  };
+  ASSERT_EQ(prepare(alice), 0);
+  const auto before = hits();
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_GT(hits(), before) << "the second read read the attributes again";
+
+  const auto kept = hits();
+  EXPECT_LT(prepare(bob), 0) << "another identity read through the cache";
+  EXPECT_EQ(hits(), kept);
+
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "oc/k", "second"));
+  past_a_tick();
+  const auto after_write = hits();
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_EQ(hits(), after_write) << "a new file's attributes came from the old one";
+}
+
 /* `body` at `rel` under the bucket's directory, its directories made, as
  * a filesystem client writes it:  an existing file is truncated in
  * place. */

@@ -45,6 +45,7 @@
 #include "impersonate.h"
 #include "bucket_profile.h"
 #include "bucket_dir_cache.h"
+#include "object_attr_cache.h"
 #include "sync_fs_set.h"
 #include "adopt/adoption_queue.h"
 #include "adopt/adoption_report.h"
@@ -308,6 +309,10 @@ protected:
    * and only there does nothing else change it before its row is made. */
   bool fresh_temp{false};
   std::optional<xattr_map_t> written_attrs;
+  /* `fd` is this entry's own open, File::open() or File::create(), as
+   * its identity:  so the identity may read the file, which is what lets
+   * read_attrs() take its attributes from the ObjectAttrCache */
+  bool opened_here{false};
   /* The names for this entry's own attributes, when they are not the
    * format's:  a bucket's directory carries the bucket's state, which is
    * RGW's in every format (DECISIONS.md 2026-10-13).  Not inherited --
