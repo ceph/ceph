@@ -61,6 +61,8 @@ describe('RgwMultisiteWizardComponent', () => {
   let rgwModuleStatusSpy: jasmine.Spy;
   let setupReplicationSpy: jasmine.Spy;
   let summarySubscribeSpy: jasmine.Spy;
+  let hubSummary$: Subject<any>;
+  let pollHubSummarySpy: jasmine.Spy;
   let mgrModuleUpdateCompleted$: Subject<void>;
 
   beforeEach(async () => {
@@ -75,6 +77,8 @@ describe('RgwMultisiteWizardComponent', () => {
     rgwModuleStatusSpy = jasmine.createSpy('getRgwModuleStatus').and.returnValue(of(true));
     setupReplicationSpy = jasmine.createSpy('setUpMultisiteReplication').and.returnValue(of([]));
     summarySubscribeSpy = jasmine.createSpy('subscribe').and.returnValue({ unsubscribe: () => {} });
+    hubSummary$ = new Subject<any>();
+    pollHubSummarySpy = jasmine.createSpy('pollHubSummary').and.returnValue(hubSummary$);
 
     await TestBed.configureTestingModule({
       declarations: [RgwMultisiteWizardComponent],
@@ -112,7 +116,7 @@ describe('RgwMultisiteWizardComponent', () => {
         },
         {
           provide: SummaryService,
-          useValue: { subscribe: summarySubscribeSpy }
+          useValue: { subscribe: summarySubscribeSpy, pollHubSummary: pollHubSummarySpy }
         },
         {
           provide: NotificationService,
@@ -211,12 +215,104 @@ describe('RgwMultisiteWizardComponent', () => {
     });
 
     it('pre-selects the first remote cluster', () => {
-      expect(component.selectedCluster).toBe('remote-fsid');
+      expect(component.selectedCluster).toBe('Remote - remote-fsid (admin)');
+      expect(component.multisiteSetupForm.get('cluster').value).toBe('remote-fsid-admin');
     });
 
     it('populates clusterDetailsArray with remote clusters only', () => {
       expect(component.clusterDetailsArray.length).toBe(1);
       expect(component.clusterDetailsArray[0].name).toBe('remote-fsid');
+    });
+  });
+
+  // ─── ngOnInit — primary cluster of this browser ──────────────────────────────
+
+  describe('ngOnInit — primary cluster of this browser', () => {
+    const TWO_USERS_CONFIG = {
+      current_url: 'http://localhost',
+      current_user: 'admin',
+      hub_url: 'http://localhost',
+      config: {
+        local: [{ url: 'http://localhost', name: 'local', cluster_alias: 'Local', user: 'admin' }],
+        'remote-fsid': [
+          { url: 'http://remote', name: 'remote-fsid', cluster_alias: 'Remote', user: 'admin' },
+          { url: 'http://remote', name: 'remote-fsid', cluster_alias: 'Remote', user: 'other' }
+        ]
+      }
+    };
+
+    afterEach(() => {
+      localStorage.removeItem('cluster_api_url');
+      localStorage.removeItem('current_cluster_name');
+    });
+
+    it('excludes every connection to the primary cluster, whichever the user', () => {
+      localStorage.setItem('cluster_api_url', 'http://remote');
+      localStorage.setItem('current_cluster_name', 'remote-fsid-admin');
+      multiClusterSpy.and.returnValue(of(TWO_USERS_CONFIG));
+      component.ngOnInit();
+      expect(component.primaryCluster.user).toBe('admin');
+      expect(component.clusterDetailsArray.map((c) => c.name)).toEqual(['local']);
+    });
+
+    it('blocks the submission when the selected connection no longer exists', () => {
+      localStorage.setItem('cluster_api_url', 'http://removed');
+      localStorage.setItem('current_cluster_name', 'removed-fsid-admin');
+      multiClusterSpy.and.returnValue(of(TWO_USERS_CONFIG));
+      component.ngOnInit();
+      expect(component.primaryClusterMissing).toBe(true);
+      component.onSubmit();
+      expect(setupReplicationSpy).not.toHaveBeenCalled();
+      expect(component.loading).toBe(false);
+    });
+
+    it('does not block the submission when the hub is the primary', () => {
+      multiClusterSpy.and.returnValue(of(TWO_USERS_CONFIG));
+      component.ngOnInit();
+      expect(component.primaryClusterMissing).toBe(false);
+    });
+
+    describe('progress of the setup run by the hub', () => {
+      const hubTask = { name: 'progress/Multisite-Setup: hub', metadata: {} };
+      const primaryTask = { name: 'progress/Multisite-Setup: primary', metadata: {} };
+
+      const selectRemotePrimary = () => {
+        localStorage.setItem('cluster_api_url', 'http://remote');
+        localStorage.setItem('current_cluster_name', 'remote-fsid-admin');
+        multiClusterSpy.and.returnValue(of(TWO_USERS_CONFIG));
+        component.ngOnInit();
+      };
+
+      it('does not poll the hub when the hub is the primary', () => {
+        pollHubSummarySpy.calls.reset();
+        multiClusterSpy.and.returnValue(of(TWO_USERS_CONFIG));
+        component.ngOnInit();
+        expect(pollHubSummarySpy).not.toHaveBeenCalled();
+      });
+
+      it('shows the progress published by the hub when a remote primary is selected', () => {
+        selectRemotePrimary();
+        hubSummary$.next({ executing_tasks: [hubTask] });
+        expect(component.executingTask).toEqual(hubTask as any);
+      });
+
+      it('prefers the progress of the hub over the one of the selected cluster', () => {
+        selectRemotePrimary();
+        const onSummary = summarySubscribeSpy.calls.mostRecent().args[0];
+        onSummary({ executing_tasks: [primaryTask] });
+        expect(component.executingTask).toEqual(primaryTask as any);
+        hubSummary$.next({ executing_tasks: [hubTask] });
+        expect(component.executingTask).toEqual(hubTask as any);
+      });
+
+      it('polls the hub once and stops when the wizard is destroyed', () => {
+        selectRemotePrimary();
+        component.ngOnInit();
+        expect(pollHubSummarySpy).toHaveBeenCalledTimes(1);
+        expect(hubSummary$.observers.length).toBe(1);
+        component.ngOnDestroy();
+        expect(hubSummary$.observers.length).toBe(0);
+      });
     });
   });
 
@@ -244,6 +340,15 @@ describe('RgwMultisiteWizardComponent', () => {
     it('updates selectedCluster when cluster form control value changes', () => {
       component.multisiteSetupForm.get('cluster').setValue('new-fsid');
       expect(component.selectedCluster).toBe('new-fsid');
+    });
+
+    it('shows the user of the selected connection', () => {
+      component.clusterDetailsArray = [
+        { url: 'http://remote', name: 'remote-fsid', cluster_alias: 'Remote', user: 'admin' },
+        { url: 'http://remote', name: 'remote-fsid', cluster_alias: 'Remote', user: 'other' }
+      ] as any;
+      component.multisiteSetupForm.get('cluster').setValue('remote-fsid-other');
+      expect(component.selectedCluster).toBe('Remote - remote-fsid (other)');
     });
   });
 
@@ -333,7 +438,7 @@ describe('RgwMultisiteWizardComponent', () => {
     it('is true when configType is existingRealm and cluster + replicationZoneName valid', () => {
       component.multisiteSetupForm.patchValue({
         configType: 'existingRealm',
-        cluster: 'remote-fsid',
+        cluster: 'remote-fsid-admin',
         replicationZoneName: 'rep-zone'
       });
       expect(component.step1Valid).toBe(true);
@@ -343,7 +448,7 @@ describe('RgwMultisiteWizardComponent', () => {
   describe('step2Valid', () => {
     it('is true when cluster and replicationZoneName have values', () => {
       component.multisiteSetupForm.patchValue({
-        cluster: 'remote-fsid',
+        cluster: 'remote-fsid-admin',
         replicationZoneName: 'rep-zone'
       });
       expect(component.step2Valid).toBe(true);
@@ -554,8 +659,28 @@ describe('RgwMultisiteWizardComponent', () => {
         'http://host:8080',
         'my-zone',
         'http://host:8080',
-        'admin'
+        'admin',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined
       );
+    });
+
+    it('targets the primary cluster selected in this browser', () => {
+      component.primaryCluster = {
+        url: 'http://remote',
+        name: 'remote-fsid',
+        cluster_alias: 'Remote',
+        user: 'admin'
+      } as any;
+      component.onSubmit();
+      const args = setupReplicationSpy.calls.mostRecent().args;
+      expect(args[11]).toBe('remote-fsid');
+      expect(args[12]).toBe('admin');
     });
 
     it('sets setupCompleted to true on success', () => {
@@ -609,7 +734,7 @@ describe('RgwMultisiteWizardComponent', () => {
         zoneName: 'z',
         zone_endpoints: ['http://host:8080'],
         username: 'user',
-        cluster: 'remote-fsid',
+        cluster: 'remote-fsid-admin',
         replicationZoneName: 'rep-zone'
       });
     });
@@ -627,15 +752,30 @@ describe('RgwMultisiteWizardComponent', () => {
         'rep-zone',
         '',
         [remoteCluster],
-        ''
+        '',
+        undefined,
+        undefined,
+        'admin'
       );
+    });
+
+    it('selects the connection of the chosen user when several share the cluster', () => {
+      const otherUser = { ...remoteCluster, user: 'other' };
+      component.clusterDetailsArray = [remoteCluster, otherUser];
+      component.multisiteSetupForm.patchValue({ cluster: 'remote-fsid-other' });
+      component.onSubmit();
+      const args = setupReplicationSpy.calls.mostRecent().args;
+      expect(args[6]).toBe('remote-fsid');
+      // only the selected connection is sent, and its user is explicit
+      expect(args[9]).toEqual([otherUser]);
+      expect(args[13]).toBe('other');
     });
 
     it('sets completionSummary on success', () => {
       component.onSubmit();
       expect(component.completionSummary).toEqual({
         realm: 'r',
-        secondaryCluster: 'Remote - remote-fsid',
+        secondaryCluster: 'Remote - remote-fsid (admin)',
         secondaryZone: 'rep-zone'
       });
     });

@@ -23,9 +23,6 @@ paths:
                 password:
                   description: Password
                   type: string
-                ttl:
-                  description: Token Time to Live (in hours)
-                  type: integer
                 username:
                   description: Username
                   type: string
@@ -14042,8 +14039,6 @@ paths:
                 ssl_verify:
                   default: false
                   type: boolean
-                ttl:
-                  type: string
                 url:
                   type: string
                 username:
@@ -14276,7 +14271,7 @@ paths:
           application/json:
             schema:
               properties:
-                cluster_token:
+                name:
                   type: string
                 password:
                   type: string
@@ -14285,8 +14280,6 @@ paths:
                 ssl_verify:
                   default: false
                   type: boolean
-                ttl:
-                  type: string
                 url:
                   type: string
                 username:
