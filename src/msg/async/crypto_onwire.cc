@@ -9,13 +9,18 @@
 #include "include/types.h"
 
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
+#include <openssl/opensslv.h>
 #include <openssl/params.h>
 
 #include <array>
+#include <iterator>
+#include <mutex>
 #include <numeric> // for std::accumulate()
+#include <optional>
 
 #define dout_subsys ceph_subsys_ms
 
@@ -418,6 +423,432 @@ ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
   ::TOPNSPC::crypto::zeroize_for_security(rx_key.data(), rx_key.size());
   ::TOPNSPC::crypto::zeroize_for_security(tx_key.data(), tx_key.size());
   return ret;
+}
+
+void KeyExchange::evp_pkey_deleter::operator()(::evp_pkey_st* p) const
+{
+  EVP_PKEY_free(p);
+}
+
+namespace {
+
+// The key exchange groups.  OpenSSL implements each of them as one KEM,
+// which also knows the sizes of its keys, ciphertexts and shared secrets.
+struct kex_group_t {
+  std::uint16_t id;
+  const char* option_name;  // in ms_pfs_groups
+  const char* name;         // of the KEM in OpenSSL, and in logs and dumps
+  // whether the ETSI TS 103 744 parameter set has SHA-384 (else SHA-256);
+  // without a parameter set the connection mode decides
+  std::optional<bool> sha384;
+};
+
+constexpr kex_group_t KEX_GROUPS[] = {
+  {KeyExchange::GROUP_MLKEM1024, "mlkem1024", "ML-KEM-1024", std::nullopt},
+  {KeyExchange::GROUP_SECP384R1MLKEM1024, "secp384r1mlkem1024",
+   "SecP384r1MLKEM1024", true},
+  {KeyExchange::GROUP_SECP256R1MLKEM768, "secp256r1mlkem768",
+   "SecP256r1MLKEM768", false},
+};
+
+const kex_group_t* find_group(std::uint16_t id)
+{
+  for (const auto& g : KEX_GROUPS) {
+    if (g.id == id) {
+      return &g;
+    }
+  }
+  return nullptr;
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+#define HAVE_MLKEM 1
+
+using pkey_ctx_ptr =
+  std::unique_ptr<EVP_PKEY_CTX, decltype(&::EVP_PKEY_CTX_free)>;
+
+pkey_ctx_ptr make_pkey_ctx(EVP_PKEY* pkey)
+{
+  return pkey_ctx_ptr(EVP_PKEY_CTX_new(pkey, nullptr), EVP_PKEY_CTX_free);
+}
+
+pkey_ctx_ptr make_pkey_ctx(const char* name)
+{
+  return pkey_ctx_ptr(EVP_PKEY_CTX_new_from_name(nullptr, name, nullptr),
+                      EVP_PKEY_CTX_free);
+}
+#endif
+
+} // anonymous namespace
+
+const char* KeyExchange::group_name(std::uint16_t group)
+{
+  const kex_group_t* g = find_group(group);
+  return g ? g->name : "none";
+}
+
+std::uint16_t KeyExchange::group_from_ms_pfs_group_name(std::string_view name)
+{
+  for (const auto& g : KEX_GROUPS) {
+    if (name == g.option_name) {
+      return g.id;
+    }
+  }
+  return GROUP_NONE;
+}
+
+bool KeyExchange::uses_sha384(std::uint16_t group, bool aes256)
+{
+  const kex_group_t* g = find_group(group);
+  return g ? g->sha384.value_or(aes256) : aes256;
+}
+
+std::uint16_t KeyExchange::get_key_share_group(
+  const ceph::bufferlist& key_share)
+{
+  std::uint16_t group = GROUP_NONE;
+  if (key_share.length() >= sizeof(group)) {
+    auto p = key_share.cbegin();
+    using ceph::decode;
+    decode(group, p);
+  }
+  return group;
+}
+
+// One full key exchange of the group, without the support check: the
+// client's key pair, the server's answer and the client's side of the
+// shared secret, which must match.  A group that OpenSSL does not offer
+// in this build or with this configuration (a provider without ML-KEM)
+// fails here, so it is never offered or answered.
+bool KeyExchange::self_test(std::uint16_t group)
+{
+  bool ok = false;
+  try {
+    KeyExchange client(group, true);
+    KeyExchange server(group, false);
+    client.start_kem();
+    const auto& share = client.client_key;
+    const auto* pub = reinterpret_cast<const unsigned char*>(share.data());
+    ok = server.answer_kem(pub, share.size()) &&
+      client.set_server_key_share(server.get_key_share()) &&
+      client.z_len == server.z_len &&
+      CRYPTO_memcmp(client.z, server.z, client.z_len) == 0;
+  } catch (const std::exception&) {
+    ok = false;
+  }
+  if (!ok) {
+    ERR_clear_error();
+  }
+  return ok;
+}
+
+bool KeyExchange::is_group_supported(std::uint16_t group)
+{
+  // one result per group: they do not all have to be available
+  static struct {
+    std::once_flag once;
+    bool ok = false;
+  } tested[std::size(KEX_GROUPS)];
+
+  const kex_group_t* g = find_group(group);
+  if (!g) {
+    return false;
+  }
+  auto& t = tested[g - KEX_GROUPS];
+  std::call_once(t.once, [&t, group] { t.ok = self_test(group); });
+  return t.ok;
+}
+
+KeyExchange::KeyExchange(std::uint16_t group, bool is_client)
+  : group(group), is_client(is_client)
+{
+}
+
+KeyExchange::~KeyExchange()
+{
+  zeroize_for_security(z, sizeof(z));
+}
+
+void KeyExchange::set_key_share(const unsigned char* key, std::size_t len)
+{
+  using ceph::encode;
+  encode(group, key_share);
+  key_share.append(reinterpret_cast<const char*>(key), len);
+  (is_client ? client_key : server_key).assign(
+    reinterpret_cast<const char*>(key), len);
+}
+
+std::unique_ptr<KeyExchange> KeyExchange::start(std::uint16_t group)
+{
+  if (!is_group_supported(group)) {
+    throw std::runtime_error("unsupported key exchange group");
+  }
+  std::unique_ptr<KeyExchange> kex(new KeyExchange(group, true));
+  kex->start_kem();
+  return kex;
+}
+
+void KeyExchange::start_kem()
+{
+#ifdef HAVE_MLKEM
+  const std::string name = group_name(group);
+  auto pctx = make_pkey_ctx(name.c_str());
+  EVP_PKEY* p = nullptr;
+  if (!pctx || EVP_PKEY_keygen_init(pctx.get()) != 1 ||
+      EVP_PKEY_keygen(pctx.get(), &p) != 1) {
+    throw std::runtime_error(name + " keygen failed");
+  }
+  mlkem_key.reset(p);
+  // for the hybrids the uncompressed EC point followed by the ML-KEM
+  // encapsulation key
+  unsigned char* pub = nullptr;
+  const std::size_t len =
+    EVP_PKEY_get1_encoded_public_key(mlkem_key.get(), &pub);
+  const auto free_pub = [](unsigned char* b) { OPENSSL_free(b); };
+  std::unique_ptr<unsigned char, decltype(free_pub)> guard(pub, free_pub);
+  if (!pub || len == 0) {
+    throw std::runtime_error(name + " get public key failed");
+  }
+  set_key_share(pub, len);
+#else
+  throw std::runtime_error("ML-KEM is not supported");
+#endif
+}
+
+bool KeyExchange::answer_kem(const unsigned char* client_pub,
+                             std::size_t len)
+{
+#ifdef HAVE_MLKEM
+  client_key.assign(reinterpret_cast<const char*>(client_pub), len);
+  // the import checks the length, the EC point and the ML-KEM public key
+  auto fctx = make_pkey_ctx(group_name(group));
+  OSSL_PARAM params[] = {
+    OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY,
+                                      const_cast<unsigned char*>(client_pub),
+                                      len),
+    OSSL_PARAM_construct_end()
+  };
+  EVP_PKEY* p = nullptr;
+  if (!fctx || EVP_PKEY_fromdata_init(fctx.get()) != 1 ||
+      EVP_PKEY_fromdata(fctx.get(), &p, EVP_PKEY_PUBLIC_KEY, params) != 1) {
+    return false;
+  }
+  pkey_ptr peer(p);
+  auto ectx = make_pkey_ctx(peer.get());
+  // without output buffers this returns the lengths
+  std::size_t ct_len = 0;
+  std::size_t ss_len = 0;
+  if (!ectx || EVP_PKEY_encapsulate_init(ectx.get(), nullptr) != 1 ||
+      EVP_PKEY_encapsulate(ectx.get(), nullptr, &ct_len,
+                           nullptr, &ss_len) != 1 ||
+      ss_len == 0 || ss_len > sizeof(z)) {
+    return false;
+  }
+  std::string ct(ct_len, '\0');
+  auto* const out = reinterpret_cast<unsigned char*>(ct.data());
+  if (EVP_PKEY_encapsulate(ectx.get(), out, &ct_len, z, &ss_len) != 1 ||
+      ct_len != ct.size()) {
+    zeroize_for_security(z, sizeof(z));
+    return false;
+  }
+  z_len = ss_len;
+  set_key_share(out, ct_len);
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool KeyExchange::decaps_kem(const unsigned char* ct, std::size_t len)
+{
+#ifdef HAVE_MLKEM
+  // for the hybrids the ECDH secret || the ML-KEM secret; a ciphertext of
+  // the wrong length and a bad EC point fail, a bad ML-KEM ciphertext
+  // gives a pseudorandom secret (implicit rejection) and the connection
+  // then fails the signature check
+  auto dctx = make_pkey_ctx(mlkem_key.get());
+  std::size_t ss_len = 0;
+  if (!dctx || EVP_PKEY_decapsulate_init(dctx.get(), nullptr) != 1 ||
+      EVP_PKEY_decapsulate(dctx.get(), nullptr, &ss_len, ct, len) != 1 ||
+      ss_len == 0 || ss_len > sizeof(z)) {
+    return false;
+  }
+  if (EVP_PKEY_decapsulate(dctx.get(), z, &ss_len, ct, len) != 1) {
+    zeroize_for_security(z, sizeof(z));
+    return false;
+  }
+  z_len = ss_len;
+  return true;
+#else
+  return false;
+#endif
+}
+
+std::unique_ptr<KeyExchange> KeyExchange::answer(
+  const ceph::bufferlist& client_key_share)
+{
+  if (client_key_share.length() < sizeof(std::uint16_t)) {
+    return nullptr;
+  }
+  std::uint16_t group;
+  auto p = client_key_share.cbegin();
+  try {
+    using ceph::decode;
+    decode(group, p);
+  } catch (const ceph::buffer::error&) {
+    return nullptr;
+  }
+  if (!is_group_supported(group)) {
+    return nullptr;
+  }
+  ceph::bufferlist bl = client_key_share;  // c_str() may rebuild
+  const auto* key = reinterpret_cast<const unsigned char*>(bl.c_str()) +
+    sizeof(std::uint16_t);
+  const std::size_t len = bl.length() - sizeof(std::uint16_t);
+
+  std::unique_ptr<KeyExchange> kex(new KeyExchange(group, false));
+  bool ok;
+  try {
+    ok = kex->answer_kem(key, len);
+  } catch (const std::exception&) {
+    ok = false;
+  }
+  if (!ok) {
+    // a malformed share leaves errors on this thread's OpenSSL queue
+    ERR_clear_error();
+    return nullptr;
+  }
+  return kex;
+}
+
+bool KeyExchange::set_server_key_share(const ceph::bufferlist& server_key_share)
+{
+  if (!do_set_server_key_share(server_key_share)) {
+    ERR_clear_error();
+    return false;
+  }
+  return true;
+}
+
+bool KeyExchange::do_set_server_key_share(
+  const ceph::bufferlist& server_key_share)
+{
+  if (!is_client || z_len ||
+      server_key_share.length() < sizeof(std::uint16_t)) {
+    return false;
+  }
+  std::uint16_t peer_group;
+  auto p = server_key_share.cbegin();
+  try {
+    using ceph::decode;
+    decode(peer_group, p);
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+  if (peer_group != group) {
+    return false;
+  }
+  ceph::bufferlist bl = server_key_share;
+  const auto* key = reinterpret_cast<const unsigned char*>(bl.c_str()) +
+    sizeof(std::uint16_t);
+  const std::size_t len = bl.length() - sizeof(std::uint16_t);
+
+  if (!decaps_kem(key, len)) {
+    return false;
+  }
+  server_key.assign(reinterpret_cast<const char*>(key), len);
+  // the private key is no longer needed
+  mlkem_key.reset();
+  return true;
+}
+
+void KeyExchange::catkdf(bool sha384, std::string_view psk,
+                         std::string_view secrets, std::string_view ma,
+                         std::string_view mb, std::string_view info,
+                         std::string_view label, unsigned char* out,
+                         std::size_t out_len)
+{
+  const EVP_MD* md = sha384 ? EVP_sha384() : EVP_sha256();
+
+  // context = f(info, MA, MB) with the concatenate-and-hash function:
+  // H(len(info) || info || len(MA) || MA || len(MB) || MB), the lengths
+  // as 32-bit big-endian integers
+  unsigned char context[EVP_MAX_MD_SIZE];
+  unsigned int context_len = 0;
+  {
+    std::unique_ptr<EVP_MD_CTX, decltype(&::EVP_MD_CTX_free)> ctx(
+      EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    bool ok = ctx && EVP_DigestInit_ex(ctx.get(), md, nullptr) == 1;
+    for (std::string_view v : {info, ma, mb}) {
+      if (v.size() > 0xffffffffu) {
+        throw std::invalid_argument("CatKDF input too long");
+      }
+      const unsigned char len[4] = {
+        static_cast<unsigned char>(v.size() >> 24),
+        static_cast<unsigned char>(v.size() >> 16),
+        static_cast<unsigned char>(v.size() >> 8),
+        static_cast<unsigned char>(v.size())
+      };
+      ok = ok && EVP_DigestUpdate(ctx.get(), len, sizeof(len)) == 1 &&
+        EVP_DigestUpdate(ctx.get(), v.data(), v.size()) == 1;
+    }
+    if (!ok || EVP_DigestFinal_ex(ctx.get(), context, &context_len) != 1) {
+      throw std::runtime_error("CatKDF context hash failed");
+    }
+  }
+
+  // HKDF with secret = psk || k1 || k2, salt = label and info = context;
+  // one allocation, so that the wipe leaves no other copy of the secret
+  std::string secret;
+  secret.reserve(psk.size() + secrets.size());
+  secret.append(psk).append(secrets);
+  try {
+    hkdf(md, secret, label,
+         {reinterpret_cast<const char*>(context), context_len}, out, out_len);
+  } catch (...) {
+    zeroize_for_security(secret.data(), secret.size());
+    throw;
+  }
+  zeroize_for_security(secret.data(), secret.size());
+}
+
+void KeyExchange::derive(std::string* connection_secret, bool aes256)
+{
+  static constexpr std::string_view info_label{"ceph msgr2 key share"};
+
+  if (z_len == 0) {
+    throw std::logic_error("KeyExchange::derive without a shared secret");
+  }
+  const bool sha384 = uses_sha384(group, aes256);
+  const std::size_t hash_len =
+    EVP_MD_get_size(sha384 ? EVP_sha384() : EVP_sha256());
+  if (connection_secret->size() < hash_len) {
+    throw std::logic_error("KeyExchange::derive: connection secret too short");
+  }
+
+  // info = "ceph msgr2 key share" || group id (u16 little-endian)
+  std::string info(info_label);
+  info.push_back(static_cast<char>(group & 0xff));
+  info.push_back(static_cast<char>(group >> 8));
+
+  // psk: the first hash_len bytes of the (random) connection secret
+  std::string okm(connection_secret->size(), '\0');
+  try {
+    catkdf(sha384, std::string_view(*connection_secret).substr(0, hash_len),
+           {reinterpret_cast<const char*>(z), z_len},
+           client_key, server_key, info, {},
+           reinterpret_cast<unsigned char*>(okm.data()), okm.size());
+  } catch (...) {
+    zeroize_for_security(okm.data(), okm.size());
+    zeroize_for_security(z, sizeof(z));
+    z_len = 0;
+    throw;
+  }
+  zeroize_for_security(z, sizeof(z));
+  z_len = 0;
+
+  zeroize_for_security(connection_secret->data(), connection_secret->size());
+  connection_secret->swap(okm);
 }
 
 } // namespace ceph::crypto::onwire

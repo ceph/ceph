@@ -23,8 +23,10 @@
 #include <string>
 #include <string_view>
 
-#include "include/buffer_fwd.h"
+#include "include/buffer.h"
 #include "include/common_fwd.h"
+
+struct evp_pkey_st;  // EVP_PKEY, from <openssl/evp.h>
 
 struct AuthConnectionMeta;
 
@@ -152,6 +154,157 @@ void derive_next_key(unsigned char* key, std::size_t key_len,
 // compatibility.
 void derive_first_key(unsigned char* key, std::size_t key_len,
                       bool server_to_client);
+
+// Ephemeral key exchange for forward secrecy.
+//
+// The client sends one key share for each group it accepts in
+// AUTH_REQUEST, and the server answers with a key share of the group it
+// picks in AUTH_DONE.  A key share is a little-endian u16 group id
+// followed by the key material of that group:
+//
+//   GROUP_MLKEM1024           client: ML-KEM-1024 key (1568 bytes)
+//                             server: ML-KEM-1024 ciphertext (1568 bytes)
+//   GROUP_SECP384R1MLKEM1024  client: P-384 point || ML-KEM-1024 key
+//                                     (1665 bytes)
+//                             server: P-384 point || ML-KEM-1024
+//                                     ciphertext (1665 bytes)
+//   GROUP_SECP256R1MLKEM768   client: P-256 point || ML-KEM-768 key
+//                                     (1249 bytes)
+//                             server: P-256 point || ML-KEM-768
+//                                     ciphertext (1153 bytes)
+//
+// SecP384r1MLKEM1024 and SecP256r1MLKEM768 are the hybrids of
+// draft-ietf-tls-ecdhe-mlkem (the TLS groups of the same names, built
+// only from FIPS-approved algorithms); SecP384r1MLKEM1024 is the
+// default.  ML-KEM-1024 alone is the key establishment algorithm of
+// CNSA 2.0, for those who must not use a hybrid.  All hold against a
+// quantum computer.  The shared secret Z of the group (32 bytes for
+// ML-KEM-1024; the ECDH secret k1 followed by the ML-KEM secret k2, 80
+// bytes for SecP384r1MLKEM1024 and 64 bytes for SecP256r1MLKEM768) is
+// combined with the connection secret that the auth method delivered by
+// CatKDF of ETSI TS 103 744 (clause 8.2.3, HKDF instantiation, no
+// label):
+//
+//   psk     = the first L bytes of the connection secret
+//   context = H(len(info) || info || len(A) || A || len(B) || B)
+//   secret  = HKDF-H(salt = 0^L, ikm = psk || Z, info = context,
+//                    length of the connection secret)
+//
+// where info is "ceph msgr2 key share" followed by the group id
+// (u16 little-endian), A is the client's and B the server's key
+// material (without the group id), len() a 32-bit big-endian length,
+// and H with output length L is the hash of the ETSI parameter set for
+// SecP384r1MLKEM1024 (SHA-384) and SecP256r1MLKEM768 (SHA-256), and for
+// ML-KEM-1024 SHA-384 in secure-aes256 mode and SHA-256 in secure mode.  The ephemeral private
+// keys and Z are wiped when the key exchange is destroyed, so a later
+// compromise of the auth keys does not reveal the stream key.  The
+// shares sit in the pre-auth frames that AUTH_SIGNATURE covers, so a
+// peer that replaces them fails the signature check.
+class KeyExchange {
+public:
+  // The group ids on the wire.  A peer may send ids that are not listed
+  // here, so the methods below take and return a plain u16.
+  enum group_t : std::uint16_t {
+    GROUP_NONE = 0,
+    GROUP_MLKEM1024 = 1,
+    GROUP_SECP384R1MLKEM1024 = 2,
+    GROUP_SECP256R1MLKEM768 = 3,
+  };
+  // the longest shared secret of a group, that of SecP384r1MLKEM1024
+  static constexpr std::size_t MAX_SHARED_SECRET_LEN = 80;
+
+  // the name of the group in TLS and OpenSSL, for logs and dumps
+  static const char* group_name(std::uint16_t group);
+  // the group of a name as used in ms_pfs_groups ("secp384r1mlkem1024",
+  // "mlkem1024", "secp256r1mlkem768"), GROUP_NONE if unknown
+  static std::uint16_t group_from_ms_pfs_group_name(std::string_view name);
+  // the group id at the start of a key share, GROUP_NONE if too short
+  static std::uint16_t get_key_share_group(const ceph::bufferlist& key_share);
+  // Whether OpenSSL offers the group here: all groups need ML-KEM
+  // (OpenSSL >= 3.5).  Checked once per group by a full key exchange.
+  static bool is_group_supported(std::uint16_t group);
+
+  // Client side: a fresh key pair of the given group.  Throws if the
+  // group is not supported.
+  static std::unique_ptr<KeyExchange> start(std::uint16_t group);
+
+  // Server side: answers one of the client's key shares.  Returns
+  // nullptr if the key share is malformed or of an unsupported group,
+  // or if OpenSSL fails; never throws.
+  static std::unique_ptr<KeyExchange> answer(
+    const ceph::bufferlist& client_key_share);
+
+  ~KeyExchange();
+  KeyExchange(const KeyExchange&) = delete;
+  KeyExchange& operator=(const KeyExchange&) = delete;
+
+  std::uint16_t get_group() const {
+    return group;
+  }
+
+  // our key share, to be sent to the peer
+  const ceph::bufferlist& get_key_share() const {
+    return key_share;
+  }
+
+  // Client side: computes the shared secret from the server's key
+  // share.  Returns false if it is malformed or of another group.
+  bool set_server_key_share(const ceph::bufferlist& server_key_share);
+
+  // Replaces *connection_secret with the secret derived from it and the
+  // shared secret with CatKDF (see above); aes256 is set in the
+  // secure-aes256 mode.  Needs the shared secret: on the client after
+  // set_server_key_share(), on the server after answer().  The
+  // connection secret must be at least as long as the hash output.
+  void derive(std::string* connection_secret, bool aes256);
+
+  // whether derive() uses SHA-384 (else SHA-256) for this group and mode
+  static bool uses_sha384(std::uint16_t group, bool aes256);
+
+  // CatKDF of ETSI TS 103 744 (clause 8.2.3) instantiated with HKDF-H
+  // (clause 7.4.2: salt = label, info = context) and the
+  // concatenate-and-hash context function f (clause 7.2.3); H is SHA-384
+  // if sha384 is set, SHA-256 otherwise.  secrets is k1 || k2.  Writes
+  // out_len bytes of key material to out.  Exposed for the ETSI test
+  // vectors.
+  static void catkdf(bool sha384, std::string_view psk,
+                     std::string_view secrets, std::string_view ma,
+                     std::string_view mb, std::string_view info,
+                     std::string_view label, unsigned char* out,
+                     std::size_t out_len);
+
+  // for tests
+  const unsigned char* get_shared_secret() const {
+    return z_len ? z : nullptr;
+  }
+  std::size_t get_shared_secret_len() const {
+    return z_len;
+  }
+
+private:
+  struct evp_pkey_deleter {
+    void operator()(::evp_pkey_st* p) const;
+  };
+  using pkey_ptr = std::unique_ptr<::evp_pkey_st, evp_pkey_deleter>;
+
+  KeyExchange(std::uint16_t group, bool is_client);
+  static bool self_test(std::uint16_t group);
+  bool do_set_server_key_share(const ceph::bufferlist& server_key_share);
+  // every group is one KEM in OpenSSL
+  void start_kem();
+  bool answer_kem(const unsigned char* client_pub, std::size_t len);
+  bool decaps_kem(const unsigned char* ct, std::size_t len);
+  void set_key_share(const unsigned char* key, std::size_t len);
+
+  const std::uint16_t group;
+  const bool is_client;
+  pkey_ptr mlkem_key;   // client: our key of the group
+  std::string client_key;  // key material of A and B, see above
+  std::string server_key;
+  ceph::bufferlist key_share;
+  unsigned char z[MAX_SHARED_SECRET_LEN];
+  std::size_t z_len = 0;  // 0 while there is no shared secret
+};
 
 struct rxtx_t {
   //rxtx_t(rxtx_t&& r) : rx(std::move(rx)), tx(std::move(tx)) {}
