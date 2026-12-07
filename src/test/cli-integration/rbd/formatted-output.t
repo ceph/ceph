@@ -1194,7 +1194,8 @@ named disk usage
           }
       ]
   }
-  $ rbd du rbd_other/child@written --from-snap snap --format xml | xmlstarlet format -s 2 -o
+  $ rbd du rbd_other/child@written --from-snap snap --format xml > du-written.xml
+  $ xmlstarlet format -s 2 -o < du-written.xml || true
   <stats>
     <images>
       <image>
