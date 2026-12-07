@@ -534,3 +534,7 @@ add_ceph_unittest(unittest_async_cond)
 add_executable(unittest_async_redirect_error test_async_redirect_error.cc)
 target_link_libraries(unittest_async_redirect_error GTest::GTest)
 add_ceph_unittest(unittest_async_redirect_error)
+
+add_executable(unittest_tls_policy test_tls_policy.cc)
+target_link_libraries(unittest_tls_policy ceph-common ceph-tls-openssl)
+add_ceph_unittest(unittest_tls_policy)
