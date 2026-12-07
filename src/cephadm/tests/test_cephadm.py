@@ -417,6 +417,21 @@ class TestCephAdm(object):
         for address, expected in tests:
             wrap_test(address, expected)
 
+    def test_rgw_service_unique_id_daemon_arg(self):
+        ctx = _cephadm.CephadmContext()
+        ident = _cephadm.DaemonIdentity(
+            fsid='9b9d7609-f4d5-4aba-94c8-effa764d96c9',
+            daemon_type='rgw',
+            daemon_id='foo.host1.abcdef',
+        )
+        # not passed -> no arg
+        rgw = _cephadm.Ceph.create(ctx, ident)
+        assert not any(a.startswith('--service_unique_id') for a in rgw.get_daemon_args())
+        # passed -> appended to the daemon command line
+        ctx.service_unique_id = 'some-unique-id'
+        rgw = _cephadm.Ceph.create(ctx, ident)
+        assert '--service_unique_id=some-unique-id' in rgw.get_daemon_args()
+
     @mock.patch('cephadmlib.firewalld.Firewalld', mock_bad_firewalld)
     @mock.patch('cephadm.Firewalld', mock_bad_firewalld)
     @mock.patch('cephadm.logger')

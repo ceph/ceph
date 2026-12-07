@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING
 import errno
 import re
+import uuid
 from typing import List, Optional, Dict, Any, Tuple, cast
 from mgr_module import HandleCommandResult
 from ceph.deployment.service_spec import RGWSpec, ServiceSpec
@@ -434,6 +435,14 @@ class RgwService(CephService):
             })
 
         daemon_spec.keyring = keyring
+
+        # Derive a stable, cluster-wide unique id for this daemon instance and
+        # pass it to the daemon via --service_unique_id (see PerfCounters).
+        # Deriving it from the fsid and the daemon name keeps it identical
+        # across restarts and redeploys without having to persist it separately.
+        daemon_spec.service_unique_id = str(uuid.uuid5(
+            uuid.NAMESPACE_OID, f'{self.mgr._cluster_fsid}.{daemon_spec.name()}'))
+
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
 
         d3n_cache = daemon_spec.final_config.get('d3n_cache')

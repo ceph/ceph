@@ -216,6 +216,10 @@ class Ceph(ContainerDaemonForm):
                 ]
             else:
                 r += ['--default-mon-cluster-log-to-stderr=true']
+        if self.identity.daemon_type == 'rgw':
+            service_unique_id = getattr(self.ctx, 'service_unique_id', None)
+            if service_unique_id:
+                r += ['--service_unique_id=%s' % service_unique_id]
         return r
 
     @staticmethod

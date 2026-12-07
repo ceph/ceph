@@ -1743,6 +1743,9 @@ class CephadmServe:
                 if daemon_spec.daemon_type == 'crash':
                     daemon_params['auth_entity'] = daemon_spec.entity_name()
 
+                if daemon_spec.service_unique_id:
+                    daemon_params['service_unique_id'] = daemon_spec.service_unique_id
+
                 daemon_spec, extra_container_args, extra_entrypoint_args = self._setup_extra_deployment_args(daemon_spec, daemon_params)
                 init_containers = self._setup_init_containers(daemon_spec, daemon_params)
 

@@ -1,4 +1,5 @@
 import pytest
+import uuid
 from unittest.mock import call, patch, MagicMock
 
 from orchestrator import OrchestratorError
@@ -116,6 +117,29 @@ class TestRGWService:
                     'key': 'rgw_frontends',
                 })
                 assert f == expected
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_service_unique_id(self, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'host1'):
+            s = RGWSpec(service_id='foo', placement=PlacementSpec(hosts=['host1']))
+            with with_service(cephadm_module, s) as _:
+                def prepare() -> CephadmDaemonDeploySpec:
+                    return service_registry.get_service('rgw').prepare_create(
+                        DaemonDeployContext(CephadmDaemonDeploySpec(
+                            host='host1',
+                            daemon_type='rgw',
+                            daemon_id='foo.host1.0',
+                            service_name=s.service_name(),
+                            ports=[80],
+                        )))
+
+                daemon_spec = prepare()
+                expected = str(uuid.uuid5(
+                    uuid.NAMESPACE_OID,
+                    f'{cephadm_module._cluster_fsid}.{daemon_spec.name()}'))
+                assert daemon_spec.service_unique_id == expected
+                # deterministic: a redeploy keeps the same id
+                assert prepare().service_unique_id == expected
 
     @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     def test_rgw_http_port_ips_with_explicit_ip(self, cephadm_module: CephadmOrchestrator):
