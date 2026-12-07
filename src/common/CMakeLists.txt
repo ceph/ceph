@@ -56,6 +56,7 @@ set(common_srcs
   Thread.cc
   Throttle.cc
   Timer.cc
+  TlsPolicy.cc
   TracepointProvider.cc
   TrackedOp.cc
   WorkQueue.cc
@@ -323,3 +324,11 @@ add_library(keyring STATIC ${keyring_srcs})
 if(HAVE_KEYUTILS)
   target_link_libraries(keyring keyutils::keyutils)
 endif()
+
+add_library(ceph-tls-openssl STATIC TlsOpenSSL.cc)
+target_link_libraries(ceph-tls-openssl
+  PUBLIC
+    OpenSSL::SSL
+    OpenSSL::Crypto
+  PRIVATE
+    legacy-option-headers)
