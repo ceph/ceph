@@ -5218,19 +5218,11 @@ options:
   type: bool
   level: advanced
   desc: Whether this gateway is the only writer of its data tree
-  long_desc: Off, the gateway assumes the files under its base path may be
-    changed by others -- an NFS or SMB client, NooBaa, another gateway, an
-    administrator -- at any moment, and reads back from the filesystem what
-    it needs to be current.  On, the operator promises that nothing but this
-    one gateway changes the tree, and the gateway relies on what it has itself
-    written instead of reading it back;  a PUT lists its new object from the
-    attributes it wrote rather than reading them from the published file.  A
-    change made outside the gateway while this is on may then not be seen;
-    the promise is the operator's to keep.  Implies
-    rgw_nsfs_listing_revalidate=false, whatever that is set to, since the
-    revalidation looks for exactly such changes.  Permissions are
-    unaffected, every operation still runs as, and is checked for, the
-    identity.
+  long_desc: Enable only when this gateway is the sole writer to the data
+    tree. RGW caches object attributes, builds listing entries from PUT
+    metadata, and disables listing revalidation regardless of the value of
+    rgw_nsfs_listing_revalidate. Changes made by other gateways, administrators,
+    or filesystem clients may remain invisible. Permission checks are unchanged.
   default: false
   services:
   - rgw
