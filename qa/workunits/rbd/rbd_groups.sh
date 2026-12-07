@@ -204,6 +204,16 @@ check_snap_id_in_list_snapshots()
     test "$snap_id_in_list" = "$snap_id_in_info"
 }
 
+check_image_group_snapshots_count()
+{
+    local image_name=$1
+    local expected_count=$2
+    local actual_count
+    actual_count=$(rbd snap ls --all $image_name --format=json |
+        jq '[.[] | select(.namespace.type == "group")] | length')
+    test "$actual_count" = "$expected_count"
+}
+
 check_snapshot_info()
 {
     local group_name=$1
@@ -303,6 +313,29 @@ check_snapshots_count_in_group $group $snap 100
 remove_snapshots $group $snap 100
 remove_group $group
 remove_image $image
+echo "PASSED"
+
+echo "TEST: remove user snapshot of consistency group removes image snapshots"
+image1="test_image1"
+image2="test_image2"
+group="test_consistency_group"
+snap="group_snap"
+create_image $image1
+create_image $image2
+create_group $group
+add_image_to_group $image1 $group
+add_image_to_group $image2 $group
+create_snapshot $group $snap
+check_snapshot_in_group $group $snap
+check_image_group_snapshots_count $image1 1
+check_image_group_snapshots_count $image2 1
+remove_snapshot $group $snap
+check_snapshot_not_in_group $group $snap
+check_image_group_snapshots_count $image1 0
+check_image_group_snapshots_count $image2 0
+remove_group $group
+remove_image $image1
+remove_image $image2
 echo "PASSED"
 
 echo "OK"
