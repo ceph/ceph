@@ -1519,3 +1519,12 @@ Relevant tracker: https://tracker.ceph.com/issues/71677
   command have to be adjusted.
 
   Relevant tracker: https://tracker.ceph.com/issues/78695
+
+* Cephadm: RGW daemons are now deployed with a unique ``service_unique_id`` in
+  their ceph.conf so the Dashboard and Multi-Cluster Manager can tell RGW
+  instances apart. The id is derived from the cluster fsid and the daemon name,
+  so it stays the same across restarts and redeploys. Since it is a startup
+  option, existing RGW daemons only expose it once they are restarted: after a
+  redeploy (an upgrade does this), or after a reconfig followed by a restart.
+
+  Relevant tracker: https://tracker.ceph.com/issues/84095
