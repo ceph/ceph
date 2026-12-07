@@ -66,26 +66,41 @@
 // initial server -> client challenge
 struct CephXServerChallenge {
   uint64_t server_challenge;
+  // v2: another 64 random bits, so that the challenge has 128 (sent only
+  // with cephx_require_version 3: older clients, the kernel among them,
+  // refuse a challenge of the new length, but they cannot pass 3 anyway)
+  uint64_t server_challenge_ext = 0;
 
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    __u8 struct_v = 1;
+    __u8 struct_v = server_challenge_ext ? 2 : 1;
     encode(struct_v, bl);
     encode(server_challenge, bl);
+    if (struct_v >= 2) {
+      encode(server_challenge_ext, bl);
+    }
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     using ceph::decode;
     __u8 struct_v;
     decode(struct_v, bl);
     decode(server_challenge, bl);
+    server_challenge_ext = 0;
+    if (struct_v >= 2) {
+      decode(server_challenge_ext, bl);
+    }
   }
   void dump(ceph::Formatter *f) const {
     f->dump_unsigned("server_challenge", server_challenge);
+    f->dump_unsigned("server_challenge_ext", server_challenge_ext);
   }
   static std::list<CephXServerChallenge> generate_test_instances() {
     std::list<CephXServerChallenge> ls;
     ls.emplace_back();
     ls.back().server_challenge = 1;
+    ls.emplace_back();
+    ls.back().server_challenge = 2;
+    ls.back().server_challenge_ext = 3;
     return ls;
   }
 };
@@ -188,17 +203,25 @@ struct CephXAuthenticate {
   uint64_t key;
   CephXTicketBlob old_ticket;
   uint32_t other_keys = 0;  // replaces CephXServiceTicketRequest
+  // v4: the full-length challenge response, see
+  // cephx_calc_client_server_proof(); empty for "aes" keys
+  ceph::buffer::list proof;
+  // v5: another 64 random bits of client challenge, used in the proof
+  // when the server sent a 128-bit challenge
+  uint64_t client_challenge_ext = 0;
 
   bool old_ticket_may_be_omitted;
 
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    __u8 struct_v = 3;
+    __u8 struct_v = 5;
     encode(struct_v, bl);
     encode(client_challenge, bl);
     encode(key, bl);
     encode(old_ticket, bl);
     encode(other_keys, bl);
+    encode(proof, bl);
+    encode(client_challenge_ext, bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     using ceph::decode;
@@ -209,6 +232,13 @@ struct CephXAuthenticate {
     decode(old_ticket, bl);
     if (struct_v >= 2) {
       decode(other_keys, bl);
+    }
+    if (struct_v >= 4) {
+      decode(proof, bl);
+    }
+    client_challenge_ext = 0;
+    if (struct_v >= 5) {
+      decode(client_challenge_ext, bl);
     }
 
     // v2 and v3 encodings are the same, but:
@@ -225,6 +255,8 @@ struct CephXAuthenticate {
     old_ticket.dump(f);
     f->close_section();
     f->dump_unsigned("other_keys", other_keys);
+    f->dump_unsigned("proof_len", proof.length());
+    f->dump_unsigned("client_challenge_ext", client_challenge_ext);
   }
   static std::list<CephXAuthenticate> generate_test_instances() {
     std::list<CephXAuthenticate> ls;
@@ -237,6 +269,12 @@ struct CephXAuthenticate {
     ls.back().old_ticket.secret_id = 3;
     ls.back().old_ticket.blob.append(std::string_view("this is a blob"));
     ls.back().other_keys = 4;
+    ls.emplace_back();
+    ls.back().client_challenge = 5;
+    ls.back().key = 6;
+    ls.back().other_keys = 7;
+    ls.back().proof.append(std::string(32, 'p'));
+    ls.back().client_challenge_ext = 8;
     return ls;
   }
 };
@@ -272,6 +310,26 @@ WRITE_CLASS_ENCODER(CephXChallengeBlob)
 void cephx_calc_client_server_challenge(CephContext *cct, 
 					CryptoKey& secret, uint64_t server_challenge, uint64_t client_challenge,
 					uint64_t *key, std::string &error);
+
+/*
+ * The full-length challenge response: HMAC-SHA256 of the encoded
+ * CephXChallengeBlob under the entity key, without folding it to 64
+ * bits.  When the server sent a 128-bit challenge (server_challenge_ext
+ * not 0), both extensions follow the blob as little-endian u64s:
+ *
+ *   HMAC-SHA256(key, server_challenge || client_challenge ||
+ *                    server_challenge_ext || client_challenge_ext)
+ *
+ * For the legacy "aes" key type it is not defined and the result is
+ * empty.
+ */
+void cephx_calc_client_server_proof(CephContext *cct,
+				    const CryptoKey& secret,
+				    uint64_t server_challenge,
+				    uint64_t client_challenge,
+				    ceph::buffer::list *proof,
+				    uint64_t server_challenge_ext = 0,
+				    uint64_t client_challenge_ext = 0);
 
 
 /*
