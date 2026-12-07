@@ -25,6 +25,8 @@
 
 
 #include "ceph_ver.h"
+#include "common/TlsOpenSSL.h"
+#include "common/TlsPolicy.h"
 #include "common/errno.h"
 #include "common/Formatter.h"
 #include "common/utf8.h"
@@ -446,6 +448,16 @@ WebTokenEngine::connect_to_host_get_cert_chain(const DoutPrefixProvider* dpp, co
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) {
     throw std::runtime_error("Failed to create SSL context");
+  }
+
+  {
+    std::string tls_err;
+    if (!ceph::tls::apply_openssl_policy(
+            ctx, ceph::tls::resolve_policy(cct->_conf, cct), &tls_err)) {
+      ldpp_dout(dpp, 0) << "ERROR: " << tls_err << dendl;
+      SSL_CTX_free(ctx);
+      throw std::runtime_error(tls_err);
+    }
   }
 
   // Create SSL connection
