@@ -8726,6 +8726,43 @@ struct ConfSetting {
   ~ConfSetting() { g_conf().set_val(name, was); }
 };
 
+/* rgw_nsfs_exclusive_access:  a PUT lists its new object from the
+ * attributes it wrote, so it reads none back;  off, it reads them back as
+ * the identity.  With the ring withheld every read hops to the pool, so
+ * the hop counter sees whether one was made. */
+/* rgw_nsfs_exclusive_access turns the listing's revalidation off:  it
+ * looks for changes made outside the gateway, which the switch rules out. */
+TEST_F(NSFSBucketTest, ExclusiveAccessTurnsListingRevalidationOff)
+{
+  auto* rv = driver->get_listing_revalidation();
+  auto* b = static_cast<NSFSBucket*>(bucket.get());
+  ConfSetting revalidate("rgw_nsfs_listing_revalidate", "true");
+  EXPECT_TRUE(rv->applies(b));
+  ConfSetting exclusive("rgw_nsfs_exclusive_access", "true");
+  EXPECT_FALSE(rv->applies(b));
+}
+
+TEST_F(NSFSImpersonatedRenameTest, UnderExclusiveAccessAPutReadsNothingBack)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  inject_no_ring(alice, true);
+  for (const bool exclusive : {true, false}) {
+    SCOPED_TRACE(exclusive ? "exclusive" : "shared");
+    ConfSetting setting("rgw_nsfs_exclusive_access",
+			exclusive ? "true" : "false");
+    (void) pool_hops(alice);
+    ASSERT_NO_FATAL_FAILURE(put_as(alice, std::string(exclusive ? "ex" : "sh")
+				   + "/k", "body"));
+    auto hops = pool_hops(alice);
+    if (exclusive) {
+      EXPECT_EQ(hops["attr_read"], 0u);
+    } else {
+      EXPECT_GT(hops["attr_read"], 0u);
+    }
+  }
+  inject_no_ring(alice, false);
+}
+
 /* `body` at `rel` under the bucket's directory, its directories made, as
  * a filesystem client writes it:  an existing file is truncated in
  * place. */

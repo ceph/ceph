@@ -298,6 +298,16 @@ protected:
    * others.  See NSFSBucket::xattr_fallback(). */
   XattrStrategy* xattr_fallback{nullptr};
   PathStrategy* path_fallback{nullptr};
+  /* A temporary file an atomic PUT created (O_TMPFILE, marked by
+   * mark_fresh_temp()), with nothing on it but what write_attrs() put
+   * there and what note_written_attr() was told of:  `written_attrs` is
+   * that, by disk name, which make_dir_entry() reads in place of the
+   * file.  Neither is copied, and anything else that writes or removes
+   * an attribute through this entry drops them.  Marked only under
+   * rgw_nsfs_exclusive_access:  once published, the file is visible,
+   * and only there does nothing else change it before its row is made. */
+  bool fresh_temp{false};
+  std::optional<xattr_map_t> written_attrs;
   /* The names for this entry's own attributes, when they are not the
    * format's:  a bucket's directory carries the bucket's state, which is
    * RGW's in every format (DECISIONS.md 2026-10-13).  Not inherited --
@@ -467,6 +477,26 @@ public:
 		     const rgw_obj_key& key, uint32_t flags,
 		     const ACLOwner& bucket_owner,
 		     rgw_bucket_dir_entry& bde);
+  /* An attribute was written or removed on this entry's file other than
+   * through write_attrs():  `written_attrs` no longer says what is on it. */
+  void forget_written_attrs() {
+    fresh_temp = false;
+    written_attrs.reset();
+  }
+  /* This entry's file is an O_TMPFILE just made, with no attributes:
+   * write_attrs() may keep what it writes (see `written_attrs`). */
+  void mark_fresh_temp() {
+    written_attrs.reset();
+    fresh_temp = true;
+  }
+  /* One attribute written on this entry's file outside write_attrs(),
+   * by disk name and as it went to disk:  kept with the rest, if they
+   * are kept. */
+  void note_written_attr(const std::string& name, const std::string& value) {
+    if (written_attrs) {
+      (*written_attrs)[name] = value;
+    }
+  }
   /* `rec`, where given, is told each directory read and each entry's
    * recorded stat (the listing cache's revalidation) */
   virtual int fill_cache(const DoutPrefixProvider* dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix = "", file::listing::FillRecorder* rec = nullptr);
@@ -1978,6 +2008,11 @@ public:
     }
   }
   bool skip_reclone_injected() const { return inject_skip_reclone; }
+  /* rgw_nsfs_exclusive_access:  nothing but this gateway changes the
+   * data tree, so what it wrote need not be read back to be current. */
+  bool exclusive_access() {
+    return ctx()->_conf->rgw_nsfs_exclusive_access;
+  }
   bool etag_as_gateway_injected(const std::string& bucket) {
     if (!inject_etag_as_gateway_armed.load(std::memory_order_relaxed)) {
       return false;

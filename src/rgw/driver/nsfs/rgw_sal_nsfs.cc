@@ -3298,11 +3298,33 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
       }
     }
 
-    return fs_strategy->set_xattrs(dpp, afd, to_write, y, aid);
+    /* What a fresh temporary file carries is exactly what is written
+     * to it here, so keep that for make_dir_entry();  anything this
+     * cannot account for -- a removal, another descriptor -- and the
+     * file is read as usual. */
+    const bool keep = fresh_temp && (use_fd < 0) && to_remove.empty();
+    if (!keep) {
+      forget_written_attrs();
+    }
+    ret = fs_strategy->set_xattrs(dpp, afd, to_write, y, aid);
+    if (ret < 0) {
+      forget_written_attrs();
+      return ret;
+    }
+    if (keep) {
+      if (!written_attrs) {
+        written_attrs.emplace();
+      }
+      for (auto& [n, v] : to_write) {
+        (*written_attrs)[n] = std::move(v);
+      }
+    }
+    return ret;
   }
 
   /* per-attr syscalls;  first the same rule as the strategy branch
    * above, before anything is removed */
+  forget_written_attrs();
   if (!xs->writes()) {
     auto writing = [&](const Attrs& m) {
       return std::any_of(m.begin(), m.end(),
@@ -3431,11 +3453,45 @@ int FSEnt::make_dir_entry(const DoutPrefixProvider *dpp, optional_yield y,
   if (ret < 0)
     return ret;
 
+  /* A temporary file this gateway just published, under
+   * rgw_nsfs_exclusive_access, carries what write_attrs() wrote to it and
+   * nothing else, so its row is made from that, named as read_attrs()
+   * would name it:  the same formats, each name claimed or not as
+   * get_x_attrs() claims it.  A name no format claims but one parses is
+   * read as usual. */
+  bool from_written = false;
+  if (written_attrs) {
+    const XattrStrategy* xs = own_xattr_strategy ? own_xattr_strategy
+						 : xattr_strategy;
+    const XattrStrategy* alt = own_xattr_strategy ? nullptr : xattr_fallback;
+    from_written = true;
+    for (auto& [n, v] : *written_attrs) {
+      std::string key;
+      const XattrStrategy* owner = xs;
+      if (!xs->parse_disk_name(n, key)) {
+	if (!alt || !alt->parse_disk_name(n, key)) {
+	  if (xs->parses_disk_attr(n) || (alt && alt->parses_disk_attr(n))) {
+	    from_written = false;
+	    break;
+	  }
+	  continue;
+	}
+	owner = alt;
+      }
+      put_x_attr(dpp, attrs, std::move(key), owner, v.data(), v.size(),
+		 get_name());
+    }
+    if (!from_written) {
+      attrs.clear();
+    }
+  }
   /* through the entry, which knows where its attributes are:  a
    * NooBaaDirectoryObject's are on its directory */
-  ret = read_attrs(dpp, y, attrs);
-  if (ret < 0)
-    return ret;
+  if (!from_written) {
+    ret = read_attrs(dpp, y, attrs);
+    if (ret < 0)
+      return ret;
+  }
   stored_values_in_force(stx, attrs);
 
   ACLOwner acl_owner;
@@ -3526,6 +3582,7 @@ int File::create(const DoutPrefixProvider *dpp, optional_yield y,
 
   fd = ret;
   need_fsync = true;
+  forget_written_attrs();
 
   /* Made by the gateway, so its mode is the gateway's to set, and then
    * the object is the authenticated user's (DECISIONS.md 2026-10-20).
@@ -5333,6 +5390,8 @@ void NSFSDriver::init_strategies(const DoutPrefixProvider* dpp,
   }
   ldpp_dout_fmt(dpp, 1, "nsfs: using {} fs strategy", fs_strategy->name());
   nsfs::set_ring_metadata_changes(fs_strategy->ring_metadata_changes());
+  ldpp_dout_fmt(dpp, 1, "nsfs: exclusive access {}",
+		exclusive_access() ? "on" : "off");
   /* Probed unless the caller says otherwise.  The strided layout, the
    * extent guard and the divert path are reached only where a copy is
    * real, which on a developer machine is nowhere -- so a caller which
@@ -7996,8 +8055,10 @@ public:
   explicit NSFSRevalidation(NSFSDriver* driver) : driver(driver) {}
 
   bool applies(NSFSBucket* b) const override {
+    /* under rgw_nsfs_exclusive_access nothing but this gateway changes the
+     * tree, so there is nothing for a revalidation to find */
     return driver->ctx()->_conf.get_val<bool>("rgw_nsfs_listing_revalidate") &&
-      !b->get_ns();
+      !driver->exclusive_access() && !b->get_ns();
   }
 
   std::optional<ceph::timespan> entry_interval() const override {
@@ -15526,6 +15587,13 @@ int NSFSObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, 
 			      cpp_strerror(-eret));
 	return eret;
       }
+      if (driver->etag_as_gateway_injected(b->get_name())) {
+	/* written without looking at what came back */
+	ent->forget_written_attrs();
+      } else {
+	ent->note_written_attr(xattr_strategy()->disk_name(RGW_ATTR_ETAG),
+			       get_attrs()[RGW_ATTR_ETAG].to_str());
+      }
     }
     if (binfo.versioned()) {
       ver_id = binfo.versioning_enabled()
@@ -15552,6 +15620,7 @@ int NSFSObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, 
 			      "version", get_name(), cpp_strerror(-vret));
 	return vret;
       }
+      ent->note_written_attr(xattr, ver_id);
     }
     return 0;
   };
@@ -15642,6 +15711,8 @@ int NSFSObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, 
     const auto rst = file::listing::EntryStat::of(ent->get_stx());
     bcache->add_entry(dpp, b->get_name(), bde, &rst);
   }
+  /* published:  what it was written with was for that row only */
+  ent->forget_written_attrs();
   return 0;
 }
 
@@ -18943,7 +19014,16 @@ int NSFSAtomicWriter::prepare(optional_yield y)
   /* the write is into a temp file of its own:  a descriptor an earlier
    * read left open on this entry is closed rather than replaced */
   obj->close();
-  return obj->open(dpp, y, true, true);
+  const int oret = obj->open(dpp, y, true, true);
+  /* Under rgw_nsfs_exclusive_access the O_TMPFILE carries nothing until
+   * complete() writes its set, nothing in this writer writes an
+   * attribute on it any other way that is not noted, and nothing outside
+   * the gateway changes it once published, so the publish can list it
+   * from what was written (FSEnt::make_dir_entry()). */
+  if ((oret == 0) && obj->get_fsent() && driver->exclusive_access()) {
+    obj->get_fsent()->mark_fresh_temp();
+  }
+  return oret;
 }
 
 int NSFSAtomicWriter::process(bufferlist&& data, uint64_t offset)
@@ -19394,7 +19474,8 @@ void NSFSDriver::get_features(std::map<std::string, std::string>& features)
    * and its two intervals in seconds (-1:  entries never compared), as in
    * force -- the listing-intervals hint can shorten them */
   features["listing_revalidate"] =
-    ctx()->_conf.get_val<bool>("rgw_nsfs_listing_revalidate") ? "true" : "false";
+    (ctx()->_conf.get_val<bool>("rgw_nsfs_listing_revalidate") &&
+     !exclusive_access()) ? "true" : "false";
   {
     auto* rv = get_listing_revalidation();
     const auto e = rv->entry_interval();
