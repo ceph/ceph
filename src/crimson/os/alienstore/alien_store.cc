@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <string_view>
 #include <boost/algorithm/string/trim.hpp>
@@ -225,9 +226,12 @@ AlienStore::list_objects(CollectionRef ch,
     return tp->submit(ch->get_cid().hash_to_shard(tp->size()),
       [=, this, &objects, &next] {
       auto c = static_cast<AlienCollection*>(ch.get());
+      // honour the caller's limit: a caller that asks for a whole range
+      // (i.e. passes "no limit") does not continue from 'next'.
+      const int max = static_cast<int>(std::min<uint64_t>(
+        limit, std::numeric_limits<int>::max()));
       return store->collection_list(c->collection, start, end,
-                                    store->get_ideal_list_max(),
-                                    &objects, &next);
+                                    max, &objects, &next);
     }).then([&objects, &next] (int r) {
       assert(r == 0);
       return seastar::make_ready_future<
