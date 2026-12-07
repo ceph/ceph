@@ -15,6 +15,7 @@
 #include "tools/rbd_mirror/group_replayer/GroupStateBuilder.h"
 #include "tools/rbd_mirror/group_replayer/RemoveLocalGroupRequest.h"
 #include <chrono>
+#include <string_view>
 #include <thread>
 
 namespace rbd::mirror::group_replayer {
@@ -142,6 +143,73 @@ TEST_F(TestGroupReplayer, PruneCreatingMirrorSnapshot) {
   }
 }
 
+TEST_F(TestGroupReplayer, BootstrapFinishesPruningBeforeNextMembership) {
+  const auto group_id = get_temp_image_name();
+  const auto global_group_id = "global-" + group_id;
+  const auto header = librbd::util::group_header_name(group_id);
+  auto write_snapshot = [&](librados::IoCtx& io_ctx,
+                            cls::rbd::GroupSnapshot& snap) {
+    EXPECT_EQ(0, librbd::cls_client::group_snap_set(&io_ctx, header, snap));
+    snap.state = cls::rbd::GROUP_SNAPSHOT_STATE_CREATED;
+    cls::rbd::set_mirror_group_snapshot_complete(snap);
+    EXPECT_EQ(0, librbd::cls_client::group_snap_set(&io_ctx, header, snap));
+  };
+  ASSERT_EQ(0, m_local_io_ctx.create(header, true));
+  ASSERT_EQ(0, m_remote_io_ctx.create(header, true));
+  for (auto io_ctx : {m_local_io_ctx, m_remote_io_ctx}) {
+    ASSERT_EQ(0, librbd::cls_client::group_dir_add(
+      &io_ctx, RBD_GROUP_DIRECTORY, group_id, group_id));
+    ASSERT_EQ(0, librbd::cls_client::mirror_group_set(
+      &io_ctx, group_id, {global_group_id, cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                          cls::rbd::MIRROR_GROUP_STATE_ENABLED}));
+  }
+
+  for (auto id : {"before-detach", "detach"}) {
+    cls::rbd::GroupSnapshot snap{
+      id, cls::rbd::GroupSnapshotNamespaceMirror{
+        cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY, {}, "remote-uuid",
+        id, cls::rbd::MIRROR_GROUP_SNAPSHOT_INCOMPLETE},
+      id, cls::rbd::GROUP_SNAPSHOT_STATE_CREATING};
+    if (std::string_view{id} == "before-detach") {
+      snap.snaps = {{m_local_io_ctx.get_id(), "detached-image", 10}};
+    }
+    write_snapshot(m_local_io_ctx, snap);
+  }
+
+  for (auto id : {"detach", "attach"}) {
+    cls::rbd::GroupSnapshot snap{
+      id, cls::rbd::GroupSnapshotNamespaceMirror{
+        cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY, {"remote-peer"}, "", "",
+        cls::rbd::MIRROR_GROUP_SNAPSHOT_INCOMPLETE},
+      id, cls::rbd::GROUP_SNAPSHOT_STATE_CREATING};
+    if (std::string_view{id} == "attach") {
+      // Selecting this snapshot must retry because its mirror record is absent.
+      snap.snaps = {{m_remote_io_ctx.get_id(), "new-image", 11}};
+    }
+    write_snapshot(m_remote_io_ctx, snap);
+  }
+
+  auto bootstrap = [&] {
+    bool resync = false;
+    GroupStateBuilder<>* state_builder = nullptr;
+    C_SaferCond ctx;
+    auto req = BootstrapRequest<>::create(
+      m_threads, m_local_io_ctx, m_remote_io_ctx, global_group_id, "local-uuid",
+      "local-peer", "remote-peer", nullptr, nullptr, nullptr, nullptr,
+      &pool_meta_cache, &resync, &group_ctx, &images, &state_builder, &ctx);
+    req->send();
+    int r = ctx.wait();
+    req->put();
+    std::unique_ptr<GroupStateBuilder<>> state(state_builder);
+    return r;
+  };
+
+  ASSERT_EQ(0, bootstrap());
+  ASSERT_EQ(0, librbd::cls_client::group_snap_remove(
+    &m_local_io_ctx, header, "before-detach"));
+  EXPECT_EQ(-EAGAIN, bootstrap());
+}
+
 void TestGroupReplayer::check_user_snapshot_resync(bool missing_mirror_metadata) {
   const auto group_id = get_temp_image_name();
   const auto header = librbd::util::group_header_name(group_id);
@@ -209,8 +277,8 @@ void TestGroupReplayer::check_user_snapshot_resync(bool missing_mirror_metadata)
   C_SaferCond ctx;
   auto req = BootstrapRequest<>::create(
     m_threads, m_local_io_ctx, m_remote_io_ctx, global_group_id, "local-uuid",
-    "remote-peer", nullptr, nullptr, nullptr, nullptr, &pool_meta_cache, &resync,
-    &group_ctx, &images, &state_builder, &ctx);
+    "local-peer", "remote-peer", nullptr, nullptr, nullptr, nullptr,
+    &pool_meta_cache, &resync, &group_ctx, &images, &state_builder, &ctx);
   req->send();
   int r = ctx.wait();
   req->put();
@@ -303,7 +371,8 @@ void TestGroupReplayer::check_interrupted_group_removal(
   C_SaferCond ctx;
   auto req = BootstrapRequest<>::create(
     m_threads, m_local_io_ctx, m_remote_io_ctx, global_group_id, "local-uuid",
-    "remote-peer", nullptr, nullptr, nullptr, nullptr, &pool_meta_cache,
+    "local-peer", "remote-peer", nullptr, nullptr, nullptr, nullptr,
+    &pool_meta_cache,
     &resync_requested, &group_ctx, &images, &state_builder, &ctx);
   req->send();
   int r = ctx.wait();
