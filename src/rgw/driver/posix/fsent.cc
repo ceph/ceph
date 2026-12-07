@@ -853,22 +853,47 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, std::s
     return stat(dpp);
   }
 
-  int ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(), AT_SYMLINK_FOLLOW);
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
+  /* A name free when last looked at -- every new key, which the writer's
+   * stat() in complete() found absent -- is published by one linkat(2),
+   * atomically, as the exclusive publish above does;  only a name already
+   * taken needs the temp link and the rename that replace it.  Taken
+   * since, the link fails EEXIST and the replace runs, so the last writer
+   * still wins. */
+  bool linked = false;
+  if (!exist) {
+    if (linkat(AT_FDCWD, temp_file_path, parent->get_fd(), get_name().c_str(),
+	       AT_SYMLINK_FOLLOW) == 0) {
+      linked = true;
+    } else if (errno != EEXIST) {
+      const int err = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(err) << dendl;
+      return -err;
+    }
+  }
+
+  int ret;
+  if (!linked) {
+    ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(),
+		 AT_SYMLINK_FOLLOW);
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
+    unlinked_temp = false;
+
+    ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(),
+		   get_name().c_str());
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
   }
   unlinked_temp = false;
-
-  ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(), get_name().c_str());
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
-  }
 
   /* note that open() and stat() return already sign-reversed result codes */
   ret = open(dpp);

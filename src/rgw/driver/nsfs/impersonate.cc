@@ -366,6 +366,15 @@ class RingRegistrar : public PersonalityTable::Registrar {
 public:
   int register_personality(const DoutPrefixProvider* dpp,
 			   const Credentials& cred) override {
+    /* The ring first, as the gateway.  The first registration on a
+     * thread used to create it here, under the identity:  its reaper
+     * thread, made with it, then ran as that identity for the life of
+     * the process, the ring was charged to that user, and under SQPOLL
+     * its kernel thread would have taken the identity's credentials
+     * for every submission that names no personality. */
+    if (!rgw::sal::posix_uring_ensure_ring(dpp, /*nsfs=*/true)) {
+      return -ENXIO;
+    }
     ScopedCredentials scope;
     const int ret = scope.push(cred);
     if (ret < 0) {
