@@ -44,6 +44,7 @@ using namespace std;
 #include "common/config.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "common/strtol.h" // for ceph::parse()
 #include "include/util.h"
 
 /* Note, by default debug_mds_balancer is 1/5. For debug messages 1<lvl<=5,
@@ -567,41 +568,31 @@ void MDBalancer::send_heartbeat()
 int MDBalancer::rank_mask_list_str_to_bitset(CInode *cur, std::string& rank_mask_list_str, max_mds_bitset_t& rank_mask_bitset, std::ostream& ss)
 {
   typedef boost::tokenizer<boost::char_separator<char>> tokenizer;
-  boost::char_separator<char> sep{","};
+  // keep empty tokens so that "1,,2" and a trailing ',' are rejected
+  boost::char_separator<char> sep{",", "", boost::keep_empty_tokens};
   tokenizer tokens{rank_mask_list_str, sep};
-  bool rank0_involved = false;
   max_mds_bitset_t temp_mask_bitset;
 
-  if (std::distance(tokens.begin(), tokens.end()) == 0) {
-      ss << "bad vxattr value, unable to parse string";
-      return -EINVAL;
-  }
-
   for (const auto &token : tokens) {
-    try {
-      mds_rank_t rank = std::stoi(token);
-      if (cur->is_root() && rank == 0)
-        rank0_involved = true;
-
-      if (rank < 0 || rank >= MAX_MDS) {
-        ss << "bad vxattr value, unable to parse string";
-        return -EINVAL;
-      }
-      temp_mask_bitset.set(rank);
-    } catch (const std::invalid_argument& e) {
+    // The value comes from a client. ceph::parse() does not throw and
+    // fails on an empty token, whitespace, a base prefix, trailing
+    // characters and on a number that does not fit.
+    auto rank = ceph::parse<mds_rank_t>(token);
+    if (!rank || *rank < 0 || *rank >= MAX_MDS) {
       ss << "bad vxattr value, unable to parse string";
       return -EINVAL;
     }
+    temp_mask_bitset.set(*rank);
   }
 
-  if (cur->is_root() and rank0_involved == false) {
-    ss << "bad vxattr value, rank0 must be set for root dir";
+  if (temp_mask_bitset.none()) {
+    ss << "at least one rank must be set";
     return -EINVAL;
   }
 
-  if (temp_mask_bitset.count() == 0) {
-      ss << "at least one rank must be set";
-      return -EINVAL;
+  if (cur->is_root() && !temp_mask_bitset.test(0)) {
+    ss << "bad vxattr value, rank0 must be set for root dir";
+    return -EINVAL;
   }
 
   rank_mask_bitset = temp_mask_bitset;
