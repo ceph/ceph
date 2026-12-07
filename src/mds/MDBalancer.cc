@@ -188,6 +188,13 @@ void MDBalancer::handle_rank_mask(void)
       continue;
     }
 
+    /* Only export a directory if it's non-empty. An empty directory will
+     * be sent back by the importer.
+     */
+    if (cd->get_num_head_items() == 0) {
+      continue;
+    }
+
     dout(7) << "try to export nicely " << cd->get_path() << " to " << target << " mask " << bitmask_to_str(rank_mask_bitset) << dendl;
     mds->mdcache->migrator->export_dir_nicely(cd, target);
   }
