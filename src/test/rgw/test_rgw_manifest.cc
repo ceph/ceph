@@ -435,7 +435,7 @@ TEST_P(EndIterTest, obj_end_stays_in_object) {
   rgw_bucket bucket;
   rgw_obj head;
   RGWObjManifest::generator gen;
-  list<rgw_obj> objs;
+  vector<rgw_obj> objs;
 
   ASSERT_NO_FATAL_FAILURE(gen_obj(env, p.obj_size, p.head_max_size, p.stripe_size, &manifest, env.zonegroup.default_placement, &bucket, &head, &gen, &objs));
 
