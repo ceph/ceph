@@ -1658,6 +1658,10 @@ struct ReplicationConfiguration {
     bool enabled = (group.status == rgw_sync_policy_group::Status::ENABLED);
 
     for (auto& pipe : group.pipes) {
+      // one role per configuration
+      if (role.empty() && pipe.params.role_arn) {
+        role = *pipe.params.role_arn;
+      }
       auto& rule = rules.emplace_back();
       rule.from_sync_policy_pipe(driver, pipe, enabled);
     }
