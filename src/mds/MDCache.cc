@@ -1067,6 +1067,7 @@ void MDCache::adjust_subtree_auth(CDir *dir, mds_authority_t auth, bool adjust_p
 {
   dout(7) << "adjust_subtree_auth " << dir->get_dir_auth() << " -> " << auth
 	  << " on " << *dir << dendl;
+  note_subtree_change();
 
   show_subtrees();
 
@@ -1160,6 +1161,7 @@ void MDCache::try_subtree_merge_at(CDir *dir, set<CInode*> *to_eval, bool adjust
   
   if (parent != dir &&				// we have a parent,
       parent->dir_auth == dir->dir_auth) {	// auth matches,
+    note_subtree_change();
     // merge with parent.
     dout(10) << "  subtree merge at " << *dir << dendl;
     dir->set_dir_auth(CDIR_AUTH_DEFAULT);
@@ -1207,6 +1209,7 @@ void MDCache::adjust_bounded_subtree_auth(CDir *dir, const set<CDir*>& bounds, m
 	  << " on " << *dir
 	  << " bounds " << bounds
 	  << dendl;
+  note_subtree_change();
 
   show_subtrees();
 
@@ -1436,6 +1439,7 @@ CDir *MDCache::get_projected_subtree_root(CDir *dir)
 void MDCache::remove_subtree(CDir *dir)
 {
   dout(10) << "remove_subtree " << *dir << dendl;
+  note_subtree_change();
   auto it = subtrees.find(dir);
   ceph_assert(it != subtrees.end());
   subtrees.erase(it);
@@ -1527,6 +1531,7 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 {
   dout(10) << "adjust_subtree_after_rename " << *diri << " from " << *olddir << dendl;
+  note_subtree_change();
 
   CDir *newdir = diri->get_parent_dir();
 
@@ -3074,6 +3079,34 @@ void MDCache::_create_subtree_list(
   }
 }
 
+/*
+ * _create_subtree_list() walks every subtree, and a large subtree map holds
+ * mds_lock for that walk in every major segment.  Reuse the last list while
+ * no subtree or subtree auth changed.  An ambiguous import changes the list
+ * without such a change, so the list is not reused while importing.
+ */
+void MDCache::_create_subtree_list_cached(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::vector<CDir*>& dirs)
+{
+  const bool reuse = !migrator->is_importing() && my_ambiguous_imports.empty();
+  if (reuse && subtree_list_cache.gen == subtree_gen) {
+    dout(15) << __func__ << " reusing the list of gen " << subtree_gen << dendl;
+    out = subtree_list_cache.subtrees;
+    dirs = subtree_list_cache.dirs;
+    return;
+  }
+  _create_subtree_list(out, ambig, dirs);
+  if (reuse) {
+    ceph_assert(ambig.empty());
+    subtree_list_cache.gen = subtree_gen;
+    subtree_list_cache.subtrees = out;
+    subtree_list_cache.dirs = dirs;
+  } else {
+    subtree_list_cache.gen = 0;
+  }
+}
+
 ESubtreeMap *MDCache::create_subtree_map(bool test)
 {
   dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, "
@@ -3086,7 +3119,7 @@ ESubtreeMap *MDCache::create_subtree_map(bool test)
   std::vector<CDir*> dirs;
 
   if (projected_subtree_renames.empty()) {
-    _create_subtree_list(le->subtrees, le->ambiguous_subtrees, dirs);
+    _create_subtree_list_cached(le->subtrees, le->ambiguous_subtrees, dirs);
     // Not for the test maps, which mds_debug_subtrees journals after every
     // other event: building the list the old way each time would keep
     // mds_lock busy with many subtrees.
@@ -12713,6 +12746,7 @@ void MDCache::adjust_dir_fragments(CInode *diri,
   dout(10) << "adjust_dir_fragments " << basefrag << " bits " << bits
 	   << " srcfrags " << srcfrags
 	   << " on " << *diri << dendl;
+  note_subtree_change();
 
   // adjust fragtree
   // yuck.  we may have discovered the inode while it was being fragmented.

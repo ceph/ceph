@@ -571,6 +571,13 @@ class MDCache {
   void _create_subtree_list_slow(std::map<dirfrag_t, std::vector<dirfrag_t>>& out,
 				 std::set<dirfrag_t>& ambig,
 				 std::map<dirfrag_t, CDir*>& dirs_to_add);
+  void _create_subtree_list_cached(
+    std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+    std::vector<CDir*>& dirs);
+  // the subtree map or the auth of a subtree changed
+  void note_subtree_change() {
+    ++subtree_gen;
+  }
 
   /*
    * Subtree map checkpoint (mds_subtree_map_checkpoint): what each dirfrag
@@ -1502,6 +1509,17 @@ private:
 
   /* subtree keys and each tree's non-recursive nested subtrees (the "bounds") */
   std::map<CDir*,std::set<CDir*> > subtrees;
+  /*
+   * The last _create_subtree_list() result, valid while subtree_gen stays
+   * the same and nothing is imported.  The dirs are subtree roots, pinned
+   * while they stay in the subtree map.
+   */
+  struct subtree_list_cache_t {
+    uint64_t gen = 0;
+    std::map<dirfrag_t, std::vector<dirfrag_t>> subtrees;
+    std::vector<CDir*> dirs;
+  } subtree_list_cache;
+  uint64_t subtree_gen = 1;
   std::map<CInode*,std::list<std::pair<CDir*,CDir*> > > projected_subtree_renames;  // renamed ino -> target dir
 
   // -- requests --
