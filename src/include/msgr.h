@@ -53,6 +53,7 @@
 DEFINE_MSGR2_FEATURE(0, 1, REVISION_1)   // msgr2.1
 DEFINE_MSGR2_FEATURE(1, 1, COMPRESSION)  // on-wire compression
 DEFINE_MSGR2_FEATURE(2, 1, KEY_SHARE)    // ephemeral key exchange (PFS)
+DEFINE_MSGR2_FEATURE(3, 1, KEY_UPDATE)   // stream key update
 
 /*
  * Features supported.  Should be everything above.
@@ -61,6 +62,7 @@ DEFINE_MSGR2_FEATURE(2, 1, KEY_SHARE)    // ephemeral key exchange (PFS)
 	(CEPH_MSGR2_FEATURE_REVISION_1 | \
 	 CEPH_MSGR2_FEATURE_COMPRESSION | \
 	 CEPH_MSGR2_FEATURE_KEY_SHARE | \
+	 CEPH_MSGR2_FEATURE_KEY_UPDATE | \
 	 0ULL)
 
 #define CEPH_MSGR2_REQUIRED_FEATURES (0ULL)

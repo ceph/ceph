@@ -7,10 +7,12 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/ceph_time.h"
 #include "include/common_fwd.h"
 
-// The msgr2 key exchange options (ms_pfs, ms_pfs_groups).  They are
-// startup options, so an AsyncMessenger parses them once, on its first
+// The msgr2 key exchange and key update options (ms_pfs, ms_pfs_groups,
+// ms_key_update_bytes, ms_key_update_interval).  They are startup
+// options, so an AsyncMessenger parses them once, on its first
 // connection, and its connections share the result.
 struct Msgr2KexConfig {
   enum class pfs_mode_t { OFF, PREFER, REQUIRE };
@@ -18,6 +20,8 @@ struct Msgr2KexConfig {
   // ms_pfs_groups that this OpenSSL offers, in order of preference;
   // empty only if pfs_mode is OFF, or REQUIRE with no usable group
   std::vector<uint16_t> pfs_groups;
+  uint64_t key_update_bytes = 0;
+  ceph::coarse_mono_clock::duration key_update_interval{};
 
   explicit Msgr2KexConfig(CephContext* cct);
 };
