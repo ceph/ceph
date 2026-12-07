@@ -215,7 +215,7 @@ protected:
   }
 };
 
-class BlueStoreTestDeferredSetup : public BlueStoreTest {
+class BlueStore_DeferredSetup : public BlueStoreTest {
   void SetUp() override {
     //do nothing
   }
@@ -228,7 +228,7 @@ protected:
 #ifdef WITH_BLUESTORE
 
 
-class CheckedUmount: public BlueStoreTestDeferredSetup {
+class BlueStore_CheckedUmount: public BlueStore_DeferredSetup {
 public:
   bool mounted = false;
   virtual int mount() {
@@ -262,7 +262,7 @@ enum AllocatorStoreMode {
   InFile
 };
 
-class MultiLabelTest : public CheckedUmount,
+class MultiLabelTest : public BlueStore_CheckedUmount,
                        public ::testing::WithParamInterface<AllocatorStoreMode>
  {
   public:
@@ -314,7 +314,7 @@ class MultiLabelTest : public CheckedUmount,
   void online_expand_reserves_new_label(const char* allocator);
 };
 
-class CorruptedOnodesTest : public CheckedUmount {
+class BlueStore_CorruptedOnodes : public BlueStore_CheckedUmount {
 public:
   std::string get_data_dir() {
     return data_dir;
@@ -402,7 +402,7 @@ public:
   }
 };
 
-class UnsharingBlobsOnRemove : public CheckedUmount {
+class BlueStore_UnsharingBlobsOnRemove : public BlueStore_CheckedUmount {
 public:
   struct MyCond : public C_SaferCond {
     void reset() {
@@ -518,6 +518,17 @@ class StoreTestSpecificAUSize : public StoreTestDeferredSetup {
 
 public:
   typedef void(StoreTestSpecificAUSize::*MatrixTest)(void);
+  void StartDeferred(size_t min_alloc_size) {
+    SetVal(g_conf(), "bluestore_min_alloc_size", stringify(min_alloc_size).c_str());
+    DeferredSetup();
+  }
+};
+
+
+class BlueStore_SpecificAUSize : public BlueStore_DeferredSetup {
+
+public:
+  typedef void(BlueStore_SpecificAUSize::*MatrixTest)(void);
   void StartDeferred(size_t min_alloc_size) {
     SetVal(g_conf(), "bluestore_min_alloc_size", stringify(min_alloc_size).c_str());
     DeferredSetup();
@@ -1826,10 +1837,7 @@ TEST_P(StoreTest, SimpleObjectTest) {
 
 #if defined(WITH_BLUESTORE)
 
-TEST_P(StoreTestSpecificAUSize, ReproBug41901Test) {
-  if(string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, ReproBug41901Test) {
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_max_blob_size", "524288");
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
@@ -2064,9 +2072,8 @@ TEST_P(StoreTest, InterfacePerfCounters) {
     } });
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreStatFSTest) {
-  if(string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, BluestoreStatFSTest)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_path", "");
   StartDeferred(65536);
@@ -2595,9 +2602,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreStatFSTest) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreFragmentedBlobTest) {
-  if(string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, BluestoreFragmentedBlobTest)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_path", "");
   StartDeferred(0x10000);
@@ -4318,10 +4324,8 @@ TEST_P(StoreTest, CloneRangeOfSmallerObject) {
 }
 
 #if defined(WITH_BLUESTORE)
-TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
+TEST_F(BlueStore_SpecificAUSize, BlueStoreReconstructAllocationsTest)
 {
-  if (string(GetParam()) != "bluestore")
-    return;
   // As we rely on allocmap recovery which doesn't apply for hdd-only drive
   // setup let's enforce SSD settings.
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "1.0");
@@ -6201,9 +6205,8 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 
-TEST_P(StoreTestSpecificAUSize, ZipperPatternSharded) {
-  if(string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, ZipperPatternSharded)
+{
   StartDeferred(4096);
 
   int r;
@@ -8312,19 +8315,16 @@ void doMany4KWritesTest(ObjectStore* store,
   test_obj.shutdown();
 }
 
-TEST_P(StoreTestSpecificAUSize, Many4KWritesTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_P(StoreTestSpecificAUSize, Many4KWritesTest)
+{
   StartDeferred(0x10000);
 
   const unsigned max_object = 4*1024*1024;
   doMany4KWritesTest(store.get(), 1, 1000, max_object, 4*1024, 0);
 }
 
-TEST_P(StoreTestSpecificAUSize, Many4KWritesNoCSumTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
+TEST_P(StoreTestSpecificAUSize, Many4KWritesNoCSumTest)
+{
   StartDeferred(0x10000);
   SetVal(g_conf(), "bluestore_csum_type", "none");
   g_ceph_context->_conf.apply_changes(nullptr);
@@ -8333,9 +8333,8 @@ TEST_P(StoreTestSpecificAUSize, Many4KWritesNoCSumTest) {
   doMany4KWritesTest(store.get(), 1, 1000, max_object, 4*1024, 0 );
 }
 
-TEST_P(StoreTestSpecificAUSize, TooManyBlobsTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
+TEST_P(StoreTestSpecificAUSize, TooManyBlobsTest)
+{
   StartDeferred(0x10000);
   const unsigned max_object = 4*1024*1024;
   doMany4KWritesTest(store.get(), 1, 1000, max_object, 4*1024, 0);
@@ -8363,10 +8362,8 @@ void get_mempool_stats(uint64_t* total_bytes, uint64_t* total_items)
 // With bluestore_cache_type = lru, trimming the buffer cache subtracted an
 // evicted buffer from its cache age bin twice, and the first unmount (which
 // trims every shard to zero) failed ceph_assert(*(b->cache_age_bin) >= b->length).
-TEST_P(StoreTestSpecificAUSize, LruBufferCacheTrimAndUnmount) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, LruBufferCacheTrimAndUnmount)
+{
   SetVal(g_conf(), "bluestore_cache_type", "lru");
   SetVal(g_conf(), "bluestore_default_buffered_read", "true");
   SetVal(g_conf(), "bluestore_cache_size", "4194304");
@@ -8425,11 +8422,8 @@ TEST_P(StoreTestSpecificAUSize, LruBufferCacheTrimAndUnmount) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, OnodeSizeTracking) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, OnodeSizeTracking)
+{
   size_t block_size = 4096;
   StartDeferred(block_size);
   SetVal(g_conf(), "bluestore_compression_mode", "none");
@@ -8529,11 +8523,8 @@ TEST_P(StoreTestSpecificAUSize, OnodeSizeTracking) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BlobReuseOnOverwrite) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BlobReuseOnOverwrite)
+{
   size_t block_size = 4096;
   StartDeferred(block_size);
   SetVal(g_conf(), "bluestore_max_blob_size", "65536");
@@ -8696,11 +8687,8 @@ TEST_P(StoreTestSpecificAUSize, BlobReuseOnOverwrite) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ManyManyExtents) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, ManyManyExtents)
+{
   size_t block_size = 4096;
   StartDeferred(block_size);
 
@@ -8792,11 +8780,8 @@ TEST_P(StoreTestSpecificAUSize, ManyManyExtents) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ManyManyExtents2) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, ManyManyExtents2)
+{
   size_t block_size = 4096;
   StartDeferred(block_size);
 
@@ -8845,10 +8830,10 @@ TEST_P(StoreTestSpecificAUSize, ManyManyExtents2) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionSmallAppend) {
+TEST_F(BlueStore_SpecificAUSize, ZeroBlockDetectionSmallAppend) {
   CephContext *cct = (new CephContext(CEPH_ENTITY_TYPE_CLIENT))->get();
-  if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
-    GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
+  if (!cct->_conf->bluestore_zero_block_detection) {
+    GTEST_SKIP() << "bluestore_zero_block_detection=false, skipping";
   }
 
   size_t block_size = 65536;
@@ -8921,10 +8906,10 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionSmallAppend) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionSmallOverwrite) {
+TEST_F(BlueStore_SpecificAUSize, ZeroBlockDetectionSmallOverwrite) {
   CephContext *cct = (new CephContext(CEPH_ENTITY_TYPE_CLIENT))->get();
-  if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
-    GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
+  if (!cct->_conf->bluestore_zero_block_detection) {
+    GTEST_SKIP() << "bluestore_zero_block_detection=false, skipping";
   }
 
   size_t block_size = 65536;
@@ -9019,10 +9004,10 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionSmallOverwrite) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionBigAppend) {
+TEST_F(BlueStore_SpecificAUSize, ZeroBlockDetectionBigAppend) {
   CephContext *cct = (new CephContext(CEPH_ENTITY_TYPE_CLIENT))->get();
-  if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
-    GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
+  if (!cct->_conf->bluestore_zero_block_detection) {
+    GTEST_SKIP() << "bluestore_zero_block_detection=false, skipping";
   }
 
   size_t block_size = 4096;
@@ -9098,10 +9083,10 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionBigAppend) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionBigOverwrite) {
+TEST_F(BlueStore_SpecificAUSize, ZeroBlockDetectionBigOverwrite) {
   CephContext *cct = (new CephContext(CEPH_ENTITY_TYPE_CLIENT))->get();
-  if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
-    GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
+  if (!cct->_conf->bluestore_zero_block_detection) {
+    GTEST_SKIP() << "bluestore_zero_block_detection=false, skipping";
   }
 
   size_t block_size = 4096;
@@ -9199,11 +9184,8 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionBigOverwrite) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite1) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredOnBigOverwrite1)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   StartDeferred(block_size);
@@ -9384,11 +9366,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite1) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite2) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredOnBigOverwrite2)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   StartDeferred(block_size);
@@ -9531,11 +9510,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite2) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite3) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredOnBigOverwrite3)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   StartDeferred(block_size);
@@ -9694,11 +9670,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite3) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite4) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredOnBigOverwrite4)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_create", "true");
@@ -9769,11 +9742,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite4) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite5) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredOnBigOverwrite5)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_create", "true");
@@ -9844,11 +9814,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite5) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredDifferentChunks) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredDifferentChunks)
+{
   size_t alloc_size = 4096;
   size_t large_object_size = 1 * 1024 * 1024;
   size_t prefer_deferred_size = 65536;
@@ -9948,11 +9915,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredDifferentChunks) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredAndClone) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredAndClone)
+{
   size_t alloc_size = 4096;
   size_t prefer_deferred_size = 65536;
  
@@ -10017,11 +9981,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredAndClone) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, DeferredAndClone2) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, DeferredAndClone2)
+{
   size_t alloc_size = 4096;
   size_t prefer_deferred_size = 32768;
  
@@ -10094,11 +10055,8 @@ TEST_P(StoreTestSpecificAUSize, DeferredAndClone2) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BlobReuseOnOverwriteReverse) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BlobReuseOnOverwriteReverse)
+{
   size_t block_size = 4096;
   StartDeferred(block_size);
   SetVal(g_conf(), "bluestore_max_blob_size", "65536");
@@ -10270,11 +10228,8 @@ TEST_P(StoreTestSpecificAUSize, BlobReuseOnOverwriteReverse) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BlobReuseOnSmallOverwrite) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BlobReuseOnSmallOverwrite)
+{
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
   StartDeferred(block_size);
@@ -10349,10 +10304,8 @@ TEST_P(StoreTestSpecificAUSize, BlobReuseOnSmallOverwrite) {
 // Second extent might be filled with zeros this way due to wrong result
 // returned by has_any_extents() call in do_write_small. The latter is caused
 // by incompletly loaded extent map.
-TEST_P(StoreTestSpecificAUSize, SmallWriteOnShardedExtents) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SmallWriteOnShardedExtents)
+{
   size_t block_size = 0x10000;
   StartDeferred(block_size);
 
@@ -10433,9 +10386,8 @@ TEST_P(StoreTestSpecificAUSize, SmallWriteOnShardedExtents) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, SmallWriteNear4GiBShardedOnode) {
-  if (string(GetParam()) != "bluestore")
-    GTEST_SKIP();
+TEST_F(BlueStore_SpecificAUSize, SmallWriteNear4GiBShardedOnode)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   StartDeferred(4096);
 
@@ -10496,10 +10448,8 @@ TEST_P(StoreTestSpecificAUSize, SmallWriteNear4GiBShardedOnode) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, ReproBug56488Test) {
-
-  if (string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, ReproBug56488Test)
+{
   size_t alloc_size = 65536;
   size_t write_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -10664,14 +10614,13 @@ TEST_P(StoreTest, KVDBStatsTest) {
 }
 
 #if defined(WITH_BLUESTORE)
-TEST_P(StoreTestSpecificAUSize, garbageCollection) {
+TEST_F(BlueStore_SpecificAUSize, garbageCollection)
+{
   int r;
   coll_t cid;
   int buf_len = 256 * 1024;
   int overlap_offset = 64 * 1024;
   int write_offset = buf_len;
-  if (string(GetParam()) != "bluestore")
-    return;
 
 #define WRITE_AT(offset, _length) {\
       ObjectStore::Transaction t;\
@@ -10827,10 +10776,8 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, fsckOnUnalignedDevice) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, fsckOnUnalignedDevice)
+{
   SetVal(g_conf(), "bluestore_block_size",
     stringify(0x280005000).c_str()); //10 Gb + 4K
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
@@ -10842,10 +10789,8 @@ TEST_P(StoreTestSpecificAUSize, fsckOnUnalignedDevice) {
 
 }
 
-TEST_P(StoreTestSpecificAUSize, fsckOnUnalignedDevice2) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, fsckOnUnalignedDevice2)
+{
   SetVal(g_conf(), "bluestore_block_size",
     stringify(0x280005000).c_str()); //10 Gb + 20K
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
@@ -10864,18 +10809,15 @@ namespace {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreRepairTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, BluestoreRepairTest)
+{
   const size_t offs_base = 65536 / 2;
-
 
   // Now we need standalone db to pass "false free fix" section below
   // Due to new BlueFS allocation model (single allocator for main device)
   // it might cause "false free" blob overwrite by BlueFS/DB stuff
   // and hence fail the test case and corrupt data.
   //
-
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "4294967296");
 
@@ -11071,9 +11013,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreRepairTest) {
   cerr << "Completing" << std::endl;
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreBrokenZombieRepairTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
+TEST_F(BlueStore_SpecificAUSize, BluestoreBrokenZombieRepairTest)
+{
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
 
@@ -11144,10 +11085,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreBrokenZombieRepairTest) {
   bstore->mount();
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreRepairSharedBlobTest)
+{
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
   //stick with a specific allocator as we did some tricks
@@ -11236,10 +11175,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobTest) {
 // Repair of a broken shared blob must rebuild references for every pextent
 // of the blobs sharing it, not only the first one, and the repaired record
 // must allow the extents to be released again.
-TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobMultiPextent) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreRepairSharedBlobMultiPextent)
+{
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
   SetVal(g_conf(), "bluestore_allocator", "avl");
@@ -11334,10 +11271,9 @@ TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobMultiPextent) {
   bstore->mount();
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreBrokenNoSharedBlobRepairTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreBrokenNoSharedBlobRepairTest)
+{
+  SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
 
@@ -12377,7 +12313,7 @@ TEST_P(MultiLabelTest, OnlineExpandSingleLabelWritesNoCopy) {
   EXPECT_EQ(2 * _1G, label.size);
 }
 
-TEST_F(CorruptedOnodesTest, Recover_TolerateMissingHeadShard)
+TEST_F(BlueStore_CorruptedOnodes, Recover_TolerateMissingHeadShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12484,7 +12420,7 @@ static bufferlist make_bad_onode_val(BadKind kind)
 
 // One victim object per corruption shape, all in one store: fsck reports
 // them all without aborting.
-TEST_F(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_TolerateCorruptedOnodes)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   // deterministic onode encoding: segment_size==0 => FLAG_DEBUG_FORCE_V2
@@ -12521,7 +12457,7 @@ TEST_F(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
 
 // Regular I/O has no tolerant_guard: the same corruption must still abort
 // via ceph_assert (coredump/backtrace preserved).
-TEST_F(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
+TEST_F(BlueStore_CorruptedOnodes, CorruptedOnode_RegularPathStillCrashes)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
@@ -12553,7 +12489,7 @@ TEST_F(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
 }
 
 
-TEST_F(CorruptedOnodesTest, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store(); mount();
@@ -12571,7 +12507,7 @@ TEST_F(CorruptedOnodesTest, Fsck_CreateDecodeThrow_DoesNotLeakOnode)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store(); mount();
@@ -12589,7 +12525,7 @@ TEST_F(CorruptedOnodesTest, Fsck_ExtentDecodeThrow_DoesNotLeakExtent)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_ToleratesCorruptionDuringAllocationRecovery)
 {
   g_ceph_context->_conf._clear_safe_to_start_threads();
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
@@ -12609,7 +12545,7 @@ TEST_F(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
+TEST_F(BlueStore_CorruptedOnodes, ColdOpen_StillAssertsOnCorruptOnode)
 {
   g_ceph_context->_conf._clear_safe_to_start_threads();
   GTEST_FLAG_SET(death_test_style, "threadsafe");   // mount() leaves threads running
@@ -12631,7 +12567,7 @@ TEST_F(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_FixMissingHeadShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12663,7 +12599,7 @@ TEST_F(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, Fsck_FixExtraShard)
+TEST_F(BlueStore_CorruptedOnodes, Fsck_FixExtraShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
@@ -12696,7 +12632,7 @@ TEST_F(CorruptedOnodesTest, Fsck_FixExtraShard)
   cleanup_store();
 }
 
-TEST_F(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
+TEST_F(BlueStore_CorruptedOnodes, Fsck_Fix3ExtraShards) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
 
@@ -12733,7 +12669,7 @@ TEST_F(CorruptedOnodesTest, Fsck_Fix3ExtraShards) {
   cleanup_store();
 }
 
-TEST_F(UnsharingBlobsOnRemove, FullCloneAndErase) {
+TEST_F(BlueStore_UnsharingBlobsOnRemove, FullCloneAndErase) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   prepare_store();
 
@@ -12769,7 +12705,7 @@ TEST_F(UnsharingBlobsOnRemove, FullCloneAndErase) {
   cleanup_store();
 }
 
-TEST_F(UnsharingBlobsOnRemove, UnshareOnPartial) {
+TEST_F(BlueStore_UnsharingBlobsOnRemove, UnshareOnPartial) {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   SetVal(g_conf(), "bluestore_min_alloc_size", "16384");
   prepare_store();
@@ -12809,10 +12745,8 @@ TEST_F(UnsharingBlobsOnRemove, UnshareOnPartial) {
 
 #endif // WITH_BLUESTORE
 
-TEST_P(StoreTestSpecificAUSize, BluestoreEnforceHWSettingsHdd) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreEnforceHWSettingsHdd)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
   StartDeferred(0x1000);
@@ -12843,10 +12777,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreEnforceHWSettingsHdd) {
   }
 }
   
-TEST_P(StoreTestSpecificAUSize, BluestoreEnforceHWSettingsSsd) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreEnforceHWSettingsSsd)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
   StartDeferred(0x1000);
@@ -12877,11 +12809,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreEnforceHWSettingsSsd) {
   }
 }
   
-TEST_P(StoreTestSpecificAUSize, ReproNoBlobMultiTest) {
-
-  if(string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, ReproNoBlobMultiTest)
+{
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "4294967296");
@@ -12996,10 +12925,8 @@ void doManySetAttr(ObjectStore* store,
   test_obj.shutdown();
 }
 
-TEST_P(StoreTestSpecificAUSize, SpilloverLegacyTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SpilloverLegacyTest)
+{
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
   SetVal(g_conf(), "bluestore_volume_selection_policy", "rocksdb_original");
@@ -13029,10 +12956,8 @@ TEST_P(StoreTestSpecificAUSize, SpilloverLegacyTest) {
   );
 }
 
-TEST_P(StoreTestSpecificAUSize, SpilloverLegacyFixedByFitToFastTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SpilloverLegacyFixedByFitToFastTest)
+{
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
   SetVal(g_conf(), "bluestore_volume_selection_policy", "fit_to_fast");
@@ -13078,10 +13003,8 @@ void do_bluefs_write(BlueFS* _fs,
   _fs->close_writer(h);
 }
 
-TEST_P(StoreTestSpecificAUSize, SpilloverTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SpilloverTest)
+{
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
   SetVal(g_conf(), "bluestore_volume_selection_policy", "rocksdb_original");
@@ -13108,10 +13031,8 @@ TEST_P(StoreTestSpecificAUSize, SpilloverTest) {
     << std::endl;
 }
 
-TEST_P(StoreTestSpecificAUSize, SpilloverFixedCompletelyTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SpilloverFixedCompletelyTest)
+{
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
   SetVal(g_conf(), "bluestore_volume_selection_policy", "use_some_extra");
@@ -13131,10 +13052,8 @@ TEST_P(StoreTestSpecificAUSize, SpilloverFixedCompletelyTest) {
   ASSERT_EQ(0, logger->get(l_bluefs_slow_used_bytes));
 }
 
-TEST_P(StoreTestSpecificAUSize, SpilloverFixedPartialTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, SpilloverFixedPartialTest)
+{
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", stringify(3ull << 30).c_str());
   SetVal(g_conf(), "bluestore_volume_selection_policy", "use_some_extra");
@@ -13166,10 +13085,8 @@ TEST_P(StoreTestSpecificAUSize, SpilloverFixedPartialTest) {
     << std::endl;
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreNoDBShardingAlertTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreNoDBShardingAlertTest)
+{
   // create a store with a non-sharded RocksDB database, as created by
   // OSDs deployed prior to Pacific
   SetVal(g_conf(), "bluestore_rocksdb_cf", "false");
@@ -13196,10 +13113,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreNoDBShardingAlertTest) {
   ASSERT_EQ(alerts.count("BLUESTORE_NO_DB_SHARDING"), 0);
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreDBShardingNoAlertTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreDBShardingNoAlertTest)
+{
   // RocksDB column family sharding is enabled by default at mkfs
   StartDeferred(4096);
 
@@ -13210,10 +13125,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreDBShardingNoAlertTest) {
   ASSERT_EQ(alerts.count("BLUESTORE_NO_DB_SHARDING"), 0);
 }
 
-TEST_P(StoreTestSpecificAUSize, BluestoreLegacyMinAllocSizeAlertTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluestoreLegacyMinAllocSizeAlertTest)
+{
   // make the expected default allocation unit deterministic
   // (bluestore_min_alloc_size_ssd = 4 KiB)
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
@@ -13267,10 +13180,8 @@ TEST_P(StoreTest, BluestoreDefaultMinAllocSizeNoAlertTest) {
   ASSERT_EQ(alerts.count("BLUESTORE_LEGACY_MIN_ALLOC_SIZE"), 0);
 }
 
-TEST_P(StoreTestSpecificAUSize, Ticket45195Repro) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, Ticket45195Repro)
+{
   SetVal(g_conf(), "bluestore_default_buffered_write", "true");
   SetVal(g_conf(), "bluestore_max_blob_size", "65536");
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
@@ -13424,10 +13335,8 @@ TEST_P(StoreTestOmapUpgrade, WithOmapHeader) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BluefsWriteInSingleDiskEnvTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluefsWriteInSingleDiskEnvTest)
+{
   g_conf().apply_changes(nullptr);
 
   StartDeferred(0x1000);
@@ -13441,10 +13350,8 @@ TEST_P(StoreTestSpecificAUSize, BluefsWriteInSingleDiskEnvTest) {
   dump_bluefs_stats();
 }
 
-TEST_P(StoreTestSpecificAUSize, BluefsWriteInNoWalDiskEnvTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BluefsWriteInNoWalDiskEnvTest)
+{
   SetVal(g_conf(), "bluestore_block_db_path", "db");
   SetVal(g_conf(), "bluestore_block_db_size", stringify(1ull << 31).c_str());
   SetVal(g_conf(), "bluestore_block_db_create", "true");
@@ -13589,10 +13496,8 @@ TEST_P(StoreTestOmapUpgrade, LargeLegacyToPG) {
   }
 }
 
-TEST_P(StoreTestSpecificAUSize, BlueFSReservedTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, BlueFSReservedTest)
+{
   uint64_t db_size = 1ull << 32; // 4GiB
   uint64_t wal_extra = 0x10000;
   uint64_t wal_size = db_size + wal_extra; // 4GiB + 64K
@@ -13848,10 +13753,8 @@ void doOverwriteDeferredTest(ObjectStore* store, bool v2) {
 
 }
 
-TEST_P(StoreTestSpecificAUSize, OverwriteDeferredTest) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, OverwriteDeferredTest)
+{
   // enforce 'hddd' settings to enable deferred writes
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -13864,10 +13767,8 @@ TEST_P(StoreTestSpecificAUSize, OverwriteDeferredTest) {
   doOverwriteDeferredTest(store.get(), false);
 }
 
-TEST_P(StoreTestSpecificAUSize, OverwriteDeferredV2Test) {
-  if (string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, OverwriteDeferredV2Test)
+{
   // enforce 'hddd' settings to enable deferred writes
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
   SetVal(g_conf(), "bluestore_write_v2", "true");
@@ -13896,11 +13797,8 @@ std::string random_string(uint32_t msg_size)
   return result;
 }
 
-TEST_P(StoreTestSpecificAUSize, WriteV2CompressReject64K) {
-
-  if(string(GetParam()) != "bluestore")
-    return;
-
+TEST_F(BlueStore_SpecificAUSize, WriteV2CompressReject64K)
+{
   SetVal(g_conf(), "bluestore_write_v2", "true");
   SetVal(g_conf(), "bluestore_compression_algorithm", "snappy");
   SetVal(g_conf(), "bluestore_compression_mode", "force");
