@@ -7777,15 +7777,15 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 	dout(20) << __func__ << " check misreference for col:" << c->cid
 		  << " obj:" << oid << dendl;
 
-  OnodeRef o;
-  try {
-    bluestore_decode::throwing_guard g;
-    o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
-    o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
-  } catch (const ceph::buffer::error& e) {
-    derr << "fsck error: " << oid << " corrupted onode encoding: " << e.what() << dendl;
-    continue;
-  }
+        OnodeRef o;
+        try {
+          bluestore_decode::throwing_guard g;
+          o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
+          o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+        } catch (const ceph::buffer::error& e) {
+          derr << "fsck error: " << oid << " corrupted onode encoding: " << e.what() << dendl;
+          continue;
+        }
 	mempool::bluestore_fsck::set<BlobRef> blobs;
 
 	for (auto& e : o->extent_map.extent_map) {
