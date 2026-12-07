@@ -3,8 +3,13 @@ import { AbstractControl, FormGroup, ValidationErrors, Validators } from '@angul
 import { ActivatedRoute, Router } from '@angular/router';
 
 import _ from 'lodash';
-import { concat as observableConcat, forkJoin as observableForkJoin, Observable } from 'rxjs';
-import { tap } from 'rxjs/operators';
+import {
+  concat as observableConcat,
+  forkJoin as observableForkJoin,
+  Observable,
+  EMPTY
+} from 'rxjs';
+import { catchError, tap } from 'rxjs/operators';
 
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { ActionLabelsI18n, URLVerbs, USER } from '~/app/shared/constants/app.constants';
@@ -372,6 +377,23 @@ export class RgwUserFormComponent extends CdForm implements OnInit {
     const observables: Observable<Object>[] = this.submitObservables.map((observable) =>
       observable.pipe(tap({ complete: () => _.pull(this.submitObservables, observable) }))
     );
+    const addSettingsRequest = (request: Observable<Object>, setting: string) => {
+      observables.push(
+        this.editing
+          ? request
+          : request.pipe(
+              catchError((error) => {
+                error?.preventDefault?.();
+                this.notificationService.show(
+                  NotificationType.error,
+                  $localize`Failed to apply ${setting} for user '${this.uid}'`,
+                  $localize`Edit the user to apply this setting.`
+                );
+                return EMPTY;
+              })
+            )
+      );
+    };
     if (this.editing) {
       // Edit
       if (this._isGeneralDirty()) {
@@ -388,20 +410,27 @@ export class RgwUserFormComponent extends CdForm implements OnInit {
     // Check if user quota has been modified.
     if (this._isUserQuotaDirty()) {
       const userQuotaArgs = this._getUserQuotaArgs();
-      observables.push(this.rgwUserService.updateQuota(this.uid, userQuotaArgs));
+      addSettingsRequest(
+        this.rgwUserService.updateQuota(this.uid, userQuotaArgs),
+        $localize`user quota`
+      );
     }
     // Check if bucket quota has been modified.
     if (this._isBucketQuotaDirty()) {
       const bucketQuotaArgs = this._getBucketQuotaArgs();
-      observables.push(this.rgwUserService.updateQuota(this.uid, bucketQuotaArgs));
+      addSettingsRequest(
+        this.rgwUserService.updateQuota(this.uid, bucketQuotaArgs),
+        $localize`bucket quota`
+      );
     }
 
     // Check if user ratelimit has been modified.
     const ratelimitvalue: RgwRateLimitConfig | null =
       this.rateLimitComponent.getRateLimitFormValue();
     if (!!ratelimitvalue) {
-      observables.push(
-        this.rgwUserService.updateUserRateLimit(this.uid, ratelimitvalue)
+      addSettingsRequest(
+        this.rgwUserService.updateUserRateLimit(this.uid, ratelimitvalue),
+        $localize`rate limit`
       );
     }
     // Finally execute all observables one by one in serial.
