@@ -63,6 +63,32 @@ void cephx_calc_client_server_challenge(CephContext *cct, CryptoKey& secret, uin
   *key = k;
 }
 
+void cephx_calc_client_server_proof(CephContext *cct, const CryptoKey& secret,
+				    uint64_t server_challenge,
+				    uint64_t client_challenge,
+				    bufferlist *proof,
+				    uint64_t server_challenge_ext,
+				    uint64_t client_challenge_ext)
+{
+  proof->clear();
+  if (secret.get_type() == CEPH_CRYPTO_AES ||
+      secret.get_type() == CEPH_CRYPTO_NONE) {
+    return;
+  }
+
+  CephXChallengeBlob b;
+  b.server_challenge = server_challenge;
+  b.client_challenge = client_challenge;
+  bufferlist bl;
+  encode(b, bl);
+  if (server_challenge_ext) {
+    encode(server_challenge_ext, bl);
+    encode(client_challenge_ext, bl);
+  }
+  sha256_digest_t hash = secret.hmac_sha256(cct, bl);
+  proof->append(reinterpret_cast<const char*>(hash.v), hash.SIZE);
+}
+
 void CephXSessionAuthInfo::print(std::ostream& os) const
 {
   os << "session_auth_info("

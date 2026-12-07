@@ -2361,7 +2361,12 @@ options:
 - name: cephx_require_version
   type: int
   level: advanced
-  desc: CephX version required (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required (1 = pre-mimic, 2 = mimic+, 3 = full-length challenge
+    response)
+  long_desc: With 3, the monitors accept only the full HMAC-SHA256 challenge response
+    when an entity authenticates, not the 64-bit response older clients send. Older
+    clients and kernels, and entities with legacy "aes" keys, can then no longer
+    authenticate.
   default: 2
   with_legacy: true
 - name: cephx_cluster_require_signatures
@@ -2374,7 +2379,8 @@ options:
 - name: cephx_cluster_require_version
   type: int
   level: advanced
-  desc: CephX version required by the cluster from clients (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required by the cluster from clients (1 = pre-mimic, 2 = mimic+,
+    3 = full-length challenge response)
   default: 2
   with_legacy: true
 - name: cephx_service_require_signatures
@@ -2387,7 +2393,8 @@ options:
 - name: cephx_service_require_version
   type: int
   level: advanced
-  desc: CephX version required from Ceph services (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required from Ceph services (1 = pre-mimic, 2 = mimic+, 3 =
+    full-length challenge response)
   default: 2
   with_legacy: true
 # Default to signing session messages if supported
