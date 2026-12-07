@@ -29,6 +29,17 @@ To disable the balancer, run the following command:
 
       ceph balancer off
 
+The balancer state is shown under ``services:`` in the output of ``ceph -s``,
+for example ``balancer: active (upmap)`` or ``balancer: inactive (off)``.
+
+The Prometheus module exports the balancer state as ``ceph_balancer_active``
+(1 or 0) and ``ceph_balancer_info{mode="..."}``.
+
+If the balancer stays off, or in ``none`` mode, for longer than
+``mgr/balancer/warn_inactive_after`` (default one day), the
+``BALANCER_INACTIVE`` health warning is raised. Set it to ``0`` to disable the
+warning. See :ref:`health-checks`.
+
 The balancer mode can be changed from ``upmap`` mode to ``crush-compat`` mode.
 ``crush-compat`` mode is backward compatible with older clients.  In
 ``crush-compat`` mode, the balancer automatically makes small changes to the

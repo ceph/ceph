@@ -1,5 +1,13 @@
 >=22.0.0
 
+* MGR: The balancer module now raises a ``BALANCER_INACTIVE`` health warning
+  when the balancer has been off, or in ``none`` mode, for longer than
+  ``mgr/balancer/warn_inactive_after`` (default one day). Clusters that keep
+  the balancer off on purpose will see this warning after upgrade; disable it
+  with ``ceph config set mgr mgr/balancer/warn_inactive_after 0``.
+  The Prometheus module exports the balancer state as ``ceph_balancer_active``
+  and ``ceph_balancer_info``, and ``ceph -s`` shows it under ``services:``.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
