@@ -689,14 +689,19 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
   }
 }
 
-Dwfl *DwarfParser::create_dwfl(const char *fname) {
-  static const Dwfl_Callbacks callbacks = {
-      .find_elf = dwfl_linux_proc_find_elf,
-      .find_debuginfo = dwfl_standard_find_debuginfo,
-      .section_address = dwfl_offline_section_address,
-      .debuginfo_path = nullptr};
+void DwarfParser::set_debuginfo_path(const string &path) {
+  debuginfo_path = path;
+  if (!debuginfo_path.empty()) {
+    debuginfo_path_ptr = debuginfo_path.data();
+    dwfl_callbacks.debuginfo_path = &debuginfo_path_ptr;
+  } else {
+    debuginfo_path_ptr = nullptr;
+    dwfl_callbacks.debuginfo_path = nullptr;
+  }
+}
 
-  Dwfl *dwfl = dwfl_begin(&callbacks);
+Dwfl *DwarfParser::create_dwfl(const char *fname) {
+  Dwfl *dwfl = dwfl_begin(&dwfl_callbacks);
   if (!dwfl) return nullptr;
 
   if (dwfl_report_offline(dwfl, fname, fname, -1) == nullptr) {
