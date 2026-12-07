@@ -26,18 +26,25 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 
 #include <boost/optional.hpp>
 
 #include "common/ceph_argparse.h"
 #include "common/ceph_context.h"
+#include "common/dout.h"
 #include "global/global_context.h"
 #include "global/global_init.h"
 
 #include "rgw_auth_s3.h"
+#include "rgw_client_io.h"
 #include "rgw_common.h"
+#include "rgw_process_env.h"
 
 using rgw::auth::s3::get_v4_canonical_headers;
 
@@ -325,6 +332,165 @@ TEST_F(SigV4CanonicalHeaders, MinioGoStreamingTrailerPutObjectIsAccepted)
   ASSERT_TRUE(canon);
   EXPECT_NE(
       canon->find("x-amz-trailer:x-amz-checksum-crc32c\n"), std::string::npos);
+}
+
+/* A frontend that hands out a fixed request body. */
+class BodyClient : public rgw::io::RestfulClient {
+  RGWEnv& env;
+  const std::string body;
+  size_t pos = 0;
+
+protected:
+  int
+  init_env(CephContext*) override
+  {
+    return 0;
+  }
+
+public:
+  BodyClient(RGWEnv& env, std::string body) : env(env), body(std::move(body))
+  {}
+
+  size_t
+  send_status(int, const char*) override
+  {
+    return 0;
+  }
+  size_t
+  send_100_continue() override
+  {
+    return 0;
+  }
+  size_t
+  send_header(const std::string_view&, const std::string_view&) override
+  {
+    return 0;
+  }
+  size_t
+  send_content_length(uint64_t) override
+  {
+    return 0;
+  }
+  size_t
+  complete_header() override
+  {
+    return 0;
+  }
+  size_t
+  recv_body(char* buf, size_t max) override
+  {
+    const size_t len = std::min(max, body.size() - pos);
+    std::memcpy(buf, body.data() + pos, len);
+    pos += len;
+    return len;
+  }
+  size_t
+  send_body(const char*, size_t len) override
+  {
+    return len;
+  }
+  void
+  flush() override
+  {}
+  RGWEnv&
+  get_env() noexcept override
+  {
+    return env;
+  }
+  size_t
+  complete_request() override
+  {
+    return 0;
+  }
+};
+
+/* The chunk headers of a STREAMING-AWS4-HMAC-SHA256-PAYLOAD body, as
+ * AWSv4ComplMulti parses them. Each read ends within the first chunk, whose
+ * header is parsed before any chunk signature is compared, so the
+ * signatures here need not match. */
+class AWSv4ChunkHeader : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+  const std::string sig = std::string(64, '0');
+
+  /* A one-byte chunk "Y" whose header carries `key`, then the final
+   * chunk. */
+  std::string
+  body(const std::string& key) const
+  {
+    return "1;" + key + "=" + sig + "\r\nY\r\n0;chunk-signature=" + sig +
+           "\r\n\r\n";
+  }
+
+  /* Read `len` bytes of decoded data from `payload` through the
+   * completer. */
+  std::string
+  read(const std::string& payload, size_t len)
+  {
+    using rgw::auth::s3::AWSv4ComplMulti;
+
+    RGWEnv env;
+    env.init(cct);
+    env.set("REQUEST_METHOD", "PUT");
+    env.set(
+        "HTTP_X_AMZ_CONTENT_SHA256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
+    env.set("HTTP_X_AMZ_DECODED_CONTENT_LENGTH", std::to_string(len));
+
+    RGWProcessEnv penv;
+    req_state s(cct, penv, &env, 0);
+    BodyClient client(env, payload);
+    RGWRestfulIO io(cct, &client);
+    s.cio = &io;
+
+    const auto completer = std::make_shared<AWSv4ComplMulti>(
+        &s, "20260101T000000Z", "20260101/us-east-1/s3/aws4_request", sig,
+        AWSv4ComplMulti::FLAG_NONE, sha256_digest_t{});
+    NoDoutPrefix dpp(cct, ceph_subsys_rgw);
+    completer->modify_request_state(&dpp, &s);
+
+    std::string got(len, '\0');
+    got.resize(io.recv_body(got.data(), got.size()));
+    return got;
+  }
+
+  /* The errno a read of `payload` fails with, or 0 if it does not fail. */
+  int
+  read_error(const std::string& payload, size_t len)
+  {
+    try {
+      read(payload, len);
+    } catch (const rgw::io::Exception& e) {
+      return e.code().value();
+    }
+    return 0;
+  }
+};
+
+TEST_F(AWSv4ChunkHeader, ChunkSignatureKeyIsAccepted)
+{
+  EXPECT_EQ("Y", read(body("chunk-signature"), 1));
+}
+
+TEST_F(AWSv4ChunkHeader, OtherKeyOfTheSameLengthIsRefused)
+{
+  EXPECT_EQ(EINVAL, read_error(body("chunk_signature"), 1));
+}
+
+TEST_F(AWSv4ChunkHeader, LongerKeyIsRefused)
+{
+  EXPECT_EQ(EINVAL, read_error(body("chunk-signature-x"), 1));
+}
+
+TEST_F(AWSv4ChunkHeader, ShorterKeyIsRefused)
+{
+  EXPECT_EQ(EINVAL, read_error(body("chunk-sig"), 1));
+}
+
+/* The body ends one byte after the header, so the parse buffer holds fewer
+ * bytes than a header with a 15-byte key would take. */
+TEST_F(AWSv4ChunkHeader, ShorterKeyAtTheEndOfTheBodyIsRefused)
+{
+  EXPECT_EQ(EINVAL, read_error("1;k=" + sig + "\r\nY", 1));
 }
 
 } // anonymous namespace
