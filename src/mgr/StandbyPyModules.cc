@@ -46,6 +46,20 @@ StandbyPyModules::StandbyPyModules(
 // FIXME: completely identical to ActivePyModules
 void StandbyPyModules::shutdown()
 {
+  // start_one() loads each module on the finisher, and that callback
+  // refers to this object. A load that is still queued or running when
+  // the mgr goes active would otherwise run after we are destroyed, and
+  // the module's get_config() would lock a freed StandbyPyModuleState.
+  // Let the pending loads finish (and register their modules) before we
+  // shut the modules down. This must happen before taking our lock,
+  // which the load callback takes too.
+  //
+  // Note that we wait here with Mgr::lock and the PyModuleRegistry lock
+  // held. A standby module's __init__ must not make a blocking mon call
+  // (get_store(), for instance): the reply would be stuck behind those
+  // locks and the promotion would hang.
+  finisher.wait_for_empty();
+
   std::lock_guard locker(lock);
 
   // Signal modules to drop out of serve() and/or tear down resources
