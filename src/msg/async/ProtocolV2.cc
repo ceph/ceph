@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <type_traits>
+#include <openssl/crypto.h>
 
 #include "ProtocolV2.h"
 #include "AsyncMessenger.h"
@@ -2777,11 +2778,9 @@ CtPtr ProtocolV2::handle_auth_signature(ceph::bufferlist &payload)
 
   const auto actual_tx_sig = auth_meta->session_key.empty() ?
     sha256_digest_t() : auth_meta->session_key.hmac_sha256(cct, pre_auth.txbuf);
-  if (sig_frame.signature() != actual_tx_sig) {
-    ldout(cct, 2) << __func__ << " pre-auth signature mismatch"
-                  << " actual_tx_sig=" << actual_tx_sig
-                  << " sig_frame.signature()=" << sig_frame.signature()
-                  << dendl;
+  const auto sig = sig_frame.signature();
+  if (CRYPTO_memcmp(sig.v, actual_tx_sig.v, sig.SIZE) != 0) {
+    ldout(cct, 2) << __func__ << " pre-auth signature mismatch" << dendl;
     return _fault();
   } else {
     ldout(cct, 20) << __func__ << " pre-auth signature success"
