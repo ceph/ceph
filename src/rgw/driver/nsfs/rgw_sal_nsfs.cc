@@ -2813,7 +2813,7 @@ static int remove_x_attr(const DoutPrefixProvider *dpp, optional_yield y,
       nsfs::xattr_map_t none_to_write;
       std::vector<std::string> spread;
       bufferlist none;
-      if (xs->disk_attrs(key, none, current, none_to_write, spread)) {
+      if (xs->disk_attrs(key, none, [&]() -> const auto& { return current; }, none_to_write, spread)) {
 	if (spread.empty()) {
 	  /* nothing of this key is on the file;  removing what is not
 	   * there is not a failure, and NooBaa's own DeleteObjectTagging
@@ -3193,7 +3193,7 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
      * format's disk_attrs() does, so an nsfs tree pays nothing. */
     std::vector<std::string> current;
     bool have_current = false;
-    auto disk_names = [&]() -> const std::vector<std::string>& {
+    const auto disk_names = [&]() -> const std::vector<std::string>& {
       if (!have_current) {
 	have_current = true;
 	nsfs::xattr_map_t raw;
@@ -3216,7 +3216,7 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
        * several names cannot be placed by disk_name(), which returns
        * one.  False means this format does not spread this key, which
        * is every key for us today. */
-      if (xs->disk_attrs(key, bl, disk_names(), to_write,
+      if (xs->disk_attrs(key, bl, disk_names, to_write,
 				     to_remove)) {
 	return;
       }
@@ -3268,7 +3268,7 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
          * it.  DeleteObjectTagging arrives here, and without this it
          * removed the one nsfs name and left NooBaa's tags. */
         bufferlist none;
-        if (xs->disk_attrs(key, none, disk_names(), to_write,
+        if (xs->disk_attrs(key, none, disk_names, to_write,
                            to_remove)) {
           continue;
         }
@@ -3973,9 +3973,9 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y,
   const FSIdentity& who = as_gateway ? FSIdentity::none() : identity;
   int ret = excl
     ? fs_strategy->link_temp_file_excl(fd, parent->get_fd(), get_name(),
-				       dpp, y, who)
+                                       dpp, y, who)
     : fs_strategy->link_temp_file(fd, parent->get_fd(), get_name(),
-				  dpp, y, who);
+                                  dpp, y, who, /*expect_absent=*/!exist);
   if (ret < 0) {
     return ret;
   }
@@ -9474,7 +9474,7 @@ static void foreign_names(const nsfs::XattrStrategy* nb,
   std::vector<std::string> candidates;
   nsfs::xattr_map_t none_written;
   bufferlist none;
-  if (!nb->disk_attrs(key, none, names, none_written, candidates)) {
+  if (!nb->disk_attrs(key, none, [&]() -> const auto& { return names; }, none_written, candidates)) {
     const std::string foreign = nb->disk_name(key);
     if (!foreign.empty() && (foreign != ours)) {
       candidates.push_back(foreign);
@@ -15511,7 +15511,10 @@ int NSFSObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, 
     /* checked:  it used to run unchecked, so under impersonation the
      * object published carrying the opaque etag RGWPutObj wrote while
      * the client was told the derived one */
-    if (nsfs_non_md5_etag_into_attrs(dpp, stx, get_attrs())) {
+    /* unless complete() wrote this same etag with the rest of the set */
+    if (nsfs_non_md5_etag_into_attrs(dpp, stx, get_attrs()) &&
+	(derived_etag_written.empty() ||
+	 (get_attrs()[RGW_ATTR_ETAG].to_str() != derived_etag_written))) {
       const int eret = nsfs_record_non_md5_etag(
 	dpp, fd, stx, xattr_strategy(),
 	ent->get_identity(), driver->etag_as_gateway_injected(b->get_name()),
@@ -15607,8 +15610,10 @@ int NSFSObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, 
     return ret;
   }
 
-  ret = ent->stat(dpp, /*force=*/true);
-  if (ret < 0) {
+  // A concurrent rename can replace the key. Record the inode that
+  // make_dir_entry() reads, so listing revalidation can detect that change.
+  if (nsfs::statx(ent->get_fd(), "", AT_EMPTY_PATH, STATX_ALL, &ent->get_stx()) < 0) {
+    ret = -errno;
     ldpp_dout_fmt(dpp, 20, "ERROR: NSFSAtomicWriter failed stat after link");
     return ret;
   }
@@ -19112,15 +19117,37 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 
   /* owner is already in attrs[RGW_ATTR_ACL] from the generic layer */
 
-  record_cksum_stat(rctx.dpp,
-		    obj->get_fsent() ? obj->get_fsent()->get_fd() : -1, attrs);
+  const int new_fd = obj->get_fsent() ? obj->get_fsent()->get_fd() : -1;
+  record_cksum_stat(rctx.dpp, new_fd, attrs);
   obj->set_attrs(attrs);
+
+  /* The non-MD5 etag, derived now and written with the other attributes
+   * rather than by an attribute write of its own at the publish
+   * (link_temp_file()), which under impersonation is a ring round trip
+   * of its own.  It derives from the inode's mtime and ino, as the
+   * checksum's record above does, and neither the attribute writes nor
+   * the publish's link and rename change them.  Into the object's set,
+   * not the caller's.  Not when an injection tests the publish's own
+   * write. */
+  std::string derived_etag;
+  if ((new_fd >= 0) && rctx.dpp->get_cct()->_conf->rgw_non_md5_etag &&
+      !driver->etag_as_gateway_injected(obj->get_bucket()->get_name()) &&
+      !driver->version_id_after_publish_injected(
+	obj->get_bucket()->get_name())) {
+    struct statx stx;
+    if ((nsfs::statx(new_fd, "", AT_EMPTY_PATH, STATX_INO | STATX_MTIME,
+		     &stx) == 0) &&
+	nsfs_non_md5_etag_into_attrs(rctx.dpp, stx, obj->get_attrs())) {
+      derived_etag = obj->get_attrs()[RGW_ATTR_ETAG].to_str();
+    }
+  }
   ret = obj->write_attrs(rctx.dpp, rctx.y);
   if (ret < 0) {
     ldpp_dout_fmt(rctx.dpp, 20, "ERROR: NSFSAtomicWriter failed writing attrs "
 				"for {}", obj->get_name());
     return ret;
   }
+  obj->set_derived_etag_written(std::move(derived_etag));
 
   NSFSBucket *b = static_cast<NSFSBucket*>(obj->get_bucket());
   if (!b) {

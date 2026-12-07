@@ -410,7 +410,7 @@ int NooBaaXattrStrategy::parse_disk_attrs(
 
 bool NooBaaXattrStrategy::disk_attrs(const std::string& key,
 				     const bufferlist& val,
-				     const std::vector<std::string>& current,
+				     DiskNames current,
 				     xattr_map_t& to_write,
 				     std::vector<std::string>& to_remove) const
 {
@@ -435,7 +435,7 @@ bool NooBaaXattrStrategy::disk_attrs(const std::string& key,
   if (key != RGW_ATTR_TAGS) {
     return false;
   }
-  for (const auto& disk : current) {
+  for (const auto& disk : current()) {
     std::string tk;
     if (nb_tag_name(disk, tk)) {
       to_remove.push_back(disk);

@@ -348,8 +348,15 @@ int POSIXStrategy::link_temp_file(int temp_fd, int dir_fd,
                                   const std::string& name,
                                   const DoutPrefixProvider* dpp,
                                   optional_yield y,
-                                  const nsfs::FSIdentity& id)
+                                  const nsfs::FSIdentity& id, bool expect_absent)
 {
+  if (expect_absent) {
+    const int ret = link_temp_file_excl(temp_fd, dir_fd, name, dpp, y, id);
+    if (ret != -EEXIST) {
+      return ret;
+    }
+  }
+
   if (id.active() && nsfs::ring_metadata_changes()) {
     /* On the ring, a step at a time:  chained, the rename would run
      * after a failed link, and an entry already at the temp name would
@@ -1384,7 +1391,7 @@ int GPFSStrategy::link_temp_file(int temp_fd, int dir_fd,
                                  const std::string& name,
                                  const DoutPrefixProvider* dpp,
                                  optional_yield y,
-                                 const nsfs::FSIdentity& id)
+                                 const nsfs::FSIdentity& id, bool /*expect_absent*/)
 {
   return nsfs::with_identity(dpp, id, [&]() -> int {
   /* gpfs_linkat with AT_EMPTY_PATH links an open fd directly into

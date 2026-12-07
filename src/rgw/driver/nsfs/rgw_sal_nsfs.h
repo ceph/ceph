@@ -2751,6 +2751,12 @@ private:
    * locked object could be deleted. */
   bool attrs_supplied{false};
 
+  /* The derived non-MD5 etag that write_attrs() last wrote with the
+   * rest of the set:  complete() derives it before that write, and
+   * link_temp_file() then has nothing to record.  Empty when it did
+   * not. */
+  std::string derived_etag_written;
+
   /* get_obj_attrs(), unless the set in hand is what it would read */
   int read_op_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
     if (attrs_read && state.has_attrs) {
@@ -3036,6 +3042,9 @@ public:
 		  const std::vector<std::string>* rmattrs = nullptr,
 		  int use_fd = -1, const Attrs* only = nullptr);
   int link_temp_file(const DoutPrefixProvider* dpp, optional_yield y, bool excl = false);
+  void set_derived_etag_written(std::string etag) {
+    derived_etag_written = std::move(etag);
+  }
   std::string gen_temp_fname();
   const std::string get_fname(bool use_version);
   bool check_exists(const DoutPrefixProvider* dpp) { stat(dpp); return state.exists; }
