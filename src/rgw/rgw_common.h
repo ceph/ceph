@@ -1925,6 +1925,19 @@ bool verify_bucket_permission_no_policy(
 bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp,
                                         req_state * const s,
 					const int perm);
+bool verify_object_permission(const DoutPrefixProvider* dpp,
+                              perm_state_base * const ps,
+                              const rgw_obj& obj,
+                              bool account_root,
+                              const RGWAccessControlPolicy& user_acl,
+                              const RGWAccessControlPolicy& bucket_acl,
+                              const RGWAccessControlPolicy& object_acl,
+                              const boost::optional<rgw::IAM::Policy>& bucket_policy,
+                              const std::vector<rgw::IAM::Policy>& identity_policies,
+                              const std::vector<rgw::IAM::Policy>& session_policies,
+                              const uint64_t op,
+                              bool cross_account,
+                              bool *granted_by_acl);
 extern bool verify_object_permission(
   const DoutPrefixProvider* dpp,
   req_state * const s,
