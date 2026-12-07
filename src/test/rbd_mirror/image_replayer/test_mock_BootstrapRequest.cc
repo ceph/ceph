@@ -315,6 +315,11 @@ public:
 
     ASSERT_EQ(0, create_image(rbd, m_local_io_ctx, m_image_name, m_image_size));
     ASSERT_EQ(0, open_image(m_local_io_ctx, m_image_name, &m_local_image_ctx));
+    ASSERT_EQ(0, librbd::cls_client::mirror_image_set(
+      &m_local_io_ctx, m_local_image_ctx->id,
+      {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, "global-" + m_local_image_ctx->id,
+       cls::rbd::MIRROR_IMAGE_TYPE_STANDALONE,
+       cls::rbd::MIRROR_IMAGE_STATE_ENABLED}));
   }
 
   void expect_send(MockPrepareLocalImageRequest &mock_request,
@@ -537,6 +542,32 @@ TEST_F(TestMockImageReplayerBootstrapRequest, Success) {
     "local mirror uuid", &ctx);
   request->send();
   ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockImageReplayerBootstrapRequest, StandaloneWaitsForGroupUnlink) {
+  const std::string group_id = "group-id";
+  ASSERT_EQ(0, librbd::cls_client::mirror_group_set(
+    &m_local_io_ctx, group_id, {"global-group-id",
+      cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+      cls::rbd::MIRROR_GROUP_STATE_ENABLED}));
+  ASSERT_EQ(0, librbd::cls_client::image_group_add(
+    &m_local_io_ctx, m_local_image_ctx->header_oid,
+    {group_id, m_local_io_ctx.get_id()}));
+
+  MockStateBuilder mock_state_builder;
+  MockPrepareLocalImageRequest mock_prepare_local_image_request;
+  expect_send(mock_prepare_local_image_request, mock_state_builder,
+              m_local_image_ctx->id, m_local_image_ctx->name, 0);
+  MockPrepareRemoteImageRequest mock_prepare_remote_image_request;
+  EXPECT_CALL(mock_prepare_remote_image_request, send()).Times(0);
+
+  C_SaferCond ctx;
+  MockThreads mock_threads(m_threads);
+  MockInstanceWatcher mock_instance_watcher;
+  auto request = create_request(&mock_threads, &mock_instance_watcher,
+    "global image id", "local mirror uuid", &ctx);
+  request->send();
+  ASSERT_EQ(-EAGAIN, ctx.wait());
 }
 
 TEST_F(TestMockImageReplayerBootstrapRequest, PrepareRemoteImageNotPrimaryLocalDNE) {

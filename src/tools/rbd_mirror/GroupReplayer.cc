@@ -495,6 +495,36 @@ void GroupReplayer<I>::print_status(Formatter *f) {
 }
 
 template <typename I>
+void GroupReplayer<I>::retire_image_replayer(
+    const std::string& global_image_id, Context* on_finish) {
+  auto retired = std::make_shared<decltype(m_image_replayers)>();
+  {
+    std::unique_lock locker{m_lock};
+    if (m_state != STATE_REPLAYING) {
+      locker.unlock();
+      on_finish->complete(-ECANCELED);
+      return;
+    }
+    auto it = std::find_if(m_image_replayers.begin(), m_image_replayers.end(),
+      [&global_image_id](const auto& item) {
+        return item.second->get_global_image_id() == global_image_id;
+      });
+    if (it == m_image_replayers.end()) {
+      locker.unlock();
+      on_finish->complete(0);
+      return;
+    }
+    // Keep the IoCtx alive until stop and destruction finish.
+    retired->splice(retired->begin(), m_image_replayers, it);
+  }
+  auto replayer = retired->front().second;
+  replayer->stop(new LambdaContext([retired, replayer, on_finish](int r) {
+    replayer->destroy();
+    on_finish->complete(r == -EINVAL ? 0 : r);
+  }));
+}
+
+template <typename I>
 void GroupReplayer<I>::on_stop_replay(int r, const std::string &desc)
 {
   dout(10) << "r=" << r << ", desc=" << desc << dendl;
@@ -546,7 +576,8 @@ void GroupReplayer<I>::bootstrap_group() {
       &GroupReplayer<I>::handle_bootstrap_group>(this);
   auto request = group_replayer::BootstrapRequest<I>::create(
     m_threads, m_local_io_ctx, m_remote_group_peer.io_ctx, m_global_group_id,
-    m_local_mirror_uuid, m_remote_group_peer.remote_pool_meta.mirror_peer_uuid,
+    m_local_mirror_uuid, m_remote_group_peer.uuid,
+    m_remote_group_peer.remote_pool_meta.mirror_peer_uuid,
     m_instance_watcher, m_local_status_updater,
     m_remote_group_peer.mirror_status_updater, m_cache_manager_handler,
     m_pool_meta_cache, &m_resync_requested, &m_local_group_ctx,
@@ -635,6 +666,10 @@ void GroupReplayer<I>::handle_bootstrap_group(int r) {
   m_destroy_replayers = false;
 
   m_local_group_ctx.listener = &m_listener;
+  m_local_group_ctx.retire_image_replayer =
+    [this](const std::string& global_image_id, Context* on_finish) {
+      retire_image_replayer(global_image_id, on_finish);
+    };
 
   // Start the image replayers first
   start_image_replayers();

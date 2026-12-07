@@ -5,13 +5,16 @@
 #include <fstream>
 
 #include "Replayer.h"
+#include "DetachImage.h"
 #include "GroupMirrorStateUpdateRequest.h"
+#include "GroupSnapshotUtils.h"
 #include "RemoveImageSnapshotRequest.h"
 #include "common/Cond.h"
 #include "common/debug.h"
 #include "common/errno.h"
 #include "common/perf_counters.h"
 #include "common/perf_counters_key.h"
+#include "librbd/api/Group.h"
 #include "librbd/asio/ContextWQ.h"
 #include "librbd/group/ListSnapshotsRequest.h"
 #include "include/stringify.h"
@@ -25,6 +28,7 @@
 #include "tools/rbd_mirror/InstanceWatcher.h"
 #include "tools/rbd_mirror/PoolMetaCache.h"
 #include "tools/rbd_mirror/Threads.h"
+#include "tools/rbd_mirror/image_replayer/snapshot/Utils.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rbd_mirror
@@ -189,25 +193,31 @@ void Replayer<I>::handle_schedule_load_group_snapshots(int r) {
   dout(10) << dendl;
   ceph_assert(ceph_mutex_is_locked_by_me(m_threads->timer_lock));
 
-  {
-    std::unique_lock locker{m_lock};
-    if (m_state != STATE_REPLAYING && m_state != STATE_IDLE) {
-      return;
-    }
-    m_state = STATE_REPLAYING;
+  ceph_assert(m_load_snapshots_task != nullptr);
+  m_load_snapshots_task = nullptr;
 
-    ceph_assert(m_load_snapshots_task != nullptr);
-    m_load_snapshots_task = nullptr;
+  // Validation can call image replayers, whose locks must not be acquired
+  // while holding timer_lock. Track the queued work so shutdown waits for it.
+  m_in_flight_op_tracker.start_op();
+  auto ctx = new LambdaContext([this](int) {
+    {
+      std::unique_lock locker{m_lock};
+      if (m_state == STATE_REPLAYING || m_state == STATE_IDLE) {
+        m_state = STATE_REPLAYING;
 
-    if (m_retry_validate_snap) {
-      m_retry_validate_snap = false;
-      if (!m_local_group_snaps.empty() && !m_check_creating_snaps) {
-        validate_local_group_snapshots(&locker);
-        return;
+        bool retry_validate = m_retry_validate_snap;
+        m_retry_validate_snap = false;
+        if (retry_validate && !m_local_group_snaps.empty() &&
+            !m_check_creating_snaps) {
+          validate_local_group_snapshots(&locker);
+        } else {
+          load_replayer(&locker);
+        }
       }
     }
-    load_replayer(&locker);
-  }
+    m_in_flight_op_tracker.finish_op();
+  });
+  m_threads->work_queue->queue(ctx, 0);
 }
 
 template <typename I>
@@ -439,6 +449,10 @@ void Replayer<I>::load_replayer(
   if (is_replay_interrupted(locker)) {
     return;
   }
+  if (m_finishing_detach) {
+    locker->unlock();
+    return;
+  }
 
   is_resync_requested(locker);
 }
@@ -614,36 +628,20 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
     // last mirror snap
     m_last_local_snap = &local_snap;
 
-    // Also consider older primary snapshots left after relocation.
-    if (mirror_ns->is_non_primary()) {
-      if (is_mirror_group_snapshot_complete(local_snap.state,
-                                            mirror_ns->complete)) {
-        // complete non-primary snapshot
-        last_complete_local_snap = &local_snap;
-
-        // oldest complete non-primary snapshot
-        if (!m_prune_group_snap) {
-          m_prune_group_snap = &local_snap;
-        }
-      } else if (m_check_creating_snaps &&
-        local_snap.state == cls::rbd::GROUP_SNAPSHOT_STATE_CREATING) {
-        prune_creating_group_snaps->push_back(local_snap);
+    if (is_mirror_group_snapshot_complete(local_snap.state,
+                                          mirror_ns->complete)) {
+      if (!mirror_ns->is_non_primary() && !mirror_ns->is_primary()) {
+        continue;
       }
-    } else if (mirror_ns->is_primary()) {
-      // primary snapshot
-      if (is_mirror_group_snapshot_complete(local_snap.state,
-                                            mirror_ns->complete)) {
-        last_complete_local_snap = &local_snap;
-        if (!m_prune_group_snap) {
-          const auto& peer_uuids = mirror_ns->mirror_peer_uuids;
-          if (peer_uuids.empty() ||
-              (mirror_ns->state == cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY_DEMOTED &&
-                peer_uuids.size() == 1 &&
-                peer_uuids.count(m_local_mirror_peer_uuid) == 1)) {
-            m_prune_group_snap = &local_snap;
-          }
-        }
+      last_complete_local_snap = &local_snap;
+      // Also consider older primary snapshots left after relocation.
+      if (!m_prune_group_snap &&
+          can_prune_complete_group_snapshot(*mirror_ns, m_local_mirror_peer_uuid)) {
+        m_prune_group_snap = &local_snap;
       }
+    } else if (mirror_ns->is_non_primary() && m_check_creating_snaps &&
+               local_snap.state == cls::rbd::GROUP_SNAPSHOT_STATE_CREATING) {
+      prune_creating_group_snaps->push_back(local_snap);
     }
   }
 
@@ -685,6 +683,11 @@ void Replayer<I>::handle_load_local_group_snapshots(int r) {
     }
   }
 
+  // Discarding an interrupted CREATING snapshot can leave a pending image
+  // with no saved references. Finish its detach in this replayer as well.
+  if (finish_pending_detach(nullptr, &locker)) {
+    return;
+  }
   m_check_creating_snaps = false;
   if (m_resync_requested) {
     m_resync_requested = false;
@@ -741,7 +744,42 @@ void Replayer<I>::check_local_group_snapshots(
     return;
   }
 
+  if (m_prune_group_snap && !m_local_group_ctx->pending_detach_images.empty()) {
+    // A complete DETACH snapshot already records checkpoint completion.
+    // Release the old source on the primary before pruning on the secondary.
+    auto old_id = m_prune_group_snap->id;
+    auto old_remote = std::find_if(m_remote_group_snaps.begin(),
+      m_remote_group_snaps.end(),
+      [&old_id](const auto& snap) { return snap.id == old_id; });
+    if (old_remote != m_remote_group_snaps.end()) {
+      auto latest = get_latest_complete_mirror_group_snapshot(m_local_group_snaps);
+      if (latest == nullptr ||
+          std::none_of(std::next(old_remote), m_remote_group_snaps.end(),
+            [latest](const auto& snap) { return snap.id == latest->id; })) {
+        handle_replay_complete(locker, -EEXIST,
+                               "detach sync point missing on primary");
+        return;
+      }
+      m_in_flight_op_tracker.start_op();
+      mirror_group_snapshot_unlink_peer(locker, old_id, new LambdaContext(
+        [this](int r) {
+          std::unique_lock locker{m_lock};
+          if (r < 0) {
+            handle_replay_complete(&locker, r,
+                                   "failed to unlink previous group snapshot");
+          } else {
+            load_replayer(&locker);
+          }
+          m_in_flight_op_tracker.finish_op();
+        }));
+      return;
+    }
+  }
+
   int r = prune_group_snapshots(locker);
+  if (r == -EINPROGRESS) {
+    return;
+  }
   if (r == -EAGAIN) { // retry later
     m_refresh_snaps = false;
     locker->unlock();
@@ -752,7 +790,8 @@ void Replayer<I>::check_local_group_snapshots(
 
   if (r < 0) {
     derr << "failed to prune group snapshots" << cpp_strerror(r) << dendl;
-    // ignore
+    handle_replay_complete(locker, r, "failed to prune group snapshots");
+    return;
   }
 
   if (m_refresh_snaps) {
@@ -955,6 +994,9 @@ void Replayer<I>::handle_prepare_group_snapshot(int r) {
   if (!mirror_snapshot_membership_matches(m_pending_remote_snap,
         m_local_group_images, &m_pending_local_image_snaps, &locker)) {
 
+    if (is_replay_interrupted(&locker)) {
+      return;
+    }
     dout(5) << "group membership changed, reloading snapshots" << dendl;
 
     handle_replay_complete(&locker, -EAGAIN, "membership changed");
@@ -1191,9 +1233,7 @@ void Replayer<I>::mirror_snapshot_complete(
     return;
   }
 
-  // The retry timer can call validate_local_group_snapshots with timer_lock
-  // held. Image replayer startup takes its own lock before timer_lock.
-  // Queue image replayer lookups and pruning so they run without timer_lock.
+  // Continue image replayer lookups and pruning on the work queue.
   auto ctx = new LambdaContext(
     [this, group_snap_id, local_snap, remote_snap, on_finish](int) {
       post_mirror_snapshot_created(group_snap_id, local_snap, remote_snap,
@@ -1427,6 +1467,16 @@ void Replayer<I>::check_mirror_snapshot_sync_complete(
   }
 
   if (num_images_sync_pending == 0) {
+    const auto* previous_snap = get_latest_complete_mirror_group_snapshot(
+      m_local_group_snaps);
+    if (previous_snap != nullptr && previous_snap->id != group_snap_id) {
+      int r = prepare_pending_detach_sync_points(*previous_snap, &locker);
+      if (r < 0) {
+        locker.unlock();
+        on_finish->complete(r == -EAGAIN ? 0 : r);
+        return;
+      }
+    }
     // snapshot has been fully synced
     set_mirror_snapshot_complete(group_snap_id, local_snap, on_finish);
   } else {
@@ -1487,7 +1537,8 @@ void Replayer<I>::handle_set_mirror_snapshot_complete(
 
   std::unique_lock locker{m_lock};
   m_last_snapshot_bytes = last_snapshot_bytes;
-  if (!m_last_synced_remote_snap_id.empty()) {
+  if (!m_last_synced_remote_snap_id.empty() &&
+      m_local_group_ctx->pending_detach_images.empty()) {
     mirror_group_snapshot_unlink_peer(
       &locker, m_last_synced_remote_snap_id, on_finish);
   } else {
@@ -1867,6 +1918,131 @@ void Replayer<I>::handle_unlink_peer_uuid_from_group_snap(
 }
 
 template <typename I>
+bool Replayer<I>::can_finish_detach(
+    const cls::rbd::GroupSnapshot* pruning_snap,
+    const std::string& local_image_id) const {
+  auto references_image = [&](const auto& snap) {
+    return std::any_of(snap.snaps.begin(), snap.snaps.end(),
+      [&](const auto& image) {
+        return image.pool == m_local_io_ctx.get_id() &&
+               image.image_id == local_image_id;
+      });
+  };
+  return (pruning_snap == nullptr || references_image(*pruning_snap)) && !
+      std::any_of(m_local_group_snaps.begin(), m_local_group_snaps.end(),
+        [&](const auto& snap) {
+          return &snap != pruning_snap &&
+                 std::holds_alternative<cls::rbd::GroupSnapshotNamespaceMirror>(
+                   snap.snapshot_namespace) && references_image(snap);
+        });
+}
+
+template <typename I>
+bool Replayer<I>::finish_pending_detach(
+    const cls::rbd::GroupSnapshot* pruning_snap,
+    std::unique_lock<ceph::mutex>* locker) {
+  auto& pending = m_local_group_ctx->pending_detach_images;
+  auto image = std::find_if(pending.begin(), pending.end(), [&](const auto& entry) {
+    return can_finish_detach(pruning_snap, entry.second.first);
+  });
+  if (image == pending.end() || !m_local_group_ctx->retire_image_replayer) {
+    return false;
+  }
+
+  auto global_image_id = image->first;
+  auto local_image_id = image->second.first;
+  m_finishing_detach = true;
+  m_in_flight_op_tracker.start_op();
+  auto finish = create_async_context_callback(m_threads->work_queue,
+    new LambdaContext([this, global_image_id](int r) {
+      std::unique_lock locker{m_lock};
+      m_finishing_detach = false;
+      if (r < 0) {
+        handle_replay_complete(&locker, r, "failed to finish detach");
+      } else {
+        m_local_group_ctx->pending_detach_images.erase(global_image_id);
+        load_replayer(&locker);
+      }
+      m_in_flight_op_tracker.finish_op();
+    }));
+  auto remove = create_async_context_callback(m_threads->work_queue,
+    new LambdaContext([this, local_image_id, global_image_id, finish](int r) {
+      if (r < 0) {
+        finish->complete(r);
+        return;
+      }
+      auto notify = create_async_context_callback(m_threads->work_queue,
+        new LambdaContext([this, local_image_id, global_image_id, finish](int r) {
+          std::vector<cls::rbd::GroupImageStatus> members;
+          if (r == 0) {
+            r = librbd::api::Group<I>::group_image_list_by_id(
+              m_local_io_ctx, m_local_group_id, &members);
+          }
+          if (r < 0) {
+            finish->complete(r);
+            return;
+          }
+          librbd::MirroringWatcher<I>::notify_group_membership_updated(
+            m_local_io_ctx, local_image_id, global_image_id, m_local_group_id,
+            m_global_group_id, members.size(),
+            librbd::mirroring_watcher::GROUP_MEMBERSHIP_DETACH, finish);
+        }));
+      detach_image<I>(m_local_io_ctx, m_local_group_id, local_image_id, notify);
+    }));
+
+  // Keep the old snapshot entry until the child is stopped, membership is
+  // removed and the watcher has been notified. Retry from the saved entry.
+  locker->unlock();
+  m_local_group_ctx->retire_image_replayer(global_image_id, remove);
+  return true;
+}
+
+// Keep a complete standalone image checkpoint before removing the old group's
+// image sync point. DETACH creates this checkpoint on the primary. The retained
+// group image replayer copies it without giving up local cleanup ownership.
+template <typename I>
+int Replayer<I>::prepare_pending_detach_sync_points(
+    const cls::rbd::GroupSnapshot& old_snap,
+    std::unique_lock<ceph::mutex>* locker) {
+  for (const auto& [global_image_id, image_ids] :
+       m_local_group_ctx->pending_detach_images) {
+    const auto& [local_image_id, remote_image_id] = image_ids;
+    if (!can_finish_detach(&old_snap, local_image_id)) {
+      continue;
+    }
+    bool complete;
+    uint64_t standalone_snap_id;
+    locker->unlock();
+    int r = image_replayer::snapshot::util::get_detach_checkpoint(
+      m_local_io_ctx, m_remote_io_ctx, local_image_id, remote_image_id,
+      m_local_group_id, m_remote_mirror_uuid, &complete, &standalone_snap_id);
+    locker->lock();
+    if (r < 0) {
+      return r == -ENOENT ? -EAGAIN : r;
+    }
+    if (complete) {
+      continue;
+    }
+    if (standalone_snap_id == CEPH_NOSNAP) {
+      return -EAGAIN;
+    }
+    auto it = std::find_if(m_image_replayers->begin(), m_image_replayers->end(),
+      [&global_image_id](const auto& image) {
+        return image.second->get_global_image_id() == global_image_id;
+      });
+    if (it == m_image_replayers->end()) {
+      return -EAGAIN;
+    }
+    auto image_replayer = it->second;
+    locker->unlock();
+    image_replayer->set_remote_snap_id_end_limit(standalone_snap_id, {});
+    locker->lock();
+    return -EAGAIN;
+  }
+  return 0;
+}
+
+template <typename I>
 void Replayer<I>::get_replayers_by_image_id(
     std::unique_lock<ceph::mutex>* locker) {
 
@@ -1922,7 +2098,10 @@ bool Replayer<I>::mirror_snapshot_membership_matches(
     }
 
     local_images.emplace(mirror_image.global_image_id, image.spec);
-    local_global_ids.emplace(mirror_image.global_image_id);
+    if (!m_local_group_ctx->pending_detach_images.contains(
+          mirror_image.global_image_id)) {
+      local_global_ids.emplace(mirror_image.global_image_id);
+    }
   }
 
   for (const auto& spec : remote_snap.snaps) {
@@ -1960,10 +2139,8 @@ bool Replayer<I>::mirror_snapshot_membership_matches(
   dout(10) << "local=" << local_global_ids << " remote=" << remote_global_ids
            << dendl;
 
-  // Bootstrap must reconcile membership and create the group ImageReplayers
-  // before this saved snapshot starts syncing.
-  return local_global_ids == remote_global_ids &&
-         local_image_snaps->size() == remote_snap.snaps.size();
+  return local_image_snaps->size() == remote_snap.snaps.size() &&
+         local_global_ids == remote_global_ids;
 }
 
 template <typename I>
@@ -2381,6 +2558,9 @@ int Replayer<I>::prune_group_snapshot(
     dout(20) << "image snapshot pruning still in progress for "
              << snap->id << dendl;
     return -EAGAIN;
+  }
+  if (m_prune_group_snap == snap && finish_pending_detach(snap, locker)) {
+    return -EINPROGRESS;
   }
 
   dout(10) << "all image snapshots pruned, removing group snapshot: "

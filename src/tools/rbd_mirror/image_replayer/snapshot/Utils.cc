@@ -4,7 +4,8 @@
 #include "Utils.h"
 #include "common/debug.h"
 #include "common/errno.h"
-#include "cls/rbd/cls_rbd_types.h"
+#include "cls/rbd/cls_rbd_client.h"
+#include "librbd/Utils.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rbd_mirror
@@ -56,6 +57,82 @@ uint64_t compute_remote_snap_id(
   }
 
   return CEPH_NOSNAP;
+}
+
+int get_detach_checkpoint(
+    librados::IoCtx& local_io_ctx, librados::IoCtx& remote_io_ctx,
+    const std::string& local_image_id, const std::string& remote_image_id,
+    const std::string& local_group_id, const std::string& remote_mirror_uuid,
+    bool* complete, uint64_t* standalone_snap_id) {
+  uint64_t last_group_snap_id = 0;
+  std::vector<cls::rbd::SnapshotInfo> local_snaps;
+  ::SnapContext snapc;
+  const auto local_header = librbd::util::header_name(local_image_id);
+  int r = librbd::cls_client::get_snapcontext(&local_io_ctx, local_header,
+                                             &snapc);
+  if (r == 0) {
+    for (auto snap_id : snapc.snaps) {
+      cls::rbd::SnapshotInfo info;
+      r = librbd::cls_client::snapshot_get(&local_io_ctx, local_header,
+                                          snap_id, &info);
+      if (r == -ENOENT) {
+        r = 0;
+        continue;
+      }
+      if (r < 0) {
+        break;
+      }
+      const auto* ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+        &info.snapshot_namespace);
+      if (ns != nullptr && ns->group_spec.group_id == local_group_id) {
+        last_group_snap_id = std::max<uint64_t>(last_group_snap_id,
+                                               ns->primary_snap_id);
+      }
+      local_snaps.push_back(std::move(info));
+    }
+  }
+  *complete = false;
+  for (const auto& info : local_snaps) {
+    const auto* ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+      &info.snapshot_namespace);
+    if (ns != nullptr && ns->is_non_primary() && ns->complete &&
+        !ns->group_spec.is_valid() &&
+        ns->primary_mirror_uuid == remote_mirror_uuid &&
+        ns->primary_snap_id > last_group_snap_id) {
+      *complete = true;
+      break;
+    }
+  }
+  *standalone_snap_id = CEPH_NOSNAP;
+  if (r == 0 && !*complete && !remote_image_id.empty()) {
+    const auto remote_header = librbd::util::header_name(remote_image_id);
+    r = librbd::cls_client::get_snapcontext(&remote_io_ctx, remote_header,
+                                           &snapc);
+    if (r == 0) {
+      for (auto snap_id : snapc.snaps) {
+        if (snap_id <= last_group_snap_id) {
+          continue;
+        }
+        cls::rbd::SnapshotInfo info;
+        r = librbd::cls_client::snapshot_get(&remote_io_ctx, remote_header,
+                                            snap_id, &info);
+        if (r == -ENOENT) {
+          r = 0;
+          continue;
+        }
+        if (r < 0) {
+          break;
+        }
+        const auto* ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+          &info.snapshot_namespace);
+        if (ns != nullptr && ns->is_primary() && ns->complete &&
+            !ns->group_spec.is_valid()) {
+          *standalone_snap_id = std::min<uint64_t>(*standalone_snap_id, snap_id);
+        }
+      }
+    }
+  }
+  return r;
 }
 
 } // namespace util
