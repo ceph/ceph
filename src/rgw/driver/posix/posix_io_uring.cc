@@ -328,6 +328,24 @@ struct ThreadIoUringState {
   int event_fd = -1;
   std::thread reaper_thread;
   std::atomic<bool> shutdown{false};
+  /* The completion queue has one consumer at a time:  the reaper, woken
+   * by the eventfd, or the submitter, which takes what completed while
+   * it was submitting (reap_ready()). */
+  std::mutex cq_lock;
+
+  /* everything completed so far, by the reaper;  cq_lock held */
+  void drain_cq() {
+    struct io_uring_cqe* cqe;
+    while (io_uring_peek_cqe(&ring, &cqe) == 0) {
+      auto* disp = static_cast<CqeDispatch*>(io_uring_cqe_get_data(cqe));
+      if (disp && disp->fn) {
+        disp->fn(cqe, disp->arg);
+      }
+      io_uring_cqe_seen(&ring, cqe);
+    }
+  }
+
+  void reap_ready();
 
   int init(const DoutPrefixProvider* dpp, unsigned queue_depth, unsigned flags,
            unsigned sq_thread_idle_ms) {
@@ -434,13 +452,9 @@ struct ThreadIoUringState {
                                  << cpp_strerror(errno) << dendl;
         continue;
       }
-      struct io_uring_cqe* cqe;
-      while (io_uring_peek_cqe(&ring, &cqe) == 0) {
-        auto* disp = static_cast<CqeDispatch*>(io_uring_cqe_get_data(cqe));
-        if (disp && disp->fn) {
-          disp->fn(cqe, disp->arg);
-        }
-        io_uring_cqe_seen(&ring, cqe);
+      {
+        std::lock_guard l(cq_lock);
+        drain_cq();
       }
       if (shutdown) {
         break;
@@ -558,6 +572,47 @@ int wait_slot_blocking(IoSlot& slot)
   return slot.result;
 }
 
+/* What completed inside the submit that just returned -- a buffered
+ * write, a read from the page cache, an open of cached names -- taken by
+ * the submitter rather than left to the reaper:  its waiter then finds
+ * the slot done and neither suspends nor blocks, where the reaper's
+ * wake-up and the waiter's after it were two context switches on the
+ * request's path.
+ *
+ * Stop at the first CQE that requires the reaper. Dispatching a coroutine
+ * waiter here could resume it inline while its slot mutex is held.
+ * Leaving the CQE at the head lets the reaper drain it on the ring's
+ * eventfd notification, even if it has already woken and is waiting
+ * for cq_lock. */
+void ThreadIoUringState::reap_ready()
+{
+  if (!initialized || (ring.flags & IORING_SETUP_SQPOLL)) {
+    return;
+  }
+  std::unique_lock l(cq_lock, std::try_to_lock);
+  if (!l.owns_lock()) {
+    return;
+  }
+  struct io_uring_cqe* cqe;
+  while (io_uring_peek_cqe(&ring, &cqe) == 0) {
+    auto* disp = static_cast<CqeDispatch*>(io_uring_cqe_get_data(cqe));
+    if (disp && disp->fn) {
+      if (disp->fn != &IoSlot::handle_cqe) {
+        break;
+      }
+      auto* slot = static_cast<IoSlot*>(disp->arg);
+      std::unique_lock slot_lock(slot->mutex, std::try_to_lock);
+      if (!slot_lock.owns_lock() || slot->waiter) {
+        break;
+      }
+      slot->result = cqe->res;
+      slot->done = true;
+      slot->blocking_waiter.notify_all();
+    }
+    io_uring_cqe_seen(&ring, cqe);
+  }
+}
+
 int submit_prepared(const DoutPrefixProvider* dpp)
 {
   if (!posix_uring_ensure_ring(dpp)) {
@@ -566,6 +621,7 @@ int submit_prepared(const DoutPrefixProvider* dpp)
   for (int i = 0; i < 16; ++i) {
     int submitted = io_uring_submit(&thread_uring_state.ring);
     if (submitted >= 0) {
+      thread_uring_state.reap_ready();
       return submitted;
     }
     if (submitted != -EBUSY && submitted != -EAGAIN) {
@@ -1104,6 +1160,7 @@ int posix_uring_chain(const DoutPrefixProvider* dpp, UringOp* ops, size_t n,
     }
   }
   submitted();
+  thread_uring_state.reap_ready();
 
   const bool suspend = y &&
     !y.get_yield_context().get_cancellation_slot().is_connected();
