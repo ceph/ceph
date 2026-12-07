@@ -124,6 +124,120 @@ def ceph_crash(ctx, config):
                     pass
 
 
+class LogRotater(object):
+    """
+    Run logrotate with /etc/logrotate.d/ceph-test.conf on every node of the
+    cluster every 30 seconds, from begin() until end().
+    """
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.stop_event = gevent.event.Event()
+        self.thread = None
+
+    def invoke_logrotate(self):
+        # 1) install ceph-test.conf in /etc/logrotate.d
+        # 2) continuously loop over logrotate invocation with ceph-test.conf
+        while not self.stop_event.is_set():
+            self.stop_event.wait(timeout=30)
+            try:
+                procs = self.ctx.cluster.run(
+                      args=['sudo', 'logrotate', '/etc/logrotate.d/ceph-test.conf'],
+                      wait=False,
+                      stderr=StringIO()
+                )
+                run.wait(procs)
+            except exceptions.ConnectionLostError as e:
+                # Some tests may power off nodes during test, in which
+                # case we will see connection errors that we should ignore.
+                log.debug("Missed logrotate, node '{0}' is offline".format(
+                    e.node))
+            except EOFError:
+                # Paramiko sometimes raises this when it fails to
+                # connect to a node during open_session.  As with
+                # ConnectionLostError, we ignore this because nodes
+                # are allowed to get power cycled during tests.
+                log.debug("Missed logrotate, EOFError")
+            except SSHException:
+                log.debug("Missed logrotate, SSHException")
+            except run.CommandFailedError as e:
+                for p in procs:
+                    if p.finished and p.exitstatus != 0:
+                        err = p.stderr.getvalue()
+                        if 'error: error renaming temp state file' in err:
+                            log.info('ignoring transient state error: %s', e)
+                        elif 'is already locked' in err:
+                            # The distro's daily logrotate run holds the
+                            # state file lock. It rotates our logs too (it
+                            # includes /etc/logrotate.d), so skip this
+                            # round instead of failing the job.
+                            log.info('ignoring concurrent logrotate: %s', e)
+                        else:
+                            raise
+            except socket.error as e:
+                if e.errno in (errno.EHOSTUNREACH, errno.ECONNRESET):
+                    log.debug("Missed logrotate, host unreachable")
+                else:
+                    raise
+
+    def begin(self):
+        self.thread = gevent.spawn(self.invoke_logrotate)
+
+    def end(self):
+        self.stop_event.set()
+        self.thread.get()
+
+
+def write_rotate_conf(ctx, daemons, log_dir):
+    """
+    Install /etc/logrotate.d/ceph-test.conf on every node, with one stanza
+    per daemon type that rotates its logs in log_dir past the given size.
+    """
+    testdir = teuthology.get_testdir(ctx)
+    remote_logrotate_conf = '%s/logrotate.ceph-test.conf' % testdir
+    rotate_conf_path = os.path.join(os.path.dirname(__file__), 'logrotate.conf')
+    with open(rotate_conf_path) as f:
+        conf = ""
+        for daemon, size in daemons.items():
+            log.info('writing logrotate stanza for {}'.format(daemon))
+            conf += f.read().format(daemon_type=daemon,
+                                    max_size=size,
+                                    log_dir=log_dir)
+            f.seek(0, 0)
+
+        for remote in ctx.cluster.remotes.keys():
+            remote.write_file(remote_logrotate_conf, BytesIO(conf.encode()))
+            remote.sh(
+                f'sudo mv {remote_logrotate_conf} /etc/logrotate.d/ceph-test.conf && '
+                'sudo chmod 0644 /etc/logrotate.d/ceph-test.conf && '
+                'sudo chown root.root /etc/logrotate.d/ceph-test.conf')
+            remote.chcon('/etc/logrotate.d/ceph-test.conf',
+                         'system_u:object_r:etc_t:s0')
+
+
+@contextlib.contextmanager
+def log_rotation(ctx, log_dir):
+    """
+    Keep the daemon logs in log_dir rotated and compressed while the test
+    runs, according to the top level 'log-rotate' config (daemon type to
+    max log size).  Rotating as we go keeps the logs from growing without
+    bound and leaves less to compress at teardown.
+    """
+    daemons = ctx.config.get('log-rotate')
+    if not daemons:
+        yield
+        return
+    log.info('Setting up log rotation with ' + str(daemons))
+    write_rotate_conf(ctx, daemons, log_dir)
+    logrotater = LogRotater(ctx)
+    logrotater.begin()
+    try:
+        yield
+    finally:
+        log.info('Shutting down logrotate')
+        logrotater.end()
+        ctx.cluster.sh('sudo rm /etc/logrotate.d/ceph-test.conf')
+
+
 @contextlib.contextmanager
 def ceph_log(ctx, config):
     """
@@ -172,96 +286,11 @@ def ceph_log(ctx, config):
     # Add logs directory to job's info log file
     update_archive_setting(ctx, 'log', '/var/log/ceph')
 
-    class Rotater(object):
-        stop_event = gevent.event.Event()
-
-        def invoke_logrotate(self):
-            # 1) install ceph-test.conf in /etc/logrotate.d
-            # 2) continuously loop over logrotate invocation with ceph-test.conf
-            while not self.stop_event.is_set():
-                self.stop_event.wait(timeout=30)
-                try:
-                    procs = ctx.cluster.run(
-                          args=['sudo', 'logrotate', '/etc/logrotate.d/ceph-test.conf'],
-                          wait=False,
-                          stderr=StringIO()
-                    )
-                    run.wait(procs)
-                except exceptions.ConnectionLostError as e:
-                    # Some tests may power off nodes during test, in which
-                    # case we will see connection errors that we should ignore.
-                    log.debug("Missed logrotate, node '{0}' is offline".format(
-                        e.node))
-                except EOFError:
-                    # Paramiko sometimes raises this when it fails to
-                    # connect to a node during open_session.  As with
-                    # ConnectionLostError, we ignore this because nodes
-                    # are allowed to get power cycled during tests.
-                    log.debug("Missed logrotate, EOFError")
-                except SSHException:
-                    log.debug("Missed logrotate, SSHException")
-                except run.CommandFailedError as e:
-                    for p in procs:
-                        if p.finished and p.exitstatus != 0:
-                            err = p.stderr.getvalue()
-                            if 'error: error renaming temp state file' in err:
-                                log.info('ignoring transient state error: %s', e)
-                            elif 'is already locked' in err:
-                                # The distro's daily logrotate run holds the
-                                # state file lock. It rotates our logs too (it
-                                # includes /etc/logrotate.d), so skip this
-                                # round instead of failing the job.
-                                log.info('ignoring concurrent logrotate: %s', e)
-                            else:
-                                raise
-                except socket.error as e:
-                    if e.errno in (errno.EHOSTUNREACH, errno.ECONNRESET):
-                        log.debug("Missed logrotate, host unreachable")
-                    else:
-                        raise
-
-        def begin(self):
-            self.thread = gevent.spawn(self.invoke_logrotate)
-
-        def end(self):
-            self.stop_event.set()
-            self.thread.get()
-
-    def write_rotate_conf(ctx, daemons):
-        testdir = teuthology.get_testdir(ctx)
-        remote_logrotate_conf = '%s/logrotate.ceph-test.conf' % testdir
-        rotate_conf_path = os.path.join(os.path.dirname(__file__), 'logrotate.conf')
-        with open(rotate_conf_path) as f:
-            conf = ""
-            for daemon, size in daemons.items():
-                log.info('writing logrotate stanza for {}'.format(daemon))
-                conf += f.read().format(daemon_type=daemon,
-                                        max_size=size)
-                f.seek(0, 0)
-
-            for remote in ctx.cluster.remotes.keys():
-                remote.write_file(remote_logrotate_conf, BytesIO(conf.encode()))
-                remote.sh(
-                    f'sudo mv {remote_logrotate_conf} /etc/logrotate.d/ceph-test.conf && '
-                    'sudo chmod 0644 /etc/logrotate.d/ceph-test.conf && '
-                    'sudo chown root.root /etc/logrotate.d/ceph-test.conf')
-                remote.chcon('/etc/logrotate.d/ceph-test.conf',
-                             'system_u:object_r:etc_t:s0')
-
-    if ctx.config.get('log-rotate'):
-        daemons = ctx.config.get('log-rotate')
-        log.info('Setting up log rotation with ' + str(daemons))
-        write_rotate_conf(ctx, daemons)
-        logrotater = Rotater()
-        logrotater.begin()
     try:
-        yield
+        with log_rotation(ctx, '/var/log/ceph'):
+            yield
 
     finally:
-        if ctx.config.get('log-rotate'):
-            log.info('Shutting down logrotate')
-            logrotater.end()
-            ctx.cluster.sh('sudo rm /etc/logrotate.d/ceph-test.conf')
         if ctx.archive is not None and \
                 not (ctx.config.get('archive-on-error') and ctx.summary['success']):
             # and logs
