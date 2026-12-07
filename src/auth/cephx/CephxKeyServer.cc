@@ -373,12 +373,6 @@ void KeyServer::note_used_pending_key(const EntityName& name, const CryptoKey& k
   used_pending_keys[name] = key;
 }
 
-void KeyServer::clear_used_pending_keys()
-{
-  std::scoped_lock l(lock);
-  used_pending_keys.clear();
-}
-
 std::map<EntityName,CryptoKey> KeyServer::get_used_pending_keys()
 {
   std::map<EntityName,CryptoKey> ret;
