@@ -85,6 +85,15 @@ int ceph_bufferlist_to_iovec(const ceph_bufferlist* bl, struct iovec* iov,
 ceph_bufferlist* ceph_bufferlist_alloc(size_t len);
 
 /**
+ * Capability probe for NFS-Ganesha / other callers: non-zero when
+ * ZeroCopyClient may dirty ObjectCacher when @c client_oc is on
+ * (Allocated bufferlists, and post-FSCrypt ciphertext). Returns zero on
+ * libraries that return -EOPNOTSUPP for ZC I/O under client_oc (this build).
+ * Does not require a mount.
+ */
+int ceph_bufferlist_zerocopy_supports_oc(void);
+
+/**
  * Wrap caller iovecs without copying (ceph::ZeroCopyClient::wrap_static).
  * Caller memory must remain valid until write completion if submitted.
  * Do not use with ObjectCacher — prefer alloc (upper-layer) or claim_iov.
@@ -133,6 +142,7 @@ enum {
  *
  * Incompatible with @c client_oc (default true): returns -EOPNOTSUPP. Disable
  * object cache on the mount for ZC (Ganesha already requires this).
+ * @c ceph_bufferlist_zerocopy_supports_oc() returns 0 on this build.
  *
  * Bufferlists at this API are plaintext. On FSCrypt-enabled inodes the client
  * encrypts/decrypts internally (buffer copies); callers still put/fill

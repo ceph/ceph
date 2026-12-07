@@ -2393,6 +2393,12 @@ extern "C" ceph_bufferlist* ceph_bufferlist_alloc(size_t len)
   return out;
 }
 
+extern "C" int ceph_bufferlist_zerocopy_supports_oc(void)
+{
+  // This build refuses ZeroCopyClient I/O when client_oc is on (-EOPNOTSUPP).
+  return 0;
+}
+
 extern "C" ceph_bufferlist* ceph_bufferlist_wrap_iov(const struct iovec* iov,
                                                      int iovcnt)
 {

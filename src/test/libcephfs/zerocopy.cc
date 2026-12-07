@@ -24,6 +24,7 @@
 #include <string>
 
 #include "gtest/gtest.h"
+#include "include/cephfs/ceph_buffer.h"
 #include "include/cephfs/libcephfs.h"
 #include "include/compat.h"
 
@@ -72,6 +73,13 @@ void zc_mount(struct ceph_mount_info** cmount)
 }
 
 } // namespace
+
+TEST(LibCephFS, ZeroCopySupportsObjectCacherProbe)
+{
+  // No mount required: Ganesha CMake / conf_commit use this symbol.
+  // This branch keeps ZC incompatible with client_oc.
+  ASSERT_EQ(0, ceph_bufferlist_zerocopy_supports_oc());
+}
 
 TEST(LibCephFS, ZeroCopyAsyncRoundTrip)
 {
