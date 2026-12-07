@@ -366,6 +366,67 @@ describe('RgwUserFormComponent', () => {
       );
     });
 
+    it.each(['user quota', 'bucket quota', 'rate limit'])(
+      'should report a failed %s after creation and continue to the list',
+      (failedSetting) => {
+        const requests: string[] = [];
+        const error = { preventDefault: jest.fn() };
+        const request = (setting: string) =>
+          defer(() => {
+            requests.push(setting);
+            return setting === failedSetting ? throwError(error) : observableOf([]);
+          });
+        const createSpy = spyOn(rgwUserService, 'create').and.returnValue(request('create'));
+        spyOn(rgwUserService, 'updateQuota').and.callFake((_uid, args) =>
+          request(`${args.quota_type} quota`)
+        );
+        spyOn(rgwUserService, 'updateUserRateLimit').and.returnValue(request('rate limit'));
+        jest.spyOn(component.rateLimitComponent, 'getRateLimitFormValue').mockReturnValue({
+          enabled: true,
+          max_read_ops: 1,
+          max_write_ops: 1,
+          max_read_bytes: 1,
+          max_write_bytes: 1
+        });
+        component.editing = false;
+        formHelper.setValue('user_id', 'userid', true);
+        formHelper.setValue('user_quota_enabled', true, true);
+        formHelper.setValue('bucket_quota_enabled', true, true);
+
+        component.onSubmit();
+
+        expect(requests).toEqual(['create', 'user quota', 'bucket quota', 'rate limit']);
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        expect(error.preventDefault).toHaveBeenCalledTimes(1);
+        expect(notificationService.show).toHaveBeenCalledWith(
+          NotificationType.error,
+          `Failed to apply ${failedSetting} for user 'userid'`,
+          'Edit the user to apply this setting.'
+        );
+        expect(notificationService.show).toHaveBeenCalledWith(
+          NotificationType.success,
+          `Created Object Gateway user 'userid'`
+        );
+        expect(TestBed.inject(Router).navigate).toHaveBeenCalledWith(['/rgw/user']);
+      }
+    );
+
+    it('should keep the edit form open when a quota update fails', () => {
+      spyOn(rgwUserService, 'updateQuota').and.returnValue(throwError('error'));
+      component.editing = true;
+      formHelper.setValue('user_quota_enabled', true, true);
+      let submitErrors: object;
+      spyOn(component.userForm, 'setErrors').and.callFake((errors) => {
+        submitErrors = { ...errors };
+      });
+
+      component.onSubmit();
+
+      expect(submitErrors).toEqual({ cdSubmitButton: true });
+      expect(notificationService.show).not.toHaveBeenCalled();
+      expect(TestBed.inject(Router).navigate).not.toHaveBeenCalled();
+    });
+
     it('tests update success notification', () => {
       spyOn(rgwUserService, 'update').and.returnValue(observableOf([]));
       component.editing = true;
