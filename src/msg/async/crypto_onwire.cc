@@ -17,10 +17,12 @@
 #include <openssl/params.h>
 
 #include <array>
+#include <atomic>
 #include <iterator>
 #include <mutex>
 #include <numeric> // for std::accumulate()
 #include <optional>
+#include <type_traits>
 
 #define dout_subsys ceph_subsys_ms
 
@@ -64,56 +66,113 @@ using key_t = std::array<std::uint8_t, AES256GCM_KEY_LEN>;
 // https://www.openssl.org/docs/man1.0.2/crypto/EVP_aes_128_gcm.html#GCM-mode
 // https://wiki.openssl.org/index.php/EVP_Authenticated_Encryption_and_Decryption
 // https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf
-class AESGCM_OnWireTxHandler : public ceph::crypto::onwire::TxHandler {
-  CephContext* const cct;
+
+// What the two directions have in common: the cipher context, the key with
+// its updates and the nonce.  Handler is the interface, TxHandler or
+// RxHandler, and decides whether the context encrypts or decrypts.
+template <class Handler>
+class AESGCM_OnWireHandler : public Handler {
+  static constexpr int encrypt = std::is_same_v<Handler, TxHandler>;
+
   const aesgcm_cipher_t& cipher;
-  std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
-  ceph::bufferlist buffer;
-  nonce_t nonce, initial_nonce;
-  bool used_initial_nonce;
-  bool new_nonce_format;  // 64-bit counter?
-  static_assert(sizeof(nonce) == AESGCM_IV_LEN);
+  const bool new_nonce_format;  // 64-bit counter?
+  key_t key;  // the current key, for the key update
+  const bool server_to_client;
+  // written only by the connection's worker thread, read by dump() from
+  // the admin socket thread
+  std::atomic<std::uint64_t> key_period{0};
 
-public:
-  AESGCM_OnWireTxHandler(CephContext* const cct,
-			 const aesgcm_cipher_t& cipher,
-			 const key_t& key,
-			 const nonce_t& nonce,
-			 bool new_nonce_format)
-    : cct(cct),
-      cipher(cipher),
-      ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
-      nonce(nonce), initial_nonce(nonce), used_initial_nonce(false),
-      new_nonce_format(new_nonce_format) {
-    ceph_assert_always(ectx);
-    ceph_assert_always(cipher.key_len <= key.size());
-    ceph_assert_always(static_cast<int>(cipher.key_len) ==
-		       EVP_CIPHER_key_length(cipher.evp()));
-
-    if (1 != EVP_EncryptInit_ex(ectx.get(), cipher.evp(),
-			        nullptr, nullptr, nullptr)) {
-      throw std::runtime_error("EVP_EncryptInit_ex failed");
-    }
-
-    if(1 != EVP_EncryptInit_ex(ectx.get(), nullptr, nullptr,
-			       key.data(), nullptr)) {
-      throw std::runtime_error("EVP_EncryptInit_ex failed");
+  // nullptr leaves a parameter as it is
+  void cipher_init(const EVP_CIPHER* type, const unsigned char* key,
+                   const unsigned char* iv) {
+    if (1 != EVP_CipherInit_ex(ectx.get(), type, nullptr, key, iv, encrypt)) {
+      throw std::runtime_error("EVP_CipherInit_ex failed");
     }
   }
 
+protected:
+  std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
+  nonce_t nonce;
+  static_assert(sizeof(nonce) == AESGCM_IV_LEN);
+
+  // starts a frame with the current nonce and advances the nonce
+  void start_frame() {
+    cipher_init(nullptr, nullptr,
+                reinterpret_cast<const unsigned char*>(&nonce));
+    if (!new_nonce_format) {
+      // msgr2.0: 32-bit counter followed by 64-bit fixed field,
+      // susceptible to overflow!
+      nonce.fixed = nonce.fixed + 1;
+    } else {
+      nonce.counter = nonce.counter + 1;
+    }
+  }
+
+public:
+  AESGCM_OnWireHandler(const aesgcm_cipher_t& cipher,
+                       const key_t& key,
+                       const nonce_t& nonce,
+                       bool new_nonce_format,
+                       bool server_to_client)
+    : cipher(cipher), new_nonce_format(new_nonce_format),
+      key(key), server_to_client(server_to_client),
+      ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
+      nonce(nonce) {
+    ceph_assert_always(ectx);
+    ceph_assert_always(cipher.key_len <= key.size());
+    ceph_assert_always(static_cast<int>(cipher.key_len) ==
+                       EVP_CIPHER_key_length(cipher.evp()));
+    cipher_init(cipher.evp(), nullptr, nullptr);
+    cipher_init(nullptr, key.data(), nullptr);
+  }
+
+  ~AESGCM_OnWireHandler() override {
+    zeroize_for_security(&nonce, sizeof(nonce));
+    zeroize_for_security(key.data(), key.size());
+  }
+
+  std::string_view cipher_name() const override {
+    return cipher.name;
+  }
+
+  void update_key(std::string_view salt) override {
+    const std::uint64_t next =
+      key_period.load(std::memory_order_relaxed) + 1;
+    derive_next_key(key.data(), cipher.key_len, server_to_client, next, salt);
+    cipher_init(nullptr, key.data(), nullptr);
+    key_period.store(next, std::memory_order_relaxed);
+  }
+
+  std::uint64_t get_key_period() const override {
+    return key_period.load(std::memory_order_relaxed);
+  }
+};
+
+class AESGCM_OnWireTxHandler : public AESGCM_OnWireHandler<TxHandler> {
+  CephContext* const cct;
+  ceph::bufferlist buffer;
+  nonce_t initial_nonce;
+  bool used_initial_nonce = false;
+
+public:
+  AESGCM_OnWireTxHandler(CephContext* const cct,
+                         const aesgcm_cipher_t& cipher,
+                         const key_t& key,
+                         const nonce_t& nonce,
+                         bool new_nonce_format,
+                         bool server_to_client)
+    : AESGCM_OnWireHandler(cipher, key, nonce, new_nonce_format,
+                           server_to_client),
+      cct(cct), initial_nonce(nonce) {}
+
   ~AESGCM_OnWireTxHandler() override {
-    ::TOPNSPC::crypto::zeroize_for_security(&nonce, sizeof(nonce));
-    ::TOPNSPC::crypto::zeroize_for_security(&initial_nonce, sizeof(initial_nonce));
+    zeroize_for_security(&initial_nonce, sizeof(initial_nonce));
   }
 
   void reset_tx_handler(const uint32_t* first, const uint32_t* last) override;
 
   void authenticated_encrypt_update(const ceph::bufferlist& plaintext) override;
   ceph::bufferlist authenticated_encrypt_final() override;
-
-  std::string_view cipher_name() const override {
-    return cipher.name;
-  };
 };
 
 void AESGCM_OnWireTxHandler::reset_tx_handler(const uint32_t* first,
@@ -126,21 +185,10 @@ void AESGCM_OnWireTxHandler::reset_tx_handler(const uint32_t* first,
     used_initial_nonce = true;
   }
 
-  if(1 != EVP_EncryptInit_ex(ectx.get(), nullptr, nullptr, nullptr,
-      reinterpret_cast<const unsigned char*>(&nonce))) {
-    throw std::runtime_error("EVP_EncryptInit_ex failed");
-  }
+  start_frame();
 
   ceph_assert(buffer.get_append_buffer_unused_tail_length() == 0);
   buffer.reserve(std::accumulate(first, last, AESGCM_TAG_LEN));
-
-  if (!new_nonce_format) {
-    // msgr2.0: 32-bit counter followed by 64-bit fixed field,
-    // susceptible to overflow!
-    nonce.fixed = nonce.fixed + 1;
-  } else {
-    nonce.counter = nonce.counter + 1;
-  }
 }
 
 void AESGCM_OnWireTxHandler::authenticated_encrypt_update(
@@ -199,41 +247,9 @@ ceph::bufferlist AESGCM_OnWireTxHandler::authenticated_encrypt_final()
 }
 
 // RX PART
-class AESGCM_OnWireRxHandler : public ceph::crypto::onwire::RxHandler {
-  const aesgcm_cipher_t& cipher;
-  std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
-  nonce_t nonce;
-  bool new_nonce_format;  // 64-bit counter?
-  static_assert(sizeof(nonce) == AESGCM_IV_LEN);
-
+class AESGCM_OnWireRxHandler : public AESGCM_OnWireHandler<RxHandler> {
 public:
-  AESGCM_OnWireRxHandler(CephContext* const cct,
-			 const aesgcm_cipher_t& cipher,
-			 const key_t& key,
-			 const nonce_t& nonce,
-			 bool new_nonce_format)
-    : cipher(cipher),
-      ectx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free),
-      nonce(nonce), new_nonce_format(new_nonce_format) {
-    ceph_assert_always(ectx);
-    ceph_assert_always(cipher.key_len <= key.size());
-    ceph_assert_always(static_cast<int>(cipher.key_len) ==
-		       EVP_CIPHER_key_length(cipher.evp()));
-
-    if (1 != EVP_DecryptInit_ex(ectx.get(), cipher.evp(),
-			        nullptr, nullptr, nullptr)) {
-      throw std::runtime_error("EVP_DecryptInit_ex failed");
-    }
-
-    if(1 != EVP_DecryptInit_ex(ectx.get(), nullptr, nullptr,
-			       key.data(), nullptr)) {
-      throw std::runtime_error("EVP_DecryptInit_ex failed");
-    }
-  }
-
-  ~AESGCM_OnWireRxHandler() override {
-    ::TOPNSPC::crypto::zeroize_for_security(&nonce, sizeof(nonce));
-  }
+  using AESGCM_OnWireHandler::AESGCM_OnWireHandler;
 
   std::uint32_t get_extra_size_at_final() override {
     return AESGCM_TAG_LEN;
@@ -241,26 +257,11 @@ public:
   void reset_rx_handler() override;
   void authenticated_decrypt_update(ceph::bufferlist& bl) override;
   void authenticated_decrypt_update_final(ceph::bufferlist& bl) override;
-
-  std::string_view cipher_name() const override {
-    return cipher.name;
-  };
 };
 
 void AESGCM_OnWireRxHandler::reset_rx_handler()
 {
-  if(1 != EVP_DecryptInit_ex(ectx.get(), nullptr, nullptr, nullptr,
-	reinterpret_cast<const unsigned char*>(&nonce))) {
-    throw std::runtime_error("EVP_DecryptInit_ex failed");
-  }
-
-  if (!new_nonce_format) {
-    // msgr2.0: 32-bit counter followed by 64-bit fixed field,
-    // susceptible to overflow!
-    nonce.fixed = nonce.fixed + 1;
-  } else {
-    nonce.counter = nonce.counter + 1;
-  }
+  start_frame();
 }
 
 void AESGCM_OnWireRxHandler::authenticated_decrypt_update(
@@ -416,12 +417,14 @@ ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
 
   rxtx_t ret{
     std::make_unique<AESGCM_OnWireRxHandler>(
-      cct, cipher, rx_key, crossed ? tx_nonce : rx_nonce, new_nonce_format),
+      cipher, rx_key, crossed ? tx_nonce : rx_nonce, new_nonce_format,
+      rx_server_to_client),
     std::make_unique<AESGCM_OnWireTxHandler>(
-      cct, cipher, tx_key, crossed ? rx_nonce : tx_nonce, new_nonce_format)
+      cct, cipher, tx_key, crossed ? rx_nonce : tx_nonce, new_nonce_format,
+      tx_server_to_client)
   };
-  ::TOPNSPC::crypto::zeroize_for_security(rx_key.data(), rx_key.size());
-  ::TOPNSPC::crypto::zeroize_for_security(tx_key.data(), tx_key.size());
+  zeroize_for_security(rx_key.data(), rx_key.size());
+  zeroize_for_security(tx_key.data(), tx_key.size());
   return ret;
 }
 

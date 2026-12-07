@@ -96,6 +96,15 @@ struct TxHandler {
   virtual ceph::bufferlist authenticated_encrypt_final() = 0;
 
   virtual std::string_view cipher_name() const = 0;
+
+  // Key update (CEPH_MSGR2_FEATURE_KEY_UPDATE): replaces the key with the
+  // next one of this direction, see derive_next_key(), and wipes the old
+  // one.  Call it right after the KEY_UPDATE frame carrying the salt was
+  // encrypted.  The nonce counter goes on.
+  virtual void update_key(std::string_view salt) = 0;
+
+  // the number of key updates so far
+  virtual std::uint64_t get_key_period() const = 0;
 };
 
 class RxHandler {
@@ -121,20 +130,26 @@ public:
   virtual void authenticated_decrypt_update_final(ceph::bufferlist& bl) = 0;
 
   virtual std::string_view cipher_name() const = 0;
+
+  // Key update: as TxHandler::update_key(), called right after the
+  // KEY_UPDATE frame was decrypted.
+  virtual void update_key(std::string_view salt) = 0;
+
+  virtual std::uint64_t get_key_period() const = 0;
 };
 
-// One step of the key schedule of a direction, K(t+1) = KDF(s, Label,
-// Context, L, K(t)) as in the key update scheme of BSI TR-02102-1
-// (section 3.3), with HKDF as the KDF:
+// Key update of TR-02102-1 (section 3.3), K(t+1) = KDF(s, Label, Context,
+// L, K(t)), with HKDF as the KDF:
 //
 //   K(t+1) = HKDF-H(salt = s, ikm = K(t),
 //                   info = "ceph msgr2 key update" || d || t, L)
 //
-// where s is a salt of KEY_UPDATE_SALT_LEN bytes, d the direction (0 from
-// client to server, 1 from server to client) so that the two directions
-// get distinct keys, t the new period as a little-endian u64, L the key
-// length, and H SHA-384 for AES-256-GCM and SHA-256 for AES-128-GCM.  key
-// holds K(t) on entry and K(t+1) on return; nothing else is left behind.
+// where s is the random salt of the KEY_UPDATE frame
+// (KEY_UPDATE_SALT_LEN bytes), d the direction (0 from client to server,
+// 1 from server to client) so that the two directions get distinct keys,
+// t the new period as a little-endian u64, L the key length, and H
+// SHA-384 for AES-256-GCM and SHA-256 for AES-128-GCM.  key holds K(t)
+// on entry and K(t+1) on return; nothing else is left behind.
 static constexpr std::size_t KEY_UPDATE_SALT_LEN = 32;
 void derive_next_key(unsigned char* key, std::size_t key_len,
                      bool server_to_client, std::uint64_t period,
@@ -146,12 +161,12 @@ void derive_next_key(unsigned char* key, std::size_t key_len,
 //                 || d || 0, L)
 //
 // i.e. derive_next_key() with t = 0 and an all-zero salt, where K is the
-// key in the connection secret.  The two directions then never share a
-// key, and the nonce of each key is unique by construction (a 64-bit
-// counter that the sender refuses to wrap), not just with high
-// probability: the fixed fields of the two nonces are random and could be
-// equal.  secure mode keeps one key for both directions for
-// compatibility.
+// key in the connection secret.  Updates start at t = 1, so K(0) is never
+// derived again.  The two directions then never share a key, and the
+// nonce of each key is unique by construction (a 64-bit counter that the
+// sender refuses to wrap), not just with high probability: the fixed
+// fields of the two nonces are random and could be equal.  secure mode
+// keeps one key for both directions for compatibility.
 void derive_first_key(unsigned char* key, std::size_t key_len,
                       bool server_to_client);
 
