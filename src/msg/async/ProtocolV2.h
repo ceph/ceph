@@ -84,8 +84,8 @@ private:
   State state;
   uint64_t peer_supported_features;  // CEPH_MSGR2_FEATURE_*
 
-  // ephemeral key exchange (forward secrecy), see ms_pfs; the options,
-  // shared by the messenger's connections
+  // ephemeral key exchange (forward secrecy), see ms_pfs, and key
+  // update; the options, shared by the messenger's connections
   const Msgr2KexConfig& kex_conf;
   // the key exchange in use; on the client, offered_key_exchanges holds
   // one per group until the server has picked one
@@ -96,6 +96,12 @@ private:
   std::vector<ceph::bufferlist> peer_key_shares;  // server: client's offers
   uint64_t get_supported_features() const;
   bool is_key_share_negotiated() const;
+
+  // key update (CEPH_MSGR2_FEATURE_KEY_UPDATE), see ms_key_update_bytes
+  uint64_t tx_key_bytes = 0;  // encrypted with the current tx key
+  ceph::coarse_mono_time tx_key_stamp;  // when it was set
+  void reset_key_update();
+  bool maybe_update_tx_key(uint64_t len);
   bool answer_key_share();
   bool pick_key_exchange();
   bool check_key_exchange(bool is_client, uint32_t con_mode);
@@ -226,6 +232,7 @@ private:
 
   Ct<ProtocolV2> *handle_keepalive2(ceph::bufferlist &payload);
   Ct<ProtocolV2> *handle_keepalive2_ack(ceph::bufferlist &payload);
+  Ct<ProtocolV2> *handle_key_update(ceph::bufferlist &payload);
 
   Ct<ProtocolV2> *handle_message_ack(ceph::bufferlist &payload);
 

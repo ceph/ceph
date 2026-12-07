@@ -1134,6 +1134,34 @@ options:
   - ms_pfs
   flags:
   - startup
+- name: ms_key_update_bytes
+  type: size
+  level: advanced
+  desc: Replace the stream key after this many bytes in one direction
+  long_desc: In the secure modes, a connection replaces the key it sends
+    with after it has encrypted this many bytes with it, if the peer
+    supports key updates.  The new key is derived from the old one, which
+    is then wiped, so the traffic encrypted before a key update stays
+    protected if a later key leaks, and each key protects a bounded amount
+    of data.  0 turns the byte limit off.
+  default: 64_G
+  see_also:
+  - ms_key_update_interval
+  flags:
+  - startup
+- name: ms_key_update_interval
+  type: secs
+  level: advanced
+  desc: Replace the stream key after this many seconds
+  long_desc: In the secure modes, a connection replaces the key it sends
+    with when it sends a frame and the key is older than this, if the peer
+    supports key updates.  See ms_key_update_bytes.  0 turns the time
+    limit off.
+  default: 1_hr
+  see_also:
+  - ms_key_update_bytes
+  flags:
+  - startup
 - name: ms_osd_compress_mode
   type: str
   level: advanced

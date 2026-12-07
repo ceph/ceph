@@ -65,7 +65,8 @@ enum class Tag : __u8 {
   KEEPALIVE2_ACK,
   ACK,
   COMPRESSION_REQUEST,
-  COMPRESSION_DONE
+  COMPRESSION_DONE,
+  KEY_UPDATE
 };
 
 struct segment_t {
@@ -942,6 +943,25 @@ struct CompressionDoneFrame : public ControlFrame<CompressionDoneFrame,
 
   inline bool &is_compress() { return get_val<0>(); }
   inline uint32_t &method() { return get_val<1>(); }
+
+protected:
+  using ControlFrame::ControlFrame;
+};
+
+// Sent in secure mode, if both peers support CEPH_MSGR2_FEATURE_KEY_UPDATE,
+// to replace the key of the sender's direction.  It is encrypted with the
+// old key; every later frame in that direction uses the new key, see
+// ceph::crypto::onwire::TxHandler::update_key().  The period counts the
+// key updates of the direction, starting at 1.
+struct KeyUpdateFrame : public ControlFrame<KeyUpdateFrame,
+                                            uint64_t,     // period
+                                            bufferlist> { // salt
+  static const Tag tag = Tag::KEY_UPDATE;
+  using ControlFrame::Encode;
+  using ControlFrame::Decode;
+
+  inline uint64_t &period() { return get_val<0>(); }
+  inline bufferlist &salt() { return get_val<1>(); }
 
 protected:
   using ControlFrame::ControlFrame;
