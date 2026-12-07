@@ -27,7 +27,6 @@
 #include <boost/config/warning_disable.hpp>
 #include <boost/fusion/include/std_pair.hpp>
 #include <boost/range/adaptor/reversed.hpp>
-#include <boost/tokenizer.hpp>
 
 #include "MDSRank.h"
 #include "Locker.h"
@@ -7324,16 +7323,23 @@ void Server::mirror_info_removexattr_handler(CInode *cur, InodeStoreBase::xattr_
 int Server::bal_rank_mask_xattr_validate(CInode *cur, const InodeStoreBase::xattr_map_const_ptr xattrs,
                                        XattrOp *xattr_op) {
   int r = xattr_validate(cur, xattrs, xattr_op->xattr_name, xattr_op->op, xattr_op->flags);
-  if (r < 0)
+  if (r < 0) {
     return r;
+  }
 
   if (xattr_op->op == CEPH_MDS_OP_RMXATTR) {
     return 0;
   }
 
+  if (!cur->is_dir()) {
+    dout(10) << __func__ << " not a directory " << *cur << dendl;
+    return -EINVAL;
+  }
+
   std::string value = xattr_op->xattr_value.to_str();
-  if (value == "-1")
+  if (value == "-1") {
     return 0;
+  }
 
   CachedStackStringStream css;
   max_mds_bitset_t rank_mask_bitset;
@@ -7406,7 +7412,11 @@ void Server::handle_client_setxattr(const MDRequestRef& mdr)
   if (!mds->locker->acquire_locks(mdr, lov))
     return;
 
-  if (!check_access(mdr, cur, MAY_WRITE))
+  int access = MAY_WRITE;
+  if (is_policy_ceph_xattr(name)) {
+    access |= MAY_SET_VXATTR;
+  }
+  if (!check_access(mdr, cur, access))
     return;
 
   size_t len = req->get_data().length();
@@ -7501,6 +7511,10 @@ void Server::handle_client_removexattr(const MDRequestRef& mdr)
   if (!mds->locker->acquire_locks(mdr, lov))
     return;
 
+  if (is_policy_ceph_xattr(name) &&
+      !check_access(mdr, cur, MAY_WRITE | MAY_SET_VXATTR)) {
+    return;
+  }
 
   auto handler = Server::get_xattr_or_default_handler(name);
   bufferlist bl;

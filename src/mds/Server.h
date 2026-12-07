@@ -562,6 +562,13 @@ private:
            xattr_name == "ceph.dir.bal.mask";
   }
 
+  // xattrs that are kept in the xattr map, but decide where metadata
+  // lives: like the ceph.dir.* vxattrs, changing them needs the 'p' flag
+  // of the MDS caps.
+  static bool is_policy_ceph_xattr(std::string_view xattr_name) {
+    return xattr_name == "ceph.dir.bal.mask";
+  }
+
   void reply_client_request(const MDRequestRef& mdr, const ref_t<MClientReply> &reply);
   void flush_session(Session *session, MDSGatherBuilder& gather);
 
