@@ -531,6 +531,10 @@ int BlueStore::__restore_allocator(
   std::function<bool(uint64_t offset, uint64_t length)> notify_is_free,
   uint64_t *num, uint64_t *bytes)
 {
+  if (!allocator_restored) {
+    dout(1) << "Failing; allocator was not restored" << dendl;
+    return -1;
+  }
   utime_t start_time = ceph_clock_now();
   BlueFS::FileReader *p_temp_handle = nullptr;
   int ret = bluefs->open_for_read(allocator_dir, allocator_file, &p_temp_handle, false);
@@ -692,6 +696,7 @@ int BlueStore::restore_allocator(Allocator* dest_allocator, uint64_t *num, uint6
     std::uniform_real_distribution<> ur(0.0, 1.0);
     if (ur(rng) < cct->_conf->bluestore_debug_inject_allocation_from_file_failure) {
       derr << __func__ << " failure injected." << dendl;
+      allocator_restored = false;
       return -1;
     }
   }
@@ -700,7 +705,9 @@ int BlueStore::restore_allocator(Allocator* dest_allocator, uint64_t *num, uint6
     temp_allocator->init_add_free(offset, length);
     return true;
   };
+  allocator_restored = true;
   int ret = __restore_allocator(notify_is_free, num, bytes);
+  allocator_restored = (ret == 0);
   if (ret != 0) {
     return ret;
   }
