@@ -565,6 +565,66 @@ TEST(FSEnt, FileCreateTemp)
   EXPECT_TRUE(sf::is_regular_file(tp));
 }
 
+TEST(FSEnt, MergeReadsDiskNamesOnlyForSpreadTags)
+{
+  struct CountingFS : nsfs::POSIXStrategy {
+    unsigned reads = 0;
+    int get_xattrs(const DoutPrefixProvider* dpp, int fd, nsfs::xattr_map_t& attrs,
+                   optional_yield y, const nsfs::FSIdentity& id) override {
+      ++reads;
+      return POSIXStrategy::get_xattrs(dpp, fd, attrs, y, id);
+    }
+  } fs;
+  nsfs::NooBaaXattrStrategy noobaa;
+  nsfs::Directory dir(base_path, nullptr, env->cct.get(), &fs);
+  strategies->seed(&dir);
+  ASSERT_EQ(dir.open(env->dpp), 0);
+  nsfs::File file(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+
+  Attrs attrs;
+  attrs[RGW_ATTR_ETAG].append("etag");
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, attrs, nullptr,
+                             nsfs::AttrWriteMode::MERGE), 0);
+  EXPECT_EQ(fs.reads, 0u);
+
+  const char tag[] = "user.noobaa.tag.color";
+  ASSERT_EQ(::fsetxattr(file.get_fd(), tag, "red", 3, 0), 0);
+  file.set_xattr_strategy(&noobaa);
+  attrs.clear();
+  const std::vector<std::string> remove{RGW_ATTR_TAGS};
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, attrs, nullptr,
+                             nsfs::AttrWriteMode::MERGE, &remove), 0);
+  EXPECT_EQ(fs.reads, 1u);
+  EXPECT_EQ(::fgetxattr(file.get_fd(), tag, nullptr, 0), -1);
+  EXPECT_EQ(errno, ENODATA);
+}
+
+TEST(FSEnt, PublishUsesTheFilesystemStrategyForAnAbsentName)
+{
+  // Model a filesystem with a native replace operation, as GPFS has.
+  struct NativeReplaceFS : nsfs::POSIXStrategy {
+    unsigned replaces = 0;
+    int link_temp_file(int fd, int dir_fd, const std::string& name,
+                       const DoutPrefixProvider* dpp, optional_yield y,
+                       const nsfs::FSIdentity& id, bool expect_absent) override {
+      EXPECT_TRUE(expect_absent);
+      ++replaces;
+      return POSIXStrategy::link_temp_file(fd, dir_fd, name, dpp, y, id);
+    }
+  } fs;
+  nsfs::Directory dir(base_path, nullptr, env->cct.get(), &fs);
+  strategies->seed(&dir);
+  ASSERT_EQ(dir.open(env->dpp), 0);
+  nsfs::File file(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, null_yield, nullptr, true), 0);
+  ASSERT_EQ(file.link_temp_file(env->dpp, null_yield, "tmp"), 0);
+  nsfs::File conditional(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(conditional.create(env->dpp, null_yield, nullptr, true), 0);
+  EXPECT_EQ(conditional.link_temp_file(env->dpp, null_yield, "tmp", true), -EEXIST);
+  EXPECT_EQ(fs.replaces, 1u);
+}
+
 TEST(FSEnt, FileBase)
 {
   std::string fname = get_test_name();
@@ -9028,6 +9088,42 @@ TEST_F(NSFSBucketTest, AnRGWWriteAfterAListingRebuildsNothing)
   EXPECT_EQ(uint64_t(bc->reconcile_count), reconciles);
   EXPECT_EQ(uint64_t(bc->rebuild_count), rebuilds);
   EXPECT_GT(uint64_t(bc->entry_check_count), compared);
+}
+
+TEST_F(NSFSBucketTest, ListingIncludesXattrChangedDuringPublish)
+{
+  // Exercise the row inserted by the PUT on a populated cache.
+  ConfSetting cached("rgw_nsfs_listing_revalidate", "false");
+  ASSERT_TRUE(listed(bucket.get(), env->dpp).empty());
+  const auto hold = [&](bool enable, std::map<std::string, std::string>* out) {
+    return driver->driver_hint(env->dpp, "inject-hold-after-publish",
+                               {{"bucket", testname}, {"enable", enable ? "true" : "false"}},
+                               out);
+  };
+  ASSERT_EQ(hold(true, nullptr), 0);
+  const auto disk = static_cast<NSFSBucket*>(bucket.get())->xattr_strategy()
+      ->disk_name(RGW_ATTR_STORAGE_CLASS);
+  std::thread editor([&] {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::map<std::string, std::string> out;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (hold(true, &out) < 0 || out["waiting"] == "true") {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(out["waiting"], "true");
+    EXPECT_EQ(::setxattr((bucket_path() / "k").c_str(), disk.c_str(), "GLACIER", 7, 0), 0);
+    EXPECT_EQ(hold(false, nullptr), 0);
+  });
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body", "text/plain");
+  editor.join();
+
+  rgw::sal::Bucket::ListParams params;
+  rgw::sal::Bucket::ListResults results;
+  ASSERT_EQ(bucket->list(env->dpp, params, 100, results, null_yield), 0);
+  ASSERT_EQ(results.objs.size(), 1u);
+  EXPECT_EQ(results.objs.front().meta.storage_class, "GLACIER");
 }
 
 /* RGW records a directory's stat right after its own change, so an

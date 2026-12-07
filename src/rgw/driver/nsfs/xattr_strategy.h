@@ -19,6 +19,7 @@
 
 #include <linux/stat.h>
 
+#include "include/function2.hpp"
 #include "rgw_acl.h"
 #include "rgw_sal.h"
 
@@ -39,6 +40,8 @@ namespace rgw { namespace sal { namespace nsfs {
  * data rather than of the machine it is running on. */
 class XattrStrategy {
 public:
+  using DiskNames = fu2::function_view<const std::vector<std::string>&() const>;
+
   virtual ~XattrStrategy() = default;
 
   /* Whether the driver writes attributes in this format.  NooBaa's is
@@ -103,7 +106,7 @@ public:
   }
 
   virtual bool disk_attrs(const std::string& key, const bufferlist& val,
-			  const std::vector<std::string>& current,
+			  DiskNames current,
 			  xattr_map_t& to_write,
 			  std::vector<std::string>& to_remove) const {
     return false;
@@ -243,7 +246,7 @@ public:
 			Attrs& out) const override;
   bool parses_disk_attr(const std::string& disk) const override;
   bool disk_attrs(const std::string& key, const bufferlist& val,
-		  const std::vector<std::string>& current,
+		  DiskNames current,
 		  xattr_map_t& to_write,
 		  std::vector<std::string>& to_remove) const override;
 
