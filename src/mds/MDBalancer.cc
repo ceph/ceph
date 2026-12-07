@@ -678,6 +678,16 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
     }
   }
 
+  // Keep the load of every rank, in my mask or not: prep_rebalance() and
+  // mantle_prep_rebalance() index mds_load by rank once it is complete.
+  {
+    auto em = mds_load.emplace(std::piecewise_construct, std::forward_as_tuple(who), std::forward_as_tuple(m->get_load()));
+    if (!em.second) {
+      em.first->second = m->get_load();
+    }
+  }
+  mds_import_map[who] = m->get_import_map();
+
   mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
 
   max_mds_bitset_t my_bal_rank_mask_bitset;
@@ -704,23 +714,11 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
   }
 
   bal_rank_mask_bitset = my_bal_rank_mask_bitset;
-  num_mdss_in_rank_mask_bitset = bal_rank_mask_bitset.count();
 
-  if (bal_rank_mask_bitset.test(who)) {
-    {
-        auto em = mds_load.emplace(std::piecewise_construct, std::forward_as_tuple(who), std::forward_as_tuple(m->get_load()));
-        if (!em.second) {
-          em.first->second = m->get_load();
-        }
-    }
-    mds_import_map[who] = m->get_import_map();
-  }
-
-  if (num_mdss_in_rank_mask_bitset)
+  if (bal_rank_mask_bitset.any())
   {
     unsigned cluster_size = mds->get_mds_map()->get_num_in_mds();
-    cluster_size = std::min(cluster_size, num_mdss_in_rank_mask_bitset);
-    if (mds_load.size() == cluster_size && cluster_size > 1) {
+    if (mds_load.size() == cluster_size) {
       // let's go!
       //export_empties();  // no!
 
@@ -975,8 +973,14 @@ void MDBalancer::prep_rebalance(int beat)
       load_map.insert(pair<double,mds_rank_t>( l, i ));
     }
 
-    // target load
-    target_load = total_load / (double)num_mdss_in_rank_mask_bitset;
+    if (load_map.empty()) {
+      dout(7) << "no rank of my mask is in the cluster, doing nothing." << dendl;
+      return;
+    }
+
+    // target load: only the ranks of my mask that are in the cluster
+    // count, a mask may name ranks beyond it
+    target_load = total_load / (double)load_map.size();
     dout(7) << "my load " << my_load
 	    << "   target " << target_load
 	    << "   total " << total_load

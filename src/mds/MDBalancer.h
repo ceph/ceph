@@ -200,6 +200,5 @@ private:
 
   // rank mask
   max_mds_bitset_t bal_rank_mask_bitset;
-  uint32_t num_mdss_in_rank_mask_bitset;
 };
 #endif
