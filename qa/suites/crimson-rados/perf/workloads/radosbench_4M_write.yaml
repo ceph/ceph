@@ -11,6 +11,11 @@ tasks:
         run_monitoring_list:
         - collectl
         time: 60
+        # Each process stops after max_objects writes or after 'time',
+        # whichever comes first: at most 2 x 2500 x 4 MiB, about 20 GiB of
+        # data. Fast nodes otherwise fill the OSDs within the run, and the
+        # writes paused on the full pool never complete.
+        max_objects: 2500
         write_only: true
     cluster:
       user: 'ubuntu'
