@@ -8,7 +8,7 @@ import {
 
 import _ from 'lodash';
 import { Observable, of as observableOf, timer as observableTimer } from 'rxjs';
-import { map, switchMapTo, take } from 'rxjs/operators';
+import { map, switchMap, switchMapTo, take } from 'rxjs/operators';
 
 import { hasMirroringMdsCaps } from '~/app/ceph/cephfs/cephfs-utils';
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
@@ -647,14 +647,19 @@ export class CdValidators {
    *   taken into account.
    * @param callback Callback function that is called after the validation
    *   has been done.
+   * @param oldPasswordFn Function that returns the current password. When it
+   *   matches the control value, the validator fails with `notmatch` even if
+   *   the policy service reports the password as valid.
    * @return {AsyncValidatorFn} Returns an asynchronous validator function
    *   that returns an error map with the `passwordPolicy` property if the
-   *   validation check fails, otherwise `null`.
+   *   validation check fails, or `notmatch` if the current password is reused,
+   *   otherwise `null`.
    */
   static passwordPolicy(
     userServiceThis: any,
     usernameFn?: Function,
-    callback?: (valid: boolean, credits?: number, valuation?: string) => void
+    callback?: (valid: boolean, credits?: number, valuation?: string) => void,
+    oldPasswordFn?: () => string
   ): AsyncValidatorFn {
     return (control: AbstractControl): Observable<ValidationErrors | null> => {
       if (control.pristine || control.value === '') {
@@ -667,9 +672,35 @@ export class CdValidators {
       if (_.isFunction(usernameFn)) {
         username = usernameFn();
       }
+      const currentPassword = () => (_.isFunction(oldPasswordFn) ? oldPasswordFn() : null);
+      const reusesCurrentPassword = () => {
+        const oldPassword = currentPassword();
+        return !!oldPassword && !!control.value && control.value === oldPassword;
+      };
       return observableTimer(DUE_TIMER).pipe(
-        switchMapTo(_.invoke(userServiceThis, 'validatePassword', control.value, username)),
+        switchMap(() => {
+          const oldPassword = currentPassword();
+          if (reusesCurrentPassword()) {
+            return observableOf({ valid: false, credits: 0, valuation: null });
+          }
+          return _.invoke(
+            userServiceThis,
+            'validatePassword',
+            control.value,
+            username,
+            oldPassword
+          );
+        }),
         map((resp: { valid: boolean; credits: number; valuation: string }) => {
+          // A response for an earlier value can arrive after the user edits the
+          // current password. Re-check here so that result cannot mark a reused
+          // password as valid.
+          if (reusesCurrentPassword()) {
+            if (_.isFunction(callback)) {
+              callback(false, resp?.credits, resp?.valuation);
+            }
+            return { notmatch: true };
+          }
           if (_.isFunction(callback)) {
             callback(resp.valid, resp.credits, resp.valuation);
           }

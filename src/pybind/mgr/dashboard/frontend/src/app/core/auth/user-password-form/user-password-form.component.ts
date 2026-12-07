@@ -1,5 +1,5 @@
 import { Component } from '@angular/core';
-import { Validators } from '@angular/forms';
+import { AbstractControl, Validators } from '@angular/forms';
 import { Router } from '@angular/router';
 
 import _ from 'lodash';
@@ -26,15 +26,16 @@ export class UserPasswordFormComponent {
   action: string;
   resource: string;
   passwordPolicyHelpText = '';
-  passwordStrengthLevelClass: string;
-  passwordValuation: string;
+  formError = '';
+  readonly passwordReuseMessage = $localize`The new password must be different from the current password.`;
   icons = Icons;
   INVALID_TEXTS = {
-    required: 'This field is required',
-    notmatch: 'The old and new passwords must be different',
-    match: "Password confirmation doesn't match the new password.",
+    required: $localize`This field is required`,
+    notmatch: '',
+    match: $localize`Password confirmation doesn't match the new password.`,
     passwordPolicy: ''
   };
+  private passwordReuseCheckInProgress = false;
 
   constructor(
     public actionLabels: ActionLabelsI18n,
@@ -47,7 +48,17 @@ export class UserPasswordFormComponent {
   ) {
     this.action = this.actionLabels.CHANGE;
     this.resource = $localize`password`;
+    this.INVALID_TEXTS.notmatch = this.passwordReuseMessage;
     this.createForm();
+  }
+
+  get passwordReused(): boolean {
+    if (!this.userForm) {
+      return false;
+    }
+    const oldPassword = this.userForm.getValue('oldpassword');
+    const newPassword = this.userForm.getValue('newpassword');
+    return !!oldPassword && !!newPassword && oldPassword === newPassword;
   }
 
   createForm() {
@@ -58,42 +69,22 @@ export class UserPasswordFormComponent {
       {
         oldpassword: [
           null,
-          [
-            Validators.required,
-            CdValidators.custom('notmatch', () => {
-              return (
-                this.userForm &&
-                this.userForm.getValue('newpassword') === this.userForm.getValue('oldpassword')
-              );
-            })
-          ]
+          [Validators.required, CdValidators.custom('notmatch', () => this.passwordReused)]
         ],
         newpassword: [
           null,
-          [
-            Validators.required,
-            CdValidators.custom('notmatch', () => {
-              return (
-                this.userForm &&
-                this.userForm.getValue('oldpassword') === this.userForm.getValue('newpassword')
-              );
-            })
-          ],
+          [Validators.required, CdValidators.custom('notmatch', () => this.passwordReused)],
           [
             CdValidators.passwordPolicy(
               this.userService,
               () => this.authStorageService.getUsername(),
-              (_valid: boolean, credits, valuation: string) => {
-                /* `passwordStrengthLevelClass` and `passwordValuation` is used in LoginPasswordFormComponent
-                 * These values are not needed in this component after carbonization.
-                 * @TODO: Need to remove once the LoginPasswordFormComponent is carbonized.
-                 */
-                this.passwordStrengthLevelClass =
-                  this.passwordPolicyService.mapCreditsToCssClass(credits);
-                this.passwordValuation = _.defaultTo(valuation, '');
-
+              (_valid: boolean, _credits: number, valuation: string) => {
+                if (this.passwordReused) {
+                  return;
+                }
                 this.INVALID_TEXTS['passwordPolicy'] = _.defaultTo(valuation, '');
-              }
+              },
+              () => this.userForm?.getValue('oldpassword')
             )
           ]
         ],
@@ -104,15 +95,32 @@ export class UserPasswordFormComponent {
       }
     );
 
+    this.userForm.valueChanges.subscribe(() => {
+      this.formError = '';
+    });
     this.userForm.get('oldpassword').valueChanges.subscribe(() => {
       this.userForm.get('newpassword').updateValueAndValidity({ emitEvent: false });
+      this.enforceDifferentPassword();
     });
     this.userForm.get('newpassword').valueChanges.subscribe(() => {
       this.userForm.get('oldpassword').updateValueAndValidity({ emitEvent: false });
+      this.enforceDifferentPassword();
+    });
+    this.userForm.get('newpassword').statusChanges.subscribe(() => {
+      this.enforceDifferentPassword();
     });
   }
 
   onSubmit() {
+    this.formError = '';
+    if (this.passwordReused) {
+      this.enforceDifferentPassword();
+      // Set the form error after cdSubmitButton. That handler revalidates the
+      // form and would clear a message assigned before it runs.
+      this.userForm.setErrors({ cdSubmitButton: true });
+      this.formError = this.passwordReuseMessage;
+      return;
+    }
     if (this.userForm.pristine) {
       return;
     }
@@ -121,8 +129,12 @@ export class UserPasswordFormComponent {
     const newPassword = this.userForm.getValue('newpassword');
     this.userService.changePassword(username, oldPassword, newPassword).subscribe(
       () => this.onPasswordChange(),
-      () => {
+      (error) => {
         this.userForm.setErrors({ cdSubmitButton: true });
+        if (_.isFunction(error?.preventDefault)) {
+          error.preventDefault();
+        }
+        this.formError = this.passwordChangeError(error);
       }
     );
   }
@@ -132,7 +144,36 @@ export class UserPasswordFormComponent {
    * Override this in derived classes to change the behaviour.
    */
   onPasswordChange() {
-    this.notificationService.show(NotificationType.success, $localize`Updated user password"`);
+    this.notificationService.show(NotificationType.success, $localize`Updated user password`);
     this.router.navigate(['/login']);
+  }
+
+  private enforceDifferentPassword() {
+    if (this.passwordReuseCheckInProgress || !this.passwordReused) {
+      return;
+    }
+    this.passwordReuseCheckInProgress = true;
+    this.applyPasswordReuseError(this.userForm.get('oldpassword'));
+    this.applyPasswordReuseError(this.userForm.get('newpassword'));
+    this.passwordReuseCheckInProgress = false;
+  }
+
+  private applyPasswordReuseError(control: AbstractControl) {
+    if (!control.hasError('notmatch')) {
+      control.setErrors({ ...(control.errors || {}), notmatch: true });
+    }
+    // Touched is required for the invalid icon. Dirty is already set by typing;
+    // marking dirty here would also clear pristine and start a policy request.
+    if (!control.touched) {
+      control.markAsTouched();
+    }
+  }
+
+  private passwordChangeError(error: { error?: { detail?: unknown } }): string {
+    const detail = error?.error?.detail;
+    if (_.isString(detail) && detail.length > 0) {
+      return detail;
+    }
+    return $localize`Failed to change the password.`;
   }
 }

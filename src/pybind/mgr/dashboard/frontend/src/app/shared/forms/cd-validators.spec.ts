@@ -747,6 +747,53 @@ describe('CdValidators', () => {
       expect(callbackCalled).toBeTruthy();
     }));
 
+    it('should reject a password equal to the current password', fakeAsync(() => {
+      const validatePassword = jasmine
+        .createSpy('validatePassword')
+        .and.returnValue(observableOf({ valid: true, credits: 17, valuation: 'foo' }));
+      const passwordControl = new FormControl(
+        '',
+        null,
+        CdValidators.passwordPolicy(
+          { validatePassword },
+          () => 'admin',
+          () => {
+            callbackCalled = true;
+          },
+          () => 'abc'
+        )
+      );
+      passwordControl.markAsDirty();
+      passwordControl.setValue('abc');
+      tick(500);
+      expect(validatePassword).not.toHaveBeenCalled();
+      expect(passwordControl.hasError('notmatch')).toBe(true);
+      expect(passwordControl.valid).toBe(false);
+    }));
+
+    it('should send the current password to the policy check', fakeAsync(() => {
+      let oldPasswordArg: string;
+      const validatePassword = (password: string, username: string, oldPassword: string) => {
+        oldPasswordArg = oldPassword;
+        return observableOf({ valid: true, credits: 17, valuation: 'foo' });
+      };
+      const passwordControl = new FormControl(
+        '',
+        null,
+        CdValidators.passwordPolicy(
+          { validatePassword },
+          () => 'admin',
+          () => undefined,
+          () => 'previous'
+        )
+      );
+      passwordControl.markAsDirty();
+      passwordControl.setValue('next-password');
+      tick(500);
+      expect(oldPasswordArg).toBe('previous');
+      expect(passwordControl.valid).toBe(true);
+    }));
+
     describe('sslCert validator', () => {
       beforeEach(() => {
         form.get('x').setValidators(CdValidators.sslCert());

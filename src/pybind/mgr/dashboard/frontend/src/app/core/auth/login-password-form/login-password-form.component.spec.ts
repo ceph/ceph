@@ -50,6 +50,22 @@ describe('LoginPasswordFormComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should explain that the current password cannot be reused', () => {
+    formHelper.setValue('oldpassword', 'secret', true);
+    formHelper.setValue('newpassword', 'secret', true);
+    formHelper.setValue('confirmnewpassword', 'secret', true);
+    fixture.detectChanges();
+
+    expect(component.passwordReused).toBe(true);
+    expect(form.get('newpassword').valid).toBe(false);
+    expect(form.get('confirmnewpassword').valid).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain(component.passwordReuseMessage);
+
+    component.onSubmit();
+    expect(httpTesting.match((req) => req.url.includes('change_password')).length).toBe(0);
+    expect(component.formError).toBe(component.passwordReuseMessage);
+  });
+
   it('should submit', () => {
     spyOn(component, 'onPasswordChange').and.callThrough();
     spyOn(authService, 'logout');

@@ -1,8 +1,10 @@
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
-import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
 import { ReactiveFormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
+
+import { throwError } from 'rxjs';
 
 import { ComponentsModule } from '~/app/shared/components/components.module';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -69,6 +71,83 @@ describe('UserPasswordFormComponent', () => {
     formHelper.setValue('newpassword', 'aaa');
     formHelper.expectErrorChange('confirmnewpassword', 'bbb', 'match');
     formHelper.expectValidChange('confirmnewpassword', 'aaa');
+  });
+
+  it('should keep the reuse error when the password policy reports the password as valid', fakeAsync(() => {
+    spyOn(authStorageService, 'getUsername').and.returnValue('xyz');
+    formHelper.setValue('oldpassword', 'current-password', true);
+    formHelper.setValue('newpassword', 'next-password', true);
+    tick(500);
+    const policyRequest = httpTesting.expectOne('api/user/validate_password');
+    expect(policyRequest.request.body).toEqual({
+      password: 'next-password',
+      username: 'xyz',
+      old_password: 'current-password'
+    });
+    policyRequest.flush({ valid: true, credits: 20, valuation: 'Strong' });
+
+    formHelper.setValue('newpassword', 'current-password', true);
+    tick(500);
+    const reusedRequests = httpTesting.match('api/user/validate_password');
+    reusedRequests.forEach((request) => {
+      if (!request.cancelled) {
+        request.flush({ valid: true, credits: 20, valuation: 'Strong' });
+      }
+    });
+
+    expect(component.passwordReused).toBe(true);
+    expect(form.get('newpassword').hasError('notmatch')).toBe(true);
+    expect(form.get('newpassword').valid).toBe(false);
+    expect(form.get('oldpassword').hasError('notmatch')).toBe(true);
+  }));
+
+  it('should keep the reuse error when a policy response arrives after the password is reused', fakeAsync(() => {
+    spyOn(authStorageService, 'getUsername').and.returnValue('xyz');
+    formHelper.setValue('oldpassword', 'current-password', true);
+    formHelper.setValue('newpassword', 'next-password', true);
+    tick(500);
+    const policyRequest = httpTesting.expectOne('api/user/validate_password');
+
+    formHelper.setValue('oldpassword', 'next-password', true);
+    if (!policyRequest.cancelled) {
+      policyRequest.flush({ valid: true, credits: 20, valuation: 'Strong' });
+    }
+
+    expect(form.get('newpassword').hasError('notmatch')).toBe(true);
+    expect(form.get('newpassword').valid).toBe(false);
+  }));
+
+  it('should not submit when the new password matches the current password', () => {
+    spyOn(authStorageService, 'getUsername').and.returnValue('xyz');
+    formHelper.setMultipleValues({
+      oldpassword: 'aaa',
+      newpassword: 'aaa'
+    });
+    formHelper.setValue('confirmnewpassword', 'aaa', true);
+    component.onSubmit();
+    httpTesting.expectNone('api/user/xyz/change_password');
+    expect(component.formError).toBe(component.passwordReuseMessage);
+    expect(form.get('newpassword').invalid).toBe(true);
+  });
+
+  it('should show an error when changing the password fails', () => {
+    const preventDefault = jasmine.createSpy('preventDefault');
+    spyOn(authStorageService, 'getUsername').and.returnValue('xyz');
+    spyOn(component.userService, 'changePassword').and.returnValue(
+      throwError({
+        preventDefault,
+        error: { detail: 'Password must not be the same as the previous one.' }
+      })
+    );
+    formHelper.setMultipleValues({
+      oldpassword: 'foo',
+      newpassword: 'bar'
+    });
+    formHelper.setValue('confirmnewpassword', 'bar', true);
+    component.onSubmit();
+    expect(preventDefault).toHaveBeenCalled();
+    expect(component.formError).toBe('Password must not be the same as the previous one.');
+    httpTesting.expectNone('api/user/xyz/change_password');
   });
 
   it('should submit', () => {
