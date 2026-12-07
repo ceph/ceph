@@ -2971,6 +2971,19 @@ void RGWGetObj::execute(optional_yield y)
       // keep the original size that decompression already set up
       if (!decompress) {
         s->obj_size = s->object->get_size();
+        // a permanent restore may have compressed the object
+        op_ret = rgw_compression_info_from_attrset(attrs, need_decompress, cs_info);
+        if (op_ret < 0) {
+          ldpp_dout(this, 0) << "ERROR: failed to decode compression info, "
+              "cannot decompress" << dendl;
+          goto done_err;
+        }
+        if (need_decompress && (!encrypted || !skip_decrypt)) {
+          s->obj_size = cs_info.orig_size;
+          s->object->set_obj_size(cs_info.orig_size);
+          decompress.emplace(s->cct, &cs_info, partial_content, filter);
+          filter = &*decompress;
+        }
       }
     }
   }
