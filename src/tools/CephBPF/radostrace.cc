@@ -15,6 +15,7 @@
 #include <getopt.h>
 #include <stdio.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <signal.h>
 #include <unistd.h>
@@ -223,15 +224,9 @@ string find_library_path_from_maps(const string& lib_name, int pid) {
 }
 
 string find_library_path(const string& lib_name, int pid) {
-    string result;
-
-    // If PID is specified, first try to find library from /proc/<pid>/maps
+    // When PID is specified, only accept libraries mapped by that process.
     if (pid != -1) {
-        result = find_library_path_from_maps(lib_name, pid);
-        if (!result.empty()) {
-            return result;
-        }
-        debug_print("Could not find ", lib_name, " in process maps, falling back to other methods\n");
+        return find_library_path_from_maps(lib_name, pid);
     }
 
     // Try to find the library using dlopen
@@ -310,6 +305,9 @@ bool check_library_deleted(int process_id, const string& lib_name) {
         return check_process_library_deleted(process_id, lib_name);
     }
 
+    struct stat self_mnt = {};
+    bool have_self_mnt = (stat("/proc/self/ns/mnt", &self_mnt) == 0);
+
     DIR* proc_dir = opendir("/proc");
     if (!proc_dir) {
         cerr << "Error: Could not open /proc directory" << std::endl;
@@ -320,6 +318,14 @@ bool check_library_deleted(int process_id, const string& lib_name) {
     while ((entry = readdir(proc_dir)) != NULL) {
         if (entry->d_type == DT_DIR && isdigit(entry->d_name[0])) {
             int pid = stoi(entry->d_name);
+            if (have_self_mnt) {
+                struct stat proc_mnt = {};
+                string mnt_path = fmt::format("/proc/{}/ns/mnt", pid);
+                if (stat(mnt_path.c_str(), &proc_mnt) == 0 &&
+                    (proc_mnt.st_dev != self_mnt.st_dev || proc_mnt.st_ino != self_mnt.st_ino)) {
+                    continue;
+                }
+            }
             string maps_path = fmt::format("/proc/{}/maps", pid);
             ifstream maps_file(maps_path);
 
@@ -359,12 +365,6 @@ int attach_uprobe(struct radostrace_bpf *skel,
                   vector<struct bpf_link *> &links,
                   int process_id = -1,
                   int v = 0) {
-
-  string pid_path = path;
-  if (process_id != -1) {
-    pid_path = fmt::format("/proc/{}/root{}", process_id, path);
-  }
-
   string path_basename = get_basename(path);
   auto &func2pc = dp.mod_func2pc[path_basename];
   size_t func_addr = func2pc[funcname];
@@ -378,7 +378,7 @@ int attach_uprobe(struct radostrace_bpf *skel,
       *skel->skeleton->progs[prog_id].prog,
       false /* not uretprobe */,
       process_id,  // Use the specified process ID
-      pid_path.c_str(), func_addr);
+      path.c_str(), func_addr);
   if (!ulink) {
     cerr << "Failed to attach uprobe to " << prog_name << std::endl;
     return -errno;
@@ -399,12 +399,6 @@ int attach_retuprobe(struct radostrace_bpf *skel,
                      const string& funcname,
                      int process_id = -1,
                      int v = 0) {
-
-  string pid_path = path;
-  if (process_id != -1) {
-    pid_path = fmt::format("/proc/{}/root{}", process_id, path);
-  }
-
   string path_basename = get_basename(path);
   auto &func2pc = dp.mod_func2pc[path_basename];
   size_t func_addr = func2pc[funcname];
@@ -414,7 +408,7 @@ int attach_retuprobe(struct radostrace_bpf *skel,
       *skel->skeleton->progs[prog_id].prog,
       true /* uretprobe */,
       process_id,  // Use the specified process ID
-      pid_path.c_str(), func_addr);
+      path.c_str(), func_addr);
   if (!ulink) {
     cerr << "Failed to attach uretprobe to " << prog_name << std::endl;
     return -errno;
@@ -595,6 +589,13 @@ int main(int argc, char **argv) {
 
   DwarfParser dwarfparser(rados_probes, probe_units);
 
+  if (check_library_deleted(process_id, "libceph-common")) {
+     cerr << "Error: libceph-common library mismatch detected!" << std::endl;
+     cerr << "The Ceph package has been upgraded on disk, but one or more processes are still using the old version in memory." << std::endl;
+     cerr << "Please restart the affected processes to use the new version." << std::endl;
+     return 1;
+   }
+
   // Since Tentacle (v20), Objecter.cc is compiled only into libceph-common
   // (see 42f7383589c "CMakeLists.txt: do not compile {Objecter,Striper}.cc
   // twice"), and librados/librbd link against it dynamically. Every
@@ -603,18 +604,21 @@ int main(int argc, char **argv) {
   string libceph_common_path = find_library_path("libceph-common.so.2", process_id);
 
   if (libceph_common_path.empty()) {
-    cerr << "Error: Could not find required Ceph library:" << std::endl;
-    cerr << "  - libceph-common.so.2 not found" << std::endl;
+    if (process_id != -1) {
+      cerr << "Error: Process " << process_id << " does not use libceph-common" << std::endl;
+    } else {
+      cerr << "Error: Could not find required Ceph library:" << std::endl;
+      cerr << "  - libceph-common.so.2 not found" << std::endl;
+    }
     return 1;
   }
-  debug_print("Library to be traced: ", libceph_common_path, "\n");
 
-  if (check_library_deleted(process_id, "libceph-common")) {
-     cerr << "Error: libceph-common library mismatch detected!" << std::endl;
-     cerr << "The Ceph package has been upgraded on disk, but one or more processes are still using the old version in memory." << std::endl;
-     cerr << "Please restart the affected processes to use the new version." << std::endl;
-     return 1;
-   }
+  if (process_id != -1) {
+    libceph_common_path = fmt::format("/proc/{}/root{}", process_id, libceph_common_path);
+    dwarfparser.set_debuginfo_path(
+        fmt::format("+:.debug:/proc/{}/root/usr/lib/debug:/usr/lib/debug", process_id));
+  }
+  debug_print("Library to be traced: ", libceph_common_path, "\n");
 
   debug_print("Start parsing DWARF information\n");
   dwarfparser.add_module(libceph_common_path);
