@@ -1035,7 +1035,9 @@ class TestBalMask(CephFSTestCase):
         if self.fs.get_var("max_mds") < 3:
             self.skipTest("Require three MDSes")
         self.fs.set_balance_automate(True)
-        self.mount_a.run_shell_payload("mkdir -p 1/a")
+        # An empty directory is not moved to the ranks of its mask (the
+        # importer would send it back), so give 1/a an entry.
+        self.mount_a.run_shell_payload("mkdir -p 1/a && touch 1/a/file")
 
     def tearDown(self):
         super().tearDown()
@@ -1187,8 +1189,6 @@ class TestBalMask(CephFSTestCase):
         """
         That ceph.dir.pin overrides ceph.dir.bal.mask.
         """
-        self.mount_a.run_shell(["touch", "1/a/file"])
-
         self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1")
         self._wait_subtrees([('/1', 1)], status=self.status, rank=1)
 
