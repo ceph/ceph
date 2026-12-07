@@ -2,7 +2,8 @@ import { defineConfig } from 'cypress';
 import fs from 'fs'
 
 export default defineConfig({
-  video: true,
+  video: false,
+  experimentalMemoryManagement: true,
   defaultCommandTimeout: 120000,
   responseTimeout: 45000,
   viewportHeight: 1080,
