@@ -32,7 +32,7 @@ export interface OverviewStat {
 
 export type CapacityThreshold = 'high' | 'critical' | null;
 
-export const HealthIconMap = {
+const HealthIconMap = {
   HEALTH_OK: 'success',
   HEALTH_WARN: 'warningAltFilled',
   HEALTH_ERR: 'error'
@@ -60,29 +60,29 @@ export type Health = {
 
 // Interfaces
 
-export interface HealthDisplayVM {
+interface HealthDisplayVM {
   title: string;
   message: string;
   icon: string;
 }
 
-export interface HealthCardCheckVM {
+interface HealthCardCheckVM {
   name: string;
   description: string;
   icon: string;
 }
 
-export interface HealthCardSubStateVM {
+interface HealthCardSubStateVM {
   value: string;
   severity: string;
 }
 
-export interface HardwareStatusCount {
+interface HardwareStatusCount {
   icon: string;
   count: number;
 }
 
-export interface HardwareRowVM {
+interface HardwareRowVM {
   key: string;
   label: string;
   icon: string;
@@ -275,7 +275,7 @@ export const SEVERITY = {
   sync: 3 as Severity
 } as const;
 
-export const ACTIVE_CLEAN_CHART_OPTIONS: GaugeChartOptions = {
+const ACTIVE_CLEAN_CHART_OPTIONS: GaugeChartOptions = {
   resizable: true,
   height: '130px',
   width: '130px',
@@ -285,7 +285,7 @@ export const ACTIVE_CLEAN_CHART_OPTIONS: GaugeChartOptions = {
   }
 };
 
-export const DATA_RESILIENCY: Record<ResiliencyState, ResileincyHealthType> = {
+const DATA_RESILIENCY: Record<ResiliencyState, ResileincyHealthType> = {
   [DATA_RESILIENCY_STATE.ok]: {
     icon: 'success',
     title: $localize`Data is fully replicated and available.`,
@@ -318,7 +318,7 @@ export const DATA_RESILIENCY: Record<ResiliencyState, ResileincyHealthType> = {
   }
 } as const;
 
-export const SEVERITY_TO_COLOR: Record<ResiliencyState, string> = {
+const SEVERITY_TO_COLOR: Record<ResiliencyState, string> = {
   ok: '#24A148',
   progress: '#24A148',
   warn: '#F1C21B',
@@ -328,13 +328,13 @@ export const SEVERITY_TO_COLOR: Record<ResiliencyState, string> = {
 
 // Utilities
 
-export const maxSeverity = (...values: Severity[]): Severity => Math.max(...values) as Severity;
+const maxSeverity = (...values: Severity[]): Severity => Math.max(...values) as Severity;
 
-export function getClusterHealth(status: HealthStatus): HealthDisplayVM {
+function getClusterHealth(status: HealthStatus): HealthDisplayVM {
   return HealthMap[status] ?? HealthMap['HEALTH_OK'];
 }
 
-export function getHealthChecksAndIncidents(checksObj: Record<string, HealthCheck>) {
+function getHealthChecksAndIncidents(checksObj: Record<string, HealthCheck>) {
   const checks: HealthCardCheckVM[] = [];
   let incidents = 0;
   for (const [name, check] of Object.entries(checksObj)) {
@@ -349,11 +349,11 @@ export function getHealthChecksAndIncidents(checksObj: Record<string, HealthChec
   return { incidents, checks };
 }
 
-export function safeDifference(a: number, b: number): number | null {
+function safeDifference(a: number, b: number): number | null {
   return a != null && b != null ? a - b : null;
 }
 
-export function getResiliencyDisplay(
+function getResiliencyDisplay(
   checks: HealthCardCheckVM[] = [],
   pgStates: PgStateCount[] = []
 ): ResileincyHealthType {
@@ -371,16 +371,6 @@ export function getResiliencyDisplay(
   }
 
   return DATA_RESILIENCY[state];
-}
-
-export function getActiveCleanChartSeverity(
-  pgStates: PgStateCount[] = [],
-  activeCleanRatio: number
-): ResiliencyState {
-  if (activeCleanRatio >= 1) return DATA_RESILIENCY_STATE.ok;
-
-  const hasActive = pgStates.some((s) => (s?.state_name ?? '').includes('active'));
-  return hasActive ? DATA_RESILIENCY_STATE.warn : DATA_RESILIENCY_STATE.error;
 }
 
 function labelOf(key: string) {
@@ -405,7 +395,7 @@ function isScrubbing(pgRow: string) {
  *
  * If all OKAY. then scrubbing shown (if active)
  */
-export function calcActiveCleanSeverityAndReasons(
+function calcActiveCleanSeverityAndReasons(
   pgStates: PgStateCount[] = [],
   totalPg: number
 ): {

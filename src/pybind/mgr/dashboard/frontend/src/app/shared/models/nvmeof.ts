@@ -1,15 +1,3 @@
-import { CephServiceSpec } from './service.interface';
-
-export interface NvmeofGateway {
-  version: string;
-  name: string;
-  group: string;
-  addr: string;
-  port: string;
-  load_balancing_group: string;
-  spdk_version: string;
-}
-
 export interface NvmeofSubsystem {
   nqn: string;
   serial_number: string;
@@ -69,16 +57,6 @@ export type RadosNamespace = {
   namespace: string;
   num_images: number;
 };
-
-export interface NvmeofGatewayGroup extends CephServiceSpec {
-  name: string;
-  gatewayCount: {
-    running: number;
-    error: number;
-  };
-  subSystemCount: number;
-  nodeCount: number;
-}
 
 export enum NvmeofSubsystemAuthType {
   NO_AUTH = 'No authentication',
