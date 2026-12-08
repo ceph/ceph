@@ -14,8 +14,8 @@ except ImportError:
 
 from .. import mgr
 from ..controllers.cephfs import CephFS, CephFSClients, CephFSMirror, \
-    CephFSMirrorStatus, CephFSSubvolume, CephFSSubvolumeGroups, \
-    CephFSSubvolumeSnapshots
+    CephFSMirrorStatus, CephFSSnapshotSchedule, CephFSSubvolume, \
+    CephFSSubvolumeGroups, CephFSSubvolumeSnapshots
 from ..exceptions import DashboardException
 from ..services.ceph_service import SendCommandError
 from ..services.cephfs import ensure_mirroring_client_caps, \
@@ -686,6 +686,42 @@ class CephFSMirrorTest(ControllerTestCase):  # pylint: disable=too-many-public-m
         self.assertIn(error_message, response.get('detail', ''))
         mgr.remote.assert_called_once_with(
             'mirroring', 'snapshot_mirror_status', fs_name, None, None)
+
+
+class CephFSSnapshotScheduleTest(ControllerTestCase):
+
+    @classmethod
+    def setup_server(cls):
+        cls.setup_controllers([CephFSSnapshotSchedule])
+
+    def test_list(self):
+        schedule = {'fs': 'a', 'path': '/', 'schedule': '1h'}
+        mgr.remote = Mock(side_effect=[(0, '/ 1h', ''),
+                                       (0, json.dumps([schedule]), '')])
+
+        self._get('/api/cephfs/snapshot/schedule/a?path=/')
+        self.assertStatus(200)
+        self.assertJsonBody([schedule])
+        mgr.remote.assert_called_with('snap_schedule', 'snap_schedule_get',
+                                      '/', 'a', None, None, 'json')
+
+    def test_list_module_disabled(self):
+        # mgr.remote() raises ImportError when the module is not enabled
+        mgr.remote = Mock(side_effect=ImportError("Module not found"))
+
+        self._get('/api/cephfs/snapshot/schedule/a?path=/')
+        self.assertStatus(404)
+        self.assertIn('snap_schedule mgr module is not enabled',
+                      self.json_body().get('detail', ''))
+
+    def test_activate_module_disabled(self):
+        mgr.remote = Mock(side_effect=ImportError("Module not found"))
+
+        self._post('/api/cephfs/snapshot/schedule/a/%2F/activate'
+                   '?schedule=1h&start=2026-01-01T00:00:00')
+        self.assertStatus(404)
+        self.assertIn('snap_schedule mgr module is not enabled',
+                      self.json_body().get('detail', ''))
 
 
 class CephFSUnmanagedVolumeFallbackTest(ControllerTestCase):

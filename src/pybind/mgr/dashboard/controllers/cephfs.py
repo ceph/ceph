@@ -1244,13 +1244,27 @@ class CephFsSnapshotClone(RESTController):
         return f'Clone {clone_name} created successfully'
 
 
+def _snap_schedule_remote(method: str, *args):
+    # mgr.remote() raises ImportError when the snap_schedule module is not
+    # enabled. Report that to the caller instead of failing with a bare
+    # internal server error. The request itself is fine, the module behind
+    # it is missing, so answer 404 rather than 400.
+    try:
+        return mgr.remote('snap_schedule', method, *args)
+    except ImportError:
+        raise DashboardException(
+            msg='The snap_schedule mgr module is not enabled',
+            http_status_code=404,
+            component='cephfs')
+
+
 @APIRouter('/cephfs/snapshot/schedule', Scope.CEPHFS)
 @APIDoc("Cephfs Snapshot Scheduling API", "CephFSSnapshotSchedule")
 class CephFSSnapshotSchedule(RESTController):
 
     def list(self, fs: str, path: str = '/', recursive: bool = True):
-        error_code, out, err = mgr.remote('snap_schedule', 'snap_schedule_list',
-                                          path, recursive, fs, None, None, 'plain')
+        error_code, out, err = _snap_schedule_remote('snap_schedule_list',
+                                                     path, recursive, fs, None, None, 'plain')
         if len(out) == 0:
             return []
 
@@ -1263,8 +1277,8 @@ class CephFSSnapshotSchedule(RESTController):
             if not current_path or current_path in seen_paths:
                 continue
             seen_paths.add(current_path)
-            error_code, status_out, err = mgr.remote('snap_schedule', 'snap_schedule_get',
-                                                     current_path, fs, None, None, 'json')
+            error_code, status_out, err = _snap_schedule_remote(
+                'snap_schedule_get', current_path, fs, None, None, 'json')
             output = output + json.loads(status_out)
 
         if error_code != 0:
@@ -1275,28 +1289,22 @@ class CephFSSnapshotSchedule(RESTController):
 
     def create(self, fs: str, path: str, snap_schedule: str, start: str, retention_policy=None,
                subvol=None, group=None):
-        error_code, _, err = mgr.remote('snap_schedule',
-                                        'snap_schedule_add',
-                                        path,
-                                        snap_schedule,
-                                        start,
-                                        fs,
-                                        subvol,
-                                        group)
+        error_code, _, err = _snap_schedule_remote('snap_schedule_add',
+                                                   path,
+                                                   snap_schedule,
+                                                   start,
+                                                   fs,
+                                                   subvol,
+                                                   group)
 
         if retention_policy:
             retention_policies = retention_policy.split('|')
             for retention in retention_policies:
                 retention_count = retention.split('-')[0]
                 retention_spec_or_period = retention.split('-')[1]
-                error_code_retention, _, err_retention = mgr.remote('snap_schedule',
-                                                                    'snap_schedule_retention_add',
-                                                                    path,
-                                                                    retention_spec_or_period,
-                                                                    retention_count,
-                                                                    fs,
-                                                                    subvol,
-                                                                    group)
+                error_code_retention, _, err_retention = _snap_schedule_remote(
+                    'snap_schedule_retention_add', path, retention_spec_or_period, retention_count,
+                    fs, subvol, group)
                 if error_code_retention != 0:
                     raise DashboardException(
                         f'Failed to add retention policy for path {path}: {err_retention}'
@@ -1318,14 +1326,9 @@ class CephFSSnapshotSchedule(RESTController):
             for retention in retention_policies:
                 retention_count = retention.split('-')[0]
                 retention_spec_or_period = retention.split('-')[1]
-                error_code_retention, _, err_retention = mgr.remote('snap_schedule',
-                                                                    method,
-                                                                    path,
-                                                                    retention_spec_or_period,
-                                                                    retention_count,
-                                                                    fs,
-                                                                    subvol,
-                                                                    group)
+                error_code_retention, _, err_retention = _snap_schedule_remote(
+                    method, path, retention_spec_or_period, retention_count,
+                    fs, subvol, group)
                 if error_code_retention != 0:
                     raise DashboardException(
                         f'Failed to add/remove retention policy for path {path}: {err_retention}'
@@ -1341,8 +1344,8 @@ class CephFSSnapshotSchedule(RESTController):
                         retention_policy=None, subvol=None, group=None):
         if retention_policy:
             # check if there are other snap schedules for this exact same path
-            error_code, out, err = mgr.remote('snap_schedule', 'snap_schedule_list',
-                                              path, False, fs, subvol, group, 'plain')
+            error_code, out, err = _snap_schedule_remote('snap_schedule_list',
+                                                         path, False, fs, subvol, group, 'plain')
 
             if error_code != 0:
                 raise DashboardException(
@@ -1355,27 +1358,25 @@ class CephFSSnapshotSchedule(RESTController):
                 for retention in retention_policies:
                     retention_count = retention.split('-')[0]
                     retention_spec_or_period = retention.split('-')[1]
-                    error_code, _, err = mgr.remote('snap_schedule',
-                                                    'snap_schedule_retention_rm',
-                                                    path,
-                                                    retention_spec_or_period,
-                                                    retention_count,
-                                                    fs,
-                                                    subvol,
-                                                    group)
+                    error_code, _, err = _snap_schedule_remote('snap_schedule_retention_rm',
+                                                               path,
+                                                               retention_spec_or_period,
+                                                               retention_count,
+                                                               fs,
+                                                               subvol,
+                                                               group)
                     if error_code != 0:
                         raise DashboardException(
                             f'Failed to remove retention policy for path {path}: {err}'
                         )
         # remove snap schedule
-        error_code, _, err = mgr.remote('snap_schedule',
-                                        'snap_schedule_rm',
-                                        path,
-                                        schedule,
-                                        start,
-                                        fs,
-                                        subvol,
-                                        group)
+        error_code, _, err = _snap_schedule_remote('snap_schedule_rm',
+                                                   path,
+                                                   schedule,
+                                                   start,
+                                                   fs,
+                                                   subvol,
+                                                   group)
         if error_code != 0:
             raise DashboardException(
                 f'Failed to delete snapshot schedule for path {path}: {err}'
@@ -1385,14 +1386,13 @@ class CephFSSnapshotSchedule(RESTController):
 
     @RESTController.Resource('POST')
     def deactivate(self, fs: str, path: str, schedule: str, start: str, subvol=None, group=None):
-        error_code, _, err = mgr.remote('snap_schedule',
-                                        'snap_schedule_deactivate',
-                                        path,
-                                        schedule,
-                                        start,
-                                        fs,
-                                        subvol,
-                                        group)
+        error_code, _, err = _snap_schedule_remote('snap_schedule_deactivate',
+                                                   path,
+                                                   schedule,
+                                                   start,
+                                                   fs,
+                                                   subvol,
+                                                   group)
         if error_code != 0:
             raise DashboardException(
                 f'Failed to deactivate snapshot schedule for path {path}: {err}'
@@ -1402,14 +1402,13 @@ class CephFSSnapshotSchedule(RESTController):
 
     @RESTController.Resource('POST')
     def activate(self, fs: str, path: str, schedule: str, start: str, subvol=None, group=None):
-        error_code, _, err = mgr.remote('snap_schedule',
-                                        'snap_schedule_activate',
-                                        path,
-                                        schedule,
-                                        start,
-                                        fs,
-                                        subvol,
-                                        group)
+        error_code, _, err = _snap_schedule_remote('snap_schedule_activate',
+                                                   path,
+                                                   schedule,
+                                                   start,
+                                                   fs,
+                                                   subvol,
+                                                   group)
         if error_code != 0:
             raise DashboardException(
                 f'Failed to activate snapshot schedule for path {path}: {err}'
