@@ -4,6 +4,10 @@
 OAuth2 Proxy
 ==================
 
+.. meta::
+   :description: Deploy the cephadm oauth2-proxy service so that the mgmt-gateway requires a single sign-on login with an OIDC identity provider before it serves the Ceph Dashboard and monitoring stack.
+   :ceph-page-type: procedure
+
 Deploying oauth2-proxy
 ======================
 

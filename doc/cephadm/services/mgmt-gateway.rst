@@ -4,6 +4,10 @@
 Management Gateway
 ==================
 
+.. meta::
+   :description: Deploy the cephadm mgmt-gateway service, an NGINX reverse proxy that gives one entry point to the Ceph Dashboard and monitoring stack, and run it in high availability mode.
+   :ceph-page-type: procedure
+
 Deploying mgmt-gateway
 ======================
 

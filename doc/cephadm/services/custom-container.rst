@@ -2,6 +2,10 @@
 Custom Container Service
 ========================
 
+.. meta::
+   :description: The service specification fields that cephadm uses to deploy a custom container, including image, entrypoint, ports, environment variables, mounts, files and init containers.
+   :ceph-page-type: reference
+
 The orchestrator enables custom containers to be deployed using a YAML file.
 A corresponding :ref:`orchestrator-cli-service-spec` must look like:
 

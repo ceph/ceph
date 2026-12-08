@@ -4,6 +4,10 @@
 Version Tracking for Ceph
 =========================
 
+.. meta::
+   :description: The cephadm commands that show and remove the cluster version history recorded at each upgrade, with their options and example output.
+   :ceph-page-type: reference
+
 Cephadm tracks the history of cluster versions and info about the
 current state of the Ceph cluster at time of upgrade. There are two CLI
 commands to manage this information. Version information from 
