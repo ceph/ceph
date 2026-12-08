@@ -567,7 +567,15 @@ sr_t *CInode::prepare_new_srnode(snapid_t snapid)
     new_srnode = new sr_t();
     new_srnode->seq = snapid;
     new_srnode->created = snapid;
-    new_srnode->current_parent_since = get_oldest_snap();
+    // a dir's descendants can be older than the dir itself: they may have
+    // been moved under it, within the parent realm, after older snaps of
+    // the parent realm were taken. so a new realm on a dir must keep all
+    // of the parent's snaps, else those snaps get hidden from the
+    // descendants: their metadata is no longer COWed and their data no
+    // longer cloned for those snaps. snapdir listings still filter snaps
+    // by the dir's own oldest snap.
+    new_srnode->current_parent_since =
+      is_dir() ? snapid_t(1) : get_oldest_snap();
     SnapRealm *sr = find_snaprealm();
     dout(20) << __func__ << ": inheriting change_attr from " << *sr
              << dendl;
