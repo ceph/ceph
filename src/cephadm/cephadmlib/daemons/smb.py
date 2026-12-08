@@ -3,6 +3,7 @@ import enum
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import re
 import socket
@@ -43,6 +44,7 @@ from ..deploy import DeploymentType
 from ..exceptions import Error
 from ..host_facts import list_networks
 from ..net_utils import EndPoint
+from ..tls_policy import normalize_tls_policy, openssl_wrapper_script
 
 logger = logging.getLogger()
 
@@ -232,6 +234,7 @@ class RemoteControlConfig:
 class KeyBridgeConfig:
     tls_files: TLSFiles
     socket: str = 'unix:/run/keybridge.s'
+    tls_policy: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -569,6 +572,10 @@ class KeyBridgeContainer(SambaContainerCommon):
         return args
 
     def container_args(self) -> List[str]:
+        if self.cfg.keybridge and self.cfg.keybridge.tls_policy:
+            return super().container_args() + [
+                '--entrypoint=/usr/local/scripts/keybridge-entrypoint.sh'
+            ]
         return super().container_args() + ['--entrypoint=samba-satellite']
 
 
@@ -785,9 +792,11 @@ class SMB(ContainerDaemonForm):
             service_ports,
             self._tls_files,
         )
+        tls_policy = normalize_tls_policy(configs.get('tls_policy'))
         if Features.KEYBRIDGE.value in instance_features:
             keybridge_cfg = KeyBridgeConfig(
-                tls_files=TLSFiles.match(self._tls_files, 'keybridge')
+                tls_files=TLSFiles.match(self._tls_files, 'keybridge'),
+                tls_policy=tls_policy,
             )
         else:
             keybridge_cfg = None
@@ -1025,6 +1034,10 @@ class SMB(ContainerDaemonForm):
         if self._tls_files:
             tls_dir = str(data_dir / 'tls')
             mounts[tls_dir] = f'{_ETC_SAMBA_TLS}:z'
+        if self._cfg.keybridge and self._cfg.keybridge.tls_policy:
+            mounts[
+                str(data_dir / 'keybridge-entrypoint.sh')
+            ] = '/usr/local/scripts/keybridge-entrypoint.sh:z'
         for filename in self._files or []:
             if filename.endswith(('.ceph.conf', '.ceph.keyring')):
                 mounts[str(data_dir / filename)] = f'/etc/ceph/{filename}:z'
@@ -1096,6 +1109,16 @@ class SMB(ContainerDaemonForm):
             tls_dir = ddir / 'tls'
             file_utils.makedirs(tls_dir, uid, gid, 0o700)
             file_utils.populate_files(tls_dir, self._tls_files, uid, gid)
+        if self._cfg.keybridge and self._cfg.keybridge.tls_policy:
+            kb_script = ddir / 'keybridge-entrypoint.sh'
+            with file_utils.write_new(kb_script, owner=(uid, gid)) as fh:
+                fh.write(
+                    openssl_wrapper_script(
+                        self._cfg.keybridge.tls_policy,
+                        ['samba-satellite'],
+                    )
+                )
+            os.chmod(kb_script, 0o700)
         if self._cfg.clustered:
             file_utils.makedirs(ddir / 'ctdb/persistent', uid, gid, 0o770)
             file_utils.makedirs(ddir / 'ctdb/run', uid, gid, 0o770)
