@@ -25,12 +25,14 @@ single point of failure.
        :ref:`Cephadm <cephadm>`,
        :doc:`Upgrading <cephadm/upgrade>`
    * - Operate a cluster
-     - :ref:`Cluster Operations <rados-operations>`,
+     - :ref:`Operate <operate>`,
+       :ref:`Cluster Operations <rados-operations>`,
        :ref:`Manager Modules <ceph-manager-daemon>`,
        :ref:`Dashboard <mgr-dashboard>`,
        :ref:`Monitoring <monitoring>`
    * - Use a storage service
-     - :ref:`Block Device (RBD) <ceph_block_device>`,
+     - :ref:`Storage Services <storage-services>`,
+       :ref:`Block Device (RBD) <ceph_block_device>`,
        :ref:`File System (CephFS) <ceph-file-system>`,
        :ref:`Object Gateway (RGW) <object-gateway>`,
        :ref:`Kubernetes (CSI) <ceph-csi>`
@@ -40,12 +42,14 @@ single point of failure.
        :doc:`CephFS Troubleshooting <cephfs/troubleshooting>`,
        :doc:`RGW Troubleshooting <radosgw/troubleshooting>`
    * - Look something up
-     - :doc:`Configuration <rados/configuration/index>`,
+     - :ref:`Reference <reference>`,
+       :doc:`Configuration <rados/configuration/index>`,
        :doc:`APIs <api/index>`,
        `Releases`_,
        :doc:`Glossary <glossary>`
    * - Contribute
-     - :doc:`Developer Guide <dev/developer_guide/index>`,
+     - :ref:`Develop and Contribute <develop>`,
+       :doc:`Developer Guide <dev/developer_guide/index>`,
        :ref:`Documenting Ceph <documenting_ceph>`,
        :ref:`Ceph Community Channels <get-involved>`
 
