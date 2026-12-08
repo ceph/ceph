@@ -6,6 +6,7 @@ import concurrent
 from tempfile import NamedTemporaryFile
 from threading import Thread
 from contextlib import contextmanager
+from dataclasses import dataclass
 from io import StringIO
 from shlex import quote
 from typing import TYPE_CHECKING, Optional, List, Tuple, Dict, Iterator, TypeVar, Awaitable, Union, Any, Sequence
@@ -145,6 +146,104 @@ class EventLoopThread(Thread):
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
 
+# Named security profile -> AsyncSSH algorithm mappings.
+# CNSA 2.0 profiles require ML-KEM-1024 hybrid KEX (mlkem1024nistp384-sha384),
+# AES-256-GCM, and P-384 / RSA-SHA2-512 signatures (until OpenSSH and AsyncSSH
+# standardize ssh-mldsa87).
+@dataclass(frozen=True)
+class SSHSecurityPolicy:
+    profile: str = 'default'
+    kex_algs: Tuple[str, ...] = ()
+    encryption_algs: Tuple[str, ...] = ()
+    mac_algs: Tuple[str, ...] = ()
+    server_host_key_algs: Tuple[str, ...] = ()
+    signature_algs: Tuple[str, ...] = ()
+
+
+_NAMED_SSH_PROFILES: Dict[str, SSHSecurityPolicy] = {
+    'default': SSHSecurityPolicy(profile='default'),
+    'fips-140-3': SSHSecurityPolicy(
+        profile='fips-140-3',
+        kex_algs=('ecdh-sha2-nistp384', 'ecdh-sha2-nistp256'),
+        encryption_algs=(
+            'aes256-gcm@openssh.com',
+            'aes128-gcm@openssh.com',
+            'aes256-ctr',
+            'aes128-ctr',
+        ),
+        mac_algs=(
+            'hmac-sha2-512-etm@openssh.com',
+            'hmac-sha2-256-etm@openssh.com',
+            'hmac-sha2-512',
+            'hmac-sha2-256',
+        ),
+        server_host_key_algs=(
+            'ecdsa-sha2-nistp384',
+            'ecdsa-sha2-nistp256',
+            'rsa-sha2-512',
+            'rsa-sha2-256',
+            'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+            'ecdsa-sha2-nistp256-cert-v01@openssh.com',
+            'rsa-sha2-512-cert-v01@openssh.com',
+            'rsa-sha2-256-cert-v01@openssh.com',
+        ),
+        signature_algs=(
+            'ecdsa-sha2-nistp384',
+            'ecdsa-sha2-nistp256',
+            'rsa-sha2-512',
+            'rsa-sha2-256',
+        ),
+    ),
+    'cnsa-2.0-transitional': SSHSecurityPolicy(
+        profile='cnsa-2.0-transitional',
+        kex_algs=('mlkem1024nistp384-sha384',),
+        encryption_algs=('aes256-gcm@openssh.com',),
+        mac_algs=(
+            'hmac-sha2-512-etm@openssh.com',
+            'hmac-sha2-512',
+        ),
+        server_host_key_algs=(
+            'ecdsa-sha2-nistp384',
+            'rsa-sha2-512',
+            'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+            'rsa-sha2-512-cert-v01@openssh.com',
+        ),
+        signature_algs=(
+            'ecdsa-sha2-nistp384',
+            'rsa-sha2-512',
+        ),
+    ),
+    'cnsa-2.0': SSHSecurityPolicy(
+        profile='cnsa-2.0',
+        kex_algs=('mlkem1024nistp384-sha384',),
+        encryption_algs=('aes256-gcm@openssh.com',),
+        mac_algs=(
+            'hmac-sha2-512-etm@openssh.com',
+            'hmac-sha2-512',
+        ),
+        server_host_key_algs=(
+            'ecdsa-sha2-nistp384',
+            'rsa-sha2-512',
+            'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+            'rsa-sha2-512-cert-v01@openssh.com',
+        ),
+        signature_algs=(
+            'ecdsa-sha2-nistp384',
+            'rsa-sha2-512',
+        ),
+    ),
+}
+
+_STRICT_SSH_PROFILES = ('fips-140-3', 'cnsa-2.0-transitional', 'cnsa-2.0')
+_CNSA_SSH_PROFILES = ('cnsa-2.0-transitional', 'cnsa-2.0')
+
+
+def _parse_csv_algs(raw: Any) -> Tuple[str, ...]:
+    if not isinstance(raw, str):
+        return ()
+    return tuple(item.strip() for item in raw.split(',') if item.strip())
+
+
 class SSHManager:
 
     # Retry count for connection/channel errors - easy to change
@@ -247,6 +346,53 @@ class SSHManager:
 
         return conn
 
+    def resolve_ssh_policy(self, warn_ignored: bool = False) -> SSHSecurityPolicy:
+        """Resolve effective AsyncSSH algorithm policy from global security_profile.
+
+        Custom ssh_* module options are honored strictly when
+        security_profile == 'custom'. Unrecognized profiles raise ValueError
+        so callers fail closed.
+        """
+        raw_policy = self.mgr.get_tls_policy() if hasattr(self.mgr, 'get_tls_policy') else {}
+        profile = 'default'
+        if isinstance(raw_policy, dict):
+            raw_prof = raw_policy.get('profile', 'default')
+            if isinstance(raw_prof, str):
+                profile = raw_prof.strip().lower() or 'default'
+
+        custom_kex = _parse_csv_algs(getattr(self.mgr, 'ssh_kex_algs', ''))
+        custom_ciphers = _parse_csv_algs(getattr(self.mgr, 'ssh_ciphers', ''))
+        custom_macs = _parse_csv_algs(getattr(self.mgr, 'ssh_macs', ''))
+        custom_host_keys = _parse_csv_algs(getattr(self.mgr, 'ssh_host_key_algs', ''))
+        has_custom_ssh = any((custom_kex, custom_ciphers, custom_macs, custom_host_keys))
+
+        if profile == 'custom':
+            sig_algs = tuple(
+                a for a in custom_host_keys if not a.endswith('-cert-v01@openssh.com')
+            )
+            return SSHSecurityPolicy(
+                profile='custom',
+                kex_algs=custom_kex,
+                encryption_algs=custom_ciphers,
+                mac_algs=custom_macs,
+                server_host_key_algs=custom_host_keys,
+                signature_algs=sig_algs,
+            )
+
+        if profile not in _NAMED_SSH_PROFILES:
+            raise ValueError(
+                f"Unrecognized security_profile '{profile}' for cephadm SSH"
+            )
+
+        if warn_ignored and has_custom_ssh:
+            logger.warning(
+                "Custom cephadm ssh_* algorithm options are ignored while "
+                "security_profile='%s' (set security_profile='custom' to apply them)",
+                profile,
+            )
+
+        return _NAMED_SSH_PROFILES[profile]
+
     async def _connect(self, host: str, addr: str) -> "SSHClientConnection":
         local_fips = is_fips_enabled()
         target_fips = self.mgr.cache.get_host_fips_enabled(host)
@@ -257,14 +403,38 @@ class SSHManager:
             target_fips,
         )
 
-        if local_fips and self.mgr.ssh_pub:
-            key_parts = self.mgr.ssh_pub.strip().split(maxsplit=1)
+        try:
+            ssh_policy = self.resolve_ssh_policy(warn_ignored=True)
+        except ValueError as e:
+            raise HostConnectionError(str(e), host, addr)
 
-            if key_parts and key_parts[0] == 'ssh-ed25519':
+        if self.mgr.ssh_pub:
+            key_parts = self.mgr.ssh_pub.strip().split(maxsplit=1)
+            key_type = key_parts[0] if key_parts else ''
+            if (local_fips or ssh_policy.profile in _STRICT_SSH_PROFILES) and key_type in (
+                'ssh-ed25519',
+                'ssh-ed25519-cert-v01@openssh.com',
+            ):
+                reason = (
+                    f"security profile '{ssh_policy.profile}'"
+                    if ssh_policy.profile in _STRICT_SSH_PROFILES
+                    else 'FIPS mode'
+                )
                 raise HostConnectionError(
-                    'The configured cephadm SSH identity uses ED25519, '
-                    'which is not supported when FIPS mode is enabled. '
-                    'Replace the cephadm SSH identity with an RSA key.',
+                    f'The configured cephadm SSH identity uses ED25519, '
+                    f'which is not supported under {reason}. '
+                    f'Replace the cephadm SSH identity with an ECDSA P-384 or RSA key.',
+                    host,
+                    addr,
+                )
+            if ssh_policy.profile in _CNSA_SSH_PROFILES and key_type in (
+                'ecdsa-sha2-nistp256',
+                'ecdsa-sha2-nistp256-cert-v01@openssh.com',
+            ):
+                raise HostConnectionError(
+                    f"The configured cephadm SSH identity uses ECDSA P-256, "
+                    f"which is not supported under security profile '{ssh_policy.profile}'. "
+                    f"Replace the cephadm SSH identity with an ECDSA P-384 or RSA-4096 key.",
                     host,
                     addr,
                 )
@@ -284,10 +454,21 @@ class SSHManager:
 
         with self.redirect_log(host, addr):
             try:
-                ssh_options = asyncssh.SSHClientConnectionOptions(
-                    keepalive_interval=self.mgr.ssh_keepalive_interval,
-                    keepalive_count_max=self.mgr.ssh_keepalive_count_max
-                )
+                opt_kwargs: Dict[str, Any] = {
+                    'keepalive_interval': self.mgr.ssh_keepalive_interval,
+                    'keepalive_count_max': self.mgr.ssh_keepalive_count_max,
+                }
+                if ssh_policy.kex_algs:
+                    opt_kwargs['kex_algs'] = ssh_policy.kex_algs
+                if ssh_policy.encryption_algs:
+                    opt_kwargs['encryption_algs'] = ssh_policy.encryption_algs
+                if ssh_policy.mac_algs:
+                    opt_kwargs['mac_algs'] = ssh_policy.mac_algs
+                if ssh_policy.server_host_key_algs:
+                    opt_kwargs['server_host_key_algs'] = ssh_policy.server_host_key_algs
+                if ssh_policy.signature_algs:
+                    opt_kwargs['signature_algs'] = ssh_policy.signature_algs
+                ssh_options = asyncssh.SSHClientConnectionOptions(**opt_kwargs)
                 # the identity loaded by _reconfig_ssh(); the key file if
                 # it could not be loaded (the error is then reported here)
                 client_keys: Sequence[Union[str, "SSHKeyPair"]]

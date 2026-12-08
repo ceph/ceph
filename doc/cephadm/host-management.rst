@@ -572,6 +572,34 @@ configuration with:
    ceph mgr fail
 
 
+Security Profiles and SSH Algorithms
+------------------------------------
+
+Cephadm SSH connections and ``ceph cephadm generate-key`` automatically honor
+Ceph's cluster-wide ``security_profile``:
+
+* ``default``: Defers to ``ssh_config``, configured via ``ceph cephadm
+  set-ssh-config`` or ``ssh_config_file``, and ``asyncssh`` defaults.
+* ``fips-140-3``: Enforces FIPS 140-3 key exchange (``ecdh-sha2-nistp384`` and
+  ``ecdh-sha2-nistp256``), AES-GCM/CTR ciphers, SHA-2 MACs, and ECDSA/RSA
+  SHA-2 host and client signatures, including OpenSSH certificates.
+  ``cephadm generate-key`` creates an ECDSA P-384 key, and ED25519 identities
+  are rejected.
+* ``cnsa-2.0-transitional`` / ``cnsa-2.0``: Enforces hybrid post-quantum
+  ML-KEM-1024 key exchange via ``mlkem1024nistp384-sha384``, failing closed if
+  unsupported by ``asyncssh`` or the target ``sshd``. It also enforces
+  ``aes256-gcm@openssh.com`` and ECDSA P-384 or RSA-SHA2-512 host and client
+  signatures until OpenSSH and ``asyncssh`` standardize ``ssh-mldsa87``.
+  ``cephadm generate-key`` creates an ECDSA P-384 key, and ED25519 and P-256
+  identities are rejected.
+* ``custom``: Unlocks the cephadm module options ``ssh_kex_algs``,
+  ``ssh_ciphers``, ``ssh_macs``, and ``ssh_host_key_algs`` as comma-separated
+  algorithm lists. When left empty, ``ssh_config`` and ``asyncssh`` defaults
+  apply. Changing ``security_profile`` or custom ``ssh_*`` options resets
+  cached SSH connections automatically so subsequent commands re-negotiate
+  under the new policy.
+
+
 .. _cephadm-ssh-user:
 
 Configuring a Different SSH User
