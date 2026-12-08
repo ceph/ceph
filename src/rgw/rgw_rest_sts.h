@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string_view>
+
 #include "rgw_auth.h"
 #include "rgw_auth_filters.h"
 #include "rgw_rest.h"
@@ -13,7 +16,16 @@
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+#pragma push_macro("expect")
+#undef expect
 #include "jwt-cpp/jwt.h"
+#pragma pop_macro("expect")
+#undef JWT_DISABLE_PICOJSON
+#include <jwt-cpp/traits/kazuho-picojson/traits.h>
+
+using rgw_decoded_jwt = jwt::decoded_jwt<jwt::traits::kazuho_picojson>;
+
 #pragma clang diagnostic pop
 #pragma GCC diagnostic pop
 #include "rgw_oidc_provider.h"
@@ -51,20 +63,27 @@ class WebTokenEngine : public rgw::auth::Engine {
 
   std::string get_cert_url(const std::string& iss, const DoutPrefixProvider *dpp,optional_yield y) const;
 
+  principal_tags_t get_principal_tags(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded) const;
+
   std::tuple<boost::optional<WebTokenEngine::token_t>, boost::optional<WebTokenEngine::principal_tags_t>, bool>
   get_from_jwt(const DoutPrefixProvider* dpp, const std::string& token, const req_state* const s, optional_yield y) const;
 
- bool validate_signature_using_n_e(const DoutPrefixProvider* dpp, const jwt::decoded_jwt& decoded, const std::string &algorithm, const std::string& n, const std::string& e) const;
+  bool validate_signature_using_n_e(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string &algorithm, const std::string& n, const std::string& e) const;
 
-  void validate_signature (const DoutPrefixProvider* dpp, const jwt::decoded_jwt& decoded, const std::string& algorithm, const std::string& iss, const std::vector<std::string>& thumbprints, optional_yield y) const;
+  bool validate_signature_using_ec(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& crv, const std::string& x, const std::string& y) const;
+
+  void validate_signature_using_jwks(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::vector<std::string>& thumbprints, std::string_view jwks) const;
+
+  void validate_signature (const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& iss, const std::vector<std::string>& thumbprints, optional_yield y) const;
 
   result_t authenticate(const DoutPrefixProvider* dpp,
                         const std::string& token,
                         const req_state* s, optional_yield y) const;
 
   template <typename T>
-  void recurse_and_insert(const string& key, const jwt::claim& c, T& t) const;
-  WebTokenEngine::token_t get_token_claims(const jwt::decoded_jwt& decoded) const;
+  void recurse_and_insert(std::optional<std::string_view> key, const jwt::claim& c, T& t) const;
+
+  WebTokenEngine::token_t get_token_claims(const rgw_decoded_jwt& decoded) const;
 
   int create_connection(const DoutPrefixProvider* dpp, const std::string& hostname, int port) const;
   std::string connect_to_host_get_cert_chain(const DoutPrefixProvider* dpp, const std::string& hostname, int port = 443) const;
@@ -72,6 +91,8 @@ class WebTokenEngine : public rgw::auth::Engine {
   bool verify_oidc_thumbprint(const DoutPrefixProvider* dpp, const std::string& cert_url,
       const std::vector<std::string>& thumbprints) const;
   void shutdown_ssl(const DoutPrefixProvider* dpp, SSL* ssl, SSL_CTX* ctx) const;
+
+  friend struct WebTokenEngineTestAccess;
 
 public:
   WebTokenEngine(CephContext* const cct,
