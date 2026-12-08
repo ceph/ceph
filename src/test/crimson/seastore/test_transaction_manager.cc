@@ -2026,6 +2026,75 @@ TEST_P(tm_single_device_test_t, concurrent_mutate_lba_no_conflict)
   });
 }
 
+// A READ transaction runs next to the writer. Once a writer commits over an
+// extent the reader accessed, the reader has to see that it is stale.
+TEST_P(tm_single_device_test_t, reader_stale_after_writer_mutates_extent)
+{
+  constexpr size_t SIZE = 4096;
+  run_async([this] {
+    laddr_t ADDR = get_laddr_hint(0xFF * SIZE);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, ADDR, SIZE, 'a');
+      submit_transaction(std::move(t));
+    }
+
+    auto reader = create_read_test_transaction();
+    auto ext = get_extent(reader, ADDR, SIZE);
+    ASSERT_TRUE(ext->is_valid());
+    EXPECT_FALSE(reader.t->is_reader_stale());
+
+    {
+      auto t = create_transaction();
+      mutate_addr(t, ADDR, SIZE);
+      submit_transaction(std::move(t));
+    }
+
+    EXPECT_FALSE(ext->is_valid());
+    EXPECT_TRUE(reader.t->is_reader_stale());
+
+    // a reader that starts after the commit is not affected
+    auto reader2 = create_read_test_transaction();
+    auto ext2 = get_extent(reader2, ADDR, SIZE);
+    EXPECT_TRUE(ext2->is_valid());
+    EXPECT_FALSE(reader2.t->is_reader_stale());
+  });
+}
+
+// Same, for the RootBlock: it is reached through Cache::get_root(), which
+// must put it in the reader's set.
+TEST_P(tm_single_device_test_t, reader_stale_after_writer_mutates_root)
+{
+  run_async([this] {
+    auto reader = create_read_test_transaction();
+    with_trans_intr(*reader.t, [this](auto &trans) {
+      return tm->read_meta_onode_root(trans);
+    }).unsafe_get();
+    auto root = reader.t->peek_root();
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(root->is_valid());
+    EXPECT_FALSE(reader.t->is_reader_stale());
+
+    {
+      auto t = create_transaction();
+      with_trans_intr(*t.t, [this](auto &trans) {
+        return tm->read_meta_onode_root(trans);
+      }).unsafe_get();
+      tm->write_meta_onode_root(*t.t, get_laddr_hint(0));
+      submit_transaction(std::move(t));
+    }
+
+    EXPECT_FALSE(root->is_valid());
+    EXPECT_TRUE(reader.t->is_reader_stale());
+
+    auto reader2 = create_read_test_transaction();
+    with_trans_intr(*reader2.t, [this](auto &trans) {
+      return tm->read_meta_onode_root(trans);
+    }).unsafe_get();
+    EXPECT_FALSE(reader2.t->is_reader_stale());
+  });
+}
+
 TEST_P(tm_single_device_test_t, create_remove_same_transaction)
 {
   constexpr size_t SIZE = 4096;
