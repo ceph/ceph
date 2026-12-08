@@ -2781,7 +2781,7 @@ struct archive_meta_info {
 WRITE_CLASS_ENCODER(archive_meta_info)
 
 #ifdef WITH_RADOSGW_RADOS
-/* archive zones never remove a bucket: they rename it to
+/* archive and backup zones never remove a bucket: they rename it to
  * <name>-deleted-<md5> so that its contents are kept */
 static int rename_removed_bucket(librados::Rados& rados,
                                  RGWSI_Bucket* svc_bucket,
@@ -2987,6 +2987,37 @@ class RGWVectorBucketMetadataHandler : public RGWBucketMetadataHandler {
   // the vector data is not synced between the zones, and neither are the vector
   // buckets holding it. each zone has its own vector buckets
   bool is_synced() const override { return false; }
+};
+
+class RGWBackupBucketMetadataHandler : public RGWBucketMetadataHandler {
+ public:
+  RGWBackupBucketMetadataHandler(librados::Rados& rados,
+                                  RGWSI_Bucket* svc_bucket,
+                                  RGWBucketCtl* ctl_bucket)
+    : RGWBucketMetadataHandler(rados, svc_bucket, ctl_bucket) {}
+
+  int remove(std::string& entry, RGWObjVersionTracker& objv_tracker,
+             optional_yield y, const DoutPrefixProvider *dpp) override
+  {
+    ldpp_dout(dpp, 5) << "SKIP: bucket removal is not allowed on backup zone: bucket:" << entry << " ... proceeding to rename" << dendl;
+
+    return rename_removed_bucket(rados, svc_bucket, ctl_bucket, entry,
+                                 objv_tracker, y, dpp);
+  }
+
+  int put(std::string& entry, RGWMetadataObject* obj,
+          RGWObjVersionTracker& objv_tracker,
+          optional_yield y, const DoutPrefixProvider* dpp,
+          RGWMDLogSyncType type, bool from_remote_zone) override
+  {
+    int ret = move_aside_deleted_bucket(*this, entry, y, dpp);
+    if (ret < 0) {
+      return ret;
+    }
+
+    return RGWBucketMetadataHandler::put(entry, obj, objv_tracker, y,
+                                         dpp, type, from_remote_zone);
+  }
 };
 
 class RGWBucketInstanceMetadataHandler : public RGWMetadataHandler {
@@ -3236,9 +3267,10 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
     }
   }
 
-  //always keep bucket versioning enabled on archive zone
+  //always keep bucket versioning enabled on archive and backup zones
   if (!bci.info.is_vector() &&
-      driver->get_zone()->get_tier_type() == "archive") {
+      (driver->get_zone()->get_tier_type() == "archive" ||
+       driver->get_zone()->get_tier_type() == "backup")) {
     bci.info.flags = (bci.info.flags & ~BUCKET_VERSIONS_SUSPENDED) | BUCKET_VERSIONED;
   }
 
@@ -3402,6 +3434,19 @@ class RGWArchiveBucketInstanceMetadataHandler : public RGWBucketInstanceMetadata
   }
 };
 
+class RGWBackupBucketInstanceMetadataHandler : public RGWBucketInstanceMetadataHandler {
+ public:
+  using RGWBucketInstanceMetadataHandler::RGWBucketInstanceMetadataHandler;
+
+  // N.B. replication of lifecycle policy relies on logic in RGWBucketInstanceMetadataHandler::put(...), override with caution
+
+  int remove(std::string& entry, RGWObjVersionTracker& objv_tracker,
+             optional_yield y, const DoutPrefixProvider *dpp) override
+  {
+    ldpp_dout(dpp, 0) << "SKIP: bucket instance removal is not allowed on backup zone: bucket.instance:" << entry << dendl;
+    return 0;
+  }
+};
 #endif
 
 RGWBucketCtl::RGWBucketCtl(RGWSI_Zone *zone_svc,
@@ -3954,6 +3999,27 @@ auto create_vector_bucket_metadata_handler(librados::Rados& rados,
 {
   return std::make_unique<RGWVectorBucketMetadataHandler>(
       rados, svc_bucket, ctl_bucket);
+}
+
+auto create_backup_bucket_metadata_handler(librados::Rados& rados,
+                                            RGWSI_Bucket* svc_bucket,
+                                            RGWBucketCtl* ctl_bucket)
+    -> std::unique_ptr<RGWMetadataHandler>
+{
+  return std::make_unique<RGWBackupBucketMetadataHandler>(
+      rados, svc_bucket, ctl_bucket);
+}
+
+auto create_backup_bucket_instance_metadata_handler(rgw::sal::Driver* driver,
+                                                     RGWSI_Zone* svc_zone,
+                                                     RGWSI_Bucket* svc_bucket,
+                                                     RGWSI_BucketIndex* svc_bi,
+                                                     RGWDataChangesLog *svc_datalog)
+    -> std::unique_ptr<RGWMetadataHandler>
+{
+  return std::make_unique<RGWBackupBucketInstanceMetadataHandler>(driver, svc_zone,
+                                                                   svc_bucket, svc_bi,
+                                                                   svc_datalog);
 }
 
 #endif
