@@ -100,4 +100,20 @@ describe('ServicesComponent', () => {
   it('should not display doc panel if orchestrator is available', () => {
     expect(component.showDocPanel).toBeFalsy();
   });
+
+  it('should forward hidden services to the API instead of filtering client-side', () => {
+    const listSpy = TestBed.inject(CephServiceService).list as jasmine.Spy;
+    component.hiddenServices = ['mon', 'mgr', 'crash', 'agent'];
+    const context = new CdTableFetchDataContext(() => undefined);
+    component.getServices(context);
+    // hidden services are excluded server-side, so pagination stays consistent
+    expect(listSpy).toHaveBeenCalledWith(jasmine.anything(), undefined, [
+      'mon',
+      'mgr',
+      'crash',
+      'agent'
+    ]);
+    // client-side list is left untouched (crash is returned by the mocked API)
+    expect(component.services.length).toBe(2);
+  });
 });

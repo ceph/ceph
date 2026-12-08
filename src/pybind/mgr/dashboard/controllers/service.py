@@ -8,7 +8,7 @@ from ..services.certificate import CertificateService
 from ..services.exception import handle_custom_error, handle_orchestrator_error
 from ..services.orchestrator import OrchClient, OrchFeature
 from . import APIDoc, APIRouter, CreatePermission, DeletePermission, Endpoint, \
-    ReadPermission, RESTController, Task, UpdatePermission
+    EndpointDoc, Param, ReadPermission, RESTController, Task, UpdatePermission
 from ._version import APIVersion
 from .orchestrator import raise_if_no_orchestrator
 
@@ -31,12 +31,32 @@ class Service(RESTController):
         return ServiceSpec.KNOWN_SERVICE_TYPES
 
     @raise_if_no_orchestrator([OrchFeature.SERVICE_LIST])
+    @EndpointDoc(
+        "List services known to the orchestrator",
+        parameters={
+            "service_name": Param(str, "Filter by service name", True, None),
+            "offset": Param(int, "Pagination offset", True, 0),
+            "limit": Param(int, "Number of services per page", True, 5),
+            "search": Param(str, "Filter services by search term", True, ''),
+            "sort": Param(str, "Sort specifier, e.g. '+service_name'", True, '+service_name'),
+            "exclude_service_types": Param(
+                str,
+                "Service types to exclude (e.g. mon,mgr,crash,agent)",
+                True, None),
+        }
+    )
     @RESTController.MethodMap(version=APIVersion(2, 0))  # type: ignore
     def list(self, service_name: Optional[str] = None, offset: int = 0, limit: int = 5,
-             search: str = '', sort: str = '+service_name') -> List[dict]:
+             search: str = '', sort: str = '+service_name',
+             exclude_service_types: Optional[str] = None) -> List[dict]:
         orch = OrchClient.instance()
+        # Comma-separated service types to exclude before pagination so that the
+        # page size and total count stay consistent (e.g. the Expand Cluster
+        # wizard excludes mon, mgr, crash and agent).
+        excluded = exclude_service_types.split(',') if exclude_service_types else None
         services, count = orch.services.list(service_name=service_name, offset=int(offset),
-                                             limit=int(limit), search=search, sort=sort)
+                                             limit=int(limit), search=search, sort=sort,
+                                             exclude_service_types=excluded)
 
         # Get all certificates and enrich services with certificate status
         cert_ls_data = CertificateService.fetch_all_certificates(orch)

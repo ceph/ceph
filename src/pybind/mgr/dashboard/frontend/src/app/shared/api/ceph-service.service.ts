@@ -18,7 +18,11 @@ export class CephServiceService extends ApiClient {
     super();
   }
 
-  list(httpParams: HttpParams, serviceName?: string): PaginateObservable<CephServiceSpec[]> {
+  list(
+    httpParams: HttpParams,
+    serviceName?: string,
+    excludeServiceTypes?: string[]
+  ): PaginateObservable<CephServiceSpec[]> {
     const options = {
       headers: { Accept: this.getVersionHeaderValue(2, 0) },
       params: httpParams
@@ -26,6 +30,12 @@ export class CephServiceService extends ApiClient {
     options['observe'] = 'response';
     if (serviceName) {
       options.params = options.params.append('service_name', serviceName);
+    }
+    if (excludeServiceTypes?.length) {
+      options.params = options.params.append(
+        'exclude_service_types',
+        excludeServiceTypes.join(',')
+      );
     }
     return new PaginateObservable<CephServiceSpec[]>(
       this.http.get<CephServiceSpec[]>(this.url, options)

@@ -261,16 +261,19 @@ export class ServicesComponent extends ListWithDetails implements OnChanges, OnI
       return;
     }
     this.isLoadingServices = true;
-    const pagination_obs = this.cephServiceService.list(context.toParams());
+    const pagination_obs = this.cephServiceService.list(
+      context.toParams(),
+      undefined,
+      this.hiddenServices
+    );
     pagination_obs.observable.subscribe(
       (services: CephServiceSpec[]) => {
         this.services = services;
         this.count = pagination_obs.count;
-        this.services = this.services.filter((col: any) => {
+        this.services.forEach((col: any) => {
           if (col.service_type === 'mgmt-gateway' && col.status.running) {
             this.isMgmtGateway = true;
           }
-          return !this.hiddenServices.includes(col.service_name);
         });
         this.isLoadingServices = false;
       },
