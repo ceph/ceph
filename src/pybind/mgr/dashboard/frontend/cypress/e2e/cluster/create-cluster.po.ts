@@ -12,16 +12,22 @@ export class OnboardingHelper extends PageHelper {
     cy.get('cd-tearsheet').should('exist');
   }
 
+  /**
+   * Click a step on the outer create-cluster tearsheet only.
+   * Nested forms (e.g. cd-osd-form) also render cds-progress-indicator.
+   */
   selectStep(stepLabel: string) {
-    cy.get('cd-tearsheet cds-progress-indicator').contains(stepLabel).click();
+    cy.get('cd-create-cluster > cd-tearsheet cds-progress-indicator')
+      .contains(stepLabel)
+      .click();
   }
 
   clickNext() {
-    cy.get('cd-tearsheet').contains('button', 'Next').click();
+    cy.get('cd-create-cluster > cd-tearsheet').contains('button', 'Next').click();
   }
 
   submitStorage() {
-    cy.get('cd-tearsheet .tearsheet-footer-submit').click();
+    cy.get('cd-create-cluster > cd-tearsheet .tearsheet-footer-submit').click();
   }
 
   doSkip() {
