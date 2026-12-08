@@ -132,19 +132,11 @@ public:
       ++next_id,
       cache_hint)
     );
+    ret->set_invalidation_epoch(&invalidation_epoch);
     SUBDEBUGT(seastore_t, "created name={}, source={}, is_weak={}",
               *ret, name, src, is_weak);
     assert(!is_weak || src == Transaction::src_t::READ);
     return ret;
-  }
-
-  /// Resets transaction preserving
-  void reset_transaction_preserve_handle(Transaction &t) {
-    LOG_PREFIX(Cache::reset_transaction_preserve_handle);
-    if (t.did_reset()) {
-      SUBDEBUGT(seastore_t, "reset", t);
-    }
-    t.reset_preserve_handle();
   }
 
   /// Declare ref retired in t
@@ -875,16 +867,22 @@ public:
   // On retire commit: the extent is no longer reachable by laddr.
   // Shadow copies are never indexed (see laddr_index_insert). Anything
   // reachable by laddr is linked (read, fresh commit, or absent placeholder),
-  // so a retired indexed extent should be linked; assert it, but guard the
-  // unlink so release builds stay safe.
-  void laddr_index_erase(CachedExtentRef ref) {
+  // so a retired indexed extent should be linked. The exception is the prior
+  // of a rewrite, which is retired without having been read by laddr, e.g.
+  // a dirty extent added by replay; the rewritten extent is indexed by
+  // complete_commit().
+  void laddr_index_erase(
+      [[maybe_unused]] const Transaction &t, CachedExtentRef ref) {
     if (!is_laddr_indexed(ref->get_type()) || ref->is_shadow_extent()) {
       return;
     }
     auto &lref = static_cast<LogicalCachedExtent&>(*ref);
-    assert(lref.laddr_index_hook.is_linked());
-    // O(1), no laddr re-hash
-    lref.laddr_index_hook.unlink();
+    assert(lref.laddr_index_hook.is_linked() ||
+           is_rewrite_transaction(t.get_src()));
+    if (lref.laddr_index_hook.is_linked()) {
+      // O(1), no laddr re-hash
+      lref.laddr_index_hook.unlink();
+    }
   }
 
   void laddr_index_clear() {
@@ -1654,6 +1652,7 @@ public:
             SUBDEBUGT(seastore_cache, "extent is not alive, remove extent -- {}", t, *e);
             remove_extent(e, nullptr);
 	    e->set_invalid(t);
+	    ++invalidation_epoch;
           } else {
             SUBDEBUGT(seastore_cache, "extent is alive -- {}", t, *e);
           }
@@ -1931,6 +1930,9 @@ private:
 
   transaction_id_t next_id = 0;
 
+  /// See Transaction::is_reader_stale()
+  uint64_t invalidation_epoch = 0;
+
   const bool force_backref = false;
 
   // Fixed bucket array backing laddr_index. The intrusive set never rehashes,
@@ -2205,25 +2207,8 @@ private:
   */
   void commit_replace_extent(Transaction& t, CachedExtentRef next, CachedExtentRef prev);
 
-  /**
-   * stage_visibility_handoff()
-   * pre-commit staging: publish state to prior (No conflict path).
-   *
-   * Used for should_use_no_conflict_publish transactions.
-   *
-   * Sets up committer + readers of `prev` (the shared prior) so that publish (state/data + paddr share)
-   * can be applied atomically later in complete_commit(). Avoiding readers invalidatation.
- */
-void stage_visibility_handoff(Transaction& t,
-                              CachedExtentRef next,
-                              CachedExtentRef prev);
-
   /// Invalidate extent and mark affected transactions
   void invalidate_extent(Transaction& t, CachedExtent& extent);
-
-  /// Mark a valid transaction as conflicted
-  void mark_transaction_conflicted(
-    Transaction& t, CachedExtent& conflicting_extent);
 
   /// Introspect transaction when it is being destructed
   void on_transaction_destruct(Transaction& t);

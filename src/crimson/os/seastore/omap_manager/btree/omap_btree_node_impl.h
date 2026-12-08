@@ -81,9 +81,8 @@ struct OMapInnerNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (is_rewrite_transaction(t.get_src())) {
-      return;
-    }
+    // a rewritten node replaces its prior in the cache, so it takes over
+    // the prior's parent tracker (and children) as well
     if (unlikely(!is_seen_by_users())) {
       ceph_assert(is_rewrite());
       auto &prior = *get_prior_instance()->template cast<OMapInnerNode>();
@@ -345,9 +344,8 @@ struct OMapLeafNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (is_rewrite_transaction(t.get_src())) {
-      return;
-    }
+    // a rewritten node replaces its prior in the cache, so it takes over
+    // the prior's parent tracker (and children) as well
     if (unlikely(!is_seen_by_users())) {
       ceph_assert(is_rewrite());
       auto &prior = *get_prior_instance()->template cast<OMapLeafNode>();
