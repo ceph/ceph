@@ -20,6 +20,9 @@ overrides:
   # thrashers shrink pools on crimson.
   thrashosds:
     chance_pgnum_shrink: 0
+    # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
+    # crimson has its own crimson-objectstore-tool
+    ceph_objectstore_tool: false
   cephadm:
     osd_type: crimson
   ceph:
@@ -134,5 +137,23 @@ teuthology:
               end
             end
           end
+        end
+      end)
+    - |
+      -- tests built around the classic ceph-objectstore-tool, which is not
+      -- the tool for a crimson OSD's store (crimson-objectstore-tool is)
+      for _, frag in ipairs({
+          "rados/singleton/all/divergent_priors2.yaml",
+          "rados/singleton/all/ec-inconsistent-hinfo.yaml",
+          "rados/singleton/all/rebuild-mondb.yaml",
+        }) do
+        if crimson.has_frag(frag) then
+          crimson.drop("ceph-objectstore-tool in " .. frag)
+        end
+      end
+      crimson.each_task(function(name, cfg)
+        if name == "ceph_objectstore_tool" and
+           not crimson.get(cfg, "crimson_objectstore_tool") then
+          crimson.drop("ceph-objectstore-tool task")
         end
       end)
