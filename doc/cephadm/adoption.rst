@@ -28,13 +28,23 @@ Prerequisites
   :term:`placement group <Placement Groups (PGs)>` is ``active+clean``. The
   steps check for this state again after daemons restart.
 - The container image of the Ceph :term:`release <Ceph Release>` that the
-  cluster is to run, written ``<image>`` in the steps, which pass it to
+  cluster is to run. The steps call it ``<image>`` and pass it to
   ``cephadm`` with ``--image``:
 
-  - The release must be Octopus (15.2.z) or later. Each adopted daemon runs
-    this image, so an image of a newer release than the cluster runs today
-    also upgrades the daemon. In that case, also follow the upgrade
-    instructions in the `release notes`_ of the new release.
+  - The release must be Octopus (15.2.z) or later, and no more than two
+    releases newer than the releases that the cluster has recorded. These
+    are ``min_mon_release`` in the output of ``ceph mon dump`` and
+    ``require_osd_release`` in the output of ``ceph osd dump``. A Monitor
+    does not start from an image that is more than two releases newer than
+    ``min_mon_release``, and the Monitors keep an OSD ``down`` when its image
+    is more than two releases newer than ``require_osd_release``. By then
+    ``cephadm adopt`` has already moved the data of the daemon, so check both
+    values before you adopt the first daemon. If ``require_osd_release`` names
+    an older release than the OSDs run, first set it to their release with
+    ``ceph osd require-osd-release <release>``. Each adopted daemon runs this
+    image, so an image of a newer release than the cluster runs today also
+    upgrades the daemon. In that case, also follow the upgrade instructions
+    in the `release notes`_ of the new release.
   - Use an explicit version tag, in the form ``quay.io/ceph/ceph:v<x.y.z>``,
     so that every :term:`host <Host>` gets the same image (see
     :ref:`containers`). If you leave out ``--image``, ``cephadm`` uses the
@@ -46,6 +56,11 @@ Prerequisites
   starts each adopted daemon with the command-line options of its own
   release, and a daemon of an older release can fail to start with them.
 - Root access on each host in the cluster.
+- Python 3 and systemd on each host in the cluster. The minimum version of
+  Python 3 depends on the release of ``cephadm`` (see the :ref:`cephadm
+  host requirements <cephadm-host-requirements>`). The first step of the
+  procedure installs a container engine, LVM2, and time synchronization
+  where a host lacks them.
 - An SSH server running on each host in the cluster, and a login on each host
   over SSH as ``root``, or as the user that cephadm is to connect as. Cephadm
   manages the hosts over SSH, with a key that you install in the steps.
@@ -55,9 +70,9 @@ Prerequisites
 Procedure
 =========
 
-Run the ``cephadm`` commands as root on the host that each step names. Run the
-``ceph`` commands on any host that has the ``ceph`` command and the admin
-:term:`keyring <Keyring>`.
+Follow these sections in order. Run the ``cephadm`` commands as root on the
+host that each step names. Run the ``ceph`` commands on any host that has the
+``ceph`` command and the admin :term:`keyring <Keyring>`.
 
 Preparing the Hosts
 -------------------
@@ -355,7 +370,9 @@ remove the legacy ones.
 
       systemctl stop ceph-mds.target
 
-   The command prints nothing on success.
+   The command prints nothing on success. ``ceph fs status`` then shows a new
+   MDS daemon with the state ``active`` for each rank of each file system. Do
+   not go on to the next step until it does.
 
 #. On the same hosts, remove the data directories of the legacy MDS daemons:
 
@@ -538,7 +555,10 @@ Troubleshooting
   daemons in "ceph orch ps" or "ceph versions".** Cephadm deployed the daemon
   from another container image than ``<image>``. Do not stop the legacy
   daemons, and do not remove their data directories, until the new daemons
-  run the version of ``<image>``.
+  run the version of ``<image>``. To deploy them from ``<image>``, run
+  ``ceph config set global container_image <image>``, then redeploy each new
+  service with ``ceph orch redeploy <service-name>``, for example
+  ``ceph orch redeploy mds.<fs-name>`` or ``ceph orch redeploy rgw.<svc_id>``.
 - **"TCP Port(s) ... already in use" in "ceph health detail" after you
   deploy the RGW daemons.** A legacy RGW daemon on that host listens on the
   port that you gave to the new service, so cephadm cannot start the new
