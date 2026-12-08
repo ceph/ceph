@@ -108,3 +108,31 @@ teuthology:
           crimson.drop("OSDs under valgrind")
         end
       end)
+    - |
+      -- crimson has no cache tiering (the monitor refuses 'osd tier add'
+      -- for a crimson pool), and does not implement the manifest ops
+      -- (set-redirect, set-chunk, tier-promote/flush/evict)
+      local tiering_workunits = {
+        ["cephtool"] = true,
+        ["rados/test_dedup_tool.sh"] = true,
+      }
+      crimson.each_task(function(name, cfg)
+        if name == "rados" and
+           (crimson.get(cfg, "low_tier_pool") ~= nil or
+            crimson.get(cfg, "set_redirect") or
+            crimson.get(cfg, "set_chunk")) then
+          crimson.drop("manifest ops")
+        end
+        if name == "workunit" then
+          local clients = crimson.get(cfg, "clients")
+          if clients ~= nil then
+            for _, units in py_iterex(py_attrgetter(clients).items()) do
+              for _, unit in py_enumerate(units) do
+                if tiering_workunits[unit] then
+                  crimson.drop("tiering in workunit " .. unit)
+                end
+              end
+            end
+          end
+        end
+      end)
