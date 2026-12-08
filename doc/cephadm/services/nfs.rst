@@ -570,10 +570,15 @@ The following parameters can be used to configure TLS/SSL encryption for the NFS
   TLS issues. Default is ``false``.
 
 * ``tls_min_version`` (string): Specify the minimum TLS version to accept.
-  Examples: TLSv1.3, TLSv1.2
+  Examples: TLSv1.3, TLSv1.2. When omitted, inherits ``security_profile``
+  (or ``tls_min_version`` under ``custom``).
 
-* ``tls_ciphers`` (string): Specify allowed cipher suites for TLS connections.
-  Example: :-CIPHER-ALL:+AES-256-GCM
+* ``tls_ciphers`` (string): Specify allowed TLS 1.2 cipher list for TLS connections.
+  When omitted, inherits the TLS 1.2 cipher list from the global TLS security policy.
+  TLS 1.3 ciphersuites, key exchange groups (``tls_groups``), and signature
+  algorithms (``tls_sigalgs``) from the cluster-wide TLS security policy are
+  enforced automatically via a FIPS-safe OpenSSL configuration overlay for both
+  NFS-over-TLS and KMIP BYOK connections.
 
 .. note:: When ``ssl`` is enabled, a ``certificate_source`` must be specified.
    If using ``inline`` certificates, all three certificate fields (``ssl_cert``,

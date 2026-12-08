@@ -2197,3 +2197,160 @@ def test_nfs_choose_next_action_placement_shrink_sighup():
     assert step.action is utils.Action.RECONFIG
     assert step.skip_restart_for_reconfig is True
     assert step.send_signal_to_daemon == 'SIGHUP'
+
+
+@patch("cephadm.serve.CephadmServe._run_cephadm")
+@patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+@patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+@patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+@patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+def test_nfs_global_tls_policy_cnsa20(_run_cephadm, cephadm_module: CephadmOrchestrator):
+    """CNSA 2.0 sets TLS_Min_Version and passes full overlay without stuffing TLS 1.3 suites into TLS_Ciphers."""
+    _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+    cephadm_module.get_tls_policy = MagicMock(return_value={
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    })
+    with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+        cephadm_module.cache.update_host_networks('test', {'1.2.3.0/24': {'if0': ['1.2.3.1']}})
+        nfs_spec = NFSServiceSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['test']),
+            ssl=True,
+            ssl_cert=ceph_generated_cert,
+            ssl_key=ceph_generated_key,
+            ssl_ca_cert=cephadm_root_ca,
+            certificate_source='inline',
+        )
+        with with_service(cephadm_module, nfs_spec):
+            conf, deps = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id='foo.test.0.0',
+                    service_name=nfs_spec.service_name()))
+            )
+            ganesha_conf = conf['files']['ganesha.conf']
+            assert 'TLS_Min_Version = "TLSv1.3";' in ganesha_conf
+            assert 'TLS_Ciphers' not in ganesha_conf
+            assert conf['tls_policy'] == {
+                'min_version': 'TLSv1.3',
+                'groups': 'MLKEM1024',
+                'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+                'sigalgs': 'mldsa87',
+            }
+            assert 'tls_policy_groups: MLKEM1024' in deps
+            assert 'tls_policy_sigalgs: mldsa87' in deps
+
+
+@patch("cephadm.serve.CephadmServe._run_cephadm")
+@patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+@patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+@patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+@patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+def test_nfs_global_tls_policy_fips_and_spec_override(_run_cephadm, cephadm_module: CephadmOrchestrator):
+    """FIPS 140-3 populates TLS_Min_Version & TLS_Ciphers; explicit spec fields override."""
+    _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+    cephadm_module.get_tls_policy = MagicMock(return_value={
+        'profile': 'fips-140-3',
+        'min_version': 'TLSv1.2',
+        'groups': 'secp384r1:prime256v1',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256',
+        'ciphers': 'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384',
+        'sigalgs': 'ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256',
+    })
+    with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+        cephadm_module.cache.update_host_networks('test', {'1.2.3.0/24': {'if0': ['1.2.3.1']}})
+        nfs_spec = NFSServiceSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['test']),
+            ssl=True,
+            ssl_cert=ceph_generated_cert,
+            ssl_key=ceph_generated_key,
+            ssl_ca_cert=cephadm_root_ca,
+            certificate_source='inline',
+        )
+        with with_service(cephadm_module, nfs_spec):
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id='foo.test.0.0',
+                    service_name=nfs_spec.service_name()))
+            )
+            ganesha_conf = conf['files']['ganesha.conf']
+            assert 'TLS_Min_Version = "TLSv1.2";' in ganesha_conf
+            assert 'TLS_Ciphers = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";' in ganesha_conf
+            assert conf['tls_policy']['ciphers'] == 'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384'
+
+        override_spec = NFSServiceSpec(
+            service_id='bar',
+            placement=PlacementSpec(hosts=['test']),
+            ssl=True,
+            ssl_cert=ceph_generated_cert,
+            ssl_key=ceph_generated_key,
+            ssl_ca_cert=cephadm_root_ca,
+            certificate_source='inline',
+            tls_min_version='TLSv1.3',
+            tls_ciphers='ECDHE-ECDSA-AES256-GCM-SHA384',
+        )
+        with with_service(cephadm_module, override_spec):
+            conf, _ = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id='bar.test.0.0',
+                    service_name=override_spec.service_name()))
+            )
+            ganesha_conf = conf['files']['ganesha.conf']
+            assert 'TLS_Min_Version = "TLSv1.3";' in ganesha_conf
+            assert 'TLS_Ciphers = "ECDHE-ECDSA-AES256-GCM-SHA384";' in ganesha_conf
+            assert conf['tls_policy']['min_version'] == 'TLSv1.3'
+            assert 'ciphers' not in conf['tls_policy']
+
+
+@patch("cephadm.serve.CephadmServe._run_cephadm")
+@patch("cephadm.services.nfs.NFSService.fence_old_ranks", MagicMock())
+@patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+@patch("cephadm.services.nfs.NFSService.purge", MagicMock())
+@patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+def test_nfs_global_tls_policy_applies_to_kmip_without_ssl(_run_cephadm, cephadm_module: CephadmOrchestrator):
+    """KMIP BYOK without NFS frontend SSL still receives the OpenSSL overlay."""
+    _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+    cephadm_module.get_tls_policy = MagicMock(return_value={
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    })
+    with with_host(cephadm_module, 'test', addr='1.2.3.7'):
+        cephadm_module.cache.update_host_networks('test', {'1.2.3.0/24': {'if0': ['1.2.3.1']}})
+        nfs_spec = NFSServiceSpec(
+            service_id='kmiponly',
+            placement=PlacementSpec(hosts=['test']),
+            kmip_cert=ceph_generated_cert,
+            kmip_key=ceph_generated_key,
+            kmip_ca_cert=cephadm_root_ca,
+            kmip_host_list=[{'addr': '10.0.0.5', 'port': 5696}],
+        )
+        with with_service(cephadm_module, nfs_spec):
+            conf, deps = service_registry.get_service('nfs').generate_config(
+                DaemonDeployContext(CephadmDaemonDeploySpec(
+                    host='test', daemon_id='kmiponly.test.0.0',
+                    service_name=nfs_spec.service_name()))
+            )
+            assert 'TLS_CONFIG' not in conf['files']['ganesha.conf']
+            assert conf['tls_policy']['groups'] == 'MLKEM1024'
+            assert 'tls_policy_groups: MLKEM1024' in deps
+
+
+def test_nfs_choose_next_action_tls_policy_change_redeploys():
+    nfs_svc = service_registry.get_service('nfs')
+    step = nfs_svc.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nfs',
+        None,
+        curr_deps=['ceph_nodes:host1', 'tls_policy_groups: MLKEM1024'],
+        last_deps=['ceph_nodes:host1'],
+    )
+    assert step.action is utils.Action.REDEPLOY
