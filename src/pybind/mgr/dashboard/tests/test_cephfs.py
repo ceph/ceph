@@ -986,3 +986,32 @@ class CephFSSnapshotScheduleTest(ControllerTestCase):
         self.assertTrue(
             any(call.args[1] == 'snap_schedule_rm' for call in mgr.remote.call_args_list)
         )
+
+    def test_list(self):
+        schedule = {'fs': 'a', 'path': '/', 'schedule': '1h'}
+        mgr.remote = Mock(side_effect=[(0, '/ 1h', ''),
+                                       (0, json.dumps([schedule]), '')])
+
+        self._get('/api/cephfs/snapshot/schedule/a?path=/')
+        self.assertStatus(200)
+        self.assertJsonBody([schedule])
+        mgr.remote.assert_called_with('snap_schedule', 'snap_schedule_get',
+                                      '/', 'a', None, None, 'json')
+
+    def test_list_module_disabled(self):
+        # mgr.remote() raises ImportError when the module is not enabled
+        mgr.remote = Mock(side_effect=ImportError("Module not found"))
+
+        self._get('/api/cephfs/snapshot/schedule/a?path=/')
+        self.assertStatus(404)
+        self.assertIn('snap_schedule mgr module is not enabled',
+                      self.json_body().get('detail', ''))
+
+    def test_activate_module_disabled(self):
+        mgr.remote = Mock(side_effect=ImportError("Module not found"))
+
+        self._post('/api/cephfs/snapshot/schedule/a/%2F/activate'
+                   '?schedule=1h&start=2026-01-01T00:00:00')
+        self.assertStatus(404)
+        self.assertIn('snap_schedule mgr module is not enabled',
+                      self.json_body().get('detail', ''))
