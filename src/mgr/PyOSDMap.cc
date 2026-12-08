@@ -49,10 +49,17 @@ static PyObject *osdmap_get_crush_version(BasePyOSDMap* self, PyObject *obj)
   return PyLong_FromLong(self->osdmap->get_crush_version());
 }
 
-static PyObject *osdmap_dump(BasePyOSDMap* self, PyObject *obj)
+static PyObject *osdmap_dump(BasePyOSDMap* self, PyObject *args, PyObject *kwargs)
 {
+  static const char *kwlist[] = {"with_read_balance", nullptr};
+  int with_read_balance = 0;
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|p",
+                                   const_cast<char**>(kwlist),
+                                   &with_read_balance)) {
+    return nullptr;
+  }
   PyFormatter f;
-  self->osdmap->dump(&f, g_ceph_context);
+  self->osdmap->dump(&f, g_ceph_context, with_read_balance);
   return f.get();
 }
 
@@ -346,7 +353,8 @@ PyMethodDef BasePyOSDMap_methods[] = {
   {"_get_epoch", (PyCFunction)osdmap_get_epoch, METH_NOARGS, "Get OSDMap epoch"},
   {"_get_crush_version", (PyCFunction)osdmap_get_crush_version, METH_NOARGS,
     "Get CRUSH version"},
-  {"_dump", (PyCFunction)osdmap_dump, METH_NOARGS, "Dump OSDMap::Incremental"},
+  {"_dump", (PyCFunction)osdmap_dump, METH_VARARGS | METH_KEYWORDS,
+   "Dump OSDMap::Incremental"},
   {"_new_incremental", (PyCFunction)osdmap_new_incremental, METH_NOARGS,
    "Create OSDMap::Incremental"},
   {"_apply_incremental", (PyCFunction)osdmap_apply_incremental, METH_O,
