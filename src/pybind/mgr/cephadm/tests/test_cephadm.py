@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import errno
 import logging
@@ -8,7 +9,8 @@ from contextlib import contextmanager
 import pytest
 
 from ceph.deployment.drive_group import DriveGroupSpec, DeviceSelection
-from cephadm.serve import CephadmServe
+from cephadm.serve import CephadmServe, _ceph_service_next_action
+from cephadm.upgrade import UpgradeState
 from cephadm.inventory import (
     HostCacheStatus,
     ClientKeyringSpec,
@@ -69,6 +71,35 @@ def assert_rm_daemon(cephadm: CephadmOrchestrator, prefix, host):
     # is treated like a m-e range which is invalid. rbd-mirror (d-m) and node-exporter (e-e)
     # are valid, so pass without incident! Also, match_gob acts on strings anyway!
     match_glob(out, f"Removed {d_names[0]}* from host '{host}'")
+
+
+@pytest.mark.parametrize(
+    'paused, expected_action',
+    [
+        (None, 'reconfig'),
+        (False, None),
+        (True, None),
+    ],
+    ids=['no-upgrade', 'upgrade-running', 'upgrade-paused'],
+)
+def test_monmap_reconfig_deferred_while_upgrade_active(paused, expected_action):
+    # A monmap change must not trigger daemon reconfigures while an upgrade
+    # state exists: not during a running upgrade, and not while it is paused
+    # (a paused upgrade still holds daemons back; the deferred reconfigures
+    # run after the upgrade is stopped or completes and the state is gone).
+    mgr = mock.MagicMock()
+    last_config = datetime_now()
+    mgr.last_monmap = last_config + datetime.timedelta(seconds=1)
+    mgr.extra_ceph_conf_is_newer.return_value = False
+    mgr.upgrade.upgrade_state = (
+        None if paused is None else UpgradeState('target_image', '0', paused=paused)
+    )
+
+    action = _ceph_service_next_action(
+        None, 'osd', 'osd.0', mgr, last_config,
+    )
+
+    assert action == expected_action
 
 
 @contextmanager

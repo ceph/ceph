@@ -2353,8 +2353,8 @@ def _ceph_service_next_action(
         return action
 
     if mgr.last_monmap and mgr.last_monmap > last_config:
-        if mgr.upgrade.upgrade_state is not None and not mgr.upgrade.upgrade_state.paused:
-            logger.debug('Skipping reconfig of %s for monmap change (upgrade in progress)' % name)
+        if mgr.upgrade.upgrade_state is not None:
+            logger.debug('Skipping reconfig of %s for monmap change (upgrade in progress or paused)' % name)
         else:
             logger.info('Reconfiguring %s (monmap changed)...' % name)
             return 'reconfig'
