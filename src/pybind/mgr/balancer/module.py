@@ -24,7 +24,7 @@ class MappingState:
     def __init__(self, osdmap, raw_pg_stats, raw_pool_stats, desc=''):
         self.desc = desc
         self.osdmap = osdmap
-        self.osdmap_dump = self.osdmap.dump()
+        self.osdmap_dump = self.osdmap.dump(with_read_balance=True)
         self.crush = osdmap.get_crush()
         self.crush_dump = self.crush.dump()
         self.raw_pg_stats = raw_pg_stats
@@ -66,7 +66,7 @@ class Plan(object):
         self.name = name
         self.mode = mode
         self.osdmap = osdmap
-        self.osdmap_dump = osdmap.dump()
+        self.osdmap_dump = osdmap.dump(with_read_balance=True)
         self.pools = pools
         self.osd_weights = {}
         self.compat_ws = {}
