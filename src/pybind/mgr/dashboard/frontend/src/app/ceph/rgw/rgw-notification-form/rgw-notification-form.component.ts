@@ -178,7 +178,7 @@ export class RgwNotificationFormComponent extends CdForm implements OnInit {
     this.notificationForm = this.fb.group({
       id: [null, [Validators.required, this.duplicateNotificationId.bind(this)]],
       topic: [null, [Validators.required]],
-      event: [[], []],
+      event: [[], [Validators.required]],
       filter: this.fb.group({
         s3Key: this.fb.array([this.createNameValueGroup()]),
         s3Metadata: this.fb.array([this.createNameValueGroup()]),
@@ -242,6 +242,7 @@ export class RgwNotificationFormComponent extends CdForm implements OnInit {
   onSubmit() {
     if (!this.notificationForm.valid) {
       this.notificationForm.markAllAsTouched();
+      this.notificationForm.markAllAsDirty();
       this.notificationForm.setErrors({ cdSubmitButton: true });
       return;
     }

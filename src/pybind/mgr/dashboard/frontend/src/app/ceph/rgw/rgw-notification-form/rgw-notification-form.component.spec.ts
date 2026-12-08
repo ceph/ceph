@@ -65,6 +65,41 @@ describe('RgwNotificationFormComponent', () => {
   it('should create', () => {
     expect(component).toBeTruthy();
   });
+  it('should not create a notification when topic and event are empty', () => {
+    rgwBucketService.setNotification.mockClear();
+    component.notificationList = [];
+    component.notificationForm.patchValue({
+      id: 'empty-test',
+      topic: null,
+      event: []
+    });
+
+    component.onSubmit();
+
+    expect(rgwBucketService.setNotification).not.toHaveBeenCalled();
+    expect(component.notificationForm.get('topic')?.hasError('required')).toBe(true);
+    expect(component.notificationForm.get('event')?.hasError('required')).toBe(true);
+    expect(component.showInvalid('topic')).toBe(true);
+    expect(component.showInvalid('event')).toBe(true);
+  });
+
+  it('should not create a notification when only the event is missing', () => {
+    rgwBucketService.setNotification.mockClear();
+    component.notificationList = [];
+    component.notificationForm.patchValue({
+      id: 'empty-test',
+      topic: 'arn:aws:sns:us-east-1:123456789012:MyTopic',
+      event: []
+    });
+
+    component.onSubmit();
+
+    expect(rgwBucketService.setNotification).not.toHaveBeenCalled();
+    expect(component.notificationForm.get('topic')?.valid).toBe(true);
+    expect(component.notificationForm.get('event')?.hasError('required')).toBe(true);
+    expect(component.showInvalid('event')).toBe(true);
+  });
+
   it('should call setNotification when submitting form', () => {
     rgwBucketService = TestBed.inject(RgwBucketService) as unknown as MockRgwBucketService;
     component['notificationList'] = [];

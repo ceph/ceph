@@ -132,13 +132,36 @@ export class RgwBucketNotificationListComponent extends ListWithDetails implemen
     this.subject.next([]);
   }
 
+  eventLabel(events: unknown): string {
+    return this.eventNames(events).join(', ');
+  }
+
+  private eventNames(events: unknown): string[] {
+    if (events == null || events === '') {
+      return [];
+    }
+    const values = Array.isArray(events) ? events : [events];
+    return values
+      .map((event) => {
+        if (typeof event === 'string') {
+          return event.trim();
+        }
+        if (event && typeof event === 'object') {
+          const named = event as { content?: string; name?: string };
+          return (named.content || named.name || '').trim();
+        }
+        return '';
+      })
+      .filter((event) => event.length > 0);
+  }
+
   openNotificationModal(type: string) {
     const modalRef = this.modalService.show(RgwNotificationFormComponent, {
       bucket: this.bucket,
       selectedNotification: this.selection.first(),
       editing: type === this.actionLabels.EDIT ? true : false
     });
-    modalRef?.close?.subscribe(() => this.updateBucketDetails.emit());
+    modalRef?.close?.subscribe(() => this.refreshNotifications());
   }
 
   updateSelection(selection: CdTableSelection) {
@@ -165,6 +188,7 @@ export class RgwBucketNotificationListComponent extends ListWithDetails implemen
             $localize`Notifications deleted successfully.`
           );
           this.modalService.dismissAll();
+          this.refreshNotifications();
         },
         error: () => {
           this.notificationService.show(
@@ -173,6 +197,11 @@ export class RgwBucketNotificationListComponent extends ListWithDetails implemen
           );
         }
       });
-    this.modalRef?.close?.subscribe(() => this.updateBucketDetails.emit());
+    this.modalRef?.close?.subscribe(() => this.refreshNotifications());
+  }
+
+  private refreshNotifications() {
+    this.fetchData();
+    this.updateBucketDetails.emit();
   }
 }
