@@ -32,3 +32,47 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+# Some of the classic suites' facets can't work with crimson OSDs. The
+# postmerge checks below drop the crimson variant of such jobs. This
+# fragment is merged only into the crimson leg of the osd_type facet, so a
+# reject() here drops just the crimson job, and its classic twin still runs.
+teuthology:
+  postmerge:
+    - |
+      local crimson = {}
+      -- d[k1][k2]...: nil if any level is missing
+      function crimson.get(d, ...)
+        for _, k in ipairs({...}) do
+          if d == nil then
+            return nil
+          end
+          d = py_attrgetter(d).get(k)
+        end
+        return d
+      end
+      -- true if the job is built from a fragment whose path (relative to
+      -- qa/suites/) is 'frag'
+      function crimson.has_frag(frag)
+        for _, p in py_enumerate(base_frag_paths) do
+          if p == frag then
+            return true
+          end
+        end
+        return false
+      end
+      -- call fn(name, config) for each top-level task of the job
+      function crimson.each_task(fn)
+        local tasks = crimson.get(yaml, "tasks")
+        if tasks == nil then
+          return
+        end
+        for _, task in py_enumerate(tasks) do
+          for name, cfg in py_iterex(py_attrgetter(task).items()) do
+            fn(name, cfg)
+          end
+        end
+      end
+      function crimson.drop(why)
+        log:debug("dropping crimson job: %s", why)
+        reject()
+      end
