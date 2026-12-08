@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <dwarf.h>
 #include <elf.h>
+#include <gelf.h>
 #include <elfutils/libdw.h>
 #include <elfutils/libdwfl.h>
 #include <fcntl.h>
@@ -493,6 +494,39 @@ int handle_attr(Dwarf_Attribute *attr, void *data) {
   return 0;
 }
 
+bool DwarfParser::vaddr_to_file_offset(Dwarf_Addr pc, Dwarf_Addr &offset) const {
+  assert(cur_mod != nullptr);
+  GElf_Addr elf_bias = 0;
+  Elf *elf = dwfl_module_getelf(cur_mod, &elf_bias);
+  if (!elf) {
+    cerr << "dwfl_module_getelf failed for " << cur_mod_name << endl;
+    return false;
+  }
+
+  size_t phnum = 0;
+  if (elf_getphdrnum(elf, &phnum) != 0) {
+    cerr << "elf_getphdrnum failed for " << cur_mod_name << endl;
+    return false;
+  }
+
+  Dwarf_Addr vaddr = pc + cur_mod_bias - elf_bias;
+  for (size_t i = 0; i < phnum; ++i) {
+    GElf_Phdr phdr;
+    if (!gelf_getphdr(elf, i, &phdr)) {
+      continue;
+    }
+    if (phdr.p_type == PT_LOAD && (phdr.p_flags & PF_X) &&
+        vaddr >= phdr.p_vaddr && vaddr < phdr.p_vaddr + phdr.p_filesz) {
+      offset = vaddr - phdr.p_vaddr + phdr.p_offset;
+      return true;
+    }
+  }
+
+  cerr << "failed to map virtual address 0x" << hex << vaddr << dec
+       << " to ELF file offset in " << cur_mod_name << endl;
+  return false;
+}
+
 int handle_function(Dwarf_Die *die, void *data) {
   assert(data != nullptr);
   DwarfParser *dp = static_cast<DwarfParser *>(data);
@@ -555,8 +589,12 @@ int handle_function(Dwarf_Die *die, void *data) {
     // LTO optimization will not generate the low_pc/high_pc/rangs for the abstract function
     return 0;
   }
+  Dwarf_Addr file_offset = 0;
+  if (!dp->vaddr_to_file_offset(pc, file_offset)) {
+    return 0;
+  }
   auto &func2pc = dp->mod_func2pc[dp->cur_mod_name];
-  func2pc[fullname] = pc;
+  func2pc[fullname] = file_offset;
 
   auto &func2vf = dp->mod_func2vf[dp->cur_mod_name];
   auto &vf = func2vf[fullname];
@@ -762,6 +800,7 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
     cerr << "handle_module dwarf get error" << endl;
     return EXIT_FAILURE;
   }
+  dp->cur_mod_bias = modbias;
 
   int start_time = clock();
 
