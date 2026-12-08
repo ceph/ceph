@@ -579,15 +579,15 @@ function test_dedup_memory_limit()
     $RADOS_TOOL -p $POOL put foo_$num ./foo
   done
 
-  #Since the memory limit is 100 bytes, adding 3 unique objects causes a memory drop, leaving
-  #the chunk of the 6 dupable objects. If we then add 6 dedupable objects to the pool,
-  #the crawler should find dedupable chunks because it free memory space through the memory drop before.
-  # 1 entry == 46 bytes
+  # Five distinct fingerprints force eviction at a 100-byte accounting threshold
+  # Six copies of each repeated value keep both groups discoverable in any crawl order:
 
   sleep 2
 
   # Execute dedup crawler
-  RESULT=$($DEDUP_DAEMON --pool $POOL --chunk-pool $CHUNK_POOL --chunk-algorithm fastcdc --fingerprint-algorithm sha1 --sampling-ratio 100 --chunk-dedup-threshold 2 --run-once)
+  RESULT=$($DEDUP_DAEMON --pool "$POOL" --chunk-pool "$CHUNK_POOL" \
+    --chunk-algorithm fastcdc --fingerprint-algorithm sha1 --sampling-ratio 100 \
+    --chunk-dedup-threshold 2 --fpstore-threshold 100 --run-once)
   sleep 2
   PID=$(pidof ceph-dedup-daemon)
   COUNT=1
