@@ -9,8 +9,8 @@
    :ceph-page-type: procedure
 
 :term:`Cephadm <cephadm>` creates a new Ceph cluster by bootstrapping a single
-:term:`host <Host>`, expanding the cluster to encompass any additional hosts,
-and then deploying the needed services. Check the `Requirements`_ on every
+:term:`host <Host>`, adding the other hosts to the cluster, and then deploying
+the services that the cluster needs. Check the `Requirements`_ on every
 host, then follow the stages in order. To try Ceph on one machine, see
 :ref:`quick-start-cephadm`.
 
@@ -43,8 +43,9 @@ where it cannot. On Ubuntu, it first adds a third-party repository for Podman
 (see `Troubleshooting`_), and installs ``docker.io`` if Podman fails to
 install. Pass ``--skip-prepare-host`` to keep it from checking the host and
 from installing anything. Hosts that you add later are checked, not
-prepared. For the distributions on which Ceph is tested as a container host,
-see :ref:`start-platforms`.
+prepared. Any modern Linux distribution should be sufficient. For the
+distributions on which Ceph is tested as a container host, see
+:ref:`start-platforms`.
 
 The bootstrap host, the first host of the cluster, also needs the following:
 
@@ -157,18 +158,18 @@ cephadm``) with the `latest active releases`_ before you install it.
    (7f793731f1b39eb4f465e960113d2363c311b964) tentacle (stable)``.
 
    On CentOS Stream, if the command fails with ``No module named 'yaml'`` or
-   ``No module named 'jinja2'``, install the two Python modules that the
-   ``cephadm`` package of the CentOS Storage SIG leaves out, then run the
+   ``No module named 'jinja2'``, install the two Python modules, which some
+   ``cephadm`` packages of the CentOS Storage SIG leave out, then run the
    command again:
 
    .. prompt:: bash #
 
       dnf install --assumeyes python3-pyyaml python3-jinja2
 
-   A ``cephadm`` older than 18.2.1, such as the 17.2 package of Ubuntu
-   22.04, runs ``ceph --version`` in the Ceph container image instead: it
-   needs Podman or Docker, and prints a line that starts with ``ceph
-   version``.
+   A ``cephadm`` older than 18.2.1, such as the Quincy (17.2.z) package of
+   Ubuntu 22.04, runs ``ceph --version`` in the Ceph container image
+   instead: it needs Podman or Docker, and prints a line that starts with
+   ``ceph version``.
 
 .. _cephadm_install_curl:
 
@@ -392,7 +393,7 @@ Then check the ``ceph`` command, inside ``cephadm shell`` or after
 
    The ``cluster`` section of the output shows the ``id`` of the cluster and
    its ``health``. Until you add storage, ``health`` shows ``HEALTH_WARN`` with
-   ``OSD count 0 < osd_pool_default_size 3``. The ``services`` section shows
+   a line that starts with ``OSD count 0 <``. The ``services`` section shows
    one Monitor in ``quorum`` and an active Manager.
 
 Adding Hosts
@@ -404,7 +405,8 @@ you chose in `Enable Ceph CLI`_.
 
 #. On the bootstrap host, outside ``cephadm shell``, install the SSH public
    key of the cluster in the ``authorized_keys`` file of ``root`` on the new
-   host, for example ``host1702``. If you bootstrapped with your own SSH
+   host, for example ``host1702``. If you bootstrapped with ``--ssh-user``,
+   use that user instead of ``root``. If you bootstrapped with your own SSH
    keys, follow `Deployment with Custom SSH Keys`_ or `Deployment with
    CA-Signed SSH Keys`_ for this step instead. Otherwise, run:
 
@@ -413,9 +415,9 @@ you chose in `Enable Ceph CLI`_.
       ssh-copy-id -f -i /etc/ceph/ceph.pub root@host1702
 
    The output includes ``Number of key(s) added: 1``. ``ssh-copy-id`` must
-   log in to the new host as ``root`` to add the key, for example with the
-   password of ``root``. If it prints ``Permission denied``, see
-   `Troubleshooting`_.
+   log in to the new host as the user in the command to add the key, for
+   example with the password of that user. If it prints
+   ``Permission denied``, see `Troubleshooting`_.
 
 #. Tell Ceph that the new host is part of the cluster. Give the name that the
    ``hostname`` command prints on that host, and its IP address; without the
@@ -509,7 +511,7 @@ device, and also takes devices that become available later:
 
    .. warning:: This command creates an OSD on every available device of every
       host, now and later. Cephadm keeps the service and also uses each device
-      that becomes available afterward, including new drives and drives that
+      that becomes available afterward, including new devices and devices that
       you zap. See :ref:`cephadm-osd-declarative`.
 
    .. prompt:: bash #
@@ -623,12 +625,15 @@ here, see :doc:`Cephadm Troubleshooting </cephadm/troubleshooting>`.
   OpenSSH default and the default on many distributions). On the new host,
   add the line in ``/etc/ceph/ceph.pub`` of the bootstrap host to
   ``/root/.ssh/authorized_keys`` by other means, then continue with the next
-  step of `Adding Hosts`_.
+  step of `Adding Hosts`_. If you bootstrapped with ``--ssh-user``, the new
+  host does not let that user log in with a password, and the file is the
+  ``authorized_keys`` file of that user.
 - **"Can't communicate with remote host" or "Failed to connect to" when you
   add a host.** Cephadm cannot reach the host over SSH, or cannot log in to
   it. Check that the host is reachable, that Python 3 is installed on it, and
-  that the public key of the cluster is in ``/root/.ssh/authorized_keys``
-  there (the first step of `Adding Hosts`_). See :ref:`cephadm-ssh-errors`.
+  that the public key of the cluster is in the ``authorized_keys`` file of
+  the SSH user there, ``root`` unless you bootstrapped with ``--ssh-user``
+  (the first step of `Adding Hosts`_). See :ref:`cephadm-ssh-errors`.
 - **"does not match expected hostname" when you add a host.** The name that
   you gave is not the name that the ``hostname`` command prints on that host.
   Add the host under that name. See :ref:`cephadm-fqdn`.
@@ -639,7 +644,7 @@ here, see :doc:`Cephadm Troubleshooting </cephadm/troubleshooting>`.
 - **"Created no osd(s) on host ...; already created?".** The device already
   holds an OSD, or Ceph cannot use it. Check the device in the output of
   ``ceph orch device ls``.
-- **"OSD count ... < osd_pool_default_size 3" in "ceph status".** The cluster
+- **"OSD count ... osd_pool_default_size 3" in "ceph status".** The cluster
   has fewer OSDs than the default number of object replicas. Add OSDs as
   described in `Adding Storage`_.
 - **The health stays "HEALTH_WARN" with "Degraded data redundancy" and
@@ -660,14 +665,12 @@ requires Python 3.8 or later, and Squid Python 3.6 or later.
   run the command again.
 - **"No module named 'dataclasses'", "cannot import name 'TypedDict'", or
   "'type' object is not subscriptable".** The Python that ran ``cephadm`` is
-  too old. Install Python 3.9 or later.
+  too old. Install Python 3.9 or later. If the default ``python3`` is older,
+  put the newer interpreter before the command, for example:
 
-You can manually run cephadm with a particular version of Python by prefixing
-the command with your installed Python version. For example:
+  .. prompt:: bash #
 
-.. prompt:: bash #
-
-   python3.9 ./cephadm <arguments...>
+     python3.9 ./cephadm <arguments...>
 
 Next Steps
 ==========
@@ -704,11 +707,13 @@ To choose how many Monitors run and on which hosts, follow
 Enabling OSD Memory Autotuning
 ------------------------------
 
-.. warning:: By default, cephadm enables ``osd_memory_target_autotune`` on
-   bootstrap, with ``mgr/cephadm/autotune_memory_target_ratio`` set to ``0.7``
-   of total host memory. See :ref:`osd_autotune`.
+.. warning:: By default, cephadm enables :confval:`osd_memory_target_autotune`
+   on bootstrap, with :confval:`mgr/cephadm/autotune_memory_target_ratio` set
+   to ``0.7`` of total host memory. See :ref:`osd_autotune`.
 
-To deploy hyperconverged Ceph with TripleO, please refer to the TripleO documentation: `Scenario: Deploy Hyperconverged Ceph <https://docs.openstack.org/project-deploy-guide/tripleo-docs/latest/features/deployed_ceph.html#scenario-deploy-hyperconverged-ceph>`_
+To deploy hyperconverged Ceph with TripleO, see the TripleO documentation:
+`Scenario: Deploy Hyperconverged Ceph
+<https://docs.openstack.org/project-deploy-guide/tripleo-docs/latest/features/deployed_ceph.html#scenario-deploy-hyperconverged-ceph>`_.
 
 #. If the cluster hardware is not used exclusively by Ceph (converged
    infrastructure), and you do not deploy with TripleO, reduce the memory
@@ -736,7 +741,7 @@ Using Ceph
 - To use the *Ceph Object Gateway*, follow :ref:`cephadm-deploy-rgw`.
 - To use *NFS*, follow :ref:`deploy-cephadm-nfs-ganesha`.
 - To use *iSCSI* in an existing deployment, follow :ref:`cephadm-iscsi`. The
-  iSCSI gateway is in maintenance; for new deployments, see
+  iSCSI gateway is deprecated; for new deployments, see
   :ref:`ceph-nvmeof`.
 - To create and mount a block device, follow :ref:`quick-rbd`.
 
@@ -777,8 +782,8 @@ The default bootstrap process works for most users. These options of
      - Writes ``ceph.conf``, the ``client.admin`` keyring, and ``ceph.pub`` to
        this directory (for example, ``.``) instead of ``/etc/ceph``, where
        Ceph packages installed on the host find them. Daemon containers
-       deployed with cephadm do not need ``/etc/ceph`` at all, so this may help
-       avoid conflicts with an existing Ceph configuration (cephadm or
+       deployed with cephadm do not need ``/etc/ceph`` at all, so this might
+       help avoid conflicts with an existing Ceph configuration (cephadm or
        otherwise) on the same host. With any directory other than
        ``/etc/ceph``, bootstrap does not add the ``_admin`` label and does not
        distribute the ``client.admin`` keyring.
@@ -918,8 +923,6 @@ Deployment in an Isolated Environment
 To deploy on hosts that are not connected directly to the Internet (an
 "isolated" or "airgapped" environment), use a custom container registry:
 either a Podman-based or Docker-based insecure registry, or a secure registry.
-Installing software on such hosts is called "airgapping", and a registry that
-is not connected directly to the Internet is also called "airgapped".
 
 Before you start:
 
@@ -1225,15 +1228,11 @@ the hosts that you want in the cluster. In this example, the bootstrap host,
 
 The other hosts do not need the public key of ``cephadm-ssh-key``, so skip
 the ``ssh-copy-id`` step in `Adding Hosts`_. Do not pass ``--ssh-public-key``
-with ``--ssh-signed-cert``: cephadm rejects the combination. The public key
-would not break anything, but it is not needed, and leaving it out tells
-bootstrap that you want the CA-signed setup and not standard public key
-authentication.
+with ``--ssh-signed-cert``: cephadm rejects the combination.
 
 To rotate the SSH key, get another key signed by the same CA, and give cephadm
-the new private key and the new signed certificate. Once the hosts trust the
-CA key, they need no further keys, however many new key and certificate pairs
-you rotate in.
+the new private key and the new signed certificate. The hosts already trust
+the CA key, so they need no new keys, however often you rotate the key.
 
 Additional Resources
 ====================
