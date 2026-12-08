@@ -88,6 +88,64 @@ describe('CephfsVolumeFormComponent', () => {
     expect(placement).not.toBeNull();
   });
 
+  describe('placement on create', () => {
+    const pick = (comboId: string, item: string) => {
+      const combo = fixture.debugElement.query(By.css(`cds-combo-box#${comboId}`));
+      const option = () =>
+        combo
+          .queryAll(By.css('.cds--list-box__menu-item'))
+          .find((el) => el.nativeElement.textContent.trim() === item);
+      if (!option()) {
+        combo.query(By.css('input')).nativeElement.click();
+        fixture.detectChanges();
+      }
+      option().nativeElement.click();
+      fixture.detectChanges();
+    };
+
+    const expectPlacement = (placement: object) =>
+      expect(cephfsService.create).toHaveBeenCalledWith(
+        'test_fs',
+        { placement, unmanaged: false },
+        null,
+        null
+      );
+
+    beforeEach(() => {
+      spyOn(cephfsService, 'create').and.returnValue(of(null));
+      component.hostsAndLabels$ = of({
+        hosts: [{ content: 'host1' }, { content: 'host2' }],
+        labels: [{ content: 'mds' }, { content: 'nfs' }]
+      });
+      formHelper.setValue('name', 'test_fs');
+    });
+
+    it('should send only the last selected label', () => {
+      formHelper.setValue('placement', 'label');
+      fixture.detectChanges();
+      pick('label', 'nfs');
+      pick('label', 'mds');
+      component.submit();
+      expectPlacement({ label: 'mds' });
+    });
+
+    it('should send all selected hosts', () => {
+      formHelper.setValue('placement', 'hosts');
+      fixture.detectChanges();
+      pick('hosts', 'host1');
+      pick('hosts', 'host2');
+      component.submit();
+      expectPlacement({ hosts: ['host1', 'host2'] });
+    });
+
+    it('should send no placement when no host is selected', () => {
+      formHelper.setValue('placement', 'hosts');
+      fixture.detectChanges();
+      component.submit();
+      expectPlacement({});
+    });
+  });
+
   describe('when editing', () => {
     beforeEach(() => {
       component.editing = true;

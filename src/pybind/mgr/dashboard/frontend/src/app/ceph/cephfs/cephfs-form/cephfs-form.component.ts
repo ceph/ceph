@@ -62,9 +62,6 @@ export class CephfsVolumeFormComponent extends CdForm implements OnInit {
   fsFailCmd: string;
   fsSetCmd: string;
 
-  selectedLabels: string[] = [];
-  selectedHosts: string[] = [];
-
   constructor(
     private router: Router,
     private taskWrapperService: TaskWrapperService,
@@ -204,11 +201,6 @@ export class CephfsVolumeFormComponent extends CdForm implements OnInit {
     } else this.dataPools = this.pools.filter((pool: Pool) => pool.pool_name !== poolName);
   }
 
-  multiSelector(event: any, field: 'label' | 'hosts') {
-    if (field === 'label') this.selectedLabels = event.map((label: any) => label.content);
-    else this.selectedHosts = event.map((host: any) => host.content);
-  }
-
   submit() {
     const volumeName = this.form.get('name').value;
     const BASE_URL = 'cephfs';
@@ -238,11 +230,11 @@ export class CephfsVolumeFormComponent extends CdForm implements OnInit {
       switch (values['placement']) {
         case 'hosts':
           if (values['hosts'].length > 0) {
-            serviceSpec['placement']['hosts'] = this.selectedHosts;
+            serviceSpec['placement']['hosts'] = values['hosts'];
           }
           break;
         case 'label':
-          serviceSpec['placement']['label'] = this.selectedLabels;
+          serviceSpec['placement']['label'] = values['label'];
           break;
       }
 
