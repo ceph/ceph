@@ -101,7 +101,7 @@ export class PerformanceCounterBreadcrumbsResolver extends BreadcrumbsResolver {
 }
 
 @Injectable()
-export class StartCaseBreadcrumbsResolver extends BreadcrumbsResolver {
+class StartCaseBreadcrumbsResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot) {
     const path = route.params.name;
     const text = _.startCase(path);

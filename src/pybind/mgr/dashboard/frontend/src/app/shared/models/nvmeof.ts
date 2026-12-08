@@ -1,15 +1,3 @@
-import { CephServiceSpec } from './service.interface';
-
-export interface NvmeofGateway {
-  version: string;
-  name: string;
-  group: string;
-  addr: string;
-  port: string;
-  load_balancing_group: string;
-  spdk_version: string;
-}
-
 export interface NvmeofSubsystem {
   nqn: string;
   serial_number: string;
@@ -68,16 +56,6 @@ export type RadosNamespace = {
   namespace: string;
   num_images: number;
 };
-
-export interface NvmeofGatewayGroup extends CephServiceSpec {
-  name: string;
-  gatewayCount: {
-    running: number;
-    error: number;
-  };
-  subSystemCount: number;
-  nodeCount: number;
-}
 
 export enum NvmeofSubsystemAuthType {
   NO_AUTH = 'No authentication',
@@ -167,32 +145,6 @@ export function getSubsystemAuthStatus(
 
   return auth;
 }
-
-// Form control names for NvmeofNamespacesFormComponent
-export enum NsFormField {
-  POOL = 'pool',
-  SUBSYSTEM = 'subsystem',
-  IMAGE_SIZE = 'image_size',
-  NS_COUNT = 'nsCount',
-  RBD_IMAGE_CREATION = 'rbd_image_creation',
-  RBD_IMAGE_NAME = 'rbd_image_name',
-  NAMESPACE_SIZE = 'namespace_size',
-  HOST_ACCESS = 'host_access',
-  INITIATORS = 'initiators'
-}
-
-export enum RbdImageCreation {
-  GATEWAY_PROVISIONED = 'gateway_provisioned',
-  EXTERNALLY_MANAGED = 'externally_managed'
-}
-
-export type NvmeofNamespaceListResponse =
-  NvmeofSubsystemNamespace[] | { namespaces: NvmeofSubsystemNamespace[] };
-
-export type NvmeofInitiatorCandidate = {
-  content: string;
-  selected: boolean;
-};
 
 export type HostStepType = {
   addedHosts: Array<string>;

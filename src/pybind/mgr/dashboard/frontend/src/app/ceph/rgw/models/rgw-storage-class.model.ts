@@ -73,11 +73,11 @@ export interface ZoneRequest {
   storage_class: string;
   data_pool: string;
 }
-export interface StorageClassPool {
+interface StorageClassPool {
   data_pool: string;
 }
 
-export interface PlacementPool {
+interface PlacementPool {
   key: string;
   val: {
     storage_classes: {
@@ -104,7 +104,7 @@ export interface ACLVal extends AclMapping {
   type: string;
 }
 
-export interface AclMapping {
+interface AclMapping {
   source_id: string;
   dest_id: string;
 }
@@ -293,7 +293,7 @@ export const ZONEGROUP_TEXT = $localize`A Zonegroup is a logical grouping of one
 
 export type AclType = 'id' | 'email' | 'uri';
 
-export interface AclLabelAndHelper {
+interface AclLabelAndHelper {
   source: string;
   destination: string;
 }

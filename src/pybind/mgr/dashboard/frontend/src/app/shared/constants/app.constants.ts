@@ -52,9 +52,6 @@ export enum ActionLabels {
   /* Create a new item */
   CREATE = 'Create',
 
-  /* Destroy an existing item */
-  DELETE = 'Delete',
-
   /* Add an existing item to a container */
   ADD = 'Add',
 
@@ -64,32 +61,16 @@ export enum ActionLabels {
   /* Make changes to an existing item */
   EDIT = 'Edit',
 
-  /* */
-  CANCEL = 'Cancel',
-
   /* Non-standard actions */
   COPY = 'Copy',
   CLONE = 'Clone',
-  UPDATE = 'Update',
-  EVICT = 'Evict',
-
-  /* Read-only */
-  SHOW = 'Show',
 
   /* Prometheus wording */
   RECREATE = 'Recreate',
-  EXPIRE = 'Expire',
-
-  /* Daemons */
-  START = 'Start',
-  STOP = 'Stop',
-  REDEPLOY = 'Redeploy',
-  RESTART = 'Restart',
 
   /* Multi-cluster */
   CONNECT = 'connect',
   RECONNECT = 'reconnect',
-  VIEW = 'View',
 
   /* Hosts */
   MAINTENANCE = 'Maintenance',
