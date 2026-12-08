@@ -91,13 +91,24 @@ int uprobe_send_op(struct pt_regs *ctx) {
     debug_printk("uprobe_send_op got NULL vf at varid %d\n", varid);
   }
 
-  bpf_map_update_elem(&ops, &key, &zero_client_op_v, BPF_NOEXIST);
+  __u64 now = bpf_ktime_get_boot_ns();
+  int existed = (bpf_map_update_elem(&ops, &key, &zero_client_op_v, BPF_NOEXIST) != 0);
   struct client_op_v *val = bpf_map_lookup_elem(&ops, &key);
   if (val == NULL) {
     return 0;
   }
+  if (existed && val->sent_stamp != 0) {
+    val->finish_stamp = now;
+    val->pid = get_pid();
+    val->resent = 1;
+    struct client_op_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct client_op_v), 0);
+    if (NULL != e) {
+      *e = *val;
+      bpf_ringbuf_submit(e, 0);
+    }
+  }
   __builtin_memset(val, 0, sizeof(struct client_op_v));
-  val->sent_stamp = bpf_ktime_get_boot_ns();
+  val->sent_stamp = now;
   val->tid = key.tid;
   val->cid = key.cid;
   val->rw = 0;

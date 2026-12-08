@@ -48,6 +48,7 @@ struct client_op_v {
   __u64 finish_stamp;
   __u32 target_osd;
   __u32 pid;
+  __u8 resent;
   char object_name[MAX_OBJECT_NAME_LEN];
   __u64 m_pool;
   __u32 m_seed;
