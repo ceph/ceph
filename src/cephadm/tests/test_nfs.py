@@ -471,3 +471,76 @@ def test_nfsganesha_create_daemon_dirs_rgw(_logger, cephadm_fs):
         cephadm_fs.create_dir("/var/tmp")
         nfsg.create_daemon_dirs("/var/tmp", 45, 54)
         # TODO: make assertions about the dirs created
+
+
+@mock.patch("cephadm.logger")
+def test_nfsganesha_tls_policy_entrypoint_overlay(_logger, cephadm_fs):
+    with with_cephadm_ctx([]) as ctx:
+        cephadm_fs.create_dir("/var/tmp")
+        cfg = good_nfs_json()
+        cfg['tls_policy'] = {
+            'min_version': 'TLSv1.3',
+            'groups': 'MLKEM1024',
+            'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+            'sigalgs': 'mldsa87',
+        }
+        nfsg = _cephadm.NFSGanesha(ctx, SAMPLE_UUID, "fred", cfg)
+        nfsg.create_daemon_dirs("/var/tmp", 45, 54)
+        with open("/var/tmp/ganesha-entrypoint.sh") as f:
+            script = f.read()
+        assert 'CEPH_TLS_POLICY=' in script
+        assert 'MLKEM1024' in script
+        assert 'export OPENSSL_CONF=/tmp/ceph-openssl.cnf' in script
+        assert 'exec /usr/bin/ganesha.nfsd "$@"' in script
+
+        # Empty tls_policy leaves entrypoint script free of overlay logic
+        nfsg_plain = _cephadm.NFSGanesha(ctx, SAMPLE_UUID, "fred", good_nfs_json())
+        nfsg_plain.create_daemon_dirs("/var/tmp", 45, 54)
+        with open("/var/tmp/ganesha-entrypoint.sh") as f:
+            plain = f.read()
+        assert 'CEPH_TLS_POLICY' not in plain
+        assert 'OPENSSL_CONF' not in plain
+
+        # Control characters in policy values are rejected
+        bad_cfg = good_nfs_json()
+        bad_cfg['tls_policy'] = {'groups': 'secp384r1\n[evil]'}
+        with pytest.raises(_cephadm.Error, match='invalid control characters'):
+            _cephadm.NFSGanesha(ctx, SAMPLE_UUID, "fred", bad_cfg)
+
+
+def test_nfsganesha_tls_policy_overlay_runtime_execution(tmp_path):
+    """Execute the generated overlay snippet against real OpenSSL."""
+    import subprocess
+    from cephadmlib.tls_policy import openssl_conf_overlay_shell_block
+
+    out_cnf = tmp_path / 'ceph-openssl.cnf'
+    good_block = openssl_conf_overlay_shell_block(
+        {
+            'min_version': 'TLSv1.3',
+            'groups': 'secp384r1:prime256v1',
+            'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+            'sigalgs': 'ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384',
+        },
+        out_path=str(out_cnf),
+    )
+    probe_cmd = (
+        good_block
+        + 'python3 -c "import ssl; ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); '
+        + 'assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3; '
+        + 'c=[x[\'name\'] for x in ctx.get_ciphers() if x[\'name\'].startswith(\'TLS_\')]; '
+        + 'assert c == [\'TLS_AES_256_GCM_SHA384\'], c"\n'
+    )
+    res = subprocess.run(['sh', '-e', '-c', probe_cmd], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert out_cnf.is_file()
+
+    # Invalid group must fail closed before daemon exec
+    bad_cnf = tmp_path / 'bad-openssl.cnf'
+    bad_block = openssl_conf_overlay_shell_block(
+        {'groups': 'NONEXISTENT_GROUP_XYZ'},
+        out_path=str(bad_cnf),
+    )
+    res_bad = subprocess.run(['sh', '-e', '-c', bad_block], capture_output=True, text=True)
+    assert res_bad.returncode != 0
+    assert 'rejected Groups' in res_bad.stderr
+    assert not bad_cnf.exists()
