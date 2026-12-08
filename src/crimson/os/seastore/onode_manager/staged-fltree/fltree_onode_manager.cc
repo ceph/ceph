@@ -157,9 +157,6 @@ FLTreeOnodeManager::contains_onode_ret FLTreeOnodeManager::contains_onode(
   const coll_t &cid,
   const ghobject_t &hoid)
 {
-  if (!co_await collection_exists(trans, cid)) {
-    co_return false;
-  }
   co_return co_await tree_for(cid).contains(trans, hoid);
 }
 
@@ -169,13 +166,9 @@ FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
   const ghobject_t &hoid)
 {
   LOG_PREFIX(FLTreeOnodeManager::get_onode);
-  if (!co_await collection_exists(trans, cid)) {
-    DEBUGT("no collection for {}", trans, cid);
-    co_await get_onode_iertr::future<>(crimson::ct_error::enoent::make());
-  }
   auto cursor = co_await tree_for(cid).find(trans, hoid);
   if (cursor.is_end()) {
-    DEBUGT("no entry for {}", trans, hoid);
+    DEBUGT("no entry for {} in {}", trans, hoid, cid);
     co_await get_onode_iertr::future<>(crimson::ct_error::enoent::make());
   }
   auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
@@ -301,10 +294,6 @@ FLTreeOnodeManager::list_onodes_ret FLTreeOnodeManager::list_onodes(
 {
   LOG_PREFIX(FLTreeOnodeManager::list_onodes);
   DEBUGT("start {}, end {}, limit {}", trans, start, end, limit);
-  if (!co_await collection_exists(trans, cid)) {
-    DEBUGT("no collection for {}", trans, cid);
-    co_return list_onodes_bare_ret{std::vector<ghobject_t>{}, ghobject_t::get_max()};
-  }
   auto &tree = tree_for(cid);
   std::vector<ghobject_t> objects;
   auto cursor = co_await tree.lower_bound(trans, start);

@@ -232,6 +232,10 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
       crimson::ct_error::assert_all(
         "SeastoreNodeExtentManager::get_super: unexpected error reading "
         "collection node"));
+    if (!coll_node->contains(cid)) {
+      SUBDEBUGT(seastore_onode, "coll {} does not exist", t, cid);
+      co_return Super::URef();
+    }
     auto &value = coll_node->get_value(cid);
     SUBTRACET(seastore_onode, "coll {} got root {}", t, cid, value.onode_root);
     co_return Super::URef(new SeastoreSuper(
