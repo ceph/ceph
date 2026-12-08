@@ -1293,6 +1293,31 @@ def test_ingress_haproxy_log_level_rejects_non_string(bad):
         _make_ingress_spec(haproxy_log_level=bad)
 
 
+def test_ingress_ssl_min_ver_and_tls_fields():
+    spec = _make_ingress_spec(
+        ssl=True,
+        ssl_ciphersuites=['TLS_AES_256_GCM_SHA384'],
+        ssl_curves=['MLKEM1024'],
+        ssl_sigalgs=['mldsa87'],
+        ssl_min_ver='TLSv1.3',
+    )
+    spec.validate()
+    assert spec.ssl_min_ver == 'TLSv1.3'
+    assert spec.ssl_curves == ['MLKEM1024']
+
+    bad_ver = _make_ingress_spec(ssl=True, ssl_min_ver='TLSv1.1')
+    with pytest.raises(SpecValidationError, match='ssl_min_ver'):
+        bad_ver.validate()
+
+    conflict = _make_ingress_spec(
+        ssl=True,
+        ssl_min_ver='TLSv1.3',
+        ssl_options=['ssl-min-ver', 'TLSv1.2'],
+    )
+    with pytest.raises(SpecValidationError, match='ssl-min-ver'):
+        conflict.validate()
+
+
 @pytest.mark.parametrize("y, error_match", [
     ("""
 service_type: rgw
