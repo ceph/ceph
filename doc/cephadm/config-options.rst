@@ -75,6 +75,10 @@ commands on them. See :ref:`cephadm-ssh-configuration` and
 .. confval:: mode
 .. confval:: ssh_keepalive_interval
 .. confval:: ssh_keepalive_count_max
+.. confval:: ssh_kex_algs
+.. confval:: ssh_ciphers
+.. confval:: ssh_macs
+.. confval:: ssh_host_key_algs
 .. confval:: default_cephadm_command_timeout
 .. confval:: sudo_hardening
 

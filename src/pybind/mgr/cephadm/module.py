@@ -690,6 +690,46 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             max=3,  # 3 is the maximum level for asyncssh
         ),
         Option(
+            'ssh_kex_algs',
+            type='str',
+            default='',
+            desc=(
+                'Comma-separated list of allowed SSH key exchange algorithms for cephadm '
+                'connections (e.g. mlkem1024nistp384-sha384). Honored only when global '
+                'security_profile is set to custom.'
+            ),
+        ),
+        Option(
+            'ssh_ciphers',
+            type='str',
+            default='',
+            desc=(
+                'Comma-separated list of allowed SSH encryption ciphers for cephadm '
+                'connections (e.g. aes256-gcm@openssh.com). Honored only when global '
+                'security_profile is set to custom.'
+            ),
+        ),
+        Option(
+            'ssh_macs',
+            type='str',
+            default='',
+            desc=(
+                'Comma-separated list of allowed SSH MAC algorithms for cephadm '
+                'connections (e.g. hmac-sha2-512-etm@openssh.com). Honored only when '
+                'global security_profile is set to custom.'
+            ),
+        ),
+        Option(
+            'ssh_host_key_algs',
+            type='str',
+            default='',
+            desc=(
+                'Comma-separated list of allowed SSH host key and signature algorithms '
+                'for cephadm connections (e.g. ecdsa-sha2-nistp384,rsa-sha2-512). '
+                'Honored only when global security_profile is set to custom.'
+            ),
+        ),
+        Option(
             'ceph_volume_log_level',
             type='str',
             default='info',
@@ -828,6 +868,10 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.log_deploy_configuration = False
             self.asyncssh_log_level = 'INFO'
             self.asyncssh_debug_level = 0
+            self.ssh_kex_algs = ''
+            self.ssh_ciphers = ''
+            self.ssh_macs = ''
+            self.ssh_host_key_algs = ''
 
         self.notify(NotifyType.mon_map, None)
         self.config_notify()
@@ -1151,6 +1195,18 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                     opt,  # type: ignore
                     self.get_ceph_option(opt))
             self.log.debug(' native option %s = %s', opt, getattr(self, opt))  # type: ignore
+
+        try:
+            new_ssh_policy: Any = self.ssh.resolve_ssh_policy()
+        except ValueError as e:
+            new_ssh_policy = str(e)
+        prev_ssh_policy = getattr(self, '_last_ssh_policy', None)
+        if prev_ssh_policy is not None and new_ssh_policy != prev_ssh_policy:
+            self.log.info(
+                'Effective cephadm SSH security policy changed; resetting cached SSH connections'
+            )
+            self.ssh._reset_cons()
+        self._last_ssh_policy = new_ssh_policy
 
         self.event.set()
 
@@ -1602,11 +1658,26 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         """
         if not self.ssh_pub or not self.ssh_key:
             fips_enabled = is_fips_enabled()
-            key_type = 'rsa' if fips_enabled else 'ed25519'
+            try:
+                ssh_profile = self.ssh.resolve_ssh_policy().profile
+            except ValueError:
+                ssh_profile = 'default'
+            if ssh_profile in ssh._STRICT_SSH_PROFILES:
+                key_type = 'ecdsa'
+                key_bits = '384'
+                reason = f" for security profile '{ssh_profile}'"
+            elif fips_enabled:
+                key_type = 'rsa'
+                key_bits = '4096'
+                reason = ' for FIPS mode'
+            else:
+                key_type = 'ed25519'
+                key_bits = ''
+                reason = ''
             self.log.info(
                 'Generating %s ssh key%s...',
                 key_type,
-                ' for FIPS mode' if fips_enabled else '',
+                reason,
             )
             tmp_dir = TemporaryDirectory()
             path = tmp_dir.name + '/key'
@@ -1615,8 +1686,8 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                 '-t', key_type,
             ]
 
-            if fips_enabled:
-                args.extend(['-b', '4096'])
+            if key_bits:
+                args.extend(['-b', key_bits])
 
             args.extend([
                 '-C', 'ceph-%s' % self._cluster_fsid,
