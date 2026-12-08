@@ -4,6 +4,10 @@
  Adding/Removing OSDs
 ======================
 
+.. meta::
+   :description: Add, replace, and remove OSDs by hand on a cluster not managed by cephadm, and watch the data migrate as placement groups move.
+   :ceph-page-type: procedure
+
 .. note:: The procedures on this page are for clusters that are not
    managed by cephadm. In a cephadm-managed cluster, OSDs are added
    and removed through the orchestrator: see

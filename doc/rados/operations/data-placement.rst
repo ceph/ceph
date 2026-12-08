@@ -2,6 +2,10 @@
  Data Placement Overview
 =========================
 
+.. meta::
+   :description: What pools, placement groups, CRUSH maps, and the balancer do to place data across the OSDs of a Ceph cluster.
+   :ceph-page-type: concept
+
 Ceph stores, replicates, and rebalances data objects across a RADOS cluster
 dynamically. Because different users store objects in different pools for
 different purposes on many OSDs, Ceph operations require a certain amount of

@@ -4,6 +4,10 @@
 Looking up Monitors through DNS
 ===============================
 
+.. meta::
+   :description: How clients and daemons find the Monitors through DNS SRV records when mon_host is not set, with example zone records and the mon_dns_srv_name option.
+   :ceph-page-type: concept
+
 Clients and daemons can look up the Monitors through DNS.
 
 The addition of the ability to look up Monitors through DNS means that daemons

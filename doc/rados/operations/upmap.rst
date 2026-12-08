@@ -4,6 +4,10 @@
 Using pg-upmap
 =======================================
 
+.. meta::
+   :description: Balance PGs across OSDs with pg-upmap entries, through the balancer module or offline with the osdmaptool optimizer, once the cluster requires Luminous or newer clients.
+   :ceph-page-type: procedure
+
 In Luminous v12.2.z and later releases, there is a *pg-upmap* exception table
 in the OSDMap that allows the cluster to explicitly map specific PGs to
 specific OSDs. This allows the cluster to fine-tune the data distribution to,

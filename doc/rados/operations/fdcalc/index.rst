@@ -4,6 +4,10 @@
 FD Calc
 =======
 
+.. meta::
+   :description: The failure domain calculator: how much raw capacity a replicated or erasure-coded pool can use, given the CRUSH weights of its failure domains, and what a failure changes.
+   :ceph-page-type: reference
+
 The failure domain calculator shows how much of a cluster's raw capacity a
 replicated or erasure-coded pool can use, given the CRUSH weights of the
 failure domains that the pool's CRUSH rule spreads data across. It also shows

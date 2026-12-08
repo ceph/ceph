@@ -2,6 +2,10 @@
  Multithread Onode Scanning
 ============================
 
+.. meta::
+   :description: How BlueStore rebuilds its allocator state after a crash, and how multi-threaded onode recovery cuts OSD boot time, with example timings and a ceph-bluestore-tool comparison.
+   :ceph-page-type: concept
+
 .. index:: bluestore; rocksdb; allocator
 
 Beginning with the Pacific release, BlueStore has the option to configure a 5-10% latency reduction

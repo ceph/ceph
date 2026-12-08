@@ -4,6 +4,10 @@
 Configuring Monitor Election Strategies
 =======================================
 
+.. meta::
+   :description: Set the Monitor election strategy to classic, disallow, or connectivity, keep chosen Monitors from being elected leader, and examine or reset connection scores.
+   :ceph-page-type: procedure
+
 By default, the monitors are in ``classic`` mode. We recommend staying in this
 mode unless you have a very specific reason.
 
