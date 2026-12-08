@@ -74,7 +74,7 @@ private:
   Dwarf_Addr cfi_eh_bias;
 
 public:
-  void parse();
+  bool parse();
 
   DwarfParser(probes_t probes, std::vector<std::string> probe_units);
   DwarfParser(const DwarfParser &) = delete;
@@ -82,7 +82,7 @@ public:
 
   ~DwarfParser();
   void set_debuginfo_path(const std::string &);
-  void add_module(const std::string &);
+  bool add_module(const std::string &);
   bool die_has_loclist(Dwarf_Die *) const;
   bool has_loclist() const;
   Dwarf_Die *resolve_typedecl(Dwarf_Die *);

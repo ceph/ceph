@@ -764,19 +764,20 @@ int preprocess_module(Dwfl_Module *dwflmod, void **userdata,
 
   dp->cur_mod = dwflmod;
   const char* mod_path = dwfl_module_info(dwflmod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-  if (!mod_path) return EXIT_FAILURE;
+  if (!mod_path) return DWARF_CB_ABORT;
   dp->cur_mod_name = get_basename(mod_path);
   Dwarf_Addr modbias;
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
 
   if (!dwarf) {
-    cerr << "preprocess_module dwarf get error" << endl;
-    return EXIT_FAILURE;
+    cerr << "Error: no DWARF debug info for " << mod_path
+         << "; install the ceph debuginfo/dbgsym package" << endl;
+    return DWARF_CB_ABORT;
   }
 
 
   dp->traverse_module(dwflmod, dwarf, true); 
-  return 0;
+  return DWARF_CB_OK;
 }
 
 
@@ -791,14 +792,15 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
 
   dp->cur_mod = dwflmod;
   const char* mod_path = dwfl_module_info(dwflmod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-  if (!mod_path) return EXIT_FAILURE;
+  if (!mod_path) return DWARF_CB_ABORT;
   dp->cur_mod_name = get_basename(mod_path);
   Dwarf_Addr modbias;
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
 
   if (!dwarf) {
-    cerr << "handle_module dwarf get error" << endl;
-    return EXIT_FAILURE;
+    cerr << "Error: no DWARF debug info for " << mod_path
+         << "; install the ceph debuginfo/dbgsym package" << endl;
+    return DWARF_CB_ABORT;
   }
   dp->cur_mod_bias = modbias;
 
@@ -833,24 +835,32 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
   return 0;
 }
 
-void DwarfParser::parse() {
+bool DwarfParser::parse() {
+  if (dwfls.empty()) return false;
   for (auto dwfl: dwfls) {
-    dwfl_getmodules(dwfl, preprocess_module, this, 0);
+    if (dwfl_getmodules(dwfl, preprocess_module, this, 0) != 0) {
+      return false;
+    }
   }
   for (auto dwfl: dwfls) {
-    dwfl_getmodules(dwfl, handle_module, this, 0);
+    if (dwfl_getmodules(dwfl, handle_module, this, 0) != 0) {
+      return false;
+    }
   }
+  return true;
 }
 
-void DwarfParser::add_module(const string &path) {
+bool DwarfParser::add_module(const string &path) {
   const char *fname = path.c_str();
   if (access(fname, R_OK) != 0) {
     cerr << "cannot open input file " << fname << endl;
-    return;
+    return false;
   }
 
   Dwfl *dwfl = create_dwfl(fname);
-  if (dwfl != nullptr) dwfls.push_back(dwfl);
+  if (dwfl == nullptr) return false;
+  dwfls.push_back(dwfl);
+  return true;
 }
 
 DwarfParser::DwarfParser(probes_t ps, vector<string> pus)
