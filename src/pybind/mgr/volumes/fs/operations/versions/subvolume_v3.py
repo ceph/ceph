@@ -1719,6 +1719,30 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         log.info(f'subvol {self.name}: meta file update as part of v2 to v3 '
                  'upgrade was successful')
 
+    def _give_incar_snaprealm(self):
+        '''
+        Give incar dir a snaprealm of its own, before v2 UUID dir is moved
+        under it, by creating and removing a snapshot on it.
+
+        XXX: the rename then crosses snaprealms, so MDS records the snaps of
+        base dir (v2 snaps and older) as past parent snaps of the moved dir.
+        Otherwise, MDSs without the fix for it lose these snaps for the
+        moved dir's content once incar dir is marked as subvol, which
+        creates a snaprealm that has only the snaps newer than incar dir:
+        its entries disappear from v2 snaps and its data isn't cloned for
+        them anymore. Safe to redo on resume: mksnap() ignores an existing
+        snap and the snaprealm stays after the snap is removed.
+        '''
+        snap_path = safe_join(self.gen_snap_base_path(), '_upgrade_realm')
+        try:
+            mksnap(self.fs, snap_path)
+            rmsnap(self.fs, snap_path)
+        except VolumeException as e:
+            # e.g. snapshots are disabled; v2 snaps are safe anyway with an
+            # MDS that has the fix.
+            log.warning(f'subvol {self.name}: could not give incar dir a '
+                        f'snaprealm before moving v2 UUID dir under it: {e}')
+
     def _upgrade_v2_layout(self, v2_uuid_path):
         '''
         Upgrade subvolume layout from v2 to v3.
@@ -1730,6 +1754,11 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             # renamed it already.
             if self.path_exists(v2_uuid_path):
                 self.fs.mkdirs(self.gen_incar_path(), 0o755)
+                # unmark base dir already, MDS doesn't allow a snapshot of
+                # incar dir while it is inside a subvol.
+                self.fs.setxattr(self.base_path, 'ceph.dir.subvolume', b'0',
+                                 0)
+                self._give_incar_snaprealm()
                 self.fs.rename(v2_uuid_path, self.gen_mnt_path())
 
             # retained v2 subvol has no UUID dir, v3 needs an incar that is
