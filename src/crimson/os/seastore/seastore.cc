@@ -229,28 +229,6 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
     );
   }
 
-  stats.conflict_replays.buckets.resize(REPLAY_BUCKETS);
-  for (std::size_t i = 0; i < REPLAY_BUCKETS; ++i) {
-    stats.conflict_replays.buckets[i].upper_bound = i;
-    stats.conflict_replays.buckets[i].count = 0;
-  }
-  metrics.add_group(
-    "seastore",
-    {
-      sm::make_histogram(
-        "conflict_replay_distribution",
-        [this]() -> seastar::metrics::histogram& {
-          return stats.conflict_replays;
-        },
-        sm::description("distribution of per-transaction conflict/replay counts "
-                        "before commit, for user transactions submitted via "
-                        "do_transaction (the reused-transaction / "
-                        "with_repeat_trans_intr path); not all MUTATE transactions"),
-        {sm::label_instance("shard_store_index", std::to_string(store_index))}
-      )
-    }
-  );
-
   std::pair<txn_stage_t, sm::label_instance> labels_by_stage[] = {
     {txn_stage_t::THROTTLER_WAIT,        sm::label_instance("stage", "throttler_wait")},
     {txn_stage_t::WRITER_RESERVE,        sm::label_instance("stage", "writer_reserve")},
@@ -2390,7 +2368,6 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   );
 
   DEBUGT("done", *ctx.transaction);
-  add_conflict_replay_sample(ctx.transaction->get_num_replays());
   {
     auto& pd = ctx.transaction->get_phase_durations();
     auto total = seastar::lowres_clock::now() - ctx.begin_timestamp;

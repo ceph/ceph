@@ -6,9 +6,12 @@
 #include <chrono>
 #include <iostream>
 #include <memory_resource>
+#include <optional>
 #include <vector>
 
 #include <boost/intrusive/list.hpp>
+
+#include <seastar/core/semaphore.hh>
 
 #include "crimson/common/log.h"
 #include "crimson/os/seastore/backref_entry.h"
@@ -101,15 +104,6 @@ struct btree_cursor_stats_t {
   }
 };
 
-struct rbm_pending_ool_t {
-  bool is_conflicted = false;
-  // Extents of the in-flight write, all on the issuing writer's tier.
-  std::vector<CachedExtentRef> pending_extents;
-  // On conflict, the pre-allocated extents among pending_extents; freed by
-  // the writer once the write completes.
-  std::vector<CachedExtentRef> deferred_frees;
-};
-
 /**
  * Transaction
  *
@@ -198,10 +192,6 @@ public:
     bool is_paddr_known = ref->get_paddr().is_absolute();
     reader_track(std::move(ref));
     return {true, is_paddr_known};
-  }
-
-  bool is_in_read_set(CachedExtentRef extent) const {
-    return false;
   }
 
   void add_to_read_set(CachedExtentRef ref) {
@@ -516,16 +506,6 @@ public:
     return weak;
   }
 
-  void test_set_conflict() {}
-
-  bool is_conflicted() const {
-    return false;
-  }
-
-  std::size_t get_num_replays() const {
-    return 0;
-  }
-
   // Time spent in each sub-phase of submit_transaction, accumulated across retries
   struct phase_durations_t {
     std::chrono::steady_clock::duration reserve{0};         // enter reserve + epm reserve
@@ -672,20 +652,6 @@ public:
     auto &view = views.emplace_back(
       std::make_unique<T>(std::forward<Args>(args)...));
     return static_cast<T&>(*view);
-  }
-
-  // Paired with clear_pending_ool() when the OOL write completes.
-  void set_pending_ool(seastar::lw_shared_ptr<rbm_pending_ool_t> ptr) {
-    assert(!pending_ool);
-    pending_ool = ptr;
-  }
-
-  void clear_pending_ool() {
-    pending_ool = nullptr;
-  }
-
-  seastar::lw_shared_ptr<rbm_pending_ool_t> get_pending_ool() {
-    return pending_ool;
   }
 
   const auto& get_pre_alloc_list() {
@@ -927,8 +893,6 @@ private:
 
   transaction_id_t trans_id = TRANS_ID_NULL;
 
-  seastar::lw_shared_ptr<rbm_pending_ool_t> pending_ool;
-
   backref_entry_refs_t backref_entries;
 
   cache_hint_t cache_hint = CACHE_HINT_TOUCH;
@@ -937,6 +901,56 @@ private:
   update_copied_lba_key_func_t update_copied_lba_key;
 };
 using TransactionRef = Transaction::Ref;
+
+/**
+ * writer_gate_t
+ *
+ * Single writer per shard: every writing transaction (client batches,
+ * write_meta, mkfs and the background transactions) holds the gate from
+ * creation until it commits. READ and weak transactions never take it.
+ *
+ * A gate holder must never wait for background work, since background
+ * transactions need the gate to make progress. Client writers therefore
+ * reserve their projected usage before taking the gate, see
+ * TransactionManager::reserve_writer_usage().
+ *
+ * TODO: an allocation that fails while holding the gate aborts, see
+ * TransactionManager::wait_background_for_alloc(). With a cold tier, hot
+ * space is freed by demote, which needs the gate too, so a demote or
+ * clean turn has to run before starting a writer that wouldn't fit.
+ */
+class writer_gate_t {
+public:
+  using units_t = std::optional<seastar::semaphore_units<>>;
+
+  static bool is_writer(Transaction::src_t src, bool is_weak) {
+    return !is_weak && src != Transaction::src_t::READ;
+  }
+
+  seastar::future<seastar::semaphore_units<>> acquire() {
+    return seastar::get_units(sem, 1);
+  }
+
+  seastar::future<units_t> maybe_acquire(
+      Transaction::src_t src, bool is_weak) {
+    if (!is_writer(src, is_weak)) {
+      co_return std::nullopt;
+    }
+    co_return co_await acquire();
+  }
+
+  void set_holder(const Transaction &t) {
+    holder = t.get_trans_id();
+  }
+
+  bool is_held_by(const Transaction &t) const {
+    return holder == t.get_trans_id();
+  }
+
+private:
+  seastar::semaphore sem{1};
+  transaction_id_t holder = TRANS_ID_NULL;
+};
 
 /// Should only be used with dummy staged-fltree node extent manager
 inline TransactionRef make_test_transaction() {

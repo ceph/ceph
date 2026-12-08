@@ -1439,11 +1439,10 @@ record_t Cache::prepare_record(
         t, *i, *i->prior_instance);
       // Rewrite transactions will be change stable extents' versions implicitly,
       // and i->prior_instance->version will become different than i->version + 1.
-      // This won't cause conflicts intentionally because rewrite transactions
-      // only modifies lba/backref addresses.
+      // Rewrites only modify lba/backref addresses.
       //
-      // However, this leads to version mismatch below, thus we reset the
-      // version to i->prior_instance->1 in this case.
+      // This leads to a version mismatch below, thus we resync the
+      // version to i->prior_instance->version + 1 in this case.
       if (i->version != i->prior_instance->version + 1) {
         assert(i->prior_instance->is_stable());
         i->version = i->prior_instance->version + 1;

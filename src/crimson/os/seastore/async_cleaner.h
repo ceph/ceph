@@ -292,56 +292,6 @@ private:
 std::ostream &operator<<(std::ostream &, const segments_info_t &);
 
 /**
- * writer_gate_t
- *
- * Single writer per shard: every writing transaction (client batches,
- * write_meta, mkfs and the background transactions) holds the gate from
- * creation until it commits. READ and weak transactions never take it.
- *
- * A gate holder must never wait for background work, since background
- * transactions need the gate to make progress. Client writers therefore
- * reserve their projected usage before taking the gate, see
- * TransactionManager::reserve_writer_usage().
- *
- * TODO: an allocation that fails while holding the gate aborts, see
- * TransactionManager::wait_background_for_alloc(). With a cold tier, hot
- * space is freed by demote, which needs the gate too, so a demote or
- * clean turn has to run before starting a writer that wouldn't fit.
- */
-class writer_gate_t {
-public:
-  using units_t = std::optional<seastar::semaphore_units<>>;
-
-  static bool is_writer(Transaction::src_t src, bool is_weak) {
-    return !is_weak && src != Transaction::src_t::READ;
-  }
-
-  seastar::future<seastar::semaphore_units<>> acquire() {
-    return seastar::get_units(sem, 1);
-  }
-
-  seastar::future<units_t> maybe_acquire(
-      Transaction::src_t src, bool is_weak) {
-    if (!is_writer(src, is_weak)) {
-      co_return std::nullopt;
-    }
-    co_return co_await acquire();
-  }
-
-  void set_holder(const Transaction &t) {
-    holder = t.get_trans_id();
-  }
-
-  bool is_held_by(const Transaction &t) const {
-    return holder == t.get_trans_id();
-  }
-
-private:
-  seastar::semaphore sem{1};
-  transaction_id_t holder = TRANS_ID_NULL;
-};
-
-/**
  * Callback interface for querying extents and operating on transactions.
  */
 class ExtentCallbackInterface {

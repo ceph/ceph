@@ -621,9 +621,6 @@ struct transaction_manager_test_t :
 	"get_extent got invalid error"
       )
     ).get();
-    if (t.t->is_conflicted()) {
-      return nullptr;
-    }
     if (ext) {
       ceph_assert(ext->is_valid());
       EXPECT_EQ(addr, ext->get_laddr());
@@ -654,9 +651,6 @@ struct transaction_manager_test_t :
 	"get_extent got invalid error"
       )
     ).get();
-    if (t.t->is_conflicted()) {
-      return nullptr;
-    }
     if (ext) {
       ceph_assert(ext->is_valid());
       EXPECT_EQ(addr, ext->get_laddr());
@@ -689,9 +683,6 @@ struct transaction_manager_test_t :
       } else {
 	EXPECT_EQ(addr, ext->get_laddr());
       }
-    }
-    if (t.t->is_conflicted()) {
-      return nullptr;
     }
     return ext;
   }
@@ -848,9 +839,6 @@ struct transaction_manager_test_t :
       return base_iertr::make_ready_future<
 	std::optional<LBAMapping>>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return std::nullopt;
-    }
     return pin;
   }
 
@@ -1231,9 +1219,6 @@ struct transaction_manager_test_t :
     LBAMapping &&opin,
     extent_len_t new_offset,
     extent_len_t new_len) {
-    if (t.t->is_conflicted()) {
-      return std::nullopt;
-    }
     auto o_laddr = opin.get_key();
     bool indirect_opin = opin.is_indirect();
     auto data_laddr = opin.get_intermediate_base();
@@ -1249,9 +1234,6 @@ struct transaction_manager_test_t :
       return base_iertr::make_ready_future<
 	std::optional<LBAMapping>>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     if (indirect_opin) {
       test_mappings.inc_ref(data_laddr, t.mapping_delta);
     } else {
@@ -1271,8 +1253,7 @@ struct transaction_manager_test_t :
 	EXPECT_TRUE(extent->is_stable_ready());
       }
     } else {
-      ceph_assert(t.t->is_conflicted());
-      return {};
+      ceph_abort_msg("try_read_pin returned null");
     }
     return pin;
   }
@@ -1411,9 +1392,6 @@ struct transaction_manager_test_t :
     extent_len_t new_offset,
     extent_len_t new_len,
     ceph::bufferlist &bl) {
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     auto o_laddr = opin.get_key();
     auto o_paddr = opin.get_val();
     auto o_len = opin.get_length();
@@ -1423,9 +1401,6 @@ struct transaction_manager_test_t :
     }).handle_error(crimson::ct_error::eagain::handle([] {
       return _overwrite_pin_iertr::make_ready_future<overwrite_pin_ret_bare_t>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     test_mappings.dec_ref(o_laddr, t.mapping_delta);
     EXPECT_FALSE(test_mappings.contains(o_laddr, t.mapping_delta));
     auto &[lpin, ext, rpin] = res;
@@ -1442,8 +1417,7 @@ struct transaction_manager_test_t :
         test_mappings.alloced(lpin->get_key(), *lext, t.mapping_delta);
         EXPECT_TRUE(lext->is_exist_clean());
       } else {
-        ceph_assert(t.t->is_conflicted());
-	return {};
+        ceph_abort_msg("try_read_pin returned null");
       }
     }
     EXPECT_EQ(ext->get_laddr(), o_laddr + new_offset);
@@ -1459,8 +1433,7 @@ struct transaction_manager_test_t :
         test_mappings.alloced(rpin->get_key(), *rext, t.mapping_delta);
         EXPECT_TRUE(rext->is_exist_clean());
       } else {
-        ceph_assert(t.t->is_conflicted());
-	return {};
+        ceph_abort_msg("try_read_pin returned null");
       }
     }
     return res;
