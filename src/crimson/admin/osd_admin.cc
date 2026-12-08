@@ -538,12 +538,10 @@ public:
       logger().info("error during data error injection: {}", e.what());
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       obj, store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::inject_data_error>(store, obj);
+                                       obj] () mutable {
+      return shard_services.container().local().get_store().inject_data_error(obj);
     });
     logger().info("successfully injected data error for obj={}", obj);
     ceph::bufferlist bl;
@@ -588,12 +586,10 @@ public:
       logger().info("error during metadata error injection: {}", e.what());
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       obj, store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::inject_mdata_error>(store, obj);
+                                       obj] () mutable {
+      return shard_services.container().local().get_store().inject_mdata_error(obj);
     });
     logger().info("successfully injected metadata error for obj={}", obj);
     ceph::bufferlist bl;
@@ -640,14 +636,12 @@ public:
     cmd_getval(cmdmap, "key", key);
     cmd_getval(cmdmap, "val", val);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj, key, val=std::move(val),
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, key, val=std::move(val), pgid](auto ch) mutable {
+                                       pgid, obj, key, val=std::move(val)] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, key, val=std::move(val), pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -658,7 +652,7 @@ public:
         valbl.append(val);
         t.omap_setkeys(ch->get_cid(), obj,
           std::map<std::string, ceph::bufferlist>{{key, valbl}});
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("setomapval ok obj={} key={}", obj, key);
@@ -702,14 +696,12 @@ public:
     std::string key;
     cmd_getval(cmdmap, "key", key);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj, key,
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, key, pgid](auto ch) mutable {
+                                       pgid, obj, key] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, key, pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -717,7 +709,7 @@ public:
         }
         ceph::os::Transaction t;
         t.omap_rmkey(ch->get_cid(), obj, key);
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("rmomapkey ok obj={} key={}", obj, key);
@@ -761,14 +753,12 @@ public:
     std::string headerstr;
     cmd_getval(cmdmap, "header", headerstr);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj, headerstr=std::move(headerstr),
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, headerstr=std::move(headerstr), pgid](auto ch) mutable {
+                                       pgid, obj, headerstr=std::move(headerstr)] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, headerstr=std::move(headerstr), pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -778,7 +768,7 @@ public:
         ceph::bufferlist hdrbl;
         hdrbl.append(headerstr);
         t.omap_setheader(ch->get_cid(), obj, hdrbl);
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("setomapheader ok obj={}", obj);
@@ -822,14 +812,12 @@ public:
     int64_t trunclen = 0;
     cmd_getval(cmdmap, "len", trunclen);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj, trunclen,
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, trunclen, pgid](auto ch) mutable {
+                                       pgid, obj, trunclen] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, trunclen, pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -837,7 +825,7 @@ public:
         }
         ceph::os::Transaction t;
         t.truncate(ch->get_cid(), obj, static_cast<uint64_t>(trunclen));
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("truncobj ok obj={} len={}", obj, trunclen);
@@ -888,14 +876,12 @@ public:
       co_return tell_result_t(-EINVAL, "len must be > 0");
     }
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj, offset, len,
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, offset, len, pgid](auto ch) mutable {
+                                       pgid, obj, offset, len] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, offset, len, pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -906,7 +892,7 @@ public:
         ceph::os::Transaction t;
         t.write(ch->get_cid(), obj,
                 static_cast<uint64_t>(offset), static_cast<uint64_t>(len), zeros);
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("writeobj ok obj={} offset={} len={}", obj, offset, len);
@@ -947,14 +933,12 @@ public:
     } catch (const std::invalid_argument& e) {
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    auto core = co_await shard_services.get_pg_mapping(pgid);
     co_await crimson::submit_to(core, [&shard_services=shard_services,
-                                       pgid, obj,
-                                       store_index] () mutable {
-      auto store = shard_services.container().local().get_store(store_index);
-      return crimson::os::with_store<
-        &crimson::os::FuturizedStore::Shard::open_collection>(store, coll_t(pgid)
-      ).then([store, obj, pgid](auto ch) mutable {
+                                       pgid, obj] () mutable {
+      auto& store = shard_services.container().local().get_store();
+      return store.open_collection(coll_t(pgid)
+      ).then([&store, obj, pgid](auto ch) mutable {
         if (!ch) {
           return seastar::make_exception_future<>(
             std::system_error(ENOENT, std::generic_category(),
@@ -962,7 +946,7 @@ public:
         }
         ceph::os::Transaction t;
         t.remove(ch->get_cid(), obj);
-        return crimson::os::with_store_do_transaction(store, ch, std::move(t));
+        return store.do_transaction(ch, std::move(t));
       });
     });
     DEBUG("removeobj ok obj={}", obj);
