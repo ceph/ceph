@@ -56,7 +56,7 @@ function run() {
     if [ $(id -u) -ne 0 ]; then
         if ! sudo -n true 2>/dev/null; then
             echo "radostrace requires root privileges and passwordless sudo is not available, skipping tests"
-            echo "Run with: sudo ../qa/run-standalone.sh tracing/radostrace.sh"
+            echo "Run with: sudo ../qa/run-standalone.sh ceph-bpf/radostrace.sh"
             return 0
         fi
         echo "Using sudo for radostrace (passwordless sudo available)"

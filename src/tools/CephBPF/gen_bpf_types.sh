@@ -25,10 +25,7 @@ TEMP_FILE="$OUTPUT_FILE.tmp"
 
 # Array of source files to extract from: "file_path:description"
 declare -a SOURCE_FILES=(
-    "$CEPH_SRC/src/include/ceph_fs.h:Message Types"
-    "$CEPH_SRC/src/msg/Message.h:Message Types"
     "$CEPH_SRC/src/include/rados.h:OSD Definitions"
-    "$CEPH_SRC/src/os/bluestore/BlueStore.h:BlueStore Latency Enums"
 )
 
 echo "Generating $OUTPUT_FILE from Ceph headers..."
@@ -39,13 +36,10 @@ cat > "$TEMP_FILE" << 'EOF'
 /* Auto-generated from Ceph headers - DO NOT EDIT directly */
 /*
  * To regenerate this file, run:
- *   src/tracing/eBPF/gen_bpf_types.sh
+ *   src/tools/CephBPF/gen_bpf_types.sh
  *
  * This file contains BPF-compatible definitions extracted from:
- *   - src/include/ceph_fs.h (message types)
- *   - src/msg/Message.h (message types)
  *   - src/include/rados.h (OSD operations and flags)
- *   - src/os/bluestore/BlueStore.h (BlueStore latency enums)
  *
  * Sections are marked with BPF-EXPORT-START/END comments in source files.
  * BPF-specific structs and helper definitions remain in

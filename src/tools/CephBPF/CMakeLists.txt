@@ -77,10 +77,7 @@ add_custom_command(
   OUTPUT ${EBPF_BINARY_DIR}/bpf_ceph_exported.h
   COMMAND ${EBPF_SOURCE_DIR}/gen_bpf_types.sh ${EBPF_BINARY_DIR}/bpf_ceph_exported.h
   DEPENDS
-    ${CMAKE_SOURCE_DIR}/src/include/ceph_fs.h
-    ${CMAKE_SOURCE_DIR}/src/msg/Message.h
     ${CMAKE_SOURCE_DIR}/src/include/rados.h
-    ${CMAKE_SOURCE_DIR}/src/os/bluestore/BlueStore.h
     ${EBPF_SOURCE_DIR}/gen_bpf_types.sh
     ${EBPF_SOURCE_DIR}/bpf_ceph_types.h
   COMMENT "Generating bpf_ceph_exported.h from Ceph headers"
