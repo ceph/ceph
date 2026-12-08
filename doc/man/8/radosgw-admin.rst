@@ -82,8 +82,9 @@ as follows:
   https://docs.ceph.com/en/latest/radosgw/s3_objects_dedup/.
 
 :command:`dedup exec`
-  Start a dedup session that deduplicates identical tail objects. It requires
-  --yes-i-really-mean-it; read the dedup page before using it.
+  Start a dedup session that deduplicates identical tail objects. It is
+  experimental and can lose data, so it requires --yes-i-really-mean-it; read
+  the dedup page before using it.
 
 :command:`dedup abort`
   Abort the active dedup session and release its resources.
@@ -1623,9 +1624,9 @@ commands. See https://docs.ceph.com/en/latest/radosgw/multisite-sync-policy/.
 
 .. option:: --source-bucket=<bucket>, --source-bucket-id=<id>
 
-   The source bucket of a sync pipe, by name or by ID, or ``*`` for the bucket
-   whose policy holds the pipe. The bucket sync commands take them to select
-   one source bucket.
+   The source bucket of a sync pipe, by name or by ID, or ``*`` for all
+   relevant buckets (in a bucket's own sync policy, that bucket). The bucket
+   sync commands take them to select one source bucket.
 
 .. option:: --source-tenant=<tenant>
 
@@ -1633,8 +1634,8 @@ commands. See https://docs.ceph.com/en/latest/radosgw/multisite-sync-policy/.
 
 .. option:: --dest-bucket=<bucket>, --dest-bucket-id=<id>
 
-   The destination bucket of a sync pipe, by name or by ID, or ``*`` for the
-   bucket whose policy holds the pipe.
+   The destination bucket of a sync pipe, by name or by ID, or ``*`` for all
+   relevant buckets (in a bucket's own sync policy, that bucket).
 
 .. option:: --dest-tenant=<tenant>
 
@@ -1664,8 +1665,9 @@ commands. See https://docs.ceph.com/en/latest/radosgw/multisite-sync-policy/.
 
 .. option:: --effective-zone-name=<zone>, --effective-zone-id=<id>
 
-   The zone for which sync info shows the sync sources and destinations. The
-   default is this zone.
+   The zone for which sync info resolves a bucket's sync hints, in the
+   ``resolved-hints-1`` part of its output. The ``sources`` and ``dests`` at
+   the top of the output are always this zone's. The default is this zone.
 
 .. option:: --retry-delay-ms=<ms>
 

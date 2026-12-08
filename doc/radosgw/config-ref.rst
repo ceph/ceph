@@ -23,8 +23,10 @@ The central configuration database and ``ceph.conf`` match section names
 differently:
 
 - In the central configuration database, a section applies to every daemon
-  whose name begins with it. For example, this command applies to every gateway
-  named ``client.rgw.*``, which includes every gateway deployed by cephadm:
+  whose name begins with it, compared one dot-separated part at a time:
+  ``client.rgw`` applies to ``client.rgw.foo`` but not to ``client.rgw1``.
+  For example, this command applies to every gateway named ``client.rgw.*``,
+  which includes every gateway deployed by cephadm:
 
   .. prompt:: bash #
 

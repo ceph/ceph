@@ -402,6 +402,9 @@ this upgrade, it's necessary to do the upgrade in several steps.
        ceph-volume lvm list $ID --format json
 
    and find the ``lv_path`` field of the entry whose ``type`` is ``block``.
+   If the OSD is encrypted (``ceph.encrypted`` is ``1`` in that entry's
+   ``tags``), use ``/dev/mapper/`` followed by the entry's ``lv_uuid``
+   instead, because the label is inside the encrypted volume.
    Or, for a raw OSD:
 
    .. code:: bash

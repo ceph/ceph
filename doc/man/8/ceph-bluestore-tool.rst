@@ -167,12 +167,13 @@ Commands
 [ --allocator block/bluefs-wal/bluefs-db ]
 
    Give the allocator's own [0-1] rating of free space fragmentation, printed
-   as *fragmentation_rating*. 0 means that all free space is in one extent.
-   For the avl, btree, and stupid allocators, the rating is the number of
-   free extents less one, divided by the number of free allocation units less
-   one, so 1 means that every free extent is a single allocation unit. The
-   bitmap allocator gives the fraction of its 512-unit regions with free
-   space that are only partly free. The hybrid allocators, hybrid (the
+   as *fragmentation_rating*. For the avl, btree, and stupid allocators, and
+   the btree2 allocator inside hybrid_btree2, the rating is the number of free
+   extents less one, divided by the number of free allocation units less one,
+   so 0 means that all free space is in one extent and 1 means that every free
+   extent is a single allocation unit. The bitmap allocator gives the fraction
+   of its 512-unit regions with free space that are only partly free, so 0
+   means that no region is partly free. The hybrid allocators, hybrid (the
    default) and hybrid_btree2, give the avl or btree2 rating; once some free
    space has spilled over to their bitmap allocator, they give the average of
    the two ratings, weighted by the free space that each holds. Unlike

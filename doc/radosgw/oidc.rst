@@ -244,7 +244,7 @@ None
 
 Example::
 
-  POST "<hostname>?Action=ListOpenIDConnectProviders
+  POST "<hostname>?Action=ListOpenIDConnectProviders"
 
 AddClientIDToOpenIDConnectProvider
 ----------------------------------

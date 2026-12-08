@@ -1064,7 +1064,7 @@ In order to get a new MIT KDC Server running:
         ...
         txt-record=_kerberos.mydomain.com,"MYDOMAIN.COM"
         srv-host=_kerberos._udp.mydomain.com,kerberos.mydomain.com,88,1
-        srv-host=_kerberos._udp.mydomain.com,kerberos-2.mydomain.com,88,20
+        srv-host=_kerberos._udp.mydomain.com,kerberos-replica.mydomain.com,88,20
         srv-host=_kerberos-master._udp.mydomain.com,kerberos.mydomain.com,88,0
         srv-host=_kerberos-adm._tcp.mydomain.com,kerberos.mydomain.com,749,0
         srv-host=_kpasswd._udp.mydomain.com,kerberos.mydomain.com,464,0
