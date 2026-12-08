@@ -70,6 +70,13 @@ device.
 In order for mounting/unmounting to succeed, the friendly device name must
 have a corresponding entry in ``/etc/fstab``.
 
+To map an image with ``rbd-nbd`` instead of the kernel RBD driver, add
+``device-type=nbd`` to its ``RBDOPTS``. ``rbd-nbd`` does not create the
+``/dev/rbd/POOLNAME/IMAGENAME`` symlink, so ``rbdmap`` finds the ``/dev/nbdX``
+device through ``rbd device list``. Refer to such images in ``/etc/fstab`` by
+``UUID=`` or ``LABEL=``, because the ``/dev/nbdX`` number can change between
+boots. ``rbdmap unmap-all`` also unmaps every image mapped by ``rbd-nbd``.
+
 When writing ``/etc/fstab`` entries for RBD images, it's a good idea to specify
 the "noauto" (or "nofail") mount option. This prevents the init system from
 trying to mount the device too early - before the device in question even
