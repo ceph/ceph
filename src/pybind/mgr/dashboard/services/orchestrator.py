@@ -102,9 +102,14 @@ class ServiceManager(ResourceManager):
              service_type: Optional[str] = None,
              service_name: Optional[str] = None,
              offset: int = 0, limit: int = -1,
-             sort: str = '+service_name', search: str = '') -> Tuple[List[Dict[Any, Any]], int]:
+             sort: str = '+service_name', search: str = '',
+             exclude_services: Optional[List[str]] = None
+             ) -> Tuple[List[Dict[Any, Any]], int]:
         services = self.api.describe_service(service_type, service_name)
         services = [service.to_dict() for service in services.result]
+        if exclude_services:
+            services = [service for service in services
+                        if service.get('service_name') not in exclude_services]
         paginator = ListPaginator(offset, limit, sort, search,
                                   input_list=services,
                                   searchable_params=['service_name', 'status.running',

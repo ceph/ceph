@@ -33,10 +33,16 @@ class Service(RESTController):
     @raise_if_no_orchestrator([OrchFeature.SERVICE_LIST])
     @RESTController.MethodMap(version=APIVersion(2, 0))  # type: ignore
     def list(self, service_name: Optional[str] = None, offset: int = 0, limit: int = 5,
-             search: str = '', sort: str = '+service_name') -> List[dict]:
+             search: str = '', sort: str = '+service_name',
+             exclude_services: Optional[str] = None) -> List[dict]:
         orch = OrchClient.instance()
+        # Comma-separated service names to exclude before pagination so that the
+        # page size and total count stay consistent (e.g. the Expand Cluster
+        # wizard excludes mon, mgr, crash and agent).
+        excluded = exclude_services.split(',') if exclude_services else None
         services, count = orch.services.list(service_name=service_name, offset=int(offset),
-                                             limit=int(limit), search=search, sort=sort)
+                                             limit=int(limit), search=search, sort=sort,
+                                             exclude_services=excluded)
 
         # Get all certificates and enrich services with certificate status
         cert_ls_data = CertificateService.fetch_all_certificates(orch)
