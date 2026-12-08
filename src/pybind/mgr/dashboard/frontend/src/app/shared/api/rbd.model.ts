@@ -7,7 +7,7 @@ export interface RbdPool {
   headers: any;
 }
 
-export interface RbdImage {
+interface RbdImage {
   disk_usage: number;
   stripe_unit: number;
   name: string;

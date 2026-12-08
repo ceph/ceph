@@ -1,4 +1,4 @@
-export interface CephServiceStatus {
+interface CephServiceStatus {
   container_image_id: string;
   container_image_name: string;
   size: number;

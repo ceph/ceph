@@ -1,7 +1,7 @@
 /**
  * Fields returned by the back-end.
  */
-export interface CephDevice {
+interface CephDevice {
   devid: string;
   location: { host: string; dev: string }[];
   daemons: string[];

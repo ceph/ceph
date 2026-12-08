@@ -8,7 +8,7 @@ export enum HardwareNameMapping {
   temperatures = 'Temperature'
 }
 
-export interface HardwareHealthCount {
+interface HardwareHealthCount {
   total: number;
   ok: number;
   warn: number;
@@ -35,7 +35,7 @@ export interface CompressionStats {
 export type HardwareHealth = 'OK' | 'Warning' | 'Critical' | 'Unknown';
 
 /* A hardware component of GET /api/hardware/hosts/{hostname}. */
-export interface HardwareComponent {
+interface HardwareComponent {
   id: string;
   chassis_id: string;
   health: HardwareHealth;
