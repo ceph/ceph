@@ -159,6 +159,10 @@
   nested deeper than eight levels: such text is read as plain ``key=value``
   text, as any other text that is not JSON already is.
 
+* MGR: ``osd ok-to-upgrade`` refuses a ``ceph_version`` longer than 256
+  characters as malformed (EINVAL) without matching it against the version
+  pattern.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
