@@ -525,10 +525,12 @@ static int handle_event(void *ctx, void *data, size_t size) {
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
-        printf("[%lld, %lld]\n", op_v->offset, op_v->length);
-    } else {
-        printf("\n");
+        printf("[%lld, %lld]", op_v->offset, op_v->length);
     }
+    if (op_v->resent) {
+        printf(" [resent]");
+    }
+    printf("\n");
 
     return 0;
 }
