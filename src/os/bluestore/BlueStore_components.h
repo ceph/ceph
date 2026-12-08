@@ -409,7 +409,7 @@ namespace bluestore {
           return q.empty() || _is_all_kv_submitted();
         });
         if (!res) {
-          lgeneric_subdout(store->cct, bluestore, 1) << "flush() timeouted after 1s" << dendl;
+          lgeneric_subdout(store->cct, bluestore, 1) << "flush() timed out after 1s" << dendl;
         }
       } while (!res);
       --kv_submitted_waiters;
