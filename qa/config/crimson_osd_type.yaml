@@ -76,3 +76,14 @@ teuthology:
         log:debug("dropping crimson job: %s", why)
         reject()
       end
+    - |
+      -- the crimson messenger implements only the msgr2 protocol
+      local ceph_ov = crimson.get(yaml, "overrides", "ceph")
+      if crimson.get(ceph_ov, "mon_bind_msgr2") == false then
+        crimson.drop("msgr v1 only")
+      end
+      for _, sect in ipairs({"global", "osd"}) do
+        if crimson.get(ceph_ov, "conf", sect, "ms bind msgr2") == false then
+          crimson.drop("msgr v1 only")
+        end
+      end
