@@ -23,6 +23,9 @@ overrides:
     # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
     # crimson has its own crimson-objectstore-tool
     ceph_objectstore_tool: false
+    # test_backfill_full needs the 'injectfull' admin socket command, which
+    # crimson does not have
+    chance_test_backfill_full: 0
   cephadm:
     osd_type: crimson
   ceph:
@@ -157,3 +160,9 @@ teuthology:
           crimson.drop("ceph-objectstore-tool task")
         end
       end)
+    - |
+      -- this test is about the thrasher's test_backfill_full, which the
+      -- overrides above turn off for crimson
+      if crimson.has_frag("rados/singleton/all/thrash-backfill-full.yaml") then
+        crimson.drop("thrash-backfill-full needs injectfull")
+      end
