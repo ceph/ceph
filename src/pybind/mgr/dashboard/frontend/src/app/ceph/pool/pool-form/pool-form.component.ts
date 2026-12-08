@@ -1,4 +1,4 @@
-import { ChangeDetectorRef, Component, OnInit, Type, ViewChild } from '@angular/core';
+import { ChangeDetectorRef, Component, OnInit, TemplateRef, Type, ViewChild } from '@angular/core';
 import { FormGroupDirective, UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -8,10 +8,12 @@ import { startWith } from 'rxjs/operators';
 import { Observable, ReplaySubject, Subscription } from 'rxjs';
 
 import { DashboardNotFoundError } from '~/app/core/error/error';
+import { ConfigurationService } from '~/app/shared/api/configuration.service';
 import { CrushRuleService } from '~/app/shared/api/crush-rule.service';
 import { ErasureCodeProfileService } from '~/app/shared/api/erasure-code-profile.service';
 import { PoolService } from '~/app/shared/api/pool.service';
 import { CrushNodeSelectionClass } from '~/app/shared/classes/crush.node.selection.class';
+import { ConfirmationModalComponent } from '~/app/shared/components/confirmation-modal/confirmation-modal.component';
 import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
 import { SelectOption } from '~/app/shared/components/select/select-option.model';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
@@ -137,6 +139,11 @@ export class PoolFormComponent extends CdForm implements OnInit {
 
   private modalSubscription: Subscription;
 
+  readonly ecOptimizationsDefaultOption = 'osd_pool_default_flag_ec_optimizations';
+
+  @ViewChild('ecOptimizationsDisableTpl', { static: true })
+  ecOptimizationsDisableTpl: TemplateRef<any>;
+
   constructor(
     private dimlessBinaryPipe: DimlessBinaryPipe,
     private route: ActivatedRoute,
@@ -151,6 +158,7 @@ export class PoolFormComponent extends CdForm implements OnInit {
     public actionLabels: ActionLabelsI18n,
     private rbdMirroringService: RbdMirroringService,
     private monitorService: MonitorService,
+    private configurationService: ConfigurationService,
     private cdr: ChangeDetectorRef
   ) {
     super();
@@ -239,7 +247,6 @@ export class PoolFormComponent extends CdForm implements OnInit {
           validators: [Validators.required]
         }),
         pgAutoscaleMode: new UntypedFormControl(null),
-        ecOverwrites: new UntypedFormControl(false),
         ecOptimizations: new UntypedFormControl(false),
         compression: compressionForm,
         max_bytes: new UntypedFormControl(0, [Validators.min(0)]),
@@ -271,7 +278,9 @@ export class PoolFormComponent extends CdForm implements OnInit {
       }
       this.listenToChanges();
       this.setComplexValidators();
-      this.poolTypeChange(PoolType.REPLICATED);
+      if (!this.editing) {
+        this.poolTypeChange(PoolType.REPLICATED);
+      }
     });
     this.loadingReady();
   }
@@ -281,6 +290,9 @@ export class PoolFormComponent extends CdForm implements OnInit {
     this.form.silentSet('pgAutoscaleMode', info.pg_autoscale_default_mode);
     this.form.silentSet('algorithm', info.bluestore_compression_algorithm);
     this.info = info;
+    if (info.ec_optimizations_default && !this.editing) {
+      this.form.silentSet('ecOptimizations', true);
+    }
     this.initEcp(info.erasure_code_profiles);
   }
 
@@ -356,7 +368,7 @@ export class PoolFormComponent extends CdForm implements OnInit {
   }
 
   private disableForEdit() {
-    ['poolType', 'crushRule', 'size', 'erasureProfile', 'ecOverwrites', 'ecOptimizations'].forEach((controlName) =>
+    ['poolType', 'crushRule', 'size', 'erasureProfile'].forEach((controlName) =>
       this.form.get(controlName).disable()
     );
   }
@@ -383,7 +395,6 @@ export class PoolFormComponent extends CdForm implements OnInit {
       erasureProfile: this.ecProfiles.find((ecp) => ecp.name === pool.erasure_code_profile)?.name,
       pgAutoscaleMode: pool.pg_autoscale_mode,
       pgNum: pool.pg_num,
-      ecOverwrites: pool.flags_names.includes('ec_overwrites'),
       ecOptimizations: pool.flags_names.includes('ec_optimizations'),
       mode: pool.options.compression_mode,
       algorithm: pool.options.compression_algorithm,
@@ -745,12 +756,66 @@ export class PoolFormComponent extends CdForm implements OnInit {
     ].join(' ');
   }
 
+  get ecOptimizationsSetByCluster(): boolean {
+    return !!this.info?.ec_optimizations_default && !this.editing;
+  }
+
+  get poolHasEcOptimizations(): boolean {
+    return this.editing && !!this.data.pool?.flags_names?.includes('ec_optimizations');
+  }
+
+  get ecOptimizationsLocked(): boolean {
+    return this.ecOptimizationsSetByCluster || this.poolHasEcOptimizations;
+  }
+
+  get ecOptimizationsHelperText(): string {
+    if (this.poolHasEcOptimizations) {
+      return $localize`On for this pool. It can't be turned off.`;
+    }
+    if (this.editing) {
+      const text = $localize`Improves performance and saves space. Needs an ISA or Jerasure (reed_sol_van) profile. Can't be turned off later. Existing pools gain less than new ones.`;
+      return this.info?.ec_optimizations_default
+        ? `${text} ${$localize`The cluster default only applies to new pools.`}`
+        : text;
+    }
+    if (!this.ecOptimizationsSetByCluster) {
+      return $localize`Improves performance and saves space. Needs an ISA or Jerasure (reed_sol_van) profile. Can't be turned off later.`;
+    }
+    const reason = $localize`On by default for all new erasure-coded pools in this cluster.`;
+    return this.permissions?.configOpt?.update
+      ? reason
+      : `${reason} ${$localize`Ask an administrator to change this default.`}`;
+  }
+
+  disableEcOptimizationsForCluster() {
+    this.modalService.show(ConfirmationModalComponent, {
+      titleText: $localize`Turn off EC optimizations globally?`,
+      buttonText: $localize`Turn off`,
+      bodyTpl: this.ecOptimizationsDisableTpl,
+      warning: true,
+      onSubmit: () =>
+        this.configurationService
+          .create({
+            name: this.ecOptimizationsDefaultOption,
+            value: [{ section: 'global', value: 'false' }],
+            force_update: false
+          })
+          .subscribe(() => {
+            this.info.ec_optimizations_default = false;
+            this.form.get('ecOptimizations').setValue(false);
+            this.modalService.dismissAll();
+          })
+    });
+  }
+
+  get ecOptimizationsEnabled(): boolean {
+    return !!this.info?.ec_optimizations_default || !!this.form.getValue('ecOptimizations');
+  }
+
   addErasureCodeProfile() {
     this.hideOpenTooltips();
     const modalRef = this.modalService.show(ErasureCodeProfileFormModalComponent);
-    if (this.form.getValue('ecOptimizations')) {
-      modalRef.fastEc = true;
-    }
+    modalRef.fastEc = this.ecOptimizationsEnabled;
     modalRef.submitAction.subscribe((profile: ErasureCodeProfile) => this.reloadECPs(profile));
   }
 
@@ -1015,17 +1080,20 @@ export class PoolFormComponent extends CdForm implements OnInit {
     ]);
 
     if (this.info.is_all_bluestore) {
-      this.assignFormField(pool, {
-        externalFieldName: 'flags',
-        formControlName: 'ecOverwrites',
-        replaceFn: () => {
-          if (!this.isErasure) return undefined;
-          const flags = [];
-          if (this.form.getValue('ecOverwrites')) flags.push('ec_overwrites');
-          if (this.form.getValue('ecOptimizations')) flags.push('ec_optimizations');
-          return flags.length ? flags : undefined;
-        }
-      });
+      if (this.isErasure && !this.editing) {
+        pool['flags'] =
+          this.form.getValue('ecOptimizations') && !this.info.ec_optimizations_default
+            ? ['ec_overwrites', 'ec_optimizations']
+            : ['ec_overwrites'];
+      }
+      if (
+        this.isErasure &&
+        this.editing &&
+        !this.poolHasEcOptimizations &&
+        this.form.getValue('ecOptimizations')
+      ) {
+        pool['flags'] = ['ec_optimizations'];
+      }
       if (this.editing) {
         this.assignFormFields(pool, [
           {

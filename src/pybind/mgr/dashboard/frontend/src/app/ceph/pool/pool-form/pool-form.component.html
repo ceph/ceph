@@ -299,24 +299,17 @@
             >
               <div cdsCol>
                 <cds-checkbox
-                  id="ec-overwrites"
-                  formControlName="ecOverwrites"
-                  helperText="Allows applications to modify existing data in this pool."
-                  i18n-helperText
-                  i18n>Enable overwrites</cds-checkbox>
-              </div>
-            </div>
-            <div
-              class="form-item"
-              cdsRow
-            >
-              <div cdsCol>
-                <cds-checkbox
                   id="ec-optimizations"
                   formControlName="ecOptimizations"
-                  helperText="Enables performance and capacity optimizations for this erasure-coded pool. Cannot be disabled once set."
-                  i18n-helperText
-                  i18n>EC optimizations</cds-checkbox>
+                  [readOnly]="ecOptimizationsLocked"
+                  [helperText]="
+                    ecOptimizationsSetByCluster
+                      ? ecOptimizationsHelperTpl
+                      : ecOptimizationsHelperText
+                  "
+                  i18n
+                  >EC optimizations</cds-checkbox
+                >
               </div>
             </div>
           }
@@ -1168,3 +1161,41 @@
     </form>
   </ng-container>
 </div>
+
+<ng-template #ecOptimizationsHelperTpl>
+  {{ ecOptimizationsHelperText }}&nbsp;
+  @if (permissions?.configOpt?.update) {
+    <a
+      id="ec-optimizations-disable"
+      cdsLink
+      [inline]="true"
+      size="sm"
+      tabindex="0"
+      (click)="disableEcOptimizationsForCluster()"
+      (keydown.enter)="disableEcOptimizationsForCluster()"
+      i18n
+      >Turn off</a
+    >
+  }
+</ng-template>
+
+<ng-template #ecOptimizationsDisableTpl>
+  <div
+    cdsStack="vertical"
+    [gap]="5"
+  >
+    <p
+      class="cds--type-body-01"
+      i18n
+    >
+      New erasure-coded pools will no longer get EC optimizations automatically. You can still turn
+      them on for each pool when you create it.
+    </p>
+    <p
+      class="cds--type-body-01"
+      i18n
+    >
+      This changes the cluster's pool creation default. Existing pools are not affected.
+    </p>
+  </div>
+</ng-template>
