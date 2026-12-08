@@ -39,7 +39,7 @@ interface SMBCephfs {
   qos?: SMBShareQoS;
 }
 
-export interface SMBRgw {
+interface SMBRgw {
   bucket: string;
   user_id?: string;
 }
@@ -91,7 +91,7 @@ export const PLACEMENT = {
   label: 'label'
 };
 
-export interface SMBShareQoS {
+interface SMBShareQoS {
   read_iops_limit?: number;
   write_iops_limit?: number;
   read_bw_limit?: number;
