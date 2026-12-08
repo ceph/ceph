@@ -1947,3 +1947,58 @@ def test_nvmeof_choose_next_action_on_addr_change(cephadm_module, mock_cephadm):
         cephadm_module.apply([spec])
         mock_cephadm.serve(cephadm_module)._check_daemons()
         mock_cephadm._daemon_action.assert_called_with(ANY, action='reconfig')
+
+
+def test_nvmeof_global_tls_policy_cnsa20_and_sock_impl(cephadm_module: CephadmOrchestrator):
+    """CNSA 2.0 merges SPDK ssl.tls_version=13, emits tls_policy overlay, and triggers REDEPLOY on change."""
+    cephadm_module.get_tls_policy = MagicMock(return_value={
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    })
+    spec = NvmeofServiceSpec(
+        service_id='testpool.groupa',
+        group='groupa',
+        pool='testpool',
+        placement=PlacementSpec(hosts=['test']),
+    )
+    nvmeof_service = NvmeofService(cephadm_module)
+
+    # Default sock_impl_options preserves 2MiB buffers + sets tls_version=13
+    eff = nvmeof_service._effective_sock_impl_options(
+        spec, nvmeof_service._resolve_nvmeof_tls_policy(cephadm_module)
+    )
+    assert eff == {
+        'ssl': {
+            'recv_buf_size': 2097152,
+            'send_buf_size': 2097152,
+            'tls_version': 13,
+        }
+    }
+
+    # User-supplied sock_impl_options is preserved and merged without mutating spec
+    spec.sock_impl_options = {'ssl': {'recv_buf_size': 4194304}, 'posix': {'enable_quickack': True}}
+    eff_custom = nvmeof_service._effective_sock_impl_options(
+        spec, nvmeof_service._resolve_nvmeof_tls_policy(cephadm_module)
+    )
+    assert eff_custom == {
+        'ssl': {'recv_buf_size': 4194304, 'tls_version': 13},
+        'posix': {'enable_quickack': True},
+    }
+    assert 'tls_version' not in spec.sock_impl_options['ssl']
+
+    # Dependencies include tls_policy_* and promote RECONFIG -> REDEPLOY
+    cnsa_deps = NvmeofService.get_dependencies(cephadm_module, spec, 'nvmeof')
+    assert 'tls_policy_groups: MLKEM1024' in cnsa_deps
+    assert 'tls_policy_min_version: TLSv1.3' in cnsa_deps
+    step = nvmeof_service.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nvmeof',
+        spec,
+        curr_deps=cnsa_deps,
+        last_deps=[d for d in cnsa_deps if not d.startswith('tls_policy_')],
+    )
+    assert step.action is utils.Action.REDEPLOY
