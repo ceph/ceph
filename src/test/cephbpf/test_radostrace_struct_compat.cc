@@ -28,16 +28,63 @@
 
 // Ceph headers that define the structures radostrace depends on
 #include "osdc/Objecter.h"
+#include "mon/MonClient.h"
 #include "osd/osd_types.h"
 #include "include/object.h"
 #include "include/rados.h"
 #include "include/buffer.h"
+#include "include/buffer_raw.h"
 
+#include <cstdint>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 #include <string>
+#include <string_view>
 
 using namespace std;
+
+namespace {
+
+// ISO C++ [temp.explicit] exempts explicit instantiations from access
+// checking, allowing compile-time verification of private members that
+// DWARF probes depend on without modifying production headers.
+template <typename Tag, typename Expected, auto MemberPtr>
+struct PrivateMemberTypeCheck {
+  static_assert(std::is_same_v<decltype(MemberPtr), Expected>,
+                "Private member type changed - update radostrace.cc");
+};
+
+struct MonClientGlobalIdTag {};
+template struct PrivateMemberTypeCheck<
+    MonClientGlobalIdTag, uint64_t MonClient::*, &MonClient::global_id>;
+
+struct BufferRawLayoutProbe : ceph::buffer::raw {
+  BufferRawLayoutProbe() : ceph::buffer::raw(0) {}
+
+  static void check() {
+    static_assert(std::is_same_v<decltype(BufferRawLayoutProbe::data), char*>,
+                  "ceph::buffer::raw::data type changed - update radostrace.cc");
+    BufferRawLayoutProbe probe;
+    const auto base = reinterpret_cast<uintptr_t>(&probe);
+    const auto bptr_off = reinterpret_cast<uintptr_t>(&probe.bptr_storage) - base;
+    const auto data_off = reinterpret_cast<uintptr_t>(&probe.data) - base;
+    EXPECT_EQ(bptr_off, sizeof(void*));
+    EXPECT_EQ(data_off, sizeof(void*) + sizeof(ceph::buffer::ptr_node));
+  }
+};
+
+struct PtrNodeLayoutProbe : ceph::buffer::ptr_node {
+  static void check() {
+    auto node = ceph::buffer::ptr_node::create(ceph::buffer::create(1));
+    const auto base = reinterpret_cast<uintptr_t>(node.get());
+    const auto* probe = static_cast<const PtrNodeLayoutProbe*>(node.get());
+    const auto raw_off = reinterpret_cast<uintptr_t>(&probe->_raw) - base;
+    EXPECT_EQ(raw_off, sizeof(ceph::buffer::ptr_hook));
+  }
+};
+
+} // namespace
 
 /**
  * Test that Objecter::Op has the expected fields.
@@ -149,4 +196,55 @@ TEST(RadostraceStructCompat, CephOsdOpFields)
   [[maybe_unused]] size_t cls_method_len = offsetof(struct ceph_osd_op, cls.method_len);
 
   // Note: ceph_osd_op size is already verified by static_assert in rados.h
+}
+
+/**
+ * Test that Objecter::monc and MonClient::global_id have the expected types.
+ *
+ * radostrace.cc rados_probes uses:
+ *   {"this", "monc", "global_id"}
+ */
+TEST(RadostraceStructCompat, ObjecterMonClientFields)
+{
+  static_assert(std::is_same_v<decltype(Objecter::monc), MonClient*>,
+                "Objecter::monc type changed - update radostrace.cc");
+  // MonClient::global_id existence and uint64_t type are verified at compile
+  // time via PrivateMemberTypeCheck above.
+}
+
+/**
+ * Test OSDOp::indata and the buffer::list / buffer::ptr_node / buffer::raw
+ * layout assumptions hard-coded in radostrace.cc set_ceph_offsets().
+ */
+TEST(RadostraceStructCompat, OsdOpAndBufferLayout)
+{
+  static_assert(std::is_same_v<decltype(OSDOp::indata), ceph::buffer::list>,
+                "OSDOp::indata type changed - update radostrace.cc");
+
+  BufferRawLayoutProbe::check();
+  PtrNodeLayoutProbe::check();
+
+  // Mirror set_ceph_offsets() and radostrace.bpf.c's CEPH_OSD_OP_CALL walk:
+  //   OSDOp -> indata._carriage -> _raw -> data
+  constexpr size_t buffers_t_size =
+      sizeof(ceph::buffer::ptr_hook) + sizeof(ceph::buffer::ptr_hook*);
+  const size_t carriage_off = offsetof(OSDOp, indata) + buffers_t_size;
+  constexpr size_t raw_off = sizeof(ceph::buffer::ptr_hook);
+  constexpr size_t data_off = sizeof(void*) + sizeof(ceph::buffer::ptr_node);
+
+  constexpr std::string_view payload = "cls_test_payload";
+  OSDOp osd_op;
+  osd_op.indata.append(payload.data(), payload.size());
+
+  const auto* base = reinterpret_cast<const char*>(&osd_op);
+  const auto* carriage =
+      *reinterpret_cast<const char* const*>(base + carriage_off);
+  ASSERT_NE(carriage, nullptr);
+  const auto* raw =
+      *reinterpret_cast<const char* const*>(carriage + raw_off);
+  ASSERT_NE(raw, nullptr);
+  const char* data =
+      *reinterpret_cast<const char* const*>(raw + data_off);
+  ASSERT_NE(data, nullptr);
+  EXPECT_EQ(std::string_view(data, payload.size()), payload);
 }
