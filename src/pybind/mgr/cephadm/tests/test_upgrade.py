@@ -290,6 +290,94 @@ def test_upgrade_daemons_stops_redeploying_at_limit(
     assert cephadm_module.upgrade.upgrade_state.remaining_count == 0
 
 
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_stops_current_batch_when_paused(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """
+    Regression test: 'ceph orch upgrade pause' issued while a batch of
+    daemons is being redeployed must take effect at the next daemon.
+    The serve loop only checks upgrade_state.paused once per iteration,
+    so _upgrade_daemons itself must stop the current batch instead of
+    running it to the end.
+    """
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+        daemon_types=['osd'],
+    )
+    to_upgrade = [
+        (DaemonDescription(daemon_type='osd', daemon_id=str(i), hostname='host1'), False)
+        for i in (1, 2, 3)
+    ]
+
+    def pause_upgrade(*args: object, **kwargs: object) -> None:
+        assert cephadm_module.upgrade.upgrade_state is not None
+        cephadm_module.upgrade.upgrade_state.paused = True
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(
+        cephadm_module, '_daemon_action', side_effect=pause_upgrade,
+    ) as daemon_action:
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    daemon_action.assert_called_once()
+    assert daemon_action.call_args.args[0].daemon_id == '1'
+
+
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_stops_current_batch_when_stopped(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """
+    Regression test: 'ceph orch upgrade stop' issued while a batch of
+    daemons is being redeployed (upgrade_state becomes None) must stop
+    the batch at the next daemon instead of running it to the end (and
+    instead of failing on the remaining_count access with state gone).
+    """
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+        daemon_types=['osd'],
+    )
+    to_upgrade = [
+        (DaemonDescription(daemon_type='osd', daemon_id=str(i), hostname='host1'), False)
+        for i in (1, 2, 3)
+    ]
+
+    def stop_upgrade(*args: object, **kwargs: object) -> None:
+        cephadm_module.upgrade.upgrade_state = None
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(
+        cephadm_module, '_daemon_action', side_effect=stop_upgrade,
+    ) as daemon_action:
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    daemon_action.assert_called_once()
+    assert daemon_action.call_args.args[0].daemon_id == '1'
+
+
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
 def test_do_upgrade_offline_hosts(cephadm_module: CephadmOrchestrator):
     with with_host(cephadm_module, 'test'):

@@ -2319,8 +2319,29 @@ class CephadmUpgrade:
         num = 1
         if target_digests is None:
             target_digests = []
+
+        # The serve loop checks upgrade_state.paused once per iteration, but a
+        # single pass may redeploy a whole batch of daemons (e.g. an osd
+        # ok-to-upgrade batch of up to max_parallel_osd_upgrades OSDs), which
+        # can take tens of minutes. Re-check pause/stop between daemons so
+        # they take effect at the next daemon instead of only after the whole
+        # batch has been redeployed.
+        def upgrade_interrupted() -> bool:
+            state = self.upgrade_state
+            if state is None:
+                logger.info('Upgrade: Stopping current daemon batch because upgrade was stopped')
+                return True
+            if state.paused:
+                logger.info('Upgrade: Stopping current daemon batch because upgrade was paused')
+                return True
+            return False
+
+        if upgrade_interrupted():
+            return
         self._rotate_mgr_mon_auth_keys(target_image, target_digests)
         for d_entry in to_upgrade:
+            if upgrade_interrupted():
+                return
             # d_entry[1] is True for redeploys, False for image upgrades.
             # For NON_CEPH_IMAGE_TYPES that are supported as --daemon-types
             # targets (e.g. nvmeof), redeploys are real upgrades that must
@@ -2433,6 +2454,8 @@ class CephadmUpgrade:
                         )
 
         for d_entry in to_upgrade:
+            if upgrade_interrupted():
+                return
             if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:
                 self.mgr.log.info(
                     f'Hit upgrade limit of {self.upgrade_state.total_count}. Stopping upgrade')
@@ -2531,8 +2554,11 @@ class CephadmUpgrade:
             is_real_upgrade = not d_entry[1] or (
                 d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
                 and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
-            if self.upgrade_state.remaining_count is not None and is_real_upgrade:
-                self.upgrade_state.remaining_count -= 1
+            # the upgrade may have been stopped while the daemon was being
+            # redeployed (upgrade_state becomes None)
+            state = self.upgrade_state
+            if state is not None and state.remaining_count is not None and is_real_upgrade:
+                state.remaining_count -= 1
                 self._save_upgrade_state()
 
     def _handle_need_upgrade_self(self, need_upgrade_self: bool, upgrading_mgrs: bool) -> None:
