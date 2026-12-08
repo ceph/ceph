@@ -2,6 +2,10 @@
 Configuring the iSCSI Target using the Command Line Interface
 =============================================================
 
+.. meta::
+   :description: Install the ceph-iscsi packages on the gateway nodes, create the gateway user and iscsi-gateway.cfg, start the rbd-target-api service, and define the target, gateways, disks and clients with gwcli.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 The Ceph iSCSI gateway is both an iSCSI target  and a Ceph client;

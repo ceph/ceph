@@ -2,6 +2,10 @@
 Installing and Configuring NVMe-oF Targets
 ==========================================
 
+.. meta::
+   :description: Deploy NVMe-oF gateways with cephadm, define a subsystem with its listeners, hosts and namespaces, and inspect or manage gateway groups with the nvme-gw monitor commands.
+   :ceph-page-type: procedure
+
 Prerequisites
 =============
 

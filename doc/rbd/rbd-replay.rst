@@ -2,6 +2,10 @@
  RBD Replay
 ===================
 
+.. meta::
+   :description: Capture an RBD workload and replay it, against the same image or a different one.
+   :ceph-page-type: procedure
+
 .. index:: Ceph Block Device; RBD Replay
 
 RBD Replay is a set of tools for capturing and replaying RADOS Block Device

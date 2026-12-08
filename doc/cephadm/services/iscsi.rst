@@ -4,6 +4,10 @@
 iSCSI Service
 =============
 
+.. meta::
+   :description: Deploy iSCSI gateways with a cephadm service specification that sets the pool, trusted IPs, API credentials and TLS, then apply it with ceph orch apply.
+   :ceph-page-type: procedure
+
 .. include:: /rbd/iscsi-deprecation.inc.rst
 
 Deploying iSCSI

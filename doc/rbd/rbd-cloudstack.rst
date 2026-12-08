@@ -2,6 +2,10 @@
  Block Devices and CloudStack
 =============================
 
+.. meta::
+   :description: Use images as CloudStack primary storage through libvirt and QEMU.
+   :ceph-page-type: procedure
+
 You may use Ceph Block Device images with CloudStack through
 ``libvirt``, which configures the QEMU interface to ``librbd``. Ceph stripes
 block device images as objects across the cluster, which means that large Ceph

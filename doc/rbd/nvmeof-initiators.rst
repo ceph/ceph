@@ -4,6 +4,10 @@
  Configuring the NVMe-oF Initiators 
 ====================================
 
+.. meta::
+   :description: Choose the setup page for your NVMe-oF initiator: Linux or VMware ESX.
+   :ceph-page-type: assembly
+
 - :doc:`nvmeof-initiator-linux`
 
 - :doc:`nvmeof-initiator-esx`

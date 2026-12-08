@@ -2,6 +2,10 @@
  Block Devices and OpenStack
 =============================
 
+.. meta::
+   :description: Attach images to OpenStack instances through libvirt and QEMU.
+   :ceph-page-type: procedure
+
 .. index:: Ceph Block Device; OpenStack
 
 You can attach Ceph Block Device images to OpenStack instances through ``libvirt``,
