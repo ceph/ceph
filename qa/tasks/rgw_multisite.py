@@ -10,6 +10,7 @@ from tasks.util.rgw import rgwadmin, wait_for_radosgw
 from tasks.util.rados import create_ec_pool, create_replicated_pool
 from tasks.rgw_multi import multisite
 from tasks.rgw_multi.zone_rados import RadosZone as RadosZone
+from tasks.rgw_multi.zone_backup import BZone as BZone
 
 from teuthology.orchestra import run
 from teuthology import misc
@@ -378,7 +379,14 @@ def create_zonegroup(cluster, gateways, period, config):
 def create_zone(ctx, cluster, gateways, creds, zonegroup, config):
     """ create a zone with the given configuration """
     zone = multisite.Zone(config['name'], zonegroup, cluster)
-    zone = RadosZone(config['name'], zonegroup, cluster)
+    tier_type = config.pop('tier_type', None)
+    if tier_type == 'backup':
+        zone = BZone(config['name'], zonegroup, cluster)
+    elif tier_type:
+        raise ConfigError('unsupported tier_type %s for zone %s' % \
+                          (tier_type, config['name']))
+    else:
+        zone = RadosZone(config['name'], zonegroup, cluster)
 
     # collect Gateways for the zone's endpoints
     endpoints = config.get('endpoints')
