@@ -347,6 +347,64 @@ def test_redeploy_nvmeof_removes_stale_encryption_key(cephadm_fs, funkypatch):
     assert not encryption_key.exists()
 
 
+def test_deploy_nvmeof_container_with_tls_policy(cephadm_fs, funkypatch):
+    _common_patches(funkypatch)
+    fsid = '9b9d7609-f4d5-4aba-94c8-effa764d96c9'
+
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'nvmeof.andu'
+        ctx.image = 'quay.io/ceph/nvmeof:latest'
+        ctx.reconfig = False
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+            'files': {
+                'ceph-nvmeof.conf': 'test config',
+            },
+            'tls_policy': {
+                'min_version': 'TLSv1.3',
+                'groups': 'MLKEM1024',
+                'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+                'sigalgs': 'mldsa87',
+            },
+        }
+        _cephadm._common_deploy(ctx)
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/nvmeof.andu')
+    script_path = basedir / 'nvmeof-entrypoint.sh'
+    assert script_path.is_file()
+    script = script_path.read_text()
+    assert 'MLKEM1024' in script
+    assert 'export OPENSSL_CONF=/tmp/ceph-openssl.cnf' in script
+    assert 'exec python3 -m control -c /src/ceph-nvmeof.conf' in script
+
+    runfile = (basedir / 'unit.run').read_text()
+    assert f'-v {basedir}/nvmeof-entrypoint.sh:/usr/local/scripts/nvmeof-entrypoint.sh:z' in runfile
+    assert '--entrypoint /usr/local/scripts/nvmeof-entrypoint.sh' in runfile
+
+    # Redeploying back to default removes the wrapper script and custom entrypoint
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'nvmeof.andu'
+        ctx.image = 'quay.io/ceph/nvmeof:latest'
+        ctx.reconfig = False
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+            'files': {
+                'ceph-nvmeof.conf': 'test config',
+            },
+        }
+        _cephadm._common_deploy(ctx)
+
+    assert not script_path.exists()
+    runfile_default = (basedir / 'unit.run').read_text()
+    assert 'nvmeof-entrypoint.sh' not in runfile_default
+
+
 def test_deploy_a_monitoring_container(cephadm_fs, funkypatch):
     mocks = _common_patches(funkypatch)
     _firewalld = mocks['Firewalld']
