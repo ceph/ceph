@@ -194,6 +194,46 @@ describe('DeleteConfirmationModalComponent', () => {
       });
     });
 
+    describe('high impact message', () => {
+      it('should not name a specific resource type in the default message', () => {
+        const fixture = TestBed.createComponent(DeleteConfirmationModalComponent);
+        fixture.componentInstance.impact = DeletionImpact.high;
+        fixture.componentInstance.itemNames = ['0'];
+        fixture.componentInstance.submitAction = () => undefined;
+        fixture.detectChanges();
+
+        const text = fixture.nativeElement.textContent;
+        expect(text).toContain('Deleting 0 is permanent and cannot be undone.');
+        expect(text).not.toContain('pool');
+      });
+
+      it('should hide the default message when hideDefaultWarning is set', () => {
+        const fixture = TestBed.createComponent(DeleteConfirmationModalComponent);
+        fixture.componentInstance.impact = DeletionImpact.high;
+        fixture.componentInstance.itemNames = ['0'];
+        fixture.componentInstance.hideDefaultWarning = true;
+        fixture.componentInstance.submitAction = () => undefined;
+        fixture.detectChanges();
+
+        expect(fixture.nativeElement.textContent).not.toContain(
+          'is permanent and cannot be undone'
+        );
+      });
+
+      it('should keep the associated resources message when hideDefaultWarning is set', () => {
+        const fixture = TestBed.createComponent(DeleteConfirmationModalComponent);
+        fixture.componentInstance.impact = DeletionImpact.high;
+        fixture.componentInstance.itemNames = ['gw-1'];
+        fixture.componentInstance.itemDescription = 'entry';
+        fixture.componentInstance.hasAssociatedResources = true;
+        fixture.componentInstance.hideDefaultWarning = true;
+        fixture.componentInstance.submitAction = () => undefined;
+        fixture.detectChanges();
+
+        expect(fixture.nativeElement.textContent).toContain('will remove all associated');
+      });
+    });
+
     describe('validate confirmInput', () => {
       const testValidation = (submitted: boolean, error: string, expected: boolean) => {
         expect(
