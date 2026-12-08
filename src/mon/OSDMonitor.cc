@@ -2112,6 +2112,16 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   {
     tmp.deepish_copy_from(osdmap);
     tmp.apply_incremental(pending_inc);
+    if (!pending_inc.fullmap.length() &&
+        OSDMap::pool_format_changes(osdmap, tmp)) {
+      // the OSDs judge such a client's shards by the same test, so its pools
+      // and their rule must change in the same epoch
+      dout(10) << __func__ << " pool format changes for clients with"
+               << " OSD_STRETCH_ZONES alone, resending pools" << dendl;
+      pending_inc.resend_pools(tmp);
+      tmp.deepish_copy_from(osdmap);
+      tmp.apply_incremental(pending_inc);
+    }
 
     // determine appropriate features
     features = tmp.get_encoding_features();
