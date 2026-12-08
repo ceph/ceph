@@ -180,8 +180,12 @@ public:
     bool added = false;
     bool is_paddr_known = true;
   };
-  // Without a read set a repeated access can't be told apart from the
-  // first: report every access as added, so the caller touches the LRU.
+  // Reports whether this is the first access to the extent by this
+  // transaction, which is when the caller touches the LRU. Each extent
+  // remembers the last writer that accessed it: there is one writer at a
+  // time, so for writers this is exact. READ transactions never stamp
+  // (concurrent readers would overwrite each other on the hot shared
+  // extents), so each of their accesses counts as a first one.
   maybe_add_readset_ret maybe_add_to_read_set(CachedExtentRef ref) {
     assert(ref->is_stable());
     assert(ref->get_paddr().is_absolute()
@@ -190,11 +194,20 @@ public:
       return {false, true /* meaningless */};
     }
     bool is_paddr_known = ref->get_paddr().is_absolute();
+    if (src != src_t::READ) {
+      if (ref->last_access_trans_id == trans_id) {
+        return {false, is_paddr_known};
+      }
+      ref->last_access_trans_id = trans_id;
+    }
     reader_track(std::move(ref));
     return {true, is_paddr_known};
   }
 
   void add_to_read_set(CachedExtentRef ref) {
+    if (src != src_t::READ) {
+      ref->last_access_trans_id = trans_id;
+    }
     reader_track(std::move(ref));
   }
   void maybe_add_to_read_set_step_2(CachedExtentRef ref) {
