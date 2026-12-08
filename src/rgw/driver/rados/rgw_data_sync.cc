@@ -3164,15 +3164,14 @@ int RGWArchiveSyncModule::create_instance(const DoutPrefixProvider *dpp, CephCon
   return 0;
 }
 
-RGWCoroutine *RGWArchiveDataSyncModule::sync_object(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc,
-                                                    rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key,
-                                                    std::optional<uint64_t> versioned_epoch,
-                                                    const rgw_zone_set_entry& source_trace_entry,
-                                                    rgw_zone_set *zones_trace)
+/* archive zones store every synced write as a new object version */
+static RGWCoroutine *fetch_as_new_version(RGWDataSyncCtx *sc,
+                                          rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key,
+                                          std::optional<uint64_t> versioned_epoch,
+                                          const rgw_zone_set_entry& source_trace_entry,
+                                          rgw_zone_set *zones_trace)
 {
   auto sync_env = sc->env;
-  ldout(sc->cct, 5) << "SYNC_ARCHIVE: sync_object: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " versioned_epoch=" << versioned_epoch.value_or(0) << dendl;
-
   std::optional<rgw_obj_key> dest_key;
   bool stat_follow_olh = false;
 
@@ -3193,6 +3192,17 @@ RGWCoroutine *RGWArchiveDataSyncModule::sync_object(const DoutPrefixProvider *dp
 
   return new RGWObjFetchCR(sc, sync_pipe, key, dest_key, versioned_epoch,
                            stat_follow_olh, source_trace_entry, zones_trace);
+}
+
+RGWCoroutine *RGWArchiveDataSyncModule::sync_object(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc,
+                                                    rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key,
+                                                    std::optional<uint64_t> versioned_epoch,
+                                                    const rgw_zone_set_entry& source_trace_entry,
+                                                    rgw_zone_set *zones_trace)
+{
+  ldout(sc->cct, 5) << "SYNC_ARCHIVE: sync_object: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " versioned_epoch=" << versioned_epoch.value_or(0) << dendl;
+  return fetch_as_new_version(sc, sync_pipe, key, versioned_epoch,
+                              source_trace_entry, zones_trace);
 }
 
 RGWCoroutine *RGWArchiveDataSyncModule::remove_object(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc, rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key, real_time& mtime,
