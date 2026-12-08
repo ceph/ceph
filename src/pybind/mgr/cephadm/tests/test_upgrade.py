@@ -37,7 +37,7 @@ from orchestrator import OrchestratorError, DaemonDescription, DaemonDescription
 from .fixtures import _run_cephadm, wait, with_host, with_service, \
     receive_agent_metadata, async_side_effect
 
-from typing import List, Tuple, Optional
+from typing import Any, List, Tuple, Optional
 
 
 def _upgrade_test_daemon(hostname: str = 'host1') -> DaemonDescription:
@@ -288,6 +288,66 @@ def test_upgrade_daemons_stops_redeploying_at_limit(
     redeployed = {c.args[0].daemon_id for c in daemon_action.call_args_list}
     assert redeployed == {'1', '2'}
     assert cephadm_module.upgrade.upgrade_state.remaining_count == 0
+
+
+@pytest.mark.parametrize('halt', ['pause', 'stop'])
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_halts_batch_on_pause_or_stop(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    halt: str,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """
+    Pausing or stopping the upgrade while _upgrade_daemons works through a
+    batch must keep it from starting any further daemon action in that
+    batch. The action already running is allowed to finish.
+    """
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+    )
+    to_upgrade = [
+        (DaemonDescription(daemon_type='osd', daemon_id=str(i), hostname='host1'), False)
+        for i in range(3)
+    ]
+
+    def _halt_during_first_action(*args: Any, **kwargs: Any) -> None:
+        if halt == 'pause':
+            cephadm_module.upgrade.upgrade_pause()
+        else:
+            cephadm_module.upgrade.upgrade_stop()
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(
+        cephadm_module, '_daemon_action', side_effect=_halt_during_first_action
+    ) as daemon_action:
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    assert daemon_action.call_count == 1
+    assert daemon_action.call_args.args[0].daemon_id == '0'
+    if halt == 'pause':
+        assert cephadm_module.upgrade.upgrade_state.paused
+    else:
+        assert cephadm_module.upgrade.upgrade_state is None
+
+    if halt == 'pause':
+        # resuming picks up the rest of the batch
+        cephadm_module.upgrade.upgrade_resume()
+        with mock.patch(
+            "cephadm.serve.CephadmServe._run_cephadm",
+            _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+        ), mock.patch.object(cephadm_module, '_daemon_action') as daemon_action:
+            cephadm_module.upgrade._upgrade_daemons(to_upgrade[1:], target_digest, [target_digest])
+        assert [c.args[0].daemon_id for c in daemon_action.call_args_list] == ['1', '2']
 
 
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))

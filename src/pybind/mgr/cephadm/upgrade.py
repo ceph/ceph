@@ -2321,6 +2321,8 @@ class CephadmUpgrade:
             target_digests = []
         self._rotate_mgr_mon_auth_keys(target_image, target_digests)
         for d_entry in to_upgrade:
+            if self._upgrade_halted_mid_batch():
+                return
             # d_entry[1] is True for redeploys, False for image upgrades.
             # For NON_CEPH_IMAGE_TYPES that are supported as --daemon-types
             # targets (e.g. nvmeof), redeploys are real upgrades that must
@@ -2433,6 +2435,8 @@ class CephadmUpgrade:
                         )
 
         for d_entry in to_upgrade:
+            if self._upgrade_halted_mid_batch():
+                return
             if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:
                 self.mgr.log.info(
                     f'Hit upgrade limit of {self.upgrade_state.total_count}. Stopping upgrade')
@@ -2531,9 +2535,27 @@ class CephadmUpgrade:
             is_real_upgrade = not d_entry[1] or (
                 d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
                 and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
+            # 'upgrade stop' may have cleared the state while the daemon
+            # action ran
+            if self.upgrade_state is None:
+                return
             if self.upgrade_state.remaining_count is not None and is_real_upgrade:
                 self.upgrade_state.remaining_count -= 1
                 self._save_upgrade_state()
+
+    def _upgrade_halted_mid_batch(self) -> bool:
+        # The batch passed to _upgrade_daemons() is chosen once per serve
+        # loop pass, and each daemon action in it can take a while. 'upgrade
+        # pause' and 'upgrade stop' run on another thread, so check them
+        # again before every daemon; otherwise the rest of the batch is still
+        # redeployed after the operator paused or stopped the upgrade.
+        if not self.upgrade_state:
+            logger.info('Upgrade: stopped, not upgrading the rest of this batch')
+            return True
+        if self.upgrade_state.paused:
+            logger.info('Upgrade: paused, not upgrading the rest of this batch')
+            return True
+        return False
 
     def _handle_need_upgrade_self(self, need_upgrade_self: bool, upgrading_mgrs: bool) -> None:
         if need_upgrade_self:
