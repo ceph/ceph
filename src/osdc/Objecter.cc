@@ -2623,6 +2623,17 @@ void Objecter::_op_submit_with_budget(Op *op,
   }
 
 
+  // The OSD rejects replica-read flags on any op that it orders with writes,
+  // and librados sends some of those (set-chunk, tier-flush, tier-evict) as
+  // read ops.
+  if (std::ranges::any_of(op->ops, [](const OSDOp& o) {
+        return ceph_osd_op_mode_modify(o.op.op) ||
+               ceph_osd_op_mode_cache(o.op.op);
+      })) {
+    op->target.flags &=
+      ~(CEPH_OSD_FLAG_BALANCE_READS | CEPH_OSD_FLAG_LOCALIZE_READS);
+  }
+
   bool was_split = SplitOp::create(op, *this, sul, cct);
 
   if (was_split) {
