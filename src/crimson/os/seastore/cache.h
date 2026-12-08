@@ -2041,6 +2041,10 @@ private:
     }
   };
 
+  /// Reader tracking is not bounded, see Transaction::reader_extents.
+  /// Only counted, to tell whether big readers happen.
+  static constexpr std::size_t LARGE_READER_EXTENTS = 1024;
+
   static constexpr std::size_t NUM_SRC_COMB =
       TRANSACTION_TYPE_MAX * (TRANSACTION_TYPE_MAX + 1) / 2;
 
@@ -2049,6 +2053,8 @@ private:
     counter_by_src_t<commit_trans_efforts_t> committed_efforts_by_src;
     counter_by_src_t<invalid_trans_efforts_t> invalidated_efforts_by_src;
     success_read_trans_efforts_t success_read_efforts;
+    /// READ transactions that tracked more than LARGE_READER_EXTENTS entries
+    uint64_t large_read_trans = 0;
 
     uint64_t dirty_bytes = 0;
     counter_by_extent_t<cache_size_stats_t> dirty_sizes_by_ext;

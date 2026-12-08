@@ -588,6 +588,13 @@ void Cache::register_metrics(store_index_t store_index)
           {sm::label_instance("shard_store_index", std::to_string(store_index))}
         ),
         sm::make_counter(
+          "trans_read_large",
+          stats.large_read_trans,
+          sm::description("read transactions that tracked more than 1024 "
+                          "extents; the tracking is unbounded"),
+          {sm::label_instance("shard_store_index", std::to_string(store_index))}
+        ),
+        sm::make_counter(
           "successful_read_extents",
           stats.success_read_efforts.read.num,
           sm::description("extents of successful read transactions"),
@@ -1111,6 +1118,9 @@ void Cache::on_transaction_destruct(Transaction& t)
     if (!t.is_weak()) {
       // exclude weak transaction as it is impossible to conflict
       ++stats.success_read_efforts.num_trans;
+      if (t.get_num_reader_extents() > LARGE_READER_EXTENTS) {
+        ++stats.large_read_trans;
+      }
     }
 
     // read transaction won't have non-read efforts

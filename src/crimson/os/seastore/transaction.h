@@ -227,6 +227,10 @@ public:
     return src == src_t::READ && !weak;
   }
 
+  std::size_t get_num_reader_extents() const {
+    return reader_extents.size();
+  }
+
   bool is_reader_stale() {
     if (!is_validated_reader() || !invalidation_epoch) {
       return false;
@@ -775,6 +779,10 @@ private:
   const uint64_t *invalidation_epoch = nullptr;
   uint64_t reader_checked_epoch = 0;
   bool reader_stale = false;
+  // Unbounded on purpose: it is limited by the working set of one client op.
+  // Any cap would either restart long readers forever (the invalidation
+  // epoch moves on every writer commit) or miss invalidations. See
+  // Cache::LARGE_READER_EXTENTS, which only counts big readers.
   std::vector<CachedExtentRef> reader_extents;
 
   std::pair<get_extent_ret, CachedExtentRef> do_get_extent(paddr_t addr) {
