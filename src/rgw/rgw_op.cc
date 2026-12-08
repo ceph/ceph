@@ -4865,6 +4865,74 @@ int RGWPutObj::get_lua_filter(std::unique_ptr<rgw::sal::DataProcessor>* filter, 
     s, this, rgw::lua::context::putData, *filter, cb);
 }
 
+namespace {
+
+/* Swift X-Delete-At/X-Delete-After on a new object must not be earlier than
+ * the retention it gets from the bucket's default object lock rule. Swift
+ * can't set an object's own retention or legal hold, and S3 can't set
+ * X-Delete-At, so the default rule is all there is to check here. Existing
+ * versions are covered elsewhere: a Swift POST on a locked version is
+ * refused, and the object expirer doesn't delete a locked version. */
+int verify_delete_at_default_retention(req_state* s,
+                                       const boost::optional<ceph::real_time>& delete_at)
+{
+  if (!delete_at || ceph::real_clock::is_zero(*delete_at) ||
+      !s->bucket->get_info().obj_lock_enabled()) {
+    return 0;
+  }
+  const auto& obj_lock = s->bucket->get_info().obj_lock;
+  if (!obj_lock.has_rule()) {
+    return 0;
+  }
+  if (*delete_at < obj_lock.get_lock_until_date(ceph::real_clock::now())) {
+    s->err.message = "X-Delete-At is earlier than the bucket's default retention";
+    ldpp_dout(s, 4) << s->err.message << dendl;
+    return -EACCES;
+  }
+  return 0;
+}
+
+/* The object expirer doesn't delete an expired Swift object while object lock
+ * protects it, and doesn't check it again while it is under legal hold. After
+ * a change to its retention or legal hold, re-write its expiration time so
+ * that the expirer gets a new hint for it. */
+void requeue_object_expiration(const DoutPrefixProvider* dpp, req_state* s,
+                               optional_yield y)
+{
+  auto& attrs = s->object->get_attrs();
+  auto iter = attrs.find(RGW_ATTR_DELETE_AT);
+  if (iter == attrs.end()) {
+    return;
+  }
+  ceph::real_time delete_at;
+  try {
+    auto p = iter->second.cbegin();
+    decode(delete_at, p);
+  } catch (const buffer::error&) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to decode " RGW_ATTR_DELETE_AT << dendl;
+    return;
+  }
+  if (ceph::real_clock::is_zero(delete_at)) {
+    return;
+  }
+  if (delete_at > ceph::real_clock::now()) {
+    // not expired yet: the original hint is still pending and checks the
+    // object lock when it's due
+    return;
+  }
+
+  // the lock change is logged for multisite already, and other zones add
+  // the hint when they sync it, so don't log this write again
+  bufferlist bl = iter->second;
+  int r = s->object->modify_obj_attrs(RGW_ATTR_DELETE_AT, bl, y, dpp, 0);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to requeue the expiration of " << s->object
+        << ": " << cpp_strerror(r) << dendl;
+  }
+}
+
+} // anonymous namespace
+
 void RGWPutObj::execute(optional_yield y)
 {
   char supplied_md5_bin[CEPH_CRYPTO_MD5_DIGESTSIZE + 1];
@@ -4899,6 +4967,11 @@ void RGWPutObj::execute(optional_yield y)
 
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
+    return;
+  }
+
+  op_ret = verify_delete_at_default_retention(s, delete_at);
+  if (op_ret < 0) {
     return;
   }
 
@@ -5955,6 +6028,19 @@ void RGWPutMetadataObject::execute(optional_yield y)
     return;
   }
 
+  // this rewrites the metadata of an existing version in place, so refuse it
+  // while object lock protects the version. swift has no way to bypass
+  // governance mode
+  if (s->bucket->get_info().obj_lock_enabled()) {
+    op_ret = verify_object_lock(this, s->object->get_attrs(), false, false);
+    if (op_ret < 0) {
+      if (op_ret == -EACCES) {
+        s->err.message = "forbidden by object lock";
+      }
+      return;
+    }
+  }
+
   /* Filter currently existing attributes. */
   prepare_add_del_attrs(s->object->get_attrs(), attrs, rmattrs);
   populate_with_generic_attrs(s, attrs);
@@ -6756,6 +6842,11 @@ void RGWCopyObj::execute(optional_yield y)
 {
   if (init_common() < 0)
     return;
+
+  op_ret = verify_delete_at_default_retention(s, delete_at);
+  if (op_ret < 0) {
+    return;
+  }
 
   // expose replacement tags to the notification event payload
   if (obj_tags) {
@@ -10092,8 +10183,9 @@ void RGWPutObjRetention::execute(optional_yield y)
   }
 
   op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield, this);
-
-  return;
+  if (op_ret == 0) {
+    requeue_object_expiration(this, s, s->yield);
+  }
 }
 
 int RGWGetObjRetention::verify_permission(optional_yield y)
@@ -10217,7 +10309,9 @@ void RGWPutObjLegalHold::execute(optional_yield y) {
   obj_legal_hold.encode(bl);
   //if instance is empty, we should modify the latest object
   op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_LEGAL_HOLD, bl, s->yield, this);
-  return;
+  if (op_ret == 0 && !obj_legal_hold.is_enabled()) {
+    requeue_object_expiration(this, s, s->yield);
+  }
 }
 
 int RGWGetObjLegalHold::verify_permission(optional_yield y)
