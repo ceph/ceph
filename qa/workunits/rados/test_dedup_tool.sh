@@ -553,6 +553,7 @@ function test_dedup_memory_limit()
 
   run_expect_succ "$CEPH_TOOL" osd pool create "$POOL" 8
   run_expect_succ "$CEPH_TOOL" osd pool create "$CHUNK_POOL" 8
+  run_expect_succ "$CEPH_TOOL" osd pool set "$POOL" dedup_tier "$CHUNK_POOL"
 
   # 6 dedupable objects
   CONTENT_1="There hiHI"
