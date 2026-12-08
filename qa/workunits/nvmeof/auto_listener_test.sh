@@ -3,6 +3,7 @@
 unset CEPH_CLI_TEST_DUP_COMMAND
 
 source /etc/ceph/nvmeof.env
+source "$(dirname "$0")/nvmeof_helpers.sh"
 
 IFS=',' read -ra GATEWAY_IPS <<< "$NVMEOF_GATEWAY_IP_ADDRESSES"
 gateways_count=$(( $(echo "$NVMEOF_GATEWAY_IP_ADDRESSES" | tr -cd ',' | wc -c) + 1 ))
@@ -13,53 +14,6 @@ WIDER_SUBNET_MASK="${NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS%.*.*}.0.0/16"
 NETWORK_SUBSYSTEM="nqn.2016-06.io.spdk:cnode-netmask1"
 GROUP_MASK_SUBSYSTEM="nqn.2016-06.io.spdk:cnode-spec-netmask1"
 
-
-retry() {
-    local attempt rc=0
-    for ((attempt=1; attempt<=12; attempt++)); do
-        "$@" && return 0
-        rc=$?
-        if [ "$attempt" -lt 12 ]; then
-            echo "[nvmeof.auto_listener] '$*' failed (rc=$rc, attempt $attempt/12)," \
-                 "retrying in 5s..."
-            sleep 5
-        fi
-    done
-    echo "[nvmeof.auto_listener] '$*' still failing after 12 attempts (rc=$rc)"
-    return $rc
-}
-
-wait_for_service() {
-    local i running
-    for ((i=1; i<=30; i++)); do
-        running=$(ceph orch ps --service-name nvmeof.mypool.mygroup0 | grep -o 'running' | wc -l)
-        if [ "$running" -eq "$gateways_count" ]; then
-            echo "[nvmeof.auto_listener] nvmeof service is running ($running/$gateways_count daemons)"
-            ceph orch ps
-            ceph orch ls
-            return 0
-        fi
-        echo "[nvmeof.auto_listener] Waiting for nvmeof service ($running/$gateways_count" \
-             "running, attempt $i/30)..."
-        sleep 10
-    done
-    echo "[nvmeof.auto_listener] Timed out waiting for nvmeof service"
-    ceph orch ps
-    ceph orch ls
-    exit 1
-}
-
-assert_fails() { # assert that $@ command fails (non-zero exit)
-    local rc=0
-    set +e
-    "$@"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "[nvmeof.auto_listener] ERROR: expected '$*' to fail, but it succeeded"
-        return 1
-    fi
-}
 
 assert_listener_on_every_gateway() {
     local nqn=$1 listeners actual_count ip info count
@@ -197,9 +151,7 @@ sed "/^  group:/a\\  listener_network_masks: [\"$SUBNET_MASK\"]" \
     /tmp/gw-conf-original.yaml > /tmp/gw-conf-with-listener-masks.yaml
 cat /tmp/gw-conf-with-listener-masks.yaml
 ceph orch apply -i /tmp/gw-conf-with-listener-masks.yaml
-ceph orch redeploy nvmeof.mypool.mygroup0
-sleep 100
-wait_for_service
+redeploy_and_wait nvmeof.mypool.mygroup0
 
 echo "[nvmeof.auto_listener] 2. listener_network_masks was just added to the spec - the " \
      "subsystem enabled earlier should now automatically have listeners"
@@ -244,9 +196,7 @@ assert_subsystem $GROUP_MASK_SUBSYSTEM $SUBNET_MASK
 
 echo "[nvmeof.auto_listener] 8. removing the subnet from the spec and redeploying - the listeners should automatically be removed"
 ceph orch apply -i /tmp/gw-conf-original.yaml
-ceph orch redeploy nvmeof.mypool.mygroup0
-sleep 100
-wait_for_service
+redeploy_and_wait nvmeof.mypool.mygroup0
 retry assert_no_listeners $GROUP_MASK_SUBSYSTEM
 
 ceph nvmeof subsystem del --nqn $GROUP_MASK_SUBSYSTEM
