@@ -612,6 +612,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
       const osdIds = this.getSelectedOsdIds();
       this.cdsModalService.show(DeleteConfirmationModalComponent, {
         impact: DeletionImpact.high,
+        hideDefaultWarning: true,
         itemNames: osdIds,
         actionDescription: actionDescription,
         itemDescription: itemDescription,
