@@ -65,6 +65,7 @@ private:
       .section_address = dwfl_offline_section_address,
       .debuginfo_path = nullptr};
   Dwfl_Module *cur_mod = nullptr;
+  Dwarf_Addr cur_mod_bias = 0;
   std::string cur_mod_name;
   Dwarf_Die *cur_cu = nullptr;
   Dwarf_CFI *cfi_debug = nullptr;
@@ -94,6 +95,7 @@ public:
                                        Dwarf_Die &);
   bool func_entrypc(Dwarf_Die *, Dwarf_Addr *);
   bool find_prologue(Dwarf_Die *func, Dwarf_Addr &pc);
+  bool vaddr_to_file_offset(Dwarf_Addr pc, Dwarf_Addr &offset) const;
   bool dwarf_die_type(Dwarf_Die *, Dwarf_Die *) const;
   bool find_class_member(Dwarf_Die *, Dwarf_Die *, const std::string &,
                          Dwarf_Attribute *);
