@@ -88,6 +88,8 @@ class NodeExtentManager {
       Transaction&, NodeExtentRef) = 0;
 
   using getsuper_iertr = base_iertr;
+  // Returns null if the tree does not exist: its collection is not
+  // registered (removed, or not created yet).
   virtual getsuper_iertr::future<Super::URef> get_super(
       Transaction&, RootNodeTracker&) = 0;
 

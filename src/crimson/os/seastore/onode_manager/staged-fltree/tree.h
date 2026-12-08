@@ -160,16 +160,25 @@ class Btree {
 
   /*
    * lookup
+   *
+   * The lookups find nothing if the tree does not exist (see
+   * NodeExtentManager::get_super()).
    */
 
   eagain_ifuture<Cursor> begin(Transaction& t) {
-    auto root = co_await get_root(t);
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
     auto cursor = co_await root->lookup_smallest(get_context(t));
     co_return Cursor{this, cursor};
   }
 
   eagain_ifuture<Cursor> last(Transaction& t) {
-    auto root = co_await get_root(t);
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
     auto cursor = co_await root->lookup_largest(get_context(t));
     co_return Cursor(this, cursor);
   }
@@ -180,7 +189,10 @@ class Btree {
 
   eagain_ifuture<bool> contains(Transaction& t, const ghobject_t& obj) {
     key_hobj_t key{obj};
-    auto root = co_await get_root(t);
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return false;
+    }
     // TODO: improve lower_bound()
     auto result = co_await root->lower_bound(get_context(t), key);
     co_return MatchKindBS::EQ == result.match();
@@ -188,7 +200,10 @@ class Btree {
 
   eagain_ifuture<Cursor> find(Transaction& t, const ghobject_t& obj) {
     key_hobj_t key{obj};
-    auto root = co_await get_root(t);
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
     // TODO: improve lower_bound()
     auto result = co_await root->lower_bound(get_context(t), key);
     if (result.match() == MatchKindBS::EQ) {
@@ -207,7 +222,10 @@ class Btree {
    */
   eagain_ifuture<Cursor> lower_bound(Transaction& t, const ghobject_t& obj) {
     key_hobj_t key{obj};
-    auto root = co_await get_root(t);
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
     auto result = co_await root->lower_bound(get_context(t), key);
     co_return Cursor(this, result.p_cursor);
   }
@@ -342,12 +360,27 @@ class Btree {
     return {*nm, value_builder, t};
   }
 
-  eagain_ifuture<Ref<Node>> get_root(Transaction& t) {
+  // Null if the tree does not exist, see NodeExtentManager::get_super().
+  eagain_ifuture<Ref<Node>> get_root_if_exists(Transaction& t) {
     auto root = root_tracker->get_root(t);
     if (root) {
       return seastar::make_ready_future<Ref<Node>>(root);
     } else {
       return Node::load_root(get_context(t), *root_tracker);
+    }
+  }
+
+  // For the modifiers and stats: the tree must exist.
+  eagain_ifuture<Ref<Node>> get_root(Transaction& t) {
+    auto root = root_tracker->get_root(t);
+    if (root) {
+      return seastar::make_ready_future<Ref<Node>>(root);
+    } else {
+      return Node::load_root(get_context(t), *root_tracker
+      ).si_then([](auto root) {
+        ceph_assert(root);
+        return root;
+      });
     }
   }
 

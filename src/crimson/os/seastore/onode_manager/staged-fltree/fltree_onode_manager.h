@@ -413,6 +413,12 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
   // In-memory helper to represent the durable tree.
   std::map<coll_t, std::unique_ptr<OnodeTree>> trees;
 
+  // Read-only onode ops (contains_onode/get_onode/list_onodes) can race
+  // ahead of their collection's create_collection transaction op. The tree
+  // lookups find nothing then: get_super() checks that the collection
+  // exists while it reads the root address from the collection node.
+  // Such a lookup leaves a tree object with no root in trees;
+  // create_tree() uses it, and remove_tree() erases it.
   OnodeTree &tree_for(const coll_t &cid) {
     auto it = trees.find(cid);
     if (it == trees.end()) {
@@ -420,27 +426,6 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
         NodeExtentManager::create_seastore(tm, cid, collection_manager)));
     }
     return *it->second;
-  }
-
-  // Read-only onode ops (contains_onode/get_onode/list_onodes) can race
-  // ahead of their collection's create_collection transaction op.
-  // Check registration ("not found") instead of ever touching the tree.
-  using coll_exists_iertr = base_iertr;
-  using coll_exists_ret = coll_exists_iertr::future<bool>;
-  coll_exists_ret collection_exists(Transaction &t, const coll_t &cid) {
-    if (cid == coll_t::meta()) {
-      return coll_exists_iertr::make_ready_future<bool>(true);
-    }
-    return tm.read_collection_root(t).si_then([this, &t](auto coll_root) {
-      return collection_manager.get_coll_node(coll_root, t);
-    }).handle_error_interruptible(
-      coll_exists_iertr::pass_further{},
-      crimson::ct_error::assert_all(
-        "FLTreeOnodeManager::collection_exists: unexpected error reading "
-        "collection node")
-    ).si_then([cid](auto coll_node) {
-      return coll_node->contains(cid);
-    });
   }
 
 public:
