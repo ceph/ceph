@@ -619,9 +619,9 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         {
             'cmd': 'fs clone status '
                    'name=vol_name,type=CephString '
-                   'name=clone_name,type=CephString '
-                   'name=group_name,type=CephString,req=false ',
-            'desc': "Get status on a cloned subvolume.",
+                   'name=clone_name,type=CephString,req=false '
+                   'name=group_name,type=CephString,req=false,positional=false ',
+            'desc': "Get status on a cloned subvolume or all clones in a volume/group",
             'perm': 'r'
         },
         {
@@ -1189,7 +1189,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
     @mgr_cmd_wrap
     def _cmd_fs_clone_status(self, inbuf, cmd):
         return self.vc.clone_status(
-            vol_name=cmd['vol_name'], clone_name=cmd['clone_name'], group_name=cmd.get('group_name', None))
+            vol_name=cmd['vol_name'], clone_name=cmd.get('clone_name', None), group_name=cmd.get('group_name', None))
 
     @mgr_cmd_wrap
     def _cmd_fs_clone_cancel(self, inbuf, cmd):
