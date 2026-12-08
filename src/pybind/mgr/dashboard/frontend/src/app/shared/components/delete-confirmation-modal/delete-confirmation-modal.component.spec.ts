@@ -268,6 +268,14 @@ describe('DeleteConfirmationModalComponent', () => {
         changeValue('confirmInput', 'resource1');
         testValidation(true, 'matchResource', false);
       });
+
+      it('should require typing Delete when deleting several resources', () => {
+        component.itemNames = ['0', '1'];
+        changeValue('confirmInput', '0');
+        testValidation(true, 'matchResource', true);
+        changeValue('confirmInput', 'Delete');
+        testValidation(true, 'matchResource', false);
+      });
     });
 
     describe('deletion call', () => {
