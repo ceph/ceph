@@ -21,6 +21,10 @@ release-notes:
           argument constraint of a manager capability: it is not matched against the
           pattern, so the grant does not allow the command. No built-in manager
           profile carries such a constraint.
+        - |
+          `osd ok-to-upgrade` refuses a `ceph_version` longer than 256
+          characters as malformed (EINVAL) without matching it against the version
+          pattern.
     rados:
       notes:
         - |
