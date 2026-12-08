@@ -1135,10 +1135,9 @@ class OSDThrasher(Thrasher):
                             break
                         self.log('not all PGs are active or peered')
                 self.all_up_in() # revive all OSDs
-                # let PGs repair themselves or our next knockout might kill one
-                # wait_for_recovery since some workloads won't be able to go clean
-                self.ceph_manager.wait_for_recovery(
-                    timeout=self.config.get('timeout')
+                # Restore redundancy before another knockout; active+remapped can pass recovery:
+                self.ceph_manager.wait_for_clean(
+                    timeout=self.config.get('timeout'), wait_for_migration=False
                 )
         # while not self.stopping
         self.all_up_in() # revive all OSDs
