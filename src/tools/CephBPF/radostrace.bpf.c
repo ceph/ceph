@@ -117,13 +117,13 @@ int uprobe_send_op(struct pt_regs *ctx) {
   // read name length
   ++varid;
   vf = bpf_map_lookup_elem(&hprobes, &varid);
-  int name_len = 0;
+  __u64 name_len = 0;
   if (NULL != vf) {
     __u64 v = 0;
     v = fetch_register(ctx, vf->varloc.reg);
     __u64 len_addr = fetch_var_member_addr(v, vf);
     bpf_probe_read_user(&name_len, sizeof(name_len), (void *)len_addr);
-    debug_printk("uprobe_send_op got name length %d\n", name_len);
+    debug_printk("uprobe_send_op got name length %llu\n", name_len);
   } else {
     debug_printk("uprobe_send_op got NULL vf at varid %d\n", varid);
   }
@@ -142,8 +142,10 @@ int uprobe_send_op(struct pt_regs *ctx) {
     debug_printk("uprobe_send_op got NULL vf at varid %d\n", varid);
   }
 
-  name_len &= (MAX_OBJECT_NAME_LEN - 1);
-  bpf_probe_read_user(val->object_name, name_len, (void *)name_base);
+  if (name_len > MAX_OBJECT_NAME_LEN - 1) {
+    name_len = MAX_OBJECT_NAME_LEN - 1;
+  }
+  bpf_probe_read_user(val->object_name, (__u32)name_len, (void *)name_base);
   // read op flags
   ++varid;
   vf = bpf_map_lookup_elem(&hprobes, &varid);
