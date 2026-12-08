@@ -487,14 +487,6 @@ bool DwarfParser::filter_cu(const string &unitname) {
   return false;
 }
 
-std::string DwarfParser::special_inlined_function_scope(const char *funcname) {
-  if (strcmp(funcname, "log_latency") == 0)
-    return "BlueStore";
-  if (strcmp(funcname, "log_latency_fn") == 0)
-    return "BlueStore";
-  return "";
-}
-
 // implement the callback function handle_attr
 int handle_attr(Dwarf_Attribute *attr, void *data) {
   (void)data;
@@ -568,7 +560,7 @@ int handle_function(Dwarf_Die *die, void *data) {
   string fullname = funcname;
 
   if (nscopes > 1 && scopes != nullptr) {
-    string scopename = dp->special_inlined_function_scope(funcname);
+    string scopename;
     if (dwarf_tag(&scopes[1]) == DW_TAG_class_type ||
                     dwarf_tag(&scopes[1]) == DW_TAG_structure_type) {
       if (const char *name = dwarf_diename(&scopes[1])) scopename = name;
