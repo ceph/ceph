@@ -369,8 +369,8 @@ int attach_uprobe(struct radostrace_bpf *skel,
   auto &func2pc = dp.mod_func2pc[path_basename];
   size_t func_addr = func2pc[funcname];
   if (func_addr == 0) {
-    debug_print("Path ", path, " function ", funcname, " func_addr is zero, not attaching\n");
-    return 0;
+    cerr << "Error: failed to resolve " << funcname << " in " << path << std::endl;
+    return -ENOENT;
   }
   string prog_name = v > 0 ? fmt::format("{}_v{}", funcname, v) : funcname;
   int prog_id = func_progid[prog_name];
@@ -621,8 +621,9 @@ int main(int argc, char **argv) {
   debug_print("Library to be traced: ", libceph_common_path, "\n");
 
   debug_print("Start parsing DWARF information\n");
-  dwarfparser.add_module(libceph_common_path);
-  dwarfparser.parse();
+  if (!dwarfparser.add_module(libceph_common_path) || !dwarfparser.parse()) {
+    return 1;
+  }
 
   libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
 
@@ -668,8 +669,10 @@ int main(int argc, char **argv) {
     }
   });
 
-  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_send_op", links, process_id);
-  attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_finish_op", links, process_id);
+  if (attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_send_op", links, process_id) != 0 ||
+      attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_finish_op", links, process_id) != 0) {
+    return 1;
+  }
 
   debug_print("Creating a new ring buffer\n");
 
