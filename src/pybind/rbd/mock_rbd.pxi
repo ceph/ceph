@@ -407,6 +407,8 @@ cdef nogil:
     int rbd_trash_restore(rados_ioctx_t io, const char *id, const char *name):
         pass
 
+    void rbd_migration_allow_local_file_source(bint allow):
+        pass
     int rbd_migration_prepare(rados_ioctx_t io_ctx, const char *image_name,
                               rados_ioctx_t dest_io_ctx,
                               const char *dest_image_name,
