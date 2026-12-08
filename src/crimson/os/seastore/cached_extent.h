@@ -849,6 +849,10 @@ private:
   /// number of deltas since initial write
   extent_version_t version = 0;
 
+  /// last writer that accessed this stable extent, see
+  /// Transaction::maybe_add_to_read_set()
+  transaction_id_t last_access_trans_id = TRANS_ID_NULL;
+
   /// address of original block -- record relative iff is_initial_pending()
   paddr_t poffset;
 
