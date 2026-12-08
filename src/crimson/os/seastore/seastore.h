@@ -64,6 +64,8 @@ enum class txn_stage_t : uint8_t {
     SUBMIT_PREPARE_ENTER,  // enter(prepare) pipeline stage (global OrderedExclusive wait)
     SUBMIT_PREPARE_RECORD, // prepare_record (record encoding)
     SUBMIT_JOURNAL,        // journal->submit_record -- POST-lock (not part of the hold)
+    // Sampled per op in dispatch_batches(), not per batch with the stages above:
+    QUEUE_WAIT,            // enqueue in pending_txns -> start of the batch carrying it
     MAX
 };
 
@@ -306,6 +308,7 @@ public:
       bool batchable = true;
       uint64_t bytes = 0;
       uint64_t journal_bytes = 0;
+      std::chrono::steady_clock::time_point enqueued;
     };
     std::deque<batch_entry_t> pending_txns;
     bool batch_in_flight = false;
@@ -315,7 +318,8 @@ public:
 
     seastar::future<> dispatch_batches();
     ceph::os::Transaction build_next_batch(
-      std::vector<seastar::promise<>>& pending_txns_promises);
+      std::vector<seastar::promise<>>& pending_txns_promises,
+      std::vector<std::chrono::steady_clock::time_point>& enqueued);
     seastar::future<> run_one_batch(ceph::os::Transaction&& t);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>

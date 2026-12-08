@@ -242,6 +242,7 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
     {txn_stage_t::SUBMIT_PREPARE_ENTER,  sm::label_instance("stage", "submit_prepare_enter")},
     {txn_stage_t::SUBMIT_PREPARE_RECORD, sm::label_instance("stage", "submit_prepare_record")},
     {txn_stage_t::SUBMIT_JOURNAL,        sm::label_instance("stage", "submit_journal")},
+    {txn_stage_t::QUEUE_WAIT,            sm::label_instance("stage", "queue_wait")},
   };
   // Three tiers of the same per-stage histograms
   std::pair<std::array<seastar::metrics::histogram, STAGE_MAX>*, const char*>
@@ -2197,6 +2198,7 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
   // payload plus, per op, a block of alignment and a block of metadata
   entry.journal_bytes = entry.bytes +
     entry.txn.get_num_ops() * 2 * primary_device->get_block_size();
+  entry.enqueued = std::chrono::steady_clock::now();
   auto fut = entry.pr.get_future();
   DEBUG("enqueue cid={} queue_depth={} in_flight={}",
         _ch->get_cid(), pending_txns.size(), batch_in_flight);
@@ -2209,7 +2211,8 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
 }
 
 ceph::os::Transaction SeaStore::Shard::build_next_batch(
-  std::vector<seastar::promise<>>& pending_txns_promises)
+  std::vector<seastar::promise<>>& pending_txns_promises,
+  std::vector<std::chrono::steady_clock::time_point>& enqueued)
 {
   ceph::os::Transaction merged;
   bool first = true;
@@ -2244,6 +2247,7 @@ ceph::os::Transaction SeaStore::Shard::build_next_batch(
       merged.append(e.txn);
     }
     pending_txns_promises.push_back(std::move(e.pr));
+    enqueued.push_back(e.enqueued);
     if (no_batch) {
       // no_batch runs solo (never is appended)
       break;
@@ -2257,7 +2261,13 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
   LOG_PREFIX(SeaStoreS::dispatch_batches);
   while (!pending_txns.empty()) {
     std::vector<seastar::promise<>> pending_txns_promises;
-    auto merged = build_next_batch(pending_txns_promises);
+    std::vector<std::chrono::steady_clock::time_point> enqueued;
+    auto merged = build_next_batch(pending_txns_promises, enqueued);
+    auto batch_start = std::chrono::steady_clock::now();
+    for (auto t : enqueued) {
+      add_stage_latency_sample(
+        stats.stage_lat, txn_stage_t::QUEUE_WAIT, batch_start - t);
+    }
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), merged.get_num_ops());
     add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
@@ -2375,7 +2385,8 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       std::chrono::duration<double, std::milli>>(total).count();
 
     const std::array<
-      std::pair<txn_stage_t, seastar::lowres_clock::duration>, STAGE_MAX>
+      std::pair<txn_stage_t, seastar::lowres_clock::duration>,
+      STAGE_MAX - 1 /* QUEUE_WAIT is sampled in dispatch_batches() */>
       stage_samples = {{
         {txn_stage_t::THROTTLER_WAIT,        throttler_wait},
         {txn_stage_t::WRITER_RESERVE,        reserve_wait},
