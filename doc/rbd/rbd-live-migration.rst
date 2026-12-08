@@ -264,6 +264,16 @@ For example, to import a raw-format image from a file located at
             }
         }
 
+librbd opens a ``file`` stream only after the process calls
+``rbd_migration_allow_local_file_source()``. The ``rbd`` CLI does this for
+its own process, so ``rbd migration prepare``, ``execute``, ``commit``, and
+``abort`` of a local file continue to work, as do other ``rbd`` commands that
+open the image while that import is in progress. ceph-mgr (including
+``rbd task add migration execute``), rbd-mirror, rbd-nbd, and QEMU do not
+opt in. Those processes fail the open with ``-EPERM`` and do not read the
+path stored in the image header. Run ``rbd migration execute`` on the host
+that has the file.
+
 The ``http`` stream can be used to import from a remote HTTP or HTTPS web
 server. Its ``source-spec`` JSON is encoded as follows::
 

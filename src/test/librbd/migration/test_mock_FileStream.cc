@@ -6,6 +6,7 @@
 #include "include/rbd_types.h"
 #include "common/ceph_mutex.h"
 #include "librbd/migration/FileStream.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "json_spirit/json_spirit.h"
@@ -41,12 +42,14 @@ public:
     TestMockFixture::SetUp();
 
     ASSERT_EQ(0, open_image(m_image_name, &m_image_ctx));
+    librbd::migration::allow_local_file_source(true);
     file_name = fs::temp_directory_path() / "TestMockMigrationFileStream";
     file_name += stringify(getpid());
     json_object["file_path"] = file_name;
   }
 
   void TearDown() override {
+    librbd::migration::allow_local_file_source(false);
     fs::remove(file_name);
     TestMockFixture::TearDown();
   }
@@ -149,6 +152,20 @@ TEST_F(TestMockMigrationFileStream, SeekRead) {
   C_SaferCond ctx3;
   mock_file_stream.close(&ctx3);
   ASSERT_EQ(0, ctx3.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenDeniedWithoutOptIn) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  librbd::migration::allow_local_file_source(false);
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(-EPERM, ctx.wait());
 }
 
 TEST_F(TestMockMigrationFileStream, DNE) {

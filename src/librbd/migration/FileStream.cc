@@ -7,6 +7,7 @@
 
 #include "librbd/migration/FileStream.h"
 #include "common/dout.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "common/errno.h"
 #include "librbd/AsioEngine.h"
 #include "librbd/ImageCtx.h"
@@ -136,6 +137,13 @@ FileStream<I>::~FileStream() {
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
+  if (!local_file_source_allowed()) {
+    lderr(m_cct) << "refusing local file migration source: this process "
+                 << "has not opted in" << dendl;
+    on_finish->complete(-EPERM);
+    return;
+  }
+
   auto& file_path_value = m_json_object[FILE_PATH];
   if (file_path_value.type() != json_spirit::str_type) {
     lderr(m_cct) << "failed to locate '" << FILE_PATH << "' key" << dendl;
@@ -205,6 +213,12 @@ void FileStream<I>::read(io::Extents&& byte_extents, bufferlist* data,
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
+  if (!local_file_source_allowed()) {
+    lderr(m_cct) << "refusing local file migration source: this process "
+                 << "has not opted in" << dendl;
+    on_finish->complete(-EPERM);
+    return;
+  }
   on_finish->complete(-EIO);
 }
 

@@ -5,6 +5,7 @@
 #include "common/dout.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/migration/FileStream.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "librbd/migration/HttpStream.h"
 #include "librbd/migration/S3Stream.h"
 #if defined(HAVE_LIBNBD)
@@ -123,6 +124,11 @@ int SourceSpecBuilder<I>::build_stream(
 
   auto& type = type_value_it->second.get_str();
   if (type == "file") {
+    if (!local_file_source_allowed()) {
+      lderr(cct) << "refusing local file migration source: this process "
+                 << "has not opted in" << dendl;
+      return -EPERM;
+    }
     stream->reset(FileStream<I>::create(m_image_ctx, stream_obj));
   } else if (type == "http") {
     stream->reset(HttpStream<I>::create(m_image_ctx, stream_obj));

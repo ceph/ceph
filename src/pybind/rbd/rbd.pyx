@@ -1002,6 +1002,16 @@ class RBD(object):
         if ret != 0:
             raise make_ex(ret, 'error restoring image from trash')
 
+    def migration_allow_local_file_source(self, allow):
+        """
+        Allow this process to open a local file named by an import-only
+        migration source-spec. The default is disabled. The rbd CLI enables
+        it for its own process. Leave it disabled in ceph-mgr, rbd-mirror,
+        rbd-nbd, and QEMU.
+        """
+        cdef bint _allow = allow
+        rbd_migration_allow_local_file_source(_allow)
+
     def migration_prepare(self, ioctx, image_name, dest_ioctx, dest_image_name,
                           features=None, order=None, stripe_unit=None, stripe_count=None,
                           data_pool=None, clone_format=None, flatten=False):

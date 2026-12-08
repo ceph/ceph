@@ -553,6 +553,13 @@ CEPH_RBD_API int rbd_trash_restore(rados_ioctx_t io, const char *id,
                                    const char *name);
 
 /* migration */
+/*
+ * Allow this process to open a local file named by an import-only migration
+ * source-spec. Default is false. The rbd CLI opts in. ceph-mgr, rbd-mirror,
+ * rbd-nbd, and QEMU must leave this clear: the path is stored in the image
+ * header and is writable by a pool client.
+ */
+CEPH_RBD_API void rbd_migration_allow_local_file_source(bool allow);
 CEPH_RBD_API int rbd_migration_prepare(rados_ioctx_t ioctx,
                                        const char *image_name,
                                        rados_ioctx_t dest_ioctx,

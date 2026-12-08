@@ -334,6 +334,8 @@ public:
   int trash_restore(IoCtx &io_ctx, const char *id, const char *name);
 
   // Migration
+  // See rbd_migration_allow_local_file_source().
+  static void allow_local_file_source(bool allow);
   int migration_prepare(IoCtx& io_ctx, const char *image_name,
                         IoCtx& dest_io_ctx, const char *dest_image_name,
                         ImageOptions& opts);

@@ -327,6 +327,13 @@
   SSDs with at most two OSDs per.
 
 * RGW: Bucket Logging supports creating log buckets in EC pools.
+* RBD: Import-only migration stream type ``file`` is opened only by a process
+  that calls ``rbd_migration_allow_local_file_source()`` (Python:
+  ``RBD.migration_allow_local_file_source()``). The ``rbd`` CLI opts in. ceph-mgr,
+  rbd-mirror, rbd-nbd, and QEMU do not, so ``rbd task add migration execute``
+  no longer imports a local file. Run ``rbd migration execute`` on the host
+  that has the file.
+* RGW: Bucket Logging suppports creating log buckets in EC pools.
   Implicit logging object commits are now performed asynchronously.
 
 * RGW: ``radosgw-admin bucket list`` now supports pagination for versioned buckets by using
