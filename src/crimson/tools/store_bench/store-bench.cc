@@ -588,6 +588,12 @@ class RandomWriteWorkload final : public StoreBenchWorkload {
   uint64_t size_per_obj = 4<<20;
   uint64_t colls_per_shard = 16;
   uint64_t io_concurrency_per_shard = 16;
+  /* Access pattern for the measured phase. The workload originally only did
+   * random writes; "seqwrite" and "randrw" were added so block size and
+   * access pattern can be swept independently.
+   */
+  std::string rw = "randwrite";   // randwrite | seqwrite | randrw
+  uint64_t read_ratio = 50;       // percent reads, randrw only
   uint64_t get_obj_per_shard() const {
     return size_per_shard / size_per_obj;
   }
@@ -607,6 +613,10 @@ public:
        "Collections per shard")
       ("io-concurrency-per-shard", po::value<uint64_t>(&io_concurrency_per_shard),
        "IO Concurrency Per Shard")
+      ("rw", po::value<std::string>(&rw),
+       "access pattern: randwrite (default), seqwrite, randrw")
+      ("read-ratio", po::value<uint64_t>(&read_ratio),
+       "percent of IOs that are reads, randrw only (default 50)")
       ;
     return ret;
   }
@@ -673,6 +683,17 @@ seastar::future<results_t> RandomWriteWorkload::run(
    );
    auto ref = co_await local_store.create_new_collection(
      cid);
+   /* SeaStore::Shard::create_new_collection() only hands back an in-memory
+    * CollectionRef; the collection is not persisted until a transaction
+    * carrying a create_collection op is submitted.  Without this, the first
+    * write trips ceph_assert(it != decoded.end()) in
+    * FlatCollectionNode::get_value().
+    */
+   {
+     ceph::os::Transaction t;
+     t.create_collection(cid, 0 /* split bits */);
+     co_await local_store.do_transaction(ref, std::move(t));
+   }
    coll_refs.emplace(collidx, std::make_pair(cid, std::move(ref)));
   }
   auto get_coll_id = [&](uint64_t obj_id) {
@@ -687,7 +708,11 @@ seastar::future<results_t> RandomWriteWorkload::run(
   unsigned running = 0;
   std::optional<seastar::promise<>> complete;
 
-  static constexpr unsigned io_concurrency_per_shard = 16;
+  /* Was: static constexpr unsigned io_concurrency_per_shard = 16;
+   * That local shadowed the member bound to --io-concurrency-per-shard,
+   * so the option was silently ignored and concurrency was always 16.
+   * Use the member so the flag actually takes effect.
+   */
   seastar::semaphore sem{io_concurrency_per_shard};
   results_t results;
   auto submit_transaction = [&](
@@ -707,6 +732,47 @@ seastar::future<results_t> RandomWriteWorkload::run(
       results.ios_completed++;
       results.total_latency += ceph::mono_clock::now() - start;
     });
+  };
+
+  /* Read counterpart of submit_transaction. Reads do not go through
+   * Transaction, so they need their own submission path sharing the same
+   * concurrency semaphore and accounting.
+   */
+  auto submit_read = [&](
+    crimson::os::CollectionRef &col_ref,
+    const ghobject_t &oid,
+    uint64_t offset,
+    uint64_t len) -> seastar::future<> {
+    ++running;
+    co_await sem.wait(1);
+    std::ignore = local_store.read(
+      col_ref, oid, offset, len
+    ).safe_then([](auto &&) {
+      return seastar::now();
+    }).handle_error(
+      crimson::ct_error::assert_all("store-bench read failed")
+    ).finally([&, start = ceph::mono_clock::now()] {
+      --running;
+      if (running == 0 && complete) {
+        complete->set_value();
+      }
+      sem.signal(1);
+      results.ios_completed++;
+      results.total_latency += ceph::mono_clock::now() - start;
+    });
+  };
+
+  /* Wait for all in-flight IOs to retire. submit_transaction fire-and-forgets
+   * the operation, so without this the prefill tail would still be completing
+   * when the measured phase starts.
+   */
+  auto drain = [&]() -> seastar::future<> {
+    if (running == 0) {
+      co_return;
+    }
+    complete = seastar::promise<>();
+    co_await complete->get_future();
+    complete = std::nullopt;
   };
 
   for (uint64_t obj_id = 0; obj_id < get_obj_per_shard(); ++obj_id) {
@@ -729,30 +795,63 @@ seastar::future<results_t> RandomWriteWorkload::run(
 
   INFO("finished populating");
 
+  /* Drain the prefill tail and zero the counters, so the reported figures
+   * cover only the measured phase. Previously ios_completed also included
+   * every prefill transaction, inflating the IOPS number.
+   */
+  co_await drain();
+  results.ios_completed = 0;
+  results.total_latency = 0s;
+
+  const bool is_seq = (rw == "seqwrite");
+  const bool is_rw = (rw == "randrw");
+  if (rw != "randwrite" && !is_seq && !is_rw) {
+    ERROR("unknown --rw '{}', expected randwrite|seqwrite|randrw", rw);
+    ceph_abort();
+  }
+  const uint64_t blocks_per_obj = size_per_obj / io_size;
+  ceph_assert(blocks_per_obj > 0);
+
   auto start = ceph::mono_clock::now();
-  uint64_t writes_started = 0;
+  uint64_t ios_started = 0, reads_started = 0;
+  uint64_t seq_obj = 0, seq_blk = 0;
   while (ceph::mono_clock::now() - start < common.get_duration()) {
-    auto obj_id = std::experimental::randint<uint64_t>(0, get_obj_per_shard() - 1);
+    uint64_t obj_id, offset;
+    if (is_seq) {
+      // Walk every block of an object in order, then move to the next.
+      obj_id = seq_obj;
+      offset = seq_blk * io_size;
+      if (++seq_blk >= blocks_per_obj) {
+        seq_blk = 0;
+        seq_obj = (seq_obj + 1) % get_obj_per_shard();
+      }
+    } else {
+      obj_id = std::experimental::randint<uint64_t>(0, get_obj_per_shard() - 1);
+      offset = std::experimental::randint<uint64_t>(0, blocks_per_obj - 1) * io_size;
+    }
     auto hobj = create_hobj(obj_id);
     auto coll_id = get_coll_id(obj_id);
     auto coll_ref = get_coll_ref(obj_id);
 
-    auto offset = std::experimental::randint<uint64_t>(
-      0,
-      (size_per_obj / io_size) - 1) * io_size;
-    
-    ceph::os::Transaction t;
-    t.write(
-      coll_id,
-      hobj,
-      offset,
-      io_size,
-      get_random_buffer(io_size));
-    co_await submit_transaction(coll_ref, std::move(t));
-    ++writes_started;
+    bool do_read = is_rw &&
+      (std::experimental::randint<uint64_t>(0, 99) < read_ratio);
+    if (do_read) {
+      co_await submit_read(coll_ref, hobj, offset, io_size);
+      ++reads_started;
+    } else {
+      ceph::os::Transaction t;
+      t.write(
+        coll_id,
+        hobj,
+        offset,
+        io_size,
+        get_random_buffer(io_size));
+      co_await submit_transaction(coll_ref, std::move(t));
+    }
+    ++ios_started;
   }
 
-  INFO("writes_started {}", writes_started);
+  INFO("rw={} ios_started {} (reads {})", rw, ios_started, reads_started);
   for (auto &[_, entry]: coll_refs) {
     auto &[id, ref] = entry;
     INFO("flushing {}", id);
@@ -909,6 +1008,17 @@ int main(int argc, char **argv) {
                 "error creating empty object store type {} in {}",
                 store_type, store_path));
         co_await store->stop();
+
+        /* SeaStore::stop() stops the underlying devices but does not clear
+         * primary_device / cache_devices / data_devices.  Re-start()ing the
+         * same object therefore re-scans the store directory, finds the
+         * device again as id 0, and trips ceph_assert(!primary_device) in
+         * SeaStore::start_data_devices().  Construct a fresh store for the
+         * mount phase instead of reusing the one we ran mkfs with.
+         */
+        store = crimson::os::FuturizedStore::create(
+            store_type, store_path,
+            crimson::common::local_conf().get_config_values());
 
         co_await store->start();
         co_await store->mount().handle_error(
