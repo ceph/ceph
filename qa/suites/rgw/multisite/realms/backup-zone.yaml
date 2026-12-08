@@ -1,0 +1,22 @@
+overrides:
+  rgw-multisite:
+    realm:
+      name: test-realm
+      is_default: true
+    zonegroups:
+      - name: test-zonegroup
+        is_master: true
+        is_default: true
+        endpoints: [c1.client.0]
+        enabled_features: ['resharding', 'notification_v2']
+        zones:
+          - name: test-zone1
+            is_master: true
+            is_default: true
+            endpoints: [c1.client.0]
+          - name: test-backup-zone
+            is_default: true
+            endpoints: [c2.client.0]
+            tier_type: backup
+  rgw-multisite-tests:
+    args: [tests_backup.py, -a, backup]
