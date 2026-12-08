@@ -105,7 +105,6 @@ public:
   bool filter_cu(const std::string &);
   bool translate_expr(Dwarf_Attribute *, Dwarf_Op *, Dwarf_Addr, VarLocation &);
   Dwfl *create_dwfl(const char *);
-  std::string special_inlined_function_scope(const char *);
   Dwarf_Die * dwarf_attr_die(Dwarf_Die*, unsigned int, Dwarf_Die*);
 
   static const char* dwarf_attr_string(unsigned int attrnum);
