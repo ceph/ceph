@@ -35,8 +35,8 @@ describe('Host Page', () => {
 
   it('should check if rgw daemon is running on all hosts', () => {
     for (const hostname of hostnames) {
-      hosts.clickTab('cd-host-details', hostname, 'Daemons');
-      cy.get('cd-host-details').within(() => {
+      hosts.openDetails(hostname, 'Daemons');
+      cy.get('cd-host-resource-page').within(() => {
         services.checkServiceStatus('rgw');
       });
     }
