@@ -30,7 +30,9 @@ export class RbdService extends ApiClient {
     const flags = pool.flags_names || '';
     return (
       pool.type === 'replicated' ||
-      (pool.type === 'erasure' && flags.includes('supports_omap') && flags.includes('ec_overwrites'))
+      (pool.type === 'erasure' &&
+        flags.includes('supports_omap') &&
+        flags.includes('ec_overwrites'))
     );
   }
 

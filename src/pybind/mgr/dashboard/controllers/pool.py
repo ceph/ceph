@@ -209,9 +209,10 @@ class Pool(RESTController):
                application_metadata=None, rule_name=None, configuration=None,
                rbd_mirroring=None, **kwargs):
         ecp = erasure_code_profile if erasure_code_profile else None
+        ec_optimizations = True if flags and 'ec_optimizations' in flags else None
         CephService.send_command('mon', 'osd pool create', pool=pool, pg_num=int(pg_num),
                                  pgp_num=int(pg_num), pool_type=pool_type, erasure_code_profile=ecp,
-                                 rule=rule_name)
+                                 rule=rule_name, enable_ec_optimizations=ec_optimizations)
         self._set_pool_values(pool, application_metadata, flags, False, kwargs)
         RbdConfiguration(pool).set_configuration(configuration)
         if rbd_mirroring is not None:
@@ -285,7 +286,7 @@ class Pool(RESTController):
         if flags and 'ec_overwrites' in flags:
             CephService.send_command('mon', 'osd pool set', pool=pool, var='allow_ec_overwrites',
                                      val='true')
-        if flags and 'ec_optimizations' in flags:
+        if update_existing and flags and 'ec_optimizations' in flags:
             CephService.send_command('mon', 'osd pool set', pool=pool,
                                      var='allow_ec_optimizations', val='true')
         if application_metadata is not None:
@@ -463,6 +464,8 @@ class PoolUi(Pool):
             "compression_modes": get_config_option_enum('bluestore_compression_mode'),
             "pg_autoscale_default_mode": mgr_config['osd_pool_default_pg_autoscale_mode'],
             "pg_autoscale_modes": get_config_option_enum('osd_pool_default_pg_autoscale_mode'),
+            "ec_optimizations_default": mgr.get_foreign_ceph_option(
+                'mon', 'osd_pool_default_flag_ec_optimizations'),
             "erasure_code_profiles": profiles,
             "used_rules": used_rules,
             "used_profiles": used_profiles,

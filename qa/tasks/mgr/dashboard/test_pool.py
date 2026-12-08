@@ -432,4 +432,5 @@ class PoolTest(DashboardTestCase):
             'used_rules': JObj({}, allow_unknown=True),
             'used_profiles': JObj({}, allow_unknown=True),
             'nodes': JList(JObj({}, allow_unknown=True)),
+            'ec_optimizations_default': bool,
         }))
