@@ -628,10 +628,13 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
               const newValue = column.pipe ? pipeTransform() : rowValue;
 
+              if (existingCell) {
+                existingCell.data.row = val;
+              }
+
               if (existingCell && !_.isEqual(oldValue, newValue)) {
                 // here i am updating value in place
                 existingCell.data.value = newValue;
-                existingCell.data.row = val;
                 existingCell.data.column = { ...column, ...val };
 
                 if (colIndex === 0 && this.hasDetails) {

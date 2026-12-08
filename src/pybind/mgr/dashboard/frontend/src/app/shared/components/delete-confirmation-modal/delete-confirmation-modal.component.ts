@@ -90,7 +90,7 @@ export class DeleteConfirmationModalComponent extends BaseModal implements OnIni
     }
 
     if (this.impact === this.impactEnum.high && this.itemNames?.[0]) {
-      const target = String(this.itemNames[0]);
+      const target = this.confirmationText;
       const confirmControl = this.deletionForm.controls.confirmInput;
 
       this.submitDisabled$ = confirmControl.valueChanges.pipe(
@@ -110,12 +110,16 @@ export class DeleteConfirmationModalComponent extends BaseModal implements OnIni
     return c ? !!c.value : true;
   }
 
+  get confirmationText(): string {
+    return this.itemNames?.length > 1 ? $localize`Delete` : String(this.itemNames?.[0]);
+  }
+
   matchResourceName(control: AbstractControl): ValidationErrors | null {
     if (!control.value) {
       return null;
     }
 
-    if (this.itemNames && control.value !== String(this.itemNames?.[0])) {
+    if (this.itemNames && control.value !== this.confirmationText) {
       return { matchResource: true };
     }
     return null;

@@ -25,6 +25,7 @@ import { Permissions } from '~/app/shared/models/permissions';
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
+import { SummaryService } from '~/app/shared/services/summary.service';
 import { ModalService } from '~/app/shared/services/modal.service';
 import {
   configureTestBed,
@@ -132,6 +133,26 @@ describe('OsdListComponent', () => {
   it('should create', () => {
     fixture.detectChanges();
     expect(component).toBeTruthy();
+  });
+
+  it('should reload the OSD list once a task wrapped action completes', () => {
+    const modalService = TestBed.inject(ModalCdsService);
+    const showSpy = spyOn(modalService, 'show').and.stub();
+    spyOn(modalService, 'dismissAll').and.stub();
+    const reloadSpy = spyOn(component, 'getOsdList').and.stub();
+
+    component.showCriticalConfirmationModal(
+      'delete',
+      'OSD',
+      'deleted',
+      () => of({}),
+      'is_safe_to_delete',
+      () => of(null),
+      true
+    );
+    showSpy.calls.mostRecent().args[1].submitAction();
+
+    expect(reloadSpy).toHaveBeenCalled();
   });
 
   describe('wipe OSD disks', () => {
@@ -602,7 +623,9 @@ describe('OsdListComponent', () => {
 
     beforeEach(() => {
       component.permissions = fakeAuthStorageService.getPermissions();
-      spyOn(osdService, 'getList').and.callFake(() => new PaginateObservable<Osd[]>(of(fakeOsds)));
+      spyOn(osdService, 'getList').and.callFake(
+        () => new PaginateObservable<Osd[]>(of(_.cloneDeep(fakeOsds)))
+      );
       spyOn(osdService, 'getFlags').and.callFake(() => of([]));
       component.getOsdList();
     });
@@ -666,6 +689,41 @@ describe('OsdListComponent', () => {
         OrchestratorFeature.OSD_GET_REMOVE_STATUS
       ];
       await testTableActions(true, features, tests);
+    });
+
+    it('should mark OSDs with a running delete task as deleting', () => {
+      fixture.detectChanges();
+      const summaryService = TestBed.inject(SummaryService);
+      summaryService['summaryDataSource'].next({
+        executing_tasks: [{ name: 'osd/delete', metadata: { svc_id: String(fakeOsds[0].id) } }],
+        finished_tasks: []
+      });
+
+      const osd = component.osds.find((row) => row.id === fakeOsds[0].id);
+      expect(osd.cdExecuting).toBe('deleting');
+
+      component.selection = new CdTableSelection();
+      component.selection.selected = [fakeOsds[0]];
+      expect(component.isSelectionActionable).toBe(false);
+    });
+
+    it('should disable all selection actions while a selected OSD is being deleted', () => {
+      const selectionActions = component.tableActions.filter(
+        (action) => action.name !== component.actionLabels.CREATE
+      );
+
+      component.selection = new CdTableSelection();
+      component.selection.selected = [fakeOsds[2]];
+      selectionActions.forEach((action) =>
+        expect({ [action.name]: Boolean(action.disable(component.selection)) }).toEqual({
+          [action.name]: true
+        })
+      );
+
+      component.selection.selected = [fakeOsds[0]];
+      expect(component.isSelectionActionable).toBe(true);
+      const scrub = selectionActions.find((action) => action.name === component.actionLabels.SCRUB);
+      expect(scrub.disable(component.selection)).toBe(false);
     });
 
     it('should have correct states when Orchestrator is disabled', async () => {
