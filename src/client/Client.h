@@ -46,6 +46,7 @@
 #include "InodeRef.h"
 #include "MetaSession.h"
 #include "UserPerm.h"
+#include "ClientSnapRealm.h"
 
 #if defined(__linux__)
 #include "FSCrypt.h"
@@ -72,6 +73,7 @@ namespace boost::asio { class io_context; }
 class FSMap;
 class FSMapUser;
 class MonClient;
+class Client;
 
 
 struct DirStat;
@@ -86,6 +88,30 @@ class MDSMap;
 class Message;
 class MQuarantineDisable;
 class destructive_lock_ref_t;
+
+/**
+ * For asynchronous flushes, check for errors from the IO and
+ * update the inode if necessary
+ */
+struct MetaRequest;
+
+class C_Client_FlushComplete : public Context {
+private:
+  Client *client;
+  InodeRef inode;
+public:
+  C_Client_FlushComplete(Client *client, Inode *in) : client(client), inode(in) { }
+  void finish(int r) override;
+};
+
+class C_Client_RequestInterrupt : public Context  {
+private:
+  Client *client;
+  MetaRequest *req;
+public:
+  C_Client_RequestInterrupt(Client *client, MetaRequest *r);
+  void finish(int r) override;
+};
 
 enum {
   l_c_first = 20000,
@@ -219,7 +245,6 @@ struct SnapRealm;
 struct Fh;
 struct CapSnap;
 
-struct MetaRequest;
 class ceph_lock_state_t;
 
 // ========================================================
@@ -1401,6 +1426,7 @@ protected:
   bool is_quota_bytes_exceeded(Inode *in, int64_t new_bytes,
 			       const UserPerm& perms);
   bool is_quota_bytes_approaching(Inode *in, const UserPerm& perms);
+  bool is_max_size_approaching(Inode *in);
 
   int check_pool_perm(Inode *in, int need);
 

@@ -162,32 +162,11 @@ using namespace std::literals::string_view_literals;
 #define O_SYNC 0x0
 #endif
 
-#define DEBUG_GETATTR_CAPS (CEPH_CAP_XATTR_SHARED)
 
 #ifndef S_IXUGO
 #define S_IXUGO	(S_IXUSR|S_IXGRP|S_IXOTH)
-#endif
 
-using std::dec;
-using std::hex;
-using std::list;
-using std::oct;
-using std::pair;
-using std::string;
-using std::vector;
-using namespace std::literals;
 
-using namespace TOPNSPC::common;
-using namespace std::literals;
-
-namespace bs = boost::system;
-namespace ca = ceph::async;
-
-void client_flush_set_callback(void *p, ObjectCacher::ObjectSet *oset)
-{
-  Client *client = static_cast<Client*>(p);
-  client->flush_set_callback(oset);
-}
 
 bool Client::is_reserved_vino(vinodeno_t &vino) {
   if (MDS_IS_PRIVATE_INO(vino.ino)) {
@@ -196,6 +175,7 @@ bool Client::is_reserved_vino(vinodeno_t &vino) {
   }
   return false;
 }
+
 
 // running average and standard deviation -- presented in
 // Donald Knuth's TAoCP, Volume II.
@@ -210,6 +190,7 @@ double calc_average(double old_avg, double value, uint64_t count) {
   return new_avg;
 }
 
+
 double calc_sq_sum(double old_sq_sum, double old_mean, double new_mean,
                    double value, uint64_t count) {
   double new_sq_sum;
@@ -222,12 +203,14 @@ double calc_sq_sum(double old_sq_sum, double old_mean, double new_mean,
   return new_sq_sum;
 }
 
+
 // -------------
 
 Client::CommandHook::CommandHook(Client *client) :
   m_client(client)
 {
 }
+
 
 int Client::CommandHook::call(
   std::string_view command,
@@ -262,6 +245,7 @@ int Client::CommandHook::call(
 }
 
 
+
 // -------------
 
 int Client::get_fd_inode(int fd, InodeRef *in) {
@@ -279,11 +263,6 @@ int Client::get_fd_inode(int fd, InodeRef *in) {
   return r;
 }
 
-dir_result_t::dir_result_t(InodeRef in, const UserPerm& perms, int fd)
-  : inode(std::move(in)), offset(0), next_offset(2),
-    release_count(0), ordered_count(0), cache_index(0), start_shared_gen(0),
-    perms(perms), fd(fd)
-  { }
 
 void dir_result_t::dentry::print(std::ostream& os) const
 {
@@ -295,6 +274,7 @@ void dir_result_t::dentry::print(std::ostream& os) const
   }
   os << ")";
 }
+
 
 void Client::_reset_faked_inos()
 {
@@ -311,6 +291,7 @@ void Client::_reset_faked_inos()
   _use_faked_inos = sizeof(ino_t) < 8 || cct->_conf->client_use_faked_inos;
   #endif
 }
+
 
 void Client::_assign_faked_ino(Inode *in)
 {
@@ -333,6 +314,7 @@ void Client::_assign_faked_ino(Inode *in)
   free_faked_inos.erase(in->faked_ino);
   faked_ino_map[in->faked_ino] = in->vino();
 }
+
 
 /*
  * In the faked mode, if you export multiple subdirectories,
@@ -360,11 +342,13 @@ void Client::_assign_faked_root(Inode *in)
   faked_ino_map[in->faked_ino] = in->vino();
 }
 
+
 void Client::_release_faked_ino(Inode *in)
 {
   free_faked_inos.insert(in->faked_ino);
   faked_ino_map.erase(in->faked_ino);
 }
+
 
 vinodeno_t Client::_map_faked_ino(ino_t ino)
 {
@@ -382,11 +366,13 @@ vinodeno_t Client::_map_faked_ino(ino_t ino)
   return vino;
 }
 
+
 vinodeno_t Client::map_faked_ino(ino_t ino)
 {
   std::scoped_lock lock(client_lock);
   return _map_faked_ino(ino);
 }
+
 
 // cons/des
 
@@ -480,6 +466,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
 }
 
 
+
 Client::~Client()
 {
   ceph_assert(ceph_mutex_is_not_locked(client_lock));
@@ -501,6 +488,7 @@ Client::~Client()
   std::scoped_lock l{client_lock};
   tear_down_cache();
 }
+
 
 void Client::tear_down_cache()
 {
@@ -533,6 +521,7 @@ void Client::tear_down_cache()
   ceph_assert(inode_map.empty());
 }
 
+
 inodeno_t Client::_get_root_ino(bool fake)
 {
   if (fake && use_faked_inos())
@@ -541,11 +530,13 @@ inodeno_t Client::_get_root_ino(bool fake)
     return root->ino;
 }
 
+
 inodeno_t Client::get_root_ino()
 {
   std::scoped_lock l(client_lock);
   return _get_root_ino(true);
 }
+
 
 Inode *Client::get_root()
 {
@@ -553,6 +544,7 @@ Inode *Client::get_root()
   root->ll_get();
   return root.get();
 }
+
 
 
 // debug crapola
@@ -595,6 +587,7 @@ void Client::dump_inode(Formatter *f, Inode *in, set<Inode*>& did, bool disconne
   }
 }
 
+
 void Client::dump_cache(Formatter *f)
 {
   set<Inode*> did;
@@ -617,6 +610,7 @@ void Client::dump_cache(Formatter *f)
   if (f)
     f->close_section();
 }
+
 
 void Client::dump_status(Formatter *f)
 {
@@ -650,9 +644,11 @@ void Client::dump_status(Formatter *f)
   }
 }
 
+
 void Client::dump_subvolume_metrics(Formatter* f) {
   subvolume_tracker->dump(f);
 }
+
 
 void Client::_pre_init()
 {
@@ -666,6 +662,7 @@ void Client::_pre_init()
 #endif
   objectcacher->start();
 }
+
 
 int Client::init()
 {
@@ -681,6 +678,7 @@ int Client::init()
   iref_writer.update_state(CLIENT_INITIALIZED);
   return 0;
 }
+
 
 void Client::_finish_init()
 {
@@ -841,6 +839,7 @@ void Client::_finish_init()
     }
 }
 
+
 void Client::shutdown() 
 {
   ldout(cct, 1) << __func__ << dendl;
@@ -928,6 +927,7 @@ void Client::shutdown()
   }
 }
 
+
 void Client::update_io_stat_metadata(utime_t latency) {
   auto lat_nsec = latency.to_nsec();
   // old values are used to compute new ones
@@ -948,6 +948,7 @@ void Client::update_io_stat_metadata(utime_t latency) {
   logger->set(l_c_md_ops, nr_metadata_request);
 }
 
+
 void Client::update_io_stat_read(utime_t latency) {
   auto lat_nsec = latency.to_nsec();
   // old values are used to compute new ones
@@ -967,6 +968,7 @@ void Client::update_io_stat_read(utime_t latency) {
   logger->set(l_c_rd_ops, nr_read_request);
 }
 
+
 void Client::update_io_stat_write(utime_t latency) {
   auto lat_nsec = latency.to_nsec();
   // old values are used to compute new ones
@@ -985,6 +987,7 @@ void Client::update_io_stat_write(utime_t latency) {
   logger->set(l_c_wr_sqsum, n_sqsum);
   logger->set(l_c_wr_ops, nr_write_request);
 }
+
 // ===================
 // metadata cache stuff
 
@@ -1016,6 +1019,7 @@ void Client::trim_cache(bool trim_kernel_dcache)
   }
 }
 
+
 void Client::trim_cache_for_reconnect(MetaSession *s)
 {
   mds_rank_t mds = s->mds_num;
@@ -1046,6 +1050,7 @@ void Client::trim_cache_for_reconnect(MetaSession *s)
     _invalidate_kernel_dcache();
 }
 
+
 void Client::trim_dentry(Dentry *dn)
 {
   ldout(cct, 15) << "trim_dentry unlinking dn " << dn->name 
@@ -1059,38 +1064,6 @@ void Client::trim_dentry(Dentry *dn)
   unlink(dn, false, false);  // drop dir, drop dentry
 }
 
-
-void Client::update_read_io_size(size_t size) {
-  total_read_ops++;
-  total_read_size += size;
-
-  if (logger) {
-    auto o_avg = logger->get(l_c_rd_sz_avg);
-    auto o_sqsum = logger->get(l_c_rd_sz_sqsum);
-
-    auto n_avg = calc_average(o_avg, size, total_read_ops);
-    auto n_sqsum = calc_sq_sum(o_sqsum, o_avg, n_avg, size, total_read_ops);
-
-    logger->set(l_c_rd_sz_avg, (uint64_t)n_avg);
-    logger->set(l_c_rd_sz_sqsum, (uint64_t)n_sqsum);
-  }
-}
-
-void Client::update_write_io_size(size_t size) {
-  total_write_ops++;
-  total_write_size += size;
-
-  if (logger) {
-    auto o_avg = logger->get(l_c_wr_sz_avg);
-    auto o_sqsum = logger->get(l_c_wr_sz_sqsum);
-
-    auto n_avg = calc_average(o_avg, size, total_write_ops);
-    auto n_sqsum = calc_sq_sum(o_sqsum, o_avg, n_avg, size, total_write_ops);
-
-    logger->set(l_c_wr_sz_avg, (uint64_t)n_avg);
-    logger->set(l_c_wr_sz_sqsum, (uint64_t)n_sqsum);
-  }
-}
 
 void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
 				    uint64_t truncate_seq, uint64_t truncate_size)
@@ -1153,6 +1126,7 @@ void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
   }
 }
 
+
 void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_seq,
 				    utime_t ctime, utime_t mtime, utime_t atime)
 {
@@ -1205,6 +1179,7 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
   }
 }
 
+
 void Client::_fragmap_remove_non_leaves(Inode *in)
 {
   for (map<frag_t,int>::iterator p = in->fragmap.begin(); p != in->fragmap.end(); )
@@ -1214,6 +1189,7 @@ void Client::_fragmap_remove_non_leaves(Inode *in)
       ++p;
 }
 
+
 void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
 {
   for (auto p = in->fragmap.begin(); p != in->fragmap.end(); )
@@ -1222,6 +1198,7 @@ void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
     else
       ++p;
 }
+
 
 Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 				 MetaSession *session,
@@ -1408,6 +1385,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 }
 
 
+
 /*
  * insert_dentry_inode - insert + link a single dentry + inode into the metadata cache.
  */
@@ -1460,6 +1438,7 @@ Dentry *Client::insert_dentry_inode(Dir *dir, const string& dname, LeaseStat *dl
   update_dentry_lease(dn, dlease, from, session);
   return dn;
 }
+
 
 bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_name)
 {
@@ -1582,6 +1561,7 @@ bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_
   return true;
 }
 
+
 std::string Client::_unwrap_name(Inode& diri, const std::string& dname, const std::string& alternate_name)
 {
   ldout(cct, 20) << __func__ << ": (" << binstrprint(dname) << ", " << binstrprint(alternate_name) << ") on " << diri << dendl;
@@ -1621,6 +1601,7 @@ std::string Client::_unwrap_name(Inode& diri, const std::string& dname, const st
 }
 
 
+
 void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, MetaSession *session)
 {
   utime_t dttl = from;
@@ -1645,6 +1626,7 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
     dn->mark_primary();
   dn->alternate_name = std::move(dlease->alternate_name);
 }
+
 
 
 /*
@@ -1674,6 +1656,7 @@ void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
   }
 }
 
+
 void Client::clear_dir_complete_and_ordered(Inode *diri, bool complete)
 {
   if (complete)
@@ -1694,6 +1677,7 @@ void Client::clear_dir_complete_and_ordered(Inode *diri, bool complete)
       diri->dir->readdir_cache.clear();
   }
 }
+
 
 /*
  * insert results from readdir or lssnap into the metadata cache.
@@ -1891,6 +1875,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       close_dir(dir_other);
   }
 }
+
 
 /** insert_trace
  *
@@ -2101,6 +2086,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
   return in;
 }
 
+
 // -------
 
 mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
@@ -2220,6 +2206,7 @@ out:
   return mds;
 }
 
+
 void Client::connect_mds_targets(mds_rank_t mds)
 {
   ldout(cct, 10) << __func__ << " for mds." << mds << dendl;
@@ -2241,6 +2228,7 @@ void Client::connect_mds_targets(mds_rank_t mds)
   }
 }
 
+
 void Client::dump_mds_sessions(Formatter *f, bool cap_dump)
 {
   f->dump_int("id", get_nodeid().v);
@@ -2258,6 +2246,7 @@ void Client::dump_mds_sessions(Formatter *f, bool cap_dump)
   f->dump_int("mdsmap_epoch", mdsmap->get_epoch());
 }
 
+
 void Client::dump_mds_requests(Formatter *f)
 {
   f->open_array_section("requests");
@@ -2270,6 +2259,7 @@ void Client::dump_mds_requests(Formatter *f)
   }
   f->close_section();
 }
+
 
 int Client::verify_reply_trace(int r, MetaSession *session,
 			       MetaRequest *request, const MConstRef<MClientReply>& reply,
@@ -2356,6 +2346,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
 
   return r;
 }
+
 
 
 /**
@@ -2532,6 +2523,7 @@ int Client::make_request(MetaRequest *request,
   return r;
 }
 
+
 void Client::unregister_request(MetaRequest *req)
 {
   mds_requests.erase(req->tid);
@@ -2552,6 +2544,7 @@ void Client::unregister_request(MetaRequest *req)
   put_request(req);
 }
 
+
 void Client::put_request(MetaRequest *request)
 {
   ceph_assert(request->ref >= 1);
@@ -2571,6 +2564,7 @@ void Client::put_request(MetaRequest *request)
     }
   }
 }
+
 
 int Client::encode_inode_release(Inode *in, MetaRequest *req,
 			 mds_rank_t mds, int drop,
@@ -2619,6 +2613,7 @@ int Client::encode_inode_release(Inode *in, MetaRequest *req,
   return released;
 }
 
+
 void Client::encode_dentry_release(Dentry *dn, MetaRequest *req,
 			   mds_rank_t mds, int drop, int unless)
 {
@@ -2639,6 +2634,7 @@ void Client::encode_dentry_release(Dentry *dn, MetaRequest *req,
   ldout(cct, 25) << __func__ << " exit(dn:"
 	   << dn << ")" << dendl;
 }
+
 
 
 /*
@@ -2678,6 +2674,7 @@ void Client::encode_cap_releases(MetaRequest *req, mds_rank_t mds)
 	   << req << ", mds " << mds <<dendl;
 }
 
+
 bool Client::have_open_session(mds_rank_t mds)
 {
   const auto &it = mds_sessions.find(mds);
@@ -2685,6 +2682,7 @@ bool Client::have_open_session(mds_rank_t mds)
     (it->second->state == MetaSession::STATE_OPEN ||
      it->second->state == MetaSession::STATE_STALE);
 }
+
 
 MetaSessionRef Client::_get_mds_session(mds_rank_t mds, Connection *con)
 {
@@ -2696,11 +2694,13 @@ MetaSessionRef Client::_get_mds_session(mds_rank_t mds, Connection *con)
   }
 }
 
+
 MetaSessionRef Client::_get_or_open_mds_session(mds_rank_t mds)
 {
   auto it = mds_sessions.find(mds);
   return it == mds_sessions.end() ? _open_mds_session(mds) : it->second;
 }
+
 
 /**
  * Populate a map of strings with client-identifying metadata,
@@ -2754,6 +2754,7 @@ void Client::populate_metadata(const std::string &mount_root)
   }
 }
 
+
 /**
  * Optionally add or override client metadata fields.
  */
@@ -2773,6 +2774,7 @@ void Client::update_metadata(std::string const &k, std::string const &v)
   metadata[k] = v;
 }
 
+
 MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
 {
   ldout(cct, 10) << __func__ << " mds." << mds << dendl;
@@ -2791,12 +2793,14 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
   return session;
 }
 
+
 void Client::_close_mds_session(MetaSession *s)
 {
   ldout(cct, 2) << __func__ << " mds." << s->mds_num << " seq " << s->seq << dendl;
   s->state = MetaSession::STATE_CLOSING;
   s->con->send_message2(make_message<MClientSession>(CEPH_SESSION_REQUEST_CLOSE, s->seq));
 }
+
 
 void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
 {
@@ -2816,11 +2820,13 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
     mds_sessions.erase(s->mds_num);
 }
 
+
 static void reinit_mds_features(MetaSession *session,
 				const MConstRef<MClientSession>& m) {
   session->mds_features = std::move(m->supported_features);
   session->mds_metric_flags = std::move(m->metric_spec.metric_flags);
 }
+
 
 bool Client::maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m)
 {
@@ -2844,6 +2850,7 @@ bool Client::maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m)
   return true;
 }
 
+
 void Client::replay_deferred_mds_msgs(MetaSession *session)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -2865,6 +2872,7 @@ void Client::replay_deferred_mds_msgs(MetaSession *session)
     }
   }
 }
+
 
 void Client::handle_client_session(const MConstRef<MClientSession>& m)
 {
@@ -2989,6 +2997,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
   }
 }
 
+
 bool Client::_any_stale_sessions() const
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -3001,6 +3010,7 @@ bool Client::_any_stale_sessions() const
 
   return false;
 }
+
 
 void Client::_kick_stale_sessions()
 {
@@ -3018,6 +3028,7 @@ void Client::_kick_stale_sessions()
       _closed_mds_session(s.get());
   }
 }
+
 
 void Client::send_request(MetaRequest *request, MetaSession *session,
 			  bool drop_cap_releases)
@@ -3118,6 +3129,7 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
   session->con->send_message2(std::move(r));
 }
 
+
 ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_rank_t mds)
 {
   auto session = mds_sessions.at(mds);
@@ -3187,6 +3199,7 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
 
 
 
+
 void Client::handle_client_request_forward(const MConstRef<MClientRequestForward>& fwd)
 {
   mds_rank_t mds = mds_rank_t(fwd->get_source().num());
@@ -3243,6 +3256,7 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
   request->caller_cond->notify_all();
 }
 
+
 bool Client::is_dir_operation(MetaRequest *req)
 {
   int op = req->get_op();
@@ -3253,6 +3267,7 @@ bool Client::is_dir_operation(MetaRequest *req)
     return true;
   return false;
 }
+
 
 void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 {
@@ -3349,6 +3364,7 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
     mount_cond.notify_all();
 }
 
+
 void Client::_handle_full_flag(int64_t pool)
 {
   ldout(cct, 1) << __func__ << ": FULL: cancelling outstanding operations "
@@ -3385,6 +3401,7 @@ void Client::_handle_full_flag(int64_t pool)
     set_cap_epoch_barrier(cancelled_epoch);
   }
 }
+
 
 void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
 {
@@ -3452,6 +3469,7 @@ void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
     }
   }
 }
+
 
 
 // ------------------------
@@ -3548,6 +3566,7 @@ Dispatcher::dispatch_result_t Client::ms_dispatch2(const MessageRef &m)
   return Dispatcher::HANDLED();
 }
 
+
 void Client::handle_fs_map(const MConstRef<MFSMap>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -3558,6 +3577,7 @@ void Client::handle_fs_map(const MConstRef<MFSMap>& m)
   monclient->sub_got("fsmap", fsmap->get_epoch());
 }
 
+
 void Client::handle_fs_map_user(const MConstRef<MFSMapUser>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -3567,6 +3587,7 @@ void Client::handle_fs_map_user(const MConstRef<MFSMapUser>& m)
   monclient->sub_got("fsmap.user", fsmap_user->get_epoch());
   signal_cond_list(waiting_for_fsmap);
 }
+
 
 // Cancel all the commands for missing or laggy GIDs
 void Client::cancel_commands(const MDSMap& newmap)
@@ -3591,6 +3612,7 @@ void Client::cancel_commands(const MDSMap& newmap)
     return 0;
   });
 }
+
 
 void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 {
@@ -3669,6 +3691,7 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 
   monclient->sub_got("mdsmap", mdsmap->get_epoch());
 }
+
 
 void Client::send_reconnect(MetaSession *session)
 {
@@ -3763,6 +3786,7 @@ void Client::send_reconnect(MetaSession *session)
 }
 
 
+
 void Client::kick_requests(MetaSession *session)
 {
   ldout(cct, 10) << __func__ << " for mds." << session->mds_num << dendl;
@@ -3786,6 +3810,7 @@ void Client::kick_requests(MetaSession *session)
     }
   }
 }
+
 
 void Client::resend_unsafe_requests(MetaSession *session)
 {
@@ -3811,6 +3836,7 @@ void Client::resend_unsafe_requests(MetaSession *session)
   }
 }
 
+
 void Client::wait_unsafe_requests()
 {
   list<MetaRequest*> last_unsafe_reqs;
@@ -3832,6 +3858,7 @@ void Client::wait_unsafe_requests()
     put_request(req);
   }
 }
+
 
 void Client::kick_requests_closed(MetaSession *session)
 {
@@ -3876,6 +3903,7 @@ void Client::kick_requests_closed(MetaSession *session)
 
 
 
+
 /************
  * leases
  */
@@ -3888,6 +3916,7 @@ void Client::got_mds_push(MetaSession *s)
     s->con->send_message2(make_message<MClientSession>(CEPH_SESSION_REQUEST_CLOSE, s->seq));
   }
 }
+
 
 void Client::handle_lease(const MConstRef<MClientLease>& m)
 {
@@ -3939,6 +3968,7 @@ void Client::handle_lease(const MConstRef<MClientLease>& m)
   }
 }
 
+
 void Client::_put_inode(Inode *in, int n)
 {
   ldout(cct, 10) << __func__ << " on " << *in << " n = " << n << dendl;
@@ -3968,6 +3998,7 @@ void Client::_put_inode(Inode *in, int n)
   }
 }
 
+
 void Client::delay_put_inodes(bool wakeup)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -3988,6 +4019,7 @@ void Client::delay_put_inodes(bool wakeup)
     mount_cond.notify_all();
 }
 
+
 void Client::put_inode(Inode *in, int n)
 {
   ldout(cct, 20) << __func__ << " on " << *in << " n = " << n << dendl;
@@ -3995,6 +4027,7 @@ void Client::put_inode(Inode *in, int n)
   std::scoped_lock dl(delay_i_lock);
   delay_i_release[in] += n;
 }
+
 
 void Client::close_dir(Dir *dir)
 {
@@ -4010,6 +4043,7 @@ void Client::close_dir(Dir *dir)
   in->dir = 0;
   put_inode(in);               // unpin inode
 }
+
 
   /**
    * Don't call this with in==NULL, use get_or_create for that
@@ -4057,6 +4091,7 @@ Dentry* Client::link(Dir *dir, const string& name, Inode *in, Dentry *dn)
   return dn;
 }
 
+
 void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
 {
   InodeRef in(dn->inode);
@@ -4097,378 +4132,9 @@ void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
       close_dir(dir);
   }
 }
-
-/**
- * For asynchronous flushes, check for errors from the IO and
- * update the inode if necessary
- */
-class C_Client_FlushComplete : public Context {
-private:
-  Client *client;
-  InodeRef inode;
-public:
-  C_Client_FlushComplete(Client *c, Inode *in) : client(c), inode(in) { }
-  void finish(int r) override {
-    ceph_assert(ceph_mutex_is_locked_by_me(client->client_lock));
-    if (r != 0) {
-      client_t const whoami = client->whoami;  // For the benefit of ldout prefix
-      ldout(client->cct, 1) << "I/O error from flush on inode " << inode
-        << " 0x" << std::hex << inode->ino << std::dec
-        << ": " << r << "(" << cpp_strerror(r) << ")" << dendl;
-      inode->set_async_err(r);
-    }
-  }
-};
+;
 
 
-/****
- * caps
- */
-
-void Client::get_cap_ref(Inode *in, int cap)
-{
-  if ((cap & CEPH_CAP_FILE_BUFFER) &&
-      in->cap_refs[CEPH_CAP_FILE_BUFFER] == 0) {
-    ldout(cct, 5) << __func__ << " got first FILE_BUFFER ref on " << *in << dendl;
-    in->iget();
-  }
-  if ((cap & CEPH_CAP_FILE_CACHE) &&
-      in->cap_refs[CEPH_CAP_FILE_CACHE] == 0) {
-    ldout(cct, 5) << __func__ << " got first FILE_CACHE ref on " << *in << dendl;
-    in->iget();
-  }
-  in->get_cap_ref(cap);
-}
-
-void Client::put_cap_ref(Inode *in, int cap)
-{
-  int last = in->put_cap_ref(cap);
-  if (last) {
-    int put_nref = 0;
-    int drop = last & ~in->caps_issued();
-    if (in->snapid == CEPH_NOSNAP) {
-      if ((last & CEPH_CAP_FILE_WR) &&
-	  !in->cap_snaps.empty() &&
-	  in->cap_snaps.rbegin()->second.writing) {
-	ldout(cct, 10) << __func__ << " finishing pending cap_snap on " << *in << dendl;
-	in->cap_snaps.rbegin()->second.writing = 0;
-	finish_cap_snap(in, in->cap_snaps.rbegin()->second, get_caps_used(in));
-	ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-	signal_caps_inode(in);  // wake up blocked sync writers
-      }
-      if (last & CEPH_CAP_FILE_BUFFER) {
-	for (auto &p : in->cap_snaps)
-	  p.second.dirty_data = 0;
-	signal_context_list(in->waitfor_commit);
-	ldout(cct, 5) << __func__ << " dropped last FILE_BUFFER ref on " << *in << dendl;
-        if (!in->is_write_delegated()) {
-          ++put_nref;
-        }
-
-	if (!in->cap_snaps.empty()) {
-	  flush_snaps(in);
-	}
-      }
-    }
-    if (last & CEPH_CAP_FILE_CACHE) {
-      ldout(cct, 5) << __func__ << " dropped last FILE_CACHE ref on " << *in << dendl;
-      ++put_nref;
-
-      ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-      signal_caps_inode(in);
-    }
-    if (drop)
-      check_caps(in, 0);
-    if (put_nref)
-      put_inode(in, put_nref);
-  }
-}
-
-// get caps for a given file handle -- the inode should have @need caps
-// issued by the mds and @want caps not revoked (or not under revocation).
-// this routine blocks till the cap requirement is satisfied. also account
-// (track) for capability hit when required (when cap requirement succeedes).
-int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
-{
-  Inode *in = fh->inode.get();
-
-  int r = check_pool_perm(in, need);
-  if (r < 0)
-    return r;
-
-  while (1) {
-    int file_wanted = in->caps_file_wanted();
-    if ((file_wanted & need) != need) {
-      ldout(cct, 10) << "get_caps " << *in << " need " << ccap_string(need)
-		     << " file_wanted " << ccap_string(file_wanted) << ", EBADF "
-		     << dendl;
-      return -EBADF;
-    }
-
-    if ((fh->mode & CEPH_FILE_MODE_WR) && fh->gen != fd_gen)
-      return -EBADF;
-
-    if ((in->flags & I_ERROR_FILELOCK) && fh->has_any_filelocks())
-      return -EIO;
-
-    int implemented;
-    int have = in->caps_issued(&implemented);
-
-    bool waitfor_caps = false;
-    bool waitfor_commit = false;
-
-    if (have & need & CEPH_CAP_FILE_WR) {
-      if (endoff > 0) {
-	 if ((endoff >= (loff_t)in->max_size ||
-	      endoff > (loff_t)(in->size << 1)) &&
-	     endoff > (loff_t)in->wanted_max_size) {
-           ldout(cct, 10) << "wanted_max_size " << in->wanted_max_size << " -> " << endoff << dendl;
-           uint64_t want = endoff;
-#if defined(__linux__)
-           if (in->fscrypt_auth.size()) {
-             want = fscrypt_block_start(endoff + FSCRYPT_BLOCK_SIZE - 1);
-	   }
-#endif
-	   in->wanted_max_size = want;
-	 }
-	 if (in->wanted_max_size > in->max_size &&
-	     in->wanted_max_size > in->requested_max_size)
-	   check_caps(in, 0);
-      }
-
-      if (endoff >= 0 && endoff > (loff_t)in->max_size) {
-	ldout(cct, 10) << "waiting on max_size, endoff " << endoff << " max_size " << in->max_size << " on " << *in << dendl;
-	waitfor_caps = true;
-      }
-      if (!in->cap_snaps.empty()) {
-	if (in->cap_snaps.rbegin()->second.writing) {
-	  ldout(cct, 10) << "waiting on cap_snap write to complete" << dendl;
-	  waitfor_caps = true;
-	}
-	for (auto &p : in->cap_snaps) {
-	  if (p.second.dirty_data) {
-	    waitfor_commit = true;
-	    break;
-	  }
-        }
-	if (waitfor_commit) {
-	  _flush(in, new C_Client_FlushComplete(this, in));
-	  ldout(cct, 10) << "waiting for WRBUFFER to get dropped" << dendl;
-	}
-      }
-    }
-
-    if (!waitfor_caps && !waitfor_commit) {
-      if ((have & need) == need) {
-	int revoking = implemented & ~have;
-	ldout(cct, 10) << "get_caps " << *in << " have " << ccap_string(have)
-		 << " need " << ccap_string(need) << " want " << ccap_string(want)
-		 << " revoking " << ccap_string(revoking)
-		 << dendl;
-	if ((revoking & want) == 0) {
-	  *phave = need | (have & want);
-	  in->get_cap_ref(need);
-	  cap_hit();
-	  return 0;
-	}
-      }
-      ldout(cct, 10) << "waiting for caps " << *in << " have " << ccap_string(have) << " need " << ccap_string(need) << " want " << ccap_string(want) << dendl;
-      waitfor_caps = true;
-    }
-
-    if ((need & CEPH_CAP_FILE_WR) &&
-        ((in->auth_cap && in->auth_cap->session->readonly)
-        // (is locked)
-#if defined(__linux__)
-        || (in->is_fscrypt_enabled() && is_inode_locked(in) && fscrypt_as)
-#endif
-       ))
-      return -EROFS;
-
-    if (in->flags & I_CAP_DROPPED) {
-      ldout(cct, 10) << "  I_CAP_DROPPED" << dendl;
-      int mds_wanted = in->caps_mds_wanted();
-      if ((mds_wanted & need) != need) {
-        ldout(cct, 10) << "  renewing caps" << dendl;
-	int ret = _renew_caps(in);
-        ldout(cct, 10) << "  renew caps returned " << ret << dendl;
-	if (ret < 0)
-	  return ret;
-	continue;
-      }
-      if (!(file_wanted & ~mds_wanted))
-	in->flags &= ~I_CAP_DROPPED;
-    }
-
-    if (waitfor_caps) {
-      ldout(cct, 10) << "  waitfor_caps" << dendl;
-      wait_on_context_list(in->waitfor_caps);
-    } else if (waitfor_commit) {
-      ldout(cct, 10) << "  waitfor_commit" << dendl;
-      wait_on_context_list(in->waitfor_commit);
-    }
-  }
-}
-
-int Client::get_caps_used(Inode *in)
-{
-  unsigned used = in->caps_used();
-  if (!(used & CEPH_CAP_FILE_CACHE) &&
-      !objectcacher->set_is_empty(&in->oset))
-    used |= CEPH_CAP_FILE_CACHE;
-  return used;
-}
-
-void Client::cap_delay_requeue(Inode *in)
-{
-  ldout(cct, 10) << __func__ << " on " << *in << dendl;
-
-  in->hold_caps_until = ceph::coarse_mono_clock::now() + caps_release_delay;
-  delayed_list.push_back(&in->delay_cap_item);
-}
-
-void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
-		      int flags, int used, int want, int retain,
-		      int flush, ceph_tid_t flush_tid)
-{
-  int held = cap->issued | cap->implemented;
-  int revoking = cap->implemented & ~cap->issued;
-  retain &= ~revoking;
-  int dropping = cap->issued & ~retain;
-  int op = CEPH_CAP_OP_UPDATE;
-
-  ldout(cct, 10) << __func__ << " " << *in
-	   << " mds." << session->mds_num << " seq " << cap->seq
-	   << " used " << ccap_string(used)
-	   << " want " << ccap_string(want)
-	   << " flush " << ccap_string(flush)
-	   << " retain " << ccap_string(retain)
-	   << " held "<< ccap_string(held)
-	   << " revoking " << ccap_string(revoking)
-	   << " dropping " << ccap_string(dropping)
-	   << dendl;
-
-  if (cct->_conf->client_inject_release_failure && revoking) {
-    const int would_have_issued = cap->issued & retain;
-    const int would_have_implemented = cap->implemented & (cap->issued | used);
-    // Simulated bug:
-    //  - tell the server we think issued is whatever they issued plus whatever we implemented
-    //  - leave what we have implemented in place
-    ldout(cct, 20) << __func__ << " injecting failure to release caps" << dendl;
-    cap->issued = cap->issued | cap->implemented;
-
-    // Make an exception for revoking xattr caps: we are injecting
-    // failure to release other caps, but allow xattr because client
-    // will block on xattr ops if it can't release these to MDS (#9800)
-    const int xattr_mask = CEPH_CAP_XATTR_SHARED | CEPH_CAP_XATTR_EXCL;
-    cap->issued ^= xattr_mask & revoking;
-    cap->implemented ^= xattr_mask & revoking;
-
-    ldout(cct, 20) << __func__ << " issued " << ccap_string(cap->issued) << " vs " << ccap_string(would_have_issued) << dendl;
-    ldout(cct, 20) << __func__ << " implemented " << ccap_string(cap->implemented) << " vs " << ccap_string(would_have_implemented) << dendl;
-  } else {
-    // Normal behaviour
-    cap->issued &= retain;
-    cap->implemented &= cap->issued | used;
-  }
-
-  snapid_t follows = 0;
-
-  if (flush)
-    follows = in->snaprealm->get_snap_context().seq;
-
-  auto m = make_message<MClientCaps>(op,
-				   in->ino,
-				   0,
-				   cap->cap_id, cap->seq,
-				   cap->implemented,
-				   want,
-				   flush,
-				   cap->mseq,
-                                   cap->issue_seq,
-                                   cap_epoch_barrier);
-  /*
-   * Since the setattr will check the cephx mds auth access before
-   * buffering the changes, so it makes no sense any more to let
-   * the cap update to check the access in MDS again.
-   *
-   * For new clients with old MDSs that doesn't support
-   * CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK we will force the session
-   * to be readonly if root_squash is enabled as a workaround.
-   */
-  m->caller_uid = -1;
-  m->caller_gid = -1;
-
-  m->set_tid(flush_tid);
-
-  m->head.uid = in->uid;
-  m->head.gid = in->gid;
-  m->head.mode = in->mode;
-
-  m->head.nlink = in->nlink;
-
-  if (flush & CEPH_CAP_XATTR_EXCL) {
-    encode(in->xattrs, m->xattrbl);
-    m->head.xattr_version = in->xattr_version;
-  }
-
-  m->size = in->size;
-  m->max_size = in->max_size;
-  m->truncate_seq = in->truncate_seq;
-  m->truncate_size = in->truncate_size;
-  m->mtime = in->mtime;
-  m->atime = in->atime;
-  m->ctime = in->ctime;
-  m->btime = in->btime;
-  m->time_warp_seq = in->time_warp_seq;
-  m->change_attr = in->change_attr;
-  m->fscrypt_auth = in->fscrypt_auth;
-  m->fscrypt_file = in->fscrypt_file;
-
-  if (!(flags & MClientCaps::FLAG_PENDING_CAPSNAP) &&
-      !in->cap_snaps.empty() &&
-      in->cap_snaps.rbegin()->second.flush_tid == 0)
-    flags |= MClientCaps::FLAG_PENDING_CAPSNAP;
-  m->flags = flags;
-
-  if (flush & CEPH_CAP_FILE_WR) {
-    m->inline_version = in->inline_version;
-    m->inline_data = in->inline_data;
-  }
-
-  in->reported_size = in->size;
-  m->set_snap_follows(follows);
-  cap->wanted = want;
-  if (cap == in->auth_cap) {
-    if (want & CEPH_CAP_ANY_FILE_WR) {
-      m->set_max_size(in->wanted_max_size);
-      in->requested_max_size = in->wanted_max_size;
-      ldout(cct, 15) << "auth cap, requesting max_size " << in->requested_max_size << dendl;
-    } else {
-      in->requested_max_size = 0;
-      ldout(cct, 15) << "auth cap, reset requested_max_size due to not wanting any file write cap" << dendl;
-    }
-  }
-
-  if (!session->flushing_caps_tids.empty())
-    m->set_oldest_flush_tid(*session->flushing_caps_tids.begin());
-
-  session->con->send_message2(std::move(m));
-}
-
-static bool is_max_size_approaching(Inode *in)
-{
-  /* mds will adjust max size according to the reported size */
-  if (in->flushing_caps & CEPH_CAP_FILE_WR)
-    return false;
-  if (in->size >= in->max_size)
-    return true;
-  /* half of previous max_size increment has been used */
-  if (in->max_size > in->reported_size &&
-      (in->size << 1) >= in->max_size + in->reported_size)
-    return true;
-  return false;
-}
 
 static int adjust_caps_used_for_lazyio(int used, int issued, int implemented)
 {
@@ -4499,364 +4165,6 @@ static int adjust_caps_used_for_lazyio(int used, int issued, int implemented)
   return used;
 }
 
-/**
- * check_caps
- *
- * Examine currently used and wanted versus held caps. Release, flush or ack
- * revoked caps to the MDS as appropriate.
- *
- * @param in the inode to check
- * @param flags flags to apply to cap check
- */
-void Client::check_caps(const InodeRef& in, unsigned flags)
-{
-  unsigned wanted = in->caps_wanted();
-  unsigned used = get_caps_used(in.get());
-  unsigned cap_used;
-
-  int implemented;
-  int issued = in->caps_issued(&implemented);
-  int revoking = implemented & ~issued;
-
-  int orig_used = used;
-  used = adjust_caps_used_for_lazyio(used, issued, implemented);
-
-  int retain = wanted | used | CEPH_CAP_PIN;
-  if (!is_unmounting() && in->nlink > 0) {
-    if (wanted) {
-      retain |= CEPH_CAP_ANY;
-    } else if (in->is_dir() &&
-	       (issued & CEPH_CAP_FILE_SHARED) &&
-	       (in->flags & I_COMPLETE)) {
-      // we do this here because we don't want to drop to Fs (and then
-      // drop the Fs if we do a create!) if that alone makes us send lookups
-      // to the MDS. Doing it in in->caps_wanted() has knock-on effects elsewhere
-      wanted = CEPH_CAP_ANY_SHARED | CEPH_CAP_FILE_EXCL;
-      retain |= wanted;
-    } else {
-      retain |= CEPH_CAP_ANY_SHARED;
-      // keep RD only if we didn't have the file open RW,
-      // because then the mds would revoke it anyway to
-      // journal max_size=0.
-      if (in->max_size == 0)
-	retain |= CEPH_CAP_ANY_RD;
-    }
-  }
-
-  ldout(cct, 10) << __func__ << " on " << *in
-	   << " wanted " << ccap_string(wanted)
-	   << " used " << ccap_string(used)
-	   << " issued " << ccap_string(issued)
-	   << " revoking " << ccap_string(revoking)
-	   << " flags=" << flags
-	   << dendl;
-
-  if (in->snapid != CEPH_NOSNAP)
-    return; //snap caps last forever, can't write
-
-  if (in->caps.empty())
-    return;   // guard if at end of func
-
-  if (!(orig_used & CEPH_CAP_FILE_BUFFER) &&
-      (revoking & used & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
-    if (_release(in.get()))
-      used &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
-  }
-
-  for (auto &[mds, cap] : in->caps) {
-    auto session = mds_sessions.at(mds);
-
-    cap_used = used;
-    if (in->auth_cap && &cap != in->auth_cap)
-      cap_used &= ~in->auth_cap->issued;
-
-    revoking = cap.implemented & ~cap.issued;
-
-    ldout(cct, 10) << " cap mds." << mds
-	     << " issued " << ccap_string(cap.issued)
-	     << " implemented " << ccap_string(cap.implemented)
-	     << " revoking " << ccap_string(revoking) << dendl;
-
-    if (in->wanted_max_size > in->max_size &&
-	in->wanted_max_size > in->requested_max_size &&
-	&cap == in->auth_cap)
-      goto ack;
-
-    /* approaching file_max? */
-    if ((cap.issued & CEPH_CAP_FILE_WR) &&
-	&cap == in->auth_cap &&
-	is_max_size_approaching(in.get())) {
-      ldout(cct, 10) << "size " << in->size << " approaching max_size " << in->max_size
-		     << ", reported " << in->reported_size << dendl;
-      goto ack;
-    }
-
-    /* completed revocation? */
-    if (revoking && (revoking & cap_used) == 0) {
-      ldout(cct, 10) << "completed revocation of " << ccap_string(cap.implemented & ~cap.issued) << dendl;
-      goto ack;
-    }
-
-    /* want more caps from mds? */
-    if (wanted & ~(cap.wanted | cap.issued))
-      goto ack;
-
-    if (!revoking && is_unmounting() && (cap_used == 0))
-      goto ack;
-
-    if ((cap.issued & ~retain) == 0 && // and we don't have anything we wouldn't like
-	!in->dirty_caps)               // and we have no dirty caps
-      continue;
-
-    if (!(flags & CHECK_CAPS_NODELAY)) {
-      ldout(cct, 10) << "delaying cap release" << dendl;
-      cap_delay_requeue(in.get());
-      continue;
-    }
-
-  ack:
-    if (&cap == in->auth_cap) {
-      if (in->flags & I_KICK_FLUSH) {
-	ldout(cct, 20) << " reflushing caps (check_caps) on " << *in
-		       << " to mds." << mds << dendl;
-	kick_flushing_caps(in.get(), session.get());
-      }
-      if (!in->cap_snaps.empty() &&
-	  in->cap_snaps.rbegin()->second.flush_tid == 0)
-	flush_snaps(in.get());
-    }
-
-    int flushing;
-    int msg_flags = 0;
-    ceph_tid_t flush_tid;
-    if (in->auth_cap == &cap && in->dirty_caps) {
-      flushing = mark_caps_flushing(in.get(), &flush_tid);
-      if (flags & CHECK_CAPS_SYNCHRONOUS)
-	msg_flags |= MClientCaps::FLAG_SYNC;
-    } else {
-      flushing = 0;
-      flush_tid = 0;
-    }
-
-    in->delay_cap_item.remove_myself();
-    send_cap(in.get(), session.get(), &cap, msg_flags, cap_used, wanted, retain,
-	     flushing, flush_tid);
-    inc_caps_release();
-  }
-}
-
-
-void Client::queue_cap_snap(Inode *in, const SnapContext& old_snapc)
-{
-  int used = get_caps_used(in);
-  int dirty = in->caps_dirty();
-  ldout(cct, 10) << __func__ << " " << *in << " snapc " << old_snapc << " used " << ccap_string(used) << dendl;
-
-  if (in->cap_snaps.size() &&
-      in->cap_snaps.rbegin()->second.writing) {
-    ldout(cct, 10) << __func__ << " already have pending cap_snap on " << *in << dendl;
-    return;
-  } else if (dirty || (used & CEPH_CAP_FILE_WR)) {
-    const auto &capsnapem = in->cap_snaps.emplace(std::piecewise_construct, std::make_tuple(old_snapc.seq), std::make_tuple(in));
-    ceph_assert(capsnapem.second); /* element inserted */
-    CapSnap &capsnap = capsnapem.first->second;
-    capsnap.context = old_snapc;
-    capsnap.issued = in->caps_issued();
-    capsnap.dirty = dirty;
-
-    capsnap.dirty_data = (used & CEPH_CAP_FILE_BUFFER);
-
-    capsnap.uid = in->uid;
-    capsnap.gid = in->gid;
-    capsnap.mode = in->mode;
-    capsnap.btime = in->btime;
-    capsnap.xattrs = in->xattrs;
-    capsnap.xattr_version = in->xattr_version;
-
-    if (used & CEPH_CAP_FILE_WR) {
-      ldout(cct, 10) << __func__ << " WR used on " << *in << dendl;
-      capsnap.writing = 1;
-    } else {
-      finish_cap_snap(in, capsnap, used);
-    }
-  } else {
-    ldout(cct, 10) << __func__ << " not dirty|writing on " << *in << dendl;
-  }
-}
-
-void Client::finish_cap_snap(Inode *in, CapSnap &capsnap, int used)
-{
-  ldout(cct, 10) << __func__ << " " << *in << " capsnap " << (void *)&capsnap << " used " << ccap_string(used) << dendl;
-  capsnap.size = in->size;
-  capsnap.fscrypt_auth = in->fscrypt_auth;
-  capsnap.fscrypt_file = in->fscrypt_file;
-  capsnap.mtime = in->mtime;
-  capsnap.atime = in->atime;
-  capsnap.ctime = in->ctime;
-  capsnap.time_warp_seq = in->time_warp_seq;
-  capsnap.change_attr = in->change_attr;
-  capsnap.dirty |= in->caps_dirty();
-
-  if (capsnap.dirty & CEPH_CAP_FILE_WR) {
-    capsnap.inline_data = in->inline_data;
-    capsnap.inline_version = in->inline_version;
-  }
-
-  if (used & CEPH_CAP_FILE_BUFFER) {
-    ldout(cct, 10) << __func__ << " " << *in << " cap_snap " << &capsnap << " used " << used
-	     << " WRBUFFER, trigger to flush dirty buffer" << dendl;
-
-    /* trigger to flush the buffer */
-    _flush(in, new C_Client_FlushComplete(this, in));
-  } else {
-    capsnap.dirty_data = 0;
-    flush_snaps(in);
-  }
-}
-
-void Client::send_flush_snap(Inode *in, MetaSession *session,
-			     snapid_t follows, CapSnap& capsnap)
-{
-  auto m = make_message<MClientCaps>(CEPH_CAP_OP_FLUSHSNAP,
-				     in->ino, in->snaprealm->ino, 0,
-				     in->auth_cap->mseq, cap_epoch_barrier);
-  /*
-   * Since the setattr will check the cephx mds auth access before
-   * buffering the changes, so it makes no sense any more to let
-   * the cap update to check the access in MDS again.
-   */
-  m->caller_uid = -1;
-  m->caller_gid = -1;
-
-  m->set_client_tid(capsnap.flush_tid);
-  m->head.snap_follows = follows;
-
-  m->head.caps = capsnap.issued;
-  m->head.dirty = capsnap.dirty;
-
-  m->head.uid = capsnap.uid;
-  m->head.gid = capsnap.gid;
-  m->head.mode = capsnap.mode;
-  m->btime = capsnap.btime;
-
-  m->size = capsnap.size;
-
-  m->head.xattr_version = capsnap.xattr_version;
-  encode(capsnap.xattrs, m->xattrbl);
-
-  m->fscrypt_file = capsnap.fscrypt_auth;
-  m->fscrypt_file = capsnap.fscrypt_file;
-  m->ctime = capsnap.ctime;
-  m->btime = capsnap.btime;
-  m->mtime = capsnap.mtime;
-  m->atime = capsnap.atime;
-  m->time_warp_seq = capsnap.time_warp_seq;
-  m->change_attr = capsnap.change_attr;
-
-  if (capsnap.dirty & CEPH_CAP_FILE_WR) {
-    m->inline_version = in->inline_version;
-    m->inline_data = in->inline_data;
-  }
-
-  ceph_assert(!session->flushing_caps_tids.empty());
-  m->set_oldest_flush_tid(*session->flushing_caps_tids.begin());
-
-  session->con->send_message2(std::move(m));
-}
-
-void Client::flush_snaps(Inode *in)
-{
-  ldout(cct, 10) << "flush_snaps on " << *in << dendl;
-  ceph_assert(in->cap_snaps.size());
-
-  // pick auth mds
-  ceph_assert(in->auth_cap);
-  MetaSession *session = in->auth_cap->session;
-
-  for (auto &p : in->cap_snaps) {
-    CapSnap &capsnap = p.second;
-    // only do new flush
-    if (capsnap.flush_tid > 0)
-      continue;
-
-    ldout(cct, 10) << "flush_snaps mds." << session->mds_num
-	     << " follows " << p.first
-	     << " size " << capsnap.size
-	     << " mtime " << capsnap.mtime
-	     << " dirty_data=" << capsnap.dirty_data
-	     << " writing=" << capsnap.writing
-	     << " on " << *in << dendl;
-    if (capsnap.dirty_data || capsnap.writing)
-      break;
-
-    capsnap.flush_tid = ++last_flush_tid;
-    session->flushing_caps_tids.insert(capsnap.flush_tid);
-    in->flushing_cap_tids[capsnap.flush_tid] = 0;
-    if (!in->flushing_cap_item.is_on_list())
-      session->flushing_caps.push_back(&in->flushing_cap_item);
-
-    send_flush_snap(in, session, p.first, capsnap);
-  }
-}
-
-void Client::wait_on_list(list<ceph::condition_variable*>& ls)
-{
-  ceph::condition_variable cond;
-  ls.push_back(&cond);
-  std::unique_lock l{client_lock, std::adopt_lock};
-  cond.wait(l);
-  l.release();
-  ls.remove(&cond);
-}
-
-void Client::signal_cond_list(list<ceph::condition_variable*>& ls)
-{
-  for (auto cond : ls) {
-    cond->notify_all();
-  }
-}
-
-void Client::wait_on_context_list(std::vector<Context*>& ls)
-{
-  ceph::condition_variable cond;
-  bool done = false;
-  int r;
-  ls.push_back(new C_Cond(cond, &done, &r));
-  std::unique_lock l{client_lock, std::adopt_lock};
-  cond.wait(l, [&done] { return done;});
-  l.release();
-}
-
-void Client::signal_caps_inode(Inode *in)
-{
-  // Process the waitfor_caps list
-  signal_context_list(in->waitfor_caps);
-
-  // New items may have been added to the pending list, move them onto the
-  // waitfor_caps list
-  std::swap(in->waitfor_caps, in->waitfor_caps_pending);
-}
-
-void Client::wake_up_session_caps(MetaSession *s, bool reconnect)
-{
-  for (const auto &cap : s->caps) {
-    auto &in = cap->inode;
-    if (reconnect) {
-      in.requested_max_size = 0;
-      in.wanted_max_size = 0;
-    } else {
-      if (cap->gen < s->cap_gen) {
-	// mds did not re-issue stale cap.
-	cap->issued = cap->implemented = CEPH_CAP_PIN;
-	// make sure mds knows what we want.
-	if (in.caps_file_wanted() & ~cap->wanted)
-	  in.flags |= I_CAP_DROPPED;
-      }
-    }
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(&in);
-  }
-}
 
 
 // flush dirty data (from objectcache)
@@ -4879,387 +4187,10 @@ public:
     ceph_assert(ceph_mutex_is_not_locked_by_me(client->client_lock));
     client->_async_invalidate(ino, offset, length);
   }
-};
-
-void Client::_async_invalidate(vinodeno_t ino, int64_t off, int64_t len)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  ldout(cct, 10) << __func__ << " " << ino << " " << off << "~" << len << dendl;
-  ino_invalidate_cb(callback_handle, ino, off, len);
 }
-
-void Client::_schedule_invalidate_callback(Inode *in, int64_t off, int64_t len) {
-
-  if (ino_invalidate_cb)
-    // we queue the invalidate, which calls the callback and decrements the ref
-    async_ino_invalidator.queue(new C_Client_CacheInvalidate(this, in, off, len));
-}
-
-void Client::_invalidate_inode_cache(Inode *in)
-{
-  ldout(cct, 10) << __func__ << " " << *in << dendl;
-
-  // invalidate our userspace inode cache
-  if (cct->_conf->client_oc) {
-    objectcacher->release_set(&in->oset);
-    if (!objectcacher->set_is_empty(&in->oset))
-      lderr(cct) << "failed to invalidate cache for " << *in << dendl;
-  }
-
-  _schedule_invalidate_callback(in, 0, 0);
-}
-
-void Client::_invalidate_inode_cache(Inode *in, int64_t off, int64_t len)
-{
-  ldout(cct, 10) << __func__ << " " << *in << " " << off << "~" << len << dendl;
-
-  // invalidate our userspace inode cache
-  if (cct->_conf->client_oc) {
-    vector<ObjectExtent> ls;
-    Striper::file_to_extents(cct, in->ino, &in->layout, off, len, in->truncate_size, ls);
-    objectcacher->discard_writeback(&in->oset, ls, nullptr);
-  }
-
-  _schedule_invalidate_callback(in, off, len);
-}
-
-bool Client::_release(Inode *in)
-{
-  ldout(cct, 20) << "_release " << *in << dendl;
-  if (in->cap_refs[CEPH_CAP_FILE_CACHE] == 0) {
-    _invalidate_inode_cache(in);
-    return true;
-  }
-  return false;
-}
-
-bool Client::_flush(Inode *in, Context *onfinish)
-{
-  ldout(cct, 10) << "_flush " << *in << dendl;
-
-  if (!in->oset.dirty_or_tx) {
-    ldout(cct, 10) << " nothing to flush" << dendl;
-    onfinish->complete(0);
-    return true;
-  }
-
-  if (objecter->osdmap_pool_full(in->layout.pool_id)) {
-    ldout(cct, 8) << __func__ << ": FULL, purging for ENOSPC" << dendl;
-    objectcacher->purge_set(&in->oset);
-    if (onfinish) {
-      onfinish->complete(-ENOSPC);
-    }
-    return true;
-  }
-
-  return objectcacher->flush_set(&in->oset, onfinish);
-}
-
-void Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-  if (!in->oset.dirty_or_tx) {
-    ldout(cct, 10) << " nothing to flush" << dendl;
-    return;
-  }
-
-  if (size == 0) {
-    ldout(cct, 10) << "zero size flush is not supported by OSD" << dendl;
-    return;
-  }
-
-  C_SaferCond onflush("Client::_flush_range flock");
-  bool ret = objectcacher->file_flush(&in->oset, &in->layout, in->snaprealm->get_snap_context(),
-				      offset, size, &onflush);
-  if (!ret) {
-    // wait for flush
-    client_lock.unlock();
-    onflush.wait();
-    client_lock.lock();
-  }
-}
-
-void Client::flush_set_callback(ObjectCacher::ObjectSet *oset)
-{
-  //  std::scoped_lock l(client_lock);
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));   // will be called via dispatch() -> objecter -> ...
-  Inode *in = static_cast<Inode *>(oset->parent);
-  ceph_assert(in);
-  _flushed(in);
-}
-
-void Client::_flushed(Inode *in)
-{
-  ldout(cct, 10) << "_flushed " << *in << dendl;
-
-  put_cap_ref(in, CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER);
-}
+;
 
 
-
-// checks common to add_update_cap, handle_cap_grant
-void Client::check_cap_issue(Inode *in, unsigned issued)
-{
-  unsigned had = in->caps_issued();
-
-  if ((issued & CEPH_CAP_FILE_CACHE) &&
-      !(had & CEPH_CAP_FILE_CACHE))
-    in->cache_gen++;
-
-  if ((issued & CEPH_CAP_FILE_SHARED) !=
-      (had & CEPH_CAP_FILE_SHARED)) {
-    if (issued & CEPH_CAP_FILE_SHARED)
-      in->shared_gen++;
-    if (in->is_dir())
-      clear_dir_complete_and_ordered(in, true);
-  }
-}
-
-void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id,
-			    unsigned issued, unsigned wanted, unsigned seq, unsigned mseq,
-			    inodeno_t realm, int flags, const UserPerm& cap_perms)
-{
-  if (!in->is_any_caps()) {
-    ceph_assert(in->snaprealm == 0);
-    in->snaprealm = get_snap_realm(realm);
-    in->snaprealm->inodes_with_caps.push_back(&in->snaprealm_item);
-    ldout(cct, 15) << __func__ << " first one, opened snaprealm " << in->snaprealm << dendl;
-  } else {
-    ceph_assert(in->snaprealm);
-    if ((flags & CEPH_CAP_FLAG_AUTH) &&
-	realm != inodeno_t(-1) && in->snaprealm->ino != realm) {
-      in->snaprealm_item.remove_myself();
-      auto oldrealm = in->snaprealm;
-      in->snaprealm = get_snap_realm(realm);
-      in->snaprealm->inodes_with_caps.push_back(&in->snaprealm_item);
-      put_snap_realm(oldrealm);
-    }
-  }
-
-  mds_rank_t mds = mds_session->mds_num;
-  const auto &capem = in->caps.emplace(std::piecewise_construct, std::forward_as_tuple(mds), std::forward_as_tuple(*in, mds_session));
-  Cap &cap = capem.first->second;
-  if (!capem.second) {
-    if (cap.gen < mds_session->cap_gen) {
-      cap.issued = cap.implemented = CEPH_CAP_PIN;
-      inc_pinned_icaps();
-      inc_caps();
-    }
-
-    /*
-     * auth mds of the inode changed. we received the cap export
-     * message, but still haven't received the cap import message.
-     * handle_cap_export() updated the new auth MDS' cap.
-     *
-     * "ceph_seq_cmp(seq, cap->seq) <= 0" means we are processing
-     * a message that was send before the cap import message. So
-     * don't remove caps.
-     */
-    if (ceph_seq_cmp(seq, cap.seq) <= 0) {
-      if (&cap != in->auth_cap)
-         ldout(cct, 0) << "WARNING: " <<  "inode " << *in << " caps on mds." << mds << " != auth_cap." << dendl;
-
-      ceph_assert(cap.cap_id == cap_id);
-      seq = cap.seq;
-      mseq = cap.mseq;
-      issued |= cap.issued;
-      flags |= CEPH_CAP_FLAG_AUTH;
-    }
-  } else {
-    inc_pinned_icaps();
-    inc_caps();
-  }
-
-  check_cap_issue(in, issued);
-
-  if (flags & CEPH_CAP_FLAG_AUTH) {
-    if (in->auth_cap != &cap &&
-        (!in->auth_cap || ceph_seq_cmp(in->auth_cap->mseq, mseq) < 0)) {
-      if (in->auth_cap) {
-        if (in->flushing_cap_item.is_on_list()) {
-          ldout(cct, 10) << __func__ << " changing auth cap: "
-                         << "add myself to new auth MDS' flushing caps list" << dendl;
-          adjust_session_flushing_caps(in, in->auth_cap->session, mds_session);
-        }
-        if (in->dirty_cap_item.is_on_list()) {
-          ldout(cct, 10) << __func__ << " changing auth cap: "
-                         << "add myself to new auth MDS' dirty caps list" << dendl;
-          mds_session->get_dirty_list().push_back(&in->dirty_cap_item);
-        }
-      }
-
-      in->auth_cap = &cap;
-    }
-  }
-
-  unsigned old_caps = cap.issued;
-  cap.cap_id = cap_id;
-  cap.issued = issued;
-  cap.implemented |= issued;
-  if (ceph_seq_cmp(mseq, cap.mseq) > 0)
-    cap.wanted = wanted;
-  else
-    cap.wanted |= wanted;
-  cap.seq = seq;
-  cap.issue_seq = seq;
-  cap.mseq = mseq;
-  cap.gen = mds_session->cap_gen;
-  cap.latest_perms = cap_perms;
-  ldout(cct, 10) << __func__ << " issued " << ccap_string(old_caps) << " -> " << ccap_string(cap.issued)
-	   << " from mds." << mds
-	   << " on " << *in
-	   << dendl;
-
-  if ((issued & ~old_caps) && in->auth_cap == &cap) {
-    // non-auth MDS is revoking the newly grant caps ?
-    for (auto &p : in->caps) {
-      if (&p.second == &cap)
-	continue;
-      if (p.second.implemented & ~p.second.issued & issued) {
-	check_caps(in, CHECK_CAPS_NODELAY);
-	break;
-      }
-    }
-  }
-
-  if (issued & ~old_caps) {
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(in);
-  }
-}
-
-void Client::remove_cap(Cap *cap, bool queue_release)
-{
-  auto &in = cap->inode;
-  MetaSession *session = cap->session;
-  mds_rank_t mds = cap->session->mds_num;
-
-  ldout(cct, 10) << __func__ << " mds." << mds << " on " << in << dendl;
-  
-  if (queue_release) {
-    session->enqueue_cap_release(
-      in.ino,
-      cap->cap_id,
-      cap->issue_seq,
-      cap->mseq,
-      cap_epoch_barrier);
-  } else {
-    dec_pinned_icaps();
-  }
-  dec_caps();
-
-
-  if (in.auth_cap == cap) {
-    if (in.flushing_cap_item.is_on_list()) {
-      ldout(cct, 10) << " removing myself from flushing_cap list" << dendl;
-      in.flushing_cap_item.remove_myself();
-    }
-    in.auth_cap = NULL;
-  }
-  size_t n = in.caps.erase(mds);
-  ceph_assert(n == 1);
-  cap = nullptr;
-
-  if (!in.is_any_caps()) {
-    ldout(cct, 15) << __func__ << " last one, closing snaprealm " << in.snaprealm << dendl;
-    in.snaprealm_item.remove_myself();
-    put_snap_realm(in.snaprealm);
-    in.snaprealm = 0;
-  }
-}
-
-void Client::remove_all_caps(Inode *in)
-{
-  while (!in->caps.empty())
-    remove_cap(&in->caps.begin()->second, true);
-}
-
-void Client::remove_session_caps(MetaSession *s, int err)
-{
-  ldout(cct, 10) << __func__ << " mds." << s->mds_num << dendl;
-
-  while (s->caps.size()) {
-    Cap *cap = *s->caps.begin();
-    InodeRef in(&cap->inode);
-    bool dirty_caps = false;
-    if (in->auth_cap == cap) {
-      dirty_caps = in->dirty_caps | in->flushing_caps;
-      in->wanted_max_size = 0;
-      in->requested_max_size = 0;
-      if (in->has_any_filelocks())
-	in->flags |= I_ERROR_FILELOCK;
-    }
-    auto caps = cap->implemented;
-    if (cap->wanted | cap->issued)
-      in->flags |= I_CAP_DROPPED;
-    remove_cap(cap, false);
-    in->cap_snaps.clear();
-    if (dirty_caps) {
-      lderr(cct) << __func__ << " still has dirty|flushing caps on " << *in << dendl;
-      if (in->flushing_caps) {
-	num_flushing_caps--;
-	in->flushing_cap_tids.clear();
-      }
-      in->flushing_caps = 0;
-      in->mark_caps_clean();
-      put_inode(in.get());
-    }
-    caps &= CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER;
-    if (caps && !in->caps_issued_mask(caps, true)) {
-      if (err == -EBLOCKLISTED) {
-	if (in->oset.dirty_or_tx) {
-	  lderr(cct) << __func__ << " still has dirty data on " << *in << dendl;
-	  in->set_async_err(err);
-	}
-	objectcacher->purge_set(&in->oset);
-      } else {
-	objectcacher->release_set(&in->oset);
-      }
-      _schedule_invalidate_callback(in.get(), 0, 0);
-    }
-
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(in.get());
-  }
-  s->flushing_caps_tids.clear();
-  sync_cond.notify_all();
-}
-
-std::pair<int, bool> Client::_do_remount(bool retry_on_error)
-{
-  uint64_t max_retries = cct->_conf.get_val<uint64_t>("client_max_retries_on_remount_failure");
-  bool abort_on_failure = false;
-
-  errno = 0;
-  int r = remount_cb(callback_handle);
-  if (r == 0) {
-    retries_on_invalidate = 0;
-  } else {
-    int e = errno;
-    client_t whoami = get_nodeid();
-    if (r == -1) {
-      lderr(cct) <<
-          "failed to remount (to trim kernel dentries): "
-          "errno = " << e << " (" << strerror(e) << ")" << dendl;
-    } else {
-      lderr(cct) <<
-          "failed to remount (to trim kernel dentries): "
-          "return code = " << r << dendl;
-    }
-    bool should_abort =
-      (cct->_conf.get_val<bool>("client_die_on_failed_remount") ||
-       cct->_conf.get_val<bool>("client_die_on_failed_dentry_invalidate")) &&
-      !(retry_on_error && (++retries_on_invalidate < max_retries));
-    if (should_abort && !is_unmounting()) {
-      lderr(cct) << "failed to remount for kernel dentry trimming; quitting!" << dendl;
-      abort_on_failure = true;
-    }
-  }
-  return std::make_pair(r, abort_on_failure);
-}
 
 class C_Client_Remount : public Context  {
 private:
@@ -5273,54 +4204,10 @@ public:
       ceph_abort();
     }
   }
-};
-
-void Client::_invalidate_kernel_dcache()
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  if (can_invalidate_dentries) {
-    if (dentry_invalidate_cb && root->dir) {
-      for (auto p = root->dir->dentries.begin();
-         p != root->dir->dentries.end();
-         ++p) {
-       if (p->second->inode)
-        _schedule_invalidate_dentry_callback(p->second, false);
-      }
-    }
-  } else if (remount_cb) {
-    // Hacky:
-    // when remounting a file system, linux kernel trims all unused dentries in the fs
-    remount_finisher.queue(new C_Client_Remount(this));
-  }
 }
+;
 
-void Client::_trim_negative_child_dentries(const InodeRef& in)
-{
-  if (!in->is_dir())
-    return;
 
-  Dir* dir = in->dir;
-  if (dir && dir->dentries.size() == dir->num_null_dentries) {
-    for (auto p = dir->dentries.begin(); p != dir->dentries.end(); ) {
-      Dentry *dn = p->second;
-      ++p;
-      ceph_assert(!dn->inode);
-      if (dn->lru_is_expireable())
-	unlink(dn, true, false);  // keep dir, drop dentry
-    }
-    if (dir->dentries.empty()) {
-      close_dir(dir);
-    }
-  }
-
-  if (in->flags & I_SNAPDIR_OPEN) {
-    InodeRef snapdir = open_snapdir(in.get());
-    _trim_negative_child_dentries(snapdir);
-  }
-}
 
 class C_Client_CacheRelease : public Context  {
 private:
@@ -5338,311 +4225,10 @@ public:
     ceph_assert(ceph_mutex_is_not_locked_by_me(client->client_lock));
     client->_async_inode_release(ino);
   }
-};
-
-void Client::_async_inode_release(vinodeno_t ino)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  ldout(cct, 10) << __func__ << " " << ino << dendl;
-  ino_release_cb(callback_handle, ino);
 }
+;
 
-void Client::_schedule_ino_release_callback(Inode *in) {
 
-  if (ino_release_cb)
-    // we queue the invalidate, which calls the callback and decrements the ref
-    async_ino_releasor.queue(new C_Client_CacheRelease(this, in));
-}
-
-void Client::trim_caps(MetaSession *s, uint64_t max)
-{
-  mds_rank_t mds = s->mds_num;
-  size_t caps_size = s->caps.size();
-  ldout(cct, 10) << __func__ << " mds." << mds << " max " << max 
-    << " caps " << caps_size << dendl;
-
-  uint64_t trimmed = 0;
-  auto p = s->caps.begin();
-  std::set<Dentry *> to_trim; /* this avoids caps other than the one we're
-                               * looking at from getting deleted during traversal. */
-  while ((caps_size - trimmed) > max && !p.end()) {
-    Cap *cap = *p;
-    InodeRef in(&cap->inode);
-
-    // Increment p early because it will be invalidated if cap
-    // is deleted inside remove_cap
-    ++p;
-
-    if (in->dirty_caps || in->cap_snaps.size())
-      cap_delay_requeue(in.get());
-
-    if (in->caps.size() > 1 && cap != in->auth_cap) {
-      int mine = cap->issued | cap->implemented;
-      int oissued = in->auth_cap ? in->auth_cap->issued : 0;
-      // disposable non-auth cap
-      if (!(get_caps_used(in.get()) & ~oissued & mine)) {
-	ldout(cct, 20) << " removing unused, unneeded non-auth cap on " << *in << dendl;
-	cap = (remove_cap(cap, true), nullptr);
-	trimmed++;
-      }
-    } else {
-      ldout(cct, 20) << " trying to trim dentries for " << *in << dendl;
-      _trim_negative_child_dentries(in);
-      bool all = true;
-      auto q = in->dentries.begin();
-      while (q != in->dentries.end()) {
-        Dentry *dn = *q;
-        ++q;
-	if (dn->lru_is_expireable()) {
-	  if (can_invalidate_dentries &&
-	      dn->dir->parent_inode->ino == CEPH_INO_ROOT) {
-	    // Only issue one of these per DN for inodes in root: handle
-	    // others more efficiently by calling for root-child DNs at
-	    // the end of this function.
-	    _schedule_invalidate_dentry_callback(dn, true);
-	  }
-          ldout(cct, 20) << " queueing dentry for trimming: " << dn->name << dendl;
-          to_trim.insert(dn);
-        } else {
-          ldout(cct, 20) << "  not expirable: " << dn->name << dendl;
-	  all = false;
-        }
-      }
-      if (in->ll_ref == 1 && in->ino != CEPH_INO_ROOT) {
-         _schedule_ino_release_callback(in.get());
-      }
-      if (all && in->ino != CEPH_INO_ROOT) {
-        ldout(cct, 20) << __func__ << " counting as trimmed: " << *in << dendl;
-	if (!in->dirty_caps && !in->cap_snaps.size())
-	  trimmed++;
-      }
-    }
-  }
-  ldout(cct, 20) << " trimming queued dentries: " << dendl;
-  for (const auto &dn : to_trim) {
-    trim_dentry(dn);
-  }
-  to_trim.clear();
-
-  caps_size = s->caps.size();
-  if (caps_size > (size_t)max)
-    _invalidate_kernel_dcache();
-}
-
-void Client::force_session_readonly(MetaSession *s)
-{
-  s->readonly = true;
-  for (xlist<Cap*>::iterator p = s->caps.begin(); !p.end(); ++p) {
-    auto &in = (*p)->inode;
-    if (in.caps_wanted() & CEPH_CAP_FILE_WR) {
-      ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-      signal_caps_inode(&in);
-    }
-  }
-}
-
-int Client::mark_caps_flushing(Inode *in, ceph_tid_t* ptid)
-{
-  MetaSession *session = in->auth_cap->session;
-
-  int flushing = in->dirty_caps;
-  ceph_assert(flushing);
-
-  ceph_tid_t flush_tid = ++last_flush_tid;
-  in->flushing_cap_tids[flush_tid] = flushing;
-
-  if (!in->flushing_caps) {
-    ldout(cct, 10) << __func__ << " " << ccap_string(flushing) << " " << *in << dendl;
-    num_flushing_caps++;
-  } else {
-    ldout(cct, 10) << __func__ << " (more) " << ccap_string(flushing) << " " << *in << dendl;
-  }
-
-  in->flushing_caps |= flushing;
-  in->mark_caps_clean();
- 
-  if (!in->flushing_cap_item.is_on_list())
-    session->flushing_caps.push_back(&in->flushing_cap_item);
-  session->flushing_caps_tids.insert(flush_tid);
-
-  *ptid = flush_tid;
-  return flushing;
-}
-
-void Client::adjust_session_flushing_caps(Inode *in, MetaSession *old_s,  MetaSession *new_s)
-{
-  for (auto &p : in->cap_snaps) {
-    CapSnap &capsnap = p.second;
-    if (capsnap.flush_tid > 0) {
-      old_s->flushing_caps_tids.erase(capsnap.flush_tid);
-      new_s->flushing_caps_tids.insert(capsnap.flush_tid);
-    }
-  }
-  for (map<ceph_tid_t, int>::iterator it = in->flushing_cap_tids.begin();
-       it != in->flushing_cap_tids.end();
-       ++it) {
-    old_s->flushing_caps_tids.erase(it->first);
-    new_s->flushing_caps_tids.insert(it->first);
-  }
-  new_s->flushing_caps.push_back(&in->flushing_cap_item);
-}
-
-/*
- * Flush all the dirty caps back to the MDS. Because the callers
- * generally wait on the result of this function (syncfs and umount
- * cases), we set CHECK_CAPS_SYNCHRONOUS on the last check_caps call.
- */
-void Client::flush_caps_sync()
-{
-  ldout(cct, 10) << __func__ << dendl;
-  for (auto &q : mds_sessions) {
-    auto s = q.second;
-    xlist<Inode*>::iterator p = s->dirty_list.begin();
-    while (!p.end()) {
-      unsigned flags = CHECK_CAPS_NODELAY;
-      Inode *in = *p;
-
-      ++p;
-      if (p.end())
-        flags |= CHECK_CAPS_SYNCHRONOUS;
-      check_caps(in, flags);
-    }
-  }
-}
-
-void Client::wait_sync_caps(Inode *in, ceph_tid_t want)
-{
-  while (in->flushing_caps) {
-    map<ceph_tid_t, int>::iterator it = in->flushing_cap_tids.begin();
-    ceph_assert(it != in->flushing_cap_tids.end());
-    if (it->first > want)
-      break;
-    ldout(cct, 10) << __func__ << " on " << *in << " flushing "
-		   << ccap_string(it->second) << " want " << want
-		   << " last " << it->first << dendl;
-    wait_on_context_list(in->waitfor_caps);
-  }
-}
-
-void Client::wait_sync_caps(ceph_tid_t want)
-{
- retry:
-  ldout(cct, 10) << __func__ << " want " << want  << " (last is " << last_flush_tid << ", "
-	   << num_flushing_caps << " total flushing)" << dendl;
-  for (auto &p : mds_sessions) {
-    auto s = p.second;
-    if (s->flushing_caps_tids.empty())
-	continue;
-    ceph_tid_t oldest_tid = *s->flushing_caps_tids.begin();
-    if (oldest_tid <= want) {
-      ldout(cct, 10) << " waiting on mds." << p.first << " tid " << oldest_tid
-		     << " (want " << want << ")" << dendl;
-      std::unique_lock l{client_lock, std::adopt_lock};
-      sync_cond.wait(l);
-      l.release();
-      goto retry;
-    }
-  }
-}
-
-void Client::kick_flushing_caps(Inode *in, MetaSession *session)
-{
-  in->flags &= ~I_KICK_FLUSH;
-
-  Cap *cap = in->auth_cap;
-  ceph_assert(cap->session == session);
-
-  ceph_tid_t last_snap_flush = 0;
-  for (auto p = in->flushing_cap_tids.rbegin();
-       p != in->flushing_cap_tids.rend();
-       ++p) {
-    if (!p->second) {
-      last_snap_flush = p->first;
-      break;
-    }
-  }
-
-  int wanted = in->caps_wanted();
-  int used = get_caps_used(in) | in->caps_dirty();
-  auto it = in->cap_snaps.begin();
-  for (auto& p : in->flushing_cap_tids) {
-    if (p.second) {
-      int msg_flags = p.first < last_snap_flush ? MClientCaps::FLAG_PENDING_CAPSNAP : 0;
-      send_cap(in, session, cap, msg_flags, used, wanted, (cap->issued | cap->implemented),
-	       p.second, p.first);
-      inc_caps_release();
-    } else {
-      ceph_assert(it != in->cap_snaps.end());
-      ceph_assert(it->second.flush_tid == p.first);
-      send_flush_snap(in, session, it->first, it->second);
-      ++it;
-    }
-  }
-}
-
-void Client::kick_flushing_caps(MetaSession *session)
-{
-  mds_rank_t mds = session->mds_num;
-  ldout(cct, 10) << __func__ << " mds." << mds << dendl;
-
-  for (xlist<Inode*>::iterator p = session->flushing_caps.begin(); !p.end(); ++p) {
-    Inode *in = *p;
-    if (in->flags & I_KICK_FLUSH) {
-      ldout(cct, 20) << " reflushing caps on " << *in << " to mds." << mds << dendl;
-      kick_flushing_caps(in, session);
-    }
-  }
-}
-
-void Client::early_kick_flushing_caps(MetaSession *session)
-{
-  for (xlist<Inode*>::iterator p = session->flushing_caps.begin(); !p.end(); ++p) {
-    Inode *in = *p;
-    Cap *cap = in->auth_cap;
-    ceph_assert(cap);
-
-    // if flushing caps were revoked, we re-send the cap flush in client reconnect
-    // stage. This guarantees that MDS processes the cap flush message before issuing
-    // the flushing caps to other client.
-    if ((in->flushing_caps & in->auth_cap->issued) == in->flushing_caps) {
-      in->flags |= I_KICK_FLUSH;
-      continue;
-    }
-
-    ldout(cct, 20) << " reflushing caps (early_kick) on " << *in
-		   << " to mds." << session->mds_num << dendl;
-    // send_reconnect() also will reset these sequence numbers. make sure
-    // sequence numbers in cap flush message match later reconnect message.
-    cap->seq = 0;
-    cap->issue_seq = 0;
-    cap->mseq = 0;
-    cap->issued = cap->implemented;
-
-    kick_flushing_caps(in, session);
-  }
-}
-
-void Client::invalidate_snaprealm_and_children(SnapRealm *realm)
-{
-  list<SnapRealm*> q;
-  q.push_back(realm);
-
-  while (!q.empty()) {
-    realm = q.front();
-    q.pop_front();
-
-    ldout(cct, 10) << __func__ << " " << *realm << dendl;
-    realm->invalidate_cache();
-
-    for (set<SnapRealm*>::iterator p = realm->pchildren.begin();
-	 p != realm->pchildren.end(); 
-	 ++p)
-      q.push_back(*p);
-  }
-}
 
 SnapRealm *Client::get_snap_realm(inodeno_t r)
 {
@@ -5664,6 +4250,7 @@ SnapRealm *Client::get_snap_realm(inodeno_t r)
   return realm;
 }
 
+
 SnapRealm *Client::get_snap_realm_maybe(inodeno_t r)
 {
   auto it = snap_realms.find(r);
@@ -5677,42 +4264,13 @@ SnapRealm *Client::get_snap_realm_maybe(inodeno_t r)
   return realm;
 }
 
-void Client::put_snap_realm(SnapRealm *realm)
-{
-  ldout(cct, 20) << __func__ << " " << realm->ino << " " << realm
-		 << " " << realm->nref << " -> " << (realm->nref - 1) << dendl;
-  if (--realm->nref == 0) {
-    snap_realms.erase(realm->ino);
-    if (realm->pparent) {
-      realm->pparent->pchildren.erase(realm);
-      put_snap_realm(realm->pparent);
-    }
-    delete realm;
-  }
-}
-
-bool Client::adjust_realm_parent(SnapRealm *realm, inodeno_t parent)
-{
-  if (realm->parent != parent) {
-    ldout(cct, 10) << __func__ << " " << *realm
-	     << " " << realm->parent << " -> " << parent << dendl;
-    realm->parent = parent;
-    if (realm->pparent) {
-      realm->pparent->pchildren.erase(realm);
-      put_snap_realm(realm->pparent);
-    }
-    realm->pparent = get_snap_realm(parent);
-    realm->pparent->pchildren.insert(realm);
-    return true;
-  }
-  return false;
-}
 
 static bool has_new_snaps(const SnapContext& old_snapc,
 			  const SnapContext& new_snapc)
 {
   return !new_snapc.snaps.empty() && new_snapc.snaps[0] > old_snapc.seq;
 }
+
 
 struct SnapRealmInfoMeta {
   SnapRealmInfoMeta(utime_t last_modified,
@@ -5725,7 +4283,9 @@ struct SnapRealmInfoMeta {
   utime_t last_modified;
   uint64_t change_attr;
   bool is_snapdir_visible;
-};
+}
+;
+
 
 static std::pair<SnapRealmInfo, std::optional<SnapRealmInfoMeta>> get_snap_realm_info(
     MetaSession *session, bufferlist::const_iterator &p) {
@@ -5741,182 +4301,6 @@ static std::pair<SnapRealmInfo, std::optional<SnapRealmInfoMeta>> get_snap_realm
   }
 }
 
-
-void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapRealm **realm_ret, bool flush)
-{
-  SnapRealm *first_realm = NULL;
-  ldout(cct, 10) << __func__ << " len " << bl.length() << dendl;
-
-  map<SnapRealm*, SnapContext> dirty_realms;
-
-  auto p = bl.cbegin();
-  while (!p.end()) {
-    auto [info, realm_info_meta] = get_snap_realm_info(session, p);
-    SnapRealm *realm = get_snap_realm(info.ino());
-
-    bool invalidate = false;
-
-    if (info.seq() > realm->seq ||
-        (realm_info_meta && (*realm_info_meta).change_attr > realm->change_attr)) {
-      ldout(cct, 10) << __func__ << " " << *realm << " seq " << info.seq() << " > " << realm->seq
-                     << dendl;
-
-      if (flush) {
-	// writeback any dirty caps _before_ updating snap list (i.e. with old snap info)
-	//  flush me + children
-	list<SnapRealm*> q;
-	q.push_back(realm);
-	while (!q.empty()) {
-	  SnapRealm *realm = q.front();
-	  q.pop_front();
-
-	  for (set<SnapRealm*>::iterator p = realm->pchildren.begin(); 
-	       p != realm->pchildren.end();
-	       ++p)
-	    q.push_back(*p);
-          auto it =
-            dirty_realms.lower_bound(realm);
-	  if (it->first != realm) {
-	    realm->nref++;
-	    dirty_realms.emplace_hint(it, realm, realm->get_snap_context());
-	  }
-	}
-      }
-
-      // update
-      realm->seq = info.seq();
-      realm->created = info.created();
-      realm->parent_since = info.parent_since();
-      realm->prior_parent_snaps = info.prior_parent_snaps;
-      if (realm_info_meta) {
-        realm->last_modified = (*realm_info_meta).last_modified;
-        realm->change_attr = (*realm_info_meta).change_attr;
-        realm->is_snapdir_visible = (*realm_info_meta).is_snapdir_visible;
-      }
-      realm->my_snaps = info.my_snaps;
-      invalidate = true;
-    }
-
-    // _always_ verify parent
-    if (adjust_realm_parent(realm, info.parent()))
-      invalidate = true;
-
-    if (invalidate) {
-      invalidate_snaprealm_and_children(realm);
-      ldout(cct, 15) << __func__ << " " << *realm << " self|parent updated" << dendl;
-      ldout(cct, 15) << "  snapc " << realm->get_snap_context() << dendl;
-    } else {
-      ldout(cct, 10) << __func__ << " " << *realm << " seq " << info.seq()
-	       << " <= " << realm->seq << " and same parent, SKIPPING" << dendl;
-    }
-
-    if (!first_realm)
-      first_realm = realm;
-    else
-      put_snap_realm(realm);
-  }
-
-  for (auto &[realm, snapc] : dirty_realms) {
-    // if there are new snaps ?
-    if (has_new_snaps(snapc, realm->get_snap_context())) {
-      ldout(cct, 10) << " flushing caps on " << *realm << dendl;
-      for (auto&& in : realm->inodes_with_caps) {
-	queue_cap_snap(in, snapc);
-      }
-    } else {
-      ldout(cct, 10) << " no new snap on " << *realm << dendl;
-    }
-    put_snap_realm(realm);
-  }
-
-  if (realm_ret)
-    *realm_ret = first_realm;
-  else
-    put_snap_realm(first_realm);
-}
-
-void Client::handle_snap(const MConstRef<MClientSnap>& m)
-{
-  ldout(cct, 10) << __func__ << " " << *m << dendl;
-  mds_rank_t mds = mds_rank_t(m->get_source().num());
-
-  std::scoped_lock cl(client_lock);
-  auto session = _get_mds_session(mds, m->get_connection().get());
-  if (!session) {
-    return;
-  }
-  if (maybe_defer_mds_msg(session.get(), m)) {
-    return;
-  }
-
-  _handle_snap(session.get(), m);
-}
-
-void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  got_mds_push(session);
-
-  map<Inode*, SnapContext> to_move;
-  SnapRealm *realm = 0;
-
-  if (m->head.op == CEPH_SNAP_OP_SPLIT) {
-    ceph_assert(m->head.split);
-    auto p = m->bl.cbegin();
-    auto [info, _] = get_snap_realm_info(session, p);
-    ceph_assert(info.ino() == m->head.split);
-    
-    // flush, then move, ino's.
-    realm = get_snap_realm(info.ino());
-    ldout(cct, 10) << " splitting off " << *realm << dendl;
-    for (auto& ino : m->split_inos) {
-      vinodeno_t vino(ino, CEPH_NOSNAP);
-      auto it = inode_map.find(vino);
-      if (it != inode_map.end()) {
-	Inode *in = it->second;
-	if (!in->snaprealm || in->snaprealm == realm)
-	  continue;
-	if (in->snaprealm->created > info.created()) {
-	  ldout(cct, 10) << " NOT moving " << *in << " from _newer_ realm " 
-		   << *in->snaprealm << dendl;
-	  continue;
-	}
-	ldout(cct, 10) << " moving " << *in << " from " << *in->snaprealm << dendl;
-
-
-	in->snaprealm_item.remove_myself();
-	to_move[in] = in->snaprealm->get_snap_context();
-	put_snap_realm(in->snaprealm);
-      }
-    }
-
-    // move child snaprealms, too
-    for (auto& child_realm : m->split_realms) {
-      ldout(cct, 10) << "adjusting snaprealm " << child_realm << " parent" << dendl;
-      SnapRealm *child = get_snap_realm_maybe(child_realm);
-      if (!child)
-	continue;
-      adjust_realm_parent(child, realm->ino);
-      put_snap_realm(child);
-    }
-  }
-
-  update_snap_trace(session, m->bl, NULL, m->head.op != CEPH_SNAP_OP_DESTROY);
-
-  if (realm) {
-    for (auto p = to_move.begin(); p != to_move.end(); ++p) {
-      Inode *in = p->first;
-      in->snaprealm = realm;
-      realm->inodes_with_caps.push_back(&in->snaprealm_item);
-      realm->nref++;
-      // queue for snap writeback
-      if (has_new_snaps(p->second, realm->get_snap_context()))
-	queue_cap_snap(in, p->second);
-    }
-    put_snap_realm(realm);
-  }
-}
 
 void Client::handle_quota(const MConstRef<MClientQuota>& m)
 {
@@ -5943,6 +4327,7 @@ void Client::handle_quota(const MConstRef<MClientQuota>& m)
   }
 }
 
+
 void Client::handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -5958,319 +4343,6 @@ void Client::handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m)
   }
 }
 
-void Client::handle_caps(const MConstRef<MClientCaps>& m)
-{
-  mds_rank_t mds = mds_rank_t(m->get_source().num());
-
-  std::scoped_lock cl(client_lock);
-  auto session = _get_mds_session(mds, m->get_connection().get());
-  if (!session) {
-    return;
-  }
-  if (maybe_defer_mds_msg(session.get(), m)) {
-    return;
-  }
-
-  _handle_caps(session.get(), m);
-}
-
-void Client::_handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  mds_rank_t mds = session->mds_num;
-
-  if (m->osd_epoch_barrier && !objecter->have_map(m->osd_epoch_barrier)) {
-    // Pause RADOS operations until we see the required epoch
-    objecter->set_epoch_barrier(m->osd_epoch_barrier);
-  }
-
-  if (m->osd_epoch_barrier > cap_epoch_barrier) {
-    // Record the barrier so that we will transmit it to MDS when releasing
-    set_cap_epoch_barrier(m->osd_epoch_barrier);
-  }
-
-  got_mds_push(session);
-
-  // check whether the current inode is under subvolume for metrics collection
-  if (m->subvolume_id > 0) {
-    ldout(cct, 10) << __func__ << " adding " << m->get_ino() << " to subvolume tracker " << m->subvolume_id << dendl;
-    subvolume_tracker->add_inode(m->get_ino(), m->subvolume_id);
-  }
-
-  bool do_cap_release = false;
-  Inode *in = nullptr;
-  vinodeno_t vino(m->get_ino(), CEPH_NOSNAP);
-  if (auto it = inode_map.find(vino); it != inode_map.end()) {
-    in = it->second;
-
-    /* MDS maybe waiting for cap release with increased seq */
-    switch (m->get_op()) {
-      case CEPH_CAP_OP_REVOKE:
-      case CEPH_CAP_OP_GRANT:
-        if (!in->caps.count(mds)) {
-	  do_cap_release = true;
-          ldout(cct, 5) << __func__ << " vino " << vino << " don't have cap "
-                        << m->get_cap_id() << " op " << m->get_op()
-                        << ", immediately releasing" << dendl;
-	}
-    }
-  } else {
-    /* MDS maybe waiting for cap release with increased seq */
-    switch (m->get_op()) {
-      case CEPH_CAP_OP_IMPORT:
-      case CEPH_CAP_OP_REVOKE:
-      case CEPH_CAP_OP_GRANT:
-	do_cap_release = true;
-        ldout(cct, 5) << __func__ << " don't have vino " << vino << " op "
-                      << m->get_op() << ", immediately releasing" << dendl;
-	break;
-      default:
-        ldout(cct, 5) << __func__ << " don't have vino " << vino << ", dropping" << dendl;
-	return;
-    }
-  }
-
-  // In case the mds is waiting on e.g. a revocation
-  if (do_cap_release) {
-    session->enqueue_cap_release(
-      m->get_ino(),
-      m->get_cap_id(),
-      m->get_seq(),
-      m->get_mseq(),
-      cap_epoch_barrier);
-
-    flush_cap_releases();
-    return;
-  }
-
-  switch (m->get_op()) {
-    case CEPH_CAP_OP_EXPORT: return handle_cap_export(session, in, m);
-    case CEPH_CAP_OP_FLUSHSNAP_ACK: return handle_cap_flushsnap_ack(session, in, m);
-    case CEPH_CAP_OP_IMPORT: /* no return */ handle_cap_import(session, in, m);
-  }
-
-  if (auto it = in->caps.find(mds); it != in->caps.end()) {
-    Cap &cap = in->caps.at(mds);
-
-    switch (m->get_op()) {
-      case CEPH_CAP_OP_TRUNC: return handle_cap_trunc(session, in, m);
-      case CEPH_CAP_OP_IMPORT:
-      case CEPH_CAP_OP_REVOKE:
-      case CEPH_CAP_OP_GRANT: return handle_cap_grant(session, in, &cap, m);
-      case CEPH_CAP_OP_FLUSH_ACK: return handle_cap_flush_ack(session, in, &cap, m);
-    }
-  } else {
-    ldout(cct, 5) << __func__ << " don't have " << *in << " cap on mds." << mds << dendl;
-    return;
-  }
-}
-
-void Client::handle_cap_import(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
-{
-  mds_rank_t mds = session->mds_num;
-
-  ldout(cct, 5) << __func__ << " ino " << m->get_ino() << " mseq " << m->get_mseq()
-		<< " IMPORT from mds." << mds << dendl;
-
-  const mds_rank_t peer_mds = mds_rank_t(m->peer.mds);
-  Cap *cap = NULL;
-  UserPerm cap_perms;
-  if (auto it = in->caps.find(peer_mds); m->peer.cap_id && it != in->caps.end()) {
-    cap = &it->second;
-    cap_perms = cap->latest_perms;
-  }
-
-  // add/update it
-  SnapRealm *realm = NULL;
-  update_snap_trace(session, m->snapbl, &realm);
-
-  int issued = m->get_caps();
-  int wanted = m->get_wanted();
-  add_update_cap(in, session, m->get_cap_id(),
-		 issued, wanted, m->get_seq(), m->get_mseq(),
-		 m->get_realm(), CEPH_CAP_FLAG_AUTH, cap_perms);
-  
-  if (cap && cap->cap_id == m->peer.cap_id) {
-      remove_cap(cap, (m->peer.flags & CEPH_CAP_FLAG_RELEASE));
-  }
-
-  if (realm)
-    put_snap_realm(realm);
-  
-  if (in->auth_cap && in->auth_cap->session == session) {
-    if (!(wanted & CEPH_CAP_ANY_FILE_WR) ||
-	in->requested_max_size > m->get_max_size()) {
-      in->requested_max_size = 0;
-      ldout(cct, 15) << "reset requested_max_size after cap import" << dendl;
-    }
-    // reflush any/all caps (if we are now the auth_cap)
-    kick_flushing_caps(in, session);
-  }
-}
-
-void Client::handle_cap_export(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
-{
-  mds_rank_t mds = session->mds_num;
-
-  ldout(cct, 5) << __func__ << " ino " << m->get_ino() << " mseq " << m->get_mseq()
-		<< " EXPORT from mds." << mds << dendl;
-
-  auto it = in->caps.find(mds);
-  if (it != in->caps.end()) {
-    Cap &cap = it->second;
-    if (cap.cap_id == m->get_cap_id()) {
-      if (m->peer.cap_id) {
-	const auto peer_mds = mds_rank_t(m->peer.mds);
-        auto tsession = _get_or_open_mds_session(peer_mds);
-        auto it = in->caps.find(peer_mds);
-        if (it != in->caps.end()) {
-	  Cap &tcap = it->second;
-	  if (tcap.cap_id == m->peer.cap_id &&
-	      ceph_seq_cmp(tcap.seq, m->peer.issue_seq) < 0) {
-	    tcap.cap_id = m->peer.cap_id;
-	    tcap.seq = m->peer.issue_seq - 1;
-	    tcap.issue_seq = m->peer.issue_seq - 1;
-	    tcap.issued |= cap.issued;
-	    tcap.implemented |= cap.issued;
-	    if (&cap == in->auth_cap)
-	      in->auth_cap = &tcap;
-	    if (in->auth_cap == &tcap && in->flushing_cap_item.is_on_list())
-	      adjust_session_flushing_caps(in, session, tsession.get());
-	  }
-        } else {
-	  add_update_cap(in, tsession.get(), m->peer.cap_id, cap.issued, 0,
-		         m->peer.issue_seq - 1, m->peer.mseq, (uint64_t)-1,
-		         &cap == in->auth_cap ? CEPH_CAP_FLAG_AUTH : 0,
-		         cap.latest_perms);
-        }
-      } else {
-	if (cap.wanted | cap.issued)
-	  in->flags |= I_CAP_DROPPED;
-      }
-
-      remove_cap(&cap, false);
-    }
-  }
-}
-
-void Client::handle_cap_trunc(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
-{
-  mds_rank_t mds = session->mds_num;
-  ceph_assert(in->caps.count(mds));
-
-  uint64_t size = m->effective_size();
-  ldout(cct, 10) << __func__ << " on ino " << *in
-	   << " size " << in->effective_size() << " -> " << size
-	   << dendl;
-
-  int issued;
-  in->caps_issued(&issued);
-  issued |= in->caps_dirty();
-  update_inode_file_size(in, issued, size, m->get_truncate_seq(),
-                         m->get_truncate_size());
-}
-
-void Client::handle_cap_flush_ack(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m)
-{
-  ceph_tid_t flush_ack_tid = m->get_client_tid();
-  int dirty = m->get_dirty();
-  int cleaned = 0;
-  int flushed = 0;
-
-  auto it = in->flushing_cap_tids.begin();
-  if (it->first < flush_ack_tid) {
-       ldout(cct, 0) << __func__ << " mds." << session->mds_num
-                   << " got unexpected flush ack tid " << flush_ack_tid
-                   << " expected is " << it->first << dendl;
-  }
-  for (; it != in->flushing_cap_tids.end(); ) {
-    if (!it->second) {
-      // cap snap
-      ++it;
-      continue;
-    }
-    if (it->first == flush_ack_tid)
-      cleaned = it->second;
-    if (it->first <= flush_ack_tid) {
-      session->flushing_caps_tids.erase(it->first);
-      in->flushing_cap_tids.erase(it++);
-      ++flushed;
-      continue;
-    }
-    cleaned &= ~it->second;
-    if (!cleaned)
-      break;
-    ++it;
-  }
-
-  ldout(cct, 5) << __func__ << " mds." << session->mds_num
-	  << " cleaned " << ccap_string(cleaned) << " on " << *in
-	  << " with " << ccap_string(dirty) << dendl;
-
-  if (!cleaned) {
-    ldout(cct, 10) << " tid " << m->get_client_tid() << " != any cap bit tids" << dendl;
-  } else {
-    if (in->flushing_caps) {
-      ldout(cct, 5) << "  flushing_caps " << ccap_string(in->flushing_caps)
-	      << " -> " << ccap_string(in->flushing_caps & ~cleaned) << dendl;
-      in->flushing_caps &= ~cleaned;
-      if (in->flushing_caps == 0) {
-	ldout(cct, 10) << " " << *in << " !flushing" << dendl;
-	num_flushing_caps--;
-       if (in->flushing_cap_tids.empty())
-	  in->flushing_cap_item.remove_myself();
-      }
-    }
-  }
-
-  if (flushed) {
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(in);
-    if (session->flushing_caps_tids.empty() ||
-	*session->flushing_caps_tids.begin() > flush_ack_tid)
-      sync_cond.notify_all();
-  }
-
-  if (cleaned && !in->caps_dirty()) {
-    put_inode(in);
-  }
-}
-
-
-void Client::handle_cap_flushsnap_ack(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
-{
-  ceph_tid_t flush_ack_tid = m->get_client_tid();
-  mds_rank_t mds = session->mds_num;
-  ceph_assert(in->caps.count(mds));
-  snapid_t follows = m->get_snap_follows();
-
-  if (auto it = in->cap_snaps.find(follows); it != in->cap_snaps.end()) {
-    auto& capsnap = it->second;
-    if (flush_ack_tid != capsnap.flush_tid) {
-      ldout(cct, 10) << " tid " << flush_ack_tid << " != " << capsnap.flush_tid << dendl;
-    } else {
-      InodeRef tmp_ref(in);
-      ldout(cct, 5) << __func__ << " mds." << mds << " flushed snap follows " << follows
-	      << " on " << *in << dendl;
-      session->flushing_caps_tids.erase(capsnap.flush_tid);
-      in->flushing_cap_tids.erase(capsnap.flush_tid);
-      if (in->flushing_caps == 0 && in->flushing_cap_tids.empty())
-	in->flushing_cap_item.remove_myself();
-      in->cap_snaps.erase(it);
-
-      ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-      signal_caps_inode(in);
-      if (session->flushing_caps_tids.empty() ||
-	  *session->flushing_caps_tids.begin() > flush_ack_tid)
-	sync_cond.notify_all();
-    }
-  } else {
-    ldout(cct, 5) << __func__ << " DUP(?) mds." << mds << " flushed snap follows " << follows
-	    << " on " << *in << dendl;
-    // we may not have it if we send multiple FLUSHSNAP requests and (got multiple FLUSHEDSNAPs back)
-  }
-}
 
 class C_Client_DentryInvalidate : public Context  {
 private:
@@ -6298,251 +4370,10 @@ public:
     ceph_assert(ceph_mutex_is_not_locked_by_me(client->client_lock));
     client->_async_dentry_invalidate(dirino, ino, name);
   }
-};
-
-void Client::_async_dentry_invalidate(vinodeno_t dirino, vinodeno_t ino, string& name)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  ldout(cct, 10) << __func__ << " '" << name << "' ino " << ino
-		 << " in dir " << dirino << dendl;
-  dentry_invalidate_cb(callback_handle, dirino, ino, name.c_str(), name.length());
 }
+;
 
-void Client::_schedule_invalidate_dentry_callback(Dentry *dn, bool del)
-{
-  if (dentry_invalidate_cb && dn->inode->ll_ref > 0)
-    async_dentry_invalidator.queue(new C_Client_DentryInvalidate(this, dn, del));
-}
 
-void Client::_try_to_trim_inode(Inode *in, bool sched_inval)
-{
-  int ref = in->get_nref();
-  ldout(cct, 5) << __func__ << " in " << *in <<dendl;
-
-  if (in->dir && !in->dir->dentries.empty()) {
-    for (auto p = in->dir->dentries.begin();
-	 p != in->dir->dentries.end(); ) {
-      Dentry *dn = p->second;
-      ++p;
-      /* rmsnap removes whole subtree, need trim inodes recursively.
-       * we don't need to invalidate dentries recursively. because
-       * invalidating a directory dentry effectively invalidate
-       * whole subtree */
-      if (in->snapid != CEPH_NOSNAP && dn->inode && dn->inode->is_dir())
-	_try_to_trim_inode(dn->inode.get(), false);
-
-      if (dn->lru_is_expireable())
-	unlink(dn, true, false);  // keep dir, drop dentry
-    }
-    if (in->dir->dentries.empty()) {
-      close_dir(in->dir);
-      --ref;
-    }
-  }
-
-  if (ref > 1 && (in->flags & I_SNAPDIR_OPEN)) {
-    InodeRef snapdir = open_snapdir(in);
-    _try_to_trim_inode(snapdir.get(), false);
-    --ref;
-  }
-
-  if (ref > 1) {
-    auto q = in->dentries.begin();
-    while (q != in->dentries.end()) {
-      Dentry *dn = *q;
-      ++q;
-      if( in->ll_ref > 0 && sched_inval) {
-        // FIXME: we play lots of unlink/link tricks when handling MDS replies,
-        //        so in->dentries doesn't always reflect the state of kernel's dcache.
-        _schedule_invalidate_dentry_callback(dn, true);
-      }
-      unlink(dn, true, true);
-    }
-  }
-}
-
-void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m)
-{
-  mds_rank_t mds = session->mds_num;
-  int used = get_caps_used(in);
-  int wanted = in->caps_wanted();
-  int flags = 0;
-
-  const unsigned new_caps = m->get_caps();
-  const bool was_stale = session->cap_gen > cap->gen;
-  ldout(cct, 5) << __func__ << " on in " << m->get_ino() 
-		<< " mds." << mds << " seq " << m->get_seq()
-		<< " caps now " << ccap_string(new_caps)
-		<< " was " << ccap_string(cap->issued)
-		<< (was_stale ? " (stale)" : "") << dendl;
-
-  if (was_stale)
-      cap->issued = cap->implemented = CEPH_CAP_PIN;
-  cap->seq = m->get_seq();
-  cap->gen = session->cap_gen;
-
-  check_cap_issue(in, new_caps);
-
-  // update inode
-  int issued;
-  in->caps_issued(&issued);
-  issued |= in->caps_dirty();
-
-  if ((new_caps & CEPH_CAP_AUTH_SHARED) &&
-      !(issued & CEPH_CAP_AUTH_EXCL)) {
-    in->mode = m->head.mode;
-    in->uid = m->head.uid;
-    in->gid = m->head.gid;
-    in->btime = m->btime;
-  }
-  bool deleted_inode = false;
-  if ((new_caps & CEPH_CAP_LINK_SHARED) &&
-      !(issued & CEPH_CAP_LINK_EXCL)) {
-    in->nlink = m->head.nlink;
-    if (in->nlink == 0)
-      deleted_inode = true;
-  }
-  if (!(issued & CEPH_CAP_XATTR_EXCL) &&
-      m->xattrbl.length() &&
-      m->head.xattr_version > in->xattr_version) {
-    auto p = m->xattrbl.cbegin();
-    decode(in->xattrs, p);
-    in->xattr_version = m->head.xattr_version;
-  }
-
-  if ((new_caps & CEPH_CAP_FILE_SHARED) && m->dirstat_is_valid()) {
-    in->dirstat.nfiles = m->get_nfiles();
-    in->dirstat.nsubdirs = m->get_nsubdirs();
-  }
-
-  if (new_caps & CEPH_CAP_ANY_RD) {
-    update_inode_file_time(in, issued, m->get_time_warp_seq(),
-			   m->get_ctime(), m->get_mtime(), m->get_atime());
-  }
-
-  if (new_caps & (CEPH_CAP_ANY_FILE_RD | CEPH_CAP_ANY_FILE_WR)) {
-    in->layout = m->get_layout();
-    update_inode_file_size(in, issued, m->effective_size(),
-			   m->get_truncate_seq(), m->get_truncate_size());
-  }
-
-  if (m->inline_version > in->inline_version) {
-    in->inline_data = m->inline_data;
-    in->inline_version = m->inline_version;
-  }
-
-  /* always take a newer change attr */
-  if (m->get_change_attr() > in->change_attr)
-    in->change_attr = m->get_change_attr();
-
-  // max_size
-  if (cap == in->auth_cap &&
-      (new_caps & CEPH_CAP_ANY_FILE_WR) &&
-      (m->get_max_size() != in->max_size)) {
-    ldout(cct, 10) << "max_size " << in->max_size << " -> " << m->get_max_size() << dendl;
-    in->max_size = m->get_max_size();
-    if (in->max_size > in->wanted_max_size) {
-      in->wanted_max_size = 0;
-      in->requested_max_size = 0;
-    }
-  }
-
-  bool check = false;
-  if ((was_stale || m->get_op() == CEPH_CAP_OP_IMPORT) &&
-      (wanted & ~(cap->wanted | new_caps))) {
-    // If mds is importing cap, prior cap messages that update 'wanted'
-    // may get dropped by mds (migrate seq mismatch).
-    //
-    // We don't send cap message to update 'wanted' if what we want are
-    // already issued. If mds revokes caps, cap message that releases caps
-    // also tells mds what we want. But if caps got revoked by mds forcedly
-    // (session stale). We may haven't told mds what we want.
-    check = true;
-  }
-
-  if (new_caps != CEPH_CAP_PIN && in->is_under_quarantine()) {
-    if (m->oserrno == 0) {
-      in->del_quarantine();
-    }
-  }
-
-  // update caps
-  auto revoked = cap->issued & ~new_caps;
-  if (revoked) {
-    inc_caps_revoke();
-    ldout(cct, 10) << "  revocation of " << ccap_string(revoked) << dendl;
-    cap->issued = new_caps;
-    cap->implemented |= new_caps;
-
-    if (m->oserrno == -EQUARANTINED) {
-      in->set_quarantine();
-    }
-
-    // recall delegations if we're losing caps necessary for them
-    if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_RD))
-      in->recall_deleg(false);
-    else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
-      in->recall_deleg(true);
-
-    used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
-    if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
-	!_flush(in, new C_Client_FlushComplete(this, in))) {
-      // waitin' for flush
-    } else if (used & revoked & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO)) {
-      if (_release(in)) {
-        check = true;
-        flags = CHECK_CAPS_NODELAY;
-      }
-    } else {
-      cap->wanted = 0; // don't let check_caps skip sending a response to MDS
-      check = true;
-      flags = CHECK_CAPS_NODELAY;
-    }
-  } else if (cap->issued == new_caps) {
-    ldout(cct, 10) << "  caps unchanged at " << ccap_string(cap->issued) << dendl;
-  } else {
-    inc_caps_grant();
-    ldout(cct, 10) << "  grant, new caps are " << ccap_string(new_caps & ~cap->issued) << dendl;
-    cap->issued = new_caps;
-    cap->implemented |= new_caps;
-
-    if (cap == in->auth_cap) {
-      // non-auth MDS is revoking the newly grant caps ?
-      for (const auto &p : in->caps) {
-	if (&p.second == cap)
-	  continue;
-	if (p.second.implemented & ~p.second.issued & new_caps) {
-	  check = true;
-	  break;
-	}
-      }
-    }
-  }
-
-  // just in case the caps was released just before we get the revoke msg
-  if (!check && m->get_op() == CEPH_CAP_OP_REVOKE) {
-    cap->wanted = 0; // don't let check_caps skip sending a response to MDS
-    check = true;
-    flags = CHECK_CAPS_NODELAY;
-  }
-
-  if (check)
-    check_caps(in, flags);
-
-  // wake up waiters
-  if (new_caps || in->is_under_quarantine()) {
-    in->qtine_errno = m->get_errno();
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(in);
-  }
-
-  // may drop inode's last ref
-  if (deleted_inode)
-    _try_to_trim_inode(in, true);
-}
 
 int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
 {
@@ -6610,6 +4441,7 @@ int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
   return -EACCES;
 }
 
+
 int Client::inode_permission(const InodeRef& in, const UserPerm& perms, unsigned want)
 {
   if (perms.uid() == 0) {
@@ -6633,6 +4465,7 @@ int Client::inode_permission(const InodeRef& in, const UserPerm& perms, unsigned
   return 0;
 }
 
+
 int Client::xattr_permission(Inode *in, const char *name, unsigned want,
 			     const UserPerm& perms)
 {
@@ -6652,10 +4485,12 @@ out:
   return r;
 }
 
+
 std::ostream& operator<<(std::ostream &out, const UserPerm& perm) {
   out << "UserPerm(uid: " << perm.uid() << ", gid: " << perm.gid() << ")";
   return out;
 }
+
 
 int Client::may_setattr(const InodeRef& in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms)
@@ -6731,6 +4566,7 @@ out:
   return r;
 }
 
+
 int Client::may_open(const InodeRef& in, int flags, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *in << "; " << perms << dendl;
@@ -6777,6 +4613,7 @@ out:
   return r;
 }
 
+
 int Client::may_lookup(const InodeRef& dir, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *dir << "; " << perms << dendl;
@@ -6790,6 +4627,7 @@ out:
   ldout(cct, 3) << __func__ << " " << dir << " = " << r <<  dendl;
   return r;
 }
+
 
 int Client::may_create(const InodeRef& dir, const UserPerm& perms)
 {
@@ -6808,6 +4646,7 @@ out:
   return r;
 }
 
+
 filepath Client::walk_dentry_result::getpath() const
 {
   ceph_assert(diri);
@@ -6818,6 +4657,7 @@ filepath Client::walk_dentry_result::getpath() const
   }
   return path;
 }
+
 
 
 void Client::walk_dentry_result::print(std::ostream& os) const
@@ -6836,6 +4676,7 @@ void Client::walk_dentry_result::print(std::ostream& os) const
   }
   os << ")";
 }
+
 
 int Client::may_delete(const walk_dentry_result& wdr, const UserPerm& perms, bool check_perms)
 {
@@ -6859,6 +4700,7 @@ out:
   return r;
 }
 
+
 int Client::may_delete(const char *relpath, const UserPerm& perms) {
   ldout(cct, 20) << __func__ << " " << relpath << "; " << perms << dendl;
 
@@ -6881,6 +4723,7 @@ int Client::may_delete(const char *relpath, const UserPerm& perms) {
 
   return 0;
 }
+
 
 int Client::may_hardlink(const InodeRef& in, const UserPerm& perms)
 {
@@ -6910,6 +4753,7 @@ out:
   return r;
 }
 
+
 int Client::_getattr_for_perm(const InodeRef& in, const UserPerm& perms)
 {
   int mask = CEPH_STAT_CAP_MODE;
@@ -6921,11 +4765,13 @@ int Client::_getattr_for_perm(const InodeRef& in, const UserPerm& perms)
   return _getattr(in, mask, perms, force);
 }
 
+
 vinodeno_t Client::_get_vino(Inode *in)
 {
   /* The caller must hold the client lock */
   return vinodeno_t(in->ino, in->snapid);
 }
+
 
 /**
  * Resolve an MDS spec to a list of MDS daemon GIDs.
@@ -7012,6 +4858,7 @@ int Client::resolve_mds(
 }
 
 
+
 /**
  * Authenticate with mon and establish global ID
  */
@@ -7035,6 +4882,7 @@ int Client::authenticate()
 
   return 0;
 }
+
 
 int Client::fetch_fsmap(bool user)
 {
@@ -7080,6 +4928,7 @@ int Client::fetch_fsmap(bool user)
 		 << fsmap_latest << dendl;
   return 0;
 }
+
 
 /**
  *
@@ -7185,6 +5034,7 @@ int Client::mds_command(
   return 0;
 }
 
+
 bool Client::handle_command_reply(const MConstRef<MCommandReply>& m)
 {
   ceph_tid_t const tid = m->get_tid();
@@ -7238,6 +5088,7 @@ bool Client::handle_command_reply(const MConstRef<MCommandReply>& m)
   return true;
 }
 
+
 // -------------------
 // MOUNT
 
@@ -7280,6 +5131,7 @@ int Client::subscribe_mdsmap(const std::string &fs_name)
 
   return 0;
 }
+
 
 int Client::mount(const std::string &mount_root, const UserPerm& perms,
 		  bool require_mds, const std::string &fs_name)
@@ -7401,6 +5253,7 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
   return 0;
 }
 
+
 // UNMOUNT
 
 void Client::_close_sessions()
@@ -7442,6 +5295,7 @@ void Client::_close_sessions()
   }
 }
 
+
 void Client::flush_mdlog_sync(Inode *in)
 {
   if (in->unsafe_ops.empty()) {
@@ -7462,6 +5316,7 @@ void Client::flush_mdlog_sync(Inode *in)
   }
 }
 
+
 void Client::flush_mdlog_sync()
 {
   if (mds_requests.empty())
@@ -7470,6 +5325,7 @@ void Client::flush_mdlog_sync()
     flush_mdlog(p.second.get());
   }
 }
+
 
 void Client::flush_mdlog(MetaSession *session)
 {
@@ -7481,6 +5337,7 @@ void Client::flush_mdlog(MetaSession *session)
     session->con->send_message2(std::move(m));
   }
 }
+
 
 
 void Client::_abort_mds_sessions(int err)
@@ -7510,6 +5367,7 @@ void Client::_abort_mds_sessions(int err)
     _closed_mds_session(session.get(), err);
   }
 }
+
 
 void Client::_unmount(bool abort)
 {
@@ -7683,17 +5541,20 @@ void Client::_unmount(bool abort)
   ldout(cct, 2) << "unmounted." << dendl;
 }
 
+
 void Client::unmount()
 {
   ldout(cct, 2) << __func__ << dendl;
   _unmount(false);
 }
 
+
 void Client::abort_conn()
 {
   ldout(cct, 2) << __func__ << dendl;
   _unmount(true);
 }
+
 
 #if defined(__linux__)
 int Client::fscrypt_dummy_encryption() {
@@ -7740,6 +5601,7 @@ int Client::fscrypt_dummy_encryption() {
     }
     return r;
 }
+
 #endif
 void Client::flush_cap_releases()
 {
@@ -7770,6 +5632,7 @@ void Client::flush_cap_releases()
   }
 }
 
+
 void Client::renew_and_flush_cap_releases()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -7783,6 +5646,7 @@ void Client::renew_and_flush_cap_releases()
     flush_cap_releases();
   }
 }
+
 
 void Client::tick()
 {
@@ -7852,6 +5716,7 @@ void Client::tick()
   }
 }
 
+
 void Client::start_tick_thread()
 {
   upkeeper = std::thread([this]() {
@@ -7882,6 +5747,7 @@ void Client::start_tick_thread()
   });
 }
 
+
 void Client::collect_and_send_metrics() {
   ldout(cct, 20) << __func__ << dendl;
 
@@ -7891,6 +5757,7 @@ void Client::collect_and_send_metrics() {
   // to send these metrics to MDS rank0.
   collect_and_send_global_metrics();
 }
+
 
 void Client::collect_and_send_global_metrics() {
   ldout(cct, 20) << __func__ << dendl;
@@ -8018,6 +5885,7 @@ void Client::collect_and_send_global_metrics() {
   session->con->send_message2(make_message<MClientMetrics>(std::move(message)));
 }
 
+
 void Client::renew_caps()
 {
   ldout(cct, 10) << "renew_caps()" << dendl;
@@ -8030,6 +5898,7 @@ void Client::renew_caps()
   }
 }
 
+
 void Client::renew_caps(MetaSession *session)
 {
   ldout(cct, 10) << "renew_caps mds." << session->mds_num << dendl;
@@ -8039,6 +5908,7 @@ void Client::renew_caps(MetaSession *session)
   m->oldest_client_tid = oldest_tid;
   session->con->send_message2(std::move(m));
 }
+
 
 
 // ===============================================================
@@ -8068,6 +5938,7 @@ int Client::_do_lookup(const InodeRef& dir, const string& name, int mask,
   return r;
 }
 
+
 bool Client::_dentry_valid(const Dentry *dn)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -8090,6 +5961,7 @@ bool Client::_dentry_valid(const Dentry *dn)
   dlease_miss();
   return false;
 }
+
 
 int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& alternate_name, int mask, InodeRef *target, const UserPerm& perms, bool is_rename)
 {
@@ -8243,6 +6115,7 @@ relookup:
   return r;
 }
 
+
 Dentry *Client::get_or_create(Inode *dir, const std::string& name)
 {
   // lookup
@@ -8254,6 +6127,7 @@ Dentry *Client::get_or_create(Inode *dir, const std::string& name)
   else // otherwise link up a new one
     return link(dir->dir, name, NULL, NULL);
 }
+
 
 int Client::walk(std::string_view path, walk_dentry_result* wdr, const UserPerm& perms, bool followsym)
 {
@@ -8271,6 +6145,7 @@ int Client::walk(std::string_view path, walk_dentry_result* wdr, const UserPerm&
   return r;
 }
 
+
 int Client::path_walk(InodeRef dirinode, const filepath& origpath, InodeRef *end, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options)
 {
   walk_dentry_result wdr;
@@ -8278,6 +6153,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath, InodeRef *end
   *end = std::move(wdr.target);
   return rc;
 }
+
 
 int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 		      walk_dentry_result* result, const UserPerm& perms,
@@ -8435,6 +6311,7 @@ out:
 }
 
 
+
 // namespace ops
 
 int Client::do_link(const char *relexisting, const char *relpath, const UserPerm& perm, std::string alternate_name)
@@ -8451,10 +6328,12 @@ int Client::do_link(const char *relexisting, const char *relpath, const UserPerm
   return _link(cwd.get(), relexisting, cwd.get(), relpath, perm, std::move(alternate_name));
 }
 
+
 int Client::unlink(const char *relpath, const UserPerm& perm)
 {
   return unlinkat(CEPHFS_AT_FDCWD, relpath, 0, perm);
 }
+
 
 int Client::unlinkat(int dirfd, const char *relpath, int flags, const UserPerm& perm)
 {
@@ -8484,6 +6363,7 @@ int Client::unlinkat(int dirfd, const char *relpath, int flags, const UserPerm& 
   return r;
 }
 
+
 int Client::do_rename(const char *relfrom, const char *relto, const UserPerm& perm, std::string alternate_name)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8497,6 +6377,7 @@ int Client::do_rename(const char *relfrom, const char *relto, const UserPerm& pe
   std::scoped_lock lock(client_lock);
   return _rename(cwd.get(), relfrom, cwd.get(), relto, perm, std::move(alternate_name));
 }
+
 
 // dirs
 
@@ -8529,6 +6410,7 @@ int Client::do_mkdirat(int dirfd, const char *relpath, mode_t mode, const UserPe
 
   return _mkdir(wdr, mode, perm, 0, {}, std::move(alternate_name), fscrypt_options);
 }
+
 
 int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
 {
@@ -8567,10 +6449,12 @@ int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
   }
 }
 
+
 int Client::rmdir(const char *relpath, const UserPerm& perms)
 {
   return unlinkat(CEPHFS_AT_FDCWD, relpath, AT_REMOVEDIR, perms);
 }
+
 
 int Client::mknod(const char *relpath, mode_t mode, const UserPerm& perms, dev_t rdev) 
 {
@@ -8586,6 +6470,7 @@ int Client::mknod(const char *relpath, mode_t mode, const UserPerm& perms, dev_t
   std::scoped_lock lock(client_lock);
   return _mknod(cwd.get(), relpath, mode, rdev, perms);
 }
+
 
 // symlinks
   
@@ -8611,10 +6496,12 @@ int Client::do_symlinkat(const char *target, int dirfd, const char *relpath, con
   return _symlink(dirinode.get(), relpath, target, perms, std::move(alternate_name), 0, fscrypt_options);
 }
 
+
 int Client::readlink(const char *relpath, char *buf, loff_t size, const UserPerm& perms)
 {
   return readlinkat(CEPHFS_AT_FDCWD, relpath, buf, size, perms);
 }
+
 
 int Client::readlinkat(int dirfd, const char *relpath, char *buf, loff_t size, const UserPerm& perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8636,6 +6523,7 @@ int Client::readlinkat(int dirfd, const char *relpath, char *buf, loff_t size, c
 
   return _readlink(dirinode, relpath, buf, size, perms);
 }
+
 
 int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size_t size, const UserPerm& perms)
 {
@@ -8681,6 +6569,7 @@ int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size
 }
 
 
+
 // inode stuff
 
 int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool force)
@@ -8712,6 +6601,7 @@ int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool f
   ldout(cct, 10) << __func__ << " result=" << res << dendl;
   return res;
 }
+
 
 int Client::_getvxattr(
   Inode *in,
@@ -8765,6 +6655,7 @@ int Client::_getvxattr(
   return res;
 }
 
+
 bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
 {
   auto it = metadata.find("root");
@@ -8784,6 +6675,7 @@ bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
 
   return true;
 }
+
 
 int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms, InodeRef *inp,
@@ -9234,6 +7126,7 @@ out:
   return res;
 }
 
+
 /* Note that we only care about attrs that setattr cares about */
 void Client::stat_to_statx(struct stat *st, struct ceph_statx *stx)
 {
@@ -9255,6 +7148,7 @@ void Client::stat_to_statx(struct stat *st, struct ceph_statx *stx)
 #endif
 }
 
+
 int Client::__setattrx(Inode *in, struct ceph_statx *stx, int mask,
 		       const UserPerm& perms, InodeRef *inp)
 {
@@ -9270,6 +7164,7 @@ int Client::__setattrx(Inode *in, struct ceph_statx *stx, int mask,
   return ret;
 }
 
+
 int Client::_setattrx(const InodeRef &in, struct ceph_statx *stx, int mask,
 		      const UserPerm& perms)
 {
@@ -9284,6 +7179,7 @@ int Client::_setattrx(const InodeRef &in, struct ceph_statx *stx, int mask,
   }
   return __setattrx(in.get(), stx, mask, perms);
 }
+
 
 int Client::_setattr(const InodeRef &in, struct stat *attr, int mask,
 		     const UserPerm& perms)
@@ -9303,6 +7199,7 @@ int Client::_setattr(const InodeRef &in, struct stat *attr, int mask,
   return _setattrx(in, &stx, mask, perms);
 }
 
+
 int Client::setattr(const char *relpath, struct stat *attr, int mask,
 		    const UserPerm& perms)
 {
@@ -9321,6 +7218,7 @@ int Client::setattr(const char *relpath, struct stat *attr, int mask,
   }
   return _setattr(in, attr, mask, perms);
 }
+
 
 int Client::setattrx(const char *relpath, struct ceph_statx *stx, int mask,
 		     const UserPerm& perms, int flags)
@@ -9343,6 +7241,7 @@ int Client::setattrx(const char *relpath, struct ceph_statx *stx, int mask,
   return _setattrx(in, stx, mask, perms);
 }
 
+
 int Client::fsetattr(int fd, struct stat *attr, int mask, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9364,6 +7263,7 @@ int Client::fsetattr(int fd, struct stat *attr, int mask, const UserPerm& perms)
   return _setattr(f->inode, attr, mask, perms);
 }
 
+
 int Client::fsetattrx(int fd, struct ceph_statx *stx, int mask, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9384,6 +7284,7 @@ int Client::fsetattrx(int fd, struct ceph_statx *stx, int mask, const UserPerm& 
 #endif
   return _setattrx(f->inode, stx, mask, perms);
 }
+
 
 int Client::stat(const char *relpath, struct stat *stbuf, const UserPerm& perms,
 		 frag_info_t *dirstat, int mask)
@@ -9412,6 +7313,7 @@ int Client::stat(const char *relpath, struct stat *stbuf, const UserPerm& perms,
   return 0;
 }
 
+
 unsigned Client::statx_to_mask(unsigned int flags, unsigned int want)
 {
   unsigned mask = 0;
@@ -9434,12 +7336,14 @@ out:
   return mask;
 }
 
+
 int Client::statx(const char *relpath, struct ceph_statx *stx,
 		  const UserPerm& perms,
 		  unsigned int want, unsigned int flags)
 {
   return statxat(CEPHFS_AT_FDCWD, relpath, stx, perms, want, flags);
 }
+
 
 int Client::lstat(const char *relpath, struct stat *stbuf,
 		  const UserPerm& perms, frag_info_t *dirstat, int mask)
@@ -9468,6 +7372,7 @@ int Client::lstat(const char *relpath, struct stat *stbuf,
   ldout(cct, 3) << __func__ << " exit (relpath " << relpath << " mask " << mask << ")" << dendl;
   return 0;
 }
+
 
 int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_info_t *rstat)
 {
@@ -9543,6 +7448,7 @@ int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_inf
 
   return in->caps_issued();
 }
+
 
 void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 {
@@ -9632,15 +7538,18 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 
 }
 
+
 void Client::touch_dn(Dentry *dn)
 {
   lru.lru_touch(dn);
 }
 
+
 int Client::chmod(const char *relpath, mode_t mode, const UserPerm& perms)
 {
   return chmodat(CEPHFS_AT_FDCWD, relpath, mode, 0, perms);
 }
+
 
 int Client::fchmod(int fd, mode_t mode, const UserPerm& perms)
 {
@@ -9664,6 +7573,7 @@ int Client::fchmod(int fd, mode_t mode, const UserPerm& perms)
   attr.st_mode = mode;
   return _setattr(f->inode, &attr, CEPH_SETATTR_MODE, perms);
 }
+
 
 int Client::chmodat(int dirfd, const char *relpath, mode_t mode, int flags,
                     const UserPerm& perms) {
@@ -9695,16 +7605,19 @@ int Client::chmodat(int dirfd, const char *relpath, mode_t mode, int flags,
   return _setattr(in, &attr, CEPH_SETATTR_MODE, perms);
 }
 
+
 int Client::lchmod(const char *relpath, mode_t mode, const UserPerm& perms)
 {
   return chmodat(CEPHFS_AT_FDCWD, relpath, mode, AT_SYMLINK_NOFOLLOW, perms);
 }
+
 
 int Client::chown(const char *relpath, uid_t new_uid, gid_t new_gid,
 		  const UserPerm& perms)
 {
   return chownat(CEPHFS_AT_FDCWD, relpath, new_uid, new_gid, 0, perms);
 }
+
 
 int Client::fchown(int fd, uid_t new_uid, gid_t new_gid, const UserPerm& perms)
 {
@@ -9734,11 +7647,13 @@ int Client::fchown(int fd, uid_t new_uid, gid_t new_gid, const UserPerm& perms)
   return _setattr(f->inode, &attr, mask, perms);
 }
 
+
 int Client::lchown(const char *relpath, uid_t new_uid, gid_t new_gid,
 		   const UserPerm& perms)
 {
   return chownat(CEPHFS_AT_FDCWD, relpath, new_uid, new_gid, AT_SYMLINK_NOFOLLOW, perms);
 }
+
 
 int Client::chownat(int dirfd, const char *relpath, uid_t new_uid, gid_t new_gid,
                     int flags, const UserPerm& perms) {
@@ -9772,6 +7687,7 @@ int Client::chownat(int dirfd, const char *relpath, uid_t new_uid, gid_t new_gid
   return _setattr(in, &attr, CEPH_SETATTR_UID|CEPH_SETATTR_GID, perms);
 }
 
+
 // for [l]utime() invoke the timeval variant as the timespec
 // variant are not yet implemented. for futime[s](), invoke
 // the timespec variant.
@@ -9787,6 +7703,7 @@ int Client::utime(const char *relpath, struct utimbuf *buf,
   return utimes(relpath, tv, perms);
 }
 
+
 int Client::lutime(const char *relpath, struct utimbuf *buf,
 		   const UserPerm& perms)
 {
@@ -9799,6 +7716,7 @@ int Client::lutime(const char *relpath, struct utimbuf *buf,
   return lutimes(relpath, tv, perms);
 }
 
+
 int Client::futime(int fd, struct utimbuf *buf, const UserPerm& perms)
 {
   struct timespec ts[2];
@@ -9809,6 +7727,7 @@ int Client::futime(int fd, struct utimbuf *buf, const UserPerm& perms)
 
   return futimens(fd, ts, perms);
 }
+
 
 int Client::utimes(const char *relpath, struct timeval times[2],
                    const UserPerm& perms)
@@ -9838,6 +7757,7 @@ int Client::utimes(const char *relpath, struct timeval times[2],
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+
 int Client::lutimes(const char *relpath, struct timeval times[2],
                     const UserPerm& perms)
 {
@@ -9866,6 +7786,7 @@ int Client::lutimes(const char *relpath, struct timeval times[2],
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+
 int Client::futimes(int fd, struct timeval times[2], const UserPerm& perms)
 {
   struct timespec ts[2];
@@ -9876,6 +7797,7 @@ int Client::futimes(int fd, struct timeval times[2], const UserPerm& perms)
 
   return futimens(fd, ts, perms);
 }
+
 
 int Client::futimens(int fd, struct timespec times[2], const UserPerm& perms)
 {
@@ -9904,6 +7826,7 @@ int Client::futimens(int fd, struct timespec times[2], const UserPerm& perms)
 
   return _setattrx(f->inode, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
+
 
 int Client::utimensat(int dirfd, const char *relpath, struct timespec times[2], int flags,
                       const UserPerm& perms) {
@@ -9946,6 +7869,7 @@ int Client::utimensat(int dirfd, const char *relpath, struct timespec times[2], 
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+
 int Client::flock(int fd, int operation, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9965,6 +7889,7 @@ int Client::flock(int fd, int operation, uint64_t owner)
   return _flock(f, operation, owner);
 }
 
+
 int Client::getlk(int fd, struct flock *fl, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9982,6 +7907,7 @@ int Client::getlk(int fd, struct flock *fl, uint64_t owner)
 
   return _getlk(fh, fl, owner);
 }
+
 
 int Client::setlk(int fd, struct flock *fl, uint64_t owner, int sleep)
 {
@@ -10002,662 +7928,15 @@ int Client::setlk(int fd, struct flock *fl, uint64_t owner, int sleep)
   return _setlk(fh, fl, owner, sleep);
 }
 
-int Client::opendir(const char *relpath, dir_result_t **dirpp, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << relpath << std::endl;
-
-  InodeRef in;
-
-  std::scoped_lock lock(client_lock);
-  if (int rc = path_walk(cwd, filepath(relpath), &in, perms, {}); rc < 0) {
-    return rc;
-  }
-  if (should_check_perms()) {
-    if (int rc = may_open(in, O_RDONLY, perms); rc < 0) {
-      return rc;
-    }
-  }
-  int r = _opendir(in.get(), dirpp, perms);
-  /* if ENOTDIR, dirpp will be an uninitialized point and it's very dangerous to access its value */
-  if (r != -ENOTDIR)
-      tout(cct) << (uintptr_t)*dirpp << std::endl;
-  return r;
-}
-
-int Client::fdopendir(int dirfd, dir_result_t **dirpp, const UserPerm &perms) {
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << dirfd << std::endl;
-
-  InodeRef dirinode;
-  std::scoped_lock locker(client_lock);
-  int r = get_fd_inode(dirfd, &dirinode);
-  if (r < 0) {
-    return r;
-  }
-
-  if (should_check_perms()) {
-    r = may_open(dirinode, O_RDONLY, perms);
-    if (r < 0) {
-      return r;
-    }
-  }
-  // Posix says that closedir will also close the file descriptor passed to fdopendir, so we associate
-  // dirfd to the new dir_result_t so that it can be closed later.
-  r = _opendir(dirinode.get(), dirpp, perms, dirfd);
-  /* if ENOTDIR, dirpp will be an uninitialized point and it's very dangerous to access its value */
-  if (r != -ENOTDIR) {
-      tout(cct) << (uintptr_t)*dirpp << std::endl;
-  }
-  return r;
-}
-
-int Client::_opendir(Inode *in, dir_result_t **dirpp, const UserPerm& perms, int fd)
-{
-  if (!in->is_dir())
-    return -ENOTDIR;
-  *dirpp = new dir_result_t(in, perms, fd);
-  opened_dirs.insert(*dirpp);
-  ldout(cct, 8) << __func__ << "(" << in->ino << ") = " << 0 << " (" << *dirpp << ")" << dendl;
-  return 0;
-}
-
-
-int Client::closedir(dir_result_t *dir) 
-{
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << (uintptr_t)dir << std::endl;
-
-  ldout(cct, 3) << __func__ << "(" << dir << ") = 0" << dendl;
-  std::scoped_lock lock(client_lock);
-  _closedir(dir);
-  return 0;
-}
-
-void Client::_closedir(dir_result_t *dirp)
-{
-  ldout(cct, 10) << __func__ << "(" << dirp << ")" << dendl;
-
-  if (dirp->inode) {
-    ldout(cct, 10) << __func__ << " detaching inode " << dirp->inode << dendl;
-    dirp->inode.reset();
-  }
-  _readdir_drop_dirp_buffer(dirp);
-  opened_dirs.erase(dirp);
-
-  /* Close the associated fd if this dir_result_t comes from an fdopendir request. */
-  if (dirp->fd >= 0) {
-    _close(dirp->fd);
-  }
-
-  delete dirp;
-}
-
-void Client::rewinddir(dir_result_t *dirp)
-{
-  ldout(cct, 3) << __func__ << "(" << dirp << ")" << dendl;
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  std::scoped_lock lock(client_lock);
-  dir_result_t *d = static_cast<dir_result_t*>(dirp);
-  _readdir_drop_dirp_buffer(d);
-  d->reset();
-}
- 
-loff_t Client::telldir(dir_result_t *dirp)
-{
-  dir_result_t *d = static_cast<dir_result_t*>(dirp);
-  ldout(cct, 3) << __func__ << "(" << dirp << ") = " << d->offset << dendl;
-  return d->offset;
-}
-
-void Client::seekdir(dir_result_t *dirp, loff_t offset)
-{
-  ldout(cct, 3) << __func__ << "(" << dirp << ", " << offset << ")" << dendl;
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return;
-
-  std::scoped_lock lock(client_lock);
-
-  if (offset == dirp->offset)
-    return;
-
-  if (offset > dirp->offset)
-    dirp->release_count = 0;   // bump if we do a forward seek
-  else
-    dirp->ordered_count = 0;   // disable filling readdir cache
-
-  if (dirp->hash_order()) {
-    if (dirp->offset > offset) {
-      _readdir_drop_dirp_buffer(dirp);
-      dirp->reset();
-    }
-  } else {
-    if (offset == 0 ||
-	dirp->buffer_frag != frag_t(dir_result_t::fpos_high(offset)) ||
-	dirp->offset_low() > dir_result_t::fpos_low(offset))  {
-      _readdir_drop_dirp_buffer(dirp);
-      dirp->reset();
-    }
-  }
-
-  dirp->offset = offset;
-}
-
-
-//struct dirent {
-//  ino_t          d_ino;       /* inode number */
-//  off_t          d_off;       /* offset to the next dirent */
-//  unsigned short d_reclen;    /* length of this record */
-//  unsigned char  d_type;      /* type of file */
-//  char           d_name[256]; /* filename */
-//};
-void Client::fill_dirent(struct dirent *de, const char *name, int type, uint64_t ino, loff_t next_off)
-{
-  size_t len = strlen(name);
-  len = std::min(len, (size_t)255);
-  memcpy(de->d_name, name, len);
-  de->d_name[len] = '\0';
-#if !defined(__CYGWIN__) && !(defined(_WIN32))
-  de->d_ino = ino;
-#if !defined(__APPLE__) && !defined(__FreeBSD__)
-  de->d_off = next_off;
-#endif
-  // Calculate the real used size of the record
-  len = (uintptr_t)&de->d_name[len] - (uintptr_t)de + 1;
-  // The record size must be a multiple of the alignment of 'struct dirent'
-  de->d_reclen = (len + alignof(struct dirent) - 1) & ~(alignof(struct dirent) - 1);
-  de->d_type = IFTODT(type);
-  ldout(cct, 10) << __func__ << " '" << de->d_name << "' -> " << inodeno_t(de->d_ino)
-	   << " type " << (int)de->d_type << " w/ next_off " << hex << next_off << dec << dendl;
-#endif
-}
-
-void Client::_readdir_next_frag(dir_result_t *dirp)
-{
-  frag_t fg = dirp->buffer_frag;
-
-  if (fg.is_rightmost()) {
-    ldout(cct, 10) << __func__ << " advance from " << fg << " to END" << dendl;
-    dirp->set_end();
-    return;
-  }
-
-  // advance
-  fg = fg.next();
-  ldout(cct, 10) << __func__ << " advance from " << dirp->buffer_frag << " to " << fg << dendl;
-
-  if (dirp->hash_order()) {
-    // keep last_name
-    int64_t new_offset = dir_result_t::make_fpos(fg.value(), 2, true);
-    if (dirp->offset < new_offset) // don't decrease offset
-      dirp->offset = new_offset;
-  } else {
-    dirp->last_name.clear();
-    dirp->offset = dir_result_t::make_fpos(fg, 2, false);
-    _readdir_rechoose_frag(dirp);
-  }
-}
-
-void Client::_readdir_rechoose_frag(dir_result_t *dirp)
-{
-  ceph_assert(dirp->inode);
-
-  if (dirp->hash_order())
-    return;
-
-  frag_t cur = frag_t(dirp->offset_high());
-  frag_t fg = dirp->inode->dirfragtree[cur.value()];
-  if (fg != cur) {
-    ldout(cct, 10) << __func__ << " frag " << cur << " maps to " << fg << dendl;
-    dirp->offset = dir_result_t::make_fpos(fg, 2, false);
-    dirp->last_name.clear();
-    dirp->next_offset = 2;
-  }
-}
-
-void Client::_readdir_drop_dirp_buffer(dir_result_t *dirp)
-{
-  ldout(cct, 10) << __func__ << " " << dirp << dendl;
-  dirp->buffer.clear();
-}
-
-int Client::_readdir_get_frag(int op, dir_result_t* dirp,
-  fill_readdir_args_cb_t fill_req_cb)
-{
-  ceph_assert(dirp);
-  ceph_assert(dirp->inode);
-
-  // get the current frag.
-  frag_t fg;
-  if (dirp->hash_order())
-    fg = dirp->inode->dirfragtree[dirp->offset_high()];
-  else
-    fg = frag_t(dirp->offset_high());
-  
-  ldout(cct, 10) << __func__ << " " << dirp << " on " << dirp->inode->ino << " fg " << fg
-		 << " offset " << hex << dirp->offset << dec << dendl;
-
-  InodeRef& diri = dirp->inode;
-
-  MetaRequest *req = new MetaRequest(op);
-  fill_req_cb(dirp, req, diri, fg);
-
-  bufferlist dirbl;
-  int res = make_request(req, dirp->perms, NULL, NULL, -1, &dirbl);
-  
-  if (res == -EAGAIN) {
-    ldout(cct, 10) << __func__ << " got EAGAIN, retrying" << dendl;
-    _readdir_rechoose_frag(dirp);
-    return _readdir_get_frag(op, dirp, fill_req_cb);
-  }
-
-  if (res == 0) {
-    ldout(cct, 10) << __func__ << " " << dirp << " got frag " << dirp->buffer_frag
-		   << " size " << dirp->buffer.size() << dendl;
-  } else {
-    ldout(cct, 10) << __func__ << " got error " << res << ", setting end flag" << dendl;
-    dirp->set_end();
-  }
-
-  return res;
-}
 
 struct dentry_off_lt {
   bool operator()(const Dentry* dn, int64_t off) const {
     return dir_result_t::fpos_cmp(dn->offset, off) < 0;
   }
-};
-
-int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
-			      int caps, bool getref)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-  ldout(cct, 10) << __func__ << " " << dirp << " on " << dirp->inode->ino
-	   << " last_name " << dirp->last_name
-	   << " offset " << hex << dirp->offset << dec
-	   << dendl;
-  auto& diri = dirp->inode;
-  Dir *dir = diri->dir;
-
-  if (!dir) {
-    ldout(cct, 10) << __func__ << " dir is empty" << dendl;
-    dirp->set_end();
-    return 0;
-  }
-
-  vector<Dentry*>::iterator pd = std::lower_bound(dir->readdir_cache.begin(),
-						  dir->readdir_cache.end(),
-						  dirp->offset, dentry_off_lt());
-
-  string dn_name;
-  for (unsigned idx = pd - dir->readdir_cache.begin();
-       idx < dir->readdir_cache.size();
-       ++idx) {
-    int mask = caps;
-    if (!dirp->inode->is_complete_and_ordered())
-      return -EAGAIN;
-    Dentry *dn = dir->readdir_cache[idx];
-    if (dn->inode == NULL) {
-      ldout(cct, 15) << " skipping null '" << dn->name << "'" << dendl;
-      continue;
-    }
-    if (dn->cap_shared_gen != dir->parent_inode->shared_gen) {
-      ldout(cct, 15) << " skipping mismatch shared gen '" << dn->name << "'" << dendl;
-      continue;
-    }
-
-    if (dn->inode->is_dir() && cct->_conf->client_dirsize_rbytes) {
-      mask |= CEPH_STAT_RSTAT;
-    }
-    int r = _getattr(dn->inode, mask, dirp->perms);
-    if (r == -EACCES && dn->inode->is_under_quarantine()) {
-      ldout(cct, 10) << __func__ << " quarantined entry '"
-		     << dn->name << "', using cached stat" << dendl;
-    } else if (r < 0) {
-      return r;
-    }
-
-    /* fix https://tracker.ceph.com/issues/56288 */
-    if (dirp->inode->dir == NULL) {
-      ldout(cct, 0) << " dir is closed, so we should return" << dendl;
-      return -EAGAIN;
-    }
-    
-    // the content of readdir_cache may change after _getattr()
-    if (idx >= dir->readdir_cache.size() || dir->readdir_cache[idx] != dn)
-      return -EAGAIN;
-
-    struct ceph_statx stx;
-    struct dirent de;
-    fill_statx(dn->inode, caps, &stx);
-
-    uint64_t next_off = dn->offset + 1;
-    auto dname = _unwrap_name(*diri, dn->name, dn->alternate_name);
-    fill_dirent(&de, dname.c_str(), stx.stx_mode, stx.stx_ino, next_off);
-    if (idx + 1 == dir->readdir_cache.size())
-      next_off = dir_result_t::END;
-
-    Inode *in = NULL;
-    if (getref) {
-      in = dn->inode.get();
-      _ll_get(in);
-    }
-
-    dn_name = dn->name; // fill in name while we have lock
-
-    // the content of readdir_cache may change after unlocking
-    client_lock.unlock();
-    r = cb(p, &de, &stx, next_off, in);  // _next_ offset
-    client_lock.lock();
-    ldout(cct, 15) << " de " << de.d_name << " off " << hex << dn->offset << dec
-		   << " = " << r << dendl;
-    if (r < 0) {
-      return r;
-    }
-
-    dirp->offset = next_off;
-    if (dirp->at_end())
-      dirp->next_offset = 2;
-    else
-      dirp->next_offset = dirp->offset_low();
-    dirp->last_name = dn_name; // we successfully returned this one; update!
-    dirp->release_count = 0; // last_name no longer match cache index
-    if (r > 0)
-      return r;
-  }
-
-  ldout(cct, 10) << __func__ << " " << dirp << " on " << dirp->inode->ino << " at end" << dendl;
-  dirp->set_end();
-  return 0;
 }
-
-int Client::readdir_r_cb(dir_result_t* d,
-  add_dirent_cb_t cb,
-  void* p,
-  unsigned want,
-  unsigned flags,
-  bool getref)
-{
-  auto fill_readdir_cb = [](dir_result_t* dirp,
-			    MetaRequest* req,
-			    InodeRef& diri,
-			    frag_t fg) {
-    filepath path;
-    diri->make_nosnap_relative_path(path);
-    req->set_filepath(path);
-    req->set_inode(diri.get());
-    req->head.args.readdir.frag = fg;
-    req->head.args.readdir.flags = CEPH_READDIR_REPLY_BITFLAGS;
-    if (dirp->last_name.length()) {
-      req->set_string2(dirp->last_name);
-    } else if (dirp->hash_order()) {
-      req->head.args.readdir.offset_hash = dirp->offset_high();
-    }
-    req->dirp = dirp;
-  };
-  int op = CEPH_MDS_OP_READDIR;
-  if (d->inode && d->inode->snapid == CEPH_SNAPDIR)
-    op = CEPH_MDS_OP_LSSNAP;
-  return _readdir_r_cb(op,
-    d,
-    cb,
-    fill_readdir_cb,
-    p,
-    want,
-    flags,
-    getref,
-    false);
-}
-
-//
-// NB: this is used for both readdir and readdir_snapdiff results processing
-// hence it should be request type agnostic
-//
-int Client::_readdir_r_cb(int op,
-  dir_result_t *d,
-  add_dirent_cb_t cb,
-  fill_readdir_args_cb_t fill_cb,
-  void *p,
-  unsigned want,
-  unsigned flags,
-  bool getref,
-  bool bypass_cache)
-{
-  int caps = statx_to_mask(flags, want);
-  int rstat_on_dir = cct->_conf->client_dirsize_rbytes ? CEPH_STAT_RSTAT : 0;
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::unique_lock cl(client_lock);
-
-  dir_result_t *dirp = static_cast<dir_result_t*>(d);
-
-  ldout(cct, 10) << __func__ << " " << *dirp->inode << " offset " << hex << dirp->offset
-		 << dec << " at_end=" << dirp->at_end()
-		 << " hash_order=" << dirp->hash_order() << dendl;
-
-  struct dirent de;
-  struct ceph_statx stx;
-  memset(&de, 0, sizeof(de));
-  memset(&stx, 0, sizeof(stx));
-
-  InodeRef& diri = dirp->inode;
-
-  if (dirp->at_end())
-    return 0;
-
-  if (dirp->offset == 0) {
-    ldout(cct, 15) << " including ." << dendl;
-    ceph_assert(diri->dentries.size() < 2); // can't have multiple hard-links to a dir
-    uint64_t next_off = 1;
-
-    int r;
-    r = _getattr(diri, caps | rstat_on_dir, dirp->perms);
-    if (r < 0)
-      return r;
-
-    fill_statx(diri, caps, &stx);
-    fill_dirent(&de, ".", S_IFDIR, stx.stx_ino, next_off);
-
-    Inode *inode = NULL;
-    if (getref) {
-      inode = diri.get();
-      _ll_get(inode);
-    }
-
-    cl.unlock();
-    r = cb(p, &de, &stx, next_off, inode);
-    cl.lock();
-    if (r < 0)
-      return r;
-
-    dirp->offset = next_off;
-    if (r > 0)
-      return r;
-  }
-  if (dirp->offset == 1) {
-    ldout(cct, 15) << " including .." << dendl;
-    uint64_t next_off = 2;
-    InodeRef in;
-    if (diri->dentries.empty())
-      in = diri;
-    else
-      in = diri->get_first_parent()->dir->parent_inode;
-
-    int r;
-    r = _getattr(in, caps | rstat_on_dir, dirp->perms);
-    if (r < 0)
-      return r;
-
-    fill_statx(in, caps, &stx);
-    fill_dirent(&de, "..", S_IFDIR, stx.stx_ino, next_off);
-
-    Inode *inode = NULL;
-    if (getref) {
-      inode = in.get();
-      _ll_get(inode);
-    }
-
-    cl.unlock();
-    r = cb(p, &de, &stx, next_off, inode);
-    cl.lock();
-    if (r < 0)
-      return r;
-
-    dirp->offset = next_off;
-    if (r > 0)
-      return r;
-  }
-
-  // can we read from our cache?
-  ldout(cct, 10) << __func__
-           << " offset " << hex << dirp->offset << dec
-	   << " snapid " << dirp->inode->snapid << " (complete && ordered) "
-	   << dirp->inode->is_complete_and_ordered()
-	   << " issued " << ccap_string(dirp->inode->caps_issued())
-	   << dendl;
-#if defined(__linux__)
-  if (dirp->inode->fscrypt_key_validator &&
-      !dirp->inode->fscrypt_key_validator->is_valid()) {
-    clear_dir_complete_and_ordered(dirp->inode.get(), true);
-  }
-#endif
-  if (!bypass_cache &&
-      dirp->inode->snapid != CEPH_SNAPDIR &&
-      dirp->inode->is_complete_and_ordered() &&
-      dirp->inode->caps_issued_mask(CEPH_CAP_FILE_SHARED, true)) {
-    int retval = _readdir_cache_cb(dirp, cb, p, caps, getref);
-    if (retval != -EAGAIN)
-      return retval;
-  }
-
-  while (1) {
-    if (dirp->at_end())
-      return 0;
-
-    bool check_caps = true;
-    if (!dirp->is_cached()) {
-      int r = _readdir_get_frag(op, dirp, fill_cb);
-      if (r)
-	return r;
-      // _readdir_get_frag () may updates dirp->offset if the replied dirfrag is
-      // different than the requested one. (our dirfragtree was outdated)
-      check_caps = false;
-    }
-    frag_t fg = dirp->buffer_frag;
-
-    ldout(cct, 10) << __func__
-                   << " frag " << fg << " buffer size " << dirp->buffer.size()
-		   << " offset " << hex << dirp->offset << dendl;
-
-    for (auto it = std::lower_bound(dirp->buffer.begin(), dirp->buffer.end(),
-				    dirp->offset, dir_result_t::dentry_off_lt());
-	 it != dirp->buffer.end();
-	 ++it) {
-      dir_result_t::dentry &entry = *it;
-
-      ldout(cct, 25) << __func__ << ": " << entry << dendl;
-
-      uint64_t next_off = entry.offset + 1;
-
-      int r;
-      if (check_caps) {
-	int mask = caps;
-	if(entry.inode->is_dir()){
-          mask |= rstat_on_dir;
-	}
-	r = _getattr(entry.inode, mask, dirp->perms);
-	if (r == -EACCES && entry.inode->is_under_quarantine()) {
-	  ldout(cct, 10) << __func__ << " quarantined entry "
-			 << entry.name << ", using cached stat" << dendl;
-	} else if (r < 0) {
-	  return r;
-	}
-      }
-
-      fill_statx(entry.inode, caps, &stx);
-      auto dname = _unwrap_name(*diri, entry.name, entry.alternate_name);
-      fill_dirent(&de, dname.c_str(), stx.stx_mode, stx.stx_ino, next_off);
-
-      Inode *inode = NULL;
-      if (getref) {
-	inode = entry.inode.get();
-	_ll_get(inode);
-      }
-
-      cl.unlock();
-      r = cb(p, &de, &stx, next_off, inode);  // _next_ offset
-      cl.lock();
-
-      ldout(cct, 15) << __func__
-                     << " de " << de.d_name << " off " << hex << next_off - 1 << dec
-                     << " snap " << entry.inode->snapid
-		     << " = " << r << dendl;
-      if (r < 0)
-	return r;
-
-      dirp->offset = next_off;
-      if (r > 0)
-	return r;
-    }
-
-    if (dirp->next_offset > 2) {
-      ldout(cct, 10) << " fetching next chunk of this frag" << dendl;
-      _readdir_drop_dirp_buffer(dirp);
-      continue;  // more!
-    }
-
-    if (!fg.is_rightmost()) {
-      // next frag!
-      _readdir_next_frag(dirp);
-      continue;
-    }
-
-    if (!bypass_cache &&
-	diri->shared_gen == dirp->start_shared_gen &&
-	diri->dir_release_count == dirp->release_count) {
-      if (diri->dir_ordered_count == dirp->ordered_count) {
-	ldout(cct, 10) << " marking (I_COMPLETE|I_DIR_ORDERED) on " << *diri << dendl;
-	if (diri->dir) {
-	  ceph_assert(diri->dir->readdir_cache.size() >= dirp->cache_index);
-	  diri->dir->readdir_cache.resize(dirp->cache_index);
-	}
-	diri->flags |= I_COMPLETE | I_DIR_ORDERED;
-      } else {
-	ldout(cct, 10) << " marking I_COMPLETE on " << *diri << dendl;
-	diri->flags |= I_COMPLETE;
-      }
-    }
-
-    dirp->set_end();
-    return 0;
-  }
-  ceph_abort();
-  return 0;
-}
+;
 
 
-int Client::readdir_r(dir_result_t *d, struct dirent *de)
-{  
-  return readdirplus_r(d, de, 0, 0, 0, NULL);
-}
 
 /*
  * readdirplus_r
@@ -10673,7 +7952,9 @@ struct single_readdir {
   struct ceph_statx *stx;
   Inode *inode;
   bool full;
-};
+}
+;
+
 
 static int _readdir_single_dirent_cb(void *p, struct dirent *de,
 				     struct ceph_statx *stx, off_t off,
@@ -10691,6 +7972,7 @@ static int _readdir_single_dirent_cb(void *p, struct dirent *de,
   c->full = true;
   return 1;
 }
+
 
 struct dirent *Client::readdir(dir_result_t *d)
 {
@@ -10715,27 +7997,6 @@ struct dirent *Client::readdir(dir_result_t *d)
   return (dirent *) NULL;
 }
 
-int Client::readdirplus_r(dir_result_t *d, struct dirent *de,
-			  struct ceph_statx *stx, unsigned want,
-			  unsigned flags, Inode **out)
-{  
-  single_readdir sr;
-  sr.de = de;
-  sr.stx = stx;
-  sr.inode = NULL;
-  sr.full = false;
-
-  // our callback fills the dirent and sets sr.full=true on first
-  // call, and returns -1 the second time around.
-  int r = readdir_r_cb(d, _readdir_single_dirent_cb, (void *)&sr, want, flags, out);
-  if (r < -1)
-    return r;
-  if (out)
-    *out = sr.inode;
-  if (sr.full)
-    return 1;
-  return 0;
-}
 
 static void cleanup_state(Client *client, struct scan_state_t *sst)
 {
@@ -10748,210 +8009,6 @@ static void cleanup_state(Client *client, struct scan_state_t *sst)
   delete sst;
 }
 
-int Client::file_blockdiff_init_state(const char* path1, const char* path2,
-				      const UserPerm &perms, struct scan_state_t **state)
-{
-  ldout(cct, 20) << __func__ << dendl;
-
-  InodeRef inode1, inode2;
-  scan_state_t *sst = new scan_state_t();
-  sst->fd1 = sst->fd2 = -1;
-
-  /*
-   * lets have a constraint that both snapshot paths should be
-   * present - otherwise the caller should do a full copy or a
-   * delete on the path.
-   */
-  int r = open(path1, O_RDONLY, perms, 0);
-  if (r < 0) {
-    return r;
-  }
-  sst->fd1 = r;
-
-  r = open(path2, O_RDONLY, perms, 0);
-  if (r < 0) {
-    cleanup_state(this, sst);
-    return r;
-  }
-  sst->fd2 = r;
-
-  std::unique_lock lock(client_lock);
-  r = get_fd_inode(sst->fd1, &inode1);
-  if (r < 0) {
-    cleanup_state(this, sst);
-    return r;
-  }
-  r = get_fd_inode(sst->fd2, &inode2);
-  if (r < 0) {
-    cleanup_state(this, sst);
-    return r;
-  }
-
-  ldout(cct, 20) << __func__ << ": (snapid1, ino1, size)=(" << inode1->snapid
-		 << "," << std::hex << inode1->ino << std::dec << ","
-		 << inode1->size <<")" << " (snapid2, ino2, size)=("
-		 << inode2->snapid << "," << std::hex << inode2->ino << std::dec
-		 << "," << inode2->size << ")" << dendl;
-  if (inode1->ino != inode2->ino) {
-    cleanup_state(this, sst);
-    return -EINVAL;
-  }
-
-  sst->index = 0;
-  *state = sst;
-  return 0;
-}
-
-int Client::file_blockdiff_finish(struct scan_state_t *state)
-{
-  std::unique_lock lock(client_lock);
-
-  _close(state->fd1);
-  _close(state->fd2);
-  delete state;
-  return 0;
-}
-
-int Client::file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
-			   std::vector<std::pair<uint64_t,uint64_t>> *blocks)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-
-  ldout(cct, 20) << __func__ << dendl;
-
-  InodeRef inode1;
-  InodeRef inode2;
-
-  std::unique_lock lock(client_lock);
-
-  int r = get_fd_inode(state->fd1, &inode1);
-  if (r < 0) {
-    return r;
-  }
-  r = get_fd_inode(state->fd2, &inode2);
-  if (r < 0) {
-    return r;
-  }
-
-  ceph_assert(inode1->ino == inode2->ino);
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_FILE_BLOCKDIFF);
-
-  filepath path1, path2;
-  inode1->make_nosnap_relative_path(path1);
-  req->set_filepath(path1);
-
-  inode2->make_nosnap_relative_path(path2);
-  req->set_filepath2(path2);
-  req->set_inode(inode2.get());
-
-  req->head.args.blockdiff.scan_idx = state->index;
-  req->head.args.blockdiff.max_objects =
-    cct->_conf.get_val<uint64_t>("client_file_blockdiff_max_concurrent_object_scans");
-
-  bufferlist bl;
-  r = make_request(req, perms, nullptr, nullptr, -1, &bl, CEPHFS_FEATURE_BLOCKDIFF);
-  ldout(cct, 10) << __func__ << ": result=" << r << dendl;
-
-  if (r < 0) {
-    return r;
-  }
-
-  BlockDiff block_diff;
-  auto p = bl.cbegin();
-  decode(block_diff, p);
-
-  ldout(cct, 10) << __func__ << ": block_diff=" << block_diff << dendl;
-  if (!block_diff.blocks.empty()) {
-    for (auto &block : block_diff.blocks) {
-      blocks->emplace_back(std::make_pair(block.first, block.second));
-    }
-  }
-
-  state->index = block_diff.scan_idx;
-  return block_diff.rval;
-}
-
-int Client::readdir_snapdiff(dir_result_t* d1, snapid_t snap2,
-                             unsigned diff_mask,
-                             struct dirent* out_de,
-                             snapid_t* out_snap)
-{
-  if (!d1 || !d1->inode || d1->inode->snapid == snap2) {
-    lderr(cct) << __func__ << " invalid parameters: "
-               << " d1:" << d1
-               << " d1->inode:" << (d1 ? d1->inode : nullptr)
-               << " snap2 id :" << snap2
-	       << dendl;
-    errno = EINVAL;
-    return -errno;
-  }
-
-  auto& de = d1->de;
-  ceph_statx stx;
-  single_readdir sr;
-  sr.de = &de;
-  sr.stx = &stx;
-  sr.inode = NULL;
-  sr.full = false;
-
-  auto fill_snapdiff_cb = [&](dir_result_t* dirp,
-    MetaRequest* req,
-    InodeRef& diri,
-    frag_t fg) {
-      filepath path;
-      diri->make_nosnap_relative_path(path);
-      req->set_filepath(path);
-      req->set_inode(diri.get());
-      req->head.args.snapdiff.snap_other = snap2;
-      req->head.args.snapdiff.frag = fg;
-      req->head.args.snapdiff.flags = CEPH_READDIR_REPLY_BITFLAGS;
-      if (dirp->last_name.length()) {
-	req->set_string2(dirp->last_name);
-      } else if (dirp->hash_order()) {
-	req->head.args.snapdiff.offset_hash = dirp->offset_high();
-      }
-      req->head.args.snapdiff.mask = diff_mask;
-      req->dirp = dirp;
-  };
-
-  // our callback fills the dirent and sets sr.full=true on first
-  // call, and returns -1 the second time around.
-  int ret = _readdir_r_cb(CEPH_MDS_OP_READDIR_SNAPDIFF,
-    d1,
-    _readdir_single_dirent_cb,
-    fill_snapdiff_cb,
-    (void*)&sr,
-    0,
-    AT_STATX_DONT_SYNC,
-    false,
-    true);
-  if (ret < -1) {
-    lderr(cct) << __func__ << " error: "
-               << cpp_strerror(ret)
-               << dendl;
-    errno = -ret;  // this sucks.
-    return ret;
-  }
-
-  ldout(cct, 15) << __func__ << " " << ret
-    << " " << sr.de->d_name
-    << " " << stx.stx_dev
-    << dendl;
-  if (sr.full) {
-    if (out_de) {
-      *out_de = de;
-    }
-    if (out_snap) {
-      *out_snap = stx.stx_dev;
-    }
-    return 1;
-  }
-  return 0;
-}
 
 /* getdents */
 struct getdents_result {
@@ -10959,7 +8016,9 @@ struct getdents_result {
   int buflen;
   int pos;
   bool fullent;
-};
+}
+;
+
 
 static int _readdir_getdent_cb(void *p, struct dirent *de,
 			       struct ceph_statx *stx, off_t off, Inode *in)
@@ -10984,35 +8043,15 @@ static int _readdir_getdent_cb(void *p, struct dirent *de,
   return 0;
 }
 
-int Client::_getdents(dir_result_t *dir, char *buf, int buflen, bool fullent)
-{
-  getdents_result gr;
-  gr.buf = buf;
-  gr.buflen = buflen;
-  gr.fullent = fullent;
-  gr.pos = 0;
-
-  int r = readdir_r_cb(dir, _readdir_getdent_cb, (void *)&gr);
-
-  if (r < 0) { // some error
-    if (r == -1) { // buffer ran out of space
-      if (gr.pos) { // but we got some entries already!
-        return gr.pos;
-      } // or we need a larger buffer
-      return -ERANGE;
-    } else { // actual error, return it
-      return r;
-    }
-  }
-  return gr.pos;
-}
 
 
 /* getdir */
 struct getdir_result {
   list<string> *contents;
   int num;
-};
+}
+;
+
 
 static int _getdir_cb(void *p, struct dirent *de, struct ceph_statx *stx, off_t off, Inode *in)
 {
@@ -11023,29 +8062,6 @@ static int _getdir_cb(void *p, struct dirent *de, struct ceph_statx *stx, off_t 
   return 0;
 }
 
-int Client::getdir(const char *relpath, list<string>& contents,
-		   const UserPerm& perms)
-{
-  ldout(cct, 3) << "getdir(" << relpath << ")" << dendl;
-  tout(cct) << "getdir" << std::endl;
-  tout(cct) << relpath << std::endl;
-
-  dir_result_t *d;
-  int r = opendir(relpath, &d, perms);
-  if (r < 0)
-    return r;
-
-  getdir_result gr;
-  gr.contents = &contents;
-  gr.num = 0;
-  r = readdir_r_cb(d, _getdir_cb, (void *)&gr);
-
-  closedir(d);
-
-  if (r < 0)
-    return r;
-  return gr.num;
-}
 
 
 /****** file i/o **********/
@@ -11138,6 +8154,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
   return r;
 }
 
+
 int Client::do_openat(int dirfd, const char *relpath, int flags, const UserPerm& perms,
                    mode_t mode, int stripe_unit, int stripe_count, int object_size,
                    const char *data_pool, std::string alternate_name,
@@ -11162,6 +8179,7 @@ int Client::do_openat(int dirfd, const char *relpath, int flags, const UserPerm&
   ldout(cct, 3) << "openat exit(" << relpath << ")" << dendl;
   return r;
 }
+
 
 int Client::lookup_hash(inodeno_t ino, inodeno_t dirino, const char *name,
 			const UserPerm& perms)
@@ -11188,6 +8206,7 @@ int Client::lookup_hash(inodeno_t ino, inodeno_t dirino, const char *name,
   ldout(cct, 3) << __func__ << " exit(" << ino << ", #" << dirino << "/" << name << ") = " << r << dendl;
   return r;
 }
+
 
 
 /**
@@ -11230,12 +8249,14 @@ int Client::_lookup_vino(vinodeno_t vino, const UserPerm& perms, Inode **inode)
   return r;
 }
 
+
 int Client::lookup_ino(inodeno_t ino, const UserPerm& perms, Inode **inode)
 {
   vinodeno_t vino(ino, CEPH_NOSNAP);
   std::scoped_lock lock(client_lock);
   return _lookup_vino(vino, perms, inode);
 }
+
 
 /**
  * Find the parent inode of `ino` and insert it into
@@ -11265,6 +8286,7 @@ int Client::_lookup_parent(Inode *ino, const UserPerm& perms, Inode **parent)
   return r;
 }
 
+
 /**
  * Populate the parent dentry for `ino`, provided it is
  * a child of `parent`.
@@ -11288,11 +8310,13 @@ int Client::_lookup_name(Inode *ino, Inode *parent, const UserPerm& perms)
   return r;
 }
 
+
 int Client::lookup_name(Inode *ino, Inode *parent, const UserPerm& perms)
 {
   std::scoped_lock lock(client_lock);
   return _lookup_name(ino, parent, perms);
 }
+
 
 Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
 {
@@ -11326,6 +8350,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
 
   return f;
 }
+
 
 int Client::_release_fh(Fh *f)
 {
@@ -11372,6 +8397,7 @@ int Client::_release_fh(Fh *f)
   return err;
 }
 
+
 void Client::_put_fh(Fh *f)
 {
   int left = f->put();
@@ -11379,6 +8405,7 @@ void Client::_put_fh(Fh *f)
     delete f;
   }
 }
+
 
 int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
 		  const UserPerm& perms)
@@ -11508,6 +8535,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
   return result;
 }
 
+
 int Client::_renew_caps(Inode *in)
 {
   int wanted = in->caps_file_wanted();
@@ -11546,6 +8574,7 @@ int Client::_renew_caps(Inode *in)
   return ret;
 }
 
+
 int Client::_close(int fd)
 {
   ldout(cct, 3) << "close enter(" << fd << ")" << dendl;
@@ -11566,6 +8595,7 @@ int Client::_close(int fd)
   return err;
 }
 
+
 int Client::close(int fd) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied())
@@ -11575,2343 +8605,6 @@ int Client::close(int fd) {
   return _close(fd);
 }
 
-// ------------
-// read, write
-
-loff_t Client::lseek(int fd, loff_t offset, int whence)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << "lseek" << std::endl;
-  tout(cct) << fd << std::endl;
-  tout(cct) << offset << std::endl;
-  tout(cct) << whence << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-#if defined(__linux__) && defined(O_PATH)
-  if (f->flags & O_PATH)
-    return -EBADF;
-#endif
-  return _lseek(f, offset, whence);
-}
-
-loff_t Client::_lseek(Fh *f, loff_t offset, int whence)
-{
-  Inode *in = f->inode.get();
-  bool whence_check = false;
-  loff_t pos = -1;
-
-  switch (whence) {
-  case SEEK_END:
-    whence_check = true;
-  break;
-
-#ifdef SEEK_DATA
-  case SEEK_DATA:
-    whence_check = true;
-  break;
-#endif
-
-#ifdef SEEK_HOLE
-  case SEEK_HOLE:
-    whence_check = true;
-  break;
-#endif
-  }
-
-  if (whence_check) {
-    int r = _getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
-    if (r < 0)
-      return r;
-  }
-
-  switch (whence) {
-  case SEEK_SET:
-    pos = offset;
-    break;
-
-  case SEEK_CUR:
-    pos = f->pos + offset;
-    break;
-
-  case SEEK_END:
-    pos = in->effective_size() + offset;
-    break;
-
-#ifdef SEEK_DATA
-  case SEEK_DATA:
-    if (offset < 0 || static_cast<uint64_t>(offset) >= in->effective_size())
-      return -ENXIO;
-    pos = offset;
-    break;
-#endif
-
-#ifdef SEEK_HOLE
-  case SEEK_HOLE:
-    if (offset < 0 || static_cast<uint64_t>(offset) >= in->effective_size())
-      return -ENXIO;
-    pos = in->effective_size();
-    break;
-#endif
-
-  default:
-    ldout(cct, 1) << __func__ << ": invalid whence value " << whence << dendl;
-    return -EINVAL;
-  }
-
-  if (pos < 0) {
-    return -EINVAL;
-  } else {
-    f->pos = pos;
-  }
-
-  ldout(cct, 8) << "_lseek(" << f << ", " << offset << ", " << whence << ") = " << f->pos << dendl;
-  return f->pos;
-}
-
-
-void Client::lock_fh_pos(Fh *f)
-{
-  ldout(cct, 10) << __func__ << " " << f << dendl;
-
-  if (f->pos_locked || !f->pos_waiters.empty()) {
-    ceph::condition_variable cond;
-    f->pos_waiters.push_back(&cond);
-    ldout(cct, 10) << __func__ << " BLOCKING on " << f << dendl;
-    std::unique_lock l{client_lock, std::adopt_lock};
-    cond.wait(l, [f, me=&cond] {
-      return !f->pos_locked && f->pos_waiters.front() == me;
-    });
-    l.release();
-    ldout(cct, 10) << __func__ << " UNBLOCKING on " << f << dendl;
-    ceph_assert(f->pos_waiters.front() == &cond);
-    f->pos_waiters.pop_front();
-  }
-
-  f->pos_locked = true;
-}
-
-void Client::unlock_fh_pos(Fh *f)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  ldout(cct, 10) << __func__ << " " << f << dendl;
-  f->pos_locked = false;
-  if (!f->pos_waiters.empty()) {
-    // only wake up the oldest waiter
-    auto cond = f->pos_waiters.front();
-    cond->notify_one();
-  }
-}
-
-int Client::uninline_data(Inode *in, Context *onfinish)
-{
-  if (!in->inline_data.length()) {
-    onfinish->complete(0);
-    return 0;
-  }
-
-  char oid_buf[32];
-  snprintf(oid_buf, sizeof(oid_buf), "%llx.00000000", (long long unsigned)in->ino);
-  object_t oid = oid_buf;
-
-  ObjectOperation create_ops;
-  create_ops.create(false);
-
-  objecter->mutate(oid,
-		   OSDMap::file_to_object_locator(in->layout),
-		   create_ops,
-		   in->snaprealm->get_snap_context(),
-		   ceph::real_clock::now(),
-		   0,
-		   NULL);
-
-  bufferlist inline_version_bl;
-  encode(in->inline_version, inline_version_bl);
-
-  ObjectOperation uninline_ops;
-  uninline_ops.cmpxattr("inline_version",
-                        CEPH_OSD_CMPXATTR_OP_GT,
-                        CEPH_OSD_CMPXATTR_MODE_U64,
-                        inline_version_bl);
-  bufferlist inline_data = in->inline_data;
-  uninline_ops.write(0, inline_data, in->truncate_size, in->truncate_seq);
-  uninline_ops.setxattr("inline_version", stringify(in->inline_version));
-
-  objecter->mutate(oid,
-		   OSDMap::file_to_object_locator(in->layout),
-		   uninline_ops,
-		   in->snaprealm->get_snap_context(),
-		   ceph::real_clock::now(),
-		   0,
-		   onfinish);
-
-  return 0;
-}
-
-//
-
-// blocking osd interface
-
-int Client::read(int fd, char *buf, loff_t size, loff_t offset)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-  tout(cct) << "read" << std::endl;
-  tout(cct) << fd << std::endl;
-  tout(cct) << size << std::endl;
-  tout(cct) << offset << std::endl;
-
-  std::unique_lock lock(client_lock);
-  Fh *f = get_filehandle(fd);
-  if (!f) {
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-#if defined(__linux__) && defined(O_PATH)
-  if (f->flags & O_PATH) {
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-#endif
-  bufferlist bl;
-#if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-  Inode *in = f->inode.get();
-  if (in->is_fscrypt_enabled()) {
-    size = std::min(size, (loff_t)FSCRYPT_MAXIO_SIZE);
-  } else {
-    size = std::min(size, (loff_t)INT_MAX);
-  }
-#else
-  size = std::min(size, (loff_t)INT_MAX);
-#endif
-  int r = _read(f, offset, size, &bl);
-  ldout(cct, 3) << "read(" << fd << ", " << (void*)buf << ", " << size << ", " << offset << ") = " << r << dendl;
-  if (r >= 0) {
-    lock.unlock();
-    bl.begin().copy(bl.length(), buf);
-    r = bl.length();
-  }
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int Client::preadv(int fd, const struct iovec *iov, int iovcnt, loff_t offset)
-{
-  return _preadv_pwritev(fd, iov, iovcnt, offset, false);
-}
-
-void Client::C_Read_Finisher::finish_io(int r)
-{
-  utime_t lat;
-
-  // Caller holds client_lock so we don't need to take it.
-
-  if (r >= 0) {
-    if (is_read_async) {
-    } else {
-      // may need to retry on short read
-    }
-
-    clnt->update_read_io_size(size);
-    if (movepos) {
-      // adjust fd pos
-      f->pos = offset + r;
-    }
-    
-    lat = mono_clock_now();
-    lat -= start;
-    clnt->subvolume_tracker->add_metric(in->ino, SimpleIOMetric{false, lat, static_cast<uint32_t>(r)});
-    ++clnt->nr_read_request;
-    clnt->update_io_stat_read(lat);
-  }
-
-  iofinished = true;
-
-  if (have_caps) {
-    clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
-  }
-
-  if (movepos) {
-    clnt->unlock_fh_pos(f);
-  }
-
-  clnt->logger->inc(l_c_aio_completions);
-  clnt->dec_aio_in_flight();
-  onfinish->complete(r);
-  delete this;
-}
-void Client::C_Read_Sync_NonBlocking::start()
-{
-#if defined(__linux__)
-  clnt->fscrypt->prepare_data_read(in->fscrypt_ctx,
-                            &in->fscrypt_key_validator,
-			    off, len, in->size,
-			    &read_start, &read_len,
-			    &fscrypt_denc);
-
-  pos = read_start;
-  left = read_len;
-#else
-  pos = off;
-  left = len;
-
-#endif
-  retry();
-}
-void Client::C_Read_Sync_NonBlocking::retry()
-{
-  // finish() may have to ask the MDS for the file size (a short read
-  // without the Fs cap) and wait for the reply. It must not wait in the
-  // Objecter's dispatch, on a messenger worker thread: that thread may be
-  // the one that has to read the reply. Nor on objecter_finisher, which
-  // completes the writes whose cap references the MDS may be waiting for
-  // before it answers.
-  //
-  // The Fr reference is put as soon as the OSD has replied, before the
-  // completion is queued: a completion waiting for the MDS on the finisher
-  // must not keep the reads queued behind it from giving back the
-  // references the MDS is waiting for (it may have to revoke Fr from this
-  // client before it can answer). Nothing in the dispatch blocks:
-  // client_lock is not held across a wait for the MDS.
-  filer->read_trunc(in->ino, &in->layout, in->snapid, pos, left, &tbl, 0,
-                    in->truncate_size, in->truncate_seq,
-                    new LambdaContext([this](int r) {
-                      if (have_caps) {
-                        std::scoped_lock l(clnt->client_lock);
-                        clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
-                      }
-                      // Only a short read (or ENOENT) can get to the getattr
-                      // in finish(): anything else completes here, and does
-                      // not wait behind a completion that waits for the MDS.
-                      if ((r >= 0 && tbl.length() >= (unsigned)wanted) ||
-                          (r < 0 && r != -ENOENT)) {
-                        complete(r);
-                        return;
-                      }
-                      clnt->nonblocking_read_finisher.queue(
-                        new LambdaContext([this](int r) { complete(r); }), r);
-                    }));
-}
-
-/**
- * The following method implements most of what _read_sync does, but in a
- * way that works with the non-blocking read path.
- */
-void Client::C_Read_Sync_NonBlocking::finish(int r)
-{
-  clnt->client_lock.lock();
-
-  auto effective_size = in->effective_size();
-
-#if defined(__linux__)
-  auto target_len = std::min(len, effective_size - off);
-  bufferlist encbl;
-  bufferlist *pbl = (fscrypt_denc ? &encbl : bl);
-#else
-  bufferlist *pbl = bl;
-#endif
-  if (r == -ENOENT) {
-    // if we get ENOENT from OSD, assume 0 bytes returned
-    r = 0;
-  } else if (r < 0) {
-    // pass error to caller
-    goto error;
-  }
-
-  if (tbl.length()) {
-    r = tbl.length();
-
-    read += r;
-    pos += r;
-    left -= r;
-    pbl->claim_append(tbl);
-  }
-
-  // short read?
-  if (r >= 0 && r < wanted) {
-    if (pos < effective_size) {
-      // zero up to known EOF
-      int64_t some = effective_size - pos;
-      if (some > left)
-        some = left;
-      auto z = buffer::ptr_node::create(some);
-      z->zero();
-      pbl->push_back(std::move(z));
-      read += some;
-      pos += some;
-      left -= some;
-      if (left == 0)
-        goto success;
-    }
-
-    // reverify size
-    {
-      // As in the blocking path (_read), the Fr reference is not held
-      // while waiting for the MDS (retry() put it when the OSD replied).
-      r = clnt->_getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
-      if (r < 0)
-        goto error;
-    }
-
-    // The size may have grown: read on, as _read() does.  Only while Fr
-    // is still issued: getting it back through get_caps() may wait.
-    if ((uint64_t)pos < in->effective_size() && have_caps &&
-        in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
-      in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
-      wanted = left;
-      retry();
-      clnt->client_lock.unlock();
-      return;
-    }
-
-    // eof, or Fr was revoked meanwhile: a short read.
-  }
-
-success:
-  if (r >= 0) {
-#if defined(__linux__)
-    if (fscrypt_denc) {
-      // Read amplification is the ratio of aligned physical span to logical
-      // read size (e.g. read(4000, 8192) spans 0..12288 -> amp 1.5).
-      if (target_len > 0) {
-        uint64_t amp_x100 = (read_len * 100) / target_len;
-        clnt->logger->inc(l_c_fscrypt_rd_amp, amp_x100);
-      }
-      std::vector<ObjectCacher::ObjHole> holes;
-      auto dec_start = mono_clock_now();
-      r = fscrypt_denc->decrypt_bl(off, target_len, read_start, holes, pbl);
-      clnt->logger->tinc(l_c_fscrypt_dec_lat, mono_clock_now() - dec_start);
-      if (r < 0) {
-	ldout(clnt->cct, 20) << __func__ << "(): failed to decrypt buffer: r=" << r << dendl;
-      }
-      bl->claim_append(*pbl);
-      clnt->logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
-    }
-#endif
-    // r is expected to hold value of effective bytes read.
-    // in the case of fscrypt, this will be the logical size. So if all bytes read
-    // is equal to read_len, then display logical size.
-    if ((int)read_len == read) {
-      r = len;
-    } else {
-      r = read;
-    }
-
-    clnt->subvolume_tracker->add_metric(in->ino, SimpleIOMetric(false, mono_clock_now() - start_time, r));
-  }
-error:
-
-  // onfinish puts the Fr reference it was created with, before client_lock
-  // is released: give it one to put.
-  if (have_caps)
-    in->get_cap_ref(CEPH_CAP_FILE_RD);
-  onfinish->complete(r);
-  fini = true;
-
-  clnt->client_lock.unlock();
-}
-
-int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
-                      Context *onfinish, bool read_for_write)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  ldout(cct, 10) << __func__ << " " << f->inode.get() << " " << offset << "~"
-                 << size << dendl;
-
-  if ((f->mode & CEPH_FILE_MODE_RD) == 0 && !read_for_write)
-    return -EBADF;
-
-  // zero bytes read is not supported by osd
-  if (size == 0) {
-    if (onfinish) {
-      onfinish->complete(0);
-    }
-    return 0;
-  }
-
-  int want, have = 0;
-  bool movepos = false;
-  std::unique_ptr<Context> iofinish = nullptr;
-  std::unique_ptr<C_Read_Finisher> crf = nullptr;
-  int64_t rc = 0;
-  const auto& conf = cct->_conf;
-  Inode *in = f->inode.get();
-  utime_t lat;
-  utime_t start = mono_clock_now();
-  CRF_iofinish *crf_iofinish = nullptr;
-
-  //bool lazy = f->mode == CEPH_FILE_MODE_LAZY;
-
-  if (offset < 0) {
-    lock_fh_pos(f);
-    offset = f->pos;
-    movepos = true;
-  }
-  loff_t start_pos = offset;
-
-  if (in->inline_version == 0) {
-    auto r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, f->actor_perms, true);
-    if (r < 0) {
-      rc = r;
-      goto done;
-    }
-    ceph_assert(in->inline_version > 0);
-  }
-
-retry:
-  if (f->mode & CEPH_FILE_MODE_LAZY)
-    want = CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO;
-  else
-    want = CEPH_CAP_FILE_CACHE;
-  {
-    auto r = get_caps(f, CEPH_CAP_FILE_RD, want, &have, -1);
-    if (r < 0) {
-      rc = r;
-      goto done;
-    }
-  }
-  if (f->flags & O_DIRECT)
-    have &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
-
-  if (in->inline_version < CEPH_INLINE_NONE) {
-    uint32_t len = in->inline_data.length();
-    uint64_t endoff = offset + size;
-    if (endoff > in->effective_size())
-      endoff = in->effective_size();
-
-    if (offset < len) {
-      if (endoff <= len) {
-        bl->substr_of(in->inline_data, offset, endoff - offset);
-      } else {
-        bl->substr_of(in->inline_data, offset, len - offset);
-        bl->append_zero(endoff - len);
-      }
-      rc = endoff - offset;
-    } else if ((uint64_t)offset < endoff) {
-      bl->append_zero(endoff - offset);
-      rc = endoff - offset;
-    } else {
-      rc = 0;
-    }
-    goto success;
-  }
-
-  if (onfinish) {
-     crf_iofinish = new CRF_iofinish();
-     iofinish.reset(crf_iofinish);
-
-     crf.reset(new
-       C_Read_Finisher(this, onfinish, iofinish.get(),
-                       !conf->client_debug_force_sync_read &&
-                         conf->client_oc &&
-                         (have & (CEPH_CAP_FILE_CACHE |
-                                  CEPH_CAP_FILE_LAZYIO)),
-                       have, movepos, f, in, f->pos, offset, size));
-
-    crf_iofinish->CRF = crf.get();
-    // Track aio here so both the ObjectCacher path and C_Read_Sync_NonBlocking
-    // (used by ceph_ll_nonblocking_readv_writev when client_oc is off / no Fc)
-    // update aio_in_flight / aio_in_flight_peak.
-    logger->inc(l_c_aio_ops);
-    inc_aio_in_flight();
-  }
-
-  // There are three cases to be handled at this point:
-  //
-  // CAES 1 - blocking or non-blocking caller with the client holding Fc caps
-  //          and client_debug_force_sync_read being default (`false)
-  //
-  // CASE 2 - non-blocking caller with sync read from the OSD (since client
-  //          does not have the required caps or the above config is set)
-  //
-  // CASE 3 - blocking call by the caller
-
-  if (!conf->client_debug_force_sync_read &&
-      conf->client_oc &&
-      (have & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
-    // CAES 1 - blocking or non-blocking caller with the client holding Fc caps
-    //          and client_debug_force_sync_read being default (`false)
-
-    if (f->flags & O_RSYNC) {
-      _flush_range(in, offset, size);
-    }
-    rc = _read_async(f, offset, size, bl, iofinish.get());
-
-    if (onfinish) {
-      // handle non-blocking caller (onfinish != nullptr), we can now safely
-      // release all the managed pointers, but we might need to do something
-      // with iofinisher.
-      Context *iof = iofinish.release();
-      crf.release();
-
-      if (rc < 0)
-        iof->complete(rc);
-
-      // allow caller to wait on onfinish...
-      return 0;
-    }
-
-    if (rc < 0)
-      goto done;
-  } else if (onfinish) {
-    // CASE 2 - non-blocking caller with sync read from the OSD (since client
-    //          does not have the required caps or the above config is set)
-
-    // handle _sync_read without blocking...
-    // This sounds odd, but we want to accomplish what is done in the else
-    // branch below but in a non-blocking fashion. The code in _read_sync
-    // is duplicated and modified and exists in
-    // C_Read_Sync_NonBlocking::finish().
-
-    C_Read_Sync_NonBlocking *crsa =
-      new C_Read_Sync_NonBlocking(this, iofinish.release(), f, in, f->pos,
-                                  offset, size, bl, filer.get(), have);
-      crf.release();
-
-      // Now make first attempt at performing _read_sync
-      crsa->start();
-
-      // Now the C_Read_Sync_NonBlocking is going to handle EVERYTHING else
-      // Allow caller to wait on onfinish...
-      return 0;
-  } else {
-    // CASE 3 - blocking call by the caller
-
-    if (f->flags & O_DIRECT)
-      _flush_range(in, offset, size);
-
-    bool checkeof = false;
-    rc = _read_sync(f, offset, size, bl, &checkeof);
-    if (rc < 0)
-      goto done;
-    if (checkeof) {
-      offset += rc;
-      size -= rc;
-
-      put_cap_ref(in, CEPH_CAP_FILE_RD);
-      have = 0;
-      // reverify size
-      {
-        auto r = _getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
-        if (r < 0) {
-          rc = r;
-          goto done;
-        }
-      }
-
-      // eof?  short read.
-      if ((uint64_t)offset < in->effective_size())
-	goto retry;
-    }
-  }
-
-success:
-  ceph_assert(rc >= 0);
-  update_read_io_size(bl->length());
-  if (movepos) {
-    // adjust fd pos
-    f->pos = start_pos + rc;
-  }
-  
-  lat = mono_clock_now();
-  lat -= start;
-  subvolume_tracker->add_metric(in->ino, SimpleIOMetric{false, lat, bl->length()});
-  ++nr_read_request;
-  update_io_stat_read(lat);
-
-done:
-  // done!
-  if (have) {
-    put_cap_ref(in, CEPH_CAP_FILE_RD);
-  }
-  if (movepos) {
-    unlock_fh_pos(f);
-  }
-  return rc;
-}
-
-Client::C_Readahead::C_Readahead(Client *c, Fh *f) :
-    client(c), f(f), start_time(mono_clock_now()) {
-  f->get();
-  f->readahead.inc_pending();
-}
-
-Client::C_Readahead::~C_Readahead() {
-  f->readahead.dec_pending();
-  client->_put_fh(f);
-}
-
-void Client::C_Readahead::finish(int r) {
-  lgeneric_subdout(client->cct, client, 20) << "client." << client->get_nodeid() << " " << "C_Readahead on " << f->inode << dendl;
-  client->put_cap_ref(f->inode.get(), CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE);
-  if (r > 0) {
-    client->update_read_io_size(r);
-    client->subvolume_tracker->add_metric(f->inode->ino, SimpleIOMetric(false, mono_clock_now()-start_time, r));
-  }
-}
-
-void Client::do_readahead(Fh *f, Inode *in, uint64_t off, uint64_t len)
-{
-  if(f->readahead.get_min_readahead_size() > 0) {
-    pair<uint64_t, uint64_t> readahead_extent = f->readahead.update(off, len, in->effective_size());
-    if (readahead_extent.second > 0) {
-      ldout(cct, 20) << "readahead " << readahead_extent.first << "~" << readahead_extent.second
-		     << " (caller wants " << off << "~" << len << ")" << dendl;
-      Context *onfinish2 = new C_Readahead(this, f);
-      int r2 = objectcacher->file_read(&in->oset, &in->layout, in->snapid,
-				       readahead_extent.first, readahead_extent.second,
-				       NULL, 0, onfinish2);
-      if (r2 > 0) {
-	logger->inc(l_c_osdc_hit);
-      } else if (r2 == 0) {
-	logger->inc(l_c_osdc_miss);
-      }
-
-      if (r2 == 0) {
-	ldout(cct, 20) << "readahead initiated, c " << onfinish2 << dendl;
-	get_cap_ref(in, CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE);
-      } else {
-	ldout(cct, 20) << "readahead was no-op, already cached" << dendl;
-	delete onfinish2;
-      }
-    }
-  }
-}
-
-void Client::C_Read_Async_Finisher::finish(int r)
-{
-#if defined(__linux__)
-  if (denc && r > 0) {
-      // Read amplification is the ratio of aligned physical span to logical
-      // read size (e.g. read(4000, 8192) spans 0..12288 -> amp 1.5).
-      if (len > 0) {
-        uint64_t amp_x100 = (read_len * 100) / len;
-        clnt->logger->inc(l_c_fscrypt_rd_amp, amp_x100);
-      }
-      std::vector<ObjectCacher::ObjHole> holes;
-      auto dec_start = mono_clock_now();
-      r = denc->decrypt_bl(off, len, read_start, holes, bl);
-      clnt->logger->tinc(l_c_fscrypt_dec_lat, mono_clock_now() - dec_start);
-      if (r < 0) {
-        // ldout(cct, 20) << __func__ << "(): failed to decrypt buffer: r=" << r << dendl;
-      } else {
-        r = bl->length();
-      }
-  }
-#endif
-  // Do read ahead as long as we aren't completing with 0 bytes
-  if (r != 0)
-    clnt->do_readahead(f, in, off, len);
-
-  // aio_in_flight is tracked by C_Read_Finisher when used from _read.
-  onfinish->complete(r);
-}
-
-int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
-			Context *onfinish)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  const auto& conf = cct->_conf;
-  Inode *in = f->inode.get();
-  std::unique_ptr<Context> io_finish = nullptr;
-  C_SaferCond *io_finish_cond = nullptr;
-
-  ldout(cct, 10) << __func__ << " " << *in << " " << off << "~" << len << dendl;
-  
-  uint64_t read_start;
-  uint64_t read_len;
-
-  auto effective_size = in->effective_size();
-  if (off + len > effective_size) {
-    len = effective_size - off;
-  }
-
-#if defined(__linux__)
-  FSCryptFDataDencRef fscrypt_denc;
-  fscrypt->prepare_data_read(in->fscrypt_ctx,
-                             &in->fscrypt_key_validator,
-                             off, len, in->size,
-                             &read_start, &read_len,
-                             &fscrypt_denc);
-#else
-  read_start = off;
-  read_len = len;
-#endif
-
-  // get Fc cap ref before commencing read
-  get_cap_ref(in, CEPH_CAP_FILE_CACHE);
-
-  if (onfinish != nullptr) {
-    // aio_in_flight is incremented by _read when it creates C_Read_Finisher.
-    io_finish.reset(new C_Read_Async_Finisher(this, onfinish, f, in, bl,
-                                              f->pos, off, len,
-#if defined(__linux__)
-                                              fscrypt_denc,
-#endif
-					      read_start, read_len));
-  }
-
-  // trim read based on file size?
-  if ((off >= effective_size) || (len == 0)) {
-    // read is requested at the EOF or the read len is zero, therefore release
-    // Fc cap first before proceeding further
-    put_cap_ref(in, CEPH_CAP_FILE_CACHE);
-
-    // If not async, immediate return of 0 bytes
-    if (onfinish == nullptr) {
-      return 0;
-    }
-
-    // Release C_Read_Async_Finisher from managed pointer, we need to complete
-    // immediately. The C_Read_Async_Finisher is safely handled and won't be
-    // abandoned.
-
-    // Complete the crf immediately with 0 bytes
-    io_finish.release()->complete(0);
-
-    // Signal async completion
-    return 0;
-  }
-
-  auto target_len = std::min(len, effective_size - off);
-  
-  ldout(cct, 10) << " min_bytes=" << f->readahead.get_min_readahead_size()
-                 << " max_bytes=" << f->readahead.get_max_readahead_size()
-                 << " max_periods=" << conf->client_readahead_max_periods << dendl;
-
-  // read (and possibly block)
-  //
-  int r = 0;
-  if (onfinish == nullptr) {
-    io_finish_cond = new C_SaferCond("Client::_read_async flock");
-    io_finish.reset(io_finish_cond);
-  }
-
-  auto start_time = mono_clock_now();
-
-  std::vector<ObjectCacher::ObjHole> holes;
-  r = objectcacher->file_read_ex(&in->oset, &in->layout, in->snapid,
-                                 read_start, read_len, bl, 0, &holes, io_finish.get());
-  if (r > 0) {
-    logger->inc(l_c_osdc_hit);
-  } else if (r == 0) {
-    logger->inc(l_c_osdc_miss);
-  }
-
-  if (onfinish != nullptr) {
-    // put the cap ref since we're releasing C_Read_Async_Finisher
-    put_cap_ref(in, CEPH_CAP_FILE_CACHE);
-    // Release C_Read_Async_Finisher from managed pointer, either
-    // file_read will result in non-blocking complete, or we need to complete
-    // immediately. In either case, the C_Read_Async_Finisher is safely
-    // handled and won't be abandoned.
-    Context *crf = io_finish.release();
-    if (r != 0) {
-      // need to do readahead, so complete the crf
-      crf->complete(r);
-    }
-    return 0;
-  }
-
-  // Wait for the blocking read to complete and then do readahead
-  if (r == 0) {
-    client_lock.unlock();
-    r = io_finish_cond->wait();
-
-    client_lock.lock();
-    put_cap_ref(in, CEPH_CAP_FILE_CACHE);
-  } else {
-    put_cap_ref(in, CEPH_CAP_FILE_CACHE);
-  }
-
-  if (r >= 0) {
-#if defined(__linux__) 
-    if (fscrypt_denc) {
-      // Read amplification is the ratio of aligned physical span to logical
-      // read size (e.g. read(4000, 8192) spans 0..12288 -> amp 1.5).
-      if (target_len > 0) {
-        uint64_t amp_x100 = (read_len * 100) / target_len;
-        logger->inc(l_c_fscrypt_rd_amp, amp_x100);
-      }
-      auto dec_start = mono_clock_now();
-      r = fscrypt_denc->decrypt_bl(off, target_len, read_start, holes, bl);
-      logger->tinc(l_c_fscrypt_dec_lat, mono_clock_now() - dec_start);
-      if (r < 0) {
-        ldout(cct, 20) << __func__ << "(): failed to decrypt buffer: r=" << r << dendl;
-        return r;
-      }
-      logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
-    }
-#endif
-    r = bl->length();
-
-    update_read_io_size(bl->length());
-    subvolume_tracker->add_metric(in->ino, SimpleIOMetric{false, mono_clock_now() - start_time, bl->length()});
-  } else {
-    put_cap_ref(in, CEPH_CAP_FILE_CACHE);
-  }
-
-  do_readahead(f, in, off, len);
-
-  return r;
-}
-
-int Client::_read_sync(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
-		       bool *checkeof)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-  if (len == 0) {
-    // zero byte read is not supported by OSD
-    return 0;
-  }
-
-  Inode *in = f->inode.get();
-
-  auto effective_size = in->effective_size();
-  auto target_len = std::min(len, effective_size - off);
-uint64_t read_start;
-  uint64_t read_len;
-
-#if defined(__linux__)
-  FSCryptFDataDencRef fscrypt_denc;
-  fscrypt->prepare_data_read(in->fscrypt_ctx,
-                             &in->fscrypt_key_validator,
-                             off, len, in->size,
-                             &read_start, &read_len,
-                             &fscrypt_denc);
-#else
-  read_start = off;
-  read_len = len;
-#endif
-  uint64_t pos = read_start;
-  int left = read_len;
-  int read = 0;
-
-  bufferlist encbl;
-#if defined(__linux__) 
-  bufferlist *pbl = (fscrypt_denc ? &encbl : bl);
-#else
-  bufferlist *pbl = bl;
-#endif
-  ldout(cct, 10) << __func__ << " " << *in << " " << off << "~" << len << dendl;
-
-  auto start_time = mono_clock_now();
-  // 0 success, 1 continue and < 0 error happen.
-  auto wait_and_copy = [&](C_SaferCond &onfinish, bufferlist &tbl, int wanted) {
-    int r = onfinish.wait();
-
-    // if we get ENOENT from OSD, assume 0 bytes returned
-    if (r == -ENOENT)
-      r = 0;
-    if (r < 0)
-      return r;
-
-    if (tbl.length()) {
-      r = tbl.length();
-
-      read += r;
-      pos += r;
-      left -= r;
-      pbl->claim_append(tbl);
-    }
-
-    // short read?
-    if (r >= 0 && r < wanted) {
-      if (pos < effective_size) {
-	// zero up to known EOF
-	int64_t some = effective_size - pos;
-	if (some > left)
-	  some = left;
-	auto z = buffer::ptr_node::create(some);
-	z->zero();
-	pbl->push_back(std::move(z));
-	read += some;
-	pos += some;
-	left -= some;
-	if (left == 0)
-          return 0;
-      }
-
-      *checkeof = true;
-      return 0;
-    }
-    return 1;
-  };
-
-  int r = 0;
-
-  while (left > 0) {
-    C_SaferCond onfinish("Client::_read_sync flock");
-    bufferlist tbl;
-
-    int wanted = left;
-
-    // TODO: Incorporate holes into the read
-    filer->read_trunc(in->ino, &in->layout, in->snapid,
-		      pos, left, &tbl, 0,
-		      in->truncate_size, in->truncate_seq,
-		      &onfinish);
-    client_lock.unlock();
-    r = wait_and_copy(onfinish, tbl, wanted);
-    client_lock.lock();
-    if (!r)
-      break;
-    if (r < 0)
-      return r;
-  }
-
-  if (r >= 0) {
-#if defined(__linux__)
-    if (fscrypt_denc) {
-      // Read amplification is the ratio of aligned physical span to logical
-      // read size (e.g. read(4000, 8192) spans 0..12288 -> amp 1.5).
-      if (target_len > 0) {
-        uint64_t amp_x100 = (read_len * 100) / target_len;
-        logger->inc(l_c_fscrypt_rd_amp, amp_x100);
-      }
-      std::vector<ObjectCacher::ObjHole> holes;
-      auto dec_start = mono_clock_now();
-      r = fscrypt_denc->decrypt_bl(off, target_len, read_start, holes, pbl);
-      logger->tinc(l_c_fscrypt_dec_lat, mono_clock_now() - dec_start);
-      if (r < 0) {
-        ldout(cct, 20) << __func__ << "(): failed to decrypt buffer: r=" << r << dendl;
-      }
-
-      read = pbl->length();
-      bl->claim_append(*pbl);
-      logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
-    } else
-#endif
-      read = pbl->length();
-  }
-  return read;
-}
-
-int Client::write(int fd, const char *buf, loff_t size, loff_t offset) 
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-  tout(cct) << "write" << std::endl;
-  tout(cct) << fd << std::endl;
-  tout(cct) << size << std::endl;
-  tout(cct) << offset << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  Fh *fh = get_filehandle(fd);
-  if (!fh) {
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-#if defined(__linux__) && defined(O_PATH)
-  if (fh->flags & O_PATH) {
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-#endif
-#if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-  Inode *in = fh->inode.get();
-  if (in->is_fscrypt_enabled()) {
-    size = std::min(size, (loff_t)FSCRYPT_MAXIO_SIZE);
-  } else {
-    size = std::min(size, (loff_t)INT_MAX);
-  }
-#else
-  size = std::min(size, (loff_t)INT_MAX);
-#endif
-  bufferlist bl;
-  bl.append(buf, size);
-  int r = _write(fh, offset, size, std::move(bl));
-  ldout(cct, 3) << "write(" << fd << ", \"...\", " << size << ", " << offset << ") = " << r << dendl;
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int Client::pwritev(int fd, const struct iovec *iov, int iovcnt, int64_t offset)
-{
-  return _preadv_pwritev(fd, iov, iovcnt, offset, true);
-}
-
-int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
-                                       int iovcnt, int64_t offset,
-                                       bool write, bool clamp_to_int,
-                                       Context *onfinish, bufferlist *blp,
-                                       bool do_fsync, bool syncdataonly)
-{
-    ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-#if defined(__linux__) && defined(O_PATH)
-    if (fh->flags & O_PATH)
-        return -EBADF;
-#endif
-    if(iovcnt < 0) {
-      return -EINVAL;
-    }
-    size_t totallen = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        totallen += iov[i].iov_len;
-    }
-
-    /*
-     * Some of the API functions take 64-bit size values, but only return
-     * 32-bit signed integers. Clamp the I/O sizes in those functions so that
-     * we don't do I/Os larger than the values we can return.
-     */
-    bufferlist data;
-    if (clamp_to_int) {
-#if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-      Inode *in = fh->inode.get();
-      if (in->is_fscrypt_enabled()) {
-        totallen = std::min(totallen, (size_t)FSCRYPT_MAXIO_SIZE);
-      } else {
-        totallen = std::min(totallen, (size_t)INT_MAX);
-      }
-#else
-      totallen = std::min(totallen, (size_t)INT_MAX);
-#endif
-      size_t total_appended = 0;
-      for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].iov_len > 0) {
-          if (total_appended + iov[i].iov_len >= totallen) {
-            data.append((const char *)iov[i].iov_base, totallen - total_appended);
-            break;
-          } else {
-            data.append((const char *)iov[i].iov_base, iov[i].iov_len);
-            total_appended += iov[i].iov_len;
-          }
-        }
-      }
-    } else {
-      for (int i = 0; i < iovcnt; i++) {
-        data.append((const char *)iov[i].iov_base, iov[i].iov_len);
-      }
-    }
-
-    if (write) {
-        int64_t w = _write(fh, offset, totallen, std::move(data), onfinish, do_fsync, syncdataonly);
-        ldout(cct, 3) << "pwritev(" << fh << ", \"...\", " << totallen << ", " << offset << ") = " << w << dendl;
-        return w;
-    } else {
-        bufferlist bl;
-        int64_t r = _read(fh, offset, totallen, blp ? blp : &bl,
-                          onfinish);
-        ldout(cct, 3) << "preadv(" << fh << ", " <<  offset << ") = " << r << dendl;
-        if (r <= 0) {
-          return r;
-        }
-
-        client_lock.unlock();
-        copy_bufferlist_to_iovec(iov, iovcnt, blp ? blp : &bl, r);
-        client_lock.lock();
-        return r;
-    }
-}
-
-int Client::_preadv_pwritev(int fd, const struct iovec *iov, int iovcnt,
-                            int64_t offset, bool write, Context *onfinish,
-                            bufferlist *blp)
-{
-    RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-    if (!mref_reader.is_state_satisfied())
-      return -ENOTCONN;
-
-    tout(cct) << fd << std::endl;
-    tout(cct) << offset << std::endl;
-
-    if (onfinish == nullptr && logger) {
-      inc_sync_in_flight();
-    }
-    std::scoped_lock cl(client_lock);
-    Fh *fh = get_filehandle(fd);
-    if (!fh) {
-      if (onfinish == nullptr && logger) {
-        dec_sync_in_flight();
-      }
-      return -EBADF;
-    }
-    auto r = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write, true,
-                                    onfinish, blp);
-    if (onfinish == nullptr && logger) {
-      dec_sync_in_flight();
-    }
-    return r;
-}
-
-int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
-                               int64_t request_offset, uint64_t request_size,
-                               int64_t offset, uint64_t size, Inode *in,
-                               bool encrypted)
-{
-  utime_t lat;
-  uint64_t totalwritten;
-  int64_t r;
-
-  update_write_io_size(size);
-  // time
-  lat = mono_clock_now();
-  lat -= start;
-
-  subvolume_tracker->add_metric(in->ino, SimpleIOMetric{true, lat, static_cast<uint32_t>(size)});
-  ++nr_write_request;
-  update_io_stat_write(lat);
-
-  if (fpos) {
-    lock_fh_pos(f);
-    f->pos = fpos;
-    unlock_fh_pos(f);
-  }
-  totalwritten = size;
-  r = (int64_t)request_size;
-
-  // extend file?
-  if (request_size + request_offset > in->effective_size()) {
-    if (encrypted) {
-      in->set_effective_size(request_size + request_offset);
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-    }
-    ldout(cct, 7) << "in->effective_size()=" << in->effective_size() << dendl;
-    in->size = totalwritten + offset;
-    in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-
-    if (is_quota_bytes_approaching(in, f->actor_perms)) {
-      check_caps(in, CHECK_CAPS_NODELAY);
-    } else if (is_max_size_approaching(in)) {
-      check_caps(in, 0);
-    }
-
-    ldout(cct, 7) << "wrote to " << totalwritten+offset << ", effective size " << request_size + request_offset << ", extending file size" << dendl;
-  } else {
-    ldout(cct, 7) << "wrote to " << totalwritten+offset << ", effective size " << request_size + request_offset << ", leaving file size at " << in->size << dendl;
-  }
-
-  // mtime
-  in->mtime = in->ctime = ceph_clock_now();
-  in->change_attr++;
-  in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-
-  return r;
-}
-
-void Client::C_Lock_Client_Finisher::finish(int r)
-{
-  std::scoped_lock lock(clnt->client_lock);
-  onfinish->complete(r);
-}
-
-void Client::C_Write_Finisher::finish_io(int r)
-{
-  bool fini;
-
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-
-  clnt->put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-  if (r >= 0) {
-    if (is_file_write) {
-      if ((f->flags & O_SYNC) || (f->flags & O_DSYNC)) {
-        clnt->_flush_range(in, offset, size);
-      }
-    }
-
-    r = clnt->_write_success(f, start, fpos, req_ofs, req_size, offset, size, in, encrypted);
-  }
-
-  iofinished = true;
-  iofinished_r = r;
-  fini = try_complete();
-
-  if (fini)
-    delete this;
-}
-
-void Client::C_Write_Finisher::finish_onuninline(int r)
-{
-  // Called by _write with client_lock held.
-  onuninlinefinished = true;
-  onuninlinefinished_r = r;
-
-  if (try_complete())
-    delete this;
-}
-
-void Client::C_Write_Finisher::finish_fsync(int r)
-{
-  bool fini;
-  client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
-
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-
-  ldout(clnt->cct, 3) << "finish_fsync r = " << r << dendl;
-
-  fsync_finished = true;
-  fsync_r = r;
-  fini = try_complete();
-
-  if (fini)
-    delete this;
-}
-
-bool Client::C_Write_Finisher::try_complete()
-{
-  client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
-
-  ldout(clnt->cct, 19) << "C_Write_Finisher::try_complete this " << this 
-                       << " onuninlinefinished " << onuninlinefinished
-                       << " iofinished " << iofinished
-                       << " iofinished_r " << iofinished_r
-                       << " fsync_finished " << fsync_finished
-                       << dendl;
-
-  if (onuninlinefinished && iofinished && !fsync_finished && iofinished_r >= 0) {
-    // Done with I/O AND uninline, but we want to do fsync
-    CWF_fsync_finish *fsync_f = new CWF_fsync_finish(this);
-    C_nonblocking_fsync_state *state = new C_nonblocking_fsync_state(clnt, in, syncdataonly, fsync_f);
-
-    // Kick fsync off... and all will magically complete eventually...
-    ldout(clnt->cct, 19) << "kickoff fsync onfinish " << onfinish << dendl;
-    state->advance();
-  } else if (onuninlinefinished && iofinished) {
-    // Now we are REALLY done...
-    clnt->put_cap_ref(in, CEPH_CAP_FILE_WR);
-
-    if (fsync_r < 0) {
-      ldout(clnt->cct, 19) << " complete with fsync_r " << fsync_r << dendl;
-      onfinish->complete(fsync_r);
-    } else if (onuninlinefinished_r < 0 && onuninlinefinished_r != -ECANCELED) {
-      ldout(clnt->cct, 19) << " complete with onuninlinefinished_r " << onuninlinefinished_r << dendl;
-      onfinish->complete(onuninlinefinished_r);
-    } else {
-      ldout(clnt->cct, 19) << " complete with iofinished_r " << iofinished_r << dendl;
-      onfinish->complete(iofinished_r);
-    }
-    if (encrypted) {
-      clnt->logger->tinc(l_c_fscrypt_wr_lat, mono_clock_now() - start);
-    }
-    clnt->logger->inc(l_c_aio_completions);
-    clnt->dec_aio_in_flight();
-    onfinish = nullptr;
-    return true;
-  }
-
-  return false;
-}
-
-Client::WriteEncMgr::WriteEncMgr(Client *clnt,
-                                 Fh *f, int64_t offset, uint64_t size,
-                                 bufferlist& bl,
-                                 bool async) : clnt(clnt), whoami(clnt->whoami),
-                                                   cct(clnt->cct),
-#if defined(__linux__)
-						   fscrypt(clnt->fscrypt.get()),
-#endif
-     						   f(f), in(f->inode.get()),
-                                                   offset(offset), size(size), bl(bl),
-                                                   async(async)
-{
-  start = mono_clock_now();
-#if defined(__linux__)
-  denc = fscrypt->get_fdata_denc(in->fscrypt_ctx, &in->fscrypt_key_validator);
-#endif
-  pbl = &bl;
-}
-
-Client::WriteEncMgr::~WriteEncMgr()
-{
-}
-
-int Client::WriteEncMgr::init()
-{
-#if defined(__linux__)
-  if (!denc) {
-    return 0;
-  }
-
-  endoff = offset + size;
-
-  int want = CEPH_CAP_FILE_RD;
-  int have;
-  int r = clnt->get_caps(f, CEPH_CAP_FILE_RD, want, &have, endoff);
-  if (r < 0) {
-    return r;
-  }
-#endif
-  return 0;
-}
-
-int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
-                                     iofinish_method_ctx<WriteEncMgr> *ioctx)
-{
-  ldout(cct, 20) << __func__ << " off=" << off << " len=" << len << " bl=" << bl << " ioctx=" << ioctx << dendl;
-  get();
-
-  if (off >= in->size) {
-    ioctx->finish(0);
-    return 0;
-  }
-
-  int r = clnt->_read(f, off, len, bl, ioctx->ctx(), true);
-  if (r < 0) {
-    ioctx->cancel(r);
-    put();
-  }
-
-  ioctx->release();
-
-  return r;
-}
-
-int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
-{
-  get();
-  iofinish = new LambdaContext([this, _iofinish](int r) {
-    this->put();
-    if(_iofinish) {
-      _iofinish->complete(r);
-    }
-  });
-
-#if defined(__linux__)
-  if (!denc)
-    return do_write();
-#else
-    return do_write();
-#endif
-
-#if defined(__linux__)
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-
-  int r = 0;
-
-  start_block = fscrypt_block_from_ofs(offset);
-  start_block_ofs = fscrypt_block_start(offset);
-  ofs_in_start_block = fscrypt_ofs_in_block(offset);
-  end_block = fscrypt_block_from_ofs(endoff - 1);
-  end_block_ofs = fscrypt_block_start(endoff - 1);
-  ofs_in_end_block = fscrypt_ofs_in_block(endoff - 1);
-
-  // Write amplification is the ratio of aligned physical span to logical
-  // write size (e.g. write(4000, 8192) spans 0..12288 -> amp 1.5).
-  if (size > 0) {
-    uint64_t aligned_end = fscrypt_next_block_start(offset + size);
-    uint64_t amp_x100 = ((aligned_end - start_block_ofs) * 100) / size;
-    clnt->logger->inc(l_c_fscrypt_wr_amp, amp_x100);
-  }
-
-  need_read_start = ofs_in_start_block > 0 || (ofs_in_start_block == 0 && ((endoff - offset) < FSCRYPT_BLOCK_SIZE));
-  need_read_end = (endoff <= in->effective_size() && ofs_in_end_block < FSCRYPT_BLOCK_SIZE && start_block != end_block);
-  read_start_size = FSCRYPT_BLOCK_SIZE;
-
-  bool need_read = need_read_start | need_read_end;
-
-
-  if (need_read_start) {
-    finish_read_start_ctx.reset(new iofinish_method_ctx<WriteEncMgr>(*this, &WriteEncMgr::finish_read_start_cb, &aioc));
-
-    r = read(start_block_ofs, read_start_size, &startbl, finish_read_start_ctx.get());
-    if (r < 0) {
-      finish_read_start_ctx.reset();
-
-      ldout(cct, 0) << "failed to read first block: r=" << r << dendl;
-      goto done;
-    }
-  }
-
-  if (need_read_end) {
-    finish_read_end_ctx.reset(new iofinish_method_ctx<WriteEncMgr>(*this, &WriteEncMgr::finish_read_end_cb, &aioc));
-
-    r = read(end_block_ofs, FSCRYPT_BLOCK_SIZE, &endbl, finish_read_end_ctx.get());
-    if (r < 0) {
-      finish_read_end_ctx.reset();
-
-      ldout(cct, 0) << "failed to read end block: r=" << r << dendl;
-      goto done;
-    }
-  }
-
-  is_ready_to_finish = true;
-
-  if (need_read && !async) {
-    clnt->client_lock.unlock();
-
-    if (finish_read_start_ctx) {
-      finish_read_start_ctx->wait();
-    }
-
-    if (finish_read_end_ctx) {
-      finish_read_end_ctx->wait();
-    }
-
-    clnt->client_lock.lock();
-
-    r = aioc.get_retcode();
-    // fallthrough
-  }
-
-
-done:
-  if (async) {
-    if (finish_read_start_ctx) {
-      finish_read_start_ctx->release();
-    }
-
-    if (finish_read_end_ctx) {
-      finish_read_end_ctx->release();
-    }
-  }
-
-  try_finish(r);
-  return r;
-#endif
-}
-
-#if defined(__linux__)
-void Client::WriteEncMgr::finish_read_start(int r)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-  ldout(cct, 10) << __func__ << dendl;
-
-  if (r >= 0) {
-    std::lock_guard l{lock};
-    int read_len = startbl.length();
-    if (read_len < read_start_size) {
-      startbl.append_zero(read_start_size - read_len);
-    }
-
-    /* prepend data from the start of the first block */
-    bufferlist newbl;
-    startbl.splice(0, ofs_in_start_block, &newbl);
-
-    unsigned int orig_len = bl.length();
-
-    /* append new data */
-    newbl.claim_append(bl);
-
-    if (startbl.length() > orig_len) {
-      /* can happen if start and end are in the same block */
-      bufferlist tail;
-      startbl.splice(orig_len, startbl.length()-orig_len, &tail);
-      newbl.claim_append(tail);
-
-      if (newbl.length() < FSCRYPT_BLOCK_SIZE) {
-        newbl.append_zero(FSCRYPT_BLOCK_SIZE - newbl.length());
-      }
-    }
-
-    bl.swap(newbl);
-  }
-
-  try_finish(r);
-}
-
-void Client::WriteEncMgr::finish_read_end(int r)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-  ldout(cct, 10) << __func__ << dendl;
-
-  if (r >= 0) {
-    std::lock_guard l{lock};
-    if (endbl.length() > ofs_in_end_block) {
-      bufferlist tail;
-      endbl.splice(ofs_in_end_block + 1, endbl.length() - ofs_in_end_block - 1, &tail);
-
-      bl.claim_append(tail);
-    }
-  }
-
-  try_finish(r);
-}
-
-bool Client::WriteEncMgr::do_try_finish(int r)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-  ldout(cct, 10) << __func__ << dendl;
-
-  if (!aioc.is_complete()) {
-    return false;
-  }
-
-  if (r >= 0) {
-    offset = start_block_ofs;
-
-    pbl = &encbl;
-    auto enc_start = mono_clock_now();
-    r = denc->encrypt_bl(offset, bl.length(), bl, &encbl);
-    clnt->logger->tinc(l_c_fscrypt_enc_lat, mono_clock_now() - enc_start);
-    if (r < 0) {
-      ldout(cct, 0) << "failed to encrypt bl: r=" << r << dendl;
-    }
-
-    size = encbl.length();
-  }
-
-  clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
-
-  update_write_params();
-
-  r = do_write();
-  return true;
-}
-#endif
-
-void Client::WriteEncMgr_Buffered::update_write_params()
-{
-  if (iofinish) {
-    static_cast<CWF_iofinish *>(iofinish)->CWF->update_write_params(offset, size);
-  }
-}
-
-int Client::WriteEncMgr_Buffered::do_write()
-{
-  ldout(cct, 10) << __func__ << dendl;
-  int r =  0;
-
-  // do buffered write
-  if (!in->oset.dirty_or_tx)
-    clnt->get_cap_ref(in, CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER);
-
-  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-  // async, caching, non-blocking.
-  r = clnt->objectcacher->file_write(&in->oset, &in->layout,
-                                     in->snaprealm->get_snap_context(),
-                                     offset, size, *pbl, ceph::real_clock::now(),
-                                     0, iofinish,
-                                     !async
-                                     ? clnt->objectcacher->CFG_block_writes_upfront()
-                                     : false);
-
-  return r;
-}
-
-int Client::WriteEncMgr_NotBuffered::do_write()
-{
-  ldout(cct, 10) << __func__ << dendl;
-  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-  clnt->filer->write_trunc(in->ino, &in->layout, in->snaprealm->get_snap_context(),
-                           offset, size, *pbl, ceph::real_clock::now(), 0,
-                           in->truncate_size, in->truncate_seq,
-                           iofinish);
-
-  return 0;
-}
-
-int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
-	               Context *onfinish, bool do_fsync, bool syncdataonly)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  uint64_t fpos = 0;
-  Inode *in = f->inode.get();
-  std::unique_ptr<C_SaferCond> onuninline = nullptr;
-  CWF_iofinish *cwf_iofinish = NULL;
-  C_SaferCond *cond_iofinish = NULL;
-
-  if (size < 1) { // zero bytes write is not supported by osd
-    return -EINVAL;
-  }
-
-  if ( (uint64_t)(offset+size) > mdsmap->get_max_filesize() && //exceeds config
-       (uint64_t)(offset+size) > in->size ) { //exceeds filesize 
-      return -EFBIG;              
-	}
-  ldout(cct, 7) << "_write fh " << f << " size " << size << " offset " << offset << dendl;
-
-  if (objecter->osdmap_pool_full(in->layout.pool_id)) {
-    return -ENOSPC;
-  }
-
-  ceph_assert(in->snapid == CEPH_NOSNAP);
-
-  // was Fh opened as writeable?
-  if ((f->mode & CEPH_FILE_MODE_WR) == 0)
-    return -EBADF;
-
-  // use/adjust fd pos?
-  if (offset < 0) {
-    lock_fh_pos(f);
-    /*
-     * FIXME: this is racy in that we may block _after_ this point waiting for caps, and size may
-     * change out from under us.
-     */
-    if (f->flags & O_APPEND) {
-      auto r = _lseek(f, 0, SEEK_END);
-      if (r < 0) {
-        unlock_fh_pos(f);
-        return r;
-      }
-    }
-    offset = f->pos;
-    fpos = offset+size;
-    unlock_fh_pos(f);
-  }
-
-  // check quota
-  uint64_t endoff = offset + size;
-  if (endoff > in->size && is_quota_bytes_exceeded(in, endoff - in->size,
-						   f->actor_perms)) {
-    return -EDQUOT;
-  }
-
-  //bool lazy = f->mode == CEPH_FILE_MODE_LAZY;
-
-  ldout(cct, 10) << "cur file size is " << in->size << dendl;
-
-  // time it.
-  utime_t start = mono_clock_now();
-
-  if (in->inline_version == 0) {
-    int r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, f->actor_perms, true);
-    if (r < 0)
-      return r;
-    ceph_assert(in->inline_version > 0);
-  }
-
-  int want, have;
-  if (f->mode & CEPH_FILE_MODE_LAZY)
-    want = CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO;
-  else
-    want = CEPH_CAP_FILE_BUFFER;
-  int r = get_caps(f, CEPH_CAP_FILE_WR|CEPH_CAP_AUTH_SHARED, want, &have, endoff);
-  if (r < 0)
-    return r;
-
-  put_cap_ref(in, CEPH_CAP_AUTH_SHARED);
-  if (size > 0) {
-    r = clear_suid_sgid(in, f->actor_perms);
-    if (r < 0) {
-      put_cap_ref(in, CEPH_CAP_FILE_WR);
-      return r;
-    }
-  }
-
-  uint64_t request_offset = offset;
-  uint64_t request_size = size;
-
-  if (f->flags & O_DIRECT)
-    have &= ~(CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO);
-
-  bool buffered_write = (cct->_conf->client_oc && (have & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)));
-  ceph::ref_t<WriteEncMgr> enc_mgr;
-
-  if (buffered_write) {
-    enc_mgr = ceph::make_ref<WriteEncMgr_Buffered>(this, f,
-						   offset, size, bl,
-						   !!onfinish);
-  } else {
-    enc_mgr = ceph::make_ref<WriteEncMgr_NotBuffered>(this, f,
-						      offset, size, bl,
-						      !!onfinish);
-  }
-
-
-  r = enc_mgr->init();
-  if (r < 0) {
-    ldout(cct, 0) << __func__ << "(): enc_mgr init failed (r=" << r << ")" << dendl;
-    put_cap_ref(in, CEPH_CAP_FILE_WR);
-    return r;
-  }
-
-  ldout(cct, 10) << __func__ << ": enc_mgr=" << enc_mgr << dendl;
-
-  ldout(cct, 10) << " snaprealm " << *in->snaprealm << dendl;
-
-  std::unique_ptr<Context> iofinish = nullptr;
-  std::unique_ptr<C_Write_Finisher> cwf = nullptr;
-  std::unique_ptr<Context> filer_iofinish = nullptr;
-  
-  if (in->inline_version < CEPH_INLINE_NONE) {
-    if (endoff > cct->_conf->client_max_inline_size ||
-        endoff > CEPH_INLINE_MAX_SIZE ||
-        !(have & CEPH_CAP_FILE_BUFFER)) {
-      onuninline.reset(new C_SaferCond("Client::_write_uninline_data flock"));
-      uninline_data(in, onuninline.get());
-    } else {
-      get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-      uint32_t len = in->inline_data.length();
-
-      if (endoff < len)
-        in->inline_data.begin(endoff).copy(len - endoff, bl); // XXX
-
-      if (offset < len)
-        in->inline_data.splice(offset, len - offset);
-      else if (offset > len)
-        in->inline_data.append_zero(offset - len);
-
-      in->inline_data.append(bl);
-      in->inline_version++;
-
-      put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-      goto success;
-    }
-  }
-
-  if (onfinish) {
-     cwf_iofinish = new CWF_iofinish();
-     iofinish.reset(cwf_iofinish);
-
-     cwf.reset(new
-       C_Write_Finisher(this, onfinish, nullptr == onuninline,
-                        cct->_conf->client_oc &&
-                          (have & (CEPH_CAP_FILE_BUFFER |
-                                 CEPH_CAP_FILE_LAZYIO)),
-                        f, in, fpos,
-                        request_offset, request_size,
-                        offset, size,
-                        do_fsync, syncdataonly, enc_mgr->encrypted()));
-
-    cwf_iofinish->CWF = cwf.get();
-      logger->inc(l_c_aio_ops);
-      inc_aio_in_flight();
-  }
-
-  if (cct->_conf->client_oc &&
-      (have & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO))) {
-
-    // do buffered write
-
-    // async, caching, non-blocking.
-    ldout(cct, 10) << " _write_oc " << dendl;
-    r = enc_mgr->read_modify_write(iofinish.get());
-    if (r < 0) {
-      ldout(cct, 0) << __func__ << "(): enc_mgr read failed (r=" << r << ")" << dendl;
-      put_cap_ref(in, CEPH_CAP_FILE_WR);
-      return r;
-    }
-
-    if (onfinish) {
-      // handle non-blocking caller (onfinish != nullptr), we can now safely
-      // release all the managed pointers, but we might need to do something
-      // with iofinisher.
-      Context *iof = iofinish.release();
-      C_Write_Finisher *cwfp = cwf.release();
-
-      if (r < 0) {
-        // should not get here, but...
-        iof->complete(r);
-      }
-
-      if (nullptr != onuninline) {
-        client_lock.unlock();
-        int uninline_ret = onuninline->wait();
-        client_lock.lock();
-
-        if (uninline_ret >= 0 || uninline_ret == -ECANCELED) {
-          in->inline_data.clear();
-          in->inline_version = CEPH_INLINE_NONE;
-          in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-          check_caps(in, 0);
-        }
-
-        cwfp->finish_onuninline(uninline_ret);
-      }
-
-      // allow caller to wait on onfinish...
-      ldout(cct, 10) << " _write_oc_1" << dendl;
-      return 0;
-    }
-
-    put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-    if (r < 0)
-      goto done;
-
-    // flush cached write if O_SYNC is set on file fh
-    // O_DSYNC == O_SYNC on linux < 2.6.33
-    // O_SYNC = __O_SYNC | O_DSYNC on linux >= 2.6.33
-    if ((f->flags & O_SYNC) || (f->flags & O_DSYNC)) {
-      _flush_range(in, offset, size);
-    }
-  } else {
-    if (f->flags & O_DIRECT)
-      _flush_range(in, offset, size);
-
-    // simple, non-atomic sync write
-    if (onfinish == nullptr) {
-      // We need a safer condition to wait on.
-      cond_iofinish = new C_SaferCond();
-      filer_iofinish.reset(cond_iofinish);
-    } else {
-      //Register a wrapper callback C_Lock_Client_Finisher for the C_Write_Finisher which takes 'client_lock'.
-      //Use C_OnFinisher for callbacks. The op_cancel_writes has to be called without 'client_lock' held because
-      //the callback registered here needs to take it. This would cause incorrect lock order i.e., objecter->rwlock
-      //taken by objecter's op_cancel and then 'client_lock' taken by callback. To fix the lock order, queue
-      //the callback using the finisher
-      filer_iofinish.reset(new C_OnFinisher(new C_Lock_Client_Finisher(this, iofinish.get()), &objecter_finisher));
-    }
-
-    auto delay = get_injected_write_delay_secs();
-    if (unlikely(delay > 0)) {
-      ldout(cct, 20) << __func__ << ": delaying write for " << delay << " seconds" << dendl;
-      client_lock.unlock();
-      sleep(delay);
-      client_lock.lock();
-    }
-
-    ldout(cct, 10) << " _write_filer" << dendl;
-    enc_mgr->read_modify_write(filer_iofinish.get());
-
-    if (onfinish) {
-      // handle non-blocking caller (onfinish != nullptr), we can now safely
-      // release all the managed pointers
-      filer_iofinish.release();
-      iofinish.release();
-      onuninline.release();
-      cwf.release();
-
-      // allow caller to wait on onfinish...
-      ldout(cct, 10) << " _write_filer_2" << dendl;
-      return 0;
-    }
-
-    client_lock.unlock();
-    r = cond_iofinish->wait();
-    client_lock.lock();
-    put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-    if (r < 0)
-      goto done;
-  }
-
-  // if we get here, write was successful, update client metadata
-success:
-
-  // do not get here if non-blocking caller (onfinish != nullptr)
-  ldout(cct, 10) << " _write_filer_succeess" << dendl;
-  r = _write_success(f, start, fpos, request_offset, request_size, enc_mgr->get_ofs(), enc_mgr->get_size(), in, enc_mgr->encrypted());
-  if (enc_mgr->encrypted()) {
-    logger->tinc(l_c_fscrypt_wr_lat, mono_clock_now() - start);
-  }
-
-  if (r >= 0 && do_fsync) {
-    int64_t r1;
-    client_lock.unlock();
-    r1 = _fsync(f, false);
-    if (r1 < 0)
-      r = r1;
-    client_lock.lock();
-  }
-
-done:
-
-  // can not get here if non-blocking caller (onfinish != nullptr)
-
-  if (nullptr != onuninline) {
-    client_lock.unlock();
-    int uninline_ret = onuninline->wait();
-    client_lock.lock();
-
-    if (uninline_ret >= 0 || uninline_ret == -ECANCELED) {
-      in->inline_data.clear();
-      in->inline_version = CEPH_INLINE_NONE;
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-      check_caps(in, 0);
-    } else
-      r = uninline_ret;
-  }
-
-  put_cap_ref(in, CEPH_CAP_FILE_WR);
-  return r;
-}
-
-int Client::_flush(Fh *f)
-{
-  Inode *in = f->inode.get();
-  int err = f->take_async_err();
-  if (err != 0) {
-    ldout(cct, 1) << __func__ << ": " << f << " on inode " << *in << " caught async_err = "
-                  << cpp_strerror(err) << dendl;
-  } else {
-    ldout(cct, 10) << __func__ << ": " << f << " on inode " << *in << " no async_err state" << dendl;
-  }
-
-  return err;
-}
-
-int Client::truncate(const char *relpath, loff_t length, const UserPerm& perms) 
-{
-  struct ceph_statx stx;
-  stx.stx_size = length;
-  return setattrx(relpath, &stx, CEPH_SETATTR_SIZE, perms);
-}
-
-int Client::ftruncate(int fd, loff_t length, const UserPerm& perms) 
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << fd << std::endl;
-  tout(cct) << length << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-#if defined(__linux__) && defined(O_PATH)
-  if (f->flags & O_PATH)
-    return -EBADF;
-#endif
-  if ((f->mode & CEPH_FILE_MODE_WR) == 0)
-    return -EBADF;
-  struct stat attr;
-  attr.st_size = length;
-  return _setattr(f->inode, &attr, CEPH_SETATTR_SIZE, perms);
-}
-
-int Client::fsync(int fd, bool syncdataonly) 
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << "fsync" << std::endl;
-  tout(cct) << fd << std::endl;
-  tout(cct) << syncdataonly << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-#if defined(__linux__) && defined(O_PATH)
-  if (f->flags & O_PATH)
-    return -EBADF;
-#endif
-  int r = _fsync(f, syncdataonly);
-  if (r == 0) {
-    // The IOs in this fsync were okay, but maybe something happened
-    // in the background that we shoudl be reporting?
-    r = f->take_async_err();
-    ldout(cct, 5) << "fsync(" << fd << ", " << syncdataonly
-                  << ") = 0, async_err = " << r << dendl;
-  } else {
-    // Assume that an error we encountered during fsync, even reported
-    // synchronously, would also have applied the error to the Fh, and we
-    // should clear it here to avoid returning the same error again on next
-    // call.
-    ldout(cct, 5) << "fsync(" << fd << ", " << syncdataonly << ") = "
-                  << r << dendl;
-    f->take_async_err();
-  }
-  return r;
-}
-
-void Client::C_nonblocking_fsync_state::advance()
-{
-  Context *advancer;
-  client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
-
-  ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance"
-                       << " progress " << progress
-                       << " flush_wait " << flush_wait
-                       << " flush_completed " << flush_completed
-                       << " result " << result
-                       << " waitfor_safe " << waitfor_safe
-                       << " onfinish " << onfinish
-                       << dendl;
-
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-
-  switch (progress) {
-  case 0:
-    ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 0" << dendl;
-    progress = 1;
-
-    if (clnt->cct->_conf->client_oc) {
-      Context *finisher = new C_nonblocking_fsync_flush_finisher(clnt, this);
-      flush_wait = true;
-      tmp_ref = in; // take a reference; C_SaferCond doesn't and _flush won't either
-      clnt->_flush(in, finisher);
-      ldout(clnt->cct, 15) << "using return-valued form of _fsync" << dendl;
-    }
-
-    if (!syncdataonly && in->dirty_caps) {
-      clnt->check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-      if (in->flushing_caps)
-        flush_tid = clnt->last_flush_tid;
-    } else {
-      ldout(clnt->cct, 10) << "no metadata needs to commit" << dendl;
-    }
-
-    ldout(clnt->cct, 10) << __func__ <<": in->unsafe_ops=" << in->unsafe_ops.size() << dendl;
-
-    if (!syncdataonly && !in->unsafe_ops.empty()) {
-      waitfor_safe = true;
-      clnt->flush_mdlog_sync(in);
-
-      advancer = new C_nonblocking_fsync_state_advancer(clnt, this);
-      req = in->unsafe_ops.back();
-      ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-      req->get();
-      req->waitfor_safe.push_back(advancer);
-      // ------------  here is a state machine break point
-      return;
-    }
-
-    // skip and fall through
-
-  case 1:
-    ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 1" << dendl;
-    progress = 2;
-
-    if (waitfor_safe) {
-      clnt->put_request(req);
-      waitfor_safe = false;
-    }
-
-    if (flush_wait && !flush_completed) {
-      // wait on a real reply instead of guessing
-      ldout(clnt->cct, 15) << "waiting on data to flush" << dendl;
-      // ------------  here is a state machine break point
-      return;
-    } else {
-      // FIXME: this can starve
-      if (in->cap_refs[CEPH_CAP_FILE_BUFFER] > 0) {
-        ldout(clnt->cct, 10) << "ino " << in->ino << " has " << in->cap_refs[CEPH_CAP_FILE_BUFFER]
-                             << " uncommitted, waiting" << dendl;
-        advancer = new C_nonblocking_fsync_state_advancer(clnt, this);
-        in->waitfor_commit.push_back(advancer);
-        // ------------  here is a state machine break point but we have to
-        //               return to this case because this might loop.
-        progress = 1;
-        return;
-      }
-    }
-
-    // skip and fall through
-
-  case 2:
-    ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 2" << dendl;
-
-    if (flush_completed) {
-      // we waited for real reply above, now we have it... retrieve result
-      ldout(clnt->cct, 15) << "got " << result << " from flush writeback" << dendl;
-    }
-
-    if (result != 0) {
-      // ERROR!
-      ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - ERROR!" << dendl;
-      break;
-    }
-
-    if (flush_tid <= 0) {
-      // DONE!
-      ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - DONE!" << dendl;
-      break;
-    }
-
-    // fall through
-    progress = 3;
-
-  case 3:
-  case 4:
-    ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case " << progress << dendl;
-    ldout(clnt->cct, 15) << "in->flushing_cap_tids.empty() " << in->flushing_cap_tids.empty()
-                         << " in->flushing_caps " << in->flushing_caps
-                         << dendl; 
-    // do equivalent of wait_sync_caps(in, flush_tid)
-    if (in->flushing_caps) {
-      ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - flushing_caps" << dendl;
-      map<ceph_tid_t, int>::iterator it = in->flushing_cap_tids.begin();
-      ceph_assert(it != in->flushing_cap_tids.end());
-
-      ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance" 
-                           << " it->first " << it->first
-                           << " flush_tid " << flush_tid
-                           << dendl;
-      if (it->first <= flush_tid) {
-        ldout(clnt->cct, 10) << __func__ << " on " << *in << " flushing "
-                             << ccap_string(it->second) << " flush_tid " << flush_tid
-                             << " last " << it->first << dendl;
-        advancer = new C_nonblocking_fsync_state_advancer(clnt, this);
-        ldout(clnt->cct, 10) << "Adding onfinish " << onfinish
-                             << " for C_nonblocking_fsync_state " << this
-                             << dendl;
-        if (progress == 3)
-          in->waitfor_caps.push_back(advancer);
-        else
-          in->waitfor_caps_pending.push_back(advancer);
-        // ------------  here is a state machine break point
-        //               the advancer completion will resume with case 3
-        progress = 4;
-        return;
-      }
-
-      // DONE!
-      ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - DONE!" << dendl;
-    }
-  }
-
-  if (result == 0) {
-    ldout(clnt->cct, 10) << "ino " << in->ino << " has no uncommitted writes" << dendl;
-  } else {
-    ldout(clnt->cct, 8) << "ino " << in->ino << " failed to commit to disk! "
-                        << cpp_strerror(-result) << dendl;
-  }
-
-  utime_t lat;
-
-  lat = mono_clock_now();
-  lat -= start;
-  clnt->logger->tinc(l_c_fsync, lat);
-
-  onfinish->complete(result);
-
-  // we're done
-  delete this;
-}
-
-void Client::C_nonblocking_fsync_state::complete_flush(int r)
-{
-  client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
-
-  ldout(clnt->cct, 15) << "complete_flush"
-                       << " r " << r
-                       << " progress " << progress
-                       << dendl;
-
-  flush_completed = true;
-  result = r;
-  if (progress == 2)
-    advance();
-}
-
-void Client::C_nonblocking_fsync_state_advancer::finish(int r)
-{
-  client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
-
-  ldout(clnt->cct, 15) << "C_nonblocking_fsync_state_advancer::finish"
-                       << " r " << r
-                       << dendl;
-
-  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-  state->advance();
-}
-
-int64_t Client::nonblocking_fsync(Inode *in, bool syncdataonly, Context *onfinish)
-{
-  C_nonblocking_fsync_state *state = new C_nonblocking_fsync_state(this, in, syncdataonly, onfinish);
-
-  ldout(cct, 10) << __func__ << dendl;
-
-  std::unique_lock cl(client_lock);
-  // Kick fsync off...
-  state->advance();
-  return 0;
-}
-
-int Client::_fsync(Inode *in, bool syncdataonly)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  int r = 0;
-  std::unique_ptr<C_SaferCond> object_cacher_completion = nullptr;
-  ceph_tid_t flush_tid = 0;
-  InodeRef tmp_ref;
-  utime_t lat;
-  utime_t start = mono_clock_now();
-
-  ldout(cct, 8) << "_fsync on " << *in << " " << (syncdataonly ? "(dataonly)":"(data+metadata)") << dendl;
-  
-  if (cct->_conf->client_oc) {
-    object_cacher_completion.reset(new C_SaferCond("Client::_fsync::lock"));
-    tmp_ref = in; // take a reference; C_SaferCond doesn't and _flush won't either
-    _flush(in, object_cacher_completion.get());
-    ldout(cct, 15) << "using return-valued form of _fsync" << dendl;
-  }
-  
-  if (!syncdataonly && in->dirty_caps) {
-    check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-    if (in->flushing_caps)
-      flush_tid = last_flush_tid;
-  } else ldout(cct, 10) << "no metadata needs to commit" << dendl;
-
-  if (!syncdataonly && !in->unsafe_ops.empty()) {
-    flush_mdlog_sync(in);
-
-    MetaRequest *req = in->unsafe_ops.back();
-    ldout(cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-    req->get();
-    wait_on_context_list(req->waitfor_safe);
-    put_request(req);
-  }
-
-  if (nullptr != object_cacher_completion) { // wait on a real reply instead of guessing
-    client_lock.unlock();
-    ldout(cct, 15) << "waiting on data to flush" << dendl;
-    r = object_cacher_completion->wait();
-    client_lock.lock();
-    ldout(cct, 15) << "got " << r << " from flush writeback" << dendl;
-  } else {
-    // FIXME: this can starve
-    while (!in->is_last_cap_ref(CEPH_CAP_FILE_BUFFER)) {
-      ldout(cct, 10) << "ino " << in->ino << " has " << in->cap_refs[CEPH_CAP_FILE_BUFFER]
-		     << " uncommitted, waiting" << dendl;
-      wait_on_context_list(in->waitfor_commit);
-    }
-  }
-
-  if (!r) {
-    if (flush_tid > 0)
-      wait_sync_caps(in, flush_tid);
-
-    ldout(cct, 10) << "ino " << in->ino << " has no uncommitted writes" << dendl;
-  } else {
-    ldout(cct, 8) << "ino " << in->ino << " failed to commit to disk! "
-		  << cpp_strerror(-r) << dendl;
-  }
-   
-  lat = mono_clock_now();
-  lat -= start;
-  logger->tinc(l_c_fsync, lat);
-
-  return r;
-}
-
-int Client::_fsync(Fh *f, bool syncdataonly)
-{
-  ldout(cct, 8) << "_fsync(" << f << ", " << (syncdataonly ? "dataonly)":"data+metadata)") << dendl;
-  return _fsync(f->inode.get(), syncdataonly);
-}
 
 int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
 {
@@ -13933,6 +8626,7 @@ int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
   ldout(cct, 5) << "fstat(" << fd << ", " << stbuf << ") = " << r << dendl;
   return r;
 }
+
 
 int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
 		   unsigned int want, unsigned int flags)
@@ -13964,6 +8658,7 @@ int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
   ldout(cct, 3) << "fstatx(" << fd << ", " << stx << ") = " << r << dendl;
   return r;
 }
+
 
 int Client::statxat(int dirfd, const char *relpath,
                     struct ceph_statx *stx, const UserPerm& perms,
@@ -14002,6 +8697,7 @@ int Client::statxat(int dirfd, const char *relpath,
   return r;
 }
 
+
 int Client::chdir(const char *relpath, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14027,6 +8723,7 @@ int Client::chdir(const char *relpath, const UserPerm& perms)
 
   return 0;
 }
+
 
 int Client::_getcwd(string& dir, const UserPerm& perms)
 {
@@ -14070,6 +8767,7 @@ int Client::_getcwd(string& dir, const UserPerm& perms)
   return 0;
 }
 
+
 int Client::getcwd(string& dir, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14079,6 +8777,7 @@ int Client::getcwd(string& dir, const UserPerm& perms)
   std::scoped_lock l(client_lock);
   return _getcwd(dir, perms);
 }
+
 
 int Client::_statfs(Inode *in, struct statvfs *stbuf,
 		   const UserPerm& perms)
@@ -14184,6 +8883,7 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
 
   return rval;
 }
+
 
 int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
 			 struct flock *fl, uint64_t owner, bool removing)
@@ -14299,6 +8999,7 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
   return ret;
 }
 
+
 int Client::_interrupt_filelock(MetaRequest *req)
 {
   // Set abort code, but do not kick. The abort code prevents the request
@@ -14332,6 +9033,7 @@ int Client::_interrupt_filelock(MetaRequest *req)
   return make_request(intr_req, perms, NULL, NULL, -1);
 }
 
+
 void Client::_encode_filelocks(Inode *in, bufferlist& bl)
 {
   if (!in->fcntl_locks && !in->flock_locks)
@@ -14360,6 +9062,7 @@ void Client::_encode_filelocks(Inode *in, bufferlist& bl)
   ldout(cct, 10) << __func__ << " ino " << in->ino << ", " << nr_fcntl_locks
 		 << " fcntl locks, " << nr_flock_locks << " flock locks" <<  dendl;
 }
+
 
 void Client::_release_filelocks(Fh *fh)
 {
@@ -14418,6 +9121,7 @@ void Client::_release_filelocks(Fh *fh)
   }
 }
 
+
 void Client::_update_lock_state(struct flock *fl, uint64_t owner,
 				ceph_lock_state_t *lock_state)
 {
@@ -14446,6 +9150,7 @@ void Client::_update_lock_state(struct flock *fl, uint64_t owner,
   }
 }
 
+
 int Client::_getlk(Fh *fh, struct flock *fl, uint64_t owner)
 {
   Inode *in = fh->inode.get();
@@ -14453,6 +9158,7 @@ int Client::_getlk(Fh *fh, struct flock *fl, uint64_t owner)
   int ret = _do_filelock(in, fh, CEPH_LOCK_FCNTL, CEPH_MDS_OP_GETFILELOCK, 0, fl, owner);
   return ret;
 }
+
 
 int Client::_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
 {
@@ -14462,6 +9168,7 @@ int Client::_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
   ldout(cct, 10) << "_setlk " << fh << " ino " << in->ino << " result=" << ret << dendl;
   return ret;
 }
+
 
 int Client::_flock(Fh *fh, int cmd, uint64_t owner)
 {
@@ -14496,6 +9203,7 @@ int Client::_flock(Fh *fh, int cmd, uint64_t owner)
   return ret;
 }
 
+
 int Client::get_snap_info(const char *path, const UserPerm &perms, SnapInfo *snap_info) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -14517,6 +9225,7 @@ int Client::get_snap_info(const char *path, const UserPerm &perms, SnapInfo *sna
   return 0;
 }
 
+
 int Client::ll_statfs(Inode *in, struct statvfs *stbuf, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14526,6 +9235,7 @@ int Client::ll_statfs(Inode *in, struct statvfs *stbuf, const UserPerm& perms)
   std::unique_lock cl(client_lock);
   return _statfs(in, stbuf, perms);
 }
+
 
 int Client::statfs(const char *path, struct statvfs *stbuf, const UserPerm& perms)
 {
@@ -14543,6 +9253,7 @@ int Client::statfs(const char *path, struct statvfs *stbuf, const UserPerm& perm
   auto in = wdr.target.get();
   return _statfs(in, stbuf, perms);
 }
+
 
 void Client::_ll_register_callbacks(struct ceph_client_callback_args *args)
 {
@@ -14580,6 +9291,7 @@ void Client::_ll_register_callbacks(struct ceph_client_callback_args *args)
     umask_cb = args->umask_cb;
 }
 
+
 // This is deprecated, use ll_register_callbacks2() instead.
 void Client::ll_register_callbacks(struct ceph_client_callback_args *args)
 {
@@ -14587,6 +9299,7 @@ void Client::ll_register_callbacks(struct ceph_client_callback_args *args)
 
   _ll_register_callbacks(args);
 }
+
 
 int Client::ll_register_callbacks2(struct ceph_client_callback_args *args)
 {
@@ -14596,6 +9309,7 @@ int Client::ll_register_callbacks2(struct ceph_client_callback_args *args)
   _ll_register_callbacks(args);
   return 0;
 }
+
 
 std::pair<int, bool> Client::test_dentry_handling(bool can_invalidate)
 {
@@ -14629,6 +9343,7 @@ std::pair<int, bool> Client::test_dentry_handling(bool can_invalidate)
 
   return r;
 }
+
 
 int Client::_sync_fs()
 {
@@ -14668,6 +9383,7 @@ int Client::_sync_fs()
   return 0;
 }
 
+
 int Client::sync_fs()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14679,187 +9395,13 @@ int Client::sync_fs()
   return _sync_fs();
 }
 
+
 int64_t Client::drop_caches()
 {
   std::scoped_lock l(client_lock);
   return objectcacher->release_all();
 }
 
-int Client::_lazyio(Fh *fh, int enable)
-{
-  Inode *in = fh->inode.get();
-  ldout(cct, 20) << __func__ << " " << *in << " " << !!enable << dendl;
-
-  if (!!(fh->mode & CEPH_FILE_MODE_LAZY) == !!enable)
-    return 0;
-
-  int orig_mode = fh->mode;
-  if (enable) {
-    fh->mode |= CEPH_FILE_MODE_LAZY;
-    in->get_open_ref(fh->mode);
-    in->put_open_ref(orig_mode);
-    check_caps(in, CHECK_CAPS_NODELAY);
-  } else {
-    fh->mode &= ~CEPH_FILE_MODE_LAZY;
-    in->get_open_ref(fh->mode);
-    in->put_open_ref(orig_mode);
-    check_caps(in, 0);
-  }
-
-  return 0;
-}
-
-int Client::lazyio(int fd, int enable)
-{
-  std::scoped_lock l(client_lock);
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-
-  return _lazyio(f, enable);
-}
-
-int Client::ll_lazyio(Fh *fh, int enable)
-{
-  ldout(cct, 3) << __func__ << " " << fh << " " << fh->inode->ino << " " << !!enable << dendl;
-  tout(cct) << __func__ << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _lazyio(fh, enable);
-}
-
-int Client::lazyio_propagate(int fd, loff_t offset, size_t count)
-{
-  std::scoped_lock l(client_lock);
-  ldout(cct, 3) << "op: client->lazyio_propagate(" << fd
-          << ", " << offset << ", " << count << ")" << dendl;
-  
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-
-  // for now
-  _fsync(f, true);
-
-  return 0;
-}
-
-int Client::lazyio_synchronize(int fd, loff_t offset, size_t count)
-{
-  std::scoped_lock l(client_lock);
-  ldout(cct, 3) << "op: client->lazyio_synchronize(" << fd
-          << ", " << offset << ", " << count << ")" << dendl;
-  
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-  Inode *in = f->inode.get();
-  
-  _fsync(f, true);
-  if (_release(in)) {
-    int r =_getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
-    if (r < 0) 
-      return r;
-  }
-  return 0;
-}
-
-
-// =============================
-// snaps
-
-int Client::mksnap(const char *relpath, const char *name, const UserPerm& perm,
-                   mode_t mode, const std::map<std::string, std::string> &metadata)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock l(client_lock);
-  walk_dentry_result wdr;
-  if (int rc = path_walk(cwd, filepath(relpath), &wdr, perm, {}); rc < 0) {
-    return rc;
-  }
-  if (respect_subvolume_snapshot_visibility &&
-      !wdr.target->snaprealm->is_snapdir_visible) {
-      return -EPERM;
-  }
-  auto snapdir = open_snapdir(wdr.target);
-  if (int rc = path_walk(std::move(snapdir), filepath(name), &wdr, perm, {.followsym = false, .require_target = false}); rc < 0) {
-    return rc;
-  }
-  return _mkdir(wdr, mode, perm, nullptr, metadata);
-}
-
-int Client::rmsnap(const char *relpath, const char *name, const UserPerm& perms, bool check_perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock l(client_lock);
-  InodeRef in;
-  if (int rc = path_walk(cwd, filepath(relpath), &in, perms, {}); rc < 0) {
-    return rc;
-  }
-  if (respect_subvolume_snapshot_visibility &&
-      !in->snaprealm->is_snapdir_visible) {
-      return -EPERM;
-  }
-  auto snapdir = open_snapdir(in.get());
-  return _rmdir(snapdir.get(), name, perms, check_perms);
-}
-
-int Client::do_snap_md_op(const char* path, const string& md_key,
-                          const string& md_val, const unsigned int op_flag,
-                          const UserPerm &perms)
-{
-  if (op_flag != CEPH_SNAP_MD_OP_CREATE &&
-      op_flag != (CEPH_SNAP_MD_OP_CREATE | CEPH_SNAP_MD_OP_EXCL) &&
-      op_flag != CEPH_SNAP_MD_OP_REMOVE &&
-      op_flag != CEPH_SNAP_MD_OP_UPDATE) {
-    return -EINVAL;
-  }
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock l(client_lock);
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(cwd, filepath(path), &wdr, perms, {}); rc < 0) {
-    return rc;
-  }
-
-  if (wdr.target->snapid == CEPH_NOSNAP) {
-    return -EINVAL;
-  }
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_SNAP_METADATA);
-  req->set_filepath(wdr.getpath());
-  req->set_inode(wdr.diri);
-  req->set_dentry(wdr.dn);
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-
-  bufferlist bl;
-  encode(md_key, bl);
-  encode(md_val, bl);
-  encode(op_flag, bl);
-  req->set_data(bl);
-
-  ldout(cct, 10) << __func__ << ": making request" << dendl;
-  int res = make_request(req, perms, &wdr.target);
-  ldout(cct, 10) << __func__ << ": result is " << res << dendl;
-
-  trim_cache();
-
-  ldout(cct, 8) << __func__ << "(" << wdr.getpath() << ", " << perms
-                << ") = " << res << dendl;
-
-  return res;
-}
 
 // =============================
 // expose caps
@@ -14879,6 +9421,7 @@ int Client::get_caps_issued(int fd)
   return f->inode->caps_issued();
 }
 
+
 int Client::get_caps_issued(const char *path, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14894,341 +9437,6 @@ int Client::get_caps_issued(const char *path, const UserPerm& perms)
   return in->caps_issued();
 }
 
-// =========================================
-// low level
-
-void Client::refresh_snapdir_attrs(Inode *in, Inode *diri) {
-  ldout(cct, 10) << __func__ << ": snapdir inode=" << *in
-                 << ", inode=" << *diri << dendl;
-  in->ino = diri->ino;
-  in->snapid = CEPH_SNAPDIR;
-  in->mode = diri->mode;
-  in->uid = diri->uid;
-  in->gid = diri->gid;
-  in->nlink = 1;
-  in->mtime = diri->snaprealm->last_modified;
-  in->ctime = in->mtime;
-  in->change_attr = diri->snaprealm->change_attr;
-  in->btime = diri->btime;
-  in->atime = diri->atime;
-  in->size = diri->size;
-
-  in->dirfragtree.clear();
-  in->snapdir_parent = diri;
-  // copy posix acls to snapshotted inode
-  in->xattrs.clear();
-  for (auto &[xattr_key, xattr_value] : diri->xattrs) {
-    if (xattr_key.rfind("system.", 0) == 0) {
-      in->xattrs[xattr_key] = xattr_value;
-    }
-  }
-}
-
-InodeRef Client::open_snapdir(const InodeRef& diri)
-{
-  Inode *in;
-  vinodeno_t vino(diri->ino, CEPH_SNAPDIR);
-  auto [it, b] = inode_map.try_emplace(vino, nullptr);
-  if (b) {
-    in = new Inode(this, vino, &diri->layout);
-    refresh_snapdir_attrs(in, diri.get());
-    diri->flags |= I_SNAPDIR_OPEN;
-    it->second = in;
-    if (use_faked_inos())
-      _assign_faked_ino(in);
-    ldout(cct, 10) << "open_snapdir created snapshot inode " << *in << dendl;
-  } else {
-    in = it->second;
-    ldout(cct, 10) << "open_snapdir had snapshot inode " << *in << dendl;
-  }
-  return in;
-}
-
-int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
-		      Inode **out, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-  ldout(cct, 3) << __func__ << " " << vparent << " " << name << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  int r = 0;
-  if (should_check_perms()) {
-    if (strcmp(name, ".") && strcmp(name, "..")) {
-      r = may_lookup(parent, perms);
-      if (r < 0)
-	return r;
-    }
-  }
-
-  InodeRef in;
-  r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = CEPH_STAT_CAP_INODE_ALL});
-  if (r < 0) {
-    attr->st_ino = 0;
-    goto out;
-  }
-
-  ceph_assert(in);
-  fill_stat(in, attr);
-  _ll_get(in.get());
-
- out:
-  ldout(cct, 3) << __func__ << " " << vparent << " " << name
-	  << " -> " << r << " (" << hex << attr->st_ino << dec << ")" << dendl;
-  tout(cct) << attr->st_ino << std::endl;
-  *out = in.get();
-  return r;
-}
-
-int Client::ll_lookup_vino(
-    vinodeno_t vino,
-    const UserPerm& perms,
-    Inode **inode)
-{
-  ceph_assert(inode != NULL);
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  if (is_reserved_vino(vino))
-    return -ESTALE;
-
-  std::scoped_lock lock(client_lock);
-  ldout(cct, 3) << __func__ << " " << vino << dendl;
-
-  // Check the cache first
-  auto p = inode_map.find(vino);
-  if (p != inode_map.end()) {
-    *inode = p->second;
-    _ll_get(*inode);
-    return 0;
-  }
-
-  uint64_t snapid = vino.snapid;
-
-  // for snapdir, find the non-snapped dir inode
-  if (snapid == CEPH_SNAPDIR)
-    vino.snapid = CEPH_NOSNAP;
-
-  int r = _lookup_vino(vino, perms, inode);
-  if (r)
-    return r;
-  ceph_assert(*inode != NULL);
-
-  if (snapid == CEPH_SNAPDIR) {
-    Inode *tmp = *inode;
-
-    // open the snapdir and put the inode ref
-    auto snapdir = open_snapdir(tmp);
-    *inode = snapdir.get();
-    _ll_forget(tmp, 1);
-    _ll_get(*inode);
-  }
-  return 0;
-}
-
-int Client::ll_lookup_inode(
-    struct inodeno_t ino,
-    const UserPerm& perms,
-    Inode **inode)
-{
-  vinodeno_t vino(ino, CEPH_NOSNAP);
-  return ll_lookup_vino(vino, perms, inode);
-}
-
-int Client::ll_lookupx(Inode *parent, const char *name, Inode **out,
-		       struct ceph_statx *stx, unsigned want, unsigned flags,
-		       const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-  ldout(cct, 3) << __func__ << " " << vparent << " " << name << dendl;
-  tout(cct) << "ll_lookupx" << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  int r = 0;
-  if (should_check_perms()) {
-    r = may_lookup(parent, perms);
-    if (r < 0)
-      return r;
-  }
-
-  unsigned mask = statx_to_mask(flags, want);
-  InodeRef in;
-  r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = mask});
-  if (r < 0) {
-    stx->stx_ino = 0;
-    stx->stx_mask = 0;
-  } else {
-    ceph_assert(in);
-    fill_statx(in, mask, stx);
-    _ll_get(in.get());
-  }
-
-  ldout(cct, 3) << __func__ << " " << vparent << " " << name
-	  << " -> " << r << " (" << hex << stx->stx_ino << dec << ")" << dendl;
-  tout(cct) << stx->stx_ino << std::endl;
-  *out = in.get();
-  return r;
-}
-
-int Client::ll_walk(const char* name, Inode **out, struct ceph_statx *stx,
-		    unsigned int want, unsigned int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  InodeRef in;
-  unsigned mask = statx_to_mask(flags, want);
-
-  ldout(cct, 3) << __func__ << " " << name << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  if (int rc = path_walk(cwd, filepath(name), &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .mask = mask}); rc < 0) {
-    /* zero out mask, just in case... */
-    stx->stx_mask = 0;
-    stx->stx_ino = 0;
-    *out = NULL;
-    return rc;
-  } else {
-    ceph_assert(in);
-    fill_statx(in, mask, stx);
-    _ll_get(in.get());
-    *out = in.get();
-    return 0;
-  }
-}
-
-void Client::_ll_get(Inode *in)
-{
-  if (in->ll_ref == 0) {
-    in->iget();
-    if (in->is_dir() && !in->dentries.empty()) {
-      ceph_assert(in->dentries.size() == 1); // dirs can't be hard-linked
-      in->get_first_parent()->get(); // pin dentry
-    }
-    if (in->snapid != CEPH_NOSNAP)
-      ll_snap_ref[in->snapid]++;
-  }
-  in->ll_get();
-  ldout(cct, 20) << __func__ << " " << in << " " << in->ino << " -> " << in->ll_ref << dendl;
-}
-
-int Client::_ll_put(Inode *in, uint64_t num)
-{
-  in->ll_put(num);
-  ldout(cct, 20) << __func__ << " " << in << " " << in->ino << " " << num << " -> " << in->ll_ref << dendl;
-  if (in->ll_ref == 0) {
-    if (in->is_dir() && !in->dentries.empty()) {
-      ceph_assert(in->dentries.size() == 1); // dirs can't be hard-linked
-      in->get_first_parent()->put(); // unpin dentry
-    }
-    if (in->snapid != CEPH_NOSNAP) {
-      auto p = ll_snap_ref.find(in->snapid);
-      ceph_assert(p != ll_snap_ref.end());
-      ceph_assert(p->second > 0);
-      if (--p->second == 0)
-	ll_snap_ref.erase(p);
-    }
-    put_inode(in);
-    return 0;
-  } else {
-    return in->ll_ref;
-  }
-}
-
-void Client::_ll_drop_pins()
-{
-  ldout(cct, 10) << __func__ << dendl;
-  std::set<InodeRef> to_be_put; //this set will be deconstructed item by item when exit
-  std::unordered_map<vinodeno_t, Inode*>::iterator next;
-  for (auto it = inode_map.begin(); it != inode_map.end(); it = next) {
-    Inode *in = it->second;
-    next = it;
-    ++next;
-    if (in->ll_ref){
-      to_be_put.insert(in);
-      _ll_put(in, in->ll_ref);
-    }
-  }
-}
-
-bool Client::_ll_forget(Inode *in, uint64_t count)
-{
-  inodeno_t ino = in->ino;
-
-  ldout(cct, 8) << __func__ << " " << ino << " " << count << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << ino.val << std::endl;
-  tout(cct) << count << std::endl;
-
-  // Ignore forget if we're no longer mounted
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return true;
-
-  if (ino == 1) return true;  // ignore forget on root.
-
-  bool last = false;
-  if (in->ll_ref < count) {
-    ldout(cct, 1) << "WARNING: ll_forget on " << ino << " " << count
-		  << ", which only has ll_ref=" << in->ll_ref << dendl;
-    _ll_put(in, in->ll_ref);
-    last = true;
-  } else {
-    if (_ll_put(in, count) == 0)
-      last = true;
-  }
-
-  return last;
-}
-
-void Client::ll_get(Inode *in)
-{
-  std::scoped_lock lock(client_lock);
-  _ll_get(in);
-}
-
-bool Client::ll_forget(Inode *in, uint64_t count)
-{
-  std::scoped_lock lock(client_lock);
-  return _ll_forget(in, count);
-}
-
-bool Client::ll_put(Inode *in)
-{
-  /* ll_forget already takes the lock */
-  return ll_forget(in, 1);
-}
-
-int Client::ll_get_snap_ref(snapid_t snap)
-{
-  std::scoped_lock lock(client_lock);
-  auto p = ll_snap_ref.find(snap);
-  if (p != ll_snap_ref.end())
-    return p->second;
-  return 0;
-}
-
-snapid_t Client::ll_get_snapid(Inode *in)
-{
-  std::scoped_lock lock(client_lock);
-  return in->snapid;
-}
 
 Inode *Client::ll_get_inode(ino_t ino)
 {
@@ -15246,6 +9454,7 @@ Inode *Client::ll_get_inode(ino_t ino)
   _ll_get(in);
   return in;
 }
+
 
 Inode *Client::ll_get_inode(vinodeno_t vino)
 {
@@ -15266,972 +9475,6 @@ Inode *Client::ll_get_inode(vinodeno_t vino)
   return in;
 }
 
-int Client::_ll_getattr(Inode *in, int caps, const UserPerm& perms)
-{
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 8) << __func__ << " " << vino << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-
-  if (vino.snapid < CEPH_NOSNAP)
-    return 0;
-  else
-    return _getattr(in, caps, perms);
-}
-
-int Client::ll_getattr(Inode *in, struct stat *attr, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  int res = _ll_getattr(in, CEPH_STAT_CAP_INODE_ALL, perms);
-
-  if (res == 0)
-    fill_stat(in, attr);
-  ldout(cct, 3) << __func__ << " " << _get_vino(in) << " = " << res << dendl;
-  return res;
-}
-
-int Client::ll_getattrx(Inode *in, struct ceph_statx *stx, unsigned int want,
-			unsigned int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  int res = 0;
-  unsigned mask = statx_to_mask(flags, want);
-
-  if (mask && !in->caps_issued_mask(mask, true))
-    res = _ll_getattr(in, mask, perms);
-
-  if (res == 0)
-    fill_statx(in, mask, stx);
-  ldout(cct, 3) << __func__ << " " << _get_vino(in) << " = " << res << dendl;
-  return res;
-}
-
-int Client::_ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
-			 const UserPerm& perms, InodeRef *inp)
-{
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 8) << __func__ << " " << vino << " mask " << hex << mask << dec
-		<< dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << stx->stx_mode << std::endl;
-  tout(cct) << stx->stx_uid << std::endl;
-  tout(cct) << stx->stx_gid << std::endl;
-  tout(cct) << stx->stx_size << std::endl;
-  tout(cct) << stx->stx_mtime << std::endl;
-  tout(cct) << stx->stx_atime << std::endl;
-  tout(cct) << stx->stx_btime << std::endl;
-  tout(cct) << mask << std::endl;
-
-  if (should_check_perms()) {
-    int res = may_setattr(in, stx, mask, perms);
-    if (res < 0)
-      return res;
-  }
-
-  mask &= ~(CEPH_SETATTR_MTIME_NOW | CEPH_SETATTR_ATIME_NOW);
-
-  return __setattrx(in, stx, mask, perms, inp);
-}
-
-int Client::ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
-			const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef target(in);
-  int res = _ll_setattrx(in, stx, mask, perms, &target);
-  if (res == 0) {
-    ceph_assert(in == target.get());
-    fill_statx(in, in->caps_issued(), stx);
-  }
-
-  ldout(cct, 3) << __func__ << " " << _get_vino(in) << " = " << res << dendl;
-  return res;
-}
-
-int Client::ll_setattr(Inode *in, struct stat *attr, int mask,
-		       const UserPerm& perms)
-{
-  struct ceph_statx stx;
-  stat_to_statx(attr, &stx);
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef target(in);
-  int res = _ll_setattrx(in, &stx, mask, perms, &target);
-  if (res == 0) {
-    ceph_assert(in == target.get());
-    fill_stat(in, attr);
-  }
-
-  ldout(cct, 3) << __func__ << " " << _get_vino(in) << " = " << res << dendl;
-  return res;
-}
-
-
-// ----------
-// xattrs
-
-int Client::getxattr(const char *path, const char *name, void *value, size_t size,
-		     const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  int r = path_walk(cwd, filepath(path), &wdr, perms, {.mask = CEPH_STAT_CAP_XATTR});
-  if (r < 0)
-    return r;
-  return _getxattr(wdr.target.get(), name, value, size, perms, wdr.dn.get());
-}
-
-int Client::lgetxattr(const char *path, const char *name, void *value, size_t size,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  int r = path_walk(cwd, filepath(path), &wdr, perms,
-		    {.followsym = false, .mask = CEPH_STAT_CAP_XATTR});
-  if (r < 0)
-    return r;
-  return _getxattr(wdr.target.get(), name, value, size, perms, wdr.dn.get());
-}
-
-int Client::fgetxattr(int fd, const char *name, void *value, size_t size,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-  return _getxattr(f->inode, name, value, size, perms);
-}
-
-int Client::listxattr(const char *path, char *list, size_t size,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = path_walk(cwd, path, &in, perms, {.mask = CEPH_STAT_CAP_XATTR});
-  if (r < 0)
-    return r;
-  return Client::_listxattr(in.get(), list, size, perms);
-}
-
-int Client::llistxattr(const char *path, char *list, size_t size,
-		       const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = path_walk(cwd, path, &in, perms, {.followsym = false, .mask = CEPH_STAT_CAP_XATTR});
-  if (r < 0)
-    return r;
-  return Client::_listxattr(in.get(), list, size, perms);
-}
-
-int Client::flistxattr(int fd, char *list, size_t size, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-  return Client::_listxattr(f->inode.get(), list, size, perms);
-}
-
-int Client::removexattr(const char *path, const char *name,
-			const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = path_walk(cwd, path, &in, perms, {});
-  if (r < 0)
-    return r;
-  return _removexattr(in.get(), name, perms);
-}
-
-int Client::lremovexattr(const char *path, const char *name,
-			 const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = path_walk(cwd, path, &in, perms, {.followsym = false});
-  if (r < 0)
-    return r;
-  return _removexattr(in.get(), name, perms);
-}
-
-int Client::fremovexattr(int fd, const char *name, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-  return _removexattr(f->inode.get(), name, perms);
-}
-
-int Client::setxattr(const char *path, const char *name, const void *value,
-		     size_t size, int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  _setxattr_maybe_wait_for_osdmap(name, value, size);
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  int r = path_walk(cwd, filepath(path), &wdr, perms, {});
-  if (r < 0)
-    return r;
-  return _setxattr(wdr.target, name, value, size, flags, perms, wdr.dn.get());
-}
-
-int Client::lsetxattr(const char *path, const char *name, const void *value,
-		      size_t size, int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  _setxattr_maybe_wait_for_osdmap(name, value, size);
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  int r = path_walk(cwd, filepath(path), &wdr, perms, {.followsym = false});
-  if (r < 0)
-    return r;
-  return _setxattr(wdr.target, name, value, size, flags, perms, wdr.dn.get());
-}
-
-int Client::fsetxattr(int fd, const char *name, const void *value, size_t size,
-		      int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  _setxattr_maybe_wait_for_osdmap(name, value, size);
-
-  std::scoped_lock lock(client_lock);
-
-  Fh *f = get_filehandle(fd);
-  if (!f)
-    return -EBADF;
-  return _setxattr(f->inode, name, value, size, flags, perms);
-}
-
-int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
-		      const UserPerm& perms, Dentry *dn)
-{
-  int r;
-  const VXattr *vxattr = nullptr;
-
-  vxattr = _match_vxattr(in, name);
-  if (vxattr) {
-    r = -ENODATA;
-
-    // Do a force getattr to get the latest quota before returning
-    // a value to userspace.
-    int flags = 0;
-    if (vxattr->flags & VXATTR_RSTAT) {
-      flags |= CEPH_STAT_RSTAT;
-    }
-    if (vxattr->flags & VXATTR_DIRSTAT) {
-      flags |= CEPH_CAP_FILE_SHARED;
-    }
-    r = _getattr(in, flags | CEPH_STAT_CAP_XATTR, perms, true);
-    if (r != 0) {
-      // Error from getattr!
-      return r;
-    }
-
-    // call pointer-to-member function
-    char buf[256];
-    if (vxattr->flags & VXATTR_ALTNAME) {
-      r = _get_alternate_name(in, dn, buf, sizeof(buf));
-    } else if (!(vxattr->exists_cb && !(this->*(vxattr->exists_cb))(in))) {
-      r = (this->*(vxattr->getxattr_cb))(in, buf, sizeof(buf));
-    } else {
-      r = -ENODATA;
-    }
-
-    if (size != 0) {
-      if (r > (int)size) {
-	r = -ERANGE;
-      } else if (r > 0) {
-	memcpy(value, buf, r);
-      }
-    }
-    goto out;
-  }
-
-  if (!strncmp(name, "ceph.", 5)) {
-    r = _getvxattr(in, perms, name, size, value, MDS_RANK_NONE);
-    if (r != -ENODATA) {
-      goto out;
-    }
-  }
-
-  if (acl_type == NO_ACL && !strncmp(name, "system.", 7)) {
-    r = -EOPNOTSUPP;
-    goto out;
-  }
-
-  r = _getattr(in, CEPH_STAT_CAP_XATTR, perms, in->xattr_version == 0);
-  if (r == 0) {
-    string n(name);
-    r = -ENODATA;
-    auto it = in->xattrs.find(n);
-    if (it != in->xattrs.end()) {
-      r = it->second.length();
-      if (r > 0 && size != 0) {
-	if (size >= (unsigned)r)
-	  memcpy(value, it->second.c_str(), r);
-	else
-	  r = -ERANGE;
-      }
-    }
-  }
- out:
-  ldout(cct, 8) << "_getxattr(" << in->ino << ", \"" << name << "\", " << size << ") = " << r << dendl;
-  return r;
-}
-
-int Client::_getxattr(const InodeRef &in, const char *name, void *value, size_t size,
-		      const UserPerm& perms)
-{
-  if (should_check_perms()) {
-    int r = xattr_permission(in.get(), name, CLIENT_MAY_READ, perms);
-    if (r < 0)
-      return r;
-  }
-  return _getxattr(in.get(), name, value, size, perms);
-}
-
-int Client::ll_getxattr(Inode *in, const char *name, void *value,
-			size_t size, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << __func__ << " " << vino << " " << name << " size " << size << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _getxattr(in, name, value, size, perms);
-}
-
-int Client::_listxattr(Inode *in, char *name, size_t size,
-		       const UserPerm& perms)
-{
-  bool len_only = (size == 0);
-  int r = _getattr(in, CEPH_STAT_CAP_XATTR, perms, in->xattr_version == 0);
-  if (r != 0) {
-    goto out;
-  }
-
-  r = 0;
-  for ([[maybe_unused]] const auto &[xattr_name, xattr_value_bl] : in->xattrs) {
-    if (xattr_name.rfind("ceph.", 0) == 0) {
-      continue;
-    }
-
-    size_t this_len = xattr_name.length() + 1;
-    r += this_len;
-    if (len_only)
-      continue;
-
-    if (this_len > size) {
-      r = -ERANGE;
-      goto out;
-    }
-
-    memcpy(name, xattr_name.c_str(), this_len);
-    name += this_len;
-    size -= this_len;
-  }
-out:
-  ldout(cct, 8) << __func__ << "(" << in->ino << ", " << size << ") = " << r << dendl;
-  return r;
-}
-
-int Client::ll_listxattr(Inode *in, char *names, size_t size,
-			 const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << __func__ << " " << vino << " size " << size << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << size << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _listxattr(in, names, size, perms);
-}
-
-int Client::_do_setxattr(Inode *in, const char *name, const void *value,
-		       size_t size, int flags, const UserPerm& perms,
-		       Dentry *dn)
-{
-
-  int xattr_flags = 0;
-  if (!value)
-    xattr_flags |= CEPH_XATTR_REMOVE | CEPH_XATTR_REMOVE2;
-  if (flags & XATTR_CREATE)
-    xattr_flags |= CEPH_XATTR_CREATE;
-  if (flags & XATTR_REPLACE)
-    xattr_flags |= CEPH_XATTR_REPLACE;
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_SETXATTR);
-  filepath path;
-  in->make_nosnap_relative_path(path);
-
-  if (flags & VXATTR_ALTNAME) {
-    // alternate_name belongs to one dentry. Name the link the caller
-    // walked: parent directory inode plus that dentry's name. An
-    // inode-only caller has no path, so use the first cached parent.
-    Dentry *adn = dn ? dn : in->get_first_parent();
-    filepath fp(adn->dir->parent_inode->ino);
-    fp.push_dentry(adn->name);
-    req->set_filepath(std::move(fp));
-    req->set_dentry(DentryRef(adn));
-    req->dentry_drop = CEPH_CAP_FILE_SHARED;
-    req->dentry_unless = CEPH_CAP_FILE_EXCL;
-  } else {
-    req->set_inode(in);
-    req->set_filepath(path);
-  }
-  req->set_string2(name);
-  req->head.args.setxattr.flags = xattr_flags;
-
-  bufferlist bl;
-  ceph_assert(value || size == 0);
-  bl.append((const char*)value, size);
-  req->set_data(bl);
-
-  int res = make_request(req, perms);
-
-  trim_cache();
-  ldout(cct, 3) << __func__ << "(" << in->ino << ", \"" << name << "\") = " <<
-    res << dendl;
-  return res;
-}
-
-int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
-		      size_t size, int flags, const UserPerm& perms, Dentry *dn)
-{
-  if (should_check_perms()) {
-    int r = xattr_permission(in.get(), name, CLIENT_MAY_WRITE, perms);
-    if (r < 0)
-      return r;
-  }
-
-  if (in->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-
-  if (size == 0) {
-    value = "";
-  } else if (value == NULL) {
-      return -EINVAL;
-  }
-
-  bool posix_acl_xattr = false;
-  if (acl_type == POSIX_ACL)
-    posix_acl_xattr = !strncmp(name, "system.", 7);
-
-  if (strncmp(name, "user.", 5) &&
-      strncmp(name, "security.", 9) &&
-      strncmp(name, "trusted.", 8) &&
-      strncmp(name, "ceph.", 5) &&
-      !posix_acl_xattr)
-    return -EOPNOTSUPP;
-
-  bool check_realm = false;
-
-  if (posix_acl_xattr) {
-    if (!strcmp(name, ACL_EA_ACCESS)) {
-      mode_t new_mode = in->mode;
-      if (value) {
-	int ret = posix_acl_equiv_mode(value, size, &new_mode);
-	ldout(cct, 3) << __func__ << "(" << in->ino << ", \"" << name << "\") = " << ret << dendl;
-	if (ret < 0)
-	  return ret;
-	if (ret == 0) {
-	  value = NULL;
-	  size = 0;
-	}
-	if (new_mode != in->mode) {
-	  struct ceph_statx stx;
-	  stx.stx_mode = new_mode;
-	  ret = _do_setattr(in.get(), &stx, CEPH_SETATTR_MODE, perms, nullptr);
-	  if (ret < 0)
-	    return ret;
-	}
-      }
-    } else if (!strcmp(name, ACL_EA_DEFAULT)) {
-      if (value) {
-	if (!S_ISDIR(in->mode))
-	  return -EACCES;
-	int ret = posix_acl_check(value, size);
-	if (ret < 0)
-	  return -EINVAL;
-	if (ret == 0) {
-	  value = NULL;
-	  size = 0;
-	}
-      }
-    } else {
-      return -EOPNOTSUPP;
-    }
-  } else {
-    const VXattr *vxattr = _match_vxattr(in.get(), name);
-    if (vxattr) {
-      if (vxattr->readonly)
-	return -EOPNOTSUPP;
-      if (vxattr->flags & VXATTR_ALTNAME)
-	return _set_alternate_name(in.get(), value, size, perms, dn);
-      if (vxattr->setxattr_cb)
-	return (this->*(vxattr->setxattr_cb))(in.get(), value, size, perms);
-      if (vxattr->name.compare(0, 10, "ceph.quota") == 0 && value)
-	check_realm = true;
-    }
-  }
-
-  int ret = _do_setxattr(in.get(), name, value, size, flags, perms);
-  if (ret >= 0 && check_realm) {
-    // check if snaprealm was created for quota inode
-    if (in->quota.is_enabled() &&
-	!(in->snaprealm && in->snaprealm->ino == in->ino))
-      ret = -EOPNOTSUPP;
-  }
-
-  if ((!strcmp(name, ACL_EA_ACCESS) ||
-      !strcmp(name, ACL_EA_DEFAULT)) &&
-      ret == -ENODATA)
-    ret = 0;
-
-  return ret;
-}
-
-int Client::_setxattr_check_data_pool(string& name, string& value, const OSDMap *osdmap)
-{
-  string tmp;
-  if (name == "layout") {
-    string::iterator begin = value.begin();
-    string::iterator end = value.end();
-    keys_and_values<string::iterator> p;    // create instance of parser
-    std::map<string, string> m;             // map to receive results
-    if (!qi::parse(begin, end, p, m)) {     // returns true if successful
-      return -EINVAL;
-    }
-    if (begin != end)
-      return -EINVAL;
-    for (map<string,string>::iterator q = m.begin(); q != m.end(); ++q) {
-      if (q->first == "pool") {
-	tmp = q->second;
-	break;
-      }
-    }
-  } else if (name == "layout.pool") {
-    tmp = value;
-  }
-
-  if (tmp.length()) {
-    int64_t pool;
-    try {
-      pool = boost::lexical_cast<unsigned>(tmp);
-      if (!osdmap->have_pg_pool(pool))
-	return -ENOENT;
-    } catch (boost::bad_lexical_cast const&) {
-      pool = osdmap->lookup_pg_pool_name(tmp);
-      if (pool < 0) {
-	return -ENOENT;
-      }
-    }
-  }
-
-  return 0;
-}
-
-void Client::_setxattr_maybe_wait_for_osdmap(const char *name, const void *value, size_t size)
-{
-  // For setting pool of layout, MetaRequest need osdmap epoch.
-  // There is a race which create a new data pool but client and mds both don't have.
-  // Make client got the latest osdmap which make mds quickly judge whether get newer osdmap.
-  ldout(cct, 15) << __func__ << ": name = " << name << dendl;
-  if (strcmp(name, "ceph.file.layout.pool") == 0 || strcmp(name, "ceph.dir.layout.pool") == 0 ||
-      strcmp(name, "ceph.file.layout") == 0 || strcmp(name, "ceph.dir.layout") == 0) {
-    string rest(strstr(name, "layout"));
-    string v((const char*)value, size);
-    int r = objecter->with_osdmap([&](const OSDMap& o) {
-      return _setxattr_check_data_pool(rest, v, &o);
-    });
-
-    if (r == -ENOENT) {
-      bs::error_code ec;
-      ldout(cct, 20) << __func__ << ": waiting for latest osdmap" << dendl;
-      objecter->wait_for_latest_osdmap(ca::use_blocked[ec]);
-      ldout(cct, 20) << __func__ << ": got latest osdmap: " << ec << dendl;
-    }
-  }
-}
-
-int Client::ll_setxattr(Inode *in, const char *name, const void *value,
-			size_t size, int flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  _setxattr_maybe_wait_for_osdmap(name, value, size);
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << __func__ << " " << vino << " " << name << " size " << size << " value " << !!value << dendl;
-  tout(cct) << __func__ << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _setxattr(in, name, value, size, flags, perms);
-}
-
-int Client::_removexattr(Inode *in, const char *name, const UserPerm& perms)
-{
-  if (in->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-
-  if (should_check_perms()) {
-    int r = xattr_permission(in, name, CLIENT_MAY_WRITE, perms);
-    if (r < 0)
-      return r;
-  }
-
-  // same xattrs supported by kernel client
-  if (strncmp(name, "user.", 5) &&
-      strncmp(name, "security.", 9) &&
-      strncmp(name, "trusted.", 8) &&
-      strncmp(name, "ceph.", 5) &&
-      strcmp(name, ACL_EA_ACCESS) &&
-      strcmp(name, ACL_EA_DEFAULT))
-    return -EOPNOTSUPP;
-
-  const VXattr *vxattr = _match_vxattr(in, name);
-  if (vxattr && vxattr->readonly)
-    return -EOPNOTSUPP;
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_RMXATTR);
-  filepath path;
-  in->make_nosnap_relative_path(path);
-  req->set_filepath(path); // why not filepath(ino=in->ino) FIXME ??
-  req->set_filepath2(name);
-  req->set_inode(in);
- 
-  int res = make_request(req, perms);
-
-  if ((!strcmp(name, ACL_EA_ACCESS) ||
-      !strcmp(name, ACL_EA_DEFAULT)) &&
-      res == -ENODATA)
-    res = 0;
-
-  trim_cache();
-  ldout(cct, 8) << "_removexattr(" << in->ino << ", \"" << name << "\") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_removexattr(Inode *in, const char *name, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_removexattr " << vino << " " << name << dendl;
-  tout(cct) << "ll_removexattr" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _removexattr(in, name, perms);
-}
-
-bool Client::_vxattrcb_fscrypt_auth_exists(Inode *in)
-{
-  bool exists = !in->fscrypt_auth.empty();
-
-  ldout(cct, 10) << "fscrypt_auth exists " << exists << dendl;
-  return exists;
-}
-
-size_t Client::_vxattrcb_fscrypt_auth(Inode *in, char *val, size_t size)
-{
-  size_t count = in->fscrypt_auth.size();
-
-  if (count <= size)
-    memcpy(val, in->fscrypt_auth.data(), count);
-  return count;
-}
-
-int Client::_vxattrcb_fscrypt_auth_set(Inode *in, const void *val, size_t size,
-				       const UserPerm& perms)
-{
-  struct ceph_statx stx = { 0 };
-  std::vector<uint8_t>	aux;
-
-  aux.resize(size);
-  memcpy(aux.data(), val, size);
-
-  return _do_setattr(in, &stx, CEPH_SETATTR_FSCRYPT_AUTH, perms, nullptr, &aux);
-}
-
-bool Client::_vxattrcb_fscrypt_file_exists(Inode *in)
-{
-  return !in->fscrypt_file.empty();
-}
-
-size_t Client::_vxattrcb_fscrypt_file(Inode *in, char *val, size_t size)
-{
-  size_t count = in->fscrypt_file.size();
-
-  if (count <= size)
-    memcpy(val, in->fscrypt_file.data(), count);
-  return count;
-}
-
-int Client::_vxattrcb_fscrypt_file_set(Inode *in, const void *val, size_t size,
-				       const UserPerm& perms)
-{
-  struct ceph_statx stx;
-  std::vector<uint8_t>	aux;
-
-  aux.resize(sizeof(uint64_t));
-  uint64_t the_size;
-
-  memcpy(&the_size, val, size);
-  *(ceph_le64 *)aux.data() = the_size;
-  stx.stx_size = the_size;
-
-  // TODO: rework _do_setattr to pass mask CEPH_SETATTR_FSCRYPT_FILE
-  return _do_setattr(in, &stx, CEPH_SETATTR_SIZE, perms, nullptr, &aux);
-}
-
-bool Client::_vxattrcb_quota_exists(Inode *in)
-{
-  return in->quota.is_enabled() &&
-   (in->snapid != CEPH_NOSNAP ||
-    (in->snaprealm && in->snaprealm->ino == in->ino));
-}
-size_t Client::_vxattrcb_quota(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size,
-                  "max_bytes=%lld max_files=%lld",
-                  (long long int)in->quota.max_bytes,
-                  (long long int)in->quota.max_files);
-}
-size_t Client::_vxattrcb_quota_max_bytes(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%lld", (long long int)in->quota.max_bytes);
-}
-size_t Client::_vxattrcb_quota_max_files(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%lld", (long long int)in->quota.max_files);
-}
-
-bool Client::_vxattrcb_layout_exists(Inode *in)
-{
-  return in->layout != file_layout_t();
-}
-size_t Client::_vxattrcb_layout(Inode *in, char *val, size_t size)
-{
-  int r = snprintf(val, size,
-      "stripe_unit=%llu stripe_count=%llu object_size=%llu pool=",
-      (unsigned long long)in->layout.stripe_unit,
-      (unsigned long long)in->layout.stripe_count,
-      (unsigned long long)in->layout.object_size);
-  objecter->with_osdmap([&](const OSDMap& o) {
-      if (o.have_pg_pool(in->layout.pool_id))
-	r += snprintf(val + r, size - r, "%s",
-		      o.get_pool_name(in->layout.pool_id).c_str());
-      else
-	r += snprintf(val + r, size - r, "%" PRIu64,
-		      (uint64_t)in->layout.pool_id);
-    });
-  if (in->layout.pool_ns.length())
-    r += snprintf(val + r, size - r, " pool_namespace=%s",
-		  in->layout.pool_ns.c_str());
-  return r;
-}
-size_t Client::_vxattrcb_layout_stripe_unit(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->layout.stripe_unit);
-}
-size_t Client::_vxattrcb_layout_stripe_count(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->layout.stripe_count);
-}
-size_t Client::_vxattrcb_layout_object_size(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->layout.object_size);
-}
-size_t Client::_vxattrcb_layout_pool(Inode *in, char *val, size_t size)
-{
-  size_t r;
-  objecter->with_osdmap([&](const OSDMap& o) {
-      if (o.have_pg_pool(in->layout.pool_id))
-	r = snprintf(val, size, "%s", o.get_pool_name(
-		       in->layout.pool_id).c_str());
-      else
-	r = snprintf(val, size, "%" PRIu64, (uint64_t)in->layout.pool_id);
-    });
-  return r;
-}
-size_t Client::_vxattrcb_layout_pool_namespace(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%s", in->layout.pool_ns.c_str());
-}
-size_t Client::_vxattrcb_dir_entries(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)(in->dirstat.nfiles + in->dirstat.nsubdirs));
-}
-size_t Client::_vxattrcb_dir_files(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->dirstat.nfiles);
-}
-size_t Client::_vxattrcb_dir_subdirs(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->dirstat.nsubdirs);
-}
-size_t Client::_vxattrcb_dir_rentries(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)(in->rstat.rfiles + in->rstat.rsubdirs));
-}
-size_t Client::_vxattrcb_dir_rfiles(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rfiles);
-}
-size_t Client::_vxattrcb_dir_rsubdirs(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rsubdirs);
-}
-size_t Client::_vxattrcb_dir_rsnaps(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rsnaps);
-}
-size_t Client::_vxattrcb_dir_rbytes(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rbytes);
-}
-size_t Client::_vxattrcb_dir_rctime(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%ld.%09ld", (long)in->rstat.rctime.sec(),
-      (long)in->rstat.rctime.nsec());
-}
-bool Client::_vxattrcb_dir_pin_exists(Inode *in)
-{
-  return in->dir_pin != -ENODATA;
-}
-size_t Client::_vxattrcb_dir_pin(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%ld", (long)in->dir_pin);
-}
-
-bool Client::_vxattrcb_snap_btime_exists(Inode *in)
-{
-  return !in->snap_btime.is_zero();
-}
-
-size_t Client::_vxattrcb_snap_btime(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%llu.%09lu",
-      (long long unsigned)in->snap_btime.sec(),
-      (long unsigned)in->snap_btime.nsec());
-}
-
-size_t Client::_vxattrcb_caps(Inode *in, char *val, size_t size)
-{
-  int issued;
-
-  in->caps_issued(&issued);
-  return snprintf(val, size, "%s/0x%x", ccap_string(issued).c_str(), issued);
-}
 
 int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
 			       const UserPerm& perms, Dentry *dn)
@@ -16241,6 +9484,7 @@ int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
 
   return _do_setxattr(in, "ceph.alternate_name", val, size, VXATTR_ALTNAME, perms, dn);
 }
+
 
 int Client::_get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen)
 {
@@ -16266,31 +9510,6 @@ int Client::_get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen)
   return r;
 }
 
-bool Client::_vxattrcb_mirror_info_exists(Inode *in)
-{
-  // checking one of the xattrs would suffice
-  return in->xattrs.count("ceph.mirror.info.cluster_id") != 0;
-}
-
-size_t Client::_vxattrcb_mirror_info(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "cluster_id=%.*s fs_id=%.*s",
-                  in->xattrs["ceph.mirror.info.cluster_id"].length(),
-                  in->xattrs["ceph.mirror.info.cluster_id"].c_str(),
-                  in->xattrs["ceph.mirror.info.fs_id"].length(),
-                  in->xattrs["ceph.mirror.info.fs_id"].c_str());
-}
-
-size_t Client::_vxattrcb_cluster_fsid(Inode *in, char *val, size_t size)
-{
-  return snprintf(val, size, "%s", monclient->get_fsid().to_string().c_str());
-}
-
-size_t Client::_vxattrcb_client_id(Inode *in, char *val, size_t size)
-{
-  auto name = messenger->get_myname();
-  return snprintf(val, size, "%s%" PRId64, name.type_str(), name.num());
-}
 
 #define CEPH_XATTR_NAME(_type, _name) "ceph." #_type "." #_name
 #define CEPH_XATTR_NAME2(_type, _name, _name2) "ceph." #_type "." #_name "." #_name2
@@ -16455,6 +9674,7 @@ const Client::VXattr Client::_common_vxattrs[] = {
   { name: "" }     /* Required table terminator */
 };
 
+
 const Client::VXattr *Client::_get_vxattrs(Inode *in)
 {
   if (in->is_dir())
@@ -16463,6 +9683,7 @@ const Client::VXattr *Client::_get_vxattrs(Inode *in)
     return _file_vxattrs;
   return NULL;
 }
+
 
 const Client::VXattr *Client::_match_vxattr(Inode *in, const char *name)
 {
@@ -16488,680 +9709,6 @@ const Client::VXattr *Client::_match_vxattr(Inode *in, const char *name)
   return NULL;
 }
 
-int Client::ll_readlink(Inode *in, char *buf, size_t buflen, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_readlink " << vino << dendl;
-  tout(cct) << "ll_readlink" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  for (auto dn : in->dentries) {
-    touch_dn(dn);
-  }
-
-  int r = _readlink(in, "", buf, buflen, perms);
-  ldout(cct, 3) << "ll_readlink " << vino << " = " << r << dendl;
-  return r;
-}
-
-int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
-		   const UserPerm& perms, InodeRef *inp)
-{
-  ldout(cct, 8) << "_mknod(" << dir->ino << " " << name << ", 0" << oct
-		<< mode << dec << ", " << rdev << ", uid " << perms.uid()
-		<< ", gid " << perms.gid() << ")" << dendl;
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
-    return rc;
-  } else if (rc == 0 && wdr.target) {
-    return -EEXIST;
-  }
-
-  if (should_check_perms()) {
-    int r = may_create(wdr.diri, perms);
-    if (r < 0)
-      return r;
-  }
-
-  if (wdr.diri->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-
-  if (is_quota_files_exceeded(wdr.diri.get(), perms)) {
-    return -EDQUOT;
-  }
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_MKNOD);
-
-  req->set_inode_owner_uid_gid(perms.uid(), perms.gid());
-  if (!alternate_name_visible) {
-    req->set_alternate_name(wdr.alternate_name);
-#if defined(__linux__)
-    wdr.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-  }
-  req->set_filepath(wdr.getpath());
-  req->set_inode(wdr.diri);
-  req->head.args.mknod.rdev = rdev;
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-
-  bufferlist xattrs_bl;
-  int res = _posix_acl_create(wdr.diri, &mode, xattrs_bl, perms);
-  if (res < 0) {
-    put_request(req);
-    return res;
-  }
-  req->head.args.mknod.mode = mode;
-  if (xattrs_bl.length() > 0)
-    req->set_data(xattrs_bl);
-
-  req->set_dentry(wdr.dn);
-
-  res = make_request(req, perms, inp);
-
-  trim_cache();
-
-  ldout(cct, 8) << "mknod(" << wdr.getpath() << ", 0" << oct << mode << dec << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_mknod(Inode *parent, const char *name, mode_t mode,
-		     dev_t rdev, struct stat *attr, Inode **out,
-		     const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_mknod " << vparent << " " << name << dendl;
-  tout(cct) << "ll_mknod" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << mode << std::endl;
-  tout(cct) << rdev << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  InodeRef in;
-  int r = _mknod(parent, name, mode, rdev, perms, &in);
-  if (r == 0) {
-    fill_stat(in, attr);
-    _ll_get(in.get());
-  }
-  tout(cct) << attr->st_ino << std::endl;
-  ldout(cct, 3) << "ll_mknod " << vparent << " " << name
-	  << " = " << r << " (" << hex << attr->st_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::ll_mknodx(Inode *parent, const char *name, mode_t mode,
-		      dev_t rdev, Inode **out,
-		      struct ceph_statx *stx, unsigned want, unsigned flags,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  unsigned caps = statx_to_mask(flags, want);
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_mknodx " << vparent << " " << name << dendl;
-  tout(cct) << "ll_mknodx" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << mode << std::endl;
-  tout(cct) << rdev << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  InodeRef in;
-  int r = _mknod(parent, name, mode, rdev, perms, &in);
-  if (r == 0) {
-    fill_statx(in, caps, stx);
-    _ll_get(in.get());
-  }
-  tout(cct) << stx->stx_ino << std::endl;
-  ldout(cct, 3) << "ll_mknodx " << vparent << " " << name
-	  << " = " << r << " (" << hex << stx->stx_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
-		    InodeRef *inp, Fh **fhp, int stripe_unit, int stripe_count,
-		    int object_size, const char *data_pool, bool *created,
-		    const UserPerm& perms, std::string alternate_name,
-		    FSCrypt_Options fscrypt_options)
-{
-  ldout(cct, 8) << "_create(" << *wdr.diri << " " << wdr.dname << ", 0" << oct <<
-    mode << dec << " " << perms << ")" << dendl;
-
-  auto& dir = wdr.diri;
-
-  if (dir->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-
-  if (is_quota_files_exceeded(dir.get(), perms)) {
-    return -EDQUOT;
-  }
-
-  // use normalized flags to generate cmode
-  int cflags = ceph_flags_sys2wire(flags);
-  if (cct->_conf.get_val<bool>("client_force_lazyio"))
-    cflags |= CEPH_O_LAZY;
-
-  int cmode = ceph_flags_to_mode(cflags);
-
-  int64_t pool_id = -1;
-  if (data_pool && *data_pool) {
-    pool_id = objecter->with_osdmap(
-      std::mem_fn(&OSDMap::lookup_pg_pool_name), data_pool);
-    if (pool_id < 0)
-      return -EINVAL;
-    if (pool_id > 0xffffffffll)
-      return -ERANGE;  // bummer!
-  }
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_CREATE);
-
-  req->set_inode_owner_uid_gid(perms.uid(), perms.gid());
-
-  req->set_filepath(wdr.getpath());
-  req->set_inode(wdr.diri);
-  if (!alternate_name_visible) {
-    req->set_alternate_name(alternate_name.empty() ? wdr.alternate_name : alternate_name);
-  if (fscrypt_options.fscrypt_auth.size())
-    req->fscrypt_auth = fscrypt_options.fscrypt_auth;
-#if defined(__linux__)
-  else
-    wdr.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-  if (fscrypt_options.fscrypt_file.size())
-    req->fscrypt_file = fscrypt_options.fscrypt_file;
-  }
-  req->head.args.open.flags = cflags | CEPH_O_CREAT;
-
-  req->head.args.open.stripe_unit = stripe_unit;
-  req->head.args.open.stripe_count = stripe_count;
-  req->head.args.open.object_size = object_size;
-  if (cct->_conf->client_debug_getattr_caps)
-    req->head.args.open.mask = DEBUG_GETATTR_CAPS;
-  else
-    req->head.args.open.mask = 0;
-  req->head.args.open.pool = pool_id;
-  req->set_dentry(wdr.dn);
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-
-  mode |= S_IFREG;
-  bufferlist xattrs_bl;
-  int res = _posix_acl_create(wdr.diri.get(), &mode, xattrs_bl, perms);
-  if (res < 0) {
-    put_request(req);
-    return res;
-  }
-  req->head.args.open.mode = mode;
-  if (xattrs_bl.length() > 0)
-    req->set_data(xattrs_bl);
-
-  res = make_request(req, perms, inp, created);
-  if (res < 0) {
-    goto reply_error;
-  }
-
-  /* If the caller passed a value in fhp, do the open */
-  if(fhp) {
-#if defined(__linux__)
-    FSCryptKeyHandlerRef kh;
-    get_keyhandler((*inp)->fscrypt_ctx, kh);
-    if (kh) {
-      auto& di = kh->get_di();
-      if (di) {
-        di->add_inode((*inp)->ino);
-      }
-    }
-#endif
-
-    (*inp)->get_open_ref(cmode);
-    *fhp = _create_fh(inp->get(), flags, cmode, perms);
-  }
-
- reply_error:
-  trim_cache();
-
-  ldout(cct, 8) << "create(" << wdr.getpath() << ", 0" << oct << mode << dec
-		<< " layout " << stripe_unit
-		<< ' ' << stripe_count
-		<< ' ' << object_size
-		<<") = " << res << dendl;
-  return res;
-}
-
-int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& perm,
-		   InodeRef *inp, const std::map<std::string, std::string> &metadata,
-                   std::string alternate_name, FSCrypt_Options fscrypt_options)
-{
-  ldout(cct, 8) << "_mkdir(" << wdr << ", 0o" << std::oct << mode << std::dec
-		<< ", uid " << perm.uid()
-		<< ", gid " << perm.gid() << ")" << dendl;
-
-  if (wdr.target) {
-    return -EEXIST;
-  }
-
-  if (should_check_perms()) {
-    if (int rc = may_create(wdr.diri, perm); rc < 0) {
-      return rc;
-    }
-  }
-  if (wdr.diri->snapid != CEPH_NOSNAP && wdr.diri->snapid != CEPH_SNAPDIR) {
-    return -EROFS;
-  }
-  if (is_quota_files_exceeded(wdr.diri.get(), perm)) {
-    return -EDQUOT;
-  }
-
-  bool is_snap_op = wdr.diri->snapid == CEPH_SNAPDIR;
-  MetaRequest *req = new MetaRequest(is_snap_op ?
-				     CEPH_MDS_OP_MKSNAP : CEPH_MDS_OP_MKDIR);
-
-  if (!is_snap_op)
-    req->set_inode_owner_uid_gid(perm.uid(), perm.gid());
-
-  req->set_filepath(wdr.getpath());
-  req->set_inode(wdr.diri);
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-  if (!alternate_name_visible) {
-    req->set_alternate_name(alternate_name.empty() ? wdr.alternate_name : alternate_name);
-    if (fscrypt_options.fscrypt_auth.size())
-      req->fscrypt_auth = fscrypt_options.fscrypt_auth;
-#if defined(__linux__)
-    else
-      wdr.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-    if (fscrypt_options.fscrypt_file.size())
-      req->fscrypt_file = fscrypt_options.fscrypt_file;
-  }
-  mode |= S_IFDIR;
-  bufferlist bl;
-  int res = _posix_acl_create(wdr.diri, &mode, bl, perm);
-  if (res < 0) {
-    put_request(req);
-    return res;
-  }
-  req->head.args.mkdir.mode = mode;
-  if (is_snap_op) {
-    SnapPayload payload;
-    // clear the bufferlist that may have been populated by the call
-    // to _posix_acl_create(). MDS mksnap does not make use of it.
-    // So, reuse it to pass metadata payload.
-    bl.clear();
-    payload.metadata = metadata;
-    encode(payload, bl);
-  }
-  if (bl.length() > 0) {
-    req->set_data(bl);
-  }
-
-  req->set_dentry(wdr.dn);
-
-  ldout(cct, 10) << "_mkdir: making request" << dendl;
-  res = make_request(req, perm, inp);
-  ldout(cct, 10) << "_mkdir result is " << res << dendl;
-
-  trim_cache();
-
-  ldout(cct, 8) << "_mkdir(" << wdr.getpath() << ", 0" << oct << mode << dec << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_mkdir(Inode *parent, const char *name, mode_t mode,
-		     struct stat *attr, Inode **out, const UserPerm& perm)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_mkdir " << vparent << " " << name << dendl;
-  tout(cct) << "ll_mkdir" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << mode << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(parent, filepath(name), &wdr, perm, {.followsym = false, .require_target = false}); rc < 0) {
-    return rc;
-  }
-
-  InodeRef in;
-  int r = _mkdir(wdr, mode, perm, &in);
-  if (r == 0) {
-    fill_stat(in, attr);
-    _ll_get(in.get());
-  }
-  tout(cct) << attr->st_ino << std::endl;
-  ldout(cct, 3) << "ll_mkdir " << vparent << " " << name
-	  << " = " << r << " (" << hex << attr->st_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::ll_mkdirx(Inode *parent, const char *name, mode_t mode, Inode **out,
-		      struct ceph_statx *stx, unsigned want, unsigned flags,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_mkdirx " << vparent << " " << name << dendl;
-  tout(cct) << "ll_mkdirx" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << mode << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(parent, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
-    return rc;
-  }
-
-  InodeRef in;
-  int r = _mkdir(wdr, mode, perms, &in);
-  if (r == 0) {
-    fill_statx(in, statx_to_mask(flags, want), stx);
-    _ll_get(in.get());
-  } else {
-    stx->stx_ino = 0;
-    stx->stx_mask = 0;
-  }
-  tout(cct) << stx->stx_ino << std::endl;
-  ldout(cct, 3) << "ll_mkdirx " << vparent << " " << name
-	  << " = " << r << " (" << hex << stx->stx_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::_symlink(Inode *dir, const char *name, const char *target,
-		     const UserPerm& perms, std::string alternate_name, InodeRef *inp,
-		     FSCrypt_Options fscrypt_options)
-{
-  ldout(cct, 8) << "_symlink(" << dir->ino << " " << name << ", " << target
-		<< ", uid " << perms.uid() << ", gid " << perms.gid() << ")"
-		<< dendl;
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
-    return rc;
-  } else if (rc == 0 && wdr.target) {
-    return -EEXIST;
-  }
-
-  if (should_check_perms()) {
-    int r = may_create(wdr.diri, perms);
-    if (r < 0) {
-      return r;
-    }
-  }
-  if (wdr.diri->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-  if (is_quota_files_exceeded(wdr.diri.get(), perms)) {
-    return -EDQUOT;
-  }
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_SYMLINK);
-  if (!alternate_name_visible) {
-    req->set_alternate_name(alternate_name.empty() ? wdr.alternate_name : alternate_name);
-    if (fscrypt_options.fscrypt_auth.size())
-      req->fscrypt_auth = fscrypt_options.fscrypt_auth;
-#if defined(__linux__)
-    else
-      wdr.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-    if (fscrypt_options.fscrypt_file.size())
-      req->fscrypt_file = fscrypt_options.fscrypt_file;
-  }
-#if defined(__linux__)
-  auto fscrypt_ctx = fscrypt->init_ctx(req->fscrypt_auth);
-  if (fscrypt_ctx && fscrypt_as) {
-    auto fscrypt_denc = fscrypt->get_fname_denc(fscrypt_ctx, nullptr, true);
-
-    string enc_target;
-    int r = fscrypt_denc->get_encrypted_symlink(target, &enc_target);
-    if (r < 0) {
-      delete req;
-      return r;
-    }
-    ldout(cct, 25) << "encrypted symlink is: " << binstrprint(enc_target) << dendl;
-    req->set_string2(enc_target.c_str());
-  } else
-#endif
-    req->set_string2(target);
-
-  req->set_inode_owner_uid_gid(perms.uid(), perms.gid());
-
-  req->set_filepath(wdr.getpath());
-  req->set_inode(wdr.diri);
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-  req->set_dentry(wdr.dn);
-
-  int res = make_request(req, perms, inp);
-
-  trim_cache();
-  ldout(cct, 8) << "_symlink(\"" << wdr.getpath() << "\", \"" << target << "\") = " <<
-    res << dendl;
-  return res;
-}
-
-int Client::ll_symlink(Inode *parent, const char *name, const char *value,
-		       struct stat *attr, Inode **out, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_symlink " << vparent << " " << name << " -> " << value
-		<< dendl;
-  tout(cct) << "ll_symlink" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << value << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = _symlink(parent, name, value, perms, "", &in);
-  if (r == 0) {
-    fill_stat(in, attr);
-    _ll_get(in.get());
-  }
-  tout(cct) << attr->st_ino << std::endl;
-  ldout(cct, 3) << "ll_symlink " << vparent << " " << name
-	  << " = " << r << " (" << hex << attr->st_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::ll_symlinkx(Inode *parent, const char *name, const char *value,
-			Inode **out, struct ceph_statx *stx, unsigned want,
-			unsigned flags, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 3) << "ll_symlinkx " << vparent << " " << name << " -> " << value
-		<< dendl;
-  tout(cct) << "ll_symlinkx" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << value << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  InodeRef in;
-  int r = _symlink(parent, name, value, perms, "", &in);
-  if (r == 0) {
-    fill_statx(in, statx_to_mask(flags, want), stx);
-    _ll_get(in.get());
-  }
-  tout(cct) << stx->stx_ino << std::endl;
-  ldout(cct, 3) << "ll_symlinkx " << vparent << " " << name
-	  << " = " << r << " (" << hex << stx->stx_ino << dec << ")" << dendl;
-  *out = in.get();
-  return r;
-}
-
-int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
-{
-  ldout(cct, 8) << "_unlink(" << dir->ino << " " << name
-		<< " uid " << perm.uid() << " gid " << perm.gid()
-		<< ")" << dendl;
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.followsym = false}); rc < 0) {
-    return rc;
-  }
-
-  if (should_check_perms()) {
-    if (int rc = may_delete(wdr, perm); rc < 0) {
-      return rc;
-    }
-  }
-
-  if (wdr.diri->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_UNLINK);
-
-  req->set_filepath(wdr.getpath());
-  req->set_dentry(wdr.dn);
-  req->dentry_drop = CEPH_CAP_FILE_SHARED;
-  req->dentry_unless = CEPH_CAP_FILE_EXCL;
-
-  auto& in = wdr.target;
-  req->set_other_inode(in);
-  in->break_all_delegs();
-  req->other_inode_drop = CEPH_CAP_LINK_SHARED | CEPH_CAP_LINK_EXCL;
-
-  req->set_inode(wdr.diri);
-
-  int res = make_request(req, perm);
-
-  trim_cache();
-  ldout(cct, 8) << "unlink(" << wdr.getpath() << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_unlink(Inode *in, const char *name, const UserPerm& perm)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_unlink " << vino << " " << name << dendl;
-  tout(cct) << "ll_unlink" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _unlink(in, name, perm);
-}
-
-int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool check_perms)
-{
-  const auto path = filepath(name, {.drop_trailing = true});
-  std::string trimmed_path = path.get_trimmed_path();
-
-  ldout(cct, 8) << "_rmdir(" << dir->ino << " " << trimmed_path << " uid "
-		<< perms.uid() << " gid " << perms.gid() << ")" << dendl;
-
-  walk_dentry_result wdr;
-  if (int rc = path_walk(dir, path, &wdr, perms, {.followsym = false}, trimmed_path); rc < 0) {
-    return rc;
-  }
-
-  if (should_check_perms()) {
-    if (int rc = may_delete(wdr, perms, check_perms); rc < 0) {
-      return rc;
-    }
-  }
-
-  if (wdr.diri->snapid != CEPH_NOSNAP && wdr.diri->snapid != CEPH_SNAPDIR) {
-    return -EROFS;
-  }
-
-  int op = wdr.diri->snapid == CEPH_SNAPDIR ? CEPH_MDS_OP_RMSNAP : CEPH_MDS_OP_RMDIR;
-  MetaRequest *req = new MetaRequest(op);
-
-  if (op == CEPH_MDS_OP_RMDIR) {
-    req->set_dentry(wdr.dn);
-    req->dentry_drop = CEPH_CAP_FILE_SHARED;
-    req->dentry_unless = CEPH_CAP_FILE_EXCL;
-    req->other_inode_drop = CEPH_CAP_LINK_SHARED | CEPH_CAP_LINK_EXCL;
-  }
-
-  req->set_inode(wdr.diri);
-  req->set_filepath(wdr.getpath());
-
-  if (op == CEPH_MDS_OP_RMSNAP) {
-    /* note: wdr.dn anchors the dentry ref */
-    unlink(wdr.dn.get(), true, true);
-  }
-  req->set_other_inode(wdr.target);
-
-  int res = make_request(req, perms);
-
-  trim_cache();
-  ldout(cct, 8) << "_rmdir(" << wdr.getpath() << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_rmdir(Inode *in, const char *name, const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_rmdir " << vino << " " << name << dendl;
-  tout(cct) << "ll_rmdir" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _rmdir(in, name, perms);
-}
 
 #if defined(__linux__)
 int Client::get_keyhandler(FSCryptContextRef fscrypt_ctx, FSCryptKeyHandlerRef& kh){
@@ -17177,6 +9724,7 @@ int Client::get_keyhandler(FSCryptContextRef fscrypt_ctx, FSCryptKeyHandlerRef& 
   return 0;
 }
 
+
 bool Client::is_inode_locked(const InodeRef& to_check)
 {
   if (to_check && to_check->fscrypt_ctx) {
@@ -17191,288 +9739,7 @@ bool Client::is_inode_locked(const InodeRef& to_check)
   }
   return false;
 }
-#endif
-int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const char *toname, const UserPerm& perm, std::string alternate_name)
-{
-  ldout(cct, 8) << "_rename(" << fromdir->ino << " " << fromname << " to "
-		<< todir->ino << " " << toname
-		<< " uid " << perm.uid() << " gid " << perm.gid() << ")"
-		<< dendl;
 
-  /* N.B.: when toname/fromname (wrapped) refer to the same file, then we
-   * expect the MDS to succeed since both names "exist" and refer to the same
-   * hard link. (From the MDS side, the wrapped names are equal too!)
-   *
-   * If an application wants to do a case-sensitive rename, they must use an
-   * intermediate file name.
-   *
-   */
-
-  walk_dentry_result wdr_from;
-  if (int rc = path_walk(fromdir, filepath(fromname), &wdr_from, perm, {.followsym = false, .is_rename = true}); rc < 0) {
-    return rc;
-  }
-
-  /* annoying special case: wdr_from.dn is null if referring to "/" */
-  if (wdr_from.diri == root && wdr_from.dname.empty()) {
-    return -EINVAL;
-  }
-
-  walk_dentry_result wdr_to;
-  if (int rc = path_walk(todir, filepath(toname), &wdr_to, perm, {.followsym = false, .is_rename = true, .require_target = false}); rc < 0) {
-    return rc;
-  }
-
-  /* annoying special case: wdr_to.dn is null if referring to "/" */
-  if (wdr_to.diri == root && wdr_to.dname.empty()) {
-    return -EINVAL;
-  }
-
-#if defined(__linux__)
-  bool source_locked = is_inode_locked(wdr_from.diri);
-  bool dest_locked = is_inode_locked(wdr_to.diri);
-  if (source_locked || dest_locked)
-    return -ENOKEY;
-#endif
-  if (wdr_from.diri->snapid != wdr_to.diri->snapid)
-    return -EXDEV;
-
-  int op = CEPH_MDS_OP_RENAME;
-  if (wdr_from.diri->snapid != CEPH_NOSNAP) {
-    if (wdr_from.diri == wdr_to.diri && wdr_from.diri->snapid == CEPH_SNAPDIR)
-      op = CEPH_MDS_OP_RENAMESNAP;
-    else
-      return -EROFS;
-  }
-
-
-  if (should_check_perms()) {
-    if (int rc = may_delete(wdr_from, perm); rc < 0) {
-      return rc;
-    }
-    if (int rc = may_delete(wdr_to, perm); rc < 0) {
-      return rc;
-    }
-  }
-
-  // don't allow cross-quota renames
-  if (cct->_conf.get_val<bool>("client_quota") && wdr_from.diri != wdr_to.diri) {
-    Inode *fromdir_root =
-      wdr_from.diri->quota.is_enabled() ? wdr_from.diri.get() : get_quota_root(wdr_from.diri.get(), perm);
-    Inode *todir_root =
-      wdr_to.diri->quota.is_enabled() ? wdr_to.diri.get() : get_quota_root(wdr_to.diri.get(), perm);
-    if (fromdir_root != todir_root) {
-      return -EXDEV;
-    }
-  }
-
-  MetaRequest *req = new MetaRequest(op);
-
-  req->set_filepath(wdr_to.getpath());
-  req->set_filepath2(wdr_from.getpath());
-  if (!alternate_name_visible) {
-    req->set_alternate_name(alternate_name.empty() ? wdr_to.alternate_name : alternate_name);
-#if defined(__linux__)
-    wdr_to.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-  }
-  int res;
-  if (op == CEPH_MDS_OP_RENAME) {
-    req->set_old_dentry(wdr_from.dn);
-    req->old_dentry_drop = CEPH_CAP_FILE_SHARED;
-    req->old_dentry_unless = CEPH_CAP_FILE_EXCL;
-
-    wdr_to.dn->is_renaming = true;
-    req->set_dentry(wdr_to.dn);
-    req->dentry_drop = CEPH_CAP_FILE_SHARED;
-    req->dentry_unless = CEPH_CAP_FILE_EXCL;
-
-    wdr_from.target->break_all_delegs();
-    req->set_old_inode(wdr_from.target);
-    req->old_inode_drop = CEPH_CAP_LINK_SHARED;
-
-    if (wdr_to.target) {
-      wdr_to.target->break_all_delegs();
-      req->set_other_inode(wdr_to.target);
-      req->other_inode_drop = CEPH_CAP_LINK_SHARED | CEPH_CAP_LINK_EXCL;
-    }
-  } else {
-    // renamesnap reply contains no tracedn, so we need to invalidate
-    // dentry manually
-    unlink(wdr_from.dn.get(), true, true);
-    unlink(wdr_to.dn.get(), true, true);
-
-  }
-  req->set_inode(wdr_to.diri);
-
-  InodeRef target;
-  res = make_request(req, perm, &target);
-  ldout(cct, 10) << "rename result is " << res << dendl;
-
-  // if rename fails it will miss waking up the waiters
-  if (op == CEPH_MDS_OP_RENAME && wdr_to.dn->is_renaming) {
-    wdr_to.dn->is_renaming = false;
-    signal_cond_list(waiting_for_rename);
-  }
-
-  // renamed item from our cache
-
-  trim_cache();
-  ldout(cct, 8) << "_rename(" << wdr_from << ", " << wdr_to << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_rename(Inode *parent, const char *name, Inode *newparent,
-		      const char *newname, const UserPerm& perm)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vparent = _get_vino(parent);
-  vinodeno_t vnewparent = _get_vino(newparent);
-
-  ldout(cct, 3) << "ll_rename " << vparent << " " << name << " to "
-	  << vnewparent << " " << newname << dendl;
-  tout(cct) << "ll_rename" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << vnewparent.ino.val << std::endl;
-  tout(cct) << newname << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _rename(parent, name, newparent, newname, perm, "");
-}
-
-int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const char* path_to, const UserPerm& perm, std::string alternate_name)
-{
-  ldout(cct, 8) << "_link(" << diri_from->ino << " to " << diri_to->ino << " " << path_to << " " << perm << dendl;
-
-  walk_dentry_result wdr_from;
-  if (int rc = path_walk(diri_from, filepath(path_from), &wdr_from, perm, {}); rc < 0) {
-    return rc;
-  }
-
-  walk_dentry_result wdr_to;
-  if (int rc = path_walk(diri_to, filepath(path_to), &wdr_to, perm, {.followsym = false}); rc == 0) {
-    return -EEXIST;
-  } else if (rc != -ENOENT) {
-    return rc;
-  }
-
-  if (should_check_perms()) {
-    if (S_ISDIR(wdr_from.target->mode)) {
-      return -EPERM;
-    }
-    if (int rc = may_hardlink(wdr_from.target.get(), perm); rc < 0) {
-      return rc;
-    }
-    if (int rc = may_create(wdr_to.diri.get(), perm); rc < 0) {
-      return rc;
-    }
-  }
-
-  auto* in = wdr_from.target.get();
-  if (in->snapid != CEPH_NOSNAP || wdr_to.diri->snapid != CEPH_NOSNAP) {
-    return -EROFS;
-  }
-  if (is_quota_files_exceeded(wdr_to.diri.get(), perm)) {
-    return -EDQUOT;
-  }
-
-  in->break_all_delegs();
-  MetaRequest *req = new MetaRequest(CEPH_MDS_OP_LINK);
-
-  req->set_filepath(wdr_to.getpath());
-  if (!alternate_name_visible) {
-    req->set_alternate_name(alternate_name.empty() ? wdr_to.alternate_name : alternate_name);
-#if defined(__linux__)
-    wdr_to.diri->gen_inherited_fscrypt_auth(&req->fscrypt_auth);
-#endif
-  }
-  req->set_filepath2(wdr_from.getpath());
-  req->set_inode(wdr_to.diri);
-  req->inode_drop = CEPH_CAP_FILE_SHARED;
-  req->inode_unless = CEPH_CAP_FILE_EXCL;
-  req->set_dentry(wdr_to.dn);
-
-  int res = make_request(req, perm);
-
-  ldout(cct, 10) << "link result is " << res << dendl;
-
-  trim_cache();
-  ldout(cct, 8) << "link(" << wdr_from.getpath() << ", " << wdr_to.getpath() << ") = " << res << dendl;
-  return res;
-}
-
-int Client::ll_link(Inode *in, Inode *newparent, const char *newname,
-		    const UserPerm& perm)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-  vinodeno_t vnewparent = _get_vino(newparent);
-
-  ldout(cct, 3) << "ll_link " << vino << " to " << vnewparent << " " <<
-    newname << dendl;
-  tout(cct) << "ll_link" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << vnewparent << std::endl;
-  tout(cct) << newname << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _link(in, "", newparent, newname, perm, "");
-}
-
-int Client::ll_num_osds(void)
-{
-  std::scoped_lock lock(client_lock);
-  return objecter->with_osdmap(std::mem_fn(&OSDMap::get_num_osds));
-}
-
-int Client::ll_osdaddr(int osd, uint32_t *addr)
-{
-  std::scoped_lock lock(client_lock);
-
-  entity_addr_t g;
-  bool exists = objecter->with_osdmap([&](const OSDMap& o) {
-      if (!o.exists(osd))
-	return false;
-      g = o.get_addrs(osd).front();
-      return true;
-    });
-  if (!exists)
-    return -1;
-  uint32_t nb_addr = (g.in4_addr()).sin_addr.s_addr;
-  *addr = ntohl(nb_addr);
-  return 0;
-}
-
-uint32_t Client::ll_stripe_unit(Inode *in)
-{
-  std::scoped_lock lock(client_lock);
-  return in->layout.stripe_unit;
-}
-
-uint64_t Client::ll_snap_seq(Inode *in)
-{
-  std::scoped_lock lock(client_lock);
-  return in->snaprealm->seq;
-}
-
-int Client::ll_file_layout(Inode *in, file_layout_t *layout)
-{
-  std::scoped_lock lock(client_lock);
-  *layout = in->layout;
-  return 0;
-}
-
-int Client::ll_file_layout(Fh *fh, file_layout_t *layout)
-{
-  return ll_file_layout(fh->inode.get(), layout);
-}
 
 /* Currently we cannot take advantage of redundancy in reads, since we
    would have to go through all possible placement groups (a
@@ -17481,699 +9748,12 @@ int Client::ll_file_layout(Fh *fh, file_layout_t *layout)
    then index into that.  An array with one entry per OSD is much more
    tractable and works for demonstration purposes. */
 
-int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
-			      file_layout_t* layout)
-{
-  std::scoped_lock lock(client_lock);
 
-  inodeno_t ino = in->ino;
-  uint32_t object_size = layout->object_size;
-  uint32_t su = layout->stripe_unit;
-  uint32_t stripe_count = layout->stripe_count;
-  uint64_t stripes_per_object = object_size / su;
-  uint64_t stripeno = 0, stripepos = 0;
-
-  if(stripe_count) {
-      stripeno = blockno / stripe_count;    // which horizontal stripe        (Y)
-      stripepos = blockno % stripe_count;   // which object in the object set (X)
-  }
-  uint64_t objectsetno = stripeno / stripes_per_object;       // which object set
-  uint64_t objectno = objectsetno * stripe_count + stripepos;  // object id
-
-  object_t oid = file_object_t(ino, objectno);
-  return objecter->with_osdmap([&](const OSDMap& o) {
-      ceph_object_layout olayout =
-	o.file_to_object_layout(oid, *layout);
-      pg_t pg = (pg_t)olayout.ol_pgid;
-      vector<int> osds;
-      int primary;
-      o.pg_to_acting_osds(pg, &osds, &primary);
-      return primary;
-    });
-}
-
-/* Return the offset of the block, internal to the object */
-
-uint64_t Client::ll_get_internal_offset(Inode *in, uint64_t blockno)
-{
-  std::scoped_lock lock(client_lock);
-  file_layout_t *layout=&(in->layout);
-  uint32_t object_size = layout->object_size;
-  uint32_t su = layout->stripe_unit;
-  uint64_t stripes_per_object = object_size / su;
-
-  return (blockno % stripes_per_object) * su;
-}
-
-int Client::ll_opendir(Inode *in, int flags, dir_result_t** dirpp,
-		       const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_opendir " << vino << dendl;
-  tout(cct) << "ll_opendir" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  if (should_check_perms()) {
-    int r = may_open(in, flags, perms);
-    if (r < 0)
-      return r;
-  }
-
-  int r = _opendir(in, dirpp, perms);
-  tout(cct) << (uintptr_t)*dirpp << std::endl;
-
-  ldout(cct, 3) << "ll_opendir " << vino << " = " << r << " (" << *dirpp << ")"
-		<< dendl;
-  return r;
-}
-
-int Client::ll_releasedir(dir_result_t *dirp)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_releasedir " << dirp << dendl;
-  tout(cct) << "ll_releasedir" << std::endl;
-  tout(cct) << (uintptr_t)dirp << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  _closedir(dirp);
-  return 0;
-}
-
-int Client::ll_fsyncdir(dir_result_t *dirp)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_fsyncdir " << dirp << dendl;
-  tout(cct) << "ll_fsyncdir" << std::endl;
-  tout(cct) << (uintptr_t)dirp << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _fsync(dirp->inode.get(), false);
-}
-
-int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
-{
-  ceph_assert(!(flags & O_CREAT));
-
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-
-  ldout(cct, 3) << "ll_open " << vino << " " << ceph_flags_sys2wire(flags) << dendl;
-  tout(cct) << "ll_open" << std::endl;
-  tout(cct) << vino.ino.val << std::endl;
-  tout(cct) << ceph_flags_sys2wire(flags) << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  int r;
-  if (should_check_perms()) {
-    r = may_open(in, flags, perms);
-    if (r < 0)
-      goto out;
-  }
-
-  r = _open(in, flags, 0, fhp /* may be NULL */, perms);
-
- out:
-  Fh *fhptr = fhp ? *fhp : NULL;
-  if (fhptr) {
-    ll_unclosed_fh_set.insert(fhptr);
-  }
-  tout(cct) << (uintptr_t)fhptr << std::endl;
-  ldout(cct, 3) << "ll_open " << vino << " " << ceph_flags_sys2wire(flags) <<
-      " = " << r << " (" << fhptr << ")" << dendl;
-  return r;
-}
-
-int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
-		      int flags, InodeRef *in, int caps, Fh **fhp,
-		      const UserPerm& perms)
-{
-  *fhp = NULL;
-
-  vinodeno_t vparent = _get_vino(parent);
-
-  ldout(cct, 8) << "_ll_create " << vparent << " " << name << " 0" << oct <<
-    mode << dec << " " << ceph_flags_sys2wire(flags) << ", uid " << perms.uid()
-		<< ", gid " << perms.gid() << dendl;
-  tout(cct) << "ll_create" << std::endl;
-  tout(cct) << vparent.ino.val << std::endl;
-  tout(cct) << name << std::endl;
-  tout(cct) << mode << std::endl;
-  tout(cct) << ceph_flags_sys2wire(flags) << std::endl;
-
-  bool created = false;
-  walk_dentry_result wdr;
-  int r = path_walk(parent, filepath(name), &wdr, perms, {.followsym = false, .mask = (unsigned)caps, .require_target = false});
-  if (r < 0) {
-    goto out;
-  } else if (wdr.target && (flags & O_CREAT) && (flags & O_EXCL)) {
-    return -EEXIST;
-  } else if (!wdr.target) {
-    if (flags & O_CREAT) {
-      if (should_check_perms()) {
-        r = may_create(wdr.diri, perms);
-        if (r < 0)
-	  goto out;
-      }
-      r = _create(wdr, flags, mode, in, fhp, 0, 0, 0, NULL, &created,
-		  perms, wdr.alternate_name);
-      if (r < 0)
-        goto out;
-    } else {
-      return -ENOENT;
-    }
-  } else {
-    *in = wdr.target;
-  }
-
-  ceph_assert(*in);
-
-  ldout(cct, 20) << "_ll_create created = " << created << dendl;
-  if (!created) {
-    if (should_check_perms()) {
-      r = may_open(*in, flags, perms);
-      if (r < 0) {
-	if (*fhp) {
-	  int release_r = _release_fh(*fhp);
-	  ceph_assert(release_r == 0);  // during create, no async data ops should have happened
-	}
-	goto out;
-      }
-    }
-    if (*fhp == NULL) {
-      r = _open(*in, flags, mode, fhp, perms);
-      if (r < 0)
-	goto out;
-    }
-  }
-
-out:
-  if (*fhp) {
-    ll_unclosed_fh_set.insert(*fhp);
-  }
-
-  #ifdef _WIN32
-  uint64_t ino = 0;
-  #else
-  ino_t ino = 0;
-  #endif
-  if (r >= 0) {
-    Inode *inode = in->get();
-    if (use_faked_inos())
-      ino = inode->faked_ino;
-    else
-      ino = inode->ino;
-  }
-
-  tout(cct) << (uintptr_t)*fhp << std::endl;
-  tout(cct) << ino << std::endl;
-  ldout(cct, 8) << "_ll_create " << vparent << " " << name << " 0" << oct <<
-    mode << dec << " " << ceph_flags_sys2wire(flags) << " = " << r << " (" <<
-    *fhp << " " << hex << ino << dec << ")" << dendl;
-
-  return r;
-}
-
-int Client::ll_create(Inode *parent, const char *name, mode_t mode,
-		      int flags, struct stat *attr, Inode **outp, Fh **fhp,
-		      const UserPerm& perms)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-  InodeRef in;
-
-  int r = _ll_create(parent, name, mode, flags, &in, CEPH_STAT_CAP_INODE_ALL,
-		      fhp, perms);
-  if (r >= 0) {
-    ceph_assert(in);
-
-    // passing an Inode in outp requires an additional ref
-    if (outp) {
-      _ll_get(in.get());
-      *outp = in.get();
-    }
-    fill_stat(in, attr);
-  } else {
-    attr->st_ino = 0;
-  }
-
-  return r;
-}
-
-int Client::ll_createx(Inode *parent, const char *name, mode_t mode,
-			int oflags, Inode **outp, Fh **fhp,
-			struct ceph_statx *stx, unsigned want, unsigned lflags,
-			const UserPerm& perms)
-{
-  unsigned caps = statx_to_mask(lflags, want);
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-  InodeRef in;
-
-  int r = _ll_create(parent, name, mode, oflags, &in, caps, fhp, perms);
-  if (r >= 0) {
-    ceph_assert(in);
-
-    // passing an Inode in outp requires an additional ref
-    if (outp) {
-      _ll_get(in.get());
-      *outp = in.get();
-    }
-    fill_statx(in, caps, stx);
-  } else {
-    stx->stx_ino = 0;
-    stx->stx_mask = 0;
-  }
-
-  return r;
-}
-
-loff_t Client::ll_lseek(Fh *fh, loff_t offset, int whence)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << "ll_lseek" << std::endl;
-  tout(cct) << offset << std::endl;
-  tout(cct) << whence << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _lseek(fh, offset, whence);
-}
-
-int Client::ll_read(Fh *fh, loff_t off, loff_t len, bufferlist *bl)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-#if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-  Inode *in = fh->inode.get();
-  if (in->is_fscrypt_enabled()) {
-    len = std::min(len, (loff_t)FSCRYPT_MAXIO_SIZE);
-  } else {
-  /* We can't return bytes written larger than INT_MAX, clamp len to that */
-    len = std::min(len, (loff_t)INT_MAX);
-  }
-#else
-  len = std::min(len, (loff_t)INT_MAX);
-#endif
-  std::scoped_lock lock(client_lock);
-  if (fh == NULL || !_ll_fh_exists(fh)) {
-    ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-
-  ldout(cct, 3) << "ll_read " << fh << " " << fh->inode->ino << " " << " " << off << "~" << len << dendl;
-  tout(cct) << "ll_read" << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-  tout(cct) << off << std::endl;
-  tout(cct) << len << std::endl;
-
-  int r = _read(fh, off, len, bl);
-  ldout(cct, 3) << "ll_read " << fh << " " << off << "~" << len << " = " << r
-		<< dendl;
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int Client::ll_read_block(Inode *in, uint64_t blockid,
-			  char *buf,
-			  uint64_t offset,
-			  uint64_t length,
-			  file_layout_t* layout)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  vinodeno_t vino = _get_vino(in);
-  object_t oid = file_object_t(vino.ino, blockid);
-  C_SaferCond onfinish;
-  bufferlist bl;
-
-  objecter->read(oid,
-		 object_locator_t(layout->pool_id),
-		 offset,
-		 length,
-		 vino.snapid,
-		 &bl,
-		 CEPH_OSD_FLAG_READ,
-                 &onfinish);
-
-  int r = onfinish.wait();
-  if (r >= 0) {
-      bl.begin().copy(bl.length(), buf);
-      r = bl.length();
-  }
-
-  return r;
-}
 
 /* It appears that the OSD doesn't return success unless the entire
    buffer was written, return the write length on success. */
 
-int Client::ll_write_block(Inode *in, uint64_t blockid,
-			   char* buf, uint64_t offset,
-			   uint64_t length, file_layout_t* layout,
-			   uint64_t snapseq, uint32_t sync)
-{
-  vinodeno_t vino = ll_get_vino(in);
-  int r = 0;
-  std::unique_ptr<C_SaferCond> onsafe = nullptr;
 
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  if (length == 0) {
-    return -EINVAL;
-  }
-  if (true || sync) {
-    /* if write is stable, the epilogue is waiting on
-     * flock */
-    onsafe.reset(new C_SaferCond("Client::ll_write_block flock"));
-  }
-  object_t oid = file_object_t(vino.ino, blockid);
-  SnapContext fakesnap;
-  ceph::bufferlist bl;
-  if (length > 0) {
-    bl.push_back(buffer::copy(buf, length));
-  }
-
-  ldout(cct, 1) << "ll_block_write for " << vino.ino << "." << blockid
-		<< dendl;
-
-  fakesnap.seq = snapseq;
-
-  /* lock just in time */
-  objecter->write(oid,
-		  object_locator_t(layout->pool_id),
-		  offset,
-		  length,
-		  fakesnap,
-		  bl,
-		  ceph::real_clock::now(),
-		  0,
-		  onsafe.get());
-
-  if (nullptr != onsafe) {
-    r = onsafe->wait();
-  }
-
-  if (r < 0) {
-    return r;
-  } else {
-    return length;
-  }
-}
-
-int Client::ll_commit_blocks(Inode *in,
-			     uint64_t offset,
-			     uint64_t length)
-{
-    /*
-    BarrierContext *bctx;
-    vinodeno_t vino = _get_vino(in);
-    uint64_t ino = vino.ino;
-
-    ldout(cct, 1) << "ll_commit_blocks for " << vino.ino << " from "
-		  << offset << " to " << length << dendl;
-
-    if (length == 0) {
-      return -EINVAL;
-    }
-
-    std::scoped_lock lock(client_lock);
-    map<uint64_t, BarrierContext*>::iterator p = barriers.find(ino);
-    if (p != barriers.end()) {
-      barrier_interval civ(offset, offset + length);
-      p->second->commit_barrier(civ);
-    }
-    */
-    return 0;
-}
-
-int Client::ll_write(Fh *fh, loff_t off, loff_t len, const char *data)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-#if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-  Inode *in = fh->inode.get();
-  if (in->is_fscrypt_enabled()) {
-    len = std::min(len, (loff_t)FSCRYPT_MAXIO_SIZE);
-  } else {
-    len = std::min(len, (loff_t)INT_MAX);
-  }
-#else
-  len = std::min(len, (loff_t)INT_MAX);
-#endif
-  std::scoped_lock lock(client_lock);
-  if (fh == NULL || !_ll_fh_exists(fh)) {
-    ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-
-  ldout(cct, 3) << "ll_write " << fh << " " << fh->inode->ino << " " << off <<
-    "~" << len << dendl;
-  tout(cct) << "ll_write" << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-  tout(cct) << off << std::endl;
-  tout(cct) << len << std::endl;
-
-  bufferlist bl;
-  bl.append(data, len);
-  int r = _write(fh, off, len, std::move(bl));
-  ldout(cct, 3) << "ll_write " << fh << " " << off << "~" << len << " = " << r
-		<< dendl;
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int64_t Client::ll_writev(struct Fh *fh, const struct iovec *iov, int iovcnt, int64_t off)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-  std::scoped_lock cl(client_lock);
-  if (fh == NULL || !_ll_fh_exists(fh)) {
-    ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, true, true);
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int64_t Client::ll_readv(struct Fh *fh, const struct iovec *iov, int iovcnt, int64_t off)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied()) {
-    return -ENOTCONN;
-  }
-  if (logger) {
-    inc_sync_in_flight();
-  }
-
-  std::scoped_lock cl(client_lock);
-  if (fh == NULL || !_ll_fh_exists(fh)) {
-    ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
-    if (logger) {
-      dec_sync_in_flight();
-    }
-    return -EBADF;
-  }
-  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, false, true);
-  if (logger) {
-    dec_sync_in_flight();
-  }
-  return r;
-}
-
-int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
-                                  int iovcnt, int64_t offset, bool write,
-                                  Context *onfinish, bufferlist *bl,
-                                  bool do_fsync, bool syncdataonly)
-{
-    int64_t retval = -1;
-    if (onfinish == nullptr && logger) {
-      inc_sync_in_flight();
-    }
-
-    RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-    if (!mref_reader.is_state_satisfied()) {
-      retval = -ENOTCONN;
-      if (onfinish != nullptr) {
-        onfinish->complete(retval);
-        /* async call should always return zero to caller and allow the
-        caller to wait on callback for the actual errno. */
-        retval = 0;
-      }
-      if (onfinish == nullptr && logger) {
-        dec_sync_in_flight();
-      }
-      return retval;
-    }
-
-    retval = 0;
-    std::unique_lock cl(client_lock);
-
-    if(fh == NULL || !_ll_fh_exists(fh)) {
-      ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
-      retval = -EBADF;
-    }
-
-    if (retval != 0) {
-      if (onfinish != nullptr) {
-        cl.unlock();
-        onfinish->complete(retval);
-        cl.lock();
-        retval = 0;
-      }
-      if (onfinish == nullptr && logger) {
-        dec_sync_in_flight();
-      }
-      return retval;
-    }
-
-    retval = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write, true,
-                                    onfinish, bl, do_fsync, syncdataonly);
-    /* There are two scenarios with each having two cases to handle here
-    1) async io
-      1.a) r == 0:
-        async call in progress, the context will be automatically invoked,
-        so just return the retval (i.e. zero).
-      1.b) r < 0:
-        There was an error; no context completion should've took place so
-        complete the context with retval followed by returning zero to the
-        caller.
-    2) sync io
-      2.a) r >= 0:
-        sync call success; return the no. of bytes read/written.
-      2.b) r < 0:
-        sync call failed; return the errno. */
-
-    if (retval < 0) {
-      if (onfinish != nullptr) {
-        //async io failed
-        cl.unlock();
-        onfinish->complete(retval);
-        cl.lock();
-        /* async call should always return zero to caller and allow the
-        caller to wait on callback for the actual errno/retval. */
-        retval = 0;
-      }
-    }
-    if (onfinish == nullptr && logger) {
-      dec_sync_in_flight();
-    }
-    return retval;
-}
-
-int Client::ll_flush(Fh *fh)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_flush " << fh << " " << fh->inode->ino << " " << dendl;
-  tout(cct) << "ll_flush" << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _flush(fh);
-}
-
-int Client::ll_fsync(Fh *fh, bool syncdataonly)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_fsync " << fh << " " << fh->inode->ino << " " << dendl;
-  tout(cct) << "ll_fsync" << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  int r = _fsync(fh, syncdataonly);
-  if (r) {
-    // If we're returning an error, clear it from the FH
-    fh->take_async_err();
-  }
-  return r;
-}
-
-int Client::ll_sync_inode(Inode *in, bool syncdataonly)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_sync_inode " << _get_vino(in) << " " << dendl;
-  tout(cct) << "ll_sync_inode" << std::endl;
-  tout(cct) << (uintptr_t)in << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _fsync(in, syncdataonly);
-}
 
 int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
 {
@@ -18215,228 +9795,6 @@ int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
   return __setattrx(in, &stx, mask, perms);
 }
 
-int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
-{
-  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
-
-  if (offset < 0 || length <= 0)
-    return -EINVAL;
-
-  if (mode == 0 || (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)))
-    return -EOPNOTSUPP;
-
-  if ((mode & FALLOC_FL_PUNCH_HOLE) && !(mode & FALLOC_FL_KEEP_SIZE))
-    return -EOPNOTSUPP;
-
-  Inode *in = fh->inode.get();
-
-  if (objecter->osdmap_pool_full(in->layout.pool_id) &&
-      !(mode & FALLOC_FL_PUNCH_HOLE)) {
-    return -ENOSPC;
-  }
-
-  if (in->snapid != CEPH_NOSNAP)
-    return -EROFS;
-
-  if ((fh->mode & CEPH_FILE_MODE_WR) == 0)
-    return -EBADF;
-
-  uint64_t size = offset + length;
-  if (!(mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) &&
-      size > in->size &&
-      is_quota_bytes_exceeded(in, size - in->size, fh->actor_perms)) {
-    return -EDQUOT;
-  }
-
-  int have;
-  int r = get_caps(fh, CEPH_CAP_FILE_WR, CEPH_CAP_FILE_BUFFER, &have, -1);
-  if (r < 0)
-    return r;
-
-  r = clear_suid_sgid(in, fh->actor_perms);
-  if (r < 0) {
-    put_cap_ref(in, CEPH_CAP_FILE_WR);
-    return r;
-  }
-
-  std::unique_ptr<C_SaferCond> onuninline = nullptr;
-  if (mode & FALLOC_FL_PUNCH_HOLE) {
-    if (in->inline_version < CEPH_INLINE_NONE &&
-        (have & CEPH_CAP_FILE_BUFFER)) {
-      bufferlist bl;
-      auto inline_iter = in->inline_data.cbegin();
-      int len = in->inline_data.length();
-      if (offset < len) {
-        if (offset > 0)
-          inline_iter.copy(offset, bl);
-        int size = length;
-        if (offset + size > len)
-          size = len - offset;
-        if (size > 0)
-          bl.append_zero(size);
-        if (offset + size < len) {
-          inline_iter += size;
-          inline_iter.copy(len - offset - size, bl);
-        }
-        in->inline_data = bl;
-        in->inline_version++;
-      }
-      in->mtime = in->ctime = ceph_clock_now();
-      in->change_attr++;
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-    } else {
-      if (in->inline_version < CEPH_INLINE_NONE) {
-        onuninline.reset(new C_SaferCond("Client::_fallocate_uninline_data flock"));
-        uninline_data(in, onuninline.get());
-      }
-
-      C_SaferCond onfinish("Client::_punch_hole flock");
-
-      get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-
-      _invalidate_inode_cache(in, offset, length);
-      filer->zero(in->ino, &in->layout,
-		  in->snaprealm->get_snap_context(),
-		  offset, length,
-		  ceph::real_clock::now(),
-		  0, true, &onfinish);
-      in->mtime = in->ctime = ceph_clock_now();
-      in->change_attr++;
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-
-      client_lock.unlock();
-      onfinish.wait();
-      client_lock.lock();
-      put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
-    }
-  } else if (!(mode & FALLOC_FL_KEEP_SIZE)) {
-    uint64_t size = offset + length;
-    if (size > in->effective_size()) {
-      if (in->is_fscrypt_enabled()) {
-        in->set_effective_size(size);
-#if defined(__linux__)
-        size = fscrypt_next_block_start(size);
-#endif
-      }
-      in->size = size;
-      in->mtime = in->ctime = ceph_clock_now();
-      in->change_attr++;
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-
-      if (is_quota_bytes_approaching(in, fh->actor_perms)) {
-        check_caps(in, CHECK_CAPS_NODELAY);
-      } else if (is_max_size_approaching(in)) {
-	check_caps(in, 0);
-      }
-    }
-  }
-
-  if (nullptr != onuninline) {
-    client_lock.unlock();
-    int ret = onuninline->wait();
-    client_lock.lock();
-
-    if (ret >= 0 || ret == -ECANCELED) {
-      in->inline_data.clear();
-      in->inline_version = CEPH_INLINE_NONE;
-      in->mark_caps_dirty(CEPH_CAP_FILE_WR);
-      check_caps(in, 0);
-    } else
-      r = ret;
-  }
-
-  put_cap_ref(in, CEPH_CAP_FILE_WR);
-  return r;
-}
-
-int Client::ll_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << __func__ << " " << fh << " " << fh->inode->ino << " " << dendl;
-  tout(cct) << __func__ << " " << mode << " " << offset << " " << length << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _fallocate(fh, mode, offset, length);
-}
-
-int Client::fallocate(int fd, int mode, loff_t offset, loff_t length)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  tout(cct) << __func__ << " " << fd << mode << " " << offset << " " << length << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  Fh *fh = get_filehandle(fd);
-  if (!fh)
-    return -EBADF;
-#if defined(__linux__) && defined(O_PATH)
-  if (fh->flags & O_PATH)
-    return -EBADF;
-#endif
-  return _fallocate(fh, mode, offset, length);
-}
-
-int Client::ll_release(Fh *fh)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << __func__ << " (fh)" << fh << " " << fh->inode->ino << " " <<
-    dendl;
-  tout(cct) << __func__ << " (fh)" << std::endl;
-  tout(cct) << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-
-  ll_unclosed_fh_set.erase(fh);
-  return _release_fh(fh);
-}
-
-int Client::ll_getlk(Fh *fh, struct flock *fl, uint64_t owner)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << "ll_getlk (fh)" << fh << " " << fh->inode->ino << dendl;
-  tout(cct) << "ll_getk (fh)" << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _getlk(fh, fl, owner);
-}
-
-int Client::ll_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << __func__ << "  (fh) " << fh << " " << fh->inode->ino << dendl;
-  tout(cct) << __func__ << " (fh)" << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _setlk(fh, fl, owner, sleep);
-}
-
-int Client::ll_flock(Fh *fh, int cmd, uint64_t owner)
-{
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  ldout(cct, 3) << __func__ << "  (fh) " << fh << " " << fh->inode->ino << dendl;
-  tout(cct) << __func__ << " (fh)" << (uintptr_t)fh << std::endl;
-
-  std::scoped_lock lock(client_lock);
-  return _flock(fh, cmd, owner);
-}
 
 int Client::set_deleg_timeout(uint32_t timeout)
 {
@@ -18452,58 +9810,9 @@ int Client::set_deleg_timeout(uint32_t timeout)
   deleg_timeout = timeout;
   return 0;
 }
+;
 
-int Client::ll_delegation(Fh *fh, unsigned cmd, ceph_deleg_cb_t cb, void *priv)
-{
-  int ret = -EINVAL;
 
-  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
-  if (!mref_reader.is_state_satisfied())
-    return -ENOTCONN;
-
-  std::scoped_lock lock(client_lock);
-
-  Inode *inode = fh->inode.get();
-
-  switch(cmd) {
-  case CEPH_DELEGATION_NONE:
-    inode->unset_deleg(fh);
-    ret = 0;
-    break;
-  default:
-    try {
-      ret = inode->set_deleg(fh, cmd, cb, priv);
-    } catch (std::bad_alloc&) {
-      ret = -ENOMEM;
-    }
-    break;
-  }
-  return ret;
-}
-
-class C_Client_RequestInterrupt : public Context  {
-private:
-  Client *client;
-  MetaRequest *req;
-public:
-  C_Client_RequestInterrupt(Client *c, MetaRequest *r) : client(c), req(r) {
-    req->get();
-  }
-  void finish(int r) override {
-    std::scoped_lock l(client->client_lock);
-    ceph_assert(req->head.op == CEPH_MDS_OP_SETFILELOCK);
-    client->_interrupt_filelock(req);
-    client->put_request(req);
-  }
-};
-
-void Client::ll_interrupt(void *d)
-{
-  MetaRequest *req = static_cast<MetaRequest*>(d);
-  ldout(cct, 3) << __func__ << " tid " << req->get_tid() << dendl;
-  tout(cct) << __func__ << " tid " << req->get_tid() << std::endl;
-  interrupt_finisher.queue(new C_Client_RequestInterrupt(this, req));
-}
 
 // =========================================
 // layout
@@ -18530,6 +9839,7 @@ int Client::describe_layout(const char *relpath, file_layout_t *lp,
   return 0;
 }
 
+
 int Client::fdescribe_layout(int fd, file_layout_t *lp)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18549,6 +9859,7 @@ int Client::fdescribe_layout(int fd, file_layout_t *lp)
   return 0;
 }
 
+
 int64_t Client::get_default_pool_id()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18560,6 +9871,7 @@ int64_t Client::get_default_pool_id()
   /* first data pool is the default */ 
   return mdsmap->get_first_data_pool(); 
 }
+
 
 // expose osdmap
 
@@ -18575,6 +9887,7 @@ int64_t Client::get_pool_id(const char *pool_name)
 			       pool_name);
 }
 
+
 string Client::get_pool_name(int64_t pool)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18588,6 +9901,7 @@ string Client::get_pool_name(int64_t pool)
     });
 }
 
+
 int Client::get_pool_replication(int64_t pool)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18600,6 +9914,7 @@ int Client::get_pool_replication(int64_t pool)
       return o.have_pg_pool(pool) ? o.get_pg_pool(pool)->get_size() : -ENOENT;
     });
 }
+
 
 int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& osds)
 {
@@ -18648,6 +9963,7 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
   return 0;
 }
 
+
 int Client::get_osd_crush_location(int id, vector<pair<string, string> >& path)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18662,6 +9978,7 @@ int Client::get_osd_crush_location(int id, vector<pair<string, string> >& path)
       return o.crush->get_full_location_ordered(id, path);
     });
 }
+
 
 int Client::get_file_stripe_address(int fd, loff_t offset,
 				    vector<entity_addr_t>& address)
@@ -18698,6 +10015,7 @@ int Client::get_file_stripe_address(int fd, loff_t offset,
     });
 }
 
+
 int Client::get_osd_addr(int osd, entity_addr_t& addr)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18714,6 +10032,7 @@ int Client::get_osd_addr(int osd, entity_addr_t& addr)
       return 0;
     });
 }
+
 
 int Client::enumerate_layout(int fd, vector<ObjectExtent>& result,
 			     loff_t length, loff_t offset)
@@ -18735,6 +10054,7 @@ int Client::enumerate_layout(int fd, vector<ObjectExtent>& result,
   ldout(cct, 3) << __func__ << "(" << fd << ", " << length << ", " << offset << ") = 0" << dendl;
   return 0;
 }
+
 
 
 /* find an osd with the same ip.  -ENXIO if none. */
@@ -18760,12 +10080,14 @@ int Client::get_local_osd()
 
 
 
+
 // ===============================
 
 void Client::ms_handle_connect(Connection *con)
 {
   ldout(cct, 10) << __func__ << " on " << con->get_peer_addr() << dendl;
 }
+
 
 bool Client::ms_handle_reset(Connection *con)
 {
@@ -18786,6 +10108,7 @@ bool Client::ms_handle_reset(Connection *con)
 
   return false;
 }
+
 
 void Client::ms_handle_remote_reset(Connection *con)
 {
@@ -18872,6 +10195,7 @@ void Client::ms_handle_remote_reset(Connection *con)
   }
 }
 
+
 bool Client::ms_handle_refused(Connection *con)
 {
   ldout(cct, 1) << __func__ << " on " << con->get_peer_addr() << dendl;
@@ -18891,6 +10215,7 @@ bool Client::ms_handle_refused(Connection *con)
 
   return false;
 }
+
 
 Inode *Client::get_quota_root(Inode *in, const UserPerm& perms, quota_max_t type)
 {
@@ -18918,70 +10243,6 @@ Inode *Client::get_quota_root(Inode *in, const UserPerm& perms, quota_max_t type
   return quota_in;
 }
 
-/**
- * Traverse quota ancestors of the Inode, return true
- * if any of them passes the passed function
- */
-bool Client::check_quota_condition(Inode *in, const UserPerm& perms,
-				   std::function<bool (const Inode &in)> test)
-{
-  if (!cct->_conf.get_val<bool>("client_quota"))
-    return false;
-
-  while (true) {
-    ceph_assert(in != NULL);
-    if (test(*in)) {
-      return true;
-    }
-
-    if (in == root_ancestor) {
-      // We're done traversing, drop out
-      return false;
-    } else {
-      // Continue up the tree
-      in = get_quota_root(in, perms);
-    }
-  }
-
-  return false;
-}
-
-bool Client::is_quota_files_exceeded(Inode *in, const UserPerm& perms)
-{
-  return check_quota_condition(in, perms,
-      [](const Inode &in) {
-        return in.quota.max_files && in.rstat.rsize() >= in.quota.max_files;
-      });
-}
-
-bool Client::is_quota_bytes_exceeded(Inode *in, int64_t new_bytes,
-				     const UserPerm& perms)
-{
-  return check_quota_condition(in, perms,
-      [&new_bytes](const Inode &in) {
-        return in.quota.max_bytes && (in.rstat.rbytes + new_bytes)
-               > in.quota.max_bytes;
-      });
-}
-
-bool Client::is_quota_bytes_approaching(Inode *in, const UserPerm& perms)
-{
-  ceph_assert(in->size >= in->reported_size);
-  const uint64_t size = in->size - in->reported_size;
-  return check_quota_condition(in, perms,
-      [&size](const Inode &in) {
-        if (in.quota.max_bytes) {
-          if (in.rstat.rbytes >= in.quota.max_bytes) {
-            return true;
-          }
-
-          const uint64_t space = in.quota.max_bytes - in.rstat.rbytes;
-          return (space >> 4) < size;
-        } else {
-          return false;
-        }
-      });
-}
 
 enum {
   POOL_CHECKED = 1,
@@ -18989,6 +10250,7 @@ enum {
   POOL_READ = 4,
   POOL_WRITE = 8,
 };
+
 
 int Client::check_pool_perm(Inode *in, int need)
 {
@@ -19099,6 +10361,7 @@ int Client::check_pool_perm(Inode *in, int need)
   return 0;
 }
 
+
 int Client::_posix_acl_permission(const InodeRef& in, const UserPerm& perms, unsigned want)
 {
   if (acl_type == POSIX_ACL) {
@@ -19111,6 +10374,7 @@ int Client::_posix_acl_permission(const InodeRef& in, const UserPerm& perms, uns
   }
   return -EAGAIN;
 }
+
 
 int Client::_posix_acl_chmod(const InodeRef& in, mode_t mode, const UserPerm& perms)
 {
@@ -19138,6 +10402,7 @@ out:
   ldout(cct, 10) << __func__ << " ino " << in->ino << " result=" << r << dendl;
   return r;
 }
+
 
 int Client::_posix_acl_create(const InodeRef& dir, mode_t *mode, bufferlist& xattrs_bl,
 			      const UserPerm& perms)
@@ -19188,6 +10453,7 @@ out:
   return r;
 }
 
+
 void Client::set_filer_flags(int flags)
 {
   std::scoped_lock l(client_lock);
@@ -19196,12 +10462,14 @@ void Client::set_filer_flags(int flags)
   objecter->add_global_op_flags(flags);
 }
 
+
 void Client::clear_filer_flags(int flags)
 {
   std::scoped_lock l(client_lock);
   ceph_assert(flags == CEPH_OSD_FLAG_LOCALIZE_READS);
   objecter->clear_global_op_flag(flags);
 }
+
 
 // called before mount
 void Client::set_uuid(const std::string& uuid)
@@ -19216,210 +10484,6 @@ void Client::set_uuid(const std::string& uuid)
   _close_sessions();
 }
 
-#if defined(__linux__)
-int Client::add_fscrypt_key(const char *key_data, int key_len,
-                            char* keyid, int user)
-{
-  auto& key_store = fscrypt->get_key_store();
-
-  FSCryptKeyHandlerRef kh;
-
-  int r = key_store.create((const char *)key_data, key_len, kh, user);
-  if (r < 0) {
-    ldout(cct, 0) << __func__ << "(): failed to create a new key: r=" << r << dendl;
-    return r;
-  }
-
-  auto& k = kh->get_key();
-  if (keyid) {
-    memcpy(keyid, &k->get_identifier().raw, FSCRYPT_KEY_IDENTIFIER_SIZE);
-  }
-  return 0;
-}
-
-int Client::remove_fscrypt_key(fscrypt_remove_key_arg* kid, int user)
-{
-  auto& key_store = fscrypt->get_key_store();
-
-  int r = key_store.invalidate(kid, user);
-  if (kid->removal_status_flags & (FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY == 0)) {
-    sync_fs();
-  }
-  return r;
-}
-
-int Client::set_fscrypt_policy_v2(int fd, const struct fscrypt_policy_v2& policy)
-{
-  Fh *f = get_filehandle(fd);
-  if (!f) {
-    return -EBADF;
-  }
-
-  return ll_set_fscrypt_policy_v2(f->inode.get(), policy);
-}
-
-int Client::_is_empty_directory(Inode *in, const UserPerm& perms)
-{
-  int r = 0;
-  unsigned mask = CEPH_CAP_FILE_SHARED;
-
-  std::scoped_lock lock(client_lock);
-
-  if (!in->caps_issued_mask(mask, true)) {
-    r = _ll_getattr(in, mask, perms);
-  }
-  if (!r && (in->dirstat.nsubdirs | in->dirstat.nfiles)) {
-    r = -ENOTEMPTY;
-  }
-
-  return r;
-}
-int Client::ll_set_fscrypt_policy_v2(Inode *in, const struct fscrypt_policy_v2& policy)
-{
-  UserPerm perms(in->uid, in->gid);
-
-  if (!in->is_dir()) {
-    return -ENOTDIR;
-  }
-
-  if (in->is_fscrypt_enabled()) {
-    struct fscrypt_policy_v2 policy2;
-    in->fscrypt_ctx->convert_to(&policy2);
-
-    struct fscrypt_policy_v2 policy_standardized;
-    in->fscrypt_ctx->standardize(policy, &policy_standardized);
-    if (memcmp(&policy_standardized, &policy2, sizeof(policy))) {
-      return -EEXIST;
-    }
-    return 0;
-  }
-
-  int r = _is_empty_directory(in, perms);
-  if (r < 0) {
-    return r;
-  }
-
-  FSCryptContext fsc(cct);
-
-  if (!fsc.is_supported_policy(policy)) {
-    return -EINVAL;
-  }
-
-  fsc.init(policy);
-  fsc.generate_new_nonce();
-
-  bufferlist env_bl;
-
-  fsc.encode(env_bl);
-
-  r = ll_setxattr(in, "ceph.fscrypt.auth", (void *)env_bl.c_str(), env_bl.length(), CEPH_XATTR_CREATE, perms);
-  if (r < 0) {
-    ldout(cct, 0) << __func__ << "(): failed to set fscrypt_auth attr: r=" << r << dendl;
-    return r;
-  }
-
-  uint64_t fsize = 0;
-  r = ll_setxattr(in, "ceph.fscrypt.file", (void *)&fsize, sizeof(fsize), CEPH_XATTR_CREATE, perms);
-  if (r < 0) {
-    ldout(cct, 0) << __func__ << "(): failed to set fscrypt_file attr: r=" << r << dendl;
-    return r;
-  }
-
-  return 0;
-}
-
-int Client::get_fscrypt_policy_v2(int fd, struct fscrypt_policy_v2* policy)
-{
-  Fh *f = get_filehandle(fd);
-  if (!f) {
-    return -EBADF;
-  }
-
-  return ll_get_fscrypt_policy_v2(f->inode.get(), policy);
-}
-
-int Client::ll_get_fscrypt_policy_v2(Inode *in, struct fscrypt_policy_v2* policy)
-{
-  if (in->is_fscrypt_enabled()) {
-    in->fscrypt_ctx->convert_to(policy);
-    if (policy->version != 2) {
-      return -EINVAL;
-    }
-    return 0;
-  }
-  return -ENODATA;
-}
-int Client::is_encrypted(int fd, UserPerm& perms, char* enctag)
-{
-  Fh *f = get_filehandle(fd);
-  if (!f) {
-    return -EBADF;
-  }
-
-  auto *in = f->inode.get();
-  if (in->is_fscrypt_enabled()) {
-    std::scoped_lock lock(client_lock);
-    char name[] = "user.ceph.subvolume.enctag";
-    int r = _getxattr(in, name, enctag, sizeof(enctag), perms);
-    // dir can be encrypted and xattr DNE if it isn't setup via mgr subvolume
-    if (r < 0) {
-      enctag = nullptr;
-    }
-
-    return 1;
-  }
-  enctag = nullptr;
-  return -EINVAL;
-}
-
-int Client::ll_is_encrypted(Inode *in, UserPerm& perms, char *enctag)
-{
-  if (in->is_fscrypt_enabled()) {
-    std::scoped_lock lock(client_lock);
-    char name[] = "user.ceph.subvolume.enctag";
-    int r = _getxattr(in, name, enctag, sizeof(enctag), perms);
-    // dir can be encrypted and xattr DNE if it isn't setup via mgr subvolume
-    if (r < 0) {
-      enctag = nullptr;
-    }
-
-    return 1;
-  }
-  enctag = nullptr;
-  return -EINVAL;
-}
-
-int Client::get_fscrypt_key_status(fscrypt_get_key_status_arg* arg) {
-  ceph_fscrypt_key_identifier kid;
-  int r = kid.init(arg->key_spec);
-  if (r < 0) {
-    return r;
-  }
-  unsigned int status = 0;
-  unsigned int status_flags = 0;
-  unsigned int user_count = 0;
-
-  FSCryptKeyHandlerRef kh;
-  r = fscrypt->get_key_store().find(kid, kh);
-
-  if (!kh){
-    status = FSCRYPT_KEY_STATUS_ABSENT;
-    goto out;
-  }
-
-  user_count = kh->get_users().size();
-
-  if (!kh->present) {
-      status = FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED;
-  } else {
-    status = FSCRYPT_KEY_STATUS_PRESENT;
-  }
-out:
-  arg->status = status;
-  arg->status_flags = status_flags; //TODO: implement this
-  arg->user_count = user_count;
-  return 0;
-}
 #endif
 // called before mount. 0 means infinite
 void Client::set_session_timeout(unsigned timeout)
@@ -19431,6 +10495,7 @@ void Client::set_session_timeout(unsigned timeout)
 
   metadata["timeout"] = stringify(timeout);
 }
+
 
 // called before mount
 int Client::start_reclaim(const std::string& uuid, unsigned flags,
@@ -19533,6 +10598,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
   return 0;
 }
 
+
 void Client::finish_reclaim()
 {
   auto it = metadata.find("reclaiming_uuid");
@@ -19551,6 +10617,7 @@ void Client::finish_reclaim()
   metadata["uuid"] = it->second;
   metadata.erase(it);
 }
+
 
 void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& reply)
 {
@@ -19578,6 +10645,7 @@ void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& r
   signal_cond_list(waiting_for_reclaim);
 }
 
+
 /**
  * This is included in cap release messages, to cause
  * the MDS to wait until this OSD map epoch.  It is necessary
@@ -19590,6 +10658,7 @@ void Client::set_cap_epoch_barrier(epoch_t e)
   ldout(cct, 5) << __func__ << " epoch = " << e << dendl;
   cap_epoch_barrier = e;
 }
+
 
 int Client::get_perf_counters(bufferlist *outbl) {
   RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
@@ -19607,6 +10676,7 @@ int Client::get_perf_counters(bufferlist *outbl) {
   ldout(cct, 10) << __func__ << ": perf cmd=" << cmd << dendl;
   return cct->get_admin_socket()->execute_command(cmd, inbl, err, outbl);
 }
+
 
 std::vector<std::string> Client::get_tracked_keys() const noexcept
 {
@@ -19633,6 +10703,7 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
   static_assert(std::is_sorted(begin(as_sv), end(as_sv)));
   return {begin(as_sv), end(as_sv)};
 }
+
 
 void Client::handle_conf_change(const ConfigProxy& conf,
 				const std::set <std::string> &changed)
@@ -19699,15 +10770,18 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   }
 }
 
+
 void intrusive_ptr_add_ref(Inode *in)
 {
   in->iget();
 }
 
+
 void intrusive_ptr_release(Inode *in)
 {
   in->client->put_inode(in);
 }
+
 
 mds_rank_t Client::_get_random_up_mds() const
 {
@@ -19724,8 +10798,10 @@ mds_rank_t Client::_get_random_up_mds() const
   return *p;
 }
 
+
 // --- subvolume metrics tracking --- //
 SubvolumeMetricTracker::SubvolumeMetricTracker(CephContext *ct, client_t id) : cct(ct), whoami(id) {}
+
 
 void SubvolumeMetricTracker::dump(Formatter *f) {
   auto current_metrics = aggregate(false);
@@ -19747,6 +10823,7 @@ void SubvolumeMetricTracker::dump(Formatter *f) {
   f->close_section();
 }
 
+
 void SubvolumeMetricTracker::add_inode(inodeno_t inode, inodeno_t subvol) {
   ldout(cct, 20) << __func__ << " subv_metric " << inode << "-" << subvol << dendl;
   std::unique_lock l(metrics_lock);
@@ -19762,6 +10839,7 @@ void SubvolumeMetricTracker::add_inode(inodeno_t inode, inodeno_t subvol) {
   inode_subvolume[inode] = subvol;
   ldout(cct, 10) << __func__ << " add " << inode << "-" << subvol << dendl;
 }
+
 
 void SubvolumeMetricTracker::remove_inode(inodeno_t inode) {
   ldout(cct, 20) << __func__ << " subv_metric " << inode << "-" << dendl;
@@ -19782,6 +10860,7 @@ void SubvolumeMetricTracker::remove_inode(inodeno_t inode) {
   ldout(cct, 20) << __func__ << " subv_metric end " << inode << dendl;
 }
 
+
 void SubvolumeMetricTracker::add_metric(inodeno_t inode, SimpleIOMetric&& metric) {
   ldout(cct, 10) << __func__ << " " << inode << dendl;
   std::unique_lock l(metrics_lock);
@@ -19793,6 +10872,7 @@ void SubvolumeMetricTracker::add_metric(inodeno_t inode, SimpleIOMetric&& metric
   auto& entry = subvolume_metrics[it->second];
   entry.metrics.add(std::move(metric));
 }
+
 
 std::vector<AggregatedIOMetrics>
 SubvolumeMetricTracker::aggregate(bool clean) {
@@ -19829,6 +10909,7 @@ SubvolumeMetricTracker::aggregate(bool clean) {
   ldout(cct, 20) << __func__ << " res size " << res.size() << dendl;
   return res; // return value optimization
 }
+
 // --- subvolume metrics tracking --- //
 
 int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mode_t mode) {
@@ -19939,6 +11020,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   return 0;
 }
 
+
 StandaloneClient::StandaloneClient(Messenger *m, MonClient *mc,
 				   boost::asio::io_context& ictx)
   : Client(m, mc, new Objecter(m->cct, m, mc, ictx))
@@ -19947,11 +11029,13 @@ StandaloneClient::StandaloneClient(Messenger *m, MonClient *mc,
   objecter->set_client_incarnation(0);
 }
 
+
 StandaloneClient::~StandaloneClient()
 {
   delete objecter;
   objecter = nullptr;
 }
+
 
 int StandaloneClient::init()
 {
@@ -20005,6 +11089,7 @@ int StandaloneClient::init()
 
   return 0;
 }
+
 
 void StandaloneClient::shutdown()
 {
