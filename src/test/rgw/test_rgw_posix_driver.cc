@@ -19,6 +19,8 @@
 #include <iostream>
 #include <filesystem>
 #include <sys/xattr.h>
+#include <chrono>
+#include <thread>
 #include "common/common_init.h"
 #include "common/errno.h"
 #include "global/global_init.h"
@@ -1781,6 +1783,227 @@ TEST_F(POSIXObjectTest, ObjectAttrs)
   EXPECT_EQ(object->get_attrs().size(), 2);
   EXPECT_EQ(object->get_attrs()[addattr], addbl);
   EXPECT_TRUE(object->get_attrs().contains(ATTR_OBJECT_TYPE));
+}
+
+/* Attribute values are read into a 4 KiB buffer, and one that does not
+ * fit is read again at its own size.  An empty value, a short one and
+ * one longer than the buffer all read back as they were written. */
+TEST_F(POSIXObjectTest, ObjectAttrsOfEveryLengthReadBack)
+{
+  const std::string empty{"EmptyAttr"}, longer{"LongAttr"};
+  bufferlist emptybl, longbl;
+  longbl.append(std::string(6000, 'v'));
+
+  int ret = object->modify_obj_attrs(longer.c_str(), longbl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user);
+  if (ret == -ENOSPC || ret == -E2BIG) {
+    GTEST_SKIP() << "the filesystem holds no 6000-byte attribute value "
+                    "(ext4 caps them at one block);  run from XFS";
+  }
+  ASSERT_EQ(ret, 0);
+  ASSERT_EQ(object->modify_obj_attrs(empty.c_str(), emptybl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user),
+            0);
+
+  std::unique_ptr<rgw::sal::Object> fresh =
+      bucket->get_object(rgw_obj_key(testname));
+  ASSERT_EQ(fresh->get_obj_attrs(null_yield, env->dpp), 0);
+
+  bufferlist origbl;
+  encode(ATTR1, origbl);
+  EXPECT_EQ(fresh->get_attrs()[ATTR1], origbl);
+  ASSERT_TRUE(fresh->get_attrs().contains(longer));
+  EXPECT_EQ(fresh->get_attrs()[longer], longbl);
+  ASSERT_TRUE(fresh->get_attrs().contains(empty));
+  EXPECT_EQ(fresh->get_attrs()[empty].length(), 0u);
+}
+
+/* A PUT builds its listing entry from the attributes it has just written
+ * (FSEnt::fill_cache_from()), not from reading them back:  the entry is
+ * the one a read of the file gives. */
+TEST_F(POSIXObjectTest, AListingEntryFromTheWrittenAttributesIsTheOneReadGives)
+{
+  auto* pobj = static_cast<POSIXObject*>(object.get());
+  bufferlist etag;
+  etag.append("\"0123456789abcdef\"");
+  ASSERT_EQ(pobj->modify_obj_attrs(RGW_ATTR_ETAG, etag, null_yield, env->dpp,
+                                   rgw::sal::no_authenticated_user), 0);
+  ASSERT_EQ(pobj->get_obj_attrs(null_yield, env->dpp), 0);
+  posix::FSEnt* ent = pobj->get_fsent();
+  ASSERT_NE(ent, nullptr);
+
+  rgw_bucket_dir_entry read_bde, held_bde;
+  ASSERT_EQ(ent->fill_cache(env->dpp, null_yield,
+              [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+                read_bde = e;
+                return 0;
+              }, posix::FSEnt::FLAG_NONE), 0);
+  Attrs held = pobj->get_attrs();
+  ASSERT_EQ(ent->fill_cache_from(env->dpp, null_yield,
+              [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+                held_bde = e;
+                return 0;
+              }, posix::FSEnt::FLAG_NONE, held), 0);
+
+  ASSERT_EQ(read_bde.meta.etag, etag.to_str());
+  EXPECT_EQ(held_bde.key, read_bde.key);
+  EXPECT_EQ(held_bde.meta.etag, read_bde.meta.etag);
+  EXPECT_EQ(held_bde.meta.owner, read_bde.meta.owner);
+  EXPECT_EQ(held_bde.meta.owner_display_name, read_bde.meta.owner_display_name);
+  EXPECT_EQ(held_bde.meta.size, read_bde.meta.size);
+  EXPECT_EQ(held_bde.meta.mtime, read_bde.meta.mtime);
+}
+
+/* A read op takes the attributes an earlier one on the same handle read.
+ * get_obj_attrs() adds what it reads to the handle's set, so a read shows
+ * as a key it adds:  one another handle writes in between does not appear
+ * on this handle, a fresh handle sees it, and after a write through this
+ * handle the next read op reads the file and picks it up. */
+TEST_F(POSIXObjectTest, AReadOpTakesTheAttributesAnEarlierOneRead)
+{
+  const auto prepare = [](rgw::sal::Object* o) {
+    std::unique_ptr<rgw::sal::Object::ReadOp> rop(
+        o->get_read_op(rgw::sal::no_authenticated_user));
+    return rop->prepare(null_yield, env->dpp);
+  };
+  const auto add_through = [&](const std::string& name) {
+    std::unique_ptr<rgw::sal::Object> other =
+        bucket->get_object(rgw_obj_key(testname));
+    ASSERT_EQ(other->get_obj_attrs(null_yield, env->dpp), 0);
+    bufferlist bl;
+    encode(name, bl);
+    ASSERT_EQ(other->modify_obj_attrs(name.c_str(), bl, null_yield, env->dpp,
+                                      rgw::sal::no_authenticated_user), 0);
+  };
+  const std::string between{"AddedBetweenReadOps"}, after{"AddedAfterAWrite"};
+
+  /* as a PUT leaves it:  a read op on an object with no etag generates
+   * its attributes, which writes them and reads them again */
+  bufferlist etag;
+  etag.append("\"0123456789abcdef\"");
+  ASSERT_EQ(object->modify_obj_attrs(RGW_ATTR_ETAG, etag, null_yield, env->dpp,
+                                     rgw::sal::no_authenticated_user), 0);
+
+  ASSERT_EQ(prepare(object.get()), 0);
+  ASSERT_TRUE(object->get_attrs().contains(ATTR1));
+  ASSERT_NO_FATAL_FAILURE(add_through(between));
+
+  ASSERT_EQ(prepare(object.get()), 0);
+  EXPECT_FALSE(object->get_attrs().contains(between))
+      << "a second read op read the attributes again";
+
+  std::unique_ptr<rgw::sal::Object> fresh =
+      bucket->get_object(rgw_obj_key(testname));
+  ASSERT_EQ(prepare(fresh.get()), 0);
+  EXPECT_TRUE(fresh->get_attrs().contains(between));
+
+  bufferlist bl;
+  encode(std::string("mine"), bl);
+  ASSERT_EQ(object->modify_obj_attrs("AddedThroughTheHandle", bl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user),
+            0);
+  ASSERT_NO_FATAL_FAILURE(add_through(after));
+  ASSERT_EQ(prepare(object.get()), 0);
+  EXPECT_TRUE(object->get_attrs().contains(after))
+      << "a read op after a write through the handle took the old set";
+}
+
+/* A temporary file's attributes are written without the OFD lock or a
+ * snapshot of old ones the first time, since nothing else can reach it
+ * and it has none;  a second write before it is linked still takes the
+ * snapshot, and removes what that write leaves out. */
+TEST_F(POSIXBucketTest, ATempFilesSecondAttributeWriteRemovesWhatItDropped)
+{
+  auto* dir = static_cast<POSIXBucket*>(bucket.get())->get_dir();
+  ASSERT_EQ(dir->open(env->dpp), 0);
+  posix::File file(testname, dir, env->cct.get());
+  posix::FSEnt& ent = file;
+  ASSERT_EQ(ent.create(env->dpp, nullptr, /*temp_file=*/true), 0);
+
+  Attrs both, one;
+  add_attr(both, "kept", "kept");
+  add_attr(both, "dropped", "dropped");
+  add_attr(one, "kept", "kept");
+  ASSERT_EQ(ent.write_attrs(env->dpp, null_yield, both, nullptr), 0);
+  ASSERT_EQ(ent.write_attrs(env->dpp, null_yield, one, nullptr), 0);
+  ASSERT_EQ(ent.link_temp_file(env->dpp, null_yield, "." + testname + ".tmp"), 0);
+
+  Attrs read;
+  ASSERT_EQ(ent.read_attrs(env->dpp, null_yield, read), 0);
+  EXPECT_TRUE(read.contains("kept"));
+  EXPECT_FALSE(read.contains("dropped"))
+      << "the second write did not remove what it left out";
+}
+
+TEST_F(POSIXObjectTest, ReopenByNameAfterClosingTempRemovesStaleAttrs)
+{
+  auto* dir = static_cast<POSIXBucket*>(bucket.get())->get_dir();
+  posix::File file(testname, dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, nullptr, /*temp_file=*/true), 0);
+  ASSERT_EQ(file.close(), 0);
+
+  // write_attrs reopens the named object created by the fixture with ATTR1.
+  Attrs replacement;
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, replacement, nullptr), 0);
+  Attrs read;
+  ASSERT_EQ(file.read_attrs(env->dpp, null_yield, read), 0);
+  EXPECT_FALSE(read.contains(ATTR1));
+}
+
+/* A bucket load takes the directory's attributes from the cache while the
+ * directory is the one they were read from, and reads them again once one
+ * of them changes. */
+TEST_F(POSIXBucketTest, ABucketLoadReusesItsAttributesUntilTheyChange)
+{
+  auto& cache = driver->get_bucket_attr_cache();
+  cache.settle_ms = 0;
+  const auto load = [&]() {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket(std::string(), testname),
+                                  &b, null_yield), 0);
+    return b;
+  };
+  /* ctime settles against a coarse clock:  let it pass the creation's */
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  load();
+  const auto hits = cache.hits.load();
+  auto b = load();
+  ASSERT_NE(b.get(), nullptr);
+  EXPECT_EQ(cache.hits.load(), hits + 1)
+      << "a second load read the directory's attributes again";
+
+  const std::string meta = std::string(RGW_ATTR_META_PREFIX) + "cachetest";
+  Attrs add;
+  add[meta].append("v1");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, add, null_yield), 0);
+  auto after = load();
+  ASSERT_NE(after.get(), nullptr);
+  ASSERT_TRUE(after->get_attrs().contains(meta))
+      << "a load after the change took the cached attributes";
+  EXPECT_EQ(after->get_attrs()[meta].to_str(), "v1");
+  cache.settle_ms = 2000;
+}
+
+/* The I/O settings are read on a change, not on every call. */
+TEST(POSIXIOConfTest, AChangedSettingIsSeen)
+{
+  ConfigProxy& conf = env->cct->_conf;
+  POSIXIOConf ioc(conf);
+  const auto chunk = conf.get_val<Option::size_t>("rgw_posix_read_chunk_size");
+  const auto policy = conf.get_val<std::string>("rgw_posix_sync_policy");
+  EXPECT_EQ(ioc.read_chunk_size.load(), static_cast<int64_t>(chunk));
+
+  /* one at a time:  any tracked change refreshes every value */
+  conf.set_val_or_die("rgw_posix_read_chunk_size", std::to_string(chunk + 4096));
+  conf.apply_changes(nullptr);
+  EXPECT_EQ(ioc.read_chunk_size.load(), static_cast<int64_t>(chunk + 4096));
+  conf.set_val_or_die("rgw_posix_sync_policy", "always");
+  conf.apply_changes(nullptr);
+  EXPECT_EQ(ioc.sync_policy.load(), rgw::posix::SyncPolicy::ALWAYS);
+
+  conf.set_val_or_die("rgw_posix_read_chunk_size", std::to_string(chunk));
+  conf.set_val_or_die("rgw_posix_sync_policy", policy);
+  conf.apply_changes(nullptr);
 }
 
 TEST_F(POSIXBucketTest, MultipartUpload)

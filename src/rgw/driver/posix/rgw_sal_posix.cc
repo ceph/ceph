@@ -229,6 +229,7 @@ void POSIXDriver::init_multipart_cache(const DoutPrefixProvider* dpp,
 int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 {
   int ret = -1;
+  use_uring = cct->_conf.get_val<std::string>("rgw_posix_io_engine") == "io_uring";
   base_path = g_conf().get_val<std::string>("rgw_posix_base_path");
 
   ldpp_dout(dpp, 20) << "Initializing POSIX driver: " << base_path << dendl;
@@ -1740,6 +1741,8 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     /* Skip dotfiles */
     return -ERR_INVALID_OBJECT_NAME;
   }
+  /* before any stat the attribute cache is checked against */
+  const struct timespec before = posix::BucketAttrCache::now();
   ret = dir->stat(dpp);
   if (ret < 0) {
     return ret;
@@ -1753,9 +1756,29 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     return ret;
   }
 
-  ret = dir->read_attrs(dpp, y, attrs);
-  if (ret < 0) {
-    return ret;
+  /* The directory's attributes, from the cache while the directory now
+   * open is the one they were read from (BucketAttrCache).  The stat is
+   * of the open descriptor, not of the path stat()ed above, so a
+   * directory renamed into the bucket's place in between is not taken
+   * for the one that was read. */
+  auto& cache = driver->get_bucket_attr_cache();
+  struct statx ostx{};
+  const bool have_stx =
+    (::statx(dir->get_fd(), "", AT_EMPTY_PATH | AT_STATX_SYNC_AS_STAT,
+             STATX_INO | STATX_CTIME, &ostx) == 0);
+  Attrs read;
+  if (!have_stx || !cache.find(dir->get_name(), ostx, &read)) {
+    ret = dir->read_attrs(dpp, y, read);
+    if (ret < 0) {
+      return ret;
+    }
+    if (have_stx && cache.settled(ostx, before)) {
+      cache.put(dir->get_name(), ostx, read);
+    }
+  }
+  /* as read_attrs() into attrs would:  what attrs holds already stays */
+  for (auto& [name, bl] : read) {
+    attrs.emplace(name, std::move(bl));
   }
 
   RGWBucketInfo bak_info = info;;
@@ -2520,6 +2543,7 @@ int POSIXObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
     state.has_attrs = true;
   else
     state.has_attrs = false;
+  attrs_read = state.has_attrs;
 
   return ret;
 }
@@ -2734,6 +2758,7 @@ int POSIXObject::stat(const DoutPrefixProvider* dpp)
   int ret;
 
   if (!ent) {
+    attrs_read = false;
     ret = static_cast<POSIXBucket *>(bucket)->get_dir()->get_ent(
         dpp, null_yield, get_fname(/*use_version=*/false), state.obj.key.instance, ent);
     if (ret < 0) {
@@ -2776,6 +2801,7 @@ int POSIXObject::make_ent(posix::ObjectType type)
 {
   if (ent)
     return 0;
+  attrs_read = false;
 
   switch (type.type) {
     case posix::ObjectType::UNKNOWN:
@@ -2856,6 +2882,7 @@ int POSIXObject::open(const DoutPrefixProvider* dpp, bool create, bool temp_file
   }
 
   if (create) {
+    attrs_read = false;
     ret = ent->create(dpp, nullptr, temp_file);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: could not create " << ent->get_name() << dendl;
@@ -2895,11 +2922,21 @@ int POSIXObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y,
     return ret;
   }
 
-  fill_cache( nullptr, null_yield,
+  fill_cache_cb_t add_entry =
       [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
 	driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
 	return 0;
-      });
+      };
+  /* A file's listing entry from the attributes the writer has just
+   * written (state.attrset, which write_attrs() also gave the object
+   * type), rather than listing and reading them back from the file.
+   * A versioned or multipart entry keeps its own fill_cache(). */
+  if (ent->get_type() == posix::ObjectType::FILE) {
+    ent->fill_cache_from(nullptr, null_yield, add_entry,
+                         posix::FSEnt::FLAG_NONE, state.attrset);
+  } else {
+    fill_cache(nullptr, null_yield, add_entry);
+  }
   return 0;
 }
 
@@ -2928,6 +2965,7 @@ int POSIXObject::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dp
 
 int POSIXObject::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
 {
+  attrs_read = false;
   return ent->write_attrs(dpp, y, state.attrset, nullptr);
 }
 
@@ -2937,7 +2975,7 @@ int POSIXObject::POSIXReadOp::prepare(optional_yield y, const DoutPrefixProvider
   if (ret < 0)
     return ret;
 
-  ret = source->get_obj_attrs(y, dpp);
+  ret = source->read_op_attrs(y, dpp);
   if (ret < 0)
     return ret;
 
@@ -3188,7 +3226,7 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
   else
     left = end - ofs + 1;
 
-  if (posix_try_use_uring(dpp, y, /*nsfs=*/false)) {
+  if (posix_try_use_uring(dpp, y, /*nsfs=*/false, source->driver->uses_uring())) {
     auto* ent = posix_data_ent(source->get_fsent());
     int fd = posix_data_file_fd(ent);
     UringReadWindow::ResolveRead resolve;
@@ -3196,10 +3234,10 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
       resolve = posix_multipart_read(static_cast<posix::MPDirectory*>(ent), dpp);
     }
     if (fd >= 0 || resolve) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_get_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
-      int64_t chunk = dpp->get_cct()->_conf.get_val<Option::size_t>(
-          "rgw_posix_read_chunk_size");
+      const auto& ioc = source->driver->get_io_conf();
+      unsigned qd = ioc.get_iodepth.load(std::memory_order_relaxed);
+      bool dio = ioc.direct_io.load(std::memory_order_relaxed);
+      int64_t chunk = ioc.read_chunk_size.load(std::memory_order_relaxed);
       if (chunk <= 0) {
         chunk = READ_SIZE;
       }
@@ -3229,7 +3267,7 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
    * nothing to overlap with, so the loop stays sequential. */
   std::optional<ceph::async::spawn_throttle> throttle;
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_get_iodepth"),
+      dpp, source->driver->get_io_conf().get_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_get_iodepth");
   if (y && iodepth >= 2) {
     throttle.emplace(y.get_yield_context(), 1);
@@ -3306,7 +3344,7 @@ int POSIXObject::POSIXReadOp::get_attr(const DoutPrefixProvider* dpp, const char
   if (!source->check_exists(dpp)) {
     return -ENOENT;
   }
-  if (source->get_obj_attrs(y, dpp) < 0) {
+  if (source->read_op_attrs(y, dpp) < 0) {
     return -ENODATA;
   }
   if (!source->get_attr(name, dest)) {
@@ -3973,11 +4011,11 @@ int POSIXMultipartWriter::prepare(optional_yield y)
 
 int POSIXMultipartWriter::process(bufferlist&& data, uint64_t offset)
 {
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && part_file &&
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && part_file &&
       part_file->get_fd() >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
+      unsigned qd = driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed);
+      bool dio = driver->get_io_conf().direct_io.load(std::memory_order_relaxed);
       uring_write = std::make_unique<UringWriteWindow>(
           dpp, yield, part_file->get_fd(), qd, dio, /*nsfs=*/false);
       part_file->set_sync_on_close(true);
@@ -3990,7 +4028,7 @@ int POSIXMultipartWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth"),
+      dpp, driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,
@@ -4102,10 +4140,10 @@ int POSIXAtomicWriter::prepare(optional_yield y)
 int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
 {
   int fd = posix_data_file_fd(obj->get_fsent());
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && fd >= 0) {
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && fd >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
+      unsigned qd = driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed);
+      bool dio = driver->get_io_conf().direct_io.load(std::memory_order_relaxed);
       uring_write = std::make_unique<UringWriteWindow>(dpp, yield, fd, qd, dio,
                                                        /*nsfs=*/false);
       if (obj->get_fsent()) {
@@ -4120,7 +4158,7 @@ int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth"),
+      dpp, driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,

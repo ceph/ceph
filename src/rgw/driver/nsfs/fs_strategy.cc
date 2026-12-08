@@ -45,6 +45,7 @@
 #include "common/dout_fmt.h"
 #include "include/scope_guard.h"
 #include "common/errno.h"
+#include "driver/posix/xattr_names.h"
 
 #define dout_subsys ceph_subsys_rgw
 #define dout_context g_ceph_context
@@ -178,11 +179,12 @@ int read_xattrs_as(const DoutPrefixProvider* dpp, int fd,
   if (!id.active()) {
     return -ENXIO;
   }
-  char namebuf[64 * 1024];
-  const ssize_t list_len = ::flistxattr(fd, namebuf, sizeof(namebuf));
+  rgw::posix::XattrNames listed;
+  const ssize_t list_len = listed.list(fd);
   if (list_len < 0) {
     return -errno;
   }
+  const char* const namebuf = listed.data();
   std::vector<XattrValue> vals;
   std::vector<size_t> wanted;
   for (const char* p = namebuf; p < namebuf + list_len; p += strlen(p) + 1) {
@@ -233,7 +235,7 @@ int read_xattrs_as(const DoutPrefixProvider* dpp, int fd,
 	  const ssize_t k = nsfs::fgetxattr(fd, v.name.c_str(), nullptr, 0);
 	  return (k < 0) ? -errno : static_cast<int>(k);
 	}, y);
-	if (r >= 0) {
+	if (r > 0) {
 	  v.value.resize(r);
 	  UringOp read = ring_op(UringOp::Kind::fgetxattr, fd, v.name.c_str());
 	  read.buf = v.value.data();
@@ -346,8 +348,15 @@ int POSIXStrategy::link_temp_file(int temp_fd, int dir_fd,
                                   const std::string& name,
                                   const DoutPrefixProvider* dpp,
                                   optional_yield y,
-                                  const nsfs::FSIdentity& id)
+                                  const nsfs::FSIdentity& id, bool expect_absent)
 {
+  if (expect_absent) {
+    const int ret = link_temp_file_excl(temp_fd, dir_fd, name, dpp, y, id);
+    if (ret != -EEXIST) {
+      return ret;
+    }
+  }
+
   if (id.active() && nsfs::ring_metadata_changes()) {
     /* On the ring, a step at a time:  chained, the rename would run
      * after a failed link, and an entry already at the temp name would
@@ -827,8 +836,8 @@ int POSIXStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
   /* large enough for every attribute an object carries in practice;  the
    * biggest is the encoded ACL at a couple of hundred bytes */
   enum { INLINE_VALUE_MAX = 1024 };
-  char namebuf[64 * 1024];
-  ssize_t list_len = ::flistxattr(fd, namebuf, sizeof(namebuf));
+  rgw::posix::XattrNames listed;
+  ssize_t list_len = listed.list(fd);
   if (list_len < 0) {
     int err = errno;
     ldpp_dout_fmt(dpp, 0, "ERROR: flistxattr failed: {}", cpp_strerror(err));
@@ -838,7 +847,7 @@ int POSIXStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
     return 0;
   }
 
-  char* p = namebuf;
+  const char* p = listed.data();
   ssize_t remaining = list_len;
   while (remaining > 0) {
     std::string name(p);
@@ -856,7 +865,7 @@ int POSIXStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
 
     if (vallen < 0 && errno == ERANGE) {
       vallen = nsfs::fgetxattr(fd, p, nullptr, 0);
-      if (vallen >= 0) {
+      if (vallen > 0) {
         spill.resize(vallen);
         vp = spill.data();
         vallen = nsfs::fgetxattr(fd, p, spill.data(), vallen);
@@ -1382,7 +1391,7 @@ int GPFSStrategy::link_temp_file(int temp_fd, int dir_fd,
                                  const std::string& name,
                                  const DoutPrefixProvider* dpp,
                                  optional_yield y,
-                                 const nsfs::FSIdentity& id)
+                                 const nsfs::FSIdentity& id, bool /*expect_absent*/)
 {
   return nsfs::with_identity(dpp, id, [&]() -> int {
   /* gpfs_linkat with AT_EMPTY_PATH links an open fd directly into

@@ -201,7 +201,7 @@ public:
                              const std::string& name,
                              const DoutPrefixProvider* dpp,
                              optional_yield y,
-                             const nsfs::FSIdentity& id = {}) = 0;
+                             const nsfs::FSIdentity& id = {}, bool expect_absent = false) = 0;
 
   /* publish only if the name is free, returning -EEXIST if it is not.
    *
@@ -428,7 +428,7 @@ public:
                      const std::string& name,
                      const DoutPrefixProvider* dpp,
                      optional_yield y,
-                     const nsfs::FSIdentity& id = {}) override;
+                     const nsfs::FSIdentity& id = {}, bool expect_absent = false) override;
 
   SafeResult safe_link(const DoutPrefixProvider* dpp,
                        int src_dir_fd, const std::string& src_name,
@@ -557,7 +557,7 @@ public:
                      const std::string& name,
                      const DoutPrefixProvider* dpp,
                      optional_yield y,
-                     const nsfs::FSIdentity& id = {}) override;
+                     const nsfs::FSIdentity& id = {}, bool expect_absent = false) override;
 
   SafeResult safe_link(const DoutPrefixProvider* dpp,
                        int src_dir_fd, const std::string& src_name,

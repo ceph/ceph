@@ -18,6 +18,7 @@
 #ifdef __linux__
 
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
 #include "common/dout.h"
@@ -26,13 +27,26 @@
 namespace rgw::sal {
 
 class UserDBWatcher {
+public:
+  /* True when a modification may have come from outside this process;
+   * asked on modification events and at least once per polling interval.  Lets
+   * a store that writes the same file, and keeps the cache current for
+   * its own writes, keep the cache across them. */
+  using ChangedElsewhere = std::function<bool(const DoutPrefixProvider*)>;
+
+private:
   UserCache& user_cache;
   CephContext* cct;
   const DoutPrefix dp;
   std::string db_path;
+  ChangedElsewhere changed_elsewhere;
   int inotify_fd{-1};
   int event_fd{-1};
   int watch_fd{-1};
+  /* the database's directory, for "<db>-wal":  in WAL mode commits go
+   * there, and reach the database file only at a checkpoint */
+  int dir_watch_fd{-1};
+  std::string wal_name;
   std::atomic<bool> shutdown{false};
   std::thread thrd;
 
@@ -40,11 +54,13 @@ class UserDBWatcher {
 
 public:
   UserDBWatcher(UserCache& _cache, CephContext* _cct,
-                const std::string& _db_path)
+                const std::string& _db_path,
+                ChangedElsewhere _changed_elsewhere = {})
     : user_cache(_cache),
       cct(_cct),
       dp(_cct, ceph_subsys_rgw, "UserDBWatcher: "),
-      db_path(_db_path)
+      db_path(_db_path),
+      changed_elsewhere(std::move(_changed_elsewhere))
   {}
 
   ~UserDBWatcher() { stop(); }

@@ -15,17 +15,23 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <fmt/format.h>
 
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <sys/types.h>
 
 #include "rgw_basic_types.h"
+#include "common/ceph_time.h"
+#include "common/config_obs.h"
 #include "driver/posix/posixDB.h"
 #include "common/async/yield_context.h"
 #include "name_resolve.h"
@@ -247,6 +253,77 @@ class IdentityDB : public rgw::store::POSIXUserDB {
   /* what each row's `distinguished_name` resolved to (I7) */
   mutable NsswitchCache names;
 
+  /* Placement rows, as get_bucket_placement() found them.
+   *
+   * That lookup is on every request's path -- load_bucket() resolves
+   * the bucket's directory through it -- and the connection is shared
+   * and serialized (SQLITE_OPEN_FULLMUTEX), so with one statement per
+   * request the gateway's request rate is bounded by that one mutex,
+   * however many threads it runs (about 21k 4 KiB PUTs a second in
+   * our tests).
+   *
+   * A row found is kept for rgw_nsfs_bucket_placement_cache_ttl
+   * seconds.  This process's writers drop the entry they change, and a
+   * generation per shard keeps a lookup that raced such a write from
+   * putting back what it read before it.  The TTL bounds how long a
+   * change made by another process on the database -- radosgw-admin, a
+   * second gateway -- goes unseen.  A miss is not kept, so a bucket
+   * placed elsewhere is found at once. */
+  struct PlacementCache : md_config_obs_t {
+    static constexpr const char* ttl_option = "rgw_nsfs_bucket_placement_cache_ttl";
+    ConfigProxy* conf = nullptr;
+    std::atomic<uint64_t> ttl{0};
+    void observe(ConfigProxy& config);
+    ~PlacementCache() override;
+    std::vector<std::string> get_tracked_keys() const noexcept override {
+      return {ttl_option};
+    }
+    void handle_conf_change(const ConfigProxy& config,
+                            const std::set<std::string>& changed) override;
+    struct Entry {
+      BucketPlacement bp;
+      ceph::coarse_mono_time fetched;
+      bool expired(ceph::coarse_mono_time now, uint64_t ttl) const {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - fetched);
+        return std::cmp_greater_equal(age.count(), ttl);
+      }
+    };
+    struct Shard {
+      std::shared_mutex m;
+      std::unordered_map<std::string, Entry> map;
+      uint64_t gen = 0;
+    };
+    static constexpr size_t SHARDS = 64;
+    static constexpr size_t MAX_PER_SHARD = 16384;
+    std::array<Shard, SHARDS> shards;
+
+    static std::string key(const std::string& bucket_name,
+			   const std::string& tenant) {
+      std::string k;
+      k.reserve(tenant.size() + 1 + bucket_name.size());
+      k.append(tenant).push_back('\0');
+      k.append(bucket_name);
+      return k;
+    }
+    Shard& shard(const std::string& k) {
+      return shards[std::hash<std::string>{}(k) % SHARDS];
+    }
+  };
+  mutable PlacementCache placement_cache;
+
+  /* the statement get_bucket_placement() caches */
+  int get_bucket_placement_db(const DoutPrefixProvider* dpp,
+			      const std::string& bucket_name,
+			      const std::string& tenant,
+			      BucketPlacement& out) const;
+  /* drop one bucket's cached row, after this process changed it */
+  void invalidate_bucket_placement(const std::string& bucket_name,
+				   const std::string& tenant);
+
+  /* changed_elsewhere()'s last PRAGMA data_version, -1 before the first;
+   * only the user cache watcher's thread calls it */
+  int64_t seen_data_version = -1;
+
   /* the identity-override hint's overrides of the two I9 options:
    * -1 follows the option, 0 off, 1 on */
   std::atomic<int> user_override{-1};
@@ -261,6 +338,9 @@ class IdentityDB : public rgw::store::POSIXUserDB {
    * but the base one is what SQLiteDB itself opens and closes, so
    * that is the one to use. */
   sqlite3* handle() const { return reinterpret_cast<sqlite3*>(DB::db); }
+
+  /* Configure journaling before POSIXUserDB initializes the schema. */
+  void* openDB(const DoutPrefixProvider* dpp) override;
 
   int write_bucket_placement(const DoutPrefixProvider* dpp,
 			     const BucketPlacement& bp, bool repoint);
@@ -290,6 +370,12 @@ public:
 
   int Initialize(std::string logfile, int loglevel);
 
+  /* True if another connection (radosgw-admin, another gateway) has
+   * committed since the previous call, on the first call, and when it
+   * cannot be told.  This gateway's own commits, such as each
+   * CreateBucket's placement row, do not count. */
+  bool changed_elsewhere(const DoutPrefixProvider* dpp);
+
   /* Bucket placement.  Write, read, and remove;  enumeration is P3's.
    *
    * Both writers reject a path `placement_path_is_acceptable()` does
@@ -302,10 +388,12 @@ public:
 			      const BucketPlacement& bp);
   int put_bucket_placement(const DoutPrefixProvider* dpp,
 			   const BucketPlacement& bp);
+  /* A caller opting into cached rows must verify a hit against the
+   * identity stored in the opened directory before using the placement. */
   int get_bucket_placement(const DoutPrefixProvider* dpp,
 			   const std::string& bucket_name,
 			   const std::string& tenant,
-			   BucketPlacement& out) const;
+			   BucketPlacement& out, bool* cache_hit = nullptr) const;
   int remove_bucket_placement(const DoutPrefixProvider* dpp,
 			      const std::string& bucket_name,
 			      const std::string& tenant);

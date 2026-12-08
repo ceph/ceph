@@ -23,6 +23,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <linux/limits.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
 #include <climits>
@@ -562,6 +563,66 @@ TEST(FSEnt, FileCreateTemp)
   EXPECT_EQ(ret, 0);
   EXPECT_TRUE(sf::exists(tp));
   EXPECT_TRUE(sf::is_regular_file(tp));
+}
+
+TEST(FSEnt, MergeReadsDiskNamesOnlyForSpreadTags)
+{
+  struct CountingFS : nsfs::POSIXStrategy {
+    unsigned reads = 0;
+    int get_xattrs(const DoutPrefixProvider* dpp, int fd, nsfs::xattr_map_t& attrs,
+                   optional_yield y, const nsfs::FSIdentity& id) override {
+      ++reads;
+      return POSIXStrategy::get_xattrs(dpp, fd, attrs, y, id);
+    }
+  } fs;
+  nsfs::NooBaaXattrStrategy noobaa;
+  nsfs::Directory dir(base_path, nullptr, env->cct.get(), &fs);
+  strategies->seed(&dir);
+  ASSERT_EQ(dir.open(env->dpp), 0);
+  nsfs::File file(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+
+  Attrs attrs;
+  attrs[RGW_ATTR_ETAG].append("etag");
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, attrs, nullptr,
+                             nsfs::AttrWriteMode::MERGE), 0);
+  EXPECT_EQ(fs.reads, 0u);
+
+  const char tag[] = "user.noobaa.tag.color";
+  ASSERT_EQ(::fsetxattr(file.get_fd(), tag, "red", 3, 0), 0);
+  file.set_xattr_strategy(&noobaa);
+  attrs.clear();
+  const std::vector<std::string> remove{RGW_ATTR_TAGS};
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, attrs, nullptr,
+                             nsfs::AttrWriteMode::MERGE, &remove), 0);
+  EXPECT_EQ(fs.reads, 1u);
+  EXPECT_EQ(::fgetxattr(file.get_fd(), tag, nullptr, 0), -1);
+  EXPECT_EQ(errno, ENODATA);
+}
+
+TEST(FSEnt, PublishUsesTheFilesystemStrategyForAnAbsentName)
+{
+  // Model a filesystem with a native replace operation, as GPFS has.
+  struct NativeReplaceFS : nsfs::POSIXStrategy {
+    unsigned replaces = 0;
+    int link_temp_file(int fd, int dir_fd, const std::string& name,
+                       const DoutPrefixProvider* dpp, optional_yield y,
+                       const nsfs::FSIdentity& id, bool expect_absent) override {
+      EXPECT_TRUE(expect_absent);
+      ++replaces;
+      return POSIXStrategy::link_temp_file(fd, dir_fd, name, dpp, y, id);
+    }
+  } fs;
+  nsfs::Directory dir(base_path, nullptr, env->cct.get(), &fs);
+  strategies->seed(&dir);
+  ASSERT_EQ(dir.open(env->dpp), 0);
+  nsfs::File file(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, null_yield, nullptr, true), 0);
+  ASSERT_EQ(file.link_temp_file(env->dpp, null_yield, "tmp"), 0);
+  nsfs::File conditional(get_test_name(), &dir, env->cct.get());
+  ASSERT_EQ(conditional.create(env->dpp, null_yield, nullptr, true), 0);
+  EXPECT_EQ(conditional.link_temp_file(env->dpp, null_yield, "tmp", true), -EEXIST);
+  EXPECT_EQ(fs.replaces, 1u);
 }
 
 TEST(FSEnt, FileBase)
@@ -1188,6 +1249,181 @@ TEST_F(NSFSBucketRaceTest, TheMetaLockIsScaffolding)
   EXPECT_TRUE(results.objs.empty());
   EXPECT_EQ(static_cast<rgw::sal::NSFSBucket*>(a.get())
 	      ->check_empty(env->dpp, null_yield), 0);
+}
+
+/* BucketDirCache:  a load takes its bucket directory's profile and
+ * attributes from an earlier load while the directory is as that load
+ * found it, and reads them again once anything has changed it.  The
+ * fixture's directory was made a moment ago, so a test that wants an
+ * entry kept sets `settle_ms` to 0 and lets a clock tick pass. */
+class NSFSBucketDirCacheTest : public NSFSBucketRaceTest {
+protected:
+  static constexpr const char* mark_key = RGW_ATTR_META_PREFIX "dircache";
+  static constexpr const char* mark_disk = "user.nsfs:rgw.x-amz-meta-dircache";
+
+  std::map<std::string, std::string> cache_hint(
+      const std::map<std::string, std::string>& params = {}) {
+    std::map<std::string, std::string> out;
+    EXPECT_EQ(driver->driver_hint(env->dpp, "bucket-dir-cache", params, &out),
+	      0);
+    return out;
+  }
+  uint64_t hits() { return std::stoull(cache_hint()["hits"]); }
+  uint64_t stores() { return std::stoull(cache_hint()["stores"]); }
+
+  /* longer than a tick of the clock a ctime is taken from */
+  static void settle() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  static std::string mark(const std::unique_ptr<rgw::sal::Bucket>& b) {
+    const auto it = b->get_attrs().find(mark_key);
+    if (it == b->get_attrs().end()) {
+      return {};
+    }
+    /* user metadata is read back with the NUL RGW stores it with */
+    std::string v = it->second.to_str();
+    if (v.ends_with('\0')) {
+      v.pop_back();
+    }
+    return v;
+  }
+
+  void set_mark_outside(const std::string& v) {
+    ASSERT_EQ(::setxattr(bucket_path().c_str(), mark_disk, v.data(), v.size(),
+			 0), 0);
+  }
+
+  void TearDown() override {
+    cache_hint({{"settle_ms", "2000"}, {"clear", "true"}});
+    NSFSBucketRaceTest::TearDown();
+  }
+};
+
+TEST_F(NSFSBucketDirCacheTest, ALoadTakesWhatAnEarlierLoadReadOfAnUnchangedDirectory)
+{
+  cache_hint({{"settle_ms", "0"}});
+  settle();
+  const uint64_t s0 = stores(), h0 = hits();
+  auto first = handle();
+  EXPECT_EQ(stores(), s0 + 1) << "a settled directory's attributes were not kept";
+  EXPECT_EQ(hits(), h0);
+
+  auto second = handle();
+  EXPECT_EQ(hits(), h0 + 1) << "an unchanged directory's attributes were read again";
+  EXPECT_EQ(second->get_attrs(), first->get_attrs());
+  EXPECT_EQ(second->get_info().owner, first->get_info().owner);
+  EXPECT_EQ(second->get_info().bucket, first->get_info().bucket);
+  EXPECT_STREQ(static_cast<rgw::sal::NSFSBucket*>(second.get())->profile_name(),
+	       static_cast<rgw::sal::NSFSBucket*>(first.get())->profile_name());
+}
+
+TEST_F(NSFSBucketDirCacheTest, ALoadSeesWhatChangedTheDirectoryWhoeverChangedIt)
+{
+  cache_hint({{"settle_ms", "0"}});
+  settle();
+  (void) handle();
+  ASSERT_EQ(mark(handle()), "") << "the test's attribute was already there";
+
+  /* the gateway's own write */
+  auto w = handle();
+  auto attrs = one(mark_key, "gateway");
+  ASSERT_EQ(w->merge_and_store_attrs(env->dpp, attrs, null_yield), 0);
+  EXPECT_EQ(mark(handle()), "gateway") << "a load missed the gateway's write";
+
+  /* and a write outside it:  an operator, or another node */
+  settle();
+  (void) handle();
+  const uint64_t h0 = hits();
+  ASSERT_EQ(mark(handle()), "gateway");
+  ASSERT_EQ(hits(), h0 + 1) << "the control:  this load did not take the kept entry";
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("outside"));
+  EXPECT_EQ(mark(handle()), "outside") << "a load missed a write made outside";
+}
+
+TEST_F(NSFSBucketDirCacheTest, LookupAndInsertionUseTheOpenedDirectory)
+{
+  cache_hint({{"settle_ms", "0"}});
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("old"));
+  auto old = driver->get_bucket(bucket->get_info());
+  auto old_miss = driver->get_bucket(bucket->get_info());
+  for (auto* b : {old.get(), old_miss.get()}) {
+    ASSERT_EQ(static_cast<NSFSBucket*>(b)->get_dir()->open(env->dpp), 0);
+  }
+
+  sf::rename(bucket_path(), bp / "moved");
+  ASSERT_TRUE(sf::create_directory(bucket_path()));
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("replacement"));
+  settle();
+  const auto replacement = [&] {
+    auto b = driver->get_bucket(bucket->get_info());
+    EXPECT_EQ(b->load_bucket(env->dpp, null_yield), 0);
+    return mark(b);
+  };
+
+  ASSERT_EQ(replacement(), "replacement");
+  const auto h0 = hits();
+  ASSERT_EQ(replacement(), "replacement");
+  ASSERT_EQ(hits(), h0 + 1);
+  ASSERT_EQ(old->load_bucket(env->dpp, null_yield), 0);
+  EXPECT_EQ(mark(old), "old") << "a hit used the inode currently at the path";
+
+  cache_hint({{"clear", "true"}});
+  const auto s0 = stores();
+  ASSERT_EQ(old_miss->load_bucket(env->dpp, null_yield), 0);
+  ASSERT_EQ(mark(old_miss), "old");
+  ASSERT_EQ(stores(), s0 + 1);
+  EXPECT_EQ(replacement(), "replacement")
+      << "a miss stored the old descriptor's values under the replacement inode";
+}
+
+TEST_F(NSFSBucketDirCacheTest, ConversionMarkerReadFailuresAreRetried)
+{
+  cache_hint({{"settle_ms", "0"}});
+  // Too large for the marker buffer, so fgetxattr returns ERANGE.
+  const std::string oversized(64, 'x');
+  ASSERT_EQ(::setxattr(bucket_path().c_str(), nsfs::CONVERTING_XATTR,
+                       oversized.data(), oversized.size(), 0), 0);
+  settle();
+  const auto s0 = stores();
+  auto b = driver->get_bucket(bucket->get_info());
+  ASSERT_EQ(b->load_bucket(env->dpp, null_yield), -ERANGE);
+  EXPECT_EQ(b->load_bucket(env->dpp, null_yield), -ERANGE);
+  EXPECT_EQ(stores(), s0);
+
+  const std::string from{nsfs::CONVERTING_FROM_NOOBAA};
+  ASSERT_EQ(::setxattr(bucket_path().c_str(), nsfs::CONVERTING_XATTR,
+                       from.data(), from.size(), 0), 0);
+  ASSERT_EQ(b->load_bucket(env->dpp, null_yield), 0);
+  EXPECT_TRUE(static_cast<NSFSBucket*>(b.get())->is_converting());
+  EXPECT_EQ(stores(), s0);
+}
+
+TEST_F(NSFSBucketDirCacheTest, HitsReturnIndependentWritableAttributes)
+{
+  cache_hint({{"settle_ms", "0"}});
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("disk"));
+  settle();
+  auto first = handle();
+  ASSERT_EQ(mark(first), "disk");
+  first->get_attrs().at(mark_key).c_str()[0] = 'X';
+  const auto h0 = hits();
+  auto second = handle();
+  ASSERT_EQ(mark(second), "disk");
+  second->get_attrs().at(mark_key).c_str()[0] = 'Y';
+  EXPECT_EQ(mark(handle()), "disk");
+  EXPECT_EQ(hits(), h0 + 2);
+}
+
+TEST_F(NSFSBucketDirCacheTest, ARecentlyChangedDirectoryIsReadEachTime)
+{
+  ASSERT_EQ(cache_hint()["settle_ms"], "2000");
+  const uint64_t s0 = stores(), h0 = hits();
+  ASSERT_NO_FATAL_FAILURE(set_mark_outside("one"));
+  EXPECT_EQ(mark(handle()), "one");
+  EXPECT_EQ(mark(handle()), "one");
+  EXPECT_EQ(stores(), s0) << "a directory changed a moment ago was kept";
+  EXPECT_EQ(hits(), h0);
 }
 
 /* A File is opened O_NOFOLLOW (the symlink policy, DECISIONS.md 2026-10-22).
@@ -6397,6 +6633,68 @@ TEST_F(NSFSImpersonatedRenameTest, TheRenameRecordsTheIdentityItChose)
       << "the row moved and the rename's choice did not follow it";
 }
 
+TEST_F(NSFSImpersonatedRenameTest, ASharedReadHandleChecksTheCurrentCredentials)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "private/k", "alice's"));
+  auto obj = bucket->get_object(rgw_obj_key("private/k"));
+  /* On a thread of its own, as put_as() is:  the read holds read-search
+   * for the life of the thread it runs on, and this binary's main thread
+   * runs the other tests' controls. */
+  const auto prepare = [&](const rgw_user& who) {
+    int r = 0;
+    std::thread reader([&] {
+      r = obj->get_read_op(who)->prepare(null_yield, env->dpp);
+    });
+    reader.join();
+    return r;
+  };
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_LT(prepare(bob), 0);
+  ASSERT_EQ(prepare(alice), 0);
+
+  nsfs::Identity row;
+  row.key = to_string(rgw_owner{alice});
+  row.uid = other_uid;
+  row.gid = other_uid;
+  ASSERT_EQ(driver->get_identity_db()->put_identity(env->dpp, row), 0);
+  nsfs::note_identity_changed(alice);
+  EXPECT_LT(prepare(alice), 0);
+}
+
+TEST_F(NSFSImpersonatedRenameTest, XattrReadChecksPermissionsOnAnOpenFile)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  const nsfs::FSIdentity id{alice, creds_for(owner_uid)};
+  std::thread reader([&] {
+    auto* dir = static_cast<NSFSBucket*>(bucket.get())->get_dir();
+    ASSERT_EQ(dir->open(env->dpp), 0);
+    nsfs::File file("object", dir, env->cct.get());
+    file.set_identity(id);
+    ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+    const int fd = file.get_fd();
+    ASSERT_EQ(nsfs::with_identity(env->dpp, id, [&]() -> int {
+      return ::fsetxattr(fd, "user.nsfs:review", "disk", 4, 0) < 0 ? -errno : 0;
+    }, null_yield), 0);
+
+    Attrs attrs;
+    attrs["review"].append("supplied");
+    ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+    EXPECT_EQ(attrs.at("review").to_str(), "supplied");
+    attrs.clear();
+    ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+    ASSERT_TRUE(attrs.contains("review"));
+    EXPECT_EQ(attrs.at("review").to_str(), "disk");
+
+    ASSERT_EQ(nsfs::with_identity(env->dpp, id, [&]() -> int {
+      return ::fchmod(fd, 0) < 0 ? -errno : 0;
+    }, null_yield), 0);
+    attrs.clear();
+    EXPECT_EQ(file.read_attrs(env->dpp, null_yield, attrs), -EACCES);
+  });
+  reader.join();
+}
+
 /* The identity's open refuses a link swapped in after the stat, as the
  * gateway's does (AFileSwappedForALinkAfterItsStatIsNotOpened):
  * open_as() adds O_NOFOLLOW for every caller.  The entry is alice's
@@ -7292,6 +7590,27 @@ TEST(NooBaaXattr, ParsesDiskAttrNamesWhatParseDiskAttrsReads)
   for (const auto& [n, v] : on_disk) {
     EXPECT_EQ(nb.parses_disk_attr(n), n != "user.unrelated") << n;
   }
+}
+
+TEST(FSEnt, NooBaaLockReadFailureReachesTheCaller)
+{
+  nsfs::NooBaaXattrStrategy noobaa;
+  nsfs::File file(get_test_name(), root.get(), env->cct.get());
+  file.set_xattr_strategy(&noobaa);
+  ASSERT_EQ(file.create(env->dpp, null_yield), 0);
+  const int fd = file.get_fd();
+  constexpr char hold[] = "user.noobaa.legal_hold";
+  ASSERT_EQ(::fsetxattr(fd, hold, "ON", 2, 0), 0);
+  Attrs attrs;
+  attrs[RGW_ATTR_TAGS]; // A supplied tag set can coexist with a stored hold.
+  ASSERT_EQ(file.read_attrs(env->dpp, null_yield, attrs), 0);
+  ASSERT_TRUE(attrs.contains(RGW_ATTR_OBJECT_LEGAL_HOLD));
+
+  // A listed lock attribute that cannot be read must fail the whole read.
+  const std::string oversized(1024, 'x');
+  ASSERT_EQ(::fsetxattr(fd, hold, oversized.data(), oversized.size(), 0), 0);
+  attrs.erase(RGW_ATTR_OBJECT_LEGAL_HOLD);
+  EXPECT_EQ(file.read_attrs(env->dpp, null_yield, attrs), -ERANGE);
 }
 
 TEST(NooBaaXattr, NamesNooBaaAttributes)
@@ -8407,6 +8726,93 @@ struct ConfSetting {
   ~ConfSetting() { g_conf().set_val(name, was); }
 };
 
+/* rgw_nsfs_exclusive_access:  a PUT lists its new object from the
+ * attributes it wrote, so it reads none back;  off, it reads them back as
+ * the identity.  With the ring withheld every read hops to the pool, so
+ * the hop counter sees whether one was made. */
+/* rgw_nsfs_exclusive_access turns the listing's revalidation off:  it
+ * looks for changes made outside the gateway, which the switch rules out. */
+TEST_F(NSFSBucketTest, ExclusiveAccessTurnsListingRevalidationOff)
+{
+  auto* rv = driver->get_listing_revalidation();
+  auto* b = static_cast<NSFSBucket*>(bucket.get());
+  ConfSetting revalidate("rgw_nsfs_listing_revalidate", "true");
+  EXPECT_TRUE(rv->applies(b));
+  ConfSetting exclusive("rgw_nsfs_exclusive_access", "true");
+  EXPECT_FALSE(rv->applies(b));
+}
+
+TEST_F(NSFSImpersonatedRenameTest, UnderExclusiveAccessAPutReadsNothingBack)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  inject_no_ring(alice, true);
+  for (const bool exclusive : {true, false}) {
+    SCOPED_TRACE(exclusive ? "exclusive" : "shared");
+    ConfSetting setting("rgw_nsfs_exclusive_access",
+			exclusive ? "true" : "false");
+    (void) pool_hops(alice);
+    ASSERT_NO_FATAL_FAILURE(put_as(alice, std::string(exclusive ? "ex" : "sh")
+				   + "/k", "body"));
+    auto hops = pool_hops(alice);
+    if (exclusive) {
+      EXPECT_EQ(hops["attr_read"], 0u);
+    } else {
+      EXPECT_GT(hops["attr_read"], 0u);
+    }
+  }
+  inject_no_ring(alice, false);
+}
+
+/* rgw_nsfs_exclusive_access:  a read takes the attributes an earlier read
+ * of the same unchanged file returned (ObjectAttrCache), only after its
+ * own open of the file as its identity succeeded -- so another identity
+ * that may not read the object is still refused -- and a changed file is
+ * read again. */
+TEST_F(NSFSImpersonatedRenameTest, UnderExclusiveAccessAReadReusesAttributesOfAnUnchangedFile)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  ConfSetting setting("rgw_nsfs_exclusive_access", "true");
+  const auto cache = [&](const std::map<std::string, std::string>& params) {
+    std::map<std::string, std::string> out;
+    EXPECT_EQ(driver->driver_hint(env->dpp, "object-attr-cache", params, &out), 0);
+    return out;
+  };
+  const auto hits = [&]() { return std::stoull(cache({})["hits"]); };
+  cache({{"settle_ms", "0"}, {"clear", "true"}});
+  auto restore = make_scope_guard([&] { cache({{"settle_ms", "2000"}, {"clear", "true"}}); });
+
+  /* a ctime is kept once it is older than the coarse clock's reading,
+   * even with no settle:  past one tick of it */
+  const auto past_a_tick = [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  };
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "oc/k", "first"));
+  past_a_tick();
+  const auto prepare = [&](const rgw_user& who) {
+    int r = 0;
+    std::thread reader([&] {
+      r = bucket->get_object(rgw_obj_key("oc/k"))->get_read_op(who)
+	->prepare(null_yield, env->dpp);
+    });
+    reader.join();
+    return r;
+  };
+  ASSERT_EQ(prepare(alice), 0);
+  const auto before = hits();
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_GT(hits(), before) << "the second read read the attributes again";
+
+  const auto kept = hits();
+  EXPECT_LT(prepare(bob), 0) << "another identity read through the cache";
+  EXPECT_EQ(hits(), kept);
+
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "oc/k", "second"));
+  past_a_tick();
+  const auto after_write = hits();
+  ASSERT_EQ(prepare(alice), 0);
+  EXPECT_EQ(hits(), after_write) << "a new file's attributes came from the old one";
+}
+
 /* `body` at `rel` under the bucket's directory, its directories made, as
  * a filesystem client writes it:  an existing file is truncated in
  * place. */
@@ -8460,6 +8866,247 @@ TEST_F(NSFSBucketTest, AFileRemovedOutsideAfterAListingIsNotListed)
   const auto keys = listed(bucket.get(), env->dpp);
   EXPECT_FALSE(keys.contains("seen"));
   EXPECT_TRUE(keys.contains("kept"));
+}
+
+/* A read op takes the attributes an earlier read op on the same object
+ * read, as a GET's data read takes those its ACL check read, and reads
+ * them again once the caller has supplied a set or invalidated the
+ * object.  With attribute reads failing, a read op that reads again
+ * fails too, which shows which ones read. */
+TEST_F(NSFSBucketTest, AReadOpTakesTheAttributesAnEarlierOneRead)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body",
+	     "text/plain");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  const auto prepare = [&obj]() {
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    return rop->prepare(null_yield, env->dpp);
+  };
+  const auto fail_attr_reads = [this](bool on) {
+    std::map<std::string, std::string> out;
+    return driver->driver_hint(env->dpp, "inject-attr-read-fail",
+			       {{"enable", on ? "true" : "false"},
+				{"bucket", bucket->get_name()}}, &out);
+  };
+  auto restore = make_scope_guard([&] { (void) fail_attr_reads(false); });
+
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  EXPECT_EQ(prepare(), 0) << "a second read op read the attributes again";
+  {
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    bufferlist etag;
+    EXPECT_EQ(rop->get_attr(env->dpp, RGW_ATTR_ETAG, etag, null_yield), 0)
+	<< "get_attr() read the attributes again";
+  }
+
+  auto* nsobj = static_cast<NSFSObject*>(obj.get());
+  const nsfs::FSIdentity other{rgw_user{"", "other"}, creds_for(1001)};
+  nsobj->set_access(other, true);
+  EXPECT_FALSE(nsobj->has_attrs());
+  EXPECT_EQ(nsobj->get_fsent(), nullptr);
+  nsobj->set_access(nsfs::FSIdentity::none(), true);
+  EXPECT_EQ(prepare(), -EIO) << "attributes survived an identity change";
+
+  ASSERT_EQ(fail_attr_reads(false), 0);
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  obj->set_attrs(obj->get_attrs());
+  EXPECT_EQ(prepare(), -EIO) << "a set the caller supplied was taken as read";
+
+  ASSERT_EQ(fail_attr_reads(false), 0);
+  ASSERT_EQ(prepare(), 0);
+  ASSERT_EQ(fail_attr_reads(true), 0);
+  obj->invalidate();
+  EXPECT_EQ(prepare(), -EIO) << "an invalidated object's attributes were taken";
+}
+
+/* A set the caller supplies can hold values the entry does not store.
+ * An upload's meta object gets its retention and legal hold from the
+ * upload's record (get_meta_obj()), and CompleteMultipartUpload gives
+ * the new object what get_obj_attrs() then returns.  So the first read
+ * adds the entry's attributes to the supplied set;  the read after it
+ * starts from an empty set. */
+TEST_F(NSFSBucketTest, AReadAddsToTheSetACallerSupplied)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body",
+	     "text/plain");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  bufferlist hold;
+  hold.append("held");
+  obj->set_attrs(Attrs{{RGW_ATTR_OBJECT_LEGAL_HOLD, hold}});
+  ASSERT_EQ(obj->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_TRUE(obj->get_attrs().contains(RGW_ATTR_OBJECT_LEGAL_HOLD))
+      << "the read dropped a supplied value the entry does not store";
+  EXPECT_TRUE(obj->get_attrs().contains(RGW_ATTR_CONTENT_TYPE))
+      << "the read did not add the entry's attributes";
+
+  ASSERT_EQ(obj->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_FALSE(obj->get_attrs().contains(RGW_ATTR_OBJECT_LEGAL_HOLD))
+      << "a later read kept a value the entry does not store";
+}
+
+TEST_F(NSFSBucketTest, ReadAfterFailedAttributeMutationReloadsTheDiskValues)
+{
+  sideload(bucket_path(), "k", "body");
+  auto obj = bucket->get_object(rgw_obj_key("k"));
+  auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  const auto etag = obj->get_attrs().at(RGW_ATTR_ETAG).to_str();
+
+  bufferlist oversized;
+  oversized.append(std::string(65537, 'x'));
+  ASSERT_LT(obj->modify_obj_attrs(RGW_ATTR_ETAG, oversized, null_yield,
+                                  env->dpp, rgw_user()), 0);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().at(RGW_ATTR_ETAG).to_str(), etag);
+
+  const auto good = RGW_ATTR_META_PREFIX "a";
+  const auto bad = RGW_ATTR_META_PREFIX "z";
+  Attrs batch;
+  batch[good].append("valid");
+  batch[bad] = oversized;
+  ASSERT_LT(obj->set_obj_attrs(env->dpp, &batch, nullptr, null_yield, 0,
+                               rgw_user()), 0);
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  auto fresh = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(fresh->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().contains(good), fresh->get_attrs().contains(good));
+  EXPECT_FALSE(obj->get_attrs().contains(bad));
+
+  // A failed removal must discard the previous snapshot as well.
+  std::string invalid_name(300, 'x');
+  ASSERT_LT(obj->delete_obj_attrs(env->dpp, invalid_name.c_str(),
+                                  null_yield, rgw_user()), 0);
+  EXPECT_FALSE(obj->has_attrs());
+  ASSERT_EQ(rop->prepare(null_yield, env->dpp), 0);
+  EXPECT_EQ(obj->get_attrs().at(RGW_ATTR_ETAG).to_str(), etag);
+}
+
+/* A PUT of `body` to `key` with If-Match or If-None-Match, recording
+ * `etag` as RGWPutObj records the one it computed:  what each step
+ * returns, the first that fails. */
+static int put_if(rgw::sal::Driver* driver, rgw::sal::Bucket* bucket,
+		  const DoutPrefixProvider* dpp, const ACLOwner& owner,
+		  const std::string& key, const std::string& body,
+		  const std::string& etag, const char* if_match,
+		  const char* if_nomatch, const std::string& instance = {})
+{
+  auto obj = bucket->get_object(rgw_obj_key(key, instance));
+  auto writer = driver->get_atomic_writer(dpp, null_yield, obj.get(), owner,
+					  nullptr, 0, "put",
+					  rgw::sal::no_authenticated_user);
+  int ret = writer->prepare(null_yield);
+  if (ret < 0) {
+    return ret;
+  }
+  bufferlist bl;
+  bl.append(body);
+  if (((ret = writer->process(std::move(bl), 0)) < 0) ||
+      ((ret = writer->process({}, body.size())) < 0)) {
+    return ret;
+  }
+  Attrs attrs;
+  attrs[RGW_ATTR_ETAG].append(etag);
+  ceph::real_time mtime;
+  std::string out_etag;
+  req_context rctx{dpp, null_yield, nullptr};
+  return writer->complete(body.size(), out_etag, &mtime, real_time(), attrs,
+			  std::nullopt, real_time(), if_match, if_nomatch,
+			  nullptr, nullptr, nullptr, rctx, 0);
+}
+
+/* If-Match and If-None-Match with an etag are decided on the etag of the
+ * object the PUT replaces:  the one it records, or for a file written
+ * outside the gateway, the one derived from its stat. */
+TEST_F(NSFSBucketTest, AConditionalPutComparesTheCurrentEtag)
+{
+  const auto etag_of = [this](const char* key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto rop = obj->get_read_op(rgw::sal::no_authenticated_user);
+    bufferlist bl;
+    EXPECT_EQ(rop->prepare(null_yield, env->dpp), 0) << key;
+    EXPECT_EQ(rop->get_attr(env->dpp, RGW_ATTR_ETAG, bl, null_yield), 0)
+	<< key;
+    return bl.to_str();
+  };
+  const auto put = [this](const char* key, const std::string& body,
+			  const char* if_match, const char* if_nomatch) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, key, body,
+		  "etag-" + body, if_match, if_nomatch);
+  };
+
+  ASSERT_EQ(put("k", "first", nullptr, nullptr), 0);
+  ASSERT_EQ(etag_of("k"), "etag-first");
+  EXPECT_EQ(put("k", "second", "etag-other", nullptr),
+	    -ERR_PRECONDITION_FAILED) << "If-Match with another etag";
+  EXPECT_EQ(put("k", "second", nullptr, "etag-first"),
+	    -ERR_PRECONDITION_FAILED) << "If-None-Match with the object's etag";
+  ASSERT_EQ(etag_of("k"), "etag-first") << "a refused PUT replaced the object";
+  EXPECT_EQ(put("k", "second", "etag-first", nullptr), 0)
+      << "If-Match with the object's etag";
+  EXPECT_EQ(etag_of("k"), "etag-second");
+  EXPECT_EQ(put("k", "third", nullptr, "etag-first"), 0)
+      << "If-None-Match with an etag the object no longer has";
+
+  sideload(bucket_path(), "side", "written outside");
+  const std::string derived = etag_of("side");
+  ASSERT_FALSE(derived.empty());
+  EXPECT_EQ(put("side", "second", nullptr, derived.c_str()),
+	    -ERR_PRECONDITION_FAILED)
+      << "If-None-Match with the etag derived from the file";
+  EXPECT_EQ(put("side", "second", derived.c_str(), nullptr), 0)
+      << "If-Match with the etag derived from the file";
+}
+
+TEST_F(NSFSBucketTest, ConditionalPutPropagatesHeadReadErrors)
+{
+  const auto put = [&](const char* key, const char* match, const char* nomatch) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, key,
+                  "new", "new-etag", match, nomatch);
+  };
+  ASSERT_EQ(put("missing", "old-etag", nullptr), -ENOENT);
+  ASSERT_EQ(put("missing", nullptr, "old-etag"), 0);
+  ASSERT_EQ(put_if(driver.get(), bucket.get(), env->dpp, acl_owner,
+                   "k", "old", "old-etag", nullptr, nullptr), 0);
+  const auto inject = [&](const char* enable) {
+    std::map<std::string, std::string> out;
+    return driver->driver_hint(env->dpp, "inject-attr-read-fail",
+                               {{"enable", enable}, {"bucket", bucket->get_name()}}, &out);
+  };
+  auto restore = make_scope_guard([&] { (void)inject("false"); });
+  ASSERT_EQ(inject("true"), 0);
+  EXPECT_EQ(put("k", "old-etag", nullptr), -EIO);
+  EXPECT_EQ(put("k", nullptr, "new-etag"), -EIO);
+  ASSERT_EQ(inject("false"), 0);
+  EXPECT_EQ(put("k", "old-etag", nullptr), 0);
+}
+
+TEST_F(NSFSBucketTest, ConditionalPutComparesTheLiveVersion)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  const auto put = [&](const char* value, const char* match,
+                       const char* nomatch, const std::string& instance = {}) {
+    return put_if(driver.get(), bucket.get(), env->dpp, acl_owner, "k",
+                  value, value, match, nomatch, instance);
+  };
+  ASSERT_EQ(put("old", nullptr, nullptr), 0);
+  auto old = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(old->get_read_op(rgw::sal::no_authenticated_user)->prepare(
+                null_yield, env->dpp), 0);
+  const auto instance = old->get_instance();
+  ASSERT_FALSE(instance.empty());
+  ASSERT_EQ(put("live", nullptr, nullptr), 0);
+  EXPECT_EQ(put("next", "old", nullptr, instance), -ERR_PRECONDITION_FAILED);
+  EXPECT_EQ(put("next", nullptr, "live", instance), -ERR_PRECONDITION_FAILED);
+  ASSERT_EQ(put("next", "live", nullptr, instance), 0);
+  auto head = bucket->get_object(rgw_obj_key("k"));
+  ASSERT_EQ(head->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(head->get_attrs().at(RGW_ATTR_ETAG).to_str(), "next");
+  auto history = bucket->get_object(rgw_obj_key("k", instance));
+  ASSERT_EQ(history->get_obj_attrs(null_yield, env->dpp), 0);
+  EXPECT_EQ(history->get_attrs().at(RGW_ATTR_ETAG).to_str(), "old");
 }
 
 /* A file under directories made outside:  found by reading the bucket's
@@ -8528,6 +9175,42 @@ TEST_F(NSFSBucketTest, AnRGWWriteAfterAListingRebuildsNothing)
   EXPECT_EQ(uint64_t(bc->reconcile_count), reconciles);
   EXPECT_EQ(uint64_t(bc->rebuild_count), rebuilds);
   EXPECT_GT(uint64_t(bc->entry_check_count), compared);
+}
+
+TEST_F(NSFSBucketTest, ListingIncludesXattrChangedDuringPublish)
+{
+  // Exercise the row inserted by the PUT on a populated cache.
+  ConfSetting cached("rgw_nsfs_listing_revalidate", "false");
+  ASSERT_TRUE(listed(bucket.get(), env->dpp).empty());
+  const auto hold = [&](bool enable, std::map<std::string, std::string>* out) {
+    return driver->driver_hint(env->dpp, "inject-hold-after-publish",
+                               {{"bucket", testname}, {"enable", enable ? "true" : "false"}},
+                               out);
+  };
+  ASSERT_EQ(hold(true, nullptr), 0);
+  const auto disk = static_cast<NSFSBucket*>(bucket.get())->xattr_strategy()
+      ->disk_name(RGW_ATTR_STORAGE_CLASS);
+  std::thread editor([&] {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::map<std::string, std::string> out;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (hold(true, &out) < 0 || out["waiting"] == "true") {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(out["waiting"], "true");
+    EXPECT_EQ(::setxattr((bucket_path() / "k").c_str(), disk.c_str(), "GLACIER", 7, 0), 0);
+    EXPECT_EQ(hold(false, nullptr), 0);
+  });
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "k", "body", "text/plain");
+  editor.join();
+
+  rgw::sal::Bucket::ListParams params;
+  rgw::sal::Bucket::ListResults results;
+  ASSERT_EQ(bucket->list(env->dpp, params, 100, results, null_yield), 0);
+  ASSERT_EQ(results.objs.size(), 1u);
+  EXPECT_EQ(results.objs.front().meta.storage_class, "GLACIER");
 }
 
 /* RGW records a directory's stat right after its own change, so an
@@ -13504,6 +14187,46 @@ TEST_F(NSFSBucketTest, ALinkDoesNotKeepABucket)
   EXPECT_EQ(read_all(outside), "outside");
 }
 
+/* After an object delete, its directory is read to see whether it is
+ * now empty:  a first read with room for a few names, then larger ones
+ * (DirEntries).  Links do not keep a directory and the prune removes
+ * them, so a directory of more links than both reads hold is read to
+ * its end, and goes.  The control is the same directory with one
+ * object among the links:  it stays, wherever the filesystem lists the
+ * object. */
+TEST_F(NSFSBucketTest, APruneReadsADirectoryPastItsFirstRead)
+{
+  const sf::path d = bucket_path() / "dir1";
+  /* about 50 KiB of entries:  past the first read and the one after */
+  auto add_links = [&]() {
+    for (int i = 0; i < 600; ++i) {
+      sf::create_symlink("nowhere", d / fmt::format("l-{:058d}", i));
+    }
+  };
+  auto del = [&](const std::string& key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    return op->delete_obj(env->dpp, null_yield, 0);
+  };
+
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/kept",
+	     "kept", "text/plain");
+  add_links();
+  write_file(d / "content", "content");
+  EXPECT_EQ(del("dir1/kept"), 0);
+  EXPECT_TRUE(sf::is_directory(d))
+      << "the control:  an object among the links did not keep its directory";
+  EXPECT_EQ(read_all(d / "content"), "content");
+  sf::remove_all(d);
+
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/gone",
+	     "gone", "text/plain");
+  add_links();
+  EXPECT_EQ(del("dir1/gone"), 0);
+  EXPECT_FALSE(sf::exists(sf::symlink_status(d)))
+      << "a directory of links was not read to its end";
+}
+
 /* An upload in progress does not keep its bucket, and deleting the
  * bucket aborts it, as RADOS does (check_bucket_empty(),
  * RadosBucket::remove()).  The control is the same bucket with an
@@ -14254,6 +14977,144 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectMode)
   EXPECT_EQ(file_mode(published), nsfs::file_create_mode())
       << "the clone path left the object a different mode from an object "
 	 "written through S3";
+}
+
+/* fsetxattr(2), failing with EPERM for the one attribute named here, as
+ * a filesystem refuses a security.* attribute to an identity.  Defined
+ * in this binary, it takes the place of libc's for the driver too;
+ * every other call goes to the kernel. */
+static std::atomic<const char*> denied_fsetxattr{nullptr};
+
+extern "C" int fsetxattr(int fd, const char* name, const void* value,
+			 size_t size, int flags) noexcept
+{
+  const char* denied = denied_fsetxattr.load();
+  if (denied && (::strcmp(name, denied) == 0)) {
+    errno = EPERM;
+    return -1;
+  }
+  return ::syscall(SYS_fsetxattr, fd, name, value, size, flags);
+}
+
+namespace {
+
+/* Opens an object for write through FSIO, which creates it or, when it
+ * exists, clones it, then commits, publishes and closes it. */
+void fsio_write(rgw::sal::Bucket* bucket, const char* name)
+{
+  auto obj = bucket->get_object(rgw_obj_key(name));
+  auto [rc, hdl] = obj->get_fsio_handle(
+      env->dpp, rgw::sal::no_authenticated_user,
+      rgw::sal::Object::FSIOObject::OPEN_FLAG_CREATE |
+		rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
+  ASSERT_EQ(rc, 0);
+  ASSERT_NE(hdl.get(), nullptr);
+  ASSERT_EQ(hdl->commit(env->dpp,
+			rgw::sal::Object::FSIOObject::COMMIT_FLAG_NONE), 0);
+  ASSERT_EQ(hdl->publish(env->dpp,
+			 rgw::sal::Object::FSIOObject::PUBLISH_FLAG_NONE), 0);
+  hdl->close(env->dpp, rgw::sal::Object::FSIOObject::CLOSE_FLAG_NONE);
+}
+
+/* an attribute's value of any length, or why it could not be read */
+std::string long_xattr(const sf::path& p, const char* name)
+{
+  std::string value(XATTR_SIZE_MAX, '\0');
+  const ssize_t len = ::getxattr(p.c_str(), name, value.data(),
+				 value.size());
+  if (len < 0) {
+    return std::string("getxattr: ") + strerror(errno);
+  }
+  value.resize(len);
+  return value;
+}
+
+} // anonymous namespace
+
+/* The clone carries the object's extended attributes. */
+TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectsAttributes)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-attrs.bin";
+  const sf::path published{bucket_path() / name};
+  const std::string value = "a short value";
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  ASSERT_EQ(::setxattr(published.c_str(), "user.test.attr", value.data(),
+		       value.size(), 0), 0) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+
+  EXPECT_EQ(long_xattr(published, "user.test.attr"), value)
+      << "the attribute did not survive the clone";
+}
+
+/* Including a value too long for copy_xattrs_fd()'s stack buffer, which
+ * it reads again into a larger one. */
+TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesALongAttributeValue)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-long-attr.bin";
+  const sf::path published{bucket_path() / name};
+  const std::string value(6000, 'x');
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  if (::setxattr(published.c_str(), "user.test.long", value.data(),
+		 value.size(), 0) < 0) {
+    /* ext4 keeps all of a file's attributes in one block */
+    ASSERT_TRUE(errno == ENOSPC || errno == E2BIG) << strerror(errno);
+    GTEST_SKIP() << "this filesystem holds no attribute value over 4 KiB";
+  }
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+
+  EXPECT_EQ(long_xattr(published, "user.test.long"), value)
+      << "the long attribute did not survive the clone";
+}
+
+/* An attribute the clone cannot take costs only itself:  those listed
+ * after it are still copied.  Each filesystem lists attributes in an
+ * order of its own, so the one refused is whichever of the two the
+ * object lists first. */
+TEST_F(NSFSStrongBucketTest, AnFSIOCloneCopiesTheAttributesAfterARefusedOne)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  ASSERT_EQ(b->resolve_profile(env->dpp), 0);
+  ASSERT_TRUE(b->has_extension(nsfs::EXT_SHADOW));
+
+  const char* name = "fsio-clone-refused-attr.bin";
+  const sf::path published{bucket_path() / name};
+  ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  for (const char* xname : {"user.test.a", "user.test.b"}) {
+    ASSERT_EQ(::setxattr(published.c_str(), xname, "v", 1, 0), 0)
+	<< xname << ": " << strerror(errno);
+  }
+  std::array<char, 4096> names;
+  const ssize_t len = ::listxattr(published.c_str(), names.data(),
+				  names.size());
+  ASSERT_GT(len, 0) << strerror(errno);
+  std::string refused, copied;
+  for (const char* n = names.data(); n < names.data() + len;
+       n += strlen(n) + 1) {
+    if ((strcmp(n, "user.test.a") == 0) || (strcmp(n, "user.test.b") == 0)) {
+      (refused.empty() ? refused : copied) = n;
+    }
+  }
+  ASSERT_FALSE(copied.empty()) << "the object lists the attributes it holds";
+
+  denied_fsetxattr = refused.c_str();
+  {
+    auto allow = make_scope_guard([] { denied_fsetxattr = nullptr; });
+    ASSERT_NO_FATAL_FAILURE(fsio_write(bucket.get(), name));
+  }
+
+  EXPECT_EQ(long_xattr(published, copied.c_str()), "v")
+      << copied << ", listed after the refused " << refused
+      << ", did not survive the clone";
+  EXPECT_NE(long_xattr(published, refused.c_str()), "v")
+      << "the refusal was not applied, so this tested nothing";
 }
 
 /* Re-issuing the same request resumes a stopped conversion.
@@ -16339,6 +17200,53 @@ TEST_F(NSFSIdentityDBTest, BucketPlacementRoundTrips)
   EXPECT_EQ(db->remove_bucket_placement(env->dpp, "elsewhere", ""), 0);
 }
 
+TEST_F(NSFSIdentityDBTest, LivePlacementTtlChangesInvalidateWarmRows)
+{
+  auto& conf = env->cct->_conf;
+  constexpr auto option = "rgw_nsfs_bucket_placement_cache_ttl";
+  const auto saved = conf.get_val<uint64_t>(option);
+  auto set_ttl = [&](uint64_t ttl) {
+    conf.set_val_or_die(option, std::to_string(ttl));
+    conf.apply_changes(nullptr);
+  };
+  auto restore = make_scope_guard([&] { set_ttl(saved); });
+  set_ttl(3600);
+
+  nsfs::IdentityDB peer((bp / "identity").string(), env->cct.get());
+  ASSERT_EQ(peer.Initialize("", -1), 0);
+  nsfs::BucketPlacement row;
+  row.bucket_name = "bucket";
+  row.path = "/first";
+  row.owner = "owner";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  nsfs::BucketPlacement got;
+  bool hit = false;
+  auto lookup = [&] {
+    return db->get_bucket_placement(env->dpp, "bucket", "", got, &hit);
+  };
+  ASSERT_EQ(lookup(), 0);
+  ASSERT_EQ(lookup(), 0);
+  ASSERT_TRUE(hit);
+
+  row.path = "/second";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  set_ttl(1);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+
+  set_ttl(0);
+  row.path = "/third";
+  ASSERT_EQ(peer.put_bucket_placement(env->dpp, row), 0);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+  set_ttl(3600);
+  ASSERT_EQ(lookup(), 0);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(got.path, row.path);
+}
+
 /* A write's result is its own, whatever other threads do on the
  * connection meanwhile.
  *
@@ -16515,8 +17423,18 @@ TEST_F(NSFSIdentityDBTest, NoTwoBucketsShareOrNestADirectory)
 
   y.owner = "RGW00000000000000001";
   y.bucket_name = "y";
+  /* The writer finds nesting in two halves, each tested more than one
+   * level deep, as neither is written in terms of parent and child:
+   * - y inside x:  x is among y's parent directories, listed one per '/'
+   *   and looked up in the path index;  x is the parent of ".../a/b/c"
+   *   and the grandparent of ".../a/b/c/d".
+   * - x inside y:  x is in the index range of paths under y;  y is x's
+   *   parent ".../a", its grandparent ".../fs1", and "/ibm", whose list of
+   *   parent directories is empty.
+   * x's own path is in neither half:  UNIQUE (Path) rejects it. */
   for (const char* clash : {"/ibm/gpfs/fs1/a/b", "/ibm/gpfs/fs1/a/b/c",
-			    "/ibm/gpfs/fs1/a"}) {
+			    "/ibm/gpfs/fs1/a", "/ibm/gpfs/fs1/a/b/c/d",
+			    "/ibm/gpfs/fs1", "/ibm"}) {
     y.path = clash;
     EXPECT_EQ(db->insert_bucket_placement(env->dpp, y), -EADDRINUSE)
 	<< clash;
@@ -16531,12 +17449,50 @@ TEST_F(NSFSIdentityDBTest, NoTwoBucketsShareOrNestADirectory)
   y.path = "/ibm/gpfs/fs1/a/bc";
   EXPECT_EQ(db->insert_bucket_placement(env->dpp, y), 0)
       << "a sibling sharing a prefix was taken for a nested path";
+  /* Paths inside x are the index range from "/ibm/gpfs/fs1/a/b/" up to,
+   * not including, "/ibm/gpfs/fs1/a/b0";  the siblings just outside it
+   * are not nested:  '-' sorts before '/', and "b0" is the excluded end. */
+  nsfs::BucketPlacement z = y;
+  z.bucket_name = "z1";
+  z.path = "/ibm/gpfs/fs1/a/b-";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, z), 0)
+      << "a sibling sorting before the range was taken for a nested path";
+  z.bucket_name = "z2";
+  z.path = "/ibm/gpfs/fs1/a/b0";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, z), 0)
+      << "the sibling at the range's end was taken for a nested path";
 
   /* insert is exclusive on the name;  put repoints the name's own row,
    * which is not a clash with itself */
   x.path = "/ibm/gpfs/fs1/elsewhere";
   EXPECT_EQ(db->insert_bucket_placement(env->dpp, x), -EEXIST);
   EXPECT_EQ(db->put_bucket_placement(env->dpp, x), 0);
+}
+
+TEST_F(NSFSIdentityDBTest, LongPlacementPathsCheckComponentBoundaries)
+{
+  nsfs::BucketPlacement parent;
+  parent.owner = "owner";
+  parent.bucket_name = "parent";
+  for (int i = 0; i < 15; ++i) {
+    parent.path += "/" + std::string(249, 'x');
+  }
+  parent.path += "/café's";
+  ASSERT_EQ(db->insert_bucket_placement(env->dpp, parent), 0);
+  auto child = parent;
+  child.bucket_name = "child";
+  child.path += "/part";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, child), -EADDRINUSE);
+  child.path = parent.path + "0";
+  EXPECT_EQ(db->insert_bucket_placement(env->dpp, child), 0);
+
+  parent.path = "/deep";
+  ASSERT_EQ(db->put_bucket_placement(env->dpp, parent), 0);
+  child.path = parent.path;
+  for (int i = 0; i < 1500; ++i) {
+    child.path += "/a";
+  }
+  EXPECT_EQ(db->put_bucket_placement(env->dpp, child), -EADDRINUSE);
 }
 
 /* A path we will not accept is rejected where it is stored.
@@ -16601,6 +17557,233 @@ TEST_F(NSFSIdentityDBTest, AnUnacceptablePathIsRejectedWhereItIsStored)
 	    SQLITE_OK) << (err ? err : "");
   sqlite3_free(err);
 }
+
+/* The journal mode seen from outside:  a new connection reports wal only
+ * for a WAL database, as that is recorded in the file;  of the rollback
+ * modes, persist leaves its -journal after a commit and delete does not. */
+namespace {
+std::string journal_mode_of(const std::string& file)
+{
+  sqlite3* raw = nullptr;
+  std::string mode;
+  if (sqlite3_open(file.c_str(), &raw) == SQLITE_OK) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(raw, "PRAGMA journal_mode", -1, &stmt,
+			   nullptr) == SQLITE_OK &&
+	sqlite3_step(stmt) == SQLITE_ROW) {
+      mode = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(raw);
+  return mode;
+}
+
+/* A database file per case:  an IdentityDB leaves its connection open
+ * when destroyed, so a test cannot reopen a file as its only connection.
+ * A WAL database to start from is made with a plain connection, which
+ * closes. */
+/* `name`'s database and SQLite's files beside it, removed, so a repeated
+ * run starts clean */
+void remove_database(const std::string& name)
+{
+  for (const char* suffix : {".db", ".db-wal", ".db-shm", ".db-journal"}) {
+    std::filesystem::remove(name + suffix);
+  }
+}
+
+std::unique_ptr<nsfs::IdentityDB> open_identity_db(const std::string& name)
+{
+  auto d = std::make_unique<nsfs::IdentityDB>(name, env->cct.get());
+  if (d->Initialize("", -1) != 0) {
+    d.reset();
+  }
+  return d;
+}
+
+void make_wal_database(const std::string& name)
+{
+  remove_database(name);
+  const std::string file = name + ".db";
+  sqlite3* raw = nullptr;
+  ASSERT_EQ(sqlite3_open(file.c_str(), &raw), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(raw, "PRAGMA journal_mode=wal;"
+			 "CREATE TABLE before_the_gateway (x);"
+			 "INSERT INTO before_the_gateway VALUES (1);",
+			 nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(raw), SQLITE_OK);
+  ASSERT_EQ(journal_mode_of(file), "wal");
+}
+} // anonymous namespace
+
+TEST_F(NSFSIdentityDBTest, TheJournalModeIsTheConfiguredOne)
+{
+  /* the default */
+  const std::string file = (bp / "identity").string() + ".db";
+  ASSERT_EQ(db->put_identity(env->dpp, local_identity("first")), 0);
+  EXPECT_EQ(journal_mode_of(file), "delete");
+  EXPECT_FALSE(std::filesystem::exists(file + "-wal"));
+  EXPECT_EQ(env->cct->_conf.get_val<std::string>("rgw_nsfs_userdb_wal_sync"),
+            "full");
+
+  for (const std::string mode : {"wal", "persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    ConfSetting s("rgw_nsfs_userdb_wal_sync", "normal");
+    const std::string name = (bp / ("identity-" + mode)).string();
+    remove_database(name);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity(mode)), 0);
+
+    // PRAGMA synchronous is per connection. Check it on the writer.
+    const char* check_sync = mode == "wal"
+        ? "SELECT synchronous = 1 FROM pragma_synchronous"
+        : "SELECT synchronous = 2 FROM pragma_synchronous";
+    EXPECT_EQ(d->exec(env->dpp, check_sync, [](void*, int, char** values, char**) {
+      return std::string_view(values[0]) == "1" ? 0 : 1;
+    }), SQLITE_OK);
+    EXPECT_EQ(journal_mode_of(name + ".db"), mode == "wal" ? "wal" : "delete");
+    EXPECT_EQ(std::filesystem::exists(name + ".db-wal"), mode == "wal");
+    EXPECT_EQ(std::filesystem::exists(name + ".db-journal"),
+	      mode == "persist");
+  }
+}
+
+/* A database left in WAL mode -- by an earlier setting, or another
+ * process -- is taken out of it when nothing else has it open. */
+TEST_F(NSFSIdentityDBTest, AWALDatabaseLeavesWALForARollbackJournal)
+{
+  for (const std::string mode : {"persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    const std::string name = (bp / ("was-wal-" + mode)).string();
+    make_wal_database(name);
+
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity(mode)), 0);
+    EXPECT_EQ(journal_mode_of(name + ".db"), "delete");
+    EXPECT_FALSE(std::filesystem::exists(name + ".db-wal"));
+  }
+}
+
+/* Leaving WAL needs the database to itself.  With another connection
+ * open the mode stays WAL and the gateway must refuse to start. */
+TEST_F(NSFSIdentityDBTest, RollbackModeRefusesAnActiveWALDatabase)
+{
+  const std::string name = (bp / "held").string();
+  make_wal_database(name);
+
+  sqlite3* other = nullptr;
+  ASSERT_EQ(sqlite3_open((name + ".db").c_str(), &other), SQLITE_OK);
+  auto close_other = make_scope_guard([other] { sqlite3_close(other); });
+  ASSERT_EQ(sqlite3_exec(other, "SELECT count(*) FROM before_the_gateway",
+			 nullptr, nullptr, nullptr), SQLITE_OK);
+
+  ConfSetting m("rgw_nsfs_userdb_journal_mode", "delete");
+  EXPECT_FALSE(open_identity_db(name));
+  EXPECT_EQ(journal_mode_of(name + ".db"), "wal");
+}
+
+TEST_F(NSFSIdentityDBTest, InvalidationDiscardsAnOlderUserCacheFill)
+{
+  rgw::sal::UserCache cache;
+  rgw::sal::UserCacheEntry stale, out;
+  stale.info.user_id.id = "user";
+  stale.info.access_keys["old-key"].id = "old-key";
+  auto generation = cache.get_generation();
+  cache.invalidate_user(env->dpp, "user");  // delete during a cache miss
+  cache.insert_user(env->dpp, stale, generation);
+  EXPECT_FALSE(cache.lookup_user_by_uid(env->dpp, "user", out));
+
+  generation = cache.get_generation();
+  cache.invalidate_all(env->dpp);  // external commit during a read
+  cache.insert_user(env->dpp, stale, generation);
+  EXPECT_FALSE(cache.lookup_user_by_access_key(env->dpp, "old-key", out));
+  cache.insert_user(env->dpp, stale, cache.get_generation());
+  EXPECT_TRUE(cache.lookup_user_by_access_key(env->dpp, "old-key", out));
+}
+
+#ifdef __linux__
+TEST_F(NSFSIdentityDBTest, UserCacheWatcherChecksWithoutFileEvents)
+{
+  rgw::sal::UserCache cache;
+  rgw::sal::UserCacheEntry e, out;
+  e.info.user_id.id = "cached";
+  cache.insert_user(env->dpp, e);
+  std::atomic<bool> published{false};
+  rgw::sal::UserDBWatcher watcher(cache, env->cct.get(), db->getDBfile(),
+      [&](const DoutPrefixProvider*) { return published.exchange(false); });
+  ASSERT_EQ(watcher.start(env->dpp), 0);
+  published = true;  // model a WAL index update after the last notification
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline &&
+         cache.lookup_user_by_uid(env->dpp, "cached", out)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(cache.lookup_user_by_uid(env->dpp, "cached", out));
+}
+
+/* In every journal mode, a commit on the gateway's connection keeps the
+ * user cache and another process's empties it.  In wal the other commit,
+ * too small to be checkpointed, reaches only the -wal file and becomes
+ * visible just after inotify reports it:  the case for watching the -wal
+ * and for the re-checks. */
+TEST_F(NSFSIdentityDBTest, TheUserCacheWatcherSeesAnotherProcesssCommit)
+{
+  for (const std::string mode : {"wal", "persist", "delete"}) {
+    SCOPED_TRACE(mode);
+    ConfSetting m("rgw_nsfs_userdb_journal_mode", mode);
+    const std::string name = (bp / ("watched-" + mode)).string();
+    const std::string file = name + ".db";
+    const std::string table =
+      std::filesystem::path(name).filename().string() + "_nsfs_identity";
+    remove_database(name);
+    auto d = open_identity_db(name);
+    ASSERT_TRUE(d);
+
+    rgw::sal::UserCache cache;
+    cache.set_max_size(env->dpp, 10);
+    auto cached = [&] {
+      rgw::sal::UserCacheEntry out;
+      return cache.lookup_user_by_uid(env->dpp, "cached", out);
+    };
+    /* the first answer has nothing to compare with, and counts as a
+     * change;  taken here, before the watcher's thread exists */
+    d->changed_elsewhere(env->dpp);
+    rgw::sal::UserDBWatcher w(
+      cache, env->cct.get(), file,
+      [db = d.get()](const DoutPrefixProvider* dpp) {
+	return db->changed_elsewhere(dpp);
+      });
+    ASSERT_EQ(w.start(env->dpp), 0);
+
+    rgw::sal::UserCacheEntry e;
+    e.info.user_id.id = "cached";
+    cache.insert_user(env->dpp, e);
+    ASSERT_EQ(d->put_identity(env->dpp, local_identity("own-" + mode)), 0);
+    /* Give the watcher time to process the local write event. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_TRUE(cached()) << "the gateway's own commit emptied the cache";
+
+    {
+      sqlite3* other = nullptr;
+      ASSERT_EQ(sqlite3_open(file.c_str(), &other), SQLITE_OK);
+      auto close_other = make_scope_guard([other] { sqlite3_close(other); });
+      const std::string sql = "INSERT INTO '" + table + "' (Identity) "
+	"VALUES ('other-" + mode + "');";
+      ASSERT_EQ(sqlite3_exec(other, sql.c_str(), nullptr, nullptr, nullptr),
+		SQLITE_OK) << sqlite3_errmsg(other);
+    }
+    for (int i = 0; i < 300 && cached(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(cached()) << "another process's commit kept the cache";
+    w.stop();
+  }
+}
+#endif
 
 /* ------------------------------------------------------------------ *
  * I3 -- the mapping, and the collision gate.
@@ -21951,6 +23134,36 @@ TEST_F(NSFSPlaceBucketTest, ADirectoryThatIsThereBecomesABucket)
   })) << "the owner's listing does not show it";
 }
 
+TEST_F(NSFSPlaceBucketTest, CachedPlacementCannotLoadAnotherBucket)
+{
+  const sf::path at = elsewhere() / "lent";
+  sf::create_directories(at);
+  ASSERT_EQ(place("old-name", at), 0);
+  TestDriver reader{bp};
+  ASSERT_EQ(reader.init(env->dpp), 0);
+  std::unique_ptr<rgw::sal::Bucket> loaded;
+  auto read_old = [&] {
+    return reader.load_bucket(env->dpp, rgw_bucket{"", "old-name"},
+                              &loaded, null_yield);
+  };
+  ASSERT_EQ(read_old(), 0);
+  ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", "old-name"},
+                                &loaded, null_yield), 0);
+  ASSERT_EQ(loaded->remove(env->dpp, false, null_yield,
+                           rgw::sal::no_authenticated_user), 0);
+  EXPECT_EQ(read_old(), -ENOENT);  // The detached directory still exists.
+  ASSERT_EQ(place("new-name", at), 0);
+  EXPECT_EQ(read_old(), -ENOENT);
+
+  const sf::path replacement = elsewhere() / "replacement";
+  sf::create_directories(replacement);
+  ASSERT_EQ(place("old-name", replacement), 0);
+  ASSERT_EQ(read_old(), 0);
+  EXPECT_EQ(loaded->get_name(), "old-name");
+  EXPECT_EQ(static_cast<NSFSBucket*>(loaded.get())->get_dir()->get_name(),
+            replacement.string());
+}
+
 /* Deleting it leaves the directory, as NooBaa leaves one it did not
  * create, and frees the name. */
 TEST_F(NSFSPlaceBucketTest, DeletingAPlacedBucketLeavesItsDirectory)
@@ -22464,6 +23677,50 @@ TEST_F(NSFSPlacedEvictingTest, APlacedBucketsEvictedPartsSurvive)
 TEST_F(NSFSPlacedEvictingTest, ATenantsPlacedBucketsEvictedPartsSurvive)
 {
   evict_and_complete("t1");
+}
+
+TEST(NSFSIOConfig, StartupChoicesAreFixedAndRuntimeUpdatesStayInTheirContext)
+{
+  ConfigProxy first(false), second(false);
+  first->cluster = second->cluster = "ceph";
+  ASSERT_EQ(first.set_val("rgw_nsfs_io_engine", "io_uring"), 0);
+  ASSERT_EQ(first.set_val("rgw_nsfs_get_iodepth", "4"), 0);
+  ASSERT_EQ(second.set_val("rgw_posix_sync_policy", "relaxed"), 0);
+  NSFSIOConf a(first), b(second);
+  EXPECT_TRUE(a.use_uring);
+  EXPECT_FALSE(b.use_uring);
+  EXPECT_EQ(a.sync_policy, rgw::posix::SyncPolicy::COMPLETE);
+  EXPECT_EQ(b.sync_policy, rgw::posix::SyncPolicy::RELAXED);
+  EXPECT_EQ(a.nsfs_get_iodepth.load(), 4u);
+
+  first.set_safe_to_start_threads();
+  EXPECT_EQ(first.set_val("rgw_posix_sync_policy", "relaxed"), -EPERM);
+  EXPECT_EQ(first.set_val("rgw_nsfs_io_engine", "sync"), -EPERM);
+  EXPECT_EQ(first.set_val("rgw_posix_io_engine", "io_uring"), -EPERM);
+
+  ASSERT_EQ(second.set_val("rgw_nsfs_get_iodepth", "8"), 0);
+  second.apply_changes(nullptr);
+  EXPECT_EQ(b.nsfs_get_iodepth.load(), 8u);
+  EXPECT_EQ(a.nsfs_get_iodepth.load(), 4u);
+}
+
+TEST(NSFSIOConfig, ConcurrentNotificationsLeaveTheLatestValuePublished)
+{
+  ConfigProxy conf(false);
+  conf->cluster = "ceph";
+  NSFSIOConf io(conf);
+  auto update = [&](unsigned first) {
+    for (unsigned i = 0; i < 100; ++i) {
+      ASSERT_EQ(conf.set_val("rgw_nsfs_put_iodepth",
+                             std::to_string(first + i % 2)), 0);
+      conf.apply_changes(nullptr);
+    }
+  };
+  std::thread other(update, 1);
+  update(3);
+  other.join();
+  EXPECT_EQ(io.nsfs_put_iodepth.load(),
+            conf.get_val<uint64_t>("rgw_nsfs_put_iodepth"));
 }
 
 /* The relaxed sync policy syncs every filesystem that holds a bucket.

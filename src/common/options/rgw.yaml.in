@@ -4957,6 +4957,43 @@ options:
   default: /var/lib/ceph/radosgw
   services:
   - rgw
+- name: rgw_nsfs_userdb_journal_mode
+  type: str
+  level: advanced
+  desc: SQLite journal mode of the user database
+  long_desc: The default delete mode removes the rollback journal after each
+    commit. persist reuses that file. wal can improve bucket creation and
+    deletion throughput on a single host. All processes that open a WAL
+    database must share its memory-mapped -shm file. Use a rollback journal
+    for a user database shared across hosts. The gateway applies this option
+    on open and fails startup if SQLite cannot enter the requested mode.
+    Close other connections before switching an existing database out of WAL.
+  default: delete
+  services:
+  - rgw
+  enum_values:
+  - wal
+  - persist
+  - delete
+  see_also:
+  - rgw_nsfs_userdb_wal_sync
+  - rgw_nsfs_userdb_dir
+- name: rgw_nsfs_userdb_wal_sync
+  type: str
+  level: advanced
+  desc: How often the user database is synced to disk in WAL mode
+  long_desc: full syncs each WAL commit. normal syncs at checkpoints and
+    can improve throughput, but a power failure or OS crash can lose recent
+    acknowledged changes to users and bucket placements. Rollback journal
+    modes always use full.
+  default: full
+  services:
+  - rgw
+  enum_values:
+  - normal
+  - full
+  see_also:
+  - rgw_nsfs_userdb_journal_mode
 - name: rgw_nsfs_database_root
   type: str
   level: advanced
@@ -5128,6 +5165,23 @@ options:
   default: 1000
   services:
   - rgw
+- name: rgw_nsfs_bucket_placement_cache_ttl
+  type: uint
+  level: advanced
+  desc: Seconds a bucket's placement row stays cached in memory (0 disables)
+  long_desc: Every request resolves its bucket's directory from the placement
+    table in the user database, whose connection is shared and serialized, so
+    an uncached lookup per request caps the gateway's request rate. Rows found
+    are cached for this long; this gateway's own placement changes take effect
+    at once, and the value bounds how long a change made by another process on
+    the same database (radosgw-admin, another gateway) can go unseen. A bucket
+    with no row is never cached. A cache hit is checked against the bucket
+    identity stored in the directory. Changing the TTL clears existing entries.
+  default: 10
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_userdb_dir
 - name: rgw_nsfs_cache_lanes
   type: int
   level: advanced
@@ -5160,6 +5214,29 @@ options:
   default: false
   services:
   - rgw
+- name: rgw_nsfs_exclusive_access
+  type: bool
+  level: advanced
+  desc: Whether this gateway is the only writer of its data tree
+  long_desc: Off, the gateway assumes the files under its base path may be
+    changed by others -- an NFS or SMB client, NooBaa, another gateway, an
+    administrator -- at any moment, and reads back from the filesystem what
+    it needs to be current.  On, the operator promises that nothing but this
+    one gateway changes the tree, and the gateway relies on what it has itself
+    written instead of reading it back;  a PUT lists its new object from the
+    attributes it wrote rather than reading them from the published file.  A
+    change made outside the gateway while this is on may then not be seen;
+    the promise is the operator's to keep.  Implies
+    rgw_nsfs_listing_revalidate=false, whatever that is set to, since the
+    revalidation looks for exactly such changes.  Permissions are
+    unaffected, every operation still runs as, and is checked for, the
+    identity.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
+  with_legacy: true
 - name: rgw_nsfs_listing_revalidate
   type: bool
   level: advanced
@@ -5173,13 +5250,15 @@ options:
     rgw_nsfs_listing_entry_interval.  Files written, removed, renamed or
     overwritten by an NFS or SMB client, or any other process, are then
     listed as NooBaa lists them.  When disabled, the cache is trusted until
-    the bucket is evicted or the gateway restarts.
+    the bucket is evicted or the gateway restarts.  Off whatever its setting
+    while rgw_nsfs_exclusive_access is on.
   default: true
   services:
   - rgw
   see_also:
   - rgw_nsfs_listing_entry_interval
   - rgw_nsfs_listing_provisional_interval
+  - rgw_nsfs_exclusive_access
 - name: rgw_nsfs_listing_entry_interval
   type: int
   level: advanced

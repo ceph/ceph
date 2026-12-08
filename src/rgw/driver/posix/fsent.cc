@@ -15,8 +15,10 @@
 
 #include "fsent.h"
 #include "driver/posix/sync_policy.h"
+#include "driver/posix/xattr_names.h"
 #include "posix_io_uring.h"
 #include <dirent.h>
+#include <optional>
 #include "include/random.h"
 
 namespace rgw { namespace sal {
@@ -119,11 +121,11 @@ std::string posix_version_id_from_statx(const struct statx& stx)
 static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
 		       Attrs& attrs, const std::string& display)
 {
-  char namebuf[64 * 1024]; // Max list size supported on linux
+  rgw::posix::XattrNames listed;
   ssize_t buflen;
   int ret;
 
-  buflen = flistxattr(fd, namebuf, sizeof(namebuf));
+  buflen = listed.list(fd);
   if (buflen < 0) {
     ret = errno;
     ldpp_dout(dpp, 0) << "ERROR: could not list attributes for " << display << ": "
@@ -131,11 +133,11 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     return -ret;
   }
 
-  char *keyptr = namebuf;
+  const char* keyptr = listed.data();
   while (buflen > 0) {
     std::string value;
     ssize_t vallen, keylen;
-    char* vp;
+    const char* vp;
 
     keylen = strlen(keyptr) + 1;
     std::string key(keyptr);
@@ -151,22 +153,26 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     /* Make a key that has just the attribute name */
     key.erase(prefixloc, ATTR_PREFIX.length());
 
-    vallen = fgetxattr(fd, keyptr, nullptr, 0);
-    if (vallen < 0) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not get attribute " << keyptr << " for " << display << ": " << cpp_strerror(ret) << dendl;
-      return -ret;
-    } else if (vallen == 0) {
-      attrs.emplace(std::move(key), bufferlist{});
-      buflen -= keylen;
-      keyptr += keylen;
-      continue;
+    /* Read straight into a stack buffer.  Asking for the size first with
+     * a nullptr call made two syscalls of every value, and every
+     * attribute an object or a bucket carries fits in 4 KiB:  the largest
+     * is the encoded bucket info or ACL, a few hundred bytes.  A value
+     * that does not fit falls back to asking for its size and reading it
+     * into a buffer that big. */
+    char valbuf[4096];
+    vallen = fgetxattr(fd, keyptr, valbuf, sizeof(valbuf));
+    vp = valbuf;
+
+    if (vallen < 0 && errno == ERANGE) {
+      vallen = fgetxattr(fd, keyptr, nullptr, 0);
+      // A zero-sized fgetxattr only queries the size. Accept an empty value here.
+      if (vallen > 0) {
+        value.resize(vallen);
+        vp = value.data();
+        vallen = fgetxattr(fd, keyptr, value.data(), vallen);
+      }
     }
 
-    value.reserve(vallen + 1);
-    vp = &value[0];
-
-    vallen = fgetxattr(fd, keyptr, vp, vallen);
     if (vallen < 0) {
       ret = errno;
       ldpp_dout(dpp, 0) << "ERROR: could not get attribute " << keyptr << " for " << display << ": " << cpp_strerror(ret) << dendl;
@@ -322,7 +328,19 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
     return ret;
   }
 
-  OFDLockGuard lock(fd, F_WRLCK);
+  /* A temporary file nothing has linked yet is reachable only through
+   * this descriptor:  no reader can open it to take the lock that this
+   * one would wait for, and before its first write here it carries no
+   * attributes to snapshot.  A PUT writes its new object's attributes
+   * just so, before publishing it. */
+  std::optional<OFDLockGuard> lock;
+  if (!unlinked_temp) {
+    lock.emplace(fd, F_WRLCK);
+  }
+  const bool fresh = unlinked_temp && !temp_attrs_written;
+  if (unlinked_temp) {
+    temp_attrs_written = true;
+  }
   need_fsync = true;
 
   /* Set the type */
@@ -332,9 +350,10 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
   attrs[RGW_POSIX_ATTR_OBJECT_TYPE] = type_bl;
 
   /* Snapshot old xattrs so we can remove genuinely stale ones after
-   * writing — covered by the OFD write lock above. */
+   * writing — covered by the OFD write lock above, or by nothing else
+   * being able to reach an unlinked temporary file. */
   Attrs old_attrs;
-  int old_ret = get_x_attrs(y, dpp, fd, old_attrs, get_name());
+  int old_ret = fresh ? 0 : get_x_attrs(y, dpp, fd, old_attrs, get_name());
 
   /* Write new values first — fsetxattr overwrites in place, so
    * readers always see either the old or the new value, never
@@ -380,7 +399,37 @@ int FSEnt::read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& at
   return get_x_attrs(y, dpp, get_fd(), attrs, get_name());
 }
 
+/* The parent's settings, and at the root the context's:  each tree looks
+ * them up once, and an entry made for a request takes them from its
+ * parent, without the config's lock or the context's. */
+const POSIXIOConf& FSEnt::ioc()
+{
+  const POSIXIOConf* c = io_conf.load(std::memory_order_acquire);
+  if (!c) {
+    c = parent ? &parent->ioc()
+               : &ctx->lookup_or_create_singleton_object<POSIXIOConf>(
+                     "posix_file_io", false, ctx->_conf);
+    io_conf.store(c, std::memory_order_release);
+  }
+  return *c;
+}
+
 int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags)
+{
+  return fill_cache_entry(dpp, y, cb, flags, nullptr);
+}
+
+int FSEnt::fill_cache_from(const DoutPrefixProvider *dpp, optional_yield y,
+                           fill_cache_cb_t& cb, uint32_t flags, Attrs& attrs)
+{
+  return fill_cache_entry(dpp, y, cb, flags, &attrs);
+}
+
+/* The listing entry takes its owner from the ACL and its etag from the
+ * attributes:  the set the caller holds when it has one, and otherwise
+ * the set read from the entry. */
+int FSEnt::fill_cache_entry(const DoutPrefixProvider *dpp, optional_yield y,
+                            fill_cache_cb_t& cb, uint32_t flags, Attrs* held)
 {
   rgw_bucket_dir_entry bde{};
 
@@ -413,14 +462,18 @@ int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cach
       return -EINVAL;
   }
 
-  Attrs attrs;
-  int ret = open(dpp);
-  if (ret < 0)
-    return ret;
+  Attrs read;
+  int ret;
+  if (!held) {
+    ret = open(dpp);
+    if (ret < 0)
+      return ret;
 
-  ret = get_x_attrs(y, dpp, get_fd(), attrs, get_name());
-  if (ret < 0)
-    return ret;
+    ret = get_x_attrs(y, dpp, get_fd(), read, get_name());
+    if (ret < 0)
+      return ret;
+  }
+  Attrs& attrs = held ? *held : read;
 
   ACLOwner acl_owner;
   ret = decode_acl_owner(attrs, acl_owner);
@@ -457,7 +510,7 @@ int File::create(const DoutPrefixProvider *dpp, bool* existed, bool temp_file)
     path = get_name();
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_posix_direct_io");
+  direct_io = ioc().direct_io.load(std::memory_order_relaxed);
   if (direct_io) {
     flags |= O_DIRECT;
   }
@@ -485,6 +538,8 @@ int File::create(const DoutPrefixProvider *dpp, bool* existed, bool temp_file)
 
   fd = ret;
   need_fsync = true;
+  unlinked_temp = temp_file;
+  temp_attrs_written = false;
 
   return 0;
 }
@@ -495,7 +550,7 @@ int File::open(const DoutPrefixProvider* dpp)
     return 0;
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_posix_direct_io");
+  direct_io = ioc().direct_io.load(std::memory_order_relaxed);
   int flags = O_RDWR | (direct_io ? O_DIRECT : 0);
 
   int ret = openat(parent->get_fd(), fname.c_str(), flags, S_IRWXU);
@@ -507,11 +562,13 @@ int File::open(const DoutPrefixProvider* dpp)
     }
 
   fd = ret;
+  unlinked_temp = false;
+  temp_attrs_written = false;
 
   if (!direct_io) {
     /* fadvise only tunes buffered-read readahead; O_DIRECT bypasses the
      * page cache entirely, so the hint would be a no-op syscall. */
-    int read_fadvise = ctx->_conf.get_val<int64_t>("rgw_posix_read_fadvise");
+    int read_fadvise = ioc().read_fadvise.load(std::memory_order_relaxed);
     if (read_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, read_fadvise);
     }
@@ -527,8 +584,7 @@ int File::close()
   }
 
   if (need_fsync) {
-    auto policy = rgw::posix::parse_sync_policy(
-      ctx->_conf.get_val<std::string>("rgw_posix_sync_policy"));
+    auto policy = ioc().sync_policy.load(std::memory_order_relaxed);
     if (policy == rgw::posix::SyncPolicy::ALWAYS ||
         policy == rgw::posix::SyncPolicy::COMPLETE) {
       int ret = ::fdatasync(fd);
@@ -536,7 +592,7 @@ int File::close()
         return ret;
       }
     }
-    int write_fadvise = ctx->_conf.get_val<int64_t>("rgw_posix_write_fadvise");
+    int write_fadvise = ioc().write_fadvise.load(std::memory_order_relaxed);
     if (write_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, write_fadvise);
     }
@@ -574,7 +630,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
 {
   need_fsync = true;
   int64_t write_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_posix_write_chunk_size");
+    ioc().write_chunk_size.load(std::memory_order_relaxed);
   int64_t left = bl.length();
   ssize_t ret;
 
@@ -590,7 +646,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
 
   char* curp = bl.c_str();
   const bool positioned =
-    ctx->_conf.get_val<uint64_t>("rgw_posix_put_iodepth") >= 2;
+    ioc().put_iodepth.load(std::memory_order_relaxed) >= 2;
   int64_t woff = ofs;
 
   if (!positioned) {
@@ -629,7 +685,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
 		      const DoutPrefixProvider* dpp, optional_yield y)
 {
   int64_t read_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_posix_read_chunk_size");
+    ioc().read_chunk_size.load(std::memory_order_relaxed);
   if (read_chunk_size <= 0) {
     read_chunk_size = READ_SIZE;
   }
@@ -663,7 +719,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
   }
 
   bufferptr bp(len);
-  if (ctx->_conf.get_val<uint64_t>("rgw_posix_get_iodepth") >= 2) {
+  if (ioc().get_iodepth.load(std::memory_order_relaxed) >= 2) {
     ret = ::pread(fd, bp.c_str(), len, ofs);
   } else {
     ret = lseek(fd, ofs, SEEK_SET);
@@ -793,24 +849,51 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, std::s
       }
       return -eret;
     }
+    unlinked_temp = false;
     return stat(dpp);
   }
 
-  int ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(), AT_SYMLINK_FOLLOW);
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
+  /* A name free when last looked at -- every new key, which the writer's
+   * stat() in complete() found absent -- is published by one linkat(2),
+   * atomically, as the exclusive publish above does;  only a name already
+   * taken needs the temp link and the rename that replace it.  Taken
+   * since, the link fails EEXIST and the replace runs, so the last writer
+   * still wins. */
+  bool linked = false;
+  if (!exist) {
+    if (linkat(AT_FDCWD, temp_file_path, parent->get_fd(), get_name().c_str(),
+	       AT_SYMLINK_FOLLOW) == 0) {
+      linked = true;
+    } else if (errno != EEXIST) {
+      const int err = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(err) << dendl;
+      return -err;
+    }
   }
 
-  ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(), get_name().c_str());
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
+  int ret;
+  if (!linked) {
+    ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(),
+		 AT_SYMLINK_FOLLOW);
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
+    unlinked_temp = false;
+
+    ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(),
+		   get_name().c_str());
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
   }
+  unlinked_temp = false;
 
   /* note that open() and stat() return already sign-reversed result codes */
   ret = open(dpp);

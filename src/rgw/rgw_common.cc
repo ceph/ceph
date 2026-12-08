@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include <errno.h>
+#include <chrono>
 #include <vector>
 #include <algorithm>
 #include <iomanip>  // for std::setprecision, std::fixed
@@ -735,21 +736,29 @@ int parse_time(const char *time_str, real_time *time)
 
 #define TIME_BUF_SIZE 128
 
+/* The date is worked out here rather than by gmtime_r(), which takes
+ * glibc's time zone lock even for UTC.  A bucket listing formats a time
+ * for every key it returns, so on a busy gateway every listing thread
+ * queued on that one lock.  The output is what gmtime_r() and strftime()
+ * gave, "%Y-%m-%dT%T" and the milliseconds:  utime_t's seconds are
+ * unsigned 32-bit, so the year always has four digits. */
 void rgw_to_iso8601(const real_time& t, char *dest, int buf_size)
 {
+  using namespace std::chrono;
   utime_t ut(t);
 
-  char buf[TIME_BUF_SIZE];
-  struct tm result;
-  time_t epoch = ut.sec();
-  struct tm *tmp = gmtime_r(&epoch, &result);
-  if (tmp == NULL)
-    return;
+  const sys_seconds secs{seconds{ut.sec()}};
+  const auto day = floor<days>(secs);
+  const year_month_day ymd{day};
+  const hh_mm_ss hms{secs - day};
 
-  if (strftime(buf, sizeof(buf), "%Y-%m-%dT%T", tmp) == 0)
-    return;
-
-  snprintf(dest, buf_size, "%s.%03dZ", buf, (int)(ut.usec() / 1000));
+  snprintf(dest, buf_size, "%04d-%02u-%02uT%02d:%02d:%02d.%03dZ",
+           static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
+           static_cast<unsigned>(ymd.day()),
+           static_cast<int>(hms.hours().count()),
+           static_cast<int>(hms.minutes().count()),
+           static_cast<int>(hms.seconds().count()),
+           static_cast<int>(ut.usec() / 1000));
 }
 
 void rgw_to_iso8601(const real_time& t, string *dest)

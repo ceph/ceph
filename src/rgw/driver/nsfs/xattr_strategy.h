@@ -19,6 +19,7 @@
 
 #include <linux/stat.h>
 
+#include "include/function2.hpp"
 #include "rgw_acl.h"
 #include "rgw_sal.h"
 
@@ -39,6 +40,8 @@ namespace rgw { namespace sal { namespace nsfs {
  * data rather than of the machine it is running on. */
 class XattrStrategy {
 public:
+  using DiskNames = fu2::function_view<const std::vector<std::string>&() const>;
+
   virtual ~XattrStrategy() = default;
 
   /* Whether the driver writes attributes in this format.  NooBaa's is
@@ -83,7 +86,7 @@ public:
    *
    * parse_disk_attrs() runs after the per-name pass and is given the
    * names that pass could not place.  It adds the logical attributes
-   * they encode.
+   * they encode and returns a negative errno on read failure.
    *
    * disk_attrs() translates one logical attribute the other way.  It
    * is given the names currently on the file because a one-to-many
@@ -91,9 +94,9 @@ public:
    * is only knowable from the disk -- the tag keys are IN the names.
    * Returns false for a key it does not handle, which is the signal to
    * fall back to disk_name(). */
-  virtual void parse_disk_attrs(const DoutPrefixProvider* dpp, int fd,
+  virtual int parse_disk_attrs(const DoutPrefixProvider* dpp, int fd,
 				const std::vector<std::string>& unclaimed,
-				Attrs& out) const {}
+				Attrs& out) const { return 0; }
 
   /* Whether parse_disk_attrs() reads `disk`.  A caller with no such name
    * skips the call, and with it, as an identity, a hop to the pool
@@ -103,7 +106,7 @@ public:
   }
 
   virtual bool disk_attrs(const std::string& key, const bufferlist& val,
-			  const std::vector<std::string>& current,
+			  DiskNames current,
 			  xattr_map_t& to_write,
 			  std::vector<std::string>& to_remove) const {
     return false;
@@ -238,12 +241,12 @@ public:
 
   /* object tags, which are one attribute per tag in NooBaa's format and
    * one encoded RGWObjTags in the nsfs format */
-  void parse_disk_attrs(const DoutPrefixProvider* dpp, int fd,
+  int parse_disk_attrs(const DoutPrefixProvider* dpp, int fd,
 			const std::vector<std::string>& unclaimed,
 			Attrs& out) const override;
   bool parses_disk_attr(const std::string& disk) const override;
   bool disk_attrs(const std::string& key, const bufferlist& val,
-		  const std::vector<std::string>& current,
+		  DiskNames current,
 		  xattr_map_t& to_write,
 		  std::vector<std::string>& to_remove) const override;
 
