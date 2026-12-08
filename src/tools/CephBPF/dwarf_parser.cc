@@ -224,34 +224,33 @@ Dwarf_Attribute *DwarfParser::find_func_frame_base(
   return fb_attr;
 }
 
-VarLocation DwarfParser::translate_param_location(Dwarf_Die *func,
-                                                  const string &symbol, Dwarf_Addr pc,
-                                                  Dwarf_Die &vardie) {
+bool DwarfParser::translate_param_location(Dwarf_Die *func,
+                                           const string &symbol, Dwarf_Addr pc,
+                                           Dwarf_Die &vardie, VarLocation &varloc) {
   if (!find_param(func, symbol, &vardie)) {
-    cerr << "Failed to find param " << symbol << endl;
-    abort();
+    cerr << "Error: failed to find param " << symbol << endl;
+    return false;
   }
   Dwarf_Attribute fb_attr_mem;
   Dwarf_Attribute *fb_attr = find_func_frame_base(func, &fb_attr_mem);
 
-  // Assume the vardie must has a DW_AT_location
+  // Assume the vardie must have a DW_AT_location
   Dwarf_Attribute loc_attr;
   if (dwarf_attr_integrate(&vardie, DW_AT_location, &loc_attr) == nullptr) {
-    cerr << "Get param location attr failed for symbol " << symbol << endl;
-    abort();
+    cerr << "Error: failed to get DW_AT_location for param " << symbol << endl;
+    return false;
   }
 
   Dwarf_Op *expr;
   size_t len;
   int r = dwarf_getlocation_addr(&loc_attr, pc, &expr, &len, 1);
   if (r != 1 || len <= 0) {
-    cerr << "Get param location expr failed for symbol " << symbol << endl;
-    abort();
+    cerr << "Error: failed to get location expr for param " << symbol << endl;
+    return false;
   }
 
-  VarLocation varloc;
-  translate_expr(fb_attr, expr, pc, varloc);
-  return varloc;
+  varloc = {};
+  return translate_expr(fb_attr, expr, pc, varloc);
 }
 
 bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
@@ -381,7 +380,7 @@ bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
   return false;
 }
 
-void DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
+bool DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
                                    Dwarf_Addr pc, const vector<string> &fields,
                                    vector<Field> &res) {
   int i = 1;
@@ -396,65 +395,77 @@ void DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
     case DW_TAG_volatile_type:
     case DW_TAG_restrict_type:
         /* Just iterate on the referent type.  */
-        dwarf_die_type(typedie, typedie);
+        if (!dwarf_die_type(typedie, typedie)) {
+          cerr << "Error: failed to resolve underlying type for field " << fields[i] << endl;
+          return false;
+        }
         break;
 
     case DW_TAG_reference_type:
     case DW_TAG_rvalue_reference_type:
         res[i].pointer = true;
-        dwarf_die_type(typedie, typedie);
+        if (!dwarf_die_type(typedie, typedie)) {
+          cerr << "Error: failed to resolve referent type for field " << fields[i] << endl;
+          return false;
+        }
         break;
     case DW_TAG_pointer_type:
         /* A pointer with no type is a void* -- can't dereference it. */
-        if (!dwarf_hasattr_integrate(typedie, DW_AT_type)) {
-          debug_print("invalid access pointer ", fields[i], "\n");
-          return;
+        if (!dwarf_hasattr_integrate(typedie, DW_AT_type) ||
+            !dwarf_die_type(typedie, typedie)) {
+          cerr << "Error: cannot dereference pointer at field " << fields[i] << endl;
+          return false;
         }
         res[i].pointer = true;
-        dwarf_die_type(typedie, typedie);
         break;
     case DW_TAG_array_type:
-        // TODO
-        break;
+        cerr << "Error: unsupported array type at field " << fields[i] << endl;
+        return false;
     case DW_TAG_structure_type:
     case DW_TAG_union_type:
     case DW_TAG_class_type: {
         if (dwarf_hasattr(typedie, DW_AT_declaration)) {
           Dwarf_Die *tmpdie = resolve_typedecl(typedie);
           if (tmpdie == nullptr) {
-            debug_print("couldn't resolve type at ", fields[i], "\n");
-            return;
+            cerr << "Error: couldn't resolve type at field " << fields[i] << endl;
+            return false;
           }
 
           *typedie = *tmpdie;
         }
         Dwarf_Attribute attr;
         if (!find_class_member(vardie, typedie, fields[i], &attr)) {
-          debug_print("failed to find class member ", fields[i], "\n");
-          return;
+          cerr << "Error: failed to find class member " << fields[i] << endl;
+          return false;
         }
         Dwarf_Op *expr;
         size_t len;
         if (dwarf_getlocation_addr(&attr, pc, &expr, &len, 1) != 1) {
-          debug_print("failed to get location of attr for ", fields[i], "\n");
-          return;
+          cerr << "Error: failed to get location of attr for field " << fields[i] << endl;
+          return false;
         }
         VarLocation varloc;
-        translate_expr(nullptr, expr, pc, varloc);
+        if (!translate_expr(nullptr, expr, pc, varloc)) {
+          return false;
+        }
         res[i].offset = varloc.offset;
 
-        dwarf_die_type(vardie, typedie);
         ++i;
+        if (i < (int)fields.size() && !dwarf_die_type(vardie, typedie)) {
+          cerr << "Error: failed to resolve type of field " << fields[i - 1] << endl;
+          return false;
+        }
       } break;
     case DW_TAG_enumeration_type:
     case DW_TAG_base_type:
-        debug_print("invalid access enum or base type ", fields[i], "\n");
-        break;
+        cerr << "Error: invalid member access on enum or base type at field " << fields[i] << endl;
+        return false;
     default:
-        debug_print("unexpected type ", fields[i], "\n");
-        break;
+        cerr << "Error: unexpected type at field " << fields[i] << endl;
+        return false;
     }
   }
+  return true;
 }
 
 bool DwarfParser::filter_func(const string &funcname) {
@@ -591,7 +602,7 @@ int handle_function(Dwarf_Die *die, void *data) {
   }
   Dwarf_Addr file_offset = 0;
   if (!dp->vaddr_to_file_offset(pc, file_offset)) {
-    return 0;
+    return DWARF_CB_ABORT;
   }
   auto &func2pc = dp->mod_func2pc[dp->cur_mod_name];
   func2pc[fullname] = file_offset;
@@ -604,19 +615,28 @@ int handle_function(Dwarf_Die *die, void *data) {
   for (int i = 0; i < (int)arr.size(); ++i) {
     string varname = arr[i][0];
     Dwarf_Die vardie, typedie;
-    VarLocation varloc = dp->translate_param_location(die, varname, pc, vardie);
+    VarLocation varloc;
+    if (!dp->translate_param_location(die, varname, pc, vardie, varloc)) {
+      return DWARF_CB_ABORT;
+    }
     vf[i].varloc = varloc;
 
-    // translate fileds
-    if (dp->dwarf_die_type(&vardie, &typedie)) {
-      vf[i].fields.resize(arr[i].size());
-      dp->translate_fields(&vardie, &typedie, pc, arr[i], vf[i].fields);
+    vf[i].fields.assign(arr[i].size(), Field{});
+    if (arr[i].size() > 1) {
+      if (!dp->dwarf_die_type(&vardie, &typedie)) {
+        cerr << "Error: failed to resolve type for param " << varname
+             << " in " << fullname << endl;
+        return DWARF_CB_ABORT;
+      }
+      if (!dp->translate_fields(&vardie, &typedie, pc, arr[i], vf[i].fields)) {
+        return DWARF_CB_ABORT;
+      }
     }
   }
-  return 0;
+  return DWARF_CB_OK;
 }
 
-void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
+bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
                                  Dwarf_Addr pc, VarLocation &varloc) {
   assert(expr != nullptr);
   int atom = expr->atom;
@@ -672,13 +692,15 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
   case DW_OP_fbreg: {
       Dwarf_Op *fb_expr;
       size_t fb_exprlen;
-      int res = dwarf_getlocation_addr(fb_attr, pc, &fb_expr, &fb_exprlen, 1);
+      int res = fb_attr ? dwarf_getlocation_addr(fb_attr, pc, &fb_expr, &fb_exprlen, 1) : -1;
       if (res != 1) {
-        cerr << "translate_expr get fb_expr failed" << endl;
-        abort();
+        cerr << "Error: translate_expr failed to get fb_expr" << endl;
+        return false;
       }
 
-      translate_expr(fb_attr, fb_expr, pc, varloc);
+      if (!translate_expr(fb_attr, fb_expr, pc, varloc)) {
+        return false;
+      }
       varloc.offset += expr->number;
       varloc.stack = true;
     } break;
@@ -708,11 +730,12 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
 
       if (cfa_ops == nullptr) {
         free(frame);
-        cerr << "failed to resolve CFA for DW_OP_call_frame_cfa" << endl;
-        abort();
+        cerr << "Error: failed to resolve CFA for DW_OP_call_frame_cfa" << endl;
+        return false;
       }
-      translate_expr(fb_attr, cfa_ops, pc, varloc);
+      bool ok = translate_expr(fb_attr, cfa_ops, pc, varloc);
       free(frame);
+      return ok;
     } break;
   case DW_OP_reg0 ... DW_OP_reg31:
       varloc.reg = expr->atom - DW_OP_reg0;
@@ -725,6 +748,7 @@ void DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
   default:
     break;
   }
+  return true;
 }
 
 void DwarfParser::set_debuginfo_path(const string &path) {
@@ -821,8 +845,11 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
       string cu_name = dwarf_diename(&cu_die) ?: "<unknown>";
       if (dp->filter_cu(cu_name) || cu_name == "<artificial>") {
         dp->cur_cu = &cu_die;
-        dwarf_getfuncs(&cu_die, (int (*)(Dwarf_Die *, void *))handle_function,
-                       dp, 0);
+        if (dwarf_getfuncs(&cu_die, (int (*)(Dwarf_Die *, void *))handle_function,
+                           dp, 0) != 0) {
+          dp->cur_cu = nullptr;
+          return DWARF_CB_ABORT;
+        }
       }
     }
     offset = next_offset;
@@ -832,7 +859,7 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
   double elapsed_sec = (double)(end_process_funcs_time - start_time) / CLOCKS_PER_SEC;
   debug_print("handle_module ", dp->cur_mod_name, " processing time: ", elapsed_sec, " seconds\n");
 
-  return 0;
+  return DWARF_CB_OK;
 }
 
 bool DwarfParser::parse() {
