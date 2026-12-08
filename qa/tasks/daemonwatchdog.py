@@ -80,6 +80,10 @@ class DaemonWatchdog(Greenlet):
 
     def bark(self, reason):
         self.log("BARK! unmounting mounts and killing all daemons")
+        # Once the monitors are killed, the next ceph command of any task
+        # times out, and that would otherwise become the job's failure reason.
+        if 'failure_reason' not in self.ctx.summary:
+            self.ctx.summary['failure_reason'] = BarkError(reason).message
         if hasattr(self.ctx, 'mounts'):
             for mount in self.ctx.mounts.values():
                 try:

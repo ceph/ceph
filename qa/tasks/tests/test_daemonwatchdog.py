@@ -68,3 +68,22 @@ def test_stopped_cephadm_daemon_is_not_failed(monkeypatch):
 def test_failed_cephadm_daemon_barks(monkeypatch):
     failed = osd(SystemdRemote(), '0')
     assert barks(monkeypatch, failed) == ['Daemon ceph.osd.0 has failed']
+
+
+def bark(summary):
+    ctx = SimpleNamespace(
+        config={},
+        summary=summary,
+        daemons=Daemons(),
+        ceph={'ceph': SimpleNamespace(thrashers=[], watched_processes=[])})
+    watchdog = daemonwatchdog.DaemonWatchdog(ctx, {'cluster': 'ceph'})
+    watchdog.bark('Daemon ceph.osd.0 has failed')
+    return summary.get('failure_reason')
+
+
+def test_bark_is_the_failure_reason():
+    assert bark({}) == 'The WatchDog barked due to Daemon ceph.osd.0 has failed'
+
+
+def test_bark_keeps_an_earlier_failure_reason():
+    assert bark({'failure_reason': 'earlier'}) == 'earlier'
