@@ -1929,6 +1929,7 @@ chmod 0644 %{buildroot}%{_docdir}/ceph/sample.ceph.conf
 install -m 0644 -D COPYING %{buildroot}%{_docdir}/ceph/COPYING
 install -m 0644 -D etc/sysctl/90-ceph-osd.conf %{buildroot}%{_sysctldir}/90-ceph-osd.conf
 install -m 0755 -D src/tools/rbd_nbd/rbd-nbd_quiesce %{buildroot}%{_libexecdir}/rbd-nbd/rbd-nbd_quiesce
+install -m 0755 -D src/tools/contrib/upmap-remapped.py %{buildroot}%{_bindir}/upmap-remapped
 
 mkdir -p %{buildroot}%{_sharedstatedir}/cephadm
 chmod 0700 %{buildroot}%{_sharedstatedir}/cephadm
@@ -2136,6 +2137,7 @@ exit 0
 %{_bindir}/rgw-restore-bucket-index
 %{_bindir}/rgw-export-bucket-usage
 %{_bindir}/rgw-format-bucket-usage
+%{_bindir}/upmap-remapped
 %{_sbindir}/mount.ceph
 %if 0%{?suse_version} && 0%{?suse_version} < 1550
 /sbin/mount.ceph
