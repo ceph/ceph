@@ -130,6 +130,85 @@ class IngressService(CephService):
         return daemon_spec
 
     @staticmethod
+    def _get_tls_policy(mgr: Any) -> Dict[str, str]:
+        raw = mgr.get_tls_policy() if hasattr(mgr, 'get_tls_policy') else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    @staticmethod
+    def _get_haproxy_mode(ingress_spec: IngressSpec, backend_spec: ServiceSpec) -> str:
+        if backend_spec.service_type == 'nfs':
+            return 'tcp'
+        return 'tcp' if ingress_spec.use_tcp_mode_over_rgw else 'http'
+
+    @classmethod
+    def _resolve_haproxy_tls(
+        cls,
+        mgr: Any,
+        ingress_spec: IngressSpec,
+        backend_spec: ServiceSpec,
+        mode: str,
+    ) -> Dict[str, str]:
+        frontend_tls = bool(ingress_spec.ssl or ingress_spec.ssl_cert or ingress_spec.monitor_ssl)
+        backend_tls = bool(mode == 'http' and getattr(backend_spec, 'ssl', False))
+        tls_policy = cls._get_tls_policy(mgr) if (frontend_tls or backend_tls) else {}
+
+        resolved: Dict[str, str] = {
+            'ssl_dh_param': '',
+            'bind_ciphers': '',
+            'bind_ciphersuites': '',
+            'bind_curves': '',
+            'bind_sigalgs': '',
+            'bind_options': '',
+            'server_ciphers': '',
+            'server_ciphersuites': '',
+            'server_curves': '',
+            'server_sigalgs': '',
+            'server_options': '',
+        }
+
+        if frontend_tls:
+            if ingress_spec.ssl_dh_param:
+                resolved['ssl_dh_param'] = str(ingress_spec.ssl_dh_param)
+            resolved['bind_ciphers'] = (
+                ':'.join(ingress_spec.ssl_ciphers)
+                if ingress_spec.ssl_ciphers
+                else tls_policy.get('ciphers', '')
+            )
+            resolved['bind_ciphersuites'] = (
+                ':'.join(ingress_spec.ssl_ciphersuites)
+                if ingress_spec.ssl_ciphersuites
+                else tls_policy.get('ciphersuites', '')
+            )
+            resolved['bind_curves'] = (
+                ':'.join(ingress_spec.ssl_curves)
+                if ingress_spec.ssl_curves
+                else tls_policy.get('groups', '')
+            )
+            resolved['bind_sigalgs'] = (
+                ':'.join(ingress_spec.ssl_sigalgs)
+                if ingress_spec.ssl_sigalgs
+                else tls_policy.get('sigalgs', '')
+            )
+            bind_opts = list(ingress_spec.ssl_options) if ingress_spec.ssl_options else []
+            eff_min_ver = ingress_spec.ssl_min_ver or tls_policy.get('min_version', '')
+            if eff_min_ver and 'ssl-min-ver' not in bind_opts:
+                bind_opts.extend(['ssl-min-ver', eff_min_ver])
+            resolved['bind_options'] = ' '.join(bind_opts)
+
+        if backend_tls:
+            resolved['server_ciphers'] = tls_policy.get('ciphers', '')
+            resolved['server_ciphersuites'] = tls_policy.get('ciphersuites', '')
+            resolved['server_curves'] = tls_policy.get('groups', '')
+            resolved['server_sigalgs'] = tls_policy.get('sigalgs', '')
+            min_ver = tls_policy.get('min_version', '')
+            if min_ver:
+                resolved['server_options'] = f'ssl-min-ver {min_ver}'
+
+        return resolved
+
+    @staticmethod
     def get_haproxy_dependencies(mgr: "CephadmOrchestrator", spec: Optional[ServiceSpec]) -> List[str]:
         # because cephadm creates new daemon instances whenever
         # port or ip changes, identifying daemons by name is
@@ -164,6 +243,12 @@ class IngressService(CephService):
         # with new log config without a manual redeploy.
         deps.append(f'haproxy_log_target: {ingress_spec.haproxy_log_target}')
         deps.append(f'haproxy_log_level: {ingress_spec.haproxy_log_level}')
+
+        mode = IngressService._get_haproxy_mode(ingress_spec, backend_spec)
+        haproxy_tls = IngressService._resolve_haproxy_tls(mgr, ingress_spec, backend_spec, mode)
+        for key, val in haproxy_tls.items():
+            if val:
+                deps.append(f'haproxy_tls_{key}: {val}')
 
         return sorted(deps)
 
@@ -303,6 +388,8 @@ class IngressService(CephService):
             else:
                 monitor_ssl_file = 'stats_haproxy.pem'
 
+        haproxy_tls = self._resolve_haproxy_tls(self.mgr, spec, backend_spec, mode)
+
         haproxy_conf = self.mgr.template.render(
             'services/ingress/haproxy.cfg.j2',
             {
@@ -321,7 +408,8 @@ class IngressService(CephService):
                 'v4v6_flag': v4v6_flag,
                 'monitor_ssl_file': monitor_ssl_file,
                 'peer_hosts': peer_hosts,
-                'is_ipv6': is_ipv6(ip)
+                'is_ipv6': is_ipv6(ip),
+                'haproxy_tls': haproxy_tls,
             }
         )
         config_files = {

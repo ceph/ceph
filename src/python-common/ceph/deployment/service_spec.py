@@ -2991,6 +2991,10 @@ class IngressSpec(ServiceSpec):
                  ssl_key: Optional[str] = None,
                  ssl_dh_param: Optional[str] = None,
                  ssl_ciphers: Optional[List[str]] = None,
+                 ssl_ciphersuites: Optional[List[str]] = None,
+                 ssl_curves: Optional[List[str]] = None,
+                 ssl_sigalgs: Optional[List[str]] = None,
+                 ssl_min_ver: Optional[str] = None,
                  ssl_options: Optional[List[str]] = None,
                  monitor_port: Optional[int] = None,
                  monitor_user: Optional[str] = None,
@@ -3043,6 +3047,10 @@ class IngressSpec(ServiceSpec):
         self.frontend_port = frontend_port
         self.ssl_dh_param = ssl_dh_param
         self.ssl_ciphers = ssl_ciphers
+        self.ssl_ciphersuites = ssl_ciphersuites
+        self.ssl_curves = ssl_curves
+        self.ssl_sigalgs = ssl_sigalgs
+        self.ssl_min_ver = ssl_min_ver
         self.ssl_options = ssl_options
         self.monitor_port = monitor_port
         self.monitor_user = monitor_user
@@ -3143,6 +3151,12 @@ class IngressSpec(ServiceSpec):
         validate_unique_ports(self.get_port_start())
 
         # validate SSL parametes
+        if self.ssl_min_ver is not None:
+            verify_enum(self.ssl_min_ver, 'ssl_min_ver', ['TLSv1.2', 'TLSv1.3'])
+            if self.ssl_options and 'ssl-min-ver' in self.ssl_options:
+                raise SpecValidationError(
+                    'Cannot specify both ssl_min_ver and ssl-min-ver in ssl_options.'
+                )
         if self.monitor_ssl:
             if not self.ssl:
                 raise SpecValidationError(

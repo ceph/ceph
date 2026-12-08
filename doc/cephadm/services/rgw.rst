@@ -623,6 +623,15 @@ where the properties of this service specification are:
 * ``ssl_key``
     SSL key, if SSL is enabled and ``certificate_source`` is not 'cephadm-signed'.
     This should have the key .pem format.
+* ``ssl_dh_param``, ``ssl_ciphers``, ``ssl_ciphersuites``, ``ssl_curves``, ``ssl_sigalgs``, ``ssl_min_ver``, ``ssl_options``
+    Optional per-service HAProxy TLS overrides. When omitted, HAProxy automatically
+    inherits the cluster-wide TLS security policy (``security_profile`` and
+    ``tls_*`` options under ``custom``) for both frontend ``bind`` listeners (when
+    ``ssl`` or ``monitor_ssl`` is enabled) and HTTP-mode TLS backend ``server``
+    connections (when the backend service has ``ssl`` enabled). Note that
+    ``ssl-default-bind-sigalgs`` requires HAProxy >= 2.8 and
+    ``ssl-default-server-curves`` / ``ssl-default-server-sigalgs`` require
+    HAProxy >= 2.9 (and OpenSSL >= 3.5 for ``cnsa-2.0*`` profiles).
 * ``use_keepalived_multicast``
     Default is False. By default, cephadm will deploy keepalived config to use unicast IPs,
     using the IPs of the hosts. The IPs chosen will be the same IPs cephadm uses to connect
