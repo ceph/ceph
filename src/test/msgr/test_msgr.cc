@@ -2813,6 +2813,167 @@ TEST_P(MessengerTest, MarkdownTest) {
   delete server_msgr2;
 }
 
+// Keeps every message it gets, so a policy message throttle stays taken until
+// release(), and records what happens to its connections.
+class HoldingDispatcher : public Dispatcher {
+  ceph::mutex lock = ceph::make_mutex("HoldingDispatcher::lock");
+  std::vector<MessageRef> held;
+  std::vector<ConnectionRef> resets;
+  std::vector<ConnectionRef> remote_resets;
+  std::vector<ConnectionRef> connects;
+  bool refused = false;
+
+ public:
+  HoldingDispatcher() : Dispatcher(g_ceph_context) {}
+
+  bool ms_dispatch(Message *m) override {
+    std::lock_guard l{lock};
+    held.emplace_back(m, false);
+    return true;
+  }
+  void ms_handle_connect(Connection *con) override {
+    std::lock_guard l{lock};
+    connects.emplace_back(con);
+  }
+  bool ms_handle_reset(Connection *con) override {
+    std::lock_guard l{lock};
+    resets.emplace_back(con);
+    return true;
+  }
+  void ms_handle_remote_reset(Connection *con) override {
+    std::lock_guard l{lock};
+    remote_resets.emplace_back(con);
+  }
+  bool ms_handle_refused(Connection *con) override {
+    std::lock_guard l{lock};
+    refused = true;
+    return true;
+  }
+
+  size_t num_held() {
+    std::lock_guard l{lock};
+    return held.size();
+  }
+  ConnectionRef held_from(size_t i) {
+    std::lock_guard l{lock};
+    return i < held.size() ? held[i]->get_connection() : nullptr;
+  }
+  void release() {
+    std::lock_guard l{lock};
+    held.clear();
+  }
+  size_t num_resets() {
+    std::lock_guard l{lock};
+    return resets.size();
+  }
+  bool was_reset(const ConnectionRef& con) {
+    std::lock_guard l{lock};
+    return std::find(resets.begin(), resets.end(), con) != resets.end();
+  }
+  bool was_remote_reset(const ConnectionRef& con) {
+    std::lock_guard l{lock};
+    return std::find(remote_resets.begin(), remote_resets.end(), con) !=
+           remote_resets.end();
+  }
+  bool was_connected(const ConnectionRef& con) {
+    std::lock_guard l{lock};
+    return std::find(connects.begin(), connects.end(), con) != connects.end();
+  }
+  bool was_refused() {
+    std::lock_guard l{lock};
+    return refused;
+  }
+};
+
+// A refused connection with a message to send backs off, which moves the
+// messenger's global_seq on.
+static void use_global_seq(Messenger *msgr, HoldingDispatcher &dispatcher) {
+  entity_addr_t nowhere;
+  nowhere.parse("v2:127.0.0.1:16812");
+  ConnectionRef con = msgr->connect_to(CEPH_ENTITY_TYPE_OSD,
+                                       entity_addrvec_t(nowhere));
+  con->send_message(new MPing());
+  CHECK_AND_WAIT_TRUE(dispatcher.was_refused());
+  ASSERT_TRUE(dispatcher.was_refused());
+  con->mark_down();
+}
+
+// A client_ident from the address of a peer we hold a lossless session with,
+// carrying a lower global_seq and a new client cookie, is what the loser of a
+// connection race delivers when it is processed late; here a second messenger
+// with the same address sends it. It must not reset the session, also not
+// while that is reading a message (tracker 80327: the messages dropped with
+// the session were peering messages, and PGs stuck).
+TEST_P(MessengerTest, StaleClientIdentKeepsBusySession) {
+  // the turned away connection must not retry during the test
+  g_ceph_context->_conf.set_val("ms_initial_backoff", "30");
+  g_ceph_context->_conf.set_val("ms_max_backoff", "30");
+  // unbound messengers with the same nonce have the same address
+  Messenger *client2_msgr = Messenger::create(
+    g_ceph_context, GetParam(), entity_name_t::CLIENT(-1), "client2", getpid());
+  client2_msgr->set_policy(entity_name_t::TYPE_OSD,
+                           Messenger::Policy::lossless_peer(0));
+  client2_msgr->set_auth_client(&dummy_auth);
+  client2_msgr->set_auth_server(&dummy_auth);
+  Throttle msg_throttle(g_ceph_context, "stale_ident_msgs", 1);
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                          Messenger::Policy::lossless_peer(0));
+  server_msgr->set_policy_throttlers(entity_name_t::TYPE_CLIENT, nullptr,
+                                     &msg_throttle);
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_peer(0));
+
+  HoldingDispatcher srv_dispatcher, cli_dispatcher, cli2_dispatcher;
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1:16810");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+  client2_msgr->add_dispatcher_head(&cli2_dispatcher);
+  client2_msgr->start();
+
+  // client_msgr has been up longer: its global_seq is ahead of client2_msgr's
+  use_global_seq(client_msgr, cli_dispatcher);
+  ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  c2s->send_message(new MPing());
+  CHECK_AND_WAIT_TRUE(srv_dispatcher.num_held() == 1);
+  ConnectionRef s2c = srv_dispatcher.held_from(0);
+  ASSERT_TRUE(s2c);
+  // the first message keeps the throttle taken, so the session stops in
+  // THROTTLE_MESSAGE once it has read the second one's preamble
+  c2s->send_message(new MPing());
+  usleep(100 * 1000);
+
+  ConnectionRef stale = client2_msgr->connect_to(server_msgr->get_mytype(),
+                                                 server_msgr->get_myaddrs());
+  CHECK_AND_WAIT_TRUE(srv_dispatcher.num_resets() > 0);
+  stale->mark_down();
+  EXPECT_EQ(1u, srv_dispatcher.num_resets());
+  EXPECT_FALSE(srv_dispatcher.was_reset(s2c));
+  EXPECT_TRUE(s2c->is_connected());
+  EXPECT_FALSE(cli2_dispatcher.was_connected(stale));
+
+  srv_dispatcher.release();
+  CHECK_AND_WAIT_TRUE(srv_dispatcher.num_held() == 1);
+  EXPECT_EQ(s2c, srv_dispatcher.held_from(0));
+  EXPECT_FALSE(cli_dispatcher.was_remote_reset(c2s));
+
+  srv_dispatcher.release();
+  cli_dispatcher.release();
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  client2_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+  client2_msgr->wait();
+  delete client2_msgr;
+  g_ceph_context->_conf.set_val("ms_initial_backoff", "0.2");
+  g_ceph_context->_conf.set_val("ms_max_backoff", "15");
+}
+
 INSTANTIATE_TEST_SUITE_P(
   Messenger,
   MessengerTest,
