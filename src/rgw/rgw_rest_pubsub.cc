@@ -1105,7 +1105,7 @@ bool RGWHandler_REST_PSTopic_AWS::action_exists(const req_state* s)
 RGWOp *RGWHandler_REST_PSTopic_AWS::op_post()
 {
   s->dialect = "sns";
-  s->prot_flags = RGW_REST_STS;
+  s->prot_flags = RGW_REST_SNS;
 
   if (s->info.args.exists("Action")) {
     const std::string action_name = s->info.args.get("Action");
