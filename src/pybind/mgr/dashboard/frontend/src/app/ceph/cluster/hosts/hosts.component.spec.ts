@@ -143,7 +143,7 @@ describe('HostsComponent', () => {
           }
         ],
         cpu_count: 2,
-        cpu_cores: 1,
+        cpu_cores: 12,
         memory_total_kb: 1024,
         hdd_count: 4,
         hdd_capacity_bytes: 1024,
@@ -165,7 +165,9 @@ describe('HostsComponent', () => {
     expect(component.hosts[0]['raw_capacity']).toEqual(2048);
     expect(component.hosts[0]['hdd_count']).toEqual(4);
     expect(component.hosts[0]['flash_count']).toEqual(4);
-    expect(component.hosts[0]['cpu_cores']).toEqual(1);
+    expect(component.hosts[0]['cpu_cores']).toEqual(12);
+    // the Cores column shows every core of the host, not the cores of one CPU
+    expect(component.hosts[0]['cpu_cores_total']).toEqual(24);
     expect(component.hosts[0]['nic_count']).toEqual(1);
   });
 

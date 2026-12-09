@@ -26,6 +26,15 @@ describe('HostResourcePageComponent', () => {
   const hostServiceSpy = {
     list: jest.fn(),
     checkHostsFactsAvailable: jest.fn(() => true),
+    getTotalCpuCores: jest.fn(
+      (host?: { cpu_count?: number | string; cpu_cores?: number | string }) => {
+        const sockets = Number(host?.cpu_count);
+        const coresPerSocket = Number(host?.cpu_cores);
+        return Number.isFinite(sockets) && Number.isFinite(coresPerSocket)
+          ? sockets * coresPerSocket
+          : undefined;
+      }
+    ),
     getTotalMemoryBytes: jest.fn((host?: { memory_total_kb?: number | string }) => {
       const memoryKb = Number(host?.memory_total_kb);
       return Number.isFinite(memoryKb) ? memoryKb * 1024 : undefined;
@@ -138,7 +147,7 @@ describe('HostResourcePageComponent', () => {
       );
       expect(getField('Model')).toEqual(expect.objectContaining({ value: 'PowerEdge R750' }));
       expect(getField('CPUs')).toEqual(expect.objectContaining({ value: '2' }));
-      expect(getField('Cores')).toEqual(expect.objectContaining({ value: 32 }));
+      expect(getField('Cores')).toEqual(expect.objectContaining({ value: 64 }));
       expect(getField('Total memory')?.value).toBe('1 MiB'); // 1024 KB transformed
       expect(getField('Raw capacity')?.value).toBe('3 KiB'); // 1024 + 2048 Bytes transformed
       expect(getField('HDDs')).toEqual(expect.objectContaining({ value: '4' }));
