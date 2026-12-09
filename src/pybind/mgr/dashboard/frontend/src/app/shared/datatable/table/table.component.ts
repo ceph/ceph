@@ -9,12 +9,14 @@ import {
   OnChanges,
   OnDestroy,
   OnInit,
+  Optional,
   Output,
   PipeTransform,
   SimpleChanges,
   TemplateRef,
   ViewChild
 } from '@angular/core';
+import { ActivatedRoute, Router } from '@angular/router';
 
 import { TableHeaderItem, TableItem, TableModel, TableRowSize } from 'carbon-components-angular';
 import _ from 'lodash';
@@ -46,6 +48,7 @@ import { CdSortPropDir } from '../../models/cd-sort-prop-dir';
 import { EditState } from '../../models/cd-table-editing';
 import { CdFormGroup } from '../../forms/cd-form-group';
 import { FormControl } from '@angular/forms';
+import { TableUrlSyncService } from '../services/table-url-sync.service';
 
 const TABLE_LIST_LIMIT = 10;
 type TPaginationInput = { page: number; size: number; filteredData: any[] };
@@ -225,6 +228,24 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   isCustomFilterLabel(): boolean {
     return typeof this.customFilter === 'string';
   }
+
+  /**
+   * Synchronize active filters and search with URL query parameters.
+   * Enabled by default; set to `false` to opt out.
+   */
+  @Input()
+  urlSync = true;
+
+  /**
+   * Set once the URL query parameters were applied to the filters, see `initUrlSync()`.
+   */
+  private urlSyncReady = false;
+
+  /**
+   * Query parameters that should never be read as table filters.
+   */
+  @Input()
+  ignoredUrlParams: string[] = [];
 
   @Input()
   status = new TableStatus();
@@ -469,7 +490,8 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       size: this.model.pageLength,
       filteredData: value
     });
-    this.model.totalDataLength = this.serverSide ? this.count : value?.length || 0;
+    this.model.totalDataLength =
+      this.serverSide && !this.columnFiltered ? this.count : value?.length || 0;
   }
 
   get rows() {
@@ -513,6 +535,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   formGroup: CdFormGroup = new CdFormGroup({});
 
   openFilterPopover = false;
+  private urlParamsSub?: Subscription;
   stagedFilters: CdTableColumnStagedFilter = {};
   selectedFilters: CdTableColumnSelectedFilter = {};
   stagedCustomFilters: CdTableCustomColumnFilter[] = [];
@@ -552,7 +575,10 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   constructor(
     // private ngZone: NgZone,
     private cdRef: ChangeDetectorRef,
-    private timerService: TimerService
+    private timerService: TimerService,
+    @Optional() private route?: ActivatedRoute,
+    @Optional() private router?: Router,
+    @Optional() private tableUrlSyncService?: TableUrlSyncService
   ) {}
 
   static prepareSearch(search: string) {
@@ -748,6 +774,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     this.filterHiddenColumns();
     this.initColumnFilters();
     this.updateColumnFilterOptions();
+    this.initUrlSync();
     // Notify all subscribers to reset their current selection.
     this.updateSelection.emit(new CdTableSelection());
     // Load the data table content every N ms or at least once.
@@ -899,6 +926,11 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     }
   }
 
+  get allFilterableColumns(): CdTableColumn[] {
+    const filterableColumns = _.filter(this.localColumns || this.columns, { filterable: true });
+    return [...filterableColumns, ...(this.extraFilterableColumns || [])];
+  }
+
   initColumnFilters() {
     let filterableColumns = _.filter(this.localColumns, { filterable: true });
     filterableColumns = [...filterableColumns, ...this.extraFilterableColumns];
@@ -937,8 +969,9 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       let values: any[];
 
       if (_.isUndefined(filter.column.filterOptions)) {
-        // only allow types that can be easily converted into string
-        const pre = _.filter(_.map(this.data, filter.column.prop), (v) => {
+        // dynamically extract values from rows, supporting nested props and arrays
+        const raw = _.flatMap(this.data, (row) => _.get(row, filter.column.prop));
+        const pre = _.filter(raw, (v) => {
           return (_.isString(v) && v !== '') || _.isBoolean(v) || _.isFinite(v) || _.isDate(v);
         });
         values = _.sortedUniq(pre.sort());
@@ -949,7 +982,12 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       const options = values.map((v) => this.createColumnFilterOption(v, filter.column.pipe));
 
       // In case a previous value is not available anymore
-      if (filter.value && _.isUndefined(_.find(options, { raw: filter.value.raw }))) {
+      if (
+        filter.value &&
+        options.length > 0 &&
+        _.isUndefined(_.find(options, { raw: filter.value.raw })) &&
+        !_.isUndefined(filter.column.filterOptions)
+      ) {
         filter.value = undefined;
       }
 
@@ -991,6 +1029,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     }
 
     this.updateFilter();
+    this.syncFilterStateToUrl();
     this.openFilterPopover = false;
   }
 
@@ -1005,6 +1044,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
       this.customFilterChange.emit(this.customFilters);
       this.updateFilter();
+      this.syncFilterStateToUrl();
     } else {
       const filterName = filter.original.name;
       filter.original.value = undefined;
@@ -1014,6 +1054,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
         this.selectedFilter = undefined;
       }
       this.updateFilter();
+      this.syncFilterStateToUrl();
     }
   }
 
@@ -1147,7 +1188,119 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     if (this.saveSubscriber) {
       this.saveSubscriber.unsubscribe();
     }
+    if (this.urlParamsSub) {
+      this.urlParamsSub.unsubscribe();
+    }
     this._subscriptions.unsubscribe();
+  }
+
+  initUrlSync() {
+    if (!this.urlSync || !this.route || !this.router || !this.tableUrlSyncService) {
+      return;
+    }
+    this.urlParamsSub = this.route.queryParams.subscribe((params) => {
+      this.applyUrlParams(params);
+    });
+    this.urlSyncReady = true;
+  }
+
+  applyUrlParams(params: any) {
+    if (!this.tableUrlSyncService) {
+      return;
+    }
+    const state = this.tableUrlSyncService.parseParams(params, this.allFilterableColumns, {
+      allowCustomFilters: !!this.customFilter,
+      ignoredParams: this.ignoredUrlParams
+    });
+
+    let changed = false;
+
+    // Search
+    const newSearch = state.search || '';
+    if (this.search !== newSearch) {
+      this.search = newSearch;
+      changed = true;
+    }
+
+    // Column filters
+    this.columnFilters.forEach((filter) => {
+      const colName = filter.column.name;
+      const urlValue = state.columnFilters[colName];
+
+      if (urlValue !== undefined) {
+        const matched = this.tableUrlSyncService.matchOption(urlValue, filter.options);
+        const option = matched || this.createColumnFilterOption(urlValue, filter.column.pipe);
+        if (filter.value?.raw !== option.raw) {
+          filter.value = option;
+          this.selectedFilters[colName] = option.raw;
+          changed = true;
+        }
+      } else if (filter.value !== undefined) {
+        filter.value = undefined;
+        this.selectedFilters[colName] = undefined;
+        changed = true;
+      }
+    });
+
+    // Custom filters
+    if (this.customFilter) {
+      const newCustomFilters = state.customFilters.map((cf, idx) => ({
+        id: idx + 1,
+        key: cf.key,
+        value: cf.value
+      }));
+      if (!_.isEqual(this.customFilters, newCustomFilters)) {
+        this.customFilters = newCustomFilters;
+        this.stagedCustomFilters = _.cloneDeep(newCustomFilters);
+        this.customFilterChange.emit(this.customFilters);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.updateFilter();
+      this.cdRef.markForCheck();
+    }
+  }
+
+  syncFilterStateToUrl() {
+    // ngOnChanges() can run updateFilter() before ngOnInit() has read the URL. Syncing at that
+    // point would wipe the incoming query parameters because no filter is initialized yet.
+    if (!this.urlSyncReady) {
+      return;
+    }
+    if (!this.urlSync || !this.router || !this.route || !this.tableUrlSyncService) {
+      return;
+    }
+    const currentParams = this.route.snapshot?.queryParams || {};
+    const queryParams = this.tableUrlSyncService.buildQueryParams(
+      {
+        search: this.search,
+        columnFilters: this.columnFilters,
+        customFilters: this.customFilters
+      },
+      this.allFilterableColumns,
+      {
+        allowCustomFilters: !!this.customFilter,
+        ignoredParams: this.ignoredUrlParams
+      },
+      currentParams
+    );
+
+    const isDifferent = Object.keys(queryParams).some((key) => {
+      const newVal = queryParams[key] ?? null;
+      const curVal = currentParams[key] ?? null;
+      return newVal !== curVal;
+    });
+
+    if (isDifferent) {
+      this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams,
+        queryParamsHandling: 'merge',
+        replaceUrl: true
+      });
+    }
   }
 
   _addTemplates() {
@@ -1184,6 +1337,8 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   ngOnChanges(changes: SimpleChanges) {
     if (changes?.data?.currentValue) {
       this.useData();
+    } else if (changes?.count && this.serverSide) {
+      this.model.totalDataLength = !this.columnFiltered ? this.count : this.rows?.length || 0;
     }
   }
 
@@ -1597,6 +1752,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     this.search = '';
     this.expanded = undefined;
     this.updateFilter();
+    this.syncFilterStateToUrl();
   }
 
   onClearFilters() {
@@ -1614,9 +1770,12 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
     this.updateFilter();
     this.initSelectedColumnFilters();
+    this.syncFilterStateToUrl();
   }
 
   updateFilter() {
+    let rows = this.doColumnFiltering();
+
     if (this.serverSide) {
       if (this.userConfig.search !== this.search) {
         // if we don't go back to the first page it will try load
@@ -1627,10 +1786,8 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
         this.updating = false;
         this.debouncedSearch();
       }
-      this.rows = this.data;
+      this.rows = rows;
     } else {
-      let rows = this.doColumnFiltering();
-
       if (this.search.length > 0 && rows?.length) {
         const columns = this.localColumns.filter(
           (c) => c.cellTransformation !== CellTemplate.sparkline
@@ -1641,6 +1798,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
       this.rows = rows;
     }
+    this.syncFilterStateToUrl();
   }
 
   subSearch(data: any[], currentSearch: string[], columns: CdTableColumn[]): any[] {

@@ -32,6 +32,21 @@ export interface CdTableColumn extends Partial<TableHeaderItem> {
   filterInitValue?: any;
 
   /**
+   * Name of the URL query parameter used to synchronize this column filter with
+   * the browser URL (e.g. `status` for `?status=down`).
+   *
+   * Defaults to `prop` when it is a string.
+   */
+  filterQueryParam?: string;
+
+  /**
+   * Additional query parameter names that are accepted when reading the URL and
+   * resolve to this column filter (e.g. `state` as an alias of `status`).
+   * Aliases are never written back to the URL.
+   */
+  filterAlias?: string | string[];
+
+  /**
    * Specify a custom function for filtering.
    *
    * By default, the filter compares if values are string-equal with options. Specify

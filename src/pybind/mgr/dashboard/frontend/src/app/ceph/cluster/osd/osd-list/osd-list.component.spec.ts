@@ -684,4 +684,68 @@ describe('OsdListComponent', () => {
       await testTableActions(true, [], tests);
     });
   });
+
+  describe('column filters and URL filtering', () => {
+    beforeEach(() => {
+      component.ngOnInit();
+    });
+
+    it('should have filterable columns configured for ID, Host, Status, and Device class', () => {
+      const idCol = component.columns.find((c) => c.prop === 'id');
+      const hostCol = component.columns.find((c) => c.prop === 'host.name');
+      const statusCol = component.columns.find((c) => c.prop === 'collectedStates');
+      const devClassCol = component.columns.find((c) => c.prop === 'tree.device_class');
+
+      expect(idCol?.filterable).toBe(true);
+      expect(hostCol?.filterable).toBe(true);
+      expect(hostCol?.filterQueryParam).toBe('host');
+
+      expect(statusCol?.filterable).toBe(true);
+      expect(statusCol?.filterQueryParam).toBe('status');
+      expect(statusCol?.filterAlias).toEqual(['state']);
+      expect(statusCol?.filterOptions).toBeUndefined();
+
+      expect(devClassCol?.filterable).toBe(true);
+      expect(devClassCol?.filterQueryParam).toBe('device_class');
+      expect(devClassCol?.filterAlias).toEqual(['deviceClass']);
+      expect(devClassCol?.filterOptions).toBeUndefined();
+    });
+
+    it('should correctly filter by status and state using collectedStates filterPredicate', () => {
+      const statusCol = component.columns.find((c) => c.prop === 'collectedStates');
+      const predicate = statusCol!.filterPredicate!;
+
+      const downOutOsd = { collectedStates: ['out', 'down'] };
+      const upInOsd = { collectedStates: ['in', 'up'] };
+      const destroyedOsd = { collectedStates: ['out', 'destroyed'] };
+
+      expect(predicate(downOutOsd, 'down')).toBe(true);
+      expect(predicate(downOutOsd, 'up')).toBe(false);
+      expect(predicate(downOutOsd, 'out')).toBe(true);
+      expect(predicate(downOutOsd, 'in')).toBe(false);
+
+      expect(predicate(upInOsd, 'up')).toBe(true);
+      expect(predicate(upInOsd, 'down')).toBe(false);
+      expect(predicate(upInOsd, 'in')).toBe(true);
+      expect(predicate(upInOsd, 'out')).toBe(false);
+
+      expect(predicate(destroyedOsd, 'destroyed')).toBe(true);
+      expect(predicate(destroyedOsd, 'down')).toBe(false);
+    });
+
+    it('should correctly filter by device class using filterPredicate', () => {
+      const devClassCol = component.columns.find((c) => c.prop === 'tree.device_class');
+      const predicate = devClassCol!.filterPredicate!;
+
+      const ssdOsd = { tree: { device_class: 'ssd' } };
+      const hddOsd = { tree: { device_class: 'hdd' } };
+      const nvmeOsd = { tree: { device_class: 'nvme' } };
+
+      expect(predicate(ssdOsd, 'ssd')).toBe(true);
+      expect(predicate(ssdOsd, 'hdd')).toBe(false);
+      expect(predicate(hddOsd, 'hdd')).toBe(true);
+      expect(predicate(hddOsd, 'ssd')).toBe(false);
+      expect(predicate(nvmeOsd, 'nvme')).toBe(true);
+    });
+  });
 });

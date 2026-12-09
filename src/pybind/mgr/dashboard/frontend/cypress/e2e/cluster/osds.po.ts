@@ -73,4 +73,17 @@ export class OSDsPageHelper extends PageHelper {
     cy.contains('cd-modal button', 'Delete').click();
     cy.get('cd-modal').should('not.exist');
   }
+
+  navigateToWithParams(queryParams: string) {
+    cy.visit(`${this.pages.index.url}?${queryParams}`);
+    cy.get(this.pages.index.id);
+  }
+
+  expectFilterTag(filterText: string) {
+    cy.get('.filter-tags').should('contain.text', filterText);
+  }
+
+  clearFilters() {
+    cy.get('.filter-tags').contains('Clear filters').click();
+  }
 }

@@ -287,17 +287,39 @@
                 @if (item.key === 'osd') {
                   <p
                     class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
-                    [attr.data-test-id]="item.label + '-value'"
-                    i18n
                   >
-                    {{ vm?.osd?.up }} / {{ vm?.osd?.total }} up
-                  </p>
-                  <p
-                    class="cds--type-label-01 cds-mb-0 overview-health-card-secondary-text"
-                    [attr.data-test-id]="item.label + '-state-value'"
-                    i18n
-                  >
-                    {{ vm?.osd?.in }} / {{ vm?.osd?.total }} in
+                    <span [attr.data-test-id]="item.label + '-value'">
+                      @if (vm?.osd?.down > 0) {
+                        <a
+                          class="cds--link cds--link--sm"
+                          routerLink="/osd"
+                          [queryParams]="{ status: 'down' }"
+                          [attr.title]="osdDownTooltip"
+                          [attr.aria-label]="osdDownTooltip"
+                          [attr.data-test-id]="item.label + '-up-link'"
+                          >{{ vm?.osd?.up }}</a
+                        >
+                      } @else {
+                        <span>{{ vm?.osd?.up }}</span>
+                      }
+                      <span i18n> / {{ vm?.osd?.total }} up</span></span
+                    >,
+                    <span [attr.data-test-id]="item.label + '-state-value'">
+                      @if (vm?.osd?.out > 0) {
+                        <a
+                          class="cds--link cds--link--sm"
+                          routerLink="/osd"
+                          [queryParams]="{ state: 'out' }"
+                          [attr.title]="osdOutTooltip"
+                          [attr.aria-label]="osdOutTooltip"
+                          [attr.data-test-id]="item.label + '-in-link'"
+                          >{{ vm?.osd?.in }}</a
+                        >
+                      } @else {
+                        <span>{{ vm?.osd?.in }}</span>
+                      }
+                      <span i18n> / {{ vm?.osd?.total }} in</span>
+                    </span>
                   </p>
                 } @else {
                   <p

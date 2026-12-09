@@ -299,9 +299,15 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         cellTransformation: CellTemplate.executing,
         customTemplateConfig: {
           valueClass: 'bold'
-        }
+        },
+        filterable: true
       },
-      { prop: 'host.name', name: $localize`Host` },
+      {
+        prop: 'host.name',
+        name: $localize`Host`,
+        filterable: true,
+        filterQueryParam: 'host'
+      },
       {
         prop: 'collectedStates',
         name: $localize`Status`,
@@ -315,6 +321,15 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
             out: { class: 'tag-danger' },
             destroyed: { class: 'tag-danger' }
           }
+        },
+        filterable: true,
+        filterQueryParam: 'status',
+        filterAlias: ['state'],
+        filterPredicate: (row, value) => {
+          if (!row.collectedStates) {
+            return false;
+          }
+          return row.collectedStates.includes(value);
         }
       },
       {
@@ -325,8 +340,15 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         customTemplateConfig: {
           map: {
             hdd: { class: 'tag-hdd' },
-            ssd: { class: 'tag-ssd' }
+            ssd: { class: 'tag-ssd' },
+            nvme: { class: 'tag-ssd' }
           }
+        },
+        filterable: true,
+        filterQueryParam: 'device_class',
+        filterAlias: ['deviceClass'],
+        filterPredicate: (row, value) => {
+          return row.tree?.device_class?.toLowerCase() === value?.toLowerCase();
         }
       },
       {

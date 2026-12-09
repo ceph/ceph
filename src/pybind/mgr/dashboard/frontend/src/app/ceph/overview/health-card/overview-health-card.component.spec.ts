@@ -103,23 +103,88 @@ describe('OverviewHealthCardComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should render OSD up/total and in/total counts in the system tab', () => {
-    component.activeSection = 'system';
-    fixture.componentRef.setInput('vm', {
-      fsid: 'fsid',
-      overallSystemSev: 'success',
-      incidents: 0,
-      checks: [],
-      mon: { value: 'Quorum: 3/3', severity: 'success' },
-      mgr: { value: '1 active, 1 standby', severity: 'success' },
-      osd: { severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 },
-      hosts: { value: '1 / 1 available', severity: 'success' }
-    });
-    fixture.detectChanges();
+  describe('OSD counts in the system tab', () => {
+    const renderOsd = (osd: Record<string, any>) => {
+      component.activeSection = 'system';
+      fixture.componentRef.setInput('vm', {
+        fsid: 'fsid',
+        overallSystemSev: 'success',
+        incidents: 0,
+        checks: [],
+        mon: { value: 'Quorum: 3/3', severity: 'success' },
+        mgr: { value: '1 active, 1 standby', severity: 'success' },
+        osd,
+        hosts: { value: '1 / 1 available', severity: 'success' }
+      });
+      fixture.detectChanges();
+      return fixture.nativeElement as HTMLElement;
+    };
 
-    const el: HTMLElement = fixture.nativeElement;
-    expect(el.querySelector('[data-test-id="OSD-value"]').textContent).toContain('8 / 10 up');
-    expect(el.querySelector('[data-test-id="OSD-state-value"]').textContent).toContain('7 / 10 in');
+    const normalized = (el: HTMLElement, id: string) =>
+      el.querySelector(`[data-test-id="${id}"]`).textContent.replace(/\s+/g, ' ').trim();
+
+    it('should render OSD up/total and in/total counts on a single line', () => {
+      const el = renderOsd({ severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 });
+      expect(normalized(el, 'OSD-value')).toBe('8 / 10 up');
+      expect(normalized(el, 'OSD-state-value')).toBe('7 / 10 in');
+      expect(el.querySelector('[data-test-id="OSD-value"]').parentElement.textContent).toMatch(
+        /8 \/ 10 up\s*,\s*7 \/ 10 in/
+      );
+    });
+
+    it('should describe the linked numbers with tooltips', () => {
+      const el = renderOsd({ severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 });
+      const upLink = el.querySelector('[data-test-id="OSD-up-link"]');
+      const inLink = el.querySelector('[data-test-id="OSD-in-link"]');
+      expect(upLink.getAttribute('title')).toBe('View 2 down OSDs');
+      expect(upLink.getAttribute('aria-label')).toBe('View 2 down OSDs');
+      expect(inLink.getAttribute('title')).toBe('View 3 out OSDs');
+      expect(inLink.getAttribute('aria-label')).toBe('View 3 out OSDs');
+    });
+
+    it('should use singular tooltips for a single down or out OSD', () => {
+      const el = renderOsd({ severity: 'error', total: 3, up: 2, down: 1, in: 2, out: 1 });
+      expect(el.querySelector('[data-test-id="OSD-up-link"]').getAttribute('title')).toBe(
+        'View 1 down OSD'
+      );
+      expect(el.querySelector('[data-test-id="OSD-in-link"]').getAttribute('title')).toBe(
+        'View 1 out OSD'
+      );
+    });
+
+    it('should link the up and in numbers to the filtered OSD list when OSDs are down and out', () => {
+      const el = renderOsd({ severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 });
+      const upLink = el.querySelector('[data-test-id="OSD-up-link"]');
+      const inLink = el.querySelector('[data-test-id="OSD-in-link"]');
+      expect(upLink.textContent.trim()).toBe('8');
+      expect(upLink.getAttribute('href')).toBe('/osd?status=down');
+      expect(inLink.textContent.trim()).toBe('7');
+      expect(inLink.getAttribute('href')).toBe('/osd?state=out');
+    });
+
+    it('should only link the up number when OSDs are only down', () => {
+      const el = renderOsd({ severity: 'error', total: 10, up: 8, down: 2, in: 10, out: 0 });
+      expect(el.querySelector('[data-test-id="OSD-up-link"]')).not.toBeNull();
+      expect(el.querySelector('[data-test-id="OSD-in-link"]')).toBeNull();
+    });
+
+    it('should only link the in number when OSDs are only out', () => {
+      const el = renderOsd({ severity: 'error', total: 10, up: 10, down: 0, in: 8, out: 2 });
+      expect(el.querySelector('[data-test-id="OSD-up-link"]')).toBeNull();
+      expect(el.querySelector('[data-test-id="OSD-in-link"]')).not.toBeNull();
+    });
+
+    it('should not render links when all OSDs are up and in', () => {
+      const el = renderOsd({ severity: 'success', total: 10, up: 10, down: 0, in: 10, out: 0 });
+      expect(el.querySelector('[data-test-id="OSD-up-link"]')).toBeNull();
+      expect(el.querySelector('[data-test-id="OSD-in-link"]')).toBeNull();
+      expect(normalized(el, 'OSD-value')).toBe('10 / 10 up');
+    });
+
+    it('should not render links on the item labels', () => {
+      const el = renderOsd({ severity: 'success', total: 10, up: 10, down: 0, in: 10, out: 0 });
+      expect(el.querySelector('a.overview-health-card-icon-and-text')).toBeNull();
+    });
   });
 
   describe('hardware data', () => {

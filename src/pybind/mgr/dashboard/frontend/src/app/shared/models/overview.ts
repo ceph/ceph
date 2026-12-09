@@ -560,7 +560,10 @@ export function buildHealthCardVM(d: HealthSnapshotMap): HealthCardVM {
     clusterHealth,
     resiliencyHealth,
 
-    mon: { value: $localize`Quorum: ${monQuorum}/${monTotal}`, severity: SeverityIconMap[monSev] },
+    mon: {
+      value: $localize`Quorum: ${monQuorum}/${monTotal}`,
+      severity: SeverityIconMap[monSev]
+    },
     mgr: {
       value: $localize`${mgrActive} active, ${mgrStandby} standby`,
       severity: SeverityIconMap[mgrSev]
