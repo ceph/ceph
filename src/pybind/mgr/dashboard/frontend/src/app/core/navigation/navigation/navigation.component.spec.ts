@@ -87,8 +87,8 @@ describe('NavigationComponent', () => {
     spyOn(TestBed.inject(FeatureTogglesService), 'get').and.callFake(() =>
       of(everythingEnabledExcept())
     );
-    spyOn(TestBed.inject(SummaryService), 'subscribe').and.callFake(() =>
-      of({ health: { status: 'HEALTH_OK' } })
+    spyOn(TestBed.inject(SummaryService), 'subscribe').and.callFake((next) =>
+      of({ health: { status: 'HEALTH_OK' } }).subscribe(next)
     );
     spyOn(TestBed.inject(PrometheusAlertService), 'getGroupedAlerts').and.callFake(() => of([]));
     fixture = TestBed.createComponent(NavigationComponent);

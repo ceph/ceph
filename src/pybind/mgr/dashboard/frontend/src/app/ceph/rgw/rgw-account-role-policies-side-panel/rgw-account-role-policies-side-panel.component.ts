@@ -175,7 +175,7 @@ export class RgwAccountRolePoliciesSidePanelComponent {
       itemNames: [policyName],
       actionDescription: $localize`remove`,
       submitActionObservable: () => {
-        return new Observable((observer: Subscriber<any>) => {
+        return new Observable((observer: Subscriber<void>) => {
           this.rgwRoleService.deletePolicy(roleName, policyName, accountId).subscribe({
             next: () => {
               this.notificationService.show(
