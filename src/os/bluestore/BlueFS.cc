@@ -14,6 +14,7 @@
 #include "common/JSONFormatter.h"
 #include "common/perf_counters.h"
 #include "Allocator.h"
+#include "Discarder.h"
 #include "include/buffer_fwd.h"
 #include "include/ceph_assert.h"
 #include "include/intarith.h"
@@ -222,6 +223,7 @@ private:
 BlueFS::BlueFS(CephContext* cct)
   : cct(cct),
     bdev(MAX_BDEV),
+    discarder(MAX_BDEV),
     ioc(MAX_BDEV),
     alloc(MAX_BDEV),
     alloc_size(MAX_BDEV, 0),
@@ -242,10 +244,14 @@ BlueFS::~BlueFS()
     if (p)
       p->aio_wait();
   }
-  for (auto p : bdev) {
-    if (p) {
-      p->close();
-      delete p;
+  for (unsigned id = 0; id < bdev.size(); ++id) {
+    if (bdev[id]) {
+      // threads must stop before the device closes
+      discarder[id]->stop();
+      delete discarder[id];
+      discarder[id] = nullptr;
+      bdev[id]->close();
+      delete bdev[id];
     }
   }
   for (auto p : ioc) {
@@ -547,7 +553,7 @@ int BlueFS::add_block_device(unsigned id, const string& path, bool trim,
   ceph_assert(id < bdev.size());
   ceph_assert(bdev[id] == NULL);
   BlockDevice *b = BlockDevice::create(cct, path, NULL, NULL,
-				       discard_cb[id], static_cast<void*>(this), dev_name.c_str());
+				       NULL, NULL, dev_name.c_str());
   if (_shared_alloc) {
     b->set_no_exclusive_lock();
   }
@@ -556,11 +562,14 @@ int BlueFS::add_block_device(unsigned id, const string& path, bool trim,
     delete b;
     return r;
   }
+  discarder[id] = new Discarder(cct, b, dev_name,
+                                discard_cb[id], static_cast<void*>(this));
+  discarder[id]->start();
   if (trim) {
-    interval_set<uint64_t> whole_device;
-    whole_device.insert(0, b->get_size());
     dout(5) << __func__ << " trimming device:" << path << dendl;
-    b->try_discard(whole_device, false, true);
+    if (b->is_discard_supported()) {
+      b->discard(0, b->get_size());
+    }
     dout(5) << __func__ << " trimmed device:" << path << dendl;
   }
 
@@ -917,9 +926,9 @@ void BlueFS::_init_alloc()
 void BlueFS::_stop_alloc()
 {
   dout(20) << __func__ << dendl;
-  for (auto p : bdev) {
-    if (p)
-      p->discard_drain();
+  for (auto d : discarder) {
+    if (d)
+      d->drain();
   }
 
   for (size_t i = 0; i < alloc.size(); ++i) {
@@ -3883,7 +3892,7 @@ void BlueFS::_release_pending_allocations(vector<interval_set<uint64_t>>& to_rel
     }
     /* OK, now we have the guarantee alloc[i] won't be null. */
 
-    bool discard_queued = bdev[i]->try_discard(to_release[i]);
+    bool discard_queued = discarder[i]->queue(to_release[i]);
     if (!discard_queued) {
       alloc[i]->release(to_release[i]);
       if (is_shared_alloc(i)) {
@@ -4990,9 +4999,11 @@ void BlueFS::collect_alerts(osd_alert_list_t& alerts) {
   if (bdev[BDEV_DB] &&
     (!is_shared_alloc(BDEV_DB) /*BlueStore is collecting alerts for its bdev*/) ) {
     bdev[BDEV_DB]->collect_alerts(alerts, "DB");
+    discarder[BDEV_DB]->collect_alerts(alerts, "DB");
   }
   if (bdev[BDEV_WAL] /*WAL is never shared*/) {
     bdev[BDEV_WAL]->collect_alerts(alerts, "WAL");
+    discarder[BDEV_WAL]->collect_alerts(alerts, "WAL");
   }
   _update_logger_stats(); // just to have it updated more frequently
 }
@@ -5546,9 +5557,7 @@ void BlueFS::trim_free_space(const string& type, std::ostream& outss)
   }
   auto iterated_allocation = [&](size_t off, size_t len) {
     ceph_assert(len > 0);
-    interval_set<uint64_t> to_discard;
-    to_discard.union_insert(off, len);
-    bdev[bdev_id]->try_discard(to_discard, false, true);
+    bdev[bdev_id]->discard(off, len);
   };
   if (!bdev[bdev_id]) {
     outss << "device " << type << " is not configured";
