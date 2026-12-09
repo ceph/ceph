@@ -60,22 +60,19 @@ function two_stretch_pools() {
 }
 
 # osd pool stretch set, the command of earlier releases for an individual
-# stretch pool, is refused once the cluster stretch flags are set, and must
-# be refused too in the OSDMap epoch that sets them. With proposals delayed,
-# replicated pool a is created over the datacenters dc1 and dc2, which sets
-# the flags, and a second later osd pool stretch set is run for pool ind,
-# an ordinary pool on two_dc (2 hosts in each datacenter). It is refused, a
-# is created, both flags, in the OSDMap and the monmap, are set, and ind is
-# not stretched.
+# stretch pool, is refused once the cluster stretch flags are set. It is run
+# for ind, an ordinary pool on two_dc (2 hosts in each datacenter), as soon
+# as the monitors have the create of pool a, the first pool over the
+# datacenters dc1 and dc2. That create sets the flags and is proposed at
+# once, so the stretch set waits for its commit and is refused. a is
+# created, both flags, in the OSDMap and the monmap, are set, and ind is not
+# stretched.
 function TEST_stretch_set_while_stretch_mode_pending() {
     local dir=$1
 
     two_zone_cluster $dir 2 || return 1
     add_stretch_rule $dir two_dc default datacenter 2 host 2 || return 1
     ceph osd pool create ind 8 8 replicated two_dc || return 1
-    ceph tell mon.\* config set paxos_propose_interval 5 || return 1
-    # an OSDMap change just committed delays the next proposal
-    ceph osd set noout || return 1
 
     create_stretch_pool a &
     local pid=$!
