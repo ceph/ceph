@@ -15,6 +15,10 @@ release-notes:
           `osd new` now answers `EINVAL` to an empty `cephx_lockbox_secret` or
           `dmcrypt_key` given with the other, to a cephx key without a secret, to a
           zero UUID given with an OSD id, and to an OSD id of 2^31 - 1 or more.
+          `osd new` with an OSD id that is at or above both `max_osd` and
+          `mon_max_osd` is now refused with `EINVAL`, as `osd setmaxosd` is;
+          before, it created the OSD and raised `max_osd` to that id + 1. This also
+          applies to a new id named with `ceph-volume --osd-id`.
           A `tell` that reaches a monitor on a session that has not authenticated
           is now dropped without an answer, as every other message on such a session
           already is, instead of being answered with `EACCES`. `MonClient` sends a

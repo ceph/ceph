@@ -12680,6 +12680,14 @@ int OSDMonitor::prepare_command_osd_new(
        << std::numeric_limits<int32_t>::max() << ".";
     return -EINVAL;
   }
+  // a new id raises max_osd to id + 1, which `osd setmaxosd` does not
+  // allow past mon_max_osd
+  if (id >= osdmap.get_max_osd() && id >= g_conf()->mon_max_osd) {
+    ss << "invalid OSD id " << id << "; must be lower than mon_max_osd ("
+       << g_conf()->mon_max_osd << ") or than max_osd ("
+       << osdmap.get_max_osd() << ").";
+    return -EINVAL;
+  }
 
   // are we running an `osd create`-like command, or recreating
   // a previously destroyed osd?

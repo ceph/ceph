@@ -1560,6 +1560,8 @@ function test_mon_osd_create_destroy()
   ceph osd new $uuid -i $(gen_secrets_file "empty_key") 2>&1 | grep 'EINVAL'
   ceph osd new 00000000-0000-0000-0000-000000000000 $((old_maxosd+100)) 2>&1 | grep 'EINVAL'
   ceph osd new $uuid 2147483648 2>&1 | grep 'EINVAL'
+  mon_max_osd=$(ceph config get mon mon_max_osd)
+  ceph osd new $uuid $mon_max_osd 2>&1 | grep 'EINVAL'
 
   osds=$(ceph osd ls)
   id=$(ceph osd new $uuid -i $all_secrets)
