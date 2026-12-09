@@ -31,6 +31,7 @@ usr/bin/rbd
 usr/bin/rbdmap
 usr/bin/rbd-replay*
 usr/bin/ceph-post-file
+usr/bin/upmap-remapped
 usr/sbin/mount.ceph sbin
 usr/lib/ceph/compressor/*
 usr/lib/ceph/denc/*
