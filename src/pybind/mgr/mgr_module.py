@@ -211,8 +211,9 @@ class OSDMap(ceph_module.BasePyOSDMap):
     def get_crush_version(self) -> int:
         return self._get_crush_version()
 
-    def dump(self) -> Dict[str, Any]:
-        return self._dump()
+    def dump(self, with_read_balance: bool = False) -> Dict[str, Any]:
+        # read balance scores are costly on large maps, only the balancer needs them
+        return self._dump(with_read_balance=with_read_balance)
 
     def get_pools(self) -> Dict[int, Dict[str, Any]]:
         # FIXME: efficient implementation
