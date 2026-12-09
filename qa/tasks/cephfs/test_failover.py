@@ -251,35 +251,58 @@ class TestClusterResize(CephFSTestCase):
             time.sleep(1)
             self.assertEqual(self._mon_quorum(), expected)
 
-    def test_shrink_after_rmfailed(self):
-        """
-        Shrinking past a rank removed from failed must leave the mons up.
-        """
-        self.fs.grow(2)
-        quorum = self._mon_quorum()
-        # Keep rank 0 active so the map reaches the monitor's shrink path.
+    def _remove_failed_rank_1(self):
+        # Keep rank 0 active and prevent a standby from replacing rank 1.
         self.fs.set_joinable(False)
         self.fs.rank_fail(rank=1)
         self.run_ceph_cmd("mds", "rmfailed", f"{self.fs.name}:1",
                           "--yes-i-really-mean-it")
-        mds_map = self.fs.get_mds_map()
+        self._assert_rank_1_unassigned(max_mds=2, joinable=False)
+
+    def _assert_rank_1_unassigned(self, max_mds, joinable=True, rank_0_state='up:active'):
+        status = self.fs.status()
+        mds_map = self.fs.get_mds_map(status=status)
+        self.assertEqual(mds_map['max_mds'], max_mds)
+        self.assertEqual(mds_map['flags_state']['joinable'], joinable)
         self.assertEqual(mds_map['in'], [0, 1])
         self.assertEqual(mds_map['failed'], [])
-        self.assertEqual(self.fs.get_rank(rank=0)['state'], 'up:active')
-        self.assertNotIn('mds_1', mds_map['up'])
+        self.assertEqual(mds_map['damaged'], [])
+        self.assertEqual(set(mds_map['up']), {'mds_0'})
+        self.assertEqual(self.fs.get_rank(rank=0, status=status)['state'], rank_0_state)
 
+    def _wait_for_rank_1_warning(self):
+        detail = f"fs {self.fs.name} is degraded (no daemon assigned to rank 1)"
+        self.wait_for_health("FS_DEGRADED", 30, check_in_detail=detail)
+
+    def test_shrink_after_rmfailed(self):
+        """
+        Shrinking past a removed failed rank leaves the mons up and FS degraded.
+        """
+        self.fs.grow(2)
+        quorum = self._mon_quorum()
+        self._remove_failed_rank_1()
         self.fs.set_max_mds(1)
-        self.fs.set_joinable()
         self.fs.wait_for_daemons(timeout=60)
 
-        # Let the leader run maybe_resize_cluster() with rank 0 still active.
         self._assert_quorum_stable(quorum)
-        mds_map = self.fs.get_mds_map()
-        self.assertEqual(mds_map['max_mds'], 1)
-        self.assertEqual(mds_map['in'], [0, 1])
-        self.assertEqual(mds_map['failed'], [])
-        self.assertEqual(self.fs.get_rank(rank=0)['state'], 'up:active')
-        self.assertNotIn('mds_1', mds_map['up'])
+        self._assert_rank_1_unassigned(max_mds=1)
+        self._wait_for_rank_1_warning()
+
+    def test_grow_after_rmfailed(self):
+        """
+        Growing the file system must not recreate the missing rank on a standby.
+        """
+        self.fs.grow(2)
+        self._remove_failed_rank_1()
+        quorum = self._mon_quorum()
+        self.wait_until_true(self.mds_cluster.get_standby_daemons, timeout=30)
+        # Setting max_mds makes the FS joinable and requests more than the
+        # two ranks still in `in`, so a healthy map would grow here.
+        self.fs.set_max_mds(3)
+
+        self._assert_quorum_stable(quorum)
+        self._assert_rank_1_unassigned(max_mds=3)
+        self._wait_for_rank_1_warning()
 
     def test_shrink_after_fs_fail_and_rmfailed(self):
         """
@@ -300,15 +323,8 @@ class TestClusterResize(CephFSTestCase):
         # Rank 0 cannot finish resolve without a message from rank 1.
         self.fs.wait_for_state('up:resolve', rank=0, timeout=60)
         self._assert_quorum_stable(quorum)
-        status = self.fs.status()
-        mds_map = self.fs.get_mds_map(status=status)
-        self.assertEqual(mds_map['max_mds'], 1)
-        self.assertEqual(mds_map['in'], [0, 1])
-        self.assertEqual(mds_map['failed'], [])
-        self.assertEqual(set(mds_map['up']), {'mds_0'})
-        self.assertEqual(self.fs.get_rank(rank=0, status=status)['state'], 'up:resolve')
-        self.wait_for_health("FS_DEGRADED", 30,
-                             check_in_detail=f"fs {self.fs.name} is degraded")
+        self._assert_rank_1_unassigned(max_mds=1, rank_0_state='up:resolve')
+        self._wait_for_rank_1_warning()
 
     def test_up_less_than_max(self):
         """
