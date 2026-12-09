@@ -79,6 +79,34 @@ TEST(str_map, empty_values) {
   }
 }
 
+// A value that is not a string is refused and the map is left as it was,
+// with or without the plain text fallback.
+TEST(str_map, json_value_types) {
+  for (const char *json : {"{\"key\": 1}",
+                           "{\"a\": \"b\", \"key\": 1.5}",
+                           "{\"key\": true}",
+                           "{\"key\": null}",
+                           "{\"key\": [\"x\"]}",
+                           "{\"key\": {\"a\": \"b\"}}"}) {
+    for (bool fallback_to_plain : {true, false}) {
+      map<string,string> str_map = {{"old", "value"}};
+      stringstream ss;
+      ASSERT_EQ(-EINVAL, get_json_str_map(json, ss, &str_map,
+                                          fallback_to_plain)) << json;
+      ASSERT_NE(string::npos, ss.str().find("'key' must be a JSON string"))
+        << ss.str();
+      ASSERT_EQ(1u, str_map.size()) << json;
+      ASSERT_EQ("value", str_map["old"]) << json;
+    }
+  }
+  map<string,string> str_map;
+  stringstream ss;
+  ASSERT_EQ(0, get_json_str_map("{\"a\": \"b\", \"c\": \"\"}", ss, &str_map));
+  ASSERT_EQ(2u, str_map.size());
+  ASSERT_EQ("b", str_map["a"]);
+  ASSERT_EQ("", str_map["c"]);
+}
+
 /* 
  * Local Variables:
  * compile-command: "cd ../.. ; make -j4 && 

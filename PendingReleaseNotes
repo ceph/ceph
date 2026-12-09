@@ -46,6 +46,8 @@
   type other than the one the monitor reads (for example a number for
   ``format`` or a list for ``prefix``) is now answered with ``EINVAL`` and the
   name of the argument.
+  The JSON input of ``osd new`` is now refused with ``EINVAL`` when one of
+  its values is not a string.
   A ``tell`` that reaches a monitor on a session that has not authenticated
   is now dropped without an answer, as every other message on such a session
   already is, instead of being answered with ``EACCES``. ``MonClient`` sends a

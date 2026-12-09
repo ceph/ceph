@@ -50,8 +50,9 @@ using str_map_t = std::map<std::string,std::string>;
  *
  * JSON is tried first. If successfully parsed into a JSON object, it
  * is copied into **str_map** verbatim. If it is not a JSON object ( a
- * string, integer etc. ), -EINVAL is returned and **ss** is set to
- * a human readable error message.
+ * string, integer etc. ), or a value of the object is not a string,
+ * -EINVAL is returned, **ss** is set to a human readable error message
+ * and **str_map** is left unchanged.
  *
  * If **str** is no valid JSON and if **fallback_to_plain** is set to true
  * (default: true) it is assumed to be a string containing white space
