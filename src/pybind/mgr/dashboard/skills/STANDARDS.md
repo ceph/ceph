@@ -1,6 +1,9 @@
-# Ceph Dashboard Review Standards
+# Ceph Dashboard Standards
 
-Base path: `src/pybind/mgr/dashboard/`
+Shared by the `dashboard-dev`, `dashboard-test` and `dashboard-review` skills.
+
+Base path: `src/pybind/mgr/dashboard/` (paths below are relative to it, except
+`qa/...`, which is relative to the repository root)
 
 ---
 
@@ -66,7 +69,7 @@ Priority: (1) Carbon APIs/utilities → (2) global `frontend/src/styles/vendor/_
 |--------|------|
 | Utils, pipes, validators, services | Jest `*.spec.ts` |
 | Forms, wizards, conditional UI | Component spec |
-| User flow | Cypress e2e (if area has coverage) |
+| Features, user flows, tables & filtering | Always write Cypress e2e (`*.e2e-spec.ts` + `*.po.ts`) |
 | Bug fix | Regression test |
 
 ---
@@ -133,6 +136,82 @@ On `@APIRouter` endpoints:
 
 ---
 
+## Development workflow
+
+1. Find the nearest exemplar before writing new code (see Key paths).
+2. Implement following the Frontend and Backend rules above.
+3. Run the checks in the command matrix below.
+4. API changed: `tox -e openapi-fix`, then `tox -e openapi-check`.
+5. User-visible strings changed: `npm run i18n` from `frontend/`.
+6. Commit with the `mgr/dashboard:` prefix, imperative summary of 72 characters
+   or fewer, and `Signed-off-by` (`git commit -s`). See `SubmittingPatches.rst`.
+
+Do not copy legacy patterns into new code (`NgbModal`, `cd-modal`, Formly
+`form-control`, `@ApiController` in older docs).
+
+---
+
+## Testing
+
+### Command matrix
+
+Run from `src/pybind/mgr/dashboard/` unless noted.
+
+| Goal | Command |
+|------|---------|
+| Frontend lint | `cd frontend && npm run lint` |
+| Frontend auto-fix | `cd frontend && npm run fix` |
+| Frontend unit tests (CI mode) | `cd frontend && npm run test:ci` |
+| Frontend e2e (Cypress) | `./run-frontend-e2e-tests.sh` or `cd frontend && npm run e2e:ci` |
+| Backend lint | `tox -e lint` |
+| Backend unit tests | `tox -e py3` |
+| OpenAPI spec | `tox -e openapi-fix`, then `tox -e openapi-check` |
+| Backend API integration | `./run-backend-api-tests.sh` (teuthology `vstart_runner`) |
+| PR CI triggers | `jenkins test dashboard`, `jenkins test api` (one per comment) |
+
+### Test patterns and exemplars
+
+| Layer | Pattern | Exemplar |
+|-------|---------|----------|
+| Jest component | `configureTestBed()` from `testing/unit-test-helper`, `HttpClientTestingModule`, `RouterTestingModule`, `SharedModule`, `spyOn(...).and.returnValue(of(...))` | `frontend/src/app/ceph/pool/pool-list/pool-list.component.spec.ts` |
+| Jest service | `HttpTestingController`, assert URL, verb and body | `frontend/src/app/shared/api/pool.service.spec.ts` |
+| Cypress | Page object extending `PageHelper` (`*.po.ts`) plus `*.e2e-spec.ts`, `cy.login()`, `[data-testid]` selectors | `frontend/cypress/e2e/pools/` |
+| Backend unit | `ControllerTestCase`, `setup_controllers`, `_get`/`_post`/`_task_post`, `patch_orch`, `KVStoreMockMixin` | `tests/test_pool.py`, helpers in `tests/__init__.py` |
+| Backend integration | `DashboardTestCase`, `JObj`/`JList` schema checks | `qa/tasks/mgr/dashboard/test_pool.py`, helpers in `qa/tasks/mgr/dashboard/helper.py` |
+
+Rules:
+- Always write Cypress e2e tests for new features and make sure those cover most of the test cases written in the plan and conor cases as well.
+- Every bug fix gets a regression test.
+- Mock the Ceph cluster in unit tests; use `qa/tasks/mgr/dashboard/` for real-cluster behavior.
+- Validate new and changed features against a running cluster (Cephalobox or vstart) before considering them complete.
+- Report failing tests; do not weaken or delete assertions to get green.
+
+### Test cluster (Cephalobox)
+
+Cephalobox (from the `ceph-dev` repository) runs a containerized Ceph cluster with the Manager Dashboard enabled, exposing ports `8443` (Dashboard) and `3000` (Grafana).
+
+**Locating `ceph-dev`:**
+The path to `ceph-dev` varies by environment:
+1. Check the `$CEPH_DEV_DIR` environment variable if set.
+2. Check the sibling directory `../ceph-dev` relative to the Ceph repository root.
+3. If neither exists, prompt the user for their local `ceph-dev` path.
+
+**Workflow and Commands:**
+
+| Action | Command |
+|--------|---------|
+| Build UI assets | `cd frontend && npm ci && npm run build` |
+| Restart Cephalobox after build | `podman compose -f <ceph-dev-path>/docker-compose.yml --project-directory <ceph-dev-path> down && podman compose -f <ceph-dev-path>/docker-compose.yml --project-directory <ceph-dev-path> up -d cephalobox` |
+| Start Cephalobox | `podman compose -f <ceph-dev-path>/docker-compose.yml --project-directory <ceph-dev-path> up -d cephalobox` |
+| Stop Cephalobox | `podman compose -f <ceph-dev-path>/docker-compose.yml --project-directory <ceph-dev-path> down` |
+| View cluster logs | `podman logs -f cephalobox` |
+| Live UI proxy dev server | `cd frontend && npm start` (with `proxy.conf.json` targeting `https://localhost:8443`) |
+
+**Feature Validation Requirement:**
+When writing or modifying dashboard features, build UI assets (`npm run build`), restart Cephalobox by bringing it down then up to load new assets, and validate the behavior against the live Cephalobox instance (`https://localhost:8443`) with Cypress E2E tests and browser checks.
+
+---
+
 ## Severity guide
 
 | Level | Examples |
@@ -158,6 +237,22 @@ controllers/cephfs.py                 # REST + cephfs service + UI helpers
 controllers/rgw.py                    # external clients + CRUD endpoints
 services/                             # business logic
 tests/                                # Python unit tests
-qa/tasks/mgr/dashboard/               # API integration tests
+qa/tasks/mgr/dashboard/               # API integration tests (repo root: qa/tasks/mgr/dashboard/)
 openapi.yaml                          # generated API spec
 ```
+
+---
+
+## Skill hand-offs
+
+The three skills share this file, one severity vocabulary and one command matrix.
+
+| From | To | When |
+|------|----|------|
+| `dashboard-dev` | `dashboard-test` | Code written; tests needed or checks must run |
+| `dashboard-test` | `dashboard-review` | Tests and lint pass; ready for self-review |
+| `dashboard-review` | `dashboard-dev` | Blockers or should-fix findings need code changes |
+| `dashboard-review` | `dashboard-test` | Missing or failing test coverage |
+
+Roles: `dashboard-dev` and `dashboard-test` may edit files. `dashboard-review`
+is read-only unless the user explicitly asks for fixes.

@@ -1,0 +1,1 @@
+../../src/pybind/mgr/dashboard/skills/STANDARDS.md
