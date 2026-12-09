@@ -71,6 +71,7 @@ struct cpucounter_group;
 #endif
 
 class Allocator;
+class Discarder;
 class FreelistManager;
 class BlueStoreRepairer;
 class SimpleBitmap;
@@ -903,6 +904,7 @@ private:
 
   KeyValueDB *db = nullptr;
   BlockDevice *bdev = nullptr;
+  Discarder *discarder = nullptr;
   std::string freelist_type;
   FreelistManager *fm = nullptr;
 
