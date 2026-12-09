@@ -169,6 +169,16 @@ Run from `src/pybind/mgr/dashboard/` unless noted.
 | Backend API integration | `./run-backend-api-tests.sh` (teuthology `vstart_runner`) |
 | PR CI triggers | `jenkins test dashboard`, `jenkins test api` (one per comment) |
 
+### Run checks efficiently
+
+Every check costs time and tokens. Across `dashboard-dev`, `dashboard-test`, `dashboard-review` and `dashboard-pr`:
+
+- Run a check once per state of the code. Do not repeat a passing check unless files changed afterwards; reuse and cite the earlier result.
+- Narrow first: one spec (`npx jest <spec>`), related specs (`npx jest --findRelatedTests <files>`), `npx prettier --check <files>`, `npx eslint <files>`.
+- Run the full suite (`npm run test:ci`, `tox -e py3`) and the full `npm run lint` once, at the end, only when the change is broad. CI runs them again on the PR.
+- Do not rebuild the UI or restart Cephalobox unless frontend sources changed since the last build. Use `dashboard-pr/scripts/record-demo.sh`, which skips unchanged steps.
+- Keep output short: do not paste long logs. Report pass/fail and the first failing lines.
+
 ### Test patterns and exemplars
 
 | Layer | Pattern | Exemplar |

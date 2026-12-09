@@ -2,9 +2,15 @@
 # Record a PR demo of a dashboard feature against Cephalobox using Cypress.
 #
 # Usage:
-#   record-demo.sh [--spec <demo-file>] [--skip-build] [--skip-restart] [--pause <ms>]
+#   record-demo.sh [--spec <demo-file>] [--skip-build] [--skip-restart] [--force] [--pause <ms>]
 #
 # Without --spec, the most recently modified cypress/demo/*.demo.ts is used.
+#
+# To keep runs fast and the console output short, the script:
+#   - runs `npm ci` only when node_modules is missing or older than package-lock.json
+#   - skips the UI build when dist/ is newer than every file in src/ (use --force to override)
+#   - skips the Cephalobox restart when nothing was rebuilt and the dashboard is already up
+#   - writes the build and Cypress output to a log file and prints only its tail
 #
 # Output (git-ignored, under frontend/cypress/videos/):
 #   <name>.mp4   Cypress recording (kept even when the run passes)
@@ -23,7 +29,10 @@ REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
 SPEC=""
 SKIP_BUILD=false
 SKIP_RESTART=false
+FORCE=false
 PAUSE_MS=2500
+LOG_DIR="$(mktemp -d)"
+trap 'rm -rf "${LOG_DIR}"' EXIT
 DASHBOARD_URL="${DASHBOARD_URL:-https://localhost:8443/}"
 
 while [[ $# -gt 0 ]]; do
@@ -31,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --spec) SPEC="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=true; shift ;;
     --skip-restart) SKIP_RESTART=true; shift ;;
+    --force) FORCE=true; shift ;;
     --pause) PAUSE_MS="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -61,23 +71,53 @@ if [[ -z "${SPEC}" ]]; then
   echo "Using demo spec: ${SPEC}"
 fi
 
-# 2. Build UI assets
+dashboard_up() {
+  curl -sk -o /dev/null --max-time 5 -w '%{http_code}' "${DASHBOARD_URL}" | grep -q '^200$'
+}
+
+# Run a command quietly; print only the tail of its output when it fails.
+quiet() {
+  local log="${LOG_DIR}/$1.log"; shift
+  if ! "$@" >"${log}" 2>&1; then
+    echo "FAILED: $*" >&2
+    tail -n 40 "${log}" >&2
+    exit 1
+  fi
+}
+
+# 2. Build UI assets (only when something changed)
+BUILT=false
 if [[ "${SKIP_BUILD}" == false ]]; then
-  npm ci
-  npm run build
+  if [[ ! -d node_modules || package-lock.json -nt node_modules ]]; then
+    echo "Installing dependencies (npm ci) ..."
+    quiet npm-ci npm ci
+  fi
+  if [[ "${FORCE}" == true || ! -d dist/browser ]] || \
+     [[ -n "$(find src package.json angular.json -newer dist/browser -type f -print -quit)" ]]; then
+    echo "Building UI ..."
+    quiet build npm run build
+    BUILT=true
+  else
+    echo "dist/ is up to date, skipping the build."
+  fi
 fi
 
-# 3. Restart Cephalobox so it serves the new assets
+# 3. Restart Cephalobox so it serves the new assets (only when they changed)
 if [[ "${SKIP_RESTART}" == false ]]; then
-  compose down
-  compose up -d cephalobox
+  if [[ "${BUILT}" == true ]] || ! dashboard_up; then
+    echo "Restarting Cephalobox ..."
+    quiet compose-down compose down
+    quiet compose-up compose up -d cephalobox
+  else
+    echo "Cephalobox is up and the build is unchanged, skipping the restart."
+  fi
 fi
 
 # 4. Wait for the dashboard (max ~10 min)
 echo "Waiting for ${DASHBOARD_URL} ..."
 READY=false
 for _ in $(seq 1 120); do
-  if curl -sk -o /dev/null --max-time 5 -w '%{http_code}' "${DASHBOARD_URL}" | grep -q '^200$'; then
+  if dashboard_up; then
     READY=true
     break
   fi
@@ -90,7 +130,8 @@ fi
 
 # 5. Record. KEEP_VIDEO stops cypress.config.ts from deleting the video of a passing spec.
 rm -f "cypress/videos/$(basename "${SPEC}")."*
-npx cypress run -b electron --headless \
+echo "Recording ${SPEC} ..."
+quiet cypress npx cypress run -b electron --headless \
   --config "baseUrl=${DASHBOARD_URL},specPattern=${SPEC},retries=0" \
   --env "KEEP_VIDEO=true,DEMO_PAUSE=${PAUSE_MS}" \
   --spec "${SPEC}"

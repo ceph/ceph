@@ -62,10 +62,11 @@ Open the exemplar for the layer first and copy its structure.
 
 ## 3. Run the checks
 
-Use the command matrix in [STANDARDS.md](../STANDARDS.md#testing). Run the narrowest command first, then the wider one.
+Use the command matrix in [STANDARDS.md](../STANDARDS.md#testing). Follow [Run checks efficiently](../STANDARDS.md#run-checks-efficiently): run the narrowest command first, run each check once per state of the code, and run a wide command only once at the end when the change is broad.
 
 - One frontend spec: `cd frontend && npx jest path/to/file.spec.ts`
-- Frontend suite and lint: `cd frontend && npm run test:ci` and `npm run lint`
+- Specs touched by changed sources: `cd frontend && npx jest --findRelatedTests <changed .ts files>`
+- Full frontend suite and lint (once, at the end, only for broad changes): `cd frontend && npm run test:ci` and `npm run lint`
 - One backend test: `tox -e py3 -- tests/test_pool.py`
 - Backend suite and lint: `tox -e py3` and `tox -e lint` from `src/pybind/mgr/dashboard/`
 - API changed: `tox -e openapi-fix`, then `tox -e openapi-check`
@@ -78,7 +79,7 @@ Never claim a command passed unless you ran it and saw the result.
 For Cypress e2e tests, API integration tests, or validating that new/modified features work against a live Ceph cluster, use Cephalobox from `ceph-dev`.
 
 1. **Locate `ceph-dev`:** Check `$CEPH_DEV_DIR`, check `../ceph-dev`, or ask the user for their path.
-2. **Build frontend assets:** `cd frontend && npm ci && npm run build`.
+2. **Build frontend assets:** `cd frontend && npm run build` (run `npm ci` only when `node_modules` is missing or `package-lock.json` changed). Skip the build and restart when no frontend source changed since the last build.
 3. **Restart Cephalobox (bring down then up):**
    ```bash
    podman compose -f <ceph-dev-path>/docker-compose.yml --project-directory <ceph-dev-path> down && \

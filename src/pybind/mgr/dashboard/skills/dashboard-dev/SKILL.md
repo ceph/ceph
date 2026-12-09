@@ -50,11 +50,11 @@ Details in the Backend section of [STANDARDS.md](../STANDARDS.md).
 
 1. State the plan briefly: which files change and which exemplar is followed.
 2. Implement in small steps. Keep changes limited to what was asked; do not refactor unrelated legacy code.
-3. Run the quick checks from the command matrix in [STANDARDS.md](../STANDARDS.md#testing):
-   - Frontend: `cd frontend && npm run lint`
+3. Run quick checks on the changed files only, per [Run checks efficiently](../STANDARDS.md#run-checks-efficiently). Leave the full lint and test suites to `dashboard-test`:
+   - Frontend: `cd frontend && npx prettier --check <files> && npx eslint <files>`
    - Backend: `tox -e lint` from `src/pybind/mgr/dashboard/`
 4. If you added user-visible strings, run `npm run i18n` from `frontend/`.
-5. For UI changes, verify the build with `npm run build` from `frontend/` and restart Cephalobox by bringing it down then up (`podman compose ... down && podman compose ... up -d cephalobox`) to load new assets.
+5. For UI changes, verify the build with `npm run build` from `frontend/` and restart Cephalobox by bringing it down then up (`podman compose ... down && podman compose ... up -d cephalobox`) to load new assets. Do this once, after the last source edit, not after every change.
 6. Hand off to `dashboard-test` to add or update tests (including unit and Cypress e2e tests), validate against Cephalobox, and run full checks. New logic without tests is not finished.
 7. Offer `dashboard-review` for a read-only self-review before the PR is opened.
 

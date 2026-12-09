@@ -28,21 +28,27 @@ Companion skills: `dashboard-dev`, `dashboard-test` (run Cephalobox and the chec
 2. Separate files that belong to this change from unrelated or untracked files (plans, scratch notes, binaries such as `src/cephadm/cephadm`). List the unrelated ones and leave them unstaged.
 3. If the change mixes logical changes (for example a feature plus a skills update), propose one commit per logical change, as `SubmittingPatches.rst` asks.
 
-### 2. Run the checks
+### 2. Run the checks (once, and only what is needed)
 
-Use the command matrix in [STANDARDS.md](../STANDARDS.md#testing). For frontend changes at minimum:
+Do not re-run a check that already passed in this session on the same files (for example, `dashboard-test` just ran it). Say which results you reuse. Run only what is missing or stale, and keep the output short.
+
+Use the command matrix in [STANDARDS.md](../STANDARDS.md#testing). For frontend changes, run the narrow checks on the changed files, not the full suite:
 
 ```bash
 cd src/pybind/mgr/dashboard/frontend
-npm run lint
-npx jest <affected specs>
+npx prettier --check $(git diff HEAD --name-only --relative -- . | grep -E '\.(ts|html|scss)$')
+npx jest --findRelatedTests $(git diff HEAD --name-only --relative -- . | grep -E '\.ts$')
 ```
+
+Run the full `npm run lint` once, only when no earlier lint result covers the final state of the files. Never run `npm run test:ci` here; it is the slowest check and CI covers it.
 
 Fix real failures before continuing. Hand back to `dashboard-dev` or `dashboard-test` when production code or tests need work.
 
 ### 3. Record the demo (UI features)
 
 Skip only for changes with no visible UI behavior, and say so in the PR text.
+
+**Always record through `scripts/record-demo.sh`.** Do not run `npm ci`, `npm run build`, `podman compose` or `cypress run` by hand for the demo. The script does all of it, skips steps that are not needed, and prints only a short log.
 
 1. Make sure a demo spec exists in `frontend/cypress/demo/*.demo.ts`. Demo specs are not part of the regular e2e suite (they do not match `*-spec.ts`). Copy `osds-url-filter.demo.ts` as the template:
    - Walk through the user flow end to end, with a `pause()` between steps so the recording is readable.
@@ -54,7 +60,7 @@ Skip only for changes with no visible UI behavior, and say so in the PR text.
    src/pybind/mgr/dashboard/skills/dashboard-pr/scripts/record-demo.sh [--spec cypress/demo/<name>.demo.ts] [--pause 2500]
    ```
 
-   Without `--spec`, the script uses the most recently modified `cypress/demo/*.demo.ts`. It builds the UI, restarts Cephalobox (found through `$CEPH_DEV_DIR` or `../ceph-dev`), waits for the dashboard, runs Cypress headless with `KEEP_VIDEO=true`, and converts the MP4 to a GIF with ffmpeg. Use `--skip-build --skip-restart` only when the running Cephalobox already serves the current build.
+   Without `--spec`, the script uses the most recently modified `cypress/demo/*.demo.ts`. It runs `npm ci` only when dependencies changed, builds the UI only when `src/` is newer than `dist/`, restarts Cephalobox (found through `$CEPH_DEV_DIR` or `../ceph-dev`) only after a rebuild or when it is down, waits for the dashboard, runs Cypress headless with `KEEP_VIDEO=true`, and converts the MP4 to a GIF with ffmpeg. Build and Cypress output goes to a temp log; only the tail is printed on failure. Use `--force` to rebuild anyway, and `--skip-build --skip-restart` when the running Cephalobox already serves the current build.
 3. The run must pass. A failing demo means the feature or the demo is wrong: fix it, do not skip it. Look at the failure screenshot in `frontend/cypress/screenshots/`.
 4. Report the output paths and sizes (`frontend/cypress/videos/<name>.mp4` and `.gif`). GitHub accepts an MP4 up to 10 MB by drag and drop into the PR description. These files are git-ignored and are attached by the user, not committed.
 
@@ -71,13 +77,13 @@ mgr/dashboard: <imperative summary, max 72 characters>
 
 Fixes: https://tracker.ceph.com/issues/<id>
 
-Assisted-by: <AGENT_NAME>-<AGENT_VERSION>[:<MODEL_NAME>] [TOOLS...]
+Assisted-by: <AGENT_NAME>
 Signed-off-by: <git user.name> <git user.email>
 ```
 
 - Title: component prefix (`mgr/dashboard:`), imperative mood, no trailing period.
 - `Fixes:` is required for bug fixes. For features, ask for a tracker URL, or leave the line out when none exists. Never invent a ticket number.
-- `Assisted-by:` is required when an AI tool contributed (see `ai-coding-assistants.rst`). Use the real agent name and version, for example `IBM-Bob-v<version>`. Ask the user if the version is unknown.
+- `Assisted-by:` names the AI tool only, for example `Assisted-by: IBM-Bob`. Do not include the tool or model version, and do not ask the user for it.
 - The `Signed-off-by:` line is added by `git commit -s` from `git config user.name` and `user.email`. Check both are set with `git config --get user.name` and `git config --get user.email`. Stop and ask if either is empty.
 
 ### 5. Get approval (mandatory gate)
