@@ -285,7 +285,7 @@ class OsdTest(ControllerTestCase):
 
     def test_get_osd_map_does_not_mutate_mgr_data(self):
         # mgr.get('osd_map') may return shared cached objects
-        osds = [OsdHelper._gen_osd_map_osd(i) for i in (0, 1)]
+        osds = list(OsdHelper.gen_osdmap([0, 1]).values())
         for osd in osds:
             del osd['id']  # real osd_map entries have no 'id'
         with mock.patch.object(mgr, 'get', return_value={'osds': osds}):
