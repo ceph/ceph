@@ -427,6 +427,34 @@ CtPtr ProtocolV2::_fault() {
   return nullptr;
 }
 
+// Called by another connection, holding connection->lock: the peer has just
+// connected to us, so if this connection is waiting out its reconnect
+// backoff, reconnect now.
+void ProtocolV2::skip_reconnect_backoff() {
+  if (state != START_CONNECT || connection->register_time_events.empty()) {
+    return;
+  }
+  AsyncConnectionRef conn(connection);
+  connection->center->submit_to(
+      connection->center->get_id(),
+      [conn, this]() {
+        std::unique_lock<std::mutex> l(conn->lock);
+        // the time events belong to the connection's own event center
+        if (!conn->center->in_thread() || state != START_CONNECT ||
+            conn->register_time_events.empty()) {
+          return;
+        }
+        ldout(cct, 1) << "skip_reconnect_backoff reconnecting now" << dendl;
+        for (auto id : conn->register_time_events) {
+          conn->center->delete_time_event(id);
+        }
+        conn->register_time_events.clear();
+        l.unlock();
+        conn->process();
+      },
+      true);
+}
+
 void ProtocolV2::prepare_send_message(uint64_t features, const MessageRef& m) {
   ldout(cct, 20) << __func__ << " m=" << *m << dendl;
 
@@ -2716,6 +2744,11 @@ CtPtr ProtocolV2::handle_existing_connection(const AsyncConnectionRef& existing)
                   << peer_global_seq
                   << " existing->peer_global_seq=" << exproto->peer_global_seq
                   << ", stopping this connection." << dendl;
+    // Either a late attempt that lost a connection race to a newer one, or
+    // the peer restarted at the same address (monitors bind with nonce 0)
+    // and its global_seq started again. Only the peer can tell which: it
+    // resumes or resets our session when we reconnect.
+    exproto->skip_reconnect_backoff();
     stop();
     connection->dispatch_queue->queue_reset(connection);
     return nullptr;
