@@ -801,6 +801,9 @@ public:
     // Read once per mount. ObjectDataHandler is built per data op, and
     // looking this up by string on each _write showed up in profiles.
     const extent_len_t delta_based_overwrite_max_extent_size;
+    // seastore_debug_inject_read_err, read once per mount. The read path
+    // checks this before touching the injected-error sets.
+    const bool debug_inject_read_err;
     bool is_test;
 
     Device* primary_device = nullptr;

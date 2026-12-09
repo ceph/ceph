@@ -570,3 +570,5 @@ options:
   level: dev
   default: false
   desc: Inject read errors for testing scrub and repair functionality
+  flags:
+  - startup
