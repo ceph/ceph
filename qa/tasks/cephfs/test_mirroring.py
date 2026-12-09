@@ -300,7 +300,8 @@ class TestMirroring(CephFSTestCase):
                           "import", fs_name, token)
 
     def create_super_key(self, peer_uuid, caps=None):
-        """create the super-key a per-share peer authenticates with"""
+        """create a super-key; per-share peers cannot hold one until mirror
+        daemons fetch per-share keys"""
         client_name = f'client.mirror_peer.{peer_uuid}'
         if caps is None:
             caps = ['mon', f'allow r, allow command "auth get" with entity prefix '
@@ -321,6 +322,20 @@ class TestMirroring(CephFSTestCase):
     def mirror_omap_value(self, key):
         return json.loads(self.fs.radosmo(['getomapval', 'cephfs_mirror', key, '-'],
                                           stdout=BytesIO()))
+
+    def omap_peer_uuids(self):
+        """uuids of the per-share peers of the primary file system"""
+        return [k[len('peer_'):] for k in self.mirror_omap_keys('peer_')]
+
+    def remote_mirror_info(self):
+        """the claim (ceph.mirror.info) on the secondary file system's root,
+        read through mount_b, which setup_mount_b() mounted there"""
+        return self.mount_b.getfattr('.', 'ceph.mirror.info')
+
+    def primary_mirror_info(self):
+        """the claim value the primary file system writes"""
+        fsid = self.get_ceph_cmd_stdout('fsid').strip()
+        return f'cluster_id={fsid} fs_id={self.primary_fs_id}'
 
     def config_key_exists(self, key):
         try:
@@ -2457,30 +2472,36 @@ class TestMirroring(CephFSTestCase):
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
     def test_cephfs_mirror_per_share_peer_bootstrap(self):
-        """Test a per-share peer: token from a super-key, import into the mirror object"""
+        """Test a per-share peer holding the typical key: import into the mirror object
+        and claim the remote file system"""
         self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
-        peer_uuid = str(uuid.uuid4())
-        other_uuid = str(uuid.uuid4())
-        super_keys = [self.create_super_key(peer_uuid), self.create_super_key(other_uuid)]
-        secret_key = f'cephfs/mirror/peer/{self.primary_fs_name}/{peer_uuid}'
+        self.setup_mount_b(mds_perm='rw')
+        client_name = 'client.mirror_share_peer'
+        other_client = 'client.mirror_share_peer2'
         try:
-            token = self.bootstrap_per_share_peer(self.secondary_fs_name, super_keys[0], "site-remote")
+            token = self.bootstrap_per_share_peer(self.secondary_fs_name, client_name, "site-remote")
             token_dct = json.loads(base64.b64decode(token))
-            self.assertEqual(token_dct['user'], super_keys[0])
-            self.assertEqual(token_dct['peer_uuid'], peer_uuid)
+            self.assertEqual(token_dct['user'], client_name)
             self.assertEqual(token_dct['auth_mode'], 'per_share')
+            self.assertEqual(token_dct['credential'], 'fs_key')
             self.assertEqual(token_dct['filesystem'], self.secondary_fs_name)
+            # the uuid of a peer holding the typical key is made at import
+            self.assertNotIn('peer_uuid', token_dct)
 
-            # the super-key reaches the remote through its monitors only
             self.import_peer(self.primary_fs_name, token)
+            [peer_uuid] = self.omap_peer_uuids()
+            secret_key = f'cephfs/mirror/peer/{self.primary_fs_name}/{peer_uuid}'
             record = self.mirror_omap_value(f'peer_{peer_uuid}')
             self.assertEqual(record, {'version': 1,
-                                      'client_name': super_keys[0],
+                                      'client_name': client_name,
                                       'site_name': 'site-remote',
                                       'remote_fsid': token_dct['fsid'],
                                       'remote_fs_name': self.secondary_fs_name,
-                                      'auth_mode': 'per_share'})
+                                      'auth_mode': 'per_share',
+                                      'credential': 'fs_key'})
             self.assertTrue(self.config_key_exists(secret_key))
+            # the key reaches the whole remote file system, so the peer claims it
+            self.assertEqual(self.remote_mirror_info(), self.primary_mirror_info())
             # per-share peers stay out of the fs map
             fs_map = self.fs.status().get_fsmap_byname(self.primary_fs_name)
             self.assertEqual(fs_map['mirror_info']['peers'], {})
@@ -2490,31 +2511,31 @@ class TestMirroring(CephFSTestCase):
 
             # importing the same token again changes nothing
             self.import_peer(self.primary_fs_name, token)
+            self.assertEqual(self.omap_peer_uuids(), [peer_uuid])
             self.assertEqual(self.mirror_omap_value(f'peer_{peer_uuid}'), record)
 
             # one per-share peer per remote file system
-            other_token = self.bootstrap_per_share_peer(self.secondary_fs_name, super_keys[1],
+            other_token = self.bootstrap_per_share_peer(self.secondary_fs_name, other_client,
                                                         "site-remote")
             self.assert_ceph_cmd_errno(errno.EEXIST, "fs", "snapshot", "mirror", "peer_bootstrap",
                                        "import", self.primary_fs_name, other_token)
-            self.assertEqual(self.mirror_omap_keys('peer_'), [f'peer_{peer_uuid}'])
+            self.assertEqual(self.omap_peer_uuids(), [peer_uuid])
 
-            # removing the peer drops its record and its secret
+            # removing the peer drops its record, its secret and its claim
             self.run_ceph_cmd("fs", "snapshot", "mirror", "peer_remove", self.primary_fs_name, peer_uuid)
-            self.assertEqual(self.mirror_omap_keys('peer_'), [])
+            self.assertEqual(self.omap_peer_uuids(), [])
             self.assertFalse(self.config_key_exists(secret_key))
+            self.assertIsNone(self.remote_mirror_info())
         finally:
-            for client_name in super_keys:
-                self.run_ceph_cmd('auth', 'rm', client_name)
+            for name in (client_name, other_client):
+                self.run_ceph_cmd('auth', 'rm', name)
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
-    def test_cephfs_mirror_per_share_bootstrap_bad_super_key(self):
-        """Test that peer_bootstrap create refuses an unsuitable super-key"""
+    def test_cephfs_mirror_per_share_super_key(self):
+        """Test that peer_bootstrap create checks a super-key, and that import refuses
+        one until mirror daemons fetch per-share keys"""
         create = ["fs", "snapshot", "mirror", "peer_bootstrap", "create", self.secondary_fs_name]
-        # not named client.mirror_peer.<uuid>
-        self.assert_ceph_cmd_errno(errno.EINVAL, *create, "client.mirror_remote", "site-remote",
-                                   "per_share")
-        # named correctly but not created
+        # named like a super-key but not created
         self.assert_ceph_cmd_errno(errno.ENOENT, *create, f'client.mirror_peer.{uuid.uuid4()}',
                                    "site-remote", "per_share")
         # holds MDS caps
@@ -2524,24 +2545,40 @@ class TestMirroring(CephFSTestCase):
         finally:
             self.run_ceph_cmd('auth', 'rm', client_name)
 
-    def test_cephfs_mirror_per_share_peer_disable(self):
-        """Test that disabling mirroring removes per-share peers but keeps share mappings"""
+        # a valid super-key makes a token, but no peer
         self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
-        peer_uuid = str(uuid.uuid4())
-        client_name = self.create_super_key(peer_uuid)
+        client_name = self.create_super_key(str(uuid.uuid4()))
+        try:
+            token = self.bootstrap_per_share_peer(self.secondary_fs_name, client_name, "site-remote")
+            self.assertEqual(json.loads(base64.b64decode(token))['credential'], 'super_key')
+            self.assert_ceph_cmd_errno(errno.EOPNOTSUPP, "fs", "snapshot", "mirror", "peer_bootstrap",
+                                       "import", self.primary_fs_name, token)
+            self.assertEqual(self.omap_peer_uuids(), [])
+        finally:
+            self.run_ceph_cmd('auth', 'rm', client_name)
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_per_share_peer_disable(self):
+        """Test that disabling mirroring removes per-share peers but keeps share mappings
+        and the claim on the remote file system, as it does for a legacy peer"""
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.setup_mount_b(mds_perm='rw')
+        client_name = 'client.mirror_share_peer'
         self.mount_a.run_shell(["mkdir", "d0"])
         try:
             token = self.bootstrap_per_share_peer(self.secondary_fs_name, client_name, "site-remote")
             self.import_peer(self.primary_fs_name, token)
-            self.assertEqual(self.mirror_omap_keys('peer_'), [f'peer_{peer_uuid}'])
+            [peer_uuid] = self.omap_peer_uuids()
             self.run_ceph_cmd("fs", "snapshot", "mirror", "add", self.primary_fs_name, "/d0", peer_uuid)
 
             self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
-            self.assertEqual(self.mirror_omap_keys('peer_'), [])
+            self.assertEqual(self.omap_peer_uuids(), [])
             self.assertFalse(self.config_key_exists(
                 f'cephfs/mirror/peer/{self.primary_fs_name}/{peer_uuid}'))
-            # the mapping stays, so importing the same token again restores the share
+            # the mapping stays; an import makes a new peer uuid, so the directory
+            # has to be removed and added again to reach a new peer
             self.assertEqual(self.mirror_omap_value('share_/d0'), {'version': 1, 'peer_uuid': peer_uuid})
+            self.assertEqual(self.remote_mirror_info(), self.primary_mirror_info())
 
             # the peer does not come back with the next enable
             self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
@@ -2562,12 +2599,12 @@ class TestMirroring(CephFSTestCase):
     def test_cephfs_mirror_add_dir_with_per_share_peer(self):
         """Test mapping directories to a per-share peer with fs snapshot mirror add"""
         self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
-        peer_uuid = str(uuid.uuid4())
-        client_name = self.create_super_key(peer_uuid)
+        client_name = 'client.mirror_share_peer'
         self.mount_a.run_shell(["mkdir", "d0", "d1", "d2", "d3"])
         try:
             token = self.bootstrap_per_share_peer(self.secondary_fs_name, client_name, "site-remote")
             self.import_peer(self.primary_fs_name, token)
+            [peer_uuid] = self.omap_peer_uuids()
 
             # an explicit per-share peer
             self.run_ceph_cmd("fs", "snapshot", "mirror", "add", self.primary_fs_name, "/d0", peer_uuid)
@@ -2607,6 +2644,8 @@ class TestMirroring(CephFSTestCase):
             self.run_ceph_cmd("fs", "snapshot", "mirror", "remove", self.primary_fs_name, "/d2")
             self.peer_remove(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph",
                              verify_dircount=False)
+            # both peers held the one claim, and the legacy peer_remove dropped it;
+            # releasing an already dropped claim does not fail
             self.run_ceph_cmd("fs", "snapshot", "mirror", "peer_remove", self.primary_fs_name, peer_uuid)
         finally:
             self.run_ceph_cmd('auth', 'rm', client_name)
@@ -2617,8 +2656,7 @@ class TestMirroring(CephFSTestCase):
         """Test that a directory mapped to a per-share peer waits for a mirror daemon
         supporting per-share peers, while an unmapped directory maps as before"""
         self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
-        peer_uuid = str(uuid.uuid4())
-        client_name = self.create_super_key(peer_uuid)
+        client_name = 'client.mirror_share_peer'
         self.mount_a.run_shell(["mkdir", "d0", "d1"])
         try:
             # the mirror daemon in this build does not advertise per_share yet
@@ -2636,6 +2674,7 @@ class TestMirroring(CephFSTestCase):
             self.run_ceph_cmd("fs", "snapshot", "mirror", "add", self.primary_fs_name, "/d0")
             token = self.bootstrap_per_share_peer(self.secondary_fs_name, client_name, "site-remote")
             self.import_peer(self.primary_fs_name, token)
+            [peer_uuid] = self.omap_peer_uuids()
             self.run_ceph_cmd("fs", "snapshot", "mirror", "add", self.primary_fs_name, "/d1", peer_uuid)
 
             stalled = {'state': 'stalled',
