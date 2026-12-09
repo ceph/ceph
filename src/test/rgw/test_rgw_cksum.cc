@@ -1020,6 +1020,171 @@ TEST_F(CksumCombinerFixture, Test1) {
   }
 } /* CksumCombinerFixture, Test1 */
 
+TEST(SysCksum, HelpersAndEncoding)
+{
+  // is_crc
+  ASSERT_TRUE(is_crc(Type::crc32));
+  ASSERT_TRUE(is_crc(Type::crc32c));
+  ASSERT_TRUE(is_crc(Type::crc64nvme));
+  ASSERT_FALSE(is_crc(Type::sha256));
+  ASSERT_FALSE(is_crc(Type::sha1));
+  ASSERT_FALSE(is_crc(Type::none));
+
+  // compute a CRC64NVME and a CRC32C digest over sample bytes
+  auto dv64 = digest_factory(Type::crc64nvme);
+  auto* d64 = get_digest(dv64);
+  d64->Update(reinterpret_cast<const unsigned char*>(lorem.data()), lorem.size());
+  auto ck64 = finalize_digest(d64, Type::crc64nvme);
+  ck64.flags = Cksum::FLAG_V2 | Cksum::FLAG_FULL_OBJECT;
+
+  auto ck64_combined = ck64;
+  ck64_combined.flags = Cksum::FLAG_V2 | Cksum::FULL_OBJECT_MASK;
+  ASSERT_TRUE(equal_digest(ck64, ck64_combined));
+
+  auto ck64_comp = ck64;
+  ck64_comp.flags = Cksum::FLAG_V2 | Cksum::COMPOSITE_MASK;
+  ASSERT_TRUE(is_full_object_cksum(ck64, false));
+  ASSERT_TRUE(is_full_object_cksum(ck64_combined, true));
+  ASSERT_FALSE(is_full_object_cksum(ck64_comp, true));
+  ASSERT_TRUE(is_full_object_cksum(ck64_comp, false));
+
+  // legacy v1 (FLAG_V2 unset) multipart checksum is treated as COMPOSITE
+  auto ck_v1 = ck64;
+  ck_v1.flags = 0;
+  ASSERT_FALSE(is_full_object_cksum(ck_v1, true));
+  ASSERT_TRUE(is_full_object_cksum(ck_v1, false));
+
+  // cksum_satisfies_sys deduplication check
+  ASSERT_TRUE(cksum_satisfies_sys(ck64, Type::crc64nvme, false));
+  ASSERT_TRUE(cksum_satisfies_sys(ck64_combined, Type::crc64nvme, true));
+  ASSERT_FALSE(cksum_satisfies_sys(ck64_comp, Type::crc64nvme, true));
+  ASSERT_FALSE(cksum_satisfies_sys(ck64, Type::crc32c, false));
+  ASSERT_FALSE(cksum_satisfies_sys(ck64, Type::none, false));
+
+  // decode_attr_cksum on map<string, bufferlist>
+  std::map<std::string, bufferlist> attrs;
+  ASSERT_FALSE(rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_SYS_CKSUM).has_value());
+  {
+    bufferlist bl;
+    ck64.encode(bl);
+    attrs[RGW_ATTR_SYS_CKSUM] = std::move(bl);
+  }
+  auto decoded = rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_SYS_CKSUM);
+  ASSERT_TRUE(decoded.has_value());
+  ASSERT_TRUE(equal_digest(*decoded, ck64));
+
+  // malformed bufferlist returns std::nullopt
+  bufferlist bad;
+  bad.append("not-a-cksum");
+  attrs[RGW_ATTR_SYS_CKSUM] = std::move(bad);
+  ASSERT_FALSE(rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_SYS_CKSUM).has_value());
+
+  // multipart_upload_info v5 encode/decode round-trip
+  multipart_upload_info mui;
+  mui.cksum_type = Type::sha256;
+  mui.cksum_flags = Cksum::FLAG_COMPOSITE;
+  mui.sys_cksum_type = Type::crc64nvme;
+  bufferlist mbl;
+  encode(mui, mbl);
+  multipart_upload_info mui2;
+  auto miter = mbl.cbegin();
+  decode(mui2, miter);
+  ASSERT_EQ(mui2.cksum_type, Type::sha256);
+  ASSERT_EQ(mui2.cksum_flags, Cksum::FLAG_COMPOSITE);
+  ASSERT_EQ(mui2.sys_cksum_type, Type::crc64nvme);
+
+  // RGWUploadPartInfo v8 encode/decode round-trip
+  RGWUploadPartInfo upi;
+  upi.num = 1;
+  upi.size = lorem.size();
+  upi.accounted_size = lorem.size();
+  upi.cksum = ck64;
+  upi.sys_cksum = ck64_combined;
+  bufferlist ubl;
+  encode(upi, ubl);
+  RGWUploadPartInfo upi2;
+  auto uiter = ubl.cbegin();
+  decode(upi2, uiter);
+  ASSERT_TRUE(upi2.cksum.has_value());
+  ASSERT_TRUE(upi2.sys_cksum.has_value());
+  ASSERT_TRUE(equal_digest(*upi2.sys_cksum, ck64_combined));
+
+  // Backward-compat: v4 multipart_upload_info decodes with sys_cksum_type == none
+  {
+    bufferlist v4bl;
+    ENCODE_START(4, 1, v4bl);
+    rgw_placement_rule pr;
+    encode(pr, v4bl);
+    encode(false, v4bl);
+    encode(false, v4bl);
+    RGWObjectRetention ret;
+    RGWObjectLegalHold lh;
+    encode(ret, v4bl);
+    encode(lh, v4bl);
+    encode(uint16_t(Type::crc64nvme), v4bl);
+    encode(uint16_t(Cksum::FLAG_FULL_OBJECT), v4bl);
+    ENCODE_FINISH(v4bl);
+
+    multipart_upload_info decoded_v4;
+    auto it = v4bl.cbegin();
+    decode(decoded_v4, it);
+    ASSERT_EQ(decoded_v4.cksum_type, Type::crc64nvme);
+    ASSERT_EQ(decoded_v4.cksum_flags, Cksum::FLAG_FULL_OBJECT);
+    ASSERT_EQ(decoded_v4.sys_cksum_type, Type::none);
+  }
+
+  // Backward-compat: v7 RGWUploadPartInfo decodes with sys_cksum == nullopt
+  {
+    bufferlist v7bl;
+    ENCODE_START(7, 2, v7bl);
+    encode(uint32_t(2), v7bl);
+    encode(uint64_t(1024), v7bl);
+    encode(std::string("etag2"), v7bl);
+    encode(ceph::real_time{}, v7bl);
+    RGWObjManifest m;
+    encode(m, v7bl);
+    RGWCompressionInfo ci;
+    encode(ci, v7bl);
+    encode(uint64_t(1024), v7bl);
+    std::set<std::string> pp;
+    encode(pp, v7bl);
+    std::optional<Cksum> opt_ck = ck64;
+    encode(opt_ck, v7bl);
+    encode(std::string("salt"), v7bl);
+    ENCODE_FINISH(v7bl);
+
+    RGWUploadPartInfo decoded_v7;
+    auto it = v7bl.cbegin();
+    decode(decoded_v7, it);
+    ASSERT_EQ(decoded_v7.num, 2u);
+    ASSERT_TRUE(decoded_v7.cksum.has_value());
+    ASSERT_TRUE(equal_digest(*decoded_v7.cksum, ck64));
+    ASSERT_FALSE(decoded_v7.sys_cksum.has_value());
+  }
+
+  // CombinerFactory honors FLAG_COMPOSITE for CRC32C and CRCCombiner clears FLAG_COMPOSITE
+  {
+    auto dv32c = digest_factory(Type::crc32c);
+    auto* d32c = get_digest(dv32c);
+    d32c->Update(reinterpret_cast<const unsigned char*>(lorem.data()), lorem.size());
+    auto part_ck = finalize_digest(d32c, Type::crc32c);
+    part_ck.flags = Cksum::FLAG_V2 | Cksum::FLAG_COMPOSITE;
+
+    auto comp_comb = CombinerFactory(Type::crc32c, Cksum::FLAG_COMPOSITE);
+    comp_comb->append(part_ck, lorem.size());
+    auto comp_res = comp_comb->final();
+    ASSERT_TRUE(comp_res.composite());
+    ASSERT_NE(comp_res.to_armor(), part_ck.to_armor());
+
+    auto full_comb = CombinerFactory(Type::crc32c, Cksum::FLAG_FULL_OBJECT);
+    full_comb->append(part_ck, lorem.size());
+    auto full_res = full_comb->final();
+    ASSERT_FALSE(full_res.composite());
+    ASSERT_TRUE(is_full_object_cksum(full_res, true));
+    ASSERT_EQ(full_res.to_armor(), part_ck.to_armor());
+  }
+}
+
 
 int main(int argc, char *argv[])
 {
