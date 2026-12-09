@@ -132,7 +132,7 @@ zone-loss-sequence:
       - echo dc2 back - its Umbrella OSDs cannot connect and stay down
       - timeout 900 bash -c 'until (for d in mon.b osd.4 osd.5 osd.6 osd.7 ; do ceph orch ps --daemon_type ${d%%.*} --daemon_id ${d#*.} --refresh --format json | jq -e ".[0].status_desc != \"stopped\"" || exit 1 ; done) ; do for d in mon.b osd.4 osd.5 osd.6 osd.7 ; do ceph orch daemon start $d ; done ; sleep 30 ; done'
       - sleep 180
-      - for o in 4 5 6 7 ; do ceph osd dump -f json | jq -e ".osds[] | select(.osd == $o) | .up == 0" ; done
+      - for o in 4 5 6 7 ; do ceph osd dump -f json | jq -e ".osds[] | select(.osd == $o) | .up == 0" || exit 1 ; done
 
       - echo the rest of the upgrade
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1
