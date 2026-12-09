@@ -1,10 +1,10 @@
 from typing import List, Optional, Dict, Any, cast, TYPE_CHECKING
 
-from mgr_util import build_url
 from ceph.deployment.service_spec import (
     RGWGapListSpec, ServiceSpec, SpecValidationError)
 from .service_registry import register_cephadm_service
 from .cephadmservice import CephService, CephadmDaemonDeploySpec, DaemonDeployContext
+from .rgw import RgwService
 import logging
 
 logger = logging.getLogger(__name__)
@@ -79,31 +79,25 @@ class RgwGapListService(CephService):
         if spec.extra_opts:
             gap_list_config['extra_opts'] = spec.extra_opts
 
-        # No Pushgateway means the scan still runs and nothing is posted.
-        pushgateway_url = self._get_pushgateway_url()
-        if pushgateway_url:
+        # One daemon posts. --promexport reads the whole sync pool.
+        pushgateway_url = RgwService(self.mgr)._get_pushgateway_url()
+        elected = RgwService._elected_metrics_push_daemon(
+            self.mgr, cast(Any, spec))
+        if pushgateway_url and daemon_spec.name() == elected:
             gap_list_config['pushgateway_url'] = pushgateway_url
+            security_enabled, _, _ = self.mgr._get_security_config()
+            if security_enabled:
+                gap_list_config['root_cert'] = self.mgr.cert_mgr.get_root_ca()
+                self.mgr.cert_mgr.register_self_signed_cert_key_pair(
+                    spec.service_name(), 'gap_list_push')
+                tls_pair = self.get_self_signed_certificates_with_label(
+                    spec, daemon_spec, 'gap_list_push')
+                gap_list_config['client_cert'] = tls_pair.cert
+                gap_list_config['client_key'] = tls_pair.key
 
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         daemon_spec.final_config['gap_list'] = gap_list_config
         return daemon_spec
-
-    def _get_pushgateway_url(self) -> str:
-        """Return the URL of a pushgateway daemon.
-
-        Daemon status is ignored so a daemon that is still starting does
-        not leave the URL empty.
-        """
-        daemons = sorted(
-            self.mgr.cache.get_daemons_by_type('pushgateway'),
-            key=lambda d: d.name(),
-        )
-        for dd in daemons:
-            if dd.hostname:
-                port = dd.ports[0] if dd.ports else 9091
-                host = dd.ip or self.mgr.inventory.get_addr(dd.hostname)
-                return build_url(scheme='http', host=host, port=port)
-        return ''
 
     @classmethod
     def _get_service_dependencies(
@@ -131,11 +125,17 @@ class RgwGapListService(CephService):
                 deps.append(f'exclude_list:{s.exclude_list}')
             if s.extra_opts:
                 deps.append(f'extra_opts:{s.extra_opts}')
-        # Reconfigure the timer when Pushgateway appears or moves.
+        security_enabled, _, _ = mgr._get_security_config()
+        deps.append(f'security_enabled:{security_enabled}')
         for dd in mgr.cache.get_daemons_by_type('pushgateway'):
             host = dd.ip or (
                 mgr.inventory.get_addr(dd.hostname) if dd.hostname else ''
             )
             port = dd.ports[0] if dd.ports else 9091
             deps.append(f'pushgateway:{dd.name()}:{host}:{port}')
+        if spec:
+            elected = RgwService._elected_metrics_push_daemon(
+                mgr, cast(Any, spec))
+            if elected:
+                deps.append(f'metrics_poster:{elected}')
         return deps
