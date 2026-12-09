@@ -1802,8 +1802,16 @@ test_create_group_with_images_then_mirror_with_regular_snapshots()
   if [ "${scenario}" = 'remove_snap' ]; then
     group_snap_remove "${primary_cluster}" "${pool}/${group}" "${snap}"
     check_group_snap_doesnt_exist "${primary_cluster}" "${pool}/${group}" "${snap}"
-    mirror_group_snapshot_and_wait_for_sync_complete "${secondary_cluster}" "${primary_cluster}" "${pool}"/"${group}"
+    sleep 20
+    # verify `regular_snap` not pruned on secondary during idle cycles
+    # it should be pruned only after taking next mirror snapshot on remote
+    check_group_snap_exists "${secondary_cluster}" "${pool}/${group}" "${snap}"
+    local group_snap_id
+    mirror_group_snapshot "${primary_cluster}" "${pool}/${group}" group_snap_id
+    wait_for_group_snap_present "${secondary_cluster}" "${pool}/${group}" "${group_snap_id}"
+    # if mirror snapshot is present => local user snapshots with no remote user snapshots should already be pruned
     check_group_snap_doesnt_exist "${secondary_cluster}" "${pool}/${group}" "${snap}"
+    wait_for_group_synced "${primary_cluster}" "${pool}"/"${group}" "${secondary_cluster}" "${pool}"/"${group}"
   else
     check_group_snap_exists "${primary_cluster}" "${pool}/${group}" "${snap}"
     check_group_snap_exists "${secondary_cluster}" "${pool}/${group}" "${snap}"
@@ -4019,9 +4027,7 @@ test_failover_failback_loop()
     test "${snap_id_2}" != "${demote_snap_id_2}" || { fail "no new snapshot after demote on ${primary_cluster}"; return 1; }
     wait_for_group_snap_present "${secondary_cluster}" "${pool}/${group0}" "${demote_snap_id_2}"
     wait_for_group_snap_sync_complete "${secondary_cluster}" "${pool}/${group0}" "${demote_snap_id_2}"
-    # TO DO: non-primary snapshot on secondary should get removed when remote is demoted.
-    # deviation from image_replayer. Need to fix this.
-    #wait_for_group_snap_not_present "${secondary_cluster}" "${pool}/${group0}" "${snap_id_2}"
+    wait_for_group_snap_not_present "${secondary_cluster}" "${pool}/${group0}" "${snap_id_2}"
 
     mirror_group_promote "${secondary_cluster}" "${pool}/${group0}"
     wait_for_group_replay_started "${primary_cluster}" "${pool}"/"${group0}" "${image_count}"
@@ -4045,9 +4051,7 @@ test_failover_failback_loop()
     wait_for_group_snap_not_present "${secondary_cluster}" "${pool}/${group0}" "${demote_snap_id_2}"
     wait_for_group_snap_present "${primary_cluster}" "${pool}/${group0}" "${demote_snap_id_1}"
     wait_for_group_snap_sync_complete "${primary_cluster}" "${pool}/${group0}" "${demote_snap_id_1}"
-    # TO DO: non-primary snapshot snap_id_1 should get deleted here when remote is demoted.
-    # deviation from image_replayer. Need to fix this.
-    #wait_for_group_snap_not_present "${primary_cluster}" "${pool}/${group0}" "${snap_id_1}"
+    wait_for_group_snap_not_present "${primary_cluster}" "${pool}/${group0}" "${snap_id_1}"
 
     mirror_group_promote "${primary_cluster}" "${pool}/${group0}"
     wait_for_group_replay_started "${secondary_cluster}" "${pool}"/"${group0}" "${image_count}"
