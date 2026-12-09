@@ -1953,6 +1953,10 @@ public:
   int get_num_pgs() const {
     return num_pgs;
   }
+  void clear_pending_create(spg_t pgid) {
+    std::lock_guard l(pending_creates_lock);
+    pending_creates_from_osd.erase(pgid);
+  }
 
 protected:
   ceph::mutex merge_lock = ceph::make_mutex("OSD::merge_lock");
@@ -1966,8 +1970,7 @@ protected:
   std::atomic<size_t> num_pgs = {0};
 
   std::mutex pending_creates_lock;
-  using create_from_osd_t = std::pair<spg_t, bool /* is primary*/>;
-  std::set<create_from_osd_t> pending_creates_from_osd;
+  std::map<spg_t, bool /* is primary */> pending_creates_from_osd;
   unsigned pending_creates_from_mon = 0;
 
   PGRecoveryStats pg_recovery_stats;
