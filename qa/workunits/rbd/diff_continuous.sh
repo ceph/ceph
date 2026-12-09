@@ -46,7 +46,10 @@ rbd create -s "${SIZE}" --stripe-unit 64K --stripe-count 8 \
 rbd create -s "${SIZE}" --object-size 512K "${DST}"
 
 dev="$(sudo rbd device map -t "${DEVICE_TYPE}" "${SRC}")"
-sudo mkfs.ext4 "${dev}"
+# zero the inode tables here, before the first snapshot: ext4's lazy
+# init would zero them after mount with write-zeroes requests that hit
+# http://tracker.ceph.com/issues/37876 (see below)
+sudo mkfs.ext4 -E lazy_itable_init=0 "${dev}"
 mkdir "${MOUNT}"
 sudo mount "${dev}" "${MOUNT}"
 sudo chown "$(whoami)" "${MOUNT}"
