@@ -2974,6 +2974,74 @@ TEST_P(MessengerTest, StaleClientIdentKeepsBusySession) {
   g_ceph_context->_conf.set_val("ms_max_backoff", "15");
 }
 
+// A peer that restarts at the same address (monitors bind with nonce 0)
+// comes back with a lower global_seq, so its first connections look stale
+// and are turned away. It must not then have to wait until our own reconnect
+// backoff ends (tracker 71344: MON_NETSPLIT for up to ms_max_backoff).
+TEST_P(MessengerTest, RestartedPeerSkipsReconnectBackoff) {
+  g_ceph_context->_conf.set_val("ms_initial_backoff", "30");
+  g_ceph_context->_conf.set_val("ms_max_backoff", "30");
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                          Messenger::Policy::lossless_peer_reuse(0));
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_peer_reuse(0));
+
+  HoldingDispatcher srv_dispatcher, cli_dispatcher;
+  entity_addr_t srv_addr, cli_addr;
+  srv_addr.parse("v2:127.0.0.1:16810");
+  cli_addr.parse("v2:127.0.0.1:16811");
+  server_msgr->bind(srv_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->bind(cli_addr);
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  use_global_seq(client_msgr, cli_dispatcher);
+  ConnectionRef s2c = server_msgr->connect_to(client_msgr->get_mytype(),
+                                              client_msgr->get_myaddrs());
+  s2c->send_message(new MPing());
+  CHECK_AND_WAIT_TRUE(cli_dispatcher.num_held() == 1);
+  EXPECT_EQ(1u, cli_dispatcher.num_held());
+  cli_dispatcher.release();
+  client_msgr->shutdown();
+  client_msgr->wait();
+  delete client_msgr;
+
+  // the reconnect is refused, and s2c waits out its backoff
+  s2c->send_message(new MPing());
+  CHECK_AND_WAIT_TRUE(srv_dispatcher.was_refused());
+  EXPECT_TRUE(srv_dispatcher.was_refused());
+
+  client_msgr = Messenger::create(g_ceph_context, GetParam(),
+                                  entity_name_t::CLIENT(-1), "client",
+                                  getpid());
+  client_msgr->set_default_policy(Messenger::Policy::lossy_client(0));
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_peer_reuse(0));
+  client_msgr->set_auth_client(&dummy_auth);
+  client_msgr->set_auth_server(&dummy_auth);
+  client_msgr->bind(cli_addr);
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+  ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  c2s->send_message(new MPing());
+  for (int i = 0; i < 5000 && srv_dispatcher.num_held() == 0; ++i) {
+    usleep(1000);
+  }
+  EXPECT_EQ(1u, srv_dispatcher.num_held());
+
+  srv_dispatcher.release();
+  cli_dispatcher.release();
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+  g_ceph_context->_conf.set_val("ms_initial_backoff", "0.2");
+  g_ceph_context->_conf.set_val("ms_max_backoff", "15");
+}
+
 INSTANTIATE_TEST_SUITE_P(
   Messenger,
   MessengerTest,
