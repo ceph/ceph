@@ -1439,6 +1439,9 @@ function gen_secrets_file()
   #  cephx - only cephx
   #  no_cephx - lockbox and dm-crypt, no cephx
   #  no_lockbox - dm-crypt and cephx, no lockbox
+  #  empty_lockbox - cephx, an empty lockbox secret and dm-crypt
+  #  empty_dmcrypt - cephx, lockbox and an empty dm-crypt key
+  #  empty_key - a cephx key with no secret
   #  empty - empty file
   #  empty_json - correct json, empty map
   #  bad_json - bad json :)
@@ -1475,6 +1478,13 @@ function gen_secrets_file()
     echo "$lb_secret,$dmcrypt_key" >> $fn
   elif [[ "$t" == "no_lockbox" ]]; then
     echo "$cephx_secret,$dmcrypt_key" >> $fn
+  elif [[ "$t" == "empty_lockbox" ]]; then
+    echo "$cephx_secret,\"cephx_lockbox_secret\": \"\",$dmcrypt_key" >> $fn
+  elif [[ "$t" == "empty_dmcrypt" ]]; then
+    echo "$cephx_secret,$lb_secret,\"dmcrypt_key\": \"\"" >> $fn
+  elif [[ "$t" == "empty_key" ]]; then
+    # type 2 (aes256k), a zero-length secret
+    echo "\"cephx_secret\": \"AgAAAAAAAAAAAAAA\"" >> $fn
   else
     echo "unknown gen_secrets_file() type \'$fn\'"
     return 1
@@ -1545,6 +1555,11 @@ function test_mon_osd_create_destroy()
 
   ceph osd new $uuid -i $no_cephx 2>&1 | grep 'EINVAL'
   ceph osd new $uuid -i $no_lockbox 2>&1 | grep 'EINVAL'
+  ceph osd new $uuid -i $(gen_secrets_file "empty_lockbox") 2>&1 | grep 'EINVAL'
+  ceph osd new $uuid -i $(gen_secrets_file "empty_dmcrypt") 2>&1 | grep 'EINVAL'
+  ceph osd new $uuid -i $(gen_secrets_file "empty_key") 2>&1 | grep 'EINVAL'
+  ceph osd new 00000000-0000-0000-0000-000000000000 $((old_maxosd+100)) 2>&1 | grep 'EINVAL'
+  ceph osd new $uuid 2147483648 2>&1 | grep 'EINVAL'
 
   osds=$(ceph osd ls)
   id=$(ceph osd new $uuid -i $all_secrets)

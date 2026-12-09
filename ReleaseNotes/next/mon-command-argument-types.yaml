@@ -12,6 +12,9 @@ release-notes:
           whose profile has a value that is not a string is refused too: with
           `EINVAL` when the layer's profile is a JSON string, with the plugin's
           configuration error when it is an object.
+          `osd new` now answers `EINVAL` to an empty `cephx_lockbox_secret` or
+          `dmcrypt_key` given with the other, to a cephx key without a secret, to a
+          zero UUID given with an OSD id, and to an OSD id of 2^31 - 1 or more.
           A `tell` that reaches a monitor on a session that has not authenticated
           is now dropped without an answer, as every other message on such a session
           already is, instead of being answered with `EACCES`. `MonClient` sends a

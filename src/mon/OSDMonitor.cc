@@ -12674,11 +12674,23 @@ int OSDMonitor::prepare_command_osd_new(
     ss << "invalid OSD id; must be greater or equal than zero.";
     return -EINVAL;
   }
+  // the id is an int32_t from here on, and max_osd becomes id + 1
+  if (id >= std::numeric_limits<int32_t>::max()) {
+    ss << "invalid OSD id " << id << "; must be lower than "
+       << std::numeric_limits<int32_t>::max() << ".";
+    return -EINVAL;
+  }
 
   // are we running an `osd create`-like command, or recreating
   // a previously destroyed osd?
 
   bool is_recreate_destroyed = (id >= 0 && osdmap.is_destroyed(id));
+
+  // do_osd_create() takes a zero uuid as none and allocates its own id
+  if (id >= 0 && uuid.is_zero() && !is_recreate_destroyed) {
+    ss << "a zero UUID cannot create osd." << id << ".";
+    return -EINVAL;
+  }
 
   // we will care about `id` to assess whether osd is `destroyed`, or
   // to create a new osd.
@@ -12784,6 +12796,15 @@ int OSDMonitor::prepare_command_osd_new(
       has_lockbox = true;
       lockbox_secret = params.at("cephx_lockbox_secret");
       dmcrypt_key = params.at("dmcrypt_key");
+      // AuthMonitor checks the lockbox secret only when it is not empty
+      if (lockbox_secret.empty()) {
+        ss << "invalid cephx lockbox secret.";
+        return -EINVAL;
+      }
+      if (dmcrypt_key.empty()) {
+        ss << "invalid dm-crypt key.";
+        return -EINVAL;
+      }
     } else if (!has_lockbox_secret != !has_dmcrypt_key) {
       ss << "requires both a cephx lockbox secret and a dm-crypt key.";
       return -EINVAL;
