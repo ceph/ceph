@@ -2303,6 +2303,8 @@ function test_mon_osd_pool()
   ceph osd erasure-code-profile set foo foo
   ceph osd erasure-code-profile ls | grep foo
   ceph osd crush rule create-erasure foo foo
+  ceph osd crush rule create-erasure '' foo 2>&1 | grep 'EINVAL'
+  ceph osd crush rule create-replicated '' default host 2>&1 | grep 'EINVAL'
   ceph osd pool create erasure 16 16 erasure foo
   expect_false ceph osd erasure-code-profile rm foo
   ceph osd pool delete erasure erasure --yes-i-really-really-mean-it
