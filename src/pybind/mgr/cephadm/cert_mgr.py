@@ -238,6 +238,14 @@ class CertMgr:
                 self.ssl_certs.load_root_credentials(old_cert.cert, old_key.key)
             except SSLConfigException as e:
                 raise SSLConfigException("Cannot load cephadm root CA certificates.") from e
+            # A CA issued before keyUsage/subjectKeyIdentifier were added is
+            # rejected by Python 3.13+ clients (VERIFY_X509_STRICT). Re-sign
+            # it with the same key so existing signatures still chain.
+            if self.ssl_certs.ensure_strict_root_cert():
+                logger.info(
+                    'Reissued cephadm root CA certificate so it passes strict TLS verification'
+                )
+                self.cert_store.save_tlsobject(self.CEPHADM_ROOT_CA_CERT, self.ssl_certs.get_root_cert())
         else:
             self.ssl_certs.generate_root_cert(addr=ip)
             self.cert_store.save_tlsobject(self.CEPHADM_ROOT_CA_CERT, self.ssl_certs.get_root_cert())
