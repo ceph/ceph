@@ -1589,10 +1589,11 @@ PGBackend::omap_get_keys(
   uint32_t num = 0;
   bool truncated = false;
   ObjectStore::omap_iter_seek_t start_from{start_after, ObjectStore::omap_iter_seek_t::UPPER_BOUND};
-  omap_iterate_cb_t callback = [&result, &num, &truncated, max_return]
+  omap_iterate_cb_t callback = [&result, &num, &truncated, max_return,
+    max_bytes=local_conf()->osd_max_omap_bytes_per_request]
     (std::string_view key, std::string_view value)
   {
-    if (num >= max_return) {
+    if (num >= max_return || result.length() >= max_bytes) {
       truncated = true;
       return ObjectStore::omap_iter_ret_t::STOP;
     }
@@ -1726,13 +1727,15 @@ PGBackend::omap_get_vals(
   start_from.seek_type = filter_prefix > start_after ?
                          ObjectStore::omap_iter_seek_t::LOWER_BOUND :
                          ObjectStore::omap_iter_seek_t::UPPER_BOUND;
-  omap_iterate_cb_t callback = [filter_prefix, max_return, &result, &num, &truncated]
+  omap_iterate_cb_t callback = [filter_prefix, max_return, &result, &num, &truncated,
+    max_bytes=local_conf()->osd_max_omap_bytes_per_request]
     (std::string_view key, std::string_view value)
   {
-    if (num >= max_return) {
-      truncated = true;
+    if (key.substr(0, filter_prefix.size()) != filter_prefix) {
+      return ObjectStore::omap_iter_ret_t::STOP;
     }
-    if (key.substr(0, filter_prefix.size()) != filter_prefix || truncated == true) {
+    if (num >= max_return || result.length() >= max_bytes) {
+      truncated = true;
       return ObjectStore::omap_iter_ret_t::STOP;
     }
 
@@ -1809,6 +1812,16 @@ PGBackend::get_store_kv_limits()
     store_kv_limits = limits;
     return limits;
   });
+}
+
+seastar::future<uint64_t>
+PGBackend::get_store_min_alloc_size()
+{
+  if (!store_min_alloc_size) {
+    store_min_alloc_size = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::get_min_alloc_size>(store);
+  }
+  co_return *store_min_alloc_size;
 }
 
 PGBackend::omap_set_ierrorator::future<>

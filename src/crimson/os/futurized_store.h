@@ -225,6 +225,12 @@ public:
 
     virtual unsigned get_max_attr_name_length() const = 0;
 
+    /// The allocation unit of the store, in bytes; 0 if the store has
+    /// none. Fixed once the store is mounted.
+    virtual uint64_t get_min_alloc_size() const {
+      return 0;
+    }
+
     /// Size limits, in bytes, of the xattr and omap entries that the
     /// store can keep. A store transaction cannot fail, so the OSD must
     /// reject a larger entry before it builds the transaction.
