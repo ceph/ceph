@@ -6353,6 +6353,10 @@ int RadosRole::delete_obj(const DoutPrefixProvider *dpp, optional_yield y)
   librados::Rados& rados = *store->getRados()->get_rados_handle();
   RGWServices* svc = store->svc();
   const RGWZoneParams& zone = svc->zone->get_zone_params();
+  if (!info.id.empty() && !info.objv_tracker.read_version.empty()) {
+    return rgwrados::role::remove(dpp, y, rados, *svc->sysobj, svc->mdlog,
+                                  zone, info, info.objv_tracker);
+  }
   return rgwrados::role::remove(dpp, y, rados, *svc->sysobj, svc->mdlog, zone,
                                 info.tenant, info.account_id, info.name);
 }

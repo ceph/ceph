@@ -341,6 +341,12 @@ int write(const DoutPrefixProvider* dpp, optional_yield y,
   if (!exclusive) {
     r = read_by_id(dpp, y, sysobj, zone, info.id, old);
     if (r == -ENOENT) {
+      if (!objv.read_version.empty()) {
+        // Caller is updating an existing role that was concurrently deleted.
+        // Do not fall through to creating name/path indices (which could hit
+        // EEXIST / EntityAlreadyExists if DeleteRole has not cleaned them up).
+        return -ENOENT;
+      }
     } else if (r < 0) {
       return r;
     } else {
@@ -446,6 +452,56 @@ int write(const DoutPrefixProvider* dpp, optional_yield y,
   return 0;
 }
 
+int remove(const DoutPrefixProvider* dpp, optional_yield y,
+           librados::Rados& rados, RGWSI_SysObj& sysobj, RGWSI_MDLog* mdlog,
+           const RGWZoneParams& zone, const RGWRoleInfo& info,
+           RGWObjVersionTracker& objv)
+{
+  const rgw_raw_obj& obj = get_id_obj(zone, info.id);
+
+  // delete role info under the caller's version tracker
+  int r = rgw_delete_system_obj(dpp, &sysobj, obj.pool, obj.oid, &objv, y);
+  if (r < 0) {
+    ldpp_dout(dpp, 1) << "ERROR: failed to remove role "
+        << info.id << " with: " << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  // delete the name object only if it still maps to this role id
+  if (!info.name.empty()) {
+    IndexObj name;
+    name.obj = get_name_obj(zone, info);
+    RGWNameToId name_to_id;
+    int nr = read_name(dpp, y, sysobj, name, name_to_id);
+    if (nr == 0 && name_to_id.obj_id == info.id) {
+      std::ignore = remove_index(dpp, y, sysobj, name);
+    }
+  }
+
+  // delete the path/account index only if it still maps to this role id
+  if (!info.account_id.empty()) {
+    AccountIndex path;
+    path.obj = account::get_roles_obj(zone, info.account_id);
+    path.name = info.name;
+    std::string existing_id;
+    int ar = roles::get(dpp, y, rados, path.obj, path.name, existing_id);
+    if (ar == 0 && existing_id == info.id) {
+      std::ignore = remove_index(dpp, y, rados, path);
+    }
+  } else {
+    // tenant path oid includes info.id, so it is unique to this role
+    IndexObj path;
+    path.obj = get_tenant_path_obj(zone, info);
+    std::ignore = remove_index(dpp, y, sysobj, path);
+  }
+
+  // record in the mdlog on success
+  if (mdlog) {
+    return mdlog->complete_entry(dpp, y, "roles", info.id, &objv);
+  }
+  return 0;
+}
+
 static int remove_by_id(const DoutPrefixProvider* dpp, optional_yield y,
                         librados::Rados& rados, RGWSI_SysObj& sysobj,
                         RGWSI_MDLog* mdlog, const RGWZoneParams& zone,
@@ -460,39 +516,7 @@ static int remove_by_id(const DoutPrefixProvider* dpp, optional_yield y,
     return r;
   }
 
-  // delete role info
-  r = rgw_delete_system_obj(dpp, &sysobj, obj.pool, obj.oid,
-                            &info.objv_tracker, y);
-  if (r < 0) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to remove role "
-        << info.id << " with: " << cpp_strerror(r) << dendl;
-    return r;
-  }
-
-  // delete the name object
-  if (!info.name.empty()) {
-    IndexObj name;
-    name.obj = get_name_obj(zone, info);
-    std::ignore = remove_index(dpp, y, sysobj, name);
-  }
-
-  // delete the path object
-  if (!info.account_id.empty()) {
-    AccountIndex path;
-    path.obj = account::get_roles_obj(zone, info.account_id);
-    path.name = info.name;
-    std::ignore = remove_index(dpp, y, rados, path);
-  } else {
-    IndexObj path;
-    path.obj = get_tenant_path_obj(zone, info);
-    std::ignore = remove_index(dpp, y, sysobj, path);
-  }
-
-  // record in the mdlog on success
-  if (mdlog) {
-    return mdlog->complete_entry(dpp, y, "roles", info.id, &info.objv_tracker);
-  }
-  return 0;
+  return remove(dpp, y, rados, sysobj, mdlog, zone, info, info.objv_tracker);
 }
 
 int remove(const DoutPrefixProvider* dpp, optional_yield y,
