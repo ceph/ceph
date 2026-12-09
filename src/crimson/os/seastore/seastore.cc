@@ -166,6 +166,19 @@ SeaStore::SeaStore(
   store_shard_nums = seastar::this_smp_shard_count();
 }
 
+void SeaStore::read_seastore_max_object_size()
+{
+  seastore_max_object_size =
+    get_conf<uint64_t>("seastore_default_max_object_size");
+}
+
+uint64_t SeaStore::get_max_object_size() const
+{
+  return std::min<uint64_t>(
+    crimson::common::local_conf()->osd_max_object_size,
+    seastore_max_object_size);
+}
+
 SeaStore::~SeaStore() = default;
 
 void SeaStore::Shard::register_metrics(store_index_t store_index)
@@ -694,6 +707,7 @@ seastar::future<uint32_t> SeaStore::start()
 {
   LOG_PREFIX(SeaStore::start);
   INFO("...");
+  read_seastore_max_object_size();
 
   ceph_assert(seastar::this_shard_id() == primary_core);
 #ifndef NDEBUG
@@ -718,6 +732,7 @@ seastar::future<> SeaStore::test_start(
 {
   LOG_PREFIX(SeaStore::test_start);
   INFO("...");
+  read_seastore_max_object_size();
 
   ceph_assert(device);
   ceph_assert(root == "");

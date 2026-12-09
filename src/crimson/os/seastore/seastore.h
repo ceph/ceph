@@ -876,11 +876,7 @@ public:
     return shard_stores.local().mshard_stores[0]->get_fsid();
   }
 
-  uint64_t get_max_object_size() const override final {
-    return std::min<uint64_t>(
-      crimson::common::local_conf()->osd_max_object_size,
-      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
-  }
+  uint64_t get_max_object_size() const override final;
 
   std::optional<std::string_view> get_omap_header_attr_name() const override {
     // see Shard::_omap_set_header()
@@ -990,6 +986,11 @@ private:
   };
   std::string root;
   MDStoreRef mdstore;
+  // seastore_default_max_object_size. Set in start()/test_start(), which
+  // run after monitor config is applied. The constructor runs before that.
+  // osd_max_object_size is applied live in get_max_object_size().
+  uint64_t seastore_max_object_size = 0;
+  void read_seastore_max_object_size();
   Device* primary_device = nullptr; // the lowest-id device in
                                     // cache_devices or data_devices
                                     // if cache_devices is empty.
