@@ -5526,8 +5526,19 @@ bool OSD::maybe_wait_for_max_pg(const OSDMapRef& osdmap,
 // to re-trigger a peering, we have to twiddle the pg mapping a little bit,
 // see PG::should_restart_peering(). OSDMap::pg_to_up_acting_osds() will turn
 // to up set if pg_temp is empty. so an empty pg_temp won't work.
-static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdmap, pg_t pgid,
-				int whoami) {
+static vector<int32_t> twiddle(CephContext *cct,
+			       const vector<int>& acting,
+			       const OSDMapRef& osdmap,
+			       pg_t pgid,
+			       int whoami) {
+  if (acting.empty()) {
+    // Pool/PG is gone or no mapped OSDs are up, so there is no acting
+    // primary to re-peer.
+    lgeneric_subdout(cct, osd, 10)
+      << "osd." << whoami << " " << __func__ << " pg " << pgid
+      << " has empty acting set; skipping pg_temp" << dendl;
+    return {};
+  }
   vector<int32_t> twiddled;
   const pg_pool_t *pool = osdmap->get_pg_pool(pgid.pool());
   if (acting.size() > 1) {
@@ -5535,22 +5546,21 @@ static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdma
   } else if (pool && pool->can_shift_osds()) {
     // _get_temp_osds() drops a CRUSH_ITEM_NONE here, which would leave the
     // acting set as it is: add a second up OSD, as "pg repeer" does
-    twiddled = vector<int32_t>(acting.begin(), acting.end());
-    if (twiddled.empty() || twiddled[0] != whoami) {
+    twiddled = {acting[0]};
+    if (acting[0] != whoami && osdmap->is_up(whoami)) {
       twiddled.push_back(whoami);
     } else {
       for (int i = 0; i < osdmap->get_max_osd(); ++i) {
-	if (i != whoami && osdmap->is_up(i)) {
+	if (i != acting[0] && osdmap->is_up(i)) {
 	  twiddled.push_back(i);
 	  break;
 	}
       }
     }
   } else {
-    twiddled = vector<int32_t>(acting.begin(), acting.end());
-    twiddled.push_back(-1);
+    twiddled = {acting[0], CRUSH_ITEM_NONE};
   }
-  
+
   // Optimized EC does not cope with pg temp with a mismatched size.
   // Only resize for EC pools with optimizations enabled.
   if (pool && pool->is_erasure() && pool->allows_ecoptimizations()) {
@@ -5559,7 +5569,15 @@ static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdma
       twiddled.resize(pool_size, CRUSH_ITEM_NONE);
     }
   }
-  
+
+  if (std::equal(twiddled.begin(), twiddled.end(),
+		 acting.begin(), acting.end())) {
+    lgeneric_subdout(cct, osd, 10)
+      << "osd." << whoami << " " << __func__ << " pg " << pgid
+      << " acting " << acting
+      << " unchanged; peering will not be retriggered" << dendl;
+  }
+
   return twiddled;
 }
 
@@ -5588,16 +5606,21 @@ void OSD::resume_creating_pg()
 	pending_creates_from_mon = 0;
       }
     }
-    auto pg = pending_creates_from_osd.cbegin();
-    while (spare_pgs > 0 && pg != pending_creates_from_osd.cend()) {
+    auto osdmap = get_osdmap();
+    auto pg = pending_creates_from_osd.begin();
+    while (spare_pgs > 0 && pg != pending_creates_from_osd.end()) {
       dout(20) << __func__ << " pg " << pg->first << dendl;
       vector<int> acting;
-      get_osdmap()->pg_to_up_acting_osds(pg->first.pgid, nullptr, nullptr, &acting, nullptr);
-      service.queue_want_pg_temp(pg->first.pgid,
-				 twiddle(acting, get_osdmap(), pg->first.pgid, whoami), true);
+      osdmap->pg_to_up_acting_osds(pg->first.pgid, nullptr, nullptr, &acting, nullptr);
+      auto twiddled = twiddle(cct, acting, osdmap, pg->first.pgid, whoami);
+      if (!twiddled.empty() &&
+	  !std::equal(twiddled.begin(), twiddled.end(),
+		      acting.begin(), acting.end())) {
+	service.queue_want_pg_temp(pg->first.pgid, twiddled, true);
+	spare_pgs--;
+      }
       pg = pending_creates_from_osd.erase(pg);
       do_sub_pg_creates = true;
-      spare_pgs--;
     }
     have_pending_creates = (pending_creates_from_mon > 0 ||
 			    !pending_creates_from_osd.empty());
