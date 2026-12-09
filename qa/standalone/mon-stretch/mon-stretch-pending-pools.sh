@@ -29,6 +29,22 @@ function create_stretch_pool() {
     ceph osd pool create $1 --num_zones 2 --replica 2 --rule ${2:-two_dc}
 }
 
+# wait until the create of pool $1 has reached the monitors: one of them holds
+# it in flight, or it is committed. The first pool over zones is proposed at
+# once, so it can commit between two looks at the monitors' ops.
+function wait_for_pool_create() {
+    local pool=$1
+    for ((i = 0; i < 100; i++)); do
+        for mon in a b c; do
+            CEPH_ARGS='' ceph --admin-daemon $(get_asok_path mon.$mon) ops |
+                grep -q 'osd pool create' && return 0
+        done
+        ceph osd pool ls | grep -qx $pool && return 0
+        sleep .1
+    done
+    return 1
+}
+
 # two pools over two zones, and a long proposal interval so that the next
 # commands share an epoch
 function two_stretch_pools() {
@@ -63,7 +79,7 @@ function TEST_stretch_set_while_stretch_mode_pending() {
 
     create_stretch_pool a &
     local pid=$!
-    sleep 1
+    wait_for_pool_create a || return 1
     ! ceph osd pool stretch set ind 2 2 datacenter two_dc 4 2 > $dir/out 2>&1 || return 1
     grep "cannot be used while stretch mode is enabled" $dir/out || return 1
     wait $pid || return 1
