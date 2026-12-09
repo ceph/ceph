@@ -20,6 +20,7 @@ OTHER_FSID = '33333333-3333-3333-3333-333333333333'
 MON_HOST = 'v2:10.0.0.1:3300'
 KEY = 'AQBfakeKeyForUnitTestsOnly=='
 SITE = 'site-remote'
+BAD_NAME_UUID = '0f6d5e0a-6a1c-4c55-9a43-3c1c9d0b3a11'
 
 
 class FakeMgr:
@@ -39,6 +40,10 @@ class FakeMgr:
             self.config_key[cmd['key']] = cmd['val']
         elif prefix == 'config-key rm':
             self.config_key.pop(cmd['key'], None)
+        elif prefix == 'config-key get':
+            if cmd['key'] not in self.config_key:
+                return -errno.ENOENT, '', 'no such key'
+            return 0, self.config_key[cmd['key']], ''
         elif prefix == 'fs authorize':
             self.entities[cmd['entity']] = {'mds': 'allow rwps fsname=c', 'mon': 'allow r fsname=c',
                                             'osd': 'allow rw tag cephfs data=c'}
@@ -91,12 +96,18 @@ SUPER_KEY_CAPS = {'mon': 'allow r, allow command "auth get" with entity prefix "
 
 
 def create_token(name, caps=SUPER_KEY_CAPS, auth_mode=AuthMode.per_share):
-    """run peer_bootstrap_create on a secondary that has the super-key"""
+    """run peer_bootstrap_create on a secondary that has the entity; caps=None
+    when peer_bootstrap_create makes it"""
     secondary = FakeMgr(REMOTE_FSID, {name: caps} if caps is not None else {})
     m = make_mirror(secondary, mirrored=())
     r, out, err = m.peer_bootstrap_create('c', name, SITE, auth_mode)
     token = json.loads(out)['token'] if r == 0 else None
     return r, token, err, secondary
+
+
+def fs_key_token(user='client.mirror_remote'):
+    """a per-share token holding the fs key (rwps on '/'), as legacy peers do"""
+    return create_token(user, caps=None)[1]
 
 
 def encode(token_dct):
@@ -107,15 +118,31 @@ def decode(token):
     return json.loads(base64.b64decode(token).decode('utf-8'))
 
 
-def import_token(m, token, remote=None, filesystem='a'):
+def import_fs_key(m, token, created=True, filesystem='a'):
+    """import with the claim on the remote mocked; created: whether the claim
+    is new. Returns the import's result and the claim mock."""
+    with mock.patch.object(FSSnapshotMirror, 'verify_and_set_mirror_info',
+                           return_value=created) as claim:
+        return m.peer_bootstrap_import(filesystem, token), claim
+
+
+def import_super_key(m, token, remote=None, super_key_import=True):
+    """import a super-key token with the remote cluster mocked; the dormant
+    super-key import is switched on unless super_key_import is False"""
     with mock.patch.object(snapshot_mirror, 'connect_to_cluster',
                            return_value=remote or FakeRemote()), \
-         mock.patch.object(snapshot_mirror, 'disconnect_from_cluster'):
-        return m.peer_bootstrap_import(filesystem, token)
+         mock.patch.object(snapshot_mirror, 'disconnect_from_cluster'), \
+         mock.patch.object(FSSnapshotMirror, 'SUPER_KEY_IMPORT', super_key_import):
+        return m.peer_bootstrap_import('a', token)
 
 
 def ioctx(m):
     return m.pool_policy['a'].ioctx
+
+
+def only_peer_uuid(m):
+    [key] = ioctx(m).omap
+    return key[len('peer_'):]
 
 
 # peer_bootstrap_create (secondary)
@@ -126,18 +153,30 @@ def test_create_per_share_token():
     assert r == 0, err
     assert decode(token) == {'fsid': REMOTE_FSID, 'filesystem': 'c', 'user': name,
                              'site_name': SITE, 'key': KEY, 'mon_host': MON_HOST,
-                             'peer_uuid': peer_uuid, 'auth_mode': 'per_share'}
+                             'peer_uuid': peer_uuid, 'auth_mode': 'per_share',
+                             'credential': 'super_key'}
     # the super-key is provisioned by the orchestrator or the administrator
     assert 'fs authorize' not in secondary.prefixes()
 
 
+def test_create_per_share_token_with_fs_key():
+    # any other entity gets the same key a legacy peer gets
+    r, token, err, secondary = create_token('client.mirror_remote', caps=None)
+    assert r == 0, err
+    authorize = [c for c in secondary.commands if c['prefix'] == 'fs authorize']
+    assert authorize and authorize[0]['caps'] == ['/', 'rwps']
+    assert decode(token) == {'fsid': REMOTE_FSID, 'filesystem': 'c', 'user': 'client.mirror_remote',
+                             'site_name': SITE, 'key': KEY, 'mon_host': MON_HOST,
+                             'auth_mode': 'per_share', 'credential': 'fs_key'}
+
+
 @pytest.mark.parametrize('name', [
-    'client.mirror_remote',
     'client.mirror_peer.',
     'client.mirror_peer.not-a-uuid',
-    'client.mirror_peer.' + str(uuid.uuid4()).upper(),
-    'client.mirror_peer.{' + str(uuid.uuid4()) + '}',
-    'client.mirror_peer.' + uuid.uuid4().hex,
+    # pytest-xdist workers must collect the same test ids
+    'client.mirror_peer.' + BAD_NAME_UUID.upper(),
+    'client.mirror_peer.{' + BAD_NAME_UUID + '}',
+    'client.mirror_peer.' + BAD_NAME_UUID.replace('-', ''),
 ])
 def test_create_rejects_bad_super_key_name(name):
     r, _, _, secondary = create_token(name)
@@ -168,23 +207,26 @@ def test_create_legacy_token_unchanged():
     assert 'peer_uuid' not in decode(token) and 'auth_mode' not in decode(token)
 
 
-# peer_bootstrap_import (primary)
+# peer_bootstrap_import (primary): per-share peers holding the fs key
 
 def test_import_writes_peer_record_and_secret():
-    name, peer_uuid = new_super_key()
-    _, token, _, _ = create_token(name)
     primary = FakeMgr(LOCAL_FSID)
     m = make_mirror(primary)
-    r, _, err = import_token(m, token)
+    (r, _, err), claim = import_fs_key(m, fs_key_token())
     assert r == 0, err
-    omap = ioctx(m).omap
-    assert list(omap) == [f'peer_{peer_uuid}']
-    record = json.loads(omap[f'peer_{peer_uuid}'])
-    assert record == {'version': 1, 'client_name': name, 'site_name': SITE,
-                      'remote_fsid': REMOTE_FSID, 'remote_fs_name': 'c',
-                      'auth_mode': 'per_share'}
+    # the key reaches the whole remote file system, so the import claims it
+    claim.assert_called_once_with('a', f'client.mirror_remote@{SITE}', 'c',
+                                  {'fsid': REMOTE_FSID, 'mon_host': MON_HOST, 'key': KEY})
+    # the mgr makes the peer's uuid
+    peer_uuid = only_peer_uuid(m)
+    assert str(uuid.UUID(peer_uuid)) == peer_uuid
+    record = ioctx(m).omap[f'peer_{peer_uuid}']
+    assert json.loads(record) == {'version': 1, 'client_name': 'client.mirror_remote',
+                                  'site_name': SITE, 'remote_fsid': REMOTE_FSID,
+                                  'remote_fs_name': 'c', 'auth_mode': 'per_share',
+                                  'credential': 'fs_key'}
     # the secret goes to config-key only, never to the mirror object
-    assert KEY not in omap[f'peer_{peer_uuid}'].decode('utf-8')
+    assert KEY not in record.decode('utf-8')
     secret = json.loads(primary.config_key[f'cephfs/mirror/peer/a/{peer_uuid}'])
     assert secret == {'fsid': REMOTE_FSID, 'mon_host': MON_HOST, 'key': KEY}
     assert ioctx(m).notifies == [('cephfs_mirror', {'type': 'peers_changed'})]
@@ -193,104 +235,83 @@ def test_import_writes_peer_record_and_secret():
 
 
 def test_reimport_is_noop():
-    name, _ = new_super_key()
-    _, token, _, _ = create_token(name)
     m = make_mirror(FakeMgr(LOCAL_FSID))
-    assert import_token(m, token)[0] == 0
+    token = fs_key_token()
+    assert import_fs_key(m, token)[0][0] == 0
     omap, config_key = dict(ioctx(m).omap), dict(m.mgr.config_key)
-    r, _, err = import_token(m, token)
+    (r, _, err), claim = import_fs_key(m, token)
     assert r == 0, err
+    claim.assert_not_called()
     assert ioctx(m).omap == omap and m.mgr.config_key == config_key
     assert len(ioctx(m).notifies) == 1
 
 
-def test_remove_refused_while_directories_map_to_peer():
-    name, peer_uuid = new_super_key()
-    _, token, _, _ = create_token(name)
-    m = make_mirror(FakeMgr(LOCAL_FSID))
-    assert import_token(m, token)[0] == 0
-    m.pool_policy['a'].dir_to_peer['/d0'] = peer_uuid
-    r, _, _ = m.peer_remove('a', peer_uuid)
-    assert r == -errno.EBUSY
-    assert f'peer_{peer_uuid}' in ioctx(m).omap
-    assert f'cephfs/mirror/peer/a/{peer_uuid}' in m.mgr.config_key
-    # once the directory is gone, the peer can be removed
-    m.pool_policy['a'].dir_to_peer.clear()
-    r, _, err = m.peer_remove('a', peer_uuid)
-    assert r == 0, err
-    assert ioctx(m).omap == {} and m.mgr.config_key == {}
-
-
-@pytest.mark.parametrize('fsid, fs_name, filesystems, expected', [
-    (REMOTE_FSID, 'c', (('c', 7),), -errno.EEXIST),            # same remote fs
-    (REMOTE_FSID, 'd', (('c', 7), ('d', 8)), 0),               # same cluster, other fs
-    (OTHER_FSID, 'c', (('c', 7),), 0),                         # other cluster, same fs name
+@pytest.mark.parametrize('fsid, fs_name, expected', [
+    (REMOTE_FSID, 'c', -errno.EEXIST),     # same remote fs
+    (REMOTE_FSID, 'd', 0),                 # same cluster, other fs
+    (OTHER_FSID, 'c', 0),                  # other cluster, same fs name
 ])
-def test_import_one_per_share_peer_per_remote_fs(fsid, fs_name, filesystems, expected):
+def test_import_one_per_share_peer_per_remote_fs(fsid, fs_name, expected):
     m = make_mirror(FakeMgr(LOCAL_FSID))
-    name, _ = new_super_key()
-    assert import_token(m, create_token(name)[1])[0] == 0
-    name2, peer_uuid2 = new_super_key()
-    token2 = dict(decode(create_token(name2)[1]), fsid=fsid, filesystem=fs_name)
-    r, _, err = import_token(m, encode(token2), remote=FakeRemote(fsid, filesystems))
+    assert import_fs_key(m, fs_key_token())[0][0] == 0
+    token2 = dict(decode(fs_key_token('client.mirror_other')), fsid=fsid, filesystem=fs_name)
+    (r, _, err), claim = import_fs_key(m, encode(token2))
     assert r == expected, err
-    assert (f'peer_{peer_uuid2}' in ioctx(m).omap) == (expected == 0)
+    # a refused peer neither claims the remote nor is stored
+    assert claim.called == (expected == 0)
+    assert len(ioctx(m).omap) == (2 if expected == 0 else 1)
 
 
 def test_import_next_to_legacy_peer():
     legacy = {'u1': {'remote': {'client_name': 'client.mirror_remote',
                                 'cluster_name': SITE, 'fs_name': 'c'}}}
     m = make_mirror(FakeMgr(LOCAL_FSID), fsmap_peers=legacy)
-    name, _ = new_super_key()
-    r, _, err = import_token(m, create_token(name)[1])
+    (r, _, err), _ = import_fs_key(m, fs_key_token())
     assert r == 0, err
+    assert len(ioctx(m).omap) == 1
 
 
 def test_import_same_cluster_other_fs():
     m = make_mirror(FakeMgr(LOCAL_FSID))
-    name, peer_uuid = new_super_key()
-    token = dict(decode(create_token(name)[1]), fsid=LOCAL_FSID, filesystem='b')
-    r, _, err = import_token(m, encode(token),
-                             remote=FakeRemote(LOCAL_FSID, (('a', 1), ('b', 2))))
+    token = dict(decode(fs_key_token()), fsid=LOCAL_FSID, filesystem='b')
+    (r, _, err), claim = import_fs_key(m, encode(token))
     assert r == 0, err
-    assert f'peer_{peer_uuid}' in ioctx(m).omap
+    assert claim.call_args.args[2] == 'b'
+    assert len(ioctx(m).omap) == 1
 
 
-def _bad_name(dct):
-    dct['user'] = 'client.mirror_remote'
-
-
-def _uuid_mismatch(dct):
-    dct['peer_uuid'] = str(uuid.uuid4())
-
-
-@pytest.mark.parametrize('desc, change, remote, filesystem, expected', [
-    ('not mirrored', None, None, 'b', -errno.EINVAL),
-    ('invalid auth_mode', {'auth_mode': 'foo'}, None, 'a', -errno.EINVAL),
-    ('missing key', {'key': None}, None, 'a', -errno.EINVAL),
-    ('missing user', {'user': None}, None, 'a', -errno.EINVAL),
-    ('missing fsid', {'fsid': None}, None, 'a', -errno.EINVAL),
-    ('missing mon_host', {'mon_host': None}, None, 'a', -errno.EINVAL),
-    ('missing site_name', {'site_name': None}, None, 'a', -errno.EINVAL),
-    ('missing filesystem', {'filesystem': None}, None, 'a', -errno.EINVAL),
-    ('not a super-key name', _bad_name, None, 'a', -errno.EINVAL),
-    ('peer_uuid does not match the name', _uuid_mismatch, None, 'a', -errno.EINVAL),
-    ('fsid mismatch', None, FakeRemote(fsid=OTHER_FSID), 'a', -errno.EINVAL),
-    ('remote fs missing', None, FakeRemote(filesystems=(('z', 9),)), 'a', -errno.ENOENT),
-    ('mirroring into itself', {'fsid': LOCAL_FSID, 'filesystem': 'a'},
-     FakeRemote(LOCAL_FSID, (('a', 1),)), 'a', -errno.EINVAL),
+@pytest.mark.parametrize('desc, change, filesystem', [
+    ('not mirrored', None, 'b'),
+    ('invalid auth_mode', {'auth_mode': 'foo'}, 'a'),
+    ('invalid credential', {'credential': 'foo'}, 'a'),
+    ('missing credential', {'credential': None}, 'a'),
+    ('missing key', {'key': None}, 'a'),
+    ('missing user', {'user': None}, 'a'),
+    ('missing fsid', {'fsid': None}, 'a'),
+    ('missing mon_host', {'mon_host': None}, 'a'),
+    ('missing site_name', {'site_name': None}, 'a'),
+    ('missing filesystem', {'filesystem': None}, 'a'),
 ])
-def test_import_rejects(desc, change, remote, filesystem, expected):
-    name, _ = new_super_key()
-    dct = decode(create_token(name)[1])
-    if callable(change):
-        change(dct)
-    elif change:
+def test_import_rejects(desc, change, filesystem):
+    dct = decode(fs_key_token())
+    if change:
         dct.update(change)
         dct = {k: v for k, v in dct.items() if v is not None}
     m = make_mirror(FakeMgr(LOCAL_FSID))
-    r, _, err = import_token(m, encode(dct), remote=remote, filesystem=filesystem)
-    assert r == expected, (desc, err)
+    (r, _, err), claim = import_fs_key(m, encode(dct), filesystem=filesystem)
+    assert r == -errno.EINVAL, (desc, err)
+    claim.assert_not_called()
+    assert not ioctx(m).omap and not m.mgr.config_key and not ioctx(m).notifies
+
+
+def test_import_refused_claim_stores_nothing():
+    # verify_and_set_mirror_info refuses a remote mirrored from another file
+    # system (EEXIST), and mirroring back to the source (EINVAL)
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    refusal = snapshot_mirror.MirrorException(-errno.EEXIST, 'already an active peer')
+    with mock.patch.object(FSSnapshotMirror, 'verify_and_set_mirror_info', side_effect=refusal):
+        r, _, err = m.peer_bootstrap_import('a', fs_key_token())
+    assert r == -errno.EEXIST, err
     assert not ioctx(m).omap and not m.mgr.config_key and not ioctx(m).notifies
 
 
@@ -301,13 +322,16 @@ def test_import_rejects_garbage_token():
     assert 'failed to parse token' in err
 
 
-def test_import_omap_write_failure_removes_secret():
+@pytest.mark.parametrize('created', [True, False])
+def test_import_failure_releases_only_its_own_claim(created):
     m = make_mirror(FakeMgr(LOCAL_FSID))
     ioctx(m).fail_write = True
-    name, _ = new_super_key()
-    r, _, _ = import_token(m, create_token(name)[1])
+    with mock.patch.object(FSSnapshotMirror, 'remove_mirror_info') as release:
+        (r, _, _), _ = import_fs_key(m, fs_key_token(), created=created)
     assert r == -errno.EIO
+    # the secret goes too
     assert not ioctx(m).omap and not m.mgr.config_key and not ioctx(m).notifies
+    assert release.called == created
 
 
 def test_import_legacy_token_goes_to_peer_add():
@@ -317,3 +341,119 @@ def test_import_legacy_token_goes_to_peer_add():
         m.peer_bootstrap_import('a', token)
     peer_add.assert_called_once_with('a', f'client.mirror_remote@{SITE}', 'c',
                                      {'fsid': REMOTE_FSID, 'key': KEY, 'mon_host': MON_HOST})
+
+
+# peer_remove: per-share peers holding the fs key
+
+def test_remove_refused_while_directories_map_to_peer():
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    assert import_fs_key(m, fs_key_token())[0][0] == 0
+    peer_uuid = only_peer_uuid(m)
+    m.pool_policy['a'].dir_to_peer['/d0'] = peer_uuid
+    with mock.patch.object(FSSnapshotMirror, 'remove_mirror_info') as release:
+        r, _, _ = m.peer_remove('a', peer_uuid)
+    assert r == -errno.EBUSY
+    # nothing is touched, the claim included
+    release.assert_not_called()
+    assert f'peer_{peer_uuid}' in ioctx(m).omap
+    assert f'cephfs/mirror/peer/a/{peer_uuid}' in m.mgr.config_key
+    # once the directory is gone, the peer can be removed
+    m.pool_policy['a'].dir_to_peer.clear()
+    with mock.patch.object(FSSnapshotMirror, 'remove_mirror_info'):
+        r, _, err = m.peer_remove('a', peer_uuid)
+    assert r == 0, err
+    assert ioctx(m).omap == {} and m.mgr.config_key == {}
+
+
+def test_remove_releases_claim_before_secret():
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    assert import_fs_key(m, fs_key_token())[0][0] == 0
+    peer_uuid = only_peer_uuid(m)
+    secret_key = f'cephfs/mirror/peer/a/{peer_uuid}'
+    secret_at_release = []
+    with mock.patch.object(FSSnapshotMirror, 'remove_mirror_info',
+                           side_effect=lambda *a: secret_at_release.append(
+                               secret_key in m.mgr.config_key)) as release:
+        r, _, err = m.peer_remove('a', peer_uuid)
+    assert r == 0, err
+    release.assert_called_once_with('client.mirror_remote', SITE, 'c',
+                                    {'fsid': REMOTE_FSID, 'mon_host': MON_HOST, 'key': KEY})
+    assert secret_at_release == [True]
+    assert not ioctx(m).omap and secret_key not in m.mgr.config_key
+
+
+# super-key peers: dormant until mirror daemons fetch per-share keys
+
+def test_import_super_key_not_supported_yet():
+    name, _ = new_super_key()
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    r, _, err = import_super_key(m, create_token(name)[1], super_key_import=False)
+    assert r == -errno.EOPNOTSUPP, err
+    assert not ioctx(m).omap and not m.mgr.config_key and not ioctx(m).notifies
+
+
+def test_import_super_key_record():
+    name, peer_uuid = new_super_key()
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    with mock.patch.object(FSSnapshotMirror, 'verify_and_set_mirror_info') as claim:
+        r, _, err = import_super_key(m, create_token(name)[1])
+    assert r == 0, err
+    # a super-key cannot mount the remote, so it does not claim it
+    claim.assert_not_called()
+    # the uuid comes from the super-key's name
+    assert json.loads(ioctx(m).omap[f'peer_{peer_uuid}']) == {
+        'version': 1, 'client_name': name, 'site_name': SITE, 'remote_fsid': REMOTE_FSID,
+        'remote_fs_name': 'c', 'auth_mode': 'per_share', 'credential': 'super_key'}
+    assert f'cephfs/mirror/peer/a/{peer_uuid}' in m.mgr.config_key
+
+
+def test_reimport_super_key_is_noop():
+    name, _ = new_super_key()
+    _, token, _, _ = create_token(name)
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    assert import_super_key(m, token)[0] == 0
+    omap, config_key = dict(ioctx(m).omap), dict(m.mgr.config_key)
+    r, _, err = import_super_key(m, token)
+    assert r == 0, err
+    assert ioctx(m).omap == omap and m.mgr.config_key == config_key
+    assert len(ioctx(m).notifies) == 1
+
+
+def _bad_name(dct):
+    dct['user'] = 'client.mirror_remote'
+
+
+def _uuid_mismatch(dct):
+    dct['peer_uuid'] = str(uuid.uuid4())
+
+
+@pytest.mark.parametrize('desc, change, remote, expected', [
+    ('not a super-key name', _bad_name, None, -errno.EINVAL),
+    ('peer_uuid does not match the name', _uuid_mismatch, None, -errno.EINVAL),
+    ('fsid mismatch', None, FakeRemote(fsid=OTHER_FSID), -errno.EINVAL),
+    ('remote fs missing', None, FakeRemote(filesystems=(('z', 9),)), -errno.ENOENT),
+    ('mirroring into itself', {'fsid': LOCAL_FSID, 'filesystem': 'a'},
+     FakeRemote(LOCAL_FSID, (('a', 1),)), -errno.EINVAL),
+])
+def test_import_super_key_rejects(desc, change, remote, expected):
+    name, _ = new_super_key()
+    dct = decode(create_token(name)[1])
+    if callable(change):
+        change(dct)
+    elif change:
+        dct.update(change)
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    r, _, err = import_super_key(m, encode(dct), remote=remote)
+    assert r == expected, (desc, err)
+    assert not ioctx(m).omap and not m.mgr.config_key and not ioctx(m).notifies
+
+
+def test_remove_super_key_peer_releases_no_claim():
+    name, peer_uuid = new_super_key()
+    m = make_mirror(FakeMgr(LOCAL_FSID))
+    assert import_super_key(m, create_token(name)[1])[0] == 0
+    with mock.patch.object(FSSnapshotMirror, 'remove_mirror_info') as release:
+        r, _, err = m.peer_remove('a', peer_uuid)
+    assert r == 0, err
+    release.assert_not_called()
+    assert ioctx(m).omap == {} and m.mgr.config_key == {}

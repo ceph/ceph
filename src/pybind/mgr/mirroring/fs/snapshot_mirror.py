@@ -22,7 +22,7 @@ from .notify import Notifier, InstanceWatcher
 from .utils import INSTANCE_ID_PREFIX, MIRROR_OBJECT_NAME, Finisher, \
     AsyncOpTracker, get_metadata_pool, norm_path, connect_to_filesystem, \
     disconnect_from_filesystem, connect_to_cluster, disconnect_from_cluster, \
-    AuthMode, PEER_KEY_PREFIX, PER_SHARE_FEATURE
+    AuthMode, Credential, PEER_KEY_PREFIX, PER_SHARE_FEATURE
 from .metrics.cache import (
     COMPLETE_CACHE_MAX, lru_cache_timeout, PARTIAL_CACHE_MAX,
     metrics_for_dir_and_peers, try_get_from_complete)
@@ -445,6 +445,9 @@ class FSPolicy:
 class FSSnapshotMirror:
     PEER_CONFIG_KEY_PREFIX = "cephfs/mirror/peer"
     SUPER_KEY_PREFIX = "client.mirror_peer."
+    # no mirror daemon fetches per-share keys yet, so a super-key peer could
+    # not sync; its import code is kept for when ceph-csi mints those keys
+    SUPER_KEY_IMPORT = False
 
     def __init__(self, mgr):
         self.mgr = mgr
@@ -564,8 +567,9 @@ class FSSnapshotMirror:
         return peers
 
     def remove_per_share_peer(self, filesystem, ioctx, peer_uuid):
-        # no ceph.mirror.info was set on the remote for a per-share peer;
-        # drop the record first, then the secret it points at
+        # the record first, then the secret it points at. peer_remove releases
+        # a fs_key peer's claim on the remote before this; disable leaves it,
+        # as it does for a legacy peer
         FSSnapshotMirror.remove_omap_peer(ioctx, peer_uuid)
         self.config_set(FSSnapshotMirror.peer_config_key(filesystem, peer_uuid))
         FSSnapshotMirror.notify_peers_changed(ioctx)
@@ -636,10 +640,13 @@ class FSSnapshotMirror:
 
     @staticmethod
     def set_mirror_info(local_cluster_id, local_fsid, remote_fs):
+        """claim the remote file system; True if this call set the claim,
+        False if this file system already held it"""
         log.info(f'setting {local_cluster_id}::{local_fsid} on remote')
         try:
             remote_fs.setxattr('/', 'ceph.mirror.info',
                                f'cluster_id={local_cluster_id} fs_id={local_fsid}'.encode('utf-8'), os.XATTR_CREATE)
+            return True
         except cephfs.Error as e:
             if e.errno == errno.EEXIST:
                 try:
@@ -652,6 +659,7 @@ class FSSnapshotMirror:
                     # if mirror info cannot be fetched for some reason, let's just
                     # fail.
                     raise MirrorException(-errno.EEXIST, f'already an active peer')
+                return False
             else:
                 log.error(f'error setting mirrored fsid: {e}')
                 raise Exception(-e.errno)
@@ -663,6 +671,22 @@ class FSSnapshotMirror:
                 return rem['remote']
         return None
 
+    @staticmethod
+    def remove_mirror_info(client_id, cluster_name, remote_fs_name, remote_conf):
+        """drop this file system's claim (ceph.mirror.info) on a remote file system"""
+        _, client_name = client_id.split('.', 1)
+        remote_cluster, remote_fs = connect_to_filesystem(client_name, cluster_name, remote_fs_name,
+                                                          'remote', conf_dct=remote_conf)
+        try:
+            remote_fs.removexattr('/', 'ceph.mirror.info')
+        except cephfs.Error as e:
+            # the MDS answers ENODATA when the claim is already gone
+            if e.errno not in (errno.ENOENT, errno.ENODATA):
+                log.error('error removing mirror info')
+                raise Exception(-e.errno)
+        finally:
+            disconnect_from_filesystem(cluster_name, remote_fs_name, remote_cluster, remote_fs)
+
     def purge_mirror_info(self, local_fs_name, peer_uuid):
         log.debug(f'local fs={local_fs_name} peer_uuid={peer_uuid}')
         # resolve the peer to its spec
@@ -670,21 +694,11 @@ class FSSnapshotMirror:
         if not rem:
             return
         log.debug(f'peer_uuid={peer_uuid} resolved to {rem}')
-        _, client_name = rem['client_name'].split('.', 1)
 
         # fetch auth details from config store
         remote_conf = self.config_get(FSSnapshotMirror.peer_config_key(local_fs_name, peer_uuid))
-        remote_cluster, remote_fs = connect_to_filesystem(client_name,
-                                                          rem['cluster_name'],
-                                                          rem['fs_name'], 'remote', conf_dct=remote_conf)
-        try:
-            remote_fs.removexattr('/', 'ceph.mirror.info')
-        except cephfs.Error as e:
-            if not e.errno == errno.ENOENT:
-                log.error('error removing mirror info')
-                raise Exception(-e.errno)
-        finally:
-            disconnect_from_filesystem(rem['cluster_name'], rem['fs_name'], remote_cluster, remote_fs)
+        FSSnapshotMirror.remove_mirror_info(rem['client_name'], rem['cluster_name'], rem['fs_name'],
+                                            remote_conf)
 
     def verify_and_set_mirror_info(self, local_fs_name, remote_cluster_spec, remote_fs_name, remote_conf={}):
         log.debug(f'local fs={local_fs_name} remote={remote_cluster_spec}/{remote_fs_name}')
@@ -717,7 +731,7 @@ class FSSnapshotMirror:
             if local_cluster_id == remote_cluster_id and local_fscid == remote_fscid:
                 raise MirrorException(-errno.EINVAL, "'Source and destination cluster fsid and "\
                                       "file-system name can't be the same")
-            FSSnapshotMirror.set_mirror_info(local_cluster_id, local_fscid, remote_fs)
+            return FSSnapshotMirror.set_mirror_info(local_cluster_id, local_fscid, remote_fs)
         finally:
             disconnect_from_filesystem(cluster_name, remote_fs_name, remote_cluster, remote_fs)
 
@@ -892,39 +906,60 @@ class FSSnapshotMirror:
             site_name = token_dct['site_name']
             remote_fs_name = token_dct['filesystem']
             remote_conf = {k: token_dct[k] for k in ('fsid', 'mon_host', 'key')}
+            credential = Credential(token_dct['credential'])
         except KeyError as ke:
             return -errno.EINVAL, '', f'token is missing {ke}'
+        except ValueError:
+            return -errno.EINVAL, '', 'invalid credential in token'
+        if credential == Credential.super_key and not FSSnapshotMirror.SUPER_KEY_IMPORT:
+            return -errno.EOPNOTSUPP, '', 'super-key peers are not supported yet: ' \
+                'no mirror daemon fetches per-share keys'
         try:
             with self.lock:
                 fspolicy = self.pool_policy.get(filesystem, None)
                 if not fspolicy:
                     raise MirrorException(-errno.EINVAL, f'filesystem {filesystem} is not mirrored')
-                peer_uuid = FSSnapshotMirror.peer_uuid_from_super_key(client_id)
-                if token_dct.get('peer_uuid') != peer_uuid:
-                    raise MirrorException(-errno.EINVAL, 'peer uuid in token does not match the super-key name')
                 omap_peers = FSSnapshotMirror.get_omap_peers(fspolicy.ioctx)
-                ### peer updates for key, site-name are not yet supported
-                if peer_uuid in omap_peers:
-                    return 0, json.dumps({}), ''
+                if credential == Credential.super_key:
+                    peer_uuid = FSSnapshotMirror.peer_uuid_from_super_key(client_id)
+                    if token_dct.get('peer_uuid') != peer_uuid:
+                        raise MirrorException(-errno.EINVAL, 'peer uuid in token does not match the super-key name')
+                    ### peer updates for key, site-name are not yet supported
+                    if peer_uuid in omap_peers:
+                        return 0, json.dumps({}), ''
+                else:
+                    peer_uuid = str(uuid.uuid4())
                 # a share picks its remote by picking the peer, so one per-share
                 # peer per remote file system
                 for other_uuid, other in omap_peers.items():
                     if other.get('remote_fsid') == remote_conf['fsid'] and \
                        other['remote_fs_name'] == remote_fs_name:
+                        ### peer updates for key, site-name are not yet supported
+                        if (other['client_name'], other['site_name']) == (client_id, site_name):
+                            return 0, json.dumps({}), ''
                         raise MirrorException(-errno.EEXIST,
                                               f'peer {other_uuid} already mirrors to {remote_fs_name} '
                                               f'on cluster {remote_conf["fsid"]}')
-                self.verify_per_share_peer(filesystem, client_id, site_name, remote_fs_name, remote_conf)
-                # secret first, then the record that points at it
+                claimed = False
+                if credential == Credential.super_key:
+                    self.verify_per_share_peer(filesystem, client_id, site_name, remote_fs_name, remote_conf)
+                else:
+                    # the key reaches the whole remote file system: own it, as a
+                    # legacy peer does
+                    claimed = self.verify_and_set_mirror_info(
+                        filesystem, FSSnapshotMirror.make_spec(client_id, site_name),
+                        remote_fs_name, remote_conf)
                 config_key = FSSnapshotMirror.peer_config_key(filesystem, peer_uuid)
-                self.config_set(config_key, json.dumps(remote_conf))
                 record = {'version': 1,
                           'client_name': client_id,
                           'site_name': site_name,
                           'remote_fsid': remote_conf['fsid'],
                           'remote_fs_name': remote_fs_name,
-                          'auth_mode': AuthMode.per_share.value}
+                          'auth_mode': AuthMode.per_share.value,
+                          'credential': credential.value}
                 try:
+                    # secret first, then the record that points at it
+                    self.config_set(config_key, json.dumps(remote_conf))
                     FSSnapshotMirror.set_omap_peer(fspolicy.ioctx, peer_uuid, record)
                 except Exception:
                     try:
@@ -932,6 +967,13 @@ class FSSnapshotMirror:
                         self.config_set(config_key)
                     except:
                         pass
+                    # a claim this file system already held belongs to another peer
+                    if claimed:
+                        try:
+                            FSSnapshotMirror.remove_mirror_info(client_id, site_name,
+                                                                remote_fs_name, remote_conf)
+                        except Exception as e:
+                            log.warning(f'failed to release the claim on {remote_fs_name}: {e}')
                     raise
                 FSSnapshotMirror.notify_peers_changed(fspolicy.ioctx)
                 return 0, json.dumps({}), ''
@@ -946,7 +988,8 @@ class FSSnapshotMirror:
                 fspolicy = self.pool_policy.get(filesystem, None)
                 if not fspolicy:
                     raise MirrorException(-errno.EINVAL, f'filesystem {filesystem} is not mirrored')
-                if peer_uuid in FSSnapshotMirror.get_omap_peers(fspolicy.ioctx):
+                record = FSSnapshotMirror.get_omap_peers(fspolicy.ioctx).get(peer_uuid)
+                if record:
                     # refuse rather than drop the share_ records: a directory without one is
                     # unmapped, and unmapped directories sync to the legacy peer, a remote
                     # the operator never chose for them
@@ -956,6 +999,11 @@ class FSSnapshotMirror:
                         raise MirrorException(-errno.EBUSY,
                                               f'directories are mapped to peer {peer_uuid}; '
                                               'remove them first')
+                    if record.get('credential') == Credential.fs_key.value:
+                        # release the claim while the key to reach the remote is still stored
+                        remote_conf = self.config_get(FSSnapshotMirror.peer_config_key(filesystem, peer_uuid))
+                        FSSnapshotMirror.remove_mirror_info(record['client_name'], record['site_name'],
+                                                            record['remote_fs_name'], remote_conf)
                     self.remove_per_share_peer(filesystem, fspolicy.ioctx, peer_uuid)
                     return 0, json.dumps({}), ''
                 # ok, this is being a bit lazy. remove mirror info from peer followed
@@ -987,8 +1035,10 @@ class FSSnapshotMirror:
         try:
             with self.lock:
                 peer_uuid = None
-                if auth_mode == AuthMode.per_share:
-                    # the super-key is created by the orchestrator or the
+                if auth_mode == AuthMode.per_share and \
+                   client_name.startswith(FSSnapshotMirror.SUPER_KEY_PREFIX):
+                    # dormant until an orchestrator mints per-share keys: the
+                    # super-key is created by the orchestrator or the
                     # administrator, not here; only fetch and package it.
                     peer_uuid = FSSnapshotMirror.peer_uuid_from_super_key(client_name)
                 else:
@@ -1022,9 +1072,13 @@ class FSSnapshotMirror:
                              'site_name': site_name,
                              'key': outs0['key'],
                              'mon_host': self.mgr.rados.conf_get('mon_host')}
-                if peer_uuid:
-                    token_dct['peer_uuid'] = peer_uuid
+                if auth_mode == AuthMode.per_share:
                     token_dct['auth_mode'] = auth_mode.value
+                    # a fs_key peer's uuid is made at import, as a legacy peer's
+                    token_dct['credential'] = (Credential.super_key if peer_uuid
+                                               else Credential.fs_key).value
+                    if peer_uuid:
+                        token_dct['peer_uuid'] = peer_uuid
                 token_str = json.dumps(token_dct).encode('utf-8')
                 encoded_token = base64.b64encode(token_str)
                 return 0, json.dumps({'token': encoded_token.decode('utf-8')}), ''
