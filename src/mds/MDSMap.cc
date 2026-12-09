@@ -16,7 +16,9 @@
 #include "MDSMap.h"
 #include "mds/cephfs_features.h"
 
+#include <algorithm>
 #include <ostream>
+#include <ranges>
 
 #include "common/debug.h"
 #include "common/Formatter.h"
@@ -1287,6 +1289,15 @@ bool MDSMap::is_laggy_gid(mds_gid_t gid) const {
 bool MDSMap::is_degraded() const {
   if (!failed.empty() || !damaged.empty())
     return true;
+
+  // Every rank in `in` must be up, failed or damaged. `mds rmfailed` drops a
+  // rank from `failed` but leaves it in `in` with no daemon. Treat that as
+  // degraded so the mon neither shrinks the cluster around the empty rank
+  // nor fills it with a new (CREATING) rank.
+  if (!std::ranges::equal(in, std::views::keys(up))) {
+    return true;
+  }
+
   for (const auto& p : mds_info) {
     if (p.second.is_degraded())
       return true;
