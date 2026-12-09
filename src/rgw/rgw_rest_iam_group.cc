@@ -802,6 +802,8 @@ void RGWListGroups_IAM::send_response()
 class RGWAddUserToGroup_IAM : public RGWOp {
   bufferlist post_body;
   RGWGroupInfo group;
+  rgw::sal::Attrs group_attrs;
+  RGWObjVersionTracker group_objv;
   std::unique_ptr<rgw::sal::User> user;
 
   int forward_to_master(optional_yield y, const rgw::SiteConfig& site);
@@ -837,10 +839,8 @@ int RGWAddUserToGroup_IAM::init_processing(optional_yield y)
   }
 
   // look up group by GroupName
-  rgw::sal::Attrs attrs_ignored;
-  RGWObjVersionTracker objv_ignored;
   int r = driver->load_group_by_name(this, y, group.account_id, name,
-                                     group, attrs_ignored, objv_ignored);
+                                     group, group_attrs, group_objv);
   if (r == -ENOENT) {
     s->err.message = "No such GroupName in the account";
     return -ERR_NO_SUCH_ENTITY;
@@ -903,18 +903,47 @@ void RGWAddUserToGroup_IAM::execute(optional_yield y)
     }
   }
 
-  op_ret = retry_raced_user_write(this, y, user.get(),
+  // Write the member entry first, then rewrite the group under its version
+  // before updating the user. Any concurrent DeleteGroup either sees the new
+  // member entry or fails its version check on remove_group() and retries.
+  const std::string member_name = user->get_info().display_name;
+  op_ret = driver->add_group_user(this, y, group.id, user->get_info());
+  if (op_ret < 0) {
+    return;
+  }
+
+  op_ret = retry_raced_group_write(this, y, driver, group, group_attrs, group_objv,
       [this, y] {
+        constexpr bool exclusive = false;
+        return driver->store_group(this, y, group, group_attrs, group_objv,
+                                   exclusive, &group);
+      });
+  if (op_ret < 0) {
+    std::ignore = driver->remove_group_user(this, y, group.id, member_name);
+    if (op_ret == -ENOENT) {
+      s->err.message = "No such GroupName in the account";
+      op_ret = -ERR_NO_SUCH_ENTITY;
+    }
+    return;
+  }
+
+  bool already_member = false;
+  op_ret = retry_raced_user_write(this, y, user.get(),
+      [this, y, &already_member] {
         RGWUserInfo& info = user->get_info();
         RGWUserInfo old_info = info;
 
         if (!info.group_ids.insert(group.id).second) {
+          already_member = true;
           return 0; // nothing to do, return success
         }
 
         constexpr bool exclusive = false;
         return user->store_user(this, y, exclusive, &old_info);
       });
+  if (op_ret < 0 && !already_member) {
+    std::ignore = driver->remove_group_user(this, y, group.id, member_name);
+  }
 }
 
 void RGWAddUserToGroup_IAM::send_response()

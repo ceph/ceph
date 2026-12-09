@@ -3145,3 +3145,67 @@ def test_get_account_summary_policy(iam_root):
   assert 'UsersQuota' in summary
   assert 'GroupsQuota' in summary
   assert 'AccessKeysPerUserQuota' in summary
+
+@pytest.mark.iam_account
+def test_delete_group_race_with_add_user(iam_root):
+  """Regression test for https://tracker.ceph.com/issues/81349:
+  DeleteGroup racing AddUserToGroup must never both succeed."""
+  import concurrent.futures
+  import threading
+
+  path = get_iam_path_prefix()
+  user_name = make_iam_name('race-grp-user-')
+  iam_root.create_user(UserName=user_name, Path=path)
+  c_del = get_iam_root_client()
+  c_add = get_iam_root_client()
+
+  try:
+    for i in range(60):
+      group_name = make_iam_name(f'race-grp-{i}-')
+      iam_root.create_group(GroupName=group_name, Path=path)
+      barrier = threading.Barrier(2)
+
+      def do_delete():
+        barrier.wait()
+        try:
+          c_del.delete_group(GroupName=group_name)
+          return (200, None)
+        except ClientError as exc:
+          return _get_status_and_error_code(exc.response)
+
+      def do_add():
+        barrier.wait()
+        try:
+          c_add.add_user_to_group(GroupName=group_name, UserName=user_name)
+          return (200, None)
+        except ClientError as exc:
+          return _get_status_and_error_code(exc.response)
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fd = pool.submit(do_delete)
+        fa = pool.submit(do_add)
+        del_res = fd.result()
+        add_res = fa.result()
+
+      try:
+        assert not (del_res[0] == 200 and add_res[0] == 200), (
+          f"round {i}: DeleteGroup and AddUserToGroup both succeeded!"
+        )
+        if del_res[0] != 200:
+          assert del_res == (409, 'DeleteConflict'), f"round {i}: unexpected delete {del_res}"
+        if add_res[0] != 200:
+          assert add_res == (404, 'NoSuchEntity'), f"round {i}: unexpected add {add_res}"
+      finally:
+        try:
+          iam_root.remove_user_from_group(GroupName=group_name, UserName=user_name)
+        except ClientError:
+          pass
+        try:
+          iam_root.delete_group(GroupName=group_name)
+        except ClientError:
+          pass
+  finally:
+    try:
+      iam_root.delete_user(UserName=user_name)
+    except ClientError:
+      pass
