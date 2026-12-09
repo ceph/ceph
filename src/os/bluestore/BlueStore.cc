@@ -2385,7 +2385,7 @@ int BlueStore::read_meta(const std::string& key, std::string *value)
   });
   if (!local_bdev) {
     string p = path + "/block";
-    local_bdev = BlockDevice::create(cct, p, nullptr, nullptr, nullptr, nullptr);
+    local_bdev = BlockDevice::create(cct, p, nullptr, nullptr);
     int r = local_bdev->open(p);
     if (r < 0) {
       delete local_bdev;
@@ -2931,7 +2931,7 @@ int BlueStore::get_block_device_fsid(CephContext* cct, const string& path,
 {
   bluestore_bdev_label_t label;
   string bdev_path = path + "/block";
-  unique_ptr<BlockDevice> bdev(BlockDevice::create(cct, bdev_path, nullptr, nullptr, nullptr, nullptr));
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(cct, bdev_path, nullptr, nullptr));
   int r = bdev->open(bdev_path);
   if (r == 0) {
     r = _read_multi_bdev_label(cct, bdev.get(), bdev_path, uuid_d(), &label);
@@ -3336,7 +3336,7 @@ int BlueStore::read_bdev_label_at_pos(
   bluestore_bdev_label_t *label)
 {
   unique_ptr<BlockDevice> bdev(BlockDevice::create(
-    cct, bdev_path, nullptr, nullptr, nullptr, nullptr));
+    cct, bdev_path, nullptr, nullptr));
   if (!bdev) {
     return -EIO;
   }
@@ -3358,7 +3358,7 @@ int BlueStore::read_bdev_label(
   int64_t* out_epoch)
 {
   unique_ptr<BlockDevice> bdev(BlockDevice::create(
-    cct, path, nullptr, nullptr, nullptr, nullptr));
+    cct, path, nullptr, nullptr));
   if (!bdev) {
     return -EIO;
   }
@@ -3377,7 +3377,7 @@ int BlueStore::write_bdev_label(
   const bluestore_bdev_label_t& label, uint64_t disk_position)
 {
   unique_ptr<BlockDevice> bdev(BlockDevice::create(
-    cct, path, nullptr, nullptr, nullptr, nullptr));
+    cct, path, nullptr, nullptr));
   int r = bdev->open(path);
   if (r < 0)
     return r;
@@ -3425,7 +3425,7 @@ int BlueStore::_open_bdev(bool create)
 {
   ceph_assert(bdev == NULL);
   string p = path + "/block";
-  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), nullptr, nullptr, "bluestore");
+  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), "bluestore");
   int r = 0;
   int plugin_preload_r = 0;
   if (cct->_conf->bluestore_use_ebd) {
@@ -5667,7 +5667,7 @@ int BlueStore::zap_device(CephContext* cct, const string& dev)
   uint64_t brush_size;
   dout(5) << __func__ << " " << dev << dendl;
   unique_ptr<BlockDevice>
-    _bdev(BlockDevice::create(cct, dev, nullptr, nullptr, nullptr, nullptr));
+    _bdev(BlockDevice::create(cct, dev, nullptr, nullptr));
   int r = _bdev->open(dev);
   if (r < 0)
     goto fail;

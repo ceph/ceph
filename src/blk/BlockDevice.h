@@ -173,7 +173,7 @@ private:
   static block_device_t device_type_from_name(const std::string& blk_dev_name);
   static BlockDevice *create_with_type(block_device_t device_type,
     CephContext* cct, const std::string& path, aio_callback_t cb,
-    void *cbpriv, aio_callback_t d_cb, void *d_cbpriv, const char* dev_name);
+    void *cbpriv, const char* dev_name);
 
 protected:
   std::atomic<uint64_t> size = 0;
@@ -205,8 +205,8 @@ public:
   virtual ~BlockDevice() = default;
 
   static BlockDevice *create(
-    CephContext* cct, const std::string& path, aio_callback_t cb, void *cbpriv, aio_callback_t d_cb,
-    void *d_cbpriv, const char* dev_name = "");
+    CephContext* cct, const std::string& path, aio_callback_t cb, void *cbpriv,
+    const char* dev_name = "");
   virtual bool supported_bdev_label() { return true; }
   virtual bool is_rotational() { return rotational; }
 
@@ -299,20 +299,12 @@ public:
   // Synchronously discard [offset, offset+len).
   // Only meaningful when is_discard_supported() is true.
   virtual int discard(uint64_t offset, uint64_t len) { return -EOPNOTSUPP; }
-  virtual bool try_discard(interval_set<uint64_t> &to_release,
-                           bool async=true,
-                           bool force=false) { return false; }
-  virtual void discard_drain() { return; }
-  virtual void swap_discard_queued(interval_set<uint64_t>& other)  { other.clear(); }
   // for managing buffered readers/writers
   virtual int invalidate_cache(uint64_t off, uint64_t len) = 0;
   virtual int open(const std::string& path) = 0;
   virtual void close() = 0;
 
   struct hugepaged_raw_marker_t {};
-
-  std::atomic<size_t> discard_queue_bytes = 0;
-  std::atomic<uint64_t> discard_queue_length = 0;
 
 protected:
   bool is_valid_io(uint64_t off, uint64_t len) const;

@@ -110,7 +110,7 @@ int WriteLog<I>::create_and_open_bdev() {
   CephContext *cct = m_image_ctx.cct;
 
   bdev = BlockDevice::create(cct, this->m_log_pool_name, aio_cache_cb,
-                             nullptr, nullptr, nullptr);
+                             nullptr);
   int r = bdev->open(this->m_log_pool_name);
   if (r < 0) {
     lderr(cct) << "failed to open bdev" << dendl;

@@ -41,7 +41,7 @@ int BlueStore::create_bdev_labels(CephContext *cct,
     "whoami"
   };
 
-  unique_ptr<BlockDevice> bdev(BlockDevice::create(cct, devs.front(), nullptr, nullptr, nullptr, nullptr));
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(cct, devs.front(), nullptr, nullptr));
   int r = bdev->open(devs.front());
   if (r < 0) {
     return r;

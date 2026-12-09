@@ -55,8 +55,7 @@ TEST(KernelDevice, Ticket45337) {
   const bool buffered = true;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   bufferlist bl;
   // writing a bit less than 4GB
   for (auto i = 0; i < 4000; i++) {

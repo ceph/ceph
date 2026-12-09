@@ -20,7 +20,6 @@
 
 #include "include/types.h"
 #include "include/interval_set.h"
-#include "common/config_obs.h"
 #include "common/Thread.h"
 #include "include/utime.h"
 
@@ -33,12 +32,10 @@
 enum {
   l_blk_kernel_device_first = 1000,
   l_blk_kernel_device_discard_op,
-  l_blk_kernel_discard_threads,
   l_blk_kernel_device_last,
 };
 
-class KernelDevice : public BlockDevice,
-                     public md_config_obs_t {
+class KernelDevice : public BlockDevice {
 protected:
   std::string path;
 private:
@@ -57,16 +54,8 @@ private:
   ceph::mutex flush_mutex = ceph::make_mutex("KernelDevice::flush_mutex");
 
   std::unique_ptr<io_queue_t> io_queue;
-  aio_callback_t discard_callback;
-  void *discard_callback_priv;
   bool aio_stop;
-  bool need_notify = false;
   std::unique_ptr<PerfCounters> logger;
-
-  ceph::mutex discard_lock = ceph::make_mutex("KernelDevice::discard_lock");
-  ceph::condition_variable discard_cond;
-  int discard_running = 0;
-  interval_set<uint64_t> discard_queued;
 
   struct AioCompletionThread : public Thread {
     KernelDevice *bdev;
@@ -77,33 +66,15 @@ private:
     }
   } aio_thread;
 
-  struct DiscardThread : public Thread {
-    KernelDevice *bdev;
-    bool stop = false;
-    explicit DiscardThread(KernelDevice *b) : bdev(b) {
-    }
-    void *entry() override {
-      bdev->_discard_thread(this);
-      return NULL;
-    }
-  };
-  std::vector<DiscardThread*> discard_threads;
-
   std::atomic_int injecting_crash;
 
   virtual int _post_open() { return 0; }  // hook for child implementations
   virtual void  _pre_close() { }  // hook for child implementations
 
   void _aio_thread();
-  void _discard_thread(DiscardThread* thr);
-  bool _queue_discard(interval_set<uint64_t> &to_release);
 
   int _aio_start();
   void _aio_stop();
-
-  void _discard_update_threads(bool discard_stop = false);
-  void _discard_stop();
-  bool _discard_started();
 
   void _aio_log_start(IOContext *ioc, uint64_t offset, uint64_t length);
   void _aio_log_finish(IOContext *ioc, uint64_t offset, uint64_t length);
@@ -127,13 +98,11 @@ private:
   ceph::unique_leakable_ptr<buffer::raw> create_custom_aligned(size_t len, IOContext* ioc) const;
 
 public:
-  KernelDevice(CephContext* cct, aio_callback_t cb, void *cbpriv, aio_callback_t d_cb,
-    void *d_cbpriv, const char* dev_name = "");
+  KernelDevice(CephContext* cct, aio_callback_t cb, void *cbpriv,
+    const char* dev_name = "");
   ~KernelDevice();
 
   void aio_submit(IOContext *ioc) override;
-  void discard_drain() override;
-  void swap_discard_queued(interval_set<uint64_t>& other) override;
   int collect_metadata(const std::string& prefix, std::map<std::string,std::string> *pm) const override;
   int get_devname(std::string *s) const override {
     if (devname.empty()) {
@@ -163,21 +132,12 @@ public:
   int flush() override;
   int discard(uint64_t offset, uint64_t len) override;
 
-  bool try_discard(interval_set<uint64_t> &to_release,
-                   bool async = true,
-                   bool force = false) override;
-
   void collect_alerts(osd_alert_list_t& alerts, const std::string& device_name) override;
 
   // for managing buffered readers/writers
   int invalidate_cache(uint64_t off, uint64_t len) override;
   int open(const std::string& path) override;
   void close() override;
-
-  // config observer bits
-  std::vector<std::string> get_tracked_keys() const noexcept override;
-  void handle_conf_change(const ConfigProxy& conf,
-                          const std::set <std::string> &changed) override;
 };
 
 #endif

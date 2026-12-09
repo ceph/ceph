@@ -553,7 +553,7 @@ int BlueFS::add_block_device(unsigned id, const string& path, bool trim,
   ceph_assert(id < bdev.size());
   ceph_assert(bdev[id] == NULL);
   BlockDevice *b = BlockDevice::create(cct, path, NULL, NULL,
-				       NULL, NULL, dev_name.c_str());
+				       dev_name.c_str());
   if (_shared_alloc) {
     b->set_no_exclusive_lock();
   }

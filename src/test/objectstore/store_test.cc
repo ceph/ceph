@@ -275,7 +275,7 @@ class MultiLabelTest : public CheckedUmount {
   bool write_bdev_label(const bluestore_bdev_label_t& label, uint64_t position) {
     string bdev_path = get_data_dir() + "/block";
     unique_ptr<BlockDevice> bdev(BlockDevice::create(
-      g_ceph_context, bdev_path, nullptr, nullptr, nullptr, nullptr));
+      g_ceph_context, bdev_path, nullptr, nullptr));
     int r = bdev->open(bdev_path);
     if (r < 0)
       return r;
