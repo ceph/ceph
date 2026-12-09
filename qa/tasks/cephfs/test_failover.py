@@ -241,6 +241,74 @@ class TestClusterResize(CephFSTestCase):
         self.fs.grow(3)
         self.fs.shrink(1)
 
+    def _mon_quorum(self):
+        status = json_loads(self.get_ceph_cmd_stdout('quorum_status', '--format=json'))
+        return status['election_epoch'], set(status['quorum_names'])
+
+    def _assert_quorum_stable(self, expected):
+        tick_interval = int(self.fs.get_config('mon_tick_interval', service_type='mon'))
+        for _ in range(2 * tick_interval):
+            time.sleep(1)
+            self.assertEqual(self._mon_quorum(), expected)
+
+    def test_shrink_after_rmfailed(self):
+        """
+        Shrinking past a rank removed from failed must leave the mons up.
+        """
+        self.fs.grow(2)
+        quorum = self._mon_quorum()
+        # Keep rank 0 active so the map reaches the monitor's shrink path.
+        self.fs.set_joinable(False)
+        self.fs.rank_fail(rank=1)
+        self.run_ceph_cmd("mds", "rmfailed", f"{self.fs.name}:1",
+                          "--yes-i-really-mean-it")
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['in'], [0, 1])
+        self.assertEqual(mds_map['failed'], [])
+        self.assertEqual(self.fs.get_rank(rank=0)['state'], 'up:active')
+        self.assertNotIn('mds_1', mds_map['up'])
+
+        self.fs.set_max_mds(1)
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons(timeout=60)
+
+        # Let the leader run maybe_resize_cluster() with rank 0 still active.
+        self._assert_quorum_stable(quorum)
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['max_mds'], 1)
+        self.assertEqual(mds_map['in'], [0, 1])
+        self.assertEqual(mds_map['failed'], [])
+        self.assertEqual(self.fs.get_rank(rank=0)['state'], 'up:active')
+        self.assertNotIn('mds_1', mds_map['up'])
+
+    def test_shrink_after_fs_fail_and_rmfailed(self):
+        """
+        Shrinking a failed filesystem with a removed rank remains degraded.
+        """
+        self.fs.grow(2)
+        quorum = self._mon_quorum()
+        self.fs.fail()
+        self.run_ceph_cmd("mds", "rmfailed", f"{self.fs.name}:1",
+                          "--yes-i-really-mean-it")
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['in'], [0, 1])
+        self.assertEqual(mds_map['failed'], [0])
+        self.assertEqual(mds_map['up'], {})
+
+        self.fs.set_max_mds(1)
+        self.fs.set_joinable()
+        # Recovery may remain in resolve with no peer for the removed rank.
+        self.wait_until_true(lambda: not self.fs.get_mds_map()['failed'], 60)
+        self._assert_quorum_stable(quorum)
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['max_mds'], 1)
+        self.assertEqual(mds_map['in'], [0, 1])
+        self.assertEqual(mds_map['failed'], [])
+        self.assertIn('mds_0', mds_map['up'])
+        self.assertNotIn('mds_1', mds_map['up'])
+        self.wait_for_health("FS_DEGRADED", 30,
+                             check_in_detail=f"fs {self.fs.name} is degraded")
+
     def test_up_less_than_max(self):
         """
         That a health warning is generated when max_mds is greater than active count.
