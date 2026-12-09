@@ -97,7 +97,6 @@ private:
   void _aio_thread();
   void _discard_thread(DiscardThread* thr);
   bool _queue_discard(interval_set<uint64_t> &to_release);
-  int _discard(uint64_t offset, uint64_t len);
 
   int _aio_start();
   void _aio_stop();
@@ -162,6 +161,7 @@ public:
 		bool buffered,
 		int write_hint = WRITE_LIFE_NOT_SET) override;
   int flush() override;
+  int discard(uint64_t offset, uint64_t len) override;
 
   bool try_discard(interval_set<uint64_t> &to_release,
                    bool async = true,

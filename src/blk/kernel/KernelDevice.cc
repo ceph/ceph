@@ -933,9 +933,8 @@ void KernelDevice::_discard_thread(DiscardThread* thr)
       l.unlock();
       dout(20) << __func__ << " finishing" << dendl;
       for (auto p = discard_processing.begin(); p != discard_processing.end(); ++p) {
-        _discard(p.get_start(), p.get_len());
+        discard(p.get_start(), p.get_len());
       }
-      logger->inc(l_blk_kernel_device_discard_op, discard_processing.num_intervals());
 
       discard_callback(discard_callback_priv, static_cast<void*>(&discard_processing));
       discard_processing.clear();
@@ -996,9 +995,8 @@ bool KernelDevice::try_discard(interval_set<uint64_t> &to_release,
     return _queue_discard(to_release);
   } else {
     for (auto p = to_release.begin(); p != to_release.end(); ++p) {
-      _discard(p.get_start(), p.get_len());
+      discard(p.get_start(), p.get_len());
     }
-    logger->inc(l_blk_kernel_device_discard_op, to_release.num_intervals());
   }
   return false;
 }
@@ -1314,9 +1312,10 @@ int KernelDevice::aio_write(
   return 0;
 }
 
-int KernelDevice::_discard(uint64_t offset, uint64_t len)
+int KernelDevice::discard(uint64_t offset, uint64_t len)
 {
   int r = 0;
+  logger->inc(l_blk_kernel_device_discard_op);
   if (cct->_conf->objectstore_blackhole) {
     lderr(cct) << __func__ << " objectstore_blackhole=true, throwing out IO"
 	       << dendl;
