@@ -32,7 +32,11 @@ describe('OSDs page', () => {
           overview.clickSystemsTab();
           cy.get(`[data-test-id="OSD-value"]`).should(
             'contain.text',
-            `${expectedCount}/${expectedCount} in/up`
+            `${expectedCount} / ${expectedCount} up`
+          );
+          cy.get(`[data-test-id="OSD-state-value"]`).should(
+            'contain.text',
+            `${expectedCount} / ${expectedCount} in`
           );
 
           cy.wait(30000);

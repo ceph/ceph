@@ -103,6 +103,25 @@ describe('OverviewHealthCardComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should render OSD up/total and in/total counts in the system tab', () => {
+    component.activeSection = 'system';
+    fixture.componentRef.setInput('vm', {
+      fsid: 'fsid',
+      overallSystemSev: 'success',
+      incidents: 0,
+      checks: [],
+      mon: { value: 'Quorum: 3/3', severity: 'success' },
+      mgr: { value: '1 active, 1 standby', severity: 'success' },
+      osd: { severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 },
+      hosts: { value: '1 / 1 available', severity: 'success' }
+    });
+    fixture.detectChanges();
+
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelector('[data-test-id="OSD-value"]').textContent).toContain('8 / 10 up');
+    expect(el.querySelector('[data-test-id="OSD-state-value"]').textContent).toContain('7 / 10 in');
+  });
+
   describe('hardware data', () => {
     it('should emit 7 hardware rows in 4 sections', (done) => {
       component.hardwareData$.subscribe((hwData) => {

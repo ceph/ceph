@@ -284,12 +284,29 @@
                     {{ item.label }}
                   </span>
                 </span>
-                <p
-                  class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
-                  [data-test-id]="item.label + '-value'"
-                >
-                  {{ vm?.[item.key]?.value }}
-                </p>
+                @if (item.key === 'osd') {
+                  <p
+                    class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
+                    [attr.data-test-id]="item.label + '-value'"
+                    i18n
+                  >
+                    {{ vm?.osd?.up }} / {{ vm?.osd?.total }} up
+                  </p>
+                  <p
+                    class="cds--type-label-01 cds-mb-0 overview-health-card-secondary-text"
+                    [attr.data-test-id]="item.label + '-state-value'"
+                    i18n
+                  >
+                    {{ vm?.osd?.in }} / {{ vm?.osd?.total }} in
+                  </p>
+                } @else {
+                  <p
+                    class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
+                    [data-test-id]="item.label + '-value'"
+                  >
+                    {{ vm?.[item.key]?.value }}
+                  </p>
+                }
               </div>
             }
           </div>
