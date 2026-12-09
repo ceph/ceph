@@ -1562,6 +1562,12 @@ class OSDThrasher(Thrasher):
             if random.uniform(0, 1) < (float(delay) / cleanint):
                 while len(self.dead_osds) > maxdead:
                     self.revive_osd()
+
+                # Restore live, marked-out OSDs before waiting for recovery:
+                for osd in self.live_osds:
+                    if osd in self.out_osds:
+                        self.in_osd(osd)
+
                 for osd in self.in_osds:
                     self.ceph_manager.raw_cluster_cmd('osd', 'reweight',
                                                       str(osd), str(1))
