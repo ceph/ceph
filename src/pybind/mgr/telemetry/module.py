@@ -16,7 +16,7 @@ import uuid
 import time
 from datetime import datetime, timedelta
 from prettytable import PrettyTable
-from threading import Event, Lock
+from threading import Event, Lock, local
 from collections import defaultdict
 from typing import cast, Any, DefaultDict, Dict, List, Optional, Tuple, TypeVar, TYPE_CHECKING, Union
 
@@ -298,6 +298,10 @@ class Module(MgrModule):
         self.report_id: Optional[str] = None
         self.salt: Optional[str] = None
         self.get_report_lock = Lock()
+        # Per-thread override of the collections used while compiling a preview
+        # report. It must never be shared with other threads (e.g. uploads),
+        # which have to keep using the user's real opted-in collections.
+        self._preview_state = local()
         self.config_update_module_option()
         # for mypy which does not run the code
         if TYPE_CHECKING:
@@ -1571,6 +1575,9 @@ class Module(MgrModule):
             self.log.debug(f"user has upgraded already: collection: {self.db_collection}")
 
     def is_enabled_collection(self, collection: Collection) -> bool:
+        preview_collection = getattr(self._preview_state, 'collection', None)
+        if preview_collection is not None:
+            return collection.name in preview_collection
         if self.db_collection is None:
             return False
         return collection.name in self.db_collection
@@ -2045,13 +2052,14 @@ Please consider enabling the telemetry module with 'ceph telemetry on'.'''
         A wrapper around get_report to allow for compiling a report of the most recent module collections
         '''
         with self.get_report_lock:
-            next_collection = [c['name'].name for c in MODULE_COLLECTION]
-            opted_in_collection = self.db_collection
+            # Do not mutate self.db_collection: other threads (serve(),
+            # do_send()) compile reports without this lock and must never
+            # observe collections the user has not opted in to.
+            self._preview_state.collection = [c['name'].name for c in MODULE_COLLECTION]
             try:
-                self.db_collection = next_collection
                 return self.get_report(report_type, channels)
             finally:
-                self.db_collection = opted_in_collection
+                self._preview_state.collection = None
 
     def get_report(self,
                    report_type: str = 'default',

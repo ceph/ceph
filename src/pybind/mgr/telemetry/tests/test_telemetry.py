@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import json
 import pickle
 import pytest
+import threading
 import unittest
 from collections import defaultdict
 from unittest import mock
@@ -360,6 +361,50 @@ class TestTelemetry:
                 m.get_preview_report_locked('all')
 
         assert m.db_collection == original_collection
+
+    def test_concurrent_upload_during_preview_only_reports_opted_in_collections(self) -> None:
+        """A report compiled by another thread (e.g. serve()/do_send(), which do not
+        take get_report_lock) while a preview is in progress must never include
+        collections the user has not opted in to."""
+        m = telemetry.Module('telemetry', '', '')
+        m.set_module_option('enabled', True)
+        m.config_update_module_option()
+        m.load()
+
+        opted_in = ['basic_base', 'device_base', 'crash_base', 'ident_base']
+        m.db_collection = list(opted_in)
+        concurrent: Dict[str, Any] = {}
+        real_get_report = m.get_report
+
+        def get_report_with_concurrent_upload(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            def upload() -> None:
+                try:
+                    concurrent['report'] = m.compile_report()
+                    concurrent['db_collection'] = list(m.db_collection or [])
+                except Exception as e:
+                    concurrent['error'] = e
+
+            # Run the "upload" while the preview is mid-flight, without
+            # get_report_lock, exactly like serve() and do_send() do.
+            t = threading.Thread(target=upload)
+            t.start()
+            t.join(timeout=10)
+            assert not t.is_alive()
+            return real_get_report(*args, **kwargs)
+
+        all_collections = [c['name'].name for c in MODULE_COLLECTION]
+        with self._mock_cluster(m), \
+             mock.patch.object(m, 'get_report', side_effect=get_report_with_concurrent_upload):
+            preview_res = m.get_preview_report_locked('default')
+
+        assert 'error' not in concurrent, concurrent.get('error')
+        # The concurrent upload only saw the real opted-in collections
+        assert concurrent['report']['collections_opted_in'] == opted_in
+        assert concurrent['db_collection'] == opted_in
+        assert 'stretch_cluster' not in concurrent['report']
+        # The preview itself still reports every available collection
+        assert preview_res['collections_opted_in'] == all_collections
+        assert m.db_collection == opted_in
 
     def test_get_preview_report_locked_when_telemetry_enabled(self) -> None:
         """Verify report preview behavior when telemetry is already enabled."""
