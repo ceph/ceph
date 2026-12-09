@@ -1,4 +1,5 @@
 # flake8: noqa
+import pickle
 import re
 
 import pytest
@@ -739,3 +740,24 @@ def test_drive_group_osd_type_crimson_roundtrip():
     assert spec2.osd_type == 'crimson'
     j2 = spec2.to_json()
     assert j2['spec']['osd_type'] == 'crimson'
+
+
+@pytest.mark.parametrize('objectstore,method,match', [
+    ('seastore', 'raw', 'method raw only supports bluestore'),
+    ('invalid_value', None, 'invalid_value is not supported'),
+])
+def test_drive_group_validation_error_pickle_roundtrip(objectstore, method, match):
+    spec = DriveGroupSpec(
+        placement=PlacementSpec(host_pattern='*'),
+        service_id='all-available-devices',
+        data_devices=DeviceSelection(all=True),
+        osd_type='crimson',
+        objectstore=objectstore,
+        method=method,
+    )
+    with pytest.raises(DriveGroupValidationError, match=match) as caught:
+        spec.validate()
+    restored = pickle.loads(pickle.dumps(caught.value))
+    assert type(restored) is DriveGroupValidationError
+    assert str(restored) == str(caught.value)
+    assert restored.errno == caught.value.errno
