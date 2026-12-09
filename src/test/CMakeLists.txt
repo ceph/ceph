@@ -688,6 +688,9 @@ endif()
 if(WITH_FIO)
   add_dependencies(tests fio_ceph_objectstore)
 endif()
+if(WITH_EBPF_TRACE)
+  add_dependencies(tests radostrace)
+endif()
 
 if(WITH_RBD)
   # Run rbd-unit-tests separate so they an run in parallel
