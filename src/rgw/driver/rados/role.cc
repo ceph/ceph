@@ -15,10 +15,12 @@
 
 #include "role.h"
 
+#include <limits>
 #include <optional>
 #include <variant>
 
 #include "common/errno.h"
+#include "rgw_account.h"
 #include "rgw_common.h"
 #include "rgw_metadata.h"
 #include "rgw_metadata_lister.h"
@@ -259,7 +261,7 @@ using PathIndex = std::variant<std::monostate, IndexObj, AccountIndex>;
 static int write_path(const DoutPrefixProvider* dpp, optional_yield y,
                       librados::Rados& rados, RGWSI_SysObj& sysobj,
                       const RGWZoneParams& zone, const RGWRoleInfo& info,
-                      PathIndex& index)
+                      bool enforce_limit, PathIndex& index)
 {
   if (!info.account_id.empty()) {
     // add the new role to its account
@@ -267,9 +269,31 @@ static int write_path(const DoutPrefixProvider* dpp, optional_yield y,
     path.obj = account::get_roles_obj(zone, info.account_id);
     path.name = info.name;
 
+    uint32_t limit = std::numeric_limits<uint32_t>::max();
+    if (enforce_limit) {
+      RGWAccountInfo account;
+      std::map<std::string, bufferlist> attrs;
+      ceph::real_time mtime;
+      RGWObjVersionTracker objv;
+      int ar = account::read(dpp, y, sysobj, zone, info.account_id,
+                             account, attrs, mtime, objv);
+      if (ar < 0) {
+        ldpp_dout(dpp, 4) << "failed to load iam account "
+            << info.account_id << ": " << cpp_strerror(ar) << dendl;
+        return ar;
+      }
+      if (account.max_roles >= 0) {
+        limit = static_cast<uint32_t>(account.max_roles);
+      }
+    }
+
     constexpr bool exclusive = true;
-    constexpr uint32_t no_limit = std::numeric_limits<uint32_t>::max();
-    int r = roles::add(dpp, y, rados, path.obj, info, exclusive, no_limit);
+    int r = roles::add(dpp, y, rados, path.obj, info, exclusive, limit);
+    if (r == -EUSERS) {
+      ldpp_dout(dpp, 4) << "role limit " << limit << " exceeded for account "
+          << info.account_id << dendl;
+      return -ERR_LIMIT_EXCEEDED;
+    }
     if (r < 0) {
       ldpp_dout(dpp, 1) << "failed to add role to account "
           << path.obj << " with: " << cpp_strerror(r) << dendl;
@@ -415,10 +439,11 @@ int write(const DoutPrefixProvider* dpp, optional_yield y,
     new_name = std::move(name);
   }
 
-  // check for path conflict
+  // check for path conflict and enforce account role limit on create
   PathIndex new_path;
   if (!same_path) {
-    r = write_path(dpp, y, rados, sysobj, zone, info, new_path);
+    const bool enforce_limit = exclusive && !old_info;
+    r = write_path(dpp, y, rados, sysobj, zone, info, enforce_limit, new_path);
     if (r < 0) {
       // roll back new name object
       std::ignore = remove_index(dpp, y, sysobj, new_name);
