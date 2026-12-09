@@ -88,11 +88,26 @@ public:
 Locker::Locker(MDSRank *m, MDCache *c) :
   revoking_caps(member_offset(Capability, item_revoking_caps)),
   need_snapflush_inodes(member_offset(CInode, item_to_flush)),
-  mds(m), mdcache(c) {}
+  mds(m), mdcache(c)
+{
+  range_trim_batch = g_conf().get_val<uint64_t>("mds_client_range_trim_batch");
+  range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
+}
 
 // out of line: caps_waiting_for_snap holds refs to MClientCaps, which is
 // only forward declared in Locker.h
 Locker::~Locker() = default;
+
+void Locker::handle_conf_change(const std::set<std::string>& changed)
+{
+  if (changed.count("mds_client_range_trim_batch"))
+    range_trim_batch = g_conf().get_val<uint64_t>("mds_client_range_trim_batch");
+  if (changed.count("mds_client_range_trim_delay"))
+    range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
+  if (num_pending_range_trims > 0 &&
+      (range_trim_batch == 0 || num_pending_range_trims >= range_trim_batch))
+    flush_client_range_trims();
+}
 
 void Locker::dispatch(const cref_t<Message> &m)
 {
@@ -1861,6 +1876,13 @@ bool Locker::nudge_log(SimpleLock *lock)
    // as with xlockdone, or cap flush
   if (lock->get_parent()->is_auth() && lock->is_unstable_and_locked() && lock->has_any_waiter()) {
     dout(10) << __func__ << " YES " << *lock << " on " << *lock->get_parent() << dendl;
+    // A queued client range removal holds this filelock's wrlock.  The
+    // caller may have projected inodes it has not journaled yet (a request
+    // replying early), so journal the removals right after it is done
+    // rather than now.
+    if (lock->get_type() == CEPH_LOCK_IFILE && !pending_range_trims.empty() &&
+	pending_range_trims.count(static_cast<CInode*>(lock->get_parent())))
+      schedule_client_range_trims(0, true);
     mds->mdlog->flush();
     return true;
   } else {
@@ -2432,6 +2454,187 @@ void Locker::file_update_finish(CInode *in, MutationRef& mut, unsigned flags,
   issue_caps_set(need_issue);
 
   mds->balancer->hit_inode(in, META_POP_IWR);
+
+  // auth unpin after issuing caps
+  mut->cleanup();
+}
+
+class C_Locker_RangeTrimFinish : public LockerLogContext {
+  MutationRef mut;
+  Locker::range_trim_vec queued;
+  std::set<CInode*> trimmed;
+public:
+  C_Locker_RangeTrimFinish(Locker *l, MutationRef& m, Locker::range_trim_vec&& q,
+			   std::set<CInode*>&& t)
+    : LockerLogContext(l), mut(m), queued(std::move(q)), trimmed(std::move(t)) {}
+  void finish(int r) override {
+    locker->client_range_trim_finish(mut, queued, trimmed);
+  }
+};
+
+void Locker::queue_client_range_trim(CInode *in, client_t client)
+{
+  if (!range_trim_mut)
+    range_trim_mut = new MutationImpl();
+
+  auto& clients = pending_range_trims[in];
+  if (clients.empty()) {
+    // Keep the inode in cache, and its subtree from freezing, until the
+    // removal is journaled.  Hold the filelock wrlock from now on, as an
+    // unbatched update does from here until its journal commit: the
+    // caller is about to eval the filelock, and without it the lock could
+    // move to a state (e.g. SYNC) in which the removal can no longer be
+    // journaled without revoking caps.
+    range_trim_mut->pin(in);
+    range_trim_mut->auth_pin(in);
+    wrlock_force(&in->filelock, range_trim_mut);
+  }
+  if (!clients.insert(client).second) {
+    dout(10) << __func__ << " client." << client << " already queued on "
+	     << *in << dendl;
+    return;
+  }
+  ++num_pending_range_trims;
+  dout(10) << __func__ << " client." << client << " on " << *in
+	   << ", " << num_pending_range_trims << " queued" << dendl;
+
+  if (num_pending_range_trims >= range_trim_batch)
+    flush_client_range_trims();
+  else if (!range_trim_timer)
+    schedule_client_range_trims(range_trim_delay, false);
+}
+
+void Locker::schedule_client_range_trims(double delay, bool flush_log)
+{
+  if (range_trim_timer)
+    mds->timer.cancel_event(range_trim_timer);
+  range_trim_timer = mds->timer.add_event_after(
+    delay, new LambdaContext([this, flush_log](int) {
+      range_trim_timer = nullptr;
+      flush_client_range_trims();
+      if (flush_log)
+	mds->mdlog->flush();
+    }));
+}
+
+bool Locker::is_client_range_trim_pending(CInode *in, client_t client) const
+{
+  auto p = pending_range_trims.find(in);
+  return p != pending_range_trims.end() && p->second.count(client);
+}
+
+void Locker::flush_client_range_trims()
+{
+  if (range_trim_timer) {
+    mds->timer.cancel_event(range_trim_timer);
+    range_trim_timer = nullptr;
+  }
+  if (pending_range_trims.empty())
+    return;
+
+  MutationRef mut;
+  mut.swap(range_trim_mut);
+  range_trim_vec queued;
+  for (auto& [in, clients] : pending_range_trims)
+    queued.emplace_back(in, std::vector<client_t>(clients.begin(), clients.end()));
+  pending_range_trims.clear();
+  num_pending_range_trims = 0;
+
+  dout(10) << __func__ << " " << queued.size() << " inodes" << dendl;
+
+  EUpdate *le = nullptr;
+  std::set<CInode*> trimmed;
+  if (mds->mdlog->is_capped()) {
+    dout(5) << __func__ << " log is capped, dropping " << queued.size()
+	    << " inodes" << dendl;
+    queued.clear();
+  }
+  for (auto& [in, clients] : queued) {
+    ceph_assert(in->is_auth());
+
+    // Things may have changed since the removal was queued: another update
+    // may have removed the range already, or the client may have or want
+    // write caps again, in which case it keeps its range.
+    const auto& latest = in->get_projected_inode();
+    std::vector<client_t> remove;
+    for (client_t client : clients) {
+      if (!latest->client_ranges.count(client))
+	continue;
+      Capability *cap = in->get_client_cap(client);
+      if (cap && ((cap->issued() | cap->wanted()) & CEPH_CAP_ANY_FILE_WR))
+	continue;
+      remove.push_back(client);
+    }
+    if (remove.empty()) {
+      dout(10) << __func__ << " nothing to remove on " << *in << dendl;
+      continue;
+    }
+
+    if (!le) {
+      le = new EUpdate(mds->mdlog, "client range trim");
+      mut->ls = mds->mdlog->get_current_segment();
+    }
+
+    // the filelock wrlock is held since the removal was queued
+    auto pi = in->project_inode(mut);
+    pi.inode->version = in->pre_dirty();
+    for (client_t client : remove) {
+      dout(7) << "  max_size " << pi.inode->get_client_range(client)
+	      << " -> 0 for client." << client << " on " << *in << dendl;
+      pi.inode->client_ranges.erase(client);
+      Capability *cap = in->get_client_cap(client);
+      if (cap)
+	cap->clear_clientwriteable();
+    }
+    if (pi.inode->client_ranges.empty())
+      in->clear_clientwriteable();
+
+    // follows 0, as _do_cap_update() is given for these updates
+    mdcache->predirty_journal_parents(mut, &le->metablob, in, 0, PREDIRTY_PRIMARY, 0, 0);
+    mdcache->journal_dirty_inode(mut.get(), &le->metablob, in, 0);
+    trimmed.insert(in);
+  }
+
+  if (le) {
+    dout(10) << __func__ << " journaling " << trimmed.size() << " of "
+	     << queued.size() << " inodes" << dendl;
+    mds->mdlog->submit_entry(le, new C_Locker_RangeTrimFinish(this, mut, std::move(queued),
+							      std::move(trimmed)));
+  } else {
+    client_range_trim_finish(mut, queued, trimmed);
+  }
+}
+
+void Locker::client_range_trim_finish(MutationRef& mut, const range_trim_vec& queued,
+				      const std::set<CInode*>& trimmed)
+{
+  dout(10) << __func__ << " " << trimmed.size() << " of " << queued.size()
+	   << " inodes" << dendl;
+
+  mut->apply();
+
+  set<CInode*> need_issue;
+  drop_locks(mut.get(), &need_issue);
+
+  for (auto& [in, clients] : queued) {
+    // as file_update_finish() does for UPDATE_NEEDSISSUE: handle_client_caps
+    // left issuing to us when _do_cap_update() queued the removal
+    if (need_issue.count(in) == 0) {
+      for (client_t client : clients) {
+	Capability *cap = in->get_client_cap(client);
+	if (cap && (cap->wanted() & ~cap->pending()))
+	  issue_caps(in, cap);
+      }
+    }
+    // and for UPDATE_SHAREMAX
+    if (trimmed.count(in) && in->is_auth() &&
+	(in->filelock.gcaps_allowed(CAP_LONER) & (CEPH_CAP_GWR|CEPH_CAP_GBUFFER)))
+      share_inode_max_size(in);
+  }
+  issue_caps_set(need_issue);
+
+  for (CInode *in : trimmed)
+    mds->balancer->hit_inode(in, META_POP_IWR);
 
   // auth unpin after issuing caps
   mut->cleanup();
@@ -4301,6 +4504,20 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
   if (!dirty && !change_max)
     return false;
 
+  /*
+   * The client neither has nor wants write caps any more, and this update
+   * only removes its writeable range.  A client that closes many files
+   * sends many such updates at once; journal the removals together rather
+   * than one event each.  Not while the inode is quiesced: then the range
+   * is removed even though the client holds write caps.
+   */
+  if (!dirty && change_max && new_max == 0 && cap && !ack && follows == 0 &&
+      !m->flockbl.length() && in->last == CEPH_NOSNAP && !in->is_quiesced() &&
+      range_trim_batch > 0 && mds->is_active()) {
+    queue_client_range_trim(in, client);
+    return true;
+  }
+
   // do the update.
   EUpdate *le = new EUpdate(mds->mdlog, "cap update");
 
@@ -4464,6 +4681,10 @@ void Locker::_do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id,
 void Locker::remove_client_cap(CInode *in, Capability *cap, bool kill)
 {
   client_t client = cap->get_client();
+  // A queued removal of this client's writeable range covers it, as long as
+  // the client did not get or ask for write caps again since.
+  const bool range_trim_pending = is_client_range_trim_pending(in, client) &&
+    !((cap->issued() | cap->wanted()) & CEPH_CAP_ANY_FILE_WR);
   // clean out any pending snapflush state
   if (!in->client_need_snapflush.empty())
     _do_null_snapflush(in, client);
@@ -4482,6 +4703,7 @@ void Locker::remove_client_cap(CInode *in, Capability *cap, bool kill)
   if (in->is_auth()) {
     // make sure we clear out the client byte range
     if (in->get_projected_inode()->client_ranges.count(client) &&
+	!range_trim_pending &&
 	!(in->get_inode()->nlink == 0 && !in->is_any_caps())) {  // unless it's unlink + stray
       if (kill)
 	in->state_set(CInode::STATE_NEEDSRECOVER);
