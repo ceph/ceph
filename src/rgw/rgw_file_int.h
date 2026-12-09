@@ -459,6 +459,9 @@ namespace rgw {
     const ceph::buffer::list& get_acls() const { return acls; }
 
     void create_stat(struct stat* st, uint32_t mask) {
+      if (!mask)
+	return; // st may be null
+
       if (mask & RGW_SETATTR_UID)
 	state.owner_uid = st->st_uid;
 
