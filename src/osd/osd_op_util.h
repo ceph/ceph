@@ -28,6 +28,7 @@ private:
   std::vector<ClassInfo> classes;
 
   void set_rmw_flags(int flags);
+  void clear_rmw_flags(int flags);
 
   void add_class(std::string&& class_name, std::string&& method_name,
                  bool read, bool write, bool allowed) {
@@ -77,6 +78,7 @@ public:
   void set_returnvec();
   void set_read_data();
   void set_ec_direct_read();
+  void clear_ec_direct_read();
   void set_ec_sync_read();
   void set_primary_only();
 

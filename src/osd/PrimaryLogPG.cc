@@ -2213,6 +2213,16 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
       osd->handle_misdirected_op(this, op);
       return;
     }
+    if (!is_primary() &&
+        std::any_of(m->ops.begin(), m->ops.end(), [](const OSDOp &o) {
+          return o.op.op == CEPH_OSD_OP_CALL ||
+                 o.op.op == CEPH_OSD_OP_CHECKSUM;
+        })) {
+      dout(10) << __func__ << ": class call or checksum in a direct read on "
+               << "a non-primary, returning EAGAIN" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
+      return;
+    }
   } else if ((m->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
                                 CEPH_OSD_FLAG_LOCALIZE_READS)) &&
       op->may_read() &&
@@ -6747,7 +6757,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	dout(10) << "call method " << cname << "." << mname << dendl;
 	int prev_rd = ctx->num_read;
 	int prev_wr = ctx->num_write;
+	const bool ec_direct_read = ctx->op->ec_direct_read();
+	if (ec_direct_read) {
+	  ctx->op->clear_ec_direct_read();
+	}
 	result = method->exec((cls_method_context_t)&ctx, indata, outdata);
+	if (ec_direct_read) {
+	  ctx->op->set_ec_direct_read();
+	}
 
 	if (ctx->num_read > prev_rd && !(flags & CLS_METHOD_RD)) {
 	  derr << "method " << cname << "." << mname << " tried to read object but is not marked RD" << dendl;
