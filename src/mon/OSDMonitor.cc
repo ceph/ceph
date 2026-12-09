@@ -10793,7 +10793,7 @@ int OSDMonitor::parse_pgid(const cmdmap_t& cmdmap, stringstream &ss,
   string pgidstr;
   if (!cmd_getval(cmdmap, "pgid", pgidstr)) {
     ss << "unable to parse 'pgid' value '"
-       << cmd_vartype_stringify(cmdmap.at("pgid")) << "'";
+       << cmd_vartype_stringify(cmdmap, "pgid") << "'";
     return -EINVAL;
   }
   if (!pgid.parse(pgidstr.c_str())) {
@@ -11486,7 +11486,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double weight;
     if (!cmd_getval(cmdmap, "weight", weight)) {
       ss << "unable to parse weight value '"
-         << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -11554,7 +11554,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       double weight;
       if (!cmd_getval(cmdmap, "weight", weight)) {
         ss << "unable to parse weight value '"
-           << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+           << cmd_vartype_stringify(cmdmap, "weight") << "'";
         err = -EINVAL;
         goto reply_no_propose;
       }
@@ -11829,7 +11829,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -11867,7 +11867,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -11933,7 +11933,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!cmd_getval(cmdmap, "value", value)) {
       err = -EINVAL;
       ss << "failed to parse integer value "
-	 << cmd_vartype_stringify(cmdmap.at("value"));
+	 << cmd_vartype_stringify(cmdmap, "value");
       goto reply_no_propose;
     }
 
@@ -12340,7 +12340,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t newmax;
     if (!cmd_getval(cmdmap, "newmax", newmax)) {
       ss << "unable to parse 'newmax' value '"
-         << cmd_vartype_stringify(cmdmap.at("newmax")) << "'";
+         << cmd_vartype_stringify(cmdmap, "newmax") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -12382,7 +12382,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double n;
     if (!cmd_getval(cmdmap, "ratio", n)) {
       ss << "unable to parse 'ratio' value '"
-         << cmd_vartype_stringify(cmdmap.at("ratio")) << "'";
+         << cmd_vartype_stringify(cmdmap, "ratio") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -13014,7 +13014,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (prefix == "osd primary-temp") {
       if (!cmd_getval(cmdmap, "id", osd)) {
         ss << "unable to parse 'id' value '"
-           << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+           << cmd_vartype_stringify(cmdmap, "id") << "'";
         err = -EINVAL;
         goto reply_no_propose;
       }
@@ -13231,7 +13231,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         vector<int64_t> id_vec;
         if (!cmd_getval(cmdmap, "id", id_vec)) {
           ss << "unable to parse 'id' value(s) '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
           err = -EINVAL;
           goto reply_no_propose;
         }
@@ -13291,7 +13291,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         vector<int64_t> id_vec;
         if (!cmd_getval(cmdmap, "id", id_vec)) {
           ss << "unable to parse 'id' value(s) '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
           err = -EINVAL;
           goto reply_no_propose;
         }
@@ -13369,7 +13369,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	int64_t id;
 	if (!cmd_getval(cmdmap, "id", id)) {
 	  ss << "invalid osd id value '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
 	  err = -EINVAL;
 	  goto reply_no_propose;
 	}
@@ -13453,14 +13453,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "invalid osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse 'weight' value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -13494,14 +13494,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "unable to parse osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-         << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -13528,7 +13528,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     err = parse_reweights(cct, cmdmap, osdmap, &weights);
     if (err) {
       ss << "unable to parse 'weights' value '"
-         << cmd_vartype_stringify(cmdmap.at("weights")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weights") << "'";
       goto reply_no_propose;
     }
     pending_inc.new_weight.insert(weights.begin(), weights.end());
@@ -13540,7 +13540,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "unable to parse osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -13599,7 +13599,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	ss << "no osd id specified";
       } else {
 	ss << "unable to parse osd id value '"
-	   << cmd_vartype_stringify(cmdmap.at("id")) << "";
+	   << cmd_vartype_stringify(cmdmap, "id") << "";
       }
       err = -EINVAL;
       goto reply_no_propose;
@@ -14790,7 +14790,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t size = 0;
     if (!cmd_getval(cmdmap, "size", size)) {
       ss << "unable to parse 'size' value '"
-         << cmd_vartype_stringify(cmdmap.at("size")) << "'";
+         << cmd_vartype_stringify(cmdmap, "size") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
