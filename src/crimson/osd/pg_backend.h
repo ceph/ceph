@@ -487,6 +487,8 @@ protected:
   crimson::osd::ShardServices &shard_services;
   DoutPrefixProvider &dpp; ///< provides log prefix context
   crimson::os::BackendStore store;
+  // osd_skip_data_digest, read when the PG backend is created.
+  const bool skip_data_digest;
 
   /// Size limits of the store for one xattr or one omap entry. They do
   /// not change, so get_store_kv_limits() asks the store only once.
