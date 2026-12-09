@@ -297,6 +297,8 @@ options:
   level: dev
   desc: default logical address space reservation for SeaStore objects' data
   default: 16777216
+  flags:
+  - startup
 # TODO: implement sub-extent checksum and deprecate this configuration.
 - name: seastore_full_integrity_check
   type: bool

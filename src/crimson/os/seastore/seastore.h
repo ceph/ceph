@@ -877,9 +877,7 @@ public:
   }
 
   uint64_t get_max_object_size() const override final {
-    return std::min<uint64_t>(
-      crimson::common::local_conf()->osd_max_object_size,
-      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
+    return max_object_size;
   }
 
   std::optional<std::string_view> get_omap_header_attr_name() const override {
@@ -990,6 +988,8 @@ private:
   };
   std::string root;
   MDStoreRef mdstore;
+  // min(osd_max_object_size, seastore_default_max_object_size), read once.
+  const uint64_t max_object_size;
   Device* primary_device = nullptr; // the lowest-id device in
                                     // cache_devices or data_devices
                                     // if cache_devices is empty.

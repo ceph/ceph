@@ -161,7 +161,10 @@ SeaStore::SeaStore(
   const std::string& root,
   MDStoreRef mdstore)
   : root(root),
-    mdstore(std::move(mdstore))
+    mdstore(std::move(mdstore)),
+    max_object_size(std::min<uint64_t>(
+      crimson::common::local_conf()->osd_max_object_size,
+      get_conf<uint64_t>("seastore_default_max_object_size")))
 {
   store_shard_nums = seastar::this_smp_shard_count();
 }
