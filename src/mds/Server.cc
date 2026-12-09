@@ -10014,6 +10014,16 @@ void Server::_rename_finish(const MDRequestRef& mdr, CDentry *srcdn, CDentry *de
 
   ceph_assert(g_conf()->mds_kill_rename_at != 7);
 
+  // A stray that another rank migrated to us (migrate_stray()) loses its
+  // state bits on the way. Set them as prepare_stray_dentry() and
+  // scan_stray_dir() do, so that the stray is evaluated again when it loses
+  // a reference, e.g. when a client closes the unlinked file.
+  if (destdnl->is_primary() && destdn->get_dir()->get_inode()->is_stray()) {
+    destdn->state_set(CDentry::STATE_STRAY);
+    if (in->is_auth() && in->get_inode()->nlink == 0)
+      in->state_set(CInode::STATE_ORPHAN);
+  }
+
   // clean up?
   // evaluate stray before dropping locks to avoid racing with
   // concurrent link/unlink requests that may modify nlink.
