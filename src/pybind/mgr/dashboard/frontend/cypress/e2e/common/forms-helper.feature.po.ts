@@ -1,12 +1,27 @@
 import { And, Then } from 'cypress-cucumber-preprocessor/steps';
 
 /**
+ * Replaces the content of an input, including a value the form pre-fills.
+ * clear() can run before the pre-filled value is written, in which case the
+ * typed text is appended to it, so the final value is verified and forced.
+ */
+const replaceInputValue = (selector: string, value: string) => {
+  cy.get(selector).clear().type(value);
+  cy.get(selector).then(($input) => {
+    if ($input.val() !== value) {
+      cy.wrap($input).invoke('val', value).trigger('input');
+    }
+  });
+  cy.get(selector).should('have.value', value);
+};
+
+/**
  * Fills in the given field using the value provided
  * @param field ID of the field that needs to be filled out.
  * @param value Value that should be filled in the field.
  */
 And('enter {string} {string}', (field: string, value: string) => {
-  cy.get(`input[id=${field}]`).clear().type(value);
+  replaceInputValue(`input[id=${field}]`, value);
 });
 
 /**
@@ -35,7 +50,7 @@ And('enter {string} {string} in the modal', (field: string, value: string) => {
  */
 And('enter {string} {string} in the carbon modal', (field: string, value: string) => {
   cy.get('cds-modal').within(() => {
-    cy.get(`input[id=${field}]`).clear().type(value);
+    replaceInputValue(`input[id=${field}]`, value);
   });
 });
 
