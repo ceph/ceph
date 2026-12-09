@@ -598,6 +598,60 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
   }
 }
 
+/*
+ * A client with caps only for the pre-v3 path of a subvolume, the path that
+ * is stored in ceph.dir.subvolume.prevpath on the subvolume's dir, may mount
+ * the subvolume at its current path. Session::check_access() falls back to
+ * prevpath in the same way for each request.
+ *
+ * Return 0 if the client may mount root, > 0 if m will be retried once the
+ * path is loaded into cache, and < 0 if the client may not mount root.
+ */
+int Server::check_root_by_prev_path(const cref_t<MClientSession> &m,
+                                    Session *session, std::string_view root)
+{
+  if (!mds->is_active()) {
+    mds->wait_for_active(new C_MDS_RetryMessage(mds, m));
+    return 1;
+  }
+
+  CF_MDS_RetryMessageFactory cf(mds, m);
+  MDRequestRef null_ref;
+  CInode *in = nullptr;
+  int r = mdcache->path_traverse(null_ref, cf, filepath(root),
+                                 MDS_TRAVERSE_DISCOVER, nullptr, &in);
+  if (r != 0) {
+    dout(10) << __func__ << " traverse of root " << root << " returned "
+             << r << dendl;
+    return r;
+  }
+  if (!in) {
+    return -ENOENT;
+  }
+
+  SnapRealm *sr = in->find_snaprealm();
+  while (sr && sr->srnode.subvol_prev_path.empty()) {
+    sr = sr->parent;
+  }
+  if (!sr) {
+    return -EACCES;
+  }
+
+  std::string_view prev_path = sr->srnode.subvol_prev_path;
+  while (!prev_path.empty() && prev_path[0] == '/') {
+    prev_path.remove_prefix(1);
+  }
+  if (!session->auth_caps.path_capable(prev_path)) {
+    dout(5) << __func__ << " root " << root << " and its prevpath "
+            << prev_path << " are both not allowed" << dendl;
+    return -EACCES;
+  }
+
+  dout(5) << __func__ << " root " << root << " allowed as per its prevpath "
+          << prev_path << dendl;
+  return 0;
+}
+
 void Server::handle_client_session(const cref_t<MClientSession> &m)
 {
   version_t pv;
@@ -786,8 +840,15 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	  denied = true;
 	  *css << "invalue root '" << claimed_root << "'";
 	} else if (!session->auth_caps.path_capable(claimed_root.substr(1))) {
-	  denied = true;
-	  *css << "non-allowable root '" << claimed_root << "'";
+	  int r = check_root_by_prev_path(m, session, claimed_root);
+	  if (r > 0) {
+	    // waiting for the path to be loaded, m will be retried.
+	    return;
+	  }
+	  if (r < 0) {
+	    denied = true;
+	    *css << "non-allowable root '" << claimed_root << "'";
+	  }
 	}
 
 	if (denied) {

@@ -166,6 +166,8 @@ public:
   }
 
   void handle_client_session(const cref_t<MClientSession> &m);
+  int check_root_by_prev_path(const cref_t<MClientSession> &m,
+                              Session *session, std::string_view root);
   void _session_logged(Session *session, uint64_t state_seq, bool open, version_t pv,
 		       const interval_set<inodeno_t>& inos_to_free, version_t piv,
 		       const interval_set<inodeno_t>& inos_to_purge, LogSegmentRef const& ls);
