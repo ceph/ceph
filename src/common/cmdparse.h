@@ -48,6 +48,14 @@ void cmdmap_dump(const cmdmap_t &cmdmap, ceph::Formatter *f);
 void handle_bad_get(CephContext *cct, const std::string& k, const char *name);
 
 std::string cmd_vartype_stringify(const cmd_vartype& v);
+// the argument k as the above prints it, or an empty string when the
+// command has no such argument
+inline std::string cmd_vartype_stringify(const cmdmap_t& cmdmap,
+					 std::string_view k)
+{
+  auto i = cmdmap.find(k);
+  return i == cmdmap.end() ? std::string() : cmd_vartype_stringify(i->second);
+}
 
 struct bad_cmd_get : public std::exception {
   std::string desc;
