@@ -81,6 +81,31 @@ describe('LoginComponent', () => {
     expect(routerNavigateSpy).not.toHaveBeenCalled();
   });
 
+  it('should show account lockout message when login attempts are exceeded', () => {
+    const err = {
+      error: {
+        detail:
+          'Account locked due to too many failed login attempts. Please contact your administrator.',
+        code: 'account_locked',
+        component: 'auth'
+      },
+      status: 400,
+      statusText: 'Bad Request',
+      url: 'api/auth',
+      preventDefault: jasmine.createSpy('preventDefault')
+    };
+    authServiceLoginSpy.and.returnValue(throwError(err));
+    component.model.password = 'secret';
+
+    component.login();
+
+    expect(component.errorMessage).toBe(
+      'Account locked due to too many failed login attempts. Please contact your administrator.'
+    );
+    expect(err.preventDefault).toHaveBeenCalled();
+    expect(routerNavigateSpy).not.toHaveBeenCalled();
+  });
+
   it('should clear error on retry', () => {
     component.errorMessage = 'Previous error';
     authServiceLoginSpy.and.returnValue(of(null));

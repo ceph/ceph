@@ -9,7 +9,7 @@ from typing import Optional
 import cherrypy
 
 from .. import mgr
-from ..exceptions import InvalidCredentialsError, UserDoesNotExist
+from ..exceptions import AccountLockedError, InvalidCredentialsError, UserDoesNotExist
 from ..services.auth import AuthManager, AuthType, BaseAuth, JwtManager, OAuth2
 from ..services.cluster import ClusterModel
 from ..settings import Settings
@@ -154,7 +154,7 @@ class Auth(RESTController, ControllerAuthMixin):
                                 'username "%s" so the account was blocked. '
                                 'An administrator will need to re-enable the account',
                                 max_attempt, username)
-                raise InvalidCredentialsError
+                raise AccountLockedError
             except UserDoesNotExist:
                 raise InvalidCredentialsError
         logger.info('Login failed: %s', username)

@@ -51,6 +51,15 @@ class InvalidCredentialsError(DashboardException):
                          component='auth')
 
 
+class AccountLockedError(DashboardException):
+    def __init__(self):
+        super().__init__(
+            msg=('Account locked due to too many failed login attempts. '
+                 'Please contact your administrator.'),
+            code='account_locked',
+            component='auth')
+
+
 # access control module exceptions
 class RoleAlreadyExists(Exception):
     def __init__(self, name):

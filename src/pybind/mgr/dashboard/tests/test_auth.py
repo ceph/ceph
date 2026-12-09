@@ -73,3 +73,26 @@ class AuthTest(ControllerTestCase):
             'redirect_url': '#/login',
             'protocol': 'local'
         })
+
+    @patch('dashboard.controllers.auth.AuthManager.authenticate', Mock(return_value=None))
+    @patch('dashboard.controllers.auth.Settings')
+    def test_login_account_locked(self, settings_mock):
+        settings_mock.ACCOUNT_LOCKOUT_ATTEMPTS = 10
+        user = Mock()
+        user.enabled = True
+        mgr.ACCESS_CTRL_DB.get_attempt.return_value = 10
+        mgr.ACCESS_CTRL_DB.get_user.return_value = user
+
+        try:
+            self._post('/api/auth', {'username': 'my-user', 'password': 'wrong-pass'})
+            self.assertStatus(400)
+            self.assertJsonBody({
+                'detail': ('Account locked due to too many failed login attempts. '
+                           'Please contact your administrator.'),
+                'code': 'account_locked',
+                'component': 'auth'
+            })
+            self.assertFalse(user.enabled)
+            mgr.ACCESS_CTRL_DB.save.assert_called()
+        finally:
+            mgr.ACCESS_CTRL_DB.get_attempt.return_value = 1

@@ -85,7 +85,11 @@ export class LoginComponent implements OnInit {
       },
       error: (err) => {
         err.preventDefault();
-        this.errorMessage = err.error?.detail || $localize`Invalid credentials`;
+        if (err.error?.code === 'account_locked') {
+          this.errorMessage = $localize`Account locked due to too many failed login attempts. Please contact your administrator.`;
+        } else {
+          this.errorMessage = err.error?.detail || $localize`Invalid credentials`;
+        }
         document.getElementById('username')?.focus();
       }
     });
