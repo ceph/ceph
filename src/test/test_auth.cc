@@ -13,6 +13,7 @@
 #include "auth/cephx/CephxClientHandler.h"
 #include "auth/cephx/CephxKeyServer.h"
 #include "auth/cephx/CephxProtocol.h"
+#include "auth/cephx/CephxServiceHandler.h"
 #include "common/Clock.h"
 
 #include <chrono>
@@ -838,4 +839,87 @@ TEST_F(CephxServiceTicketCaps, with_osd_caps)
   encode(std::string("allow r pool=foo"), auth.caps["osd"]);
   key_server.add_auth(parent.name, auth);
   EXPECT_EQ("allow r pool=foo", caps_for(CEPH_ENTITY_TYPE_OSD));
+}
+
+// Only AUTH tickets verify against AuthTicketKeyStore.
+class AuthTicketKeys : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+  KeyRing extra_secrets;
+  KeyServer key_server{cct, &extra_secrets};
+  const AuthTicketKeyStore auth_keys{key_server};
+  std::map<uint32_t, ExpiringCryptoKey> rotating_keys;
+  std::map<uint32_t, uint64_t> rotating_ids;
+
+  // one rotating key each for AUTH, MON and OSD
+  void SetUp() override {
+    using ceph::encode;
+    std::map<uint32_t, RotatingSecrets> rotating;
+    for (uint32_t service :
+         {CEPH_ENTITY_TYPE_AUTH, CEPH_ENTITY_TYPE_MON, CEPH_ENTITY_TYPE_OSD}) {
+      ExpiringCryptoKey& k = rotating_keys[service];
+      ASSERT_EQ(0, k.key.create(cct, CEPH_CRYPTO_AES));
+      k.expiration = ceph_clock_now();
+      k.expiration += 3600;
+      rotating_ids[service] = rotating[service].add(k);
+    }
+    KeyServerData::Incremental inc;
+    inc.op = KeyServerData::AUTH_INC_SET_ROTATING;
+    encode((__u8)1, inc.rotating_bl);
+    encode((version_t)1, inc.rotating_bl);
+    encode(rotating, inc.rotating_bl);
+    key_server.apply_data_incremental(inc);
+  }
+
+  // a ticket for `service`, sealed with `key`. The verifier looks the key up
+  // by `secret_id`.
+  CephXTicketHandler ticket(
+      uint32_t service, uint64_t secret_id, const CryptoKey& key) {
+    CephXSessionAuthInfo info;
+    info.service_id = service;
+    info.secret_id = secret_id;
+    info.ticket.name.set(CEPH_ENTITY_TYPE_CLIENT, eid);
+    info.ticket.global_id = gid;
+    info.ticket.init_timestamps(ceph_clock_now(), 3600);
+    EXPECT_EQ(0, info.session_key.create(cct, CEPH_CRYPTO_AES));
+    info.service_secret = key;
+
+    CephXTicketHandler h(cct, service);
+    EXPECT_TRUE(cephx_build_service_ticket_blob(cct, info, h.ticket));
+    h.session_key = info.session_key;
+    return h;
+  }
+
+  // a ticket for `service` as the mon issues it, sealed with a rotating key
+  CephXTicketHandler ticket_for(uint32_t service) {
+    return ticket(service, rotating_ids[service], rotating_keys[service].key);
+  }
+};
+
+TEST_F(AuthTicketKeys, accept_auth_ticket)
+{
+  EXPECT_TRUE(
+      verify_authorizer(cct, auth_keys, ticket_for(CEPH_ENTITY_TYPE_AUTH)));
+}
+
+TEST_F(AuthTicketKeys, reject_other_tickets)
+{
+  for (uint32_t service : {CEPH_ENTITY_TYPE_MON, CEPH_ENTITY_TYPE_OSD}) {
+    SCOPED_TRACE(ceph_entity_type_name(service));
+    EXPECT_FALSE(verify_authorizer(cct, auth_keys, ticket_for(service)));
+  }
+}
+
+// AUTH tickets are sealed with a rotating key, never with a fixed "auth." key
+TEST_F(AuthTicketKeys, reject_fixed_key_auth_ticket)
+{
+  EntityName auth_name;
+  auth_name.set_type(CEPH_ENTITY_TYPE_AUTH);
+  EntityAuth auth;
+  ASSERT_EQ(0, auth.key.create(cct, CEPH_CRYPTO_AES));
+  key_server.add_auth(auth_name, auth);
+
+  // secret_id -1 selects the fixed key instead of a rotating one
+  EXPECT_FALSE(verify_authorizer(
+      cct, auth_keys, ticket(CEPH_ENTITY_TYPE_AUTH, (uint64_t)-1, auth.key)));
 }
