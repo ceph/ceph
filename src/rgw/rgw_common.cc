@@ -168,6 +168,7 @@ rgw_http_errors rgw_http_swift_errors({
 rgw_http_errors rgw_http_sts_errors({
     { ERR_PACKED_POLICY_TOO_LARGE, {400, "PackedPolicyTooLarge" }},
     { ERR_INVALID_IDENTITY_TOKEN, {400, "InvalidIdentityToken" }},
+    { ERR_VALIDATION_ERROR, {400, "ValidationError" }},
 });
 
 rgw_http_errors rgw_http_iam_errors({

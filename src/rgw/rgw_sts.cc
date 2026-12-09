@@ -316,7 +316,7 @@ std::tuple<int, rgw::sal::RGWRole*> STSService::getRoleInfo(const DoutPrefixProv
     }
   } else {
     ldpp_dout(dpp, 0) << "Invalid role arn: " << arn << dendl;
-    return make_tuple(-EINVAL, nullptr);
+    return make_tuple(-ERR_VALIDATION_ERROR, nullptr);
   }
 }
 
