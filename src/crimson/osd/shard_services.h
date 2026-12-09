@@ -400,6 +400,17 @@ private:
   void prune_sent_ready_to_merge();
 };
 
+// An in-memory copy of ONE object from a merge source PG, used to
+// carry that object from the source's shard to the target's shard.
+// This struct is not the staging container on the target shard; it is just the carrier.
+struct copied_object_t {
+  ghobject_t oid;
+  ceph::bufferlist data;
+  std::map<std::string, ceph::bufferlist, std::less<>> attrs;
+  ceph::bufferlist omap_header;
+  std::map<std::string, ceph::bufferlist> omap;
+};
+
 /**
  * Represents services available to each PG
  */
@@ -810,6 +821,48 @@ public:
   // never commits a pg_num decrement for a cross-shard merge.
   seastar::future<bool> seastore_pending_merge_shards_ok(
     spg_t pgid, unsigned pg_num, unsigned pg_num_pending);
+
+  // Runs on the source PG's shard  Reads up to
+  // num_obj_we_want objects of `coll`, starting at `start`, into
+  // copied_object_t boxes.It does not write to the target.
+  // Returns the boxes plus where the next call should start
+  // (ghobject_t::get_max() once all objects are read).
+  seastar::future<std::tuple<std::vector<copied_object_t>, ghobject_t>>
+  read_collection_chunk(
+    store_index_t store_index,
+    crimson::os::CollectionRef coll,
+    ghobject_t start,
+    uint64_t num_obj_we_want);
+
+  // Name of the temp box for a cross-shard merge: the source's TEMP
+  // collection (e.g. 2.f_TEMP), created on the TARGET's store.
+  // Only computes the name; does not create anything. Crimson uses TEMP
+  // collections for nothing else, so load_pgs can spot leftovers.
+  static coll_t merge_staging_cid(spg_t source) {
+    return coll_t(source).get_temp();
+  }
+
+  // Remove every object in `cid` on this shard, then the
+  // collection itself. Used for the original source collection once the
+  // merge has committed , and for leftover staging collections.
+  seastar::future<> remove_collection_fully(
+    store_index_t store_index, coll_t cid);
+
+  // Runs on the target's shard. Makes sure the temp box
+  // exists and is empty: removes any old copy left by a cancelled merge,
+  // then creates a new collection. Does not copy any objects into it.
+  seastar::future<> make_empty_staging_collection(
+    store_index_t store_index,
+    coll_t staging);
+
+  // Runs on the target's shard. Writes one chunk of objects (read on the
+  // source's shard by read_collection_chunk) into the existing temp box
+  // `staging`, in one transaction. Copies all bytes into this shard's
+  // memory first. Does not create the temp box.
+  seastar::future<> write_staging_chunk(
+    store_index_t store_index,
+    coll_t staging,
+    const std::vector<copied_object_t>& objs);
 
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
