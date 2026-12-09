@@ -777,6 +777,126 @@ function TEST_pg_dump_objects_scrubbed() {
     teardown $dir || return 1
 }
 
+# Verify that 'dump_scrubs' lists a PG that is being scrubbed.
+#
+# A scrub target is removed from the OSD's scrub queue when selected for
+# scrubbing (and so is the PG's other target). Those two targets are only
+# requeued when the scrub session ends. The active target is still expected
+# to be listed in the 'dump_scrubs' output, marked as 'active'.
+#
+# The test:
+# - a (slow) operator-requested deep scrub is initiated;
+# - while the PG is being scrubbed: 'dump_scrubs' should list one - active,
+#   not queued - target for that PG, and no other target;
+# - once the scrub is done: the PG should be listed as two queued targets.
+function TEST_dump_scrubs_active() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=30
+
+    TESTDATA="testdata.$$"
+
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+        # using "wpq", as the "mclock_scheduler" overrides the scrub sleep
+        # (which is used here to slow the scrub down)
+        run_osd $dir $osd --osd_pool_default_pg_autoscale_mode=off \
+            --osd_scrub_min_interval=7200 \
+            --osd_deep_scrub_interval=14400 \
+            --osd_scrub_interval_randomize_ratio=0 \
+            --osd_deep_scrub_randomize_ratio=0.0 \
+            --osd_scrub_sleep=3.0 \
+            --osd_scrub_chunk_max=3 \
+            --osd_shallow_scrub_chunk_max=3 \
+            --osd_op_queue=wpq || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    wait_for_clean || return 1
+    local poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+
+    dd if=/dev/urandom of=$TESTDATA bs=1032 count=1
+    for i in `seq 1 $objects`
+    do
+        rados -p $poolname put obj${i} $TESTDATA
+    done
+    rm -f $TESTDATA
+
+    local primary=$(get_primary $poolname obj1)
+    local pgid="${poolid}.0"
+    local asok=$(get_asok_path osd.${primary})
+    local dump
+
+    # all the entries for our PG, as a JSON array
+    local for_pg="map(select(.pgid == \"$pgid\"))"
+
+    # before the scrub: both targets are queued, none is active
+    dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+    echo "dump_scrubs (before): $dump"
+    test "$(echo "$dump" | jq "$for_pg | map(select(.queued and (.active | not))) | length")" = "2" || return 1
+    test "$(echo "$dump" | jq "$for_pg | length")" = "2" || return 1
+
+    local last_scrub=$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)
+    ceph tell $pgid deep-scrub || return 1
+
+    # wait for the PG to be listed as actively scrubbing
+    local found="no"
+    for i in $(seq 1 60)
+    do
+        dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+        if [ "$(echo "$dump" | jq "$for_pg | map(select(.active)) | length")" = "1" ]; then
+            found="yes"
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$found" = "no" ]; then
+        echo "PG $pgid never listed as active in dump_scrubs: $dump"
+        return 1
+    fi
+
+    # the scrub is a slow one, and should still be active. Sample again, so
+    # that the PG is not caught just as its scrub session starts.
+    sleep 1
+    dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+    echo "dump_scrubs (scrubbing): $dump"
+    # exactly one entry for the PG...
+    test "$(echo "$dump" | jq "$for_pg | length")" = "1" || return 1
+    # ... which is the active, operator-requested, deep-scrub target
+    local expected='.active and (.queued | not) and .forced and .level == "deep"'
+    test "$(echo "$dump" | jq "$for_pg | map(select($expected)) | length")" = "1" || return 1
+    # 'active' entries follow all the queued ones
+    test "$(echo "$dump" | jq '[.[].active] | index(true) as $first | if $first == null then false else (.[$first:] | all) end')" = "true" || return 1
+
+    # let the scrub complete
+    ceph tell osd.* config set osd_scrub_sleep 0 || return 1
+    TIMEOUT=120
+    wait_for_scrub $pgid "$last_scrub" last_deep_scrub_stamp || return 1
+
+    # the PG should (soon) be back in the queue: two queued targets, none active
+    found="no"
+    for i in $(seq 1 20)
+    do
+        dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+        if [ "$(echo "$dump" | jq "$for_pg | map(select(.queued and (.active | not))) | length")" = "2" ] &&
+           [ "$(echo "$dump" | jq "$for_pg | length")" = "2" ]; then
+            found="yes"
+            break
+        fi
+        sleep 0.5
+    done
+    echo "dump_scrubs (after): $dump"
+    if [ "$found" = "no" ]; then
+        echo "PG $pgid not requeued after the scrub"
+        return 1
+    fi
+    perf_counters $dir $OSDS
+}
+
 function wait_initial_scrubs() {
     local -n pg_to_prim_dict=$1
     local extr_dbg=1 # note: 3 and above leave some temp files around
