@@ -657,7 +657,13 @@ bool PgScrubber::reserve_local(const Scrub::SchedTarget& trgt)
 {
   const bool is_hp = !ScrubJob::observes_max_concurrency(trgt.urgency());
 
-  m_local_osd_resource = m_osds->get_scrub_services().inc_scrubs_local(is_hp);
+  // release any resource we might still be holding, before asking for a
+  // new one. Otherwise, as the old resource is only released after the new
+  // one was granted, its release would remove us from the OSD's list of
+  // active scrubs.
+  m_local_osd_resource.reset();
+  m_local_osd_resource = m_osds->get_scrub_services().inc_scrubs_local(
+      is_hp, trgt.queued_element());
   if (m_local_osd_resource) {
     dout(10) << __func__ << ": local resources reserved" << dendl;
     return true;

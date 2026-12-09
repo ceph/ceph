@@ -49,7 +49,13 @@ class OsdScrub {
     return m_resource_bookkeeper;
   }
 
-  void dump_scrubs(ceph::Formatter* f) const;  ///< fwd to the queue
+  /**
+   * dump both the scrub targets queued for scrubbing, and (following
+   * those) the targets that are being scrubbed now.
+   * No PG is locked: the queued targets are fetched from the scrub queue,
+   * and the active ones - from the resource bookkeeper.
+   */
+  void dump_scrubs(ceph::Formatter* f) const;
 
   void dump_scrub_reservations(ceph::Formatter* f) const;
 
@@ -69,8 +75,8 @@ class OsdScrub {
 
   // updating the resource counters
   std::unique_ptr<Scrub::LocalResourceWrapper> inc_scrubs_local(
-      bool is_high_priority);
-  void dec_scrubs_local();
+      bool is_high_priority,
+      const Scrub::SchedEntry& active_target);
 
   // counting the number of PGs stuck while scrubbing, waiting for objects
   void mark_pg_scrub_blocked(spg_t blocked_pg);

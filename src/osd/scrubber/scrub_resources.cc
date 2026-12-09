@@ -66,19 +66,32 @@ std::unique_ptr<LocalResourceWrapper> ScrubResources::inc_scrubs_local(
 }
 #else
 std::unique_ptr<LocalResourceWrapper> ScrubResources::inc_scrubs_local(
-    bool is_high_priority)
+    bool is_high_priority,
+    const SchedEntry& active_target)
 {
 
   std::lock_guard lck{resource_lock};
   if (is_high_priority || can_inc_local_scrubs_unlocked()) {
     ++scrubs_local;
+    active_scrubs.insert_or_assign(active_target.pgid, active_target);
     log_upwards(fmt::format(
 	"{}: {} -> {} (max {})", __func__, (scrubs_local - 1), scrubs_local,
 	conf->osd_max_scrubs));
 
-    return std::make_unique<LocalResourceWrapper>(*this);
+    return std::make_unique<LocalResourceWrapper>(*this, active_target.pgid);
   }
   return nullptr;
+}
+
+std::vector<Scrub::SchedEntry> ScrubResources::get_active_scrubs() const
+{
+  std::vector<SchedEntry> active;
+  std::lock_guard lck{resource_lock};
+  active.reserve(active_scrubs.size());
+  for (const auto& [pgid, entry] : active_scrubs) {
+    active.push_back(entry);
+  }
+  return active;
 }
 
 bool ScrubResources::can_inc_local_scrubs_unlocked() const
@@ -93,10 +106,15 @@ bool ScrubResources::can_inc_local_scrubs_unlocked() const
   return false;
 }
 #endif
+#ifdef WITH_CRIMSON
 void ScrubResources::dec_scrubs_local()
+#else
+void ScrubResources::dec_scrubs_local(spg_t pgid)
+#endif
 {
 #ifndef WITH_CRIMSON
    std::lock_guard lck{resource_lock};
+   active_scrubs.erase(pgid);
    log_upwards(fmt::format(
        "{}:  {} -> {} (max {})", __func__, scrubs_local, (scrubs_local - 1),
        conf->osd_max_scrubs));
@@ -127,6 +145,7 @@ f->dump_int("osd_max_scrubs", crimson::common::local_conf().get_val<int64_t>("os
 
 // --------------- LocalResourceWrapper
 
+#ifdef WITH_CRIMSON
 Scrub::LocalResourceWrapper::LocalResourceWrapper(
     ScrubResources& resource_bookkeeper)
     : m_resource_bookkeeper{resource_bookkeeper}
@@ -136,4 +155,17 @@ Scrub::LocalResourceWrapper::~LocalResourceWrapper()
 {
   m_resource_bookkeeper.dec_scrubs_local();
 }
+#else
+Scrub::LocalResourceWrapper::LocalResourceWrapper(
+    ScrubResources& resource_bookkeeper,
+    spg_t pgid)
+    : m_resource_bookkeeper{resource_bookkeeper}
+    , m_pgid{pgid}
+{}
+
+Scrub::LocalResourceWrapper::~LocalResourceWrapper()
+{
+  m_resource_bookkeeper.dec_scrubs_local(m_pgid);
+}
+#endif
 
