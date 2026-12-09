@@ -3721,6 +3721,16 @@ CInode* Server::prepare_new_inode(const MDRequestRef& mdr, CDir *dir, inodeno_t 
                  << dendl;
       }
     } else {
+      if (_useino && !mds->inotable->is_projected_free(_useino)) {
+        // The ino is not in the session's prealloc_inos any more, e.g. the
+        // session was closed in reconnect or evicted before its replayed
+        // create runs (mds_replay_unsafe_with_closed_session), and the
+        // closed session's delegated inos are not free in the inotable.
+        // Allocate a new one.
+        dout(10) << "prepare_new_inode " << _useino
+                 << " is not free, allocating a new ino" << dendl;
+        _useino = 0;
+      }
       mdr->alloc_ino =
        _inode->ino = mds->inotable->project_alloc_id(_useino);
       if (mdcache->test_and_clear_taken_inos(_inode->ino)) {

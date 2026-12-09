@@ -2446,6 +2446,17 @@ Capability* Locker::issue_new_caps(CInode *in,
   Session *session = mdr->session;
   bool new_inode = (mdr->alloc_ino || mdr->used_prealloc_ino);
 
+  // With mds_replay_unsafe_with_closed_session the replayed requests of a
+  // session that was closed in reconnect or clientreplay are still
+  // executed.  The session is no longer in the sessionmap and its client
+  // will never use or release the caps, so don't issue any.
+  if (session->is_closed()) {
+    dout(7) << "issue_new_caps session closed, not issuing caps to "
+	    << session->info.inst.name << dendl;
+    mds->logger->inc(l_mds_closed_session_caps_skipped);
+    return nullptr;
+  }
+
   // if replay or async, try to reconnect cap, and otherwise do nothing.
   if (new_inode && mdr->client_request->is_queued_for_replay())
     return mds->mdcache->try_reconnect_cap(in, session);

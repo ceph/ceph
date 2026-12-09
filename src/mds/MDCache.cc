@@ -6118,7 +6118,19 @@ Capability* MDCache::try_reconnect_cap(CInode *in, Session *session)
   client_t client = session->info.get_client();
   Capability *cap = nullptr;
   const cap_reconnect_t *rc = get_replay_cap_reconnect(in->ino(), client);
-  if (rc) {
+  if (!rc)
+    return nullptr;
+
+  if (session->is_closed()) {
+    // The session reconnected but was closed (e.g. evicted) before its
+    // replayed request ran.  Its client will never use or release the
+    // cap, and the closed session is no longer in the sessionmap, so
+    // drop the reconnected cap instead of attaching it.
+    dout(10) << "try_reconnect_cap client." << client
+	     << " session closed, dropping reconnected cap on " << *in << dendl;
+    remove_replay_cap_reconnect(in->ino(), client);
+    mds->logger->inc(l_mds_closed_session_caps_skipped);
+  } else {
     cap = in->reconnect_cap(client, *rc, session);
     dout(10) << "try_reconnect_cap client." << client
 	     << " reconnect wanted " << ccap_string(rc->capinfo.wanted)
@@ -6139,13 +6151,12 @@ Capability* MDCache::try_reconnect_cap(CInode *in, Session *session)
       in->choose_lock_states(dirty_caps);
       dout(15) << " chose lock states on " << *in << dendl;
     }
+  }
 
-    auto it =
-      cap_reconnect_waiters.find(in->ino());
-    if (it != cap_reconnect_waiters.end()) {
-      mds->queue_waiters(it->second);
-      cap_reconnect_waiters.erase(it);
-    }
+  auto it = cap_reconnect_waiters.find(in->ino());
+  if (it != cap_reconnect_waiters.end()) {
+    mds->queue_waiters(it->second);
+    cap_reconnect_waiters.erase(it);
   }
   return cap;
 }
