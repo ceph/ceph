@@ -194,6 +194,14 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* BlueStore: The kernel block device backend now submits each batch of
+  asynchronous I/Os in disk offset order on rotational devices, so the block
+  layer can merge adjacent requests. This mostly affects reads of objects
+  made of many small blobs, which used to reach the disk as many small
+  requests. The new ``bdev_sort_io`` option controls this: ``auto`` (the
+  default) sorts on rotational devices only, and ``on`` or ``off`` force it
+  for every device.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
