@@ -296,6 +296,9 @@ public:
     bool buffered,
     int write_hint = WRITE_LIFE_NOT_SET) = 0;
   virtual int flush() = 0;
+  // Synchronously discard [offset, offset+len).
+  // Only meaningful when is_discard_supported() is true.
+  virtual int discard(uint64_t offset, uint64_t len) { return -EOPNOTSUPP; }
   virtual bool try_discard(interval_set<uint64_t> &to_release,
                            bool async=true,
                            bool force=false) { return false; }
