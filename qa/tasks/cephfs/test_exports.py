@@ -1042,17 +1042,26 @@ class TestBalMask(CephFSTestCase):
     def tearDown(self):
         super().tearDown()
 
+    def _assert_mask_rejected(self, path, value):
+        """
+        That the MDS refuses the value.
+        """
+        with self.assertRaises(CommandFailedError, msg=f"mask '{value}' on '{path}'"):
+            self.mount_a.setfattr(path, "ceph.dir.bal.mask", value)
+
     def test_set_to_only_invalid_value_for_subdir(self):
         """
         That passing invalid values leads to a command failure.
         """
         MAX_MDS = 256
-        invalid_values = list(map(str, [-2,MAX_MDS, MAX_MDS+1]))
+        invalid_values = list(map(str, [-2, MAX_MDS, MAX_MDS+1]))
+        # does not fit an int, is not a number, has an empty entry
+        invalid_values += ["99999999999", "1abc", "0x3", "1,,2", "1,"]
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1")
         for value in invalid_values:
-            try:
-                self.mount_a.setfattr("1", "ceph.dir.bal.mask", value)
-            except CommandFailedError as e:
-                self.assertEqual(e.exitstatus, 1)
+            self._assert_mask_rejected("1", value)
+        # and the mask is still the one that was accepted
+        self.assertEqual(self.mount_a.getfattr("1", "ceph.dir.bal.mask"), "1")
 
     def test_set_to_mix_invalid_value_for_subdir(self):
         """
@@ -1061,27 +1070,38 @@ class TestBalMask(CephFSTestCase):
         MAX_MDS = 256
         valid_values = list(map(str, [0, 1]))
         invalid_values = list(map(str, [-2, MAX_MDS, MAX_MDS+1]))
-        invalid_values = [f'{pair[1]},{pair[1]}' for pair in zip(invalid_values, valid_values)]
-        for value in invalid_values:
-            try:
-                self.mount_a.setfattr("1", "ceph.dir.bal.mask", value)
-            except CommandFailedError as e:
-                self.assertEqual(e.exitstatus, 1)
+        for valid in valid_values:
+            for invalid in invalid_values:
+                self._assert_mask_rejected("1", f'{valid},{invalid}')
+                self._assert_mask_rejected("1", f'{invalid},{valid}')
+
+    def test_set_on_regular_file(self):
+        """
+        That only a directory can have a mask.
+        """
+        self._assert_mask_rejected("1/a/file", "1")
 
     def test_distribute_directory_to_multiple_ranks(self):
         """
         That bal.mask distributes a directory to multiple ranks.
         """
+        dirs = 10
         self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1,2")
-        for i in range(10):
+        for i in range(dirs):
             self.mount_a.run_shell_payload(f"mkdir -p 1/{i}")
-            self.mount_a.create_n_files(f"1/{i}/file", 100, sync=True)
 
-        time.sleep(15)
+        def spread():
+            # The balancer acts on recent load, and an export waits for the
+            # MDSMap that makes the importer an export target: keep the
+            # directories busy and look again instead of looking once.
+            for i in range(dirs):
+                self.mount_a.create_n_files(f"1/{i}/file", 100, sync=True)
+            subtrees = self._get_subtrees(status=self.status, rank='all', path="/1")
+            hit_ranks = set(s['auth_first'] for s in subtrees)
+            log.info(f"subtrees below /1 are on ranks {hit_ranks}")
+            return hit_ranks == set([1, 2])
 
-        subtrees = self._get_subtrees(status=self.status, rank='all', path="/1")
-        hit_ranks = set([s['auth_first'] for s in subtrees])
-        self.assertEqual(set([1,2]), hit_ranks)
+        self.wait_until_true(spread, timeout=120)
 
     def test_set_to_single_valid_value_for_subdir(self):
         """
@@ -1114,20 +1134,8 @@ class TestBalMask(CephFSTestCase):
         Otherwise, it will result in a command failure.
         """
 
-        try:
-            self.mount_a.setfattr("", "ceph.dir.bal.mask", "1")
-        except CommandFailedError as e:
-            self.assertEqual(e.exitstatus, 1)
-
-        try:
-            self.mount_a.setfattr("", "ceph.dir.bal.mask", "2")
-        except CommandFailedError as e:
-            self.assertEqual(e.exitstatus, 1)
-
-        try:
-            self.mount_a.setfattr("", "ceph.dir.bal.mask", "1,2")
-        except CommandFailedError as e:
-            self.assertEqual(e.exitstatus, 1)
+        for value in ["1", "2", "1,2"]:
+            self._assert_mask_rejected(".", value)
 
     def test_set_to_valid_value_for_root(self):
         """
@@ -1170,7 +1178,8 @@ class TestBalMask(CephFSTestCase):
                 self._wait_subtrees([('/1', 1)], status=self.status, timeout=10)
                 found = True
                 break
-            except:
+            except RuntimeError:
+                # not there yet, add load and look again
                 pass
 
         self.assertEqual(found, True)
