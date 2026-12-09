@@ -660,6 +660,13 @@ function test_auth()
   ceph auth export -o authfile
   ceph auth import -i authfile
 
+  # a key with no secret is refused
+  printf '[client.xx-nosecret]\n\tkey = AgAAAAAAAAAAAAAA\n\tcaps mon = "allow r"\n' > nosecret.keyring
+  ceph auth add client.xx-nosecret -i nosecret.keyring 2>&1 | grep 'EINVAL'
+  ceph auth import -i nosecret.keyring 2>&1 | grep 'EINVAL'
+  expect_false ceph auth get client.xx-nosecret
+  rm -f nosecret.keyring
+
   ceph auth export -o authfile2
   diff authfile authfile2
   rm authfile authfile2

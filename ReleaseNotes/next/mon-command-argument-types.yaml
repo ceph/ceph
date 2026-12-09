@@ -34,6 +34,8 @@ release-notes:
           `auth import` accepted before, now fails authentication for its entity
           with `EACCES` instead of stopping the monitor that checks it. Such keys
           should still be removed with `auth rm`.
+          `auth add` and `auth import` now refuse a cephx key without a secret
+          with `EINVAL`.
           A `tell` that reaches a monitor on a session that has not authenticated
           is now dropped without an answer, as every other message on such a session
           already is, instead of being answered with `EACCES`. `MonClient` sends a
