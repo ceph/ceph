@@ -66,6 +66,9 @@
   A monitor command that lacks an argument it requires, such as ``newmax``
   of ``osd setmaxosd`` or ``pgid`` of ``pg map``, is now answered with
   ``EINVAL``.
+  ``osd crush rule create-simple``, ``create-replicated`` and
+  ``create-erasure`` now refuse an empty or missing rule name with
+  ``EINVAL``.
   A ``tell`` that reaches a monitor on a session that has not authenticated
   is now dropped without an answer, as every other message on such a session
   already is, instead of being answered with ``EACCES``. ``MonClient`` sends a

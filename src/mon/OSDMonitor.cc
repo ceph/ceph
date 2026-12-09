@@ -11966,6 +11966,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   } else if (prefix == "osd crush rule create-simple") {
     string name, root, type, mode;
     cmd_getval(cmdmap, "name", name);
+    if (name.empty()) {
+      // the crush map's decoder takes an empty name's zero length for a
+      // 64-bit key, and the map no longer decodes
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     cmd_getval(cmdmap, "root", root);
     cmd_getval(cmdmap, "type", type);
     cmd_getval(cmdmap, "mode", mode);
@@ -12006,6 +12013,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   } else if (prefix == "osd crush rule create-replicated") {
     string name, root, type, device_class;
     cmd_getval(cmdmap, "name", name);
+    if (name.empty()) {
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     cmd_getval(cmdmap, "root", root);
     cmd_getval(cmdmap, "type", type);
     cmd_getval(cmdmap, "class", device_class);
@@ -12210,6 +12222,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "profile", profile);
     if (profile == "")
       profile = "default";
+    if (name.empty()) {
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     if (profile == "default") {
       if (!osdmap.has_erasure_code_profile(profile)) {
 	if (pending_inc.has_erasure_code_profile(profile)) {
