@@ -19,6 +19,11 @@ release-notes:
           `mon_max_osd` is now refused with `EINVAL`, as `osd setmaxosd` is;
           before, it created the OSD and raised `max_osd` to that id + 1. This also
           applies to a new id named with `ceph-volume --osd-id`.
+          `osd erasure-code-profile set` with `technique=blaum_roth` now answers
+          `EINVAL` when `w` is not an integer, also when it has trailing text
+          such as `6abc`, which an `lrc` profile was stored with before; the
+          health check lists such a stored `w`, trailing text included, instead of
+          reading it as a number.
           A `tell` that reaches a monitor on a session that has not authenticated
           is now dropped without an answer, as every other message on such a session
           already is, instead of being answered with `EACCES`. `MonClient` sends a

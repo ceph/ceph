@@ -41,6 +41,7 @@
 #include "common/config_values.h"
 #include "common/debug.h"
 #include "common/Formatter.h"
+#include "common/strtol.h"
 #include "common/prime.h"
 
 #include "crush/CrushWrapper.h"
@@ -1489,17 +1490,26 @@ void HealthMonitor::check_erasure_code_profiles(health_check_map_t *checks)
       if (erasure_code_profile.second.at("technique") == "blaum_roth" && 
       erasure_code_profile.second.count("w") == 1) {
         //Read the w value from the profile and convert it to an int 
-        int w = std::stoi(erasure_code_profile.second.at("w"));
-        if ((w <= 2) || (w >= 256)) {
+        // a profile stored by a release without the w check may hold any text
+        std::string w_err;
+        int w = strict_strtol(erasure_code_profile.second.at("w"), 10, &w_err);
+        if (!w_err.empty()) {
           ostringstream ds;
-          ds << "The value of w must be greater than 2 and less than 256";
+          ds << "w=" << erasure_code_profile.second.at("w") << " for the EC profile "
+             << erasure_code_profile.first << " is not an integer";
           blaum_roth_details.push_back(ds.str());
-        }
-        if (!is_prime(w + 1)) {
-          ostringstream ds;
-          ds << "w+1="<< w+1 << " for the EC profile " << erasure_code_profile.first 
-            << " is not prime and could lead to data corruption";
-          blaum_roth_details.push_back(ds.str());
+        } else {
+          if ((w <= 2) || (w >= 256)) {
+            ostringstream ds;
+            ds << "The value of w must be greater than 2 and less than 256";
+            blaum_roth_details.push_back(ds.str());
+          }
+          if (!is_prime(w + 1)) {
+            ostringstream ds;
+            ds << "w+1="<< w+1 << " for the EC profile " << erasure_code_profile.first
+              << " is not prime and could lead to data corruption";
+            blaum_roth_details.push_back(ds.str());
+          }
         }
       }
     }
