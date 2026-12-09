@@ -2,8 +2,8 @@ import { defineConfig } from 'cypress';
 import fs from 'fs'
 
 export default defineConfig({
-  video: true,
-  videoUploadOnPasses: false,
+  video: false,
+  experimentalMemoryManagement: true,
   defaultCommandTimeout: 120000,
   responseTimeout: 45000,
   viewportHeight: 1080,
@@ -51,7 +51,6 @@ export default defineConfig({
     },
     baseUrl: 'https://localhost:4200/',
     excludeSpecPattern: ['*.po.ts', '**/orchestrator/**'],
-    experimentalSessionAndOrigin: true,
     specPattern: 'cypress/e2e/**/*-spec.{js,jsx,ts,tsx,feature}'
   },
 
