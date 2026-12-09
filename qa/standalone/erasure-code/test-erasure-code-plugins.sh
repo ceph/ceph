@@ -131,6 +131,9 @@ function TEST_ec_profile_blaum_roth_warning() {
 
     #Check that the health warn for incorrect blaum-roth profiles is correct.
     ceph osd erasure-code-profile set prof-${plugin} plugin=jerasure k=3 m=1 technique=blaum_roth w=7 --yes-i-really-mean-it --force
+    # a w that is not an integer is refused
+    ceph osd erasure-code-profile set prof-bad-w plugin=jerasure k=3 m=1 technique=blaum_roth w=x 2>&1 | grep EINVAL || return 1
+    ceph osd erasure-code-profile set prof-bad-w plugin=jerasure k=3 m=1 technique=blaum_roth w=99999999999 2>&1 | grep EINVAL || return 1
     #Test the health warning doesnt react to a profile that has no defined technique
     ceph osd erasure-code-profile set test crush-device-class= crush-failure-domain=osd crush-num-failure-domains=0 crush-osds-per-failure-domain=0 crush-root=default k=4 l=3 m=2 name=lrcprofile plugin=lrc
     CEPH_ARGS='' ceph --admin-daemon $(get_asok_path mon.a) log flush || return 1

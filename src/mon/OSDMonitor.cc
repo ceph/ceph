@@ -12116,7 +12116,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       //then search the profile map again for the w value, which doesnt have to be specified, and if it is found and the technique used is blaum-roth then check that the w value is correct.
       if (found = profile_map.find("w"); technique == "blaum_roth" 
       && found != profile_map.end()) {
-        int w = std::stoi(found->second);
+        std::string w_err;
+        int w = strict_strtol(found->second, 10, &w_err);
+        if (!w_err.empty()) {
+          ss << "erasure-code-profile: " << profile_map
+             << " The value of w must be an integer: " << w_err << std::endl;
+          err = -EINVAL;
+          goto reply_no_propose;
+        }
         if ((w <= 2) || (w >= 256)) {
           ss << "erasure-code-profile: " << profile_map
           << " The value of w must be greater than 2 and less than 256." << std::endl;
