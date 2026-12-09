@@ -12005,18 +12005,15 @@ success:
       if (r < 0) {
 	ldout(clnt->cct, 20) << __func__ << "(): failed to decrypt buffer: r=" << r << dendl;
       }
+      // read counts the block-aligned physical bytes and the zero fill
+      // up to EOF; the caller gets only the logical bytes that decrypt_bl()
+      // left in pbl. Report those, as _read_sync() does.
+      r = pbl->length();
       bl->claim_append(*pbl);
       clnt->logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
-    }
+    } else
 #endif
-    // r is expected to hold value of effective bytes read.
-    // in the case of fscrypt, this will be the logical size. So if all bytes read
-    // is equal to read_len, then display logical size.
-    if ((int)read_len == read) {
-      r = len;
-    } else {
       r = read;
-    }
 
     clnt->subvolume_tracker->add_metric(in->ino, SimpleIOMetric(false, mono_clock_now() - start_time, r));
   }
