@@ -30,6 +30,10 @@ release-notes:
           `osd crush rule create-simple`, `create-replicated` and
           `create-erasure` now refuse an empty or missing rule name with
           `EINVAL`.
+          A cephx key stored without a secret, which `osd new`, `auth add` and
+          `auth import` accepted before, now fails authentication for its entity
+          with `EACCES` instead of stopping the monitor that checks it. Such keys
+          should still be removed with `auth rm`.
           A `tell` that reaches a monitor on a session that has not authenticated
           is now dropped without an answer, as every other message on such a session
           already is, instead of being answered with `EACCES`. `MonClient` sends a

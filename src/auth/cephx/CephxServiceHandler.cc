@@ -192,6 +192,12 @@ int CephxServiceHandler::handle_request(
 	ret = -EACCES;
 	break;
       }
+      // a key stored without a secret cannot verify the peer
+      if (eauth.key.empty()) {
+	ldout(cct, 0) << "key for " << entity_name << " has no secret" << dendl;
+	ret = -EACCES;
+	break;
+      }
 
       if (!cipher_is_allowed(eauth.key.get_type()) &&
 	  (eauth.pending_key.empty() ||
