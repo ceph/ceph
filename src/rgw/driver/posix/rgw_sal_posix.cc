@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <cstdint>
 #include "rgw_multi.h"
+#include "rgw_op.h"
 #include "include/scope_guard.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/errno.h"
@@ -3392,6 +3393,12 @@ int POSIXObject::copy_object(const ACLOwner& owner,
     if (!attrs[RGW_ATTR_ETAG].length()) {
       attrs[RGW_ATTR_ETAG] = src_attrs[RGW_ATTR_ETAG];
     }
+    if (auto citer = src_attrs.find(RGW_ATTR_CKSUM); citer != src_attrs.end()) {
+      attrs[RGW_ATTR_CKSUM] = citer->second;
+    }
+    if (auto siter = src_attrs.find(RGW_ATTR_SYS_CKSUM); siter != src_attrs.end()) {
+      attrs[RGW_ATTR_SYS_CKSUM] = siter->second;
+    }
     if (!attrs[RGW_ATTR_TAIL_TAG].length() &&
 	rgw::sal::get_attr(src_attrs, RGW_ATTR_TAIL_TAG, tt)) {
       attrs[RGW_ATTR_TAIL_TAG] = tt;
@@ -3433,6 +3440,35 @@ int POSIXObject::copy_object(const ACLOwner& owner,
   bufferlist pot;
   if (rgw::sal::get_attr(src_attrs, RGW_POSIX_ATTR_OBJECT_TYPE, pot)) {
     attrs[RGW_POSIX_ATTR_OBJECT_TYPE] = pot;
+  }
+  if (dp_factory && dp_factory->need_read_data()) {
+    ret = dp_factory->set_reader(dpp, y);
+    if (ret < 0) {
+      return ret;
+    }
+    RGWGetObj_Filter* filter = dp_factory->get_filter();
+    uint64_t obj_size = get_size();
+    if (obj_size > 0) {
+      auto read_op = get_read_op();
+      ret = read_op->prepare(y, dpp);
+      if (ret < 0) {
+        return ret;
+      }
+      ret = read_op->iterate(dpp, 0, obj_size - 1, filter, y);
+      if (ret < 0) {
+        return ret;
+      }
+    }
+    ret = filter->flush();
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  if (dp_factory) {
+    ret = dp_factory->finalize_attrs(attrs);
+    if (ret < 0) {
+      return ret;
+    }
   }
   return dobj->set_obj_attrs(dpp, &attrs, nullptr, y, rgw::sal::FLAG_LOG_OP);
 }
@@ -4255,6 +4291,7 @@ int POSIXMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y,
 
   mp_obj.upload_info.cksum_type = cksum_type;
   mp_obj.upload_info.cksum_flags = cksum_flags;
+  mp_obj.upload_info.sys_cksum_type = sys_cksum_type;
 
   if (obj_retention) {
     mp_obj.upload_info.obj_retention_exist = true;
@@ -4301,6 +4338,7 @@ int POSIXMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext 
   if (ret < 0) {
     return ret;
   }
+  parts.clear();
   for (rgw_bucket_dir_entry& ent : results.objs) {
     std::unique_ptr<MultipartPart> part = std::make_unique<POSIXMultipartPart>(this);
     POSIXMultipartPart* ppart = static_cast<POSIXMultipartPart*>(part.get());
@@ -4567,6 +4605,7 @@ int POSIXMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield
     /* no te olvides los cksum */
     cksum_type = mp_obj.upload_info.cksum_type;
     cksum_flags = mp_obj.upload_info.cksum_flags;
+    sys_cksum_type = mp_obj.upload_info.sys_cksum_type;
   }
 
   return 0;
@@ -4656,6 +4695,18 @@ int POSIXMultipartWriter::complete(
   info.num = part_num;
   info.etag = etag;
   info.cksum = cksum;
+  if (auto siter = attrs.find(RGW_ATTR_SYS_CKSUM); siter != attrs.end()) {
+    try {
+      rgw::cksum::Cksum sck;
+      auto bliter = siter->second.cbegin();
+      sck.decode(bliter);
+      if (sck.type != rgw::cksum::Type::none) {
+        info.sys_cksum = std::move(sck);
+      }
+    } catch (const buffer::error&) {
+      // ignore malformed sys_cksum
+    }
+  }
   info.mtime = set_mtime;
 
   bufferlist bl;

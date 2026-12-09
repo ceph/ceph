@@ -2766,23 +2766,23 @@ options:
 - name: rgw_default_checksum_algorithm
   type: str
   level: advanced
-  desc: Checksum RGW computes and stores for uploads that carry none
-  long_desc: When set to an algorithm, RGW computes that checksum for every PutObject,
-    POST object and multipart upload whose request carries no checksum, stores it with
-    the object, and returns it as it would a checksum the client supplied (in the upload
-    response, in HeadObject and GetObject with x-amz-checksum-mode ENABLED, and in
-    GetObjectAttributes). A multipart upload created without a checksum algorithm gets a
-    full-object checksum. A CopyObject that names no checksum algorithm also gets one
-    when its source has none, which RGW computes by reading all of the source's data.
-    Requests that carry a checksum keep it unchanged, and a copy keeps the source's.
-    This mirrors the default data integrity protections of Amazon S3, which use
-    CRC64NVME. The default, none, stores no checksum for such uploads.
+  desc: Checksum RGW computes and stores by default for objects
+  long_desc: When set to an algorithm (crc32c or crc64nvme), RGW computes that
+    full-object checksum for every PutObject, POST object, multipart upload, and
+    CopyObject. For requests that carry no client checksum, it is stored and returned
+    as the object's S3 checksum (in PutObject, CompleteMultipartUpload, and CopyObject
+    responses, in HeadObject and GetObject with x-amz-checksum-mode ENABLED, and in
+    GetObjectAttributes). For requests that carry a different client checksum (or a
+    composite checksum), the client's checksum is kept as the S3 checksum and the
+    default checksum is stored internally (sys_cksum) so CopyObject can promote it
+    without re-reading data or verify integrity on data rewrites; when both match as
+    a full-object checksum it is stored only once. Enable after all OSDs and RGWs in
+    the cluster have been upgraded. The default, none, stores no default checksum.
   default: none
   services:
   - rgw
   enum_values:
   - none
-  - crc32
   - crc32c
   - crc64nvme
   flags:

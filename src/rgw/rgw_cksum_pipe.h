@@ -136,6 +136,26 @@ namespace rgw::putobj {
     return cksum::parse_cksum_type(name.c_str());
   }
 
+  /* decode an encoded rgw::cksum::Cksum from an attribute map; returns
+   * std::nullopt if absent or malformed */
+  template <typename AttrMap>
+  static inline std::optional<cksum::Cksum>
+  decode_attr_cksum(const AttrMap& attrs, const char* attr_name) {
+    if (auto iter = attrs.find(attr_name); iter != attrs.end()) {
+      try {
+        cksum::Cksum ck;
+        auto bliter = iter->second.cbegin();
+        ck.decode(bliter);
+        if (ck.type != cksum::Type::none) {
+          return ck;
+        }
+      } catch (const buffer::error&) {
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
   using GetHeaderCksumResult = std::pair<cksum::Cksum, std::string_view>;
 
   static inline GetHeaderCksumResult get_hdr_cksum(const RGWEnv& env) {
