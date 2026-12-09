@@ -1243,27 +1243,16 @@ void zc_io_cb(int64_t result, ceph_bufferlist* data, void* priv)
   w->cv.notify_one();
 }
 
-/** Create empty dir under root, set fscrypt policy, return dir path. */
-string setup_fscrypt_dir(struct ceph_mount_info* cmount, UserPerm* perms)
+// Mount into the process-wide encrypted root from init_fscrypt() via
+// do_fscrypt_mount (key install included). client_oc=false is required because
+// ZC still refuses ObjectCacher.
+void zc_fscrypt_mount(struct ceph_mount_info** cmount)
 {
-  string dir_path = get_unique_dir_name();
-  Inode* root = nullptr;
-  EXPECT_EQ(0, ceph_ll_lookup_root(cmount, &root));
-  Inode* dir = nullptr;
-  struct ceph_statx stx;
-  EXPECT_EQ(0, ceph_ll_mkdir(cmount, root, dir_path.c_str(), 0755, &dir, &stx,
-                             0, 0, perms));
-
-  char keyid[FSCRYPT_KEY_IDENTIFIER_SIZE];
-  EXPECT_EQ(0, ceph_add_fscrypt_key(cmount, fscrypt_key, sizeof(fscrypt_key),
-                                    keyid, 0));
-  struct fscrypt_policy_v2 policy;
-  populate_policy(keyid, &policy);
-  int fd = ceph_open(cmount, dir_path.c_str(), O_DIRECTORY, 0);
-  EXPECT_GE(fd, 0);
-  EXPECT_EQ(0, ceph_set_fscrypt_policy_v2(cmount, fd, &policy));
-  ceph_close(cmount, fd);
-  return dir_path;
+  ASSERT_EQ(0, ceph_create(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(*cmount, "client_oc", "false"));
+  ASSERT_EQ(0, do_fscrypt_mount(*cmount, NULL));
 }
 
 void zc_compare_read(ceph_bufferlist* rbl, const string& expected)
@@ -1289,27 +1278,18 @@ TEST(FSCrypt, ZeroCopyAsyncAlignedRoundTrip)
 {
   // Plaintext alloc → async_write → async_read on an FSCrypt inode (4 KiB
   // aligned; crypto still copies into ciphertext/plaintext lists).
-  // client_oc=false: ZC still bypasses ObjectCacher, so an OC-enabled mount
-  // would leave stale BH data for classic ll_read after a ZC write.
+  // Mount root is already the encrypted dir from init_fscrypt/do_fscrypt_mount.
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_set(cmount, "client_oc", "false"));
-  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+  zc_fscrypt_mount(&cmount);
   UserPerm* perms = ceph_mount_perms(cmount);
-  string dir_path = setup_fscrypt_dir(cmount, perms);
 
   Inode* root = nullptr;
   ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
-  Inode* dir = nullptr;
-  struct ceph_statx stx;
-  ASSERT_EQ(0, ceph_ll_lookup(cmount, root, dir_path.c_str(), &dir, &stx, 0, 0,
-                              perms));
 
   Inode* file = nullptr;
   Fh* fh = nullptr;
-  ASSERT_EQ(0, ceph_ll_create(cmount, dir, "zc_aligned", 0666,
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "zc_aligned", 0666,
                               O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
                               0, perms));
 
@@ -1339,8 +1319,7 @@ TEST(FSCrypt, ZeroCopyAsyncAlignedRoundTrip)
   EXPECT_EQ(0, memcmp(expected.data(), verify, len));
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
-  ASSERT_EQ(0, ceph_ll_unlink(cmount, dir, "zc_aligned", perms));
-  ASSERT_EQ(0, ceph_ll_rmdir(cmount, root, dir_path.c_str(), perms));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "zc_aligned", perms));
   ceph_shutdown(cmount);
 }
 
@@ -1348,24 +1327,16 @@ TEST(FSCrypt, ZeroCopyAsyncUnalignedRoundTrip)
 {
   // Unaligned WRITE forces FSCrypt RMW; READ decrypts a block-aligned span.
   struct ceph_mount_info* cmount = nullptr;
-  ASSERT_EQ(0, ceph_create(&cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_set(cmount, "client_oc", "false"));
-  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+  zc_fscrypt_mount(&cmount);
   UserPerm* perms = ceph_mount_perms(cmount);
-  string dir_path = setup_fscrypt_dir(cmount, perms);
 
   Inode* root = nullptr;
   ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
-  Inode* dir = nullptr;
-  struct ceph_statx stx;
-  ASSERT_EQ(0, ceph_ll_lookup(cmount, root, dir_path.c_str(), &dir, &stx, 0, 0,
-                              perms));
 
   Inode* file = nullptr;
   Fh* fh = nullptr;
-  ASSERT_EQ(0, ceph_ll_create(cmount, dir, "zc_unaligned", 0666,
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "zc_unaligned", 0666,
                               O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
                               0, perms));
 
@@ -1401,8 +1372,7 @@ TEST(FSCrypt, ZeroCopyAsyncUnalignedRoundTrip)
   EXPECT_EQ(0, memcmp(expected.data(), verify, len));
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
-  ASSERT_EQ(0, ceph_ll_unlink(cmount, dir, "zc_unaligned", perms));
-  ASSERT_EQ(0, ceph_ll_rmdir(cmount, root, dir_path.c_str(), perms));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "zc_unaligned", perms));
   ceph_shutdown(cmount);
 }
 #endif
