@@ -54,6 +54,7 @@
 #include "common/PriorityCache.h"
 #include "common/url_escape.h"
 #include "Allocator.h"
+#include "Discarder.h"
 #include "FreelistManager.h"
 #include "BlueFS.h"
 #include "BlueRocksEnv.h"
@@ -3424,7 +3425,7 @@ int BlueStore::_open_bdev(bool create)
 {
   ceph_assert(bdev == NULL);
   string p = path + "/block";
-  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), discard_cb, static_cast<void*>(this), "bluestore");
+  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), nullptr, nullptr, "bluestore");
   int r = 0;
   int plugin_preload_r = 0;
   if (cct->_conf->bluestore_use_ebd) {
@@ -3437,12 +3438,16 @@ int BlueStore::_open_bdev(bool create)
   if (r < 0)
     goto fail;
 
+  discarder = new Discarder(cct, bdev, "bluestore",
+                            discard_cb, static_cast<void*>(this));
+  discarder->start();
+
   if (create &&
       cct->_conf.get_val<bool>("bluestore_discard_on_mkfs")) {
-    interval_set<uint64_t> whole_device;
     dout(5) << __func__ << " trimming device:" << p << dendl;
-    whole_device.insert(0, bdev->get_size());
-    bdev->try_discard(whole_device, false, true);
+    if (bdev->is_discard_supported()) {
+      bdev->discard(0, bdev->get_size());
+    }
     dout(5) << __func__ << " trimmed device:" << p << dendl;
   }
 
@@ -3501,6 +3506,9 @@ int BlueStore::_open_bdev(bool create)
   return 0;
 
  fail_close:
+  discarder->stop();
+  delete discarder;
+  discarder = nullptr;
   bdev->close();
  fail:
   delete bdev;
@@ -3518,6 +3526,11 @@ void BlueStore::_validate_bdev()
 void BlueStore::_close_bdev()
 {
   ceph_assert(bdev);
+  ceph_assert(discarder);
+  // threads must stop before the device closes
+  discarder->stop();
+  delete discarder;
+  discarder = nullptr;
   bdev->close();
   delete bdev;
   bdev = NULL;
@@ -3757,8 +3770,8 @@ void BlueStore::_post_init_alloc()
 
 void BlueStore::_close_alloc()
 {
-  ceph_assert(bdev);
-  bdev->discard_drain();
+  ceph_assert(discarder);
+  discarder->drain();
 
   ceph_assert(alloc);
   alloc->shutdown();
@@ -4642,7 +4655,7 @@ void BlueStore::_close_db()
   if (do_destage && fm && fm->is_null_manager()) {
     if (cct->_conf->osd_fast_shutdown) {
       interval_set<uint64_t> discard_queued;
-      bdev->swap_discard_queued(discard_queued);
+      discarder->take_queued(discard_queued);
       dout(10) << __func__ << "::discard_drain: size=" << discard_queued.size()
 	       << " num_intervals=" << discard_queued.num_intervals() << dendl;
       // copy discard_queued to the allocator before storing it
@@ -4656,7 +4669,7 @@ void BlueStore::_close_db()
     // When we reach here it is either a graceful shutdown (so can drain the full discards-queue)
     //   or it was a fast shutdown, but we already moved the main discards-queue to the allocator
     //   and only need to wait for the threads local discard_processing queues to drain
-    bdev->discard_drain();
+    discarder->drain();
     int ret = store_allocator(alloc);
     if (unlikely(ret != 0)) {
       derr << __func__ << "::NCB::store_allocator() failed (we will need to rebuild it on startup)" << dendl;
@@ -5634,9 +5647,7 @@ void BlueStore::trim_free_space(const string& type, std::ostream& outss)
 {
   auto iterated_allocation = [&](size_t off, size_t len) {
     ceph_assert(len > 0);
-    interval_set<uint64_t> to_discard;
-    to_discard.union_insert(off, len);
-    bdev->try_discard(to_discard, false, true);
+    bdev->discard(off, len);
   };
   if (type == "bdev-block") {
     if (!bdev->is_discard_supported()) {
@@ -11545,7 +11556,7 @@ void BlueStore::_txc_release_alloc(TransContext *txc)
                !alloc)) {
       goto out;
   }
-  discard_queued = bdev->try_discard(txc->released);
+  discard_queued = discarder->queue(txc->released);
   // if async discard succeeded, will do alloc->release when discard callback
   // else we should release here
   if (!discard_queued) {
@@ -16250,6 +16261,7 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
     }
   }
   bdev->collect_alerts(alerts, "BLOCK");
+  discarder->collect_alerts(alerts, "BLOCK");
   bluefs->collect_alerts(alerts);
   if (!spurious_read_errors_alert.empty() &&
       cct->_conf->bluestore_warn_on_spurious_read_errors) {
