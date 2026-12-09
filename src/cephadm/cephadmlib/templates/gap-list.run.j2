@@ -27,7 +27,7 @@ if {{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-
 {% if pushgateway_endpoint %}
     # --promexport prints the gauges and does not scan.
     if METRICS=$({{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-after=10s 30s /usr/bin/rgw-gap-list {{ opts }} --promexport); then
-        printf '%s\n' "$METRICS" | {{ engine }} exec -i "$CONTAINER" curl -fsS --data-binary @- -X POST {{ pushgateway_endpoint | shellquote }} || echo "rgw-gap-list metrics post failed"
+        printf '%s\n' "$METRICS" | {{ engine }} exec -i "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 15 {% if pushgateway_args %}{{ pushgateway_args }} {% endif %}--data-binary @- -X PUT {{ pushgateway_endpoint | shellquote }} || echo "rgw-gap-list metrics post failed"
     else
         echo "rgw-gap-list --promexport failed"
     fi

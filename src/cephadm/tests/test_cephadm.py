@@ -4373,23 +4373,27 @@ class TestGapListTimer:
         assert '--promexport' not in script
         assert 'metrics/job' not in script
 
-    def test_promexport_posts_after_a_successful_scan(self, tmp_path):
+    def test_promexport_posts_with_tls_material(self, tmp_path):
         script, _ = self._deploy(
-            tmp_path, {'pushgateway_url': 'http://push.example:9091'}
+            tmp_path,
+            {
+                'pushgateway_url': 'https://push.example:9091/',
+                'root_cert': 'CA',
+                'client_cert': 'CERT',
+                'client_key': 'KEY',
+            },
         )
-        scan_lines = [
-            line for line in script.splitlines()
-            if 'timeout --kill-after=' in line and '--promexport' not in line
-            and '/usr/bin/rgw-gap-list' in line
-        ]
-        export_lines = [
-            line for line in script.splitlines()
-            if '/usr/bin/rgw-gap-list' in line and '--promexport' in line
-        ]
-        assert len(scan_lines) == 1
-        assert len(export_lines) == 1
-        assert 'http://push.example:9091/metrics/job/rgw-gap-list' in script
-        assert '"status\\": \\"ok\\"' in script
+        assert '--promexport' in script
+        assert '-X PUT' in script
+        assert '--max-time 15' in script
+        assert (
+            'https://push.example:9091/metrics/job/rgw-gap-list/sync_pool/index'
+            in script
+        )
+        cdata = '/var/lib/ceph/rgw-gap-list/ceph-host.abc'
+        assert f'--cacert {cdata}/gap-list-push-ca.pem' in script
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        assert (data / 'gap-list-push.key').read_text() == 'KEY'
 
     def test_extra_opts_with_hash_produces_valid_bash(self, tmp_path):
         # A stray '#' in extra_opts must not comment out the rest of the

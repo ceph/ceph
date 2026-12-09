@@ -94,10 +94,13 @@ Service specification
 Metrics
 =======
 
-When a Pushgateway service is deployed, each successful scan posts
-``rgw-gap-list --promexport`` to ``/metrics/job/rgw-gap-list``.
-Prometheus scrapes that job from Pushgateway. The scan still finishes
-when Pushgateway is absent or the post fails.
+When a Pushgateway is deployed, the first daemon posts
+``rgw-gap-list --promexport`` with HTTP PUT to
+``/metrics/job/rgw-gap-list/sync_pool/<sync_pool>`` after a successful
+scan. PUT replaces the previous group, including gauges that are no
+longer present. The other daemons still scan. A secured monitoring
+stack sends the CA and client certificate. The scan still finishes if
+the post does not.
 
 Scan status
 ===========
