@@ -1621,6 +1621,13 @@ bool AuthMonitor::prepare_command(MonOpRequestRef op)
       err = -EINVAL;
       goto done;
     }
+    for (const auto& [name, auth] : keyring.get_keys()) {
+      if (auth.key.empty()) {
+        ss << "auth import: the key for " << name << " has no secret";
+        err = -EINVAL;
+        goto done;
+      }
+    }
     err = import_keyring(keyring);
     if (err < 0) {
       ss << "auth import: no caps supplied";
@@ -1679,6 +1686,11 @@ bool AuthMonitor::prepare_command(MonOpRequestRef op)
       if (!new_keyring.get_auth(auth_inc.name, new_inc)) {
 	ss << "key for " << auth_inc.name
 	   << " not found in provided keyring";
+	err = -EINVAL;
+	goto done;
+      }
+      if (new_inc.key.empty()) {
+	ss << "key for " << auth_inc.name << " has no secret";
 	err = -EINVAL;
 	goto done;
       }
