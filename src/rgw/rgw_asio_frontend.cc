@@ -446,11 +446,13 @@ class AsioFrontend {
     tcp::acceptor acceptor;
     tcp::socket socket;
     boost::asio::cancellation_signal signal;
+    // per listener: re-arming a shared timer would cancel another one's wait
+    RGWAsioBackoff backoff;
     bool use_ssl = false;
     bool use_nodelay = false;
 
     explicit Listener(boost::asio::io_context& context)
-      : acceptor(context), socket(context) {}
+      : acceptor(context), socket(context), backoff(context) {}
   };
   std::list<Listener> listeners;
 
@@ -458,7 +460,6 @@ class AsioFrontend {
 
   std::atomic<bool> going_down{false};
 
-  RGWAsioBackoff backoff;
   CephContext* ctx() const { return cct.get(); }
   std::optional<dmc::ClientCounters> client_counters;
   std::unique_ptr<dmc::ClientConfig> client_config;
@@ -474,8 +475,7 @@ class AsioFrontend {
 #ifdef WITH_RADOSGW_BEAST_OPENSSL
       ssl_reload_timer(context),
 #endif
-      pause_mutex(context.get_executor()),
-      backoff(context)
+      pause_mutex(context.get_executor())
   {
     auto sched_t = dmc::get_scheduler_t(ctx());
     switch(sched_t){
@@ -1181,14 +1181,14 @@ void AsioFrontend::accept(Listener& l, boost::asio::yield_context yield)
           ec == boost::system::errc::no_buffer_space ||
           ec == boost::system::errc::not_enough_memory) {
         // always retry accept() if we hit a resource limit
-        backoff.backoff_sleep(yield);
+        l.backoff.backoff_sleep(yield);
         continue;
       }
       ldout(ctx(), 0) << "accept stopped due to error: " << ec.message() << dendl;
       return;
     }
 
-    backoff.reset();
+    l.backoff.reset();
     on_accept(l, std::move(l.socket));
   }
 }
