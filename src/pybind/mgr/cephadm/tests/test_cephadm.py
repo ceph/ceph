@@ -1579,6 +1579,24 @@ class TestCephadm(object):
                 [('nfs', 'foo.1.0.host2.ghijkl')],
                 {},
             ),
+            # Newer nvmeof registers with a name that drops the pool and group,
+            # so the service map id ("host1.aylryw") no longer matches the name
+            # cephadm knows ("nvmeof.pool1.group1.host1.aylryw"). Matching the
+            # random suffix against a known daemon keeps it from being stray.
+            (
+                [('nvmeof', 'host1.aylryw')],
+                [('nvmeof', 'pool1.group1.host1.aylryw')],
+                [],
+                {},
+            ),
+            # A short-named nvmeof daemon whose suffix matches no known daemon
+            # is still stray.
+            (
+                [('nvmeof', 'host1.zzzzzz')],
+                [('nvmeof', 'pool1.group1.host1.aylryw')],
+                [('nvmeof', 'host1.zzzzzz')],
+                {},
+            ),
         ]
     )
     def test_check_for_stray_daemons(

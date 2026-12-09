@@ -598,7 +598,7 @@ class NvmeofService(CephService):
     def ignore_possible_stray(
         self, service_type: str, daemon_id: str, name: str
     ) -> bool:
-        if service_type == 'nvmeof':
+        if service_type != 'nvmeof':
             return False
         # Some newer versions of nvmeof will register with the cluster
         # with a name that does not include the pool or group name
