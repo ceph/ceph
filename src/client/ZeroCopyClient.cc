@@ -121,20 +121,21 @@ public:
   // Does not submit to Filer — call submit() after unlocking.
   void prepare()
   {
+    // Default plaintext range covers linux+non-fscrypt and non-linux. On
+    // Linux, prepare_data_read matches Client::_read_async /
+    // C_Read_Sync_NonBlocking::start: with a null fscrypt_ctx it leaves
+    // read_start/read_len as off/len and fscrypt_denc null, so there is no
+    // separate is_fscrypt_enabled() gate.
+    read_start = off;
+    read_len = len;
 #if defined(__linux__)
     clnt->fscrypt->prepare_data_read(in->fscrypt_ctx, &key_validator, off, len,
                                      in->size, &read_start, &read_len,
                                      &fscrypt_denc);
+#endif
     pos = read_start;
     left = read_len;
     wanted = read_len;
-#else
-    read_start = off;
-    read_len = len;
-    pos = off;
-    left = len;
-    wanted = len;
-#endif
   }
 
   // Filer/Objecter submit — must not hold client_lock (avoids serializing
