@@ -281,7 +281,7 @@ Membership
    to team members and necessary service accounts approved by the
    infrastructure team
 
-Current Members: TBD
+Current Members: Patrick Donnelly <pdonnell@ibm.com>, Greg Farnum <gfarnum@redhat.com>, David Galloway <dgallowa@redhat.com>
 
 Appointing Leads
 ================
