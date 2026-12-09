@@ -257,6 +257,54 @@ class TestWithIoLoad(SubvolAutoUpgrade):
         v3_subvol.rm()
         self.wait_till_trash_is_empty()
 
+    def test_remount_with_pre_v3_caps(self):
+        '''
+        Test that after v2 to v3 subvol upgrade a client with caps only for
+        the v2 data path of the subvol can mount the subvol at its v3 path,
+        since MDS allows it as per ceph.dir.subvolume.prevpath, and that the
+        same client can't mount another v3 subvol.
+        '''
+        v2_subvol = SubvolV2Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v2_subvol.custom_create()
+        v2_subvol.verify_custom_made_subvol()
+
+        keyring = v2_subvol.custom_subvol_auth(self.CLIENT_ID,
+                                               self.fs.data_pool_name)
+        self.user_mount.remount(client_id=self.CLIENT_ID,
+                                client_keyring=keyring,
+                                cephfs_mntpt=v2_subvol.gen_mnt_path())
+        self.user_mount.run_shell_payload('echo pre > pre_v3_file', sudo=True)
+
+        # XXX: triggering auto-upgrade
+        v3_sv_path = v2_subvol.getpath()
+        v3_subvol = SubvolV3Helper(subvol=v2_subvol)
+        self.assertEqual(v3_sv_path, v3_subvol.gen_mnt_path())
+
+        other_sv = SubvolV3Helper(self.mon_manager, self.admin_mount,
+                                  self.fs.name)
+        other_sv.create()
+        retval = self.user_mount.remount(client_id=self.CLIENT_ID,
+                                         client_keyring=keyring,
+                                         cephfs_mntpt=other_sv.getpath(),
+                                         check_status=False)
+        self.assertIsNotNone(retval, 'client with pre-v3 caps of a subvol '
+                             'could mount another subvol')
+        self.assertFalse(self.user_mount.is_mounted())
+
+        self.user_mount.remount(client_id=self.CLIENT_ID,
+                                client_keyring=keyring,
+                                cephfs_mntpt=v3_sv_path)
+        out = self.user_mount.get_shell_payload_stdout('cat pre_v3_file',
+                                                       sudo=True)
+        self.assertEqual(out.strip(), 'pre')
+        self.user_mount.run_shell_payload('echo post > post_v3_file',
+                                          sudo=True)
+
+        other_sv.rm()
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
     def test_with_subvol_client(self):
         '''
         Test subvol upgrade from v2 to v3 when subvol is located in the default
