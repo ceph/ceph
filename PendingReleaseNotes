@@ -215,6 +215,12 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+>=21.2.2
+
+* RADOS: The ``upmap-remapped.py`` helper script, previously available only
+  from the Ceph source tree, is now installed as ``/usr/bin/upmap-remapped``
+  by the ``ceph-common`` package on both RPM- and Debian-based distributions.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
