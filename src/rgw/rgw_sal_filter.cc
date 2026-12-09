@@ -1315,6 +1315,7 @@ int FilterMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y,
   next->obj_retention = obj_retention;
   next->cksum_type = cksum_type;
   next->cksum_flags = cksum_flags;
+  next->sys_cksum_type = sys_cksum_type;
   return next->init(dpp, y, owner, dest_placement, attrs);
 }
 
@@ -1384,6 +1385,7 @@ int FilterMultipartUpload::get_info(const DoutPrefixProvider *dpp,
   this->obj_retention = next->obj_retention;
   this->cksum_type = next->cksum_type;
   this->cksum_flags = next->cksum_flags;
+  this->sys_cksum_type = next->sys_cksum_type;
   return 0;
 }
 

@@ -1251,22 +1251,27 @@ struct POSIXUploadPartInfo {
   std::string etag;
   ceph::real_time mtime;
   std::optional<rgw::cksum::Cksum> cksum;
+  std::optional<rgw::cksum::Cksum> sys_cksum;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(num, bl);
     encode(etag, bl);
     encode(mtime, bl);
     encode(cksum, bl);
+    encode(sys_cksum, bl);
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(2, 1, 1, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(3, 1, 1, bl);
     decode(num, bl);
     decode(etag, bl);
     decode(mtime, bl);
     if (struct_v > 1) {
       decode(cksum, bl);
+    }
+    if (struct_v >= 3) {
+      decode(sys_cksum, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1292,6 +1297,9 @@ public:
   virtual ceph::real_time& get_mtime() { return info.mtime; }
   virtual const std::optional<rgw::cksum::Cksum>& get_cksum() {
     return info.cksum;
+  }
+  virtual const std::optional<rgw::cksum::Cksum>& get_sys_cksum() override {
+    return info.sys_cksum;
   }
 
   int load(const DoutPrefixProvider* dpp, optional_yield y, POSIXDriver* driver,

@@ -3120,6 +3120,45 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
   RGWObjectCtx& obj_ctx = get_ctx();
   RGWBucketInfo& bucket_info = get_bucket()->get_info();
 
+  /* Check head object's S3 checksum algorithm so shared-tail copies never
+   * expose stale per-part checksums of a different algorithm. If the part
+   * stores a matching RGW_ATTR_SYS_CKSUM (e.g. after promoting sys_cksum on
+   * CopyObject), surface that instead. */
+  rgw::cksum::Type head_cksum_type = rgw::cksum::Type::none;
+  if (auto hiter = state.attrset.find(RGW_ATTR_CKSUM);
+      hiter != state.attrset.end()) {
+    try {
+      rgw::cksum::Cksum hck;
+      auto bliter = hiter->second.cbegin();
+      hck.decode(bliter);
+      head_cksum_type = hck.type;
+    } catch (const buffer::error&) {
+      ldpp_dout_fmt(dpp, 4,
+                    "WARN: {} could not decode head cksum, caught buffer::error",
+                    __func__);
+    }
+  }
+
+  auto decode_part_cksum = [&](const rgw::sal::Attrs& pattrs,
+                               const char* attr_name) -> std::optional<rgw::cksum::Cksum> {
+    if (auto iter = pattrs.find(attr_name); iter != pattrs.end()) {
+      try {
+        rgw::cksum::Cksum part_cksum;
+        auto ck_iter = iter->second.cbegin();
+        part_cksum.decode(ck_iter);
+        if (part_cksum.type != rgw::cksum::Type::none) {
+          return part_cksum;
+        }
+      } catch (buffer::error& err) {
+        ldpp_dout_fmt(dpp, 4,
+                      "WARN: {} could not decode stored {}, "
+                      "caught buffer::error",
+                      __func__, attr_name);
+      }
+    }
+    return std::nullopt;
+  };
+
   Object::Part obj_part{};
   for (; part_iter != manifest->obj_end(dpp); ++part_iter) {
 
@@ -3152,20 +3191,18 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
 
     obj_part.part_number = part_iter.get_cur_part_id();
     obj_part.part_size = astate->accounted_size;
+    obj_part.cksum = rgw::cksum::Cksum();
 
-    if (auto iter = astate->attrset.find(RGW_ATTR_CKSUM);
-	iter != astate->attrset.end()) {
-          try {
-	    rgw::cksum::Cksum part_cksum;
-	    auto ck_iter = iter->second.cbegin();
-	    part_cksum.decode(ck_iter);
-	    obj_part.cksum = std::move(part_cksum);
-	  } catch (buffer::error& err) {
-	    ldpp_dout_fmt(dpp, 4,
-			  "WARN: {} could not decode stored cksum, "
-			  "caught buffer::error",
-			  __func__);
-	  }
+    auto part_cksum = decode_part_cksum(astate->attrset, RGW_ATTR_CKSUM);
+    if (head_cksum_type != rgw::cksum::Type::none) {
+      if (part_cksum && part_cksum->type == head_cksum_type) {
+        obj_part.cksum = std::move(*part_cksum);
+      } else if (auto sys_cksum = decode_part_cksum(astate->attrset, RGW_ATTR_SYS_CKSUM);
+                 sys_cksum && sys_cksum->type == head_cksum_type) {
+        obj_part.cksum = std::move(*sys_cksum);
+      }
+    } else if (part_cksum) {
+      obj_part.cksum = std::move(*part_cksum);
     }
 
     each_func(obj_part);
@@ -4461,6 +4498,7 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
     upload_info.dest_placement = dest_placement;
     upload_info.cksum_type = cksum_type;
     upload_info.cksum_flags = cksum_flags;
+    upload_info.sys_cksum_type = sys_cksum_type;
 
     if (obj_legal_hold) {
       upload_info.obj_legal_hold_exist = true;
@@ -4916,6 +4954,7 @@ int RadosMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield
   }
   cksum_type = upload_info.cksum_type;
   cksum_flags = upload_info.cksum_flags;
+  sys_cksum_type = upload_info.sys_cksum_type;
   placement = upload_info.dest_placement;
   upload_information = upload_info;
   *rule = &placement;

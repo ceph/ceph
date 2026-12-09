@@ -291,7 +291,7 @@ class DataProcessorFactory {
   virtual bool need_copy_data() = 0;
   // true when the data is decrypted or encrypted
   virtual bool need_crypt() { return need_copy_data(); }
-  virtual void finalize_attrs(Attrs& attrs) { /* default implementation does nothing */ }
+  virtual int finalize_attrs(Attrs& attrs) { return 0; }
 
   /*
    * A copy that shares the source's data instead of rewriting it
@@ -1545,6 +1545,10 @@ public:
   virtual ceph::real_time& get_mtime() = 0;
   /** Get computed (or default/empty) checksum */
   virtual const std::optional<rgw::cksum::Cksum>& get_cksum() = 0;
+  /** Get internal system-default checksum if stored separately */
+  virtual const std::optional<rgw::cksum::Cksum>& get_sys_cksum() {
+    return rgw::cksum::no_cksum;
+  }
 };
 
 /**
@@ -1568,6 +1572,10 @@ public:
 
   // only a few (currently CRC) checksums are not composite
   uint16_t cksum_flags{rgw::cksum::Cksum::FLAG_COMPOSITE};
+
+  /* internal system-default checksum computed alongside a different client
+   * checksum (Type::none when deduplicated with cksum_type or disabled) */
+  rgw::cksum::Type sys_cksum_type = rgw::cksum::Type::none;
 
   MultipartUpload() = default;
   virtual ~MultipartUpload() = default;

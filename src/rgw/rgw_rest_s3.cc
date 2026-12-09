@@ -4223,13 +4223,18 @@ void RGWCopyObj_ObjStore_S3::send_response()
       s->formatter->dump_format("ETag", "\"%s\"",etag.c_str());
     }
     if (result_cksum && result_cksum->aws()) {
-      const char *cksum_type = "COMPOSITE";
-      if (result_cksum->flags & rgw::cksum::Cksum::FLAG_FULL_OBJECT) {
-        cksum_type = "FULL_OBJECT";
+      const bool is_multipart = (result_parts_count > 0);
+      auto cksum_type =
+        rgw::cksum::get_checksum_type(*result_cksum, is_multipart);
+      s->formatter->dump_string("ChecksumType", std::get<1>(cksum_type));
+      if (std::get<0>(cksum_type) == rgw::cksum::Cksum::FLAG_COMPOSITE) {
+        s->formatter->dump_string(result_cksum->element_name(),
+                                  fmt::format("{}-{}", result_cksum->to_armor(),
+                                              result_parts_count));
+      } else {
+        s->formatter->dump_string(result_cksum->element_name(),
+                                  result_cksum->to_armor());
       }
-      s->formatter->dump_string("ChecksumType", cksum_type);
-      s->formatter->dump_string(result_cksum->element_name(),
-                                result_cksum->to_armor());
     }
     s->formatter->close_section();
     rgw_flush_formatter_and_reset(s, s->formatter);

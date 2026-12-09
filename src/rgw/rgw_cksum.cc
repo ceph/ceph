@@ -138,14 +138,16 @@ namespace rgw::cksum {
       }
     }
     virtual Cksum final() {
-      cksum.flags = (cksum.flags & ~Cksum::FLAG_SERVER_DEFAULT) |
-		    Cksum::FLAG_V2 | Cksum::FULL_OBJECT_MASK;
+      cksum.flags = Cksum::FLAG_V2 | Cksum::FULL_OBJECT_MASK;
       return cksum;
     }
   }; /* CRCCombine */
 
   std::unique_ptr<Combiner> CombinerFactory(cksum::Type t, uint16_t flags)
   {
+    if (flags & Cksum::FLAG_COMPOSITE) {
+      return std::unique_ptr<Combiner>(new DigestCombiner(t));
+    }
     switch(t) {
     case cksum::Type::crc32:
     case cksum::Type::crc32c:

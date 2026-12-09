@@ -34,15 +34,17 @@
   in Standard mode.
 
 * RGW: A new option, ``rgw_default_checksum_algorithm``, makes RGW compute and
-  store a checksum for uploads that carry none, as Amazon S3 does by
-  default with CRC64NVME. Set it to
-  ``crc64nvme`` (or ``crc32``, ``crc32c``) to enable it. Such objects then
-  report the checksum like client-checksummed ones (HeadObject and GetObject
-  with ``x-amz-checksum-mode: ENABLED``, GetObjectAttributes), and a multipart
-  upload created without a checksum algorithm gets a full-object checksum.
-  CopyObject of a source without a checksum also computes one, by reading
-  all of the source's data. The default, ``none``, keeps the previous
-  behavior.
+  store a default full-object checksum (``crc32c`` or ``crc64nvme``) on every
+  object, mirroring Amazon S3's default data integrity protections. Uploads
+  without a client checksum store and report this checksum as their S3 checksum
+  (HeadObject and GetObject with ``x-amz-checksum-mode: ENABLED``,
+  GetObjectAttributes, and upload/copy responses except POST object), and
+  multipart uploads created without a checksum algorithm get a full-object
+  checksum. Uploads carrying a different client checksum (or a composite
+  checksum) keep the client checksum and also record the default internally so
+  CopyObject can promote it without re-reading data and verify integrity on
+  data-rewriting copies. Enable this option only after all OSDs and RGWs in the
+  cluster have been upgraded. The default, ``none``, keeps the previous behavior.
 
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the

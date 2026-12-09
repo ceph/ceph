@@ -426,4 +426,29 @@ namespace rgw { namespace cksum {
     }
   } /* get_part_checksum_type */
 
+  static inline bool is_crc(Type type) {
+    return (Cksum::checksums[uint16_t(type)].flags & FLAG_CRC) != 0;
+  }
+
+  static inline bool equal_digest(const Cksum& a, const Cksum& b) {
+    return a.type == b.type && a.raw() == b.raw();
+  }
+
+  static inline bool is_full_object_cksum(const Cksum& cksum, bool is_multipart) {
+    if (cksum.type == Type::none) {
+      return false;
+    }
+    return std::get<0>(get_checksum_type(cksum, is_multipart)) !=
+           Cksum::FLAG_COMPOSITE;
+  }
+
+  /* true when `cksum` already stores a full-object checksum of `sys_type`,
+   * so a separate RGW_ATTR_SYS_CKSUM attribute would be redundant */
+  static inline bool cksum_satisfies_sys(const Cksum& cksum, Type sys_type,
+                                         bool is_multipart) {
+    return sys_type != Type::none &&
+           cksum.type == sys_type &&
+           is_full_object_cksum(cksum, is_multipart);
+  }
+
 }} /* namespace */

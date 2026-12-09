@@ -94,6 +94,9 @@ protected:
   CompressorRef compressor_plugin;
   std::optional<RGWPutObj_Compress> compressor;
   std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
+  std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> sys_cksum_filter;
+  std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> verify_cksum_filter;
+  bool rewritten{false};
 
   /* end of the set_reader() chain: the copy shares the data, so drop it */
   struct Discard : public rgw::sal::DataProcessor {
@@ -127,6 +130,38 @@ protected:
     return rgw::cksum::Type::none;
   }
 
+  /* internal system-default checksum to compute over the S3-visible data
+   * of the copy (stored in RGW_ATTR_SYS_CKSUM unless deduplicated) */
+  virtual rgw::cksum::Type get_sys_cksum_type() const {
+    return rgw::cksum::Type::none;
+  }
+
+  /* source full-object system checksum to verify against on rewrite copies */
+  virtual const std::optional<rgw::cksum::Cksum>& get_verify_sys_cksum() const {
+    return rgw::cksum::no_cksum;
+  }
+
+  /* promote src_attrs[RGW_ATTR_SYS_CKSUM] -> attrs[RGW_ATTR_CKSUM] and drop
+   * RGW_ATTR_SYS_CKSUM without re-reading data */
+  virtual bool should_promote_sys_cksum() const {
+    return false;
+  }
+
+  /* carry an existing full-object checksum into attrs[RGW_ATTR_SYS_CKSUM] */
+  virtual const std::optional<rgw::cksum::Cksum>& get_carry_sys_cksum() const {
+    return rgw::cksum::no_cksum;
+  }
+
+  /* erase RGW_ATTR_SYS_CKSUM when the destination's RGW_ATTR_CKSUM already
+   * holds the full-object system default checksum */
+  virtual bool should_erase_sys_cksum() const {
+    return false;
+  }
+
+  virtual bool is_src_multipart() const {
+    return false;
+  }
+
 public:
   RGWRecompressDPF(CephContext* cct_,
                    uint64_t& obj_size,
@@ -141,6 +176,7 @@ public:
                  const DoutPrefixProvider* dpp,
                  optional_yield y) override
   {
+    rewritten = true;
     bool src_compressed = false;
     RGWCompressionInfo cs_info;
     int ret = rgw_compression_info_from_attrset(src_attrs, src_compressed,
@@ -227,11 +263,30 @@ public:
          (src_compressed && src_comp_type == dest_comp));
 
     /*
+     * Rewriting flattens a multipart source into a single-part object; if it
+     * carried a composite checksum, recompute that algorithm as FULL_OBJECT so
+     * the rewritten destination does not retain a composite digest.
+     */
+    rgw::cksum::Type eff_cksum_type = get_cksum_type();
+    if (eff_cksum_type == rgw::cksum::Type::none &&
+        !should_promote_sys_cksum() && is_src_multipart()) {
+      if (auto src_ck = rgw::putobj::decode_attr_cksum(src_attrs, RGW_ATTR_CKSUM);
+          src_ck && !rgw::cksum::is_full_object_cksum(*src_ck, true)) {
+        eff_cksum_type = src_ck->type;
+      }
+    }
+    const rgw::cksum::Type eff_sys_type = get_sys_cksum_type();
+    const auto& verify_sys = get_verify_sys_cksum();
+
+    /*
      * A checksum covers the S3-visible data, so it can only be computed
      * after decompression. Force the decompress/recompress path even when
      * the codec is unchanged.
      */
-    if (src_compressed && get_cksum_type() != rgw::cksum::Type::none) {
+    if (src_compressed &&
+        (eff_cksum_type != rgw::cksum::Type::none ||
+         eff_sys_type != rgw::cksum::Type::none ||
+         verify_sys.has_value())) {
       compression_matches = false;
     }
 
@@ -362,13 +417,29 @@ public:
       attrs.erase(RGW_ATTR_COMPRESSION);
     }
 
-    const rgw::cksum::Type cksum_type = get_cksum_type();
-    if (cksum_type != rgw::cksum::Type::none) {
-      /* outermost filter: sees the S3-visible data before compression */
-      cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
-          processor, cksum_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
-          rgw::putobj::cksum_hdr_t{nullptr, nullptr});
-      processor = cksum_filter.get();
+    if (!src_encrypted || decrypt_crypt) {
+      if (eff_cksum_type != rgw::cksum::Type::none) {
+        /* outermost filters: see the S3-visible data before compression */
+        cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+            processor, eff_cksum_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+            rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+        processor = cksum_filter.get();
+      }
+      if (eff_sys_type != rgw::cksum::Type::none &&
+          eff_sys_type != eff_cksum_type) {
+        sys_cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+            processor, eff_sys_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+            rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+        processor = sys_cksum_filter.get();
+      }
+      if (verify_sys &&
+          verify_sys->type != eff_cksum_type &&
+          verify_sys->type != eff_sys_type) {
+        verify_cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+            processor, verify_sys->type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+            rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+        processor = verify_cksum_filter.get();
+      }
     }
 
     cb.set_processor(processor);
@@ -403,7 +474,7 @@ public:
     return 0;
   }
 
-  void finalize_attrs(rgw::sal::Attrs& attrs) override {
+  int finalize_attrs(rgw::sal::Attrs& attrs) override {
     if (compressor && compressor->is_compressed()) {
       bufferlist tmp;
       RGWCompressionInfo cs_info;
@@ -430,13 +501,99 @@ public:
       attrs[RGW_ATTR_CRYPT_ORIGINAL_SIZE] = std::move(sz_bl);
       attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     }
+
+    std::optional<rgw::cksum::Cksum> computed_cksum;
     if (cksum_filter) {
-      const auto& cksum = cksum_filter->finalize();
-      bufferlist bl;
-      cksum.encode(bl);
-      attrs[RGW_ATTR_CKSUM] = std::move(bl);
+      computed_cksum = cksum_filter->finalize();
     }
+    std::optional<rgw::cksum::Cksum> computed_sys;
+    if (sys_cksum_filter) {
+      computed_sys = sys_cksum_filter->finalize();
+    }
+    std::optional<rgw::cksum::Cksum> computed_verify;
+    if (verify_cksum_filter) {
+      computed_verify = verify_cksum_filter->finalize();
+    }
+
+    /* verify integrity against the source system checksum on rewrite copies */
+    if (rewritten) {
+      if (const auto& verify_sys = get_verify_sys_cksum(); verify_sys) {
+        const rgw::cksum::Cksum* actual = nullptr;
+        if (computed_verify && computed_verify->type == verify_sys->type) {
+          actual = &*computed_verify;
+        } else if (computed_sys && computed_sys->type == verify_sys->type) {
+          actual = &*computed_sys;
+        } else if (computed_cksum && computed_cksum->type == verify_sys->type) {
+          actual = &*computed_cksum;
+        }
+        if (actual && !rgw::cksum::equal_digest(*actual, *verify_sys)) {
+          lderr(cct) << "ERROR: copy sys_cksum verification failed ("
+                     << verify_sys->type_string()
+                     << "): computed=" << actual->to_armor()
+                     << " expected=" << verify_sys->to_armor() << dendl;
+          return -EIO;
+        }
+      }
+    }
+
+    if (computed_cksum) {
+      bufferlist bl;
+      computed_cksum->encode(bl);
+      attrs[RGW_ATTR_CKSUM] = std::move(bl);
+    } else if (should_promote_sys_cksum()) {
+      if (auto siter = src_attrs.find(RGW_ATTR_SYS_CKSUM);
+          siter != src_attrs.end()) {
+        attrs[RGW_ATTR_CKSUM] = siter->second;
+      }
+    }
+
+    const bool dst_is_multipart = !rewritten && is_src_multipart();
+    if (should_erase_sys_cksum()) {
+      attrs.erase(RGW_ATTR_SYS_CKSUM);
+    } else if (computed_sys) {
+      if (computed_cksum &&
+          rgw::cksum::cksum_satisfies_sys(*computed_cksum, computed_sys->type,
+                                          dst_is_multipart)) {
+        attrs.erase(RGW_ATTR_SYS_CKSUM);
+      } else {
+        bufferlist bl;
+        computed_sys->encode(bl);
+        attrs[RGW_ATTR_SYS_CKSUM] = std::move(bl);
+      }
+    } else if (const auto& carry = get_carry_sys_cksum(); carry) {
+      if (computed_cksum &&
+          rgw::cksum::cksum_satisfies_sys(*computed_cksum, carry->type,
+                                          dst_is_multipart)) {
+        attrs.erase(RGW_ATTR_SYS_CKSUM);
+      } else {
+        bufferlist bl;
+        carry->encode(bl);
+        attrs[RGW_ATTR_SYS_CKSUM] = std::move(bl);
+      }
+    } else if (should_promote_sys_cksum()) {
+      attrs.erase(RGW_ATTR_SYS_CKSUM);
+    }
+
+    /* Enforce deduplication invariant after composite-to-full rewrite upgrades:
+     * drop RGW_ATTR_SYS_CKSUM if the final RGW_ATTR_CKSUM now satisfies the
+     * target sys_cksum_type or duplicates an existing RGW_ATTR_SYS_CKSUM. */
+    if (computed_cksum) {
+      const auto target_sys_type = get_sys_cksum_type();
+      if (target_sys_type != rgw::cksum::Type::none &&
+          rgw::cksum::cksum_satisfies_sys(*computed_cksum, target_sys_type,
+                                          dst_is_multipart)) {
+        attrs.erase(RGW_ATTR_SYS_CKSUM);
+      } else if (auto cur_sys = rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_SYS_CKSUM);
+                 cur_sys &&
+                 rgw::cksum::cksum_satisfies_sys(*computed_cksum, cur_sys->type,
+                                                 dst_is_multipart)) {
+        attrs.erase(RGW_ATTR_SYS_CKSUM);
+      }
+    }
+    return 0;
   }
+
+  bool was_rewritten() const { return rewritten; }
 
   uint64_t get_accounted_size(uint64_t default_size) override {
     if (decomp)
@@ -450,11 +607,12 @@ public:
   }
 
   bool need_read_data() override {
-    return get_cksum_type() != rgw::cksum::Type::none;
+    return get_cksum_type() != rgw::cksum::Type::none ||
+           get_sys_cksum_type() != rgw::cksum::Type::none;
   }
 
   /*
-   * Compute the checksum of a copy that shares the source's data. This is
+   * Compute checksum(s) of a copy that shares the source's data. This is
    * reached only when need_copy_data() is false: the source is neither
    * encrypted nor recompressed, so at most decompression stands between
    * the stored data and the S3-visible data the checksum covers.
@@ -472,14 +630,22 @@ public:
                                                 cs_info);
     if (ret < 0) return ret;
 
-    /* the copy keeps a multipart source's layout, and a multipart object's
-     * checksum reads as FULL_OBJECT only with FLAG_V2 (see
-     * get_checksum_type()), which the filter's flags replace */
-    cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
-        &discard, get_cksum_type(),
-        rgw::cksum::Cksum::FLAG_V2 | rgw::cksum::Cksum::FLAG_FULL_OBJECT,
-        rgw::putobj::cksum_hdr_t{nullptr, nullptr});
-    cb.set_processor(cksum_filter.get());
+    rgw::sal::DataProcessor* processor = &discard;
+    const rgw::cksum::Type cksum_type = get_cksum_type();
+    if (cksum_type != rgw::cksum::Type::none) {
+      cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+          processor, cksum_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+          rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+      processor = cksum_filter.get();
+    }
+    const rgw::cksum::Type sys_type = get_sys_cksum_type();
+    if (sys_type != rgw::cksum::Type::none && sys_type != cksum_type) {
+      sys_cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+          processor, sys_type, rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+          rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+      processor = sys_cksum_filter.get();
+    }
+    cb.set_processor(processor);
 
     if (src_compressed) {
       decompress_info = std::move(cs_info);

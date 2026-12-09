@@ -4106,6 +4106,9 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     if (auto citer = src_attrs.find(RGW_ATTR_CKSUM); citer != src_attrs.end()) {
       attrs[RGW_ATTR_CKSUM] = citer->second;
     }
+    if (auto siter = src_attrs.find(RGW_ATTR_SYS_CKSUM); siter != src_attrs.end()) {
+      attrs[RGW_ATTR_SYS_CKSUM] = siter->second;
+    }
     if (!attrs[RGW_ATTR_TAIL_TAG].length()) {
       auto ttiter = src_attrs.find(RGW_ATTR_TAIL_TAG);
       if (ttiter != src_attrs.end()) {
@@ -5508,7 +5511,12 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     if (ret < 0) {
       return ret;
     }
-    dp_factory->finalize_attrs(attrs);
+  }
+  if (dp_factory) {
+    ret = dp_factory->finalize_attrs(attrs);
+    if (ret < 0) {
+      return ret;
+    }
   }
 
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */
@@ -5734,7 +5742,10 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   }
 
   if (dp_factory) {
-    dp_factory->finalize_attrs(attrs);
+    ret = dp_factory->finalize_attrs(attrs);
+    if (ret < 0) {
+      return ret;
+    }
   }
 
   string etag;
@@ -5838,6 +5849,8 @@ class RGWTransitionDPF : public RGWRecompressDPF {
 
   /* pre-fetched by transition_obj() and passed to constructor */
   std::unique_ptr<BlockCrypt> prefetched_decrypt;
+  bool src_multipart;
+  std::optional<rgw::cksum::Cksum> verify_sys_cksum;
 
 protected:
   int get_decrypt_crypt(const DoutPrefixProvider* dpp,
@@ -5867,6 +5880,12 @@ protected:
 
   void mark_compressed() override { obj_ctx.set_compressed(obj); }
 
+  bool is_src_multipart() const override { return src_multipart; }
+
+  const std::optional<rgw::cksum::Cksum>& get_verify_sys_cksum() const override {
+    return verify_sys_cksum;
+  }
+
 public:
   RGWTransitionDPF(CephContext* cct_,
                    uint64_t& obj_size,
@@ -5875,12 +5894,16 @@ public:
                    rgw_obj& obj_,
                    const std::string& dest_compression_,
                    bool compress_encrypted,
-                   std::unique_ptr<BlockCrypt> decrypt)
+                   std::unique_ptr<BlockCrypt> decrypt,
+                   bool src_multipart_,
+                   std::optional<rgw::cksum::Cksum> verify_sys_cksum_)
     : RGWRecompressDPF(cct_, obj_size, src_attrs),
       obj_ctx(obj_ctx_), obj(obj_),
       dest_compression(dest_compression_),
       compress_encrypted_enabled(compress_encrypted),
-      prefetched_decrypt(std::move(decrypt))
+      prefetched_decrypt(std::move(decrypt)),
+      src_multipart(src_multipart_),
+      verify_sys_cksum(std::move(verify_sys_cksum_))
   {}
 };
 
@@ -6019,15 +6042,47 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
     }
   }
 
+  bool src_is_multipart = false;
+  if (auto miter = attrs.find(RGW_ATTR_MANIFEST); miter != attrs.end()) {
+    RGWObjManifest m;
+    auto bliter = miter->second.cbegin();
+    try {
+      decode(m, bliter);
+      if (!m.empty() && m.obj_end(dpp).get_cur_part_id() != 0) {
+        src_is_multipart = true;
+      }
+    } catch (const buffer::error&) {
+      ldpp_dout(dpp, 4) << __func__ << " failed to decode source manifest" << dendl;
+    }
+  }
+  const auto src_cksum = rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_CKSUM);
+  const auto src_sys_cksum = rgw::putobj::decode_attr_cksum(attrs, RGW_ATTR_SYS_CKSUM);
+  std::optional<rgw::cksum::Cksum> verify_sys_cksum;
+  if (src_sys_cksum) {
+    verify_sys_cksum = src_sys_cksum;
+  } else if (src_cksum &&
+             rgw::cksum::is_full_object_cksum(*src_cksum, src_is_multipart)) {
+    verify_sys_cksum = src_cksum;
+  }
+  /* Transition flattens multipart objects into single-part objects via
+   * copy_obj_data(); if the source has a composite checksum, run the DPF
+   * so set_writer() upgrades it to FULL_OBJECT rather than leaving a
+   * composite digest on a single-part object. */
+  const bool need_cksum_upgrade =
+    src_is_multipart && src_cksum &&
+    !rgw::cksum::is_full_object_cksum(*src_cksum, true);
+
   bool compress_encrypted = svc.zone->get_zonegroup().supports(
       rgw::zone_features::compress_encrypted);
 
-  if (need_recompress) {
+  if (need_recompress || (need_cksum_upgrade && !is_encrypted)) {
     transition_dpf.emplace(cct, obj_size, attrs,
                            obj_ctx, obj,
                            dest_compression,
                            compress_encrypted,
-                           std::move(decrypt_crypt));
+                           std::move(decrypt_crypt),
+                           src_is_multipart,
+                           std::move(verify_sys_cksum));
     dp_factory = &*transition_dpf;
   } else if (!is_encrypted) {
     ldpp_dout(dpp, 20) << __func__
@@ -8476,6 +8531,9 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
 
   RGWBucketInfo& bucket_info = source->get_bucket_info();
 
+  rgw::cksum::Type head_cksum_type = rgw::cksum::Type::none;
+  bool head_cksum_is_full = false;
+  bool redirected_to_part = false;
   if (params.part_num) {
     map<string, bufferlist> src_attrset;
     for (auto& iter : astate->attrset) {
@@ -8485,6 +8543,16 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       } else if (iter.first == RGW_ATTR_ETAG) {
         ldpp_dout(dpp, 4) << "copy src etag attr: " << iter.first << dendl;
         src_attrset[iter.first] = iter.second;
+      } else if (iter.first == RGW_ATTR_CKSUM) {
+        try {
+          rgw::cksum::Cksum hck;
+          auto bliter = iter.second.cbegin();
+          hck.decode(bliter);
+          head_cksum_type = hck.type;
+          head_cksum_is_full = rgw::cksum::is_full_object_cksum(hck, true);
+        } catch (const buffer::error&) {
+          ldpp_dout(dpp, 4) << "WARN: failed to decode head cksum for part read" << dendl;
+        }
       }
     }
     int parts_count = 0;
@@ -8508,6 +8576,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       return -ERR_INVALID_PART;
     } else {
       params.parts_count = parts_count;
+      redirected_to_part = true;
     }
 
     for (auto& iter : src_attrset) {
@@ -8549,6 +8618,49 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
   }
   if (params.attrs) {
     *params.attrs = astate->attrset;
+    /* Align part checksum with the head object's checksum algorithm: promote
+     * matching RGW_ATTR_SYS_CKSUM if present, or drop a stale mismatch. */
+    if (redirected_to_part && head_cksum_type != rgw::cksum::Type::none) {
+      auto decode_part_ck = [&](const char* attr_name) -> std::optional<rgw::cksum::Cksum> {
+        if (auto it = params.attrs->find(attr_name); it != params.attrs->end()) {
+          try {
+            rgw::cksum::Cksum ck;
+            auto bliter = it->second.cbegin();
+            ck.decode(bliter);
+            if (ck.type != rgw::cksum::Type::none) {
+              return ck;
+            }
+          } catch (const buffer::error&) {
+            return std::nullopt;
+          }
+        }
+        return std::nullopt;
+      };
+      auto part_ck = decode_part_ck(RGW_ATTR_CKSUM);
+      if (!part_ck || part_ck->type != head_cksum_type) {
+        if (auto sys_ck = decode_part_ck(RGW_ATTR_SYS_CKSUM);
+            sys_ck && sys_ck->type == head_cksum_type) {
+          (*params.attrs)[RGW_ATTR_CKSUM] = (*params.attrs)[RGW_ATTR_SYS_CKSUM];
+        } else {
+          params.attrs->erase(RGW_ATTR_CKSUM);
+        }
+      } else if (head_cksum_is_full &&
+                 (part_ck->flags & rgw::cksum::Cksum::FLAG_COMPOSITE)) {
+        /* shared-tail copy upgraded a COMPOSITE CRC head to FULL_OBJECT:
+         * prefer matching FULL_OBJECT sys_cksum or clear FLAG_COMPOSITE */
+        if (auto sys_ck = decode_part_ck(RGW_ATTR_SYS_CKSUM);
+            sys_ck && sys_ck->type == head_cksum_type) {
+          (*params.attrs)[RGW_ATTR_CKSUM] = (*params.attrs)[RGW_ATTR_SYS_CKSUM];
+        } else {
+          part_ck->flags = (part_ck->flags & ~rgw::cksum::Cksum::FLAG_COMPOSITE) |
+                           rgw::cksum::Cksum::FLAG_V2 |
+                           rgw::cksum::Cksum::FLAG_FULL_OBJECT;
+          bufferlist fixed_bl;
+          part_ck->encode(fixed_bl);
+          (*params.attrs)[RGW_ATTR_CKSUM] = std::move(fixed_bl);
+        }
+      }
+    }
     if (cct->_conf->subsys.should_gather<ceph_subsys_rgw, 20>()) {
       for (iter = params.attrs->begin(); iter != params.attrs->end(); ++iter) {
         ldpp_dout(dpp, 20) << "Read xattr rgw_rados: " << iter->first << dendl;
