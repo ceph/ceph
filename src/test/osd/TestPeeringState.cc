@@ -1078,6 +1078,15 @@ protected:
     get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
   }
 
+  // Helper - give a down OSD the current map, so that it sees the interval
+  // in which it is out of the acting set
+  void catch_up_down_osd(int osd)
+  {
+    get_ps(osd)->advance_map(osdmap, osdmap, up, up_primary, acting,
+                             acting_primary, *(get_ctx(osd)));
+    get_ps(osd)->activate_map(*(get_ctx(osd)));
+  }
+
   // Helper - run peering cycle with new epochs if required for upthru or pgtemp
   void test_peering()
   {
@@ -2617,6 +2626,108 @@ TEST_F(PeeringStateTest, Issue74218) {
   verify_logs();
 }
 
+
+// Tests for the fix for https://tracker.ceph.com/issues/83363
+//
+// One parity OSD goes down and up
+TEST_F(PeeringStateTest, Issue83363_ShardReset) {
+  // Scenario: 3+2 EC pool [0,1,2,3,4], nonprimary shards 1 and 2
+  // Partial writes v2-v4 skip shard 2, and the log is trimmed past it
+  // Partial write v5 skipping shards 1 and 2 does not reach OSD 4
+  // OSD 4 down, peering keeps v5 but does not finish
+  // OSD 4 up, peering rolls back v5
+  //   Without the fix shard 2's pwlc starts past its last_update, and the
+  //   primary resets shard 2 without backfilling it
+  dout(0) << "== Issue83363_ShardReset ==" << dendl;
+  create_ec_pool(3, 2);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  eversion_t v1 = test_append_log_entry();
+  test_append_log_entry(ss({0, 1, 3, 4}));
+  test_append_log_entry(ss({0, 3, 4}));
+  eversion_t v4 = test_append_log_entry(ss({0, 3, 4}), shard_id_set(), false, true);
+  eversion_t v5 = test_append_log_entry(ss({0, 3, 4}), ss({0, 3}), true);
+  // OSD 4 down, no up_thru
+  osd_down(4, 4);
+  test_event_advance_map();
+  test_event_activate_map();
+  catch_up_down_osd(4);
+  dispatch_all();
+  const auto &pwlc = get_ps(acting_primary)->get_info().partial_writes_last_complete;
+  ASSERT_FALSE(get_ps(acting_primary)->is_peered());
+  ASSERT_EQ(pwlc.at(shard_id_t(2)), std::pair(v1, v5));
+  // OSD 4 up
+  osd_up(4, 4);
+  test_peering();
+  EXPECT_TRUE(get_ps(acting_primary)->is_active());
+  EXPECT_EQ(pwlc.at(shard_id_t(2)), std::pair(v1, v4));
+  pg_shard_t shard2(2, shard_id_t(2));
+  EXPECT_FALSE(get_ps(acting_primary)->is_backfill_target(shard2));
+  EXPECT_FALSE(get_ps(acting_primary)->get_peer_info(shard2).is_incomplete());
+  EXPECT_FALSE(get_ps(2)->get_info().is_incomplete());
+}
+
+// Several OSDs go down and up
+TEST_F(PeeringStateTest, Issue83363_Assert) {
+  // Scenario: 3+2 EC pool [0,1,2,3,4], min_size 4, nonprimary shards 1 and 2
+  // Partial write v2 skips shard 1, v3 skips shards 1 and 2
+  // Partial write v4 skipping shard 1 reaches only OSDs 3 and 4
+  // OSDs 0 and 2 down, peering keeps v4 but does not finish: shard 2's pwlc
+  //   starts at v4
+  // OSD 0 up, OSD 1 down, peering rolls back v4: shard 2's pwlc is v3..v3,
+  //   which does not cover its last_update v2. Below min_size, so the PG
+  //   does not go active
+  // OSDs 1 and 2 up, shard 2's log at v2 is authoritative, v3 is kept
+  //   Without the fix shard 1's pwlc starts at v2, past its last_update v1,
+  //   and shard 1 asserts on the primary's info
+  dout(0) << "== Issue83363_Assert ==" << dendl;
+  create_ec_pool(3, 2);
+  OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+  pending_inc.fsid = osdmap->get_fsid();
+  pending_inc.get_new_pool(pool_id, osdmap->get_pg_pool(pool_id))->min_size = 4;
+  apply_incremental(pending_inc);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  eversion_t v1 = test_append_log_entry();
+  test_append_log_entry(ss({0, 2, 3, 4}));
+  eversion_t v3 = test_append_log_entry(ss({0, 3, 4}));
+  eversion_t v4 = test_append_log_entry(ss({0, 2, 3, 4}), ss({3, 4}), true);
+  // OSDs 0 and 2 down, no up_thru
+  osd_down(0, 0);
+  osd_down(2, 2);
+  up_primary = acting_primary = 3;
+  test_event_advance_map();
+  test_event_activate_map();
+  catch_up_down_osd(0);
+  catch_up_down_osd(2);
+  dispatch_all();
+  const auto &pwlc3 = get_ps(3)->get_info().partial_writes_last_complete;
+  ASSERT_FALSE(get_ps(3)->is_peered());
+  ASSERT_EQ(pwlc3.at(shard_id_t(2)), std::pair(v4, v4));
+  // OSD 0 up, OSD 1 down
+  osd_up(0, 0);
+  osd_down(1, 1);
+  up_primary = acting_primary = 0;
+  catch_up_down_osd(1);
+  test_peering();
+  const auto &pwlc = get_ps(0)->get_info().partial_writes_last_complete;
+  ASSERT_TRUE(get_ps(0)->is_peered());
+  ASSERT_FALSE(get_ps(0)->is_active());
+  ASSERT_EQ(pwlc.at(shard_id_t(1)), std::pair(v1, v3));
+  ASSERT_EQ(pwlc.at(shard_id_t(2)), std::pair(v3, v3));
+  // OSDs 1 and 2 up
+  osd_up(1, 1);
+  osd_up(2, 2);
+  test_peering();
+  EXPECT_TRUE(get_ps(0)->is_active());
+  EXPECT_EQ(pwlc.at(shard_id_t(1)), std::pair(v1, v3));
+  verify_replica_activated(1);
+  verify_replica_activated(2);
+}
 
 // Tests for the fix for https://tracker.ceph.com/issues/79706
 //
