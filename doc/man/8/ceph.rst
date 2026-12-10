@@ -1246,7 +1246,14 @@ help manage failures if any during upgrades.
 The expected format of the option ``<new_ceph_version_short>`` is the short form
 of the Ceph version string. The version string format is similar to the value of
 ``ceph_version_short`` key seen in the output of the ``ceph osd metadata <id>``
-command where ``id`` is the OSD number.
+command where ``id`` is the OSD number. The command accepts these formats:
+
+* A Semantic Versioning 2.0 version: ``X.Y.Z``, an optional pre-release part
+  that starts with a letter, and optional build metadata. For example,
+  ``23.1.0``, ``23.1.0-rc.1`` or ``23.1.0-dev+1234.g63ca1ffb5``.
+* An upstream development build of the earlier format, for example
+  ``20.3.0-3803-g63ca1ffb5a2``.
+* A downstream build, for example ``20.1.0-144.el9cp``.
 
 When ``--max <num>`` is provided, the command returns up to ``<num>`` OSD IDs
 from the specified CRUSH bucket that can be safely stopped for simultaneous
