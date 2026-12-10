@@ -13,7 +13,7 @@ from ..exception import VolumeException, IndexException
 from ..fs_util import create_pool, remove_pool, rename_pool, create_filesystem, \
     remove_filesystem, rename_filesystem, create_mds, volume_exists, listdir
 from .trash import Trash
-from mgr_util import open_filesystem, CephfsConnectionException
+from mgr_util import open_filesystem, CephfsConnectionException, CephfsConnectionPool
 from .clone_index import open_clone_index
 
 log = logging.getLogger(__name__)
@@ -330,36 +330,38 @@ def get_all_pending_clones_count(self, mgr, vol_spec):
 
 
 @contextmanager
-def open_volume(vc, volname):
+def open_volume(vc, volname, mode=CephfsConnectionPool.MODE_NORMAL):
     """
     open a volume for exclusive access. This API is to be used as a contextr
     manager.
 
     :param vc: volume client instance
     :param volname: volume name
+    :param mode: CephfsConnectionPool.MODE_NORMAL or MODE_CLONE
     :return: yields a volume handle (ceph filesystem handle)
     """
     g_lock = GlobalLock()
     with g_lock.lock_op():
         try:
-            with open_filesystem(vc, volname) as fs_handle:
+            with open_filesystem(vc, volname, mode=mode) as fs_handle:
                 yield fs_handle
         except CephfsConnectionException as ce:
             raise VolumeException(ce.errno, ce.error_str)
 
 
 @contextmanager
-def open_volume_lockless(vc, volname):
+def open_volume_lockless(vc, volname, mode=CephfsConnectionPool.MODE_NORMAL):
     """
     open a volume with shared access. This API is to be used as a context
     manager.
 
     :param vc: volume client instance
     :param volname: volume name
+    :param mode: CephfsConnectionPool.MODE_NORMAL or MODE_CLONE
     :return: yields a volume handle (ceph filesystem handle)
     """
     try:
-        with open_filesystem(vc, volname) as fs_handle:
+        with open_filesystem(vc, volname, mode=mode) as fs_handle:
             yield fs_handle
     except CephfsConnectionException as ce:
         raise VolumeException(ce.errno, ce.error_str)

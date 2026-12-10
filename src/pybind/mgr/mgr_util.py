@@ -183,11 +183,27 @@ def lock_timeout_log(lock: Lock, timeout: int = 5) -> Iterator[None]:
 
 
 class CephfsConnectionPool(object):
+    """
+    Pool of LibCephFS mounts per filesystem.
+
+    Two modes keep ordinary volumes ops and snapshot-clone/cptree from sharing
+    a mount with conflicting client_alternate_name_visible / client_fscrypt_as:
+
+    * MODE_NORMAL — default client semantics (mint alternate_name on create).
+    * MODE_CLONE  — ciphertext/backup semantics for cptree (no mint; copy
+      alternate_name / fscrypt xattrs from the source).
+    """
+
+    MODE_NORMAL = "normal"
+    MODE_CLONE = "clone"
+
     class Connection(object):
-        def __init__(self, mgr: Module_T, fs_name: str):
+        def __init__(self, mgr: Module_T, fs_name: str,
+                     mode: str = "normal"):
             self.fs: Optional["cephfs.LibCephFS"] = None
             self.mgr = mgr
             self.fs_name = fs_name
+            self.mode = mode
             self.ops_in_progress = 0
             self.last_used = time.time()
             self.fs_id = self.get_fs_id()
@@ -235,7 +251,8 @@ class CephfsConnectionPool(object):
 
         def connect(self) -> None:
             assert self.ops_in_progress == 0
-            logger.debug("Connecting to cephfs '{0}'".format(self.fs_name))
+            logger.debug("Connecting to cephfs '{0}' mode={1}".format(
+                self.fs_name, self.mode))
             self.fs = cephfs.LibCephFS(rados_inst=self.mgr.rados)
             logger.debug("Setting user ID and group ID of CephFS mount as root...")
             self.fs.conf_set("client_mount_uid", "0")
@@ -244,22 +261,27 @@ class CephfsConnectionPool(object):
             self.fs.conf_set("client_quota", "false")
             self.fs.conf_set("client_respect_subvolume_snapshot_visibility",
                              "false")
-            # Read and write ciphertext. Do not mint a new fscrypt nonce or
-            # alternate_name; cptree copies those from the source inode.
-            self.fs.conf_set("client_fscrypt_as", "false")
-            self.fs.conf_set("client_alternate_name_visible", "true")
+            if self.mode == CephfsConnectionPool.MODE_CLONE:
+                # Read/write ciphertext. Do not mint fscrypt nonce or
+                # alternate_name; cptree copies those from the source inode.
+                self.fs.conf_set("client_fscrypt_as", "false")
+                self.fs.conf_set("client_alternate_name_visible", "true")
+            # MODE_NORMAL: leave client defaults (fscrypt_as=true,
+            # alternate_name_visible=false) so create/mkdir mint alternate_name.
             logger.debug("CephFS initializing...")
             self.fs.init()
             logger.debug("CephFS mounting...")
             self.fs.mount(filesystem_name=self.fs_name.encode('utf-8'))
-            logger.debug("Connection to cephfs '{0}' complete".format(self.fs_name))
+            logger.debug("Connection to cephfs '{0}' mode={1} complete".format(
+                self.fs_name, self.mode))
             self.mgr._ceph_register_client(None, self.fs.get_addrs(), False)
 
         def disconnect(self) -> None:
             try:
                 assert self.fs
                 assert self.ops_in_progress == 0
-                logger.info("disconnecting from cephfs '{0}'".format(self.fs_name))
+                logger.info("disconnecting from cephfs '{0}' mode={1}".format(
+                    self.fs_name, self.mode))
                 addrs = self.fs.get_addrs()
                 self.fs.shutdown()
                 self.mgr._ceph_unregister_client(None, addrs)
@@ -271,34 +293,41 @@ class CephfsConnectionPool(object):
         def abort(self) -> None:
             assert self.fs
             assert self.ops_in_progress == 0
-            logger.info("aborting connection from cephfs '{0}'".format(self.fs_name))
+            logger.info("aborting connection from cephfs '{0}' mode={1}".format(
+                self.fs_name, self.mode))
             self.fs.abort_conn()
-            logger.info("abort done from cephfs '{0}'".format(self.fs_name))
+            logger.info("abort done from cephfs '{0}' mode={1}".format(
+                self.fs_name, self.mode))
             self.fs = None
 
     # TODO: make this configurable
     TIMER_TASK_RUN_INTERVAL = 30.0   # seconds
     CONNECTION_IDLE_INTERVAL = 60.0  # seconds
-    MAX_CONCURRENT_CONNECTIONS = 5   # max number of concurrent connections per volume
+    MAX_CONCURRENT_CONNECTIONS = 5   # max concurrent connections per volume+mode
 
     def __init__(self, mgr: Module_T):
         self.mgr = mgr
-        self.connections: Dict[str, List[CephfsConnectionPool.Connection]] = {}
+        # key: (fs_name, mode) — modes must not share mounts
+        self.connections: Dict[Tuple[str, str], List[CephfsConnectionPool.Connection]] = {}
         self.lock = Lock()
         self.cond = Condition(self.lock)
         self.timer_task = RTimer(CephfsConnectionPool.TIMER_TASK_RUN_INTERVAL,
                                  self.cleanup_connections)
         self.timer_task.start()
 
+    @staticmethod
+    def _pool_key(fs_name: str, mode: str) -> Tuple[str, str]:
+        return (fs_name, mode)
+
     def cleanup_connections(self) -> None:
         with self.lock:
             logger.debug("scanning for idle connections...")
             idle_conns = []
-            for fs_name, connections in self.connections.items():
-                logger.debug(f'fs_name ({fs_name}) connections ({connections})')
+            for key, connections in self.connections.items():
+                logger.debug(f'pool key ({key}) connections ({connections})')
                 for connection in connections:
                     if connection.is_connection_idle(CephfsConnectionPool.CONNECTION_IDLE_INTERVAL):
-                        idle_conns.append((fs_name, connection))
+                        idle_conns.append((key, connection))
             # Log only if there are idle connections to clean up
             if len(idle_conns) > 0:
                 logger.debug(f'cleaning up connections: {idle_conns}')
@@ -307,13 +336,16 @@ class CephfsConnectionPool(object):
             else:
                 logger.debug("No idle connections to clean up.")
 
-    def get_fs_handle(self, fs_name: str) -> "cephfs.LibCephFS":
+    def get_fs_handle(self, fs_name: str,
+                      mode: str = MODE_NORMAL) -> "cephfs.LibCephFS":
         with self.lock:
             try:
                 min_shared = 0
                 shared_connection = None
-                connections = self.connections.setdefault(fs_name, [])
-                logger.debug(f'[get] volume: ({fs_name}) connection: ({connections})')
+                key = self._pool_key(fs_name, mode)
+                connections = self.connections.setdefault(key, [])
+                logger.debug(f'[get] volume: ({fs_name}) mode: ({mode}) '
+                             f'connection: ({connections})')
                 if connections:
                     min_shared = connections[0].ops_in_progress
                     shared_connection = connections[0]
@@ -329,7 +361,7 @@ class CephfsConnectionPool(object):
                             # same name) via "ceph fs rm/new" mon command.
                             logger.warning(f'[get] filesystem id changed for volume ({fs_name}), disconnecting ({connection})')
                             # note -- this will mutate @connections too
-                            self._del_connection(fs_name, connection)
+                            self._del_connection(key, connection)
                     else:
                         if connection.ops_in_progress < min_shared:
                             min_shared = connection.ops_in_progress
@@ -338,9 +370,10 @@ class CephfsConnectionPool(object):
                 # one or share it.
                 if len(connections) < CephfsConnectionPool.MAX_CONCURRENT_CONNECTIONS:
                     logger.debug('[get] spawning new connection since no connection is unused and we still have room for more')
-                    connection = CephfsConnectionPool.Connection(self.mgr, fs_name)
+                    connection = CephfsConnectionPool.Connection(
+                        self.mgr, fs_name, mode)
                     connection.connect()
-                    self.connections[fs_name].append(connection)
+                    self.connections[key].append(connection)
                     return connection.get_fs_handle()
                 else:
                     assert shared_connection is not None
@@ -353,21 +386,26 @@ class CephfsConnectionPool(object):
                         -errno.ENOENT, "FS '{0}' not found".format(fs_name))
                 raise CephfsConnectionException(-e.args[0], e.args[1])
 
-    def put_fs_handle(self, fs_name: str, fs_handle: cephfs.LibCephFS) -> None:
+    def put_fs_handle(self, fs_name: str, fs_handle: cephfs.LibCephFS,
+                      mode: str = MODE_NORMAL) -> None:
         with self.lock:
-            connections = self.connections.get(fs_name, [])
+            key = self._pool_key(fs_name, mode)
+            connections = self.connections.get(key, [])
             for connection in connections:
                 if connection.fs == fs_handle:
                     logger.debug(f'[put] connection: {connection} usage: {connection.ops_in_progress}')
                     connection.put_fs_handle(notify=lambda: self.cond.notifyAll())
 
-    def _del_connection(self, fs_name: str, connection: Connection, wait: bool = False) -> None:
-        self.connections[fs_name].remove(connection)
+    def _del_connection(self, key: Tuple[str, str], connection: Connection,
+                        wait: bool = False) -> None:
+        self.connections[key].remove(connection)
         connection.del_fs_handle(waiter=None if not wait else lambda: self.cond.wait())
 
     def _del_connections(self, fs_name: str, wait: bool = False) -> None:
-        for connection in list(self.connections.get(fs_name, [])):
-            self._del_connection(fs_name, connection, wait)
+        # Drop every mode for this filesystem
+        for key in [k for k in self.connections if k[0] == fs_name]:
+            for connection in list(self.connections.get(key, [])):
+                self._del_connection(key, connection, wait)
 
     def del_connections(self, fs_name: str, wait: bool = False) -> None:
         with self.lock:
@@ -375,7 +413,8 @@ class CephfsConnectionPool(object):
 
     def del_all_connections(self) -> None:
         with self.lock:
-            for fs_name in list(self.connections.keys()):
+            fs_names = {key[0] for key in self.connections}
+            for fs_name in fs_names:
                 logger.info("waiting for pending ops for '{}'".format(fs_name))
                 self._del_connections(fs_name, wait=True)
                 logger.info("pending ops completed for '{}'".format(fs_name))
@@ -532,20 +571,25 @@ class NvmeofMetadataPoolHelper:
 
 
 @contextlib.contextmanager
-def open_filesystem(fsc: CephfsClient, fs_name: str) -> Generator["cephfs.LibCephFS", None, None]:
+def open_filesystem(
+        fsc: CephfsClient,
+        fs_name: str,
+        mode: str = CephfsConnectionPool.MODE_NORMAL
+) -> Generator["cephfs.LibCephFS", None, None]:
     """
     Open a volume with shared access.
     This API is to be used as a context manager.
 
     :param fsc: cephfs client instance
     :param fs_name: fs name
+    :param mode: CephfsConnectionPool.MODE_NORMAL or MODE_CLONE
     :return: yields a fs handle (ceph filesystem handle)
     """
-    fs_handle = fsc.connection_pool.get_fs_handle(fs_name)
+    fs_handle = fsc.connection_pool.get_fs_handle(fs_name, mode=mode)
     try:
         yield fs_handle
     finally:
-        fsc.connection_pool.put_fs_handle(fs_name, fs_handle)
+        fsc.connection_pool.put_fs_handle(fs_name, fs_handle, mode=mode)
 
 
 def colorize(msg: str, color: int, dark: bool = False) -> str:
