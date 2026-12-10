@@ -89,3 +89,33 @@ fails the next time it sends data, and the cluster reports
 See the `Telegraf socket_listener input plugin
 <https://github.com/influxdata/telegraf/blob/master/plugins/inputs/socket_listener/README.md>`_
 for more configuration options.
+
+-----------
+Value Types
+-----------
+The module sends every value as an integer, written with the ``i`` suffix of
+the Influx line protocol (for example ``value=42i``).
+
+Releases that ran the Manager on Python 2, as most releases before Octopus
+did, sent the ``value`` field of the ``ceph_pool_stats`` and
+``ceph_daemon_stats`` measurements as a float. InfluxDB fixes the type of a
+field when the field is first written and rejects later points of a different
+type, so after an upgrade from such a release, or when an older and a newer
+cluster write to the same database, Telegraf logs errors like the following and
+drops these points::
+
+    partial write: field type conflict: input field "value" on measurement
+    "ceph_daemon_stats" is type integer, already exists as type float
+
+To keep writing these measurements to an existing database that stores them as
+floats, convert the field in Telegraf with the ``converter`` processor:
+
+::
+
+    [[processors.converter]]
+      namepass = ["ceph_daemon_stats", "ceph_pool_stats"]
+      [processors.converter.fields]
+        float = ["value"]
+
+The ``ceph_cluster_stats`` measurement has always been sent as integers and
+needs no conversion.
