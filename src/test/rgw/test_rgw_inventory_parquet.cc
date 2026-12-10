@@ -43,8 +43,6 @@ std::shared_ptr<arrow::Table> read_back(const std::shared_ptr<arrow::Buffer>& bu
   return table;
 }
 
-// Bytes the writer produced. BufferOutputStream::Finish() also closes the
-// stream, so only call it on a sink the writer did not close.
 std::shared_ptr<arrow::Buffer> contents(
     const std::shared_ptr<arrow::io::BufferOutputStream>& sink)
 {
@@ -53,7 +51,6 @@ std::shared_ptr<arrow::Buffer> contents(
   return *res;
 }
 
-// Wraps a BufferOutputStream and records how the writer finished it.
 class TrackingSink : public arrow::io::OutputStream {
 public:
   TrackingSink() : inner_(memory_sink()) {}
@@ -76,11 +73,25 @@ private:
   std::shared_ptr<arrow::io::BufferOutputStream> inner_;
 };
 
-// the columns sample_entry() fills
 FieldSelection basic_fields()
 {
   FieldSelection sel;
   sel.size = sel.last_modified = sel.etag = sel.storage_class = true;
+  return sel;
+}
+
+FieldSelection all_fields()
+{
+  FieldSelection sel = basic_fields();
+  sel.version_id = sel.is_latest = sel.is_delete_marker = true;
+  sel.is_multipart_uploaded = sel.replication_status = sel.encryption_status = true;
+  sel.object_lock_retain_until_date = sel.object_lock_mode = true;
+  sel.object_lock_legal_hold_status = true;
+  sel.object_lock_event_hold_status = sel.object_lock_event_hold_duration = true;
+  sel.intelligent_tiering_access_tier = sel.bucket_key_status = true;
+  sel.checksum_algorithm = sel.object_access_control_list = true;
+  sel.object_owner = sel.lifecycle_expiration_date = true;
+  sel.intelligent_tiering_reference_date = true;
   return sel;
 }
 
@@ -140,22 +151,19 @@ TEST_CASE("no optional fields gives bucket and key only", "[inventory][schema]")
   CHECK(build_inventory_schema(FieldSelection{})->num_fields() == 2);
 }
 
-TEST_CASE("all optional fields produce the 17-column AWS schema", "[inventory][schema][aws]")
+TEST_CASE("all optional fields produce the 24-column AWS schema", "[inventory][schema][aws]")
 {
-  FieldSelection sel = basic_fields();
-  sel.version_id = sel.is_latest = sel.is_delete_marker = true;
-  sel.is_multipart_uploaded = sel.replication_status = sel.encryption_status = true;
-  sel.object_lock_retain_until_date = sel.object_lock_mode = true;
-  sel.object_lock_legal_hold_status = true;
-  sel.intelligent_tiering_access_tier = sel.bucket_key_status = true;
-  auto schema = build_inventory_schema(sel);
+  auto schema = build_inventory_schema(all_fields());
 
   const std::vector<std::string> expected = {
     "bucket", "key", "version_id", "is_latest", "is_delete_marker", "size",
     "last_modified_date", "e_tag", "storage_class", "is_multipart_uploaded",
     "replication_status", "encryption_status", "object_lock_retain_until_date",
     "object_lock_mode", "object_lock_legal_hold_status",
-    "intelligent_tiering_access_tier", "bucket_key_status"
+    "object_lock_event_hold_status", "object_lock_event_hold_duration",
+    "intelligent_tiering_access_tier", "bucket_key_status",
+    "checksum_algorithm", "object_access_control_list", "object_owner",
+    "lifecycle_expiration_date", "intelligent_tiering_reference_date"
   };
   REQUIRE(schema->num_fields() == static_cast<int>(expected.size()));
   for (size_t i = 0; i < expected.size(); ++i) {
@@ -199,6 +207,70 @@ TEST_CASE("write and read back a small inventory", "[inventory][roundtrip]")
   auto key_col = std::static_pointer_cast<arrow::StringArray>(*flat_res);
   CHECK(key_col->GetString(0) == "prefix/object-0");
   CHECK(key_col->GetString(99) == "prefix/object-99");
+}
+
+TEST_CASE("write and read back all populated extended optional fields",
+          "[inventory][roundtrip][extended]")
+{
+  auto sink = memory_sink();
+  {
+    auto w = open_writer(sink, all_fields(), /*row_group_size=*/2);
+    for (int i = 0; i < 3; ++i) {
+      InventoryEntry e = sample_entry(i);
+      e.version_id = "v" + std::to_string(i);
+      e.is_latest = (i == 0);
+      e.is_delete_marker = false;
+      e.is_multipart_uploaded = false;
+      e.replication_status = "COMPLETED";
+      e.encryption_status = "SSE-KMS";
+      e.object_lock_retain_until_date_ms = 1800000000000LL;
+      e.object_lock_mode = "COMPLIANCE";
+      e.object_lock_legal_hold_status = "ON";
+      e.bucket_key_status = "ENABLED";
+      e.checksum_algorithm = "CRC64NVME";
+      e.object_access_control_list = "PGFjbC8+";
+      e.object_owner = "testid";
+      e.lifecycle_expiration_date_ms = 1900000000000LL;
+      REQUIRE(w->append(e).ok());
+    }
+    REQUIRE(w->close().ok());
+  }
+
+  auto table = read_back(contents(sink));
+  REQUIRE(table->num_rows() == 3);
+  REQUIRE(table->num_columns() == 24);
+
+  auto str_val = [&](const char* col_name, int64_t row) {
+    auto col = table->GetColumnByName(col_name);
+    REQUIRE(col != nullptr);
+    auto flat = arrow::Concatenate(col->chunks());
+    REQUIRE(flat.ok());
+    return std::static_pointer_cast<arrow::StringArray>(*flat)->GetString(row);
+  };
+  auto ts_val = [&](const char* col_name, int64_t row) {
+    auto col = table->GetColumnByName(col_name);
+    REQUIRE(col != nullptr);
+    auto flat = arrow::Concatenate(col->chunks());
+    REQUIRE(flat.ok());
+    return std::static_pointer_cast<arrow::TimestampArray>(*flat)->Value(row);
+  };
+
+  CHECK(str_val("replication_status", 0) == "COMPLETED");
+  CHECK(str_val("encryption_status", 0) == "SSE-KMS");
+  CHECK(ts_val("object_lock_retain_until_date", 0) == 1800000000000LL);
+  CHECK(str_val("object_lock_mode", 0) == "COMPLIANCE");
+  CHECK(str_val("object_lock_legal_hold_status", 0) == "ON");
+  CHECK(str_val("bucket_key_status", 0) == "ENABLED");
+  CHECK(str_val("checksum_algorithm", 0) == "CRC64NVME");
+  CHECK(str_val("object_access_control_list", 0) == "PGFjbC8+");
+  CHECK(str_val("object_owner", 0) == "testid");
+  CHECK(ts_val("lifecycle_expiration_date", 0) == 1900000000000LL);
+
+  // Unpopulated optional fields remain typed nulls
+  CHECK(table->GetColumnByName("object_lock_event_hold_status")->null_count() == 3);
+  CHECK(table->GetColumnByName("object_lock_event_hold_duration")->null_count() == 3);
+  CHECK(table->GetColumnByName("intelligent_tiering_access_tier")->null_count() == 3);
+  CHECK(table->GetColumnByName("intelligent_tiering_reference_date")->null_count() == 3);
 }
 
 TEST_CASE("multiple row groups read back in order", "[inventory][roundtrip]")
@@ -277,31 +349,4 @@ TEST_CASE("abort() discards the report", "[inventory][sink]")
 TEST_CASE("a null sink is rejected", "[inventory][sink]")
 {
   CHECK_FALSE(ParquetInventoryWriter::Open(nullptr, FieldSelection{}).ok());
-}
-
-TEST_CASE("columns not in the bucket index are written as typed nulls",
-          "[inventory][nulls]")
-{
-  FieldSelection sel = basic_fields();
-  sel.replication_status = sel.object_lock_retain_until_date = true;
-  auto sink = memory_sink();
-  {
-    auto w = open_writer(sink, sel, /*row_group_size=*/2);
-    for (int i = 0; i < 3; ++i) {  // two row groups
-      REQUIRE(w->append(sample_entry(i)).ok());
-    }
-    REQUIRE(w->close().ok());
-  }
-
-  auto table = read_back(contents(sink));
-  REQUIRE(table->num_rows() == 3);
-  auto replication = table->GetColumnByName("replication_status");
-  REQUIRE(replication != nullptr);
-  CHECK(replication->type()->id() == arrow::Type::STRING);
-  CHECK(replication->null_count() == 3);
-  auto retain = table->GetColumnByName("object_lock_retain_until_date");
-  REQUIRE(retain != nullptr);
-  CHECK(retain->type()->id() == arrow::Type::TIMESTAMP);
-  CHECK(retain->null_count() == 3);
-  CHECK(table->GetColumnByName("size")->null_count() == 0);
 }

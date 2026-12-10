@@ -1,6 +1,11 @@
+import base64
+import csv
+import gzip
 import hashlib
+import io
 import json
 import time
+from urllib.parse import unquote
 
 import pytest
 from botocore.exceptions import ClientError
@@ -38,7 +43,8 @@ def _set_destination_policy(client, dest, sources):
 
 def _inventory_config(dest, inv_id='inv', prefix='reports', enabled=True,
                       versions='Current', frequency='Daily', fmt='Parquet',
-                      fields=None):
+                      fields=None, filter_prefix=None, account_id=None,
+                      encryption=None):
     config = {
         'Id': inv_id,
         'IsEnabled': enabled,
@@ -53,6 +59,12 @@ def _inventory_config(dest, inv_id='inv', prefix='reports', enabled=True,
     }
     if prefix:
         config['Destination']['S3BucketDestination']['Prefix'] = prefix
+    if account_id is not None:
+        config['Destination']['S3BucketDestination']['AccountId'] = account_id
+    if encryption is not None:
+        config['Destination']['S3BucketDestination']['Encryption'] = encryption
+    if filter_prefix is not None:
+        config['Filter'] = {'Prefix': filter_prefix}
     if fields is not None:
         config['OptionalFields'] = fields
     return config
@@ -177,7 +189,7 @@ def test_inventory_invalid_config():
     client = get_client()
     src, dest = _setup_buckets(client)
 
-    _assert_put_fails(client, src, _inventory_config(dest, fmt='CSV'),
+    _assert_put_fails(client, src, _inventory_config(dest, fmt='ORC'),
                       400, 'InvalidArgument')
     _assert_put_fails(client, src, _inventory_config(dest, fields=['Foo']),
                       400, 'InvalidArgument')
@@ -192,12 +204,75 @@ def test_inventory_invalid_config():
     config['Destination']['S3BucketDestination']['Bucket'] = dest
     _assert_put_fails(client, src, config, 400, 'InvalidArgument')
 
-    config = _inventory_config(dest)
-    config['Filter'] = {'Prefix': 'photos/'}
-    _assert_put_fails(client, src, config, 501, 'NotImplemented')
+    # Wrong destination AccountId
+    _assert_put_fails(client, src,
+                      _inventory_config(dest, account_id='wrong-owner-id'),
+                      403, 'AccessDenied')
+
+    # Mismatched query id vs body Id
+    e = pytest.raises(ClientError, client.put_bucket_inventory_configuration,
+                      Bucket=src, Id='other-id',
+                      InventoryConfiguration=_inventory_config(dest, inv_id='inv'))
+    assert _get_status_and_error_code(e.value.response) == (400, 'InvalidArgument')
 
     response = client.list_bucket_inventory_configurations(Bucket=src)
     assert response.get('InventoryConfigurationList', []) == []
+
+
+@pytest.mark.inventory
+def test_inventory_filter_and_encryption_config():
+    client = get_client()
+    src, dest = _setup_buckets(client)
+
+    cfg = _inventory_config(
+        dest, inv_id='filtered-csv', fmt='CSV',
+        filter_prefix='photos/',
+        encryption={'SSEKMS': {'KeyId': 'test-key-1'}},
+        fields=['Size', 'ChecksumAlgorithm', 'EncryptionStatus',
+                'ObjectOwner', 'ObjectAccessControlList',
+                'LifecycleExpirationDate'])
+    _put_inventory(client, src, cfg)
+
+    got = client.get_bucket_inventory_configuration(
+        Bucket=src, Id='filtered-csv')['InventoryConfiguration']
+    assert got['Filter'] == {'Prefix': 'photos/'}
+    assert got['Destination']['S3BucketDestination']['Format'] == 'CSV'
+    assert got['Destination']['S3BucketDestination']['Encryption'] == \
+        {'SSEKMS': {'KeyId': 'test-key-1'}}
+    assert 'ChecksumAlgorithm' in got['OptionalFields']
+
+    sses3_cfg = _inventory_config(
+        dest, inv_id='sses3-cfg', encryption={'SSES3': {}})
+    _put_inventory(client, src, sses3_cfg)
+    got_s3 = client.get_bucket_inventory_configuration(
+        Bucket=src, Id='sses3-cfg')['InventoryConfiguration']
+    assert got_s3['Destination']['S3BucketDestination']['Encryption'] == \
+        {'SSES3': {}}
+
+
+@pytest.mark.inventory
+def test_inventory_list_pagination():
+    client = get_client()
+    src, dest = _setup_buckets(client)
+
+    expected_ids = ['cfg-{:03d}'.format(i) for i in range(125)]
+    for inv_id in expected_ids:
+        _put_inventory(client, src, _inventory_config(dest, inv_id=inv_id))
+
+    page1 = client.list_bucket_inventory_configurations(Bucket=src)
+    assert page1['IsTruncated'] is True
+    assert len(page1['InventoryConfigurationList']) == 100
+    assert 'NextContinuationToken' in page1
+
+    page2 = client.list_bucket_inventory_configurations(
+        Bucket=src, ContinuationToken=page1['NextContinuationToken'])
+    assert page2['IsTruncated'] is False
+    assert page2.get('ContinuationToken') == page1['NextContinuationToken']
+    assert len(page2['InventoryConfigurationList']) == 25
+
+    got_ids = [c['Id'] for c in page1['InventoryConfigurationList']] + \
+              [c['Id'] for c in page2['InventoryConfigurationList']]
+    assert got_ids == expected_ids
 
 
 @pytest.mark.inventory
@@ -269,7 +344,7 @@ def _get_body(client, bucket, key):
     return client.get_object(Bucket=bucket, Key=key)['Body'].read()
 
 
-def _check_report(client, src, dest, manifest_key):
+def _check_report(client, src, dest, manifest_key, expected_format='Parquet'):
     raw = _get_body(client, dest, manifest_key)
     checksum_key = manifest_key[:-len('manifest.json')] + 'manifest.checksum'
     assert _get_body(client, dest, checksum_key).decode() == \
@@ -278,15 +353,20 @@ def _check_report(client, src, dest, manifest_key):
     manifest = json.loads(raw)
     assert manifest['sourceBucket'] == src
     assert manifest['destinationBucket'] == _arn(dest)
-    assert manifest['fileFormat'] == 'Parquet'
-    assert manifest['fileSchema'].startswith('message s3.inventory {')
+    assert manifest['fileFormat'] == expected_format
     assert len(manifest['files']) == 1
 
     report = manifest['files'][0]
     data = _get_body(client, dest, report['key'])
     assert len(data) == report['size']
     assert hashlib.md5(data).hexdigest() == report['MD5checksum']
-    assert data[:4] == b'PAR1' and data[-4:] == b'PAR1'
+    if expected_format == 'Parquet':
+        assert manifest['fileSchema'].startswith('message s3.inventory {')
+        assert data[:4] == b'PAR1' and data[-4:] == b'PAR1'
+    elif expected_format == 'CSV':
+        assert manifest['fileSchema'].startswith('Bucket, Key')
+        assert report['key'].endswith('.csv.gz')
+        assert data[:2] == b'\x1f\x8b'
     return manifest, data
 
 
@@ -373,3 +453,91 @@ def test_inventory_disabled_not_delivered():
 
     assert _wait_for_manifest(client, dest, '', cycles=3) == []
     assert _list_keys(client, dest) == []
+
+
+@pytest.mark.inventory
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_inventory_delivery_csv_filtered_and_extended_fields():
+    client = get_client()
+    src, dest = _setup_buckets(client)
+    client.put_object(Bucket=src, Key='include/file 1.txt', Body='hello',
+                      ChecksumAlgorithm='CRC32C')
+    client.put_object(Bucket=src, Key='exclude/other.txt', Body='world')
+
+    fields = ['Size', 'EncryptionStatus', 'ChecksumAlgorithm',
+              'ObjectOwner', 'ObjectAccessControlList']
+    _put_inventory(client, src, _inventory_config(
+        dest, inv_id='csv-filtered', fmt='CSV',
+        filter_prefix='include/', fields=fields))
+
+    prefix = 'reports/{}/csv-filtered/'.format(src)
+    manifests = _wait_for_manifest(client, dest, prefix)
+    assert len(manifests) == 1
+    manifest, data = _check_report(client, src, dest, manifests[0],
+                                   expected_format='CSV')
+    cols = [c.strip() for c in manifest['fileSchema'].split(',')]
+    assert cols == ['Bucket', 'Key', 'Size', 'EncryptionStatus',
+                    'ChecksumAlgorithm', 'ObjectAccessControlList',
+                    'ObjectOwner']
+
+    text = gzip.decompress(data).decode('utf-8')
+    rows = list(csv.reader(io.StringIO(text)))
+    assert len(rows) == 1
+    row = dict(zip(cols, rows[0]))
+    assert row['Bucket'] == src
+    assert row['Key'] == 'include/file%201.txt'
+    assert unquote(row['Key']) == 'include/file 1.txt'
+    assert row['Size'] == '5'
+    assert row['EncryptionStatus'] == 'NOT-SSE'
+    assert row['ChecksumAlgorithm'] == 'CRC32C'
+    assert row['ObjectOwner'] != ''
+    acl_doc = json.loads(
+        base64.b64decode(row['ObjectAccessControlList']).decode('utf-8'))
+    assert acl_doc['version'] == '2022-11-10'
+    assert acl_doc['status'] == 'AVAILABLE'
+    assert len(acl_doc['grants']) >= 1
+
+
+@pytest.mark.inventory
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_inventory_delivery_versioned_with_lazy_stat():
+    client = get_client()
+    src, dest = _setup_buckets(client)
+    # Pre-versioning "null" version with CRC32C checksum
+    client.put_object(Bucket=src, Key='obj', Body='before versioning',
+                      ChecksumAlgorithm='CRC32C')
+    client.put_bucket_versioning(Bucket=src,
+                                 VersioningConfiguration={'Status': 'Enabled'})
+    # Versioned object with SHA256 checksum, then superseded by delete marker
+    client.put_object(Bucket=src, Key='obj', Body='after versioning',
+                      ChecksumAlgorithm='SHA256')
+    client.delete_object(Bucket=src, Key='obj')
+
+    fields = ['LastModifiedDate', 'EncryptionStatus', 'ChecksumAlgorithm']
+    _put_inventory(client, src, _inventory_config(
+        dest, inv_id='ver-stat', prefix='', fmt='CSV',
+        versions='All', fields=fields))
+
+    manifests = _wait_for_manifest(client, dest, '{}/ver-stat/'.format(src))
+    assert len(manifests) == 1
+    manifest, data = _check_report(client, src, dest, manifests[0],
+                                   expected_format='CSV')
+    cols = [c.strip() for c in manifest['fileSchema'].split(',')]
+    text = gzip.decompress(data).decode('utf-8')
+    rows = [dict(zip(cols, r)) for r in csv.reader(io.StringIO(text))]
+    # All 3 versions (delete marker, versioned object, non-current null version) preserved
+    assert len(rows) == 3
+    delete_marker, versioned, legacy = rows
+    assert delete_marker['IsDeleteMarker'] == 'true'
+    assert delete_marker['LastModifiedDate'] != ''
+    assert versioned['ChecksumAlgorithm'] == 'SHA256'
+    assert versioned['EncryptionStatus'] == 'NOT-SSE'
+    assert legacy['VersionId'] == 'null'
+    assert legacy['ChecksumAlgorithm'] == 'CRC32C'
+    assert legacy['EncryptionStatus'] == 'NOT-SSE'
