@@ -52,6 +52,7 @@ typedef boost::mt11213b gen_type;
 #include "include/ceph_assert.h"
 
 #include "auth/DummyAuth.h"
+#include "msg/async/crypto_onwire.h"
 
 #define dout_subsys ceph_subsys_ms
 #undef dout_prefix
@@ -70,7 +71,9 @@ typedef boost::mt11213b gen_type;
 using namespace std;
 
 // A test parameter is a messenger type, optionally followed by
-// SECURE_SUFFIX: the connections then use secure-aes256 mode.
+// SECURE_SUFFIX: the connections then use secure-aes256 mode.  main() sets
+// ms_pfs = prefer, so secure connections also do the msgr2 key exchange
+// (X-Wing if OpenSSL supports it), see ConnectionModeTest.
 static const std::string SECURE_SUFFIX = "/secure";
 
 class MessengerTest : public ::testing::TestWithParam<const char*> {
@@ -1032,9 +1035,10 @@ TEST(MessengerTest, AdminSocketHookLifecycle) {
   delete server_msgr;
 }
 
-// In the secure variant, both ends of a connection use secure-aes256;
-// in the default one, crc.
+// In the secure variant, both ends of a connection use secure-aes256
+// with the expected key exchange; in the default one, crc without it.
 TEST_P(MessengerTest, ConnectionModeTest) {
+  using ceph::crypto::onwire::KeyExchange;
   FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
   entity_addr_t bind_addr;
   bind_addr.parse("v2:127.0.0.1");
@@ -1056,6 +1060,9 @@ TEST_P(MessengerTest, ConnectionModeTest) {
 
   const std::string want_mode = secure ? "secure-aes256" : "crc";
   const std::string want_cipher = secure ? "AES-256-GCM" : "PLAIN";
+  const std::string want_kex = !secure ? "none" :
+    KeyExchange::is_group_supported(KeyExchange::GROUP_XWING) ?
+    "X-Wing" : "X25519";
   for (auto msgr : {server_msgr, client_msgr}) {
     std::unique_ptr<Formatter> f(Formatter::create("json"));
     msgr->dump(f.get());
@@ -1067,7 +1074,69 @@ TEST_P(MessengerTest, ConnectionModeTest) {
     EXPECT_THAT(dump, ::testing::HasSubstr(
                   "\"rx\":\"" + want_cipher + "\"")) << dump;
     EXPECT_THAT(dump, ::testing::HasSubstr(
-                  "\"tx\":\"" + want_cipher + "\"")) << dump;
+                  "\"key_exchange\":\"" + want_kex + "\"")) << dump;
+  }
+
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+}
+
+// In the secure variant main() sets a small ms_key_update_bytes, so the
+// stream keys are replaced many times; both ends must agree on the key
+// period of each direction.  The last KEY_UPDATE may still be in flight,
+// so the receiver can be one period behind.
+TEST_P(MessengerTest, KeyUpdateTest) {
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                               server_msgr->get_myaddrs());
+  bufferlist data;
+  data.append(std::string(4096, 'k'));
+  for (int i = 0; i < 100; i++) {
+    MPing *m = new MPing();
+    m->set_data(data);
+    ASSERT_EQ(conn->send_message(m), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+
+  auto periods = [](Messenger* msgr) {
+    std::unique_ptr<Formatter> f(Formatter::create("json"));
+    msgr->dump(f.get());
+    std::ostringstream os;
+    f->flush(os);
+    const auto dump = os.str();
+    auto get = [&dump](const std::string& key) -> int64_t {
+      const auto k = "\"" + key + "\":";
+      const auto pos = dump.find(k);
+      return pos == std::string::npos ? -1 :
+        std::stoll(dump.substr(pos + k.size()));
+    };
+    return std::make_pair(get("rx_key_period"), get("tx_key_period"));
+  };
+  const auto [srv_rx, srv_tx] = periods(server_msgr);
+  const auto [cli_rx, cli_tx] = periods(client_msgr);
+  if (!secure) {
+    EXPECT_EQ(-1, cli_tx);  // no encryption, no key periods
+    EXPECT_EQ(-1, srv_rx);
+  } else {
+    // 100 x 4 KiB from the client with a 16 KiB limit
+    EXPECT_GE(cli_tx, 20);
+    EXPECT_LE(srv_rx, cli_tx);
+    EXPECT_GE(srv_rx + 1, cli_tx);
+    EXPECT_LE(cli_rx, srv_tx);
+    EXPECT_GE(cli_rx + 1, srv_tx);
   }
 
   server_msgr->shutdown();
@@ -2889,6 +2958,11 @@ int main(int argc, char **argv) {
   g_ceph_context->_conf.set_val("ms_die_on_bad_msg", "true");
   g_ceph_context->_conf.set_val("ms_die_on_old_message", "true");
   g_ceph_context->_conf.set_val("ms_max_backoff", "1");
+  // a startup option: the key exchange of the secure test variant
+  g_ceph_context->_conf.set_val("ms_pfs", "prefer");
+  // replace the stream keys often in the secure variant, so that every
+  // test also runs across key updates, see KeyUpdateTest
+  g_ceph_context->_conf.set_val_or_die("ms_key_update_bytes", "16K");
   common_init_finish(g_ceph_context);
 
   ::testing::InitGoogleTest(&argc, argv);

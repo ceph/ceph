@@ -550,6 +550,148 @@ TEST_F(CephxServiceTicket, verify_good_ticket)
   ASSERT_TRUE(verify_authorizer(cct, keys, mint_fixed(cct, keys)));
 }
 
+// The service's challenge to an authorizer: 64 bits by default, 128 at
+// cephx_require_version 3, and the authorizer must echo all of it.
+class CephxAuthorizerChallenge : public CephxServiceTicket {
+protected:
+  void TearDown() override {
+    cct->_conf.set_val("cephx_require_version", "2");
+    cct->_conf.set_val("cephx_service_require_version", "2");
+  }
+
+  // first round: no challenge yet, so the service answers with one
+  std::unique_ptr<CephXAuthorizer> start(
+      const CephXTicketHandler& h,
+      std::unique_ptr<AuthAuthorizerChallenge>& challenge,
+      ceph::bufferlist& challenge_bl) {
+    std::unique_ptr<CephXAuthorizer> a(h.build_authorizer(gid));
+    EXPECT_TRUE(a);
+    auto p = a->bl.cbegin();
+    CephXServiceTicketInfo ticket_info;
+    EXPECT_FALSE(cephx_verify_authorizer(
+        cct, keys, p, 0, ticket_info, &challenge, nullptr, &challenge_bl));
+    EXPECT_TRUE(challenge);
+    EXPECT_GT(challenge_bl.length(), 0u);
+    return a;
+  }
+
+  bool finish(CephXAuthorizer& a,
+              std::unique_ptr<AuthAuthorizerChallenge>& challenge) {
+    auto p = a.bl.cbegin();
+    CephXServiceTicketInfo ticket_info;
+    ceph::bufferlist reply;
+    return cephx_verify_authorizer(
+        cct, keys, p, 0, ticket_info, &challenge, nullptr, &reply);
+  }
+
+  static CephXAuthorizeChallenge& sent(
+      std::unique_ptr<AuthAuthorizerChallenge>& challenge) {
+    return *static_cast<CephXAuthorizeChallenge*>(challenge.get());
+  }
+};
+
+TEST_F(CephxAuthorizerChallenge, version_2_sends_64_bits)
+{
+  std::unique_ptr<AuthAuthorizerChallenge> challenge;
+  ceph::bufferlist challenge_bl;
+  auto a = start(mint_fixed(cct, keys), challenge, challenge_bl);
+  ASSERT_TRUE(a);
+  EXPECT_EQ(0u, sent(challenge).server_challenge_ext);
+  ASSERT_TRUE(a->add_challenge(cct, challenge_bl));
+  EXPECT_TRUE(finish(*a, challenge));
+}
+
+TEST_F(CephxAuthorizerChallenge, version_3_sends_128_bits)
+{
+  cct->_conf.set_val("cephx_service_require_version", "3");
+  std::unique_ptr<AuthAuthorizerChallenge> challenge;
+  ceph::bufferlist challenge_bl;
+  auto a = start(mint_fixed(cct, keys), challenge, challenge_bl);
+  ASSERT_TRUE(a);
+  EXPECT_NE(0u, sent(challenge).server_challenge_ext);
+  ASSERT_TRUE(a->add_challenge(cct, challenge_bl));
+  EXPECT_TRUE(finish(*a, challenge));
+}
+
+// an authorizer that answers only the first 64 bits, as older clients and
+// kernels do, is refused, also after the version was lowered again
+TEST_F(CephxAuthorizerChallenge, short_answer_to_128_bit_challenge)
+{
+  cct->_conf.set_val("cephx_require_version", "3");
+  const auto h = mint_fixed(cct, keys);
+  std::unique_ptr<AuthAuthorizerChallenge> challenge;
+  ceph::bufferlist challenge_bl;
+  auto a = start(h, challenge, challenge_bl);
+  ASSERT_TRUE(a);
+  const auto& c = sent(challenge);
+  ASSERT_NE(0u, c.server_challenge_ext);
+  cct->_conf.set_val("cephx_require_version", "2");
+
+  CephXAuthorize msg;
+  msg.nonce = a->nonce;
+  msg.have_challenge = true;
+  msg.server_challenge_plus_one = c.server_challenge + 1;
+  for (uint64_t ext : {uint64_t(0), c.server_challenge_ext ^ 1}) {
+    msg.server_challenge_ext = ext;
+    a->bl = a->base_bl;
+    std::string error;
+    ASSERT_EQ(0, encode_encrypt(cct, msg, a->session_key,
+                                CEPHX_KEY_USAGE_AUTHORIZE, a->bl, error));
+    EXPECT_FALSE(finish(*a, challenge)) << ext;
+  }
+  msg.server_challenge_ext = c.server_challenge_ext;
+  a->bl = a->base_bl;
+  std::string error;
+  ASSERT_EQ(0, encode_encrypt(cct, msg, a->session_key,
+                              CEPHX_KEY_USAGE_AUTHORIZE, a->bl, error));
+  EXPECT_TRUE(finish(*a, challenge));
+}
+
+TEST(CephxChallenge, authorizer_challenge_encoding)
+{
+  using ceph::encode;
+  using ceph::decode;
+  CephXAuthorizeChallenge ch;
+  ch.server_challenge = 1;
+  ceph::bufferlist bl;
+  encode(ch, bl);
+  ASSERT_EQ(9u, bl.length());
+  EXPECT_EQ(1, bl[0]);
+  ch.server_challenge_ext = 2;
+  ceph::bufferlist bl2;
+  encode(ch, bl2);
+  ASSERT_EQ(17u, bl2.length());
+  EXPECT_EQ(2, bl2[0]);
+  CephXAuthorizeChallenge back;
+  auto p = bl2.cbegin();
+  decode(back, p);
+  EXPECT_TRUE(p.end());
+  EXPECT_EQ(2u, back.server_challenge_ext);
+  auto q = bl.cbegin();
+  decode(back, q);
+  EXPECT_EQ(0u, back.server_challenge_ext);
+
+  // the reply stays v2 without an extension, so older services read it
+  CephXAuthorize msg;
+  msg.nonce = 3;
+  msg.have_challenge = true;
+  msg.server_challenge_plus_one = 4;
+  ceph::bufferlist ml;
+  encode(msg, ml);
+  ASSERT_EQ(18u, ml.length());
+  EXPECT_EQ(2, ml[0]);
+  msg.server_challenge_ext = 5;
+  ceph::bufferlist ml3;
+  encode(msg, ml3);
+  ASSERT_EQ(26u, ml3.length());
+  EXPECT_EQ(3, ml3[0]);
+  CephXAuthorize mback;
+  auto r = ml3.cbegin();
+  decode(mback, r);
+  EXPECT_TRUE(r.end());
+  EXPECT_EQ(5u, mback.server_challenge_ext);
+}
+
 TEST_F(CephxServiceTicket, accept_long_lifetime)
 {
   ASSERT_TRUE(verify_authorizer(
@@ -853,4 +995,229 @@ TEST_F(CephxClientTickets, skip_mgr_ticket_without_expiry)
 				       {CEPH_ENTITY_TYPE_OSD, 3600},
 				       {CEPH_ENTITY_TYPE_MGR, 0}}));
   ASSERT_FALSE(client->need_tickets());
+}
+
+// the full-length challenge response is the HMAC-SHA256 that the 64-bit
+// response folds
+TEST(CephxChallenge, proof_is_the_unfolded_response)
+{
+  CephContext* cct = g_ceph_context;
+  CryptoKey key;
+  ASSERT_EQ(0, key.create(cct, CEPH_CRYPTO_AES256KRB5));
+
+  uint64_t folded = 0;
+  std::string error;
+  cephx_calc_client_server_challenge(cct, key, 0x1122334455667788ull,
+				     0x99aabbccddeeff00ull, &folded, error);
+  ASSERT_TRUE(error.empty());
+
+  ceph::bufferlist proof;
+  cephx_calc_client_server_proof(cct, key, 0x1122334455667788ull,
+				 0x99aabbccddeeff00ull, &proof);
+  ASSERT_EQ(32u, proof.length());
+
+  CephXChallengeBlob b;
+  b.server_challenge = 0x1122334455667788ull;
+  b.client_challenge = 0x99aabbccddeeff00ull;
+  ceph::bufferlist bl;
+  encode(b, bl);
+  const auto hmac = key.hmac_sha256(cct, bl);
+  EXPECT_EQ(0, memcmp(proof.c_str(), hmac.v, hmac.SIZE));
+
+  uint64_t x = 0;
+  for (unsigned i = 0; i < proof.length(); i += 8) {
+    ceph_le64 w;
+    memcpy(&w, proof.c_str() + i, 8);
+    x ^= w;
+  }
+  EXPECT_EQ(folded, x);
+
+  // either challenge changes it
+  ceph::bufferlist other;
+  cephx_calc_client_server_proof(cct, key, 0x1122334455667789ull,
+				 0x99aabbccddeeff00ull, &other);
+  EXPECT_FALSE(proof.contents_equal(other));
+  cephx_calc_client_server_proof(cct, key, 0x1122334455667788ull,
+				 0x99aabbccddeeff01ull, &other);
+  EXPECT_FALSE(proof.contents_equal(other));
+}
+
+TEST(CephxChallenge, no_proof_for_legacy_aes)
+{
+  CephContext* cct = g_ceph_context;
+  CryptoKey key;
+  ASSERT_EQ(0, key.create(cct, CEPH_CRYPTO_AES));
+  ceph::bufferlist proof;
+  proof.append("stale");
+  cephx_calc_client_server_proof(cct, key, 1, 2, &proof);
+  EXPECT_EQ(0u, proof.length());
+}
+
+TEST(CephxChallenge, authenticate_v3_decodes_without_proof)
+{
+  using ceph::encode;
+  // what a v3 client (or kernel) sends
+  ceph::bufferlist bl;
+  __u8 struct_v = 3;
+  encode(struct_v, bl);
+  encode(uint64_t(5), bl);
+  encode(uint64_t(6), bl);
+  encode(CephXTicketBlob(), bl);
+  encode(uint32_t(7), bl);
+
+  CephXAuthenticate req;
+  auto p = bl.cbegin();
+  decode(req, p);
+  EXPECT_EQ(5u, req.client_challenge);
+  EXPECT_EQ(6u, req.key);
+  EXPECT_EQ(7u, req.other_keys);
+  EXPECT_EQ(0u, req.proof.length());
+  EXPECT_TRUE(p.end());
+
+  // and a v4 request round-trips, with the proof at the end so that
+  // older monitors stop reading before it
+  CephXAuthenticate v4 = req;
+  v4.proof.append(std::string(32, 'p'));
+  ceph::bufferlist bl4;
+  encode(v4, bl4);
+  ASSERT_GT(bl4.length(), bl.length());
+  ceph::bufferlist head;
+  head.substr_of(bl4, 1, bl.length() - 1);
+  ceph::bufferlist head3;
+  head3.substr_of(bl, 1, bl.length() - 1);
+  EXPECT_TRUE(head.contents_equal(head3));
+  CephXAuthenticate back;
+  auto q = bl4.cbegin();
+  decode(back, q);
+  EXPECT_TRUE(back.proof.contents_equal(v4.proof));
+  EXPECT_TRUE(q.end());
+}
+
+// v5: the second half of a 128-bit client challenge, after the proof
+TEST(CephxChallenge, authenticate_v5_round_trip)
+{
+  using ceph::encode;
+  using ceph::decode;
+  CephXAuthenticate req;
+  req.client_challenge = 1;
+  req.key = 2;
+  req.proof.append(std::string(32, 'p'));
+  req.client_challenge_ext = 0x0102030405060708ull;
+  ceph::bufferlist bl;
+  encode(req, bl);
+  EXPECT_EQ(5, bl[0]);
+  // the last 8 bytes, so that v4 monitors stop before them
+  ceph::bufferlist tail;
+  tail.substr_of(bl, bl.length() - 8, 8);
+  auto t = tail.cbegin();
+  uint64_t ext;
+  decode(ext, t);
+  EXPECT_EQ(req.client_challenge_ext, ext);
+  CephXAuthenticate back;
+  auto p = bl.cbegin();
+  decode(back, p);
+  EXPECT_TRUE(p.end());
+  EXPECT_EQ(req.client_challenge_ext, back.client_challenge_ext);
+  EXPECT_TRUE(back.proof.contents_equal(req.proof));
+}
+
+// a 64-bit server challenge keeps the v1 encoding (9 bytes, which is all
+// that older clients and the kernel accept); a 128-bit one is v2
+TEST(CephxChallenge, server_challenge_encoding)
+{
+  using ceph::encode;
+  using ceph::decode;
+  CephXServerChallenge ch;
+  ch.server_challenge = 0x1122334455667788ull;
+  ceph::bufferlist bl;
+  encode(ch, bl);
+  ASSERT_EQ(9u, bl.length());
+  EXPECT_EQ(1, bl[0]);
+
+  ch.server_challenge_ext = 0x99aabbccddeeff00ull;
+  ceph::bufferlist bl2;
+  encode(ch, bl2);
+  ASSERT_EQ(17u, bl2.length());
+  EXPECT_EQ(2, bl2[0]);
+  CephXServerChallenge back;
+  auto p = bl2.cbegin();
+  decode(back, p);
+  EXPECT_TRUE(p.end());
+  EXPECT_EQ(ch.server_challenge, back.server_challenge);
+  EXPECT_EQ(ch.server_challenge_ext, back.server_challenge_ext);
+
+  // a v1 challenge clears what an earlier v2 left
+  auto q = bl.cbegin();
+  decode(back, q);
+  EXPECT_EQ(0u, back.server_challenge_ext);
+}
+
+// a v2 challenge or a v5 request cut short of its extension is refused
+// instead of being read with a zero (i.e. 64-bit) extension
+TEST(CephxChallenge, truncated_extensions_do_not_decode)
+{
+  using ceph::encode;
+  using ceph::decode;
+  CephXServerChallenge ch;
+  ch.server_challenge = 1;
+  ch.server_challenge_ext = 2;
+  ceph::bufferlist bl;
+  encode(ch, bl);
+  for (unsigned n = 9; n < bl.length(); n++) {
+    ceph::bufferlist cut;
+    cut.substr_of(bl, 0, n);
+    CephXServerChallenge back;
+    auto p = cut.cbegin();
+    EXPECT_THROW(decode(back, p), ceph::buffer::error) << n;
+  }
+
+  CephXAuthenticate req;
+  req.client_challenge = 1;
+  req.key = 2;
+  req.proof.append(std::string(32, 'p'));
+  req.client_challenge_ext = 3;
+  ceph::bufferlist rl;
+  encode(req, rl);
+  for (unsigned n = rl.length() - 8; n < rl.length(); n++) {
+    ceph::bufferlist cut;
+    cut.substr_of(rl, 0, n);
+    CephXAuthenticate back;
+    auto p = cut.cbegin();
+    EXPECT_THROW(decode(back, p), ceph::buffer::error) << n;
+  }
+}
+
+// with a 128-bit challenge the proof also covers both extensions
+TEST(CephxChallenge, proof_covers_the_128_bit_challenges)
+{
+  using ceph::encode;
+  using ceph::decode;
+  CephContext* cct = g_ceph_context;
+  CryptoKey key;
+  ASSERT_EQ(0, key.create(cct, CEPH_CRYPTO_AES256KRB5));
+  const uint64_t sc = 0x1122334455667788ull, cc = 0x99aabbccddeeff00ull;
+  const uint64_t sx = 0x0102030405060708ull, cx = 0x1112131415161718ull;
+
+  ceph::bufferlist proof;
+  cephx_calc_client_server_proof(cct, key, sc, cc, &proof, sx, cx);
+  ASSERT_EQ(32u, proof.length());
+
+  CephXChallengeBlob b;
+  b.server_challenge = sc;
+  b.client_challenge = cc;
+  ceph::bufferlist bl;
+  encode(b, bl);
+  encode(sx, bl);
+  encode(cx, bl);
+  const auto hmac = key.hmac_sha256(cct, bl);
+  EXPECT_EQ(0, memcmp(proof.c_str(), hmac.v, hmac.SIZE));
+
+  // each half of each challenge counts
+  ceph::bufferlist narrow, other;
+  cephx_calc_client_server_proof(cct, key, sc, cc, &narrow);
+  EXPECT_FALSE(proof.contents_equal(narrow));
+  cephx_calc_client_server_proof(cct, key, sc, cc, &other, sx ^ 1, cx);
+  EXPECT_FALSE(proof.contents_equal(other));
+  cephx_calc_client_server_proof(cct, key, sc, cc, &other, sx, cx ^ 1);
+  EXPECT_FALSE(proof.contents_equal(other));
 }
