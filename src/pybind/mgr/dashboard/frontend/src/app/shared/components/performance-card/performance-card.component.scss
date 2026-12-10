@@ -42,5 +42,10 @@
   .performance-card-latency-chart {
     margin-right: 10px;
     margin-left: 10px;
+
+    // Carbon emits a zero-length subpath for an isolated sample.
+    path.line {
+      stroke-linecap: round;
+    }
   }
 }

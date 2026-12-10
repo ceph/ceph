@@ -206,7 +206,7 @@ export class AreaChartComponent implements OnChanges {
         customHTML: (_data, defaultHTML) => this.formatChartTooltip(defaultHTML)
       },
       points: {
-        enabled: !!this.sampleIntervalSeconds
+        enabled: false
       },
       toolbar: {
         enabled: false,
