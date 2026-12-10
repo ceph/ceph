@@ -7,20 +7,21 @@ Bucket Inventory
 .. contents::
 
 Bucket inventory produces a periodic list of the objects in a bucket, with
-some of their metadata, as an alternative to listing the bucket through the
-API. The report is written as a `Parquet`_ file into a destination bucket,
-together with a ``manifest.json`` that describes it, using the same layout as
+selected metadata, as an alternative to listing the bucket through the API.
+Reports are written as either `Parquet`_ (``.parquet``) or gzip-compressed
+``CSV`` (``.csv.gz``) files into a destination bucket, together with a
+``manifest.json`` and ``manifest.checksum`` using the same layout as
 `AWS S3 Inventory`_. Tools that read AWS inventory reports can read these as
 well.
 
 A bucket can have up to 1000 inventory configurations. Each one has its own
-destination, schedule, version filter and list of fields.
+destination, format, prefix filter, schedule, version selection, optional
+report encryption, and list of fields.
 
 .. note::
 
-    - Only the ``Parquet`` format is supported. ``CSV`` and ``ORC`` are rejected.
-    - A configuration with a ``Filter`` or an ``Encryption`` element is
-      rejected.
+    - ``Parquet`` (when built with Apache Arrow) and gzip-compressed ``CSV``
+      formats are supported. ``ORC`` is rejected.
     - See `Destination Bucket`_ for what the destination bucket needs.
 
 
@@ -42,26 +43,34 @@ where ``inventory.json`` contains:
    {
      "Id": "daily",
      "IsEnabled": true,
+     "Filter": {"Prefix": "data/"},
      "IncludedObjectVersions": "All",
      "Schedule": {"Frequency": "Daily"},
      "Destination": {
        "S3BucketDestination": {
          "Bucket": "arn:aws:s3:::inventory-bucket",
          "Format": "Parquet",
-         "Prefix": "reports"
+         "Prefix": "reports",
+         "Encryption": {"SSEKMS": {"KeyId": "my-kms-key"}}
        }
      },
-     "OptionalFields": ["Size", "LastModifiedDate", "ETag", "StorageClass"]
+     "OptionalFields": [
+       "Size", "LastModifiedDate", "ETag", "StorageClass",
+       "EncryptionStatus", "ChecksumAlgorithm"
+     ]
    }
 
 To use a destination bucket of another tenant, use ``tenant:bucket`` as the
 bucket name in the ARN (e.g. ``arn:aws:s3:::tenant2:inventory-bucket``).
+If ``AccountId`` is specified on ``S3BucketDestination``, it is validated
+against the owner of the destination bucket when the configuration is set
+and before every report delivery.
 
 The other configuration APIs are supported as well:
 
 - `GetBucketInventoryConfiguration`_
-- `ListBucketInventoryConfigurations`_ (all configurations are returned in one
-  response)
+- `ListBucketInventoryConfigurations`_ (paginated at up to 100 configurations
+  per response via ``continuation-token`` / ``NextContinuationToken``)
 - `DeleteBucketInventoryConfiguration`_
 
 Setting, changing or deleting a configuration requires the
@@ -76,13 +85,18 @@ The destination bucket must exist in the same cluster, and it cannot be the
 source bucket. It can be in another tenant. It is an ordinary bucket: it can
 have lifecycle rules of its own, for example to expire old reports.
 
-Report objects are written by RGW itself, not through a client request, so
-some bucket settings that are applied to client uploads are not applied to
-them:
+Report encryption:
 
-- bucket default encryption: reports are not encrypted
-- compression of the placement target (the Parquet data is compressed already)
-- the bucket and user quota of the destination
+- If ``Destination.S3BucketDestination.Encryption`` is specified (``SSE-S3``
+  or ``SSE-KMS`` with ``KeyId``), report data files and manifests are encrypted
+  with that configuration.
+- Otherwise, if the destination bucket has a default encryption policy
+  (``AES256`` or ``aws:kms``), that default encryption is applied to the
+  delivered reports.
+
+Report objects are written by RGW itself, not through a client request, so
+placement target compression (Parquet and ``.csv.gz`` are already compressed)
+and destination bucket/user quotas are not applied.
 
 Reports are written to the destination bucket as the ``s3.amazonaws.com``
 service principal, so the destination bucket must have a policy that allows
@@ -107,29 +121,42 @@ is set and again before every report. For example:
 
 The conditions are optional. ``aws:SourceArn`` limits delivery to reports of
 the given source buckets, and ``aws:SourceAccount`` to source buckets owned by
-the given user or account.
+the given user or account. When report encryption is enabled,
+``s3:x-amz-server-side-encryption`` (and ``s3:x-amz-server-side-encryption-aws-kms-key-id``
+for SSE-KMS) are also populated in the policy evaluation environment.
 
 
 Report Contents
 ---------------
 
 Each row in the report describes one object, or one object version if
-``IncludedObjectVersions`` is ``All``. Rows are ordered by key. The ``bucket``
-and ``key`` columns are always present. With ``All``, the ``version_id``,
-``is_latest`` and ``is_delete_marker`` columns are added. Objects that were
-written before versioning was enabled on the bucket have the version id
-``null``. Delete markers have no size, ETag or storage class.
+``IncludedObjectVersions`` is ``All``. If ``Filter.Prefix`` is configured,
+only objects matching that prefix are included. Rows are ordered by key.
+The ``bucket`` and ``key`` columns are always present (in CSV format, ``Key``
+is URL-encoded per the AWS S3 Inventory specification). With ``All``, the
+``version_id``, ``is_latest`` and ``is_delete_marker`` columns are added.
+Objects that were written before versioning was enabled on the bucket have
+the version id ``null``. Delete markers include ``LastModifiedDate`` (and
+``ObjectOwner`` when present) and have no size, ETag, storage class, or
+object-attribute fields.
 
-The following fields can be selected in ``OptionalFields``: ``Size``,
-``LastModifiedDate``, ``ETag``, ``StorageClass``, ``IsMultipartUploaded``,
-``ReplicationStatus``, ``EncryptionStatus``, ``ObjectLockRetainUntilDate``,
-``ObjectLockMode``, ``ObjectLockLegalHoldStatus``,
-``IntelligentTieringAccessTier`` and ``BucketKeyStatus``.
+All 19 AWS S3 Inventory ``OptionalFields`` are accepted:
 
-The columns for ``ReplicationStatus``, ``EncryptionStatus``,
-``ObjectLockRetainUntilDate``, ``ObjectLockMode``,
-``ObjectLockLegalHoldStatus``, ``IntelligentTieringAccessTier`` and
-``BucketKeyStatus`` are always empty.
+- Populated directly from the bucket index (zero per-object reads):
+  ``Size``, ``LastModifiedDate``, ``ETag``, ``StorageClass``,
+  ``IsMultipartUploaded``, ``ObjectOwner``, and ``LifecycleExpirationDate``
+  (when the bucket's lifecycle rules do not filter on object tags).
+- Populated via lazy per-object attribute reads (only fetched when at least
+  one of these fields is selected):
+  ``EncryptionStatus``, ``BucketKeyStatus``, ``ChecksumAlgorithm``,
+  ``ReplicationStatus``, ``ObjectLockRetainUntilDate``, ``ObjectLockMode``,
+  ``ObjectLockLegalHoldStatus``, ``ObjectAccessControlList`` (Base64-encoded
+  JSON in AWS S3 Inventory ``2022-11-10`` format), and
+  ``LifecycleExpirationDate`` (when lifecycle rules filter on object tags).
+- Accepted in configuration and schema, but always empty/``null`` (features
+  not implemented in RGW):
+  ``ObjectLockEventHoldStatus``, ``ObjectLockEventHoldDuration``,
+  ``IntelligentTieringAccessTier``, and ``IntelligentTieringReferenceDate``.
 
 
 Report Layout
@@ -140,9 +167,9 @@ the destination bucket (without the leading ``<prefix>/`` if no prefix is
 set). For a source bucket in a non-default tenant, ``<source bucket>`` is
 ``<tenant>:<bucket>``.
 
-- ``data/<uuid>.parquet``: the report
+- ``data/<uuid>.parquet`` or ``data/<uuid>.csv.gz``: the report
 - ``<YYYY-MM-DD>T00-00Z/manifest.json``: the list of report files, their size
-  and MD5 checksum, and the Parquet schema of the report
+  and MD5 checksum, and the schema of the report
 - ``<YYYY-MM-DD>T00-00Z/manifest.checksum``: the MD5 of ``manifest.json``
 
 ``manifest.json`` is written last, so a report is complete once its manifest
