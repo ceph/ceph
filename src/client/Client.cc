@@ -19910,6 +19910,10 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
         if (r < 0) {
           ldout(cct, 10) << "fcopyfile: error reading copy data, r=" << r << dendl;
           goto out;
+        } else if (r == 0) {
+          // end of file: the source is shorter than its size at lookup
+          // (truncated since); the copy has what is there.
+          break;
         } else {
 	  len = r;
 	}
