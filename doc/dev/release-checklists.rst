@@ -27,6 +27,7 @@ Versions and tags
       ``N`` is the number of commits of ``HEAD``. SemVer ignores build metadata when it compares versions.
     - Create an annotated tag ``v<VERSION>`` only for a version that is released, for example ``vX.0.0-rc.1`` or ``vX.1.0``.
       After you create the tag, run ``src/script/ceph_version.py check-tag --require`` before the build.
+      Use a full clone. Fetch all tags first.
 
 Define release names and constants
 ----------------------------------
@@ -182,3 +183,9 @@ First stable release
 - [ ] activate latest release in readthedocs, as described in `the readthedocs
   documentation <https://docs.readthedocs.io/en/stable/versions.html>`_ 
 - [ ] add release and supported distros to tables in `doc/start/os-recommendations.rst`
+
+Minor and hotfix releases
+=========================
+
+- [ ] after each hotfix release ``vX.Y.Z``, bring each fix into the release branch. Merge the hotfix branch ``vX.Y.x``, or use ``git cherry-pick -x`` for each fix. Keep the ``VERSION`` file of the release branch. See :ref:`dev-release-versioning`.
+- [ ] after the tag of a minor release ``vX.Y.0`` or ``vX.Y.0-rc.N`` (``Y`` > 0), run ``src/script/ceph_version.py check-tag --require`` before the build. Use a full clone. Fetch all tags first. The command fails if ``HEAD`` does not contain a change of an earlier release of ``X``.

@@ -91,6 +91,60 @@ The tag also makes the output of ``git describe`` look like a version of the bui
 A development version gets no tag.
 ``ceph_version.py check-tag`` refuses the tag ``v<VERSION>`` when ``VERSION`` is a development version, for example ``24.0.0-dev``.
 
+Hotfix releases
+===============
+
+The release branch, for example ``whiplash``, has the scheduled minor releases ``X.Y.0``.
+A hotfix release ``X.Y.Z`` (``Z`` > 0) comes from the hotfix branch ``vX.Y.x``.
+The hotfix branch starts at the tag ``vX.Y.0``.
+After each hotfix release, bring each fix into the release branch.
+Merge the hotfix branch, and keep the ``VERSION`` file of the release branch in the merge.
+Or use ``git cherry-pick -x`` for each fix.
+A fix can go into the release branch first.
+Then the hotfix branch gets the fix with ``git cherry-pick -x``, and the release branch already has the fix.
+The next minor release then contains the fixes of the hotfix release.
+Thus an upgrade from ``X.Y.Z`` to ``X.(Y+1).0`` does not lose a fix.
+
+``src/script/ceph_version.py check-tag`` refuses a minor release that does not have a change of an earlier release.
+These rules apply:
+
+* The check applies only if ``HEAD`` has the annotated tag ``v<VERSION>``.
+* The check applies only to a minor release ``X.Y.0`` with ``Y`` > 0.
+  This includes a pre-release such as ``X.Y.0-rc.1``.
+  The check does not apply to a hotfix release ``X.Y.Z`` with ``Z`` > 0.
+  The check also does not apply to a major release ``X.0.0`` or to its pre-releases,
+  for example ``X.0.0-rc.1``. No earlier release of ``X`` exists.
+  A development version, for example ``X.Y.0-dev``, has no release tag, so the check does not apply.
+* An earlier release is an annotated tag ``vX.A.B`` with the major version ``X`` of ``VERSION``.
+  The tag has no pre-release part, and its version is lower than ``VERSION``.
+  Thus for ``VERSION`` ``23.2.0-rc.1``, the tag ``v23.2.0`` is not an earlier release.
+  The command ignores lightweight tags, pre-release tags and tags of other major versions.
+* The tagger date of an earlier release is not later than the tagger date of ``v<VERSION>``.
+  An equal date counts as earlier.
+  Thus a release job can run again for an old minor release
+  after a hotfix of an older minor release gets its tag.
+  A tag without a tagger date counts as an earlier release.
+  If ``v<VERSION>`` has no tagger date, the date limit does not apply.
+* A change of an earlier release is a commit of the release that ``HEAD`` does not contain.
+  If ``HEAD`` contains the release tag, the release has no such change.
+* A change is in ``HEAD`` if ``HEAD`` has a commit with the same patch.
+* A change is also in ``HEAD`` if a ``(cherry picked from commit <sha>)`` line connects it to a commit of ``HEAD``.
+  ``git cherry-pick -x`` writes this line.
+  The line of one commit can name the other commit.
+  The lines of the two commits can also name the same commit, for example a commit on ``main``.
+  The line connects the two commits also if the patches are different, for example after a conflict.
+* The check ignores merges, the commit of each annotated version tag and the commits that change only ``VERSION``.
+  The commit of a version tag can also change other files, for example ``debian/changelog``.
+  Do not put a fix in the commit of a version tag, because the check ignores that commit.
+* The command reports each change that ``HEAD`` does not have, and fails.
+  It reports a change once, for the lowest release that has it.
+* To leave out the changes of a release on purpose, run ``git merge -s ours vX.A.B`` on the release branch.
+  The merge records the decision. Then ``HEAD`` contains the release tag.
+
+The check uses the tags of the local clone. Fetch all tags before you run ``check-tag``.
+The check also needs the full history of ``HEAD``.
+In a shallow clone, the command reports a problem and fails.
+
 How the version is used
 =======================
 
@@ -142,6 +196,8 @@ Release number, name and type
   A development version, for example ``24.0.0-dev``, gets no tag.
   For such a version, the command fails if ``HEAD`` has the tag ``v<VERSION>``.
   With ``--require``, the command always fails for a development version.
+  For a minor release ``X.Y.0`` with ``Y`` > 0, the command also checks that ``HEAD`` has each change of each earlier release of ``X``.
+  See `Hotfix releases`_.
   The command always uses git. It fails if the directory of the ``VERSION`` file is not the top directory of a git work tree.
   It does not read ``src/.git_version``, and it does not accept ``--git``, ``--version``, ``--sha``, ``--count`` or ``--tagged``.
   It reports each problem on stderr and prints nothing if there is no problem.
@@ -344,4 +400,5 @@ The release jobs of ``ceph-build`` must agree with this scheme:
   A ``git describe`` string as the version selects the earlier rules, and the package version then does not come from ``VERSION``.
 * A build job uses a full clone, so that the build metadata has the commit count.
 * The release tag is the annotated tag ``v<VERSION>`` on the commit that sets ``VERSION``.
-* A release job runs ``ceph_version.py check-tag --require`` after it creates the tag and before it builds.
+* A release job uses a full clone and fetches all tags.
+  Then it runs ``ceph_version.py check-tag --require`` after it creates the tag and before it builds.
