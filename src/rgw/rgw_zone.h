@@ -234,7 +234,7 @@ struct RGWZoneParams {
   bool get_head_data_pool(const rgw_placement_rule& placement_rule, const rgw_obj& obj, rgw_pool* pool) const {
     const rgw_data_placement_target& explicit_placement = obj.bucket.explicit_placement;
     if (!explicit_placement.data_pool.empty()) {
-      if (!obj.in_extra_data) {
+      if (!obj.in_extra_data && obj.key.ns != RGW_OBJ_NS_MULTIPART) {
         *pool = explicit_placement.data_pool;
       } else {
         *pool = explicit_placement.get_data_extra_pool();

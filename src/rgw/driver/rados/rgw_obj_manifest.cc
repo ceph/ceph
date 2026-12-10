@@ -428,7 +428,7 @@ static bool rgw_get_obj_data_pool(const RGWZoneGroup& zonegroup, const RGWZonePa
       return false;
     }
 
-    if (!obj.in_extra_data) {
+    if (!obj.in_extra_data && obj.key.ns != RGW_OBJ_NS_MULTIPART) {
       *pool = placement.get_data_pool(zonegroup.default_placement.storage_class);
     } else {
       *pool = placement.get_data_extra_pool();
