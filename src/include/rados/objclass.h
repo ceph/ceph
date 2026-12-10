@@ -107,6 +107,12 @@ extern int cls_register_cxx_method_impl(cls_handle_t hclass, const char *method,
                                    cls_method_ro_cxx_call_t class_call, cls_method_handle_t *handle);
 }
 
+template <typename Tag>
+using cls_method_cxx_call_for_t = std::conditional_t<
+  is_safe_for_ro_v<Tag>,
+  cls_method_ro_cxx_call_t,
+  cls_method_cxx_call_t>;
+
 template <typename ClassDef>
 struct ClassRegistrar {
   cls_handle_t h_class;
@@ -115,16 +121,7 @@ struct ClassRegistrar {
 
   template <typename Tag>
   void register_cxx_method(const ClsMethod<Tag, ClassDef>& method_def,
-                    cls_method_cxx_call_t class_call,
-                    cls_method_handle_t* handle) {
-
-    int flags = FlagTraits<Tag>::value;
-    detail::cls_register_cxx_method_impl(h_class, method_def.name, flags, class_call, handle);
-  }
-
-  template <typename Tag>
-  void register_cxx_method(const ClsMethod<Tag, ClassDef>& method_def,
-                    cls_method_ro_cxx_call_t class_call,
+                    cls_method_cxx_call_for_t<Tag> class_call,
                     cls_method_handle_t* handle) {
 
     int flags = FlagTraits<Tag>::value;
