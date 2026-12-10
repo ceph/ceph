@@ -419,7 +419,9 @@ TEST_F(TestSplitOpMapChange, ECBalancedShardWithOneZoneInActingSet)
 
 // An Objecter on a map with one OSD for each position of the PG's acting set,
 // osds_per_zone to each of the datacenters dc0, dc1, ... in order. The OSDs
-// have every feature, and their sessions record what they are sent.
+// have every feature, but old_osd cannot return the internal versions that
+// detect a torn read without the primary. Their sessions record what they are
+// sent.
 class TestZoneLocalizedSplitRead : public ::testing::Test {
 protected:
   static constexpr int64_t pool_id = 1;
@@ -432,7 +434,7 @@ protected:
   C_SaferCond done;
 
   void start(int osds_per_zone, pg_pool_t pool, const std::vector<int> &acting,
-             const std::string &client_zone)
+             const std::string &client_zone, int old_osd = CRUSH_ITEM_NONE)
   {
     const int num_osds = acting.size();
     objecter = std::make_unique<Objecter>(g_ceph_context, msgr.get(), &monc, ioc);
@@ -469,6 +471,9 @@ protected:
     for (int osd = 0; osd < num_osds; osd++) {
       inc.new_xinfo[osd] = map.get_xinfo(osd);
       inc.new_xinfo[osd].features = CEPH_FEATURES_ALL;
+      if (osd == old_osd) {
+        inc.new_xinfo[osd].features &= ~CEPH_FEATURE_INTERNAL_VERSIONS_V2;
+      }
     }
     map.apply_incremental(inc);
 
@@ -565,7 +570,9 @@ protected:
   static constexpr uint64_t chunk_size = 4096;
   version_t objver = 0;
 
-  void SetUp() override
+  void start_ec(const std::vector<int> &acting = {0, 1, 2, 3, 4, 5},
+                const std::string &client_zone = "dc1",
+                int old_osd = CRUSH_ITEM_NONE)
   {
     pg_pool_t ec;
     ec.type = pg_pool_t::TYPE_ERASURE;
@@ -581,7 +588,7 @@ protected:
     ec.set_stripe_width(2 * chunk_size);
     ec.set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
     ec.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
-    start(3, ec, {0, 1, 2, 3, 4, 5}, "dc1");
+    start(3, ec, acting, client_zone, old_osd);
   }
 
   void localized_read(uint64_t off, uint64_t len)
@@ -608,31 +615,61 @@ protected:
     ceph_assert(ops.size() == 1);
     return ops.begin()->second->objver;
   }
+
+  // Only these OSDs were sent a sub-read, and the version comes from one
+  void expect_sub_reads(const std::vector<int> &osds, int version_osd)
+  {
+    for (const auto &[osd, con] : cons) {
+      const bool read = std::ranges::find(osds, osd) != osds.end();
+      ASSERT_EQ(read ? 1u : 0u, con->sent.size()) << "osd." << osd;
+      if (read) {
+        EXPECT_EQ(osd == version_osd ? &objver : nullptr, objver_of_op_to(osd))
+          << "osd." << osd;
+      }
+    }
+  }
 };
 
 TEST_F(TestECLocalizedSplitRead, VersionFromReadShardThatCanBePrimary)
 {
+  start_ec();
   localized_read(0, 2 * chunk_size);
-
-  for (int osd : {0, 1, 2, 5}) {
-    EXPECT_TRUE(cons[osd]->sent.empty()) << "osd." << osd;
-  }
-  ASSERT_EQ(1u, cons[3]->sent.size());
-  ASSERT_EQ(1u, cons[4]->sent.size());
-  EXPECT_EQ(&objver, objver_of_op_to(3));
-  EXPECT_EQ(nullptr, objver_of_op_to(4));
+  expect_sub_reads({3, 4}, 3);
 }
 
 TEST_F(TestECLocalizedSplitRead, VersionFromLocalShardThatCanBePrimary)
 {
+  start_ec();
   // Shard 4 alone holds the data, and a partial write may have skipped it
   localized_read(chunk_size, chunk_size);
+  expect_sub_reads({3, 4}, 3);
+}
 
-  for (int osd : {0, 1, 2, 5}) {
-    EXPECT_TRUE(cons[osd]->sent.empty()) << "osd." << osd;
-  }
-  ASSERT_EQ(1u, cons[3]->sent.size());
-  ASSERT_EQ(1u, cons[4]->sent.size());
-  EXPECT_EQ(&objver, objver_of_op_to(3));
-  EXPECT_EQ(nullptr, objver_of_op_to(4));
+TEST_F(TestECLocalizedSplitRead, VersionFromLocalParity)
+{
+  start_ec({0, 1, 2, CRUSH_ITEM_NONE, 4, 5});
+  localized_read(chunk_size, chunk_size);
+  expect_sub_reads({4, 5}, 5);
+}
+
+TEST_F(TestECLocalizedSplitRead, VersionFromPrimaryIfNoLocalShardCanBe)
+{
+  start_ec({0, 1, 2, CRUSH_ITEM_NONE, 4, CRUSH_ITEM_NONE});
+  localized_read(chunk_size, chunk_size);
+  expect_sub_reads({0, 4}, 0);
+}
+
+TEST_F(TestECLocalizedSplitRead, VersionFromPrimaryInReadersZone)
+{
+  start_ec({0, 1, 2, 3, 4, 5}, "dc0");
+  localized_read(0, 2 * chunk_size);
+  expect_sub_reads({0, 1}, 0);
+}
+
+TEST_F(TestECLocalizedSplitRead, VersionFromPrimaryForOlderOSD)
+{
+  // The primary is needed even if the read does not go to the older OSD
+  start_ec({0, 1, 2, 3, 4, 5}, "dc1", 2);
+  localized_read(chunk_size, chunk_size);
+  expect_sub_reads({0, 4}, 0);
 }
