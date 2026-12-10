@@ -1801,6 +1801,62 @@ TEST_F(PeeringStateTest, SimplePeeringToActiveClean) {
   verify_all_active_clean();
 }
 
+// A PG can go active without ever seeing an osdmap advance:
+// OSD::handle_pg_create_info() creates a PG on its primary in the OSD's current
+// epoch when another OSD tells the primary about a PG it does not have yet, and
+// if the primary already has a valid up_thru for the running interval, no
+// further epoch is needed before the PG goes active. The read lease of such a
+// PG must have its configured length.
+TEST_F(PeeringStateTest, LeaseOfPgCreatedWithoutMapAdvance) {
+  dout(0) << "== LeaseOfPgCreatedWithoutMapAdvance ==" << dendl;
+  // The interval of the primary began in the previous epoch, and the primary
+  // has the up_thru for it
+  epoch_t since = osdmap->get_epoch();
+  OSDMap::Incremental up_thru(osdmap->get_epoch() + 1);
+  up_thru.fsid = osdmap->get_fsid();
+  up_thru.new_up_thru[acting_primary] = since;
+  apply_incremental(up_thru);
+
+  // The PG is created in the current epoch, for the interval that began in the
+  // previous one, on every OSD of the acting set
+  test_create_peering_state();
+  pg_history_t history;
+  history.same_interval_since = since;
+  history.epoch_pool_created = since;
+  history.last_epoch_clean = since;
+  history.epoch_created = since;
+  PastIntervals past_intervals;
+  ObjectStore::Transaction t;
+  for (auto osd : up_acting) {
+    get_ps(osd)->init(
+      (osd == acting_primary) ? 0 /* role: primary */ : 1 /* role: replica */,
+      up,
+      up_primary,
+      acting,
+      acting_primary,
+      history,
+      past_intervals,
+      t);
+  }
+  // What OSD::handle_pg_create_info() does after that: initialize the PG and
+  // activate the map it was created in. No advance_map().
+  test_event_initialize();
+  test_event_activate_map();
+  dispatch_all();
+
+  verify_all_active_clean();
+  auto ps = get_ps(acting_primary);
+  EXPECT_FALSE(ps->get_need_up_thru());
+
+  // The lease runs one lease length past now (the clock of the mock stands
+  // still at zero) ...
+  auto mnow = get_listener(acting_primary)->get_mnow();
+  auto lease = ps->get_readable_until() - mnow;
+  EXPECT_GT(lease, ceph::signedspan::zero());
+  // ... and the next renewal is scheduled for half a lease ahead, not at once
+  EXPECT_EQ(get_listener(acting_primary)->renew_lease_delay, lease / 2);
+}
+
 // Multi-OSD test of peering for PG with 1 full write log entry all the way to active+clean
 TEST_F(PeeringStateTest, FullWritePeeringToActiveClean) {
   dout(0) << "== FullWritePeeringToActiveClean ==" << dendl;

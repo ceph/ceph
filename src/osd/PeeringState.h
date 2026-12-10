@@ -1719,7 +1719,7 @@ public:
 
   std::vector<HeartbeatStampsRef> hb_stamps;
 
-  ceph::signedspan readable_interval = ceph::signedspan::zero();
+  ceph::signedspan readable_interval;
 
   /// how long we can service reads in this interval
   ceph::signedspan readable_until = ceph::signedspan::zero();

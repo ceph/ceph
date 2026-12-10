@@ -206,6 +206,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
 
   void schedule_renew_lease(epoch_t plr, ceph::timespan delay) override {
     renew_lease_scheduled = true;
+    renew_lease_delay = delay;
   }
 
   void queue_check_readable(epoch_t lpr, ceph::timespan delay) override {
@@ -507,6 +508,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
 
   unsigned target_pg_log_entries = 100;
   bool renew_lease_scheduled = false;
+  ceph::timespan renew_lease_delay = ceph::timespan::zero();
   bool check_readable_queued = false;
   bool readable_rechecked = false;
   bool heartbeat_peers_updated = false;
