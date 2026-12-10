@@ -1612,12 +1612,12 @@ void PgScrubber::maps_compare_n_cleanup()
   auto required_fixes =
     m_be->scrub_compare_maps(m_end.is_max(), get_snap_mapper_accessor());
   if (!required_fixes.inconsistent_objs.empty()) {
-    if (state_test(PG_STATE_REPAIR)) {
-      dout(10) << __func__ << ": discarding scrub results (repairing)" << dendl;
-    } else {
-      // perform the ordered scrub-store I/O:
-      persist_scrub_results(std::move(required_fixes.inconsistent_objs));
-    }
+    // perform the ordered scrub-store I/O.
+    // Note: the results are stored for repair scrubs, too. If the repair
+    // fixes any object, the 'after-repair' deep scrub will rewrite the
+    // store. If nothing can be repaired, there is no follow-up scrub, and
+    // these entries are the only details of the errors the PG is flagged for.
+    persist_scrub_results(std::move(required_fixes.inconsistent_objs));
   }
 
   // actuate snap-mapper changes:
