@@ -55,7 +55,7 @@ static int cls_2pc_queue_init(cls_method_context_t hctx, bufferlist *in, bufferl
   return queue_init(hctx, init_op);
 }
 
-static int cls_2pc_queue_get_capacity(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_2pc_queue_get_capacity(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   cls_queue_get_capacity_ret op_ret;
   auto ret = queue_get_capacity(hctx, op_ret);
@@ -67,7 +67,7 @@ static int cls_2pc_queue_get_capacity(cls_method_context_t hctx, bufferlist *in,
   return 0;
 }
 
-static int cls_2pc_queue_get_topic_stats(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_2pc_queue_get_topic_stats(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   cls_queue_get_stats_ret op_ret;
 
@@ -464,7 +464,7 @@ static int cls_2pc_queue_abort(cls_method_context_t hctx, bufferlist *in, buffer
   return queue_write_head(hctx, head);
 }
 
-static int cls_2pc_queue_list_reservations(cls_method_context_t hctx, bufferlist *in, bufferlist *out) {
+static int cls_2pc_queue_list_reservations(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out) {
   //get head
   cls_queue_head head;
   auto ret = queue_read_head(hctx, head);
@@ -611,7 +611,7 @@ static int cls_2pc_queue_expire_reservations(cls_method_context_t hctx, bufferli
   return 0;
 }
 
-static int cls_2pc_queue_list_entries(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_2pc_queue_list_entries(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
   cls_queue_list_op op;
@@ -638,7 +638,7 @@ static int cls_2pc_queue_list_entries(cls_method_context_t hctx, bufferlist *in,
   return 0;
 }
 
-static int cls_2pc_queue_count_entries(cls_method_context_t hctx, cls_queue_list_op& op, cls_queue_head& head,
+static int cls_2pc_queue_count_entries(cls_method_ro_context_t hctx, cls_queue_list_op& op, cls_queue_head& head,
                                        uint32_t& entries_to_remove)
 {
   cls_queue_list_ret op_ret;

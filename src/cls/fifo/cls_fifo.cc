@@ -99,7 +99,7 @@ int write_header(cls_method_context_t hctx,
   return cls_cxx_write_full(hctx, &bl);
 }
 
-int read_part_header(cls_method_context_t hctx,
+int read_part_header(cls_method_ro_context_t hctx,
 		     part_header* part_header)
 {
   ceph::buffer::list bl;
@@ -163,7 +163,7 @@ int write_part_header(cls_method_context_t hctx,
   return 0;
 }
 
-int read_header(cls_method_context_t hctx,
+int read_header(cls_method_ro_context_t hctx,
 		std::optional<objv> objv,
 		info* info, bool get_info = false)
 {
@@ -362,7 +362,7 @@ int update_meta(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
-int get_meta(cls_method_context_t hctx, ceph::buffer::list* in,
+int get_meta(cls_method_ro_context_t hctx, ceph::buffer::list* in,
 	     ceph::buffer::list* out)
 {
   CLS_LOG(5, "%s", __PRETTY_FUNCTION__);
@@ -567,7 +567,7 @@ int push_part(cls_method_context_t hctx, ceph::buffer::list* in,
 class EntryReader {
   static constexpr std::uint64_t prefetch_len = (128 * 1024);
 
-  cls_method_context_t hctx;
+  cls_method_ro_context_t hctx;
 
   const fifo::part_header& part_header;
 
@@ -580,7 +580,7 @@ class EntryReader {
   int seek(std::uint64_t num_bytes);
 
 public:
-  EntryReader(cls_method_context_t hctx,
+  EntryReader(cls_method_ro_context_t hctx,
               const fifo::part_header& part_header,
               uint64_t ofs) : hctx(hctx),
 			      part_header(part_header),
@@ -822,7 +822,7 @@ int trim_part(cls_method_context_t hctx,
   return 0;
 }
 
-int list_part(cls_method_context_t hctx, ceph::buffer::list* in,
+int list_part(cls_method_ro_context_t hctx, ceph::buffer::list* in,
 	      ceph::buffer::list* out)
 {
   CLS_LOG(5, "%s", __PRETTY_FUNCTION__);
@@ -881,7 +881,7 @@ int list_part(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
-int get_part_info(cls_method_context_t hctx, ceph::buffer::list *in,
+int get_part_info(cls_method_ro_context_t hctx, ceph::buffer::list *in,
 		  ceph::buffer::list *out)
 {
   CLS_LOG(5, "%s", __PRETTY_FUNCTION__);

@@ -176,7 +176,7 @@ void otp_instance::find(const string& token, otp_check_t *result)
   result->timestamp = now;
 }
 
-static int get_otp_instance(cls_method_context_t hctx, const string& id, otp_instance *instance)
+static int get_otp_instance(cls_method_ro_context_t hctx, const string& id, otp_instance *instance)
 {
   bufferlist bl;
   string key = otp_key_prefix + id;
@@ -229,7 +229,7 @@ static int remove_otp_instance(cls_method_context_t hctx, const string& id)
   return 0;
 }
 
-static int read_header(cls_method_context_t hctx, otp_header *h)
+static int read_header(cls_method_ro_context_t hctx, otp_header *h)
 {
   bufferlist bl;
   int r = cls_cxx_map_get_val(hctx, otp_header_key, &bl);
@@ -400,7 +400,7 @@ static int otp_remove_op(cls_method_context_t hctx,
   return 0;
 }
 
-static int otp_get_op(cls_method_context_t hctx,
+static int otp_get_op(cls_method_ro_context_t hctx,
                           bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "%s", __func__);
@@ -487,7 +487,7 @@ static int otp_check_op(cls_method_context_t hctx,
   return 0;
 }
 
-static int otp_get_result(cls_method_context_t hctx,
+static int otp_get_result(cls_method_ro_context_t hctx,
                           bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "%s", __func__);
@@ -517,7 +517,7 @@ static int otp_get_result(cls_method_context_t hctx,
   return 0;
 }
 
-static int otp_get_current_time_op(cls_method_context_t hctx,
+static int otp_get_current_time_op(cls_method_ro_context_t hctx,
                         bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "%s", __func__);

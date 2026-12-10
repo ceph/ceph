@@ -47,7 +47,7 @@ static void get_key_by_bucket_name(const string& bucket_name, string *key)
   *key = bucket_name;
 }
 
-static int get_existing_bucket_entry(cls_method_context_t hctx, const string& bucket_name,
+static int get_existing_bucket_entry(cls_method_ro_context_t hctx, const string& bucket_name,
                                      cls_user_bucket_entry& entry)
 {
   if (bucket_name.empty()) {
@@ -75,7 +75,7 @@ static int get_existing_bucket_entry(cls_method_context_t hctx, const string& bu
 }
 
 template <typename T>
-static int read_header(cls_method_context_t hctx, T *header)
+static int read_header(cls_method_ro_context_t hctx, T *header)
 {
   bufferlist bl;
 
@@ -288,7 +288,7 @@ static int cls_user_remove_bucket(cls_method_context_t hctx, bufferlist *in, buf
   return cls_cxx_map_write_header(hctx, &bl);
 }
 
-static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_user_list_buckets(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 
@@ -357,7 +357,7 @@ static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, buff
   return 0;
 }
 
-static int cls_user_get_header(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_user_get_header(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 
@@ -578,7 +578,7 @@ static int cls_account_resource_add(cls_method_context_t hctx,
   return 0;
 } // cls_account_resource_add
 
-static int cls_account_resource_get(cls_method_context_t hctx,
+static int cls_account_resource_get(cls_method_ro_context_t hctx,
                                     bufferlist *in, bufferlist *out)
 {
   cls_user_account_resource_get_op op;
@@ -660,7 +660,7 @@ static int cls_account_resource_rm(cls_method_context_t hctx,
   return cls_cxx_map_write_header(hctx, &headerbl);
 } // cls_account_resource_rm
 
-static int cls_account_resource_list(cls_method_context_t hctx,
+static int cls_account_resource_list(cls_method_ro_context_t hctx,
                                      bufferlist *in, bufferlist *out)
 {
   cls_user_account_resource_list_op op;

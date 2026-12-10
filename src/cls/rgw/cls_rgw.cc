@@ -129,7 +129,7 @@ static void get_time_key(real_time& ut, string *key)
   *key = buf;
 }
 
-static void get_index_ver_key(cls_method_context_t hctx, uint64_t index_ver, string *key)
+static void get_index_ver_key(cls_method_ro_context_t hctx, uint64_t index_ver, string *key)
 {
   char buf[48];
   snprintf(buf, sizeof(buf), "%011llu.%llu.%d", (unsigned long long)index_ver,
@@ -145,7 +145,7 @@ static void bi_reshard_log_prefix(string& key)
 }
 
 // 0x802001_idx
-static void bi_reshard_log_key(cls_method_context_t hctx, string& key, const string& idx)
+static void bi_reshard_log_key(cls_method_ro_context_t hctx, string& key, const string& idx)
 {
   bi_reshard_log_prefix(key);
   key.append(idx);
@@ -178,7 +178,7 @@ static void bi_log_prefix(string& key)
   key.append(bucket_index_prefixes[BI_BUCKET_LOG_INDEX]);
 }
 
-static void bi_log_index_key(cls_method_context_t hctx, string& key, string& id, uint64_t index_ver)
+static void bi_log_index_key(cls_method_ro_context_t hctx, string& key, string& id, uint64_t index_ver)
 {
   bi_log_prefix(key);
   get_index_ver_key(hctx, index_ver, &id);
@@ -230,7 +230,7 @@ static int log_index_operation(cls_method_context_t hctx, const cls_rgw_obj_key&
  * UTF-8 object names can *both* preceed and follow the "ugly
  * namespace".
  */
-static int get_obj_vals(cls_method_context_t hctx,
+static int get_obj_vals(cls_method_ro_context_t hctx,
 			const std::string& start,
 			const std::string& filter_prefix,
                         int num_entries,
@@ -404,9 +404,9 @@ static void encode_olh_data_key(const cls_rgw_obj_key& key, string *index_key)
 }
 
 template <class T>
-static int read_index_entry(cls_method_context_t hctx, string& name, T *entry);
+static int read_index_entry(cls_method_ro_context_t hctx, string& name, T *entry);
 
-static int encode_list_index_key(cls_method_context_t hctx, const cls_rgw_obj_key& key, string *index_key)
+static int encode_list_index_key(cls_method_ro_context_t hctx, const cls_rgw_obj_key& key, string *index_key)
 {
   if (key.instance.empty()) {
     *index_key = key.name;
@@ -527,7 +527,7 @@ static int decode_list_index_key(const string& index_key, cls_rgw_obj_key *key, 
   return 0;
 }
 
-static int read_bucket_header(cls_method_context_t hctx,
+static int read_bucket_header(cls_method_ro_context_t hctx,
 			      rgw_bucket_dir_header *header)
 {
   bufferlist bl;
@@ -550,7 +550,7 @@ static int read_bucket_header(cls_method_context_t hctx,
   return 0;
 }
 
-int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int rgw_bucket_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   // maximum number of calls to get_obj_vals we'll try; compromise
   // between wanting to return the requested # of entries, but not
@@ -900,7 +900,7 @@ int rgw_bucket_set_tag_timeout(cls_method_context_t hctx, bufferlist *in, buffer
   return write_bucket_header(hctx, &header);
 }
 
-static int read_key_entry(cls_method_context_t hctx, const cls_rgw_obj_key& key,
+static int read_key_entry(cls_method_ro_context_t hctx, const cls_rgw_obj_key& key,
 			  string *idx, rgw_bucket_dir_entry *entry,
                           bool special_delete_marker_name = false);
 
@@ -919,7 +919,7 @@ static int write_header_while_logrecord(cls_method_context_t hctx,
   return 0;
 }
 
-static int guard_bucket_resharding(cls_method_context_t hctx,
+static int guard_bucket_resharding(cls_method_ro_context_t hctx,
                                    const rgw_bucket_dir_header& header,
                                    int error_code = -CLS_RGW_ERR_BUSY_RESHARDING)
 {
@@ -1058,7 +1058,7 @@ static void log_entry(const char *func, const char *str, rgw_bucket_olh_entry *e
 }
 
 template <class T>
-static int read_omap_entry(cls_method_context_t hctx, const std::string& name,
+static int read_omap_entry(cls_method_ro_context_t hctx, const std::string& name,
                            T* entry)
 {
   bufferlist current_entry;
@@ -1078,7 +1078,7 @@ static int read_omap_entry(cls_method_context_t hctx, const std::string& name,
 }
 
 template <class T>
-static int read_index_entry(cls_method_context_t hctx, string& name, T* entry)
+static int read_index_entry(cls_method_ro_context_t hctx, string& name, T* entry)
 {
   int ret = read_omap_entry(hctx, name, entry);
   if (ret < 0) {
@@ -1089,7 +1089,7 @@ static int read_index_entry(cls_method_context_t hctx, string& name, T* entry)
   return 0;
 }
 
-static int read_key_entry(cls_method_context_t hctx, const cls_rgw_obj_key& key,
+static int read_key_entry(cls_method_ro_context_t hctx, const cls_rgw_obj_key& key,
 			  string *idx, rgw_bucket_dir_entry *entry,
                           bool special_delete_marker_name)
 {
@@ -1392,7 +1392,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   return rc;
 } // rgw_bucket_complete_op
 
-static int read_olh(cls_method_context_t hctx,cls_rgw_obj_key& obj_key, rgw_bucket_olh_entry *olh_data_entry, string *index_key, bool *found)
+static int read_olh(cls_method_ro_context_t hctx,cls_rgw_obj_key& obj_key, rgw_bucket_olh_entry *olh_data_entry, string *index_key, bool *found)
 {
   cls_rgw_obj_key olh_key;
   olh_key.name = obj_key.name;
@@ -2321,7 +2321,7 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
   return write_bucket_header(hctx, &header); /* updates header version */
 }
 
-static int rgw_bucket_read_olh_log(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_bucket_read_olh_log(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   // decode request
@@ -2850,7 +2850,7 @@ static int rgw_obj_store_pg_ver(cls_method_context_t hctx, bufferlist *in, buffe
   return 0;
 }
 
-static int rgw_obj_check_attrs_prefix(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_obj_check_attrs_prefix(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   // decode request
@@ -2894,7 +2894,7 @@ static int rgw_obj_check_attrs_prefix(cls_method_context_t hctx, bufferlist *in,
   return 0;
 }
 
-static int rgw_obj_check_mtime(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_obj_check_mtime(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   // decode request
@@ -2958,7 +2958,7 @@ static int rgw_obj_check_mtime(cls_method_context_t hctx, bufferlist *in, buffer
   return 0;
 }
 
-static int rgw_bi_get_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_bi_get_op(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   // decode request
@@ -3156,7 +3156,7 @@ enum class PlainEntriesRegion {
  *
  * Negative return values indicate errors. Non-negative return values
  * indicate number of entries retrieved. */
-static int list_plain_entries_help(cls_method_context_t hctx,
+static int list_plain_entries_help(cls_method_ro_context_t hctx,
 				   const std::string& name_filter,
 				   const std::string& start_after_key, // exclusive
 				   const std::string& end_key, // exclusive
@@ -3242,7 +3242,7 @@ static int list_plain_entries_help(cls_method_context_t hctx,
  * The entries parameter is not cleared and additional entries are
  * appended to it.
  */
-static int list_plain_entries(cls_method_context_t hctx,
+static int list_plain_entries(cls_method_ro_context_t hctx,
                               const std::string& name_filter,
                               const std::string& marker,
                               uint32_t max,
@@ -3302,7 +3302,7 @@ static int list_plain_entries(cls_method_context_t hctx,
   return int(entries->size() - start_size);
 }
 
-static int list_instance_entries(cls_method_context_t hctx,
+static int list_instance_entries(cls_method_ro_context_t hctx,
 				 const std::string& name, // filters entries for this obj
 				 const std::string& marker,
 				 uint32_t max,
@@ -3408,7 +3408,7 @@ static int list_instance_entries(cls_method_context_t hctx,
   return count;
 } // list_instance_entries
 
-static int list_olh_entries(cls_method_context_t hctx,
+static int list_olh_entries(cls_method_ro_context_t hctx,
 			    const std::string& name, // filters entries for this obj
 			    const std::string& marker,
 			    uint32_t max,
@@ -3512,7 +3512,7 @@ static int list_olh_entries(cls_method_context_t hctx,
   return count;
 } // list_olh_entries
 
-static int reshard_log_list_entries(cls_method_context_t hctx, const string& marker,
+static int reshard_log_list_entries(cls_method_ro_context_t hctx, const string& marker,
                                     uint32_t max, list<rgw_cls_bi_entry>& entries, bool *truncated)
 {
   string start_key, end_key;
@@ -3563,7 +3563,7 @@ static int reshard_log_list_entries(cls_method_context_t hctx, const string& mar
   return 0;
 }
 
-static int check_index(cls_method_context_t hctx,
+static int check_index(cls_method_ro_context_t hctx,
 		       const rgw_bucket_dir_header& existing_header,
 		       rgw_bucket_dir_header *calc_header)
 {
@@ -3663,7 +3663,7 @@ int rgw_bucket_rebuild_index(cls_method_context_t hctx, bufferlist *in, bufferli
 }
 
 
-int rgw_bucket_check_index(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int rgw_bucket_check_index(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   rgw_cls_check_index_ret ret;
@@ -3705,7 +3705,7 @@ int rgw_bucket_check_index(cls_method_context_t hctx, bufferlist *in, bufferlist
  * list as a non-negative value. As per usual, negative return values
  * indicate error conditions.
  */
-static int rgw_bi_list_op(cls_method_context_t hctx,
+static int rgw_bi_list_op(cls_method_ro_context_t hctx,
 			  bufferlist* in,
 			  bufferlist* out)
 {
@@ -3833,13 +3833,13 @@ int bi_log_record_decode(bufferlist& bl, rgw_bi_log_entry& e)
 }
 
 
-static int bi_log_iterate_entries(cls_method_context_t hctx,
+static int bi_log_iterate_entries(cls_method_ro_context_t hctx,
 				  const string& marker,
 				  const string& end_marker,
 				  string& key_iter,
 				  uint32_t max_entries,
 				  bool *truncated,
-				  int (*cb)(cls_method_context_t, const string&, rgw_bi_log_entry&, void *),
+				  int (*cb)(cls_method_ro_context_t, const string&, rgw_bi_log_entry&, void *),
 				  void *param)
 {
   CLS_LOG(10, "bi_log_iterate_range");
@@ -3918,14 +3918,14 @@ static int bi_log_iterate_entries(cls_method_context_t hctx,
   return 0;
 }
 
-static int bi_log_list_cb(cls_method_context_t hctx, const string& key, rgw_bi_log_entry& info, void *param)
+static int bi_log_list_cb(cls_method_ro_context_t hctx, const string& key, rgw_bi_log_entry& info, void *param)
 {
   list<rgw_bi_log_entry> *l = (list<rgw_bi_log_entry> *)param;
   l->push_back(info);
   return 0;
 }
 
-static int bi_log_list_entries(cls_method_context_t hctx, const string& marker,
+static int bi_log_list_entries(cls_method_ro_context_t hctx, const string& marker,
 			   uint32_t max, list<rgw_bi_log_entry>& entries, bool *truncated)
 {
   string key_iter;
@@ -3936,7 +3936,7 @@ static int bi_log_list_entries(cls_method_context_t hctx, const string& marker,
   return ret;
 }
 
-static int rgw_bi_log_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_bi_log_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   auto in_iter = in->cbegin();
@@ -4267,10 +4267,11 @@ static int rgw_user_usage_log_add(cls_method_context_t hctx, bufferlist *in, buf
   return 0;
 }
 
-static int usage_handle_range(cls_method_context_t hctx, uint64_t start_epoch, uint64_t end_epoch,
+template <typename Ctx>
+static int usage_handle_range(Ctx hctx, uint64_t start_epoch, uint64_t end_epoch,
                               const string& start_key, const string& end_key, const string& user_key,
                               const string& bucket, string& key_iter, uint32_t max_entries, bool& truncated,
-                              int (*cb)(cls_method_context_t, const string&, rgw_usage_log_entry&, void *),
+                              int (*cb)(Ctx, const string&, rgw_usage_log_entry&, void *),
                               void *param)
 {
   string filter_prefix;
@@ -4329,9 +4330,10 @@ static int usage_handle_range(cls_method_context_t hctx, uint64_t start_epoch, u
   return cnt;
 }
 
-static int usage_iterate_range_by_user(cls_method_context_t hctx, uint64_t start_epoch, uint64_t end_epoch,
+template <typename Ctx>
+static int usage_iterate_range_by_user(Ctx hctx, uint64_t start_epoch, uint64_t end_epoch,
                             const string& user, const string& bucket, string& key_iter, uint32_t max_entries,
-                            bool& truncated, int (*cb)(cls_method_context_t, const string&, rgw_usage_log_entry&, void *),
+                            bool& truncated, int (*cb)(Ctx, const string&, rgw_usage_log_entry&, void *),
                             void *param)
 {
   ceph_assert(!user.empty());
@@ -4386,9 +4388,10 @@ static int usage_iterate_range_by_user(cls_method_context_t hctx, uint64_t start
   return 0;
 }
 
-static int usage_iterate_range_by_time(cls_method_context_t hctx, uint64_t start_epoch, uint64_t end_epoch,
+template <typename Ctx>
+static int usage_iterate_range_by_time(Ctx hctx, uint64_t start_epoch, uint64_t end_epoch,
                             const string& bucket, string& key_iter, uint32_t max_entries, bool& truncated,
-                            int (*cb)(cls_method_context_t, const string&, rgw_usage_log_entry&, void *),
+                            int (*cb)(Ctx, const string&, rgw_usage_log_entry&, void *),
                             void *param)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -4407,9 +4410,10 @@ static int usage_iterate_range_by_time(cls_method_context_t hctx, uint64_t start
                             bucket, key_iter, max_entries, truncated, cb, param);
 }
 
-static int usage_iterate_range(cls_method_context_t hctx, uint64_t start_epoch, uint64_t end_epoch, const string& user,
+template <typename Ctx>
+static int usage_iterate_range(Ctx hctx, uint64_t start_epoch, uint64_t end_epoch, const string& user,
                             const string& bucket, string& key_iter, uint32_t max_entries, bool& truncated,
-                            int (*cb)(cls_method_context_t, const string&, rgw_usage_log_entry&, void *),
+                            int (*cb)(Ctx, const string&, rgw_usage_log_entry&, void *),
                             void *param)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -4421,7 +4425,7 @@ static int usage_iterate_range(cls_method_context_t hctx, uint64_t start_epoch, 
   }
 }
 
-static int usage_log_read_cb(cls_method_context_t hctx, const string& key, rgw_usage_log_entry& entry, void *param)
+static int usage_log_read_cb(cls_method_ro_context_t hctx, const string& key, rgw_usage_log_entry& entry, void *param)
 {
   map<rgw_user_bucket, rgw_usage_log_entry> *usage = (map<rgw_user_bucket, rgw_usage_log_entry> *)param;
   rgw_user *puser;
@@ -4437,7 +4441,7 @@ static int usage_log_read_cb(cls_method_context_t hctx, const string& key, rgw_u
   return 0;
 }
 
-int rgw_user_usage_log_read(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int rgw_user_usage_log_read(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
 
@@ -4583,7 +4587,7 @@ static void prepend_index_prefix(const string& src, int index, string *dest)
   dest->append(src);
 }
 
-static int gc_omap_get(cls_method_context_t hctx, int type, const string& key, cls_rgw_gc_obj_info *info)
+static int gc_omap_get(cls_method_ro_context_t hctx, int type, const string& key, cls_rgw_gc_obj_info *info)
 {
   string index;
   prepend_index_prefix(key, type, &index);
@@ -4729,13 +4733,13 @@ static int rgw_cls_gc_defer_entry(cls_method_context_t hctx, bufferlist *in, buf
   return gc_defer_entry(hctx, op.tag, op.expiration_secs);
 }
 
-static int gc_iterate_entries(cls_method_context_t hctx,
+static int gc_iterate_entries(cls_method_ro_context_t hctx,
 			      const string& marker,
 			      bool expired_only,
                               string& out_marker,
 			      uint32_t max_entries,
 			      bool *truncated,
-                              int (*cb)(cls_method_context_t,
+                              int (*cb)(cls_method_ro_context_t,
 					const string&,
 					cls_rgw_gc_obj_info&,
 					void *),
@@ -4819,14 +4823,14 @@ static int gc_iterate_entries(cls_method_context_t hctx,
   return 0;
 }
 
-static int gc_list_cb(cls_method_context_t hctx, const string& key, cls_rgw_gc_obj_info& info, void *param)
+static int gc_list_cb(cls_method_ro_context_t hctx, const string& key, cls_rgw_gc_obj_info& info, void *param)
 {
   list<cls_rgw_gc_obj_info> *l = (list<cls_rgw_gc_obj_info> *)param;
   l->push_back(info);
   return 0;
 }
 
-static int gc_list_entries(cls_method_context_t hctx, const string& marker,
+static int gc_list_entries(cls_method_ro_context_t hctx, const string& marker,
 			   uint32_t max, bool expired_only,
                            list<cls_rgw_gc_obj_info>& entries, bool *truncated, string& next_marker)
 {
@@ -4836,7 +4840,7 @@ static int gc_list_entries(cls_method_context_t hctx, const string& marker,
   return ret;
 }
 
-static int rgw_cls_gc_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_cls_gc_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   auto in_iter = in->cbegin();
@@ -4908,7 +4912,7 @@ static int rgw_cls_gc_remove(cls_method_context_t hctx, bufferlist *in, bufferli
   return gc_remove(hctx, op.tags);
 }
 
-static int rgw_cls_lc_get_entry(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_cls_lc_get_entry(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   auto in_iter = in->cbegin();
@@ -4969,7 +4973,7 @@ static int rgw_cls_lc_rm_entry(cls_method_context_t hctx, bufferlist *in, buffer
   return ret;
 }
 
-static int rgw_cls_lc_get_next_entry(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_cls_lc_get_next_entry(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   auto in_iter = in->cbegin();
@@ -5004,7 +5008,7 @@ static int rgw_cls_lc_get_next_entry(cls_method_context_t hctx, bufferlist *in, 
   return 0;
 }
 
-static int rgw_cls_lc_list_entries(cls_method_context_t hctx, bufferlist *in,
+static int rgw_cls_lc_list_entries(cls_method_ro_context_t hctx, bufferlist *in,
 				   bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -5067,7 +5071,7 @@ static int rgw_cls_lc_put_head(cls_method_context_t hctx, bufferlist *in, buffer
   return ret;
 }
 
-static int rgw_cls_lc_get_head(cls_method_context_t hctx, bufferlist *in,  bufferlist *out)
+static int rgw_cls_lc_get_head(cls_method_ro_context_t hctx, bufferlist *in,  bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   bufferlist bl;
@@ -5180,7 +5184,7 @@ static int rgw_reshard_add(cls_method_context_t hctx, bufferlist *in, bufferlist
   return ret;
 }
 
-static int rgw_reshard_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int rgw_reshard_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   cls_rgw_reshard_list_op op;
@@ -5216,7 +5220,7 @@ static int rgw_reshard_list(cls_method_context_t hctx, bufferlist *in, bufferlis
   return 0;
 }
 
-static int rgw_reshard_get(cls_method_context_t hctx, bufferlist *in,  bufferlist *out)
+static int rgw_reshard_get(cls_method_ro_context_t hctx, bufferlist *in,  bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
   auto in_iter = in->cbegin();
@@ -5326,7 +5330,7 @@ static int rgw_clear_bucket_resharding(cls_method_context_t hctx, bufferlist *in
   return write_bucket_header(hctx, &header);
 }
 
-static int rgw_guard_bucket_resharding(cls_method_context_t hctx, bufferlist *in,  bufferlist *out)
+static int rgw_guard_bucket_resharding(cls_method_ro_context_t hctx, bufferlist *in,  bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
 
@@ -5349,7 +5353,7 @@ static int rgw_guard_bucket_resharding(cls_method_context_t hctx, bufferlist *in
   return guard_bucket_resharding(hctx, header, op.ret_err);
 }
 
-static int rgw_get_bucket_resharding(cls_method_context_t hctx,
+static int rgw_get_bucket_resharding(cls_method_ro_context_t hctx,
 				     bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
