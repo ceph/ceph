@@ -1,17 +1,27 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild
+} from '@angular/core';
 
 import { ConfigurationService } from '~/app/shared/api/configuration.service';
 import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
+import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
+import { CdTableColumnSelectedFilter } from '~/app/shared/models/cd-table-column-filter';
 import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
 import { Permission } from '~/app/shared/models/permissions';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { ConfigurationOption } from '~/app/shared/services/configuration-resource-state.service';
+import { ConfigurationListStateService } from './configuration-list-state.service';
 
 const RGW = 'rgw';
 const COLLAPSED_VALUE_LIMIT = 5;
@@ -22,7 +32,7 @@ const COLLAPSED_VALUE_LIMIT = 5;
   styleUrls: ['./configuration.component.scss'],
   standalone: false
 })
-export class ConfigurationComponent extends ListWithDetails implements OnInit {
+export class ConfigurationComponent extends ListWithDetails implements OnInit, OnDestroy {
   permission: Permission;
   tableActions: CdTableAction[];
   data: any[] = [];
@@ -118,10 +128,14 @@ export class ConfigurationComponent extends ListWithDetails implements OnInit {
   public confValTpl: TemplateRef<any>;
   @ViewChild('confFlagTpl')
   public confFlagTpl: TemplateRef<any>;
+  @ViewChild(TableComponent)
+  public table?: TableComponent;
 
   constructor(
     private authStorageService: AuthStorageService,
     private configurationService: ConfigurationService,
+    private listStateService: ConfigurationListStateService,
+    private cdr: ChangeDetectorRef,
     public actionLabels: ActionLabelsI18n
   ) {
     super();
@@ -164,6 +178,23 @@ export class ConfigurationComponent extends ListWithDetails implements OnInit {
     ];
   }
 
+  ngOnDestroy(): void {
+    if (!this.table) {
+      return;
+    }
+    const selectedFilters: CdTableColumnSelectedFilter = {};
+    this.table.columnFilters.forEach((filter) => {
+      selectedFilters[filter.column.name] = filter.value?.raw;
+    });
+    this.listStateService.save({
+      search: this.table.search || '',
+      selectedFilters,
+      currentPage: this.table.model?.currentPage || 1,
+      pageLength: this.table.model?.pageLength || this.table.limit,
+      scrollY: this.getScrollContainer()?.scrollTop ?? window.scrollY
+    });
+  }
+
   isValueListExpanded(row: ConfigurationOption): boolean {
     return !!row && this.expandedValueLists.has(row.name);
   }
@@ -189,11 +220,56 @@ export class ConfigurationComponent extends ListWithDetails implements OnInit {
           ...configOption,
           cdLink: `/configuration/${encodeURIComponent(configOption.name)}`
         }));
+        this.restoreListState();
       },
       () => {
         context.error();
       }
     );
+  }
+
+  private restoreListState(): void {
+    const savedState = this.listStateService.get();
+    if (!savedState || !this.table) {
+      return;
+    }
+    this.listStateService.clear();
+
+    // Flush [data] binding so TableComponent.ngOnChanges -> useData() populates rows & filter options.
+    this.cdr.detectChanges();
+
+    this.table.search = savedState.search;
+    this.table.columnFilters.forEach((filter) => {
+      const raw = savedState.selectedFilters[filter.column.name];
+      this.table.selectedFilters[filter.column.name] = raw;
+      filter.value = raw !== undefined ? filter.options.find((opt) => opt.raw === raw) : undefined;
+    });
+    if (savedState.pageLength) {
+      this.table.model.pageLength = savedState.pageLength;
+      this.table.userConfig.limit = savedState.pageLength;
+    }
+    this.table.updateFilter();
+    this.table.doSorting();
+    const maxPage = Math.max(
+      1,
+      Math.ceil(this.table.rows.length / (this.table.model.pageLength || 1))
+    );
+    this.table.onPageChange(Math.min(Math.max(1, savedState.currentPage), maxPage));
+    this.cdr.detectChanges();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const container = this.getScrollContainer();
+        if (container) {
+          container.scrollTop = savedState.scrollY;
+        } else {
+          window.scrollTo(0, savedState.scrollY);
+        }
+      });
+    });
+  }
+
+  private getScrollContainer(): HTMLElement | null {
+    return document.querySelector<HTMLElement>('div.container-fluid.h-100');
   }
 
   isEditable(selection: CdTableSelection): boolean {
