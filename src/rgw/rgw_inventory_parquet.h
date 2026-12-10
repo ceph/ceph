@@ -4,14 +4,12 @@
 #pragma once
 
 #include <cstdint>
-#include <ctime>
 #include <memory>
-#include <optional>
-#include <string>
-#include <vector>
 
 #include <arrow/result.h>
 #include <arrow/status.h>
+
+#include "rgw_inventory_types.h"
 
 namespace arrow {
 class Schema;
@@ -19,40 +17,6 @@ namespace io { class OutputStream; }
 }
 
 namespace rgw::inventory {
-
-// one row per object version
-struct InventoryEntry {
-  std::string bucket;
-  std::string key;
-  std::optional<std::string> version_id;
-  std::optional<bool> is_latest;
-  std::optional<bool> is_delete_marker;
-  std::optional<int64_t> size;
-  std::optional<int64_t> last_modified_ms;   // epoch millis
-  std::optional<std::string> etag;
-  std::optional<std::string> storage_class;
-  std::optional<bool> is_multipart_uploaded;
-  // replication, encryption, object lock, tiering and bucket key status
-  // are not in the bucket index entry. their columns are written as nulls
-};
-
-struct FieldSelection {
-  bool version_id = false;
-  bool is_latest = false;
-  bool is_delete_marker = false;
-  bool size = false;
-  bool last_modified = false;
-  bool etag = false;
-  bool storage_class = false;
-  bool is_multipart_uploaded = false;
-  bool replication_status = false;
-  bool encryption_status = false;
-  bool object_lock_retain_until_date = false;
-  bool object_lock_mode = false;
-  bool object_lock_legal_hold_status = false;
-  bool intelligent_tiering_access_tier = false;
-  bool bucket_key_status = false;
-};
 
 // column names and types follow the AWS S3 Inventory parquet schema
 std::shared_ptr<arrow::Schema> build_inventory_schema(const FieldSelection& sel);

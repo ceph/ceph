@@ -61,16 +61,74 @@ void decode_enum(const char* name, E& val, const E (&values)[N], XMLObj* obj)
 
 bool is_valid_optional_field(const std::string& f)
 {
-  // VersionId / IsDeleteMarker are not selectable: AWS emits them
+  // VersionId / IsLatest / IsDeleteMarker are not selectable: AWS emits them
   // implicitly when IncludedObjectVersions is "All".
+  // Matches com.amazonaws.s3#InventoryOptionalField (19 values).
   static const std::set<std::string> valid = {
-    "Size", "LastModifiedDate", "StorageClass", "ETag",
-    "IsMultipartUploaded", "ReplicationStatus", "EncryptionStatus",
-    "ObjectLockRetainUntilDate", "ObjectLockMode",
-    "ObjectLockLegalHoldStatus", "IntelligentTieringAccessTier",
-    "BucketKeyStatus"
+    "Size",
+    "LastModifiedDate",
+    "StorageClass",
+    "ETag",
+    "IsMultipartUploaded",
+    "ReplicationStatus",
+    "EncryptionStatus",
+    "ObjectLockRetainUntilDate",
+    "ObjectLockMode",
+    "ObjectLockLegalHoldStatus",
+    "ObjectLockEventHoldStatus",
+    "ObjectLockEventHoldDuration",
+    "IntelligentTieringAccessTier",
+    "BucketKeyStatus",
+    "ChecksumAlgorithm",
+    "ObjectAccessControlList",
+    "ObjectOwner",
+    "LifecycleExpirationDate",
+    "IntelligentTieringReferenceDate",
   };
   return valid.count(f) > 0;
+}
+
+void Filter::decode_xml(XMLObj* obj)
+{
+  RGWXMLDecoder::decode_xml("Prefix", prefix, obj, true);
+}
+
+void Filter::dump_xml(Formatter* f) const
+{
+  encode_xml("Prefix", prefix, f);
+}
+
+void Encryption::decode_xml(XMLObj* obj)
+{
+  type = EncryptionType::None;
+  kms_key_id.clear();
+
+  XMLObj* sse_s3 = obj->find_first("SSE-S3");
+  XMLObj* sse_kms = obj->find_first("SSE-KMS");
+  if (sse_s3 && sse_kms) {
+    throw RGWXMLDecoder::err("Encryption cannot specify both SSE-S3 and SSE-KMS");
+  }
+  if (!sse_s3 && !sse_kms) {
+    throw RGWXMLDecoder::err("Encryption must specify either SSE-S3 or SSE-KMS");
+  }
+  if (sse_s3) {
+    type = EncryptionType::SSES3;
+  } else {
+    type = EncryptionType::SSEKMS;
+    RGWXMLDecoder::decode_xml("KeyId", kms_key_id, sse_kms, true);
+  }
+}
+
+void Encryption::dump_xml(Formatter* f) const
+{
+  if (type == EncryptionType::SSES3) {
+    f->open_object_section("SSE-S3");
+    f->close_section();
+  } else if (type == EncryptionType::SSEKMS) {
+    f->open_object_section("SSE-KMS");
+    encode_xml("KeyId", kms_key_id, f);
+    f->close_section();
+  }
 }
 
 void S3BucketDestination::decode_xml(XMLObj* obj)
@@ -80,6 +138,10 @@ void S3BucketDestination::decode_xml(XMLObj* obj)
   decode_enum("Format", format, {Format::CSV, Format::ORC, Format::Parquet},
               obj);
   RGWXMLDecoder::decode_xml("Prefix", prefix, obj);
+  encryption = Encryption{};
+  if (XMLObj* enc = obj->find_first("Encryption"); enc) {
+    encryption.decode_xml(enc);
+  }
 }
 
 void S3BucketDestination::dump_xml(Formatter* f) const
@@ -91,6 +153,11 @@ void S3BucketDestination::dump_xml(Formatter* f) const
   encode_xml("Format", to_string(format), f);
   if (!prefix.empty()) {
     encode_xml("Prefix", prefix, f);
+  }
+  if (encryption.enabled()) {
+    f->open_object_section("Encryption");
+    encryption.dump_xml(f);
+    f->close_section();
   }
 }
 
@@ -126,6 +193,11 @@ void Configuration::decode_xml(XMLObj* obj)
   RGWXMLDecoder::decode_xml("Schedule", schedule, obj, true);
   RGWXMLDecoder::decode_xml("Destination", destination, obj, true);
 
+  filter = Filter{};
+  if (XMLObj* filt = obj->find_first("Filter"); filt) {
+    filter.decode_xml(filt);
+  }
+
   // Unknown field names are kept here and rejected by validate().
   optional_fields.clear();
   XMLObjIter iter = obj->find("OptionalFields");
@@ -144,6 +216,11 @@ void Configuration::dump_xml(Formatter* f) const
 {
   encode_xml("Id", id, f);
   encode_xml("IsEnabled", enabled ? "true" : "false", f);
+  if (!filter.empty()) {
+    f->open_object_section("Filter");
+    filter.dump_xml(f);
+    f->close_section();
+  }
   encode_xml("IncludedObjectVersions", to_string(included_object_versions), f);
   f->open_object_section("Schedule");
   schedule.dump_xml(f);
@@ -171,12 +248,19 @@ int Configuration::validate(std::string* err) const
     if (err) *err = "Id must not contain '/' or '\\'";
     return -EINVAL;
   }
-  if (destination.s3.bucket_arn.rfind("arn:aws:s3:::", 0) != 0) {
+  if (destination.s3.bucket_arn.rfind("arn:aws:s3:::", 0) != 0 ||
+      destination.s3.bucket_name().empty()) {
     if (err) *err = "Destination bucket must be an ARN (arn:aws:s3:::bucket)";
     return -EINVAL;
   }
-  if (destination.s3.format != Format::Parquet) {
-    if (err) *err = "Only Parquet format is supported";
+  if (destination.s3.format != Format::Parquet &&
+      destination.s3.format != Format::CSV) {
+    if (err) *err = "Only Parquet and CSV formats are supported";
+    return -EINVAL;
+  }
+  if (destination.s3.encryption.type == EncryptionType::SSEKMS &&
+      destination.s3.encryption.kms_key_id.empty()) {
+    if (err) *err = "SSE-KMS encryption requires a non-empty KeyId";
     return -EINVAL;
   }
   for (const auto& field : optional_fields) {
@@ -195,6 +279,27 @@ int BucketConfigurations::add_or_replace(Configuration cfg)
   }
   configs[cfg.id] = std::move(cfg);
   return 0;
+}
+
+ListPage paginate_configurations(const BucketConfigurations& all,
+                                 const std::string& continuation_token,
+                                 size_t max_items)
+{
+  ListPage page;
+  if (max_items == 0) {
+    max_items = BucketConfigurations::LIST_PAGE_SIZE;
+  }
+  auto it = continuation_token.empty()
+                ? all.configs.begin()
+                : all.configs.upper_bound(continuation_token);
+  for (; it != all.configs.end() && page.items.size() < max_items; ++it) {
+    page.items.push_back(&it->second);
+  }
+  if (it != all.configs.end() && !page.items.empty()) {
+    page.is_truncated = true;
+    page.next_continuation_token = page.items.back()->id;
+  }
+  return page;
 }
 
 int decode_bucket_inventory(const std::map<std::string, bufferlist>& attrs,

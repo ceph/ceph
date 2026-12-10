@@ -25,9 +25,7 @@
 #include <common/errno.h>
 #include "include/random.h"
 #include "cls/lock/cls_lock_client.h"
-#ifdef _ARROW_EXIST
 #include "rgw_inventory.h"
-#endif
 #include "rgw_perf_counters.h"
 #include "rgw_asio_thread.h"
 #include "rgw_common.h"
@@ -1966,7 +1964,6 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
     return ret;
   }
 
-#ifdef _ARROW_EXIST
   // s3 inventory uses the lc work list; skip if the bucket was recreated.
   // an inventory failure is logged but doesn't fail the lc pass, so the
   // lifecycle rules of the bucket still run
@@ -1983,7 +1980,6 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
       return 0;
     }
   }
-#endif
 
   /*
    * Validate the bucket before initializing per-bucket LC counters or
@@ -3269,7 +3265,6 @@ int RGWLC::remove_bucket_config(const DoutPrefixProvider* dpp, optional_yield y,
     }
   }
 
-#ifdef _ARROW_EXIST
   // keep the entry while the bucket has inventory configs
   if (rgw::inventory::bucket_has_inventory(attrs)) {
     ldpp_dout(dpp, 20) << "RGWLC::remove_bucket_config(): bucket=" << b.name
@@ -3277,7 +3272,6 @@ int RGWLC::remove_bucket_config(const DoutPrefixProvider* dpp, optional_yield y,
                        << " lifecycle work-list entry" << dendl;
     return ret;
   }
-#endif
 
   ret = guard_lc_modify(dpp, driver, sal_lc.get(), b, cookie,
 			[&](rgw::sal::Lifecycle* sal_lc, const string& oid,

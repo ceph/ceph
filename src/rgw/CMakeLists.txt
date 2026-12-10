@@ -166,14 +166,17 @@ set(librgw_common_srcs
   rgw_bucket_sync.cc
   rgw_rest_restore.cc)
 
-# s3 inventory writes parquet, so it is only built with arrow
+# s3 inventory (CSV works unconditionally; Parquet writer requires Arrow)
+list(APPEND librgw_common_srcs
+  rgw_inventory_s3.cc
+  rgw_inventory_manifest.cc
+  rgw_inventory_csv.cc
+  rgw_inventory.cc
+  rgw_rest_inventory.cc)
+
 if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
   list(APPEND librgw_common_srcs
-    rgw_inventory_s3.cc
-    rgw_inventory_manifest.cc
-    rgw_inventory_parquet.cc
-    rgw_inventory.cc
-    rgw_rest_inventory.cc)
+    rgw_inventory_parquet.cc)
 endif()
 
 list(APPEND librgw_common_srcs
@@ -400,6 +403,7 @@ target_link_libraries(rgw_common
     dmclock::dmclock
     ${CURL_LIBRARIES}
     ${EXPAT_LIBRARIES}
+    ZLIB::ZLIB
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
     ${S3VECTOR_ARROW_LIBRARIES}
@@ -515,6 +519,7 @@ if(WITH_RADOSGW_STANDALONE)
     dmclock::dmclock
     ${CURL_LIBRARIES}
     ${EXPAT_LIBRARIES}
+    ZLIB::ZLIB
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
     ${S3VECTOR_ARROW_LIBRARIES}
@@ -844,7 +849,7 @@ set(rgw_schedulers_srcs
 
 add_library(rgw_schedulers STATIC ${rgw_schedulers_srcs})
 target_link_libraries(rgw_schedulers
-  PUBLIC dmclock::dmclock Boost::context)
+  PUBLIC dmclock::dmclock Boost::context ceph-common)
 if(COMPILER_SUPPORTS_VLA_ERROR)
   target_compile_options(rgw_schedulers PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Werror=vla>)

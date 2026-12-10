@@ -19,7 +19,9 @@ using ceph::crypto::MD5;
 
 namespace rgw::inventory {
 
-std::string build_file_schema(const FieldSelection& sel)
+namespace {
+
+std::string build_parquet_file_schema(const FieldSelection& sel)
 {
   std::string s = "message s3.inventory {";
   s += "  required binary bucket (STRING);";
@@ -50,12 +52,70 @@ std::string build_file_schema(const FieldSelection& sel)
     s += "  optional binary object_lock_mode (STRING);";
   if (sel.object_lock_legal_hold_status)
     s += "  optional binary object_lock_legal_hold_status (STRING);";
+  if (sel.object_lock_event_hold_status)
+    s += "  optional binary object_lock_event_hold_status (STRING);";
+  if (sel.object_lock_event_hold_duration)
+    s += "  optional int64 object_lock_event_hold_duration;";
   if (sel.intelligent_tiering_access_tier)
     s += "  optional binary intelligent_tiering_access_tier (STRING);";
   if (sel.bucket_key_status)
     s += "  optional binary bucket_key_status (STRING);";
+  if (sel.checksum_algorithm)
+    s += "  optional binary checksum_algorithm (STRING);";
+  if (sel.object_access_control_list)
+    s += "  optional binary object_access_control_list (STRING);";
+  if (sel.object_owner)
+    s += "  optional binary object_owner (STRING);";
+  if (sel.lifecycle_expiration_date)
+    s += "  optional int64 lifecycle_expiration_date (TIMESTAMP(MILLIS,true));";
+  if (sel.intelligent_tiering_reference_date)
+    s += "  optional int64 intelligent_tiering_reference_date (TIMESTAMP(MILLIS,true));";
   s += "}";
   return s;
+}
+
+std::string build_csv_file_schema(const FieldSelection& sel)
+{
+  std::string s = "Bucket, Key";
+  auto add = [&](bool enabled, const char* name) {
+    if (enabled) {
+      s += ", ";
+      s += name;
+    }
+  };
+  add(sel.version_id, "VersionId");
+  add(sel.is_latest, "IsLatest");
+  add(sel.is_delete_marker, "IsDeleteMarker");
+  add(sel.size, "Size");
+  add(sel.last_modified, "LastModifiedDate");
+  add(sel.etag, "ETag");
+  add(sel.storage_class, "StorageClass");
+  add(sel.is_multipart_uploaded, "IsMultipartUploaded");
+  add(sel.replication_status, "ReplicationStatus");
+  add(sel.encryption_status, "EncryptionStatus");
+  add(sel.object_lock_retain_until_date, "ObjectLockRetainUntilDate");
+  add(sel.object_lock_mode, "ObjectLockMode");
+  add(sel.object_lock_legal_hold_status, "ObjectLockLegalHoldStatus");
+  add(sel.object_lock_event_hold_status, "ObjectLockEventHoldStatus");
+  add(sel.object_lock_event_hold_duration, "ObjectLockEventHoldDuration");
+  add(sel.intelligent_tiering_access_tier, "IntelligentTieringAccessTier");
+  add(sel.bucket_key_status, "BucketKeyStatus");
+  add(sel.checksum_algorithm, "ChecksumAlgorithm");
+  add(sel.object_access_control_list, "ObjectAccessControlList");
+  add(sel.object_owner, "ObjectOwner");
+  add(sel.lifecycle_expiration_date, "LifecycleExpirationDate");
+  add(sel.intelligent_tiering_reference_date, "IntelligentTieringReferenceDate");
+  return s;
+}
+
+} // anonymous namespace
+
+std::string build_file_schema(const FieldSelection& sel, Format format)
+{
+  if (format == Format::CSV) {
+    return build_csv_file_schema(sel);
+  }
+  return build_parquet_file_schema(sel);
 }
 
 std::string md5_hex(std::string_view s)
@@ -75,11 +135,12 @@ std::string inventory_config_prefix(const std::string& prefix,
   return (prefix.empty() ? "" : prefix + "/") + source + "/" + config_id + "/";
 }
 
-std::string inventory_data_key(const std::string& config_prefix)
+std::string inventory_data_key(const std::string& config_prefix, Format format)
 {
   uuid_d uuid;
   uuid.generate_random();
-  return config_prefix + "data/" + uuid.to_string() + ".parquet";
+  const char* ext = (format == Format::CSV) ? ".csv.gz" : ".parquet";
+  return config_prefix + "data/" + uuid.to_string() + ext;
 }
 
 std::string inventory_run_prefix(const std::string& config_prefix, time_t now)

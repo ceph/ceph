@@ -10,12 +10,14 @@
 #include <map>
 #include <string_view>
 #include <tuple>
+#include <vector>
 
 namespace rgw::inventory {
 
 std::shared_ptr<arrow::Schema> build_inventory_schema(const FieldSelection& sel)
 {
   std::vector<std::shared_ptr<arrow::Field>> fields;
+  auto ts_type = arrow::timestamp(arrow::TimeUnit::MILLI, "UTC");
   // bucket and key are always present and required
   fields.push_back(arrow::field("bucket", arrow::utf8(), /*nullable=*/false));
   fields.push_back(arrow::field("key", arrow::utf8(), /*nullable=*/false));
@@ -29,8 +31,7 @@ std::shared_ptr<arrow::Schema> build_inventory_schema(const FieldSelection& sel)
   if (sel.size)
     fields.push_back(arrow::field("size", arrow::int64()));
   if (sel.last_modified)
-    fields.push_back(arrow::field(
-      "last_modified_date", arrow::timestamp(arrow::TimeUnit::MILLI, "UTC")));
+    fields.push_back(arrow::field("last_modified_date", ts_type));
   if (sel.etag)
     fields.push_back(arrow::field("e_tag", arrow::utf8()));
   if (sel.storage_class)
@@ -42,17 +43,29 @@ std::shared_ptr<arrow::Schema> build_inventory_schema(const FieldSelection& sel)
   if (sel.encryption_status)
     fields.push_back(arrow::field("encryption_status", arrow::utf8()));
   if (sel.object_lock_retain_until_date)
-    fields.push_back(arrow::field(
-      "object_lock_retain_until_date",
-      arrow::timestamp(arrow::TimeUnit::MILLI, "UTC")));
+    fields.push_back(arrow::field("object_lock_retain_until_date", ts_type));
   if (sel.object_lock_mode)
     fields.push_back(arrow::field("object_lock_mode", arrow::utf8()));
   if (sel.object_lock_legal_hold_status)
     fields.push_back(arrow::field("object_lock_legal_hold_status", arrow::utf8()));
+  if (sel.object_lock_event_hold_status)
+    fields.push_back(arrow::field("object_lock_event_hold_status", arrow::utf8()));
+  if (sel.object_lock_event_hold_duration)
+    fields.push_back(arrow::field("object_lock_event_hold_duration", arrow::int64()));
   if (sel.intelligent_tiering_access_tier)
     fields.push_back(arrow::field("intelligent_tiering_access_tier", arrow::utf8()));
   if (sel.bucket_key_status)
     fields.push_back(arrow::field("bucket_key_status", arrow::utf8()));
+  if (sel.checksum_algorithm)
+    fields.push_back(arrow::field("checksum_algorithm", arrow::utf8()));
+  if (sel.object_access_control_list)
+    fields.push_back(arrow::field("object_access_control_list", arrow::utf8()));
+  if (sel.object_owner)
+    fields.push_back(arrow::field("object_owner", arrow::utf8()));
+  if (sel.lifecycle_expiration_date)
+    fields.push_back(arrow::field("lifecycle_expiration_date", ts_type));
+  if (sel.intelligent_tiering_reference_date)
+    fields.push_back(arrow::field("intelligent_tiering_reference_date", ts_type));
 
   return arrow::schema(std::move(fields));
 }
@@ -63,15 +76,28 @@ struct ParquetInventoryWriter::Impl {
   std::unique_ptr<parquet::arrow::FileWriter> writer;
 
   arrow::StringBuilder bucket, key, version_id, etag, storage_class;
+  arrow::StringBuilder replication_status, encryption_status;
+  arrow::StringBuilder object_lock_mode, object_lock_legal_hold_status;
+  arrow::StringBuilder object_lock_event_hold_status;
+  arrow::StringBuilder intelligent_tiering_access_tier, bucket_key_status;
+  arrow::StringBuilder checksum_algorithm, object_access_control_list;
+  arrow::StringBuilder object_owner;
   arrow::BooleanBuilder is_latest, is_delete_marker, is_multipart_uploaded;
-  arrow::Int64Builder size;
+  arrow::Int64Builder size, object_lock_event_hold_duration;
   arrow::TimestampBuilder last_modified{
+      arrow::timestamp(arrow::TimeUnit::MILLI, "UTC"),
+      arrow::default_memory_pool()};
+  arrow::TimestampBuilder object_lock_retain_until_date{
+      arrow::timestamp(arrow::TimeUnit::MILLI, "UTC"),
+      arrow::default_memory_pool()};
+  arrow::TimestampBuilder lifecycle_expiration_date{
+      arrow::timestamp(arrow::TimeUnit::MILLI, "UTC"),
+      arrow::default_memory_pool()};
+  arrow::TimestampBuilder intelligent_tiering_reference_date{
       arrow::timestamp(arrow::TimeUnit::MILLI, "UTC"),
       arrow::default_memory_pool()};
   int64_t pending = 0;
 
-  // the columns filled from InventoryEntry, by column name. any other
-  // column in the schema is written as nulls
   std::map<std::string_view, arrow::ArrayBuilder*> builders() {
     return {
       {"bucket", &bucket},
@@ -84,6 +110,20 @@ struct ParquetInventoryWriter::Impl {
       {"e_tag", &etag},
       {"storage_class", &storage_class},
       {"is_multipart_uploaded", &is_multipart_uploaded},
+      {"replication_status", &replication_status},
+      {"encryption_status", &encryption_status},
+      {"object_lock_retain_until_date", &object_lock_retain_until_date},
+      {"object_lock_mode", &object_lock_mode},
+      {"object_lock_legal_hold_status", &object_lock_legal_hold_status},
+      {"object_lock_event_hold_status", &object_lock_event_hold_status},
+      {"object_lock_event_hold_duration", &object_lock_event_hold_duration},
+      {"intelligent_tiering_access_tier", &intelligent_tiering_access_tier},
+      {"bucket_key_status", &bucket_key_status},
+      {"checksum_algorithm", &checksum_algorithm},
+      {"object_access_control_list", &object_access_control_list},
+      {"object_owner", &object_owner},
+      {"lifecycle_expiration_date", &lifecycle_expiration_date},
+      {"intelligent_tiering_reference_date", &intelligent_tiering_reference_date},
     };
   }
 };
@@ -166,6 +206,59 @@ arrow::Status ParquetInventoryWriter::append(const InventoryEntry& e)
   if (sel_.is_multipart_uploaded) {
     ARROW_RETURN_NOT_OK(append_opt(im.is_multipart_uploaded,
                                    e.is_multipart_uploaded));
+  }
+  if (sel_.replication_status) {
+    ARROW_RETURN_NOT_OK(append_opt(im.replication_status,
+                                   e.replication_status));
+  }
+  if (sel_.encryption_status) {
+    ARROW_RETURN_NOT_OK(append_opt(im.encryption_status,
+                                   e.encryption_status));
+  }
+  if (sel_.object_lock_retain_until_date) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_lock_retain_until_date,
+                                   e.object_lock_retain_until_date_ms));
+  }
+  if (sel_.object_lock_mode) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_lock_mode, e.object_lock_mode));
+  }
+  if (sel_.object_lock_legal_hold_status) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_lock_legal_hold_status,
+                                   e.object_lock_legal_hold_status));
+  }
+  if (sel_.object_lock_event_hold_status) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_lock_event_hold_status,
+                                   e.object_lock_event_hold_status));
+  }
+  if (sel_.object_lock_event_hold_duration) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_lock_event_hold_duration,
+                                   e.object_lock_event_hold_duration));
+  }
+  if (sel_.intelligent_tiering_access_tier) {
+    ARROW_RETURN_NOT_OK(append_opt(im.intelligent_tiering_access_tier,
+                                   e.intelligent_tiering_access_tier));
+  }
+  if (sel_.bucket_key_status) {
+    ARROW_RETURN_NOT_OK(append_opt(im.bucket_key_status, e.bucket_key_status));
+  }
+  if (sel_.checksum_algorithm) {
+    ARROW_RETURN_NOT_OK(append_opt(im.checksum_algorithm,
+                                   e.checksum_algorithm));
+  }
+  if (sel_.object_access_control_list) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_access_control_list,
+                                   e.object_access_control_list));
+  }
+  if (sel_.object_owner) {
+    ARROW_RETURN_NOT_OK(append_opt(im.object_owner, e.object_owner));
+  }
+  if (sel_.lifecycle_expiration_date) {
+    ARROW_RETURN_NOT_OK(append_opt(im.lifecycle_expiration_date,
+                                   e.lifecycle_expiration_date_ms));
+  }
+  if (sel_.intelligent_tiering_reference_date) {
+    ARROW_RETURN_NOT_OK(append_opt(im.intelligent_tiering_reference_date,
+                                   e.intelligent_tiering_reference_date_ms));
   }
 
   ++im.pending;

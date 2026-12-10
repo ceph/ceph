@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "include/encoding.h"
 #include "rgw_xml.h"
@@ -33,9 +34,62 @@ enum class Frequency : uint8_t {
   Weekly,
 };
 
+enum class EncryptionType : uint8_t {
+  None = 0,
+  SSES3,
+  SSEKMS,
+};
+
 std::string_view to_string(Format f);
 std::string_view to_string(ObjectVersions v);
 std::string_view to_string(Frequency f);
+
+// Filter.Prefix
+struct Filter {
+  std::string prefix;
+
+  bool empty() const { return prefix.empty(); }
+
+  void encode(bufferlist& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(prefix, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(bufferlist::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(prefix, bl);
+    DECODE_FINISH(bl);
+  }
+  void decode_xml(XMLObj* obj);
+  void dump_xml(Formatter* f) const;
+};
+WRITE_CLASS_ENCODER(Filter)
+
+// Destination.S3BucketDestination.Encryption
+struct Encryption {
+  EncryptionType type{EncryptionType::None};
+  std::string kms_key_id;  // required when type == EncryptionType::SSEKMS
+
+  bool enabled() const { return type != EncryptionType::None; }
+
+  void encode(bufferlist& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(static_cast<uint8_t>(type), bl);
+    encode(kms_key_id, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(bufferlist::const_iterator& bl) {
+    DECODE_START(1, bl);
+    uint8_t t = 0;
+    decode(t, bl);
+    type = static_cast<EncryptionType>(t);
+    decode(kms_key_id, bl);
+    DECODE_FINISH(bl);
+  }
+  void decode_xml(XMLObj* obj);
+  void dump_xml(Formatter* f) const;
+};
+WRITE_CLASS_ENCODER(Encryption)
 
 // Destination.S3BucketDestination
 struct S3BucketDestination {
@@ -43,23 +97,30 @@ struct S3BucketDestination {
   std::string bucket_arn;   // "arn:aws:s3:::bucket-name"
   Format format{Format::Parquet};
   std::string prefix;
+  Encryption encryption;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(account_id, bl);
     encode(bucket_arn, bl);
     encode(static_cast<uint8_t>(format), bl);
     encode(prefix, bl);
+    encode(encryption, bl);
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(account_id, bl);
     decode(bucket_arn, bl);
     uint8_t f;
     decode(f, bl);
     format = static_cast<Format>(f);
     decode(prefix, bl);
+    if (struct_v >= 2) {
+      decode(encryption, bl);
+    } else {
+      encryption = Encryption{};
+    }
     DECODE_FINISH(bl);
   }
   void decode_xml(XMLObj* obj);
@@ -123,19 +184,21 @@ struct Configuration {
   Schedule schedule;
   Destination destination;
   std::set<std::string> optional_fields;
+  Filter filter;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(id, bl);
     encode(enabled, bl);
     encode(static_cast<uint8_t>(included_object_versions), bl);
     encode(schedule, bl);
     encode(destination, bl);
     encode(optional_fields, bl);
+    encode(filter, bl);
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(id, bl);
     decode(enabled, bl);
     uint8_t versions;
@@ -144,10 +207,15 @@ struct Configuration {
     decode(schedule, bl);
     decode(destination, bl);
     decode(optional_fields, bl);
+    if (struct_v >= 2) {
+      decode(filter, bl);
+    } else {
+      filter = Filter{};
+    }
     DECODE_FINISH(bl);
   }
   // throws RGWXMLDecoder::err on a missing element or an unknown
-  // IncludedObjectVersions/Frequency/Format value
+  // IncludedObjectVersions/Frequency/Format/Encryption value
   void decode_xml(XMLObj* obj);
   void dump_xml(Formatter* f) const;
 
@@ -159,6 +227,7 @@ WRITE_CLASS_ENCODER(Configuration)
 // Bucket-level container stored in RGW_ATTR_INVENTORY
 struct BucketConfigurations {
   static constexpr size_t MAX_CONFIGS = 1000;  // AWS limit
+  static constexpr size_t LIST_PAGE_SIZE = 100;  // AWS ListBucketInventoryConfigurations page size
   std::map<std::string, Configuration> configs;
 
   void encode(bufferlist& bl) const {
@@ -181,6 +250,18 @@ struct BucketConfigurations {
   }
 };
 WRITE_CLASS_ENCODER(BucketConfigurations)
+
+struct ListPage {
+  std::vector<const Configuration*> items;
+  bool is_truncated{false};
+  std::string next_continuation_token;
+};
+
+// Paginate bucket inventory configurations in sorted ID order, returning at
+// most `max_items` entries strictly after `continuation_token`.
+ListPage paginate_configurations(const BucketConfigurations& all,
+                                 const std::string& continuation_token,
+                                 size_t max_items = BucketConfigurations::LIST_PAGE_SIZE);
 
 bool is_valid_optional_field(const std::string& f);
 

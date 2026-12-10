@@ -134,6 +134,7 @@ public:
 // GET /bucket?inventory
 class RGWListBucketInventoryOp : public RGWOp {
   BucketConfigurations configs;
+  std::string continuation_token;
 public:
   int verify_permission(optional_yield y) override {
     return check_bucket_permission(
@@ -141,6 +142,7 @@ public:
   }
   void pre_exec() override { rgw_bucket_object_pre_exec(s); }
   void execute(optional_yield y) override {
+    continuation_token = s->info.args.get("continuation-token");
     op_ret = load_inventory_attr(this, s->bucket_attrs, configs);
     if (op_ret == -ENOENT) {
       op_ret = 0;  // empty list
@@ -187,19 +189,13 @@ void RGWPutBucketInventoryOp::execute(optional_yield y)
     return;
   }
 
-  // reject what we don't implement rather than ignore it and deliver
-  // something else than what was asked for
-  XMLObj* root = parser.find_first("InventoryConfiguration");
-  XMLObj* dest_obj = root->find_first("Destination")->find_first(
-      "S3BucketDestination");
-  if (root->find_first("Filter") || dest_obj->find_first("Encryption")) {
-    s->err.message = "Filter and Encryption are not supported";
-    op_ret = -ERR_NOT_IMPLEMENTED;
+  const std::string url_id = s->info.args.get("id");
+  if (url_id.empty()) {
+    s->err.message = "id parameter is required";
+    op_ret = -EINVAL;
     return;
   }
-
-  const std::string url_id = s->info.args.get("id");
-  if (!url_id.empty() && url_id != config.id) {
+  if (url_id != config.id) {
     s->err.message = "The id in the request does not match the id in the body";
     op_ret = -EINVAL;
     return;
@@ -211,6 +207,14 @@ void RGWPutBucketInventoryOp::execute(optional_yield y)
     s->err.message = err;
     return;
   }
+
+#ifndef _ARROW_EXIST
+  if (config.destination.s3.format == rgw::inventory::Format::Parquet) {
+    s->err.message = "Parquet format is not supported in this build (Arrow disabled)";
+    op_ret = -ERR_NOT_IMPLEMENTED;
+    return;
+  }
+#endif
 
   // only same-cluster destinations are supported
   std::unique_ptr<rgw::sal::Bucket> dest;
@@ -232,6 +236,12 @@ void RGWPutBucketInventoryOp::execute(optional_yield y)
   if (dest->get_key() == s->bucket->get_key()) {
     s->err.message = "Destination bucket must differ from the source bucket";
     op_ret = -EINVAL;
+    return;
+  }
+
+  op_ret = rgw::inventory::verify_destination_account(dest.get(), config, &err);
+  if (op_ret < 0) {
+    s->err.message = err;
     return;
   }
 
@@ -359,18 +369,24 @@ void RGWListBucketInventoryOp::send_response()
   if (op_ret) {
     return;
   }
+  const auto page = rgw::inventory::paginate_configurations(
+      configs, continuation_token);
   dump_start(s);
   auto f = s->formatter;
   f->open_object_section_in_ns("ListInventoryConfigurationsResult",
                                XMLNS_AWS_S3);
-  for (const auto& [id, cfg] : configs.configs) {
+  if (!continuation_token.empty()) {
+    encode_xml("ContinuationToken", continuation_token, f);
+  }
+  for (const auto* cfg : page.items) {
     f->open_object_section("InventoryConfiguration");
-    cfg.dump_xml(f);
+    cfg->dump_xml(f);
     f->close_section();
   }
-  // at most MAX_CONFIGS (1000) configurations are stored per bucket, so
-  // they are all returned in one response
-  encode_xml("IsTruncated", "false", f);
+  encode_xml("IsTruncated", page.is_truncated ? "true" : "false", f);
+  if (page.is_truncated) {
+    encode_xml("NextContinuationToken", page.next_continuation_token, f);
+  }
   f->close_section();
   rgw_flush_formatter_and_reset(s, f);
 }
