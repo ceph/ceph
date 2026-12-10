@@ -4,3 +4,8 @@ tasks:
       - ceph fs dump
       - ceph --format=json fs dump | jq -e ".filesystems | length == 1"
       - while ! ceph --format=json mds versions | jq -e ". | add == 4"; do sleep 1; done
+      # the mon replaces an active MDS that has no mds_join_fs affinity with a
+      # standby that has it, so wait for all MDSs to have it before mounting
+      - while ! ceph --format=json fs dump | jq -e '.filesystems[0].id as $id | [.standbys[], .filesystems[0].mdsmap.info[]] | length == 4 and all(.join_fscid == $id)'; do sleep 1; done
+- fs.ready:
+    timeout: 300
