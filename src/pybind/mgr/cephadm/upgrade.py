@@ -2582,9 +2582,17 @@ class CephadmUpgrade:
         osdmap = self.mgr.get("osd_map")
         osd_min_name = osdmap.get("require_osd_release", "argonaut")
         osd_min = ceph_release_to_major(osd_min_name)
-        if osd_min < int(target_major):
+        # Sparse reads arrive within a release, so require-osd-release is
+        # also run when require_osd_release is unchanged (an upgrade within
+        # a release) if it would enable them.
+        enable_sparse_reads = (
+            int(target_major) >= ceph_release_to_major('umbrella')
+            and 'sparse_reads' not in osdmap.get('flags', '').split(',')
+        )
+        if osd_min < int(target_major) or enable_sparse_reads:
             logger.info(
-                f'Upgrade: Setting require_osd_release to {target_major} {target_major_name}')
+                f'Upgrade: Setting require_osd_release to {target_major} {target_major_name}'
+                + (' and enabling sparse reads' if enable_sparse_reads else ''))
             try:
                 ret, out, err = self.mgr.check_mon_command({
                     'prefix': 'osd require-osd-release',
