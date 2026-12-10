@@ -15,16 +15,17 @@ that was just released (X-1).2.0.
 Versions and tags
 -----------------
 
-- [x] Update CMakeLists.txt VERSION (right at the top to X.0.0)
+- [x] Update the VERSION file at the top of the tree to X.0.0-dev. CMake reads this file. See :ref:`dev-release-versioning`.
 - [x] Update src/librbd/CMakeLists.txt VERSION (librbd target at the bottom to 1.X.0)
-- [x] Update src/ceph_release with the new release name, number, and type ('dev')
-- [ ] Initial tag vX.0.0 so that we can distinguish from (and sort after) the backported (X-1).2.Z versions.
+- [x] Add the new release name to ``ceph_release_t`` in src/common/ceph_releases.h. The release number and the type ('dev') come from the VERSION file.
+- [x] Do not tag the start of development: no tag vX.0.0 and no tag vX.0.0-dev. The VERSION file sorts ``main`` after the backported (X-1) versions. A tag vX.0.0 marks a stable release for ``src/script/redmine-upkeep.py`` and for the container tools. See "Git tags" in :ref:`dev-release-versioning`.
 
 .. note::
 
-    - Tags must be annotated as CMake determines ``CEPH_GIT_NICE_VER`` by calling ``git describe --always``.
-    - vX.0.0 are special ones in the sense they are pushed manually (unlike vX.1.Z and vX.2.Z which are handled by Jenkins).
-    - vX.0.0 should point to a commit before the first one in a kickoff branch.
+    - CMake takes the version from the ``VERSION`` file. It does not use tag ancestry.
+      A commit with the exact tag ``v<VERSION>`` builds with no ``+<N>.g<sha>`` build metadata.
+      ``N`` is the number of commits of ``HEAD``. SemVer ignores build metadata when it compares versions.
+    - Create an annotated tag ``v<VERSION>`` only for a version that is released, for example ``vX.0.0-rc.1`` or ``vX.1.0``.
 
 Define release names and constants
 ----------------------------------
@@ -112,9 +113,10 @@ QA suite
 - [x] create qa/workunits/test_telemetry_(X-1)_x.sh
 - [x] create qa/suites/upgrade/(X-1)-x
 - [x] remove qa/suites/upgrade/(X-3)-x-*
+- [x] run ``src/script/check_qa_upgrade_suites.py``. It reports upgrade suites that are older than N-2 for the new VERSION.
 - [x] update qa/fs/upgrade/ to remove (X-3) and add (X-1); check with fs team to confirm / help
-- [x] update qa/ upgrade suites require-osd-release calls to X
-- [x] create qa/releases/X.yaml
+- [x] update qa/ upgrade suites require-osd-release calls to X (``src/script/check_qa_upgrade_suites.py`` lists the calls that still name an older release)
+- [x] create qa/releases/X.yaml (``src/script/check_qa_upgrade_suites.py`` reports a missing file)
 - [x] create qa/suites/rados/thrash-old-clients/1-install/(X-1).yaml
 - [x] update qa/suites/rados/encoder/1-task.yaml to remove (X-3) and add X
 - [x] update qa/suites/rados/upgrade/require-osd-release/tasks.yaml to install (X-1) and set require-osd-release X
@@ -128,11 +130,12 @@ In the `ceph/ceph-build.git` repo:
 - [x] add the version -> X mapping (`release_from_version()` in `scripts/build_utils.sh`)
 - [x] add the option for X (`case $RELEASE_BRANCH` in `ceph-dev-build/build/build_osc`)
 - [x] add the option for X (`case $RELEASE_BRANCH` in `ceph-dev-build/build/setup_osc`)
+- [x] make sure that the release jobs change the ``VERSION`` file and use a full clone. See "Tools outside the tree" in :ref:`dev-release-versioning`.
 - [x] grep for previous release and add relevant build targets (e.g. for reef https://github.com/ceph/ceph-build/pull/2076 and https://github.com/ceph/ceph-build/pull/2119 and https://github.com/ceph/ceph-build/pull/2315)
 
 CBT
 ---
-Completed once ``src/ceph_release`` has been updated to X:
+Completed once the VERSION file and ``ceph_release_t`` have been updated to X:
 
 - [x] create CBT branch for new release at https://github.com/ceph/cbt/tree/main
 - [x] add mapping X -> release name to `CBT_RELEASE_MAP` in `ceph/qa/tasks/cbt.py`
@@ -145,7 +148,8 @@ After dev freeze
 
 - [ ] create branch for new release
 - [ ] open the Branch Protection settings of the Ceph repo.  Duplicate settings to the new release branch.
-- [ ] create vX.3.0 annotated tag on ``main`` so upgrades from new release to main are not wrongly considered downgrades.
+- [ ] set VERSION on ``main`` to (X+1).0.0-dev so upgrades from the new release to ``main`` are not considered downgrades. No tag is necessary. Add the name of release X+1 to ``ceph_release_t`` in the same commit.
+- [ ] After the bump, run ``src/script/check_qa_upgrade_suites.py``. cephadm upgrade checks accept ``-dev`` and ``-rc.N`` versions (see ``CephVersion`` in ``src/pybind/mgr/cephadm/utils.py``).
 - [ ] remove ``doc/releases/*.rst``. This should leave behind ``doc/releases/releases.yml`` which is used for doc building purposes. See also commit 33d63c3 ("doc: remove release notes for release branch") for details.
 - [ ] remove ``.github/workflows``. ``main`` is authoritative for workflows; avoid possible confusion/conflicts.
 - [ ] remove ``.github/pull_request_template.md``. Backports do not use it.
@@ -158,7 +162,7 @@ After dev freeze
 First release candidate
 =======================
 
-- [ ] src/ceph_release: change type to `rc`
+- [ ] VERSION: change the pre-release part to `-rc.1` (X.0.0-rc.1). The release type becomes `rc`.
 - [ ] opt-in to all telemetry channels, generate telemetry reports, and verify no sensitive details (like pools names) are collected
 - [ ] check if new pool flags exist in pg_pool_t (osd/osd_types.h), and add them to telemetry's basic_pool_flags collection, in case they are not sensitive
 
@@ -166,7 +170,7 @@ First release candidate
 First stable release
 ====================
 
-- [ ] src/ceph_release: change type `stable`
+- [ ] VERSION: set the version to X.1.0, the first stable version of the scheme. The release type becomes `stable`.
 - [ ] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 - [ ] src/cephadm/cephadmlib/constants.py: update `LATEST_STABLE_RELEASE`
 - [ ] src/cephadm/cephadmlib/constants.py: set DEFAULT_IMAGE 'quay.io/ceph/ceph:vX' (e.g. v21 for Umbrella)
