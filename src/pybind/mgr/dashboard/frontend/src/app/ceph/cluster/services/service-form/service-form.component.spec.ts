@@ -1062,6 +1062,48 @@ x4Ea7kGVgx9kWh5XjWz9wjZvY49UKIT5ppIAWPMbLl3UpfckiuNhTA==
         }, 0);
       });
 
+      it('should keep smb spec fields the form does not manage', (done) => {
+        const mockService = {
+          service_type: 'smb',
+          service_id: 'cls1',
+          unmanaged: false,
+          placement: { count: 1 },
+          spec: {
+            cluster_id: 'cls1',
+            config_uri: 'rados://.smb/cls1/config.smb',
+            features: ['clustered'],
+            cluster_lock_uri: 'rados://.smb/cls1/cluster.meta.lock',
+            cluster_meta_uri: 'rados://.smb/cls1/cluster.meta.json',
+            cluster_public_addrs: [{ address: '192.168.76.10/24' }]
+          }
+        };
+        const paginate_obs = new PaginateObservable<any>(of([mockService]));
+        spyOn(cephServiceService, 'list').and.returnValue(paginate_obs);
+        spyOn(cephServiceService, 'update').and.stub();
+
+        component.serviceType = 'smb';
+        component.ngOnInit();
+
+        setTimeout(() => {
+          formHelper.setValue('count', 3);
+          component.onSubmit();
+          expect(cephServiceService.update).toHaveBeenCalledWith({
+            service_type: 'smb',
+            placement: { count: 3 },
+            unmanaged: false,
+            service_id: 'cls1',
+            cluster_id: 'cls1',
+            config_uri: 'rados://.smb/cls1/config.smb',
+            features: ['clustered'],
+            cluster_lock_uri: 'rados://.smb/cls1/cluster.meta.lock',
+            cluster_meta_uri: 'rados://.smb/cls1/cluster.meta.json',
+            cluster_public_addrs: [{ address: '192.168.76.10/24' }],
+            custom_dns: undefined
+          });
+          done();
+        }, 0);
+      });
+
       it('should update nvmeof service to disable mTLS', () => {
         spyOn(cephServiceService, 'update').and.stub();
         component.serviceType = 'nvmeof';
