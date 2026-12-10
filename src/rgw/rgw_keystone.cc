@@ -110,6 +110,22 @@ std::string CephCtxConfig::get_admin_password() const noexcept  {
   return empty;
 }
 
+/* A secret read from file_path takes precedence over the inline value. */
+static inline std::string get_secret(const std::string& file_path,
+                                     const std::string& value)
+{
+  if (!file_path.empty()) {
+    return read_secret(file_path);
+  }
+  return value;
+}
+
+std::string CephCtxConfig::get_admin_app_cred_secret() const noexcept {
+  return get_secret(
+    g_ceph_context->_conf->rgw_keystone_admin_application_credential_secret_path,
+    g_ceph_context->_conf->rgw_keystone_admin_application_credential_secret);
+}
+
 int Service::get_admin_token(const DoutPrefixProvider *dpp,
                              TokenCache& token_cache,
                              const Config& config,
@@ -548,8 +564,35 @@ static inline std::string to_string(const std::string_view& s)
   return std::string(s.data(), s.length());
 }
 
+/* Keystone v3 application credential auth request. No scope must be sent:
+ * the token is implicitly scoped to the project of the credential. */
+static void dump_app_cred_token_request(Formatter* const f,
+                                        std::string_view id,
+                                        const std::string& secret)
+{
+  f->open_object_section("token_request");
+    f->open_object_section("auth");
+      f->open_object_section("identity");
+        f->open_array_section("methods");
+          f->dump_string("", "application_credential");
+        f->close_section();
+        f->open_object_section("application_credential");
+          encode_json("id", id, f);
+          encode_json("secret", secret, f);
+        f->close_section();
+      f->close_section();
+    f->close_section();
+  f->close_section();
+}
+
 void rgw::keystone::AdminTokenRequest::dump(Formatter* const f) const
 {
+  if (! conf.get_admin_app_cred_id().empty()) {
+    dump_app_cred_token_request(f, conf.get_admin_app_cred_id(),
+                                conf.get_admin_app_cred_secret());
+    return;
+  }
+
   f->open_object_section("token_request");
     f->open_object_section("auth");
       f->open_object_section("identity");
@@ -584,6 +627,14 @@ void rgw::keystone::AdminTokenRequest::dump(Formatter* const f) const
 
 void rgw::keystone::BarbicanTokenRequest::dump(Formatter* const f) const
 {
+  if (!cct->_conf->rgw_keystone_barbican_application_credential_id.empty()) {
+    dump_app_cred_token_request(f,
+      cct->_conf->rgw_keystone_barbican_application_credential_id,
+      get_secret(cct->_conf->rgw_keystone_barbican_application_credential_secret_path,
+                 cct->_conf->rgw_keystone_barbican_application_credential_secret));
+    return;
+  }
+
   f->open_object_section("token_request");
     f->open_object_section("auth");
       f->open_object_section("identity");

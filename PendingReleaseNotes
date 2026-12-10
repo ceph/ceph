@@ -1,5 +1,13 @@
 >=22.0.0
 
+* RGW: The Keystone service user and the Barbican Keystone user can now
+  authenticate with a Keystone v3 application credential. Use the new
+  ``rgw_keystone_admin_application_credential_id``,
+  ``rgw_keystone_admin_application_credential_secret[_path]`` and
+  ``rgw_keystone_barbican_application_credential_id``,
+  ``rgw_keystone_barbican_application_credential_secret[_path]`` options.
+  The secret file is read again for each new token request.
+
 * RADOS: Fixed a potential data corruption bug on Legacy Erasure Coded (EC) pools
   with EC overwrites enabled (Luminous onwards). Client I/O requests containing
   both a write and a truncate in the same request (theoretically possible via
