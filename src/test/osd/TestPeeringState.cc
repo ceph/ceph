@@ -2818,9 +2818,13 @@ TEST_F(PeeringStateTest, PartialWriteNumZonesFlip) {
   const auto &pwlc = get_ps(acting_primary)->get_info().partial_writes_last_complete;
   ASSERT_EQ(pwlc.at(shard_id_t(1)), std::pair(v1, v3));
   ASSERT_EQ(pwlc.at(shard_id_t(4)), std::pair(v1, v2));
+  ASSERT_FALSE(get_ps(acting_primary)->is_active());
   set_num_zones(2);
   test_peering();
   EXPECT_TRUE(get_ps(acting_primary)->is_active());
+  for (int osd : acting) {
+    EXPECT_EQ(get_ps(osd)->get_info().last_update, v3) << "osd." << osd;
+  }
   for (int shard : {1, 4}) {
     verify_replica_activated(acting[shard]);
     EXPECT_EQ(get_ps(acting_primary)->get_info().partial_writes_last_complete.at(
@@ -2829,6 +2833,70 @@ TEST_F(PeeringStateTest, PartialWriteNumZonesFlip) {
   }
 }
 
+
+// As PartialWriteNumZonesFlip, but the PG goes active at num_zones 1, so that
+// the shards of the other zone miss a write by the time it returns
+class PeeringStateNumZonesTest : public PeeringStateTest {
+protected:
+  // The log of shards 0 and 2 is trimmed past shard 4's, which skips partial
+  // writes, if trim is set, and past those of every shard of the zone that
+  // returns, if trim_past_zone is set. A shard whose log is too old to catch
+  // up from the primary's has to be backfilled
+  void flip(bool trim, bool trim_past_zone)
+  {
+    create_ec_pool(2, 1, true, 2);
+    test_create_peering_state();
+    test_init();
+    test_event_initialize();
+    test_peering();
+    eversion_t v1 = test_append_log_entry();
+    eversion_t v2 = test_append_log_entry(ss({0, 2}));
+    if (trim) {
+      v2 = test_append_log_entry(ss({0, 2}), shard_id_set(), false, true);
+      ASSERT_LT(get_ps(4)->get_pg_log().get_head(),
+                get_ps(acting_primary)->get_pg_log().get_tail());
+    }
+    set_num_zones(1);
+    test_peering();
+    ASSERT_TRUE(get_ps(acting_primary)->is_active());
+    // The first write of the interval is a full write
+    eversion_t v3 = test_append_log_entry(ss({0, 2}), shard_id_set(), false,
+                                          trim_past_zone);
+    eversion_t v4 = test_append_log_entry(ss({0, 2}));
+    test_append_log_entry(ss({0, 2}), shard_id_set(), true);
+    const auto &pwlc = get_ps(acting_primary)->get_info().partial_writes_last_complete;
+    ASSERT_EQ(pwlc.at(shard_id_t(1)), std::pair(v3, v4));
+    ASSERT_EQ(pwlc.at(shard_id_t(4)), std::pair(v1, v2));
+    set_num_zones(2);
+    test_peering();
+    EXPECT_TRUE(get_ps(acting_primary)->is_active());
+    for (int osd : {3, 4, 5}) {
+      const pg_shard_t shard(osd, shard_id_t(osd));
+      verify_replica_activated(osd);
+      EXPECT_EQ(get_ps(acting_primary)->is_backfill_target(shard),
+                trim_past_zone) << shard;
+      EXPECT_EQ(get_ps(acting_primary)->get_peer_missing().at(shard).num_missing(),
+                trim_past_zone ? 0u : 1u) << shard;
+      EXPECT_EQ(get_ps(osd)->get_pg_log().get_missing().num_missing(),
+                trim_past_zone ? 0u : 1u) << shard;
+    }
+  }
+};
+
+TEST_F(PeeringStateNumZonesTest, FlipActive) {
+  dout(0) << "== FlipActive ==" << dendl;
+  flip(false, false);
+}
+
+TEST_F(PeeringStateNumZonesTest, FlipActiveTrim) {
+  dout(0) << "== FlipActiveTrim ==" << dendl;
+  flip(true, false);
+}
+
+TEST_F(PeeringStateNumZonesTest, FlipActiveTrimPastZone) {
+  dout(0) << "== FlipActiveTrimPastZone ==" << dendl;
+  flip(false, true);
+}
 
 // ============================================================================
 // PG Vulnerability-Window Perf Counter Tests
