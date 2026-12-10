@@ -16,12 +16,18 @@
 class DummyAuthClientServer : public AuthClient,
 			      public AuthServer {
   std::vector<uint32_t> con_modes = { CEPH_CON_MODE_CRC };
+  bool send_secret = true;
 
 public:
   DummyAuthClientServer(CephContext *cct) : AuthServer(cct) {}
 
   void set_con_modes(std::vector<uint32_t> modes) {
     con_modes = std::move(modes);
+  }
+
+  // a server that leaves the client without a connection secret
+  void set_send_secret(bool send) {
+    send_secret = send;
   }
 
   // client
@@ -95,7 +101,9 @@ public:
         c = static_cast<char>(ceph::util::generate_random_number<int>(0, 255));
       }
       auth_meta->connection_secret = secret;
-      reply->append(secret);
+      if (send_secret) {
+        reply->append(secret);
+      }
     }
     return 1;
   }
