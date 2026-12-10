@@ -71,6 +71,7 @@ import contextlib
 import enum
 import glob
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -395,16 +396,6 @@ def _git_command(ctx, args):
 @ftcache
 def _git_current_branch(ctx):
     cmd = _git_command(ctx, ["rev-parse", "--abbrev-ref", "HEAD"])
-    res = _run(cmd, check=True, capture_output=True)
-    return res.stdout.decode("utf8").strip()
-
-
-def _git_current_sha(ctx, short=True):
-    args = ["rev-parse"]
-    if short:
-        args.append("--short")
-    args.append("HEAD")
-    cmd = _git_command(ctx, args)
     res = _run(cmd, check=True, capture_output=True)
     return res.stdout.decode("utf8").strip()
 
@@ -1121,6 +1112,63 @@ def _find_srpm_by_rpm_query(ctx):
     return _find_srpm_glob(ctx, filename)
 
 
+def _load_ceph_version():
+    """Load ceph_version.py from the directory of this script.
+
+    ceph_version.py defines the version formats of make-dist.
+    """
+    path = pathlib.Path(__file__).resolve().parent / "ceph_version.py"
+    spec = importlib.util.spec_from_file_location("ceph_version", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _srpm_version_glob(ceph_version, source_dir):
+    """Return a glob pattern that matches the SRPM of a Ceph version.
+
+    ceph_version is the --ceph-version value, or empty for the version of
+    the checkout in source_dir. Without ceph_version, compute the RPM
+    version and release from the VERSION file and the git state of
+    source_dir, as make-dist does without an argument. Raise RuntimeError
+    if the git state is not available.
+    """
+    cv = _load_ceph_version()
+    if not ceph_version:
+        # For example ceph-22.0.0~dev-170123.g0123456ab.el9.src.rpm, or
+        # ceph-23.1.0-0.el9.src.rpm for a build of the release tag.
+        try:
+            version = cv.read_version(os.path.join(source_dir, "VERSION"))
+            _, build = cv.source_version(version, str(source_dir))
+        except (OSError, cv.VersionError) as e:
+            raise RuntimeError(
+                f"cannot get the version of the checkout in {source_dir}: {e};"
+                " give the version with --ceph-version"
+            ) from e
+        rpm_version = cv.package_version(version)
+        rpm_release = cv.rpm_release(build)
+        return f"ceph-{rpm_version}-{rpm_release}.*.src.rpm"
+    try:
+        version, build = cv.parse_nice(ceph_version)
+    except cv.VersionError:
+        # Not a SemVer version. Given a tarball with a name like
+        #   ceph-19.3.0-7462-g565e5c65.tar.bz2
+        # The SRPM name would be:
+        #   ceph-19.3.0-7462.g565e5c65.el9.src.rpm
+        # This regex replaces the second '-' with a '.'
+        srpm_version = re.sub(
+            r"(\d+\.\d+\.\d+-\d+)-(.*)",
+            r"\1.\2",
+            ceph_version
+        )
+        return f"ceph-{srpm_version}.*.src.rpm"
+    # Given the version 22.0.0-dev+170123.g0123456ab, the SRPM name is
+    #   ceph-22.0.0~dev-170123.g0123456ab.el9.src.rpm
+    rpm_version = cv.package_version(version)
+    rpm_release = cv.rpm_release(build)
+    return f"ceph-{rpm_version}-{rpm_release}.*.src.rpm"
+
+
 @Builder.set(Steps.FIND_SRPM)
 def bc_find_srpm(ctx):
     """Find the current/matching Source RPM."""
@@ -1132,21 +1180,9 @@ def bc_find_srpm(ctx):
         # _find_srpm_by_rpm_query exists, but this is retained in case I missed
         # something and that this is noticeably faster since it doesn't need to
         # start a container
-        if not ctx.cli.ceph_version:
-            head_sha = _git_current_sha(ctx)
-            srpm_glob = f"ceph*.g{head_sha}.*.src.rpm"
-        else:
-            # Given a tarball with a name like
-            #   ceph-19.3.0-7462-g565e5c65.tar.bz2
-            # The SRPM name would be:
-            #   ceph-19.3.0-7462.g565e5c65.el9.src.rpm
-            # This regex replaces the second '-' with a '.'
-            srpm_version = re.sub(
-                r"(\d+\.\d+\.\d+-\d+)-(.*)",
-                r"\1.\2",
-                ctx.cli.ceph_version
-            )
-            srpm_glob = f"ceph-{srpm_version}.*.src.rpm"
+        # make-srpm.sh runs make-dist in the container, on this directory.
+        source_dir = pathlib.Path(".").absolute()
+        srpm_glob = _srpm_version_glob(ctx.cli.ceph_version, source_dir)
         ctx.current_srpm = _find_srpm_glob(ctx, srpm_glob)
     else:
         ctx.current_srpm = _find_srpm_by_rpm_query(ctx)
