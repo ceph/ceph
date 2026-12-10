@@ -1,4 +1,5 @@
 import logging
+import re
 import json
 import socket
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import (
     NamedTuple,
     NewType,
     Optional,
+    Tuple,
     TYPE_CHECKING,
     TypeVar,
     Union,
@@ -260,6 +262,116 @@ def resolve_ip(hostname: str) -> str:
 
 def ceph_release_to_major(release: str) -> int:
     return ord(release[0]) - ord('a') + 1
+
+
+_SEMVER_RE = re.compile(
+    r'^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)'
+    r'(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+    r'(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+)
+# The leading "X.Y[.Z]" numbers of a version that is not valid SemVer.
+_LEADING_NUMBERS_RE = re.compile(r'^(\d+)\.(\d+)(?:\.(\d+))?')
+
+
+@dataclass(frozen=True)
+class CephVersion:
+    """A Ceph version that follows Semantic Versioning 2.0.
+
+    The first identifier of a Ceph pre-release starts with a letter, for
+    example "dev", "rc.1" or "stream". A suffix that starts with a digit is
+    build information of an old or a downstream build, for example
+    "19.2.1-123-gabcdef1" or "18.2.1-123.el9cp". Such a version is not a
+    pre-release. It has a higher precedence than its base release, and the
+    suffixes compare by their leading number, then as text. The field
+    "suffix" holds the suffix, and str() does not show it.
+
+    The build metadata after "+" does not change the identity or the
+    precedence of a version.
+
+    parse() removes the leading zeros of numeric pre-release identifiers.
+    Thus "rc.01" and "rc.1" are equal, have the same hash and the same
+    precedence.
+    """
+    major: int
+    minor: int
+    patch: int
+    pre: Tuple[str, ...] = ()
+    suffix: str = ''
+
+    @classmethod
+    def parse(cls, text: str) -> 'CephVersion':
+        """Parse "X.Y.Z[-pre][+build]". Raise ValueError if invalid."""
+        text = text.strip()
+        m = _SEMVER_RE.match(text)
+        if not m:
+            raise ValueError(f'invalid version: {text!r}')
+        pre = m.group('pre') or ''
+        suffix = ''
+        if pre[:1].isdigit():
+            suffix, pre = pre, ''
+        return cls(int(m.group('major')), int(m.group('minor')),
+                   int(m.group('patch')),
+                   tuple(str(int(i)) if i.isdigit() else i
+                         for i in pre.split('.')) if pre else (),
+                   suffix)
+
+    @classmethod
+    def parse_lenient(cls, text: str) -> 'CephVersion':
+        """Parse a version like parse(), but also accept other strings.
+
+        If text is not valid SemVer, take only its leading "X.Y[.Z]"
+        numbers, for example "19.2" (patch 0), "19.2.1.1" or "20.0.0_x".
+        Raise ValueError if text does not start with "X.Y".
+        """
+        try:
+            return cls.parse(text)
+        except ValueError:
+            pass
+        m = _LEADING_NUMBERS_RE.match(text.strip())
+        if not m:
+            raise ValueError(f'invalid version: {text!r}')
+        return cls(int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+    @property
+    def is_prerelease(self) -> bool:
+        return bool(self.pre)
+
+    def _key(self) -> Tuple[Any, ...]:
+        # A pre-release has a lower precedence than its release, and a
+        # build with a suffix has a higher precedence than its release.
+        # Numeric identifiers sort before alphanumeric ones.
+        pre = tuple((0, int(i), '') if i.isdigit() else (1, 0, i)
+                    for i in self.pre)
+        if self.pre:
+            kind = 0
+        elif self.suffix:
+            kind = 2
+        else:
+            kind = 1
+        match = re.match(r'\d*', self.suffix)
+        number = match.group() if match else ''
+        return (self.major, self.minor, self.patch, kind, pre,
+                int(number or 0), self.suffix)
+
+    def __lt__(self, other: 'CephVersion') -> bool:
+        return self._key() < other._key()
+
+    def __le__(self, other: 'CephVersion') -> bool:
+        return self._key() <= other._key()
+
+    def __str__(self) -> str:
+        base = f'{self.major}.{self.minor}.{self.patch}'
+        return base + ('-' + '.'.join(self.pre) if self.pre else '')
+
+
+def ceph_version_image_tag(version: str) -> str:
+    """Return the container image tag for a Ceph version.
+
+    An image tag can contain only [A-Za-z0-9_.-]. Replace the "+" of the
+    SemVer build metadata with "-". For example, "22.0.0-dev+142.gabcdef1"
+    gives "v22.0.0-dev-142.gabcdef1".
+    """
+    return 'v' + version.replace('+', '-')
 
 
 def file_mode_to_str(mode: int) -> str:

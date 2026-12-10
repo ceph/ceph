@@ -2840,7 +2840,12 @@ Usage:
           Maybe you meant `--ceph-version 15.2.0`?
 
         """
-        if image and re.match(r'^v?\d+\.\d+\.\d+$', image) and ceph_version is None:
+        # A version with an optional SemVer pre-release and build metadata.
+        # A hyphen is valid in an identifier, for example in the image tag
+        # "v22.0.0-dev-170123.g0123456ab" or "v19.3.0-7462-g565e5c65".
+        version_re = (r'^v?\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+                      r'(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$')
+        if image and re.match(version_re, image) and ceph_version is None:
             ver = image[1:] if image.startswith('v') else image
             s = f"Error: unable to pull image name `{image}`.\n" \
                 f"  Maybe you meant `--ceph-version {ver}`?"
