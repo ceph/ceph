@@ -6524,6 +6524,17 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
   return result;
 }
 
+bool PrimaryLogPG::sparse_reads_not_enabled() const
+{
+  // Only pools that enabling sparse reads (`ceph osd require-osd-release`
+  // with umbrella or later) would give FLAG_SUPPORTS_SPARSE_READS.
+  // Replicated pools always support them.
+  return !get_osdmap()->sparse_reads() &&
+         pool.info.is_erasure() &&
+         pool.info.can_support_sparse_reads() &&
+         !pool.info.supports_sparse_reads();
+}
+
 int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   dout(20) << __func__ << dendl;
   auto& op = osd_op.op;
@@ -6569,7 +6580,12 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
               &osd_op.outdata,
               new ToSparseReadResult(&osd_op.rval, &osd_op.outdata, offset,
                                     &op.extent.length))));
-        dout(10) << " async_read (was sparse_read) noted for " << soid << dendl;
+        dout(10) << " async_read (was sparse_read) noted for " << soid
+                 << (sparse_reads_not_enabled()
+                     ? "; sparse reads are not enabled, run 'ceph osd "
+                       "require-osd-release umbrella' (or a later release)"
+                     : "")
+                 << dendl;
         ctx->op_finishers[ctx->current_osd_subop_num].reset(
           new ReadFinisher(osd_op));
         bytes_read = length;
@@ -6810,6 +6826,15 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       if (pool.info.is_erasure() &&
           (!pool.info.allows_ecoptimizations() ||
            !pool.info.supports_sparse_reads())) {
+        if (sparse_reads_not_enabled()) {
+          dout(10) << " mapext on " << soid << ": sparse reads are not"
+                   << " enabled, run 'ceph osd require-osd-release"
+                   << " umbrella' (or a later release)" << dendl;
+        } else {
+          dout(10) << " mapext on " << soid << ": an erasure-coded pool"
+                   << " needs allow_ec_optimizations and"
+                   << " supports_sparse_reads" << dendl;
+        }
         result = -EOPNOTSUPP;
         break;
       }

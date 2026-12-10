@@ -682,9 +682,16 @@ after the last OSD is upgraded.
   continues to return ``-EOPNOTSUPP`` on EC pools.
 - OSDs without the feature therefore never encounter the
   ``force_allocated_extents`` field in an object info record.
-- The monitor refuses to set ``preserve_allocation`` or
-  ``supports_sparse_reads``, and says to run
-  ``ceph osd require-osd-feature sparse_reads``.
+- SPARSE_READ on an erasure-coded pool falls back to a normal read. This is
+  correct, permanent behaviour (the extent map may report zeros as
+  allocated) and is not reported as an error; on a pool with EC
+  optimizations, the OSD's level 10 debug log says that sparse reads are not
+  enabled and how to enable them.
+- MAPEXT returns ``-EOPNOTSUPP``. ``rados mapext`` explains the requirements
+  and suggests ``ceph osd require-osd-release umbrella`` (or a later
+  release); the OSD logs
+  the reason at debug level 10. The monitor refuses to set
+  ``preserve_allocation`` or ``supports_sparse_reads`` with the same advice.
 
 **Rolling-upgrade safety**
 

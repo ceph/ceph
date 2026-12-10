@@ -618,9 +618,10 @@ inline namespace v14_2_0 {
 
     /**
      * Query the allocated extent map of the object without reading data.
-     * On EC pools with ec_optimizations enabled, returns only the extents
-     * that are allocated (non-sparse). On replicated pools this will
-     * return -EOPNOTSUPP.
+     * Supported on replicated pools, and on EC pools with ec_optimizations
+     * enabled once sparse reads are enabled on the cluster
+     * ('ceph osd require-osd-release umbrella' or a later release).
+     * Elsewhere it returns -EOPNOTSUPP.
      *
      * @param off    [in]  byte offset to start querying from
      * @param len    [in]  byte length of the range to query
