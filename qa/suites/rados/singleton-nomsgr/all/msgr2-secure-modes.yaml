@@ -6,6 +6,8 @@ overrides:
       global:
         ms service mode: secure-aes256 secure crc
         ms mon service mode: secure-aes256 secure crc
+        ms pfs: prefer
+        ms pfs groups: xwing mlkem1024 secp384r1mlkem1024 secp256r1mlkem768 x25519
       osd:
         ms cluster mode: secure-aes256 secure crc
         ms mon cluster mode: secure-aes256 secure crc
