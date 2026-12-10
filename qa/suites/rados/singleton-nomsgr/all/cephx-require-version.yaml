@@ -1,0 +1,36 @@
+roles:
+- [mon.a, mon.b, mon.c, mgr.x, osd.0, osd.1, client.0]
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+      - \(AUTH_INSECURE_KEYS_ALLOWED\)
+      - \(AUTH_INSECURE_KEYS_CREATABLE\)
+      - \(AUTH_INSECURE_CLIENT_KEY_TYPE\)
+tasks:
+- install:
+- ceph:
+    pre-mgr-commands:
+      - sudo ceph config set mgr mgr_pool false --force
+- workunit:
+    clients:
+      all:
+        - rados/test_cephx_require_version.sh
+# the daemons authenticate again with 128-bit challenges, from the
+# monitors and from each other
+- exec:
+    client.0:
+      - sudo ceph config set global cephx_require_version 3
+      - sudo ceph config set osd debug_auth 10
+- ceph.restart:
+    daemons: [osd.0, osd.1, mgr.x]
+    wait-for-healthy: true
+    wait-for-osds-up: true
+- exec:
+    osd.0:
+      - sudo grep -aqE 'adding server_challenge [0-9]+ [1-9]' /var/log/ceph/ceph-osd.0.log
+      - sudo grep -aqE 'got authorizer challenge [0-9a-f]+ [1-9a-f]' /var/log/ceph/ceph-osd.0.log
+- exec:
+    client.0:
+      - sudo ceph config rm osd debug_auth
+      - sudo ceph config rm global cephx_require_version
