@@ -956,6 +956,18 @@ Per mapping (block device) `rbd device map` options:
   denies it, agree to 'secure' mode, and if that is denied too, to 'crc'
   mode.
 
+* ms_pfs=off|prefer|require - Forward secrecy for 'secure' and
+  'secure-aes256' connections (an ephemeral key exchange per connection,
+  see ms_pfs_groups).  'prefer' uses it if the daemon supports it,
+  'require' fails secure connections without it.  Default is 'off'.
+
+* ms_pfs_groups=<group>[:<group>...] - The key exchange groups to offer
+  for ms_pfs: 'xwing' (the post-quantum X25519 + ML-KEM-768 hybrid),
+  'mlkem1024' (post-quantum ML-KEM-1024 alone), 'secp256r1mlkem768' (the
+  post-quantum P-256 + ML-KEM-768 hybrid), 'secp384r1mlkem1024' (the
+  post-quantum P-384 + ML-KEM-1024 hybrid) and 'x25519'.  The daemon picks
+  one of them.  Has no effect if ms_pfs is 'off'.  Default is every group the kernel supports.
+
 * rxbounce - Use a bounce buffer when receiving data (since 5.17).  The default
   behavior is to read directly into the destination buffer.  A bounce buffer
   is needed if the destination buffer is not guaranteed to be stable (i.e. remain

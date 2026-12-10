@@ -148,6 +148,109 @@ secure) requirements on communication with the monitors.
 .. confval:: ms_mon_service_mode
 .. confval:: ms_mon_client_mode
 
+Forward secrecy
+^^^^^^^^^^^^^^^
+
+In *secure* and *secure-aes256* modes the stream key is derived from a
+connection secret that is sent encrypted with the CephX session key, and
+the session keys are in turn protected by the CephX keys of the
+entities.  Somebody who records the traffic and later obtains a CephX
+key can therefore decrypt the recorded traffic.
+
+With forward secrecy enabled, every secure connection additionally runs
+an ephemeral key exchange, and the stream key is derived from both the
+connection secret and the shared secret of that exchange.  The ephemeral
+keys are discarded as soon as the connection is established, so a later
+compromise of the CephX keys no longer reveals past traffic.  CephX
+still authenticates both ends; the key shares are covered by the msgr2
+pre-auth signature, so a man-in-the-middle cannot replace them.
+
+.. confval:: ms_pfs
+
+``prefer`` uses the key exchange with every peer that supports it and
+has a group in common, and falls back to the plain secure modes
+otherwise; ``require`` refuses secure connections without it.  *crc*
+connections are not affected.  Kernel clients use the ``ms_pfs`` mount
+and map option with the same values.
+
+Only ``require`` guarantees forward secrecy: with ``prefer`` or ``off``
+a connection can still run on the CephX secret alone, like a TLS 1.3
+pre-shared key without an ephemeral exchange (``psk_ke``).  Guidelines
+that accept that mode only for a limited time, such as BSI TR-02102-2,
+therefore need ``require``.  The default is ``off``; ``prefer`` adds the
+key exchange while older clients and daemons can still connect.
+
+Forward secrecy protects recorded traffic only.  Somebody who holds a
+CephX key can still impersonate that entity on new connections.
+
+.. confval:: ms_pfs_groups
+
+The key exchange groups are:
+
+* ``xwing``: the X-Wing hybrid KEM (X25519 combined with ML-KEM-768).
+* ``secp256r1mlkem768``: the P-256 + ML-KEM-768 hybrid that TLS 1.3 also
+  uses under the same name.  It is built from FIPS-approved algorithms
+  only, for deployments that must not use X25519.
+* ``mlkem1024``: ML-KEM-1024 alone, the key establishment algorithm that
+  CNSA 2.0 names.
+* ``secp384r1mlkem1024``: the P-384 + ML-KEM-1024 hybrid that TLS 1.3
+  also uses under the same name, built from FIPS-approved algorithms
+  only.
+* ``x25519``: X25519 alone.
+
+The hybrids stay secure as long as either of their halves does, so they
+and ML-KEM-1024 also protect recorded traffic against a future quantum
+computer; X25519 alone does not.  CephX itself only uses symmetric keys, so even
+with X25519 a quantum computer alone does not reveal the traffic; it
+would only take away the forward secrecy.  All groups but ``x25519``
+need OpenSSL 3.5 or later; groups that are not available are skipped.
+Each group is checked once per process with a full key exchange, so a
+group that the OpenSSL configuration does not offer is skipped as well:
+an OpenSSL FIPS provider, for example, does not offer X25519, and so
+neither ``x25519`` nor ``xwing``.
+The shared secret is combined with the CephX connection secret by
+CatKDF, the hybrid key combiner of ETSI TS 103 744 that BSI TR-02102-1
+recommends, with HKDF-SHA256 for ``secp256r1mlkem768`` and HKDF-SHA384
+for ``secp384r1mlkem1024`` as in the ETSI parameter sets, and for the
+other groups HKDF-SHA384 in ``secure-aes256`` mode and HKDF-SHA256 in
+``secure`` mode.
+
+A client offers a key share of every group in its list, and a server
+picks the first group of its own list that the client offered, so the
+choice never costs an extra round trip.  The default, ``xwing x25519``,
+uses X-Wing with every peer that supports it and X25519 with the others.
+To accept only post-quantum key exchanges, list only the hybrids and
+``mlkem1024`` and set :confval:`ms_pfs` to ``require``.  For FIPS deployments, use
+``secp256r1mlkem768``.  For CNSA 2.0, use ``secure-aes256`` with
+``mlkem1024`` (or ``secp384r1mlkem1024``) and set :confval:`ms_pfs` to
+``require``; note that the ``AUTH_SIGNATURE`` exchange that binds the
+handshake to the CephX session key still uses HMAC-SHA256.  BSI TR-02102 recommends ML-KEM only in a hybrid and names
+SecP256r1MLKEM768 and SecP384r1MLKEM1024 for TLS 1.3; to follow it, use
+``secure-aes256`` with ``secp384r1mlkem1024 secp256r1mlkem768``, set
+:confval:`ms_pfs` to ``require``, and use only ``aes256k`` CephX keys.
+New clusters allow only ``aes256k``, but clusters upgraded from older
+releases still allow the legacy ``aes`` cipher and use it for service
+tickets; remove it as described in :ref:`cephx-upgrade`.  Kernel clients use the
+``ms_pfs_groups`` mount and map option with the groups separated by
+``:``, if the kernel supports them.
+
+Key update
+----------
+
+In the secure modes a connection replaces its stream key from time to
+time, if both ends support it: after it has encrypted
+``ms_key_update_bytes`` bytes with a key, or when the key is older than
+``ms_key_update_interval``.  Each direction is updated on its own, without
+a new handshake.  The new key is derived from the old one and a random
+salt with HKDF, as in the key update scheme of BSI TR-02102-1, and the old
+key is wiped, so traffic sent before a key update stays protected if a
+later key leaks, and the amount of data under one key stays bounded.
+Peers that do not support it (older releases and kernel clients, crimson
+OSDs) keep one key per connection.
+
+.. confval:: ms_key_update_bytes
+.. confval:: ms_key_update_interval
+
 
 Compression modes
 -----------------
