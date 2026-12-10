@@ -28,6 +28,24 @@ You need to configure credentials to use against the Keystone service. You need
 a project (tenant), username, and password credentials to be configured to use
 the Keystone v3 API.
 
+Alternatively, a Keystone v3 `application credential`_ can be used instead of
+the service user password::
+
+	[client.radosgw.gateway]
+        rgw_keystone_admin_application_credential_id = {application credential id}
+        rgw_keystone_admin_application_credential_secret_path = {application credential secret path} # preferred
+        rgw_keystone_admin_application_credential_secret = {application credential secret}
+
+If :confval:`rgw_keystone_admin_application_credential_id` is set, the
+``application_credential`` authentication method is used. The
+``rgw_keystone_admin_user``, ``rgw_keystone_admin_password*``,
+``rgw_keystone_admin_project``, ``rgw_keystone_admin_tenant`` and
+``rgw_keystone_admin_domain`` options are then ignored, because the
+application credential defines the scope itself. The secret file is read again
+each time a new token is requested.
+
+.. _application credential: https://docs.openstack.org/keystone/latest/user/application_credentials.html
+
 The service credentials need to have the ``admin`` and ``service`` roles in
 Keystone to allow ``POST /v3/s3tokens`` and
 ``GET /v3/users/<user>/OS-EC2/<credential>`` requests. You can lock down the

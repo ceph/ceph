@@ -1,5 +1,13 @@
 >=22.0.0
 
+* RGW: The Keystone service user and the Barbican Keystone user can now
+  authenticate with a Keystone v3 application credential. Use the new
+  ``rgw_keystone_admin_application_credential_id``,
+  ``rgw_keystone_admin_application_credential_secret[_path]`` and
+  ``rgw_keystone_barbican_application_credential_id``,
+  ``rgw_keystone_barbican_application_credential_secret[_path]`` options.
+  The secret file is read again for each new token request.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
