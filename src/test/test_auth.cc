@@ -11,8 +11,10 @@
 #include "auth/KeyRing.h"
 #include "auth/RotatingKeyRing.h"
 #include "auth/cephx/CephxClientHandler.h"
+#include "auth/cephx/CephxKeyServer.h"
 #include "auth/cephx/CephxProtocol.h"
 #include "common/Clock.h"
+#include "mon/MonPeerKeyStore.h"
 
 #include <chrono>
 #include <memory>
@@ -660,6 +662,33 @@ build_reply(
       cct, principal, std::move(infos), false, unused, bl));
 }
 
+// Mint a ticket for `service`, encrypted with `key`. `secret_id` is stored
+// in the ticket and tells the verifier which key to look up, where -1 means
+// the fixed key of the service and any other value a rotating key.
+CephXTicketHandler
+mint_sealed(
+    CephContext* cct,
+    uint32_t service,
+    uint64_t secret_id,
+    const CryptoKey& key)
+{
+  using ceph::encode;
+  CephXSessionAuthInfo info;
+  info.service_id = service;
+  info.secret_id = secret_id;
+  info.ticket.name.set(CEPH_ENTITY_TYPE_CLIENT, eid);
+  info.ticket.global_id = gid;
+  info.ticket.init_timestamps(ceph_clock_now(), 3600);
+  encode(std::string("allow rwx"), info.ticket.caps.caps);
+  EXPECT_EQ(0, info.session_key.create(cct, CEPH_CRYPTO_AES));
+  info.service_secret = key;
+
+  CephXTicketHandler h(cct, service);
+  EXPECT_TRUE(cephx_build_service_ticket_blob(cct, info, h.ticket));
+  h.session_key = info.session_key;
+  return h;
+}
+
 } // anonymous namespace
 
 // a later renew_after for the MGR ticket could leave it due on its own
@@ -780,4 +809,69 @@ TEST_F(CephxClientTickets, skip_mgr_ticket_without_expiry)
 				       {CEPH_ENTITY_TYPE_OSD, 3600},
 				       {CEPH_ENTITY_TYPE_MGR, 0}}));
   ASSERT_FALSE(client->need_tickets());
+}
+
+// MonPeerKeyStore over a KeyServer with the mon. key and rotating keys.
+class MonPeerKeys : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+  KeyRing extra_secrets;
+  KeyServer key_server{cct, &extra_secrets};
+  const MonPeerKeyStore mon_keys{key_server};
+  CryptoKey mon_secret;
+
+  void SetUp() override {
+    EntityName mon_name;
+    mon_name.set_type(CEPH_ENTITY_TYPE_MON);
+    ASSERT_EQ(0, mon_secret.create(cct, CEPH_CRYPTO_AES));
+    EntityAuth mon_auth;
+    mon_auth.key = mon_secret;
+    key_server.add_auth(mon_name, mon_auth);
+
+    KeyServerData::Incremental inc;
+    inc.op = KeyServerData::AUTH_INC_SET_ROTATING;
+    ASSERT_TRUE(key_server.prepare_rotating_update(inc.rotating_bl, false));
+    key_server.apply_data_incremental(inc);
+  }
+
+  // a ticket sealed with the current rotating key of `service`
+  CephXTicketHandler mint_rotating_for(uint32_t service) {
+    CryptoKey key;
+    uint64_t secret_id = 0;
+    double ttl = 0;
+    EXPECT_TRUE(key_server.get_service_secret(service, key, secret_id, ttl));
+    return mint_sealed(cct, service, secret_id, key);
+  }
+};
+
+TEST_F(MonPeerKeys, accept_mon_secret)
+{
+  ASSERT_TRUE(verify_authorizer(
+      cct, mon_keys,
+      mint_sealed(cct, CEPH_ENTITY_TYPE_MON, (uint64_t)-1, mon_secret)));
+}
+
+TEST_F(MonPeerKeys, reject_rotating_secrets)
+{
+  for (uint32_t service : {CEPH_ENTITY_TYPE_MON, CEPH_ENTITY_TYPE_OSD}) {
+    SCOPED_TRACE(ceph_entity_type_name(service));
+    CephXTicketHandler h = mint_rotating_for(service);
+    // the ticket is well formed: the KeyServer itself resolves its secret
+    EXPECT_TRUE(verify_authorizer(cct, key_server, h));
+    EXPECT_FALSE(verify_authorizer(cct, mon_keys, h));
+  }
+}
+
+TEST_F(MonPeerKeys, reject_other_entity_secret)
+{
+  EntityName osd_name;
+  osd_name.set_type(CEPH_ENTITY_TYPE_OSD);
+  EntityAuth osd_auth;
+  ASSERT_EQ(0, osd_auth.key.create(cct, CEPH_CRYPTO_AES));
+  key_server.add_auth(osd_name, osd_auth);
+
+  CephXTicketHandler h =
+      mint_sealed(cct, CEPH_ENTITY_TYPE_OSD, (uint64_t)-1, osd_auth.key);
+  EXPECT_TRUE(verify_authorizer(cct, key_server, h));
+  EXPECT_FALSE(verify_authorizer(cct, mon_keys, h));
 }
