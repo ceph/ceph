@@ -841,9 +841,13 @@ class OSD:
             logger.debug(f"Won't start draining {self}. OSD draining is stopped.")
             return False
         if self.any_replace_params:
-            self.rm_util.set_osd_flag([self], 'out')
+            ok = self.rm_util.set_osd_flag([self], 'out')
         else:
-            self.rm_util.reweight_osd(self, 0.0)
+            ok = self.rm_util.reweight_osd(self, 0.0)
+        if not ok:
+            # Leave the OSD idling so process_removal_queue can retry later.
+            logger.error(f"Failed to start draining {self}.")
+            return False
         self.drain_started_at = datetime_now()
         self.draining = True
         logger.debug(f"Started draining {self}.")
