@@ -183,6 +183,20 @@ void MDSMonitor::create_pending()
     fsmap.sanitize([&osdmap](int64_t pool){return osdmap.have_pg_pool(pool);});
   }
 
+  // Start from the committed health. The pending copy can hold changes from
+  // a proposal that an election discarded, or stale health from an earlier
+  // term of this monitor as leader.
+  pending_daemon_health.clear();
+  pending_daemon_health_rm.clear();
+  for ([[maybe_unused]] const auto& [gid, fscid] : fsmap.get_mds_roles()) {
+    bufferlist bl;
+    mon.store->get(MDS_HEALTH_PREFIX, stringify(gid), bl);
+    if (bl.length()) {
+      auto bl_i = bl.cbegin();
+      pending_daemon_health[gid].decode(bl_i);
+    }
+  }
+
   dout(10) << "create_pending e" << fsmap.get_epoch() << dendl;
 }
 
