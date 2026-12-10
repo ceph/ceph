@@ -3769,6 +3769,7 @@ uint64_t BlueFS::_need_extend_log() {
 }
 
 void BlueFS::_extend_log(uint64_t seq, uint64_t amount) {
+  unittest_before_extend_log();
   ceph_assert(ceph_mutex_is_locked(log.lock));
   // The caller waited out log_forbidden_to_expand BEFORE reserving seqs
   // (see _flush_and_sync_log_LD) and has held log.lock ever since; the
