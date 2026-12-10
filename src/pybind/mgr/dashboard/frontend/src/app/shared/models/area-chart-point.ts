@@ -1,4 +1,4 @@
 export interface ChartPoint {
   timestamp: Date;
-  values: Record<string, number>;
+  values: Record<string, number | null>;
 }

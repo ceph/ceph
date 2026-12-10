@@ -53,20 +53,23 @@ describe('PerformanceCardService', () => {
   });
 
   describe('convertPerformanceData', () => {
-    it('preserves missing directions and measured zero latency', () => {
-      const { latency } = service.convertPerformanceData({
-        READLATENCY: [
-          [30, '0'],
-          [90, '3']
-        ],
-        WRITELATENCY: [
-          [60, '2'],
-          [90, '5']
-        ]
-      });
+    it('breaks only the idle direction while preserving a measured zero', () => {
+      const { latency } = service.convertPerformanceData(
+        {
+          READLATENCY: [
+            [30, '0'],
+            [90, '3']
+          ],
+          WRITELATENCY: [
+            [60, '2'],
+            [90, '5']
+          ]
+        },
+        30
+      );
       expect(latency).toEqual([
         { timestamp: new Date(30000), values: { 'Read Latency': 0 } },
-        { timestamp: new Date(60000), values: { 'Write Latency': 2 } },
+        { timestamp: new Date(60000), values: { 'Read Latency': null, 'Write Latency': 2 } },
         { timestamp: new Date(90000), values: { 'Read Latency': 3, 'Write Latency': 5 } }
       ]);
     });
@@ -99,7 +102,7 @@ describe('PerformanceCardService', () => {
         ]
       };
 
-      const result = service.convertPerformanceData(raw);
+      const result = service.convertPerformanceData(raw, 60);
 
       expect(result).toBeDefined();
       expect(result.iops).toBeDefined();
