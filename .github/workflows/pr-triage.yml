@@ -17,12 +17,22 @@ jobs:
         with:
           sync-labels: ''
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
+      - name: Get a token for the Dashboard project
+        # Only dashboard PRs need the token.
+        if: contains(github.event.pull_request.labels.*.name, 'dashboard')
+        id: project-token
+        # https://github.com/marketplace/actions/create-github-app-token?version=v3.4.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.PROJECT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROJECT_APP_PRIVATE_KEY }}
       - name: Assign to Dashboard project
+        if: contains(github.event.pull_request.labels.*.name, 'dashboard')
         # https://github.com/marketplace/actions/add-to-github-projects?version=v0.5.0
         uses: actions/add-to-project@31b3f3ccdc584546fc445612dec3f38ff5edb41c
         with:
           project-url: https://github.com/orgs/ceph/projects/2
-          github-token: ${{ secrets.ADD_TO_PROJECT_PAT }}
+          github-token: ${{ steps.project-token.outputs.token }}
           labeled: dashboard
       - name: Assign milestone based on target brach name
         # https://github.com/marketplace/actions/pull-request-milestone?version=v1.3.0
