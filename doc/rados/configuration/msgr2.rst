@@ -83,7 +83,7 @@ Similarly, two options control whether IPv4 and IPv6 addresses are used:
 Connection modes
 ----------------
 
-The v2 protocol supports two connection modes:
+The v2 protocol supports three connection modes:
 
 * *crc* mode provides:
 
@@ -113,6 +113,23 @@ The v2 protocol supports two connection modes:
   <https://en.wikipedia.org/wiki/Galois/Counter_Mode>`_,
   which is generally very fast on modern processors (e.g., faster than
   a SHA-256 cryptographic hash).
+
+* *secure-aes256* mode is *secure* mode with AES-256-GCM instead of
+  AES-128-GCM.  The frame format is the same; only the key is longer.
+  Use it where policy requires 256-bit keys for data in transit.
+  Unlike *secure* mode it also gives each direction its own key, so that
+  no AES-GCM nonce can be used twice under one key.
+
+  The stream key is sent to the peer encrypted with the CephX session
+  key, so for 256-bit strength end to end the CephX keys of the
+  entities involved must be ``aes256k`` keys as well (see
+  ``auth_allowed_ciphers``).  With legacy ``aes`` CephX keys the
+  effective strength stays at 128 bits.
+
+  Daemons that predate *secure-aes256* skip it in a mode list, so a
+  client configured with ``secure-aes256 secure crc`` still connects to
+  them with *secure* or *crc*.  Do not configure *secure-aes256* as the
+  only allowed mode until every daemon and client has been upgraded.
 
 Connection mode configuration options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

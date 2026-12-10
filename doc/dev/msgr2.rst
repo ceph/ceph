@@ -355,6 +355,22 @@ Depending on the negotiated connection mode from TAG_AUTH_DONE, the
 connection either stays in crc mode or switches to the corresponding
 secure mode (msgr2.0-secure or msgr2.1-secure).
 
+The frames below show the AES-128-GCM cipher of CEPH_CON_MODE_SECURE.
+CEPH_CON_MODE_SECURE_AES256 uses AES-256-GCM with the same nonce, tag
+and block sizes, so its frames look exactly the same.  The connection
+secret is ``key || rx nonce || tx nonce``: 16 + 12 + 12 bytes for
+AES-128-GCM and 32 + 12 + 12 bytes for AES-256-GCM.  AES-128-GCM uses
+``key`` for both directions.  AES-256-GCM uses it only to derive one key
+per direction::
+
+  K(0) = HKDF-SHA384(salt = 0^32, ikm = key,
+                     info = "ceph msgr2 key update" || d || le64(0), 32)
+
+with ``d`` = 0 from client to server and 1 from server to client.  The
+two nonces start at independent random values, so with a single key the
+two directions could repeat each other's nonces; with a key per
+direction, each key's nonces are unique by construction.
+
 msgr2.0-secure mode
 ~~~~~~~~~~~~~~~~~~~
 
