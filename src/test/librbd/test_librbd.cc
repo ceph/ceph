@@ -12155,6 +12155,9 @@ TEST_F(TestLibRBD, Namespaces) {
   ASSERT_FALSE(exists);
   ASSERT_EQ(0, rbd_namespace_exists(ioctx, "name3", &exists));
   ASSERT_TRUE(exists);
+
+  ASSERT_EQ(0, rbd_namespace_remove(ioctx, "name1"));
+  ASSERT_EQ(0, rbd_namespace_remove(ioctx, "name3"));
   rados_ioctx_destroy(ioctx);
 }
 
@@ -12196,6 +12199,8 @@ TEST_F(TestLibRBD, NamespacesPP) {
     ns_io_ctx.set_namespace("name1");
     ASSERT_EQ(-EINVAL, create_image_pp(rbd, ns_io_ctx, name.c_str(), 0,
                                        &order));
+    ASSERT_EQ(0, rbd.namespace_remove(ioctx, "name1"));
+    ASSERT_EQ(0, rbd.namespace_remove(ioctx, "name3"));
     return;
   }
 
@@ -12229,6 +12234,7 @@ TEST_F(TestLibRBD, NamespacesPP) {
   ASSERT_EQ(0, rbd.namespace_list(ioctx, &names));
   ASSERT_EQ(1U, names.size());
   ASSERT_EQ("name3", names[0]);
+  ASSERT_EQ(0, rbd.namespace_remove(ioctx, "name3"));
 }
 
 TEST_F(TestLibRBD, Migration) {
