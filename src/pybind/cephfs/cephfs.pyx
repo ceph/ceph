@@ -3333,18 +3333,38 @@ cdef class LibCephFS(object):
             src_dir = os.path.dirname(src_path)
             src_file_name = os.path.basename(src_path)
 
-            src_fd = self.open(src_dir, os.O_RDONLY | os.O_DIRECTORY, 0o755)
-            dst_fd = self.open(dst_path, os.O_RDONLY | os.O_DIRECTORY, 0o755)
+            src_fd = dst_fd = None
+            try:
+                src_fd = self.open(src_dir, os.O_RDONLY | os.O_DIRECTORY,
+                                   0o755)
+                dst_fd = self.open(dst_path, os.O_RDONLY | os.O_DIRECTORY,
+                                   0o755)
 
-            copy_reg_file(self, src_fd, dst_fd, src_file_name, should_sync_attrs)
+                copy_reg_file(self, src_fd, dst_fd, src_file_name,
+                              should_sync_attrs)
+            finally:
+                if src_fd is not None:
+                    self.close(src_fd)
+                if dst_fd is not None:
+                    self.close(dst_fd)
         elif stat.S_ISLNK(stx_b['mode']):
             src_dir = os.path.dirname(src_path)
             src_link_name = os.path.basename(src_path)
 
-            src_fd = self.open(src_dir, os.O_RDONLY | os.O_DIRECTORY, 0o755)
-            dst_fd = self.open(dst_path, os.O_RDONLY | os.O_DIRECTORY, 0o755)
+            src_fd = dst_fd = None
+            try:
+                src_fd = self.open(src_dir, os.O_RDONLY | os.O_DIRECTORY,
+                                   0o755)
+                dst_fd = self.open(dst_path, os.O_RDONLY | os.O_DIRECTORY,
+                                   0o755)
 
-            copy_sym_link(self, src_fd, dst_fd, src_link_name, should_sync_attrs)
+                copy_sym_link(self, src_fd, dst_fd, src_link_name,
+                              should_sync_attrs)
+            finally:
+                if src_fd is not None:
+                    self.close(src_fd)
+                if dst_fd is not None:
+                    self.close(dst_fd)
         else:
             raise RuntimeError('expected a directory, regfile or symlink but '
                                f'found something else. src = {self.src_path}')
@@ -3717,6 +3737,18 @@ class CptreeWorker:
             else:
                 raise
 
+        try:
+            self._copy_stack()
+        finally:
+            # cancelled or failed: close the dirs still on the stack.
+            while self.stack:
+                curr_dir = self.stack.pop()
+                try:
+                    curr_dir.close()
+                except Error as e:
+                    log.error(f'closing dir "{curr_dir}" failed: {e}')
+
+    def _copy_stack(self):
         while self.stack:
             if self.should_cancel():
                 raise OpCanceled('cptree')
@@ -3752,7 +3784,7 @@ class CptreeWorker:
 
                 if self.curr_dir.has_any_fs_op_failed():
                     self.notify_parent_dir()
-                self.stack.pop()
+                self.stack.pop().close()
 
 
 class CptreeDir:
@@ -3780,16 +3812,24 @@ class CptreeDir:
 
         self.copy_dir()
 
-        self.src_fd = self.fs.openat(self.parent_dir_src_fd, self.src_rel_path,
-                                     os.O_RDONLY | os.O_DIRECTORY, 0o755)
+        # every fd opened here is closed by close().
+        self.src_fd = self.dst_fd = self.src_handle = None
+        try:
+            self.src_fd = self.fs.openat(self.parent_dir_src_fd,
+                                         self.src_rel_path,
+                                         os.O_RDONLY | os.O_DIRECTORY, 0o755)
 
-        self.dst_fd = self.fs.openat(self.parent_dir_dst_fd, self.dst_rel_path,
-                                     os.O_RDONLY | os.O_DIRECTORY, 0o755)
+            self.dst_fd = self.fs.openat(self.parent_dir_dst_fd,
+                                         self.dst_rel_path,
+                                         os.O_RDONLY | os.O_DIRECTORY, 0o755)
 
-        # Filename ciphertext was produced with this directory's nonce.
-        copy_fscrypt_xattrs(self.fs, self.src_fd, self.dst_fd)
+            # Filename ciphertext was produced with this directory's nonce.
+            copy_fscrypt_xattrs(self.fs, self.src_fd, self.dst_fd)
 
-        self.src_handle = self.fs.fdopendir(self.src_fd)
+            self.src_handle = self.fs.fdopendir(self.src_fd)
+        except Exception:
+            self.close()
+            raise
 
         # List of dir entries to be ignored instead of copying them.
         self.de_ignore_list = []
@@ -3799,6 +3839,21 @@ class CptreeDir:
 
     def __str__(self):
         return f'{self.src_rel_path}, {self.dst_rel_path}'
+
+    def close(self):
+        '''
+        Close src and dst dir fds. Once fdopendir() succeeds, the dir handle
+        owns src_fd and closedir() closes it.
+        '''
+        if self.src_handle is not None:
+            self.src_handle.close()
+        elif self.src_fd is not None:
+            self.fs.close(self.src_fd)
+        self.src_handle = self.src_fd = None
+
+        if self.dst_fd is not None:
+            self.fs.close(self.dst_fd)
+            self.dst_fd = None
 
     def add_to_de_ignore_list(self, de_name):
         self.de_ignore_list.append(de_name)
