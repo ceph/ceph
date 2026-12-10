@@ -82,6 +82,23 @@ describe('AreaChartComponent', () => {
     });
   });
 
+  it('breaks each sampled line independently and enables markers for isolated points', () => {
+    component.sampleIntervalSeconds = 30;
+    component.rawData = [
+      { timestamp: new Date(0), values: { read: 2, write: 5 } },
+      { timestamp: new Date(30000), values: { write: 6 } },
+      { timestamp: new Date(90000), values: { read: 3 } }
+    ];
+    component.ngOnChanges({ rawData: new SimpleChange(null, component.rawData, true) });
+    expect(component.chartOptions.points.enabled).toBe(true);
+    expect(component.chartData.filter((row) => row['group'] === 'read')).toEqual([
+      { group: 'read', date: new Date(0), value: 2 },
+      { group: 'read', date: new Date(30000), value: null },
+      { group: 'read', date: new Date(90000), value: 3 }
+    ]);
+    expect(component.chartData.filter((row) => row['group'] === 'write')).toHaveLength(2);
+  });
+
   it('should set correct chartOptions based on max value', () => {
     component.chartTitle = 'Test Chart';
     component.dataUnit = 'B/s';

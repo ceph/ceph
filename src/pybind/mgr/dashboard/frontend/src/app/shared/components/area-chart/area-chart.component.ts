@@ -49,6 +49,7 @@ export class AreaChartComponent implements OnChanges {
   @Input() decimals = DECIMAL;
   @Input() axisDecimals?: number = 1;
   @Input() customOptions?: Partial<AreaChartOptions>;
+  @Input() sampleIntervalSeconds?: number;
   @Input() legendEnabled = true;
   @Input() subHeading = '';
   @Input() height = '300px';
@@ -77,13 +78,21 @@ export class AreaChartComponent implements OnChanges {
 
   // Convert raw data structure to tabular format accepted by Carbon charts.
   private transformToChartData(data: ChartPoint[]): ChartTabularData {
-    return data.flatMap(({ timestamp, values }) =>
-      Object.entries(values).map(([group, value]) => ({
-        group,
-        date: timestamp,
-        value
-      }))
-    );
+    const rows: ChartTabularData = [];
+    const lastSample = new Map<string, number>();
+    const step = (this.sampleIntervalSeconds ?? 0) * 1000;
+    for (const { timestamp, values } of data) {
+      for (const [group, value] of Object.entries(values)) {
+        const previous = lastSample.get(group);
+        if (step > 0 && previous !== undefined && timestamp.getTime() - previous > step) {
+          // Carbon starts a new line segment after a null range value.
+          rows.push({ group, date: new Date(previous + step), value: null });
+        }
+        rows.push({ group, date: timestamp, value });
+        lastSample.set(group, timestamp.getTime());
+      }
+    }
+    return rows;
   }
 
   // Main method to process chart input, compute scale, format labels,
@@ -197,7 +206,7 @@ export class AreaChartComponent implements OnChanges {
         customHTML: (_data, defaultHTML) => this.formatChartTooltip(defaultHTML)
       },
       points: {
-        enabled: false
+        enabled: !!this.sampleIntervalSeconds
       },
       toolbar: {
         enabled: false,

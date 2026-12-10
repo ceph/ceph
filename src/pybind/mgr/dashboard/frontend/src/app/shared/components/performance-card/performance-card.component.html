@@ -73,13 +73,19 @@
               >
                 Latency
               </div>
-              <p i18n>No latency samples for the selected time range.</p>
+              <p
+                class="cds--type-body-01"
+                i18n
+              >
+                No latency samples for the selected time range.
+              </p>
             } @else {
               <cd-area-chart
                 chartTitle="Latency"
                 i18n-chartTitle
                 [chartKey]="performanceTypes?.Latency"
                 [dataUnit]="metricUnitMap?.latency"
+                [sampleIntervalSeconds]="time.step"
                 [rawData]="chartDataSignal()?.latency"
               >
               </cd-area-chart>
