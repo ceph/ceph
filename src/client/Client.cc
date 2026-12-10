@@ -19862,7 +19862,12 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   if (S_ISLNK(src_mode)) {
     char linkpath[4096];
 
-    int link_size = readlink(spath, linkpath, 4096, perms);
+    // leave room for the terminating NUL
+    int link_size = readlink(spath, linkpath, sizeof(linkpath) - 1, perms);
+    if (link_size < 0) {
+      ldout(cct, 10) << "fcopyfile could not read symlink=" << spath << " r=" << link_size << dendl;
+      return link_size;
+    }
     linkpath[link_size] = '\0';
 
     int r = do_symlinkat(linkpath, CEPHFS_AT_FDCWD, dpath, perms, alt_name, foptions);
