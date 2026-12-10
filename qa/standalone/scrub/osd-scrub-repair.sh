@@ -709,6 +709,58 @@ function TEST_auto_repair_bluestore_failed_norecov() {
     ceph pg dump pgs | grep -q "^${pgid}.*+failed_repair" || return 1
 }
 
+#
+# An operator-requested repair that cannot repair anything must still
+# leave the details of the damaged objects in the scrub store. I.e. a PG
+# that is left 'inconsistent+failed_repair' must not have an empty
+# 'list-inconsistent-obj' output.
+#
+function TEST_repair_failed_list_inconsistent() {
+    local dir=$1
+    local -A cluster_conf=(
+        ['osds_num']="3"
+        ['pgs_in_pool']="1"
+        ['pool_name']="testpool"
+        ['pool_default_size']="2"
+        ['extras']="--osd_scrub_auto_repair=false"
+    )
+    standard_scrub_cluster $dir cluster_conf || return 1
+    local poolname=${cluster_conf['pool_name']}
+    # the OSDs restarted by objectstore_tool are passed $ceph_osd_args
+    local ceph_osd_args=${cluster_conf['osd_args']}
+
+    local payload=ABCDEF
+    echo $payload > $dir/ORIGINAL
+    for i in $(seq 1 10)
+    do
+      rados --pool $poolname put obj$i $dir/ORIGINAL || return 1
+    done
+
+    # obj1 can't be repaired: one copy is removed, and the other has
+    # no object-info. No authoritative copy can be selected.
+    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) obj1 remove || return 1
+    objectstore_tool $dir $(get_primary $poolname SOMETHING) obj1 rm-attr _ || return 1
+
+    local pgid=$(get_pg $poolname obj1)
+    local primary=$(get_primary $poolname obj1)
+
+    repair $pgid || return 1
+    wait_for_clean || return 1
+    flush_pg_stats
+
+    # the repair should have failed, with nothing repaired
+    grep -q "scrub_finish.*present with no repair possible" $dir/osd.${primary}.log || return 1
+    ceph pg dump pgs
+    ceph pg dump pgs | grep "^${pgid}" | grep -q "+inconsistent" || return 1
+    ceph pg dump pgs | grep "^${pgid}" | grep -q "+failed_repair" || return 1
+
+    # the damaged object must be listed
+    rados list-inconsistent-obj $pgid > $dir/json || return 1
+    jq . $dir/json
+    test "$(jq '.inconsistents | length' $dir/json)" = "1" || return 1
+    test "$(jq -r '.inconsistents[0].object.name' $dir/json)" = "obj1" || return 1
+}
+
 function TEST_repair_stats() {
     local dir=$1
     local poolname=testpool
