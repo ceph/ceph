@@ -44,9 +44,42 @@ endif(WITH_LIBCEPHFS)
 option(ENABLE_GIT_VERSION "build Ceph with git version string" ON)
 if(ENABLE_GIT_VERSION)
   get_git_head_revision(GIT_REFSPEC CEPH_GIT_VER)
-  git_describe(CEPH_GIT_NICE_VER_WITH_V --always)
-  # remove leading 'v'
-  string(SUBSTRING ${CEPH_GIT_NICE_VER_WITH_V} 1 -1 CEPH_GIT_NICE_VER)
+  # The version comes from the VERSION file, not from tag ancestry.
+  # Add build metadata unless HEAD has the exact release tag. A development
+  # version gets no release tag, so its build always has build metadata.
+  git_describe(CEPH_GIT_EXACT_TAG --exact-match --match "v${CEPH_VERSION_FULL}")
+  ceph_is_release_tag(CEPH_GIT_TAGGED "${CEPH_VERSION_FULL}" "${CEPH_GIT_EXACT_TAG}")
+  # The build metadata holds the number of commits of HEAD, so that later
+  # commits on a branch have higher numbers. If git fails, leave the count
+  # empty: the build metadata then holds only the sha. In a shallow clone,
+  # "git rev-list --count" counts only the fetched commits. Such a count is
+  # too small and sorts the build below older builds, so leave it empty.
+  set(CEPH_GIT_COUNT "")
+  find_package(Git QUIET)
+  set(git_shallow_output "")
+  if(GIT_FOUND AND NOT "${CEPH_GIT_VER}" STREQUAL "GITDIR-NOTFOUND")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --is-shallow-repository
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      OUTPUT_VARIABLE git_shallow_output
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+  endif()
+  if(GIT_FOUND AND NOT "${CEPH_GIT_VER}" STREQUAL "GITDIR-NOTFOUND"
+      AND NOT "${git_shallow_output}" STREQUAL "true")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-list --count "${CEPH_GIT_VER}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      RESULT_VARIABLE git_count_result
+      OUTPUT_VARIABLE git_count_output
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(git_count_result EQUAL 0 AND "${git_count_output}" MATCHES "^[0-9]+$")
+      set(CEPH_GIT_COUNT "${git_count_output}")
+    endif()
+  endif()
+  ceph_nice_version(CEPH_GIT_NICE_VER "${CEPH_VERSION_FULL}" "${CEPH_GIT_VER}"
+    "${CEPH_GIT_COUNT}" ${CEPH_GIT_TAGGED})
   #if building from a source tarball via make-dist
   if(${CEPH_GIT_VER} STREQUAL "GITDIR-NOTFOUND")
     message(STATUS "Ceph/.git directory not found, parsing ${CMAKE_CURRENT_SOURCE_DIR}/.git_version for CEPH_GIT_VER and CEPH_GIT_NICE_VER")
@@ -56,7 +89,7 @@ if(ENABLE_GIT_VERSION)
   endif(${CEPH_GIT_VER} STREQUAL "GITDIR-NOTFOUND")
 else(ENABLE_GIT_VERSION)
   set(CEPH_GIT_VER "no_version")
-  set(CEPH_GIT_NICE_VER "Development")
+  set(CEPH_GIT_NICE_VER "${CEPH_VERSION_FULL}")
 endif(ENABLE_GIT_VERSION)
 
 # the src/ceph_release file is 3 lines,
