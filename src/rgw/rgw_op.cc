@@ -7549,6 +7549,10 @@ void RGWDeleteCORS::execute(optional_yield y)
 }
 
 void RGWOptionsCORS::get_response_params(string& hdrs, string& exp_hdrs, unsigned *max_age) {
+  if (!rule) {
+    ldpp_dout(this, 10) << "no CORS rule exists" << dendl;
+    return;
+  }
   get_cors_response_headers(this, rule, req_hdrs, hdrs, exp_hdrs, max_age);
 }
 
