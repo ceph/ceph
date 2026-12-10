@@ -785,6 +785,341 @@ def test_cli_git_matches_explicit_version(capsys, repo):
     assert deb_of(capsys, result['nice']) == result['deb-version']
 
 
+# check-tag: the version tags on HEAD must agree with VERSION
+
+def set_version(repo, version):
+    """Commit a new VERSION file. Return the sha of the new HEAD."""
+    (repo / 'VERSION').write_text(version + '\n')
+    git(repo, 'commit', '-q', '-a', '-m', f'version {version}')
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def check_tag(capsys, version_file, *args):
+    """Run check-tag. Return (status, stdout, the lines of stderr)."""
+    rc, out, err = cli(capsys, 'check-tag', '--file', str(version_file), *args)
+    return rc, out, err.splitlines()
+
+
+@pytest.fixture
+def release_repo(repo):
+    """The repository of the fixture repo with VERSION 23.1.0 at HEAD."""
+    set_version(repo, '23.1.0')
+    return repo
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_annotated_release_tag(capsys, release_repo, require):
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    assert check_tag(capsys, release_repo / 'VERSION', *require) == (0, '', [])
+
+
+def test_check_tag_no_tag(capsys, release_repo):
+    # Without --require, a commit without a version tag is correct.
+    assert check_tag(capsys, release_repo / 'VERSION') == (0, '', [])
+
+
+def test_check_tag_no_tag_require(capsys, release_repo):
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out) == (1, '')
+    assert len(err) == 1
+    assert err[0].startswith('error: ')
+    assert 'v23.1.0' in err[0]
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_lightweight_release_tag(capsys, release_repo, require):
+    git(release_repo, 'tag', 'v23.1.0')
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', *require)
+    assert (rc, out) == (1, '')
+    assert all(line.startswith('error: ') for line in err)
+    assert 'v23.1.0' in err[0]
+    assert 'lightweight' in err[0]
+    # With --require, the missing annotated tag is a second problem.
+    assert len(err) == (2 if require else 1)
+
+
+@pytest.mark.parametrize('tag_args', [
+    ['-a', '-m', 'release', 'v23.0.0'],
+    ['v23.0.0'],
+])
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_other_version_tag(capsys, release_repo, tag_args, require):
+    git(release_repo, 'tag', *tag_args)
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', *require)
+    assert (rc, out) == (1, '')
+    assert err[0].startswith('error: ')
+    assert 'v23.0.0' in err[0]
+    assert '23.1.0' in err[0]
+    assert len(err) == (2 if require else 1)
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_other_version_tag_with_release_tag(capsys, release_repo,
+                                                      require):
+    # The correct tag does not hide a wrong version tag on the same commit.
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.0.0')
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', *require)
+    assert (rc, out) == (1, '')
+    assert len(err) == 1
+    assert 'v23.0.0' in err[0]
+    assert '23.1.0' in err[0]
+
+
+def test_check_tag_reports_all_problems(capsys, release_repo):
+    git(release_repo, 'tag', 'v23.1.0')
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.0.0')
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0-rc.1')
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out) == (1, '')
+    assert all(line.startswith('error: ') for line in err)
+    assert len(err) == 4
+    text = '\n'.join(err)
+    assert 'v23.0.0' in text
+    assert 'v23.1.0-rc.1' in text
+    assert 'lightweight' in text
+
+
+NOT_VERSION_TAGS = [
+    'wip-foo', 'v1-experiment', 'v23.1', 'v23.1.0.1', 'v023.1.0', '23.1.0',
+    'V23.1.0', 'vv23.1.0', 'v23.1.0-', 'v23.0.0+build', 'v23.0.0-a_b',
+    'release-v23.0.0',
+    # a number at the start of the pre-release part
+    'v23.1.0-1', 'v23.1.0-0rc',
+]
+
+
+@pytest.mark.parametrize('tag', NOT_VERSION_TAGS)
+@pytest.mark.parametrize('annotated', [False, True])
+def test_check_tag_ignores_other_tags(capsys, release_repo, tag, annotated):
+    git(release_repo, 'tag', *(['-a', '-m', 'x'] if annotated else []), tag)
+    assert check_tag(capsys, release_repo / 'VERSION') == (0, '', [])
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    # The only problem is the missing release tag.
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.0' in err[0]
+    assert 'lightweight' not in err[0]
+
+
+def test_check_tag_ignores_other_tags_with_release_tag(capsys, release_repo):
+    for tag in NOT_VERSION_TAGS:
+        git(release_repo, 'tag', tag)
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    result = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert result == (0, '', [])
+
+
+# A tag name with the byte 0xe9, which is not UTF-8. It is not a version tag.
+NON_UTF8_TAG = 'v23.1-' + os.fsdecode(b'caf\xe9')
+
+
+def test_check_tag_ignores_non_utf8_tag(capsys, release_repo):
+    git(release_repo, 'tag', '-a', '-m', 'x', NON_UTF8_TAG)
+    assert check_tag(capsys, release_repo / 'VERSION') == (0, '', [])
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    # The only problem is the missing release tag.
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.0' in err[0]
+
+
+def test_check_tag_ignores_non_utf8_tag_with_release_tag(capsys, release_repo):
+    git(release_repo, 'tag', '-a', '-m', 'x', NON_UTF8_TAG)
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    result = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert result == (0, '', [])
+
+
+def test_check_tag_ignores_tags_of_other_commits(capsys, release_repo):
+    # The fixture repo has VERSION 23.1.0-rc.1 at HEAD~1.
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0-rc.1', 'HEAD~1')
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.0.0', 'HEAD~1')
+    assert check_tag(capsys, release_repo / 'VERSION') == (0, '', [])
+
+
+def test_check_tag_release_tag_on_other_commit(capsys, release_repo):
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0', 'HEAD~1')
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.0' in err[0]
+
+
+@pytest.mark.parametrize('version', ['23.0.0-rc.1', '23.0.0-stream',
+                                     # release type "rc", not "dev"
+                                     '23.0.0-devel'])
+def test_check_tag_pre_release(capsys, repo, version):
+    set_version(repo, version)
+    git(repo, 'tag', '-a', '-m', 'release', f'v{version}')
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+DEV_VERSIONS = ['24.0.0-dev', '23.2.0-dev', '23.1.1-dev', '24.0.0-dev.2']
+
+
+@pytest.mark.parametrize('version', DEV_VERSIONS)
+@pytest.mark.parametrize('annotated', [False, True])
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_dev_version_tag(capsys, repo, version, annotated, require):
+    # A development version gets no tag, also not an annotated tag.
+    set_version(repo, version)
+    git(repo, 'tag', *(['-a', '-m', 'x'] if annotated else []), f'v{version}')
+    rc, out, err = check_tag(capsys, repo / 'VERSION', *require)
+    assert (rc, out) == (1, '')
+    assert all(line.startswith('error: ') for line in err)
+    assert f'v{version}' in err[0]
+    assert 'development version' in err[0]
+    assert 'lightweight' not in err[0]
+    # With --require, the development version is a second problem.
+    assert len(err) == (2 if require else 1)
+    if require:
+        assert 'development version' in err[1]
+
+
+@pytest.mark.parametrize('version', DEV_VERSIONS)
+def test_check_tag_dev_version_without_tag(capsys, repo, version):
+    set_version(repo, version)
+    assert check_tag(capsys, repo / 'VERSION') == (0, '', [])
+    # A release job must not build a development version.
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert err[0].startswith('error: ')
+    assert f'VERSION {version} is a development version' in err[0]
+
+
+def test_check_tag_dev_version_subprocess(repo):
+    set_version(repo, '24.0.0-dev')
+    git(repo, 'tag', '-a', '-m', 'x', 'v24.0.0-dev')
+    out = run_script('check-tag', '--file', str(repo / 'VERSION'))
+    assert (out.returncode, out.stdout) == (1, '')
+    assert 'v24.0.0-dev' in out.stderr
+    assert 'development version' in out.stderr
+
+
+@pytest.mark.parametrize('version, tag', [
+    ('24.0.0-dev', 'v24.0.0'),
+    ('24.0.0', 'v24.0.0-dev'),
+    ('23.0.0-rc.2', 'v23.0.0-rc.1'),
+    # the same precedence in SemVer, but not the string of VERSION
+    ('23.0.0-rc.1', 'v23.0.0-rc.01'),
+])
+def test_check_tag_pre_release_mismatch(capsys, repo, version, tag):
+    set_version(repo, version)
+    git(repo, 'tag', '-a', '-m', 'release', tag)
+    rc, out, err = check_tag(capsys, repo / 'VERSION')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert tag in err[0]
+    assert version in err[0]
+
+
+def test_check_tag_worktree(capsys, release_repo, tmp_path):
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    wt = tmp_path / 'wt'
+    git(release_repo, 'worktree', 'add', '-q', '--detach', str(wt), 'v23.1.0')
+    assert check_tag(capsys, wt / 'VERSION', '--require') == (0, '', [])
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_not_a_repository(capsys, release_repo, tmp_path, require):
+    # A copy of VERSION in a plain directory has no git state, also
+    # without --require. A src/.git_version file does not replace git.
+    d = tmp_path / 'plain'
+    (d / 'src').mkdir(parents=True)
+    shutil.copy(release_repo / 'VERSION', d / 'VERSION')
+    (d / 'src' / '.git_version').write_text(f'{SHA}\n23.1.0\n')
+    rc, out, err = check_tag(capsys, d / 'VERSION', *require)
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert err[0].startswith('error: ')
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_nested_in_unrelated_repository(capsys, release_repo,
+                                                  require):
+    # The tags of the enclosing repository are not the tags of this VERSION.
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    d = release_repo / 'vendor' / 'ceph'
+    d.mkdir(parents=True)
+    (d / 'VERSION').write_text('23.1.0\n')
+    rc, out, err = check_tag(capsys, d / 'VERSION', *require)
+    assert (rc, out, len(err)) == (1, '', 1)
+
+
+def test_check_tag_repository_without_commits(capsys, tmp_path, git_env):
+    d = tmp_path / 'empty'
+    d.mkdir()
+    git(d, 'init', '-q')
+    (d / 'VERSION').write_text('23.1.0\n')
+    rc, out, err = check_tag(capsys, d / 'VERSION')
+    assert (rc, out, len(err)) == (1, '', 1)
+
+
+@pytest.mark.parametrize('content', ['bogus\n', 'v23.1.0\n'])
+def test_check_tag_invalid_version_file(capsys, release_repo, content):
+    (release_repo / 'VERSION').write_text(content)
+    git(release_repo, 'commit', '-q', '-a', '-m', 'bad')
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION')
+    assert (rc, out) == (1, '')
+    assert 'VERSION' in err[0]
+
+
+@pytest.mark.parametrize('args', [
+    ['--version', '23.1.0'],
+    ['--git'],
+    ['--sha', SHA],
+    ['--count', '1'],
+    ['--tagged'],
+    ['--require', '--version', '23.1.0'],
+])
+def test_check_tag_usage_errors(capsys, release_repo, args):
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    rc, out, err = cli(capsys, 'check-tag', *args)
+    assert (rc, out) == (2, '')
+    assert 'check-tag' in err
+    version_file = str(release_repo / 'VERSION')
+    rc, out, err = cli(capsys, 'check-tag', '--file', version_file, *args)
+    assert (rc, out) == (2, '')
+
+
+@pytest.mark.parametrize('kind', ['full', 'nice', 'rpm-release'])
+def test_require_only_for_check_tag(capsys, release_repo, kind):
+    rc, out, err = cli(capsys, kind, '--file', str(release_repo / 'VERSION'),
+                       '--require')
+    assert (rc, out) == (2, '')
+    assert '--require' in err
+
+
+def run_script(*args, env=None):
+    script = os.path.join(os.path.dirname(__file__), 'ceph_version.py')
+    return subprocess.run([sys.executable, script, *args],
+                          capture_output=True, text=True, env=env)
+
+
+def test_check_tag_subprocess(release_repo):
+    # The exit status through the command line, as a release job runs it.
+    version_file = str(release_repo / 'VERSION')
+    out = run_script('check-tag', '--require', '--file', version_file)
+    assert (out.returncode, out.stdout) == (1, '')
+    assert 'v23.1.0' in out.stderr
+    git(release_repo, 'tag', '-a', '-m', 'release', 'v23.1.0')
+    out = run_script('check-tag', '--require', '--file', version_file)
+    assert (out.returncode, out.stdout, out.stderr) == (0, '', '')
+    out = run_script('check-tag', '--git', '--file', version_file)
+    assert (out.returncode, out.stdout) == (2, '')
+
+
+def test_check_tag_unexpected_error_is_status_3(tmp_path, release_repo):
+    # A bug must not give status 1 ("the tags are not correct") or 0.
+    site = tmp_path / 'site'
+    site.mkdir()
+    (site / 'sitecustomize.py').write_text(
+        'import subprocess\n'
+        'def run(*args, **kwargs):\n'
+        '    raise RuntimeError("unexpected")\n'
+        'subprocess.run = run\n')
+    out = run_script('check-tag', '--file', str(release_repo / 'VERSION'),
+                     env=dict(os.environ, PYTHONPATH=str(site)))
+    assert (out.returncode, out.stdout) == (3, '')
+    assert 'RuntimeError' in out.stderr
+
+
 # Package version ordering. The ticket gives this order of package versions.
 TICKET_ORDER = [
     ('23.0.0-dev', '23.0.0~dev'),
