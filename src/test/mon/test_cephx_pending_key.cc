@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -90,6 +92,38 @@ protected:
   }
 };
 
+class CephxTicketRequest : public CephxPendingKey {
+protected:
+  // ask for an OSD ticket, presenting a ticket for `service`
+  int request_osd_ticket(uint32_t service) {
+    AuthTicket parent;
+    parent.name = name;
+    parent.global_id = 1;
+    CephXSessionAuthInfo info;
+    EXPECT_EQ(0,
+	      ks.build_session_auth_info(service, parent, std::nullopt, info));
+    CephXTicketHandler ticket(cct, service);
+    EXPECT_TRUE(cephx_build_service_ticket_blob(cct, info, ticket.ticket));
+    ticket.session_key = info.session_key;
+    std::unique_ptr<CephXAuthorizer> authorizer(
+      ticket.build_authorizer(parent.global_id));
+
+    ceph::bufferlist in;
+    CephXRequestHeader header{CEPHX_GET_PRINCIPAL_SESSION_KEY};
+    encode(header, in);
+    in.append(authorizer->bl);
+    CephXServiceTicketRequest req;
+    req.keys = CEPH_ENTITY_TYPE_OSD;
+    encode(req, in);
+
+    CephxServiceHandler handler(cct, &ks);
+    auto p = in.cbegin();
+    ceph::bufferlist out;
+    AuthCapsInfo caps;
+    return handler.handle_request(p, 0, &out, &caps, nullptr, nullptr);
+  }
+};
+
 } // anonymous namespace
 
 // handle_request() returns 1 when the client proved its key
@@ -144,4 +178,13 @@ TEST_F(CephxPendingKey, pending_key_with_disallowed_cipher)
   add_entity(make_key(CEPH_CRYPTO_AES256KRB5), pending);
   EXPECT_EQ(-EACCES, login(pending).ret);
   EXPECT_TRUE(ks.get_used_pending_keys().empty());
+}
+
+// service tickets are issued against the AUTH ticket only
+TEST_F(CephxTicketRequest, needs_auth_ticket)
+{
+  add_entity(make_key(CEPH_CRYPTO_AES256KRB5), {});
+  EXPECT_EQ(0, request_osd_ticket(CEPH_ENTITY_TYPE_AUTH));
+  EXPECT_EQ(-EACCES, request_osd_ticket(CEPH_ENTITY_TYPE_MON));
+  EXPECT_EQ(-EACCES, request_osd_ticket(CEPH_ENTITY_TYPE_OSD));
 }
