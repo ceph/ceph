@@ -10,6 +10,7 @@
 #include <list>
 #include <map>
 #include <string>
+#include <variant>
 
 namespace librados
 {
@@ -32,8 +33,16 @@ public:
   };
   typedef boost::shared_ptr<MethodContext> SharedMethodContext;
 
+  using MethodCall = std::variant<cls_method_cxx_call_t, cls_method_ro_cxx_call_t>;
+
   struct Method {
-    cls_method_cxx_call_t class_call;
+    MethodCall class_call;
+    int exec(cls_method_context_t ctx, ceph::bufferlist *inbl,
+             ceph::bufferlist *outbl) const {
+      return std::visit([&](auto call) {
+        return (*call)(ctx, inbl, outbl);
+      }, class_call);
+    }
   };
   typedef boost::shared_ptr<Method> SharedMethod;
   typedef std::map<std::string, SharedMethod> Methods;
@@ -49,10 +58,10 @@ public:
 
   int create(const std::string &name, cls_handle_t *handle);
   int create_method(cls_handle_t hclass, const char *method,
-                    cls_method_cxx_call_t class_call,
+                    MethodCall class_call,
                     cls_method_handle_t *handle);
-  cls_method_cxx_call_t get_method(const std::string &cls,
-                                   const std::string &method);
+  SharedMethod get_method(const std::string &cls,
+                          const std::string &method);
   SharedMethodContext get_method_context(TestIoCtxImpl *io_ctx_impl,
                                          const std::string &oid,
                                          uint64_t snap_id,

@@ -49,12 +49,23 @@ typedef void *cls_handle_t;
  */
 typedef void *cls_method_handle_t;
 
+struct cls_method_context;
+
+/**
+ * @typedef cls_method_ro_context_t
+ *
+ * A read-only context for a method of the object class.
+ */
+typedef const struct cls_method_context* cls_method_ro_context_t;
+
 /**
  * @typedef cls_method_context_t
  *
- * A context for the method of the object class.
+ * A read-write context for a method of the object class.
+ * Implicitly converts to cls_method_ro_context_t, while the reverse
+ * conversion is rejected by the compiler.
  */
-typedef void* cls_method_context_t;
+typedef struct cls_method_context* cls_method_context_t;
 
 /*class utils*/
 extern int cls_log(int level, const char *format, ...)
@@ -74,6 +85,13 @@ typedef int (*cls_method_cxx_call_t)(cls_method_context_t ctx,
     class ceph::buffer::list *inbl, class ceph::buffer::list *outbl);
 
 /**
+ * @typedef cls_method_ro_cxx_call_t
+ *
+ */
+typedef int (*cls_method_ro_cxx_call_t)(cls_method_ro_context_t ctx,
+    class ceph::buffer::list *inbl, class ceph::buffer::list *outbl);
+
+/**
  * Register a method.
  *
  * @param hclass
@@ -85,6 +103,8 @@ typedef int (*cls_method_cxx_call_t)(cls_method_context_t ctx,
 namespace detail {
 extern int cls_register_cxx_method_impl(cls_handle_t hclass, const char *method, int flags,
                                    cls_method_cxx_call_t class_call, cls_method_handle_t *handle);
+extern int cls_register_cxx_method_impl(cls_handle_t hclass, const char *method, int flags,
+                                   cls_method_ro_cxx_call_t class_call, cls_method_handle_t *handle);
 }
 
 template <typename ClassDef>
@@ -96,6 +116,15 @@ struct ClassRegistrar {
   template <typename Tag>
   void register_cxx_method(const ClsMethod<Tag, ClassDef>& method_def,
                     cls_method_cxx_call_t class_call,
+                    cls_method_handle_t* handle) {
+
+    int flags = FlagTraits<Tag>::value;
+    detail::cls_register_cxx_method_impl(h_class, method_def.name, flags, class_call, handle);
+  }
+
+  template <typename Tag>
+  void register_cxx_method(const ClsMethod<Tag, ClassDef>& method_def,
+                    cls_method_ro_cxx_call_t class_call,
                     cls_method_handle_t* handle) {
 
     int flags = FlagTraits<Tag>::value;
@@ -125,7 +154,7 @@ extern int cls_cxx_remove(cls_method_context_t hctx);
  * @param size
  * @param mtime
  */
-extern int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime);
+extern int cls_cxx_stat(cls_method_ro_context_t hctx, uint64_t *size, time_t *mtime);
 
 /**
  * Read contents of an object.
@@ -135,7 +164,7 @@ extern int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime
  * @param len
  * @param bl
  */
-extern int cls_cxx_read(cls_method_context_t hctx, int ofs, int len, ceph::bufferlist *bl);
+extern int cls_cxx_read(cls_method_ro_context_t hctx, int ofs, int len, ceph::bufferlist *bl);
 
 /**
  * Write to the object.
@@ -154,7 +183,7 @@ extern int cls_cxx_write(cls_method_context_t hctx, int ofs, int len, ceph::buff
  * @param name
  * @param outbl
  */
-extern int cls_cxx_getxattr(cls_method_context_t hctx, const char *name,
+extern int cls_cxx_getxattr(cls_method_ro_context_t hctx, const char *name,
                             ceph::bufferlist *outbl);
 
 /**
@@ -174,7 +203,7 @@ extern int cls_cxx_setxattr(cls_method_context_t hctx, const char *name,
  * @param key
  * @param outbl
  */
-extern int cls_cxx_map_get_val(cls_method_context_t hctx,
+extern int cls_cxx_map_get_val(cls_method_ro_context_t hctx,
                                const std::string &key, ceph::bufferlist *outbl);
 
 /**

@@ -254,6 +254,16 @@ ClassHandler::ClassMethod *ClassHandler::ClassData::register_cxx_method(const ch
   return &method->second;
 }
 
+ClassHandler::ClassMethod *ClassHandler::ClassData::register_cxx_method(const char *mname,
+                                                                        int flags,
+									cls_method_ro_cxx_call_t func)
+{
+  /* no need for locking, called under the class_init mutex */
+  ldout(handler->cct, 10) << "register_cxx_method " << name << "." << mname << " flags " << flags << " " << (void*)func << dendl;
+  [[maybe_unused]] auto [method, added] = methods_map.try_emplace(mname, mname, func, flags, this);
+  return &method->second;
+}
+
 ClassHandler::ClassFilter *ClassHandler::ClassData::register_cxx_filter(
     const std::string &filter_name,
     cls_cxx_filter_factory_t fn)
@@ -317,8 +327,9 @@ int ClassHandler::ClassMethod::exec(cls_method_context_t ctx, bufferlist& indata
   int ret = 0;
   std::visit([&](auto method) {
     using method_t = decltype(method);
-    if constexpr (std::is_same_v<method_t, cls_method_cxx_call_t>) {
-      // C++ call version
+    if constexpr (std::is_same_v<method_t, cls_method_cxx_call_t> ||
+                  std::is_same_v<method_t, cls_method_ro_cxx_call_t>) {
+      // C++ call version (ctx implicitly converts to cls_method_ro_context_t for RO methods)
       ret = method(ctx, &indata, &outdata);
     } else if constexpr (std::is_same_v<method_t, cls_method_call_t>) {
       // C version

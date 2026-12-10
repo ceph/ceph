@@ -1263,6 +1263,12 @@ WatchCtx2::~WatchCtx2() {
 
 } // namespace librados
 
+static inline librados::TestClassHandler::MethodContext* to_method_ctx(
+    cls_method_ro_context_t hctx) {
+  return reinterpret_cast<librados::TestClassHandler::MethodContext*>(
+    const_cast<cls_method_context_t>(hctx));
+}
+
 int cls_cxx_create(cls_method_context_t hctx, bool exclusive) {
   librados::TestClassHandler::MethodContext *ctx =
     reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
@@ -1275,9 +1281,8 @@ int cls_cxx_remove(cls_method_context_t hctx) {
   return ctx->io_ctx_impl->remove(ctx->oid, ctx->io_ctx_impl->get_snap_context());
 }
 
-int cls_get_request_origin(cls_method_context_t hctx, entity_inst_t *origin) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+int cls_get_request_origin(cls_method_ro_context_t hctx, entity_inst_t *origin) {
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
 
   librados::TestRadosClient *rados_client =
     ctx->io_ctx_impl->get_rados_client();
@@ -1298,7 +1303,7 @@ int cls_get_request_origin(cls_method_context_t hctx, entity_inst_t *origin) {
   return 0;
 }
 
-int cls_cxx_getxattr(cls_method_context_t hctx, const char *name,
+int cls_cxx_getxattr(cls_method_ro_context_t hctx, const char *name,
                      bufferlist *outbl) {
   std::map<string, bufferlist> attrs;
   int r = cls_cxx_getxattrs(hctx, &attrs);
@@ -1314,16 +1319,14 @@ int cls_cxx_getxattr(cls_method_context_t hctx, const char *name,
   return 0;
 }
 
-int cls_cxx_getxattrs(cls_method_context_t hctx, std::map<string, bufferlist> *attrset) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+int cls_cxx_getxattrs(cls_method_ro_context_t hctx, std::map<string, bufferlist> *attrset) {
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
   return ctx->io_ctx_impl->xattr_get(ctx->oid, attrset);
 }
 
-int cls_cxx_map_get_keys(cls_method_context_t hctx, const string &start_obj,
+int cls_cxx_map_get_keys(cls_method_ro_context_t hctx, const string &start_obj,
                          uint64_t max_to_get, std::set<string> *keys, bool *more) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
 
   keys->clear();
   std::map<string, bufferlist> vals;
@@ -1340,10 +1343,9 @@ int cls_cxx_map_get_keys(cls_method_context_t hctx, const string &start_obj,
   return keys->size();
 }
 
-int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
+int cls_cxx_map_get_val(cls_method_ro_context_t hctx, const string &key,
                         bufferlist *outbl) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
 
   std::map<string, bufferlist> vals;
   int r = ctx->io_ctx_impl->omap_get_vals(ctx->oid, "", key, 1024, &vals);
@@ -1360,11 +1362,10 @@ int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
   return 0;
 }
 
-int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
+int cls_cxx_map_get_vals(cls_method_ro_context_t hctx, const string &start_obj,
                          const string &filter_prefix, uint64_t max_to_get,
                          std::map<string, bufferlist> *vals, bool *more) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
   int r = ctx->io_ctx_impl->omap_get_vals2(ctx->oid, start_obj, filter_prefix,
 					  max_to_get, vals, more);
   if (r < 0) {
@@ -1396,15 +1397,14 @@ int cls_cxx_map_set_vals(cls_method_context_t hctx,
   return ctx->io_ctx_impl->omap_set(ctx->oid, *map);
 }
 
-int cls_cxx_read(cls_method_context_t hctx, int ofs, int len,
+int cls_cxx_read(cls_method_ro_context_t hctx, int ofs, int len,
                  bufferlist *outbl) {
   return cls_cxx_read2(hctx, ofs, len, outbl, 0);
 }
 
-int cls_cxx_read2(cls_method_context_t hctx, int ofs, int len,
+int cls_cxx_read2(cls_method_ro_context_t hctx, int ofs, int len,
                   bufferlist *outbl, uint32_t op_flags) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
   return ctx->io_ctx_impl->read(
           ctx->oid, len, ofs, outbl, ctx->snap_id, nullptr);
 }
@@ -1416,9 +1416,8 @@ int cls_cxx_setxattr(cls_method_context_t hctx, const char *name,
   return ctx->io_ctx_impl->xattr_set(ctx->oid, name, *inbl);
 }
 
-int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+int cls_cxx_stat(cls_method_ro_context_t hctx, uint64_t *size, time_t *mtime) {
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
   return ctx->io_ctx_impl->stat(ctx->oid, size, mtime);
 }
 
@@ -1463,10 +1462,9 @@ int cls_cxx_write_zero(cls_method_context_t hctx, int ofs, int len) {
   return ctx->io_ctx_impl->zero(ctx->oid, len, ofs, ctx->snapc);
 }
 
-int cls_cxx_list_watchers(cls_method_context_t hctx,
+int cls_cxx_list_watchers(cls_method_ro_context_t hctx,
 			  obj_list_watch_response_t *watchers) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
 
   std::list<obj_watch_t> obj_watchers;
   int r = ctx->io_ctx_impl->list_watchers(ctx->oid, &obj_watchers);
@@ -1486,17 +1484,16 @@ int cls_cxx_list_watchers(cls_method_context_t hctx,
   return 0;
 }
 
-uint64_t cls_get_features(cls_method_context_t hctx) {
+uint64_t cls_get_features(cls_method_ro_context_t hctx) {
   return CEPH_FEATURES_SUPPORTED_DEFAULT;
 }
 
-uint64_t cls_get_client_features(cls_method_context_t hctx) {
+uint64_t cls_get_client_features(cls_method_ro_context_t hctx) {
   return CEPH_FEATURES_SUPPORTED_DEFAULT;
 }
 
-int cls_get_snapset_seq(cls_method_context_t hctx, uint64_t *snap_seq) {
-  librados::TestClassHandler::MethodContext *ctx =
-    reinterpret_cast<librados::TestClassHandler::MethodContext*>(hctx);
+int cls_get_snapset_seq(cls_method_ro_context_t hctx, uint64_t *snap_seq) {
+  librados::TestClassHandler::MethodContext *ctx = to_method_ctx(hctx);
   librados::snap_set_t snapset;
   int r = ctx->io_ctx_impl->list_snaps(ctx->oid, &snapset);
   if (r < 0) {
@@ -1537,6 +1534,14 @@ int detail::cls_register_cxx_method_impl(cls_handle_t hclass, const char *method
   return cls->create_method(hclass, method, class_call, handle);
 }
 
+int detail::cls_register_cxx_method_impl(cls_handle_t hclass, const char *method,
+    int flags,
+    cls_method_ro_cxx_call_t class_call,
+    cls_method_handle_t *handle) {
+  librados::TestClassHandler *cls = librados_test_stub::get_class_handler();
+  return cls->create_method(hclass, method, class_call, handle);
+}
+
 int cls_register_cxx_filter(cls_handle_t hclass,
                             const std::string &filter_name,
                             cls_cxx_filter_factory_t fn,
@@ -1546,11 +1551,11 @@ int cls_register_cxx_filter(cls_handle_t hclass,
   return cls->create_filter(hclass, filter_name, fn);
 }
 
-ceph_release_t cls_get_required_osd_release(cls_handle_t hclass) {
+ceph_release_t cls_get_required_osd_release(cls_method_ro_context_t hctx) {
   return ceph_release_t::nautilus;
 }
 
-ceph_release_t cls_get_min_compatible_client(cls_handle_t hclass) {
+ceph_release_t cls_get_min_compatible_client(cls_method_ro_context_t hctx) {
   return ceph_release_t::nautilus;
 }
 
@@ -1562,20 +1567,20 @@ int cls_gen_rand_base64(char *, int) {
   return -ENOTSUP;
 }
 
-int cls_cxx_chunk_write_and_set(cls_method_handle_t, int,
+int cls_cxx_chunk_write_and_set(cls_method_context_t, int,
 				int, bufferlist *,
 				uint32_t, bufferlist *, int) {
   return -ENOTSUP;
 }
 
-int cls_cxx_map_read_header(cls_method_handle_t, bufferlist *) {
+int cls_cxx_map_read_header(cls_method_ro_context_t, bufferlist *) {
   return -ENOTSUP;
 }
 
-uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
+uint64_t cls_get_osd_min_alloc_size(cls_method_ro_context_t hctx) {
   return 0;
 }
 
-uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx) {
+uint64_t cls_get_pool_stripe_width(cls_method_ro_context_t hctx) {
   return 0;
 }
