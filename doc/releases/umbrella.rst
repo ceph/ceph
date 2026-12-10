@@ -64,9 +64,9 @@ RBD (RADOS Block Device)
 ------------------------
 
 - Fixed a race between ``dispatch_deferred_writes()`` and ``~AbstractWriteLog()`` in the SSD PWL cache.
-- Fixed ``encryption_load2()`` not working with ``str`` passphrases in ``pybind/rbd``.
-- ``pybind/rbd`` now resets the element count on iterator errors.
-- Snapshot purge in ``rbd`` now retains a valid iterator.
+- Fixed Python ``Image.encryption_load2()`` not working with ``str`` passphrases.
+- All Python APIs now reset the element count on iterator errors and follow the same pattern.
+- ``rbd snap purge`` command now retains a valid iterator when a protected snapshot is encountered.
 - Fixed ``mgr/rbd_support`` perf iostat pool-spec filtering by data pool.
 - ``mgr/prometheus`` now iterates over a copy of the ``rbd_stats`` pool ids.
 - ``ceph-rbdnamer`` no longer emits a name when the device is gone and is no longer run on udev remove events.
