@@ -292,6 +292,7 @@ target_link_libraries(unittest_ec_omap_journal osd global ${BLKID_LIBRARIES})
 # Not including unittest_osdmap, as it is slow. It is tested elsewhere.
 set(OSD_UNITTESTS
   unittest_backend_basics
+  unittest_cls_ro_context
   unittest_ec_coroutines
   unittest_ec_omap_journal
   unittest_ec_transaction
@@ -334,6 +335,12 @@ add_custom_target(osd_unittests
   COMMENT "Building and running all OSD unit tests via ctest"
   VERBATIM
 )
+
+# unittest_cls_ro_context
+add_executable(unittest_cls_ro_context
+  test_cls_ro_context.cc
+  )
+add_ceph_unittest(unittest_cls_ro_context)
 
 # unittest_io_sequence
 add_executable(unittest_io_sequence
