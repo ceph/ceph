@@ -1142,6 +1142,54 @@ def _verify_deauthorize_evict(st, i, path):
     del st.evict[sv.name]
 
 
+# ----- MDS failover -----
+
+
+def _active_mds(st):
+    """
+    The gid of the active MDS of each rank (rank -> gid), and max_mds.
+    """
+    _, out = _ceph(st, f'fs get {VOLNAME} --format=json')
+    mdsmap = json.loads(out)['mdsmap']
+    active = {i['rank']: i['gid'] for i in mdsmap['info'].values()
+              if i['state'] == 'up:active'}
+    return active, mdsmap['max_mds']
+
+
+def _fail_over_mds(st):
+    """
+    Fail every active MDS over to a standby. Each one flushes its journal
+    first, so that the new MDS loads the upgraded data dirs (with their
+    ceph.dir.subvolume.prevpath, kept in the snaprealm) from the metadata
+    pool, rather than replaying them from the journal.
+    """
+    before, max_mds = _active_mds(st)
+    assert len(before) == max_mds, f'active MDS {before}, max_mds {max_mds}'
+    for rank in sorted(before):
+        _ceph(st, f'tell mds.{VOLNAME}:{rank} flush journal')
+    for rank in sorted(before):
+        _ceph(st, f'mds fail {VOLNAME}:{rank}')
+
+    def failed_over():
+        now, _ = _active_mds(st)
+        return len(now) == max_mds and \
+            all(now.get(rank) not in (None, gid) for rank, gid in before.items())
+    _wait_for('every MDS rank to fail over', failed_over, timeout=600)
+    log.info(f'MDS ranks failed over: {before} -> {_active_mds(st)[0]}')
+
+
+def _assert_prev_path(st, sv):
+    """
+    The upgraded subvolume's data dir has ceph.dir.subvolume.prevpath set to
+    its pre-v3 data dir.
+    """
+    path = _getpath(st, sv)[1].lstrip('/')
+    prev = _admin_sh(st, 'getfattr --only-values -n ceph.dir.subvolume.prevpath '
+                         f'{path}').strip()
+    assert prev == f'/{sv.data_path}', \
+        f'{sv}: prevpath of {path} is {prev!r}, expected /{sv.data_path}'
+
+
 # ----- NFS-Ganesha -----
 
 
@@ -1898,6 +1946,20 @@ def post_upgrade(ctx, config):
         _assert_v3(st, st.nfs_sv)
         _wait_for_writer_progress(st.nfs['writer'], 20)
 
+    # fail every MDS over (see _fail_over_mds()): prevpath must persist, the
+    # clients mounted at the pre-v3 data dirs (the IO clients, the extra
+    # sessions and Ganesha) must reconnect and carry on, and the remounts
+    # with pre-upgrade credentials (below) are then admitted by an MDS that
+    # loaded prevpath from the metadata pool.
+    prev_path_svs = st.io_svs + ([st.nfs_sv] if st.nfs else [])
+    for sv in prev_path_svs:
+        _assert_prev_path(st, sv)
+    _fail_over_mds(st)
+    for sv in prev_path_svs:
+        _assert_prev_path(st, sv)
+    for w in _all_writers(st):
+        _wait_for_writer_progress(w, 10, timeout=600)
+
     _wait_for_clones(st, lambda c: _assert_v3(st, c))
     for c, src, snap in st.late_clones:
         _assert_clone_data(st, c, src, snap, path=_assert_v3(st, c))
@@ -1967,10 +2029,18 @@ def post_upgrade(ctx, config):
 
     # clients may choose to remount, in which case they mount the new v3
     # path, with either the credentials they had been using (authorized for
-    # the v2 path) or with ones authorized after the upgrade.
+    # the v1/v2 path) or with ones authorized after the upgrade.
     for i, w in enumerate(st.writers):
         sv, mount = w['sv'], w['mount']
         path = _getpath(st, sv)[1].lstrip('/')
+        # the client's own credentials must still be for the pre-v3 path, so
+        # that the remount at the v3 path is admitted through the
+        # ceph.dir.subvolume.prevpath vxattr
+        _, out = _ceph(st, f'auth get client.{mount.client_id} --format=json')
+        mds_caps = json.loads(out)[0]['caps']['mds']
+        assert f'path=/{sv.data_path}' in mds_caps and \
+            f'path=/{path}' not in mds_caps, \
+            f'{sv}: caps of client.{mount.client_id} not for the pre-v3 path: {mds_caps}'
         _remount_and_verify(st, w, path, mount.client_id,
                             client_keyring_path=mount.client_keyring_path)
 

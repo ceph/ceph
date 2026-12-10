@@ -175,6 +175,20 @@ Auto-upgrade, with clients doing IO:
     meta is version 3 with that path and state complete, the uuid is the
     pre-v3 one, and the pre-v3 data dir is gone.
 
+MDS failover, after auto-upgrade of the IO subvolumes (and sv_nfs):
+
+  - Each one's v3 data dir has ceph.dir.subvolume.prevpath set to its
+    pre-v3 data dir.
+  - Every active MDS flushes its journal and is failed over to a standby,
+    so that the new MDS loads the upgraded data dirs (prevpath being kept
+    in their snaprealm) from the metadata pool rather than the journal.
+    prevpath must still be set, as before.
+  - The clients mounted at the pre-v3 data dirs (the IO clients, the extra
+    ceph-fuse sessions and Ganesha) reconnect, and the writers must make
+    progress. Everything below runs against the new MDS, so the remounts
+    with pre-upgrade credentials are admitted through a prevpath loaded
+    from the metadata pool.
+
 Attributes:
 
   - Every pre-v3 subvolume's v3 data dir has exactly the baseline file
@@ -233,7 +247,9 @@ Client data and credentials:
     file count at the v3 path matches what it wrote.
   - Each client is remounted at the v3 path twice, and each time all its
     data must be intact and the subvolume writable:
-      - with its pre-upgrade credentials (authorized for the pre-v3 path)
+      - with its pre-upgrade credentials, whose MDS caps must still be for
+        the pre-v3 path (and not the v3 path), so that the mount is admitted
+        through ceph.dir.subvolume.prevpath
       - with a new auth ID from `fs subvolume authorize`, whose MDS caps
         must be for the v3 path
   - authorized_list then includes the new auth IDs.
