@@ -3330,3 +3330,305 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
   return r;
 }
 
+namespace {
+
+int make_canonical_context_for_bucket(const DoutPrefixProvider* dpp,
+                                      CephContext* cct,
+                                      rgw::sal::Bucket* bucket,
+                                      const std::string& object_name,
+                                      std::string& cooked_context)
+{
+  rapidjson::Document d;
+  d.SetObject();
+  rgw_obj obj;
+  if (!bucket->get_tenant().empty()) {
+    obj.bucket.tenant = bucket->get_tenant();
+  } else {
+    obj.bucket.tenant = std::visit(fu2::overload(
+        [](const rgw_user& u) -> const std::string& { return u.id; },
+        [](const rgw_account_id& a) -> const std::string& { return a; }),
+        bucket->get_owner());
+  }
+  obj.bucket.name = bucket->get_name();
+  obj.key.name = object_name;
+  if (!add_object_to_context(obj, d)) {
+    ldpp_dout(dpp, 0) << "ERROR: can't add default value to encryption context"
+                      << dendl;
+    return -ERR_INVALID_REQUEST;
+  }
+  canonical_char_sorter<MyMember> ccs{dpp, cct};
+  mec_option options{mec_option::empty};
+  if (make_everything_canonical(d, d.GetAllocator(), ccs, options) !=
+      mec_error::success) {
+    ldpp_dout(dpp, 0) << "ERROR: can't canonicalize encryption context" << dendl;
+    return -ERR_INVALID_REQUEST;
+  }
+  rapidjson::StringBuffer buf;
+  rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+  if (!sort_and_write(d, writer, ccs)) {
+    ldpp_dout(dpp, 5) << "ERROR: unable to serialize encryption context" << dendl;
+    return -ERR_INVALID_REQUEST;
+  }
+  cooked_context = rgw::to_base64(buf.GetString());
+  return 0;
+}
+
+std::string expand_bucket_key_name(rgw::sal::Bucket* bucket,
+                                   const std::string_view& t)
+{
+  std::string r;
+  size_t i = 0, j = 0;
+  for (;;) {
+    i = t.find('%', (j = i));
+    if (i != j) {
+      if (i == std::string_view::npos)
+        r.append(t.substr(j));
+      else
+        r.append(t.substr(j, i - j));
+    }
+    if (i == std::string_view::npos) {
+      break;
+    }
+    if (i + 1 < t.size() && t[i + 1] == '%') {
+      r.append("%");
+      i += 2;
+      continue;
+    }
+    if (t.compare(i + 1, 9, "bucket_id") == 0) {
+      r.append(bucket->get_marker());
+      i += 10;
+      continue;
+    }
+    if (t.compare(i + 1, 8, "owner_id") == 0) {
+      r.append(std::visit(fu2::overload(
+          [](const rgw_user& user_id) -> const std::string& {
+            return user_id.id;
+          },
+          [](const rgw_account_id& account_id) -> const std::string& {
+            return account_id;
+          }), bucket->get_info().owner));
+      i += 9;
+      continue;
+    }
+    return cant_expand_key;
+  }
+  return r;
+}
+
+int get_sse_s3_bucket_key_for_bucket(const DoutPrefixProvider* dpp,
+                                     CephContext* cct,
+                                     rgw::sal::Bucket* bucket,
+                                     optional_yield y,
+                                     std::string& key_id)
+{
+  key_id = expand_bucket_key_name(bucket, cct->_conf->rgw_crypt_sse_s3_key_template);
+  if (key_id == cant_expand_key) {
+    ldpp_dout(dpp, 5) << "ERROR: unable to expand key_id "
+                      << cct->_conf->rgw_crypt_sse_s3_key_template
+                      << " on bucket" << dendl;
+    return -EINVAL;
+  }
+
+  std::string saved_key;
+  const auto& battrs = bucket->get_attrs();
+  if (auto kek_iter = battrs.find(RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID);
+      kek_iter != battrs.end()) {
+    saved_key = kek_iter->second.to_str();
+    if (!saved_key.empty() && saved_key.back() == '\0') {
+      saved_key.pop_back();
+    }
+  }
+  if (saved_key != key_id) {
+    int res = create_sse_s3_bucket_key(dpp, key_id, y);
+    if (res != 0) {
+      return res;
+    }
+    bufferlist key_id_bl;
+    key_id_bl.append(key_id.c_str(), key_id.length());
+    for (int count = 0; count < 15; ++count) {
+      rgw::sal::Attrs attrs = bucket->get_attrs();
+      attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID] = key_id_bl;
+      res = bucket->merge_and_store_attrs(dpp, attrs, y);
+      if (res != -ECANCELED) {
+        break;
+      }
+      res = bucket->try_refresh_info(dpp, nullptr, y);
+      if (res != 0) {
+        break;
+      }
+    }
+    if (res != 0) {
+      ldpp_dout(dpp, 5) << "ERROR: unable to save new key_id on bucket" << dendl;
+      return res;
+    }
+  }
+  return 0;
+}
+
+int build_encrypt_block_crypt(const DoutPrefixProvider* dpp,
+                              CephContext* cct,
+                              rgw::sal::Bucket* bucket,
+                              const std::string& object_name,
+                              const std::string& actual_key,
+                              std::string_view cbc_mode,
+                              std::string_view gcm_mode,
+                              rgw::sal::Attrs& attrs,
+                              std::unique_ptr<BlockCrypt>* block_crypt)
+{
+  const bool use_gcm = (cct->_conf->rgw_crypt_sse_algorithm == "aes-256-gcm");
+  if (use_gcm) {
+    set_attr(attrs, RGW_ATTR_CRYPT_MODE, gcm_mode);
+    std::string salt(AES_256_GCM_SALT_SIZE, '\0');
+    cct->random()->get_bytes(salt.data(), AES_256_GCM_SALT_SIZE);
+    set_attr(attrs, RGW_ATTR_CRYPT_SALT, salt);
+
+    auto aes = AES_256_GCM_create(
+        dpp, cct,
+        reinterpret_cast<const uint8_t*>(actual_key.c_str()),
+        AES_256_KEYSIZE,
+        reinterpret_cast<const uint8_t*>(salt.c_str()),
+        salt.size(),
+        /*part_number=*/0);
+    if (!aes) {
+      ldpp_dout(dpp, 5) << "ERROR: Failed to create AES-256-GCM instance" << dendl;
+      return -EIO;
+    }
+    auto* gcm = dynamic_cast<AES_256_GCM*>(aes.get());
+    if (!gcm || !gcm->derive_object_key(
+            reinterpret_cast<const uint8_t*>(actual_key.c_str()),
+            AES_256_KEYSIZE,
+            bucket->get_marker(),
+            object_name,
+            /*part_number=*/0,
+            std::string(gcm_mode))) {
+      ldpp_dout(dpp, 5) << "ERROR: " << gcm_mode << " key derivation failed"
+                        << dendl;
+      return -EIO;
+    }
+    maybe_write_prefetch_align(aes.get(), attrs);
+    *block_crypt = std::move(aes);
+  } else {
+    set_attr(attrs, RGW_ATTR_CRYPT_MODE, cbc_mode);
+    auto aes = std::make_unique<AES_256_CBC>(dpp, cct);
+    aes->set_key(reinterpret_cast<const uint8_t*>(actual_key.c_str()),
+                 AES_256_KEYSIZE);
+    *block_crypt = std::move(aes);
+  }
+  return 0;
+}
+
+} // anonymous namespace
+
+int rgw_prepare_encrypt_object(const DoutPrefixProvider* dpp,
+                               CephContext* cct,
+                               rgw::sal::Bucket* bucket,
+                               const std::string& object_name,
+                               std::string_view sse_algorithm,
+                               std::string_view kms_key_id,
+                               optional_yield y,
+                               rgw::sal::Attrs& attrs,
+                               std::unique_ptr<BlockCrypt>* block_crypt)
+{
+  if (!block_crypt) {
+    return -EINVAL;
+  }
+  *block_crypt = nullptr;
+  if (sse_algorithm.empty()) {
+    return 0;
+  }
+  if (!bucket) {
+    return -EINVAL;
+  }
+
+  std::string cooked_context;
+  int res = make_canonical_context_for_bucket(dpp, cct, bucket, object_name,
+                                              cooked_context);
+  if (res != 0) {
+    return res;
+  }
+
+  // Stage RGW_ATTR_CRYPT_* in a temporary map and merge into `attrs` only
+  // after encryption setup succeeds, so failed calls leave `attrs` untouched.
+  rgw::sal::Attrs staged;
+  std::string actual_key;
+  struct KeyZeroizer {
+    std::string& key;
+    ~KeyZeroizer() {
+      if (!key.empty()) {
+        ::ceph::crypto::zeroize_for_security(key.data(), key.length());
+      }
+    }
+  } zeroize_guard{actual_key};
+
+  if (sse_algorithm == "aws:kms") {
+    if (kms_key_id.empty()) {
+      ldpp_dout(dpp, 5) << "ERROR: SSE-KMS requires a non-empty key id" << dendl;
+      return -EINVAL;
+    }
+    if (cct->_conf->rgw_crypt_s3_kms_backend == RGW_SSE_KMS_BACKEND_TESTING) {
+      std::string key_selector = create_random_key_selector(cct);
+      set_attr(staged, RGW_ATTR_CRYPT_KEYSEL, key_selector);
+    }
+    set_attr(staged, RGW_ATTR_CRYPT_KEYID, kms_key_id);
+    set_attr(staged, RGW_ATTR_CRYPT_CONTEXT, cooked_context);
+
+    res = make_actual_key_from_kms(dpp, staged, nullptr, y, actual_key);
+    if (res != 0) {
+      ldpp_dout(dpp, 5) << "ERROR: failed to retrieve KMS key for key_id: "
+                        << kms_key_id << dendl;
+      return res;
+    }
+    if (actual_key.size() != AES_256_KEYSIZE) {
+      ldpp_dout(dpp, 5) << "ERROR: KMS key for " << kms_key_id
+                        << " is not 256 bits" << dendl;
+      return -EINVAL;
+    }
+    res = build_encrypt_block_crypt(dpp, cct, bucket, object_name, actual_key,
+                                    "SSE-KMS", "SSE-KMS-GCM", staged,
+                                    block_crypt);
+    if (res == 0) {
+      for (auto& [k, v] : staged) {
+        attrs[k] = std::move(v);
+      }
+    }
+    return res;
+  }
+
+  if (sse_algorithm == "AES256") {
+    if (cct->_conf->rgw_crypt_sse_s3_backend != "vault") {
+      ldpp_dout(dpp, 5) << "ERROR: SSE-S3 requested but rgw_crypt_sse_s3_backend != vault"
+                        << dendl;
+      return -EINVAL;
+    }
+    std::string key_id;
+    res = get_sse_s3_bucket_key_for_bucket(dpp, cct, bucket, y, key_id);
+    if (res != 0) {
+      return res;
+    }
+    set_attr(staged, RGW_ATTR_CRYPT_CONTEXT, cooked_context);
+    set_attr(staged, RGW_ATTR_CRYPT_KEYID, key_id);
+
+    res = make_actual_key_from_sse_s3(dpp, staged, y, actual_key);
+    if (res != 0) {
+      ldpp_dout(dpp, 5) << "ERROR: failed to retrieve SSE-S3 key for key_id: "
+                        << key_id << dendl;
+      return res;
+    }
+    if (actual_key.size() != AES_256_KEYSIZE) {
+      ldpp_dout(dpp, 5) << "ERROR: SSE-S3 key is not 256 bits" << dendl;
+      return -EINVAL;
+    }
+    res = build_encrypt_block_crypt(dpp, cct, bucket, object_name, actual_key,
+                                    "AES256", "AES256-GCM", staged,
+                                    block_crypt);
+    if (res == 0) {
+      for (auto& [k, v] : staged) {
+        attrs[k] = std::move(v);
+      }
+    }
+    return res;
+  }
+
+  return -EINVAL;
+}
+

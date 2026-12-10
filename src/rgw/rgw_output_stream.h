@@ -58,6 +58,9 @@
 #include "include/buffer.h"
 #include "rgw_sal.h"
 
+class BlockCrypt;
+class RGWPutObj_BlockEncrypt;
+
 class RGWOutputStream : public arrow::io::OutputStream {
 public:
   /// default size of the chunks handed to the SAL writer
@@ -98,6 +101,16 @@ public:
       const rgw_obj_key& key, rgw::sal::Attrs attrs = {},
       std::string unique_tag = {}, int64_t chunk_size = kDefaultChunkSize);
 
+  /**
+   * Open an object for encrypted writing via @a crypt (when non-null).
+   */
+  static arrow::Result<std::shared_ptr<RGWOutputStream>> OpenEncrypted(
+      const DoutPrefixProvider* dpp, optional_yield y,
+      rgw::sal::Driver* driver, rgw::sal::Bucket* bucket,
+      const rgw_obj_key& key, rgw::sal::Attrs attrs,
+      std::string unique_tag, std::unique_ptr<BlockCrypt> crypt,
+      int64_t chunk_size = kDefaultChunkSize);
+
   /// Discards the object if the stream was not closed.
   ~RGWOutputStream() override;
 
@@ -129,9 +142,16 @@ public:
   const std::string& unique_tag() const { return unique_tag_; }
 
 private:
+  static arrow::Result<std::shared_ptr<RGWOutputStream>> open_impl(
+      const DoutPrefixProvider* dpp, optional_yield y,
+      rgw::sal::Driver* driver, std::unique_ptr<rgw::sal::Object> obj,
+      rgw::sal::Attrs attrs, std::string unique_tag, int64_t chunk_size,
+      std::unique_ptr<BlockCrypt> crypt);
+
   RGWOutputStream(const DoutPrefixProvider* dpp, optional_yield y,
                   std::unique_ptr<rgw::sal::Object> obj, rgw::sal::Attrs attrs,
-                  std::string unique_tag, int64_t chunk_size);
+                  std::string unique_tag, int64_t chunk_size,
+                  std::unique_ptr<BlockCrypt> crypt);
 
   arrow::Status prepare(rgw::sal::Driver* driver);
   arrow::Status check_open() const;
@@ -146,6 +166,9 @@ private:
   // the bucket obj_ belongs to is owned by the caller
   std::unique_ptr<rgw::sal::Object> obj_;
   std::unique_ptr<rgw::sal::Writer> writer_;
+  std::unique_ptr<BlockCrypt> crypt_;
+  std::unique_ptr<RGWPutObj_BlockEncrypt> encrypt_;
+  rgw::sal::DataProcessor* processor_ = nullptr;
   std::string name_;
   rgw::sal::Attrs attrs_;
   std::string unique_tag_;
@@ -157,4 +180,5 @@ private:
   int64_t flushed_ = 0;        // bytes handed to writer_ so far
   int64_t pos_ = 0;            // bytes accepted by Write() so far
   bool closed_ = false;
+  bool failed_ = false;
 };

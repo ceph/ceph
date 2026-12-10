@@ -383,6 +383,22 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
                                  optional_yield y,
                                  std::unique_ptr<BlockCrypt>* block_crypt);
 
+/*
+ * Build an encrypt crypt for internal S3 writes (e.g., S3 Inventory delivery,
+ * no req_state). Supports SSE-S3 ("AES256") and SSE-KMS ("aws:kms" with
+ * kms_key_id). Populates RGW_ATTR_CRYPT_* attributes in `attrs` and returns
+ * a configured BlockCrypt in `*block_crypt`.
+ */
+int rgw_prepare_encrypt_object(const DoutPrefixProvider* dpp,
+                               CephContext* cct,
+                               rgw::sal::Bucket* bucket,
+                               const std::string& object_name,
+                               std::string_view sse_algorithm,
+                               std::string_view kms_key_id,
+                               optional_yield y,
+                               rgw::sal::Attrs& attrs,
+                               std::unique_ptr<BlockCrypt>* block_crypt);
+
 
 int rgw_s3_check_sse_c_blocked(req_state* s);
 

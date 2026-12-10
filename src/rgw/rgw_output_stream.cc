@@ -17,6 +17,7 @@
 #include <arrow/util/io_util.h>
 
 #include "rgw_common.h"
+#include "rgw_crypt.h"
 #include "rgw_hex.h"
 #include "rgw_req_context.h"
 
@@ -39,9 +40,11 @@ RGWOutputStream::RGWOutputStream(const DoutPrefixProvider* dpp,
                                  optional_yield y,
                                  std::unique_ptr<rgw::sal::Object> obj,
                                  rgw::sal::Attrs attrs, std::string unique_tag,
-                                 int64_t chunk_size)
+                                 int64_t chunk_size,
+                                 std::unique_ptr<BlockCrypt> crypt)
   : dpp_(dpp), y_(y), chunk_size_(chunk_size), obj_(std::move(obj)),
-    attrs_(std::move(attrs)), unique_tag_(std::move(unique_tag))
+    crypt_(std::move(crypt)), attrs_(std::move(attrs)),
+    unique_tag_(std::move(unique_tag))
 {
   set_mode(arrow::io::FileMode::WRITE);
   const rgw::sal::Bucket* b = obj_->get_bucket();
@@ -59,10 +62,11 @@ RGWOutputStream::~RGWOutputStream()
   }
 }
 
-arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::Open(
+arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::open_impl(
     const DoutPrefixProvider* dpp, optional_yield y, rgw::sal::Driver* driver,
     std::unique_ptr<rgw::sal::Object> obj, rgw::sal::Attrs attrs,
-    std::string unique_tag, int64_t chunk_size)
+    std::string unique_tag, int64_t chunk_size,
+    std::unique_ptr<BlockCrypt> crypt)
 {
   if (!driver) {
     return arrow::Status::Invalid("RGWOutputStream: null driver");
@@ -81,9 +85,18 @@ arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::Open(
   // not make_shared: the constructor is private
   std::shared_ptr<RGWOutputStream> stream(new RGWOutputStream(
       dpp, y, std::move(obj), std::move(attrs), std::move(unique_tag),
-      chunk_size));
+      chunk_size, std::move(crypt)));
   ARROW_RETURN_NOT_OK(stream->prepare(driver));
   return stream;
+}
+
+arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::Open(
+    const DoutPrefixProvider* dpp, optional_yield y, rgw::sal::Driver* driver,
+    std::unique_ptr<rgw::sal::Object> obj, rgw::sal::Attrs attrs,
+    std::string unique_tag, int64_t chunk_size)
+{
+  return open_impl(dpp, y, driver, std::move(obj), std::move(attrs),
+                   std::move(unique_tag), chunk_size, nullptr);
 }
 
 arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::Open(
@@ -100,8 +113,26 @@ arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::Open(
     return arrow::Status::IOError(
         "RGWOutputStream: driver returned no object for ", key.name);
   }
-  return Open(dpp, y, driver, std::move(obj), std::move(attrs),
-              std::move(unique_tag), chunk_size);
+  return open_impl(dpp, y, driver, std::move(obj), std::move(attrs),
+                   std::move(unique_tag), chunk_size, nullptr);
+}
+
+arrow::Result<std::shared_ptr<RGWOutputStream>> RGWOutputStream::OpenEncrypted(
+    const DoutPrefixProvider* dpp, optional_yield y, rgw::sal::Driver* driver,
+    rgw::sal::Bucket* bucket, const rgw_obj_key& key, rgw::sal::Attrs attrs,
+    std::string unique_tag, std::unique_ptr<BlockCrypt> crypt,
+    int64_t chunk_size)
+{
+  if (!bucket) {
+    return arrow::Status::Invalid("RGWOutputStream: null bucket");
+  }
+  std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(key);
+  if (!obj) {
+    return arrow::Status::IOError(
+        "RGWOutputStream: driver returned no object for ", key.name);
+  }
+  return open_impl(dpp, y, driver, std::move(obj), std::move(attrs),
+                   std::move(unique_tag), chunk_size, std::move(crypt));
 }
 
 arrow::Status RGWOutputStream::prepare(rgw::sal::Driver* driver)
@@ -125,6 +156,13 @@ arrow::Status RGWOutputStream::prepare(rgw::sal::Driver* driver)
     writer_.reset();
     return errno_status("failed to prepare write of", name_, r);
   }
+  if (crypt_) {
+    encrypt_ = std::make_unique<RGWPutObj_BlockEncrypt>(
+        dpp_, dpp_->get_cct(), writer_.get(), std::move(crypt_), y_);
+    processor_ = encrypt_.get();
+  } else {
+    processor_ = writer_.get();
+  }
   ldpp_dout(dpp_, 20) << "RGWOutputStream: opened " << name_
                       << " tag=" << unique_tag_
                       << " chunk_size=" << chunk_size_ << dendl;
@@ -136,27 +174,37 @@ arrow::Status RGWOutputStream::check_open() const
   if (closed_) {
     return arrow::Status::Invalid("RGWOutputStream: ", name_, " is closed");
   }
+  if (failed_) {
+    return arrow::Status::IOError("RGWOutputStream: ", name_,
+                                  " is in a failed state");
+  }
   return arrow::Status::OK();
 }
 
 arrow::Status RGWOutputStream::flush_pending(bool final)
 {
+  if (failed_) {
+    return arrow::Status::IOError("RGWOutputStream: ", name_,
+                                  " is in a failed state");
+  }
   if (pending_.length() > 0) {
     const int64_t len = pending_.length();
     ldpp_dout(dpp_, 20) << "RGWOutputStream: write " << name_ << " ["
                         << flushed_ << ", " << flushed_ + len - 1 << "]"
                         << dendl;
-    int r = writer_->process(std::move(pending_), flushed_);
+    int r = processor_->process(std::move(pending_), flushed_);
     pending_.clear();
     if (r < 0) {
+      failed_ = true;
       return errno_status("failed to write", name_, r);
     }
     flushed_ += len;
   }
   if (final) {
     // an empty buffer tells the writer that this was the last one
-    int r = writer_->process(ceph::bufferlist(), flushed_);
+    int r = processor_->process(ceph::bufferlist(), flushed_);
     if (r < 0) {
+      failed_ = true;
       return errno_status("failed to flush", name_, r);
     }
   }
@@ -221,6 +269,11 @@ arrow::Status RGWOutputStream::Abort()
 
 arrow::Status RGWOutputStream::Close()
 {
+  if (failed_) {
+    closed_ = true;
+    return arrow::Status::IOError("RGWOutputStream: ", name_,
+                                  " cannot close after a previous write error");
+  }
   if (closed_) {
     return arrow::Status::OK();
   }
@@ -237,6 +290,10 @@ arrow::Status RGWOutputStream::Close()
   ceph::bufferlist etag_bl;
   etag_bl.append(etag);
   attrs_[RGW_ATTR_ETAG] = std::move(etag_bl);
+
+  if (is_aead_mode(get_str_attribute(attrs_, RGW_ATTR_CRYPT_MODE))) {
+    set_attr(attrs_, RGW_ATTR_CRYPT_ORIGINAL_SIZE, std::to_string(pos_));
+  }
 
   ceph::real_time mtime;
   const req_context rctx{dpp_, y_, nullptr};
