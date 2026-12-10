@@ -16244,6 +16244,64 @@ TEST_F(NooBaaStoreTest, SettingsThatDifferFromTheGatewayAreReported)
   conf.set_val_or_die("rgw_non_md5_etag", saved_md5 ? "true" : "false");
 }
 
+/* S3_CORS_DEFAULTS_ENABLED writes NooBaa's default CORS rule into every
+ * bucket NooBaa creates.  RGW writes none, so the setting is carried
+ * only by the zone-wide rgw_gcors_* rule, and the finding stands until
+ * those options describe NooBaa's rule. */
+TEST_F(NooBaaStoreTest, TheGlobalCORSRuleCarriesNooBaasDefault)
+{
+  auto has = [](const std::vector<std::string>& v, const std::string& key) {
+    return std::any_of(v.begin(), v.end(), [&](const std::string& s) {
+      return s.rfind(key + " ", 0) == 0;
+    });
+  };
+  auto& conf = g_conf();
+  const char* const options[] = {
+      "rgw_gcors_allow_origins", "rgw_gcors_allow_methods",
+      "rgw_gcors_allow_headers", "rgw_gcors_expose_headers"};
+  std::map<std::string, std::string> saved;
+  for (const auto* o : options) {
+    saved[o] = conf.get_val<std::string>(o);
+  }
+
+  /* no global rule, so a bucket created here answers no preflight */
+  for (const auto* o : options) {
+    conf.set_val_or_die(o, "");
+  }
+  auto d = read_store().setting_differences(conf);
+  EXPECT_TRUE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+
+  /* NooBaa's rule, as an operator would write it */
+  conf.set_val_or_die("rgw_gcors_allow_origins", "*");
+  conf.set_val_or_die("rgw_gcors_allow_methods", "GET,POST,PUT,DELETE");
+  conf.set_val_or_die(
+      "rgw_gcors_allow_headers",
+      "Content-Type,Content-MD5,Authorization,X-Amz-User-Agent,X-Amz-Date,"
+      "ETag,X-Amz-Content-Sha256,amz-sdk-invocation-id,amz-sdk-request");
+  conf.set_val_or_die("rgw_gcors_expose_headers", "ETag,X-Amz-Version-Id");
+  d = read_store().setting_differences(conf);
+  EXPECT_FALSE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+
+  /* the same rule in another order and case is the same rule, because
+   * create_rule() holds it in a set and matches without case */
+  conf.set_val_or_die("rgw_gcors_allow_methods", "put, delete, get, post");
+  d = read_store().setting_differences(conf);
+  EXPECT_FALSE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+
+  /* a narrower rule is not NooBaa's */
+  conf.set_val_or_die("rgw_gcors_allow_methods", "GET");
+  d = read_store().setting_differences(conf);
+  EXPECT_TRUE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+
+  /* no rule carries Access-Control-Allow-Credentials, which RGW has no
+   * way to send */
+  EXPECT_TRUE(has(d.not_carried, "S3_CORS_ALLOW_CREDENTIAL"));
+
+  for (const auto* o : options) {
+    conf.set_val_or_die(o, saved[o]);
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * P1 -- bucket placement:  the column and the accessor.
  *
