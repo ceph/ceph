@@ -54,21 +54,7 @@ bool CephxServiceHandler::cipher_is_allowed(int cipher)
 
 bool CephxServiceHandler::full_response_required() const
 {
-  // the same split between daemons and clients as for the
-  // signature and version checks in AuthMonitor
-  int64_t v = cct->_conf->cephx_require_version;
-  switch (entity_name.get_type()) {
-  case CEPH_ENTITY_TYPE_MON:
-  case CEPH_ENTITY_TYPE_OSD:
-  case CEPH_ENTITY_TYPE_MDS:
-  case CEPH_ENTITY_TYPE_MGR:
-    v = std::max<int64_t>(v, cct->_conf->cephx_cluster_require_version);
-    break;
-  default:
-    v = std::max<int64_t>(v, cct->_conf->cephx_service_require_version);
-    break;
-  }
-  return v >= 3;
+  return cephx_full_response_required(cct, entity_name.get_type());
 }
 
 bool CephxServiceHandler::check_challenge_response(
