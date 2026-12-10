@@ -582,7 +582,8 @@ this upgrade, it's necessary to do the upgrade in several steps.
    If the client's software (e.g. ``ceph-fuse`` or the Linux kernel driver) is
    up-to-date on all machines using the key, you may rotate the key and
    distribute it. Kernel clients need Linux 7.0 or a kernel with the support
-   backported, such as those of RHEL 9.8 and later, for ``aes256k`` keys; see
+   backported, such as those of RHEL 9.8 and later within 9.x and RHEL 10.2
+   and later within 10.x, for ``aes256k`` keys; see
    :ref:`cephx-older-kernel-clients`.
 
    .. code:: bash
@@ -699,18 +700,19 @@ Older kernels, such as those of RHEL 9.7 and RHEL 10.1, reject ``aes256k``
 keys, and the mount fails with ``adding ceph secret key to kernel failed``
 followed by ``key type not supported`` or ``Unknown error 524``.
 
-Kernel clients also need a ``ceph-common`` that supports ``aes256k`` keys.
-Squid 19.2.6 and Tentacle 20.2.4 are the first releases that do. An older
-``mount.ceph``, including that of every Reef release, cannot pass an
-``aes256k`` key to the kernel, even to one that supports it, and fails with
-an error such as
+When mounting CephFS with ``mount.ceph``, kernel clients also need a
+``ceph-common`` that supports ``aes256k`` keys. Squid 19.2.6 and Tentacle
+20.2.4 are the first releases that do. An older ``mount.ceph``, including
+that of every Reef release, cannot pass an ``aes256k`` key to the kernel,
+even to one that supports it, and fails with an error such as
 ``adding ceph secret key to kernel failed: Invalid argument``.
 
-So a kernel client needs both of the following to use ``aes256k`` keys:
+So a kernel client needs the following to use ``aes256k`` keys:
 
 - A kernel from Linux 7.0 or later, or from RHEL, Rocky Linux, or AlmaLinux
-  9.8 or a later 9 release, or 10.2 or later.
-- ``ceph-common`` 19.2.6 or a later Squid release, or 20.2.4 or later.
+  9.8 or later within 9.x, or 10.2 or later within 10.x.
+- When mounting CephFS with ``mount.ceph``, ``ceph-common`` 19.2.6 or a
+  later Squid release, or 20.2.4 or later.
 
 For older kernels or an older ``ceph-common``, allow ``aes`` and give those
 clients an ``aes`` key:
