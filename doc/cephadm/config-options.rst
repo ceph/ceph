@@ -172,7 +172,8 @@ Logging and Debugging
 =====================
 
 These options control what cephadm logs, and where, for the module itself and
-for the ``cephadm`` binary on each host. See :ref:`cephadm-logs`.
+for the ``cephadm`` binary on each host. See :ref:`watching_cephadm_logs` and
+"Per-node cephadm logs" in :doc:`operations`.
 
 .. confval:: log_to_cluster
 .. confval:: log_refresh_metadata
