@@ -5989,8 +5989,11 @@ void MDCache::send_snaps(map<client_t,ref_t<MClientSnap>>& splits)
     if (session) {
       dout(10) << " client." << p.first
 	       << " split " << p.second->head.split
-	       << " inos " << p.second->split_inos
+	       << " num_split_inos " << p.second->split_inos.size()
+	       << " num_split_realms " << p.second->split_realms.size()
 	       << dendl;
+      dout(20) << " client." << p.first
+	       << " split_inos " << p.second->split_inos << dendl;
       mds->send_message_client_counted(p.second, session);
     } else {
       dout(10) << " no session for client." << p.first << dendl;
@@ -10502,17 +10505,30 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
 {
   dout(10) << "do_realm_invalidate_and_update_notify " << *in->snaprealm << " " << *in << dendl;
 
-  vector<inodeno_t> split_inos;
+  // Per-client list of the inodes in the new realm that the client holds caps
+  // on. Clients (kernel and ceph-fuse) skip split inos they hold no caps on,
+  // so sending the realm-wide list to every client only makes CLIENT_SNAP
+  // grow with the total number of inodes with caps in the realm.
+  std::map<client_t, vector<inodeno_t>> split_inos;
   vector<inodeno_t> split_realms;
 
   if (notify_clients) {
     if (snapop == CEPH_SNAP_OP_SPLIT) {
       // notify clients of update|split
-      for (auto p = in->snaprealm->inodes_with_caps.begin(); !p.end(); ++p)
-	split_inos.push_back((*p)->ino());
+      uint64_t num_inodes = 0;
+      for (auto p = in->snaprealm->inodes_with_caps.begin(); !p.end(); ++p) {
+	CInode *cin = *p;
+	for (const auto& cap_entry : cin->get_client_caps())
+	  split_inos[cap_entry.first].push_back(cin->ino());
+	++num_inodes;
+      }
 
       for (auto& r : in->snaprealm->open_children)
 	split_realms.push_back(r->inode->ino());
+
+      dout(10) << " split " << num_inodes << " inodes with caps, "
+	       << split_inos.size() << " clients, "
+	       << split_realms.size() << " child realms" << dendl;
     }
   }
 
@@ -10536,7 +10552,9 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
         if (em.second) {
           auto update = make_message<MClientSnap>(CEPH_SNAP_OP_SPLIT);
 	  update->head.split = in->ino();
-	  update->split_inos = split_inos;
+	  // em.second: each client reaches here only once, so move its list
+	  if (auto it = split_inos.find(client); it != split_inos.end())
+	    update->split_inos = std::move(it->second);
 	  update->split_realms = split_realms;
 	  update->bl = mds->server->get_snap_trace(em.first->first, in->snaprealm);
 	  em.first->second = std::move(update);
