@@ -17,6 +17,7 @@ Synopsis
   [ --log-file | -l *filename* ]
   [ --deep ]
 | **ceph-bluestore-tool** fsck|repair --path *osd path* [ --deep ]
+| **ceph-bluestore-tool** quick-fix --path *osd path*
 | **ceph-bluestore-tool** qfsck       --path *osd path*
 | **ceph-bluestore-tool** allocmap    --path *osd path*
 | **ceph-bluestore-tool** restore_cfb --path *osd path*
@@ -27,6 +28,10 @@ Synopsis
 | **ceph-bluestore-tool** rm-label-key --dev *device* -k *key*
 | **ceph-bluestore-tool** prime-osd-dir --dev *device* --path *osd path*
 | **ceph-bluestore-tool** bluefs-export --path *osd path* --out-dir *dir*
+| **ceph-bluestore-tool** bluefs-import --path *osd path* --input-file *file*
+  --dest-file *bluefs file*
+| **ceph-bluestore-tool** bluefs-super-dump --path *osd path*
+| **ceph-bluestore-tool** bluefs-log-dump --path *osd path*
 | **ceph-bluestore-tool** bluefs-bdev-new-wal --path *osd path* --dev-target *new-device*
 | **ceph-bluestore-tool** bluefs-bdev-new-db --path *osd path* --dev-target *new-device*
 | **ceph-bluestore-tool** bluefs-bdev-migrate --path *osd path* --dev-target *new-device* --devs-source *device1* [--devs-source *device2*]
@@ -69,6 +74,16 @@ Commands
 
    Run a consistency check *and* repair any errors we can.
 
+:command:`quick-fix` --path *osd path*
+
+   Run a shallow consistency check on BlueStore metadata and repair the errors
+   that it can. The shallow check skips the slower parts of *fsck*, such as
+   comparing allocated extents with the freelist and looking for stray omap
+   data. Like *repair*, it converts usage statistics and omap data from older
+   formats to the per-pool and per-PG formats. The OSD runs the same repair at
+   startup when ``bluestore_fsck_quick_fix_on_mount`` is enabled and its data
+   is still in an older format. The OSD must be stopped.
+
 :command:`qfsck`
 
    Run a consistency check on BlueStore metadata comparing allocator data (from RocksDB CFB when exists; and if not, uses allocation-file) with ONodes state.
@@ -88,6 +103,27 @@ Commands
 :command:`bluefs-export`
 
    Export the contents of BlueFS (i.e., RocksDB files) to an output directory.
+
+:command:`bluefs-import` --path *osd path* --input-file *file*
+--dest-file *bluefs file*
+
+   Copy the local *file* into BlueFS as *bluefs file*, a path such as
+   db/000123.sst, and replace the BlueFS file if it already exists. The
+   directory part of *bluefs file*, such as db or db.wal, must already exist
+   in BlueFS. This is the reverse of *bluefs-export*, for one file.
+   The OSD must be stopped.
+
+:command:`bluefs-super-dump` --path *osd path*
+
+   Print the BlueFS superblock as JSON: the BlueFS and OSD UUIDs, the
+   sequence number, the block size, and the file node of the BlueFS log,
+   which lists the extents that hold the log. The OSD must be stopped.
+
+:command:`bluefs-log-dump` --path *osd path*
+
+   Read the BlueFS log and print each transaction in it, with the operations
+   that it holds, such as creating, linking, updating, and removing files and
+   directories. This changes nothing on the OSD. The OSD must be stopped.
 
 :command:`bluefs-bdev-sizes` --path *osd path*
 
@@ -255,6 +291,14 @@ Options
 .. option:: --out-dir *dir*
 
    Output directory for bluefs-export
+
+.. option:: --input-file *file*
+
+   Local file that *bluefs-import* copies into BlueFS.
+
+.. option:: --dest-file *bluefs file*
+
+   Path in BlueFS, such as db/000123.sst, that *bluefs-import* writes to.
 
 .. option:: -l, --log-file *log file*
 
