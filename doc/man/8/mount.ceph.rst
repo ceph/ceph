@@ -84,7 +84,7 @@ Basic
 :command:`mount_timeout`
     int (seconds), Default: 60
 
-:command:`ms_mode=<legacy|crc|secure|prefer-crc|prefer-secure>`
+:command:`ms_mode=<legacy|crc|secure|prefer-crc|prefer-secure|secure-aes256|prefer-secure-aes256>`
     Set the connection mode that the client uses for transport. The available
     modes are:
 
@@ -97,6 +97,12 @@ Basic
     - ``prefer-crc``: ``crc`` mode, if denied agree to ``secure`` mode.
 
     - ``prefer-secure``: ``secure`` mode, if denied agree to ``crc`` mode.
+
+    - ``secure-aes256``: Use messenger v2, with on-the-wire encryption
+      using AES-256-GCM instead of AES-128-GCM.
+
+    - ``prefer-secure-aes256``: ``secure-aes256`` mode, if denied agree to
+      ``secure`` mode, and if that is denied too, to ``crc`` mode.
 
 :command:`mon_addr`
     Monitor address of the cluster in the form of ip_address[:port].
