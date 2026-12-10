@@ -3742,8 +3742,9 @@ void BlueFS::_consume_dirty(uint64_t seq)
 
   // log dirty files
   // we just incremented log_seq. It is now illegal to add to dirty.files[log_seq]
-  auto lsi = dirty.files.find(seq);
-  if (lsi != dirty.files.end()) {
+  auto lsi = dirty.files.upper_bound(seq);
+  while (lsi != dirty.files.begin()) {
+    --lsi;
     dout(20) << __func__ << " " << lsi->second.size() << " dirty.files" << dendl;
     for (auto &f : lsi->second) {
       // fnode here is protected indirectly
