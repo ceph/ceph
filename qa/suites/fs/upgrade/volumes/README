@@ -12,7 +12,9 @@ Matrix
 
 That's 16 jobs. Clients are fixed (2-client): client.0 and client.2 are
 kernel, client.1 is ceph-fuse, client.3 (kernel) mounts the file system
-root as the admin mount that inspects the on-disk layout.
+root as the admin mount that inspects the on-disk layout. An NFS client
+(kernel NFS, on client.3's node) mounts a subvolume exported through
+NFS-Ganesha (see "NFS-Ganesha" below).
 
 The subvolume attribute profiles below are not facets. overrides/
 profiles.yaml defines them, and overrides/subvolumes/ assigns them, one
@@ -52,6 +54,7 @@ configured:
   grp_src/sv_clone_src      pool_layout  -            2 (clone source)
   sv_attr_0                 partial      -            0
   grp_attr/sv_attr_1        full         -            0
+  sv_nfs                    -            NFS          0
 
 v2 subvolumes are created through `fs subvolume create`. No release that
 can be upgraded from creates v1 subvolumes, so they are fabricated in the
@@ -77,6 +80,12 @@ Setup, on the old release
   - Each IO subvolume (except a v1 one without snapshots) gets another auth
     ID through the old ceph-mgr, with which an extra ceph-fuse session
     mounts its pre-v3 data dir.
+  - sv_nfs (v1/v2, no attribute profile, no snapshots) is exported through
+    NFS-Ganesha by its pre-v3 path (for v2, what getpath of the old
+    ceph-mgr gives), as Manila and the like create exports. Ganesha
+    (cluster vunfs, pseudo path /vu_nfs) is deployed by cephadm on the
+    node without client.3, and the NFS client mounts the export on
+    client.3's node, with a writer (as above) doing IO in it.
   - 5 async clones are held pending until the old ceph-mgr goes away. The
     old ceph-mgr picks them up with a long
     mgr/volumes/snapshot_clone_delay, which is reset afterwards for the new
@@ -145,6 +154,13 @@ making progress.
 
 full (4-upgrade/full.yaml): all daemons are upgraded in one go, and the
 writers must still be making progress.
+
+Either way, cephadm redeploys Ganesha with the new image after the MDS,
+and the NFS client's writer must ride through it. sv_nfs is still v1/v2
+then, as nothing has accessed it through ceph-mgr since (in the field,
+any subvolume command between the MDS and Ganesha getting upgraded may
+auto-upgrade it first). The restart after auto-upgrade is done by
+post_upgrade (see "NFS-Ganesha" below).
 
 After the upgrade (5-verify.yaml, post_upgrade)
 ===============================================
@@ -232,6 +248,22 @@ Deauthorize and evict:
   - `fs subvolume evict` evicts the session.
   - The old key can no longer mount the subvolume.
 
+NFS-Ganesha:
+
+  - sv_nfs is upgraded to v3 (getpath) along with the IO subvolumes, and
+    is checked the same way. The running Ganesha serves the export by
+    the inode it looked up when it loaded it, so the NFS client's writer
+    must make progress afterwards.
+  - Last (so that a failure here doesn't hide the rest), Ganesha is
+    restarted (`ceph orch restart`), as a node reboot, a failover or the
+    next upgrade would. It then loads the export afresh, by the path it
+    was created with: the pre-v3 data dir, which auto-upgrade moved. The
+    NFS client's writer must make progress after the restart (once
+    Ganesha's grace period is over).
+  - The writer is stopped, and the file count at the v3 path matches what
+    it wrote. The NFS client then mounts the export again, and all its
+    data must be intact and the subvolume writable.
+
 Not covered
 ===========
 
@@ -239,5 +271,8 @@ Not covered
   - releases older than tentacle
   - quota enforcement (only that the quota values survive)
   - casesensitive/normalization, fscrypt/enctag, export pins
-  - snapshot schedules, NFS exports and mirroring of upgraded subvolumes
+  - snapshot schedules and mirroring of upgraded subvolumes
+  - NFS beyond one export (with the default cmount_path, /) of a subvolume
+    without attributes, mounted by one kernel NFS client (NFS version as
+    negotiated)
   - `fs subvolume snapshot clone --pool_layout`

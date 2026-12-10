@@ -9,8 +9,11 @@ IDs and the
 subvolume boundary survive auto-upgrade, that clones get the attributes of
 their source, that sessions mounted at the
 pre-v3 data dir can be evicted, that snapshots taken before and after
-auto-upgrade are all listed, and that subvolumes removed with retained
-snapshots (one of them with a pending clone) can be upgraded.
+auto-upgrade are all listed, that subvolumes removed with retained
+snapshots (one of them with a pending clone) can be upgraded, and (with
+nfs_client) that an NFS client of an NFS-Ganesha export of a pre-v3
+subvolume by its pre-v3 path keeps working through auto-upgrade and a
+restart of Ganesha after it.
 
 Run these in order (see qa/suites/fs/upgrade/volumes):
 
@@ -76,6 +79,12 @@ RETAINED_CLONE_SRC = ('sv_retained_src', 'grp_retained')
 RETAINED_CLONE = ('sv_clone_retained', 'grp_clone')
 RETAINED_PURGE = ('sv_retained_purge', 'grp_retained')
 STATE_RETAINED = 'snapshot-retained'
+# with nfs_client: a v1/v2 subvolume exported through NFS-Ganesha (cluster
+# NFS_CLUSTER, deployed by cephadm) by its pre-v3 path, and mounted (kernel
+# NFS) on nfs_client's node
+NFS_SV = ('sv_nfs', None)
+NFS_CLUSTER = 'vunfs'
+NFS_PSEUDO = '/vu_nfs'
 
 # non-default attributes the v1/v2 (IO, clone source and sv_attr_*)
 # subvolumes are created with (per their profile), which must survive
@@ -216,8 +225,19 @@ class Subvol:
         return f'{self.group or "_nogroup"}/{self.name}'
 
 
+class NfsMount:
+    """
+    The kernel NFS mount of the Ganesha export, as much of a mount as the
+    writer needs.
+    """
+    def __init__(self, remote, mountpoint):
+        self.client_remote = remote
+        self.mountpoint = mountpoint
+
+
 class State:
     def __init__(self, ctx, config):
+        self.ctx = ctx
         self.manager = ctx.managers['ceph']
         self.admin = _get_mount(ctx, config.get('admin_client', 'client.3'))
         self.io_mounts = [_get_mount(ctx, c) for c in
@@ -262,6 +282,15 @@ class State:
         # mounted at the pre-v3 data dir, for checking authorized_list,
         # deauthorize and evict after auto-upgrade
         self.evict = {}
+        # the node of the NFS client (nfs_client), if any, and once set up:
+        # dict(ip, port, mnt, writer) of its mount of the Ganesha export of
+        # nfs_sv
+        nfs_client = config.get('nfs_client')
+        self.nfs_remote = None
+        if nfs_client:
+            (self.nfs_remote,) = ctx.cluster.only(nfs_client).remotes.keys()
+        self.nfs_sv = Subvol(*NFS_SV)
+        self.nfs = None
 
     @property
     def pre_v3_svs(self):
@@ -892,8 +921,16 @@ def _remount_and_verify(st, w, path, client_id, **creds):
                      'rm io/post-remount'])
 
 
+def _all_writers(st):
+    """
+    The IO subvolumes' writers, and the NFS client's (if any).
+    """
+    nfs = [st.nfs['writer']] if st.nfs and st.nfs.get('writer') else []
+    return st.writers + nfs
+
+
 def _kill_writers(st):
-    for w in st.writers:
+    for w in _all_writers(st):
         if not w['proc'].finished:
             log.info(f'killing writer for {w["sv"]}')
             w['mount'].client_remote.run(
@@ -1103,6 +1140,165 @@ def _verify_deauthorize_evict(st, i, path):
     assert rc != 0, f'{sv}: deauthorized {auth_id} could mount /{path}'
     _fuse_umount(st, e['mnt'], auth_id)
     del st.evict[sv.name]
+
+
+# ----- NFS-Ganesha -----
+
+
+def _nfs_daemons(st):
+    _, out = _ceph(st, f'orch ps --service_name nfs.{NFS_CLUSTER} --format json')
+    return json.loads(out)
+
+
+def _nfs_running(st):
+    daemons = _nfs_daemons(st)
+    return bool(daemons) and all(d.get('status_desc') == 'running' for d in daemons)
+
+
+def _nfs_backend(st):
+    _, out = _ceph(st, f'nfs cluster info {NFS_CLUSTER}')
+    backend = json.loads(out).get(NFS_CLUSTER, {}).get('backend', [])
+    return backend[0] if backend else None
+
+
+def _nfs_mount(st):
+    """
+    Mount the export (kernel NFS) on the NFS client's node, retrying while
+    Ganesha is not serving it yet.
+    """
+    remote, nfs = st.nfs_remote, st.nfs
+    remote.run(args=['mkdir', '-p', nfs['mnt']])
+
+    def mount():
+        return remote.run(
+            args=['sudo', 'timeout', '120', 'mount', '-t', 'nfs',
+                  '-o', f'port={nfs["port"]}', f'{nfs["ip"]}:{NFS_PSEUDO}',
+                  nfs['mnt']],
+            check_status=False).exitstatus == 0
+    _wait_for(f'NFS mount of {NFS_PSEUDO}', mount, timeout=600, sleep=10)
+
+
+def _nfs_umount(st):
+    """
+    Unmount the export, forcing it if Ganesha does not respond (e.g., if it
+    no longer has the export).
+    """
+    remote, mnt = st.nfs_remote, st.nfs['mnt']
+    p = remote.run(args=['sudo', 'timeout', '-s', 'KILL', '300', 'umount', mnt],
+                   check_status=False)
+    if p.exitstatus != 0:
+        log.warning(f'unmount of {mnt} failed ({p.exitstatus}), forcing it')
+        remote.run(args=['sudo', 'umount', '-f', '-l', mnt], check_status=False)
+
+
+def _setup_nfs(st):
+    """
+    Export a v1/v2 subvolume through NFS-Ganesha by its pre-v3 path (for v2,
+    what getpath of the old ceph-mgr gives), as Manila and the like create
+    exports, mount the export on the NFS client's node, and start a writer
+    in it. Ganesha is deployed by cephadm (so it is redeployed with the new
+    image on upgrade) on a node other than the NFS client's, so that the
+    client's mount is not a loopback one.
+    """
+    sv = st.nfs_sv
+    _create_pre_v3(st, sv)
+    hosts = sorted(r.shortname for r in st.ctx.cluster.remotes.keys()
+                   if r != st.nfs_remote)
+    assert hosts, "no node for Ganesha other than the NFS client's"
+    _ceph(st, f'nfs cluster create {NFS_CLUSTER} --placement={hosts[0]}')
+    _wait_for(f'nfs.{NFS_CLUSTER} to be running', lambda: _nfs_running(st),
+              timeout=600)
+    _ceph(st, f'nfs export create cephfs --cluster-id {NFS_CLUSTER} '
+              f'--pseudo-path {NFS_PSEUDO} --fsname {VOLNAME} '
+              f'--path /{sv.data_path}')
+    _wait_for(f'nfs.{NFS_CLUSTER} to have a backend',
+              lambda: _nfs_backend(st) is not None, timeout=300)
+    backend = _nfs_backend(st)
+    st.nfs = dict(ip=backend['ip'], port=backend['port'],
+                  mnt=f'{st.testdir}/volumes_upgrade.nfs')
+    _nfs_mount(st)
+    st.nfs_remote.run(args=['sudo', 'stat', f'{st.nfs["mnt"]}/{BOUNDARY_FILE}'])
+    st.nfs['writer'] = _start_writer(st, NfsMount(st.nfs_remote, st.nfs['mnt']), sv)
+    _wait_for_writer_progress(st.nfs['writer'], 20)
+
+
+def _nfs_units(st):
+    """
+    The node and systemd unit of each Ganesha daemon.
+    """
+    fsid = _ceph(st, 'fsid')[1].strip()
+    remotes = {r.shortname: r for r in st.ctx.cluster.remotes.keys()}
+    daemons = _nfs_daemons(st)
+    assert daemons, f'no daemons of nfs.{NFS_CLUSTER}'
+    return [(remotes[d['hostname']], f'ceph-{fsid}@{d["daemon_name"]}.service')
+            for d in daemons]
+
+
+def _unit_state(remote, unit):
+    out = remote.sh(f'sudo systemctl show -p ActiveState -p InvocationID {unit}')
+    return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+
+def _restart_nfs(st):
+    """
+    Restart Ganesha (`ceph orch restart`), and wait for each daemon's unit
+    to be active again under a new invocation.
+    """
+    units = _nfs_units(st)
+    before = {unit: _unit_state(remote, unit).get('InvocationID')
+              for remote, unit in units}
+    _ceph(st, f'orch restart nfs.{NFS_CLUSTER}')
+
+    def restarted():
+        for remote, unit in units:
+            state = _unit_state(remote, unit)
+            if state.get('ActiveState') != 'active' or \
+                    state.get('InvocationID') in (None, '', before[unit]):
+                return False
+        return True
+    _wait_for(f'nfs.{NFS_CLUSTER} to restart', restarted, timeout=300)
+
+
+def _verify_nfs_restart(st):
+    """
+    With the exported subvolume upgraded to v3, restart Ganesha (as a node
+    reboot, a failover or the next upgrade would), which loads the export
+    afresh, by the path it was created with: the pre-v3 data dir. The NFS
+    client must carry on doing IO through the restart, and must be able to
+    mount the export again, with all its data intact.
+    """
+    sv, w = st.nfs_sv, st.nfs['writer']
+    _, out = _ceph(st, f'nfs export info {NFS_CLUSTER} {NFS_PSEUDO}')
+    log.info(f'{sv}: export {NFS_PSEUDO} before restarting Ganesha: {out}')
+    _restart_nfs(st)
+    try:
+        # ganesha's grace period holds up the client for a while
+        _wait_for_writer_progress(w, 10, timeout=900)
+    except Exception as e:
+        raise AssertionError(
+            f'{sv}: NFS client IO failed after restarting Ganesha, with '
+            f'export {NFS_PSEUDO} created for the pre-v3 path /{sv.data_path}') from e
+    written = _stop_writer(w)
+    path = _getpath(st, sv)[1].lstrip('/')
+    found = _count_files(st, f'{path}/io')
+    log.info(f'{sv}: NFS writer wrote {written} files, found {found} at {path}')
+    assert found == written, f'{sv}: wrote {written} files, found {found}'
+
+    remote, mnt = st.nfs_remote, st.nfs['mnt']
+    log.info(f'{sv}: remounting export {NFS_PSEUDO}')
+    _nfs_umount(st)
+    _nfs_mount(st)
+    manifest = f'{w["statedir"]}/manifest'
+    remote.run(args=['sudo', 'bash', '-c', f'cd {mnt} && md5sum -c --quiet {manifest}'],
+               timeout=1800)
+    nlines = int(remote.sh(f'wc -l < {manifest}').strip())
+    found = int(remote.sh(
+        f'sudo find {mnt}/io -maxdepth 1 -name "f.*" ! -name "*.tmp" | wc -l').strip())
+    assert found == nlines, f'{sv}: {found} files after NFS remount, expected {nlines}'
+    remote.run(args=['sudo', 'bash', '-c',
+                     f'echo nfs > {mnt}/io/post-remount && '
+                     f'grep -q nfs {mnt}/io/post-remount && '
+                     f'rm {mnt}/io/post-remount'])
 
 
 # ----- async jobs -----
@@ -1494,9 +1690,10 @@ def _pre_v3_snap_create(st, sv, snap):
 
 def _teardown(st):
     """
-    Stop whatever setup left running (writers, extra sessions) and remove the
-    files it created in the test dir, so that the client mounts can be
-    unmounted and the test dir removed, whether or not the job failed.
+    Stop whatever setup left running (writers, extra sessions, the NFS
+    mount) and remove the files it created in the test dir, so that the
+    client mounts can be unmounted and the test dir removed, whether or not
+    the job failed.
     """
     try:
         _kill_writers(st)
@@ -1506,10 +1703,17 @@ def _teardown(st):
         _cleanup_evict_mounts(st)
     except Exception:
         log.exception('failed to unmount extra sessions')
+    if st.nfs:
+        try:
+            _nfs_umount(st)
+        except Exception:
+            log.exception('failed to unmount the NFS export')
     remotes = {m.client_remote for m in st.io_mounts + [st.admin]}
+    if st.nfs_remote:
+        remotes.add(st.nfs_remote)
     for remote in remotes:
-        # --one-file-system: don't descend into an extra session's mount
-        # that failed to unmount
+        # --one-file-system: don't descend into an extra session's (or the
+        # NFS) mount that failed to unmount
         remote.run(args=['sudo', 'bash', '-c',
                          f'rm -rf --one-file-system {st.testdir}/volumes_upgrade.*'],
                    check_status=False)
@@ -1530,6 +1734,9 @@ def setup(ctx, config):
     subvolumes, and of the data dirs of v2 subvolumes removed with retained
     snapshots, as the old ceph-mgr creates clones as v2, upgrades a v1
     subvolume to v2 before removing it, and can't retain v1 snapshots).
+    With nfs_client, a v1/v2 subvolume (NFS_SV) is exported through
+    NFS-Ganesha by its pre-v3 path, and mounted on nfs_client's node with
+    a writer doing IO in it (see _setup_nfs()).
 
     Example::
 
@@ -1538,6 +1745,7 @@ def setup(ctx, config):
             version: 1
             io_clients: [client.0, client.1, client.2]
             admin_client: client.3
+            nfs_client: client.3
             profiles:
               bare: []
               full: [size, owner, mode, namespace, earmark, metadata,
@@ -1573,6 +1781,8 @@ def _setup(st):
     _add_data_pool(st)
     _setup_io(st)
     _setup_evict(st)
+    if st.nfs_remote:
+        _setup_nfs(st)
     _setup_clones(st)
     for sv in st.attr_svs:
         _create_pre_v3(st, sv)
@@ -1603,10 +1813,11 @@ def _setup(st):
 @_kill_writers_on_failure
 def check_io(ctx, config):
     """
-    Verify that the subvolume clients are still doing IO.
+    Verify that the subvolume clients (the NFS client too) are still doing
+    IO.
     """
     st = _state(ctx)
-    for w in st.writers:
+    for w in _all_writers(st):
         _wait_for_writer_progress(w, 10)
 
 
@@ -1681,6 +1892,11 @@ def post_upgrade(ctx, config):
         _assert_attrs(st, sv, _assert_v3(st, sv))
         _wait_for_writer_progress(w, 20)
     _assert_authorized(st)
+    if st.nfs:
+        # the running Ganesha serves the export by the inode it looked up
+        # when it loaded the export, so the NFS client must carry on too
+        _assert_v3(st, st.nfs_sv)
+        _wait_for_writer_progress(st.nfs['writer'], 20)
 
     _wait_for_clones(st, lambda c: _assert_v3(st, c))
     for c, src, snap in st.late_clones:
@@ -1769,5 +1985,10 @@ def post_upgrade(ctx, config):
 
     for i, sv in enumerate(st.io_svs):
         _verify_deauthorize_evict(st, i, _getpath(st, sv)[1].lstrip('/'))
+
+    # last, so that a failure here doesn't keep the checks above from
+    # running
+    if st.nfs:
+        _verify_nfs_restart(st)
 
     _ceph(st, f'fs subvolume ls {VOLNAME}')

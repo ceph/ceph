@@ -3,6 +3,9 @@
 # The ceph-fuse client (client.1) is on a host of its own: the kclient and
 # ceph-fuse tasks each clean up all the client network namespaces on the
 # hosts of their clients, which breaks the other's mounts.
+# The NFS client (see 2-client) is on client.3's host, and the task deploys
+# NFS-Ganesha on the other host, so that the NFS mount is not a loopback
+# one.
 roles:
 - - mon.a
   - mgr.x
