@@ -3803,6 +3803,15 @@ class CptreeDir:
         self.src_rel_path = src_rel_path
         self.dst_rel_path = dst_rel_path
 
+        # full paths of the pair, relative to the mount's cwd when cptree()
+        # was given relative paths. fcopyfile() takes paths, not dir fds.
+        if parent_dir:
+            self.src_path = os.path.join(parent_dir.src_path, src_rel_path)
+            self.dst_path = os.path.join(parent_dir.dst_path, dst_rel_path)
+        else:
+            self.src_path = src_rel_path
+            self.dst_path = dst_rel_path
+
         self.should_sync_attrs = should_sync_attrs
         self.cp_src_dir = cp_src_dir
 
