@@ -447,6 +447,19 @@ TEST(ControlFrameTest, HugeVectorCount) {
   encode(bufferlist(), payload);               // auth payload
   auto frame = AuthRequestFrame::Decode(payload);
   EXPECT_EQ(2u, frame.preferred_modes().size());
+
+  bufferlist no_shares = payload;
+  encode(uint32_t(0xffffffff), payload);       // number of key shares
+  encode(uint32_t(0), payload);
+  EXPECT_THROW(AuthRequestKeyShareFrame::Decode(payload),
+               ceph::buffer::error);
+  bufferlist share;
+  share.append("share");
+  encode(std::vector<bufferlist>{share, bufferlist()}, no_shares);
+  auto request = AuthRequestKeyShareFrame::Decode(no_shares);
+  ASSERT_EQ(2u, request.key_shares().size());
+  EXPECT_TRUE(share.contents_equal(request.key_shares()[0]));
+  EXPECT_EQ(0u, request.key_shares()[1].length());
 }
 
 class RoundTripPerfTest : public RoundTripTestBase {};
