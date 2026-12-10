@@ -85,7 +85,9 @@ static std::string map_option_ms_mode_cb(const char *value_char)
 {
   if (!strcmp(value_char, "legacy") || !strcmp(value_char, "crc") ||
       !strcmp(value_char, "secure") || !strcmp(value_char, "prefer-crc") ||
-      !strcmp(value_char, "prefer-secure")) {
+      !strcmp(value_char, "prefer-secure") ||
+      !strcmp(value_char, "secure-aes256") ||
+      !strcmp(value_char, "prefer-secure-aes256")) {
     return value_char;
   }
   return "";
