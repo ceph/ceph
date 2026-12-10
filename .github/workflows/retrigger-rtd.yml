@@ -15,6 +15,10 @@ jobs:
          contains(github.event.comment.body, 'jenkins rebuild docs') || 
          contains(github.event.comment.body, 'jenkins retrigger docs'))
     runs-on: ubuntu-latest
+    # Secrets come from the ci-secrets environment, which only main can use.
+    environment:
+      name: ci-secrets
+      deployment: false
 
     steps:
       - name: Trigger Read the Docs build

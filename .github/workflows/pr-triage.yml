@@ -6,6 +6,10 @@ env:
 jobs:
   pr-triage:
     runs-on: ubuntu-latest
+    # Secrets come from the ci-secrets environment, which only main can use.
+    environment:
+      name: ci-secrets
+      deployment: false
     steps:
       - name: Assign labels based on modified files
         # https://github.com/marketplace/actions/labeler?version=v4.0.2
