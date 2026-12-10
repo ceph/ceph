@@ -60,7 +60,7 @@ uint64_t tag_tid_from_key(const std::string &key) {
 }
 
 template <typename T>
-int read_key(cls_method_context_t hctx, const string &key, T *t,
+int read_key(cls_method_ro_context_t hctx, const string &key, T *t,
              bool ignore_enoent = false) {
   bufferlist bl;
   int r = cls_cxx_map_get_val(hctx, key, &bl);
@@ -223,7 +223,7 @@ int expire_tags(cls_method_context_t hctx, const std::string *skip_client_id) {
   return 0;
 }
 
-int get_client_list_range(cls_method_context_t hctx,
+int get_client_list_range(cls_method_ro_context_t hctx,
                           std::set<cls::journal::Client> *clients,
                           std::string start_after, uint64_t max_return) {
   std::string last_read;
@@ -258,7 +258,7 @@ int get_client_list_range(cls_method_context_t hctx,
   return 0;
 }
 
-int find_min_commit_position(cls_method_context_t hctx,
+int find_min_commit_position(cls_method_ro_context_t hctx,
                              cls::journal::ObjectSetPosition *minset) {
   int r;
   bool valid = false;
@@ -384,7 +384,7 @@ int journal_create(cls_method_context_t hctx, bufferlist *in, bufferlist *out) {
  * order (uint8_t)
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_order(cls_method_context_t hctx, bufferlist *in,
+int journal_get_order(cls_method_ro_context_t hctx, bufferlist *in,
                       bufferlist *out) {
   uint8_t order;
   int r = read_key(hctx, HEADER_KEY_ORDER, &order);
@@ -404,7 +404,7 @@ int journal_get_order(cls_method_context_t hctx, bufferlist *in,
  * splay_width (uint8_t)
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_splay_width(cls_method_context_t hctx, bufferlist *in,
+int journal_get_splay_width(cls_method_ro_context_t hctx, bufferlist *in,
                             bufferlist *out) {
   uint8_t splay_width;
   int r = read_key(hctx, HEADER_KEY_SPLAY_WIDTH, &splay_width);
@@ -424,7 +424,7 @@ int journal_get_splay_width(cls_method_context_t hctx, bufferlist *in,
  * pool_id (int64_t)
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_pool_id(cls_method_context_t hctx, bufferlist *in,
+int journal_get_pool_id(cls_method_ro_context_t hctx, bufferlist *in,
                             bufferlist *out) {
   int64_t pool_id = 0;
   int r = read_key(hctx, HEADER_KEY_POOL_ID, &pool_id);
@@ -444,7 +444,7 @@ int journal_get_pool_id(cls_method_context_t hctx, bufferlist *in,
  * object set (uint64_t)
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_minimum_set(cls_method_context_t hctx, bufferlist *in,
+int journal_get_minimum_set(cls_method_ro_context_t hctx, bufferlist *in,
                             bufferlist *out) {
   uint64_t minimum_set;
   int r = read_key(hctx, HEADER_KEY_MINIMUM_SET, &minimum_set);
@@ -515,7 +515,7 @@ int journal_set_minimum_set(cls_method_context_t hctx, bufferlist *in,
  * object set (uint64_t)
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_active_set(cls_method_context_t hctx, bufferlist *in,
+int journal_get_active_set(cls_method_ro_context_t hctx, bufferlist *in,
                            bufferlist *out) {
   uint64_t active_set;
   int r = read_key(hctx, HEADER_KEY_ACTIVE_SET, &active_set);
@@ -586,7 +586,7 @@ int journal_set_active_set(cls_method_context_t hctx, bufferlist *in,
  * cls::journal::Client
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_client(cls_method_context_t hctx, bufferlist *in,
+int journal_get_client(cls_method_ro_context_t hctx, bufferlist *in,
                        bufferlist *out) {
   std::string id;
   try {
@@ -832,7 +832,7 @@ int journal_client_commit(cls_method_context_t hctx, bufferlist *in,
  * clients (set<cls::journal::Client>) - collection of registered clients
  * @returns 0 on success, negative error code on failure
  */
-int journal_client_list(cls_method_context_t hctx, bufferlist *in,
+int journal_client_list(cls_method_ro_context_t hctx, bufferlist *in,
                         bufferlist *out) {
   std::string start_after;
   uint64_t max_return;
@@ -861,7 +861,7 @@ int journal_client_list(cls_method_context_t hctx, bufferlist *in,
  * Output:
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_next_tag_tid(cls_method_context_t hctx, bufferlist *in,
+int journal_get_next_tag_tid(cls_method_ro_context_t hctx, bufferlist *in,
                              bufferlist *out) {
   uint64_t tag_tid;
   int r = read_key(hctx, HEADER_KEY_NEXT_TAG_TID, &tag_tid);
@@ -881,7 +881,7 @@ int journal_get_next_tag_tid(cls_method_context_t hctx, bufferlist *in,
  * cls::journal::Tag
  * @returns 0 on success, negative error code on failure
  */
-int journal_get_tag(cls_method_context_t hctx, bufferlist *in,
+int journal_get_tag(cls_method_ro_context_t hctx, bufferlist *in,
                     bufferlist *out) {
   uint64_t tag_tid;
   try {
@@ -1002,7 +1002,7 @@ int journal_tag_create(cls_method_context_t hctx, bufferlist *in,
  * std::set<cls::journal::Tag> - collection of tags
  * @returns 0 on success, negative error code on failure
  */
-int journal_tag_list(cls_method_context_t hctx, bufferlist *in,
+int journal_tag_list(cls_method_ro_context_t hctx, bufferlist *in,
                      bufferlist *out) {
   uint64_t start_after_tag_tid;
   uint64_t max_return;

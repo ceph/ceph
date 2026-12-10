@@ -211,7 +211,7 @@ int decrement(cls_method_context_t hctx, buffer::list *in, buffer::list *out)
   return 0;
 }
 
-int list(cls_method_context_t hctx, buffer::list *in, buffer::list *out)
+int list(cls_method_ro_context_t hctx, buffer::list *in, buffer::list *out)
 {
   CLS_LOG(10, "%s", __PRETTY_FUNCTION__);
 
