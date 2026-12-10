@@ -369,6 +369,24 @@ The tests below do not need a cluster:
   and that each ``ceph osd require-osd-release`` command in an upgrade suite
   names the release of ``VERSION``.
 
+The ctest ``run-tox-script`` runs the pytest files of ``src/script`` in the list above
+and ``container/test_make_manifest_list.py``.
+It uses ``src/script/tox.ini``. Run the same tests without a build directory:
+
+.. prompt:: bash $
+
+   tox -c src/script/tox.ini
+
+To run one file, give it after ``--``, for example ``tox -c src/script/tox.ini -- test_ceph_version.py``.
+tox installs the packages of ``src/script/requirements.tests.txt`` from the package index:
+``pytest``, ``python-debian``, ``GitPython``, ``python-redmine`` and ``requests``.
+In ``make check``, ``install-deps.sh`` loads these packages into ``src/script/wheelhouse`` first.
+pip cannot install the ``rpm`` Python module, so the tox environment uses the system site packages.
+Thus ``test_rpm_ticket_order`` and ``test_rpm_build_metadata_order`` run only where the OS package ``python3-rpm`` is installed,
+for example on a host with ``dnf``.
+``install-deps.sh``, ``debian/control`` and ``ceph.spec.in`` do not install ``python3-rpm``.
+Without the module, for example on Ubuntu, pytest skips these tests.
+
 These standalone tests start daemons and need a build:
 
 * ``qa/standalone/misc/ok-to-upgrade.sh``: ``ceph osd ok-to-upgrade`` with the version formats.

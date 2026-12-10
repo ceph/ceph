@@ -1,0 +1,8 @@
+# Packages for the unit tests in tox.ini. install-deps.sh downloads them
+# into the wheelhouse, so that tox can run without network access.
+pytest
+# the Debian version order in test_ceph_version.py
+python-debian
+# redmine-upkeep.py and test_redmine_upkeep.py
+-r requirements.redmine-upkeep.txt
+requests
