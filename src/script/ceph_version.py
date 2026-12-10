@@ -243,6 +243,54 @@ def source_version(v: Version, version_dir: str) -> Tuple[str, str]:
         f'{path} does not exist; cannot get the git state')
 
 
+DEFAULT_RELEASES_HEADER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', 'common', 'ceph_releases.h')
+_ENUM_RE = re.compile(r'enum class ceph_release_t[^{]*\{(.*?)\};', re.S)
+
+
+def release_names(header: str = DEFAULT_RELEASES_HEADER) -> List[str]:
+    """Return the release names of ceph_release_t. The index is the release number.
+
+    Keep this in sync with ceph_release_name() in cmake/modules/CephVersion.cmake.
+    """
+    with open(header) as f:
+        m = _ENUM_RE.search(f.read())
+    if not m:
+        raise VersionError(f'cannot find ceph_release_t in {header}')
+    body = re.sub(r'//[^\n]*', '', m.group(1))
+    # "unknown" is 0 and "max" is the last entry
+    return [n.split('=')[0].strip() for n in body.split(',') if n.strip()]
+
+
+def release_name(v: Version, header: str = DEFAULT_RELEASES_HEADER) -> str:
+    """Return the release name for the major version of v.
+
+    Raise VersionError for release 0 ("unknown") and for a release that is
+    not in ceph_release_t. Keep this in sync with ceph_release_name() in
+    cmake/modules/CephVersion.cmake.
+    """
+    if v.major == 0:
+        raise VersionError(
+            f'release 0 is the "unknown" entry of ceph_release_t in {header}, '
+            'not a release')
+    names = release_names(header)
+    if v.major >= len(names) or names[v.major] == 'max':
+        raise VersionError(
+            f'release {v.major} is not in ceph_release_t in {header}; '
+            'add the new release name')
+    return names[v.major]
+
+
+def release_type(v: Version) -> str:
+    """Return "dev", "rc" or "stable".
+
+    Keep this in sync with ceph_release_type() in cmake/modules/CephVersion.cmake.
+    """
+    if not v.pre:
+        return 'stable'
+    return 'dev' if is_dev(v) else 'rc'
+
+
 def nice_version(v: Version, sha: Optional[str], count: Optional[int] = None,
                  tagged: bool = False) -> str:
     """Return the string for "ceph --version".
@@ -321,9 +369,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('kind', choices=['full', 'core', 'nice', 'rpm-version',
                                      'rpm-release', 'deb-upstream',
-                                     'deb-version'])
+                                     'deb-version', 'release',
+                                     'release-name', 'release-type'])
     ap.add_argument('--file',
                     help=f'the VERSION file (default: {DEFAULT_VERSION_FILE})')
+    ap.add_argument('--releases-header', default=DEFAULT_RELEASES_HEADER,
+                    help='ceph_releases.h, for release-name')
     ap.add_argument('--sha')
     ap.add_argument('--count', type=int)
     ap.add_argument('--tagged', action='store_true',
@@ -365,6 +416,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(v)
         elif args.kind == 'core':
             print(v.core)
+        elif args.kind == 'release':
+            print(v.major)
+        elif args.kind == 'release-type':
+            print(release_type(v))
+        elif args.kind == 'release-name':
+            print(release_name(v, args.releases_header))
         elif args.kind == 'nice':
             print(nice)
         elif args.kind == 'rpm-version':
