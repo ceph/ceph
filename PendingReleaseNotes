@@ -5,6 +5,15 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* Messenger: A new msgr2 connection mode, ``secure-aes256``, encrypts with
+  AES-256-GCM instead of the AES-128-GCM of ``secure`` mode, with one key
+  per direction.  It can be
+  added in front of the ``ms_*_mode`` options (e.g. ``secure-aes256
+  secure crc``) at any time: peers that predate it fall back to the next
+  mode.  Make it the only mode only once every daemon and client has
+  been upgraded.  Kernel clients use
+  ``ms_mode=secure-aes256`` or ``ms_mode=prefer-secure-aes256``.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
