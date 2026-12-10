@@ -161,16 +161,23 @@ Do the following when restoring your file system:
      not beaten) in one hour. In the past, this was achieved with the
      ``mds_beacon_grace`` Monitor setting.
 
-* **Disable open-file-table prefetch.** Under normal circumstances, the MDS
-  prefetches directory contents during recovery as a way of heating up its
-  cache. During a long recovery, the cache is probably already hot **and
-  large**. If the cache is already hot and large, this prefetching is
-  unnecessary and can be undesirable. Disable open-file-table prefetching by
-  running the following command:
+* **Disable dirfrag prefetch.** During rejoin, the MDS warms its cache by
+  loading the inodes recorded in its open file table: first the directory
+  inodes, then the file inodes. If ``mds_oft_prefetch_dirfrags`` is enabled,
+  the MDS also fetches the contents (dirfrags) of those directories between
+  these two steps. During a long recovery, the cache is probably already hot
+  **and large**, and fetching directory contents adds load without benefit.
+  This setting defaults to ``false``. Make sure that it is disabled by running
+  the following command:
 
   .. prompt:: bash #
 
      ceph config set mds mds_oft_prefetch_dirfrags false
+
+  .. note:: This setting disables only the dirfrag fetch. The MDS still loads
+     the directory and file inodes recorded in the open file table, and no
+     setting disables that step. Disabling ``mds_oft_prefetch_dirfrags`` does
+     not avoid a problem that occurs while the MDS loads those inodes.
 
 * **Turn off clients.** Clients that reconnect to the newly ``up:active`` MDS
   can create new load on the file system just as it is becoming operational.
