@@ -4,6 +4,9 @@
 #include "gtest/gtest.h"
 
 #include "rgw_cors.h"
+#include "common/ceph_context.h"
+#include "common/config_proxy.h"
+#include "global/global_context.h"
 
 using namespace std;
 
@@ -70,4 +73,114 @@ TEST(RGWCORS, HostNameRuleStillOriginOnly)
 
   auto it_first = cfg.get_rules().begin();
   EXPECT_EQ(cfg.host_name_rule("https://app.example"), &(*it_first));
+}
+
+/*
+ * The global CORS rule is derived from the rgw_gcors_* options,
+ * the outcome is published in rgw_gcors_set_on.
+ */
+class RGWGlobalCORSTest : public ::testing::Test {
+protected:
+  std::unique_ptr<RGWGlobalCORS> gcors;
+
+  ConfigProxy& conf() { return g_ceph_context->_conf; }
+
+  void set_gcors(const char *origins, const char *headers,
+                 const char *methods, const char *expose = "")
+  {
+    conf().set_val("rgw_gcors_allow_origins", origins);
+    conf().set_val("rgw_gcors_allow_headers", headers);
+    conf().set_val("rgw_gcors_allow_methods", methods);
+    conf().set_val("rgw_gcors_expose_headers", expose);
+    gcors->recompute();
+  }
+
+  void SetUp() override {
+    gcors = std::make_unique<RGWGlobalCORS>(g_ceph_context);
+    /* The rgw_gcors_* options are strings, so they are only settable at
+     * runtime because this observer tracks them. */
+    conf().add_observer(gcors.get());
+    set_gcors("", "", "");
+  }
+
+  void TearDown() override {
+    set_gcors("", "", "");
+    conf().remove_observer(gcors.get());
+    gcors.reset();
+  }
+};
+
+TEST_F(RGWGlobalCORSTest, InvalidWhenUnset)
+{
+  std::optional<RGWCORSRule> rule;
+  EXPECT_FALSE(gcors->get_rule(rule));
+  EXPECT_FALSE(rule.has_value());
+  EXPECT_FALSE(conf().get_val<bool>("rgw_gcors_set_on"));
+}
+
+TEST_F(RGWGlobalCORSTest, InvalidUntilAllThreeAreSet)
+{
+  std::optional<RGWCORSRule> rule;
+
+  set_gcors("https://app.example", "", "");
+  EXPECT_FALSE(gcors->get_rule(rule));
+  EXPECT_FALSE(conf().get_val<bool>("rgw_gcors_set_on"));
+
+  set_gcors("https://app.example", "content-type", "");
+  EXPECT_FALSE(gcors->get_rule(rule));
+  EXPECT_FALSE(conf().get_val<bool>("rgw_gcors_set_on"));
+
+  set_gcors("", "content-type", "GET");
+  EXPECT_FALSE(gcors->get_rule(rule));
+  EXPECT_FALSE(conf().get_val<bool>("rgw_gcors_set_on"));
+
+  set_gcors("https://app.example", "content-type", "GET,PUT");
+  EXPECT_TRUE(gcors->get_rule(rule));
+  EXPECT_TRUE(conf().get_val<bool>("rgw_gcors_set_on"));
+}
+
+TEST_F(RGWGlobalCORSTest, ExposeHeadersStayOptional)
+{
+  set_gcors("https://app.example", "content-type", "GET");
+  EXPECT_TRUE(conf().get_val<bool>("rgw_gcors_set_on"));
+}
+
+TEST_F(RGWGlobalCORSTest, UsableRuleMatchesRequests)
+{
+  set_gcors("https://app.example", "content-type", "GET,PUT", "etag");
+
+  std::optional<RGWCORSRule> rule;
+  ASSERT_TRUE(gcors->get_rule(rule));
+  ASSERT_TRUE(rule.has_value());
+
+  EXPECT_TRUE(rule->matches("https://app.example", "GET", "content-type"));
+  EXPECT_TRUE(rule->matches("https://app.example", "PUT", nullptr));
+  EXPECT_FALSE(rule->matches("https://other.example", "GET", nullptr));
+  EXPECT_FALSE(rule->matches("https://app.example", "DELETE", nullptr));
+}
+
+TEST_F(RGWGlobalCORSTest, InvalidWhenOptionsDoNotParse)
+{
+  set_gcors("https://app.example", "content-type", "GET");
+  ASSERT_TRUE(conf().get_val<bool>("rgw_gcors_set_on"));
+
+  /* more than one wildcard is not a valid origin */
+  set_gcors("**", "content-type", "GET");
+  std::optional<RGWCORSRule> rule;
+  EXPECT_FALSE(gcors->get_rule(rule));
+  EXPECT_FALSE(rule.has_value());
+  EXPECT_FALSE(conf().get_val<bool>("rgw_gcors_set_on"));
+}
+
+TEST_F(RGWGlobalCORSTest, ConfigChangeRederivesTheRule)
+{
+  conf().set_val("rgw_gcors_allow_origins", "https://app.example");
+  conf().set_val("rgw_gcors_allow_headers", "content-type");
+  conf().set_val("rgw_gcors_allow_methods", "GET");
+  /* no explicit recompute(): the observer should do it */
+  conf().apply_changes(nullptr);
+
+  std::optional<RGWCORSRule> rule;
+  EXPECT_TRUE(gcors->get_rule(rule));
+  EXPECT_TRUE(conf().get_val<bool>("rgw_gcors_set_on"));
 }

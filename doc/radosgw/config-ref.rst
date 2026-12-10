@@ -450,3 +450,10 @@ These configuration options are necessary to enable CORS-based access for tools 
 .. confval:: rgw_gcors_allow_headers
 .. confval:: rgw_gcors_allow_methods
 .. confval:: rgw_gcors_expose_headers
+
+The global CORS rule is set on when all three mandatory options above are set and valid.
+RGW reports that in the read-only ``rgw_gcors_set_on`` option, so you can check whether your settings took effect with::
+
+  ceph config show <rgw-daemon-name> rgw_gcors_set_on
+
+.. confval:: rgw_gcors_set_on

@@ -6104,6 +6104,22 @@ options:
   desc: When not empty, this value is returned as a response header Access-Control-Expose-Headers.
   services:
   - rgw
+- name: rgw_gcors_set_on
+  type: bool
+  level: dev
+  desc: Whether the configured global CORS rule is usable.
+  long_desc: This value is derived by radosgw, not set by the administrator.
+    It is true only when rgw_gcors_allow_origins, rgw_gcors_allow_headers and rgw_gcors_allow_methods are all set and
+    parse into a usable CORS rule; global CORS is applied to requests only while it is true.
+    radosgw recomputes it at startup and whenever one of the rgw_gcors_* options changes.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_gcors_allow_origins
+  - rgw_gcors_allow_headers
+  - rgw_gcors_allow_methods
+  - rgw_gcors_expose_headers
 
 - name: rgw_copious_policy_logging
   type: bool

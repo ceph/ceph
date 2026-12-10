@@ -168,6 +168,55 @@ struct BehaviourKey {
 
 std::string same(const std::string& v) { return v; }
 
+/* The tokens of a CORS list, as `RGWCORSRule::create_rule()` reads
+ * them:  separated by any of ";,= \t", and held in a set, so that
+ * neither order nor spacing tells two equal lists apart.  Case does not
+ * either, because both gateways match a header without regard to it. */
+std::string cors_tokens(const std::string& v)
+{
+  std::vector<std::string> tokens;
+  for (auto token : ceph::split(v, ";,= \t")) {
+    std::string lowered{token};
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+		   [](unsigned char c) { return std::tolower(c); });
+    tokens.emplace_back(std::move(lowered));
+  }
+  std::sort(tokens.begin(), tokens.end());
+  return fmt::format("{}", fmt::join(tokens, ","));
+}
+
+/* NooBaa's default CORS rule, `config.js` `S3_CORS_*` at the pin.
+ * `S3_CORS_DEFAULTS_ENABLED` writes it into the configuration of every
+ * bucket NooBaa creates (`bucketspace_fs.js`
+ * `_new_bucket_defaults()`), so it is a rule on the bucket from then
+ * on.  RGW has no per-bucket default;  the nearest it has is the
+ * zone-wide rule the rgw_gcors_* options describe. */
+struct CORSDefault {
+  const char* option;
+  const char* value;
+};
+const CORSDefault noobaa_cors_default[] = {
+  {"rgw_gcors_allow_origins", "*"},
+  {"rgw_gcors_allow_methods", "GET,POST,PUT,DELETE"},
+  {"rgw_gcors_allow_headers",
+   "Content-Type,Content-MD5,Authorization,X-Amz-User-Agent,X-Amz-Date,"
+   "ETag,X-Amz-Content-Sha256,amz-sdk-invocation-id,amz-sdk-request"},
+  {"rgw_gcors_expose_headers", "ETag,X-Amz-Version-Id"},
+};
+
+/* "true" when this gateway's global CORS rule is NooBaa's default rule,
+ * so that a bucket created here answers a preflight as a bucket created
+ * by NooBaa would. */
+std::string global_cors_is_noobaa_default(const ConfigProxy& conf)
+{
+  for (const auto& [option, value] : noobaa_cors_default) {
+    if (cors_tokens(option_text(conf, option)) != cors_tokens(value)) {
+      return "false";
+    }
+  }
+  return "true";
+}
+
 const BehaviourKey behaviour_table[] = {
   {"NSFS_UMASK", "7", "rgw_nsfs_umask",
    [](const std::string& v) { return umask_text(v, 10); },
@@ -206,8 +255,24 @@ const BehaviourKey behaviour_table[] = {
    }, nullptr},
 
   {"S3_CORS_DEFAULTS_ENABLED", "true", nullptr, same,
-   [](const ConfigProxy&) { return std::string("false"); },
-   "a bucket created through RGW has no CORS rule"},
+   global_cors_is_noobaa_default,
+   "RGW writes no CORS rule into a bucket it creates;  its zone-wide "
+   "rule, which covers every bucket that has no CORS configuration of "
+   "its own, is NooBaa's default rule only when rgw_gcors_allow_origins "
+   "is \"*\", rgw_gcors_allow_methods \"GET,POST,PUT,DELETE\", "
+   "rgw_gcors_allow_headers \"Content-Type,Content-MD5,Authorization,"
+   "X-Amz-User-Agent,X-Amz-Date,ETag,X-Amz-Content-Sha256,"
+   "amz-sdk-invocation-id,amz-sdk-request\" and "
+   "rgw_gcors_expose_headers \"ETag,X-Amz-Version-Id\".  That rule is "
+   "not stored on the bucket as NooBaa's is, so GetBucketCors still "
+   "reports none, DeleteBucketCors cannot turn it off, and it reaches "
+   "every bucket without a rule, including buckets that had none under "
+   "NooBaa"},
+  {"S3_CORS_ALLOW_CREDENTIAL", "true", nullptr, same,
+   [](const ConfigProxy&) { return std::string(""); },
+   "RGW never sends Access-Control-Allow-Credentials, which NooBaa "
+   "sends with every CORS response it matches, so a browser request "
+   "made with credentials fails whatever CORS rule the bucket has"},
   {"S3_MAX_KEY_LENGTH", "Infinity", nullptr, same,
    [](const ConfigProxy&) { return std::string("1024"); },
    "RGW returns InvalidObjectName for a key over 1024 bytes, so a longer "

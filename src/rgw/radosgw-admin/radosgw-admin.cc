@@ -380,6 +380,9 @@ void usage()
   cout << "  restore status                   shows restoration status of object in a bucket\n";
   cout << "  restore list                     list restore status of each object in the bucket\n";
   cout << "                                   can be filtered with help of --restore-status which shows objects with specified status\n";
+  cout << "  global-cors get                  show the global CORS rule built from this command's own rgw_gcors_* options;\n";
+  cout << "                                   to see what a running gateway applies, use: \n";
+  cout << "                                   ceph --admin-daemon <asok> config get rgw_gcors_set_on\n";
   cout << "options:\n";
   cout << "   --tenant=<tenant>                 tenant name\n";
   cout << "   --user_ns=<namespace>             namespace of user (oidc in case of users authenticated with oidc provider)\n";
@@ -12743,30 +12746,39 @@ next:
                                             err_msg, stream_flusher, null_yield);
     }
   }
+  /* Show the global CORS rule described by the rgw_gcors_* options.
+   *
+   * This outputs the options as caller process sees them,
+   * it does not ask any running radosgw what it sees.
+   * The two can differ because of:
+   *
+   *  - Config precedence is:
+   *    default < mon config database < ceph.conf < env < cmd < runtime override.
+   *    An rgw_gcors_* option left in ceph.conf therefore silently outranks `ceph config set`,
+   *    but a gateway runtime override through its admin socket outranks both.
+   *  - A running gateway parses these options once, at startup and on change,
+   *    so a gateway started before an option changed still serves the old rule.
+   *
+   * To learn what a particular gateway is actually applying, ask that daemon:
+   *   ceph --admin-daemon <asok> config get rgw_gcors_set_on
+   */
   if (opt_cmd == OPT::GLOBAL_CORS_GET) {
-    string allow_origins, allow_headers, allow_methods, expose_headers;
-    ret = g_conf().get_val("rgw_gcors_allow_origins", &allow_origins);
-    if (ret < 0 || allow_origins.empty()) {
-      cerr << "ERROR in OPT::GLOBAL_CORS_GET, no rgw_gcors_allow_origins config found or empty, ret=" << ret << std::endl;
-      return EINVAL;
-    }
-    ret = g_conf().get_val("rgw_gcors_allow_headers", &allow_headers);
-    if (ret < 0 || allow_headers.empty()) {
-      cerr << "ERROR in OPT::GLOBAL_CORS_GET, no rgw_gcors_allow_headers config found or empty, ret=" << ret << std::endl;
-      return EINVAL;
-    }
-    ret = g_conf().get_val("rgw_gcors_allow_methods", &allow_methods);
-    if (ret < 0 || allow_methods.empty()) {
-      cerr << "ERROR in OPT::GLOBAL_CORS_GET, no rgw_gcors_allow_methods config found or empty, ret=" << ret << std::endl;
-      return EINVAL;
-    }
-    ret = g_conf().get_val("rgw_gcors_expose_headers", &expose_headers);
     std::optional<RGWCORSRule> optional_global_cors;
-    if (RGWCORSRule::create_rule(allow_origins.c_str(), allow_headers.c_str(),
-          expose_headers.c_str(), allow_methods.c_str(), optional_global_cors) < 0) {
-      cerr << "ERROR: couldn't create RGWCORSRule from rgw_gcors_allow_origins=" << allow_origins <<
-		  ", rgw_gcors_allow_headers=" << allow_headers << ", rgw_gcors_allow_methods=" << allow_methods <<
-		  ", rgw_gcors_expose_headers=" << expose_headers << std::endl;
+    ret = RGWGlobalCORS::build_rule(g_ceph_context, optional_global_cors);
+    if (ret == -ENOENT) {
+      cerr << "ERROR in OPT::GLOBAL_CORS_GET: rgw_gcors_allow_origins, "
+              "rgw_gcors_allow_headers and rgw_gcors_allow_methods must all be set"
+           << std::endl;
+      return EINVAL;
+    } else if (ret < 0) {
+      cerr << "ERROR: couldn't create RGWCORSRule from rgw_gcors_allow_origins="
+           << g_conf().get_val<string>("rgw_gcors_allow_origins")
+           << ", rgw_gcors_allow_headers="
+           << g_conf().get_val<string>("rgw_gcors_allow_headers")
+           << ", rgw_gcors_allow_methods="
+           << g_conf().get_val<string>("rgw_gcors_allow_methods")
+           << ", rgw_gcors_expose_headers="
+           << g_conf().get_val<string>("rgw_gcors_expose_headers") << std::endl;
       return EINVAL;
     }
 
