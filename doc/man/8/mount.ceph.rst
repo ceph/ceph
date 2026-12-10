@@ -104,6 +104,18 @@ Basic
     - ``prefer-secure-aes256``: ``secure-aes256`` mode, if denied agree to
       ``secure`` mode, and if that is denied too, to ``crc`` mode.
 
+:command:`ms_pfs=<off|prefer|require>`
+    Forward secrecy for ``secure`` and ``secure-aes256`` connections (an
+    ephemeral key exchange per connection, see ``ms_pfs_groups``).
+    ``prefer`` uses it if the daemon supports it, ``require`` fails
+    secure connections without it.  Default is ``off``.
+
+:command:`ms_pfs_groups=<group>[:<group>...]`
+    The key exchange groups to offer for ``ms_pfs``.  The kernel supports
+    only ``secp384r1mlkem1024`` (the post-quantum P-384 + ML-KEM-1024
+    hybrid).  Has no effect if ``ms_pfs`` is ``off``.  Default is every
+    group the kernel supports.
+
 :command:`mon_addr`
     Monitor address of the cluster in the form of ip_address[:port].
 

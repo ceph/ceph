@@ -96,6 +96,35 @@ If a Monitor is configured to listen for v1 connections on a non-standard port
 (that is, a port other than 6789), the monmap will need to be modified
 manually.
 
+MS_PFS_NOT_ENFORCED
+___________________
+
+:confval:`ms_pfs` is set to ``require``, so secure msgr2 connections must use
+a key exchange, but unencrypted connections, which have no forward secrecy,
+are still allowed.  The health detail lists each cause:
+
+* ``crc`` is in :confval:`ms_mon_cluster_mode`,
+  :confval:`ms_mon_service_mode`, :confval:`ms_cluster_mode` or
+  :confval:`ms_service_mode`. Remove it once every client and daemon uses a
+  secure mode.
+* :confval:`ms_bind_msgr1` is enabled, so OSDs, MDSs and Managers also listen
+  for msgr1 connections. Set it to ``false`` once no client needs msgr1.
+* A Monitor has a msgr1 address in the monmap. Remove it with a command of
+  the following form:
+
+  .. prompt:: bash #
+
+     ceph mon set-addrs <mon-id> v2:<ip>:3300
+
+A change of ``ms_bind_msgr1`` takes effect when a daemon restarts. The check looks at the
+configuration of the Monitors only: options that are set for some daemons, or
+in a local ``ceph.conf``, are not covered. To turn the warning off, run the
+following command:
+
+.. prompt:: bash #
+
+   ceph config set mon mon_warn_on_ms_pfs_not_enforced false
+
 
 MON_DISK_LOW
 ____________
