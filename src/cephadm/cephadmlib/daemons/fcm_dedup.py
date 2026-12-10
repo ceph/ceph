@@ -66,6 +66,16 @@ class FcmDedup(ContainerDaemonForm):
     ) -> Tuple[Optional[str], Optional[str]]:
         return get_config_and_keyring(ctx)
 
+    def customize_container_args(
+        self, ctx: CephadmContext, args: List[str]
+    ) -> None:
+        # Hard memory limit from the service spec (cgroup memory.max).
+        # Set here, not via CephContainer.memory_limit, which would also
+        # emit a malformed "-e POD_MEMORY_LIMIT <value>" (only OSDs read it).
+        memory_limit = getattr(ctx, 'memory_limit', None)
+        if memory_limit:
+            args.extend(['--memory', str(memory_limit)])
+
     def customize_container_mounts(
         self, ctx: CephadmContext, mounts: Dict[str, str]
     ) -> None:

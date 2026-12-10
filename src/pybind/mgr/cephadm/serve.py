@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional, List, cast, Dict, Any, Union, Tuple,
 
 from ceph.deployment import inventory
 from ceph.deployment.drive_group import DriveGroupSpec
+from ceph.deployment.utils import verify_size_with_units
 from ceph.deployment.service_spec import (
     ArgumentList,
     ArgumentSpec,
@@ -1332,6 +1333,10 @@ class CephadmServe:
                 self.log.info(f'Redeploying {dd.name()}, (container cli args changed) . . .')
                 dd.extra_container_args = spec.extra_container_args
                 action = 'redeploy'
+            elif (spec is not None and hasattr(spec, 'memory_limit')
+                  and (dd.memory_limit or None) != (verify_size_with_units(spec.memory_limit, 'memory_limit') or None)):
+                self.log.info(f'Redeploying {dd.name()}, (memory limit changed) . . .')
+                action = 'redeploy'
             elif spec is not None and hasattr(spec, 'extra_entrypoint_args') and dd.extra_entrypoint_args != spec.extra_entrypoint_args:
                 self.log.info(f'Redeploying {dd.name()}, (entrypoint args changed) . . .')
                 self.log.debug(
@@ -1778,6 +1783,13 @@ class CephadmServe:
 
                 if termination_grace_period is not None:
                     daemon_params['termination_grace_period_seconds'] = int(termination_grace_period)
+
+                if daemon_spec.service_name in self.mgr.spec_store:
+                    svc_spec = self.mgr.spec_store[daemon_spec.service_name].spec
+                    memory_limit = verify_size_with_units(
+                        getattr(svc_spec, 'memory_limit', None), 'memory_limit')
+                    if memory_limit:
+                        daemon_params['memory_limit'] = memory_limit
 
                 out, err, code = await self._run_cephadm(
                     daemon_spec.host,

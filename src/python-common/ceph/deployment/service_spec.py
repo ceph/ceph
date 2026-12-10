@@ -4337,6 +4337,7 @@ class FcmDedupSpec(ServiceSpec):
                  extra_container_args: Optional[GeneralArgList] = None,
                  extra_entrypoint_args: Optional[GeneralArgList] = None,
                  osd_ids: Optional[List[int]] = None,
+                 memory_limit: Optional[Union[int, str]] = None,
                  ):
         assert service_type == 'fcm-dedup'
 
@@ -4351,6 +4352,13 @@ class FcmDedupSpec(ServiceSpec):
             extra_entrypoint_args=extra_entrypoint_args)
 
         self.osd_ids = osd_ids
+        # hard memory limit applied to each fcm-dedup container. An int
+        # (bytes) or a size string such as "2GiB" or "512M".
+        self.memory_limit = memory_limit
+
+    def validate(self) -> None:
+        super(FcmDedupSpec, self).validate()
+        verify_size_with_units(self.memory_limit, 'memory_limit')
 
 
 yaml.add_representer(FcmDedupSpec, ServiceSpec.yaml_representer)
