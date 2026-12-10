@@ -7554,8 +7554,13 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
   const auto& req = mdr->client_request;
   auto xattr_name = std::string(req->get_string2());
 
+  /* ceph.dir.bal.mask is a stored xattr and not a virtual one, but a kernel
+   * client sends this request for every ceph.* name it does not serve itself
+   * and has no other way to read one. */
+  const bool is_bal_mask = (xattr_name == "ceph.dir.bal.mask"sv);
+
   // is a ceph virtual xattr?
-  if (!is_ceph_vxattr(xattr_name)) {
+  if (!is_ceph_vxattr(xattr_name) && !is_bal_mask) {
     respond_to_request(mdr, -ENODATA);
     return;
   }
@@ -7563,6 +7568,19 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
   CInode *cur = rdlock_path_pin_ref(mdr, true, false);
   if (!cur) {
     return;
+  }
+
+  if (is_bal_mask) {
+    if (!cur->is_dir()) {
+      respond_to_request(mdr, -ENODATA);
+      return;
+    }
+
+    MutationImpl::LockOpVec lov;
+    lov.add_rdlock(&cur->xattrlock);
+    if (!mds->locker->acquire_locks(mdr, lov)) {
+      return;
+    }
   }
 
   if (is_ceph_dir_vxattr(xattr_name)) {
@@ -7738,6 +7756,19 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
         r = 0;
       } else {
         *css << srnode->is_snapdir_visible();
+      }
+    }
+  } else if (is_bal_mask) {
+    /* With the xattrlock rdlocked, the projected xattrs differ from the
+     * committed ones only by a change of this very client that is not
+     * journaled yet, and the client was already told about that one. */
+    const auto& pxattrs = cur->get_projected_xattrs();
+    r = -ENODATA;
+    if (pxattrs) {
+      auto it = pxattrs->find(mempool::mds_co::string(xattr_name));
+      if (it != pxattrs->end()) {
+        *css << std::string_view(it->second.c_str(), it->second.length());
+        r = 0;
       }
     }
   } else {
