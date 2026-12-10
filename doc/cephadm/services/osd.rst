@@ -283,6 +283,32 @@ If you want to avoid this behavior (disable automatic creation of OSD on availab
 
 * For more on ``cephadm``, see also :ref:`cephadm-spec-unmanaged`.
 
+.. _cephadm-osd-spec-changes:
+
+Changing an OSD Spec
+^^^^^^^^^^^^^^^^^^^^
+
+When a changed OSD spec is applied, ``cephadm`` uses its device selection and
+OSD settings, such as ``data_devices``, ``db_devices``, ``osds_per_device``,
+and ``encrypted``, only for OSDs that it creates after the change. Existing
+OSDs are not re-created. For example, adding ``encrypted: true`` to a spec does
+not encrypt the OSDs that the spec has already deployed. Only OSDs created
+afterward are encrypted. Removing a host from a spec's placement does not
+remove the OSDs on that host. Changes to ``extra_container_args`` and
+``extra_entrypoint_args`` do reach existing OSDs: ``cephadm`` redeploys each of
+the spec's OSD daemons, when that OSD is safe to stop, to apply them.
+
+To bring an existing OSD in line with a changed spec, replace it with
+``--zap`` (see :ref:`cephadm-replacing-an-osd`). ``cephadm`` then creates a new
+OSD on the zapped device from the current spec. This works only while the spec
+still places OSDs on that host and its filters still match the device. To take
+OSDs off a host that you removed from the placement, remove them instead. See
+:ref:`cephadm-osd-removal`.
+
+It is best to settle on a device layout early and afterward change only a
+spec's placement. For example, apply a spec to one host, check the OSDs that it
+creates, and then widen the placement to the remaining hosts.
+
 .. _cephadm-osd-removal:
 
 Remove an OSD
