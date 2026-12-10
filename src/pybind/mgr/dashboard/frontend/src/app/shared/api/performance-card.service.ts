@@ -15,14 +15,16 @@ export class PerformanceCardService {
   getChartData(time: { start: number; end: number; step: number }): Observable<PerformanceData> {
     return this.prometheusService.getRangeQueriesData(time, AllStoragetypesQueries, true).pipe(
       map((raw) => {
-        const chartData = this.convertPerformanceData(raw, time.step);
+        const chartData = this.convertPerformanceData(raw);
 
         return {
           iops: chartData.iops.length
             ? chartData.iops
             : [{ timestamp: new Date(), values: { 'Read IOPS': 0, 'Write IOPS': 0 } }],
 
-          latency: chartData.latency,
+          latency: chartData.latency.length
+            ? chartData.latency
+            : [{ timestamp: new Date(), values: { 'Read Latency': 0, 'Write Latency': 0 } }],
 
           throughput: chartData.throughput.length
             ? chartData.throughput
@@ -32,15 +34,15 @@ export class PerformanceCardService {
     );
   }
 
-  convertPerformanceData(raw: any, step: number): PerformanceData {
+  convertPerformanceData(raw: any): PerformanceData {
     return {
       iops: this.mergeSeries(
         this.toSeries(raw?.READIOPS || [], 'Read IOPS'),
         this.toSeries(raw?.WRITEIOPS || [], 'Write IOPS')
       ),
       latency: this.mergeSeries(
-        this.toSeries(raw?.READLATENCY || [], 'Read Latency', step),
-        this.toSeries(raw?.WRITELATENCY || [], 'Write Latency', step)
+        this.toSeries(raw?.READLATENCY || [], 'Read Latency'),
+        this.toSeries(raw?.WRITELATENCY || [], 'Write Latency')
       ),
       throughput: this.mergeSeries(
         this.toSeries(raw?.READCLIENTTHROUGHPUT || [], 'Read Throughput'),
@@ -49,16 +51,11 @@ export class PerformanceCardService {
     };
   }
 
-  toSeries(metric: [number, string][], label: string, step?: number): ChartPoint[] {
-    const points: ChartPoint[] = [];
-    for (const [index, [ts, value]] of metric.entries()) {
-      points.push({ timestamp: new Date(ts * 1000), values: { [label]: Number(value) } });
-      // A null at the first missed evaluation breaks the line across an idle window.
-      if (step && metric[index + 1]?.[0] > ts + step) {
-        points.push({ timestamp: new Date((ts + step) * 1000), values: { [label]: null } });
-      }
-    }
-    return points;
+  toSeries(metric: [number, string][], label: string): ChartPoint[] {
+    return metric.map(([ts, val]) => ({
+      timestamp: new Date(ts * 1000),
+      values: { [label]: Number(val) }
+    }));
   }
 
   mergeSeries(...series: ChartPoint[][]): ChartPoint[] {

@@ -1,4 +1,3 @@
-import { of } from 'rxjs';
 import { TestBed } from '@angular/core/testing';
 
 import { PerformanceCardService } from './performance-card.service';
@@ -31,49 +30,7 @@ describe('PerformanceCardService', () => {
     expect(service).toBeTruthy();
   });
 
-  it('should leave latency empty when no operations were observed', async () => {
-    const prometheus = TestBed.inject(PrometheusService);
-    jest.spyOn(prometheus, 'getRangeQueriesData').mockReturnValue(
-      of<Record<string, [number, string][]>>({
-        READLATENCY: [],
-        WRITELATENCY: [],
-        READIOPS: [[30, '2']],
-        WRITEIOPS: [[30, '5']],
-        READCLIENTTHROUGHPUT: [[30, '128']],
-        WRITECLIENTTHROUGHPUT: [[30, '256']]
-      })
-    );
-    const data = await service.getChartData({ start: 0, end: 600, step: 30 }).toPromise();
-    expect(data.latency).toEqual([]);
-    const timestamp = new Date(30000);
-    expect(data.iops).toEqual([{ timestamp, values: { 'Read IOPS': 2, 'Write IOPS': 5 } }]);
-    expect(data.throughput).toEqual([
-      { timestamp, values: { 'Read Throughput': 128, 'Write Throughput': 256 } }
-    ]);
-  });
-
   describe('convertPerformanceData', () => {
-    it('breaks only the idle direction while preserving a measured zero', () => {
-      const { latency } = service.convertPerformanceData(
-        {
-          READLATENCY: [
-            [30, '0'],
-            [90, '3']
-          ],
-          WRITELATENCY: [
-            [60, '2'],
-            [90, '5']
-          ]
-        },
-        30
-      );
-      expect(latency).toEqual([
-        { timestamp: new Date(30000), values: { 'Read Latency': 0 } },
-        { timestamp: new Date(60000), values: { 'Read Latency': null, 'Write Latency': 2 } },
-        { timestamp: new Date(90000), values: { 'Read Latency': 3, 'Write Latency': 5 } }
-      ]);
-    });
-
     it('should convert raw performance data correctly', () => {
       const raw = {
         READIOPS: [
@@ -102,7 +59,7 @@ describe('PerformanceCardService', () => {
         ]
       };
 
-      const result = service.convertPerformanceData(raw, 60);
+      const result = service.convertPerformanceData(raw);
 
       expect(result).toBeDefined();
       expect(result.iops).toBeDefined();
