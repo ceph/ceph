@@ -4538,20 +4538,53 @@ TEST_F(OSDMapTest, ReplicatedUpmapKeepsZoneShares) {
     osdmap.apply_incremental(inc);
   }
   const pg_t pgid = osdmap.raw_pg_to_pg(pg_t(0, pool));
-  auto kept = [&](const vector<int32_t>& upmap) {
+  auto kept_after = [&](const std::function<void(OSDMap::Incremental&)>& change) {
     OSDMap tmp;
     tmp.deepish_copy_from(osdmap);
     OSDMap::Incremental inc(tmp.get_epoch() + 1);
-    inc.new_pg_upmap[pgid] =
-      mempool::osdmap::vector<int32_t>(upmap.begin(), upmap.end());
+    change(inc);
     tmp.apply_incremental(inc);
     OSDMap::Incremental clean(tmp.get_epoch() + 1);
     clean_pg_upmaps(g_ceph_context, tmp, clean);
     tmp.apply_incremental(clean);
     return tmp.have_pg_upmaps(pgid);
   };
+  auto set_upmap = [&](OSDMap::Incremental& inc, const vector<int32_t>& upmap) {
+    inc.new_pg_upmap[pgid] =
+      mempool::osdmap::vector<int32_t>(upmap.begin(), upmap.end());
+  };
+  auto kept = [&](const vector<int32_t>& upmap) {
+    return kept_after([&](auto& inc) { set_upmap(inc, upmap); });
+  };
   EXPECT_TRUE(kept({0, 2, 8, 10}));
   EXPECT_TRUE(kept({8, 0, 10, 2}));
   EXPECT_FALSE(kept({0, 2, 4, 6}));
   EXPECT_FALSE(kept({0, 2, 4, 8}));
+
+  // pg_upmap_items that moves one replica to an unused host
+  vector<int> raw;
+  int raw_primary;
+  osdmap.pg_to_raw_osds(pgid, &raw, &raw_primary);
+  ASSERT_EQ(4u, raw.size());
+  const int from = raw[0];
+  for (const int dc : {0, 1}) {
+    int to = dc * 8;
+    while (std::any_of(raw.begin(), raw.end(),
+                       [&](int osd) { return osd / 2 == to / 2; })) {
+      to += 2;
+    }
+    const bool same_zone = dc == from / 8;
+    EXPECT_EQ(same_zone, kept_after([&](auto& inc) {
+      inc.new_pg_upmap_items[pgid] = {{from, to}};
+    })) << "osd." << from << " to osd." << to << " raw " << raw;
+  }
+
+  // With num_zones 1 there are no zone shares to keep
+  for (const vector<int32_t>& upmap : {vector<int32_t>{0, 2, 4, 6},
+                                       vector<int32_t>{0, 2, 4, 8}}) {
+    EXPECT_TRUE(kept_after([&](auto& inc) {
+      inc.get_new_pool(pool, osdmap.get_pg_pool(pool))->num_zones = 1;
+      set_upmap(inc, upmap);
+    })) << upmap;
+  }
 }
