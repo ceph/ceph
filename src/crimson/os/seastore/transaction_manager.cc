@@ -2121,20 +2121,70 @@ TransactionManager::clone_ret TransactionManager::clone_range(
     extent_len_t clone_len = mapping.get_length() - clone_offset;
     clone_len = std::min(clone_len, left);
     left -= clone_len;
+    auto dst_laddr = (dst_base + cloned_to).checked_to_laddr();
     if (!mapping.is_indirect() && mapping.get_val().is_zero()) {
       auto r = co_await reserve_region(
- t,
- std::move(pos),
- (dst_base + cloned_to).checked_to_laddr(),
- clone_len,
- mapping.get_extent_type()
+        t,
+        std::move(pos),
+        dst_laddr,
+        clone_len,
+        mapping.get_extent_type()
       ).handle_error_interruptible(
- clone_iertr::pass_further{},
- crimson::ct_error::assert_all("unexpected error")
+        clone_iertr::pass_further{},
+        crimson::ct_error::assert_all("unexpected error")
       );
-      assert((dst_base + cloned_to).checked_to_laddr() == r.get_key());
+      assert(dst_laddr == r.get_key());
       cloned_to += clone_len;
       pos = co_await r.next();
+      mapping = co_await mapping.next();
+      continue;
+    }
+    // An indirect mapping records only a local_clone_id. Rebuilding its
+    // source laddr (pladdr_t::build_laddr) keeps the destination's object
+    // id, so it can point at another snapshot of the same object and at
+    // nothing else. EC rollback clones a head ghobject onto a generation
+    // ghobject; those get different local_object_ids, and the rebuilt key
+    // falls outside the source extent (get_intermediate_offset asserts).
+    // Copy the bytes into a direct mapping instead of sharing.
+    if (mapping.get_key().get_object_prefix() !=
+        dst_laddr.get_object_prefix()) {
+      ceph_assert(mapping.get_extent_type() ==
+                  extent_types_t::OBJECT_DATA_BLOCK);
+      ceph_assert(clone_offset + clone_len <= mapping.get_length());
+      SUBDEBUGT(seastore_tm,
+        "cross-object clone, copy {} 0x{:x}~0x{:x} -> {}",
+        t, mapping, clone_offset, clone_len, dst_laddr);
+      auto read = co_await read_pin<ObjectDataBlock>(
+        t, mapping, clone_offset, clone_len);
+      auto bl = read.get_range(clone_offset, clone_len);
+      ceph_assert(bl.length() == clone_len);
+      auto exts = co_await alloc_data_extents<ObjectDataBlock>(
+        t,
+        laddr_hint_t::create_as_fixed(dst_laddr, get_block_size()),
+        clone_len,
+        std::move(pos)
+      ).handle_error_interruptible(
+        clone_iertr::pass_further{},
+        crimson::ct_error::enospc::assert_failure(
+          "unexpected enospc during cross-object clone_range")
+      );
+      auto iter = bl.cbegin();
+      extent_len_t copied = 0;
+      for (auto &extent : exts) {
+        ceph_assert(extent->get_laddr() ==
+                    (dst_laddr + copied).checked_to_laddr());
+        iter.copy(extent->get_length(), extent->get_bptr().c_str());
+        copied += extent->get_length();
+      }
+      ceph_assert(copied == clone_len);
+      auto last = co_await get_pin(t, *exts.back()
+      ).handle_error_interruptible(
+        clone_iertr::pass_further{},
+        crimson::ct_error::enoent::assert_failure(
+          "cloned extent missing")
+      );
+      cloned_to += clone_len;
+      pos = co_await last.next();
       mapping = co_await mapping.next();
       continue;
     }

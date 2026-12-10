@@ -1970,6 +1970,33 @@ TEST_P(seastore_test_t, clone_range)
   });
 }
 
+// A generation of the same hobject shares local_object_id and stays an
+// indirect clone. A different object does not: an indirect entry stores
+// only a local_clone_id and cannot name another object id, which is what
+// aborts EC rollback clone_range (tracker 83535). That clone must copy.
+TEST_P(seastore_test_t, clone_range_other_object)
+{
+  run_async([this] {
+    auto &head = get_object(make_oid(0));
+    head.write(*sharded_seastore, 0, 0x21000, 'x');
+
+    ghobject_t gen_oid = head.oid;
+    gen_oid.generation = 8;
+    auto &gen = get_object(gen_oid);
+    gen.clone_range(*sharded_seastore, head, 0, 0x21000, 0);
+    gen.read(*sharded_seastore, 0, 0x21000);
+
+    // Overwriting the head must leave the rollback copy unchanged.
+    head.write(*sharded_seastore, 0, 4096, 'y');
+    gen.read(*sharded_seastore, 0, 0x21000);
+
+    auto &other = get_object(make_oid(1));
+    other.write(*sharded_seastore, 0, 16384, 'z');
+    other.clone_range(*sharded_seastore, head, 4096, 8192, 4096);
+    other.read(*sharded_seastore, 0, 16384);
+  });
+}
+
 TEST_P(seastore_test_t, zero)
 {
   run_async([this] {
