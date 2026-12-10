@@ -2056,25 +2056,10 @@ int RGWOp::read_bucket_cors()
 
 int RGWOp::read_global_cors()
 {
-  string allow_origins, allow_headers, allow_methods, expose_headers;
-  int ret = g_conf().get_val("rgw_gcors_allow_origins", &allow_origins);
-  if (ret < 0 || allow_origins.empty()) {
-    ldpp_dout(this, 20) << "no global CORS allow origins found, ret=" << cpp_strerror(ret) << dendl;
-    return 0;
-  }
-  ret = g_conf().get_val("rgw_gcors_allow_headers", &allow_headers);
-  if (ret < 0 || allow_headers.empty()) {
-    ldpp_dout(this, 20) << "no global CORS allow headers found, ret=" << cpp_strerror(ret) << dendl;
-    return 0;
-  }
-  ret = g_conf().get_val("rgw_gcors_allow_methods", &allow_methods);
-  if (ret < 0 || allow_methods.empty()) {
-    ldpp_dout(this, 20) << "no global CORS allow methods found, ret=" << cpp_strerror(ret) << dendl;
-    return 0;
-  }
-  g_conf().get_val("rgw_gcors_expose_headers", &expose_headers);
-  if (RGWCORSRule::create_rule(allow_origins.c_str(), allow_headers.c_str(), expose_headers.c_str(), allow_methods.c_str(),
-                               optional_global_cors) < 0) {
+  /* RGWGlobalCORS parses the rgw_gcors_* options once and saves into env
+   * and reports whether they build a usable rule in rgw_gcors_set_on. */
+  if (!s->penv.global_cors ||
+      !s->penv.global_cors->get_rule(optional_global_cors)) {
     ldpp_dout(this, 20) << "no global CORS configuration found" << dendl;
     return 0;
   }

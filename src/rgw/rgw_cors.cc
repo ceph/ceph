@@ -17,12 +17,16 @@
 
 #include <iostream>
 #include <map>
+#include <shared_mutex>
 #include <vector>
 
 #include <boost/algorithm/string.hpp>
 
 #include "include/types.h"
+#include "common/ceph_context.h"
+#include "common/config_proxy.h"
 #include "common/debug.h"
+#include "common/errno.h"
 #include "include/str_list.h"
 #include "common/ceph_json.h"
 #include "common/Formatter.h"
@@ -334,4 +338,80 @@ void RGWCORSConfiguration::dump() {
     dout(10) << " <<<<<<< Rule " << loop << " >>>>>>> " << dendl;
     (*it).dump_origins();
   }
+}
+
+int RGWGlobalCORS::build_rule(CephContext *cct, std::optional<RGWCORSRule>& rule)
+{
+  string allow_origins, allow_headers, allow_methods, expose_headers;
+  auto& conf = cct->_conf;
+
+  if (conf.get_val("rgw_gcors_allow_origins", &allow_origins) < 0 ||
+      allow_origins.empty()) {
+    return -ENOENT;
+  }
+  if (conf.get_val("rgw_gcors_allow_headers", &allow_headers) < 0 ||
+      allow_headers.empty()) {
+    return -ENOENT;
+  }
+  if (conf.get_val("rgw_gcors_allow_methods", &allow_methods) < 0 ||
+      allow_methods.empty()) {
+    return -ENOENT;
+  }
+  conf.get_val("rgw_gcors_expose_headers", &expose_headers);
+
+  if (RGWCORSRule::create_rule(allow_origins.c_str(), allow_headers.c_str(),
+                               expose_headers.c_str(), allow_methods.c_str(),
+                               rule) < 0) {
+    return -EINVAL;
+  }
+  return 0;
+}
+
+void RGWGlobalCORS::recompute()
+{
+  std::optional<RGWCORSRule> new_rule;
+  const int ret = build_rule(cct, new_rule);
+  if (ret < 0) {
+    new_rule.reset();
+    if (ret == -ENOENT) {
+      ldout(cct, 20) << "global CORS is not configured" << dendl;
+    } else {
+      ldout(cct, 0) << "ERROR: the rgw_gcors_* options do not describe a valid "
+                       "CORS rule (" << cpp_strerror(ret)
+                    << "), global CORS is disabled" << dendl;
+    }
+  }
+
+  const bool usable = new_rule.has_value();
+  {
+    std::unique_lock wl{rule_lock};
+    rule = std::move(new_rule);
+  }
+  /* Publish the outcome so that the request path, and the administrator, can
+   * tell whether global CORS applies without re-parsing the options. */
+  cct->_conf.set_val("rgw_gcors_set_on", usable ? "true" : "false");
+
+  ldout(cct, 10) << "rgw_gcors_set_on=" << usable << dendl;
+}
+
+bool RGWGlobalCORS::get_rule(std::optional<RGWCORSRule>& out) const
+{
+  std::shared_lock rl{rule_lock};
+  if (!rule) {
+    return false;
+  }
+  out = rule;
+  return true;
+}
+
+std::vector<std::string> RGWGlobalCORS::get_tracked_keys() const noexcept
+{
+  return {"rgw_gcors_allow_origins"s, "rgw_gcors_allow_headers"s,
+          "rgw_gcors_allow_methods"s, "rgw_gcors_expose_headers"s};
+}
+
+void RGWGlobalCORS::handle_conf_change(const ConfigProxy&,
+                                       const std::set<std::string>&)
+{
+  recompute();
 }

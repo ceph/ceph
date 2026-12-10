@@ -16,10 +16,15 @@
 #pragma once
 
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
+#include <vector>
 #include <include/types.h>
 #include "include/encoding.h" // for WRITE_CLASS_ENCODER()
 #include "include/str_list.h"
+#include "common/ceph_mutex.h"
+#include "common/config_obs.h"
 
 #define RGW_CORS_GET    0x1
 #define RGW_CORS_PUT    0x2
@@ -140,6 +145,47 @@ class RGWCORSConfiguration
   }
 };
 WRITE_CLASS_ENCODER(RGWCORSConfiguration)
+
+/*
+ * The global CORS rule described by the rgw_gcors_* options.
+ *
+ * Those options construct the same rule for every RGW request,
+ * so the rule is parsed once at startup and again whenever one of them changes,
+ * rather than once per request.
+ * The outcome is updated in rgw_gcors_set_on option,
+ * which is true only when
+ * rgw_gcors_allow_origins, rgw_gcors_allow_headers and rgw_gcors_allow_methods
+ * are all set and parse into a usable rule.
+ */
+class RGWGlobalCORS : public md_config_obs_t {
+  CephContext* const cct;
+  mutable ceph::shared_mutex rule_lock =
+      ceph::make_shared_mutex("RGWGlobalCORS::rule_lock");
+  std::optional<RGWCORSRule> rule;
+
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy& conf,
+                          const std::set<std::string>& changed) override;
+
+public:
+  explicit RGWGlobalCORS(CephContext* cct) : cct(cct) { recompute(); }
+
+  /* Parse the rgw_gcors_* options of @cct into @rule.
+   * Note that @cct is the caller's own config, which is not necessarily what a running RGW has loaded.
+   * Config precedence and reparsing the options when they change can make the two differ.
+   * To learn what a particular gateway is actually applying, ask that daemon:
+   *   ceph --admin-daemon <asok> config get rgw_gcors_set_on
+   * Returns 0 on success, -ENOENT if any of the three mandatory options is unset,
+   * or -EINVAL if they do not describe a usable CORS rule. */
+  static int build_rule(CephContext* cct, std::optional<RGWCORSRule>& rule);
+
+  /* Re-parse the options, updating both the cached rule and rgw_gcors_set_on. */
+  void recompute();
+
+  /* Copy the cached rule into @out.
+   * Returns false and leaves @out untouched when there is no valid GCORS rule. */
+  bool get_rule(std::optional<RGWCORSRule>& out) const;
+};
 
 static inline int validate_name_string(std::string_view o) {
   if (o.length() == 0)

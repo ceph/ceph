@@ -592,6 +592,11 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
   implicit_tenant_context.reset(new rgw::auth::ImplicitTenants{g_conf()});
   g_conf().add_observer(implicit_tenant_context.get());
 
+  /* Parse the global CORS rule once here, and again whenever one of the
+   * rgw_gcors_* options changes, instead of on every request. */
+  env.global_cors = std::make_unique<RGWGlobalCORS>(dpp->get_cct());
+  g_conf().add_observer(env.global_cors.get());
+
   /* allocate a mime table (you'd never guess that from the name) */
   rgw_tools_init(dpp, dpp->get_cct());
 
@@ -880,6 +885,10 @@ void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
   rgw::curl::cleanup_curl();
   g_conf().remove_observer(implicit_tenant_context.get());
   implicit_tenant_context.reset(); // deletes
+  if (env.global_cors) {
+    g_conf().remove_observer(env.global_cors.get());
+    env.global_cors.reset(); // deletes
+  }
   heap_releaser = std::jthread{};
   unregister_heap_profiler_hook();
   rgw_perf_stop(g_ceph_context);
