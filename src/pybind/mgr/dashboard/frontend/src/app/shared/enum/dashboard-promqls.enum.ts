@@ -67,8 +67,8 @@ export const AllStoragetypesQueries = {
   WRITECLIENTTHROUGHPUT: `sum(rate(ceph_osd_op_w_in_bytes[1m]))`,
 
   READLATENCY:
-    '1000 * sum(rate(ceph_osd_op_r_latency_sum[5m])) / (sum(rate(ceph_osd_op_r_latency_count[5m])) > 0)',
+    '1000 * sum(rate(ceph_osd_op_r_latency_sum[1m])) / (sum(rate(ceph_osd_op_r_latency_count[1m])) > 0)',
 
   WRITELATENCY:
-    '1000 * sum(rate(ceph_osd_op_w_latency_sum[5m])) / (sum(rate(ceph_osd_op_w_latency_count[5m])) > 0)'
+    '1000 * sum(rate(ceph_osd_op_w_latency_sum[1m])) / (sum(rate(ceph_osd_op_w_latency_count[1m])) > 0)'
 };
