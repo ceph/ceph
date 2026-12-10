@@ -19,6 +19,8 @@ Platforms
 Ceph runs on any Linux distribution with a supported kernel and
 ``systemd``; only the distributions below get packages and testing.
 
+Container-based installs are encouraged, see :ref:`start-containers` below.
+
 +----------------+-------------------------+----------------+-------------------+-----------------+----------------+----------------+----------------+
 | Distribution   | Distribution EOL        | Squid (19.2.z) | Tentacle (20.2.z) | Umbrella (21.x) | Vampire (22.x) | W (23.x)       | X (24.x)       |
 |                |                         | EOL: Dec 2026  | EOL: Jun 2027     | EOL: Jun 2028   | EOL: Jun 2029  | EOL: Jun 2030  | EOL: Jun 2031  |
@@ -54,6 +56,8 @@ Ceph runs on any Linux distribution with a supported kernel and
 .. note:: Dates marked with * and columns for future releases are anticipated, not final.
 
 .. warning:: Starting with CentOS 10 Stream and onwards, CentOS will no longer be built for or tested on by the upstream Ceph project.
+
+.. _start-containers:
 
 Container Hosts
 ---------------
