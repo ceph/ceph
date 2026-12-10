@@ -1008,6 +1008,7 @@ public:
   debug_point_t<std::function<void(uint32_t)>> tracepoint_async_compact;
   void trim_free_space(const std::string& type, std::ostream& outss);
   debug_point_t<std::function<void()>> unittest_inject_delay;
+  debug_point_t<std::function<void()>> unittest_before_extend_log;
 
 private:
   // Wrappers for BlockDevice::read(...) and BlockDevice::read_random(...)

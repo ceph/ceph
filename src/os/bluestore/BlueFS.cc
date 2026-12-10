@@ -3774,6 +3774,7 @@ int64_t BlueFS::_maybe_extend_log() {
 }
 
 void BlueFS::_extend_log(uint64_t amount) {
+  unittest_before_extend_log();
   ceph_assert(ceph_mutex_is_locked(log.lock));
   std::unique_lock<ceph::mutex> ll(log.lock, std::adopt_lock);
   while (log_forbidden_to_expand.load() == true) {
