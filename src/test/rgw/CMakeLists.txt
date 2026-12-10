@@ -329,6 +329,11 @@ target_link_libraries(unittest_rgw_iam_policy
 add_executable(unittest_rgw_keystone test_rgw_keystone.cc)
 add_ceph_unittest(unittest_rgw_keystone)
 target_link_libraries(unittest_rgw_keystone ${rgw_libs})
+
+add_executable(unittest_rgw_keystone_token_request
+  test_rgw_keystone_token_request.cc)
+add_ceph_unittest(unittest_rgw_keystone_token_request)
+target_link_libraries(unittest_rgw_keystone_token_request ${rgw_libs})
 endif()
 
 add_executable(unittest_rgw_string test_rgw_string.cc)
