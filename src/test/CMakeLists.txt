@@ -1154,3 +1154,8 @@ target_link_libraries(test_nvmeof_gw_utils
 add_test(NAME cmake_ceph_version
   COMMAND ${CMAKE_COMMAND} -DCEPH_SOURCE_DIR=${CMAKE_SOURCE_DIR}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/test_ceph_version.cmake)
+
+# Check that the QA upgrade suites match the VERSION file
+add_test(NAME check_qa_upgrade_suites
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/src/script/check_qa_upgrade_suites.py
+    --root ${CMAKE_SOURCE_DIR})
