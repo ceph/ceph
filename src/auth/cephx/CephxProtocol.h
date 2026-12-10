@@ -323,6 +323,14 @@ void cephx_calc_client_server_challenge(CephContext *cct,
  * For the legacy "aes" key type it is not defined and the result is
  * empty.
  */
+/*
+ * cephx_require_version 3 for an entity of this type (daemons:
+ * cephx_cluster_require_version, clients: cephx_service_require_version,
+ * both: cephx_require_version): it must send the full-length response to
+ * the monitor, and the monitor and the services send it 128-bit challenges.
+ */
+bool cephx_full_response_required(CephContext *cct, uint32_t entity_type);
+
 void cephx_calc_client_server_proof(CephContext *cct,
 				    const CryptoKey& secret,
 				    uint64_t server_challenge,
@@ -590,25 +598,40 @@ WRITE_CLASS_ENCODER(CephXServiceTicketInfo)
 
 struct CephXAuthorizeChallenge : public AuthAuthorizerChallenge {
   uint64_t server_challenge = 0;
+  // v2: another 64 random bits, so that the challenge has 128 (sent only
+  // with cephx_require_version 3; older peers ignore it and cannot pass
+  // 3 anyway)
+  uint64_t server_challenge_ext = 0;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    __u8 struct_v = 1;
+    __u8 struct_v = server_challenge_ext ? 2 : 1;
     encode(struct_v, bl);
     encode(server_challenge, bl);
+    if (struct_v >= 2) {
+      encode(server_challenge_ext, bl);
+    }
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     using ceph::decode;
     __u8 struct_v;
     decode(struct_v, bl);
     decode(server_challenge, bl);
+    server_challenge_ext = 0;
+    if (struct_v >= 2) {
+      decode(server_challenge_ext, bl);
+    }
   }
   void dump(ceph::Formatter *f) const {
     f->dump_unsigned("server_challenge", server_challenge);
+    f->dump_unsigned("server_challenge_ext", server_challenge_ext);
   }
   static std::list<CephXAuthorizeChallenge> generate_test_instances() {
     std::list<CephXAuthorizeChallenge> ls;
     ls.emplace_back();
     ls.back().server_challenge = 1234;
+    ls.emplace_back();
+    ls.back().server_challenge = 1234;
+    ls.back().server_challenge_ext = 5678;
     return ls;
   }
 };
@@ -618,13 +641,18 @@ struct CephXAuthorize {
   uint64_t nonce = 0;
   bool have_challenge = false;
   uint64_t server_challenge_plus_one = 0;
+  // v3: the second half of a 128-bit challenge, echoed back
+  uint64_t server_challenge_ext = 0;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    __u8 struct_v = 2;
+    __u8 struct_v = server_challenge_ext ? 3 : 2;
     encode(struct_v, bl);
     encode(nonce, bl);
     encode(have_challenge, bl);
     encode(server_challenge_plus_one, bl);
+    if (struct_v >= 3) {
+      encode(server_challenge_ext, bl);
+    }
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     using ceph::decode;
@@ -635,11 +663,16 @@ struct CephXAuthorize {
       decode(have_challenge, bl);
       decode(server_challenge_plus_one, bl);
     }
+    server_challenge_ext = 0;
+    if (struct_v >= 3) {
+      decode(server_challenge_ext, bl);
+    }
   }
   void dump(ceph::Formatter *f) const {
     f->dump_unsigned("nonce", nonce);
     f->dump_unsigned("have_challenge", have_challenge);
     f->dump_unsigned("server_challenge_plus_one", server_challenge_plus_one);
+    f->dump_unsigned("server_challenge_ext", server_challenge_ext);
   }
   static std::list<CephXAuthorize> generate_test_instances() {
     std::list<CephXAuthorize> ls;
@@ -648,6 +681,11 @@ struct CephXAuthorize {
     ls.back().nonce = 1234;
     ls.back().have_challenge = true;
     ls.back().server_challenge_plus_one = 1234;
+    ls.emplace_back();
+    ls.back().nonce = 1234;
+    ls.back().have_challenge = true;
+    ls.back().server_challenge_plus_one = 1234;
+    ls.back().server_challenge_ext = 5678;
     return ls;
   }
 };
