@@ -19941,6 +19941,12 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
 	}
       }
     }
+
+    // the copy is on disk once fcopyfile() returns.
+    r = fsync(dest, false);
+    if (r < 0) {
+      ldout(cct, 10) << "fcopyfile: error syncing dest file=" << dpath << " r=" << r << dendl;
+    }
     out:
       close(dest);
       if (need_read)
