@@ -174,6 +174,7 @@ extern const char *ceph_osd_state_name(int s);
 #define CEPH_OSDMAP_PGLOG_HARDLIMIT  (1<<22) /* put a hard limit on pg log length */
 #define CEPH_OSDMAP_NOAUTOSCALE      (1<<23)  /* block pg autoscale */
 #define CEPH_OSDMAP_STRETCH_ZONES    (1<<24)  /* pools may span zones; set at the upgrade commit */
+#define CEPH_OSDMAP_SPARSE_READS     (1<<26)  /* pools may use sparse reads; set at the commit */
 
 /* these are hidden in 'ceph status' view */
 #define CEPH_OSDMAP_SEMIHIDDEN_FLAGS (CEPH_OSDMAP_REQUIRE_JEWEL|	\
@@ -183,7 +184,8 @@ extern const char *ceph_osd_state_name(int s);
 				      CEPH_OSDMAP_SORTBITWISE |		\
 				      CEPH_OSDMAP_PURGED_SNAPDIRS |     \
                                       CEPH_OSDMAP_PGLOG_HARDLIMIT |     \
-                                      CEPH_OSDMAP_STRETCH_ZONES)
+                                      CEPH_OSDMAP_STRETCH_ZONES |       \
+                                      CEPH_OSDMAP_SPARSE_READS)
 #define CEPH_OSDMAP_LEGACY_REQUIRE_FLAGS (CEPH_OSDMAP_REQUIRE_JEWEL |	\
 					  CEPH_OSDMAP_REQUIRE_KRAKEN |	\
 					  CEPH_OSDMAP_REQUIRE_LUMINOUS)
@@ -495,6 +497,7 @@ enum {
 	CEPH_OSD_FLAG_EC_DIRECT_READ = 0x10000000,  /* Erasure code doing a partial read direct to OSD. */
 	CEPH_OSD_FLAG_FAIL_ON_EAGAIN = 0x20000000,  /* -EAGAIN will not retry, but fail IO. */
 	CEPH_OSD_FLAG_FORCE_OSD = 0x40000000,  /* osd field contains a forced target. */
+	CEPH_OSD_FLAG_PRESERVE_ALLOCATION = 0x80000000,  /* per-request preserve allocation (zero-block tracking) for EC pools */
 };
 
 // Indicates an IO which is direct-to-OSD and may not be on the primary.

@@ -2,6 +2,7 @@
 
 #include "fmt/format.h"
 #include "include/ceph_assert.h"
+#include "IoException.h"
 
 using IoOp = ceph::io_exerciser::IoOp;
 using OpType = ceph::io_exerciser::OpType;
@@ -32,6 +33,16 @@ using SingleWriteTruncateOp = ceph::io_exerciser::SingleWriteTruncateOp;
 using DoubleWriteTruncateOp = ceph::io_exerciser::DoubleWriteTruncateOp;
 using SingleFailedWriteTruncateOp = ceph::io_exerciser::SingleFailedWriteTruncateOp;
 using DoubleFailedWriteTruncateOp = ceph::io_exerciser::DoubleFailedWriteTruncateOp;
+using ZeroOp = ceph::io_exerciser::ZeroOp;
+using WriteZeroDataOp = ceph::io_exerciser::WriteZeroDataOp;
+using DoubleZeroOp = ceph::io_exerciser::DoubleZeroOp;
+using MapextOp = ceph::io_exerciser::MapextOp;
+using WriteAndZeroOp = ceph::io_exerciser::WriteAndZeroOp;
+using ZeroAndTruncateOp = ceph::io_exerciser::ZeroAndTruncateOp;
+using ComposeReadOp = ceph::io_exerciser::ComposeReadOp;
+using ComposeWriteOp = ceph::io_exerciser::ComposeWriteOp;
+using ComposeSubOp = ceph::io_exerciser::ComposeSubOp;
+using SubOpKind = ceph::io_exerciser::SubOpKind;
 
 namespace {
 std::string value_to_string(uint64_t v) {
@@ -107,19 +118,22 @@ ceph::io_exerciser::ReadWriteOp<opType, numIOs>::ReadWriteOp(
     std::array<uint64_t, numIOs>&& offset,
     std::array<uint64_t, numIOs>&& length)
     : TestOp<opType>(), offset(offset), length(length) {
-  auto compare = [](uint64_t offset1, uint64_t length1, uint64_t offset2,
-                    uint64_t length2) {
-    if (offset1 < offset2) {
-      ceph_assert(offset1 + length1 <= offset2);
-    } else {
-      ceph_assert(offset2 + length2 <= offset1);
-    }
+  auto compare = [](int i, uint64_t offset1, uint64_t length1, int j,
+                    uint64_t offset2, uint64_t length2) {
+    const bool disjoint = (offset1 < offset2) ? (offset1 + length1 <= offset2)
+                                              : (offset2 + length2 <= offset1);
+    IOEX_ASSERT(disjoint,
+                fmt::format("{} op has overlapping regions: region {} (offset "
+                            "{}, length {} blocks) overlaps region {} (offset "
+                            "{}, length {} blocks)",
+                            opType, i + 1, offset1, length1, j + 1, offset2,
+                            length2));
   };
 
   if (numIOs > 1) {
     for (int i = 0; i < numIOs - 1; i++) {
       for (int j = i + 1; j < numIOs; j++) {
-        compare(offset[i], length[i], offset[j], length[j]);
+        compare(i, offset[i], length[i], j, offset[j], length[j]);
       }
     }
   }
@@ -188,9 +202,19 @@ std::string ceph::io_exerciser::ReadWriteOp<opType, numIOs>::to_string(
       [[fallthrough]];
     case OpType::FailedWrite3:
       return fmt::format("FailedWrite{} ({})", numIOs, offset_length_desc);
+    case OpType::Zero:
+      [[fallthrough]];
+    case OpType::Zero2:
+      return fmt::format("Zero{} ({})", numIOs, offset_length_desc);
+    case OpType::WriteZeroData:
+      return fmt::format("WriteZeroData ({})", offset_length_desc);
+    case OpType::Mapext:
+      return fmt::format("Mapext ({})", offset_length_desc);
     default:
-      ceph_abort_msg(
-          fmt::format("Unsupported op type by ReadWriteOp ({})", opType));
+      throw ceph::io_exerciser::IoException(
+          fmt::format("Internal test error: cannot describe {} op as a "
+                      "read/write op",
+                      opType));
   }
 }
 
@@ -372,6 +396,180 @@ std::unique_ptr<TripleTruncateWriteOp> TripleTruncateWriteOp::generate(
 template class ceph::io_exerciser::TruncateWriteOp<OpType::TruncateWrite, 1>;
 template class ceph::io_exerciser::TruncateWriteOp<OpType::TruncateWrite2, 2>;
 template class ceph::io_exerciser::TruncateWriteOp<OpType::TruncateWrite3, 3>;
+
+ZeroOp::ZeroOp(uint64_t offset, uint64_t length)
+    : ReadWriteOp<OpType::Zero, 1>({offset}, {length}) {}
+
+std::unique_ptr<ZeroOp> ZeroOp::generate(uint64_t offset, uint64_t length) {
+  return std::make_unique<ZeroOp>(offset, length);
+}
+
+WriteZeroDataOp::WriteZeroDataOp(uint64_t offset, uint64_t length)
+    : ReadWriteOp<OpType::WriteZeroData, 1>({offset}, {length}) {}
+
+std::unique_ptr<WriteZeroDataOp> WriteZeroDataOp::generate(uint64_t offset,
+                                                            uint64_t length) {
+  return std::make_unique<WriteZeroDataOp>(offset, length);
+}
+
+MapextOp::MapextOp(uint64_t offset, uint64_t length)
+    : ReadWriteOp<OpType::Mapext, 1>({offset}, {length}) {}
+
+std::unique_ptr<MapextOp> MapextOp::generate(uint64_t offset, uint64_t length) {
+  return std::make_unique<MapextOp>(offset, length);
+}
+
+DoubleZeroOp::DoubleZeroOp(uint64_t offset1, uint64_t length1,
+                            uint64_t offset2, uint64_t length2)
+    : ReadWriteOp<OpType::Zero2, 2>({offset1, offset2}, {length1, length2}) {}
+
+std::unique_ptr<DoubleZeroOp> DoubleZeroOp::generate(uint64_t offset1,
+                                                      uint64_t length1,
+                                                      uint64_t offset2,
+                                                      uint64_t length2) {
+  return std::make_unique<DoubleZeroOp>(offset1, length1, offset2, length2);
+}
+
+WriteAndZeroOp::WriteAndZeroOp(uint64_t write_offset, uint64_t write_length,
+                                uint64_t zero_offset, uint64_t zero_length)
+    : TestOp<OpType::WriteAndZero>(),
+      write_offset(write_offset),
+      write_length(write_length),
+      zero_offset(zero_offset),
+      zero_length(zero_length) {}
+
+std::unique_ptr<WriteAndZeroOp> WriteAndZeroOp::generate(uint64_t write_offset,
+                                                          uint64_t write_length,
+                                                          uint64_t zero_offset,
+                                                          uint64_t zero_length) {
+  return std::make_unique<WriteAndZeroOp>(write_offset, write_length,
+                                          zero_offset, zero_length);
+}
+
+std::string WriteAndZeroOp::to_string(uint64_t block_size) const {
+  return fmt::format(
+      "WriteAndZero (write_offset={},write_length={},zero_offset={},zero_length={})",
+      value_to_string(write_offset * block_size),
+      value_to_string(write_length * block_size),
+      value_to_string(zero_offset * block_size),
+      value_to_string(zero_length * block_size));
+}
+
+ZeroAndTruncateOp::ZeroAndTruncateOp(uint64_t zero_offset, uint64_t zero_length,
+                                      uint64_t truncate_size)
+    : TestOp<OpType::ZeroAndTruncate>(),
+      zero_offset(zero_offset),
+      zero_length(zero_length),
+      truncate_size(truncate_size) {}
+
+std::unique_ptr<ZeroAndTruncateOp> ZeroAndTruncateOp::generate(
+    uint64_t zero_offset, uint64_t zero_length, uint64_t truncate_size) {
+  return std::make_unique<ZeroAndTruncateOp>(zero_offset, zero_length, truncate_size);
+}
+
+std::string ZeroAndTruncateOp::to_string(uint64_t block_size) const {
+  return fmt::format(
+      "ZeroAndTruncate (zero_offset={},zero_length={},truncate_size={})",
+      value_to_string(zero_offset * block_size),
+      value_to_string(zero_length * block_size),
+      value_to_string(truncate_size * block_size));
+}
+
+namespace {
+std::string subop_to_string(const ComposeSubOp& s, uint64_t block_size) {
+  switch (s.kind) {
+    case SubOpKind::Write:
+      return fmt::format("write(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Zero:
+      return fmt::format("zero(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::WriteZeroData:
+      return fmt::format("writezerodata(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Truncate:
+      return fmt::format("truncate(size={})",
+                         value_to_string(s.size * block_size));
+    case SubOpKind::Append:
+      return fmt::format("append(length={})",
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Create:
+      return fmt::format("create(size={})",
+                         value_to_string(s.size * block_size));
+    case SubOpKind::Remove:
+      return "remove()";
+    case SubOpKind::Read:
+      return fmt::format("read(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::SparseRead:
+      return fmt::format("sparseread(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    case SubOpKind::Mapext:
+      return fmt::format("mapext(offset={},length={})",
+                         value_to_string(s.offset * block_size),
+                         value_to_string(s.length * block_size));
+    default:
+      throw ceph::io_exerciser::IoException(fmt::format(
+          "Internal test error: compose op contains an unknown sub-op type "
+          "({})",
+          static_cast<int>(s.kind)));
+      return "";
+  }
+}
+
+std::string subops_to_string(const std::vector<ComposeSubOp>& subops,
+                             uint64_t block_size) {
+  std::string s;
+  for (const auto& subop : subops) {
+    if (!s.empty()) {
+      s += ",";
+    }
+    s += subop_to_string(subop, block_size);
+  }
+  return s;
+}
+}  // namespace
+
+ComposeWriteOp::ComposeWriteOp(std::vector<ComposeSubOp>&& subops,
+                               bool expect_failure)
+    : TestOp<OpType::ComposeWrite>(),
+      subops(std::move(subops)),
+      expect_failure(expect_failure) {}
+
+std::unique_ptr<ComposeWriteOp> ComposeWriteOp::generate(
+    std::vector<ComposeSubOp>&& subops, bool expect_failure) {
+  return std::make_unique<ComposeWriteOp>(std::move(subops), expect_failure);
+}
+
+std::string ComposeWriteOp::to_string(uint64_t block_size) const {
+  return fmt::format("ComposeWrite{} [{}]", expect_failure ? " (fail)" : "",
+                     subops_to_string(subops, block_size));
+}
+
+ComposeReadOp::ComposeReadOp(std::vector<ComposeSubOp>&& subops,
+                             std::optional<bool> balanced_read)
+    : TestOp<OpType::ComposeRead>(),
+      subops(std::move(subops)),
+      balanced_read(balanced_read) {}
+
+std::unique_ptr<ComposeReadOp> ComposeReadOp::generate(
+    std::vector<ComposeSubOp>&& subops, std::optional<bool> balanced_read) {
+  return std::make_unique<ComposeReadOp>(std::move(subops), balanced_read);
+}
+
+std::string ComposeReadOp::to_string(uint64_t block_size) const {
+  std::string balanced;
+  if (balanced_read.has_value()) {
+    balanced = *balanced_read ? " (balanced)" : " (unbalanced)";
+  }
+  return fmt::format("ComposeRead{} [{}]", balanced,
+                     subops_to_string(subops, block_size));
+}
 
 SingleFailedWriteOp::SingleFailedWriteOp(uint64_t offset, uint64_t length)
     : ReadWriteOp<OpType::FailedWrite, 1>({offset}, {length}) {}
@@ -562,4 +760,168 @@ std::unique_ptr<ceph::io_exerciser::ClearWriteErrorInjectOp>
 ceph::io_exerciser ::ClearWriteErrorInjectOp::generate(
     int shard, const std::optional<uint64_t>& type) {
   return std::make_unique<ClearWriteErrorInjectOp>(shard, type);
+}
+
+namespace {
+// One sub-op of the given kind per (offset, length) pair of a ReadWriteOp.
+template <OpType opType, int N>
+void append_ranges(std::vector<ComposeSubOp>& subops,
+                   const ceph::io_exerciser::ReadWriteOp<opType, N>& op,
+                   SubOpKind kind) {
+  for (int i = 0; i < N; i++) {
+    subops.push_back(ComposeSubOp{.kind = kind,
+                                  .offset = op.offset[i],
+                                  .length = op.length[i]});
+  }
+}
+
+template <typename Op>
+std::unique_ptr<IoOp> compose_write_from_ranges(const IoOp& op, SubOpKind kind,
+                                   bool expect_failure = false) {
+  std::vector<ComposeSubOp> subops;
+  append_ranges(subops, static_cast<const Op&>(op), kind);
+  return ComposeWriteOp::generate(std::move(subops), expect_failure);
+}
+
+// TruncateWrite*: truncate to size, then N writes.
+template <typename Op>
+std::unique_ptr<IoOp> compose_truncate_write(const IoOp& op) {
+  const auto& twOp = static_cast<const Op&>(op);
+  std::vector<ComposeSubOp> subops;
+  subops.push_back(
+      ComposeSubOp{.kind = SubOpKind::Truncate, .size = twOp.size});
+  for (size_t i = 0; i < twOp.offset.size(); i++) {
+    subops.push_back(ComposeSubOp{.kind = SubOpKind::Write,
+                                  .offset = twOp.offset[i],
+                                  .length = twOp.length[i]});
+  }
+  return ComposeWriteOp::generate(std::move(subops), false);
+}
+
+// (Failed)WriteTruncate*: one write, then N truncates.
+template <typename Op>
+std::unique_ptr<IoOp> compose_write_truncate(const IoOp& op,
+                                           bool expect_failure) {
+  const auto& wtOp = static_cast<const Op&>(op);
+  std::vector<ComposeSubOp> subops;
+  subops.push_back(ComposeSubOp{.kind = SubOpKind::Write,
+                                .offset = wtOp.offset,
+                                .length = wtOp.length});
+  for (uint64_t size : wtOp.size) {
+    subops.push_back(ComposeSubOp{.kind = SubOpKind::Truncate, .size = size});
+  }
+  return ComposeWriteOp::generate(std::move(subops), expect_failure);
+}
+
+template <typename Op>
+std::unique_ptr<IoOp> compose_read_from_ranges(const IoOp& op, SubOpKind kind) {
+  const auto& readOp = static_cast<const Op&>(op);
+  std::vector<ComposeSubOp> subops;
+  append_ranges(subops, readOp, kind);
+  return ComposeReadOp::generate(std::move(subops), readOp.balanced_read);
+}
+}  // namespace
+
+std::unique_ptr<IoOp> ceph::io_exerciser::to_compose_op(const IoOp& op) {
+  switch (op.getOpType()) {
+    // --- write family ---
+    case OpType::Write:
+      return compose_write_from_ranges<SingleWriteOp>(op, SubOpKind::Write);
+    case OpType::Write2:
+      return compose_write_from_ranges<DoubleWriteOp>(op, SubOpKind::Write);
+    case OpType::Write3:
+      return compose_write_from_ranges<TripleWriteOp>(op, SubOpKind::Write);
+    case OpType::FailedWrite:
+      return compose_write_from_ranges<SingleFailedWriteOp>(op, SubOpKind::Write, true);
+    case OpType::FailedWrite2:
+      return compose_write_from_ranges<DoubleFailedWriteOp>(op, SubOpKind::Write, true);
+    case OpType::FailedWrite3:
+      return compose_write_from_ranges<TripleFailedWriteOp>(op, SubOpKind::Write, true);
+    case OpType::Zero:
+      return compose_write_from_ranges<ZeroOp>(op, SubOpKind::Zero);
+    case OpType::Zero2:
+      return compose_write_from_ranges<DoubleZeroOp>(op, SubOpKind::Zero);
+    case OpType::WriteZeroData:
+      return compose_write_from_ranges<WriteZeroDataOp>(op, SubOpKind::WriteZeroData);
+    case OpType::Append: {
+      // The offset is resolved by ObjectModel when the converted op is
+      // applied.
+      const auto& appendOp = static_cast<const SingleAppendOp&>(op);
+      return ComposeWriteOp::generate(
+          {ComposeSubOp{.kind = SubOpKind::Append,
+                        .length = appendOp.length[0]}},
+          false);
+    }
+    case OpType::Create:
+      return ComposeWriteOp::generate(
+          {ComposeSubOp{.kind = SubOpKind::Create,
+                        .size = static_cast<const CreateOp&>(op).size}},
+          false);
+    case OpType::Truncate:
+      return ComposeWriteOp::generate(
+          {ComposeSubOp{.kind = SubOpKind::Truncate,
+                        .size = static_cast<const TruncateOp&>(op).size}},
+          false);
+
+    // --- read family ---
+    case OpType::Read:
+      return compose_read_from_ranges<SingleReadOp>(op, SubOpKind::Read);
+    case OpType::Read2:
+      return compose_read_from_ranges<DoubleReadOp>(op, SubOpKind::Read);
+    case OpType::Read3:
+      return compose_read_from_ranges<TripleReadOp>(op, SubOpKind::Read);
+    case OpType::SparseRead:
+      return compose_read_from_ranges<SingleSparseReadOp>(op, SubOpKind::SparseRead);
+    case OpType::Mapext: {
+      // Standalone Mapext has always been issued unbalanced (flags = 0, no
+      // rng() draw); keep that rather than inheriting balanced_read_percentage.
+      const auto& mapextOp = static_cast<const MapextOp&>(op);
+      std::vector<ComposeSubOp> subops;
+      append_ranges(subops, mapextOp, SubOpKind::Mapext);
+      return ComposeReadOp::generate(std::move(subops), false);
+    }
+
+    // --- combo family ---
+    case OpType::TruncateWrite:
+      return compose_truncate_write<SingleTruncateWriteOp>(op);
+    case OpType::TruncateWrite2:
+      return compose_truncate_write<DoubleTruncateWriteOp>(op);
+    case OpType::TruncateWrite3:
+      return compose_truncate_write<TripleTruncateWriteOp>(op);
+    case OpType::WriteTruncate:
+      return compose_write_truncate<SingleWriteTruncateOp>(op, false);
+    case OpType::WriteTruncate2:
+      return compose_write_truncate<DoubleWriteTruncateOp>(op, false);
+    case OpType::FailedWriteTruncate:
+      return compose_write_truncate<SingleFailedWriteTruncateOp>(op, true);
+    case OpType::FailedWriteTruncate2:
+      return compose_write_truncate<DoubleFailedWriteTruncateOp>(op, true);
+    case OpType::WriteAndZero: {
+      const auto& wzOp = static_cast<const WriteAndZeroOp&>(op);
+      return ComposeWriteOp::generate(
+          {ComposeSubOp{.kind = SubOpKind::Write,
+                        .offset = wzOp.write_offset,
+                        .length = wzOp.write_length},
+           ComposeSubOp{.kind = SubOpKind::Zero,
+                        .offset = wzOp.zero_offset,
+                        .length = wzOp.zero_length}},
+          false);
+    }
+    case OpType::ZeroAndTruncate: {
+      const auto& ztOp = static_cast<const ZeroAndTruncateOp&>(op);
+      return ComposeWriteOp::generate(
+          {ComposeSubOp{.kind = SubOpKind::Zero,
+                        .offset = ztOp.zero_offset,
+                        .length = ztOp.zero_length},
+           ComposeSubOp{.kind = SubOpKind::Truncate,
+                        .size = ztOp.truncate_size}},
+          false);
+    }
+
+    default:
+      // Not converted: compose ops themselves, Remove (dont_delete_objects
+      // renames the object), Copy, Swap, Consistency, Barrier, Done and
+      // error-inject ops.
+      return nullptr;
+  }
 }
