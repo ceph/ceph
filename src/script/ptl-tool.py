@@ -137,6 +137,7 @@ SUPPORTED_QA_TAGS = {
     'dashboard',
     'libcephsqlite',
     'needs-upgrade-testing',
+    'nfs',
     'nvme',
     'nvmeof',
     'orch',
