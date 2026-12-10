@@ -75,6 +75,7 @@ Each released version has the annotated tag ``v<VERSION>`` on the commit that se
 This applies to stable releases and to pre-releases, for example ``v23.0.0-rc.1``, ``v23.0.0-stream`` and ``v23.1.0``.
 A build of that commit has no build metadata.
 The build does not use other tags.
+``src/script/ceph_version.py check-tag`` checks that the version tags on ``HEAD`` agree with ``VERSION``.
 
 ``git describe`` stays useful for people, for example to name a commit relative to the nearest release.
 The build does not use it, because the nearest tag of a commit on ``main`` belongs to an older version.
@@ -87,6 +88,8 @@ Do not tag the start of development on ``main``, for example with ``v24.0.0`` or
 The tools take a tag ``vX.0.0`` as a stable release, for example ``src/script/redmine-upkeep.py``.
 The build ignores a tag ``v24.0.0-dev``: a build of a development version always has build metadata.
 The tag also makes the output of ``git describe`` look like a version of the build, for example ``v24.0.0-dev-12-gabcdef123``.
+A development version gets no tag.
+``ceph_version.py check-tag`` refuses the tag ``v<VERSION>`` when ``VERSION`` is a development version, for example ``24.0.0-dev``.
 
 How the version is used
 =======================
@@ -120,7 +123,7 @@ Release number, name and type
 ``src/script/ceph_version.py``
   The script prints the version strings for the packaging tools.
   The commands are ``full``, ``core``, ``nice``, ``rpm-version``, ``rpm-release``,
-  ``deb-upstream``, ``deb-version``, ``release``, ``release-name`` and ``release-type``.
+  ``deb-upstream``, ``deb-version``, ``release``, ``release-name``, ``release-type`` and ``check-tag``.
   With ``--git``, the script reads the sha, the commit count and the release tag from git.
   The script uses git only if the directory of the ``VERSION`` file is the top directory of a git work tree.
   If it is not, the script reads ``src/.git_version``, which ``make-dist`` writes into a source tarball.
@@ -130,6 +133,18 @@ Release number, name and type
   in place of the ``VERSION`` file and git.
   The first pre-release identifier of an explicit string must start with a letter.
   The script rejects all other strings, for example ``19.3.0-7462-g565e5c65`` and ``18.2.1-123.el9``.
+  The command ``check-tag`` checks the version tags on ``HEAD``.
+  A version tag is ``v`` followed by a string of the ``VERSION`` grammar, for example ``v23.1.0`` or ``v23.0.0-rc.1``.
+  The command ignores other tags, for example ``wip-foo`` and ``v1-experiment``.
+  The command fails if ``HEAD`` has a version tag other than ``v<VERSION>``,
+  or if ``v<VERSION>`` on ``HEAD`` is a lightweight tag.
+  With ``--require``, the command also fails if ``HEAD`` does not have the annotated tag ``v<VERSION>``.
+  A development version, for example ``24.0.0-dev``, gets no tag.
+  For such a version, the command fails if ``HEAD`` has the tag ``v<VERSION>``.
+  With ``--require``, the command always fails for a development version.
+  The command always uses git. It fails if the directory of the ``VERSION`` file is not the top directory of a git work tree.
+  It does not read ``src/.git_version``, and it does not accept ``--git``, ``--version``, ``--sha``, ``--count`` or ``--tagged``.
+  It reports each problem on stderr and prints nothing if there is no problem.
   The exit status is ``0`` for success, ``1`` for a version or a git state that is not valid,
   ``2`` for a usage error and ``3`` for an internal error.
 
@@ -329,3 +344,4 @@ The release jobs of ``ceph-build`` must agree with this scheme:
   A ``git describe`` string as the version selects the earlier rules, and the package version then does not come from ``VERSION``.
 * A build job uses a full clone, so that the build metadata has the commit count.
 * The release tag is the annotated tag ``v<VERSION>`` on the commit that sets ``VERSION``.
+* A release job runs ``ceph_version.py check-tag --require`` after it creates the tag and before it builds.

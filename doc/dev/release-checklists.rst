@@ -18,7 +18,7 @@ Versions and tags
 - [x] Update the VERSION file at the top of the tree to X.0.0-dev. CMake reads this file. See :ref:`dev-release-versioning`.
 - [x] Update src/librbd/CMakeLists.txt VERSION (librbd target at the bottom to 1.X.0)
 - [x] Add the new release name to ``ceph_release_t`` in src/common/ceph_releases.h. The release number and the type ('dev') come from the VERSION file.
-- [x] Do not tag the start of development: no tag vX.0.0 and no tag vX.0.0-dev. The VERSION file sorts ``main`` after the backported (X-1) versions. A tag vX.0.0 marks a stable release for ``src/script/redmine-upkeep.py`` and for the container tools. See "Git tags" in :ref:`dev-release-versioning`.
+- [x] Do not tag the start of development: no tag vX.0.0 and no tag vX.0.0-dev. ``src/script/ceph_version.py check-tag`` refuses a tag vX.0.0-dev. The VERSION file sorts ``main`` after the backported (X-1) versions. A tag vX.0.0 marks a stable release for ``src/script/redmine-upkeep.py`` and for the container tools. See "Git tags" in :ref:`dev-release-versioning`.
 
 .. note::
 
@@ -26,6 +26,7 @@ Versions and tags
       A commit with the exact tag ``v<VERSION>`` builds with no ``+<N>.g<sha>`` build metadata.
       ``N`` is the number of commits of ``HEAD``. SemVer ignores build metadata when it compares versions.
     - Create an annotated tag ``v<VERSION>`` only for a version that is released, for example ``vX.0.0-rc.1`` or ``vX.1.0``.
+      After you create the tag, run ``src/script/ceph_version.py check-tag --require`` before the build.
 
 Define release names and constants
 ----------------------------------

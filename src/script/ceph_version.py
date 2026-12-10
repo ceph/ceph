@@ -26,10 +26,21 @@ directory of a git work tree. Else, if src/.git_version exists (a source
 tarball of make-dist), the script takes the version from that file. Else
 it fails.
 
+The command check-tag checks the version tags on HEAD of the git work tree
+of the VERSION file. A version tag is "v" followed by a string of the VERSION
+grammar, for example v23.1.0 or v23.0.0-rc.1. The command ignores other
+tags. Each version tag on HEAD must be the annotated tag "v<VERSION>". With
+--require, HEAD must have that tag. A development version such as
+22.0.0-dev gets no tag: check-tag refuses its tag v<VERSION>, and with
+--require it always fails. check-tag always uses git, and it fails if the
+directory of the VERSION file is not the top directory of a git work tree.
+It prints nothing if there is no problem.
+
 Exit status:
     0  success
     1  a version or a git state that is not valid for the command: a bad
-       VERSION file, a bad --version string, no git state for --git
+       VERSION file, a bad --version string, no git state for --git or
+       check-tag, a version tag that check-tag does not accept
     2  a usage error
     3  an unexpected internal error
 
@@ -45,6 +56,13 @@ Examples, for the VERSION "22.0.0-dev":
     ceph_version.py deb-version --deb-revision 1jammy \\
             --version 22.0.0-dev+170123.g0123456ab
         prints 22.0.0~dev-170123.g0123456ab.1jammy
+    ceph_version.py check-tag
+        fails if HEAD has a version tag, also v22.0.0-dev: a development
+        version gets no tag
+    ceph_version.py check-tag --require
+        always fails for a development version. For the VERSION 23.1.0,
+        it fails if HEAD does not have the annotated tag v23.1.0, or if
+        HEAD has a different version tag
 """
 import argparse
 import os
@@ -201,6 +219,67 @@ def git_state(v: Version,
     tagged = (not is_dev(v) and
               _git(cwd, 'describe', '--exact-match', '--match', tag, sha) == tag)
     return sha, count, tagged
+
+
+def check_tags(v: Version, cwd: str, require: bool = False) -> List[str]:
+    """Check the version tags on HEAD of the git work tree at cwd.
+
+    A version tag is "v" followed by a string that parse() accepts. Ignore
+    the other tags. Each version tag on HEAD must be the annotated tag
+    "v<v>". If require is True, HEAD must have that tag. As in git_state(),
+    cwd must be the top directory of a git work tree.
+
+    A development version (release_type() gives "dev") gets no tag. For
+    such a version v, the tag "v<v>" on HEAD is a problem, and require
+    always gives a problem.
+
+    Return the list of problems. An empty list means that the tags agree
+    with v.
+    """
+    top = _git(cwd, 'rev-parse', '--show-toplevel')
+    if not top or os.path.realpath(top) != os.path.realpath(cwd):
+        return [f'{cwd} is not the top directory of a git work tree; '
+                'cannot read the tags of HEAD']
+    sha = _git(cwd, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
+    if not sha:
+        return [f'the git work tree {cwd} has no HEAD commit; '
+                'cannot read the tags of HEAD']
+    out = _git(cwd, 'for-each-ref', '--points-at', sha,
+               '--format=%(objecttype) %(refname:strip=2)', 'refs/tags')
+    if out is None:
+        return [f'git cannot list the tags of HEAD in {cwd}']
+    release_tag = f'v{v}'
+    dev = release_type(v) == 'dev'
+    problems = []
+    annotated = False
+    for line in sorted(out.splitlines()):
+        kind, _, name = line.partition(' ')
+        if not name.startswith('v'):
+            continue
+        try:
+            parse(name[1:])
+        except VersionError:
+            continue
+        if name != release_tag:
+            problems.append(f'HEAD has the version tag {name}, but VERSION '
+                            f'is {v}; the version tag must be {release_tag}')
+        elif dev:
+            problems.append(f'HEAD has the tag {name}, but {v} is a '
+                            'development version; a development version '
+                            'gets no tag: remove the tag')
+        elif kind != 'tag':
+            problems.append(f'the tag {name} on HEAD is a lightweight tag; '
+                            'a release tag must be an annotated tag')
+        else:
+            annotated = True
+    if require and dev:
+        problems.append(f'VERSION {v} is a development version, which gets '
+                        'no release tag; set VERSION to the version of the '
+                        'release before you create the tag')
+    elif require and not annotated:
+        problems.append(f'HEAD does not have the annotated tag {release_tag} '
+                        f'of VERSION {v}')
+    return problems
 
 
 def git_version_file(v: Version, path: str) -> Tuple[str, str]:
@@ -370,7 +449,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument('kind', choices=['full', 'core', 'nice', 'rpm-version',
                                      'rpm-release', 'deb-upstream',
                                      'deb-version', 'release',
-                                     'release-name', 'release-type'])
+                                     'release-name', 'release-type',
+                                     'check-tag'])
     ap.add_argument('--file',
                     help=f'the VERSION file (default: {DEFAULT_VERSION_FILE})')
     ap.add_argument('--releases-header', default=DEFAULT_RELEASES_HEADER,
@@ -390,8 +470,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     'the script rejects it')
     ap.add_argument('--deb-revision',
                     help='the Debian packaging revision, for deb-version')
+    ap.add_argument('--require', action='store_true',
+                    help='for check-tag: fail if HEAD does not have the '
+                    'annotated tag v<VERSION>')
     args = ap.parse_args(argv)
     git_args = args.sha is not None or args.count is not None or args.tagged
+    if args.kind == 'check-tag':
+        # check-tag always reads git. --git also permits src/.git_version,
+        # and check-tag must not accept that file in place of the tags.
+        if args.explicit is not None or args.git or git_args:
+            ap.error('check-tag excludes --version, --git, --sha, --count '
+                     'and --tagged')
+    elif args.require:
+        ap.error('--require is only for check-tag')
     if args.git and git_args:
         ap.error('--git excludes --sha, --count and --tagged')
     if args.explicit is not None and (args.file is not None or args.git or git_args):
@@ -401,6 +492,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.kind != 'deb-version' and args.deb_revision is not None:
         ap.error('--deb-revision is only for deb-version')
     try:
+        if args.kind == 'check-tag':
+            path = args.file if args.file is not None else DEFAULT_VERSION_FILE
+            problems = check_tags(read_version(path),
+                                  os.path.dirname(os.path.abspath(path)),
+                                  args.require)
+            for problem in problems:
+                print(f'error: {problem}', file=sys.stderr)
+            return 1 if problems else 0
         if args.explicit is not None:
             v, build = parse_nice(args.explicit)
             nice = args.explicit.strip()
