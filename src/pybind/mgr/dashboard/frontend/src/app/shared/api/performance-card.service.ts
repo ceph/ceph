@@ -22,9 +22,7 @@ export class PerformanceCardService {
             ? chartData.iops
             : [{ timestamp: new Date(), values: { 'Read IOPS': 0, 'Write IOPS': 0 } }],
 
-          latency: chartData.latency.length
-            ? chartData.latency
-            : [{ timestamp: new Date(), values: { 'Read Latency': 0, 'Write Latency': 0 } }],
+          latency: chartData.latency,
 
           throughput: chartData.throughput.length
             ? chartData.throughput

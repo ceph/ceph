@@ -66,14 +66,24 @@
             [columnNumbers]="{ lg: 5, md: 8, sm: 12 }"
             class="cds-mb-5 performance-card-latency-chart"
           >
-            <cd-area-chart
-              chartTitle="Latency"
-              i18n-chartTitle
-              [chartKey]="performanceTypes?.Latency"
-              [dataUnit]="metricUnitMap?.latency"
-              [rawData]="chartDataSignal()?.latency"
-            >
-            </cd-area-chart>
+            @if (chartDataSignal()?.latency?.length === 0) {
+              <div
+                class="cds--type-heading-compact-02"
+                i18n
+              >
+                Latency
+              </div>
+              <p i18n>No latency samples for the selected time range.</p>
+            } @else {
+              <cd-area-chart
+                chartTitle="Latency"
+                i18n-chartTitle
+                [chartKey]="performanceTypes?.Latency"
+                [dataUnit]="metricUnitMap?.latency"
+                [rawData]="chartDataSignal()?.latency"
+              >
+              </cd-area-chart>
+            }
           </div>
           <div
             cdsCol

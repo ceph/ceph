@@ -1,3 +1,4 @@
+import { of } from 'rxjs';
 import { TestBed } from '@angular/core/testing';
 
 import { PerformanceCardService } from './performance-card.service';
@@ -28,6 +29,13 @@ describe('PerformanceCardService', () => {
 
   it('should be created', () => {
     expect(service).toBeTruthy();
+  });
+
+  it('should leave latency empty when no operations were observed', async () => {
+    const prometheus = TestBed.inject(PrometheusService);
+    jest.spyOn(prometheus, 'getRangeQueriesData').mockReturnValue(of({}));
+    const data = await service.getChartData({ start: 0, end: 600, step: 30 }).toPromise();
+    expect(data.latency).toEqual([]);
   });
 
   describe('convertPerformanceData', () => {
