@@ -1081,6 +1081,27 @@ class TestBalMask(CephFSTestCase):
         """
         self._assert_mask_rejected("1/a/file", "1")
 
+    def test_read_back(self):
+        """
+        That a client reads back the mask it has set.
+
+        A kernel client has to ask the MDS for it (getvxattr), the userspace
+        client finds it in the xattrs of the inode as well.
+        """
+        self.assertIsNone(self.mount_a.getfattr("1", "ceph.dir.bal.mask"))
+        for value in ["0,1,2", "1,2", "2"]:
+            self.mount_a.setfattr("1", "ceph.dir.bal.mask", value)
+            # no waiting here: the reply to the set is all it takes
+            self.assertEqual(self.mount_a.getfattr("1", "ceph.dir.bal.mask"), value)
+        # only the directory that carries the mask shows one
+        self.assertIsNone(self.mount_a.getfattr("1/a", "ceph.dir.bal.mask"))
+        self.assertIsNone(self.mount_a.getfattr("1/a/file", "ceph.dir.bal.mask"))
+        # and it is the same once the directory has moved to rank 2
+        self._wait_subtrees([('/1', 2)], status=self.status)
+        self.assertEqual(self.mount_a.getfattr("1", "ceph.dir.bal.mask"), "2")
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "-1")
+        self.assertIsNone(self.mount_a.getfattr("1", "ceph.dir.bal.mask"))
+
     def test_distribute_directory_to_multiple_ranks(self):
         """
         That bal.mask distributes a directory to multiple ranks.
