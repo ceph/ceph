@@ -1211,6 +1211,92 @@ TEST_F(TestECActingStretch, ZoneBelowMinSize_SwapsBlocks) {
   EXPECT_EQ(want, (vector<int>{3, 4, 5, 2, 6, 1})) << ss.str();
   EXPECT_TRUE(osdmap->acting_set_writeable(*osdmap->get_pg_pool(pool_id), want))
     << ss.str();
+  EXPECT_TRUE(backfill.empty()) << ss.str();
+
+  // Once acting, it is chosen again
+  const vector<int> swapped = want;
+  for (const bool restrict_to_up_acting : {false, true}) {
+    ss.str("");
+    calc(up, swapped, all_info, pg_shard_t(0, shard_id_t(0)),
+         restrict_to_up_acting, &want, &backfill, &acting_backfill, ss);
+    EXPECT_EQ(want, swapped) << ss.str();
+    EXPECT_TRUE(backfill.empty()) << ss.str();
+  }
+
+  // An empty OSD fills the hole: up is backfilled, and serves once complete
+  const vector<int> full_up = {0, 6, 1, 3, 4, 5};
+  set<pg_shard_t> up_shards;
+  for (int i = 0; i < 6; ++i) {
+    up_shards.insert(pg_shard_t(full_up[i], shard_id_t(i)));
+  }
+  add_info(all_info, 6, 1, eversion_t());
+  ss.str("");
+  calc(full_up, swapped, all_info, pg_shard_t(0, shard_id_t(0)), false, &want,
+       &backfill, &acting_backfill, ss);
+  EXPECT_EQ(want, swapped) << ss.str();
+  EXPECT_EQ(backfill, up_shards) << ss.str();
+
+  add_info(all_info, 6, 1, eversion_t(1, 10), eversion_t(1, 5));
+  backfill.clear();
+  ss.str("");
+  calc(full_up, swapped, all_info, pg_shard_t(0, shard_id_t(0)), true, &want,
+       &backfill, &acting_backfill, ss);
+  EXPECT_EQ(want, full_up) << ss.str();
+  EXPECT_TRUE(backfill.empty()) << ss.str();
+}
+
+/**
+ * Test: a block is kept in a zone with a hole that still has min_size shards
+ *
+ * As ZoneBelowMinSize_SwapsBlocks, but up is writeable, so nothing is gained
+ * by leaving it.
+ */
+TEST_F(TestECActingStretch, ZoneAtMinSize_KeepsUp) {
+  pg_pool_t pool = *osdmap->get_pg_pool(pool_id);
+  pool.min_size = 2;
+  const vector<int> up = {0, CRUSH_ITEM_NONE, 1, 3, 4, 5};
+  const vector<int> swapped = {3, 4, 5, 2, 6, 1};
+  map<pg_shard_t, pg_info_t> all_info;
+  for (int i = 0; i < 6; ++i) {
+    if (up[i] != CRUSH_ITEM_NONE) {
+      add_info(all_info, up[i], i, eversion_t(1, 10), eversion_t(1, 5));
+    }
+    add_info(all_info, swapped[i], i, eversion_t(1, 10), eversion_t(1, 5));
+  }
+
+  vector<int> want;
+  set<pg_shard_t> backfill, acting_backfill;
+  ostringstream ss;
+  calc(up, up, all_info, pg_shard_t(0, shard_id_t(0)), false, &want,
+       &backfill, &acting_backfill, ss, &pool);
+  EXPECT_EQ(want, up) << ss.str();
+  EXPECT_TRUE(backfill.empty()) << ss.str();
+}
+
+/**
+ * Test: shards that are behind do not make a swap worthwhile
+ *
+ * As ZoneBelowMinSize_SwapsBlocks, but the strays have missed writes, so
+ * swapping would not let the PG go active any sooner.
+ */
+TEST_F(TestECActingStretch, ZoneBelowMinSize_StraysBehindKeepUp) {
+  const vector<int> up = {0, CRUSH_ITEM_NONE, 1, 3, 4, 5};
+  const vector<int> swapped = {3, 4, 5, 2, 6, 1};
+  map<pg_shard_t, pg_info_t> all_info;
+  for (int i = 0; i < 6; ++i) {
+    if (up[i] != CRUSH_ITEM_NONE) {
+      add_info(all_info, up[i], i, eversion_t(1, 10), eversion_t(1, 5));
+    }
+    add_info(all_info, swapped[i], i, eversion_t(1, 8), eversion_t(1, 5));
+  }
+
+  vector<int> want;
+  set<pg_shard_t> backfill, acting_backfill;
+  ostringstream ss;
+  calc(up, up, all_info, pg_shard_t(0, shard_id_t(0)), false, &want,
+       &backfill, &acting_backfill, ss);
+  EXPECT_EQ(want, up) << ss.str();
+  EXPECT_TRUE(backfill.empty()) << ss.str();
 }
 
 /**
@@ -2259,11 +2345,11 @@ TEST_F(TestECActingStretch, RandomStates_StableWantAndBackfill) {
     return v;
   };
   auto add_random_info = [&](map<pg_shard_t, pg_info_t> &all_info, int osd,
-                             int shard) {
+                             int shard, bool mostly_current) {
     if (osd == N || all_info.count(pg_shard_t(osd, shard_id_t(shard)))) {
       return;
     }
-    switch (pick(5)) {
+    switch (mostly_current && pick(8) ? 0 : pick(5)) {
     case 0: // current
       add_info(all_info, osd, shard, eversion_t(20, 200), log_tail);
       break;
@@ -2282,17 +2368,25 @@ TEST_F(TestECActingStretch, RandomStates_StableWantAndBackfill) {
     }
   };
 
-  unsigned checked = 0;
+  unsigned checked = 0, swapped = 0;
   for (int iter = 0; iter < 20000; ++iter) {
+    pg_pool_t pool = *osdmap->get_pg_pool(pool_id);
+    pool.min_size = 2 + pick(2);
     const vector<int> up = random_layout();
     const vector<int> acting = pick(3) ? random_layout() : up;
+    // In half of the states most shards are current and there is another
+    // whole layout of strays, so that some choice is often writeable
+    const bool mostly_current = pick(2);
+    const vector<int> strays = mostly_current ? random_layout()
+                                              : vector<int>(6, N);
     map<pg_shard_t, pg_info_t> all_info;
     for (int i = 0; i < 6; ++i) {
-      add_random_info(all_info, up[i], i);
-      add_random_info(all_info, acting[i], i);
+      add_random_info(all_info, up[i], i, mostly_current);
+      add_random_info(all_info, acting[i], i, mostly_current);
+      add_random_info(all_info, strays[i], i, mostly_current);
     }
     for (int s = pick(4); s > 0; --s) {
-      add_random_info(all_info, pick(8), pick(6));
+      add_random_info(all_info, pick(8), pick(6), mostly_current);
     }
     pg_shard_t auth;
     for (const auto &[shard, info] : all_info) {
@@ -2309,16 +2403,24 @@ TEST_F(TestECActingStretch, RandomStates_StableWantAndBackfill) {
     set<pg_shard_t> backfill, acting_backfill;
     ostringstream ss;
     calc(up, acting, all_info, auth, false, &want, &backfill,
-         &acting_backfill, ss);
+         &acting_backfill, ss, &pool);
     if (want == up) {
       ASSERT_TRUE(backfill.empty()) << ss.str();
+    }
+    for (int i = 0; i < 6; ++i) {
+      if (up == acting && want[i] != N && up[i] != N &&
+          dc_of(want[i]) != dc_of(up[i]) &&
+          osdmap->acting_set_writeable(pool, want)) {
+        ++swapped;
+        break;
+      }
     }
 
     vector<int> want2;
     set<pg_shard_t> backfill2, acting_backfill2;
     ostringstream ss2;
     calc(up, want, all_info, auth, false, &want2, &backfill2,
-         &acting_backfill2, ss2);
+         &acting_backfill2, ss2, &pool);
     ASSERT_EQ(want2, want) << "up " << up << " acting " << acting << "\n"
                            << ss.str() << "then\n" << ss2.str();
     if (want2 == up) {
@@ -2335,7 +2437,7 @@ TEST_F(TestECActingStretch, RandomStates_StableWantAndBackfill) {
     set<pg_shard_t> backfill3, acting_backfill3;
     ostringstream ss3;
     calc(up, want, all_info, auth, true, &want3, &backfill3,
-         &acting_backfill3, ss3);
+         &acting_backfill3, ss3, &pool);
     if (want3 == want) {
       ASSERT_EQ(backfill3, backfill2)
         << "up " << up << " want " << want << "\n" << ss2.str()
@@ -2343,6 +2445,8 @@ TEST_F(TestECActingStretch, RandomStates_StableWantAndBackfill) {
     }
   }
   EXPECT_GT(checked, 10000u);
+  // up is acting, but the PG needs its zone blocks swapped to go active
+  EXPECT_GT(swapped, 100u);
 }
 
 // Zone dc1 returns while acting still serves zone block 1 from dc0 and is
