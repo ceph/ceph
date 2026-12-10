@@ -1120,6 +1120,861 @@ def test_check_tag_unexpected_error_is_status_3(tmp_path, release_repo):
     assert 'RuntimeError' in out.stderr
 
 
+# check-tag: a minor release must contain the earlier releases (hotfixes)
+
+T0 = 1767225600  # 2026-01-01 00:00:00 UTC
+
+
+def release_tag(repo, monkeypatch, name, date, rev='HEAD'):
+    """Create the annotated tag name at rev with the tagger date T0 + date."""
+    monkeypatch.setenv('GIT_COMMITTER_DATE', f'@{T0 + date} +0000')
+    git(repo, 'tag', '-a', '-m', 'release', name, rev)
+
+
+def commit_change(repo, path, text, message):
+    """Write text to the file path and commit it. Return the sha."""
+    (repo / path).write_text(text)
+    git(repo, 'add', path)
+    git(repo, 'commit', '-q', '-m', message)
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def hotfix(repo, monkeypatch, version, date):
+    """Commit a fix and the VERSION of a hotfix release, and tag it.
+
+    Return the sha of the fix.
+    """
+    fix = commit_change(repo, f'fix-{version}', 'fix\n', f'fix for {version}')
+    set_version(repo, version)
+    release_tag(repo, monkeypatch, f'v{version}', date)
+    return fix
+
+
+def merge_back(repo, branch):
+    """Merge the hotfix branch into HEAD. Keep the VERSION file of HEAD."""
+    git(repo, 'merge', '-q', '--no-ff', '--no-commit', branch)
+    git(repo, 'checkout', 'HEAD', '--', 'VERSION')
+    git(repo, 'commit', '-q', '-m', f'merge {branch}')
+
+
+@pytest.fixture
+def hotfix_repo(release_repo, monkeypatch):
+    """The release v23.1.0 and the hotfix v23.1.1 on the branch v23.1.x.
+
+    HEAD is the release branch at v23.1.0. It does not contain v23.1.1.
+    Return (repository, name of the release branch).
+    """
+    release_tag(release_repo, monkeypatch, 'v23.1.0', 0)
+    branch = git(release_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(release_repo, 'checkout', '-q', '-b', 'v23.1.x')
+    hotfix(release_repo, monkeypatch, '23.1.1', 10)
+    git(release_repo, 'checkout', '-q', branch)
+    return release_repo, branch
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_minor_release_contains_hotfix(capsys, monkeypatch,
+                                                 hotfix_repo, require):
+    repo, _ = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    assert check_tag(capsys, repo / 'VERSION', *require) == (0, '', [])
+
+
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_minor_release_without_hotfix(capsys, monkeypatch,
+                                                hotfix_repo, require):
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    fix = git(repo, 'rev-parse', 'v23.1.1~1')
+    rc, out, err = check_tag(capsys, repo / 'VERSION', *require)
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert err[0].startswith('error: ')
+    assert f'{fix[:12]} ("fix for 23.1.1")' in err[0]
+    assert fix[:13] not in err[0]
+    assert 'v23.1.1;' in err[0]
+    assert 'v23.2.0' in err[0]
+
+
+def test_check_tag_minor_release_without_hotfix_subprocess(monkeypatch,
+                                                           hotfix_repo):
+    # The exit status through the command line, as a release job runs it.
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    out = run_script('check-tag', '--require', '--file', str(repo / 'VERSION'))
+    assert (out.returncode, out.stdout) == (1, '')
+    assert out.stderr.startswith('error: ')
+    assert 'v23.1.1' in out.stderr
+
+
+@pytest.mark.parametrize('hotfixes', [
+    ['23.1.1', '23.1.2'],
+    # the order of the versions, not of the strings
+    ['23.1.2', '23.1.10'],
+])
+def test_check_tag_minor_release_without_two_hotfixes(capsys, monkeypatch,
+                                                      release_repo, hotfixes):
+    release_tag(release_repo, monkeypatch, 'v23.1.0', 0)
+    branch = git(release_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(release_repo, 'checkout', '-q', '-b', 'v23.1.x')
+    fixes = [hotfix(release_repo, monkeypatch, version, 10 + i)
+             for i, version in enumerate(hotfixes)]
+    git(release_repo, 'checkout', '-q', branch)
+    set_version(release_repo, '23.2.0')
+    release_tag(release_repo, monkeypatch, 'v23.2.0', 100)
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 2)
+    assert all(line.startswith('error: ') for line in err)
+    # The history of the higher release also has the fix of the lower
+    # release. The command reports that fix once, for the lower release.
+    for line, fix, version in zip(err, fixes, hotfixes):
+        assert f'{fix[:12]} ("fix for {version}") of the earlier release v{version};' in line
+
+
+def test_check_tag_minor_release_with_one_of_two_hotfixes(capsys, monkeypatch,
+                                                          hotfix_repo):
+    # The release branch merged v23.1.1, but not the later v23.1.2.
+    repo, branch = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    hotfix(repo, monkeypatch, '23.1.2', 20)
+    git(repo, 'checkout', '-q', branch)
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    rc, out, err = check_tag(capsys, repo / 'VERSION')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.2' in err[0]
+    assert 'v23.1.1' not in err[0]
+
+
+def test_check_tag_minor_dev_version_tag(capsys, monkeypatch, hotfix_repo):
+    # A development version gets no tag. The tag is the only problem: the
+    # check of the earlier releases needs an accepted release tag.
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0-dev')
+    release_tag(repo, monkeypatch, 'v23.2.0-dev', 100)
+    for require in [[], ['--require']]:
+        rc, out, err = check_tag(capsys, repo / 'VERSION', *require)
+        assert (rc, out) == (1, '')
+        assert len(err) == (2 if require else 1)
+        assert 'v23.2.0-dev' in err[0]
+        assert all('development version' in line for line in err)
+        assert not any('v23.1.1' in line for line in err)
+
+
+@pytest.mark.parametrize('version', ['23.2.0-rc.1', '23.2.0-stream'])
+def test_check_tag_minor_pre_release_without_hotfix(capsys, monkeypatch,
+                                                    hotfix_repo, version):
+    repo, _ = hotfix_repo
+    set_version(repo, version)
+    release_tag(repo, monkeypatch, f'v{version}', 100)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.1' in err[0]
+
+
+def test_check_tag_minor_pre_release_ignores_its_release(capsys, monkeypatch,
+                                                         hotfix_repo):
+    # v23.2.0 is not lower than 23.2.0-rc.1, so it is not an earlier release.
+    repo, branch = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    git(repo, 'checkout', '-q', '-b', 'other')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 50)
+    git(repo, 'checkout', '-q', branch)
+    set_version(repo, '23.2.0-rc.1')
+    release_tag(repo, monkeypatch, 'v23.2.0-rc.1', 100)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_hotfix_release_is_not_checked(capsys, monkeypatch,
+                                                 hotfix_repo):
+    # The release 23.2.0 contains v23.1.1. Then v23.1.3 comes from v23.1.x,
+    # and v23.2.1 from v23.2.x. v23.2.1 does not contain v23.1.3.
+    repo, branch = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    hotfix(repo, monkeypatch, '23.1.3', 150)
+    git(repo, 'checkout', '-q', '-b', 'v23.2.x', 'v23.2.0')
+    hotfix(repo, monkeypatch, '23.2.1', 200)
+    for require in [[], ['--require']]:
+        assert check_tag(capsys, repo / 'VERSION', *require) == (0, '', [])
+
+
+@pytest.mark.parametrize('tag_args', [
+    # another major version
+    ['-a', '-m', 'x', 'v22.3.1'],
+    ['-a', '-m', 'x', 'v24.0.0'],
+    # a pre-release of the same major version
+    ['-a', '-m', 'x', 'v23.1.1-rc.1'],
+    ['-a', '-m', 'x', 'v23.0.1-stream'],
+    # a lightweight tag
+    ['v23.1.1'],
+    # a version that is not lower than 23.2.0
+    ['-a', '-m', 'x', 'v23.2.1'],
+    ['-a', '-m', 'x', 'v23.3.0'],
+    # not a version tag: the grammar does not permit "-" in an identifier
+    ['-a', '-m', 'x', 'v23.1.1-hotfix-test'],
+    ['-a', '-m', 'x', 'wip-23.1.1'],
+    ['-a', '-m', 'x', NON_UTF8_TAG],
+    ['-a', '-m', 'x', 'v23.1.1.1'],
+    ['-a', '-m', 'x', 'v23.1'],
+])
+@pytest.mark.parametrize('require', [[], ['--require']])
+def test_check_tag_minor_release_ignores_other_tags(capsys, monkeypatch,
+                                                    release_repo, tag_args,
+                                                    require):
+    # Each tag is on a side branch that HEAD does not contain. Its date is
+    # before the date of v23.2.0.
+    release_tag(release_repo, monkeypatch, 'v23.1.0', 0)
+    branch = git(release_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(release_repo, 'checkout', '-q', '-b', 'side')
+    (release_repo / 'side').write_text('x\n')
+    git(release_repo, 'add', 'side')
+    git(release_repo, 'commit', '-q', '-m', 'side')
+    monkeypatch.setenv('GIT_COMMITTER_DATE', f'@{T0 + 10} +0000')
+    git(release_repo, 'tag', *tag_args)
+    git(release_repo, 'checkout', '-q', branch)
+    set_version(release_repo, '23.2.0')
+    release_tag(release_repo, monkeypatch, 'v23.2.0', 100)
+    assert check_tag(capsys, release_repo / 'VERSION', *require) == (0, '', [])
+
+
+@pytest.mark.parametrize('date, missing', [
+    # v23.1.1 has the date 10.
+    (9, False),
+    (10, True),
+    (11, True),
+])
+def test_check_tag_minor_release_date_limit(capsys, monkeypatch, hotfix_repo,
+                                            date, missing):
+    # An earlier release with a later tagger date than v23.2.0 does not
+    # count. Thus a release job can run again for v23.2.0.
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', date)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    if missing:
+        assert (rc, out, len(err)) == (1, '', 1)
+        assert 'v23.1.1' in err[0]
+    else:
+        assert (rc, out, err) == (0, '', [])
+
+
+def test_check_tag_minor_release_without_tag(capsys, hotfix_repo):
+    # Without the release tag on HEAD, the gate does not apply.
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0')
+    assert check_tag(capsys, repo / 'VERSION') == (0, '', [])
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.2.0' in err[0]
+    assert 'v23.1.1' not in err[0]
+
+
+def test_check_tag_minor_release_without_older_hotfix(capsys, monkeypatch,
+                                                      hotfix_repo):
+    # 23.3.0 contains v23.2.1, but not v23.1.3. v23.1.3 got its tag after
+    # v23.2.0 and before v23.3.0.
+    repo, branch = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    git(repo, 'checkout', '-q', '-b', 'v23.2.x')
+    hotfix(repo, monkeypatch, '23.2.1', 150)
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    hotfix(repo, monkeypatch, '23.1.3', 160)
+    git(repo, 'checkout', '-q', branch)
+    merge_back(repo, 'v23.2.x')
+    set_version(repo, '23.3.0')
+    release_tag(repo, monkeypatch, 'v23.3.0', 200)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.3;' in err[0]
+    assert 'v23.3.0' in err[0]
+
+
+def test_check_tag_minor_release_without_earlier_minor(capsys, monkeypatch,
+                                                       release_repo):
+    # The tag v23.1.0 is on a different line of history than HEAD.
+    branch = git(release_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(release_repo, 'checkout', '-q', '-b', 'other', 'HEAD~1')
+    commit_change(release_repo, 'other-fix', 'fix\n', 'other fix')
+    set_version(release_repo, '23.1.0')
+    release_tag(release_repo, monkeypatch, 'v23.1.0', 0)
+    git(release_repo, 'checkout', '-q', branch)
+    set_version(release_repo, '23.2.0')
+    release_tag(release_repo, monkeypatch, 'v23.2.0', 100)
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.0;' in err[0]
+
+
+def tag_without_tagger(repo, name, rev='HEAD'):
+    """Create the annotated tag name at rev. The tag has no tagger line."""
+    sha = git(repo, 'rev-parse', f'{rev}^{{commit}}')
+    data = f'object {sha}\ntype commit\ntag {name}\n\nrelease\n'
+    obj = subprocess.run(['git', 'hash-object', '-t', 'tag', '-w', '--stdin',
+                          '--literally'], cwd=repo, input=data, check=True,
+                         capture_output=True, text=True).stdout.strip()
+    git(repo, 'update-ref', f'refs/tags/{name}', obj)
+    assert git(repo, 'for-each-ref', '--format=%(objecttype) %(creatordate:unix)',
+               f'refs/tags/{name}') == 'tag'
+
+
+def test_check_tag_earlier_release_without_tagger_date(capsys, monkeypatch,
+                                                       release_repo):
+    # An earlier release without a tagger date counts.
+    release_tag(release_repo, monkeypatch, 'v23.1.0', 0)
+    branch = git(release_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(release_repo, 'checkout', '-q', '-b', 'v23.1.x')
+    commit_change(release_repo, 'fix', 'fix\n', 'fix for 23.1.1')
+    set_version(release_repo, '23.1.1')
+    tag_without_tagger(release_repo, 'v23.1.1')
+    git(release_repo, 'checkout', '-q', branch)
+    set_version(release_repo, '23.2.0')
+    release_tag(release_repo, monkeypatch, 'v23.2.0', 100)
+    rc, out, err = check_tag(capsys, release_repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.1;' in err[0]
+
+
+def test_check_tag_release_tag_without_tagger_date(capsys, hotfix_repo):
+    # Without the tagger date of v23.2.0, the date limit does not apply.
+    repo, _ = hotfix_repo
+    set_version(repo, '23.2.0')
+    tag_without_tagger(repo, 'v23.2.0')
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert 'v23.1.1;' in err[0]
+    assert 'cannot' not in err[0]
+
+
+@pytest.mark.parametrize('call, result', [
+    # git fails
+    ('--no-merged=', None),
+    ('--format=%(creatordate:unix)', None),
+    # the tagger date of the release tag is not a number
+    ('--format=%(creatordate:unix)', 'bogus'),
+])
+def test_check_tag_minor_release_git_fails(monkeypatch, hotfix_repo, call,
+                                           result):
+    repo, _ = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    v = cv.parse('23.2.0')
+    assert cv.check_tags(v, str(repo), True) == []
+    real_git = cv._git
+
+    def fake_git(cwd, *args, **kwargs):
+        if any(arg.startswith(call) for arg in args):
+            return result
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(cv, '_git', fake_git)
+    assert cv.check_tags(v, str(repo), True) == [
+        f'git cannot list the releases before v23.2.0 in {repo}']
+
+
+# check-tag: a change of an earlier release can come with a cherry-pick
+
+def picked(sha):
+    """Return the line of "git cherry-pick -x" for the commit sha."""
+    return f'(cherry picked from commit {sha})'
+
+
+# The object names of git: SHA-1 (40 hex digits) and SHA-256 (64 hex digits)
+OBJECT_FORMATS = {'sha1': 40, 'sha256': 64}
+
+
+@pytest.fixture(params=sorted(OBJECT_FORMATS))
+def pick_repo(request, tmp_path, monkeypatch, git_env):
+    """The release v23.1.0 on the release branch, with the branch v23.1.x.
+
+    The repository uses the object format of the parameter. HEAD is the
+    release branch. Return (repository, name of the release branch).
+    """
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    d = tmp_path / 'repo'
+    d.mkdir()
+    try:
+        git(d, 'init', '-q', f'--object-format={request.param}')
+    except subprocess.CalledProcessError:
+        pytest.skip(f'git cannot create a {request.param} repository')
+    assert git(d, 'rev-parse', '--show-object-format') == request.param
+    (d / 'VERSION').write_text('23.1.0\n')
+    git(d, 'add', 'VERSION')
+    git(d, 'commit', '-q', '-m', 'version 23.1.0')
+    assert len(git(d, 'rev-parse', 'HEAD')) == OBJECT_FORMATS[request.param]
+    release_tag(d, monkeypatch, 'v23.1.0', 0)
+    branch = git(d, 'rev-parse', '--abbrev-ref', 'HEAD')
+    git(d, 'branch', 'v23.1.x')
+    return d, branch
+
+
+def release_hotfix_and_minor(repo, monkeypatch, branch, hotfix_version='23.1.1'):
+    """Tag the hotfix on v23.1.x, then the minor release 23.2.0 on branch."""
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    set_version(repo, hotfix_version)
+    release_tag(repo, monkeypatch, f'v{hotfix_version}', 10)
+    git(repo, 'checkout', '-q', branch)
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+
+
+def test_check_tag_fix_in_release_branch_first(capsys, monkeypatch, pick_repo):
+    # The fix W goes into the release branch first. Later the hotfix
+    # branch gets it with "git cherry-pick -x".
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    git(repo, 'cherry-pick', '-x', w)
+    assert picked(w) in git(repo, 'log', '-1', '--format=%B')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_cherry_pick_line_with_other_patch(capsys, monkeypatch,
+                                                     pick_repo):
+    # The hotfix commit has a different patch, as after a conflict. The
+    # cherry-pick line, not the patch, connects the two commits.
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    commit_change(repo, 'foo', 'other fix\n',
+                  f'osd: fix the foo\n\n{picked(w)}\n\nConflicts:\n\tfoo\n')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_cherry_picks_of_one_origin(capsys, monkeypatch, pick_repo):
+    # F is on main. The release branch has W and the hotfix branch has C.
+    # W and C have different patches. Both name F.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', '-b', 'main-branch', 'v23.1.0')
+    f = commit_change(repo, 'foo', 'fix on main\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', branch)
+    commit_change(repo, 'foo', 'fix on release\n',
+                  f'osd: fix the foo\n\n{picked(f)}\n')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    commit_change(repo, 'foo', 'fix on hotfix\n',
+                  f'osd: fix the foo\n\n{picked(f)}\n')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_cherry_pick_of_hotfix_commit(capsys, monkeypatch, pick_repo):
+    # The hotfix commit C comes first. The release branch gets W, with a
+    # different patch and the cherry-pick line of C.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    c = commit_change(repo, 'foo', 'fix on hotfix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', branch)
+    commit_change(repo, 'foo', 'fix on release\n',
+                  f'osd: fix the foo\n\n{picked(c)}\n')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_cherry_pick_without_line(capsys, monkeypatch, pick_repo):
+    # A cherry-pick without -x has the same patch.
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    # Another date, so that git does not make the same commit again.
+    monkeypatch.setenv('GIT_COMMITTER_DATE', f'@{T0 + 5} +0000')
+    git(repo, 'cherry-pick', w)
+    assert git(repo, 'rev-parse', 'HEAD') != w
+    assert 'cherry picked' not in git(repo, 'log', '-1', '--format=%B')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_other_patch_without_line(capsys, monkeypatch, pick_repo):
+    # A different patch without the cherry-pick line is a different change.
+    repo, branch = pick_repo
+    commit_change(repo, 'foo', 'fix on release\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    c = commit_change(repo, 'foo', 'fix on hotfix\n', 'osd: fix the foo')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out) == (1, '')
+    assert err == [
+        f'error: HEAD does not contain the change {c[:12]} ("osd: fix the foo") '
+        'of the earlier release v23.1.1; cherry-pick or merge it before the '
+        'release v23.2.0']
+
+
+def test_check_tag_cherry_pick_of_commit_without_message(capsys, monkeypatch,
+                                                         pick_repo):
+    # The commit W of the release branch has an empty message. The hotfix
+    # commit has a different patch and the cherry-pick line of W.
+    repo, branch = pick_repo
+    (repo / 'foo').write_text('fix on release\n')
+    git(repo, 'add', 'foo')
+    git(repo, 'commit', '-q', '--allow-empty-message', '-m', '')
+    w = git(repo, 'rev-parse', 'HEAD')
+    assert git(repo, 'log', '-1', '--format=%B') == ''
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    commit_change(repo, 'foo', 'fix on hotfix\n',
+                  f'osd: fix the foo\n\n{picked(w)}\n')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_reports_changes_oldest_first(capsys, monkeypatch, pick_repo):
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    first = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    second = commit_change(repo, 'bar', 'fix\n', 'mds: fix the bar')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 2)
+    assert f'{first[:12]} ("osd: fix the foo")' in err[0]
+    assert f'{second[:12]} ("mds: fix the bar")' in err[1]
+
+
+def test_check_tag_change_with_non_utf8_message(capsys, monkeypatch,
+                                                pick_repo, tmp_path):
+    # The message of the change has the byte 0xe9, which is not UTF-8.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    (repo / 'foo').write_text('fix\n')
+    git(repo, 'add', 'foo')
+    message = tmp_path / 'message'
+    message.write_bytes(b'osd: fix the caf\xe9\n\nbody \x1e\x1f\n')
+    git(repo, 'commit', '-q', '-F', str(message))
+    c = git(repo, 'rev-parse', 'HEAD')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert f'{c[:12]} ("osd: fix the caf' in err[0]
+    assert 'v23.1.1;' in err[0]
+    out = run_script('check-tag', '--require', '--file', str(repo / 'VERSION'))
+    assert (out.returncode, out.stdout) == (1, '')
+    assert c[:12] in out.stderr
+
+
+def test_check_tag_merge_ours_leaves_out_change(capsys, monkeypatch,
+                                                hotfix_repo):
+    # "git merge -s ours" records that the release branch leaves out the
+    # changes of v23.1.1.
+    repo, _ = hotfix_repo
+    git(repo, 'merge', '-q', '-s', 'ours', '--no-edit', 'v23.1.1')
+    assert (repo / 'VERSION').read_text() == '23.1.0\n'
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+def test_check_tag_ignores_version_commits(capsys, monkeypatch, pick_repo):
+    # A release commit changes VERSION and debian/changelog. A "-dev" bump
+    # changes only VERSION. The fixes come with "git cherry-pick -x".
+    repo, branch = pick_repo
+    w1 = commit_change(repo, 'foo', 'fix 1\n', 'osd: fix the foo')
+    w2 = commit_change(repo, 'bar', 'fix 2\n', 'osd: fix the bar')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    (repo / 'debian').mkdir()
+    for version, w, date in [('23.1.1', w1, 10), ('23.1.2', w2, 20)]:
+        git(repo, 'cherry-pick', '-x', w)
+        (repo / 'debian' / 'changelog').write_text(f'ceph ({version}-1) stable\n')
+        (repo / 'VERSION').write_text(f'{version}\n')
+        git(repo, 'add', 'VERSION', 'debian/changelog')
+        git(repo, 'commit', '-q', '-m', f'{version}')
+        release_tag(repo, monkeypatch, f'v{version}', date)
+        if version == '23.1.1':
+            set_version(repo, '23.1.2-dev')
+    git(repo, 'checkout', '-q', branch)
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+@pytest.mark.parametrize('call, problem', [
+    ('--cherry-pick', 'git cannot list the changes of v23.1.1 in {repo}'),
+    ('--format=%(objecttype)%1f',
+     'git cannot list the releases before v23.2.0 in {repo}'),
+])
+def test_check_tag_changes_git_fails(monkeypatch, pick_repo, call, problem):
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    git(repo, 'cherry-pick', '-x', w)
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    v = cv.parse('23.2.0')
+    assert cv.check_tags(v, str(repo), True) == []
+    real_git = cv._git
+
+    def fake_git(cwd, *args, **kwargs):
+        if any(arg.startswith(call) for arg in args):
+            return None
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(cv, '_git', fake_git)
+    assert cv.check_tags(v, str(repo), True) == [problem.format(repo=repo)]
+
+
+def fail_git_call(monkeypatch, match, result=None):
+    """Make cv._git return result for each git call that match accepts."""
+    real_git = cv._git
+
+    def fake_git(cwd, *args, **kwargs):
+        if match(args):
+            return result
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(cv, '_git', fake_git)
+
+
+def is_head_side_log(args):
+    # git log <tag>..<sha>, not git log <sha>...<tag>
+    return args[0] == 'log' and any('..' in a and '...' not in a for a in args)
+
+
+def is_cherry_pick_log(args):
+    return args[0] == 'log' and '--cherry-pick' in args
+
+
+@pytest.mark.parametrize('match, result', [
+    (is_head_side_log, None),
+    (lambda args: args[0] == 'diff-tree', None),
+    # records that do not start with a full object name
+    (is_cherry_pick_log, 'osd: fix the foo\n\0'),
+    (is_cherry_pick_log, '0123456789abcdef\nosd: fix the foo\n\0'),
+    (is_cherry_pick_log, f'{SHA}0\nosd: fix the foo\n\0'),
+    # a record without the line feed after the subject
+    (is_cherry_pick_log, f'{SHA}\nosd: fix the foo\0'),
+    (is_cherry_pick_log, f'{SHA}\0'),
+    # the last record does not end with a NUL byte
+    (is_cherry_pick_log, f'{SHA}\nosd: fix the foo\n'),
+])
+def test_check_tag_changes_git_fails_for_candidate(monkeypatch, pick_repo,
+                                                   match, result):
+    # The hotfix commit has a different patch, so it stays a candidate after
+    # the patch-id step. Without the cherry-pick line, it is missing.
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix on release\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    commit_change(repo, 'foo', 'fix on hotfix\n',
+                  f'osd: fix the foo\n\n{picked(w)}\n')
+    commit_change(repo, 'bar', 'fix on hotfix\n', 'mds: fix the bar')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    v = cv.parse('23.2.0')
+    assert len(cv.check_tags(v, str(repo), True)) == 1
+    fail_git_call(monkeypatch, match, result)
+    assert cv.check_tags(v, str(repo), True) == [
+        f'git cannot list the changes of v23.1.1 in {repo}']
+
+
+def shallow_clone(repo, dest):
+    """Clone repo with the depth 1 and with all tags."""
+    git(dest.parent, 'clone', '-q', '--depth', '1', '--no-single-branch',
+        f'file://{repo}', str(dest))
+    git(dest, 'fetch', '-q', '--depth', '1', '--tags')
+    assert git(dest, 'rev-parse', '--is-shallow-repository') == 'true'
+
+
+def test_check_tag_minor_release_shallow_clone(capsys, monkeypatch,
+                                               hotfix_repo, tmp_path):
+    # HEAD contains v23.1.0 and v23.1.1, but a shallow clone does not have
+    # that history. The command must not report a missing merge.
+    repo, _ = hotfix_repo
+    merge_back(repo, 'v23.1.x')
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+    clone = tmp_path / 'shallow'
+    shallow_clone(repo, clone)
+    for require in [[], ['--require']]:
+        rc, out, err = check_tag(capsys, clone / 'VERSION', *require)
+        assert (rc, out, len(err)) == (1, '', 1)
+        assert err[0].startswith('error: ')
+        assert 'shallow' in err[0]
+        assert 'full clone' in err[0]
+        assert 'v23.1.' not in err[0]
+
+
+def test_check_tag_hotfix_release_shallow_clone(capsys, monkeypatch,
+                                                hotfix_repo, tmp_path):
+    # The check of the earlier releases does not apply to a hotfix release,
+    # so a shallow clone of a hotfix release has no problem.
+    repo, _ = hotfix_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    clone = tmp_path / 'shallow'
+    shallow_clone(repo, clone)
+    assert check_tag(capsys, clone / 'VERSION', '--require') == (0, '', [])
+
+
+@pytest.mark.parametrize('version', ['23.0.0', '23.0.0-rc.1'])
+def test_check_tag_major_release_shallow_clone(capsys, monkeypatch, repo,
+                                               tmp_path, version):
+    # No earlier release of 23 can exist before 23.0.0. The check of the
+    # earlier releases does not apply, so a shallow clone has no problem.
+    set_version(repo, version)
+    release_tag(repo, monkeypatch, f'v{version}', 0)
+    clone = tmp_path / 'shallow'
+    shallow_clone(repo, clone)
+    for require in [[], ['--require']]:
+        assert check_tag(capsys, clone / 'VERSION', *require) == (0, '', [])
+
+
+def commit_verbatim(repo, path, text, message, tmp_path):
+    """Commit text in path with the message bytes, without a cleanup.
+
+    Return the sha. The default cleanup of git removes a carriage return
+    at the end of a line.
+    """
+    (repo / path).write_text(text)
+    git(repo, 'add', path)
+    f = tmp_path / 'message'
+    f.write_bytes(message)
+    git(repo, 'commit', '-q', '--cleanup=verbatim', '-F', str(f))
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def exact_git(monkeypatch):
+    """Make cv._git keep each carriage return of the output of git.
+
+    In text mode, subprocess changes CRLF and CR to LF. A different way to
+    read the output must give the same result.
+    """
+    def fake_git(cwd, *args, strip=True):
+        res = subprocess.run(['git', *args], cwd=cwd, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            return None
+        out = res.stdout.decode('utf-8', 'surrogateescape')
+        return out.strip() if strip else out
+
+    monkeypatch.setattr(cv, '_git', fake_git)
+
+
+@pytest.mark.parametrize('exact', [False, True])
+def test_check_tag_change_with_crlf_message(capsys, monkeypatch, pick_repo,
+                                            tmp_path, exact):
+    # The subject of a message with CRLF line ends is the first line only.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    c = commit_verbatim(repo, 'foo', 'fix\n',
+                        b'osd: fix the foo\r\n\r\nbody\r\n', tmp_path)
+    # git() of the tests reads text, which changes CRLF to LF
+    assert b'\r\n\r\nbody\r\n' in subprocess.run(
+        ['git', 'log', '-1', '--format=%B'], cwd=repo, check=True,
+        capture_output=True).stdout
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    if exact:
+        exact_git(monkeypatch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out) == (1, '')
+    assert err == [
+        f'error: HEAD does not contain the change {c[:12]} ("osd: fix the foo") '
+        'of the earlier release v23.1.1; cherry-pick or merge it before the '
+        'release v23.2.0']
+
+
+@pytest.mark.parametrize('exact', [False, True])
+def test_check_tag_cherry_pick_line_with_crlf(capsys, monkeypatch, pick_repo,
+                                              tmp_path, exact):
+    # The hotfix commit has a different patch and a message with CRLF line
+    # ends. Its cherry-pick line ends with a carriage return.
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix on release\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    commit_verbatim(repo, 'foo', 'fix on hotfix\n',
+                    f'osd: fix the foo\r\n\r\n{picked(w)}\r\n'.encode(),
+                    tmp_path)
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    if exact:
+        exact_git(monkeypatch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+
+
+@pytest.mark.parametrize('length', sorted(OBJECT_FORMATS.values()))
+@pytest.mark.parametrize('end', ['\n', '\r\n', ' \t\r\n'])
+def test_origins_line_end(length, end):
+    # A message with CRLF line ends has a carriage return at the end of the
+    # cherry-pick line.
+    sha = ('0123456789abcdef' * 4)[:length]
+    body = f'osd: fix the foo{end}{end}(cherry picked from commit {sha}){end}'
+    assert cv._origins(body) == [sha]
+
+
+def test_check_tag_change_of_file_with_space_before_version(capsys, monkeypatch,
+                                                            pick_repo):
+    # The file " VERSION" is not the file VERSION. A change of it is a fix.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    c = commit_change(repo, ' VERSION', 'fix\n', 'osd: fix the foo')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert f'{c[:12]} ("osd: fix the foo")' in err[0]
+
+
+def record_git_calls(monkeypatch):
+    """Record the arguments of each cv._git call. Return the list."""
+    calls = []
+    real_git = cv._git
+
+    def fake_git(cwd, *args, **kwargs):
+        calls.append(args)
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(cv, '_git', fake_git)
+    return calls
+
+
+def test_check_tag_version_only_changes_skip_head_side(capsys, monkeypatch,
+                                                       pick_repo):
+    # v23.1.1 has a "-dev" bump and its release commit. Neither is a fix,
+    # so the command does not read the history of HEAD.
+    repo, branch = pick_repo
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    set_version(repo, '23.1.1-dev')
+    release_hotfix_and_minor(repo, monkeypatch, branch)
+    calls = record_git_calls(monkeypatch)
+    assert check_tag(capsys, repo / 'VERSION', '--require') == (0, '', [])
+    assert any(is_cherry_pick_log(args) for args in calls)
+    assert not any(is_head_side_log(args) for args in calls)
+
+
+def test_check_tag_decides_each_change_once(capsys, monkeypatch, pick_repo):
+    # v23.1.1 and v23.1.2 are on v23.1.x, and HEAD contains neither. Each
+    # commit of v23.1.1 is also a commit of v23.1.2. The command decides
+    # each commit for v23.1.1 and does not check it again for v23.1.2.
+    repo, branch = pick_repo
+    w = commit_change(repo, 'foo', 'fix\n', 'osd: fix the foo')
+    git(repo, 'checkout', '-q', 'v23.1.x')
+    dev = set_version(repo, '23.1.1-dev')
+    git(repo, 'cherry-pick', '-x', w)
+    found = git(repo, 'rev-parse', 'HEAD')
+    missing = commit_change(repo, 'bar', 'fix\n', 'mds: fix the bar')
+    set_version(repo, '23.1.1')
+    release_tag(repo, monkeypatch, 'v23.1.1', 10)
+    set_version(repo, '23.1.2')
+    release_tag(repo, monkeypatch, 'v23.1.2', 20)
+    git(repo, 'checkout', '-q', branch)
+    set_version(repo, '23.2.0')
+    release_tag(repo, monkeypatch, 'v23.2.0', 100)
+    calls = record_git_calls(monkeypatch)
+    rc, out, err = check_tag(capsys, repo / 'VERSION', '--require')
+    assert (rc, out, len(err)) == (1, '', 1)
+    assert f'{missing[:12]} ("mds: fix the bar") of the earlier release v23.1.1' in err[0]
+    diff_trees = [args[-1] for args in calls if args[0] == 'diff-tree']
+    assert diff_trees.count(dev) == 1
+    assert diff_trees.count(found) <= 1
+    assert diff_trees.count(missing) <= 1
+    # v23.1.2 has no commit to decide, so the command reads the history of
+    # HEAD only for v23.1.1.
+    assert len([args for args in calls if is_head_side_log(args)]) == 1
+
+
 # Package version ordering. The ticket gives this order of package versions.
 TICKET_ORDER = [
     ('23.0.0-dev', '23.0.0~dev'),
