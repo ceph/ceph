@@ -4628,6 +4628,7 @@ try
 					false,
                                         false,
                                         false,
+					false, // No restore queues!
 					false, // No background tasks!
                                         null_yield,
 					cfgstore.get(),

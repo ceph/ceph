@@ -5331,6 +5331,11 @@ int RadosRestore::initialize(const DoutPrefixProvider* dpp, optional_yield y,
   num_objs = n_objs;
   obj_names = o_names;
 
+  if (!store->getRados()->get_use_restore()) {
+    ldpp_dout(dpp, 5) << "note: restore queues not initialized" << dendl;
+    return 0;
+  }
+
   for (auto i=0; i < num_objs; i++) {
     std::unique_ptr<fifo::FIFO> fifo_tmp;
     try {
