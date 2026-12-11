@@ -351,31 +351,32 @@ int SSDDriver::initialize(const DoutPrefixProvider* dpp)
 	  } else {
 	      ldpp_dout(dpp, 5) << "initialize:: creating the persistent storage directory on start: " << partition_info.location << dendl;
 	      std::error_code ec;
-	      if (!efs::create_directories(partition_info.location, ec)) {
+	      if (!efs::create_directories(partition_info.location, ec) && ec) {
 		  ldpp_dout(dpp, 0) << "initialize::: ERROR initializing the cache storage directory: '" << partition_info.location <<
-				  "' : " << ec.value() << dendl;
-	      } else {
-		  uid_t uid = dpp->get_cct()->get_set_uid();
-		  gid_t gid = dpp->get_cct()->get_set_gid();
+				  "' : " << ec.message() << dendl;
+		  return -ec.value();
+	      }
+	      uid_t uid = dpp->get_cct()->get_set_uid();
+	      gid_t gid = dpp->get_cct()->get_set_gid();
 
-		  ldpp_dout(dpp, 5) << "initialize:: uid is " << uid << " and gid is " << gid << dendl;
-		  ldpp_dout(dpp, 5) << "initialize:: changing permissions for datacache directory." << dendl;
-		  
-		  if (uid) { 
-		    if (chown(partition_info.location.c_str(), uid, gid) == -1) {
-		      ldpp_dout(dpp, 5) << "initialize: chown return error: " << strerror(errno) << dendl;
-		    }
+	      ldpp_dout(dpp, 5) << "initialize:: uid is " << uid << " and gid is " << gid << dendl;
+	      ldpp_dout(dpp, 5) << "initialize:: changing permissions for datacache directory." << dendl;
 
-		    if (chmod(partition_info.location.c_str(), S_IRWXU|S_IRWXG|S_IRWXO) == -1) {
-		      ldpp_dout(dpp, 5) << "initialize: chmod return error: " << strerror(errno) << dendl;
-		    }
-		  }
+	      if (uid) {
+		if (chown(partition_info.location.c_str(), uid, gid) == -1) {
+		  ldpp_dout(dpp, 5) << "initialize: chown return error: " << strerror(errno) << dendl;
+		}
+
+		if (chmod(partition_info.location.c_str(), S_IRWXU|S_IRWXG|S_IRWXO) == -1) {
+		  ldpp_dout(dpp, 5) << "initialize: chmod return error: " << strerror(errno) << dendl;
+		}
 	      }
 	  }
       } catch (const efs::filesystem_error& e) {
 	  ldpp_dout(dpp, 0) << "initialize::: ERROR initializing the cache storage directory '" << partition_info.location <<
 				  "' : " << e.what() << dendl;
-	  //return -EINVAL; Should return error from here?
+	  const int err = e.code().value();
+	  return err ? -err : -EINVAL;
       }
     }
 
@@ -464,7 +465,8 @@ int SSDDriver::initialize(const DoutPrefixProvider* dpp)
 	  this->free_space = space.available;
 	} catch (const efs::filesystem_error& e) {
 	  ldpp_dout(dpp, 0) << "initialize::: ERROR initializing the cache storage space info: " << e.what() << dendl;
-	  //return -EINVAL; Should return error from here?
+	  const int err = e.code().value();
+	  return err ? -err : -EINVAL;
 	}
 
     return 0;
