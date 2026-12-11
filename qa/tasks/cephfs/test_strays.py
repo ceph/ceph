@@ -847,6 +847,52 @@ ln dir_1/original dir_2/linkto
         # See that the stray reached rank 0
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
 
+    def test_migration_on_shutdown_after_error(self):
+        """
+        That a stopping rank migrates a stray again after the target rank
+        replies to the migration with an error, and finishes stopping when
+        the target accepts the stray.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        # The balancer does not export an empty directory.
+        self.mount_a.run_shell_payload("""
+mkdir pin
+touch pin/placeholder
+""")
+        self._force_migrate("pin")
+
+        # Hold the file open, so that rank 1 does not purge the stray.
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+
+        # mds.0 refuses each new entry of a dirfrag with ENOSPC, also the
+        # rename that migrates the stray. Set at runtime only.
+        self.fs.mds_asok(['config', 'set', 'mds_bal_fragment_size_max', '0'],
+                         mds_id=rank_0_id)
+
+        # Shut down rank 1
+        self.fs.set_max_mds(1)
+        self.wait_until_true(
+            lambda: self.get_mdc_stat("strays_migrated", mds_id=rank_1_id) >= 1,
+            timeout=60)
+        time.sleep(10)
+        self.assertFalse(self._is_stopped(1))
+        self.assertEqual(self.get_mdc_stat("num_strays", mds_id=rank_1_id), 1)
+
+        # mds.0 accepts the stray again. Rank 1 must migrate the stray
+        # again, or it stays in up:stopping.
+        self.fs.mds_asok(['config', 'set', 'mds_bal_fragment_size_max', '100000'],
+                         mds_id=rank_0_id)
+        self.fs.wait_for_daemons(timeout=120)
+        self.assertTrue(self._is_stopped(1))
+        self.assertEqual(self.get_mdc_stat("num_strays", mds_id=rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+
     def test_migration_target_stops_and_restarts(self):
         """
         That when the rank a stray is migrated to stops and starts again
