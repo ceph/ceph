@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch, ANY
 import pytest
 
 from ceph.utils import datetime_now
-from orchestrator import DaemonDescriptionStatus, OrchestratorError
+from orchestrator import DaemonDescription, DaemonDescriptionStatus, OrchestratorError
 
 from cephadm import utils
 from cephadm.serve import CephadmServe
@@ -2197,3 +2197,53 @@ def test_nfs_choose_next_action_placement_shrink_sighup():
     assert step.action is utils.Action.RECONFIG
     assert step.skip_restart_for_reconfig is True
     assert step.send_signal_to_daemon == 'SIGHUP'
+
+
+@patch("cephadm.serve.CephadmServe._run_cephadm")
+@patch("cephadm.services.nfs.NFSService.run_grace_tool", MagicMock())
+@patch("cephadm.services.nfs.NFSService.create_rados_config_obj", MagicMock())
+@patch("cephadm.services.nfs.subprocess.run", MagicMock(return_value=MagicMock(returncode=0)))
+def test_nfs_shared_keyring_lifecycle(_run_cephadm, cephadm_module: CephadmOrchestrator):
+    # client.nfs.foo is shared by all daemons: created on deploy, kept across
+    # scale up/down and rank moves, removed only with the service.
+    _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+
+    def key_cmds(prefix):
+        return [c for c in cephadm_module._mon_commands_sent
+                if c['prefix'] == prefix and c.get('entity') == 'client.nfs.foo']
+
+    def apply(placement):
+        spec = NFSServiceSpec(service_id='foo', placement=placement)
+        wait(cephadm_module, cephadm_module.apply([spec]))
+        CephadmServe(cephadm_module)._apply_all_services()
+        return sorted(dd.hostname for dd in cephadm_module.cache.get_daemons_by_service('nfs.foo'))
+
+    with with_host(cephadm_module, 'host1'), with_host(cephadm_module, 'host2'):
+        with with_service(cephadm_module, NFSServiceSpec(
+                service_id='foo', placement=PlacementSpec(hosts=['host1'], count=1))):
+            assert key_cmds('auth get-or-create')
+
+            assert apply(PlacementSpec(hosts=['host1', 'host2'], count=2)) == ['host1', 'host2']
+            # rank 0 moves host1 -> host2: every existing daemon is replaced
+            assert apply(PlacementSpec(hosts=['host2'], count=1)) == ['host2']
+            assert not key_cmds('auth rm')
+            assert key_cmds('auth get-or-create')[-1]['caps'] == [
+                'mon', 'allow r', 'osd', 'allow rw pool=.nfs namespace=foo']
+
+        assert key_cmds('auth rm')
+
+
+@patch("cephadm.module.CephadmOrchestrator.mon_command", return_value=(0, '', ''))
+def test_nfs_shared_keyring_kept_for_pending_daemon(mon_command, cephadm_module: CephadmOrchestrator):
+    # A deploy pipeline may hand client.nfs.foo to a new daemon before removing
+    # the old ones. When the last old daemon goes, the cache is empty but the
+    # new daemon still needs the key: it must survive while the spec is active.
+    cephadm_module.spec_store.save(NFSServiceSpec(service_id='foo', placement=PlacementSpec(count=1)))
+    nfs_svc = service_registry.get_service('nfs')
+    old = DaemonDescription(daemon_type='nfs', daemon_id='foo.0.0.host1.aaaaaa', hostname='host1')
+    assert not cephadm_module.cache.get_daemons_by_service('nfs.foo')
+
+    nfs_svc.post_remove(old, is_failed_deploy=False)
+    nfs_svc.fence('nfs.foo', old.daemon_id)
+    removed = [c.args[0]['entity'] for c in mon_command.call_args_list if c.args[0]['prefix'] == 'auth rm']
+    assert 'client.nfs.foo' not in removed
