@@ -13312,7 +13312,10 @@ TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
     return;
 
   // the settings reported in https://tracker.ceph.com/issues/72884: an
-  // 8 GiB cache that is not autotuned, and a 4 GiB osd_memory_target
+  // 8 GiB cache that is not autotuned, and a 4 GiB osd_memory_target. The
+  // onode column family has no block cache of its own here; the tests
+  // below cover that one.
+  SetVal(g_conf(), "bluestore_rocksdb_cfs", "m(3) p(3,0-12) O(3,0-13) L P");
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
   SetVal(g_conf(), "bluestore_cache_autotune", "false");
   SetVal(g_conf(), "bluestore_cache_size_ssd", "8589934592"); // 8 GiB
@@ -13320,15 +13323,14 @@ TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
   SetVal(g_conf(), "osd_memory_cache_min", "4294967296");     // 4 GiB
   g_conf().apply_changes(nullptr);
 
-  // RocksDB's own block cache for the onode column family (512 MiB by
-  // default) counts too; enabling autotuning alone would trade this alert
-  // for one about osd_memory_cache_min
+  // enabling autotuning alone would trade this alert for one about
+  // osd_memory_cache_min
   StartDeferred(4096);
   std::string s = get_cache_memory_target_alert(store.get());
   std::cout << "cache_memory_target_alert:" << s << std::endl;
-  ASSERT_EQ(s, "bluestore_cache_size_ssd (8 GiB) plus RocksDB's onode "
-	    "block cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
-	    "osd_memory_target (4 GiB) with bluestore_cache_autotune off, "
+  ASSERT_EQ(s, "bluestore_cache_size_ssd (8 GiB) plus osd_memory_base "
+	    "(768 MiB) exceeds osd_memory_target (4 GiB) with "
+	    "bluestore_cache_autotune off, "
 	    "suggest enabling bluestore_cache_autotune with a lower "
 	    "osd_memory_cache_min, lowering bluestore_cache_size_ssd, or "
 	    "raising osd_memory_target");
@@ -13357,8 +13359,8 @@ TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
   ASSERT_EQ(store->mount(), 0);
   s = get_cache_memory_target_alert(store.get());
   std::cout << "cache_memory_target_alert:" << s << std::endl;
-  ASSERT_NE(s.find("bluestore_cache_size (6 GiB) plus RocksDB's onode "
-		   "block cache (512 MiB) plus"), std::string::npos);
+  ASSERT_NE(s.find("bluestore_cache_size (6 GiB) plus osd_memory_base"),
+	    std::string::npos);
 
   // autotuning needs a priority cache for RocksDB: without one the caches
   // keep their configured size even with bluestore_cache_autotune on.
@@ -13371,9 +13373,9 @@ TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
   ASSERT_EQ(store->mount(), 0);
   s = get_cache_memory_target_alert(store.get());
   std::cout << "cache_memory_target_alert:" << s << std::endl;
-  ASSERT_EQ(s, "bluestore_cache_size (6 GiB) plus RocksDB's onode block "
-	    "cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
-	    "osd_memory_target (4 GiB) with a rocksdb_cache_type that the "
+  ASSERT_EQ(s, "bluestore_cache_size (6 GiB) plus osd_memory_base "
+	    "(768 MiB) exceeds osd_memory_target (4 GiB) with a "
+	    "rocksdb_cache_type that the "
 	    "cache autotuner can't use, suggest setting rocksdb_cache_type to "
 	    "binned_lru with a lower osd_memory_cache_min, lowering "
 	    "bluestore_cache_size, or raising osd_memory_target");
@@ -13400,37 +13402,87 @@ TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetFixedAlertTest) {
   ASSERT_EQ(store->mount(), 0);
   s = get_cache_memory_target_alert(store.get());
   std::cout << "cache_memory_target_alert:" << s << std::endl;
-  ASSERT_NE(s.find("bluestore_cache_size_hdd (4 GiB) plus RocksDB's onode "
-		   "block cache (512 MiB) plus"), std::string::npos);
+  ASSERT_NE(s.find("bluestore_cache_size_hdd (4 GiB) plus osd_memory_base"),
+	    std::string::npos);
+}
+
+// sharding that gives the onode column family a block cache of its own,
+// of the given type and size
+static std::string onode_cache_sharding(const char* type, const char* size)
+{
+  return std::string("m(3) p(3,0-12) O(3,0-13)=block_cache={type=") + type +
+    ";size=" + size + "} L P";
 }
 
 TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetOnodeCacheTest) {
   if (string(GetParam()) != "bluestore")
     return;
 
-  // the default 3 GiB SSD cache plus osd_memory_base fit in the default
-  // 4 GiB osd_memory_target, but without autotuning RocksDB's own 512 MiB
-  // onode block cache, which the default sharding sets up, makes it cross
+  // without autotuning, a 1 GiB onode block cache is 901 MiB larger than
+  // its bluestore_cache_kv_onode_ratio share of the 3 GiB cache, and that
+  // much more plus osd_memory_base doesn't fit in 4 GiB
+  SetVal(g_conf(), "bluestore_rocksdb_cfs",
+	 onode_cache_sharding("binned_lru", "1G").c_str());
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
   SetVal(g_conf(), "bluestore_cache_autotune", "false");
   SetVal(g_conf(), "bluestore_cache_size_ssd", "3221225472"); // 3 GiB
   SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
   g_conf().apply_changes(nullptr);
-
   StartDeferred(4096);
   std::string s = get_cache_memory_target_alert(store.get());
   std::cout << "cache_memory_target_alert:" << s << std::endl;
   ASSERT_EQ(s, "bluestore_cache_size_ssd (3 GiB) plus RocksDB's onode "
-	    "block cache (512 MiB) plus osd_memory_base (768 MiB) exceeds "
-	    "osd_memory_target (4 GiB) with bluestore_cache_autotune off, "
-	    "suggest enabling bluestore_cache_autotune, lowering "
-	    "bluestore_cache_size_ssd, or raising osd_memory_target");
+	    "block cache beyond its share of that (901 MiB) plus "
+	    "osd_memory_base (768 MiB) exceeds osd_memory_target (4 GiB) "
+	    "with bluestore_cache_autotune off, suggest enabling "
+	    "bluestore_cache_autotune, lowering bluestore_cache_size_ssd, or "
+	    "raising osd_memory_target");
 
-  // a smaller onode block cache, sized when the database opens, fits
-  SetVal(g_conf(), "rocksdb_cache_size", "134217728");        // 128 MiB
+  // a 2 GiB cache, plus the 942 MiB of the onode block cache beyond its
+  // share of that, plus osd_memory_base fit
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "2147483648"); // 2 GiB
   g_conf().apply_changes(nullptr);
   ASSERT_EQ(store->umount(), 0);
   ASSERT_EQ(store->mount(), 0);
+  ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetOnodeLRUCacheTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // an onode block cache that isn't binned_lru counts the same way
+  SetVal(g_conf(), "bluestore_rocksdb_cfs",
+	 onode_cache_sharding("lru", "1G").c_str());
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "3221225472"); // 3 GiB
+  SetVal(g_conf(), "osd_memory_target", "4294967296");        // 4 GiB
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  std::string s = get_cache_memory_target_alert(store.get());
+  std::cout << "cache_memory_target_alert:" << s << std::endl;
+  ASSERT_NE(s.find("bluestore_cache_size_ssd (3 GiB) plus RocksDB's onode "
+		   "block cache beyond its share of that (901 MiB) plus"),
+	    std::string::npos);
+}
+
+TEST_P(StoreTestSpecificAUSize, BluestoreCacheMemoryTargetOnodeCacheShareTest) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // an onode block cache within its share of the cache size (about
+  // 123 MiB of 3 GiB) is already in it: the 3 GiB cache plus
+  // osd_memory_base fit in an osd_memory_target 32 MiB above their sum,
+  // with a 64 MiB onode block cache
+  SetVal(g_conf(), "bluestore_rocksdb_cfs",
+	 onode_cache_sharding("binned_lru", "64M").c_str());
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_cache_autotune", "false");
+  SetVal(g_conf(), "bluestore_cache_size_ssd", "3221225472"); // 3 GiB
+  SetVal(g_conf(), "osd_memory_target", "4060086272");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
   ASSERT_EQ(get_cache_memory_target_alert(store.get()), "");
 }
 

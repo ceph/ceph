@@ -8967,13 +8967,16 @@ void BlueStore::_set_cache_memory_layout()
   const bool autotuned =
     cache_autotune && db->get_priority_cache() != nullptr;
   uint64_t onode = 0;
+  uint64_t onode_extra = 0;
   if (!autotuned) {
     // The default column family sharding gives the onode column family a
-    // block cache of its own, sized by rocksdb_cache_size. Without the
-    // autotuner nothing resizes it, so it adds to cache_size.
-    auto onode_cache = db->get_priority_cache(PREFIX_OBJ);
-    if (onode_cache && onode_cache != db->get_priority_cache()) {
-      onode = onode_cache->get_committed_size();
+    // block cache of its own, and without the autotuner nothing resizes
+    // it. cache_size already holds its bluestore_cache_kv_onode_ratio
+    // share, so only what it has beyond that adds to cache_size.
+    if (int64_t c = db->get_cache_capacity(PREFIX_OBJ); c > 0) {
+      onode = c;
+      const uint64_t share = cache_kv_onode_ratio * cache_size;
+      onode_extra = onode > share ? onode - share : 0;
     }
   }
   std::lock_guard l(qlock);
@@ -8982,6 +8985,7 @@ void BlueStore::_set_cache_memory_layout()
   cache_layout_autotuned = autotuned;
   cache_layout_size = cache_size;
   cache_layout_onode = onode;
+  cache_layout_onode_extra = onode_extra;
   cache_layout_option = cache_size_option;
 }
 
@@ -9007,11 +9011,11 @@ void BlueStore::_check_cache_memory_target_alert()
   // about osd_memory_base for itself, plus its caches. When they are
   // autotuned, the autotuner (with TCMalloc) shrinks them toward
   // osd_memory_target, but never below osd_memory_cache_min. When they
-  // are not, they fill up to cache_size, plus RocksDB's own onode block
-  // cache when there is one. When that plus osd_memory_base exceeds
-  // osd_memory_target, the OSD is expected to use more memory than the
-  // target, which cephadm budgets host memory by and containers derive
-  // from their memory limit.
+  // are not, they fill up to cache_size, plus whatever RocksDB's own onode
+  // block cache has beyond its share of that. When that plus
+  // osd_memory_base exceeds osd_memory_target, the OSD is expected to use
+  // more memory than the target, which cephadm budgets host memory by and
+  // containers derive from their memory limit.
   const uint64_t target =
     cct->_conf.get_val<Option::size_t>("osd_memory_target");
   const uint64_t base =
@@ -9036,7 +9040,7 @@ void BlueStore::_check_cache_memory_target_alert()
     return;
   }
   const uint64_t caches = cache_layout_autotuned ? cache_min :
-    cache_layout_size + cache_layout_onode;
+    cache_layout_size + cache_layout_onode_extra;
   if (fits(caches)) {
     return;
   }
@@ -9057,9 +9061,9 @@ void BlueStore::_check_cache_memory_target_alert()
     ss << "osd_memory_cache_min (" << size(cache_min) << ")";
   } else {
     ss << cache_layout_option << " (" << size(cache_layout_size) << ")";
-    if (cache_layout_onode) {
-      ss << " plus RocksDB's onode block cache ("
-	 << size(cache_layout_onode) << ")";
+    if (cache_layout_onode_extra) {
+      ss << " plus RocksDB's onode block cache beyond its share of that ("
+	 << size(cache_layout_onode_extra) << ")";
     }
   }
   ss << " plus osd_memory_base (" << size(base)
@@ -9083,6 +9087,8 @@ void BlueStore::_check_cache_memory_target_alert()
     } else if (fits(cache_min_lowest)) {
       fixes.push_back(enable + " with a lower osd_memory_cache_min");
     }
+    // a smaller cache_size leaves more of a fixed-size onode block cache
+    // beyond its share, so it helps only if that cache alone fits
     if (fits(cache_layout_onode)) {
       fixes.push_back(std::string("lowering ") + cache_layout_option);
     }

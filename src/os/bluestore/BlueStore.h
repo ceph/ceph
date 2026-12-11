@@ -2223,6 +2223,7 @@ private:
   bool cache_layout_autotuned = false; ///< the cache autotuner sizes them
   uint64_t cache_layout_size = 0;      ///< cache_size
   uint64_t cache_layout_onode = 0;     ///< RocksDB's own onode block cache
+  uint64_t cache_layout_onode_extra = 0; ///< the part beyond its share
   const char* cache_layout_option = "bluestore_cache_size"; ///< set cache_size
   std::queue <std::pair<ceph::mono_clock::time_point, bool>> slow_op_event_queue;
   size_t slow_op_event_count = 0;

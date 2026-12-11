@@ -425,6 +425,13 @@ public:
     return nullptr;
   }
 
+  /// Capacity of the block cache that the column family for prefix has of
+  /// its own, whatever its type; 0 if it shares the default block cache or
+  /// has none.
+  virtual int64_t get_cache_capacity(const std::string& prefix) const {
+    return -EOPNOTSUPP;
+  }
+
 
 
   virtual ~KeyValueDB() {}
