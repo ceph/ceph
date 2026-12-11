@@ -138,7 +138,9 @@ public:
 
   void insert_user(utime_t& timestamp, const rgw_user& user, rgw_usage_log_entry& entry) {
     lock.lock();
-    if (timestamp.sec() > round_timestamp + 3600)
+    // Use >= so the first second of a new hour (HH:00:00) starts that hour's
+    // bucket rather than remaining filed under the previous hour.
+    if (timestamp.sec() >= round_timestamp.sec() + 3600)
       recalc_round_timestamp(timestamp);
     entry.epoch = round_timestamp.sec();
     bool account;
