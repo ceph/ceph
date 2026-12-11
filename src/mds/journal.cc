@@ -1306,6 +1306,18 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	}
       }
 
+      /* The journal has the root inode only when this rank changed it. A
+       * rank other than the root rank starts with a root inode whose
+       * fragtree has only 0/0. On the root rank, the fragtree can be older
+       * than a dirfrag that another rank split. Make the fragtree agree
+       * with the dirfrag of the root in the journal.
+       */
+      if (diri->is_root() && !diri->dirfragtree.is_leaf(lp.frag)) {
+        dout(10) << "EMetaBlob.replay force " << lp.frag << " to leaf of "
+                 << diri->dirfragtree << " on " << *diri << dendl;
+        diri->dirfragtree.force_to_leaf(g_ceph_context, lp.frag);
+      }
+
       // create the dirfrag
       dir = diri->get_or_open_dirfrag(mds->mdcache, lp.frag);
 

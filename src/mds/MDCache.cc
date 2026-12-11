@@ -704,10 +704,20 @@ void MDCache::open_root_inode(MDSContext *c)
                 c->complete(r);
                 return;
               }
-              CDir *rootdir = root->get_or_open_dirfrag(this, frag_t());
-              ceph_assert(rootdir);
-              adjust_subtree_auth(rootdir, mds->get_nodeid());
-              rootdir->fetch(c);
+              /* The root rank starts after all ranks stopped, so all
+               * dirfrags of the root are its own. The root can be
+               * fragmented.
+               */
+              frag_vec_t leaves;
+              root->dirfragtree.get_leaves(leaves);
+              MDSGatherBuilder gather(g_ceph_context, c);
+              for (const auto& fg : leaves) {
+                CDir *rootdir = root->get_or_open_dirfrag(this, fg);
+                ceph_assert(rootdir);
+                adjust_subtree_auth(rootdir, mds->get_nodeid());
+                rootdir->fetch(gather.new_sub());
+              }
+              gather.activate();
             })
           )
         );
@@ -752,22 +762,43 @@ void MDCache::open_root()
     return;
   }
   if (mds->get_nodeid() == mds->mdsmap->get_root()) {
-    ceph_assert(root->is_auth());  
-    CDir *rootdir = root->get_or_open_dirfrag(this, frag_t());
-    ceph_assert(rootdir);
-    if (!rootdir->is_subtree_root())
-      adjust_subtree_auth(rootdir, mds->get_nodeid());   
-    if (!rootdir->is_complete()) {
-      rootdir->fetch(new C_MDS_RetryOpenRoot(this));
-      return;
+    ceph_assert(root->is_auth());
+    // MDSRank::active_start() calls this function when the root rank
+    // becomes up:active after up:creating or up:starting. Then all
+    // dirfrags of the root are its own, and create_empty_hierarchy() or
+    // open_root_inode() opened each leaf dirfrag of the root.
+    // C_MDS_RetryOpenRoot also calls this function after a failover, for
+    // example when populate_mydir() must fetch the MDS directory (see
+    // MDSRank::recovery_done()). Then other ranks can own dirfrags of the
+    // root. Thus use get_dirfrag(): do not open a dirfrag that is not in
+    // the cache, because the new dirfrag would be auth on this rank, also
+    // if another rank owns it. Skip a dirfrag of another rank.
+    frag_vec_t leaves;
+    root->dirfragtree.get_leaves(leaves);
+    for (const auto& fg : leaves) {
+      CDir *rootdir = root->get_dirfrag(fg);
+      if (!rootdir) {
+        dout(10) << "open_root: dirfrag " << fg << " of the root is not in"
+                 << " cache, skipping" << dendl;
+        continue;
+      }
+      if (!rootdir->is_subtree_root())
+        adjust_subtree_auth(rootdir, mds->get_nodeid());
+      if (!rootdir->is_auth())
+        continue;
+      if (!rootdir->is_complete()) {
+        rootdir->fetch(new C_MDS_RetryOpenRoot(this));
+        return;
+      }
     }
   } else {
     ceph_assert(!root->is_auth());
-    CDir *rootdir = root->get_dirfrag(frag_t());
-    if (!rootdir) {
+    // A fragmented root has no dirfrag 0/0. Path traversal opens the
+    // dirfrags that this rank needs.
+    if (root->dirfragtree.is_leaf(frag_t()) && !root->get_dirfrag(frag_t())) {
       open_remote_dirfrag(root, frag_t(), new C_MDS_RetryOpenRoot(this));
       return;
-    }    
+    }
   }
 
   if (!myin) {
@@ -2766,6 +2797,21 @@ ESubtreeMap *MDCache::create_subtree_map()
     }
   }
 
+  /* The root rank keeps each dirfrag of a fragmented root in its cache,
+   * also the dirfrags of other ranks (see trim()). Journal these like
+   * bounds, so that they are in the cache again after replay. Else, after
+   * a failover, the root rank ignores the claims of the other ranks in
+   * resolve and opens these dirfrags as its own.
+   */
+  if (root && mds->get_nodeid() == mds->mdsmap->get_root()) {
+    for (const auto& dir : root->get_dirfrags()) {
+      if (dir->get_dir_auth().first != mds->get_nodeid()) {
+        dout(15) << " root dirfrag of other rank " << *dir << dendl;
+        dirs_to_add[dir->dirfrag()] = dir;
+      }
+    }
+  }
+
   for (auto &p : dirs_to_add) {
     CDir *dir = p.second;
     le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
@@ -2798,10 +2844,12 @@ void MDCache::resolve_start(MDSContext *resolve_done_)
     // if we don't have the root dir, adjust it to UNKNOWN.  during
     // resolve we want mds0 to explicit claim the portion of it that
     // it owns, so that anything beyond its bounds get left as
-    // unknown.
-    CDir *rootdir = root->get_dirfrag(frag_t());
-    if (rootdir)
-      adjust_subtree_auth(rootdir, CDIR_AUTH_UNKNOWN);
+    // unknown.  A rank other than the root rank can own dirfrags of a
+    // fragmented root: keep these.
+    for (const auto& rootdir : root->get_dirfrags()) {
+      if (rootdir->get_dir_auth().first != mds->get_nodeid())
+        adjust_subtree_auth(rootdir, CDIR_AUTH_UNKNOWN);
+    }
   }
   resolve_gather = recovery_set;
 
@@ -3953,6 +4001,18 @@ void MDCache::recalc_auth_bits(bool replay)
     if (p->first->dir_auth.first == mds->get_nodeid())
       subtree_inodes.insert(p->first->inode);
   }
+
+  /* The walk below clears the dirty scatter locks of each non-auth inode
+   * that it reaches through a dentry. It does not reach the root inode,
+   * because the root inode has no dentry. A rank other than the root rank
+   * can replay the import and the export of a dirfrag of the root. The
+   * replay of the dirty dirfrag marks the scatter locks of the root inode
+   * dirty. Clear them as for each other non-auth inode. Do not clear them
+   * when this rank is the auth of a dirfrag of the root: the root rank
+   * must gather the data of that dirfrag.
+   */
+  if (!replay && root && !root->is_auth() && subtree_inodes.count(root) == 0)
+    root->clear_scatter_dirty();
 
   // this walks the entire cache under mds_lock
   uint64_t count = 0;
@@ -7359,6 +7419,12 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
   if (mds->is_stopping() && root) {
     auto&& ls = root->get_dirfrags();
     for (const auto& dir : ls) {
+      /* A rank other than the root rank exports its dirfrags of the root
+       * (see shutdown_pass()). If it trims such a dirfrag, no rank is the
+       * auth of the dirfrag.
+       */
+      if (dir->is_auth() && mds->get_nodeid() != mds->mdsmap->get_root())
+        continue;
       if (dir->get_num_ref() == 1) { // subtree pin
 	trim_dirfrag(dir, 0, expiremap);
         ++trimmed;
@@ -7762,12 +7828,26 @@ void MDCache::trim_non_auth()
       CInode *in = p->second;
       ++p;
       if (!in->is_auth()) {
+	/* A rank other than the root rank can be the auth of dirfrags of
+	 * the root, also when the root inode is not auth. Keep these
+	 * dirfrags and the root inode.
+	 */
+	bool keep_inode = false;
 	auto&& ls = in->get_dirfrags();
 	for (const auto& dir : ls) {
+	  if (dir->is_auth()) {
+	    dout(10) << " keeping auth " << *dir << dendl;
+	    keep_inode = true;
+	    continue;
+	  }
 	  dout(10) << " removing " << *dir << dendl;
 	  ceph_assert(dir->get_num_ref() == 1);  // SUBTREE
 	  remove_subtree(dir);
 	  in->close_dirfrag(dir->dirfrag().frag);
+	}
+	if (keep_inode) {
+	  dout(10) << " keeping " << *in << dendl;
+	  continue;
 	}
 	dout(10) << " removing " << *in << dendl;
 	ceph_assert(!in->get_parent_dn());
@@ -11366,7 +11446,9 @@ void MDCache::handle_discover_reply(const cref_t<MDiscoverReply> &m)
     if (next == MDiscoverReply::DIR) {
       decode_replica_dir(curdir, p, cur, mds_rank_t(m->get_source().num()), finished);
       if (cur->ino() == m->get_base_ino() && curdir->get_frag() != m->get_base_dir_frag()) {
-	ceph_assert(m->get_wanted_base_dir());
+	// The discover of a base inode gets the dirfrag that contains frag
+	// 0/0, for example a dirfrag of a fragmented root.
+	ceph_assert(m->get_wanted_base_dir() || cur->is_base());
 	cur->take_dir_waiting(m->get_base_dir_frag(), finished);
       }
     } else {
@@ -13167,7 +13249,12 @@ void MDCache::rollback_uncommitted_fragments()
     MutationRef mut(new MutationImpl());
     mut->ls = mds->mdlog->get_current_segment();
     EFragment *le = new EFragment(mds->mdlog, EFragment::OP_ROLLBACK, p->first, uf.bits);
-    bool diri_auth = (diri->authority() != CDIR_AUTH_UNDEF);
+    /* After replay, the authority of a base inode is known on each rank.
+     * Only the root rank is the auth of the root inode.
+     */
+    bool diri_auth = diri->is_base() ?
+      (diri->authority().first == mds->get_nodeid()) :
+      (diri->authority() != CDIR_AUTH_UNDEF);
 
     frag_vec_t old_frags;
     diri->dirfragtree.get_leaves_under(p->first.frag, old_frags);
@@ -13219,7 +13306,10 @@ void MDCache::rollback_uncommitted_fragments()
       auto pi = diri->project_inode(mut);
       pi.inode->version = diri->pre_dirty();
       predirty_journal_parents(mut, &le->metablob, diri, 0, PREDIRTY_PRIMARY);
-      le->metablob.add_primary_dentry(diri->get_projected_parent_dn(), diri, true);
+      if (diri->is_base()) // the root has no parent dentry
+        le->metablob.add_root(true, diri);
+      else
+        le->metablob.add_primary_dentry(diri->get_projected_parent_dn(), diri, true);
     } else {
       mds->locker->mark_updated_scatterlock(&diri->dirfragtreelock);
       mut->ls->dirty_dirfrag_dirfragtree.push_back(&diri->item_dirty_dirfrag_dirfragtree);
