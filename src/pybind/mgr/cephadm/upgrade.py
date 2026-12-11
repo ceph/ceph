@@ -410,6 +410,7 @@ class CephadmUpgrade:
         'UPGRADE_INVALID_CRUSH_BUCKET',
         'UPGRADE_OSD_NO_VERSION',
         'UPGRADE_KEY_ROTATION',
+        'UPGRADE_LOCKBOX_KEY_ROTATION',
         'UPGRADE_INCOMPATIBLE_HOST_CPU'
     ]
 
@@ -2399,7 +2400,29 @@ class CephadmUpgrade:
                 return False
             return True
 
+        def _rotate_lockbox_secret(osd_name: str, lockbox_auth_entity: str) -> bool:
+            # just a wrapper mostly for failing the upgrade in the
+            # expected way if the rotation fails
+            try:
+                logger.info('Rotating lockbox keyring %s for osd %s', lockbox_auth_entity, osd_name)
+                self.mgr.rotate_generic_auth_entity(lockbox_auth_entity)
+            except Exception as e:
+                self._fail_upgrade('UPGRADE_LOCKBOX_KEY_ROTATION', {
+                    'severity': 'warning',
+                    'summary': f'Rotation of lockbox secret for daemon {osd_name} failed.',
+                    'count': 1,
+                    'detail': [
+                        'Upgrade lockbox secret rotation for osd: '
+                        f'{osd_name} (auth entity {lockbox_auth_entity}) failed: {e}'
+                    ],
+                })
+                logger.error(f'Exception during rotation of osd lockbox keyring: {str(e)}')
+                return False
+            return True
+
         insecure_key_daemons: List[str] = []
+        # mapping OSD names to lockbox secret auth entitity names
+        insecure_lockbox_keyring_osds: Dict[str, str] = {}
         if to_upgrade and to_upgrade[0][0].daemon_type in ['osd', 'mds']:
             # for tracking if we need to rotate the keyring of an OSD/MDS daemon
             # Since https://github.com/ceph/ceph/commit/63839dc9960fdf069c2032eb1a0df9c9540005b2
@@ -2411,6 +2434,16 @@ class CephadmUpgrade:
             health_checks: Dict[str, Any] = json.loads(self.mgr.get('health')['json']).get('checks')
             insecure_service_key_warnings: Dict[str, Union[Dict[str, str], List[Dict[str, str]]]] = \
                 health_checks.get('AUTH_INSECURE_SERVICE_KEY_TYPE', {})
+            # for handling of OSD lockbox keyrings which cephadm can rotate and redeploy
+            insecure_client_key_warnings: Dict[str, Union[Dict[str, str], List[Dict[str, str]]]] = \
+                health_checks.get('AUTH_INSECURE_CLIENT_KEY_TYPE', {})
+            # need osd uuid map to map OSD ids to lockbox keyrings
+            osd_uuid_map = self.mgr.get_osd_uuid_map()
+            # flipping the key/value so we can index on the uuid instead of
+            # looping through the dict for every lockbox key warning
+            uuid_to_osd_id_map: Dict[str, str] = {
+                osd_uuid: str(osd_id) for osd_id, osd_uuid in osd_uuid_map.items()
+            }
             # ignoring type on this next line as mypy will complain that
             # List[Dict[str, str]] != Union[Dict[str, str], List[Dict[str, str]]]
             # but we're expecting this entry in the dict to be List[Dict[str, str]]
@@ -2431,6 +2464,29 @@ class CephadmUpgrade:
                             'Failed to get daemon name from insecure key warning %s: %s',
                             msg, str(e)
                         )
+            insecure_client_key_details: List[Dict[str, str]] = insecure_client_key_warnings.get('detail', [])  # type: ignore
+            for detail in insecure_client_key_details:
+                # expecting the same format as the service key warnings just in this
+                # case we're looking for only "client.osd-lockbox.<osd-uuid>" entities
+                msg = detail.get('message', '')
+                if msg and 'using insecure key' in msg:
+                    try:
+                        client_name = msg.split(' ')[1]
+                        if 'client.osd-lockbox.' not in client_name:
+                            continue
+                        uuid = client_name.split('client.osd-lockbox.')[1]
+                        if uuid not in uuid_to_osd_id_map:
+                            logger.error(
+                                f'Found lockbox key for osd with uuid {uuid} not found in osd uuid map'
+                            )
+                            continue
+                        osd_name = 'osd.' + str(uuid_to_osd_id_map[uuid])
+                        insecure_lockbox_keyring_osds[osd_name] = client_name
+                    except Exception as e:
+                        logger.error(
+                            'Failed to get lockbox key from insecure key warning %s: %s',
+                            msg, str(e)
+                        )
 
         for d_entry in to_upgrade:
             if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:
@@ -2441,6 +2497,16 @@ class CephadmUpgrade:
             daemon = d_entry[0]
             daemon_spec = CephadmDaemonDeploySpec.from_daemon_description(daemon)
 
+            if daemon_spec.daemon_type == 'osd' and daemon_spec.name() in insecure_lockbox_keyring_osds:
+                # this daemon has a lockbox keyring using an old cipher. This warning
+                # shows up under the warning for client keys but cephadm can handle
+                # rotating it and updating it while upgrading the OSD. If _rotate_lockbox_secret
+                # fails it will mark the upgrade as failed before returning
+                if not _rotate_lockbox_secret(
+                    daemon_spec.name(),
+                    insecure_lockbox_keyring_osds[daemon_spec.name()]
+                ):
+                    return
             if daemon_spec.daemon_type in ['osd', 'mds'] and daemon_spec.name() in insecure_key_daemons:
                 # if _rotate_key fails fails it will mark the upgrade as
                 # failed and return False. Otherwise returns True
