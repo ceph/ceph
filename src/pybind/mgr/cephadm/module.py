@@ -5002,6 +5002,33 @@ Then run the following:
             and bool(nvmeof_spec.group)
         )
 
+    def _reject_nvmeof_group_change(self, nvmeof_spec: NvmeofServiceSpec) -> None:
+        """
+        Changing or clearing the NVMe-oF group on an existing service leaves
+        gateways registered under the old group (NVMEOF_GATEWAY_DOWN) because
+        redeploy reuses daemon IDs while creating under the new group. Require
+        remove+reapply so post_remove can delete the old mon registrations.
+        Adding a group to a previously groupless service remains allowed.
+        """
+        existing_spec = self.spec_store.active_specs.get(nvmeof_spec.service_name())
+        if existing_spec is None or existing_spec.service_type != 'nvmeof':
+            return
+
+        existing_nvmeof_spec = cast(NvmeofServiceSpec, existing_spec)
+        old_group = existing_nvmeof_spec.group or ''
+        new_group = nvmeof_spec.group or ''
+        if old_group == new_group:
+            return
+        if self._is_adding_nvmeof_group_to_existing_service(nvmeof_spec):
+            return
+
+        raise OrchestratorError(
+            f"Cannot change NVMe-oF group from '{old_group}' to '{new_group}' on "
+            f"service {nvmeof_spec.service_name()}. Remove the service with "
+            f"'ceph orch rm {nvmeof_spec.service_name()}' and re-apply with the "
+            "desired group so existing gateways are cleaned up."
+        )
+
     def _check_and_migrate_legacy_rgw_frontend_ssl_field(self, spec: ServiceSpec) -> None:
         """
         Strictly validate and migrate RGW's legacy ``rgw_frontend_ssl_certificate``
@@ -5166,6 +5193,7 @@ Then run the following:
                 self.log.debug(f"{e}")
                 raise
             assert nvmeof_spec.service_id is not None  # for mypy
+            self._reject_nvmeof_group_change(nvmeof_spec)
             if nvmeof_spec.group and not nvmeof_spec.service_id.endswith(nvmeof_spec.group):
                 if not self._is_adding_nvmeof_group_to_existing_service(nvmeof_spec):
                     raise OrchestratorError(
