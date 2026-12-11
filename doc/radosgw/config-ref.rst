@@ -286,6 +286,9 @@ Keystone Settings
 .. confval:: rgw_keystone_admin_user
 .. confval:: rgw_keystone_admin_password
 .. confval:: rgw_keystone_admin_password_path
+.. confval:: rgw_keystone_admin_application_credential_id
+.. confval:: rgw_keystone_admin_application_credential_secret
+.. confval:: rgw_keystone_admin_application_credential_secret_path
 .. confval:: rgw_keystone_accepted_roles
 .. confval:: rgw_keystone_token_cache_size
 .. confval:: rgw_keystone_verify_ssl
@@ -305,6 +308,9 @@ Barbican Settings
 .. confval:: rgw_barbican_url
 .. confval:: rgw_keystone_barbican_user
 .. confval:: rgw_keystone_barbican_password
+.. confval:: rgw_keystone_barbican_application_credential_id
+.. confval:: rgw_keystone_barbican_application_credential_secret
+.. confval:: rgw_keystone_barbican_application_credential_secret_path
 .. confval:: rgw_keystone_barbican_tenant
 .. confval:: rgw_keystone_barbican_project
 .. confval:: rgw_keystone_barbican_domain

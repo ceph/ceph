@@ -881,6 +881,49 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_keystone_admin_application_credential_id
+  type: str
+  level: advanced
+  desc: Keystone application credential ID for the RGW service user.
+  fmt_desc: The ID of a Keystone application credential used by RGW to obtain
+    its service (admin) token via the Keystone v3 ``application_credential``
+    authentication method. When set, it takes precedence over the
+    ``rgw_keystone_admin_user``/password based authentication, and the
+    ``rgw_keystone_admin_project``, ``rgw_keystone_admin_tenant`` and
+    ``rgw_keystone_admin_domain`` options are ignored, because the scope is
+    defined by the application credential itself.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_admin_application_credential_secret_path
+  with_legacy: true
+- name: rgw_keystone_admin_application_credential_secret
+  type: str
+  level: advanced
+  desc: Keystone application credential secret for the RGW service user.
+  fmt_desc: The secret of the Keystone application credential configured with
+    ``rgw_keystone_admin_application_credential_id``. It is preferred to
+    instead configure ``rgw_keystone_admin_application_credential_secret_path``
+    to avoid exposing the secret.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_admin_application_credential_id
+  with_legacy: true
+- name: rgw_keystone_admin_application_credential_secret_path
+  type: str
+  level: advanced
+  desc: Path to a file containing the Keystone application credential secret
+    for the RGW service user.
+  fmt_desc: Path to a file containing the secret of the Keystone application
+    credential configured with ``rgw_keystone_admin_application_credential_id``.
+    Takes precedence over ``rgw_keystone_admin_application_credential_secret``.
+    The file is read each time a new token is requested.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_admin_application_credential_id
+  with_legacy: true
 - name: rgw_keystone_admin_tenant
   type: str
   level: advanced
@@ -964,6 +1007,48 @@ options:
   fmt_desc: The password associated with the `Barbican`_ user.
   services:
   - rgw
+  with_legacy: true
+- name: rgw_keystone_barbican_application_credential_id
+  type: str
+  level: advanced
+  desc: Keystone application credential ID to access barbican secrets.
+  fmt_desc: The ID of a Keystone application credential with access to the
+    `Barbican`_ secrets used for `Encryption`_. When set, it takes precedence
+    over the ``rgw_keystone_barbican_user``/password based authentication,
+    and the ``rgw_keystone_barbican_project``, ``rgw_keystone_barbican_tenant``
+    and ``rgw_keystone_barbican_domain`` options are ignored, because the
+    scope is defined by the application credential itself.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_barbican_application_credential_secret_path
+  with_legacy: true
+- name: rgw_keystone_barbican_application_credential_secret
+  type: str
+  level: advanced
+  desc: Keystone application credential secret to access barbican secrets.
+  fmt_desc: The secret of the Keystone application credential configured with
+    ``rgw_keystone_barbican_application_credential_id``. It is preferred to
+    instead configure ``rgw_keystone_barbican_application_credential_secret_path``
+    to avoid exposing the secret.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_barbican_application_credential_id
+  with_legacy: true
+- name: rgw_keystone_barbican_application_credential_secret_path
+  type: str
+  level: advanced
+  desc: Path to a file containing the Keystone application credential secret
+    to access barbican secrets.
+  fmt_desc: Path to a file containing the secret of the Keystone application
+    credential configured with ``rgw_keystone_barbican_application_credential_id``.
+    Takes precedence over ``rgw_keystone_barbican_application_credential_secret``.
+    The file is read each time a new token is requested.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_barbican_application_credential_id
   with_legacy: true
 - name: rgw_keystone_barbican_tenant
   type: str
