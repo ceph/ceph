@@ -657,6 +657,15 @@ private:
     }
   }
   void add_quiesce(CInode* parent, CInode* in);
+  /**
+   * Return true if dir is on the path of a live quiesce_path request of
+   * this rank: dir is a parent dirfrag of the quiesce root or of one of
+   * its ancestors. The request keeps an auth pin on each dentry of the
+   * path until the set is released. An export or a fragment operation of
+   * dir cannot freeze, and the dirfrags that freeze block the other
+   * requests in them.
+   */
+  bool is_on_quiesce_path(const CDir* dir);
 
   struct LockPathConfig {
     using Lifetime = std::chrono::milliseconds;
@@ -1446,6 +1455,9 @@ private:
 
   // -- requests --
   std::unordered_map<metareqid_t, MDRequestRef> active_requests;
+  // the root inode of each live CEPH_MDS_OP_QUIESCE_PATH request that
+  // found its root (see is_on_quiesce_path())
+  std::map<metareqid_t, inodeno_t> quiesce_path_roots;
 
   // -- recovery --
   std::set<mds_rank_t> recovery_set;
@@ -1633,6 +1645,19 @@ private:
   void rollback_uncommitted_fragment(dirfrag_t basedirfrag, frag_vec_t&& old_frags);
 
   void quiesce_overdrive_fragmenting_async(CDir* dir);
+  /**
+   * Cancel each export that is not frozen yet
+   * and that freezes a dirfrag of the path of the quiesce root in. Look
+   * at each dirfrag from the parent dirfrag of in up to the root
+   * directory.
+   */
+  void quiesce_overdrive_path(CInode* in);
+  /**
+   * If dir is in a tree that freezes for an export, cancel that export if
+   * it is not frozen yet. Do it asynchronously: the caller can be on the
+   * unfreeze waiter list.
+   */
+  void quiesce_overdrive_export_async(CDir* dir);
   void dispatch_quiesce_path(const MDRequestRef& mdr);
   void dispatch_quiesce_inode(const MDRequestRef& mdr);
 

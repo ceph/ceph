@@ -10473,6 +10473,8 @@ void MDCache::request_cleanup(const MDRequestRef& mdr)
 
   // remove from map
   active_requests.erase(mdr->reqid);
+  if (mdr->internal_op == CEPH_MDS_OP_QUIESCE_PATH)
+    quiesce_path_roots.erase(mdr->reqid);
 
   // queue next replay op?
   if (mdr->is_queued_for_replay() && !mdr->get_queued_next_replay_op()) {
@@ -14743,6 +14745,67 @@ void MDCache::add_quiesce(CInode* parent, CInode* in)
   }
 }
 
+/* Call f for each dirfrag on the path of the quiesce root in: the parent
+ * dirfrag of in, then the parent dirfrag of each ancestor, up to the root
+ * directory. Stop when f returns true.
+ */
+template <typename F>
+static void for_each_quiesce_path_dirfrag(CInode* in, F&& f)
+{
+  for (CDir* d = in->get_parent_dir(); d; d = d->get_inode()->get_parent_dir()) {
+    if (f(d))
+      return;
+  }
+}
+
+bool MDCache::is_on_quiesce_path(const CDir* dir)
+{
+  /* The quiesce_path request keeps an rdlock and an auth pin on each
+   * dentry of its path, from / to the quiesce root. Each dirfrag on this
+   * chain that is auth here holds such a pinned dentry, also above a
+   * subtree bound. An export or a fragment operation of it cannot freeze.
+   * An export of a dirfrag that is not on the chain does not hold a
+   * dirfrag of the chain in its tree.
+   */
+  bool found = false;
+  for (const auto& [reqid, ino] : quiesce_path_roots) {
+    CInode* in = get_inode(ino);
+    if (!in)
+      continue;
+    for_each_quiesce_path_dirfrag(in, [dir, &found](CDir* d) {
+      found = (d == dir);
+      return found;
+    });
+    if (found)
+      return true;
+  }
+  return false;
+}
+
+void MDCache::quiesce_overdrive_path(CInode* in)
+{
+  for_each_quiesce_path_dirfrag(in, [this](CDir* dir) {
+    // the root of an export that freezes a dirfrag of the chain is on the
+    // chain too
+    migrator->quiesce_overdrive_export(dir);
+    return false;
+  });
+}
+
+void MDCache::quiesce_overdrive_export_async(CDir* dir)
+{
+  if (!dir || !dir->is_freezing_tree()) {
+    return;
+  }
+  const dirfrag_t df = dir->freeze_tree_state->dir->dirfrag();
+  dout(20) << __func__ << ": will check the export of " << df << dendl;
+  mds->queue_waiter(new MDSInternalContextWrapper(mds, new LambdaContext([this, df]() {
+    if (CDir* root = get_dirfrag(df); root) {
+      migrator->quiesce_overdrive_export(root);
+    }
+  })));
+}
+
 void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
 {
   if (!mds->is_active()) {
@@ -14777,8 +14840,11 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
   int r = path_traverse(mdr, cf, mdr->get_filepath(), ptflags, nullptr, &rooti, &curdir);
   if (r > 0) {
     // since we may be on the unfreeze waiter list,
-    // we should abort fragmenting asynchronously
+    // we should abort fragmenting and exporting asynchronously
     quiesce_overdrive_fragmenting_async(curdir);
+    if (!qfinisher->quarantine) {
+      quiesce_overdrive_export_async(curdir);
+    }
     return;
   } else if (r < 0) {
     mds->server->respond_to_request(mdr, r);
@@ -14786,6 +14852,20 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
   }
 
   auto rootino = rooti->ino();
+
+  /* An export of a dirfrag on the path of the quiesce root waits in the
+   * freeze step until the set is released: this request keeps auth pins
+   * on the dentries of the path, and the quiesce keeps auth pins below
+   * the root. While the tree freezes, the other requests in it wait too.
+   * Cancel such an export if it is not frozen yet, and do not start a new
+   * one (see Migrator::export_dir()). The quiesce of a quarantine holds
+   * no auth pins: its path is the inode number of the root, without
+   * dentries.
+   */
+  if (!qfinisher->quarantine &&
+      quiesce_path_roots.try_emplace(mdr->reqid, rootino).second) {
+    quiesce_overdrive_path(rooti);
+  }
 
   {
     int myrc = 0;
