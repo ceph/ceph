@@ -11,7 +11,7 @@ test_maintenance_enter_exit.py        TestMaintenanceEnterExit:
                                       ceph orch host maintenance enter/exit
 
 test_ok_to_stop.py                    TestOkToStop:
-                                      ceph orch host maintenance ok-to-stop
+                                      ceph orch host ok-to-stop
 """
 
 import json
@@ -72,8 +72,29 @@ class HostManagementTestCase(CephadmTestCase):
                 return d['hostname']
         raise AssertionError(f'could not locate active mgr {active!r}')
 
+    def standby_mgr_host(self) -> str:
+        active = self.ceph_json('mgr', 'dump')['active_name']
+        standby = [
+            d['hostname']
+            for d in self.orch_ps(daemon_type='mgr')
+            if d['daemon_id'] != active
+        ]
+        self.assertTrue(standby, 'expected at least one host with a standby mgr')
+        return standby[0]
+
     # ------------------------------------------------------------------
     # cluster state
     # ------------------------------------------------------------------
     def health_ok(self) -> bool:
         return self.ceph('health', check=False).out.strip() == 'HEALTH_OK'
+
+    def all_pgs_active_clean(self) -> bool:
+        summary = self.ceph_json('pg', 'stat')['pg_summary']
+        clean = self._pgs_in_state('active+clean')
+        return clean == summary['num_pgs']
+
+    def _pgs_in_state(self, state: str) -> int:
+        summary = self.ceph_json('pg', 'stat')['pg_summary']
+        return sum(
+            s['num'] for s in summary['num_pg_by_state'] if s['name'] == state
+        )
