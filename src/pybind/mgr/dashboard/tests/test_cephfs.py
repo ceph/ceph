@@ -63,6 +63,82 @@ class CephFsTest(ControllerTestCase):
         self.assertEqual(mds_versions['bar'], ['foo'])
 
 
+class CephFsStatusRankTableTest(unittest.TestCase):
+    """The rank table of fs_status() for ranks that drain or are drained."""
+
+    @staticmethod
+    def _mgr_get(fs_map):
+        def get(key):
+            return {
+                'fs_map': fs_map,
+                'df': {'pools': [{'id': 1, 'stats': {'stored': 0, 'max_avail': 0}},
+                                 {'id': 2, 'stats': {'stored': 0, 'max_avail': 0}}]},
+                'osd_map': {'pools': [{'pool': 1, 'pool_name': 'meta'},
+                                      {'pool': 2, 'pool_name': 'data'}]},
+            }[key]
+        return get
+
+    @staticmethod
+    def _fs_map(in_ranks, up, drained, draining):
+        info = {}
+        for rank, (gid, state) in up.items():
+            info[f'gid_{gid}'] = {'gid': gid, 'name': f'mds{rank}', 'rank': rank,
+                                  'state': state}
+        return {
+            'filesystems': [{
+                'id': 1,
+                'mdsmap': {
+                    'fs_name': 'a',
+                    'in': in_ranks,
+                    'up': {f'mds_{r}': gid for r, (gid, _) in up.items()},
+                    'failed': [],
+                    'draining': draining,
+                    'drained': drained,
+                    'info': info,
+                    'metadata_pool': 1,
+                    'data_pools': [2],
+                    'flags_state': {},
+                },
+            }],
+            'standbys': [],
+        }
+
+    def _ranks(self, fs_map, rate=5.0):
+        with patch.object(mgr, 'get', side_effect=self._mgr_get(fs_map)), \
+                patch.object(mgr, 'get_unlabeled_counter_latest', return_value=1), \
+                patch.object(mgr, 'get_metadata', return_value=None), \
+                patch('dashboard.controllers.cephfs.CephService.get_rate',
+                      return_value=rate):
+            return CephFS().fs_status(1)['cephfs']['ranks']
+
+    def test_draining_and_drained_ranks(self):
+        # rank 0 drains and stays up:active, rank 1 is up:draining, rank 2
+        # is drained and held, rank 3 has no daemon and is not drained
+        fs_map = self._fs_map(in_ranks=[0, 1, 2, 3],
+                              up={0: (10, 'up:active'), 1: (11, 'up:draining')},
+                              drained=[2], draining=[0, 1, 2])
+        ranks = self._ranks(fs_map)
+        self.assertEqual([(r['rank'], r['state']) for r in ranks],
+                         [(0, 'active'), (1, 'draining'), (2, 'drained'), (3, 'failed')])
+        self.assertEqual([r['activity'] for r in ranks], [5.0, 5.0, 0.0, 0.0])
+        self.assertEqual([r['mds'] for r in ranks], ['mds0', 'mds1', '', ''])
+
+    def test_drained_rank_that_is_not_held(self):
+        # the drain of rank 1 is cleared: it is only in the drained set
+        fs_map = self._fs_map(in_ranks=[0, 1], up={0: (10, 'up:active')},
+                              drained=[1], draining=[])
+        ranks = self._ranks(fs_map)
+        self.assertEqual([(r['rank'], r['state']) for r in ranks],
+                         [(0, 'active'), (1, 'drained')])
+
+    def test_no_drain(self):
+        fs_map = self._fs_map(in_ranks=[0, 1], up={0: (10, 'up:active')},
+                              drained=[], draining=[])
+        ranks = self._ranks(fs_map)
+        self.assertEqual([(r['rank'], r['state']) for r in ranks],
+                         [(0, 'active'), (1, 'failed')])
+
+
 class HasMirroringMdsCapsTest(unittest.TestCase):
     def test_allow_rwps_fsname(self):
         self.assertTrue(has_mirroring_mds_caps('allow rwps fsname=myfs', 'myfs'))
