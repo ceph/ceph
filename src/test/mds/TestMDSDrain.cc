@@ -16,6 +16,8 @@
  */
 
 #include <string>
+#include <tuple>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -1073,4 +1075,209 @@ TEST_F(MDSDrainTest, FSMapSummariesShowDrainedRanks)
   f.flush(json);
   EXPECT_NE(std::string::npos, json.str().find("\"drained\":1"));
   EXPECT_NE(std::string::npos, json.str().find("\"failed\":1"));
+}
+
+/*
+ * The quiesce db cluster: the members are the daemons in up:active and in
+ * up:draining. The leader is the member in up:active with the lowest rank.
+ * A member in up:draining is the leader only if no member is up:active.
+ */
+namespace {
+
+using QdbMembers = std::unordered_set<mds_gid_t>;
+
+QdbMembers qdb_members(std::initializer_list<uint64_t> gids)
+{
+  QdbMembers s;
+  for (auto g : gids)
+    s.insert(mds_gid_t(g));
+  return s;
+}
+
+} // namespace
+
+TEST_F(MDSDrainTest, QuiesceClusterOfActiveRanks)
+{
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterReplacesTheOutput)
+{
+  mds_gid_t leader(999);
+  QdbMembers members = qdb_members({999, 998});
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterHasDrainingDaemon)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.sanity();
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterPrefersActiveLeaderToLowerDrainingRank)
+{
+  // rank 0 recovers after a failure, rank 1 drains, rank 2 is active
+  set_state(100, MDSMap::STATE_REPLAY);
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(102), leader);
+  EXPECT_EQ(qdb_members({101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterDrainingLeaderWithoutActiveMember)
+{
+  set_state(100, MDSMap::STATE_REPLAY);
+  fsmap.drain(fscid, 1);
+  fsmap.drain(fscid, 2);
+  set_state(102, MDSMap::STATE_DRAINING);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(101), leader);
+  EXPECT_EQ(qdb_members({101, 102}), members);
+
+  // an active member replaces the draining leader
+  set_state(100, MDSMap::STATE_ACTIVE);
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterWithoutStoppingOrRecoveringDaemons)
+{
+  // a daemon of an older release in up:stopping is not a member: it resets
+  // its quiesce agent, and its inactive responder acknowledges a quiesce
+  // without the roots, so the leader counts each root as QUIESCING
+  set_state(102, MDSMap::STATE_STOPPING);
+  set_state(101, MDSMap::STATE_REJOIN);
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100}), members);
+
+  set_state(101, MDSMap::STATE_CLIENTREPLAY);
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(qdb_members({100}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterWithoutStandbyReplay)
+{
+  fsmap.modify_filesystem(fscid, [](auto&& fs) {
+    fs.get_mds_map().set_flag(CEPH_MDSMAP_ALLOW_STANDBY_REPLAY);
+  });
+  fsmap.insert(make_standby(200));
+  fsmap.assign_standby_replay(mds_gid_t(200), fscid, 0);
+  fsmap.sanity();
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterWithoutDrainedRank)
+{
+  drain_to_end(1, 101);
+  fsmap.sanity();
+
+  mds_gid_t leader;
+  QdbMembers members;
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 102}), members);
+}
+
+TEST_F(MDSDrainTest, QuiesceClusterWithoutMember)
+{
+  for (uint64_t gid : {100, 101, 102})
+    set_state(gid, MDSMap::STATE_REPLAY);
+
+  mds_gid_t leader(100);
+  QdbMembers members = qdb_members({100});
+  mdsmap().calc_quiesce_db_cluster(leader, members);
+  EXPECT_EQ(MDS_GID_NONE, leader);
+  EXPECT_TRUE(members.empty());
+}
+
+/*
+ * The quiesce db cluster with daemons in up:stopping and in up:draining.
+ * A daemon of this release in up:stopping is a member. A member in
+ * up:stopping or up:draining is the leader only if no member is
+ * up:active. Then the member in up:stopping or up:draining with the
+ * lowest rank is the leader. unittest_mds_quiesce_cluster has the tests
+ * with daemons in up:stopping and no draining rank.
+ */
+class MDSQuiesceStoppingTest : public MDSDrainTest {
+protected:
+  void set_features(uint64_t gid, uint64_t features) {
+    fsmap.modify_daemon(mds_gid_t(gid), [features](auto& info) {
+      info.mds_features = features;
+    });
+  }
+  // put the daemon in up:stopping, as a daemon of this release
+  void stop_new(uint64_t gid) {
+    set_features(gid, CEPH_FEATURES_ALL);
+    set_state(gid, MDSMap::STATE_STOPPING);
+  }
+  std::pair<mds_gid_t, QdbMembers> cluster() const {
+    mds_gid_t leader(999);
+    QdbMembers members = qdb_members({999});
+    mdsmap().calc_quiesce_db_cluster(leader, members);
+    return {leader, members};
+  }
+};
+
+TEST_F(MDSQuiesceStoppingTest, ActiveLeaderBeforeStoppingAndDraining)
+{
+  set_state(100, MDSMap::STATE_REPLAY);
+  stop_new(101);
+  fsmap.drain(fscid, 2);
+  set_state(102, MDSMap::STATE_DRAINING);
+  set_state(100, MDSMap::STATE_ACTIVE);
+  auto [leader, members] = cluster();
+  EXPECT_EQ(mds_gid_t(100), leader);
+  EXPECT_EQ(qdb_members({100, 101, 102}), members);
+}
+
+TEST_F(MDSQuiesceStoppingTest, LowestLeavingRankLeadsWithoutActiveMember)
+{
+  // stopping and draining members have the same priority: the lowest
+  // rank is the leader
+  set_state(100, MDSMap::STATE_REPLAY);
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  stop_new(102);
+  auto [leader, members] = cluster();
+  EXPECT_EQ(mds_gid_t(101), leader);
+  EXPECT_EQ(qdb_members({101, 102}), members);
+
+  fsmap.clear_drain(fscid, 1);
+  stop_new(101);
+  fsmap.drain(fscid, 2);
+  set_state(102, MDSMap::STATE_DRAINING);
+  std::tie(leader, members) = cluster();
+  EXPECT_EQ(mds_gid_t(101), leader);
+  EXPECT_EQ(qdb_members({101, 102}), members);
 }
