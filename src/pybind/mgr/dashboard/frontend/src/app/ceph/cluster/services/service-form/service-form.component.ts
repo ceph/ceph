@@ -63,6 +63,18 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   readonly SNMP_ENGINE_ID_PATTERN = /^[0-9A-Fa-f]{10,64}/g;
   readonly INGRESS_SUPPORTED_SERVICE_TYPES = ['rgw', 'nfs'];
   readonly SMB_CONFIG_URI_PATTERN = /^(http:|https:|rados:|rados:mon-config-key:)/;
+  // SMB spec fields that this form shows and edits. Anything else in an
+  // existing SMB spec (cluster_lock_uri, cluster_meta_uri, ...) is not part
+  // of the form and is kept as-is when the service is edited.
+  readonly SMB_FORM_SPEC_KEYS = [
+    'cluster_id',
+    'config_uri',
+    'features',
+    'join_sources',
+    'user_sources',
+    'custom_dns',
+    'include_ceph_users'
+  ];
   readonly OAUTH2_ISSUER_URL_PATTERN =
     /^(https?:\/\/)?([a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+)(:[0-9]{1,5})?(\/.*)?$/;
   readonly SSL_CIPHERS_PATTERN = /^[a-zA-Z0-9\-:]+$/;
@@ -134,6 +146,8 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   hostsAndLabels$: Observable<{ hosts: { content: string }[]; labels: { content: string }[] }>;
   currentCertificate: CephServiceCertificate = null;
   currentSpecCertificateSource: string = null;
+  smbPreservedSpec: object = {};
+  smbPreservedFeatures: string[] = [];
 
   constructor(
     public actionLabels: ActionLabelsI18n,
@@ -953,20 +967,19 @@ export class ServiceFormComponent extends CdForm implements OnInit {
               }
               break;
             case 'smb':
-              const smbSpecKeys = [
-                'cluster_id',
-                'config_uri',
-                'features',
-                'join_sources',
-                'user_sources',
-                'custom_dns',
-                'include_ceph_users'
-              ];
-              smbSpecKeys.forEach((key) => {
+              this.smbPreservedSpec = _.omit(response[0].spec ?? {}, this.SMB_FORM_SPEC_KEYS);
+              this.SMB_FORM_SPEC_KEYS.forEach((key) => {
                 if (key === 'features') {
+                  this.smbPreservedFeatures = [];
                   if (response[0].spec?.features) {
-                    response[0].spec.features.forEach((feature) => {
-                      this.serviceForm.get(`features.${feature}`).setValue(true);
+                    response[0].spec.features.forEach((feature: string) => {
+                      // Only some features have a checkbox; keep the others
+                      // (e.g. 'clustered') so they survive the edit.
+                      if (this.smbFeaturesList.includes(feature)) {
+                        this.serviceForm.get(`features.${feature}`).setValue(true);
+                      } else {
+                        this.smbPreservedFeatures.push(feature);
+                      }
                     });
                   }
                 } else {
@@ -1620,12 +1633,25 @@ export class ServiceFormComponent extends CdForm implements OnInit {
         break;
 
       case 'smb':
+        if (this.editing) {
+          // The orchestrator replaces the whole spec on apply, so fields the
+          // form does not manage would otherwise be dropped. Without
+          // cluster_lock_uri and cluster_meta_uri a clustered SMB service
+          // cannot be redeployed.
+          Object.assign(serviceSpec, this.smbPreservedSpec);
+        }
         serviceSpec['cluster_id'] = values['cluster_id']?.trim();
         serviceSpec['config_uri'] = values['config_uri']?.trim();
         for (const feature in values['features']) {
           if (values['features'][feature]) {
             (serviceSpec['features'] = serviceSpec['features'] || []).push(feature);
           }
+        }
+        if (this.editing && this.smbPreservedFeatures.length) {
+          serviceSpec['features'] = [
+            ...(serviceSpec['features'] || []),
+            ...this.smbPreservedFeatures
+          ];
         }
         serviceSpec['custom_dns'] = values['custom_dns']?.map((customDns: string) => {
           return customDns.trim();
