@@ -48,13 +48,13 @@ Ceph Daemon Control
 Starting and Stopping Daemons
 -----------------------------
 
-You can stop, start, or restart a daemon with:
+You can stop, start, or restart one or more daemons with:
 
 .. prompt:: bash #
 
-   ceph orch daemon stop <daemon-name>
-   ceph orch daemon start <daemon-name>
-   ceph orch daemon restart <daemon-name>
+   ceph orch daemon stop <daemon-name> [<daemon-name>...]
+   ceph orch daemon start <daemon-name> [<daemon-name>...]
+   ceph orch daemon restart <daemon-name> [<daemon-name>...]
 
 A daemon name has the form ``<type>.<id>``, for example ``osd.0``.
 ``ceph orch ps`` lists the names.
