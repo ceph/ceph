@@ -104,6 +104,21 @@ public:
 
   bool is_free_extent(rbm_abs_addr start, size_t size);
 
+  /**
+   * Visit every free extent, in offset order.
+   *
+   * Used by the discard reconciliation sweep: after mount the allocator has
+   * been rebuilt from authoritative metadata, so its free set is exactly the
+   * set of regions that are safe to discard. That is what lets SeaStore
+   * recover discards lost to a crash without persisting an intent log.
+   */
+  template <typename F>
+  void for_each_free_extent(F&& f) const {
+    for (const auto &range : extent_tree) {
+      f(range.start, range.length());
+    }
+  }
+
   void complete_allocation(rbm_abs_addr start, size_t size) final {
     if (detailed) {
       assert(reserved_extent_tracker.contains(start, size));

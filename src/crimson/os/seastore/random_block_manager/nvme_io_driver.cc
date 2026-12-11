@@ -224,20 +224,27 @@ public:
   discard_ertr::future<> discard(uint64_t offset, uint64_t len) final {
     LOG_PREFIX(KernelNVMeIODriver::discard);
     if (discard_unsupported) {
-      co_return;
+      return crimson::ct_error::operation_not_supported::make();
     }
-    int r = co_await raw_discard(device, is_block_device, offset, len);
-    if (r == 0) {
-      co_return;
+    if (len == 0) {
+      return discard_ertr::now();
     }
-    if (r == -EOPNOTSUPP) {
-      ERROR("poffset=0x{:x}~0x{:x} discard unsupported, "
-            "disabling discard for this device", offset, len);
-      discard_unsupported = true;
-      co_return;
-    }
-    ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, len, r);
-    co_await discard_ertr::future<>(crimson::ct_error::input_output_error::make());
+    return raw_discard(device, is_block_device, offset, len
+    ).then([this, FNAME, offset, len](int r) -> discard_ertr::future<> {
+      if (r == 0) {
+        return discard_ertr::now();
+      }
+      if (r == -EOPNOTSUPP) {
+        // Latch off rather than retry forever; SeaStore falls back to
+        // releasing space without discarding it and warns the operator.
+        ERROR("poffset=0x{:x}~0x{:x} discard unsupported, "
+              "disabling discard for this device", offset, len);
+        discard_unsupported = true;
+        return crimson::ct_error::operation_not_supported::make();
+      }
+      ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, len, r);
+      return crimson::ct_error::input_output_error::make();
+    });
   }
 
   // ---- data path -------------------------------------------------------

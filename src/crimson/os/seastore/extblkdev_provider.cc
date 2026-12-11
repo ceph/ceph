@@ -611,8 +611,8 @@ void ExtBlkDevProvider::register_metrics()
   std::vector<sm::label_instance> labels{
     sm::label_instance("device", std::to_string(device_id))};
 
-  auto phys_total = [this] { return cached ? cached->device_physical_total : 0; };
-  auto log_total = [this] { return cached ? cached->device_logical_total : 0; };
+  auto phys_total = [this]() -> double { return cached ? cached->device_physical_total : 0; };
+  auto log_total = [this]() -> double { return cached ? cached->device_logical_total : 0; };
 
   metrics.add_group("seastore_extblkdev", {
     sm::make_counter(
@@ -633,33 +633,35 @@ void ExtBlkDevProvider::register_metrics()
       "dev_log_size", log_total,
       sm::description("device logical size"), labels),
     sm::make_gauge(
-      "part_phy_size", [this] { return cached ? cached->physical_total : 0; },
+      "part_phy_size", [this]() -> double { return cached ? cached->physical_total : 0; },
       sm::description("partition physical size"), labels),
     sm::make_gauge(
-      "part_log_size", [this] { return cached ? cached->logical_total : 0; },
+      "part_log_size", [this]() -> double { return cached ? cached->logical_total : 0; },
       sm::description("partition logical size"), labels),
     sm::make_gauge(
-      "part_phy_avail", [this] { return cached ? cached->physical_avail : 0; },
+      "part_phy_avail", [this]() -> double { return cached ? cached->physical_avail : 0; },
       sm::description("partition physical available, net of delete reserve"),
       labels),
     sm::make_gauge(
-      "part_log_avail", [this] { return cached ? cached->logical_avail : 0; },
+      "part_log_avail", [this]() -> double { return cached ? cached->logical_avail : 0; },
       sm::description("partition logical available"), labels),
     sm::make_gauge(
       "dev_dedup_nas",
-      [this] { return cached && cached->has_dedup ? cached->dedup_active_slots : 0; },
+      [this]() -> double { return cached ? double(cached->dedup_active_slots) : 0.0; },
       sm::description("dedup active slots (16 kB units, whole device)"), labels),
     sm::make_gauge(
       "dev_dedup_nml",
-      [this] { return cached && cached->has_dedup ? cached->dedup_mapped_lbas : 0; },
+      [this]() -> double { return cached ? double(cached->dedup_mapped_lbas) : 0.0; },
       sm::description("dedup mapped LBAs (16 kB units, whole device)"), labels),
     sm::make_counter(
       "dev_dedup_nlo",
-      [this] { return cached && cached->has_dedup ? cached->dedup_overwritten_lbas : 0; },
+      [this]() -> uint64_t {
+        return cached ? cached->dedup_overwritten_lbas : 0;
+      },
       sm::description("dedup LBAs overwritten (whole device)"), labels),
     sm::make_gauge(
       "dev_dedup_spu",
-      [this] { return cached && cached->has_dedup ? cached->dedup_nand_bytes : 0; },
+      [this]() -> double { return cached ? double(cached->dedup_nand_bytes) : 0.0; },
       sm::description("NAND bytes used by the dedup engine (whole device)"),
       labels),
   });

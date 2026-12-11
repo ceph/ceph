@@ -29,6 +29,7 @@
 #include "crimson/os/futurized_collection.h"
 
 #include "crimson/os/seastore/backref_manager.h"
+#include "crimson/os/seastore/extblkdev_provider.h"
 #include "crimson/os/seastore/async_cleaner.h"
 #include "crimson/os/seastore/collection_manager/flat_collection_manager.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/fltree_onode_manager.h"
@@ -796,6 +797,13 @@ Device::access_ertr::future<> SeaStore::_mount()
   INFO("...");
 
   ceph_assert(seastar::this_shard_id() == primary_core);
+
+  // Before any device is mounted: the shard mounts below ask the registry
+  // whether a plugin claims their device, and dlopen() has to have happened
+  // by then. Done here, on the primary core, because the loader logs and so
+  // needs a reactor, and because there is no cross-shard serialisation.
+  co_await preload_extblkdev_plugins();
+
   for (auto &device : data_devices) {
     co_await device->mount();
     {

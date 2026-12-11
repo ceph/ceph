@@ -304,6 +304,8 @@ std::ostream& operator<<(std::ostream&, const device_superblock_t&);
 class Device;
 using DeviceRef = std::unique_ptr<Device>;
 
+class ExtBlkDevProvider;
+
 /**
  * Device
  *
@@ -382,6 +384,18 @@ public:
 
   virtual bool is_end_to_end_data_protection() const {
     return false;
+  }
+
+  /**
+   * The ExtBlkDev plugin attached to this device, if any.
+   *
+   * Non-null only for a thin-provisioned or compressing drive with a plugin
+   * configured, in which case the capacity it reports -- not the inflated
+   * logical capacity the device advertises -- is what SeaStore must report
+   * upwards. Owned by the device, which outlives every reader.
+   */
+  virtual ExtBlkDevProvider* get_capability_provider() const {
+    return nullptr;
   }
 
   virtual ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_io_buffer(

@@ -231,6 +231,36 @@ RBMDevice::mount_ret RBMDevice::do_shard_mount()
   shard_info = s.shard_infos[seastar::this_shard_id() + seastar::this_smp_shard_count() * store_index];
   INFO("{} read {}", device_id_printer_t{get_device_id()}, shard_info);
   s.validate();
+
+  co_await attach_capability_provider();
+}
+
+double RBMDevice::get_partition_frac() const
+{
+  // Every shard carves its slice out of one logical address space, and the
+  // drive compresses uniformly across that space, so a shard's expected
+  // share of the physical media is its share of the logical space. Summing
+  // the scaled figures across shards reproduces the device total exactly,
+  // because the fractions sum to 1 by construction.
+  uint64_t total = 0;
+  for (const auto &si : super.shard_infos) {
+    total += si.size;
+  }
+  if (total == 0 || shard_info.size == 0) {
+    return 1.0;
+  }
+  return static_cast<double>(shard_info.size) / static_cast<double>(total);
+}
+
+seastar::future<> RBMDevice::attach_capability_provider()
+{
+  LOG_PREFIX(RBMDevice::attach_capability_provider);
+  capability = co_await ExtBlkDevProvider::detect(
+    get_device_path(), get_partition_frac(), get_device_id());
+  if (capability) {
+    INFO("{} capability provider \"{}\" attached",
+         device_id_printer_t{get_device_id()}, capability->get_plugin_id());
+  }
 }
 
 read_ertr::future<uint32_t> RBMDevice::get_shard_nums()

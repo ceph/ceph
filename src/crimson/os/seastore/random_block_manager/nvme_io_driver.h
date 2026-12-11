@@ -118,13 +118,7 @@ public:
     return nvme_command_ertr::now();
   }
 
-  /// discard/trim the given device range.
-  virtual discard_ertr::future<> discard(uint64_t offset, uint64_t len) = 0;
-
-  /// False when discard() will always fail, so SeaStore can skip the whole
-  /// discard pipeline and warn the operator instead of silently believing
-  /// space was reclaimed.
-  virtual bool is_discard_supported() const { return true; }
+  // discard() and is_discard_supported() are inherited from BlockIODriver.
 };
 using NVMeIODriverRef = std::unique_ptr<NVMeIODriver>;
 

@@ -1471,8 +1471,13 @@ public:
 
     // TODO add per extent type counters for omap_allocated and
     // internal metadata
+    apply_device_capability(st);
     return st;
   }
+
+  /// Substitute the drive's real physical capacity for the logical figures
+  /// above, when an ExtBlkDev plugin is reporting it. No-op otherwise.
+  void apply_device_capability(store_statfs_t &st) const;
 
   void print(std::ostream &, bool is_detailed) const final;
 
@@ -1866,8 +1871,13 @@ public:
     st.available = get_total_bytes() - get_journal_bytes() - used;
     st.allocated = get_journal_bytes() + used;
     st.data_stored = get_journal_bytes() + used;
+    apply_device_capability(st);
     return st;
   }
+
+  /// Substitute the drive's real physical capacity for the logical figures
+  /// above, when an ExtBlkDev plugin is reporting it. No-op otherwise.
+  void apply_device_capability(store_statfs_t &st) const;
 
   double get_alive_ratio() const final {
     return stats.used_bytes / (double)get_total_bytes();

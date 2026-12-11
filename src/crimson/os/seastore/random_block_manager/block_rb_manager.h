@@ -22,6 +22,7 @@
 #include "include/buffer.h"
 #include "include/uuid.h"
 #include "avlallocator.h"
+#include "crimson/os/seastore/discard_queue.h"
 
 
 namespace crimson::os::seastore {
@@ -107,13 +108,39 @@ public:
     allocator->mark_extent_used(addr, len);
   }
 
+  /**
+   * Return a freed region to the allocator, discarding it first if we can.
+   *
+   * When the discard queue accepts the region it also takes responsibility
+   * for returning it: the extent stays out of the allocator until the device
+   * has acknowledged the discard, which is what makes it impossible for a
+   * discard in flight to land on an extent that has since been reallocated.
+   * See the ordering invariant in discard_queue.h.
+   *
+   * When the queue refuses -- discard disabled, unsupported, or backlogged --
+   * the region is released straight away and the reconciliation sweep picks
+   * up the missed discard later. Correctness never depends on the queue.
+   */
   void mark_space_free(paddr_t paddr, size_t len) override {
     assert(allocator);
     rbm_abs_addr addr = convert_paddr_to_abs_addr(paddr);
     assert(addr >= get_start_rbm_addr() &&
 	   addr + len <= device->get_shard_end());
+    if (discard_queue && discard_queue->enqueue(addr, len, /*hold=*/true)) {
+      return;
+    }
     allocator->free_extent(addr, len);
   }
+
+  DiscardQueue* get_discard_queue() { return discard_queue.get(); }
+
+  /// Discard every region the allocator currently reports as free.
+  ///
+  /// Run after an unclean shutdown: the allocator has just been rebuilt from
+  /// authoritative metadata, so anything it calls free is by definition
+  /// unreferenced and safe to discard, which is what lets SeaStore recover
+  /// discards lost to a crash without persisting an intent log.
+  seastar::future<> reconcile_discards();
 
   paddr_t get_start() override {
     return convert_abs_addr_to_paddr(
@@ -135,6 +162,9 @@ public:
 
   bool check_valid_range(rbm_abs_addr paddr, bufferptr &bptr);
 
+  /// Create the discard queue. Called from open(), once the device is up.
+  void init_discard_queue();
+
 #ifdef UNIT_TESTS_BUILT
   void prefill_fragmented_device() override;
 #endif
@@ -148,6 +178,7 @@ private:
   RBMDevice * device;
   std::string path;
   int stream_id; // for multi-stream
+  DiscardQueueRef discard_queue;
 };
 using BlockRBManagerRef = std::unique_ptr<BlockRBManager>;
 
