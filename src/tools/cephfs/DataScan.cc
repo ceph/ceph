@@ -17,7 +17,10 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <fstream>
+#include <sstream>
+#include <utility>
 
 #include "common/debug.h"
 
@@ -406,6 +409,8 @@ int DataScan::main(const std::vector<const char*> &args)
   }
 }
 
+MetadataDriver::~MetadataDriver() = default;
+
 int MetadataDriver::inject_unlinked_inode(
     inodeno_t inono, int mode, int64_t data_pool_id)
 {
@@ -458,6 +463,30 @@ int MetadataDriver::inject_unlinked_inode(
     encode(srnode, inode_data.snap_blob);
   }
 
+  // The root directory can be fragmented. Its fragtree is only in the
+  // inode object. Build the fragtree from the dirfrag objects of the
+  // root, so that the entries in these dirfrags stay reachable.
+  if (inono == CEPH_INO_ROOT) {
+    std::set<frag_t> readable;
+    std::set<frag_t> corrupt;
+    r = build_fragtree_from_dirfrags(inono, &inode_data.dirfragtree,
+                                     &readable, &corrupt);
+    if (r < 0) {
+      std::cerr << "Error reading the dirfrags of the root directory: "
+                << cpp_strerror(r) << std::endl;
+      return r;
+    }
+    if (!inode_data.dirfragtree.empty()) {
+      std::cout << "Root directory: found "
+                << readable.size() + corrupt.size() << " dirfrag objects";
+      if (!corrupt.empty()) {
+        std::cout << " (" << corrupt.size() << " with a corrupt fnode)";
+      }
+      std::cout << ", using fragment tree "
+                << std::as_const(inode_data.dirfragtree) << std::endl;
+    }
+  }
+
   // Serialize
   bufferlist inode_bl;
   encode(std::string(CEPH_FS_ONDISK_MAGIC), inode_bl);
@@ -468,6 +497,15 @@ int MetadataDriver::inject_unlinked_inode(
   if (r != 0) {
     derr << "Error writing '" << oid.name << "': " << cpp_strerror(r) << dendl;
     return r;
+  }
+
+  // The MDS reads each leaf of the root when it starts. A second "init"
+  // without --force-init skips the root inode that this call wrote, so
+  // name both options for a corrupt leaf.
+  if (inono == CEPH_INO_ROOT) {
+    r = create_missing_leaves(
+      inono, inode_data.dirfragtree,
+      "cephfs-data-scan init --force-init --force-corrupt");
   }
 
   return r;
@@ -508,6 +546,303 @@ int MetadataDriver::init_roots(int64_t data_pool_id)
   }
 
   return 0;
+}
+
+int MetadataDriver::create_missing_leaves(inodeno_t ino,
+                                          const fragtree_t &tree,
+                                          std::string_view force_cmd)
+{
+  frag_vec_t leaves;
+  tree.get_leaves(leaves);
+  // Examine each leaf before the first write, so that a refused run
+  // changes nothing
+  std::vector<std::pair<frag_t, uint64_t>> to_write;
+  for (const auto &fg : leaves) {
+    uint64_t read_version = 0;
+    int r = probe_fnode(ino, fg, &read_version);
+    if (r == 0) {
+      continue;
+    } else if (r == -EINVAL && !force_corrupt) {
+      std::cerr << "Dirfrag " << fg << " of " << ino
+                << " has a corrupt fnode. Run '" << force_cmd
+                << "' to overwrite it." << std::endl;
+      return r;
+    } else if (r != -ENOENT && r != -ENODATA && r != -EINVAL) {
+      std::cerr << "Error reading dirfrag " << fg << " of " << ino << ": "
+                << cpp_strerror(r) << std::endl;
+      return r;
+    }
+    to_write.emplace_back(fg, read_version);
+  }
+
+  for (const auto &[fg, read_version] : to_write) {
+    bool created = false;
+    int r = write_blank_fnode(ino, fg, read_version, &created);
+    if (r < 0) {
+      return r;
+    }
+    if (created) {
+      std::cout << "Created blank dirfrag " << fg << " of " << ino
+                << std::endl;
+    }
+  }
+  return 0;
+}
+
+int MetadataDriver::repair_root_fragtree()
+{
+  const inodeno_t ino = CEPH_INO_ROOT;
+  InodeStore root;
+  int r = read_base_inode(ino, &root);
+  if (r == -ENOENT || r == -EINVAL) {
+    // The repair of other dirfrags does not need the root inode: go on.
+    // Write the message in one piece, so that log lines do not split it.
+    const object_t oid = InodeStore::get_object_name(ino, frag_t(), ".inode");
+    std::ostringstream msg;
+    msg << "Root directory: the inode object " << oid.name
+        << " is missing or corrupt (" << cpp_strerror(r) << ")."
+        << " The fragment tree of the root directory was not examined."
+        << " 'cephfs-data-scan init' writes a new root inode"
+        << " (use 'init --force-init' if the object is corrupt)."
+        << std::endl;
+    std::cerr << msg.str();
+    return 0;
+  } else if (r < 0) {
+    std::cerr << "Cannot read the inode object of the root directory: "
+              << cpp_strerror(r) << std::endl;
+    return r;
+  }
+
+  // The fragtree agrees with the dirfrag objects if each leaf has a
+  // readable fnode
+  frag_vec_t leaves;
+  root.dirfragtree.get_leaves(leaves);
+  bool agrees = true;
+  frag_vec_t readable_leaves;
+  frag_vec_t corrupt_leaves;
+  for (const auto &fg : leaves) {
+    uint64_t read_version = 0;
+    r = probe_fnode(ino, fg, &read_version);
+    if (r == 0) {
+      readable_leaves.push_back(fg);
+      continue;
+    } else if (r == -ENOENT || r == -ENODATA || r == -EINVAL) {
+      dout(4) << "leaf " << fg << " of the root has no readable fnode: "
+              << cpp_strerror(r) << dendl;
+      if (r == -EINVAL) {
+        corrupt_leaves.push_back(fg);
+      }
+      agrees = false;
+    } else {
+      std::cerr << "Error reading dirfrag " << fg << " of the root: "
+                << cpp_strerror(r) << std::endl;
+      return r;
+    }
+  }
+  if (agrees) {
+    dout(4) << "fragtree of the root " << std::as_const(root.dirfragtree)
+            << " agrees with the dirfrag objects" << dendl;
+    root_inode = std::make_unique<InodeStore>(std::move(root));
+    return 0;
+  }
+
+  fragtree_t found_tree;
+  std::set<frag_t> readable;
+  std::set<frag_t> corrupt;
+  r = build_fragtree_from_dirfrags(ino, &found_tree, &readable, &corrupt);
+  if (r < 0) {
+    std::cerr << "Error reading the dirfrags of the root directory: "
+              << cpp_strerror(r) << std::endl;
+    return r;
+  }
+
+  frag_vec_t found_leaves;
+  found_tree.get_leaves(found_leaves);
+  std::sort(leaves.begin(), leaves.end());
+  std::sort(found_leaves.begin(), found_leaves.end());
+  // Keep the fragtree if no dirfrag object tells a better one. Also keep
+  // it if the new fragtree does not have a readable leaf of the old one:
+  // the search stops at the first readable dirfrag, so a readable dirfrag
+  // above that leaf hides it. Usually that dirfrag holds no current data,
+  // for example the dirfrag 0/0 when the MDS stopped before it removed the
+  // object after a split. After a merge whose removal of the old objects
+  // did not finish, the opposite is true: the dirfrag above holds the
+  // current data. The tool cannot tell these cases apart, so it keeps the
+  // fragtree and prints each such leaf. A leaf with a corrupt fnode can
+  // hold current dentries too: then stop without --force-corrupt, and
+  // name the two repairs.
+  bool keep = (readable.empty() && corrupt.empty()) ||
+              found_leaves == leaves;
+  for (const auto &fg : readable_leaves) {
+    if (!std::binary_search(found_leaves.begin(), found_leaves.end(), fg)) {
+      std::cout << "Root directory: dirfrag " << fg << " has a readable fnode,"
+                << " but it is not a leaf of fragment tree "
+                << std::as_const(found_tree) << " of the dirfrag objects"
+                << std::endl;
+      keep = true;
+    }
+  }
+  bool corrupt_not_found = false;
+  for (const auto &fg : corrupt_leaves) {
+    if (!std::binary_search(found_leaves.begin(), found_leaves.end(), fg)) {
+      std::cout << "Root directory: dirfrag " << fg << " has a corrupt fnode,"
+                << " but it is not a leaf of fragment tree "
+                << std::as_const(found_tree) << " of the dirfrag objects"
+                << std::endl;
+      keep = true;
+      corrupt_not_found = true;
+    }
+  }
+  if (keep) {
+    std::cout << "Root directory: keeping fragment tree "
+              << std::as_const(root.dirfragtree) << std::endl;
+    if (corrupt_not_found && !force_corrupt) {
+      // Each repair hides dentries: the operator selects one. Write the
+      // message in one piece, so that log lines do not split it.
+      std::ostringstream msg;
+      msg << "Root directory: a leaf of fragment tree "
+          << std::as_const(root.dirfragtree) << " has a corrupt fnode, and"
+          << " fragment tree " << std::as_const(found_tree) << " of the"
+          << " dirfrag objects does not have that leaf. Select one of two"
+          << " repairs. 'cephfs-data-scan scan_frags --force-corrupt' keeps"
+          << " fragment tree " << std::as_const(root.dirfragtree) << " and"
+          << " writes a new fnode for each leaf with a corrupt fnode: the MDS"
+          << " reads the dentries of the leaves of this tree, but not the"
+          << " dirfrag objects that are not leaves of this tree."
+          << " 'cephfs-data-scan init --force-init' writes a new root inode"
+          << " with fragment tree " << std::as_const(found_tree) << " (add"
+          << " --force-corrupt if a leaf of this tree has a corrupt fnode):"
+          << " the MDS then reads only the dentries of the leaves of this"
+          << " tree, not the other dirfrag objects, and the new root inode"
+          << " does not keep the attributes and the snapshots of the old root"
+          << " inode. Nothing was changed." << std::endl;
+      std::cerr << msg.str();
+      return -EINVAL;
+    }
+    r = create_missing_leaves(ino, root.dirfragtree,
+                              "cephfs-data-scan scan_frags --force-corrupt");
+    if (r == 0) {
+      root_inode = std::make_unique<InodeStore>(std::move(root));
+    }
+    return r;
+  }
+
+  std::cout << "Root directory: fragment tree "
+            << std::as_const(root.dirfragtree) << " does not agree with the "
+            << readable.size() + corrupt.size()
+            << " dirfrag objects, writing fragment tree "
+            << std::as_const(found_tree) << std::endl;
+  root.dirfragtree = found_tree;
+
+  bufferlist inode_bl;
+  encode(std::string(CEPH_FS_ONDISK_MAGIC), inode_bl);
+  root.encode(inode_bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+  const object_t oid = InodeStore::get_object_name(ino, frag_t(), ".inode");
+  r = metadata_io.write_full(oid.name, inode_bl);
+  if (r < 0) {
+    std::cerr << "Error writing '" << oid.name << "': " << cpp_strerror(r)
+              << std::endl;
+    return r;
+  }
+
+  r = create_missing_leaves(ino, found_tree,
+                            "cephfs-data-scan scan_frags --force-corrupt");
+  if (r == 0) {
+    root_inode = std::make_unique<InodeStore>(std::move(root));
+  }
+  return r;
+}
+
+// The maximum number of leaves that check_root_fragtree() names in its
+// messages
+static constexpr unsigned ROOT_CHECK_MAX_MESSAGES = 10;
+
+int MetadataDriver::check_root_fragtree()
+{
+  const inodeno_t ino = CEPH_INO_ROOT;
+  const object_t inode_oid =
+    InodeStore::get_object_name(ino, frag_t(), ".inode");
+  InodeStore root;
+  int r = read_base_inode(ino, &root);
+  if (r == -ENOENT || r == -EINVAL) {
+    std::cerr << "Root directory: the inode object " << inode_oid.name
+              << " is missing or corrupt (" << cpp_strerror(r) << ")."
+              << " Run 'cephfs-data-scan init' to write a new root inode"
+              << " (use 'init --force-init' if the object is corrupt)."
+              << std::endl;
+    return -EINVAL;
+  } else if (r < 0) {
+    std::cerr << "Cannot read the inode object of the root directory: "
+              << cpp_strerror(r) << std::endl;
+    return r == -EUCLEAN ? -EIO : r;
+  }
+
+  r = check_root_leaves(root.dirfragtree);
+  if (r == 0) {
+    root_inode = std::make_unique<InodeStore>(std::move(root));
+  }
+  return r;
+}
+
+int MetadataTool::check_root_leaves(const fragtree_t &tree, bool *leaf_missing)
+{
+  const inodeno_t ino = CEPH_INO_ROOT;
+  const object_t inode_oid =
+    InodeStore::get_object_name(ino, frag_t(), ".inode");
+  if (leaf_missing) {
+    *leaf_missing = false;
+  }
+  frag_vec_t leaves;
+  tree.get_leaves(leaves);
+  std::sort(leaves.begin(), leaves.end());
+  unsigned bad = 0;
+  bool corrupt = false;
+  for (const auto &fg : leaves) {
+    uint64_t read_version = 0;
+    const int r = probe_fnode(ino, fg, &read_version);
+    if (r == 0) {
+      continue;
+    } else if (r != -ENOENT && r != -ENODATA && r != -EINVAL) {
+      // Not a problem of the fragment tree: give no repair command, and do
+      // not return the code of a leaf with no readable fnode
+      const object_t oid = InodeStore::get_object_name(ino, fg, "");
+      std::cerr << "Root directory: cannot read the object " << oid.name
+                << " of leaf " << fg << ": " << cpp_strerror(r) << std::endl;
+      return r == -EUCLEAN ? -EIO : r;
+    }
+    if (r == -EINVAL) {
+      corrupt = true;
+    } else if (r == -ENOENT && leaf_missing) {
+      *leaf_missing = true;
+    }
+    if (++bad > ROOT_CHECK_MAX_MESSAGES) {
+      continue;
+    }
+    const object_t oid = InodeStore::get_object_name(ino, fg, "");
+    std::cerr << "Root directory: the object " << oid.name << " of leaf " << fg
+              << (r == -ENOENT ? " does not exist" :
+                  r == -ENODATA ? " has no fnode" : " has a corrupt fnode")
+              << "." << std::endl;
+  }
+  if (bad == 0) {
+    dout(4) << "fragtree of the root " << tree
+            << " agrees with the dirfrag objects" << dendl;
+    return 0;
+  }
+
+  if (bad > ROOT_CHECK_MAX_MESSAGES) {
+    std::cerr << "Root directory: " << (bad - ROOT_CHECK_MAX_MESSAGES)
+              << " more leaves have no readable dirfrag object." << std::endl;
+  }
+  std::cerr << "Root directory: " << bad << " of " << leaves.size()
+            << " leaves of fragment tree " << tree
+            << " in " << inode_oid.name << " have no readable dirfrag object."
+            << " Run 'cephfs-data-scan scan_frags' to repair the fragment"
+            << " tree and the dirfrags of the root directory"
+            << (corrupt ? " (use 'scan_frags --force-corrupt' to overwrite a"
+                          " corrupt fnode)" : "")
+            << "." << std::endl;
+  return -EUCLEAN;
 }
 
 int MetadataDriver::check_roots(bool *result)
@@ -857,6 +1192,24 @@ int DataScan::scan_inodes()
     std::cerr << "Some or all system inodes are absent.  Run 'init' from "
       "one node before running 'scan_inodes'" << std::endl;
     return -EIO;
+  }
+
+  // An injection into the root directory uses the fragment tree in the
+  // inode object of the root. If that fragment tree is older than the
+  // dirfrag objects, the injected dentries go into dirfrags that the MDS
+  // does not read, or into no dirfrag. Stop before any injection.
+  r = driver->check_root_fragtree();
+  if (r == -EINVAL || r == -EUCLEAN) {
+    std::cerr << "scan_inodes: the root directory is not ready for"
+              << " injections. Repair it, then run 'scan_inodes' again."
+              << " No entry was injected." << std::endl;
+    // -EUCLEAN gives the exit status 139, which a shell also shows for a
+    // death by SIGSEGV
+    return r == -EUCLEAN ? -EIO : r;
+  } else if (r < 0) {
+    std::cerr << "scan_inodes: cannot examine the root directory ("
+              << cpp_strerror(r) << "). No entry was injected." << std::endl;
+    return r;
   }
 
   uint64_t total_objects = get_pool_objects({&data_io});
@@ -1758,6 +2111,39 @@ int DataScan::scan_frags()
     return -EIO;
   }
 
+  // The loop below skips system inodes. The fragtree of the root is only
+  // in its inode object: make it agree with the dirfrags of the root
+  // first, so that the injections into the root use the right dirfrags.
+  // Only worker 0 does this. Two workers that repair at the same time can
+  // write different fragtrees: a worker can read the blank leaves that
+  // the other worker writes, and build a smaller fragtree from them.
+  if (worker_n == 0) {
+    r = driver->repair_root_fragtree();
+    if (r < 0) {
+      return r;
+    }
+  } else {
+    // The injections of this worker into the root need the result of the
+    // repair of worker 0. If the inode object of the root is corrupt,
+    // worker 0 does not repair, and continues: do the same.
+    r = driver->check_root_fragtree();
+    if (r == -EUCLEAN) {
+      std::cerr << "scan_frags worker " << worker_n << ": the root directory"
+                << " is not ready for injections. Worker 0 repairs it first."
+                << " Run this worker again when worker 0 has repaired the"
+                << " root directory, for example when worker 0 ends."
+                << " No entry was injected." << std::endl;
+      // -EUCLEAN gives the exit status 139, which a shell also shows for a
+      // death by SIGSEGV
+      return -EIO;
+    } else if (r < 0 && r != -EINVAL) {
+      std::cerr << "scan_frags worker " << worker_n << ": cannot examine the"
+                << " root directory (" << cpp_strerror(r) << ")."
+                << " No entry was injected." << std::endl;
+      return r;
+    }
+  }
+
   return forall_objects(metadata_io, true, [this, &progress_tracker, &total_objects](
         std::string const &oid,
         uint64_t obj_name_ino,
@@ -2027,6 +2413,186 @@ int MetadataTool::read_base_inode(inodeno_t ino, InodeStore *inode)
   return 0;
 }
 
+/**
+ * Classify the result of a read of the omap header of a dirfrag object.
+ * See MetadataTool::probe_fnode().
+ */
+static int check_fnode_header(int r, const bufferlist &header_bl)
+{
+  if (r < 0) {
+    return r;
+  }
+  if (header_bl.length() == 0) {
+    return -ENODATA;
+  }
+  try {
+    fnode_t fnode;
+    auto q = header_bl.cbegin();
+    fnode.decode(q);
+  } catch (const buffer::error &err) {
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int MetadataTool::probe_fnode(inodeno_t ino, frag_t frag,
+                              uint64_t *read_version)
+{
+  ceph_assert(read_version != NULL);
+
+  const object_t frag_oid = InodeStore::get_object_name(ino, frag, "");
+  bufferlist header_bl;
+  int r = metadata_io.omap_get_header(frag_oid.name, &header_bl);
+  *read_version = (r == -ENOENT) ? 0 : metadata_io.get_last_version();
+  return check_fnode_header(r, header_bl);
+}
+
+/*
+ * The maximum number of bits of a dirfrag that
+ * build_fragtree_from_dirfrags() examines. The MDS splits a dirfrag with
+ * more than mds_bal_split_size (default 10000) entries by
+ * mds_bal_split_bits (default 3) bits. 12 bits give 4096 dirfrags, which
+ * hold about 40 million entries at the default split size. In the worst
+ * case (no dirfrag object exists), the search reads 8191 objects.
+ */
+static constexpr unsigned FRAGTREE_SEARCH_MAX_BITS = 12;
+
+// The maximum number of reads in flight in build_fragtree_from_dirfrags()
+static constexpr size_t FRAGTREE_SEARCH_MAX_AIO = 256;
+
+int MetadataTool::build_fragtree_from_dirfrags(
+    inodeno_t ino, fragtree_t *tree, std::set<frag_t> *readable,
+    std::set<frag_t> *corrupt)
+{
+  ceph_assert(tree != NULL);
+  ceph_assert(readable != NULL);
+  ceph_assert(corrupt != NULL);
+  tree->clear();
+  readable->clear();
+  corrupt->clear();
+
+  // The dirfrags with a corrupt fnode. The search examines their children
+  // too, because a dirfrag below can have a readable fnode.
+  std::set<frag_t> corrupt_found;
+
+  // Examine the dirfrags one level (number of bits) at a time. Examine
+  // the children of a dirfrag only if the dirfrag has no readable fnode.
+  std::vector<frag_t> level = {frag_t()};
+  while (!level.empty()) {
+    std::vector<frag_t> next_level;
+    for (size_t start = 0; start < level.size();
+         start += FRAGTREE_SEARCH_MAX_AIO) {
+      const size_t count =
+        std::min(FRAGTREE_SEARCH_MAX_AIO, level.size() - start);
+      std::vector<bufferlist> header_bls(count);
+      std::vector<int> rvals(count, 0);
+      std::vector<librados::AioCompletion*> completions(count, nullptr);
+
+      int r = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const frag_t fg = level[start + i];
+        const object_t oid = InodeStore::get_object_name(ino, fg, "");
+        librados::ObjectReadOperation op;
+        op.omap_get_header(&header_bls[i], &rvals[i]);
+        completions[i] = librados::Rados::aio_create_completion();
+        r = metadata_io.aio_operate(oid.name, completions[i], &op, nullptr);
+        if (r < 0) {
+          derr << "error reading '" << oid.name << "': " << cpp_strerror(r)
+               << dendl;
+          completions[i]->release();
+          completions[i] = nullptr;
+          break;
+        }
+      }
+
+      for (size_t i = 0; i < count; ++i) {
+        if (completions[i] == nullptr) {
+          continue;
+        }
+        completions[i]->wait_for_complete();
+        int op_r = completions[i]->get_return_value();
+        completions[i]->release();
+        if (r < 0) {
+          continue;
+        }
+
+        const frag_t fg = level[start + i];
+        if (op_r == 0) {
+          op_r = rvals[i];
+        }
+        op_r = check_fnode_header(op_r, header_bls[i]);
+        if (op_r == 0) {
+          dout(10) << "dirfrag " << fg << " of " << ino
+                   << " has a readable fnode" << dendl;
+          readable->insert(fg);
+        } else if (op_r == -ENOENT || op_r == -ENODATA || op_r == -EINVAL) {
+          dout(20) << "dirfrag " << fg << " of " << ino << ": "
+                   << cpp_strerror(op_r) << dendl;
+          if (op_r == -EINVAL) {
+            corrupt_found.insert(fg);
+          }
+          if (fg.bits() < FRAGTREE_SEARCH_MAX_BITS) {
+            next_level.push_back(fg.make_child(0, 1));
+            next_level.push_back(fg.make_child(1, 1));
+          }
+        } else {
+          derr << "error reading dirfrag " << fg << " of " << ino << ": "
+               << cpp_strerror(op_r) << dendl;
+          r = op_r;
+        }
+      }
+      if (r < 0) {
+        return r;
+      }
+    }
+    level.swap(next_level);
+  }
+
+  // A dirfrag with a corrupt fnode is a leaf if no other dirfrag with an
+  // fnode is below it. Do not drop it: then the tree would have the
+  // parent as a leaf, and a new blank dirfrag would hide its dentries.
+  for (const auto &fg : corrupt_found) {
+    bool below = false;
+    for (const auto &other : *readable) {
+      if (fg.contains(other)) {
+        below = true;
+        break;
+      }
+    }
+    for (const auto &other : corrupt_found) {
+      if (below) {
+        break;
+      }
+      below = other != fg && fg.contains(other);
+    }
+    if (!below) {
+      dout(4) << "dirfrag " << fg << " of " << ino
+              << " has a corrupt fnode: it is a leaf" << dendl;
+      corrupt->insert(fg);
+    }
+  }
+
+  // Split the tree until each of these dirfrags is a leaf. The dirfrags
+  // do not overlap: the search does not examine the dirfrags below a
+  // readable dirfrag.
+  std::set<frag_t> leaves(*readable);
+  leaves.insert(corrupt->begin(), corrupt->end());
+  for (const auto &fg : leaves) {
+    frag_t t;
+    while (t != fg) {
+      if (tree->is_leaf(t)) {
+        tree->split(t, 1);
+      }
+      t = tree->get_branch_or_leaf(fg);
+    }
+  }
+
+  dout(4) << "fragtree of " << ino << " from "
+          << readable->size() << " readable and " << corrupt->size()
+          << " corrupt dirfrag objects: " << std::as_const(*tree) << dendl;
+  return 0;
+}
+
 int MetadataDriver::load_table(MDSTable *table)
 {
   object_t table_oid = table->get_object_name();
@@ -2147,16 +2713,22 @@ int MetadataDriver::get_frag_of(
   // dentry. Read its fragtree from its inode object.
   if (MDS_INO_IS_BASE(dirino)) {
     InodeStore base_inode;
-    int r = read_base_inode(dirino, &base_inode);
-    if (r == -ENOENT || r == -EINVAL) {
-      dout(4) << "No readable inode object for base inode 0x" << std::hex
-              << dirino << std::dec << ": cannot determine fragtree" << dendl;
-      return -ENOENT;
-    } else if (r < 0) {
-      return r;
+    InodeStore *inode = &base_inode;
+    if (dirino == CEPH_INO_ROOT && root_inode) {
+      // The check or the repair of the root read the inode object already
+      inode = root_inode.get();
+    } else {
+      int r = read_base_inode(dirino, &base_inode);
+      if (r == -ENOENT || r == -EINVAL) {
+        dout(4) << "No readable inode object for base inode " << dirino
+                << ": cannot determine fragtree" << dendl;
+        return -ENOENT;
+      } else if (r < 0) {
+        return r;
+      }
     }
-    *result_ft = base_inode.pick_dirfrag(target_dname);
-    dout(20) << "base inode fragtree is " << base_inode.dirfragtree
+    *result_ft = inode->pick_dirfrag(target_dname);
+    dout(20) << "base inode fragtree is " << std::as_const(inode->dirfragtree)
              << ", frag is " << *result_ft << dendl;
     return 0;
   }
@@ -2456,60 +3028,114 @@ int MetadataDriver::find_or_create_dirfrag(
   int r = read_fnode(ino, fragment, &existing_fnode, &read_version);
   dout(10) << "read_version = " << read_version << dendl;
 
-  if (r == -ENOENT || r == -EINVAL) {
+  if (ino == CEPH_INO_ROOT && (r == -ENOENT || r == -EINVAL)) {
+    // The fragment tree of the root in its inode object can be older than
+    // the dirfrag objects. A blank dirfrag here would hide the entries of
+    // the root, so do not write one, also not with --force-corrupt.
+    if (unusable_root_frags.insert(fragment).second) {
+      uint64_t unused = 0;
+      const int probe_r = probe_fnode(ino, fragment, &unused);
+      const object_t oid = InodeStore::get_object_name(ino, fragment, "");
+      // If the inode object of the root is not readable, the injection
+      // uses the dirfrag 0/0, and "scan_frags" does not repair the tree
+      InodeStore root;
+      const int root_r = read_base_inode(ino, &root);
+      const object_t inode_oid =
+        InodeStore::get_object_name(ino, frag_t(), ".inode");
+      std::ostringstream msg;
+      msg << "Root directory: cannot inject into dirfrag " << fragment
+          << ": the object " << oid.name
+          << (probe_r == -ENOENT ? " does not exist" :
+              probe_r == -ENODATA ? " has no fnode" :
+              " has a corrupt fnode")
+          << ".";
+      if (root_r == -ENOENT || root_r == -EINVAL) {
+        msg << " The inode object " << inode_oid.name << " is missing or"
+            << " corrupt (" << cpp_strerror(root_r) << "), so the fragment"
+            << " tree of the root directory is not known. Run"
+            << " 'cephfs-data-scan init --force-init' to write a new root"
+            << " inode with the fragment tree of the dirfrag objects, then"
+            << " run this command again.";
+      } else {
+        msg << " Run 'cephfs-data-scan scan_frags' to repair the dirfrags"
+            << " of the root directory, then run this command again.";
+      }
+      std::cerr << msg.str() << std::endl;
+    }
+    return -ENOENT;
+  } else if (r == -ENOENT || r == -EINVAL) {
     if (r == -EINVAL && !force_corrupt) {
       return r;
     }
 
-    // Missing or corrupt fnode, create afresh
-    bufferlist fnode_bl;
-    fnode_t blank_fnode;
-    blank_fnode.version = 1;
-    // mark it as non-empty
-    blank_fnode.fragstat.nfiles = 1;
-    blank_fnode.accounted_fragstat = blank_fnode.fragstat;
-    blank_fnode.damage_flags |= (DAMAGE_STATS | DAMAGE_RSTATS);
-    blank_fnode.encode(fnode_bl);
-
-
-    librados::ObjectWriteOperation op;
-
     if (read_version) {
       ceph_assert(r == -EINVAL);
-      // Case A: We must assert that the version isn't changed since we saw the object
-      // was unreadable, to avoid the possibility of two data-scan processes
-      // both creating the frag.
-      op.assert_version(read_version);
     } else {
       ceph_assert(r == -ENOENT);
-      // Case B: The object didn't exist in read_fnode, so while creating it we must
-      // use an exclusive create to correctly populate *creating with
-      // whether we created it ourselves or someone beat us to it.
-      op.create(true);
     }
 
-    object_t frag_oid = InodeStore::get_object_name(ino, fragment, "");
-    op.omap_set_header(fnode_bl);
-    r = metadata_io.operate(frag_oid.name, &op);
-    if (r == -EOVERFLOW || r == -EEXIST) {
-      // Someone else wrote it (see case A above)
-      dout(10) << "Dirfrag creation race: " << ino << "." << fragment << dendl;
-      *created = false;
-      return 0;
-    } else if (r < 0) {
-      // We were unable to create or write it, error out
-      derr << "Failed to create dirfrag " << ino << ": " << cpp_strerror(r) << dendl;
-      return r;
-    } else {
-      // Success: the dirfrag object now exists with a value header
-      dout(10) << "Created dirfrag: " << ino << dendl;
-      *created = true;
-    }
+    // Missing or corrupt fnode, create afresh
+    return write_blank_fnode(ino, fragment, read_version, created);
   } else if (r < 0) {
     derr << "Unexpected error reading dirfrag " << ino << " : " << cpp_strerror(r) << dendl;
     return r;
   } else {
     dout(20) << "Dirfrag already exists: " << ino << "." << fragment << dendl;
+  }
+
+  return 0;
+}
+
+int MetadataDriver::write_blank_fnode(
+    inodeno_t ino,
+    frag_t fragment,
+    uint64_t read_version,
+    bool *created)
+{
+  ceph_assert(created != NULL);
+  *created = false;
+
+  bufferlist fnode_bl;
+  fnode_t blank_fnode;
+  blank_fnode.version = 1;
+  // mark it as non-empty
+  blank_fnode.fragstat.nfiles = 1;
+  blank_fnode.accounted_fragstat = blank_fnode.fragstat;
+  blank_fnode.damage_flags |= (DAMAGE_STATS | DAMAGE_RSTATS);
+  blank_fnode.encode(fnode_bl);
+
+
+  librados::ObjectWriteOperation op;
+
+  if (read_version) {
+    // Case A: We must assert that the version isn't changed since we saw the object
+    // was unreadable, to avoid the possibility of two data-scan processes
+    // both creating the frag.
+    op.assert_version(read_version);
+  } else {
+    // Case B: The object didn't exist in read_fnode, so while creating it we must
+    // use an exclusive create to correctly populate *creating with
+    // whether we created it ourselves or someone beat us to it.
+    op.create(true);
+  }
+
+  object_t frag_oid = InodeStore::get_object_name(ino, fragment, "");
+  op.omap_set_header(fnode_bl);
+  int r = metadata_io.operate(frag_oid.name, &op);
+  if (r == -ERANGE || r == -EOVERFLOW || r == -EEXIST) {
+    // Someone else wrote it (see cases A and B above). The OSD returns
+    // ERANGE when the object version is higher than read_version.
+    dout(10) << "Dirfrag creation race: " << ino << "." << fragment << dendl;
+    *created = false;
+    return 0;
+  } else if (r < 0) {
+    // We were unable to create or write it, error out
+    derr << "Failed to create dirfrag " << ino << ": " << cpp_strerror(r) << dendl;
+    return r;
+  } else {
+    // Success: the dirfrag object now exists with a value header
+    dout(10) << "Created dirfrag: " << ino << dendl;
+    *created = true;
   }
 
   return 0;
@@ -2679,6 +3305,18 @@ int LocalFileDriver::init_roots(int64_t data_pool_id)
   } else {
     return ::mkdir(path.c_str(), 0755);
   }
+}
+
+int LocalFileDriver::repair_root_fragtree()
+{
+  // Files in a local directory have no fragment tree
+  return 0;
+}
+
+int LocalFileDriver::check_root_fragtree()
+{
+  // Files in a local directory have no fragment tree
+  return 0;
 }
 
 int LocalFileDriver::check_roots(bool *result)
