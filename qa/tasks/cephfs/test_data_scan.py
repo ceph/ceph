@@ -1510,6 +1510,558 @@ class TestDataScan(CephFSTestCase):
         out = self.mount_a.run_shell(["sudo", "cat", f"subdir/{victim}"])
         self.assertEqual(out.stdout.getvalue().strip(), victim)
 
+    def test_scan_links_root_dirfrag_not_leaf(self):
+        """
+        That "scan_links" ignores a dirfrag object of the root that is not a
+        leaf of the fragment tree of the root, and keeps each live dentry in
+        the leaves. Here the object 1.00000000 and the objects of the other
+        dirfrags above the leaves get an fnode and a copy of a dentry of
+        each leaf below them, as "cephfs-journal-tool event recover_dentries"
+        writes the events from before a split or a merge. A copy has the
+        same inode and version as the live dentry. Before, the dentry in the
+        object that came first in the pool listing stayed, and the tool
+        removed the other dentries: then a live dentry in a leaf was lost if
+        an object above the leaf came first.
+        """
+        FragmentedRoot.configure(self)
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+        self.fs.fail()
+
+        # One file of each leaf that holds files of the workload
+        copies = {}
+        for name in root.files:
+            copies.setdefault(leaf_of[name], name)
+        self.assertGreater(len(copies), 1)
+        leaves = {f['str']: f for f in root.leaves}
+        header_obj = self.fs.dirfrag_obj_name(
+            ROOT_INO, leaves[sorted(copies)[0]])
+
+        # The dirfrags above the leaves, and the copies for each of them
+        above = {}
+        for bits in range(root.bits):
+            for n in range(2 ** bits):
+                frag = {'value': n << (24 - bits), 'bits': bits}
+                names = [name for leaf_str, name in copies.items()
+                         if bits == 0 or leaves[leaf_str]['value'] >>
+                         (24 - bits) == n]
+                if names:
+                    above[self.fs.dirfrag_obj_name(ROOT_INO, frag)] = \
+                        (frag, sorted(names))
+
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        self.fs.radosm(["getomapheader", header_obj, tmp])
+        for obj in above:
+            self.fs.radosm(["setomapheader", obj, "--input-file", tmp])
+        for leaf_str, name in copies.items():
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+            self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+            for above_obj, (frag, names) in above.items():
+                if name in names:
+                    self.fs.radosm(["setomapval", above_obj, f"{name}_head",
+                                    "--input-file", tmp])
+        log.info(f"copies of dentries in the objects above the leaves: "
+                 f"{ {o: n for o, (f, n) in above.items()} }")
+        log.info(f"order of the pool listing: "
+                 f"{self.fs.radosmo(['ls'], stdout=StringIO()).split()}")
+
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        for obj, (frag, names) in above.items():
+            self.assertIn(f"scan_links: ignoring the object {obj} with"
+                          f" {len(names)} dentries: dirfrag"
+                          f" {self._frag_str(frag)} is not a leaf of the"
+                          f" fragment tree fragtree_t(*^3) of the root"
+                          f" directory.", err)
+        self.assertNotIn("Remove duplicated ino", err)
+        # Nothing changed, also not in the objects above the leaves
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def _write_link_and_snapshot(self):
+        """
+        Write a file "hl_file" in the root with a hard link "hl_dir/hl_link",
+        and a directory "snap_dir" in the root with a file "f" and a
+        snapshot "s1".
+
+        :return (inode number of hl_file, inode number of hl_dir)
+        """
+        self.fs.set_allow_new_snaps(True)
+        self.mount_a.run_shell_payload(
+            "echo hl > hl_file && mkdir hl_dir && ln hl_file hl_dir/hl_link"
+            " && mkdir snap_dir && echo s > snap_dir/f"
+            " && mkdir snap_dir/.snap/s1")
+        return (self.mount_a.path_to_ino("hl_file"),
+                self.mount_a.path_to_ino("hl_dir"))
+
+    def _snap_table(self):
+        """
+        Return the snapshots in the snap table as (snapid, ino, name).
+        """
+        table = json.loads(self.fs.table_tool(
+            [self.fs.name + ":0", "show", "snap"]))
+        return sorted((s['snapid'], s['ino'], s['name'])
+                      for s in table['snapserver']['snaps'])
+
+    def _check_link_and_snapshot(self):
+        """
+        Check the hard link and the snapshot of _write_link_and_snapshot()
+        through the client.
+        """
+        self.assertEqual(self.mount_a.ls("hl_dir", sudo=True), ["hl_link"])
+        out = self.mount_a.run_shell(["sudo", "cat", "hl_dir/hl_link"])
+        self.assertEqual(out.stdout.getvalue(), "hl\n")
+        self.assertEqual(self.mount_a.path_to_nlink("hl_file"), 2)
+        self.assertEqual(self.mount_a.ls("snap_dir/.snap", sudo=True), ["s1"])
+        out = self.mount_a.run_shell(["sudo", "cat", "snap_dir/.snap/s1/f"])
+        self.assertEqual(out.stdout.getvalue(), "s\n")
+
+    def _restart_and_check_link_and_snapshot(self, root):
+        """
+        Start the file system, and check the leaves of the root, each entry
+        of `root`, the hard link and the snapshot.
+        """
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        self._check_link_and_snapshot()
+        root.check_new_files(self)
+
+    def test_scan_links_stale_root_fragtree_lost_split(self):
+        """
+        That "scan_links" changes nothing and fails when a leaf of the
+        fragment tree in the root inode object has no readable fnode, here
+        after a lost split: the tree has the leaf 0/0, and the leaves of the
+        split hold the live dentries. Before, the tool ignored the leaves of
+        the split, removed a hard link to a file of the root as a remote
+        dentry with no primary dentry, and removed the snapshot of a
+        directory of the root from the snap table. That "scan_frags" and
+        then "scan_links" keep the hard link and the snapshot.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        _, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        self._stale_root_inode(root, merge=False)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        # A refusal returns -EIO: the exit status is 251. A status above
+        # 128 looks like the death of the tool by a signal.
+        self.assertEqual(status, 251)
+        self.assertIn("Root directory: the object 1.00000000 of leaf *"
+                      " has no fnode.", err)
+        self.assertIn("Root directory: 1 of 1 leaves of fragment tree"
+                      " fragtree_t() in 1.00000000.inode have no readable"
+                      " dirfrag object. Run 'cephfs-data-scan scan_frags'",
+                      err)
+        self.assertIn("scan_links: the fragment tree of the root directory"
+                      " does not agree with its dirfrag objects. Repair it,"
+                      " then run 'scan_links' again. Nothing was changed.",
+                      err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        self.fs.data_scan(["scan_frags"])
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+
+        self._restart_and_check_link_and_snapshot(root)
+
+    def test_scan_links_live_dentries_not_in_leaf(self):
+        """
+        That "scan_links" keeps a hard link, a snapshot and the inode
+        numbers of live dentries in the object 1.00000000 when the fragment
+        tree in the root inode object is older and each of its leaves has a
+        readable fnode, for example after a merge whose removal of the
+        objects of the old leaves did not finish. The tool ignores
+        1.00000000, which is not a leaf of that tree. Before, the tool
+        removed the hard link, removed the snapshot from the snap table,
+        and the inode table did not count the inodes of 1.00000000.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        hl_ino, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        # The inode with the highest number
+        self.mount_a.run_shell(["touch", "last_file"])
+        last_ino = self.mount_a.path_to_ino("last_file")
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        # Move the dentries of three entries of the root from their leaves
+        # into 1.00000000, and give 1.00000000 an fnode
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        entries = root.leaf_entries()
+        leaves = {f['str']: f for f in root.leaves}
+        moved = {}
+        for name in ("hl_file", "snap_dir", "last_file"):
+            leaf_str = [leaf for leaf, names in entries.items()
+                        if name in (names or [])][0]
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+            moved[name] = obj
+            if len(moved) == 1:
+                self.fs.radosm(["getomapheader", obj, tmp])
+                self.fs.radosm(["setomapheader", "1.00000000",
+                                "--input-file", tmp])
+            self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+            self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                            "--input-file", tmp])
+            self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+        log.info(f"moved into 1.00000000 from: {moved}")
+        # scan_links writes a new inode table. The journal must not release
+        # inode numbers into it again.
+        self.fs.radosm(["rm", "mds0_inotable"])
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: ignoring the object 1.00000000 with 3"
+                      " dentries: dirfrag * is not a leaf of the fragment"
+                      " tree fragtree_t(*^3) of the root directory.", err)
+        self.assertIn(f"Remote link dentry {hl_dir_ino:#x}/hl_link: the"
+                      f" primary dentry of ino {hl_ino:#x} is only in a"
+                      f" dirfrag object of the root directory that is not a"
+                      f" leaf. Keeping the remote dentry.", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        inotable = json.loads(self.fs.table_tool(
+            [self.fs.name + ":0", "show", "inode"]))
+        self.assertGreater(
+            inotable['0']['data']['inotable']['free'][0]['start'], last_ino)
+
+        # Put the dentries back into their leaves: the MDS reads only the
+        # leaves
+        for name, obj in moved.items():
+            self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", tmp])
+            self.fs.radosm(["setomapval", obj, f"{name}_head",
+                            "--input-file", tmp])
+            self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+
+        self._restart_and_check_link_and_snapshot(root)
+
+    def _move_into_root_parent(self, root, name, tmp):
+        """
+        Move the dentry `name` of the root from its leaf into the object
+        1.00000000, and give 1.00000000 the fnode of that leaf. Do this
+        with the file system failed.
+
+        :param tmp: a temporary file on the tool host
+        :return the name of the object of the leaf
+        """
+        leaves = {f['str']: f for f in root.leaves}
+        leaf_str = [leaf for leaf, names in root.leaf_entries().items()
+                    if name in (names or [])][0]
+        obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+        self.fs.radosm(["getomapheader", obj, tmp])
+        self.fs.radosm(["setomapheader", "1.00000000", "--input-file", tmp])
+        self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+        self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                        "--input-file", tmp])
+        self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+        log.info(f"moved {name} into 1.00000000 from {obj}")
+        return obj
+
+    def _move_back_from_root_parent(self, name, obj, tmp):
+        """
+        Move the dentry `name` from the object 1.00000000 back into the
+        object `obj` of its leaf: the MDS reads only the leaves.
+        """
+        self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", tmp])
+        self.fs.radosm(["setomapval", obj, f"{name}_head",
+                        "--input-file", tmp])
+        self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+
+    def test_scan_links_remote_dentry_not_in_leaf(self):
+        """
+        That "scan_links" does not set the link count of a file below the
+        number of its dentries in the leaves of the root and in the object
+        1.00000000, which is not a leaf. Here the hard link "hl_root" in the
+        root to the file "hl_d/f" is only in 1.00000000, and each leaf of the
+        fragment tree has a readable fnode. Before, the tool counted only the
+        dentries of the leaves, and wrote the link count 1. After a later
+        repair of the fragment tree, the removal of "hl_d/f" then purged the
+        file of the hard link.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.mount_a.run_shell_payload(
+            "mkdir hl_d && echo f > hl_d/f && ln hl_d/f hl_root")
+        self.assertEqual(self.mount_a.path_to_nlink("hl_d/f"), 2)
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        obj = self._move_into_root_parent(root, "hl_root", tmp)
+
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: ignoring the object 1.00000000 with 1"
+                      " dentries: dirfrag * is not a leaf of the fragment"
+                      " tree fragtree_t(*^3) of the root directory.", err)
+        self.assertNotIn("Bad nlink", err)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self._move_back_from_root_parent("hl_root", obj, tmp)
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.path_to_nlink("hl_d/f"), 2)
+        out = self.mount_a.run_shell(["sudo", "cat", "hl_root"])
+        self.assertEqual(out.stdout.getvalue(), "f\n")
+        root.scrub(self)
+        root.validate(self)
+        root.check_new_files(self)
+
+    def _scan_links_bad_dentry_not_in_leaf(self, bad_type):
+        """
+        The test of test_scan_links_bad_dentry_not_in_leaf().
+
+        :param bad_type: if True, a dentry that does not decode has the
+                         dentry type 'X'. If False, it is "junk".
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        hl_ino, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        # Two files with a hard link each. The test removes the hard links
+        # below: the link counts are then too high.
+        self.mount_a.run_shell_payload(
+            "mkdir nl_d && echo g > nl_d/g && ln nl_d/g nl_d/g_link"
+            " && echo h > nl_d/h && ln nl_d/h nl_d/h_link")
+        nl_d_obj = "{0:x}.00000000".format(self.mount_a.path_to_ino("nl_d"))
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        def mktemp():
+            path = self.fs.tool_remote.run(
+                args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+            self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", path])
+            return path
+
+        tmp = mktemp()
+        # {name: (object of the leaf, file with the dentry that decodes)}
+        moved = {}
+        for name in ("hl_file", "snap_dir"):
+            obj = self._move_into_root_parent(root, name, tmp)
+            saved = mktemp()
+            self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", saved])
+            if bad_type:
+                # The value of a dentry starts with the first snapid (8
+                # bytes) and the dentry type
+                self.fs.tool_remote.run(args=["cp", saved, tmp])
+                out = self.fs.tool_remote.run(
+                    args=["dd", f"if={tmp}", "bs=1", "skip=8", "count=1",
+                          "status=none"], stdout=StringIO())
+                self.assertIn(out.stdout.getvalue(), ("I", "i"))
+                self.fs.tool_remote.run(args=[
+                    "sh", "-c", f"printf X | dd of={tmp} bs=1 seek=8 count=1"
+                    " conv=notrunc status=none"])
+                self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                                "--input-file", tmp])
+            else:
+                self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                                "junk"])
+            moved[name] = (obj, saved)
+        nl_links = {}
+        for name in ("g_link", "h_link"):
+            saved = mktemp()
+            self.fs.radosm(["getomapval", nl_d_obj, f"{name}_head", saved])
+            self.fs.radosm(["rmomapkey", nl_d_obj, f"{name}_head"])
+            nl_links[name] = saved
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        for name in moved:
+            self.assertIn(f"scan_links: cannot decode the dentry {name} in"
+                          f" the object 1.00000000, which is not a leaf of"
+                          f" the fragment tree of the root directory ("
+                          f"{'unknown dentry type 0x58' if bad_type else ''}",
+                          err)
+        self.assertIn(f"Remote link dentry {hl_dir_ino:#x}/hl_link: no"
+                      f" primary dentry of ino {hl_ino:#x} was found, but a"
+                      f" dentry in a dirfrag object of the root directory"
+                      f" that is not a leaf does not decode. Keeping the"
+                      f" remote dentry.", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertIn(f"scan_links: a dentry in a dirfrag object of the root"
+                      f" directory that is not a leaf does not decode."
+                      f" Keeping the snapshots of the snap table that no"
+                      f" other dentry refers to: {snaps[0][0]}.", err)
+        self.assertNotIn("Bad nlink", err)
+        # One line for the run, not one line for each inode
+        self.assertEqual(err.count(
+            "scan_links: a dentry in a dirfrag object of the root directory"
+            " that is not a leaf does not decode. Link counts that are too"
+            " high are not lowered in this run"), 1)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        # Put the dentries that decode back into their leaves
+        for name, (obj, saved) in moved.items():
+            self.fs.radosm(["setomapval", obj, f"{name}_head",
+                            "--input-file", saved])
+            self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+        # Put the hard links back: the link counts that stayed are correct
+        for name, saved in nl_links.items():
+            self.fs.radosm(["setomapval", nl_d_obj, f"{name}_head",
+                            "--input-file", saved])
+        self._restart_and_check_link_and_snapshot(root)
+        for name in ("g", "h"):
+            self.assertEqual(self.mount_a.path_to_nlink(f"nl_d/{name}"), 2)
+            out = self.mount_a.run_shell(["sudo", "cat", f"nl_d/{name}_link"])
+            self.assertEqual(out.stdout.getvalue(), f"{name}\n")
+
+    def test_scan_links_bad_dentry_not_in_leaf(self):
+        """
+        That "scan_links" keeps a remote dentry with no primary dentry in
+        the leaves when a dentry in the object 1.00000000, which is not a
+        leaf of the root, does not decode: that dentry can be the primary
+        dentry. Here the primary dentry of "hl_file" is only in 1.00000000,
+        and it does not decode. Before, the tool skipped that dentry with no
+        message, and removed the hard link "hl_dir/hl_link". That the snap
+        table keeps the snapshot of "snap_dir", whose primary dentry is also
+        only in 1.00000000 and does not decode. Before, the tool removed
+        that snapshot from the snap table. That the tool does not lower a
+        link count that is too high in that run: the dentry that does not
+        decode can be a hard link. Before, the tool lowered it.
+        """
+        self._scan_links_bad_dentry_not_in_leaf(bad_type=False)
+
+    def test_scan_links_unknown_dentry_type_not_in_leaf(self):
+        """
+        As test_scan_links_bad_dentry_not_in_leaf, but the dentries in the
+        object 1.00000000 have a dentry type that the tool does not know.
+        Before, the tool skipped these dentries with no message, as if they
+        were not primary dentries.
+        """
+        self._scan_links_bad_dentry_not_in_leaf(bad_type=True)
+
+    def test_scan_links_corrupt_root_inode(self):
+        """
+        That "scan_links" examines each dirfrag object of a fragmented root
+        when the root inode object does not decode, prints a message, and
+        removes nothing live: a hard link to a file of the root and the
+        snapshot of a directory of the root stay. That "init --force-init"
+        then writes a root inode with the fragment tree of the dirfrag
+        objects.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        _, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+        self.fs.radosm(["truncate", "1.00000000.inode", "0"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: cannot read the inode object"
+                      " 1.00000000.inode of the root directory (", err)
+        self.assertIn("The fragment tree of the root directory is not known:"
+                      " each dirfrag object of the root directory is"
+                      " examined.", err)
+        self.assertNotIn("scan_links: ignoring the object", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self.fs.data_scan(["init", "--force-init"])
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+
+        self._restart_and_check_link_and_snapshot(root)
+
     @for_teuthology
     def test_parallel_execution(self):
         self._rebuild_metadata(ManyFilesWorkload(self.fs, self.mount_a, 25), workers=7)
