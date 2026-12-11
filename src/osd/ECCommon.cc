@@ -1332,8 +1332,11 @@ void ECCommon::RMWPipeline::on_change2() {
 }
 
 void ECCommon::RMWPipeline::call_write_ordered(std::function<void(void)> &&cb) {
-  next_write_all_shards = true;
-  extent_cache.add_on_write(std::move(cb));
+  extent_cache.add_on_write([this, cb = std::move(cb)] {
+    // Not before: writes already queued would be sent first and use the flag.
+    next_write_all_shards = true;
+    cb();
+  });
 }
 
 ECCommon::RecoveryBackend::RecoveryBackend(
