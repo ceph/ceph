@@ -13238,16 +13238,16 @@ TEST_P(StoreTestSpecificAUSize, BluestoreOnodeCacheSizeTest) {
     ASSERT_EQ(store->mount(), 0);
   };
 
-  // the autotuner sizes it itself and starts from rocksdb_cache_size, as
-  // before
+  // with autotuning on it starts at its share too, and the autotuner, when
+  // it runs, resizes it from there
   SetVal(g_conf(), "bluestore_cache_kv_onode_ratio", onode_ratio_str.c_str());
   SetVal(g_conf(), "bluestore_cache_autotune", "true");
   g_conf().apply_changes(nullptr);
   ASSERT_NO_FATAL_FAILURE(cold_capacities());
-  ASSERT_EQ(onode, 100663296);
+  ASSERT_EQ(onode, int64_t(onode_ratio * (2 * gib)));
 
   // the autotuner needs a binned_lru default block cache; without one it
-  // doesn't run and the onode block cache gets its share again.
+  // doesn't run and the onode block cache keeps its share.
   // rocksdb_cache_type can't change while threads run, so allow that.
   g_conf()._clear_safe_to_start_threads();
   SetVal(g_conf(), "rocksdb_cache_type", "lru");
