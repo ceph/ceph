@@ -19,6 +19,7 @@ from ..constants import (
     DATA_DIR_MODE,
 )
 from ..context import CephadmContext
+from ..data_utils import parse_ini_section
 from ..deployment_utils import to_deployment_container
 from ..exceptions import Error
 from ..call_wrappers import call, call_throws, CallVerbosity
@@ -404,10 +405,12 @@ class OSD(Ceph):
         ident: DaemonIdentity,
         osd_fsid: Optional[str] = None,
         osd_dm_crypt_key: Optional[str] = None,
+        lockbox_key: Optional[str] = None,
     ) -> None:
         super().__init__(ctx, ident)
         self._osd_fsid = osd_fsid
         self._osd_dm_crypt_key: str = osd_dm_crypt_key or ''
+        self._lockbox_key: str = lockbox_key or ''
 
     @classmethod
     def create(cls, ctx: CephadmContext, ident: DaemonIdentity) -> 'OSD':
@@ -417,7 +420,8 @@ class OSD(Ceph):
                 'Creating an OSD daemon form without an OSD FSID value'
             )
         osd_dm_crypt_key = getattr(ctx, 'osd_dm_crypt_key', None)
-        return cls(ctx, ident, osd_fsid, osd_dm_crypt_key)
+        osd_lockbox_key = getattr(ctx, 'osd_lockbox_key', None)
+        return cls(ctx, ident, osd_fsid, osd_dm_crypt_key, osd_lockbox_key)
 
     @staticmethod
     def get_sysctl_settings() -> List[str]:
@@ -443,26 +447,133 @@ class OSD(Ceph):
             return '/usr/bin/ceph-osd-crimson'
         return '/usr/bin/ceph-osd'
 
-    def rotate_osd_lv_keyring(
-        self, ctx: CephadmContext, keyring_path: str
-    ) -> None:
-        keyring_content = read_file([keyring_path])
-        if not keyring_content or keyring_content == 'Unknown':
-            raise Error(
-                f'Failed to find OSD keyring content at expected path: {keyring_path}'
+    def detect_modified_cephx_keyring(
+        self,
+        ctx: CephadmContext,
+        osd_ident: DaemonIdentity,
+        osd_cephx_keyring: str,
+    ) -> bool:
+        if osd_ident.daemon_type != 'osd':
+            return False
+        data_dir = osd_ident.data_dir(ctx.data_dir)
+        keyring_path = os.path.join(data_dir, 'keyring')
+        key_path_exists = False
+        key_path_content = 'N/A'
+        try:
+            key_path_exists = os.path.exists(keyring_path)
+            key_path_content = open(keyring_path, 'r').read()
+        except Exception:
+            pass
+        update_bluestore_label_osd_keyring = False
+        if key_path_exists and key_path_content != osd_cephx_keyring:
+            # The raw keyring strings differ, but the difference may only be
+            # caps (e.g. existing keyring has no caps while the new one does).
+            # Extract just the bare key value from both sides and only trigger
+            # the bluestore-label update when the key itself has changed.
+            existing_key = parse_ini_section(
+                key_path_content, osd_ident.daemon_name, 'key'
             )
-        actual_keyring = keyring_content
+            new_key = parse_ini_section(
+                osd_cephx_keyring, osd_ident.daemon_name, 'key'
+            )
+            if existing_key and new_key and existing_key != new_key:
+                # need to update keyring with ceph-bluestore-tool
+                update_bluestore_label_osd_keyring = True
+            else:
+                logger.debug(
+                    'OSD keyring key value unchanged (only caps differ); '
+                    'skipping bluestore-label keyring update for %s',
+                    osd_ident.daemon_id,
+                )
+        return update_bluestore_label_osd_keyring
+
+    def update_lockbox_keyring(
+        self, ctx: CephadmContext, data_dir: str, uid: int, gid: int
+    ) -> None:
+        if not self._lockbox_key:
+            # if the cephadm mgr module didn't pass us a lockbox key
+            # this should not be an encrypted OSD and we don't need to do this
+            return
+
+        # This function will update the LV tag even if the lockbox keyring is the
+        # the same. The idea behind that is that we'd need to spin up a
+        # ceph-volume container and do `lvm list` anyway to check if
+        # the key has changed so updating the key is equally as expensive
+        # as checking and setting it to the same value doesn't break anything
+        logger.info(
+            'Setting lockbox key in OSD.%s LV tags',
+            str(self.identity.daemon_id),
+        )
+        actual_lockbox_secret = parse_ini_section(
+            self._lockbox_key, f'client.osd-lockbox.{self._osd_fsid}', 'key'
+        )
+        if not isinstance(actual_lockbox_secret, str):
+            raise Error(
+                'Got unexpected type %s for lockbox secret',
+                type(actual_lockbox_secret).__name__,
+            )
+
+        # The "ceph-volume set-lockbox-secret" command takes the lockbox keyring over stdin
+        c_v_container = CephContainer(
+            ctx,
+            image=ctx.image,
+            privileged=True,
+            entrypoint='ceph-volume',
+            container_args=['-i'],
+            args=[
+                'lvm',
+                'set-lockbox-secret',
+                '--osd-id',
+                str(self.identity.daemon_id),
+                '--osd-fsid',
+                str(self._osd_fsid),
+            ],
+            volume_mounts=get_ceph_mounts_for_type(
+                ctx, ctx.fsid, 'ceph-volume'
+            ),
+        )
+        out, err, ret = call(
+            ctx,
+            c_v_container.run_cmd(),
+            verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
+            stdin=actual_lockbox_secret.strip(),
+        )
+        if ret:
+            raise Error(
+                'Got error using ceph-volume lvm set-lockbox-secret to update lockbox secret '
+                f'for osd.{self.identity.daemon_id}\n'
+                f'Out:{out}\n'
+                f'Err:{err}'
+            )
+        with write_new(
+            os.path.join(data_dir, 'lockbox.keyring'), owner=(uid, gid)
+        ) as f:
+            f.write(self._lockbox_key)
+
+    def rotate_osd_lv_keyring(
+        self, ctx: CephadmContext, keyring: str = '', keyring_path: str = ''
+    ) -> None:
+        if not keyring and not keyring_path:
+            raise Error(
+                'Got request to rotate OSD keyring with no keyring or '
+                'file path to keyring provided'
+            )
+        if not keyring:
+            keyring = read_file([keyring_path])
+            if not keyring or keyring == 'Unknown':
+                raise Error(
+                    f'Failed to find OSD keyring content at expected path: {keyring_path}'
+                )
         # if our keyring is the full thing with sections and caps, we don't want that
         # just the actual keyring itself
+        actual_keyring: str = ''
         try:
             actual_keyring = (
-                keyring_content.split('key =', 1)[1]
-                .split('caps', 1)[0]
-                .strip()
+                keyring.split('key =', 1)[1].split('caps', 1)[0].strip()
             )
         except IndexError:
             logger.error(
-                f'Failed to parse keyring from {keyring_content} for rotation of key for osd.{self.identity.daemon_id}'
+                f'Failed to parse keyring from {keyring} for rotation of key for osd.{self.identity.daemon_id}'
             )
         c_v_container = CephContainer(
             ctx,

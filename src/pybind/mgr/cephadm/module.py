@@ -3397,6 +3397,23 @@ Then run the following:
             results.append(note)
         return results
 
+    def rotate_generic_auth_entity(
+        self,
+        auth_entity: str,
+        key_type: Optional[str] = utils.ROTATION_CIPHER
+    ) -> None:
+        rc, out, err = self.mon_command({
+            'prefix': 'auth rotate',
+            'entity': auth_entity,
+            'format': 'json',
+            'key_type': utils.ROTATION_CIPHER
+        })
+        if rc:
+            raise OrchestratorError(
+                f'Failed to rotate auth entity {auth_entity}.\n'
+                f'Rc: {rc}\nOut: {out}\nErr: {err}'
+            )
+
     def key_rotate(self, daemon_spec: CephadmDaemonDeploySpec) -> None:
         rc, out, err = self.mon_command({
             'prefix': 'auth rotate',
@@ -3876,7 +3893,9 @@ Then run the following:
     def get_osd_uuid_map(self, only_up=False):
         # type: (bool) -> Dict[str, str]
         osd_map = self.get('osd_map')
-        r = {}
+        r: Dict[str, str] = {}
+        if 'osds' not in osd_map:
+            return r
         for o in osd_map['osds']:
             # when only_up, only include OSDs that are currently up, so we do not
             # treat a "just created" (still down) osd as "already present" for
