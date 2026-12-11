@@ -18,8 +18,11 @@ def lockbox_keyring_path(cluster_name: str, osd_id: str) -> str:
 
 def validate_lockbox_secret(secret: str) -> None:
     # LVM tags are comma-separated, so a comma or whitespace would split the tag.
-    if not secret or any(char in secret for char in ' ,\t\n'):
-        raise RuntimeError('invalid lockbox secret')
+    if not secret:
+        raise RuntimeError('invalid lockbox secret. No secret provided')
+    for char in ' ,\t\n':
+        if char in secret:
+            raise RuntimeError(f'invalid lockbox secret. Secret contained invalid char {char!r}')
 
 
 def lockbox_lvs(osd_id: str, osd_fsid: str) -> List[Volume]:
