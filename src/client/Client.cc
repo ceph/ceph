@@ -264,6 +264,17 @@ int Client::CommandHook::call(
 
 // -------------
 
+// True if the *at() caller passed AT_EMPTY_PATH, i.e. an empty relpath
+// refers to dirfd itself instead of failing with ENOENT.
+static bool at_empty_path(int flags)
+{
+#ifdef AT_EMPTY_PATH
+  return flags & AT_EMPTY_PATH;
+#else
+  return false;
+#endif
+}
+
 int Client::get_fd_inode(int fd, InodeRef *in) {
   int r = 0;
   if (fd == CEPHFS_AT_FDCWD) {
@@ -8337,6 +8348,15 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 
   ldout(cct, 10) << __func__ << ": cur=" << *diri << " path=" << binstrprint(trimmed_path) << dendl;
 
+  // An empty relative path does not name any file: POSIX path resolution
+  // fails it with ENOENT rather than resolving it to the starting directory.
+  // "/" is absolute and still resolves to the root below.
+  if (origpath.empty() && !extra_options.allow_empty) {
+    ldout(cct, 10) << __func__ << ": empty path" << dendl;
+    rc = -ENOENT;
+    goto out;
+  }
+
   if (path.depth() == 0) {
     /* diri/dname can also be used as a filepath; or target */
     target = diri;
@@ -8472,6 +8492,11 @@ int Client::do_link(const char *relexisting, const char *relpath, const UserPerm
   tout(cct) << relexisting << std::endl;
   tout(cct) << relpath << std::endl;
 
+  // _link() takes an empty source path to mean diri_from itself (see
+  // ll_link()), so an empty user path must be rejected here.
+  if (!*relexisting)
+    return -ENOENT;
+
   std::scoped_lock lock(client_lock);
   return _link(cwd.get(), relexisting, cwd.get(), relpath, perm, std::move(alternate_name));
 }
@@ -8567,6 +8592,10 @@ int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
   tout(cct) << mode << std::endl;
 
   const auto path = filepath(relpath, {.drop_trailing = true});
+  // The loop below creates whatever component path_walk() reports missing,
+  // so reject an empty path up front instead of trying to create "".
+  if (path.empty())
+    return -ENOENT;
 
   std::scoped_lock lock(client_lock);
   for (;;) {
@@ -8638,6 +8667,10 @@ int Client::do_symlinkat(const char *target, int dirfd, const char *relpath, con
 
 int Client::readlink(const char *relpath, char *buf, loff_t size, const UserPerm& perms)
 {
+  // readlinkat() accepts an empty path to mean dirfd itself; readlink() has
+  // no dirfd, so an empty path names nothing.
+  if (!*relpath)
+    return -ENOENT;
   return readlinkat(CEPHFS_AT_FDCWD, relpath, buf, size, perms);
 }
 
@@ -8667,7 +8700,8 @@ int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size
   ldout(cct, 10) << __func__ << ": " << *diri << " " << relpath << " " << perms << dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(diri, relpath, &wdr, perms, {.followsym = false}); rc < 0) {
+  // Like Linux readlinkat(), an empty relpath reads the link diri itself.
+  if (int rc = path_walk(diri, relpath, &wdr, perms, {.followsym = false, .allow_empty = true}); rc < 0) {
     return rc;
   }
 
@@ -9712,7 +9746,7 @@ int Client::chmodat(int dirfd, const char *relpath, mode_t mode, int flags,
     return rc;
   }
 
-  if (int rc = path_walk(dirinode, path, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW)}); rc < 0) {
+  if (int rc = path_walk(dirinode, path, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .allow_empty = at_empty_path(flags)}); rc < 0) {
     return rc;
   }
   struct stat attr;
@@ -9787,7 +9821,7 @@ int Client::chownat(int dirfd, const char *relpath, uid_t new_uid, gid_t new_gid
     return rc;
   }
 
-  if (int rc = path_walk(dirinode, relpath, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW)}); rc < 0) {
+  if (int rc = path_walk(dirinode, relpath, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .allow_empty = at_empty_path(flags)}); rc < 0) {
     return rc;
   }
 
@@ -9961,7 +9995,7 @@ int Client::utimensat(int dirfd, const char *relpath, struct timespec times[2], 
   }
 #endif
 
-  if (int rc = path_walk(dirinode, path, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW)}); rc < 0) {
+  if (int rc = path_walk(dirinode, path, &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .allow_empty = at_empty_path(flags)}); rc < 0) {
     return rc;
   }
   struct ceph_statx attr;
@@ -14012,7 +14046,7 @@ int Client::statxat(int dirfd, const char *relpath,
     return r;
   }
 
-  if (int rc = path_walk(dirinode, filepath(relpath), &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .mask = mask}); rc < 0) {
+  if (int rc = path_walk(dirinode, filepath(relpath), &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .mask = mask, .allow_empty = at_empty_path(flags)}); rc < 0) {
     return rc;
   }
 
@@ -17374,7 +17408,8 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
   ldout(cct, 8) << "_link(" << diri_from->ino << " to " << diri_to->ino << " " << path_to << " " << perm << dendl;
 
   walk_dentry_result wdr_from;
-  if (int rc = path_walk(diri_from, filepath(path_from), &wdr_from, perm, {}); rc < 0) {
+  // ll_link() passes an empty path_from to link diri_from itself.
+  if (int rc = path_walk(diri_from, filepath(path_from), &wdr_from, perm, {.allow_empty = true}); rc < 0) {
     return rc;
   }
 
