@@ -10669,8 +10669,25 @@ void Server::_rename_apply(const MDRequestRef& mdr, CDentry *srcdn, CDentry *des
       mdr->clear_ambiguous_auth();
     }
 
-    if (destdn->is_auth())
+    if (destdn->is_auth()) {
       in->pop_and_dirty_projected_inode(mdr->ls, mdr);
+
+      /* A rename into a stray directory of this rank, for example the
+       * migration of a stray from a stopping rank (see
+       * StrayManager::migrate_stray()), makes a stray here. Set the
+       * states that a local unlink sets. Then the release of the last
+       * reference starts an evaluation of the stray (CInode::_put() and
+       * CDentry::_put()). Without the states, the inode of a deleted
+       * file stays in the stray directory if a client still holds caps
+       * when the other evaluations occur.
+       */
+      if (destdn->get_dir()->get_inode()->is_stray()) {
+	destdn->state_set(CDentry::STATE_STRAY);
+	if (in->get_inode()->nlink == 0)
+	  in->state_set(CInode::STATE_ORPHAN);
+	dout(10) << " stray " << *destdn << " " << *in << dendl;
+      }
+    }
   }
 
   // src
