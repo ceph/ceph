@@ -440,10 +440,10 @@ void ImageMap<I>::update_entities_added(
       if (m_policy->add_entity(global_id, entity.count)) {
         schedule_action(global_id);
       }
-    } else if (result.second && !mirror_uuid.empty() &&
+    } else if (result.second &&
+               (mirror_uuid.empty() || !m_peer_map[global_id].contains("")) &&
                m_policy->modify_entity(global_id, entity.count)) {
-      // Use the remote state when the local and remote watchers report
-      // different group membership.
+      // Use the local weight once the local image or group is known.
       schedule_action(global_id);
     }
   }
@@ -536,8 +536,17 @@ void ImageMap<I>::update_entities_modified(const std::string &mirror_uuid,
     auto weight_it = peer_it->second.find(mirror_uuid);
     if (weight_it != peer_it->second.end()) {
       weight_it->second = entity.count;
+    } else if (mirror_uuid.empty() && entity.type == MIRROR_ENTITY_TYPE_IMAGE) {
+      // Local membership notification can precede local pool discovery.
+      // Remember that ownership so a later remote update cannot override it.
+      peer_it->second.emplace(mirror_uuid, entity.count);
     }
 
+    if (!mirror_uuid.empty() && peer_it->second.contains("")) {
+      // Save the peer's weight for use if the local entity is removed.
+      // Local updates control image ownership and group member count.
+      continue;
+    }
     if (m_policy->modify_entity(global_id, entity.count)) {
       schedule_action(global_id);
     }
