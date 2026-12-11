@@ -49,6 +49,10 @@ tasks:
 - cephadm.shell:
     host.a:
       - cmd: 'ceph config-key ls | grep -q "ceph.smb.resources.*modusr1"'
+      # Exercise cluster/share ls (tracker #76673)
+      - cmd: ceph smb cluster ls --format=yaml | grep -qx -- '- modusr1'
+      - cmd: ceph smb share ls modusr1 --format=yaml | grep -qx -- '- share1'
+      - cmd: ceph smb share ls modusr1 --format=yaml | grep -qx -- '- share2'
 # Check if shares exist
 - template.exec:
     host.b:
