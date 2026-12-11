@@ -549,6 +549,13 @@ CephInitParameters ceph_argparse_early_args
       ++i;
     }
   }
+  // CEPH_ID selects the client id without requiring CEPH_ARGS='--id=...'.
+  // Explicit --id/--name/-i (including via CEPH_ARGS) wins over CEPH_ID.
+  if (module_type == CEPH_ENTITY_TYPE_CLIENT && iparams.name.has_default_id()) {
+    if (const char *ceph_id = getenv("CEPH_ID"); ceph_id && *ceph_id) {
+      iparams.name.set_id(ceph_id);
+    }
+  }
   return iparams;
 }
 
@@ -560,6 +567,7 @@ static void generic_usage(bool is_server)
     "  --id/-i ID        set ID portion of my name" :
     "  --id ID           set ID portion of my name") << std::endl <<
     "  --name/-n TYPE.ID set name" << std::endl <<
+    "  CEPH_ID           env var alternative to --id for clients" << std::endl <<
     "  --cluster NAME    set cluster name (default: ceph)" << std::endl <<
     "  --setuser USER    set uid to user or uid (and gid to user's gid)" << std::endl <<
     "  --setgroup GROUP  set gid to group or gid" << std::endl <<
