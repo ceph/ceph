@@ -8521,6 +8521,17 @@ bool MDCache::shutdown_export_strays()
   if (mds->get_nodeid() == 0)
     return true;
 
+  /* populate_mydir() pins the stray directories, and it sets "open" at
+   * its end. Before that, this function cannot see the strays: it skips
+   * each stray directory that is not pinned. Do not report that all
+   * strays are exported, else shutdown_pass() can close the client
+   * sessions while strays with caps are still on this rank.
+   */
+  if (!is_open()) {
+    dout(10) << "shutdown_export_strays: the cache is not open" << dendl;
+    return false;
+  }
+
   if (shutdown_exporting_strays.size() * 3 >= MAX_EXPORTING * 2)
     return false;
 
