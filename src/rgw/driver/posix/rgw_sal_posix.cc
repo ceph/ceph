@@ -80,7 +80,7 @@ struct POSIXOwner {
 };
 WRITE_CLASS_ENCODER(POSIXOwner);
 
-// '@' is escaped by url_encode(), so these names cannot collide with
+// '@' is escaped by path_encode(), so these names cannot collide with
 // existing encoded names. Keep hidden namespace entries hidden.
 static std::string hashed_name(std::string_view name)
 {
@@ -481,9 +481,9 @@ int FSEnt::get_logical_name(const DoutPrefixProvider* dpp, std::string* name)
   std::string raw(value, len);
   std::string encoded;
   if (fname.starts_with(".@") && raw.starts_with(".@")) {
-    encoded = ".@" + url_encode(raw.substr(2), true);
+    encoded = ".@" + path_encode(raw.substr(2));
   } else {
-    encoded = url_encode(raw, true);
+    encoded = path_encode(raw);
   }
   if (storage_name(encoded) != fname) {
     return -EIO;

@@ -1794,10 +1794,11 @@ public:
     EXPECT_EQ(write_size, ofs);
     EXPECT_EQ(write_size, accounted_size);
 
-    if (url_encode(name, true).size() <= NAME_MAX) {
+    const auto encoded_name = path_encode(name);
+    if (encoded_name.size() <= NAME_MAX) {
       for (int i = 1; i <= part_count; ++i) {
         std::string part_name = "part-" + fmt::format("{:0>5}", i);
-        sf::path tp{bp / "root" / testname / name / part_name};
+        sf::path tp{bp / "root" / testname / encoded_name / part_name};
         EXPECT_TRUE(sf::exists(tp));
         EXPECT_TRUE(sf::is_regular_file(tp));
       }
