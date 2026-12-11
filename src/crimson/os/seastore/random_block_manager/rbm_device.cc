@@ -81,6 +81,34 @@ RBMDevice::mkfs_ret RBMDevice::do_primary_mkfs(device_config_t config,
     "Invalid error open in RBMDevice::do_primary_mkfs")
   );
   co_await initialize_nvme_features();
+
+  // Discard the whole device before laying down the superblock. Without
+  // this, redeploying an OSD on a compressing drive leaves the previous
+  // tenant's data occupying physical media even though the store is
+  // logically empty -- the drive has no idea the host threw the data away.
+  if (crimson::common::get_conf<bool>("seastore_discard_on_mkfs") &&
+      is_discard_supported()) {
+    const uint64_t max_len = crimson::common::get_conf<Option::size_t>(
+      "seastore_discard_max_length").value;
+    const uint64_t total = (*st).size;
+    LOG_PREFIX(RBMDevice::do_primary_mkfs);
+    INFO("{} discarding whole device, 0x{:x} bytes",
+         device_id_printer_t{get_device_id()}, total);
+    for (uint64_t pos = 0; pos < total; pos += max_len) {
+      uint64_t chunk = std::min<uint64_t>(max_len, total - pos);
+      bool ok = co_await discard(pos, chunk
+      ).safe_then([] { return true; }
+      ).handle_error(crimson::ct_error::all_same_way([] { return false; }));
+      if (!ok) {
+        // Not fatal: mkfs still produces a usable store, the drive just
+        // starts out holding stale data.
+        WARN("{} whole-device discard failed at 0x{:x}, continuing",
+             device_id_printer_t{get_device_id()}, pos);
+        break;
+      }
+    }
+  }
+
   co_await write_rbm_superblock(
   ).handle_error(
     mkfs_ertr::pass_further{},
