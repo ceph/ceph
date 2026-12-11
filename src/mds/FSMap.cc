@@ -1042,8 +1042,11 @@ void FSMap::promote(
   } else {
     // An existing rank is being assigned to a replacement
     info.state = MDSMap::STATE_REPLAY;
-    mds_map.failed.erase(assigned_rank);
   }
+  // An up rank is not failed. A rank can be in the stopped set and in the
+  // failed set: a daemon in up:starting of the highest rank reports damage,
+  // and "mds repaired" then makes the rank failed.
+  mds_map.failed.erase(assigned_rank);
   info.rank = assigned_rank;
   info.inc = epoch;
   mds_roles.at(standby_gid) = fscid;
