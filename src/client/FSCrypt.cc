@@ -27,8 +27,9 @@
 #include <openssl/err.h>
 #include <openssl/core_names.h>
 
-#include <string.h>
+#include <limits>
 #include <shared_mutex>
+#include <string.h>
 
 #define dout_subsys ceph_subsys_client
 
@@ -900,12 +901,30 @@ int FSCryptFDataDenc::decrypt_bl(uint64_t off, uint64_t len, uint64_t pos, const
   auto target_end = off + len;
 
   bufferlist newbl;
+  if (len == 0) {
+    bl->swap(newbl);
+    return 0;
+  }
+  // One page-aligned plaintext buffer of the logical target length so
+  // callers (e.g. ceph_bufferlist_to_iovec) see a single segment instead of
+  // one bufferptr per 4 KiB block. create_page_aligned takes unsigned.
+  if (len > std::numeric_limits<unsigned>::max()) {
+    return -ERANGE;
+  }
+
+  const char* cipher = bl->c_str();
 
   uint64_t end = pos + data_len;
   uint64_t cur_block = fscrypt_block_from_ofs(pos);
   uint64_t block_off = fscrypt_block_start(pos);
 
   uint64_t start_block_off = block_off;
+
+  bufferptr out_ptr(buffer::create_page_aligned(static_cast<unsigned>(len)));
+  char* out = out_ptr.c_str();
+  uint64_t written = 0;
+  // Reused workspace for one aligned block decrypt (partial reads copy out).
+  bufferptr block_plain(buffer::create(FSCRYPT_BLOCK_SIZE));
 
   auto hiter = holes.begin();
 
@@ -953,7 +972,7 @@ int FSCryptFDataDenc::decrypt_bl(uint64_t off, uint64_t len, uint64_t pos, const
      */
     if (!has_hole) {
       uint64_t word;
-      memcpy(&word, bl->c_str() + pos - start_block_off, sizeof(word));
+      memcpy(&word, cipher + pos - start_block_off, sizeof(word));
       if (word == 0) {
         has_hole = true;
       }
@@ -963,7 +982,12 @@ int FSCryptFDataDenc::decrypt_bl(uint64_t off, uint64_t len, uint64_t pos, const
     uint64_t read_end_aligned = fscrypt_align_ofs(read_end);
     auto chunk_len = read_end_aligned - block_off;
 
-    bufferlist chunk;
+    uint64_t needed_end = std::min(target_end, read_end);
+    uint64_t needed_len = needed_end - needed_pos;
+    if (written + needed_len > len) {
+      ldout(cct, 0) << __FILE__ << ":" << __LINE__ << dendl;
+      return -ERANGE;
+    }
 
     if (!has_hole) {
       int r = calc_fdata_key(cur_block);
@@ -973,32 +997,37 @@ int FSCryptFDataDenc::decrypt_bl(uint64_t off, uint64_t len, uint64_t pos, const
 
       /* since writes are aligned to block size, if there is a hole then it covers the whole block */
 
-      chunk.append_hole(chunk_len);
-
       if ((uint64_t)chunk_len < (fscrypt_align_ofs(chunk_len))) {
         ldout(cct, 0) << __FILE__ << ":" << __LINE__ << dendl;
         return -ERANGE;
       }
+      if (chunk_len > block_plain.length()) {
+        block_plain = bufferptr(buffer::create(chunk_len));
+      }
 
       uint64_t bl_off = pos - start_block_off;
-      r = decrypt(bl->c_str() + bl_off, chunk_len,
-                  chunk.c_str(), chunk_len);
+      r = decrypt(cipher + bl_off, chunk_len, block_plain.c_str(), chunk_len);
       if (r < 0) {
         return r;
       }
+      memcpy(out + written,
+             block_plain.c_str() + fscrypt_ofs_in_block(needed_pos),
+             needed_len);
     } else {
-      chunk.append_zero(chunk_len);
+      memset(out + written, 0, needed_len);
     }
 
-    uint64_t needed_end = std::min(target_end, read_end);
-    int needed_len = needed_end - needed_pos;
-    chunk.splice(fscrypt_ofs_in_block(needed_pos), needed_len, &newbl);
+    written += needed_len;
 
     pos = read_end;
     ++cur_block;
     block_off += FSCRYPT_BLOCK_SIZE;
   }
 
+  if (written > 0) {
+    out_ptr.set_length(static_cast<unsigned>(written));
+    newbl.push_back(std::move(out_ptr));
+  }
   bl->swap(newbl);
 
   return 0;
