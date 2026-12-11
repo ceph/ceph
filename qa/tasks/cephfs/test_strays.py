@@ -1021,6 +1021,100 @@ ln dir_1/original dir_2/linkto
         # See that the stray reached rank 0
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
 
+    def test_stop_with_stray_reintegration(self):
+        """
+        That a rank stops while clients make hard links, unlink the
+        primary names and rename the remote links in its directories. The
+        MDS reintegrates the strays of the unlinked primary names. In each
+        cycle the rank stops, each kept link has its content, no operation
+        fails, and rank 0 keeps its daemon.
+
+        This is a stress test for a race: a stop waited for ever for a
+        stray that a reintegration moved. A run does not hit the race in
+        each cycle.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 == 0:
+                        os.rename(link, "%s/k.%d.%d" % (d, pid, i))
+                    else:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        gid0 = self.fs.get_rank(rank=0, status=status)['gid']
+        dirs = [f"x{n}" for n in range(3)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def on_rank1(d):
+            # The load can fragment a directory, so it can be more than one
+            # subtree.
+            subtrees = self._get_subtrees(rank="all", path=f"/{d}")
+            return bool(subtrees) and \
+                all(s['auth_first'] == 1 for s in subtrees)
+
+        for cycle in range(3):
+            log.info(f"cycle {cycle}")
+            for d in dirs:
+                self.mount_a.setfattr(d, "ceph.dir.pin", "1")
+            self.wait_until_true(lambda: all(map(on_rank1, dirs)),
+                                 timeout=120)
+            self.mount_a.run_shell_payload("rm -f stop_load")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_load", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(5)
+                self.fs.set_max_mds(1)
+                # The loads continue during the stop: the race needs them.
+                # Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+            finally:
+                # Stop the loads also when the test fails, before tearDown
+                # unmounts the client.
+                self.mount_a.run_shell_payload("touch stop_load", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            self.mount_a.run_shell_payload(
+                "for f in x*/k.*; do n=${f##*/k.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            self.assertEqual(
+                self.fs.get_rank(rank=0, status=status)['gid'], gid0)
+
     def test_migrate_unlinked_dir(self):
         """
         Reproduce https://tracker.ceph.com/issues/53597
