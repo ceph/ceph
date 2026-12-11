@@ -5404,6 +5404,14 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     return ret;
   }
 
+  auto normalize_null = [](rgw_obj o) {
+    if (o.key.instance == "null") {
+      o.key.instance.clear();
+    }
+    return o;
+  };
+  const bool copy_itself = (normalize_null(dest_obj) == normalize_null(astate->obj));
+
   vector<rgw_raw_obj> ref_objs;
 
   if (remote_dest) {
@@ -5471,8 +5479,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   }
 
   // no tail tag means no owner, and an appendable copy would append under the source's prefix
-  if (dest_obj != src_obj && (!astate->tail_tag.length() ||
-                              astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
+  if (!copy_itself && (!astate->tail_tag.length() ||
+                       astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
     copy_data = true;
   }
 
@@ -5506,9 +5514,10 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
 
   bufferlist first_chunk;
 
-  const bool copy_itself = (dest_obj == src_obj);
-  RGWObjManifest *pmanifest; 
-  ldpp_dout(dpp, 20) << "dest_obj=" << dest_obj << " src_obj=" << src_obj << " copy_itself=" << (int)copy_itself << dendl;
+  RGWObjManifest *pmanifest;
+  ldpp_dout(dpp, 20) << "dest_obj=" << dest_obj << " src_obj=" << src_obj
+                     << " resolved_src=" << astate->obj
+                     << " copy_itself=" << (int)copy_itself << dendl;
 
   RGWRados::Object dest_op_target(this, dest_bucket_info, dest_obj_ctx, dest_obj);
   RGWRados::Object::Write write_op(&dest_op_target);
@@ -5622,6 +5631,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     if (copy_self_attempt < 2) {
       ldpp_dout(dpp, 5) << "copy of " << src_obj << " onto itself lost its guard, retrying" << dendl;
       src_obj_ctx.invalidate(src_obj);
+      if (astate->obj != src_obj) {
+        src_obj_ctx.invalidate(astate->obj);
+      }
       dest_obj_ctx.invalidate(dest_obj);
       attrs = request_attrs;
       return copy_obj(src_obj_ctx, dest_obj_ctx, owner, remote_user, info, source_zone,
