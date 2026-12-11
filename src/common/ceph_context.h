@@ -91,12 +91,30 @@ public:
   }
   CryptoRandom* random() const;
   PerfCountersCollectionImpl* get_perfcounters_collection();
+  /**
+   * Registry of dlopen()ed plugins (erasure-code, extblkdev, ...).
+   *
+   * Crimson needs this so that out-of-tree ExtBlkDev plugins -- which report
+   * the real physical capacity of thin-provisioned/compressing drives -- can be
+   * loaded without being compiled into the OSD. See
+   * doc/dev/crimson/FCM_Crimson_Design.md.
+   *
+   * NOTE: a plugin is dlopen()ed into one process-wide namespace but Crimson is
+   * sharded. The registry itself is only mutated during preload (before any
+   * sharded service is up); plugin instances created from it are owned by the
+   * component that created them and must honour that component's threading
+   * contract (see ExtBlkDevInterface.h).
+   */
+  ceph::PluginRegistry *get_plugin_registry() {
+    return _plugin_registry.get();
+  }
   crimson::common::ConfigProxy& _conf;
   crimson::common::PerfCountersCollection& _perf_counters_collection;
   CephContext* get();
   void put();
 private:
   std::unique_ptr<CryptoRandom> _crypto_random;
+  std::unique_ptr<ceph::PluginRegistry> _plugin_registry;
   unsigned nref = 1;
 };
 }

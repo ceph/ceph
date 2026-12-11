@@ -626,6 +626,12 @@ add_subdirectory(msg)
 add_subdirectory(arch)
 add_subdirectory(extblkdev)
 
+if(WITH_CRIMSON AND HAVE_BLKID)
+  # crimson-osd is created by add_subdirectory(crimson) above, which runs
+  # before extblkdev, so the dependency has to be declared here.
+  add_dependencies(crimson-osd crimson_extblkdev_plugins)
+endif()
+
 set(ceph_common_objs
   $<TARGET_OBJECTS:common-auth-objs>
   $<TARGET_OBJECTS:common-common-objs>

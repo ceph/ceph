@@ -87,7 +87,8 @@ namespace crimson::common {
 CephContext::CephContext()
   : _conf{crimson::common::local_conf()},
     _perf_counters_collection{crimson::common::local_perf_coll()},
-    _crypto_random{std::make_unique<CryptoRandom>()}
+    _crypto_random{std::make_unique<CryptoRandom>()},
+    _plugin_registry{std::make_unique<ceph::PluginRegistry>(this)}
 {}
 
 // define the dtor in .cc as CryptoRandom is an incomplete type in the header

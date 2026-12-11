@@ -72,6 +72,12 @@ add_library(crimson-common STATIC
   ${PROJECT_SOURCE_DIR}/src/common/ipaddr.cc
   ${PROJECT_SOURCE_DIR}/src/common/mempool.cc
   ${PROJECT_SOURCE_DIR}/src/common/options.cc
+  # dlopen()-based plugin loading, and the ExtBlkDev plugin type built on top
+  # of it. Crimson needs both so that out-of-tree plugins for
+  # thin-provisioned/compressing drives (e.g. FCM) can be loaded at runtime
+  # without being compiled into crimson-osd.
+  ${PROJECT_SOURCE_DIR}/src/common/PluginRegistry.cc
+  ${PROJECT_SOURCE_DIR}/src/extblkdev/ExtBlkDevPlugin.cc
   ${PROJECT_SOURCE_DIR}/src/common/perf_counters.cc
   ${PROJECT_SOURCE_DIR}/src/common/perf_counters_key.cc
   ${PROJECT_SOURCE_DIR}/src/common/perf_histogram.cc
@@ -171,6 +177,13 @@ target_link_libraries(crimson-common
     $<$<NOT:$<BOOL:${WITH_SYSTEM_BOOST}>>:${ZLIB_LIBRARIES}>
     $<$<BOOL:${WITH_BREAKPAD}>:Breakpad::client>
     OpenSSL::Crypto)
+
+if(LINUX)
+  # ExtBlkDevPlugin.cc trims the process capability set after preloading
+  # plugins, exactly as it does for the classic OSD.
+  find_package(cap REQUIRED)
+  target_link_libraries(crimson-common PRIVATE cap)
+endif()
 
 set(crimson_auth_srcs
   auth/KeyRing.cc
