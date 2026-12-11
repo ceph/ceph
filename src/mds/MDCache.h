@@ -863,8 +863,14 @@ private:
   bool shutdown_pass();
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
-  void shutdown_export_stray_finish(inodeno_t ino) {
-    if (shutdown_exporting_strays.erase(ino))
+  /**
+   * Remove the inode from the set of strays that this rank migrates.
+   *
+   * @param now if true, start a migration of the next strays at once.
+   *            Else the next shutdown_pass() starts it.
+   */
+  void shutdown_export_stray_finish(inodeno_t ino, bool now=true) {
+    if (shutdown_exporting_strays.erase(ino) && now)
       shutdown_export_strays();
   }
 
