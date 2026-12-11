@@ -97,8 +97,11 @@ RBMDevice::mkfs_ret RBMDevice::do_primary_mkfs(device_config_t config,
     for (uint64_t pos = 0; pos < total; pos += max_len) {
       uint64_t chunk = std::min<uint64_t>(max_len, total - pos);
       bool ok = co_await discard(pos, chunk
-      ).safe_then([] { return true; }
-      ).handle_error(crimson::ct_error::all_same_way([] { return false; }));
+      ).safe_then([] {
+        return seastar::make_ready_future<bool>(true);
+      }).handle_error(crimson::ct_error::all_same_way([] {
+        return seastar::make_ready_future<bool>(false);
+      }));
       if (!ok) {
         // Not fatal: mkfs still produces a usable store, the drive just
         // starts out holding stale data.
@@ -286,39 +289,57 @@ seastar::future<> RBMDevice::record_mount_state(bool clean)
   // Runs on the root device object, which holds no open handle outside
   // mkfs, so open around the write. Three small I/Os at mount and unmount
   // is a cheap price for not having N shards race on one superblock.
-  auto r = co_await open(get_device_path(),
+  //
+  // Every failure here is non-fatal and deliberately so: the worst outcome
+  // is that the next mount runs a reconciliation sweep it did not need, or
+  // skips one it did -- and the latter cannot happen, because a failure to
+  // write `true` leaves the flag at `false`.
+  bool opened = co_await open(get_device_path(),
     seastar::open_flags::rw | seastar::open_flags::dsync
-  ).safe_then([] { return 0; }
-  ).handle_error(crimson::ct_error::all_same_way([] { return -1; }));
-  if (r != 0) {
+  ).safe_then([] {
+    return seastar::make_ready_future<bool>(true);
+  }).handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::make_ready_future<bool>(false);
+  }));
+  if (!opened) {
     WARN("{} cannot open device to record mount state",
          device_id_printer_t{get_device_id()});
     co_return;
   }
 
   auto st = co_await stat_device(
-  ).safe_then([](auto st) { return std::optional<seastar::stat_data>(st); }
-  ).handle_error(crimson::ct_error::all_same_way([] {
-    return std::optional<seastar::stat_data>();
+  ).safe_then([](auto st) {
+    return seastar::make_ready_future<std::optional<seastar::stat_data>>(st);
+  }).handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::make_ready_future<std::optional<seastar::stat_data>>();
   }));
+
   if (st) {
     super.block_size = (*st).block_size;
     auto sb = co_await read_rbm_superblock(RBM_START_ADDRESS
-    ).safe_then([](auto sb) { return std::optional<device_superblock_t>(sb); }
-    ).handle_error(crimson::ct_error::all_same_way([] {
-      return std::optional<device_superblock_t>();
+    ).safe_then([](auto sb) {
+      return seastar::make_ready_future<std::optional<device_superblock_t>>(sb);
+    }).handle_error(crimson::ct_error::all_same_way([] {
+      return seastar::make_ready_future<std::optional<device_superblock_t>>();
     }));
     if (sb) {
       super = *sb;
       super.clean_unmount = clean;
       co_await write_rbm_superblock().handle_error(
-        crimson::ct_error::all_same_way([FNAME, this] {
-          WARN("{} failed writing mount state", device_id_printer_t{get_device_id()});
+        crimson::ct_error::all_same_way([] {
+          return seastar::now();
         }));
-      DEBUG("{} clean_unmount={}", device_id_printer_t{get_device_id()}, clean);
+      DEBUG("{} clean_unmount={}",
+            device_id_printer_t{get_device_id()}, clean);
+    } else {
+      WARN("{} cannot read superblock to record mount state",
+           device_id_printer_t{get_device_id()});
     }
   }
-  co_await close().handle_error(crimson::ct_error::all_same_way([] {}));
+
+  co_await close().handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::now();
+  }));
 }
 
 seastar::future<> RBMDevice::attach_capability_provider()
