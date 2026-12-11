@@ -571,7 +571,6 @@ export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {
           complete: () => {
             this.isSubmitLoading = false;
             this.navigateAfterCreate();
-            this.previewButtonPanel.submitButton.loading = false;
           }
         });
     }
