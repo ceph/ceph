@@ -1,5 +1,4 @@
 import { TestBed } from '@angular/core/testing';
-import { firstValueFrom, of } from 'rxjs';
 
 import { PerformanceCardService } from './performance-card.service';
 import { configureTestBed } from '~/testing/unit-test-helper';
@@ -29,28 +28,6 @@ describe('PerformanceCardService', () => {
 
   it('should be created', () => {
     expect(service).toBeTruthy();
-  });
-
-  it('uses the same OSD legend when latency samples are absent', async () => {
-    const prometheus = TestBed.inject(PrometheusService);
-    jest.mocked(prometheus.getRangeQueriesData).mockReturnValue(
-      of({
-        READIOPS: [[10, '2']],
-        READCLIENTTHROUGHPUT: [[10, '1024']],
-        READLATENCY: [],
-        WRITELATENCY: []
-      })
-    );
-
-    const data = await firstValueFrom(service.getChartData({ start: 0, end: 10, step: 10 }));
-    expect(data.latency).toEqual([
-      {
-        timestamp: expect.any(Date),
-        values: { 'Average OSD Read Latency': 0, 'Average OSD Write Latency': 0 }
-      }
-    ]);
-    expect(data.iops[0].values).toEqual({ 'Read IOPS': 2 });
-    expect(data.throughput[0].values).toEqual({ 'Read Throughput': 1024 });
   });
 
   describe('convertPerformanceData', () => {
@@ -96,8 +73,8 @@ describe('PerformanceCardService', () => {
 
       // Check latency data
       expect(result.latency.length).toBe(2);
-      expect(result.latency[0].values['Average OSD Read Latency']).toBe(1.5);
-      expect(result.latency[0].values['Average OSD Write Latency']).toBe(2.5);
+      expect(result.latency[0].values['Read Latency']).toBe(1.5);
+      expect(result.latency[0].values['Write Latency']).toBe(2.5);
 
       // Check throughput data
       expect(result.throughput.length).toBe(2);

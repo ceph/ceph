@@ -238,15 +238,16 @@ public:
 
   template <typename T>
   struct avg_tracker {
-    std::pair<uint64_t, T> last;
-    std::pair<uint64_t, T> cur;
+    std::pair<T, uint64_t> last;
+    std::pair<T, uint64_t> cur;
     avg_tracker() : last(0, 0), cur(0, 0) {}
     T current_avg() const {
-      if (cur.first == last.first)
+      // read_avg() returns the accumulated sum followed by the sample count.
+      if (cur.second <= last.second || cur.first < last.first)
         return 0;
-      return (cur.second - last.second) / (cur.first - last.first);
+      return (cur.first - last.first) / (cur.second - last.second);
     }
-    void consume_next(const std::pair<uint64_t, T> &next) {
+    void consume_next(const std::pair<T, uint64_t> &next) {
       last = cur;
       cur = next;
     }

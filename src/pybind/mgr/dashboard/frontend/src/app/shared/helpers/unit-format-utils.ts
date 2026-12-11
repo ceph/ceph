@@ -9,7 +9,7 @@ export function getLabels(unit: string, nf: NumberFormatterService): string[] {
     case 'B':
       return nf.bytesLabels;
     case 'ms':
-      return ['ms'];
+      return ['ms', 's'];
     default:
       return nf.unitlessLabels;
   }
@@ -33,7 +33,7 @@ export function getDisplayUnit(
   labels: string[],
   divisor: number
 ): string {
-  if (baseUnit === 'ms' || value <= 0) return baseUnit;
+  if (value <= 0) return baseUnit;
 
   let baseIndex = labels.findIndex((label) => label === baseUnit);
   if (baseIndex === -1) baseIndex = 0;

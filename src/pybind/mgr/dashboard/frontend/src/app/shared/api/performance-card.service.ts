@@ -24,12 +24,7 @@ export class PerformanceCardService {
 
           latency: chartData.latency.length
             ? chartData.latency
-            : [
-                {
-                  timestamp: new Date(),
-                  values: { 'Average OSD Read Latency': 0, 'Average OSD Write Latency': 0 }
-                }
-              ],
+            : [{ timestamp: new Date(), values: { 'Read Latency': 0, 'Write Latency': 0 } }],
 
           throughput: chartData.throughput.length
             ? chartData.throughput
@@ -46,8 +41,8 @@ export class PerformanceCardService {
         this.toSeries(raw?.WRITEIOPS || [], 'Write IOPS')
       ),
       latency: this.mergeSeries(
-        this.toSeries(raw?.READLATENCY || [], 'Average OSD Read Latency'),
-        this.toSeries(raw?.WRITELATENCY || [], 'Average OSD Write Latency')
+        this.toSeries(raw?.READLATENCY || [], 'Read Latency'),
+        this.toSeries(raw?.WRITELATENCY || [], 'Write Latency')
       ),
       throughput: this.mergeSeries(
         this.toSeries(raw?.READCLIENTTHROUGHPUT || [], 'Read Throughput'),

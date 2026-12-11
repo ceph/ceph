@@ -16,12 +16,7 @@ describe('PerformanceCardComponent', () => {
 
   const mockChartData: PerformanceData = {
     iops: [{ timestamp: new Date(), values: { 'Read IOPS': 100, 'Write IOPS': 50 } }],
-    latency: [
-      {
-        timestamp: new Date(),
-        values: { 'Average OSD Read Latency': 1.5, 'Average OSD Write Latency': 2.5 }
-      }
-    ],
+    latency: [{ timestamp: new Date(), values: { 'Read Latency': 1.5, 'Write Latency': 2.5 } }],
     throughput: [
       { timestamp: new Date(), values: { 'Read Throughput': 1000, 'Write Throughput': 500 } }
     ]
