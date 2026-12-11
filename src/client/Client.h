@@ -1275,6 +1275,10 @@ protected:
     unsigned int mask = 0;
     bool is_rename = false;
     bool require_target = true;
+    // Let an empty relative path resolve to dirinode itself (AT_EMPTY_PATH
+    // semantics). Without it an empty path fails with ENOENT, as POSIX
+    // requires.
+    bool allow_empty = false;
   };
   int path_walk(InodeRef dirinode, const filepath& fp, struct walk_dentry_result* result, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options, std::string trimmed_path=std::string());
   int path_walk(InodeRef dirinode, const filepath& fp, InodeRef *end, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options);
