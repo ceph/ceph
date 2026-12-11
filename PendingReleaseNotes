@@ -14,6 +14,20 @@
 * libcephsqlite: concurrent readers is now supported. The VFS implements the
   full sqlite3 locking protocol.
 
+* CephFS: An MDS daemon in ``up:stopping`` now takes part in a quiesce of
+  ``ceph fs quiesce``, like an MDS daemon in ``up:active``. Before, a quiesce
+  set could become ``QUIESCED`` while clients wrote below the quiesce root on
+  a stopping rank. A stopping MDS daemon of an older release still does not
+  take part. A quiesce set can delay the stop of a rank after a reduction of
+  ``max_mds`` until the set is released, canceled, or expired.
+  ``ceph fs set <fs_name> down true`` stops the ranks one at a time. A rank
+  other than 0 waits for a quiesce set as in a stop after a lower
+  ``max_mds``. Rank 0 stops last and does not wait for a quiesce set. Rank 0
+  evicts its clients first. By default, it also blocklists them
+  (``mds_session_blocklist_on_evict``). The requests that wait for the
+  quiesce end with the client sessions. Then rank 0 stops, and the set stays
+  ``QUIESCED``.
+
 * RBD: The ``rbd mirror snapshot schedule add`` and
   ``rbd trash purge schedule add`` commands now accept a ``w`` suffix to
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
