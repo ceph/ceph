@@ -17779,6 +17779,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->mtime = in->ctime = ceph_clock_now();
       in->change_attr++;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+      in->dirty_setattr = true;
     } else {
       if (in->inline_version < CEPH_INLINE_NONE) {
         onuninline.reset(new C_SaferCond("Client::_fallocate_uninline_data flock"));
@@ -17798,6 +17799,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->mtime = in->ctime = ceph_clock_now();
       in->change_attr++;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+      in->dirty_setattr = true;
 
       client_lock.unlock();
       onfinish.wait();
@@ -17817,6 +17819,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->mtime = in->ctime = ceph_clock_now();
       in->change_attr++;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+      in->dirty_setattr = true;
 
       if (is_quota_bytes_approaching(in, fh->actor_perms)) {
         check_caps(in, CHECK_CAPS_NODELAY);
@@ -17835,6 +17838,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->inline_data.clear();
       in->inline_version = CEPH_INLINE_NONE;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+      in->dirty_setattr = true;
       check_caps(in, 0);
     } else
       r = ret;
