@@ -70,19 +70,22 @@ CONF = os.environ.get('CEPH_CONF', '/etc/ceph/ceph.conf')
 REPAIR_NOSNAP = None
 
 CEPH_NOSNAP = 0xfffffffffffffffe # int64 -2
-ROOT_INODE  = "1.00000000"
 LOST_FOUND_INODE  = "4.00000000"
 
 DIR_PATTERN = re.compile(r'[0-9a-fA-F]{8,}\.[0-9a-fA-F]+')
 STRAY_DIR_PATTERN = re.compile(r'6[0-9a-fA-F]{2,}\.[0-9a-fA-F]+')
+# The dirfrags of the root directory: "1.00000000" and, when the root is
+# fragmented, one object "1.<frag>" for each leaf.
+ROOT_DIR_PATTERN = re.compile(r'1\.[0-9a-fA-F]{8}')
 
 CACHE = set()
 
 def traverse(MEMO, ioctx):
     for o in ioctx.list_objects():
         if (not DIR_PATTERN.fullmatch(o.key) and
-            not STRAY_DIR_PATTERN.fullmatch(o.key)
-            and o.key not in [ROOT_INODE, LOST_FOUND_INODE]):
+            not STRAY_DIR_PATTERN.fullmatch(o.key) and
+            not ROOT_DIR_PATTERN.fullmatch(o.key)
+            and o.key != LOST_FOUND_INODE):
             log.debug("skipping %s", o.key)
             continue
         elif o.key in CACHE:
