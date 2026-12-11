@@ -390,26 +390,20 @@ vinodeno_t Client::map_faked_ino(ino_t ino)
 
 // cons/des
 
-Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
-  : Dispatcher(m->cct->get()),
-    timer(m->cct, timer_lock, false),
-    messenger(m),
-    monclient(mc),
-    objecter(objecter_),
-    whoami(mc->get_global_id()),
-    mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
-    initialize_state(CLIENT_NEW, "Client::initstate_lock"),
-    cct_deleter{m->cct, [](CephContext *p) {p->put();}},
-    async_ino_invalidator(m->cct),
-    async_dentry_invalidator(m->cct),
-    interrupt_finisher(m->cct),
-    remount_finisher(m->cct),
-    async_ino_releasor(m->cct),
-    objecter_finisher(m->cct),
-    nonblocking_read_finisher(m->cct, "Client::nonblocking_read", "fn_client_nbrd"),
-    m_command_hook(this),
-    fscid(0),
-    subvolume_tracker{std::make_unique<SubvolumeMetricTracker>(cct, whoami)}
+Client::Client(Messenger* m, MonClient* mc, Objecter* objecter_) :
+  Dispatcher(m->cct->get()), timer(m->cct, timer_lock, false), messenger(m),
+  monclient(mc), objecter(objecter_), whoami(mc->get_global_id()),
+  mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
+  initialize_state(CLIENT_NEW, "Client::initstate_lock"),
+  cct_deleter{m->cct, [](CephContext* p) { p->put(); }},
+  async_ino_invalidator(m->cct), async_dentry_invalidator(m->cct),
+  interrupt_finisher(m->cct), remount_finisher(m->cct),
+  async_ino_releasor(m->cct), objecter_finisher(m->cct),
+  nonblocking_read_finisher(m->cct, "Client::nonblocking_read",
+                            "fn_client_nbrd"),
+  zerocopy_finisher(m->cct, "Client::zerocopy", "fn_client_zc"),
+  m_command_hook(this), fscid(0),
+  subvolume_tracker{std::make_unique<SubvolumeMetricTracker>(cct, whoami)}
 {
   /* We only use the locale for normalization/case folding. That is unaffected
    * by the locale but required by the API.
@@ -662,6 +656,7 @@ void Client::_pre_init()
 
   objecter_finisher.start();
   nonblocking_read_finisher.start();
+  zerocopy_finisher.start();
   filer.reset(new Filer(objecter, &objecter_finisher));
 #if defined(__linux__)
   fscrypt.reset(new FSCrypt(cct));
@@ -919,6 +914,9 @@ void Client::shutdown()
 
   nonblocking_read_finisher.wait_for_empty();
   nonblocking_read_finisher.stop();
+
+  zerocopy_finisher.wait_for_empty();
+  zerocopy_finisher.stop();
 
   if (logger) {
     cct->get_perfcounters_collection()->remove(logger.get());
@@ -13085,6 +13083,24 @@ void Client::release_fscrypt_write_gate(inodeno_t ino)
   fscrypt_write_gates.erase(it);
 }
 
+void Client::WriteEncMgr::cancel_unarmed_iofinish()
+{
+  if (is_ready_to_finish || !iofinish) {
+    return;
+  }
+  delete iofinish;
+  iofinish = nullptr;
+  put(); // balance get() in read_modify_write
+}
+
+void Client::WriteEncMgr::arm_buffer_cap()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+  ceph_assert(!write_submitted);
+  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  write_submitted = true;
+}
+
 int Client::WriteEncMgr::init()
 {
 #if defined(__linux__)
@@ -13372,6 +13388,7 @@ int Client::WriteEncMgr_Buffered::do_write()
     clnt->get_cap_ref(in, CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER);
 
   clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  write_submitted = true;
 
   // async, caching, non-blocking.
   r = clnt->objectcacher->file_write(&in->oset, &in->layout,
@@ -13388,7 +13405,7 @@ int Client::WriteEncMgr_Buffered::do_write()
 int Client::WriteEncMgr_NotBuffered::do_write()
 {
   ldout(cct, 10) << __func__ << dendl;
-  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  arm_buffer_cap();
 
   clnt->filer->write_trunc(in->ino, &in->layout, in->snaprealm->get_snap_context(),
                            offset, size, *pbl, ceph::real_clock::now(), 0,

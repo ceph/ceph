@@ -169,6 +169,13 @@
   limits the number of concurrent background fetches.  This reduces latency in
   large directories while retaining cache warmth for hot directories.
 
+* CephFS: libcephfs adds a zero-copy async I/O API
+  (``ceph_ll_async_read`` / ``ceph_ll_async_write`` in ``cephfs/ceph_buffer.h``).
+  It requires ``client_oc=false`` (returns ``-EOPNOTSUPP`` otherwise) and is
+  available when ``LIBCEPHFS_VER_MINOR >= 2``. Encrypted files are supported.
+  ``cephfs-tool bench --zero-copy`` exercises the path (also needs
+  ``--client-oc 0``).
+
 * BlueStore: The data cache budget is now split among the cache shards by the
   bytes each shard holds (new option ``bluestore_cache_data_shard_weighted``,
   default ``true``). A placement group always uses the same shard, so the even

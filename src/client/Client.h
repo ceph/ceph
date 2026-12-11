@@ -19,6 +19,13 @@
 
 #include <dirent.h>
 
+namespace ceph {
+class ZeroCopyClient;
+class C_ZC_Read;
+class C_ZC_Write;
+class C_ZC_Fsync;
+} // namespace ceph
+
 #include "common/admin_socket.h"
 #include "common/CommandTable.h"
 #include "common/Finisher.h"
@@ -51,19 +58,19 @@
 #include "FSCrypt.h"
 #endif
 
-#include <fstream>
 #include <atomic>
+#include <fstream>
 #include <functional>
 #include <list>
 #include <locale>
 #include <map>
 #include <memory>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <shared_mutex>
 
 using std::set;
 using std::map;
@@ -384,6 +391,10 @@ public:
   friend class C_Client_CacheRelease; // Asserts on client_lock
   friend class Dentry; // for client_lock assert check
   friend class SyntheticClient;
+  friend class ceph::ZeroCopyClient; // Filer-only zero-copy data plane
+  friend class ceph::C_ZC_Read;
+  friend class ceph::C_ZC_Write;
+  friend class ceph::C_ZC_Fsync;
   friend void intrusive_ptr_release(Inode *in);
   template <typename T> friend struct RWRefState;
   template <typename T> friend class RWRef;
@@ -1900,6 +1911,7 @@ public:
 
     bool is_ready_to_finish{false};
     bool is_finished{false};
+    bool write_submitted{false};
 
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_start_ctx;
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_end_ctx;
@@ -1946,6 +1958,23 @@ public:
       return 0;
 #endif
     }
+
+    /// True after FILE_BUFFER was taken for a Filer/OC submit.
+    bool did_submit_write() const { return write_submitted; }
+
+    /**
+     * Take FILE_BUFFER and mark write_submitted under client_lock without
+     * calling write_trunc. Used by ZeroCopyClient to snapshot inode fields,
+     * unlock, then submit unencrypted writes off client_lock.
+     */
+    void arm_buffer_cap();
+
+    /**
+     * Async RMW failed before is_ready_to_finish (iofinish never runs).
+     * Drop the get() from read_modify_write and delete the unused iofinish.
+     * No-op if the completion was already armed.
+     */
+    void cancel_unarmed_iofinish();
 
     /// Caller already owns fscrypt_write_gates for this inode.
     void set_fscrypt_gate_external() { fscrypt_gate_external = true; }
@@ -2446,11 +2475,16 @@ public:
   // Completes the OSD reads of non-blocking sync reads
   // (C_Read_Sync_NonBlocking), which may wait for an MDS reply.
   Finisher nonblocking_read_finisher;
+  // Delivers ZeroCopyClient user I/O callbacks. Must not share
+  // objecter_finisher: a callback that blocks in get_caps() during an Fb
+  // revoke would stall C_ZC_Write completions that put the Fb the MDS needs.
+  Finisher zerocopy_finisher;
 
   /**
-   * Per-inode gate serializing encrypted writers (classic sync/async; later
-   * ZeroCopy). Protected by client_lock. waiting entries are woken on
-   * nonblocking_read_finisher with client_lock released. Idle entries erase.
+   * Per-inode gate serializing all encrypted writers (classic sync, classic
+   * async, and ZeroCopy). Protected by client_lock. waiting entries are
+   * woken on nonblocking_read_finisher with client_lock released. Idle
+   * map entries are erased.
    */
   struct FSCryptWriteGate {
     bool inflight = false;
