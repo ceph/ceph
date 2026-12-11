@@ -65,4 +65,23 @@ public:
   int load(const std::string& type, const std::string& name);
 };
 
+/**
+ * Register a plugin with `cct`'s registry.
+ *
+ * Exists so that a plugin can treat CephContext as an opaque handle: this is
+ * declarable with CephContext incomplete, so a plugin's __ceph_plugin_init()
+ * need not include common/ceph_context.h. That matters because under
+ * WITH_CRIMSON that header reaches Seastar, whose template code would then be
+ * instantiated into the plugin -- and a dlopen()ed plugin cannot resolve
+ * Seastar symbols, which crimson-osd holds as LOCAL.
+ *
+ * Like PluginRegistry::add(), the caller must already hold the registry
+ * lock. In practice the only caller path is load(), which holds it across
+ * __ceph_plugin_init().
+ */
+int register_plugin(CephContext *cct,
+                    const std::string& type,
+                    const std::string& name,
+                    ceph::Plugin *plugin);
+
 }

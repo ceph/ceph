@@ -40,9 +40,11 @@
 #include "include/stringify.h"
 #include "include/compat.h"
 #include "include/container_ios.h"
-#include "common/ceph_context.h"
-// Crimson keeps its own registry in its own namespace; see
-// crimson/common/plugin_registry.h for why it cannot share the classic one.
+// Deliberately NOT common/ceph_context.h: under WITH_CRIMSON that header
+// reaches Seastar, and Seastar template code instantiated here could not be
+// resolved when the plugin is dlopen()ed, because crimson-osd holds Seastar's
+// symbols as LOCAL. CephContext stays an opaque handle; registration goes
+// through crimson::common::register_plugin().
 #include "crimson/common/plugin_registry.h"
 
 #include <cstring>
@@ -507,7 +509,7 @@ int __ceph_plugin_init(CephContext *cct,
                        const std::string& name)
 {
   auto plg = new ExtBlkDevPluginFcmCrimson(cct);
-  int rc = cct->get_plugin_registry()->add(type, name, plg);
+  int rc = crimson::common::register_plugin(cct, type, name, plg);
   if (rc != 0) {
     delete plg;
   }

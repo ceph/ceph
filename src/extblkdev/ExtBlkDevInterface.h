@@ -75,7 +75,12 @@
 #include <ostream>
 #include <memory>
 #include <vector>
-#include "osd/osd_types.h"
+// Only the alert typedefs are needed here. Including osd_types.h instead
+// would, under WITH_CRIMSON, reach Seastar headers via include/utime.h and
+// instantiate Seastar code into every plugin -- which cannot be resolved at
+// dlopen() time, because a plugin does not link Seastar and crimson-osd
+// holds Seastar's symbols as LOCAL.
+#include "osd/osd_alert_types.h"
 #ifdef __linux__
 #include <sys/capability.h>
 #else

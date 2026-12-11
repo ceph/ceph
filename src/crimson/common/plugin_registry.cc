@@ -68,6 +68,21 @@ ceph::Plugin *PluginRegistry::get(const std::string& type,
   return j->second;
 }
 
+int register_plugin(CephContext *cct,
+                    const std::string& type,
+                    const std::string& name,
+                    ceph::Plugin *plugin)
+{
+  auto *reg = cct->get_plugin_registry();
+  if (reg == nullptr) {
+    return -ENOENT;
+  }
+  // load() already holds the lock while it calls __ceph_plugin_init(), which
+  // is what calls this, so recursion would deadlock -- but add() documents
+  // that the caller holds the lock, and load() is the only caller path.
+  return reg->add(type, name, plugin);
+}
+
 int PluginRegistry::load(const std::string &type, const std::string &name)
 {
   const auto plugin_dir =

@@ -47,6 +47,13 @@ if(WITH_CRIMSON)
       ${BLKID_LIBRARIES}
       ${UDEV_LIBRARIES})
     install(TARGETS ${target} DESTINATION ${extblkdev_plugin_dir})
+    # A plugin that picks up a Seastar reference still builds, and then fails
+    # to dlopen() at OSD mount. Catch it here instead.
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check_no_seastar_syms.sh
+              $<TARGET_FILE:${target}>
+      VERBATIM
+      COMMENT "Checking ${target} has no unresolvable Seastar references")
   endfunction()
 
   add_crimson_ebd_plugin(ceph_ebd_fcm_crimson ExtBlkDevPluginFcmCrimson.cc)
