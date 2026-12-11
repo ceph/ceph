@@ -651,9 +651,7 @@ options:
   level: dev
   desc: Do not necessarily flush caps to the MDS on every fsync
   long_desc: When performing an fsync, the client will not flush to the mds
-    if the only dirty caps are size, mtime, ctime, change_attr. The first 3 can
-    be reasonably recovered by probing in case the client crashes; we ignore
-    change_attr and hope for the best.
+    if the only dirty caps are caused by a write.
   default: false
   services:
   - mds_client
