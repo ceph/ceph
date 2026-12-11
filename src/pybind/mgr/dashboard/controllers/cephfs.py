@@ -448,8 +448,9 @@ class CephFS(RESTController):
 
                 # Populate based on context of state, e.g. client
                 # ops for an active daemon, replay progress, reconnect
-                # progress
-                if state == "active":
+                # progress. A draining rank continues to serve client
+                # requests while it exports its metadata.
+                if state in ("active", "draining"):
                     activity = CephService.get_rate("mds",
                                                     info['name'],
                                                     "mds_server.handle_client_request")
@@ -471,10 +472,13 @@ class CephFS(RESTController):
                 )
 
             else:
+                # A drained rank stays "in", but it has no daemon until the
+                # drain is cleared and a standby daemon starts it. It is not
+                # failed.
                 rank_table.append(
                     {
                         "rank": rank,
-                        "state": "failed",
+                        "state": "drained" if rank in mdsmap.get("drained", []) else "failed",
                         "mds": "",
                         "activity": 0.0,
                         "dns": 0,
