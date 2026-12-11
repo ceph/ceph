@@ -246,14 +246,15 @@ The following host labels have a special meaning to cephadm.  All start with ``_
 Maintenance Mode
 ================
 
-Putting a host into *maintenance mode* stops all Ceph daemons on the host.
-Run a command of the following form to put a host into maintenance mode or
-to take a host out of maintenance mode:
+Putting one or more hosts into *maintenance mode* stops all Ceph daemons on
+those hosts. When multiple hosts are listed for ``enter``, cephadm checks
+whether the combined set of daemons is ok-to-stop before placing any host
+into maintenance. Run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph orch host maintenance enter <hostname> [--force [--yes-i-really-mean-it]]
-   ceph orch host maintenance exit <hostname> [--force [--offline]]
+   ceph orch host maintenance enter <hostname> [<hostname>...] [--force [--yes-i-really-mean-it]]
+   ceph orch host maintenance exit <hostname> [<hostname>...] [--force [--offline]]
 
 * Adding the ``--force`` flag to the ``enter`` command allows the user to
   bypass warnings (but not alerts).
