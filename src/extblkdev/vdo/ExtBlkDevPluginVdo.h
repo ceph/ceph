@@ -28,6 +28,9 @@ class ExtBlkDevPluginVdo : public ceph::ExtBlkDevPlugin {
 public:
   explicit ExtBlkDevPluginVdo(CephContext *cct) : ExtBlkDevPlugin(cct) {}
   int get_required_cap_set(cap_t caps) override;
+  // the base class also declares a tunables-aware overload
+  using ceph::ExtBlkDevPlugin::factory;
+
   int factory(const std::string& logdevname,
 	      ceph::ExtBlkDevInterfaceRef& ext_blk_dev) override;
 };

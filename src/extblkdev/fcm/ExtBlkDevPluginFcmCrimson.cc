@@ -40,13 +40,7 @@
 #include "include/stringify.h"
 #include "include/compat.h"
 #include "include/container_ios.h"
-#include "common/debug.h"
 #include "common/ceph_context.h"
-
-#define dout_context cct
-#define dout_subsys ceph_subsys_bdev
-#undef dout_prefix
-#define dout_prefix *_dout << "fcm_crimson(" << this << ") "
 
 #include <cstring>
 #include <dirent.h>
@@ -277,8 +271,6 @@ class ExtBlkDevFcmCrimson : public ceph::ExtBlkDevInterface {
   int read_partition_size() {
     int fd = ::open(logdevname.c_str(), O_RDONLY);
     if (fd < 0) {
-      dout(1) << __func__ << " cannot open " << logdevname
-              << ": " << cpp_strerror(errno) << dendl;
       return -errno;
     }
     int64_t size = 0;
@@ -286,7 +278,6 @@ class ExtBlkDevFcmCrimson : public ceph::ExtBlkDevInterface {
     int rc = bd.get_size(&size);
     VOID_TEMP_FAILURE_RETRY(::close(fd));
     if (rc < 0 || size <= 0) {
-      dout(1) << __func__ << " cannot get size of " << logdevname << dendl;
       return rc < 0 ? rc : -EINVAL;
     }
     partition_logical_size = static_cast<uint64_t>(size);
@@ -303,7 +294,6 @@ class ExtBlkDevFcmCrimson : public ceph::ExtBlkDevInterface {
   {
     int was_set = set_cap_sys_admin(CAP_SET);
     if (was_set < 0) {
-      dout(1) << __func__ << " cannot raise CAP_SYS_ADMIN: " << was_set << dendl;
       return was_set;
     }
     auto restore_cap = [was_set]() {
@@ -316,8 +306,6 @@ class ExtBlkDevFcmCrimson : public ceph::ExtBlkDevInterface {
     for (auto& dev : fcm_devices) {
       int rc = dev.query_utilization();
       if (rc < 0) {
-        dout(1) << __func__ << " utilization query failed on "
-                << dev.get_name() << ": " << cpp_strerror(-rc) << dendl;
         restore_cap();
         return rc;
       }
@@ -334,9 +322,6 @@ class ExtBlkDevFcmCrimson : public ceph::ExtBlkDevInterface {
       for (auto& dev : fcm_devices) {
         int rc = dev.query_dedup();
         if (rc < 0) {
-          dout(5) << __func__ << " dedup log page 0xE0 unavailable on "
-                  << dev.get_name() << " (" << cpp_strerror(-rc)
-                  << "), disabling dedup reporting" << dendl;
           dedup_supported = false;
           break;
         }
@@ -367,13 +352,9 @@ public:
       uint32_t vendor = 0;
       uint32_t device = 0;
       if (scan_device_and_vendor(devpath, vendor, device) == 0) {
-        dout(10) << __func__ << " found vendor=" << std::hex << vendor
-                 << " device=" << device << std::dec << " at " << devpath
-                 << dendl;
         if (vendor == fcm::FCM_PCI_VENDOR_ID &&
             device == fcm::FCM_PCI_DEVICE_ID) {
           fcm_devices.emplace_back(d);
-          dout(1) << __func__ << " found FCM on " << d << dendl;
         }
       }
     }
@@ -389,9 +370,6 @@ public:
       // availability would be counted once per device. Flag it; the OSD
       // surfaces it as a health warning.
       error_multivolume = true;
-      derr << __func__ << " device " << logdevname << " spans "
-           << raw_devices.size() << " devices: " << raw_devices << dendl;
-      derr << "multi-device volumes are unsupported for the FCM plugin" << dendl;
     }
 
     int rc = read_partition_size();
@@ -402,8 +380,6 @@ public:
     for (auto& d : fcm_devices) {
       rc = d.open_dev();
       if (rc < 0) {
-        derr << __func__ << " cannot open /dev/" << d.get_name() << ": "
-             << cpp_strerror(-rc) << dendl;
         return rc;
       }
     }
@@ -412,16 +388,10 @@ public:
     // rather than silently on the first poll.
     rc = refresh();
     error_accessing_log = (rc < 0);
-    if (rc < 0) {
-      derr << __func__ << " initial FCM query failed: " << cpp_strerror(-rc)
-           << " -- check CAP_SYS_ADMIN" << dendl;
-    } else {
-      dout(1) << __func__ << " FCM active on " << logdevname
-              << ": physical=" << part_physical_size
-              << " logical=" << partition_logical_size << dendl;
-    }
-    // Still claim the device: it *is* an FCM, and reporting the failure as a
-    // health warning is more useful than pretending the drive is ordinary.
+    // Still claim the device even if that failed: it *is* an FCM, and
+    // surfacing the failure as a health warning is more useful than
+    // pretending the drive is ordinary and silently reporting its inflated
+    // logical capacity. The caller logs the condition.
     return 0;
   }
 
@@ -510,6 +480,9 @@ public:
     cap_value_t adm[1] = {CAP_SYS_ADMIN};
     return cap_set_flag(caps, CAP_PERMITTED, 1, adm, CAP_SET);
   }
+
+  // the base class also declares a tunables-aware overload
+  using ceph::ExtBlkDevPlugin::factory;
 
   int factory(const std::string& logdevname,
               ceph::ExtBlkDevInterfaceRef& ext_blk_dev) override

@@ -21,6 +21,8 @@
  */
 
 #include <errno.h>
+#include <set>
+#include <vector>
 
 #include "ceph_ver.h"
 #include "ExtBlkDevPlugin.h"
@@ -233,13 +235,34 @@ namespace ceph {
     }
 
 
-    // scan extblkdev plugins for support of this device
-    int detect_device(CephContext *cct,
-		      const std::string &logdevname,
-		      ExtBlkDevInterfaceRef& ebd_impl)
+    std::vector<std::string> collect_tunable_keys(CephContext *cct)
+    {
+      std::set<std::string> keys;
+      auto registry = cct->get_plugin_registry();
+      std::lock_guard l(registry->lock);
+      auto ptype = registry->plugins.find("extblkdev");
+      if (ptype != registry->plugins.end()) {
+	for (auto& it : ptype->second) {
+	  auto ebdplugin = dynamic_cast<ExtBlkDevPlugin*>(it.second);
+	  if (ebdplugin == nullptr) {
+	    continue;
+	  }
+	  for (auto& k : ebdplugin->get_tunable_keys()) {
+	    keys.insert(k);
+	  }
+	}
+      }
+      return std::vector<std::string>(keys.begin(), keys.end());
+    }
+
+    // scan extblkdev plugins for support of this device, without logging
+    int detect_device_quiet(CephContext *cct,
+			    const std::string &logdevname,
+			    const std::map<std::string, std::string> &tunables,
+			    ExtBlkDevInterfaceRef& ebd_impl,
+			    std::string& plugin_name)
     {
       int rc = -ENOENT;
-      std::string plg_name;
       auto registry = cct->get_plugin_registry();
       std::lock_guard l(registry->lock);
       auto ptype = registry->plugins.find("extblkdev");
@@ -248,19 +271,32 @@ namespace ceph {
       }
 
       for (auto& it : ptype->second) {
-
-	dout(10) << __func__ << " Trying to detect block device " << logdevname 
-		      << " using plugin " << it.first << dendl;
 	auto ebdplugin = dynamic_cast<ExtBlkDevPlugin*>(it.second);
 	if (ebdplugin == nullptr) {
-	  derr << __func__ << " Is not an extblkdev plugin: " << it.first << dendl;
-	  return -ENOENT;
+	  plugin_name = it.first;
+	  return -ENOTSUP;
 	}
-	rc = ebdplugin->factory(logdevname, ebd_impl);
+	rc = ebdplugin->factory(logdevname, ebd_impl, tunables);
 	if (rc == 0) {
-	  plg_name = it.first;
+	  plugin_name = it.first;
 	  break;
 	}
+      }
+      return rc;
+    }
+
+    // scan extblkdev plugins for support of this device
+    int detect_device(CephContext *cct,
+		      const std::string &logdevname,
+		      ExtBlkDevInterfaceRef& ebd_impl)
+    {
+      std::string plg_name;
+      dout(10) << __func__ << " Trying to detect block device " << logdevname
+	       << dendl;
+      int rc = detect_device_quiet(cct, logdevname, {}, ebd_impl, plg_name);
+      if (rc == -ENOTSUP) {
+	derr << __func__ << " Is not an extblkdev plugin: " << plg_name << dendl;
+	return -ENOENT;
       }
       if (rc == 0) {
 	dout(1) << __func__ << " using plugin " << plg_name << ", volume " << ebd_impl->get_devname()

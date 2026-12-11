@@ -630,6 +630,9 @@ public:
     // set SYS_ADMIN capability in permitted set
     return cap_set_flag(caps, CAP_PERMITTED, 1, adm, CAP_SET);
   }
+  // the base class also declares a tunables-aware overload
+  using ceph::ExtBlkDevPlugin::factory;
+
   int factory(const std::string& logdevname,
 	      ceph::ExtBlkDevInterfaceRef& ext_blk_dev)
   {

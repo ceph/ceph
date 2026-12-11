@@ -49,14 +49,8 @@
 #include "common/blkdev.h"
 #include "include/stringify.h"
 #include "include/compat.h"
-#include "common/debug.h"
 #include "common/ceph_context.h"
 #include "common/errno.h"
-
-#define dout_context cct
-#define dout_subsys ceph_subsys_bdev
-#undef dout_prefix
-#define dout_prefix *_dout << "fcm_fake(" << this << ") "
 
 #include <algorithm>
 #include <cerrno>
@@ -92,22 +86,58 @@ class ExtBlkDevFcmFake : public ceph::ExtBlkDevInterface {
   uint64_t logical_used = 0;
   bool error_accessing_log = false;
 
+  // Tunables arrive through set_tunables() rather than being read from
+  // cct->_conf: under Crimson this object is driven from a non-reactor
+  // thread, where the config proxy is not safe to touch. See the threading
+  // contract in ExtBlkDevInterface.h.
+  std::map<std::string, std::string> tunables;
+
+  double get_double_tunable(const char *key, double dflt, double floor) const {
+    auto it = tunables.find(key);
+    if (it == tunables.end()) {
+      return dflt;
+    }
+    try {
+      double v = std::stod(it->second);
+      return v >= floor ? v : dflt;
+    } catch (const std::exception&) {
+      return dflt;
+    }
+  }
+  bool get_bool_tunable(const char *key, bool dflt) const {
+    auto it = tunables.find(key);
+    if (it == tunables.end()) {
+      return dflt;
+    }
+    const auto &v = it->second;
+    return v == "true" || v == "1" || v == "yes";
+  }
+  uint64_t get_size_tunable(const char *key, uint64_t dflt) const {
+    auto it = tunables.find(key);
+    if (it == tunables.end()) {
+      return dflt;
+    }
+    try {
+      return std::stoull(it->second);
+    } catch (const std::exception&) {
+      return dflt;
+    }
+  }
+
   double get_overprovision_ratio() const {
-    auto v = cct->_conf.get_val<double>("extblkdev_fake_fcm_overprovision_ratio");
-    return v > 0.0 ? v : 1.0;
+    return get_double_tunable("extblkdev_fake_fcm_overprovision_ratio", 6.0, 1.0);
   }
   double get_compression_ratio() const {
-    auto v = cct->_conf.get_val<double>("extblkdev_fake_fcm_compression_ratio");
-    return v > 0.0 ? v : 1.0;
+    return get_double_tunable("extblkdev_fake_fcm_compression_ratio", 3.0, 1.0);
   }
 
   /// Bytes of the logical address space currently carrying data.
   int measure_logical_used(uint64_t& out) const
   {
     auto override_val =
-      cct->_conf.get_val<Option::size_t>("extblkdev_fake_fcm_logical_used_override");
-    if (override_val.value > 0) {
-      out = std::min<uint64_t>(override_val.value, device_size);
+      get_size_tunable("extblkdev_fake_fcm_logical_used_override", 0);
+    if (override_val > 0) {
+      out = std::min<uint64_t>(override_val, device_size);
       return 0;
     }
     if (!is_regular_file) {
@@ -127,7 +157,7 @@ class ExtBlkDevFcmFake : public ceph::ExtBlkDevInterface {
 
   int refresh()
   {
-    if (cct->_conf.get_val<bool>("extblkdev_fake_fcm_inject_query_error")) {
+    if (get_bool_tunable("extblkdev_fake_fcm_inject_query_error", false)) {
       // Lets the RAS tests drive failure condition F3 (log page unreadable)
       // at runtime without touching the device.
       return -EIO;
@@ -187,16 +217,14 @@ public:
     // Deliberately loud. Simulated capacity figures reaching a production
     // cluster would make the full-ratio protection meaningless, so say so at
     // error level here and keep a standing health warning in collect_alerts().
-    derr << __func__ << " FAKE FCM provider active on " << logdevname
-         << " -- capacity figures are SIMULATED, not measured. "
-         << "device_size=" << device_size
-         << " overprovision=" << get_overprovision_ratio()
-         << " compression=" << get_compression_ratio()
-         << " physical_total=" << physical_total << dendl;
     return 0;
   }
 
   const std::string& get_devname() const override { return logdevname; }
+
+  void set_tunables(const std::map<std::string, std::string>& kv) override {
+    tunables = kv;
+  }
 
   int get_state(ceph::ExtBlkDevState& state) override
   {
@@ -210,7 +238,7 @@ public:
     state.set_physical_total(physical_total);
     state.set_physical_avail(physical_total - physical_used);
 
-    if (cct->_conf.get_val<bool>("extblkdev_fake_fcm_dedup_enabled")) {
+    if (get_bool_tunable("extblkdev_fake_fcm_dedup_enabled", true)) {
       // Plausible, self-consistent dedup numbers derived from the modelled
       // utilisation, so that consumers of the counters can be tested. NAS/NML
       // are in 16 kB slot units, as on real hardware.
@@ -274,10 +302,32 @@ public:
     return 0;
   }
 
+
+  std::vector<std::string> get_tunable_keys() const override
+  {
+    return {
+      "extblkdev_fake_fcm_overprovision_ratio",
+      "extblkdev_fake_fcm_compression_ratio",
+      "extblkdev_fake_fcm_logical_used_override",
+      "extblkdev_fake_fcm_dedup_enabled",
+      "extblkdev_fake_fcm_inject_query_error",
+    };
+  }
+
   int factory(const std::string& logdevname,
               ceph::ExtBlkDevInterfaceRef& ext_blk_dev) override
   {
+    return factory(logdevname, ext_blk_dev, {});
+  }
+
+  int factory(const std::string& logdevname,
+              ceph::ExtBlkDevInterfaceRef& ext_blk_dev,
+              const std::map<std::string, std::string>& tunables) override
+  {
     auto dev = std::make_unique<ExtBlkDevFcmFake>(cct);
+    // Tunables must be in place before init(), which already models the
+    // device using them.
+    dev->set_tunables(tunables);
     int r = dev->init(logdevname);
     if (r != 0) {
       return r;

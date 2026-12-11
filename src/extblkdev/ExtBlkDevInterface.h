@@ -43,12 +43,25 @@
       (``crimson::os::seastore::ExtBlkDevPoller``), never from a Seastar
       reactor, precisely because they block.
 
-    Consequently a plugin **must not** touch any state that is reactor-local or
-    otherwise thread-affine. In particular, under Crimson a plugin must not
-    register or update ``PerfCounters``: ``CephContext::get_perfcounters_collection()``
-    returns the *calling shard's* collection, and the poller thread is not a
-    shard. Report numbers through **get_state** / **collect_metadata** and let
-    the caller publish them.
+    Consequently a plugin **must not**, under Crimson, touch any state that is
+    reactor-local. Concretely, from **init**, **get_state**,
+    **collect_metadata** and **collect_alerts** a Crimson plugin must not:
+
+    - register or update ``PerfCounters``:
+      ``CephContext::get_perfcounters_collection()`` returns the *calling
+      shard's* collection, and the poller thread is not a shard. Report
+      numbers through **get_state** and let the caller publish them.
+    - read configuration through ``cct->_conf``: Crimson's ConfigProxy holds a
+      per-shard ``seastar::lw_shared_ptr`` that a concurrent config change can
+      swap and free. Declare the settings you need from
+      **get_tunable_keys** and read them from **set_tunables** instead; the
+      caller samples them on a reactor and hands them over.
+    - log with ``dout``/``derr``: under Crimson these resolve the subsystem
+      map through the calling shard's config. Return a negative errno and let
+      the caller log it.
+
+    None of these restrictions apply to the classic OSD, where all of the
+    above are called from an ordinary thread.
 
     Plugins are dlopen()ed, so a plugin binary is only compatible with a Ceph
     build that uses the same ``CephContext`` layout. A plugin intended for
@@ -61,6 +74,7 @@
 #include <map>
 #include <ostream>
 #include <memory>
+#include <vector>
 #include "osd/osd_types.h"
 #ifdef __linux__
 #include <sys/capability.h>
@@ -176,6 +190,20 @@ namespace ceph {
      * @param [out] alerts append warnings here.
      */
     virtual void collect_alerts(osd_alert_list_t& alerts) {}
+
+    /**
+     * Deliver the current values of the keys named by
+     * ExtBlkDevPlugin::get_tunable_keys().
+     *
+     * Values are the config settings' string representation. Called on the
+     * same thread as **get_state**, immediately before it, and once before
+     * **init**.
+     *
+     * This exists because under Crimson a plugin cannot safely reach the
+     * config itself (see the threading contract above): the caller samples
+     * these settings on a reactor and hands them over.
+     */
+    virtual void set_tunables(const std::map<std::string,std::string>& kv) {}
   };
 
   typedef std::shared_ptr<ExtBlkDevInterface> ExtBlkDevInterfaceRef;
@@ -203,6 +231,18 @@ namespace ceph {
     virtual int get_required_cap_set(cap_t caps) = 0;
 
     /**
+     * Names of the Ceph configuration settings this plugin's instances read.
+     *
+     * Declared on the plugin rather than the instance because the caller has
+     * to sample the settings before any instance exists, in order to pass
+     * them to the tunables-aware factory below.
+     *
+     * Only consulted under Crimson. The default -- none -- is correct for
+     * any plugin that reads no configuration.
+     */
+    virtual std::vector<std::string> get_tunable_keys() const { return {}; }
+
+    /**
      * Factory method, creating ExtBlkDev instances
      *
      * @param [in] logdevname name of logic device, may be composed of physical devices
@@ -211,6 +251,22 @@ namespace ceph {
      */
     virtual int factory(const std::string& logdevname,
                         ExtBlkDevInterfaceRef& ext_blk_dev) = 0;
+
+    /**
+     * Factory variant that supplies configuration up front.
+     *
+     * Tunables have to reach the instance before **init** runs, which is why
+     * this cannot be expressed as a separate call after the two-argument
+     * factory. Plugins that read no configuration, or that read it directly
+     * (classic OSD only), need not override this.
+     *
+     * @param [in] tunables values of the keys named by get_tunable_keys()
+     */
+    virtual int factory(const std::string& logdevname,
+                        ExtBlkDevInterfaceRef& ext_blk_dev,
+                        const std::map<std::string,std::string>& tunables) {
+      return factory(logdevname, ext_blk_dev);
+    }
   };
 
 }
