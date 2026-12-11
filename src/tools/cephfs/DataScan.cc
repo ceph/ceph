@@ -1994,6 +1994,39 @@ int MetadataTool::read_dentry(inodeno_t parent_ino, frag_t frag,
   return 0;
 }
 
+int MetadataTool::read_base_inode(inodeno_t ino, InodeStore *inode)
+{
+  ceph_assert(inode != NULL);
+
+  const object_t oid = InodeStore::get_object_name(ino, frag_t(), ".inode");
+  bufferlist inode_bl;
+  int r = metadata_io.read(oid.name, inode_bl, 0, 0);
+  if (r < 0) {
+    dout(4) << "error reading '" << oid.name << "': " << cpp_strerror(r)
+            << dendl;
+    return r;
+  }
+
+  // The object holds the magic string, then the InodeStore
+  try {
+    auto q = inode_bl.cbegin();
+    std::string magic;
+    decode(magic, q);
+    if (magic != CEPH_FS_ONDISK_MAGIC) {
+      dout(4) << "bad magic '" << magic << "' in '" << oid.name << "'"
+              << dendl;
+      return -EINVAL;
+    }
+    inode->decode(q);
+  } catch (const buffer::error &err) {
+    dout(4) << "corrupt inode object '" << oid.name << "': " << err.what()
+            << dendl;
+    return -EINVAL;
+  }
+
+  return 0;
+}
+
 int MetadataDriver::load_table(MDSTable *table)
 {
   object_t table_oid = table->get_object_name();
@@ -2039,14 +2072,22 @@ int MetadataDriver::save_table(MDSTable *table)
 int MetadataDriver::inject_lost_and_found(
     inodeno_t ino, const InodeStore &dentry)
 {
+  // The root directory can be fragmented: put the dentry of lost+found
+  // into the dirfrag of the root that its name belongs to.
+  frag_t root_frag;
+  int r = get_frag_of(CEPH_INO_ROOT, "lost+found", &root_frag);
+  if (r < 0 && r != -ENOENT) {
+    return r;
+  }
+
   // Create lost+found if doesn't exist
   bool created = false;
-  int r = find_or_create_dirfrag(CEPH_INO_ROOT, frag_t(), &created);
+  r = find_or_create_dirfrag(CEPH_INO_ROOT, root_frag, &created);
   if (r < 0) {
     return r;
   }
   InodeStore lf_ino;
-  r = read_dentry(CEPH_INO_ROOT, frag_t(), "lost+found", &lf_ino);
+  r = read_dentry(CEPH_INO_ROOT, root_frag, "lost+found", &lf_ino);
   if (r == -ENOENT || r == -EINVAL) {
     if (r == -EINVAL && !force_corrupt) {
       return r;
@@ -2062,7 +2103,7 @@ int MetadataDriver::inject_lost_and_found(
     build_dir_dentry(CEPH_INO_LOST_AND_FOUND, fragstat, inherit_layout, &lf_ino);
 
     // Inject link to LF inode in the root dir
-    r = inject_linkage(CEPH_INO_ROOT, "lost+found", frag_t(), lf_ino);
+    r = inject_linkage(CEPH_INO_ROOT, "lost+found", root_frag, lf_ino);
     if (r < 0) {
       return r;
     }
@@ -2101,6 +2142,24 @@ int MetadataDriver::get_frag_of(
 
   dout(20) << "dirino=" << dirino << " target_dname=" << target_dname
            << " depth=" << depth << dendl;
+
+  // A base inode (the root directory or an MDS directory) has no parent
+  // dentry. Read its fragtree from its inode object.
+  if (MDS_INO_IS_BASE(dirino)) {
+    InodeStore base_inode;
+    int r = read_base_inode(dirino, &base_inode);
+    if (r == -ENOENT || r == -EINVAL) {
+      dout(4) << "No readable inode object for base inode 0x" << std::hex
+              << dirino << std::dec << ": cannot determine fragtree" << dendl;
+      return -ENOENT;
+    } else if (r < 0) {
+      return r;
+    }
+    *result_ft = base_inode.pick_dirfrag(target_dname);
+    dout(20) << "base inode fragtree is " << base_inode.dirfragtree
+             << ", frag is " << *result_ft << dendl;
+    return 0;
+  }
 
   // Find and load fragtree if existing dirfrag
   // ==========================================
