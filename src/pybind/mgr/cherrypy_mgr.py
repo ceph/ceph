@@ -35,9 +35,11 @@ Usage:
     if config:
         # Do something with the config
 """
+import io
 import logging
 import cherrypy
 import re
+import select
 import socket
 import ssl
 import threading
@@ -47,6 +49,7 @@ from cheroot import errors
 from cheroot.server import HTTPConnection
 from cheroot.wsgi import Server as WSGIServer
 from cheroot.ssl.builtin import BuiltinSSLAdapter
+from cheroot.makefile import SOCK_WRITE_BLOCKSIZE, StreamReader, StreamWriter
 from cherrypy._cptree import Tree
 from typing import Any, Tuple, Optional, Dict
 
@@ -102,7 +105,88 @@ class CherryPyErrorFilter(logging.Filter):
         return not any(m in msg for m in blocked)
 
 
-class DeferredHandshakeSSLAdapter(BuiltinSSLAdapter):
+class _SSLStreamWriter(StreamWriter):
+    """StreamWriter that does not lose or abort data on a blocked socket.
+
+    Cheroot's BufferedWriter._flush_unlocked (a) treats a None return from
+    raw.write() as 'everything written' and drops the rest of the buffer
+    (cheroot PR #822), (b) does not handle ssl.SSLWantWriteError /
+    SSLWantReadError, and (c) passes its whole buffer to one raw.write(), so
+    the socket timeout limits the time to send the entire body rather than
+    the time a client stalls. All three truncate the response mid-stream.
+    Overrides a private cheroot method; drop once cheroot releases the fix for
+    https://github.com/cherrypy/cheroot/issues/821 (PR #822, still open).    """
+
+    # How long to wait in select() before giving up on a stalled write.
+    # Matches Cheroot's default HTTPServer.timeout so behaviour is consistent
+    # with how Cheroot handles plain-socket timeouts.
+    _SSL_SELECT_TIMEOUT = 10.0
+
+    # Declare the C-level attribute so mypy can resolve it on this subclass.
+    _write_buf: bytearray
+
+    def _flush_unlocked(self) -> None:
+        self._checkClosed('flush of closed file')
+        while self._write_buf:
+            try:
+                # Hand the socket one block at a time. The socket timeout
+                # covers a whole write() call, so passing the entire buffer
+                # (e.g. a 200 KB gzipped bundle) makes a slow client hit it
+                # even though data keeps flowing, truncating the response.
+                n = self.raw.write(bytes(self._write_buf[:SOCK_WRITE_BLOCKSIZE]))
+            except ssl.SSLWantWriteError:
+                # TLS record layer cannot write yet (send buffer full).
+                # Block in select() until the socket is writable, then
+                # retry.  This yields the Cheroot worker thread to the OS
+                # scheduler instead of spinning at 100% CPU.
+                self._ssl_wait(write=True)
+                continue
+            except ssl.SSLWantReadError:
+                # TLS renegotiation: the SSL layer needs to read before it
+                # can complete the write.  Wait for the socket to be
+                # readable, then retry.
+                self._ssl_wait(write=False)
+                continue
+            except BlockingIOError as e:
+                # Plain non-blocking socket returned EAGAIN; some bytes
+                # may have been written (characters_written).
+                n = e.characters_written
+            if n is None:
+                # raw.write() returns None when blocked; keep the buffer.
+                self._ssl_wait(write=True)
+                continue
+            del self._write_buf[:n]
+
+    def _ssl_wait(self, write: bool) -> None:
+        """Block until the underlying SSL socket is ready for I/O.
+
+        Raises ``ssl.SSLError`` (timeout) if the socket does not become
+        ready within ``_SSL_SELECT_TIMEOUT`` seconds, which causes
+        Cheroot's connection handler to close the connection cleanly.
+        """
+        fd = self.raw.fileno()  # socket.SocketIO exposes the underlying fd
+        if write:
+            _, ready, _ = select.select([], [fd], [], self._SSL_SELECT_TIMEOUT)
+        else:
+            ready, _, _ = select.select([fd], [], [], self._SSL_SELECT_TIMEOUT)
+        if not ready:
+            raise ssl.SSLError(
+                ssl.SSL_ERROR_WANT_WRITE if write else ssl.SSL_ERROR_WANT_READ,
+                "SSL socket not ready after %ss" % self._SSL_SELECT_TIMEOUT,
+            )
+
+
+class _SSLBuiltinAdapter(BuiltinSSLAdapter):
+    """BuiltinSSLAdapter that uses the SSL-aware stream writer."""
+
+    def makefile(self, sock: ssl.SSLSocket, mode: str = 'r',
+                 bufsize: int = io.DEFAULT_BUFFER_SIZE) -> Any:
+        if 'r' in mode:
+            return StreamReader(sock, mode, bufsize)
+        return _SSLStreamWriter(sock, mode, bufsize)
+
+
+class DeferredHandshakeSSLAdapter(_SSLBuiltinAdapter):
     """
     A BuiltinSSLAdapter that leaves the TLS handshake to the worker thread
     serving the connection.
@@ -282,7 +366,7 @@ class CherryPyMgr:
         )
 
         if ssl_info:
-            adapter_class = BuiltinSSLAdapter
+            adapter_class = _SSLBuiltinAdapter
             if ssl_info.get('defer_handshake'):
                 adapter_class = DeferredHandshakeSSLAdapter
                 server.ConnectionClass = DeferredHandshakeConnection
