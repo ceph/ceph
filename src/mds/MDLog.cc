@@ -449,12 +449,19 @@ void MDLog::_segment_upkeep()
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
   uint64_t period = journaler->get_layout_period();
   auto ls = get_current_segment();
+  /* Each segment starts with its boundary event. Do not end a segment
+   * that has only that event. Else, with mds_log_events_per_segment=1,
+   * each boundary event starts a new segment at once, and the last
+   * segment of a stopping rank is always a minor segment.
+   */
+  const bool segment_full = ls->num_events >= events_per_segment &&
+                            ls->num_events > 1;
   // start a new segment?
   if (minor_segments_since_last_major_segment > minor_segments_per_major_segment) {
     dout(10) << __func__ << ": starting new major segment, current " << *ls << dendl;
     auto sle = mds->mdcache->create_subtree_map();
     _submit_entry(sle, NULL);
-  } else if (ls->end/period != ls->offset/period || ls->num_events >= events_per_segment) {
+  } else if (ls->end/period != ls->offset/period || segment_full) {
     dout(10) << __func__ << ": starting new segment, current " << *ls << dendl;
     auto sb = new ESegment();
     _submit_entry(sb, nullptr);
