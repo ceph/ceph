@@ -1,0 +1,1076 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+/*
+ * Tests for the MDS rank drain states and the MDSMap/FSMap drain sets
+ * (https://tracker.ceph.com/issues/77994).
+ */
+
+#include <string>
+
+#include "gtest/gtest.h"
+
+#include "common/JSONFormatter.h"
+#include "include/ceph_features.h"
+#include "include/ceph_fs.h"
+#include "mds/FSMap.h"
+#include "mds/MDSMap.h"
+#include "messages/MMDSMap.h"
+#include "mon/health_check.h"
+
+using State = MDSMap::DaemonState;
+
+namespace {
+
+constexpr uint64_t FEATURES_PRE_VAMPIRE =
+  CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE;
+
+MDSMap::mds_info_t make_standby(uint64_t id)
+{
+  const mds_gid_t gid(id);
+  MDSMap::mds_info_t info;
+  info.global_id = gid;
+  info.name = "mds." + std::to_string(gid);
+  info.state = MDSMap::STATE_STANDBY;
+  info.compat = MDSMap::get_compat_set_default();
+  return info;
+}
+
+MDSMap roundtrip(const MDSMap& m, uint64_t features)
+{
+  ceph::bufferlist bl;
+  m.encode(bl, features);
+  MDSMap out;
+  auto p = bl.cbegin();
+  out.decode(p);
+  return out;
+}
+
+} // namespace
+
+/*
+ * A file system with max_mds = 3 and three active ranks, with daemon
+ * GIDs 100, 101 and 102 for ranks 0, 1 and 2.
+ */
+class MDSDrainTest : public ::testing::Test {
+protected:
+  FSMap fsmap;
+  fs_cluster_id_t fscid = FS_CLUSTER_ID_NONE;
+
+  void SetUp() override {
+    auto fs = fsmap.create_filesystem("a", 1, 2, CEPH_FEATURES_ALL, false);
+    fscid = fsmap.commit_filesystem(FS_CLUSTER_ID_NONE, std::move(fs)).get_fscid();
+    fsmap.modify_filesystem(fscid, [](auto&& fs) {
+      fs.get_mds_map().set_max_mds(3);
+    });
+    for (mds_rank_t r = 0; r < 3; ++r) {
+      const mds_gid_t gid = mds_gid_t(100 + r);
+      fsmap.insert(make_standby(gid));
+      fsmap.promote(gid, fscid, r);
+      fsmap.modify_daemon(gid, [](auto& info) {
+        info.state = MDSMap::STATE_ACTIVE;
+      });
+    }
+    fsmap.sanity();
+  }
+
+  const MDSMap& mdsmap() const {
+    return fsmap.get_filesystem(fscid).get_mds_map();
+  }
+
+  void set_state(uint64_t gid, State s) {
+    fsmap.modify_daemon(mds_gid_t(gid), [s](auto& info) { info.state = s; });
+  }
+
+  // Drain rank `rank` (held by daemon `gid`) to the end: the rank is
+  // drained and held.
+  void drain_to_end(mds_rank_t rank, uint64_t gid) {
+    fsmap.drain(fscid, rank);
+    set_state(gid, MDSMap::STATE_DRAINING);
+    fsmap.drained(mds_gid_t(gid));
+  }
+
+  // Increment the epoch of the FSMap, so that a test can see which
+  // operation changes the epoch of the MDSMap.
+  epoch_t next_epoch() {
+    fsmap.inc_epoch();
+    return fsmap.get_epoch();
+  }
+
+  std::set<mds_rank_t> in_set() const {
+    std::set<mds_rank_t> s;
+    mdsmap().get_mds_set(s);
+    return s;
+  }
+  std::set<mds_rank_t> draining_set() const {
+    std::set<mds_rank_t> s;
+    mdsmap().get_draining_mds_set(s);
+    return s;
+  }
+  std::set<mds_rank_t> drained_set() const {
+    std::set<mds_rank_t> s;
+    mdsmap().get_drained_mds_set(s);
+    return s;
+  }
+  std::set<mds_rank_t> stopped_set() const {
+    std::set<mds_rank_t> s;
+    mdsmap().get_stopped_mds_set(s);
+    return s;
+  }
+
+  bool has_health_check(const std::string& name) const {
+    health_check_map_t checks;
+    mdsmap().get_health_checks(&checks);
+    return checks.checks.count(name) > 0;
+  }
+};
+
+TEST(MDSDrainStates, Names)
+{
+  EXPECT_STREQ("up:draining", ceph_mds_state_name(CEPH_MDS_STATE_DRAINING));
+  EXPECT_STREQ("down:drained", ceph_mds_state_name(CEPH_MDS_STATE_DRAINED));
+  EXPECT_EQ(int(MDSMap::STATE_DRAINING), CEPH_MDS_STATE_DRAINING);
+  EXPECT_EQ(int(MDSMap::STATE_DRAINED), CEPH_MDS_STATE_DRAINED);
+}
+
+TEST(MDSDrainStates, StateNumbersDoNotCollide)
+{
+  const int others[] = {
+    CEPH_MDS_STATE_DNE, CEPH_MDS_STATE_STOPPED, CEPH_MDS_STATE_BOOT,
+    CEPH_MDS_STATE_STANDBY, CEPH_MDS_STATE_CREATING, CEPH_MDS_STATE_STARTING,
+    CEPH_MDS_STATE_STANDBY_REPLAY, CEPH_MDS_STATE_REPLAYONCE,
+    CEPH_MDS_STATE_NULL, CEPH_MDS_STATE_REPLAY, CEPH_MDS_STATE_RESOLVE,
+    CEPH_MDS_STATE_RECONNECT, CEPH_MDS_STATE_REJOIN,
+    CEPH_MDS_STATE_CLIENTREPLAY, CEPH_MDS_STATE_ACTIVE,
+    CEPH_MDS_STATE_STOPPING, CEPH_MDS_STATE_DAMAGED,
+  };
+  for (int s : others) {
+    EXPECT_NE(s, CEPH_MDS_STATE_DRAINING);
+    EXPECT_NE(s, CEPH_MDS_STATE_DRAINED);
+  }
+}
+
+TEST(MDSDrainStates, ValidTransitions)
+{
+  // drain an active rank
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_ACTIVE, MDSMap::STATE_DRAINING));
+  // finish draining
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_DRAINED));
+  // a recovering rank in the draining set goes to up:draining, not up:active
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_REJOIN, MDSMap::STATE_DRAINING));
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_CLIENTREPLAY, MDSMap::STATE_DRAINING));
+  // a recovered rank with no subtrees finishes draining at once
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_REJOIN, MDSMap::STATE_DRAINED));
+  // a draining rank can always become damaged
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_DAMAGED));
+  // a drained rank comes back through up:starting
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_STANDBY, MDSMap::STATE_STARTING));
+  EXPECT_TRUE(MDSMap::state_transition_valid(MDSMap::STATE_STARTING, MDSMap::STATE_ACTIVE));
+}
+
+TEST(MDSDrainStates, InvalidTransitions)
+{
+  // a rank that drains always finishes: a cleared drain does not make the
+  // daemon active again
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_ACTIVE));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_STOPPED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_STOPPING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_DRAINING, MDSMap::STATE_STANDBY));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STOPPING, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STOPPING, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_ACTIVE, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STANDBY, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STANDBY, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STANDBY_REPLAY, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_REPLAY, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_RESOLVE, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_RECONNECT, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_RECONNECT, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_CLIENTREPLAY, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STARTING, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_STARTING, MDSMap::STATE_DRAINED));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_CREATING, MDSMap::STATE_DRAINING));
+  EXPECT_FALSE(MDSMap::state_transition_valid(MDSMap::STATE_CREATING, MDSMap::STATE_DRAINED));
+}
+
+TEST(MDSDrainStates, OnlyVampireDaemonsCanDrain)
+{
+  MDSMap::mds_info_t info;
+  // a daemon that did not report its features is older than Vampire
+  EXPECT_FALSE(info.can_drain());
+  info.mds_features = FEATURES_PRE_VAMPIRE;
+  EXPECT_FALSE(info.can_drain());
+  info.mds_features = CEPH_FEATURES_ALL;
+  EXPECT_TRUE(info.can_drain());
+}
+
+TEST_F(MDSDrainTest, DrainMarksRank)
+{
+  const auto e = next_epoch();
+  fsmap.drain(fscid, 1);
+  fsmap.sanity();
+
+  EXPECT_EQ((std::set<mds_rank_t>{1}), draining_set());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+  EXPECT_TRUE(mdsmap().is_draining_or_drained(1));
+  EXPECT_FALSE(mdsmap().is_drained(1));
+  EXPECT_FALSE(mdsmap().is_drain_requested(0));
+  EXPECT_FALSE(mdsmap().is_draining_or_drained(2));
+  // the set only records the request: the daemon state does not change
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, mdsmap().get_state(1));
+  EXPECT_EQ(e, mdsmap().get_epoch());
+}
+
+TEST_F(MDSDrainTest, DrainRankZero)
+{
+  // rank 0 can be in the draining set; it stays up:active
+  fsmap.drain(fscid, 0);
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_drain_requested(0));
+  EXPECT_FALSE(mdsmap().is_drained(0));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, mdsmap().get_state(0));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+
+  EXPECT_TRUE(fsmap.clear_drain(fscid, 0));
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().is_drain_requested(0));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, mdsmap().get_state(0));
+}
+
+TEST_F(MDSDrainTest, DrainFailedRank)
+{
+  // a failed rank is in: it can drain after a standby replays it
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.drain(fscid, 1);
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_failed(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+}
+
+TEST_F(MDSDrainTest, DrainingDaemonIsUpAndIn)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.sanity();
+
+  const auto& m = mdsmap();
+  EXPECT_TRUE(m.is_draining(1));
+  EXPECT_TRUE(m.is_stopping_or_draining(1));
+  EXPECT_FALSE(m.is_stopping(1));
+  EXPECT_TRUE(m.is_active_or_stopping(1));
+  EXPECT_TRUE(m.is_clientreplay_or_active_or_stopping(1));
+  EXPECT_TRUE(m.is_up(1));
+  EXPECT_TRUE(m.is_in(1));
+  EXPECT_FALSE(m.is_degraded());
+
+  // peers must see a draining rank as up and in
+  std::set<mds_rank_t> s;
+  m.get_mds_set_lower_bound(s, MDSMap::STATE_CLIENTREPLAY);
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), s);
+  s.clear();
+  m.get_mds_set_lower_bound(s, MDSMap::STATE_REJOIN);
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), s);
+  s.clear();
+  m.get_recovery_mds_set(s);
+  EXPECT_TRUE(s.count(1));
+
+  // a draining rank is not active
+  s.clear();
+  m.get_active_mds_set(s);
+  EXPECT_EQ((std::set<mds_rank_t>{0, 2}), s);
+}
+
+TEST_F(MDSDrainTest, DrainingDaemonBlocksResize)
+{
+  EXPECT_TRUE(mdsmap().is_resizeable());
+
+  // only the request: the map can still change size
+  fsmap.drain(fscid, 1);
+  EXPECT_TRUE(mdsmap().is_resizeable());
+
+  // the cluster does not grow, shrink or restart a drained rank while a
+  // rank drains
+  set_state(101, MDSMap::STATE_DRAINING);
+  EXPECT_FALSE(mdsmap().is_degraded());
+  EXPECT_FALSE(mdsmap().is_resizeable());
+
+  fsmap.drained(mds_gid_t(101));
+  EXPECT_TRUE(mdsmap().is_resizeable());
+}
+
+TEST_F(MDSDrainTest, DrainedKeepsRankIn)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  const auto e = next_epoch();
+  auto erased = fsmap.drained(mds_gid_t(101));
+  fsmap.sanity();
+  EXPECT_TRUE(erased.empty());
+  EXPECT_EQ(e, mdsmap().get_epoch());
+
+  const auto& m = mdsmap();
+  // the rank stays in and stays in the draining set: it is held
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_EQ(3u, m.get_num_in_mds());
+  EXPECT_EQ((std::set<mds_rank_t>{1}), drained_set());
+  EXPECT_EQ((std::set<mds_rank_t>{1}), draining_set());
+  EXPECT_TRUE(m.is_drained(1));
+  EXPECT_TRUE(m.is_drain_requested(1));
+  EXPECT_FALSE(m.is_dne(1));
+
+  // no daemon holds the rank, and it is not failed, damaged or stopped
+  EXPECT_FALSE(m.is_up(1));
+  EXPECT_FALSE(m.is_in(1));
+  EXPECT_FALSE(m.is_failed(1));
+  EXPECT_FALSE(m.is_stopped(1));
+  EXPECT_TRUE(stopped_set().empty());
+  EXPECT_FALSE(fsmap.gid_exists(mds_gid_t(101)));
+  EXPECT_EQ(MDSMap::STATE_NULL, m.get_state(1));
+
+  // a held drained rank does not degrade the file system
+  EXPECT_FALSE(m.is_degraded());
+  EXPECT_TRUE(m.is_resizeable());
+  std::set<mds_rank_t> s;
+  m.get_recovery_mds_set(s);
+  EXPECT_EQ((std::set<mds_rank_t>{0, 2}), s);
+  s.clear();
+  m.get_down_mds_set(&s);
+  EXPECT_TRUE(s.empty());
+}
+
+TEST_F(MDSDrainTest, DrainedAlsoRemovesStandbyReplay)
+{
+  fsmap.modify_filesystem(fscid, [](auto&& fs) {
+    fs.get_mds_map().set_flag(CEPH_MDSMAP_ALLOW_STANDBY_REPLAY);
+  });
+  fsmap.insert(make_standby(200));
+  fsmap.assign_standby_replay(mds_gid_t(200), fscid, 1);
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  auto erased = fsmap.drained(mds_gid_t(101));
+  fsmap.sanity();
+  ASSERT_EQ(1u, erased.size());
+  EXPECT_EQ(mds_gid_t(200), erased[0]);
+  EXPECT_FALSE(fsmap.gid_exists(mds_gid_t(200)));
+  EXPECT_TRUE(mdsmap().is_drained(1));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, DrainingOrDrainedSetIsTheUnion)
+{
+  std::set<mds_rank_t> s{7};
+  mdsmap().get_draining_or_drained_mds_set(s);
+  EXPECT_TRUE(s.empty());
+
+  // rank 1 is drained and held, rank 2 is in the draining set
+  drain_to_end(1, 101);
+  fsmap.drain(fscid, 2);
+  fsmap.sanity();
+
+  mdsmap().get_draining_or_drained_mds_set(s);
+  EXPECT_EQ((std::set<mds_rank_t>{1, 2}), s);
+
+  // rank 1 is still drained after the drain is cleared
+  fsmap.clear_drain(fscid, 1);
+  mdsmap().get_draining_or_drained_mds_set(s);
+  EXPECT_EQ((std::set<mds_rank_t>{1, 2}), s);
+  EXPECT_TRUE(mdsmap().is_draining_or_drained(1));
+}
+
+TEST_F(MDSDrainTest, DrainTargetActiveRanks)
+{
+  // ranks 0, 1 and 2 are active, max_mds is 3
+  EXPECT_TRUE(mdsmap().have_drain_target(3, 0));
+  EXPECT_TRUE(mdsmap().have_drain_target(3, 1));
+  EXPECT_TRUE(mdsmap().have_drain_target(3));
+
+  // a rank at or above max_mds stops: it does not count
+  EXPECT_TRUE(mdsmap().have_drain_target(2, 0));
+  EXPECT_FALSE(mdsmap().have_drain_target(1, 0));
+  // without `except`, rank 0 counts
+  EXPECT_TRUE(mdsmap().have_drain_target(1));
+}
+
+TEST_F(MDSDrainTest, DrainTargetExcludesDrainSets)
+{
+  fsmap.stop(mds_gid_t(102));
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().have_drain_target(3, 0));
+
+  // a rank in the draining set does not count
+  fsmap.drain(fscid, 1);
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  // also while its daemon drains, and when the rank is drained
+  set_state(101, MDSMap::STATE_DRAINING);
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  fsmap.drained(mds_gid_t(101));
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  // a drained rank that is not held does not count: it has no daemon
+  fsmap.clear_drain(fscid, 1);
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+}
+
+TEST_F(MDSDrainTest, DrainTargetExcludesStoppingRank)
+{
+  // ranks 0 and 1; "max_mds 1" stops rank 1, then "max_mds 2" again
+  fsmap.stop(mds_gid_t(102));
+  set_state(101, MDSMap::STATE_STOPPING);
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().is_draining_or_drained(1));
+  EXPECT_FALSE(mdsmap().have_drain_target(2, 0));
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  // rank 0 is a target for the other ranks
+  EXPECT_TRUE(mdsmap().have_drain_target(2, 1));
+}
+
+TEST_F(MDSDrainTest, DrainTargetExcludesDrainingDaemonOfClearedDrain)
+{
+  // "fs drain 1", then "fs clear-drain 1" while the daemon drains: the rank
+  // is in no drain set, but the daemon continues its drain
+  fsmap.stop(mds_gid_t(102));
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.clear_drain(fscid, 1);
+  fsmap.sanity();
+  ASSERT_FALSE(mdsmap().is_draining_or_drained(1));
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+}
+
+TEST_F(MDSDrainTest, DrainTargetExcludesDamagedRank)
+{
+  drain_to_end(1, 101);
+  ASSERT_TRUE(mdsmap().have_drain_target(3, 0));
+
+  // rank 2 is the only target, and it becomes damaged
+  fsmap.damaged(mds_gid_t(102), 0);
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  // "max_mds": rank 0 counts
+  EXPECT_TRUE(mdsmap().have_drain_target(3));
+
+  // after "mds repaired" the rank is failed: it comes back, so it counts
+  fsmap.undamaged(fscid, 2);
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().have_drain_target(3, 0));
+}
+
+TEST_F(MDSDrainTest, DrainTargetCountsFailedAndRecoveringRank)
+{
+  fsmap.stop(mds_gid_t(102));
+
+  // a failed rank comes back
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_failed(1));
+  EXPECT_TRUE(mdsmap().have_drain_target(3, 0));
+
+  // a rank in a recovery state
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  for (const auto s : {MDSMap::STATE_REPLAY, MDSMap::STATE_RESOLVE,
+                       MDSMap::STATE_RECONNECT, MDSMap::STATE_REJOIN,
+                       MDSMap::STATE_CLIENTREPLAY}) {
+    set_state(300, s);
+    EXPECT_TRUE(mdsmap().have_drain_target(3, 0)) << ceph_mds_state_name(s);
+  }
+}
+
+namespace {
+
+/* "ceph mds rmfailed" erases a rank from MDSMap::failed. The monitor is a
+ * friend of MDSMap. A test gets the protected set through a derived class.
+ */
+struct MDSMapFailedSet : MDSMap {
+  static std::set<mds_rank_t>& of(MDSMap& m) {
+    return m.*(&MDSMapFailedSet::failed);
+  }
+};
+
+} // namespace
+
+TEST_F(MDSDrainTest, DrainTargetExcludesRankInWithoutDaemon)
+{
+  // ranks 0 and 1, then "mds fail a:1" and "mds rmfailed a:1"
+  fsmap.stop(mds_gid_t(102));
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_failed(1));
+  EXPECT_TRUE(mdsmap().have_drain_target(3, 0));
+  fsmap.modify_filesystem(fscid, [](auto&& fs) {
+    MDSMapFailedSet::of(fs.get_mds_map()).erase(1);
+  });
+  fsmap.sanity();
+
+  // rank 1 is in the "in" set, but it is not up and not failed. It gets a
+  // daemon only when max_mds grows: it does not count.
+  ASSERT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+  ASSERT_FALSE(mdsmap().is_up(1));
+  ASSERT_FALSE(mdsmap().is_failed(1));
+  EXPECT_FALSE(mdsmap().have_drain_target(3, 0));
+  EXPECT_FALSE(mdsmap().have_drain_target(2, 0));
+  // without `except`, rank 0 counts
+  EXPECT_TRUE(mdsmap().have_drain_target(3));
+}
+
+TEST_F(MDSDrainTest, DrainedRankDoesNotWarnUpLessThanMax)
+{
+  drain_to_end(1, 101);
+  fsmap.sanity();
+
+  // a drained rank is in: it is not missing
+  EXPECT_FALSE(has_health_check("MDS_UP_LESS_THAN_MAX"));
+  EXPECT_FALSE(has_health_check("FS_DEGRADED"));
+
+  // a rank that is missing for another reason still causes the warning
+  fsmap.modify_filesystem(fscid, [](auto&& fs) {
+    fs.get_mds_map().set_max_mds(4);
+  });
+  EXPECT_TRUE(has_health_check("MDS_UP_LESS_THAN_MAX"));
+}
+
+TEST_F(MDSDrainTest, HeldRankIsNotPromotable)
+{
+  drain_to_end(1, 101);
+
+  // FSMap::promote() asserts that a drained rank is not held: the monitor
+  // starts a standby only in a drained rank that is not in the draining set
+  EXPECT_TRUE(mdsmap().is_drained(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+
+  // a held rank is not failed: maybe_promote_standby() does not see it
+  std::set<mds_rank_t> s;
+  mdsmap().get_failed_mds_set(s);
+  EXPECT_TRUE(s.empty());
+}
+
+TEST_F(MDSDrainTest, ClearDrainOfDrainedRankThenPromote)
+{
+  drain_to_end(1, 101);
+
+  const auto e = next_epoch();
+  EXPECT_TRUE(fsmap.clear_drain(fscid, 1));
+  fsmap.sanity();
+  EXPECT_EQ(e, mdsmap().get_epoch());
+  // the rank is not held, but it stays drained until a standby takes it
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{1}), drained_set());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_FALSE(mdsmap().is_stopped(1));
+  EXPECT_FALSE(mdsmap().is_failed(1));
+
+  // a standby takes the drained rank in up:starting: the rank has an empty
+  // journal, so it does not replay, and it exists, so it is not created
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+  EXPECT_NE(MDSMap::STATE_CREATING, mdsmap().get_state(1));
+  EXPECT_NE(MDSMap::STATE_REPLAY, mdsmap().get_state(1));
+  EXPECT_FALSE(mdsmap().is_drained(1));
+  EXPECT_FALSE(mdsmap().is_stopped(1));
+  EXPECT_TRUE(mdsmap().is_in(1));
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, ClearDrainWhileDraining)
+{
+  // an operator clears the drain while the daemon drains: the daemon
+  // finishes the drain, and the rank then waits for a standby
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  EXPECT_TRUE(fsmap.clear_drain(fscid, 1));
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().is_drain_requested(1));
+  EXPECT_EQ(MDSMap::STATE_DRAINING, mdsmap().get_state(1));
+
+  fsmap.drained(mds_gid_t(101));
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_drained(1));
+  EXPECT_FALSE(mdsmap().is_drain_requested(1));
+  EXPECT_FALSE(mdsmap().is_stopped(1));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+}
+
+TEST_F(MDSDrainTest, DrainHoldsDrainedRankAgain)
+{
+  drain_to_end(1, 101);
+  fsmap.clear_drain(fscid, 1);
+
+  fsmap.drain(fscid, 1);
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_drained(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, ClearDrainOfOtherRankDoesNothing)
+{
+  const auto epoch = mdsmap().get_epoch();
+  next_epoch();
+  EXPECT_FALSE(fsmap.clear_drain(fscid, 2));
+  EXPECT_EQ(epoch, mdsmap().get_epoch());
+  EXPECT_FALSE(mdsmap().is_stopped(2));
+  fsmap.sanity();
+
+  // a second clear of the same rank does nothing
+  fsmap.drain(fscid, 1);
+  EXPECT_TRUE(fsmap.clear_drain(fscid, 1));
+  const auto epoch2 = mdsmap().get_epoch();
+  next_epoch();
+  EXPECT_FALSE(fsmap.clear_drain(fscid, 1));
+  EXPECT_EQ(epoch2, mdsmap().get_epoch());
+}
+
+TEST_F(MDSDrainTest, EraseStartingNonTopRankKeepsRankIn)
+{
+  drain_to_end(1, 101);
+  fsmap.clear_drain(fscid, 1);
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  ASSERT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+
+  // the daemon fails in up:starting: rank 2 is in, so rank 1 stays in and
+  // becomes drained again
+  fsmap.erase(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_EQ((std::set<mds_rank_t>{1}), drained_set());
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_FALSE(mdsmap().is_stopped(1));
+  EXPECT_FALSE(mdsmap().is_failed(1));
+  EXPECT_FALSE(mdsmap().is_up(1));
+  EXPECT_FALSE(mdsmap().is_degraded());
+
+  // the next standby starts the rank again
+  fsmap.insert(make_standby(301));
+  fsmap.promote(mds_gid_t(301), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+}
+
+TEST_F(MDSDrainTest, EraseStartingTopRankStopsRank)
+{
+  drain_to_end(2, 102);
+  fsmap.clear_drain(fscid, 2);
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 2);
+  ASSERT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(2));
+
+  // no higher rank is in: the rank stops, as for a rank that grows the
+  // cluster
+  fsmap.erase(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+  EXPECT_EQ((std::set<mds_rank_t>{2}), stopped_set());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_TRUE(draining_set().empty());
+}
+
+TEST_F(MDSDrainTest, EraseStartingOfStoppedRankStopsRank)
+{
+  // no drain: the behavior for a rank that grows the cluster
+  fsmap.stop(mds_gid_t(102));
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 2);
+  ASSERT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(2));
+
+  fsmap.erase(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+  EXPECT_EQ((std::set<mds_rank_t>{2}), stopped_set());
+  EXPECT_TRUE(drained_set().empty());
+}
+
+TEST_F(MDSDrainTest, FailedDrainingRankStaysInDrainingSet)
+{
+  // a draining daemon fails: a standby replays the rank and the rank
+  // continues to drain
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.sanity();
+
+  EXPECT_TRUE(mdsmap().is_failed(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+  EXPECT_FALSE(mdsmap().is_drained(1));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_TRUE(mdsmap().is_degraded());
+
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_REPLAY, mdsmap().get_state(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+}
+
+TEST_F(MDSDrainTest, DamagedDrainingRankStaysInDrainingSet)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.damaged(mds_gid_t(101), 0);
+  fsmap.sanity();
+
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+  EXPECT_FALSE(mdsmap().is_drained(1));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, DamagedStartingNonTopRankIsNotDrained)
+{
+  // a standby starts a drained rank that is not held, and it cannot load
+  // the rank: it reports down:damaged in up:starting. Rank 2 is in.
+  drain_to_end(1, 101);
+  fsmap.clear_drain(fscid, 1);
+  fsmap.sanity();
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  ASSERT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+
+  // the rank stays in and becomes damaged. It is not drained: a drained
+  // rank is never damaged.
+  fsmap.damaged(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  std::set<mds_rank_t> damaged;
+  mdsmap().get_damaged_mds_set(damaged);
+  EXPECT_EQ((std::set<mds_rank_t>{1}), damaged);
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_TRUE(stopped_set().empty());
+  EXPECT_FALSE(mdsmap().is_drained(1));
+  EXPECT_FALSE(mdsmap().is_failed(1));
+  EXPECT_FALSE(mdsmap().is_stopped(1));
+  EXPECT_FALSE(mdsmap().is_up(1));
+  EXPECT_FALSE(mdsmap().is_in(1));
+
+  // "ceph mds repaired" makes the rank failed
+  EXPECT_TRUE(fsmap.undamaged(fscid, 1));
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_failed(1));
+  EXPECT_TRUE(mdsmap().is_in(1));
+  mdsmap().get_damaged_mds_set(damaged);
+  EXPECT_TRUE(damaged.empty());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_TRUE(stopped_set().empty());
+  std::set<mds_rank_t> failed;
+  mdsmap().get_failed_mds_set(failed);
+  EXPECT_EQ((std::set<mds_rank_t>{1}), failed);
+
+  // a standby replays the journal of the failed rank
+  fsmap.insert(make_standby(301));
+  fsmap.promote(mds_gid_t(301), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_REPLAY, mdsmap().get_state(1));
+  EXPECT_FALSE(mdsmap().is_failed(1));
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, DamagedStartingHeldRankStaysInDrainingSet)
+{
+  // FSMap only: no command sequence gives this state. "fs drain" refuses a
+  // rank whose daemon is in up:starting (EBUSY), and FSMap::promote()
+  // starts only a drained rank that is not held. If the rank is in the
+  // draining set, damaged() keeps it there.
+  drain_to_end(1, 101);
+  fsmap.clear_drain(fscid, 1);
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.drain(fscid, 1);
+  fsmap.sanity();
+
+  fsmap.damaged(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{1}), draining_set());
+  EXPECT_FALSE(mdsmap().is_in(1));
+
+  EXPECT_TRUE(fsmap.undamaged(fscid, 1));
+  fsmap.sanity();
+  EXPECT_TRUE(mdsmap().is_failed(1));
+  fsmap.insert(make_standby(301));
+  fsmap.promote(mds_gid_t(301), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_REPLAY, mdsmap().get_state(1));
+  EXPECT_TRUE(mdsmap().is_drain_requested(1));
+}
+
+TEST_F(MDSDrainTest, DamagedStartingTopRank)
+{
+  // the highest rank: erase() stops the rank, as for a rank that grows the
+  // cluster. This is the behavior of a rank that was not drained.
+  drain_to_end(2, 102);
+  fsmap.clear_drain(fscid, 2);
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 2);
+  fsmap.sanity();
+  ASSERT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(2));
+
+  fsmap.damaged(mds_gid_t(300), 0);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+  std::set<mds_rank_t> damaged;
+  mdsmap().get_damaged_mds_set(damaged);
+  EXPECT_EQ((std::set<mds_rank_t>{2}), damaged);
+  EXPECT_EQ((std::set<mds_rank_t>{2}), stopped_set());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_FALSE(mdsmap().is_in(2));
+
+  EXPECT_TRUE(fsmap.undamaged(fscid, 2));
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().is_drained(2));
+  EXPECT_TRUE(drained_set().empty());
+
+  // a standby takes the failed rank: the rank is up and not failed
+  fsmap.insert(make_standby(301));
+  fsmap.promote(mds_gid_t(301), fscid, 2);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(2));
+  EXPECT_FALSE(mdsmap().is_failed(2));
+  EXPECT_TRUE(stopped_set().empty());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1, 2}), in_set());
+}
+
+TEST_F(MDSDrainTest, StopDrainedRank)
+{
+  // the cluster shrinks into a held drained rank
+  drain_to_end(2, 102);
+  const auto e = next_epoch();
+  fsmap.stop_drained(fscid, 2);
+  fsmap.sanity();
+  EXPECT_EQ(e, mdsmap().get_epoch());
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+  EXPECT_EQ((std::set<mds_rank_t>{2}), stopped_set());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_TRUE(mdsmap().is_dne(2));
+
+  // and into a drained rank that is not held
+  drain_to_end(1, 101);
+  fsmap.clear_drain(fscid, 1);
+  fsmap.stop_drained(fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ((std::set<mds_rank_t>{0}), in_set());
+  EXPECT_EQ((std::set<mds_rank_t>{1, 2}), stopped_set());
+  EXPECT_TRUE(drained_set().empty());
+
+  // a standby takes a stopped rank in up:starting
+  fsmap.insert(make_standby(300));
+  fsmap.promote(mds_gid_t(300), fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(MDSMap::STATE_STARTING, mdsmap().get_state(1));
+}
+
+TEST_F(MDSDrainTest, StopRemovesRankFromDrainingSet)
+{
+  fsmap.drain(fscid, 2);
+  fsmap.stop(mds_gid_t(102));
+  fsmap.sanity();
+  EXPECT_FALSE(mdsmap().is_drain_requested(2));
+  EXPECT_FALSE(mdsmap().is_drained(2));
+  EXPECT_TRUE(mdsmap().is_stopped(2));
+  EXPECT_EQ((std::set<mds_rank_t>{0, 1}), in_set());
+}
+
+TEST_F(MDSDrainTest, ResetFilesystemClearsSets)
+{
+  drain_to_end(1, 101);
+  fsmap.drain(fscid, 2);
+  set_state(102, MDSMap::STATE_DRAINING);
+  fsmap.drain(fscid, 0);
+
+  // a reset requires that no daemon holds a rank
+  fsmap.erase(mds_gid_t(100), 0);
+  fsmap.erase(mds_gid_t(102), 0);
+  fsmap.sanity();
+
+  fsmap.reset_filesystem(fscid);
+  fsmap.sanity();
+  EXPECT_TRUE(draining_set().empty());
+  EXPECT_TRUE(drained_set().empty());
+  EXPECT_EQ((std::set<mds_rank_t>{0}), in_set());
+  EXPECT_TRUE(mdsmap().is_failed(0));
+  // the drained rank existed: it starts again in up:starting
+  EXPECT_EQ((std::set<mds_rank_t>{1, 2}), stopped_set());
+}
+
+TEST_F(MDSDrainTest, EncodeDecodeKeepsSets)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  drain_to_end(2, 102);
+  fsmap.sanity();
+
+  MDSMap m = roundtrip(mdsmap(), CEPH_FEATURES_ALL);
+  EXPECT_TRUE(m.is_drain_requested(1));
+  EXPECT_TRUE(m.is_drain_requested(2));
+  EXPECT_TRUE(m.is_drained(2));
+  EXPECT_FALSE(m.is_drained(1));
+  EXPECT_EQ(3u, m.get_num_in_mds());
+  EXPECT_EQ(MDSMap::STATE_DRAINING, m.get_state(1));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, m.get_state(0));
+}
+
+TEST(MDSDrainStates, TestInstancesRoundTrip)
+{
+  for (const auto& m : MDSMap::generate_test_instances()) {
+    MDSMap out = roundtrip(m, CEPH_FEATURES_ALL);
+    std::set<mds_rank_t> a, b;
+    m.get_draining_mds_set(a);
+    out.get_draining_mds_set(b);
+    EXPECT_EQ(a, b);
+    m.get_drained_mds_set(a);
+    out.get_drained_mds_set(b);
+    EXPECT_EQ(a, b);
+    // a drained rank is in
+    std::set<mds_rank_t> in;
+    out.get_mds_set(in);
+    for (const auto& r : b) {
+      EXPECT_TRUE(in.count(r));
+    }
+  }
+}
+
+TEST_F(MDSDrainTest, EncodeMasksDrainingForOldPeers)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  // a peer older than Vampire sees up:stopping
+  MDSMap old = roundtrip(mdsmap(), FEATURES_PRE_VAMPIRE);
+  EXPECT_EQ(MDSMap::STATE_STOPPING, old.get_state(1));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, old.get_state(0));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE, old.get_state(2));
+  // the sets are at the end of the encoding: a new decoder still reads them
+  EXPECT_TRUE(old.is_drain_requested(1));
+
+  // the in-memory map does not change
+  EXPECT_EQ(MDSMap::STATE_DRAINING, mdsmap().get_state(1));
+
+  const auto& info = mdsmap().get_info(1);
+  EXPECT_EQ(MDSMap::STATE_DRAINING, info.get_state_for_features(CEPH_FEATURES_ALL));
+  EXPECT_EQ(MDSMap::STATE_STOPPING, info.get_state_for_features(FEATURES_PRE_VAMPIRE));
+  EXPECT_EQ(MDSMap::STATE_STOPPING, info.get_state_for_features(0));
+  EXPECT_EQ(MDSMap::STATE_ACTIVE,
+            mdsmap().get_info(0).get_state_for_features(FEATURES_PRE_VAMPIRE));
+}
+
+TEST_F(MDSDrainTest, MMDSMapReencodesForOldPeers)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+
+  {
+    auto msg = ceph::make_message<MMDSMap>(uuid_d(), mdsmap());
+    EXPECT_TRUE(msg->has_draining);
+    msg->encode_payload(FEATURES_PRE_VAMPIRE);
+    MDSMap m;
+    auto p = msg->get_encoded().cbegin();
+    m.decode(p);
+    EXPECT_EQ(MDSMap::STATE_STOPPING, m.get_state(1));
+  }
+  {
+    auto msg = ceph::make_message<MMDSMap>(uuid_d(), mdsmap());
+    msg->encode_payload(CEPH_FEATURES_ALL);
+    MDSMap m;
+    auto p = msg->get_encoded().cbegin();
+    m.decode(p);
+    EXPECT_EQ(MDSMap::STATE_DRAINING, m.get_state(1));
+  }
+}
+
+TEST_F(MDSDrainTest, MMDSMapWithoutDrainingIsNotReencoded)
+{
+  auto msg = ceph::make_message<MMDSMap>(uuid_d(), mdsmap());
+  EXPECT_FALSE(msg->has_draining);
+  ceph::bufferlist before = msg->get_encoded();
+  msg->encode_payload(FEATURES_PRE_VAMPIRE);
+  EXPECT_TRUE(before.contents_equal(msg->get_encoded()));
+}
+
+TEST_F(MDSDrainTest, DumpShowsSets)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  drain_to_end(2, 102);
+
+  std::ostringstream oss;
+  mdsmap().print(oss);
+  const std::string out = oss.str();
+  EXPECT_NE(std::string::npos, out.find("in\t0,1,2\n"));
+  EXPECT_NE(std::string::npos, out.find("draining\t1,2\n"));
+  EXPECT_NE(std::string::npos, out.find("drained\t2\n"));
+  EXPECT_NE(std::string::npos, out.find("up:draining"));
+
+  std::ostringstream summary;
+  mdsmap().print_summary(nullptr, &summary);
+  EXPECT_NE(std::string::npos, summary.str().find("1 drained"));
+}
+
+TEST_F(MDSDrainTest, FSMapSummariesShowDrainedRanks)
+{
+  // without a drained rank, the summaries do not tell "drained"
+  {
+    std::ostringstream daemons, summary;
+    fsmap.print_daemon_summary(daemons);
+    fsmap.print_summary(nullptr, &summary);
+    EXPECT_EQ("3/3 daemons up", daemons.str());
+    EXPECT_EQ(std::string::npos, summary.str().find("drained"));
+  }
+
+  // "ceph status": a drained rank is in, but it has no daemon
+  drain_to_end(2, 102);
+  fsmap.sanity();
+  {
+    std::ostringstream daemons, summary;
+    fsmap.print_daemon_summary(daemons);
+    fsmap.print_summary(nullptr, &summary);
+    EXPECT_EQ("2/3 daemons up (1 drained)", daemons.str());
+    EXPECT_NE(std::string::npos, summary.str().find(", 1 drained"));
+    EXPECT_EQ(std::string::npos, summary.str().find("failed"));
+  }
+
+  // a failed rank and a drained rank
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.sanity();
+  {
+    std::ostringstream daemons;
+    fsmap.print_daemon_summary(daemons);
+    EXPECT_EQ("1/3 daemons up (1 failed, 1 drained)", daemons.str());
+  }
+
+  // "ceph mds stat -f json"
+  ceph::JSONFormatter f;
+  f.open_object_section("fsmap");
+  fsmap.print_summary(&f, nullptr);
+  f.close_section();
+  std::ostringstream json;
+  f.flush(json);
+  EXPECT_NE(std::string::npos, json.str().find("\"drained\":1"));
+  EXPECT_NE(std::string::npos, json.str().find("\"failed\":1"));
+}

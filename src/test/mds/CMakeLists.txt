@@ -71,3 +71,11 @@ add_executable(unittest_mds_root_dirfrags
 )
 add_ceph_unittest(unittest_mds_root_dirfrags)
 target_link_libraries(unittest_mds_root_dirfrags mds ceph-common global ${BLKID_LIBRARIES})
+
+# unittest_mds_drain
+add_executable(unittest_mds_drain
+  TestMDSDrain.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mds_drain)
+target_link_libraries(unittest_mds_drain mds ceph-common global ${BLKID_LIBRARIES})
