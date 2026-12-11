@@ -317,6 +317,7 @@ int rgw::AppMain::init_storage()
           g_conf().get_val<bool>("rgw_dynamic_resharding"),
           true, // run notification thread
           true, // run bucket-logging thread
+          true, // set up restore queues
           true, null_yield, env.cfgstore,
           g_conf()->rgw_cache_enabled);
   if (!env.driver) {
