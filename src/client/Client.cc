@@ -2432,8 +2432,12 @@ int Client::make_request(MetaRequest *request,
     Inode *hash_diri = NULL;
     mds_rank_t mds = choose_target_mds(request, &hash_diri);
     int mds_state = (mds == MDS_RANK_NONE) ? MDSMap::STATE_NULL : mdsmap->get_state(mds);
-    if (mds_state != MDSMap::STATE_ACTIVE && mds_state != MDSMap::STATE_STOPPING) {
-      if (mds_state == MDSMap::STATE_NULL && mds >= mdsmap->get_max_mds()) {
+    if (mds_state != MDSMap::STATE_ACTIVE &&
+	mds_state != MDSMap::STATE_STOPPING &&
+	mds_state != MDSMap::STATE_DRAINING) {
+      // a drained rank has no metadata, like a stopped rank
+      if (mds_state == MDSMap::STATE_NULL &&
+	  (mds >= mdsmap->get_max_mds() || mdsmap->is_drained(mds))) {
 	if (hash_diri) {
 	  ldout(cct, 10) << " target mds." << mds << " has stopped, remove it from fragmap" << dendl;
 	  _fragmap_remove_stopped_mds(hash_diri, mds);
@@ -2448,16 +2452,16 @@ int Client::make_request(MetaRequest *request,
       continue;
     }
 
-    /* A rank in up:stopping drops each session open request until it
-     * leaves the MDSMap. If the client has no open session with such a
-     * rank and chose the rank itself (from the fragment map or at random;
-     * the callers that give use_mds also choose a random rank), send the
-     * request to an active rank. That rank forwards the request to the
-     * auth rank if necessary. After a forward to the rank, open the
-     * session and wait: the rank is the auth, and an active rank would
-     * forward the request back to it.
+    /* A rank in up:stopping or up:draining drops each session open
+     * request until it leaves the MDSMap. If the client has no open
+     * session with such a rank and chose the rank itself (from the
+     * fragment map or at random; the callers that give use_mds also choose
+     * a random rank), send the request to an active rank. That rank
+     * forwards the request to the auth rank if necessary. After a forward
+     * to the rank, open the session and wait: the rank is the auth, and an
+     * active rank would forward the request back to it.
      */
-    if (mds != fwd_mds && mdsmap->is_stopping(mds) &&
+    if (mds != fwd_mds && mdsmap->is_stopping_or_draining(mds) &&
 	!have_open_session(mds)) {
       mds_rank_t other = _get_random_active_mds();
       if (other != MDS_RANK_NONE) {
@@ -3685,7 +3689,8 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 	  kick_flushing_caps(session.get());
 	  signal_context_list(session->waiting_for_open);
 	  wake_up_session_caps(session.get(), true);
-	} else if (newstate == MDSMap::STATE_STOPPING &&
+	} else if ((newstate == MDSMap::STATE_STOPPING ||
+		    newstate == MDSMap::STATE_DRAINING) &&
 		   session->state == MetaSession::STATE_OPENING) {
 	  /* The rank drops the session open request. Wake up the requests
 	   * that wait for the session, so that they do not wait until the
@@ -3696,7 +3701,7 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 	connect_mds_targets(mds);
       }
     } else if (newstate == MDSMap::STATE_NULL &&
-	       mds >= mdsmap->get_max_mds()) {
+	       (mds >= mdsmap->get_max_mds() || mdsmap->is_drained(mds))) {
       _closed_mds_session(session.get());
     }
   }
@@ -19503,6 +19508,16 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
 
   reclaim_errno = 0;
   for (unsigned mds = 0; mds < mdsmap->get_num_in_mds(); ) {
+    /* A drained rank stays in, but it has no daemon and no sessions. A held
+     * drained rank does not come up until the drain is cleared: do not wait
+     * for it.
+     */
+    if (mdsmap->is_drained(mds)) {
+      ldout(cct, 10) << "mds." << mds << " is drained, skipping" << dendl;
+      mds++;
+      continue;
+    }
+
     if (!mdsmap->is_up(mds)) {
       ldout(cct, 10) << "mds." << mds << " not active, waiting for new mdsmap" << dendl;
       wait_on_list(waiting_for_mdsmap);
@@ -19769,6 +19784,17 @@ mds_rank_t Client::_get_random_active_mds() const
 
   std::set<mds_rank_t> active;
   mdsmap->get_active_mds_set(active);
+
+  /* Prefer a rank that is not in the draining set. Rank 0 in the draining
+   * set stays up:active and takes requests if no other rank is active.
+   */
+  std::set<mds_rank_t> staying;
+  for (const auto& r : active) {
+    if (!mdsmap->is_drain_requested(r))
+      staying.insert(r);
+  }
+  if (!staying.empty())
+    active.swap(staying);
 
   if (active.empty())
     return MDS_RANK_NONE;
