@@ -1613,6 +1613,38 @@ options:
   services:
   - mds
   with_legacy: true
+- name: mds_client_range_trim_batch
+  type: uint
+  level: advanced
+  desc: maximum number of client writeable range removals journaled in one
+    event
+  long_desc: When a client no longer has or wants write caps on a file, the
+    MDS removes the client's writeable range from the inode and journals the
+    change.  Instead of one journal event per file, the MDS collects these
+    removals and journals up to this many of them in one event, at the latest
+    mds_client_range_trim_delay seconds after the first one.  0 journals each
+    removal in its own event.
+  default: 64
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_client_range_trim_delay
+- name: mds_client_range_trim_delay
+  type: float
+  level: advanced
+  desc: maximum time in seconds a client writeable range removal waits to be
+    journaled together with others
+  default: 0.01
+  min: 0
+  max: 1
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_client_range_trim_batch
 - name: mds_min_caps_per_client
   type: uint
   level: advanced

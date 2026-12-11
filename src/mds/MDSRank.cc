@@ -4206,6 +4206,8 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_cache_trim_decay_rate",
     "mds_cap_acquisition_throttle_retry_request_time",
     "mds_cap_revoke_eviction_timeout",
+    "mds_client_range_trim_batch",
+    "mds_client_range_trim_delay",
     "mds_debug_subtrees",
     "mds_defer_rejoin_send_for_testing",
     "mds_dir_max_entries",
@@ -4353,6 +4355,7 @@ void MDSRankDispatcher::handle_conf_change(const ConfigProxy& conf, const std::s
     server->handle_conf_change(changed);
     mdcache->handle_conf_change(changed, *mdsmap);
     mdlog->handle_conf_change(changed, *mdsmap);
+    locker->handle_conf_change(changed);
     purge_queue.handle_conf_change(changed, *mdsmap);
     scrubstack->handle_conf_change(changed);
     mds_dmclock_scheduler->handle_conf_change(changed);
