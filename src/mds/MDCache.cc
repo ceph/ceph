@@ -3867,6 +3867,17 @@ bool MDCache::expire_recursive(CInode *in, expiremap &expiremap)
       if (dnl->is_primary()) {
 	CInode *tin = dnl->get_inode();
 
+        /* A rename that moves an inode of this rank to a stray directory
+         * of the leaving rank links the inode there in _rename_apply().
+         * The inode stays auth here until _commit_peer_rename() finishes
+         * the export. Do not expire it: try again on a later trim().
+         */
+        if (tin->is_auth() || tin->is_ambiguous_auth()) {
+          dout(10) << __func__ << ": inode is auth or ambiguous auth here "
+                   << *tin << dendl;
+          return true;
+        }
+
         /* Remote strays with linkage (i.e. hardlinks) should not be
          * expired, because they may be the target of
          * a rename() as the owning MDS shuts down */
