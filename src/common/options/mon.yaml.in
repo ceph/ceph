@@ -401,10 +401,15 @@ options:
 - name: mon_health_max_detail
   type: uint
   level: advanced
-  desc: Max detailed PGs to report in health detail
+  desc: Maximum number of detail entries to report for each health check
+  long_desc: The Manager applies this limit to the PG health checks, for example
+    PG_DEGRADED, and the Monitors apply it to the health checks that they raise.
+    Set it globally or for both services, because a value set only for the
+    Monitors does not change the PG health detail.
   default: 50
   services:
   - mon
+  - mgr
 - name: mon_health_log_update_period
   type: int
   level: dev
