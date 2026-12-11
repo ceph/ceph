@@ -54,3 +54,31 @@ command. Older versions of Ceph require you to stop these daemons manually.
     ceph fs set <fs_name> max_mds <old_max_mds>
     ceph fs set <fs_name> allow_standby_replay <old_allow_standby_replay>
 
+
+Incompat features
+-----------------
+
+A release can add an incompat feature to the MDS map of a file system. After
+a file system has a feature, an MDS daemon that does not support the feature
+cannot hold a rank of the file system. The Monitors do not give a rank to
+such an MDS daemon, and such an MDS daemon stops when it gets the MDS map. For
+this reason, a downgrade of the MDS daemons of the file system is not
+possible.
+
+The Monitors add the features of an upgraded MDS daemon to a file system when
+they give a rank to the MDS daemon in one of these conditions:
+
+- The file system is down: it has no rank in the ``in`` set.
+- The file system has one rank, and standby-replay is off.
+- The file system has no running MDS daemon, and standby-replay is off.
+
+The procedure above makes sure that the second condition occurs.
+
+The Vampire release adds the incompat feature ``fragmented root directory``.
+This feature lets the MDS fragment the root directory (see
+:ref:`cephfs-root-dirfrags`). To show the features of a file system, run
+this command:
+
+::
+
+    ceph fs compat show <fs_name>

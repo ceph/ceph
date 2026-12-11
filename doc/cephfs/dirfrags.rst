@@ -18,7 +18,9 @@ remain conservative about creating very large directories, as they still
 have a resource cost in situations such as a CephFS client listing
 the directory, where all the fragments must be loaded at once.
 
-.. tip:: The root directory cannot be fragmented.
+.. tip:: The root directory can be fragmented only if the file system has
+   the incompat feature ``fragmented root directory``. See
+   :ref:`cephfs-root-dirfrags`.
 
 All directories are initially created as a single fragment.  This fragment
 may be *split* to divide up the directory into more fragments, and these
@@ -170,3 +172,50 @@ merged based on the size threshold (``mds_bal_merge_size``), so
 a spike in activity may cause a directory to stay fragmented
 forever unless some entries are unlinked.
 
+.. _cephfs-root-dirfrags:
+
+Fragmentation of the root directory
+===================================
+
+Before the Vampire release, the MDS never fragmented the root directory, and
+rank 0 owned all of the root directory. Now the MDS splits and merges the root
+directory by size, like other directories. The options in this document also
+apply to the root directory. The ``dirfrag split`` and ``dirfrag merge``
+commands also work for the root directory (``/``). The MDS directories
+(``~mdsN``) cannot be fragmented.
+
+Before a split, the object of the root directory is ``1.00000000``. After a
+split with the default ``mds_bal_split_bits`` of 3, the objects of the root
+directory are ``1.03000000`` through ``1.03e00000``.
+
+Rank 0 owns the dirfrags of the root directory.
+
+If the object of a dirfrag of the root directory is damaged, the rank that
+reads the object is marked damaged. With a fragmented root directory, this
+rank can be a rank other than 0.
+
+The fragmentation of the root directory needs the incompat feature
+``fragmented root directory`` (feature 13) in the MDS map of the file system.
+Without this feature, the MDS does not fragment the root directory. To show
+the features of a file system, run this command:
+
+.. prompt:: bash #
+
+   ceph fs compat show <fs_name>
+
+``ceph fs dump`` also shows the features in the ``compat`` line of each file
+system. A file system gets the feature in one of these ways:
+
+- A file system that this release creates has the feature after its first MDS
+  daemon starts.
+- An existing file system gets the feature during the upgrade of its MDS
+  daemons. The Monitors add the feature when they give a rank to an upgraded
+  MDS daemon while the file system is down. They also add it while
+  standby-replay is off and the file system has one rank or no running MDS
+  daemon. The upgrade procedure in :ref:`upgrade-mds-cluster` does these
+  steps.
+
+After a file system has the feature, an MDS daemon of an older release cannot
+hold a rank of the file system. A downgrade of the MDS daemons is not
+possible. Clients need no change: older clients work with a fragmented root
+directory.

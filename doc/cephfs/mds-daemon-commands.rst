@@ -246,6 +246,8 @@ Subtrees and Directory Fragments
 ``export dir <path> <rank>``
     Migrates the subtree at ``<path>`` from this rank to ``<rank>``. This
     rank must be authoritative for the directory, and ``<rank>`` must be up.
+    The directory must have one dirfrag. The command does not export a
+    fragmented directory, for example a fragmented root directory.
     Export pins and the balancer can move the subtree again. To keep a
     subtree on a rank, use an export pin. See :ref:`cephfs-pinning`.
 

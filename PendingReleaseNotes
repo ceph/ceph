@@ -5,6 +5,17 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* CephFS: The MDS now fragments the root directory like other directories.
+  This needs the new MDS map incompat feature ``fragmented root directory``.
+  A new file system gets the feature when its first MDS daemon starts. An
+  existing file system gets the feature during the upgrade of its MDS
+  daemons, when the file system has one rank. After a file system
+  has the feature, MDS daemons older than Vampire cannot hold a rank of the
+  file system, and a downgrade of the MDS daemons is not possible. Clients
+  need no change. The recovery tools ``cephfs-data-scan``,
+  ``cephfs-journal-tool`` and ``first-damage.py`` handle a fragmented root
+  directory.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
