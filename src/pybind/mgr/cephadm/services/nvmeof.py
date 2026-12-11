@@ -653,7 +653,16 @@ class NvmeofService(CephService):
             self.mgr.log.error(f'Failed to find spec for {daemon_name}')
             return
         pool = spec.pool
-        group = spec.group
+        group = spec.group or ''
+        # If the live spec cleared/changed group but service_id still encodes the
+        # original group (pool.group), prefer that so mon registrations are removed.
+        if (
+            not group
+            and pool
+            and spec.service_id
+            and spec.service_id.startswith(f'{pool}.')
+        ):
+            group = spec.service_id[len(pool) + 1:]
 
         # Notify monitor about this gateway deletion
         cmd = {
