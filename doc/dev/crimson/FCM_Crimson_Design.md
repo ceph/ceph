@@ -46,13 +46,54 @@ that Classic and Crimson can never drift apart.
 
 However, we need to retain the use of dlopen to load the plugin, a requirement
 is that 3rd parties may develop these plugins outside of the Ceph source tree.
-Therefore, we might need to provide a shared library that implements the
-`DeviceCapabilityProvider` interface, and the Crimson OSD can load it at
-runtime. This will allow 3rd party developers to create their own device
-capability providers without modifying the Ceph source code. The shared header
-file will define the interface that the shared library must implement, and the
-Crimson OSD will use dlopen to load the shared library and access the device
-capability provider functionality.
+
+**Resolution (implemented).** Rather than invent a second plugin interface, we
+reuse the existing `ExtBlkDevInterface` / `ExtBlkDevPlugin` ABI verbatim and
+give Crimson's `CephContext` the `PluginRegistry` it was missing. A third party
+therefore writes one plugin against one documented interface, the same one the
+classic OSD already uses.
+
+Three consequences fall out of that choice and are worth stating plainly,
+because they constrain what a plugin author may do:
+
+1. **A plugin binary is specific to one OSD flavour.** Under `WITH_CRIMSON` the
+   name `CephContext` denotes `crimson::common::CephContext`, an unrelated type
+   to the classic one, so a single `.so` cannot be loaded by both `ceph-osd`
+   and `crimson-osd`. The in-tree FCM plugin is therefore built twice:
+   `libceph_ebd_fcm.so` for classic and `libceph_ebd_fcm_crimson.so` for
+   Crimson. A third party must do the same.
+
+2. **A plugin binary is specific to one Ceph version.** `PluginRegistry::load()`
+   already refuses any plugin whose `__ceph_plugin_version()` differs from
+   `CEPH_GIT_NICE_VER`. That is pre-existing behaviour, not something this epic
+   introduces, but it means "ship a plugin out of tree" implies "rebuild it for
+   each Ceph release". It also makes the interface safe to extend: a stale
+   plugin cannot load, so adding virtuals cannot produce a vtable mismatch.
+
+3. **A Crimson plugin runs on a non-reactor thread and must behave
+   accordingly.** Plugin methods block on device ioctls, so Crimson calls them
+   from a dedicated poller thread (§3.3). Crimson's `dout`, its `ConfigProxy`
+   and its `PerfCounters` collection are all resolved through the *calling
+   shard*, and that thread is not a shard, so a plugin must not touch any of
+   them. Configuration instead reaches a plugin through a tunables channel --
+   `ExtBlkDevPlugin::get_tunable_keys()` declares what the plugin reads, the
+   caller samples it on a reactor, and a tunables-aware `factory()` overload
+   plus `set_tunables()` deliver it. Diagnostics come back as negative errnos
+   that the caller logs. All of this is documented in the threading contract at
+   the top of `src/extblkdev/ExtBlkDevInterface.h`; none of it applies to the
+   classic OSD.
+
+Two plugins ship in tree:
+
+| Library | Plugin name | Purpose |
+|---|---|---|
+| `libceph_ebd_fcm_crimson.so` | `fcm_crimson` | Real FCM hardware |
+| `libceph_ebd_fcm_fake.so` | `fcm_fake` | Simulator for clusters with no FCM |
+
+The simulator models an over-provisioned compressing drive from the *allocated*
+size of the backing file, so that real discards genuinely reclaim simulated
+capacity and a discard regression shows up exactly as it would on hardware. It
+reports a permanent health warning saying its figures are simulated.
 
 
 **2. Physical capacity flows into the existing full-state machinery.**
@@ -142,7 +183,7 @@ with a SeaStore-namespaced option:
 ```
 [osd]
     osd_objectstore = seastore
-    seastore_device_capability_providers = fcm
+    seastore_extblkdev_plugins = fcm_crimson
     seastore_enable_discard = true
 ```
 
@@ -153,7 +194,7 @@ records `capability_provider = fcm` in the device superblock, and from then on r
 visible via:
 
 ```
-ceph tell osd.4 perfcounters_dump seastore_device_capability
+ceph tell osd.4 dump_metrics seastore_extblkdev
 ceph osd metadata osd.4            # ..._fcm_device_physical_size, ..._logical_size
 ```
 <!-- 
@@ -338,7 +379,7 @@ Dates deliberately omitted pending M2, which is the main source of schedule unce
 |---|---|---|---|
 | F1 <a name="fail-f1"></a>| Capability provider recorded at mkfs, but not loaded at mount (misconfiguration, missing capability) | Health warning `SEASTORE_DEVICE: provider 'fcm' not loaded`; OSD log at `derr`. OSD **starts** but reports logical capacity. | Set `seastore_device_capability_providers = fcm`; grant `CAP_SYS_ADMIN`; restart the OSD. |
 | F2 <a name="fail-f2"></a>| Provider recorded as `fcm` at mkfs, a different provider active now | `SEASTORE_DEVICE: provider 'fcm' used on mkfs, but now uses provider '<x>'` | Correct the configuration and restart; if the device was genuinely replaced, redeploy the OSD. |
-| F3 <a name="fail-f3"></a>| NVMe log page `0xCA` read fails (permissions, firmware, device error) | `SEASTORE_DEVICE: failed accessing FCM utilization log`; capacity figures go stale, then the OSD falls back to logical capacity after `seastore_fcm_stale_timeout`. | Check `CAP_SYS_ADMIN` (run as root, or `setcap cap_sys_admin=p` + `--set-keepcaps=true`); check `dmesg` for NVMe errors. |
+| F3 <a name="fail-f3"></a>| NVMe log page `0xCA` read fails (permissions, firmware, device error) | `SEASTORE_DEVICE: failed accessing FCM utilization log`; capacity figures go stale, then the OSD falls back to logical capacity after `seastore_extblkdev_stale_timeout`. | Check `CAP_SYS_ADMIN` (run as root, or `setcap cap_sys_admin=p` + `--set-keepcaps=true`); check `dmesg` for NVMe errors. |
 | F4 <a name="fail-f1"></a>| Log page `0xE0` (dedup) unsupported | No warning (best-effort); dedup counters report 0; debug-level log line. | Upgrade FCM firmware if dedup reporting is required. |
 | F5 <a name="fail-f5"></a>| Discard disabled while running on an FCM | `SEASTORE_DEVICE: discard not enabled - free space will leak` | Set `seastore_enable_discard = true` (runtime-changeable). |
 | F6 <a name="fail-f6"></a>| Device rejects discard (`EOPNOTSUPP`) | `SEASTORE_DEVICE: device does not support discard`; discard is disabled for that device; the OSD keeps running. | Verify the drive/stack supports discard; avoid interposing layers that strip it. |
@@ -358,14 +399,14 @@ Existing commands whose *output* changes on FCM-backed Crimson OSDs:
 |---|---|
 | `ceph osd df` | `SIZE`, `AVAIL`, `RAW USE`, `%USE` reflect physical NAND instead of logical capacity. No format change. |
 | `ceph osd metadata <id>` | New keys (see below). |
-| `ceph tell osd.<id> perfcounters_dump [seastore_device_capability]` | New `seastore_device_capability` logger (see below). |
+| `ceph tell osd.<id> dump_metrics` | New `seastore_extblkdev` and `seastore_discard` metric groups (see below). |
 | `ceph health detail` | New `SEASTORE_DEVICE` warning class. |
 
 **New OSD metadata keys** (emitted by `OSD::_send_boot()`, `crimson/osd/osd.cc`):
 
 | Key | Format | Condition |
 |---|---|---|
-| `seastore_device_capability_provider` | string, e.g. `fcm` | Provider active |
+| `seastore_fcm` | `true`, or `fake` for the simulator | Plugin active |
 | `seastore_fcm_device_physical_size` | decimal bytes | FCM provider active |
 | `seastore_fcm_device_logical_size` | decimal bytes | FCM provider active |
 | `seastore_fcm_partition_physical_size` | decimal bytes | FCM provider active |
@@ -374,8 +415,13 @@ Existing commands whose *output* changes on FCM-backed Crimson OSDs:
 Names deliberately mirror the Classic `bluestore_bdev_fcm_*` keys with a `seastore_`
 prefix, so that tooling can find either.
 
-**New perf counters** — logger `seastore_device_capability` (mirrors Classic's `extblkdev`
-logger field-for-field so that existing scrapers need only a name change):
+**New metrics.** Crimson's objectstore instrumentation is Seastar metrics, not
+`PerfCounters`, so these are exported under the metric groups
+`seastore_extblkdev` and `seastore_discard` and read with
+`ceph tell osd.N dump_metrics` (not `perfcounters_dump`, and not Classic's
+`perf dump` — a support trip-hazard worth calling out in the DST material).
+Each carries a `device` label. The names mirror Classic's `extblkdev` logger
+field-for-field so existing scrapers need only a prefix change:
 
 | Counter | Unit | Description |
 |---|---|---|
@@ -395,7 +441,7 @@ logger field-for-field so that existing scrapers need only a name change):
 | `query_errors` | counter | Failed log-page queries |
 | `query_stale_seconds` | none | Age of the newest successful query |
 
-Plus logger `seastore_discard`:
+Plus metric group `seastore_discard`:
 
 | Counter | Unit | Description |
 |---|---|---|
@@ -681,7 +727,7 @@ sequenceDiagram
     P-->>SH: cached device_capability_state_t + staleness
 ```
 
-Consumers never block. If the poll has not succeeded for `seastore_fcm_stale_timeout`
+Consumers never block. If the poll has not succeeded for `seastore_extblkdev_stale_timeout`
 (default 120 s), `get_state()` reports the state as *stale*; SeaStore then falls back to
 logical capacity and raises alert [F3](#fail-f3). Falling back to logical is the conservative choice in
 one direction and the dangerous one in the other — we fall back rather than freeze because
@@ -1063,9 +1109,9 @@ assembles `m->metadata`.
 <a name="debugging"></a>
 | Symptom | First thing to look at |
 |---|---|
-| OSD read-only unexpectedly | `perfcounters_dump seastore_device_capability` → compare `part_phy_avail` against `part_log_avail`. If physical is the binding constraint, the feature is working as designed. |
+| OSD read-only unexpectedly | `dump_metrics seastore_extblkdev` → compare `part_phy_avail` against `part_log_avail`. If physical is the binding constraint, the feature is working as designed. |
 | Capacity figures look wrong | `query_errors` and `query_stale_seconds`. Non-zero/large means the provider is not reading the drive — check capabilities. |
-| Space not being reclaimed | `perfcounters_dump seastore_discard` → `discard_backlog_bytes`, `discard_errors`, `discard_ops`. Zero `discard_ops` with the provider active means discard is disabled or unsupported. |
+| Space not being reclaimed | `dump_metrics seastore_discard` → `discard_backlog_bytes`, `discard_errors`, `discard_ops`. Zero `discard_ops` with the provider active means discard is disabled or unsupported. |
 | OSD size is N× too large | Apportionment bug — compare `part_phy_size × num_partitions` against `dev_phy_size`. |
 | Long device activity after restart | Expected: the reconciliation sweep. `sweep_bytes` and the clog events confirm it. |
 
@@ -1073,8 +1119,8 @@ Debug logging goes under the existing `seastore_device`/`seastore_cleaner` subsy
 A new asok command is *not* added; everything above is reachable through existing hooks,
 which keeps the support surface small.
 
-must-gather / `ceph-crash` additions: the `seastore_device_capability` and
-`seastore_discard` perf dumps, and the device superblock contents (provider name,
+must-gather / `ceph-crash` additions: the `seastore_extblkdev` and
+`seastore_discard` metric dumps, and the device superblock contents (provider name,
 `clean_unmount`).
 
 #### 3.10 Security
@@ -1162,7 +1208,7 @@ compression-friendly payloads even when SeaStore's logical block_size is 4 KB.
 |---|---|---|---|
 | FCM devices per SeaStore device | 1 | Soft (warned, not enforced) | >1 raises alert [F9](#fail-f9); availability is double-counted. Same as Classic. |
 | Discard backlog | `seastore_discard_max_backlog_bytes`, default 1 GiB | Hard | Past it, space is released without discard; the sweep reclaims later. |
-| Capacity staleness before fallback | `seastore_fcm_stale_timeout`, default 120 s | Hard | Then falls back to logical capacity + alert [F3](#fail-f3). |
+| Capacity staleness before fallback | `seastore_extblkdev_stale_timeout`, default 120 s | Hard | Then falls back to logical capacity + alert [F3](#fail-f3). |
 | Delete reserve | 2% of physical, min 8 GiB | Hard | Physical NAND withheld from `available` so deletion can always proceed. **To be validated by test.** |
 
 **Config settings** (all new, in `src/common/options/crimson.yaml.in`, `seastore_` namespace
@@ -1170,12 +1216,12 @@ to match the existing convention)
 
 | Name | Type | Default | Level | Notes |
 |---|---|---|---|---|
-| `seastore_device_capability_providers` | str | `fcm` | advanced | Space-separated provider names to attempt. Empty disables. Startup-only. Mirrors `osd_extblkdev_plugins`. |
-| `seastore_require_capability_provider` | bool | `true` | advanced | If a provider was recorded at mkfs and is absent now, raise a health warning. Mirrors `bluestore_use_ebd`. |
-| `seastore_fcm_query_interval` | secs | `15` | advanced | Capacity/dedup poll period. Matches the Classic plugin's hard-coded 15 s. |
-| `seastore_fcm_stale_timeout` | secs | `120` | advanced | Age after which cached capability state is treated as unusable. |
-| `seastore_fcm_delete_reserve_ratio` | float | `0.02` | advanced | Fraction of physical capacity withheld so deletes can always proceed (R3). |
-| `seastore_fcm_delete_reserve_min` | size | `8_G` | advanced | Floor for the above. |
+| `seastore_extblkdev_plugins` | str | *(empty)* | advanced | Space-separated ExtBlkDev plugin names to load, e.g. `fcm_crimson`. Each resolves to `<plugin_dir>/extblkdev/libceph_ebd_<name>.so`. Empty (the default) disables the feature and dlopen()s nothing. Startup-only. Mirrors `osd_extblkdev_plugins`. |
+| `seastore_require_extblkdev_plugin` | bool | `true` | advanced | If a provider was recorded at mkfs and is absent now, raise a health warning. Mirrors `bluestore_use_ebd`. |
+| `seastore_extblkdev_query_interval` | secs | `15` | advanced | Capacity/dedup poll period. Matches the Classic plugin's hard-coded 15 s. |
+| `seastore_extblkdev_stale_timeout` | secs | `120` | advanced | Age after which cached capability state is treated as unusable. |
+| `seastore_extblkdev_delete_reserve_ratio` | float | `0.02` | advanced | Fraction of physical capacity withheld so deletes can always proceed (R3). |
+| `seastore_extblkdev_delete_reserve_min` | size | `8_G` | advanced | Floor for the above. |
 | `seastore_enable_discard` | bool | `false` | advanced | Master switch. Runtime-changeable. Default `false` matches `bdev_enable_discard`; a health warning fires if a provider is active and this is off. |
 | `seastore_discard_on_mkfs` | bool | `true` | advanced | Whole-device discard at mkfs. |
 | `seastore_discard_max_length` | size | `2_G` | advanced | Max bytes per `BLKDISCARD`. Mirrors `bdev_max_discard_length`. |
@@ -1209,13 +1255,13 @@ plugin (`doc/rados/bluestore/fcm-plugin.rst`, "FCM permissions") — but the Cri
 *reduces* the exposure: exactly one dedicated thread ever holds the capability in its
 effective set, for the lifetime of the mount, and that thread executes only the two
 fixed-opcode log-page reads. No user-controlled input reaches the ioctl. Deployments that do
-not set `seastore_device_capability_providers` need no capability at all.
+not set `seastore_extblkdev_plugins` need no capability at all.
 
 ### Debug Strategy & Performance Counters
 
 Covered in [§3.9](#debugging). Summary:
 
-- **In-field debugging:** `ceph tell osd.N perfcounters_dump seastore_device_capability` and
+- **In-field debugging:** `ceph tell osd.N dump_metrics seastore_extblkdev` and
   `... seastore_discard`; `ceph osd metadata`; `ceph health detail`; OSD log under the
   `seastore_device` subsystem.
 - **Debug data collection:** Add both perf-counter dumps and the device superblock contents
@@ -1269,7 +1315,7 @@ explicitly tagged as such.
 - Extend `src/test/crimson/seastore/` so the new unit targets run under `ninja check` and
   `run-make-check.sh` — the primary gate.
 - Extend the existing `qa/suites/crimson-rados/` suites with an FCM-emulator configuration
-  (`seastore_device_capability_providers = emulator`, `seastore_enable_discard = true`) so
+  (`seastore_extblkdev_plugins = fcm_fake`, `seastore_enable_discard = true`) so
   the full OSD path is exercised nightly against a vstart/teuthology cluster without
   hardware.
 - Add a `qa/standalone/crimson/` script covering fill-to-full-and-delete against the
@@ -1324,7 +1370,7 @@ page `0xE0`; the actual time the drive takes to return NAND after a discard.
 
 Each trial must record: drive model and firmware level, SeaStore backend and shard count,
 compression ratio of the test data, workload mix, Ceph version, and the full
-`seastore_device_capability` counter set at start and end.
+`seastore_extblkdev` metric set at start and end.
 
 ### I/O Path Stress & Data Integrity
 
