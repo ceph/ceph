@@ -3377,6 +3377,11 @@ void EResetJournal::replay(MDSRank *mds)
 
   mds->sessionmap.wipe();
   mds->inotable->replay_reset();
+  // The expiry of the segment of this event must save the reset tables.
+  // Else the tables on disk keep the old versions, and the replay of a
+  // later event that needs the new versions fails.
+  get_segment()->sessionmapv = mds->sessionmap.get_version();
+  get_segment()->inotablev = mds->inotable->get_version();
 
   if (mds->mdsmap->get_root() == mds->get_nodeid()) {
     CDir *rootdir = mds->mdcache->get_root()->get_or_open_dirfrag(mds->mdcache, frag_t());
