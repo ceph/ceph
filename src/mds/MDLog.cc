@@ -387,7 +387,7 @@ LogSegmentRef const& MDLog::_start_new_segment(SegmentBoundary* sb)
   dout(20) << __func__ << ": starting new segment " << *ls << dendl;
 
   // Adjust to next stray dir
-  if (!mds->is_stopping()) {
+  if (!mds->is_stopping_or_draining()) {
     mds->mdcache->advance_stray();
   }
   return segments[event_seq];
@@ -831,7 +831,7 @@ void MDLog::log_trim_upkeep(void) {
 
   std::unique_lock mds_lock(mds->mds_lock);
   while (!upkeep_log_trim_shutdown.load()) {
-    if (mds->is_active() || mds->is_stopping()) {
+    if (mds->is_active() || mds->is_stopping_or_draining()) {
       MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_log_trim);
       trim();
     }

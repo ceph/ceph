@@ -1294,7 +1294,11 @@ void ScrubStack::advance_scrub_status()
   } else if (mds_scrub_stats.size() > (size_t)(up_max)) {
     bool any_aborting = false;
     bool fully_acked = true;
-    for (const auto& stat : mds_scrub_stats) {
+    for (mds_rank_t rank = 0; rank < (mds_rank_t)mds_scrub_stats.size(); rank++) {
+      // A drained rank has no daemon and no metadata: it sends no stats.
+      if (mds->get_mds_map()->is_drained(rank))
+	continue;
+      const auto& stat = mds_scrub_stats[rank];
       if (stat.aborting || stat.epoch_acked <= scrub_epoch_last_abort)
 	any_aborting = true;
       if (stat.epoch_acked != scrub_epoch) {

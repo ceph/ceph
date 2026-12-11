@@ -240,9 +240,9 @@ void StrayManager::_purge_stray_purged(
     CDir *dir = dn->get_dir();
     auto& dns = purged_strays[dir];
     dns.push_back(dn);
-    // A stopping rank caps its log once its strays are journaled; do not
-    // hold any back for a timer that may fire after that.
-    if (dns.size() >= max_batch || mds->is_stopping()) {
+    // A rank that stops or drains caps its log once its strays are
+    // journaled; do not hold any back for a timer that may fire after that.
+    if (dns.size() >= max_batch || mds->is_stopping_or_draining()) {
       auto batch = std::move(dns);
       purged_strays.erase(dir);
       _journal_purged_strays(dir, batch);
@@ -362,7 +362,7 @@ void StrayManager::_purge_strays_logged(CDir *dir, std::vector<PurgedStray>& str
 
     dir->auth_unpin(this);
 
-    if (mds->is_stopping())
+    if (mds->is_stopping_or_draining())
       mds->mdcache->shutdown_export_stray_finish(ino);
   }
 }
@@ -878,7 +878,7 @@ void StrayManager::drop_requests_to(mds_rank_t who)
   // deferred until the target was active may still go out later. If it
   // moves the stray first, the next migration gets -ENOENT, and its
   // reply releases that request.
-  if (mds->is_stopping()) {
+  if (mds->is_stopping_or_draining()) {
     for (auto ino : migrating)
       mds->mdcache->shutdown_export_stray_finish(ino);
   }
@@ -940,7 +940,7 @@ void StrayManager::_truncate_stray_logged(CDentry *dn, MutationRef& mut)
 
   eval_stray(dn);
 
-  if (!dn->state_test(CDentry::STATE_PURGING) &&  mds->is_stopping())
+  if (!dn->state_test(CDentry::STATE_PURGING) &&  mds->is_stopping_or_draining())
     mds->mdcache->shutdown_export_stray_finish(in->ino());
 }
 

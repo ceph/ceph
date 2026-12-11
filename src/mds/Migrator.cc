@@ -913,6 +913,23 @@ bool Migrator::export_try_grab_locks(CDir *dir, MutationRef& mut)
 }
 
 
+/* Rank 0 drains in up:active (see MDCache::drain_root_rank_pass()). It
+ * ignores an export pin to a rank that cannot take metadata, for example a
+ * pin to rank 0. A rank in up:stopping or up:draining ignores all export
+ * pins.
+ */
+static bool ignores_export_pin(MDSRank *mds, const CDir *dir)
+{
+  if (mds->is_stopping_or_draining())
+    return true;
+  if (!mds->mdsmap->is_drain_requested(mds->get_nodeid()))
+    return false;
+  const mds_rank_t pin = dir->get_export_pin();
+  return pin >= 0 &&
+         (!mds->mdsmap->is_active(pin) ||
+          mds->mdsmap->is_draining_or_drained(pin));
+}
+
 /** export_dir(dir, dest)
  * public method to initiate an export.
  * will fail if the directory is freezing, frozen, unpinnable, or a system
@@ -925,10 +942,10 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   ceph_assert(dest != mds->get_nodeid());
    
   CDir* parent = dir->inode->get_projected_parent_dir();
-  if (!mds->is_stopping() && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
+  if (!ignores_export_pin(mds, dir) && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": dir is export pinned" << dendl;
     return;
-  } else if (!(mds->is_active() || mds->is_stopping())) {
+  } else if (!(mds->is_active() || mds->is_stopping_or_draining())) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": not active" << dendl;
     return;
   } else if (mdcache->is_readonly()) {
@@ -3777,7 +3794,7 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
 
 void Migrator::handle_export_notify(const cref_t<MExportDirNotify> &m)
 {
-  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping())) {
+  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())) {
     return;
   }
 

@@ -893,7 +893,7 @@ private:
 
   void shutdown_start();
   void shutdown_check();
-  /* Run one pass of the stop of this rank. Return true when
+  /* Run one pass of the stop or the drain of this rank. Return true when
    * the rank can finish. If show_state is false, do not dump the cache
    * and the subtrees at a high debug level.
    */
@@ -905,6 +905,27 @@ private:
   bool is_shutdown_exported() const {
     return shutdown_exported;
   }
+  /**
+   * Export the subtrees of rank 0 while it is in the draining set, except
+   * the dirfrags of the root directory and the MDS directory of rank 0.
+   * Rank 0 stays up:active and runs this pass on each tick.
+   */
+  void drain_root_rank_pass();
+  /**
+   * Return true if MDBalancer::handle_export_pins() can export the
+   * ephemerally pinned directory to the rank of its pin: that rank is
+   * active, it is not this rank, and it is not in the draining or drained
+   * set.
+   */
+  bool can_export_to_ephemeral_pin(const CDir *dir) const;
+  /**
+   * Get the rank that takes the metadata of a stopping or draining rank
+   * when the metadata has no better destination: rank 0 if it can take
+   * metadata, else the lowest active rank that does not drain.
+   *
+   * @returns MDS_RANK_NONE if no rank can take metadata
+   */
+  mds_rank_t get_shutdown_export_target() const;
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
   /**
@@ -1435,6 +1456,11 @@ private:
 			    bool discover, bool want_xlocked, mds_rank_t *hint);
   void open_ino_finish(inodeno_t ino, open_ino_info_t& info, int err);
   void do_open_ino(inodeno_t ino, open_ino_info_t& info, int err);
+  /**
+   * Get the ranks that can have an inode in their cache: the ranks that
+   * are in, except the drained ranks.
+   */
+  void get_ino_peer_set(std::set<mds_rank_t>& s) const;
   void do_open_ino_peer(inodeno_t ino, open_ino_info_t& info);
   void handle_open_ino(const cref_t<MMDSOpenIno> &m, int err=0);
   void handle_open_ino_reply(const cref_t<MMDSOpenInoReply> &m);

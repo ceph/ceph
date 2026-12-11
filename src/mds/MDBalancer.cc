@@ -635,7 +635,7 @@ void MDBalancer::queue_split(const CDir *dir, bool fast)
       return;
     }
 
-    if (mds->is_stopping()) {
+    if (mds->is_stopping_or_draining()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;
@@ -698,7 +698,7 @@ void MDBalancer::queue_merge(CDir *dir)
     // starting one), and this context is the only one that erases it.
     merge_pending.erase(frag);
 
-    if (mds->is_stopping()) {
+    if (mds->is_stopping_or_draining()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;

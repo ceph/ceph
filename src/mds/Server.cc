@@ -385,7 +385,7 @@ void Server::dispatch(const cref_t<Message> &m)
     }
 
     bool wait_for_active = true;
-    if (mds->is_stopping()) {
+    if (mds->is_stopping_or_draining()) {
       wait_for_active = false;
     } else if (mds->is_clientreplay()) {
       if (req->is_queued_for_replay()) {
@@ -668,7 +668,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	session->is_killing() ||
 	terminating_sessions) {
       if (m->supported_features.test(CEPHFS_FEATURE_NOTIFY_SESSION_STATE)) {
-	if (session->is_open() && !mds->is_stopping()) {
+	if (session->is_open() && !mds->is_stopping_or_draining()) {
           dout(10) << "currently already opened" << dendl;
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
@@ -689,8 +689,8 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     }
     ceph_assert(session->is_closed() || session->is_closing());
 
-    if (mds->is_stopping()) {
-      dout(10) << "mds is stopping, dropping open req" << dendl;
+    if (mds->is_stopping_or_draining()) {
+      dout(10) << "mds is stopping or draining, dropping open req" << dendl;
       return;
     }
 
@@ -883,7 +883,8 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     break;
 
   case CEPH_SESSION_REQUEST_FLUSH_MDLOG:
-    if (mds->is_active())
+    // A rank in up:draining serves its clients until the end of the drain.
+    if (mds->is_active() || mds->is_draining())
       mdlog->flush();
     break;
 
@@ -939,7 +940,7 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       ceph_assert(ls);
       session->info.prealloc_inos.subtract(inos_to_purge);
       ls->purging_inodes.insert(inos_to_purge);
-      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping())
+      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())
 	mdcache->purge_inodes(inos_to_purge, ls);
     }
 
@@ -2777,7 +2778,7 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   inodeno_t again;
   bool retry = false;
   int r = reply->get_result();
-  if (r < 0 && mds->is_stopping()) {
+  if (r < 0 && mds->is_stopping_or_draining()) {
     auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
     if (req) {
       auto dnl = req->dentry->get_projected_linkage();
@@ -3044,7 +3045,7 @@ void Server::handle_peer_request(const cref_t<MMDSPeerRequest> &m)
     m->straybl.clear();
   }
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     dout(3) << "not clientreplay|active yet, waiting" << dendl;
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
@@ -3130,7 +3131,7 @@ void Server::handle_peer_request_reply(const cref_t<MMDSPeerRequest> &m)
 {
   mds_rank_t from = mds_rank_t(m->get_source().num());
   
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     metareqid_t r = m->get_reqid();
     if (!mdcache->have_uncommitted_leader(r, from)) {
       dout(10) << "handle_peer_request_reply ignoring peer reply from mds."
@@ -11179,7 +11180,7 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     }
   }
 
-  if (migrated_stray && mds->is_stopping())
+  if (migrated_stray && mds->is_stopping_or_draining())
     mdcache->shutdown_export_stray_finish(migrated_stray);
 }
 
