@@ -16,11 +16,10 @@
 #include <seastar/core/metrics.hh>
 #include <seastar/core/reactor.hh>
 
-#include "common/ceph_context.h"
-#include "extblkdev/ExtBlkDevPlugin.h"
 #include "include/str_list.h"
 
 #include "crimson/common/config_proxy.h"
+#include "crimson/os/seastore/extblkdev_loader.h"
 #include "crimson/os/seastore/extblkdev_provider.h"
 #include "crimson/os/seastore/logging.h"
 
@@ -45,19 +44,6 @@ void append_alert(osd_alert_list_t &alerts, std::string_view msg)
 }
 
 /**
- * The process-wide CephContext handed to plugins.
- *
- * Plugins are a C ABI keyed on CephContext, so one has to exist. It is
- * created on a reactor (its constructor binds shard-local references) and
- * then only used for its plugin registry.
- */
-CephContext &plugin_cct()
-{
-  static CephContext cct;
-  return cct;
-}
-
-/**
  * Sample the config settings the loaded plugins asked for.
  *
  * Must run on a reactor: crimson's ConfigProxy is shard-local.
@@ -65,7 +51,7 @@ CephContext &plugin_cct()
 std::map<std::string, std::string> sample_tunables()
 {
   std::map<std::string, std::string> out;
-  for (const auto &key : ceph::extblkdev::collect_tunable_keys(&plugin_cct())) {
+  for (const auto &key : extblkdev_loader::collect_tunable_keys()) {
     std::string value;
     if (crimson::common::local_conf().get_val(key, &value) == 0) {
       out.emplace(key, std::move(value));
@@ -333,21 +319,13 @@ seastar::future<int> preload_extblkdev_plugins()
   // Must therefore be called once, from the primary core, before the shard
   // mounts fan out; there is no cross-shard serialisation here.
   plugins_preloaded = true;
-  auto registry = plugin_cct().get_plugin_registry();
-  std::list<std::string> names;
-  get_str_list(plugins, names);
-  int rc = 0;
-  {
-    std::lock_guard l(registry->lock);
-    for (const auto &name : names) {
-      rc = registry->load("extblkdev", std::string("ebd_") + name);
-      if (rc != 0) {
-        ERROR("failed loading extblkdev plugin \"{}\": {}", name, rc);
-        break;
-      }
-    }
-  }
-  if (rc == 0) {
+  std::list<std::string> name_list;
+  get_str_list(plugins, name_list);
+  std::vector<std::string> names(name_list.begin(), name_list.end());
+  int rc = extblkdev_loader::preload(names);
+  if (rc != 0) {
+    ERROR("failed loading extblkdev plugins \"{}\": {}", plugins, rc);
+  } else {
     INFO("loaded extblkdev plugins: {}", plugins);
   }
   co_return rc;
@@ -383,8 +361,8 @@ seastar::future<ExtBlkDevProviderRef> ExtBlkDevProvider::detect(
   auto result = co_await ExtBlkDevPoller::get().submit(
     [path, tunables]() -> detect_result_t {
       detect_result_t out;
-      out.rc = ceph::extblkdev::detect_device_quiet(
-        &plugin_cct(), path, tunables, out.impl, out.plugin_name);
+      out.rc = extblkdev_loader::detect(
+        path, tunables, out.impl, out.plugin_name);
       if (out.rc != 0 || !out.impl) {
         return out;
       }

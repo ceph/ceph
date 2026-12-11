@@ -73,6 +73,8 @@ namespace ceph {
 
 #ifdef WITH_CRIMSON
 namespace crimson::common {
+class PluginRegistry;
+
 class CephContext {
 public:
   CephContext();
@@ -107,7 +109,7 @@ public:
    * component that created them and must honour that component's threading
    * contract (see ExtBlkDevInterface.h).
    */
-  ceph::PluginRegistry *get_plugin_registry() {
+  crimson::common::PluginRegistry *get_plugin_registry() {
     return _plugin_registry;
   }
   crimson::common::ConfigProxy& _conf;
@@ -119,7 +121,7 @@ private:
   // Raw rather than unique_ptr: the defaulted move constructor below would
   // otherwise need PluginRegistry to be complete in every translation unit
   // that includes this header. The classic CephContext does the same.
-  ceph::PluginRegistry *_plugin_registry = nullptr;
+  crimson::common::PluginRegistry *_plugin_registry = nullptr;
   unsigned nref = 1;
 };
 }

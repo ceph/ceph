@@ -8,6 +8,7 @@ set(crimson_seastore_srcs
   segment_manager/block.cc
   block_io_driver.cc
   extblkdev_provider.cc
+  extblkdev_loader.cc
   discard_queue.cc
   transaction_interruptor.cc
   transaction_manager.cc

@@ -83,12 +83,14 @@ using ceph::HeartbeatMap;
 
 
 #ifdef WITH_CRIMSON
+#include "crimson/common/plugin_registry.h"
+
 namespace crimson::common {
 CephContext::CephContext()
   : _conf{crimson::common::local_conf()},
     _perf_counters_collection{crimson::common::local_perf_coll()},
     _crypto_random{std::make_unique<CryptoRandom>()},
-    _plugin_registry{new ceph::PluginRegistry(this)}
+    _plugin_registry{new crimson::common::PluginRegistry(this)}
 {}
 
 CephContext::CephContext(CephContext&& o) noexcept
