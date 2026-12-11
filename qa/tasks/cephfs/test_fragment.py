@@ -1,6 +1,8 @@
 from io import StringIO
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.fragmented_root import FragmentedRoot
+from tasks.ceph_test_case import TestTimeoutError
 from teuthology.orchestra import run
 
 import logging
@@ -427,3 +429,234 @@ def make_test_killpoints(killpoint):
 for (killpoint, rank) in DIRFRAG_KILLPOINTS:
     test_export_killpoints = make_test_killpoints(killpoint)
     setattr(TestFragmentation, "test_dirfrag_killpoints_%d" % (killpoint), test_export_killpoints)
+
+
+class TestRootDirfrags(CephFSTestCase):
+    """
+    A fragmented root directory. The MDS can split and merge
+    the root, and export a dirfrag of the root, only when the MDSMap has the
+    incompat feature 13 "fragmented root directory".
+
+    "export dir / <rank>" exports the dirfrag 0/0 of a root that is not
+    fragmented. It cannot address a dirfrag of a fragmented root. An MDS
+    without feature 13 cannot be tested: the monitor adds the feature
+    again when it gives rank 0 to a daemon.
+    """
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 2
+
+    def setUp(self):
+        super().setUp()
+        FragmentedRoot.configure(self)
+        self.root = FragmentedRoot(self.fs, self.mount_a, bits=3,
+                                   file_count=24, dir_count=8)
+        self.root.write()
+
+    def _leaves(self):
+        return [f['str'] for f in self.fs.dirfrag_leaves("/", rank=0)]
+
+    def _config_set(self, key, value):
+        self.config_set("mds", key, value)
+        self.addCleanup(self.config_rm, "mds", key)
+
+    def _split(self, bits=3):
+        """
+        Split the root on rank 0, and wait until the split ends: the
+        command returns before the fragment tree changes, and the fragment
+        tree changes before the end of the operation.
+        """
+        def splits():
+            return self.fs.rank_asok(['perf', 'dump', 'mds'],
+                                     rank=0)['mds']['dir_split']
+        before = splits()
+        self.fs.rank_tell(["dirfrag", "split", "/", "0/0", str(bits)],
+                          rank=0)
+        self.wait_until_true(lambda: len(self._leaves()) == 2 ** bits and
+                             splits() > before, timeout=30, period=1)
+
+    def _merge(self):
+        """
+        Merge the root on rank 0. The MDS refuses the merge while another
+        fragment operation on the root ends: then send it again.
+        """
+        for _ in range(6):
+            self.fs.rank_tell(["dirfrag", "merge", "/", "0/0"], rank=0)
+            try:
+                self.wait_until_true(lambda: self._leaves() == ["0/0"],
+                                     timeout=10, period=1)
+                return
+            except TestTimeoutError:
+                log.info("the root is not merged, send the merge again")
+        self.assertEqual(self._leaves(), ["0/0"])
+
+    def _wait_rank0_replaced(self, gid):
+        def replaced():
+            info = self.fs.get_rank(rank=0)
+            return info['gid'] != gid and info['state'] == "up:active"
+        self.wait_until_true(replaced, timeout=180, period=1)
+
+    def _check_fs(self):
+        """
+        Check that no rank is damaged, that each name of the root is there
+        with its content, and that a create in each dirfrag of the root
+        works.
+        """
+        mdsmap = self.fs.get_mds_map()
+        self.assertEqual(mdsmap['damaged'], [])
+        self.assertEqual(self.fs.rank_tell(["damage", "ls"], rank=0), [])
+        self.root.validate(self)
+        self.root.check_new_files(self)
+
+    def test_feature_in_compat(self):
+        """
+        The file system has feature 13. When an operator removes it from a
+        failed file system, the monitor adds it again when it gives rank 0
+        to a daemon.
+        """
+        FragmentedRoot.check_compat(self, self.fs)
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        self.run_ceph_cmd("fs", "compat", self.fs.name, "rm_incompat", "13")
+        self.assertNotIn("feature_13",
+                         self.fs.get_mds_map()['compat']['incompat'])
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        FragmentedRoot.check_compat(self, self.fs)
+
+    def test_failover_with_split_root(self):
+        """
+        Regression test for https://tracker.ceph.com/issues/72043: split the
+        root on rank 0, then fail rank 0. The new daemon becomes active,
+        and no rank is damaged. The root has its entries, and a create in
+        each dirfrag works.
+        """
+        self._split()
+        gid = self.fs.get_rank(rank=0)['gid']
+        self.fs.rank_fail(rank=0)
+        self._wait_rank0_replaced(gid)
+        self._check_fs()
+
+    def test_restart_with_split_root(self):
+        """
+        Split the root, then stop and start the file system: rank 0 starts
+        in up:starting and opens each dirfrag of the root.
+        """
+        self._split()
+        self.mount_a.umount_wait()
+        self.fs.set_down(True)
+        self.wait_until_true(lambda: self.fs.get_mds_map()['in'] == [],
+                             timeout=120, period=1)
+        self.fs.set_down(False)
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self._check_fs()
+
+    def test_export_root_comes_back(self):
+        """
+        "export dir / 1" gives the root dirfrag to rank 1. Each dirfrag of
+        the root belongs on rank 0: rank 1 sends it back, and rank 0 is
+        auth for the root again.
+        """
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        def counter(rank, name):
+            return self.fs.rank_asok(['perf', 'dump', 'mds'],
+                                     rank=rank)['mds'][name]
+
+        def root_auth(rank):
+            return [s['dir']['dirfrag']
+                    for s in self.fs.rank_asok(['get', 'subtrees'], rank=rank)
+                    if s['dir']['dirfrag'] == "0x1" and
+                    s['auth_first'] == rank]
+
+        imported = counter(1, 'imported')
+        exported = counter(1, 'exported')
+        out = self.fs.rank_tell(["export", "dir", "/", "1"], rank=0)
+        self.assertEqual(out['return_code'], 0)
+        self.wait_until_true(lambda: counter(1, 'imported') > imported,
+                             timeout=60, period=1)
+        self.wait_until_true(lambda: counter(1, 'exported') > exported and
+                             root_auth(0) == ["0x1"] and root_auth(1) == [],
+                             timeout=60, period=1)
+        self._check_fs()
+
+    def test_split_and_merge_by_size(self):
+        """
+        The root splits when it has more than mds_bal_split_size entries,
+        and merges when it has fewer than mds_bal_merge_size entries.
+        """
+        # setUp wrote 32 entries
+        self._config_set("mds_bal_split_size", 50)
+        self.mount_a.run_shell_payload(
+            "for i in $(seq 1 40); do touch big$i; done")
+        self.wait_until_true(lambda: len(self._leaves()) > 1, timeout=60,
+                             period=1)
+        self.root.validate(self)
+        self.root.check_new_files(self)
+        self._config_set("mds_bal_merge_size", 10)
+        self.mount_a.run_shell_payload(
+            "for i in $(seq 1 40); do rm big$i; done && "
+            "rm -rf fr_dir_* && rm -f fr_file_*")
+        self.wait_until_true(lambda: self._leaves() == ["0/0"], timeout=120,
+                             period=2)
+        self.assertEqual(self.mount_a.ls(), [])
+
+    def test_merge_command(self):
+        """
+        "dirfrag merge" makes the root one dirfrag again.
+        """
+        self._split()
+        self.root.validate(self)
+        self._merge()
+        self._check_fs()
+
+    def test_kill_points_of_root_split(self):
+        """
+        Kill rank 0 at points of a split of the root: before the journal,
+        after the journal of the prepare, and after the purge of the old
+        dirfrag object. The new daemon becomes active, no rank is damaged,
+        and the root has its entries.
+        """
+        # MDCache::dirfrag_killpoint: FRAGMENT_FREEZE, FRAGMENT_LOGGED,
+        # FRAGMENT_OLD_PURGED
+        for kill_point in (1, 8, 10):
+            log.info(f"kill point {kill_point}")
+            info = self.fs.get_rank(rank=0)
+            self.fs.rank_asok(["config", "set", "mds_kill_dirfrag_at",
+                               str(kill_point)], rank=0)
+            self.run_ceph_cmd("tell", f"mds.{self.fs.name}:0", "dirfrag",
+                              "split", "/", "0/0", "1", wait=False,
+                              check_status=False, stdout=StringIO(),
+                              stderr=StringIO())
+            self._wait_rank0_replaced(info['gid'])
+            self.delete_mds_coredump(info['name'])
+            self.fs.mds_restart(info['name'])
+            self.wait_for_daemon_start([info['name']])
+            leaves = self._leaves()
+            log.info(f"leaves of the root after kill point {kill_point}: "
+                     f"{leaves}")
+            self.assertIn(len(leaves), (1, 2))
+            self._check_fs()
+            if len(leaves) == 2:
+                self._merge()
+
+    def test_scrub_and_snapshot(self):
+        """
+        A recursive scrub of a fragmented root reports no damage. A
+        snapshot of the root has each entry.
+        """
+        self._split()
+        out = self.fs.run_scrub(["start", "/", "recursive"], rank=0)
+        self.assertEqual(out["return_code"], 0)
+        self.assertTrue(self.fs.wait_until_scrub_complete(
+            tag=out["scrub_tag"], rank=0, sleep=5, timeout=300))
+        self.assertEqual(self.fs.rank_tell(["damage", "ls"], rank=0), [])
+
+        self.mount_a.run_shell_payload("mkdir .snap/s1")
+        self.assertEqual(sorted(self.mount_a.ls(".snap/s1")),
+                         sorted(self.root.names))
+        self.mount_a.run_shell_payload(
+            "rm fr_file_0 && test $(cat .snap/s1/fr_file_0) = fr_file_0 && "
+            "cp .snap/s1/fr_file_0 fr_file_0 && rmdir .snap/s1")
+        self._check_fs()
