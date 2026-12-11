@@ -18,6 +18,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -1280,4 +1281,336 @@ TEST_F(MDSQuiesceStoppingTest, LowestLeavingRankLeadsWithoutActiveMember)
   std::tie(leader, members) = cluster();
   EXPECT_EQ(mds_gid_t(101), leader);
   EXPECT_EQ(qdb_members({101, 102}), members);
+}
+
+/*
+ * The health check FS_WITH_DRAINING_RANK (HEALTH_WARN): it is raised while
+ * a rank of a file system is in the draining set or in the drained set.
+ * There is one detail line for each such rank. The line tells the state
+ * of the rank and what ends that state.
+ */
+class MDSDrainHealthTest : public MDSDrainTest {
+protected:
+  static constexpr const char* CHECK = "FS_WITH_DRAINING_RANK";
+
+  void SetUp() override {
+    MDSDrainTest::SetUp();
+    // daemons of this release, with the plain names of real daemons ("a",
+    // "b" and "c"), so that a detail line shows the real text
+    for (uint64_t gid = 100; gid < 103; ++gid) {
+      set_features(gid, CEPH_FEATURES_ALL);
+      const std::string name(1, char('a' + (gid - 100)));
+      fsmap.modify_daemon(mds_gid_t(gid), [&name](auto& info) {
+        info.name = name;
+      });
+    }
+  }
+
+  void set_joinable(bool joinable) {
+    fsmap.modify_filesystem(fscid, [joinable](auto&& fs) {
+      if (joinable) {
+        fs.get_mds_map().clear_flag(CEPH_MDSMAP_NOT_JOINABLE);
+      } else {
+        fs.get_mds_map().set_flag(CEPH_MDSMAP_NOT_JOINABLE);
+      }
+    });
+  }
+
+  void set_features(uint64_t gid, uint64_t features) {
+    fsmap.modify_daemon(mds_gid_t(gid), [features](auto& info) {
+      info.mds_features = features;
+    });
+  }
+
+  void set_max_mds(mds_rank_t max) {
+    fsmap.modify_filesystem(fscid, [max](auto&& fs) {
+      fs.get_mds_map().set_max_mds(max);
+    });
+  }
+
+  health_check_map_t checks() const {
+    health_check_map_t checks;
+    mdsmap().get_health_checks(&checks);
+    return checks;
+  }
+
+  std::vector<std::string> details() const {
+    auto c = checks();
+    auto it = c.checks.find(CHECK);
+    if (it == c.checks.end()) {
+      return {};
+    }
+    const auto& d = it->second.detail;
+    return std::vector<std::string>(d.begin(), d.end());
+  }
+};
+
+TEST_F(MDSDrainHealthTest, NoCheckWithoutDrain)
+{
+  EXPECT_FALSE(has_health_check(CHECK));
+}
+
+TEST_F(MDSDrainHealthTest, DrainingRank)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.sanity();
+
+  auto c = checks();
+  ASSERT_EQ(1u, c.checks.count(CHECK));
+  const auto& check = c.checks.at(CHECK);
+  EXPECT_EQ(HEALTH_WARN, check.severity);
+  EXPECT_EQ("%num% MDS rank%plurals% %isorare% draining or drained",
+            check.summary);
+  EXPECT_EQ(1, check.count);
+  EXPECT_EQ(std::vector<std::string>{"fs a rank 1 is draining"}, details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainRequestedBeforeUpDraining)
+{
+  // the monitor did not yet move the daemon from up:active to up:draining
+  fsmap.drain(fscid, 1);
+  EXPECT_EQ(std::vector<std::string>{"fs a rank 1 is draining"}, details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainedAndHeldRank)
+{
+  drain_to_end(1, 101);
+  fsmap.sanity();
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is drained and held; run "
+              "'ceph fs clear-drain a 1' to start it again"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainedRankThatIsNotHeld)
+{
+  drain_to_end(1, 101);
+  ASSERT_TRUE(fsmap.clear_drain(fscid, 1));
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_drained(1));
+  ASSERT_FALSE(mdsmap().is_drain_requested(1));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is drained; a standby daemon will start it"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainedRankThatIsNotHeldWhileNotJoinable)
+{
+  // the monitor gives no rank to a standby daemon while the file system
+  // is not joinable
+  drain_to_end(1, 101);
+  ASSERT_TRUE(fsmap.clear_drain(fscid, 1));
+  set_joinable(false);
+  fsmap.sanity();
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is drained; no standby daemon starts it while "
+              "the file system is not joinable"},
+            details());
+
+  set_joinable(true);
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is drained; a standby daemon will start it"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainedAndHeldRankWhileNotJoinable)
+{
+  // the operator must clear the drain also while the file system is not
+  // joinable
+  drain_to_end(1, 101);
+  set_joinable(false);
+  fsmap.sanity();
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is drained and held; run "
+              "'ceph fs clear-drain a 1' to start it again"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, FailedRankInDrainingSet)
+{
+  // the daemon of a draining rank fails, and no standby takes the rank
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.erase(mds_gid_t(101), 0);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_failed(1));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is in the draining set and has no daemon"},
+            details());
+
+  // a standby replays the rank: the rank continues to drain
+  fsmap.insert(make_standby(110));
+  fsmap.promote(mds_gid_t(110), fscid, 1);
+  fsmap.sanity();
+  ASSERT_EQ(MDSMap::STATE_REPLAY, mdsmap().get_state(1));
+  EXPECT_EQ(std::vector<std::string>{"fs a rank 1 is draining"}, details());
+}
+
+TEST_F(MDSDrainHealthTest, FailedRankZeroInDrainingSet)
+{
+  // rank 0 does not stay up:active when its daemon fails
+  fsmap.drain(fscid, 0);
+  fsmap.erase(mds_gid_t(100), 0);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_failed(0));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 0 is in the draining set and has no daemon"},
+            details());
+
+  // a standby replays rank 0: the rank is not up:active, so the line must
+  // not say that it stays up:active
+  fsmap.insert(make_standby(110));
+  fsmap.promote(mds_gid_t(110), fscid, 0);
+  fsmap.sanity();
+  ASSERT_EQ(MDSMap::STATE_REPLAY, mdsmap().get_state(0));
+  EXPECT_EQ(std::vector<std::string>{"fs a rank 0 is draining"}, details());
+}
+
+TEST_F(MDSDrainHealthTest, StoppingRankInDrainingSet)
+{
+  // MDSMonitor::maybe_resize_cluster() stops the highest rank when it is
+  // up:active and "in" is larger than max_mds. A rank in the draining set
+  // is up:active before the monitor moves it to up:draining, or always if
+  // its daemon cannot drain.
+  fsmap.drain(fscid, 2);
+  set_max_mds(2);
+  set_state(102, MDSMap::STATE_STOPPING);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_drain_requested(2));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 2 is in the draining set and is stopping; "
+              "max_mds is 2"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DamagedRankInDrainingSet)
+{
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.damaged(mds_gid_t(101), 0);
+  fsmap.sanity();
+  ASSERT_FALSE(mdsmap().is_up(1));
+  ASSERT_FALSE(mdsmap().is_failed(1));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is in the draining set and has no daemon"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DrainedRankAtOrAboveMaxMds)
+{
+  drain_to_end(2, 102);
+  set_max_mds(2);
+  fsmap.sanity();
+  const std::vector<std::string> expected{
+    "fs a rank 2 is drained; max_mds is 2, the monitor stops the rank when "
+    "it is the highest rank"};
+  // held
+  EXPECT_EQ(expected, details());
+  // not held
+  ASSERT_TRUE(fsmap.clear_drain(fscid, 2));
+  EXPECT_EQ(expected, details());
+}
+
+TEST_F(MDSDrainHealthTest, RankZeroDraining)
+{
+  // rank 0 stays up:active while it drains
+  fsmap.drain(fscid, 0);
+  fsmap.sanity();
+  ASSERT_TRUE(mdsmap().is_active(0));
+  EXPECT_TRUE(has_health_check(CHECK));
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 0 is draining and stays up:active; run "
+              "'ceph fs clear-drain a 0' to end the drain"},
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, DaemonThatCannotDrain)
+{
+  // a daemon of an older release took rank 1 after "fs drain"
+  set_features(101, FEATURES_PRE_VAMPIRE);
+  fsmap.drain(fscid, 1);
+  fsmap.sanity();
+  EXPECT_EQ(std::vector<std::string>{
+              "fs a rank 1 is in the draining set, but daemon mds.b does "
+              "not support a drain"},
+            details());
+
+  // Rank 0 needs a daemon of this release to move the dirfrags of the root
+  // directory. The incompat feature 13 keeps the daemons of older releases
+  // out of the file system, so this state does not occur. The check does
+  // not examine the features of the daemon of rank 0.
+  set_features(100, FEATURES_PRE_VAMPIRE);
+  fsmap.drain(fscid, 0);
+  EXPECT_EQ((std::vector<std::string>{
+               "fs a rank 0 is draining and stays up:active; run "
+               "'ceph fs clear-drain a 0' to end the drain",
+               "fs a rank 1 is in the draining set, but daemon mds.b does "
+               "not support a drain"}),
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, OneDetailForEachRank)
+{
+  fsmap.drain(fscid, 0);
+  drain_to_end(1, 101);
+  fsmap.drain(fscid, 2);
+  set_state(102, MDSMap::STATE_DRAINING);
+  fsmap.sanity();
+
+  auto c = checks();
+  ASSERT_EQ(1u, c.checks.count(CHECK));
+  EXPECT_EQ(3, c.checks.at(CHECK).count);
+  EXPECT_EQ((std::vector<std::string>{
+               "fs a rank 0 is draining and stays up:active; run "
+               "'ceph fs clear-drain a 0' to end the drain",
+               "fs a rank 1 is drained and held; run "
+               "'ceph fs clear-drain a 1' to start it again",
+               "fs a rank 2 is draining"}),
+            details());
+}
+
+TEST_F(MDSDrainHealthTest, CheckClearsAfterClearDrainAndStart)
+{
+  drain_to_end(1, 101);
+  ASSERT_TRUE(fsmap.clear_drain(fscid, 1));
+  EXPECT_TRUE(has_health_check(CHECK));
+
+  // a standby starts the drained rank
+  fsmap.insert(make_standby(110));
+  fsmap.promote(mds_gid_t(110), fscid, 1);
+  fsmap.sanity();
+  ASSERT_FALSE(mdsmap().is_drained(1));
+  EXPECT_FALSE(has_health_check(CHECK));
+}
+
+TEST_F(MDSDrainHealthTest, TwoFilesystems)
+{
+  auto fs = fsmap.create_filesystem("b", 3, 4, CEPH_FEATURES_ALL, false);
+  const auto fscid_b =
+    fsmap.commit_filesystem(FS_CLUSTER_ID_NONE, std::move(fs)).get_fscid();
+  fsmap.insert(make_standby(200));
+  fsmap.promote(mds_gid_t(200), fscid_b, 0);
+  fsmap.modify_daemon(mds_gid_t(200), [](auto& info) {
+    info.state = MDSMap::STATE_ACTIVE;
+    info.mds_features = CEPH_FEATURES_ALL;
+  });
+  fsmap.drain(fscid, 1);
+  set_state(101, MDSMap::STATE_DRAINING);
+  fsmap.drain(fscid_b, 0);
+  fsmap.sanity();
+
+  health_check_map_t c;
+  fsmap.get_health_checks(&c);
+  ASSERT_EQ(1u, c.checks.count(CHECK));
+  const auto& check = c.checks.at(CHECK);
+  // MDSMonitor gives %num% the number of detail lines
+  EXPECT_EQ(2, check.count);
+  EXPECT_EQ(2u, check.detail.size());
+  std::set<std::string> d(check.detail.begin(), check.detail.end());
+  EXPECT_EQ((std::set<std::string>{
+               "fs a rank 1 is draining",
+               "fs b rank 0 is draining and stays up:active; run "
+               "'ceph fs clear-drain b 0' to end the drain"}),
+            d);
 }
