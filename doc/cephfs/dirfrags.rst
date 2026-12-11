@@ -190,6 +190,11 @@ directory are ``1.03000000`` through ``1.03e00000``.
 
 Rank 0 owns the dirfrags of the root directory.
 
+The root directory has no parent dentry, so its fragment tree is only in the
+root inode object, ``1.00000000.inode``. If this object is lost, the recovery
+tools rebuild the fragment tree from the dirfrag objects of the root
+directory (see :ref:`cephfs-dr-fragmented-root`).
+
 If the object of a dirfrag of the root directory is damaged, the rank that
 reads the object is marked damaged. With a fragmented root directory, this
 rank can be a rank other than 0.

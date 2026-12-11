@@ -16,6 +16,12 @@
   ``cephfs-journal-tool`` and ``first-damage.py`` handle a fragmented root
   directory.
 
+* CephFS: Run ``cephfs-data-scan scan_frags`` before ``cephfs-data-scan
+  scan_inodes``. ``scan_frags`` repairs the fragment tree of the root
+  directory. ``scan_inodes`` and ``scan_links`` now stop with exit status 251
+  when a leaf of the root directory has no readable dirfrag object. An
+  example is a lost object ``1.00000000`` of an unfragmented root directory.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

@@ -103,6 +103,49 @@ that an MDS cannot replay:
 of one MDS rank, or ``--rank=<fs_name>:all`` to reset the journals of all MDS
 ranks.
 
+Reset a journal only while all MDS daemons of the file system are down. To
+stop them, run ``ceph fs fail <fs_name>``. Before the reset, run
+``recover_dentries`` for each rank (see `Dentry recovery from journal`_).
+
+If other ranks own dirfrags of the root directory, use the complete procedure.
+Reset the journal of each rank, and then run ``ceph fs reset`` (see
+`MDS map reset`_). If you reset the journal of a rank other than 0, and that
+rank owned subtrees, reset the journals of all ranks. Otherwise, each MDS
+daemon that takes rank 0 can fail in ``up:rejoin``.
+
+After a reset of the journal of rank 0 only, rank 0 reads the fragment tree of
+the root directory from the root inode object. A rank with an intact journal
+keeps the dirfrags of the root directory that its journal claims. Rank 0 takes
+only the dirfrags that no rank claims. If rank 0 also claims a dirfrag that
+another rank keeps, rank 0 writes a cluster log message of this form::
+
+    mds.1 keeps 8 dirfrag(s) of the root directory that mds.0 also claims: mds.0 gives up its claim
+
+Some seconds after the ranks are active, rank 0 writes the fragment tree of
+the other ranks to the root inode object. A reset of the journal of rank 0
+only has these limits:
+
+- If the root inode object can have an old fragment tree, run
+  ``cephfs-data-scan scan_frags`` before you start the MDS daemons (see
+  :ref:`cephfs-dr-fragmented-root`).
+- The root inode object can have an older fragment tree after a dirfrag of
+  the root directory moved between two ranks. Then the importing rank can
+  fail in ``up:resolve`` at each start. Reset the journal of that rank too.
+- If another rank owned a subtree below a dirfrag of the root directory that
+  rank 0 takes, the subtree goes to rank 0. This limit also applies to each
+  subtree of another rank after a reset of the journal of rank 0.
+
+After a reset of the journal of rank 0, the cluster log can show the messages
+``unmatched fragstat`` and ``inconsistent rstat on inode`` for the root
+directory (inode ``0x1``). The MDS takes the statistics from the dirfrags.
+When the file system is up again, run a recursive repair scrub:
+
+.. prompt:: bash #
+
+   ceph tell mds.<fs_name>:0 scrub start / recursive,repair
+
+A scrub after this scrub must find no damage.
+
 .. warning:: Resetting the journal *will* cause metadata to be lost unless the
    journal data has been extracted by other means such as ``recover_dentries``.
    Resetting the journal is likely to leave orphaned objects in the data pool
@@ -203,6 +246,11 @@ command to reset the MDS map to a single MDS:
 After this command has been run, any in-RADOS state for MDS ranks other than
 ``0`` will be ignored. This means that running this command can result in data
 loss.
+
+Reset the journal of each rank before you run ``ceph fs reset`` (see `Journal
+truncation`_). If the journal of rank 0 is intact, and other ranks owned
+subtrees or dirfrags of the root directory, each MDS daemon that takes rank 0
+can fail in ``up:rejoin``.
 
 There is a difference between the effects of the ``fs reset`` command and the
 ``fs remove`` command. The ``fs reset`` command leaves rank ``0`` in the
@@ -317,13 +365,19 @@ method is to use the ``ceph-dencoder`` tool to decode the inodes.  This step is
 a bit more involved.
 
 Finally, you can regenerate metadata objects for missing files and directories
-based on the contents of a data pool. This is a three-phase process: 
+based on the contents of a data pool. This is a four-phase process:
 
 #. Scan *all* objects to calculate size and mtime metadata for inodes:
 
    .. prompt:: bash #
 
       cephfs-data-scan scan_extents [<data pool> [<extra data pool> ...]]
+#. Repair the dirfrags of directories, and the fragment tree of the root
+   directory:
+
+   .. prompt:: bash #
+
+      cephfs-data-scan scan_frags
 #. Scan the first object from every file to collect this metadata and
    inject it into the metadata pool:
 
@@ -335,6 +389,15 @@ based on the contents of a data pool. This is a three-phase process:
    .. prompt:: bash #
 
       cephfs-data-scan scan_links
+
+Run ``scan_frags`` before ``scan_inodes``. ``scan_inodes`` and ``scan_links``
+stop with an error when the root directory needs a repair first. An example
+is the loss of the object ``1.00000000`` of an unfragmented root directory. The
+error message names the command to run (see
+:ref:`cephfs-dr-fragmented-root`).
+
+The tools can end with exit status 0 after an error on one object. Read the
+messages on standard error after each command.
 
 The ``scan_extents`` and ``scan_inodes`` commands may take a *very long* time
 if the data pool contains many files or very large files.
@@ -370,6 +433,14 @@ The example below shows how to run four workers simultaneously:
 It is **important** to ensure that all workers have completed the
 ``scan_extents`` phase before any worker enters the ``scan_inodes`` phase.
 
+``scan_frags`` also accepts ``--worker_n`` and ``--worker_m``. Only worker 0
+repairs the root directory, before it examines the other dirfrags. A
+``scan_frags`` command without these options is worker 0. You can start all
+``scan_frags`` workers at the same time. A worker other than 0 that finds the
+root directory not repaired yet changes nothing and stops with an error. Run
+that worker again after worker 0 ends. If worker 0 stops, for example at a
+corrupt fnode, correct that problem first.
+
 After completing the metadata recovery process, you may want to run a cleanup
 operation to delete ancillary data generated during recovery. Use a command of
 the following form to run a cleanup operation:
@@ -394,6 +465,184 @@ The cleanup phase can be run with multiple instances to speed up execution::
    The data pool parameters for ``scan_extents``, ``scan_inodes``, and
    ``cleanup`` are optional. See `Data pools`_ for which pools each command
    reads.
+
+.. _cephfs-dr-fragmented-root:
+
+Recovery with a fragmented root directory
+-----------------------------------------
+
+The MDS can fragment the root directory (see :ref:`cephfs-root-dirfrags`).
+The root directory has no parent dentry, so its fragment tree is only in the
+root inode object, ``1.00000000.inode``. The entries of a fragmented root
+directory are in the dirfrag objects ``1.<frag>``. After a split, the object
+``1.00000000`` holds no entries. The recovery tools rebuild the fragment tree
+of the root directory from the dirfrag objects.
+
+``cephfs-data-scan init``
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When ``init`` writes a new root inode, it builds the fragment tree from the
+dirfrag objects of the root directory. Each dirfrag object with a readable
+fnode becomes a leaf of the fragment tree. The tool examines the dirfrags to
+a depth of 12 bits, which is 4096 dirfrags. If the root directory is
+fragmented, the tool prints a message of this form::
+
+    Root directory: found <n> dirfrag objects, using fragment tree <tree>
+
+If some of these objects have a corrupt fnode, the message also gives their
+number. For each leaf that has no dirfrag object, the tool writes an empty
+dirfrag and prints ``Created blank dirfrag <frag> of 0x1``.
+
+If the object ``1.00000000`` still has a readable fnode, ``init`` selects a
+fragment tree with one dirfrag. This can occur if the MDS stopped after it
+committed a split of the root directory, but before it removed the old
+object. ``recover_dentries`` can also write entries into ``1.00000000`` if
+the journal has events from before a split. Before you run ``init
+--force-init`` after the loss of the root inode object, examine the objects
+``1.*`` of the metadata pool.
+
+``init`` writes a new root inode only if the root inode object is missing.
+To replace a corrupt root inode object, use ``init --force-init``. This
+command also writes a new inode for the MDS directory of rank 0 (``~mds0``).
+The new root inode does not keep the attributes and the snapshots of the old
+root inode.
+
+``cephfs-data-scan scan_frags``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``scan_frags`` repairs the dirfrags of directories. Before it examines the
+other dirfrags, it compares the fragment tree in the root inode object with
+the dirfrag objects of the root directory. If each leaf of the fragment tree
+has a readable fnode, the tool prints nothing about the root directory.
+Otherwise, the tool prints one of these messages:
+
+- ``Root directory: keeping fragment tree <tree>``. The dirfrag objects do not
+  give a better fragment tree, so the tool keeps the fragment tree.
+- ``Root directory: dirfrag <frag> has a readable fnode, but it is not a leaf
+  of fragment tree <tree> of the dirfrag objects``. The tool then keeps the
+  fragment tree of the root inode object.
+- ``Root directory: dirfrag <frag> has a corrupt fnode, but it is not a leaf
+  of fragment tree <tree> of the dirfrag objects``. The tool then keeps the
+  fragment tree of the root inode object. Without ``--force-corrupt``, the
+  tool stops (see `Corrupt fnodes`_).
+- ``Root directory: fragment tree <old> does not agree with the <n> dirfrag
+  objects, writing fragment tree <new>``. The tool writes the new fragment
+  tree to the root inode object. It keeps the other fields of the inode.
+
+Then the tool writes an empty dirfrag for each leaf that has no dirfrag
+object.
+
+If the root inode object is missing, ``scan_frags`` stops with the message
+``Some or all system inodes are absent``. Run ``init`` first. If the root
+inode object is corrupt, ``scan_frags`` prints this message and continues
+with the other dirfrags::
+
+    Root directory: the inode object 1.00000000.inode is missing or corrupt (<error>). The fragment tree of the root directory was not examined. 'cephfs-data-scan init' writes a new root inode (use 'init --force-init' if the object is corrupt).
+
+``cephfs-data-scan scan_inodes`` and ``scan_links``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Before ``scan_inodes`` and ``scan_links`` change an object, they examine each
+leaf of the fragment tree in the root inode object. For each leaf with no
+readable dirfrag object, they print a message of this form::
+
+    Root directory: the object 1.<frag> of leaf <frag> does not exist.
+
+The message ends with ``has no fnode`` or ``has a corrupt fnode`` in place of
+``does not exist`` if that applies. Then they print a summary of this form::
+
+    Root directory: <n> of <m> leaves of fragment tree <tree> in 1.00000000.inode have no readable dirfrag object. Run 'cephfs-data-scan scan_frags' to repair the fragment tree and the dirfrags of the root directory.
+
+Then ``scan_inodes`` stops with ``scan_inodes: the root directory is not ready
+for injections``, and ``scan_links`` stops with ``scan_links: the fragment
+tree of the root directory does not agree with its dirfrag objects``. They
+change nothing. Run ``scan_frags``, and then run the command again. If the
+object of a leaf does not exist, ``scan_links`` tells you to run
+``scan_frags``, ``scan_extents``, and ``scan_inodes`` first. Only
+``scan_extents`` and ``scan_inodes`` recover the entries of a lost object.
+
+If the root inode object is missing or corrupt, ``scan_inodes`` stops and
+tells you to run ``init`` or ``init --force-init``. In this case,
+``scan_links`` examines each dirfrag object of the root directory.
+
+``scan_inodes`` never creates a dirfrag of the root directory. If the dirfrag
+for an entry has no readable fnode, the tool does not inject the entry. It
+prints a message of this form, with the repair command::
+
+    Root directory: cannot inject into dirfrag <frag>: the object 1.<frag> does not exist.
+
+``scan_links`` ignores a dirfrag object of the root directory that is not a
+leaf of the fragment tree, and prints a message about it. The MDS does not
+read such an object. If a dentry in such an object does not decode,
+``scan_links`` does these steps in that run:
+
+- It keeps the remote dentries that have no primary dentry.
+- It does not lower a link count that is too high.
+- It keeps the snapshots of the snapshot table that no other dentry refers
+  to.
+
+Thus, strays and snapshot IDs can stay. Run ``scan_links`` again after you
+repair the object.
+
+Exit status
+~~~~~~~~~~~
+
+``scan_inodes``, ``scan_links``, and a ``scan_frags`` worker other than 0 can
+stop because a leaf of the root directory has no readable dirfrag object. Then
+the exit status is 251. When ``scan_frags`` stops at a corrupt fnode, the exit
+status is 234. Other errors give other exit statuses. Read the messages on
+standard error to find the cause.
+
+Corrupt fnodes
+~~~~~~~~~~~~~~
+
+If a leaf of the root directory has a corrupt fnode, ``init`` and
+``scan_frags`` stop with a message of this form::
+
+    Dirfrag <frag> of 0x1 has a corrupt fnode. Run 'cephfs-data-scan scan_frags --force-corrupt' to overwrite it.
+
+For ``init``, the message names ``cephfs-data-scan init --force-init
+--force-corrupt``. With ``--force-corrupt``, the tool writes a new fnode for
+the dirfrag. The entries of the dirfrag stay in the object. The tool examines
+each leaf before it writes a dirfrag. A run that stops at a corrupt fnode
+writes no dirfrag object, but it can write the root inode object first.
+
+If the corrupt leaf is not a leaf of the fragment tree of the dirfrag objects,
+``scan_frags`` stops with a message that starts with ``Root directory: a leaf
+of fragment tree <tree> has a corrupt fnode``. The message gives two repairs.
+Select one of them:
+
+- ``cephfs-data-scan scan_frags --force-corrupt`` keeps the fragment tree of
+  the root inode object, and writes a new fnode for each corrupt leaf.
+- ``cephfs-data-scan init --force-init`` writes a new root inode with the
+  fragment tree of the dirfrag objects. Add ``--force-corrupt`` if a leaf of
+  this fragment tree has a corrupt fnode.
+
+Each repair hides the entries of the dirfrag objects that are not leaves of
+the selected fragment tree.
+
+Other tools and limits
+~~~~~~~~~~~~~~~~~~~~~~
+
+- ``first-damage.py`` examines each dirfrag object ``1.<frag>`` of the root
+  directory.
+- After ``ceph fs reset`` or ``ceph fs new --recover``, the file system has the
+  incompat feature ``fragmented root directory`` at the latest when an MDS
+  daemon of this release takes rank 0.
+- If a dirfrag object of the root directory is damaged, the rank that reads
+  the object is marked damaged. This rank can be a rank other than 0.
+- ``cephfs-meta-injection`` cannot read or change entries directly in a
+  fragmented root directory. It also cannot change an entry of a fragmented
+  directory that is directly in a fragmented root directory. It stops with an
+  error and writes nothing.
+- The tools do not find a fragment tree in the root inode object that is older
+  than the dirfrag objects, if each of its leaves has a readable dirfrag
+  object. The MDS then reads only these leaves.
+- If the journal has events from before a split or a merge of the root
+  directory, ``recover_dentries`` writes their entries into the old dirfrag
+  objects. ``scan_links`` ignores such an object.
+- ``ceph tell mds.<fs_name>:<rank> export dir`` does not export a fragmented
+  directory, for example a fragmented root directory.
 
 Known Limitations And Pitfalls
 ------------------------------
@@ -522,6 +771,10 @@ at recovery since the existing metadata pool would not be modified.
    .. prompt:: bash #
 
       cephfs-journal-tool --rank=<fs_name>:0 event recover_dentries list --alternate-pool cephfs_recovery_meta
+
+   After a split of the root directory, ``recover_dentries`` can write entries
+   into dirfrag objects ``1.<frag>`` that the new root directory does not read.
+   See the limit for ``recover_dentries`` in `Other tools and limits`_.
 
 #. After recovery, some recovered directories will have incorrect statistics.
    Ensure that the parameters ``mds_verify_scatter`` and

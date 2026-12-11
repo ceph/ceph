@@ -123,3 +123,6 @@ Using first-damage.py
       head (in the current hierarchy). The inode's linkage will be lost. The
       inode may however be recoverable in ``lost+found`` during a future
       data-scan recovery.
+
+``first-damage.py`` also examines each dirfrag object of a fragmented root
+directory (see :ref:`cephfs-dr-fragmented-root`).
