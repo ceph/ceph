@@ -410,7 +410,8 @@ class CephadmUpgrade:
         'UPGRADE_INVALID_CRUSH_BUCKET',
         'UPGRADE_OSD_NO_VERSION',
         'UPGRADE_KEY_ROTATION',
-        'UPGRADE_INCOMPATIBLE_HOST_CPU'
+        'UPGRADE_INCOMPATIBLE_HOST_CPU',
+        'UPGRADE_HEALTH_ERROR'
     ]
 
     def __init__(self, mgr: "CephadmOrchestrator"):
@@ -837,6 +838,65 @@ class CephadmUpgrade:
         if f'retval: {-errno.ENOENT}' not in msg:
             return False
         return 'no osds found in crush bucket' in msg or 'has no children' in msg
+
+    @staticmethod
+    def is_mon_error_for_fs_health_warning(err: MonCommandFailed) -> bool:
+        """
+        ``fs set <fs> max_mds`` EPERM: the mon refuses to change max_mds while
+        an MDS health warning (e.g. MDS_CLIENT_RECALL) is active.
+        """
+        msg = str(err)
+        if f'retval: {-errno.EPERM}' not in msg:
+            return False
+        return 'file system health warning' in msg.lower()
+
+    def _build_generic_health_alert(
+        self,
+        err: MonCommandFailed,
+        action: str,
+        remediation_cmd: str,
+        warning_prefixes: Tuple[str, ...] = ('MDS_', 'FS_'),
+    ) -> dict:
+        """
+        Build an UPGRADE_HEALTH_ERROR alert body tailored to the specific mon
+        command that was rejected, while keeping the alert id itself generic
+        and reusable by any future "blocked by an active health warning" case.
+
+        :param action: human-readable description of what the upgrade was
+            trying to do, e.g. "scale filesystem 'cephfs1' down to max_mds=1"
+        :param remediation_cmd: the exact command an operator can run to
+            override the mon's safety check once they accept the risk
+        :param warning_prefixes: health check id prefixes relevant to this
+            source's safety gate (only these are surfaced, so an unrelated
+            warning sharing the same window doesn't mislead the operator)
+        """
+        health_checks = json.loads(self.mgr.get('health')['json']).get('checks', {})
+        active_warnings = {
+            name: check for name, check in health_checks.items()
+            if name.startswith(warning_prefixes)
+        }
+        # Describe each active warning using its own real severity and
+        # message from the health report, rather than guessing at how
+        # serious or transient it is -- that varies per warning (e.g. a
+        # metadata-damage warning needs repair, a client-recall warning
+        # usually clears on its own) and the source already knows which.
+        warning_lines = [
+            f'{name} ({check.get("severity", "unknown")}): '
+            f'{check.get("summary", {}).get("message", "no summary available")}'
+            for name, check in sorted(active_warnings.items())
+        ] or ['No active health warning matching this rejection was found.']
+        return {
+            'severity': 'error',
+            'summary': f'Upgrade: could not {action}; blocked by an active health warning',
+            'count': 1,
+            'detail': [
+                str(err),
+                *warning_lines,
+                'See `ceph health detail` for guidance on the warning(s) above, then '
+                f'resume the upgrade (`ceph orch upgrade resume`), or override manually '
+                f'if you accept the risk: `{remediation_cmd}`.',
+            ],
+        }
 
     def _should_skip_cephx_health_mutes(self) -> bool:
         """Checked before muting: on a cluster that is already fully on aes256k the
@@ -1787,7 +1847,7 @@ class CephadmUpgrade:
                 if fscid not in self.upgrade_state.fs_original_allow_standby_replay:
                     self.upgrade_state.fs_original_allow_standby_replay[fscid] = True
                     self._save_upgrade_state()
-                ret, out, err = self.mgr.check_mon_command({
+                self.mgr.check_mon_command({
                     'prefix': 'fs set',
                     'fs_name': fs_name,
                     'var': 'allow_standby_replay',
@@ -1803,15 +1863,13 @@ class CephadmUpgrade:
                             len(mdsmap['up']) > 0:
                         self.mgr.log.info(f'Upgrade: failing fs {fs_name} for '
                                           f'rapid multi-rank mds upgrade')
-                        ret, out, err = self.mgr.check_mon_command({
+                        # Note: check_mon_command() raises MonCommandFailed on
+                        # any non-zero retval, so a returned result here is
+                        # always a success; there is no failure case to check.
+                        self.mgr.check_mon_command({
                             'prefix': 'fs fail',
                             'fs_name': fs_name
                         })
-                        if ret != 0:
-                            self.mgr.log.error(
-                                'Upgrade: fs fail for %s failed: %s', fs_name, err)
-                            continue_upgrade = False
-                            continue
                         continue_upgrade = False
                         continue
                     # fs already failed: fall through to wait for in-rank active
@@ -1823,12 +1881,22 @@ class CephadmUpgrade:
                         self.upgrade_state.fs_original_max_mds[fscid] = \
                             mdsmap['max_mds']
                         self._save_upgrade_state()
-                    ret, out, err = self.mgr.check_mon_command({
-                        'prefix': 'fs set',
-                        'fs_name': fs_name,
-                        'var': 'max_mds',
-                        'val': '1',
-                    })
+                    try:
+                        self.mgr.check_mon_command({
+                            'prefix': 'fs set',
+                            'fs_name': fs_name,
+                            'var': 'max_mds',
+                            'val': '1',
+                        })
+                    except MonCommandFailed as err:
+                        if not self.is_mon_error_for_fs_health_warning(err):
+                            raise
+                        self._fail_upgrade('UPGRADE_HEALTH_ERROR', self._build_generic_health_alert(
+                            err,
+                            action=f"scale filesystem {fs_name!r} down to max_mds=1",
+                            remediation_cmd=f"ceph fs set {fs_name} max_mds 1 --yes-i-really-mean-it",
+                        ))
+                        return False
                     continue_upgrade = False
                     continue
 
@@ -2612,7 +2680,8 @@ class CephadmUpgrade:
                 else:
                     raise
 
-    def _complete_mds_upgrade(self) -> None:
+    def _complete_mds_upgrade(self) -> bool:
+        """Returns False if paused by a health-warning rejection, like _prepare_for_mds_upgrade."""
         assert self.upgrade_state is not None
         if self.upgrade_state.fail_fs:
             for fs in self.mgr.get("fs_map")['filesystems']:
@@ -2620,7 +2689,7 @@ class CephadmUpgrade:
                 self.mgr.log.info('Upgrade: Setting filesystem '
                                   f'{fs_name} Joinable')
                 try:
-                    ret, _, err = self.mgr.check_mon_command({
+                    self.mgr.check_mon_command({
                         'prefix': 'fs set',
                         'fs_name': fs_name,
                         'var': 'joinable',
@@ -2641,16 +2710,31 @@ class CephadmUpgrade:
                 fscid = fs["id"]
                 fs_name = fs['mdsmap']['fs_name']
                 new_max = self.upgrade_state.fs_original_max_mds.get(fscid, 1)
-                if new_max > 1:
+                # Skip if already at new_max (e.g. a manual override before resuming) --
+                # the mon's health-warning gate rejects on the warning alone, so a
+                # no-op resend would re-trip it. Mirrors the scale-down side's guard.
+                if new_max > 1 and fs['mdsmap'].get('max_mds') != new_max:
                     self.mgr.log.info('Upgrade: Scaling up filesystem %s max_mds to %d' % (
                         fs_name, new_max
                     ))
-                    ret, _, err = self.mgr.check_mon_command({
-                        'prefix': 'fs set',
-                        'fs_name': fs_name,
-                        'var': 'max_mds',
-                        'val': str(new_max),
-                    })
+                    try:
+                        self.mgr.check_mon_command({
+                            'prefix': 'fs set',
+                            'fs_name': fs_name,
+                            'var': 'max_mds',
+                            'val': str(new_max),
+                        })
+                    except MonCommandFailed as err:
+                        if not self.is_mon_error_for_fs_health_warning(err):
+                            raise
+                        self._fail_upgrade('UPGRADE_HEALTH_ERROR', self._build_generic_health_alert(
+                            err,
+                            action=f"restore filesystem {fs_name!r} to max_mds={new_max}",
+                            remediation_cmd=(
+                                f"ceph fs set {fs_name} max_mds {new_max} --yes-i-really-mean-it"
+                            ),
+                        ))
+                        return False
 
             self.upgrade_state.fs_original_max_mds = {}
             self._save_upgrade_state()
@@ -2663,7 +2747,7 @@ class CephadmUpgrade:
                     self.mgr.log.info('Upgrade: Enabling allow_standby_replay on filesystem %s' % (
                         fs_name
                     ))
-                    ret, _, err = self.mgr.check_mon_command({
+                    self.mgr.check_mon_command({
                         'prefix': 'fs set',
                         'fs_name': fs_name,
                         'var': 'allow_standby_replay',
@@ -2672,6 +2756,7 @@ class CephadmUpgrade:
 
             self.upgrade_state.fs_original_allow_standby_replay = {}
             self._save_upgrade_state()
+        return True
 
     def _is_current_crush_bucket_upgrade_done(
         self,
@@ -3172,8 +3257,12 @@ class CephadmUpgrade:
                 self._complete_osd_upgrade(target_major, target_major_name)
 
             # complete mds upgrade?
-            if daemon_type == 'mds':
-                self._complete_mds_upgrade()
+            if daemon_type == 'mds' and not self._complete_mds_upgrade():
+                # A health-warning rejection paused us (UPGRADE_HEALTH_ERROR):
+                # stop this tick here rather than falling through to
+                # _mark_upgrade_complete() below, which would drop
+                # fs_original_max_mds and leave the restore unfinished.
+                return
 
             # Make sure all metadata is up to date before saying we are done upgrading this daemon type
             if self.mgr.use_agent and not self.mgr.cache.all_host_metadata_up_to_date():
