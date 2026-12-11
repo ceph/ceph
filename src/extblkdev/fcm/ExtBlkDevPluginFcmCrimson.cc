@@ -41,6 +41,9 @@
 #include "include/compat.h"
 #include "include/container_ios.h"
 #include "common/ceph_context.h"
+// Crimson keeps its own registry in its own namespace; see
+// crimson/common/plugin_registry.h for why it cannot share the classic one.
+#include "crimson/common/plugin_registry.h"
 
 #include <cstring>
 #include <dirent.h>
