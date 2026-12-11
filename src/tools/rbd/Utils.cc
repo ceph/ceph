@@ -1209,6 +1209,11 @@ int mgr_command(librados::Rados& rados, const std::string& cmd,
   if (out_bl.length() != 0) {
     (*out_os) << out_bl.c_str();
   }
+  // a command that succeeds can still have something to report, e.g.
+  // that a schedule to be removed did not exist
+  if (!outs.empty()) {
+    (*err_os) << "rbd: " << outs << std::endl;
+  }
 
   return 0;
 }
