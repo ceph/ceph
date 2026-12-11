@@ -1547,12 +1547,90 @@ bool DataScan::valid_ino(inodeno_t ino) const
     || ino == CEPH_INO_LOST_AND_FOUND;
 }
 
+namespace {
+// SnapServer does not give its snapshots: scan_links reads them here
+class ScanLinksSnapServer : public SnapServer {
+public:
+  const std::map<snapid_t, SnapInfo> &get_snaps() const { return snaps; }
+};
+} // namespace
+
 int DataScan::scan_links()
 {
   MetadataDriver* metadata_driver = dynamic_cast<MetadataDriver*>(driver);
   if (!metadata_driver) {
     derr << "Unexpected --output-dir option for scan_links" << dendl;
     return -EINVAL;
+  }
+
+  // A dirfrag object of the root directory that is not a leaf of the
+  // fragment tree of the root holds no dentries that the MDS reads: for
+  // example the object 1.00000000 after a split, into which
+  // "cephfs-journal-tool event recover_dentries" can write the dentries
+  // of old journal events. A dentry there can have the same inode and
+  // version as the live dentry in a leaf. Then the rule for duplicate
+  // primary dentries below can keep the old dentry and remove the live
+  // one. Ignore such objects, and do not change them.
+  //
+  // If the fragment tree in the inode object of the root is older than
+  // the dirfrag objects, the live dentries can be in objects that are not
+  // leaves of that tree. Then the remote dentries to their inodes, and
+  // their snapshots, look lost. Stop before any change if a leaf of the
+  // tree has no readable fnode: "scan_frags" repairs the tree first. If
+  // the object of a leaf is lost, only "scan_inodes" recovers the primary
+  // dentries of that object: without them, this command removes the
+  // remote dentries to their inodes.
+  fragtree_t root_tree;
+  bool have_root_tree = false;
+  {
+    InodeStore root;
+    int r = read_base_inode(CEPH_INO_ROOT, &root);
+    if (r == 0) {
+      bool leaf_missing = false;
+      r = check_root_leaves(root.dirfragtree, &leaf_missing);
+      if (r < 0) {
+        if (r == -EUCLEAN && leaf_missing) {
+          std::cerr << "scan_links: the fragment tree of the root directory"
+                    << " does not agree with its dirfrag objects, and the"
+                    << " object of a leaf does not exist. If that object is"
+                    << " lost, only 'scan_extents' and 'scan_inodes' recover"
+                    << " its entries: run 'cephfs-data-scan scan_frags', then"
+                    << " 'scan_extents' and 'scan_inodes', then 'scan_links'"
+                    << " again. Nothing was changed." << std::endl;
+        } else if (r == -EUCLEAN) {
+          std::cerr << "scan_links: the fragment tree of the root directory"
+                    << " does not agree with its dirfrag objects. Repair it,"
+                    << " then run 'scan_links' again. Nothing was changed."
+                    << std::endl;
+        } else {
+          std::cerr << "scan_links: cannot examine the root directory ("
+                    << cpp_strerror(r) << "). Nothing was changed."
+                    << std::endl;
+        }
+        // -EUCLEAN gives the exit status 139, which a shell also shows for
+        // a death by SIGSEGV
+        return r == -EUCLEAN ? -EIO : r;
+      }
+      root_tree = root.dirfragtree;
+      have_root_tree = true;
+      dout(10) << "fragment tree of the root: " << std::as_const(root_tree)
+               << dendl;
+    } else if (r != -ENOENT && r != -EINVAL) {
+      // A read error: the inode object can be intact. Do not examine each
+      // dirfrag object as a leaf. Return -EUCLEAN as -EIO, as above.
+      std::cerr << "scan_links: cannot examine the root directory ("
+                << cpp_strerror(r) << "). Nothing was changed." << std::endl;
+      return r == -EUCLEAN ? -EIO : r;
+    } else {
+      // The inode object is missing or does not decode
+      const object_t oid =
+        InodeStore::get_object_name(CEPH_INO_ROOT, frag_t(), ".inode");
+      std::cerr << "scan_links: cannot read the inode object " << oid.name
+                << " of the root directory (" << cpp_strerror(r) << ")."
+                << " The fragment tree of the root directory is not known:"
+                << " each dirfrag object of the root directory is examined."
+                << std::endl;
+    }
   }
 
   // Initialize progress tracking
@@ -1631,6 +1709,134 @@ int DataScan::scan_links()
   // _eval_stray_remote nlink >= 1 assertion.
   std::set<inodeno_t> stale_stray_inodes;
 
+  // The dirfrag objects of the root that are not leaves can hold live
+  // dentries too: the fragment tree of the root can be older than the
+  // dirfrag objects, also when each leaf has a readable fnode (for
+  // example after a merge, if the MDS did not remove the objects of the
+  // old leaves). Do not use these dentries in the rule for duplicate
+  // primary dentries, and change nothing in these objects. But keep a
+  // remote dentry to an inode of these objects, keep the inode numbers
+  // and the snapshots of these objects in the tables, and do not lower a
+  // link count below the count with the remote dentries of these objects.
+  interval_set<uint64_t> not_leaf_inos;
+  map<snapid_t, SnapInfo> not_leaf_snaps;
+  // The number of remote dentries to each inode in these objects
+  map<inodeno_t, int> not_leaf_remote_links;
+  // True if a dentry in these objects does not decode
+  bool not_leaf_bad_dentry = false;
+  // The dentry can be the only primary dentry of an inode
+  auto not_leaf_bad = [&](const std::string &oid, const std::string &dname,
+                          const std::string &reason) {
+    std::cerr << "scan_links: cannot decode the dentry " << dname
+              << " in the object " << oid << ", which is not a leaf of"
+              << " the fragment tree of the root directory (" << reason
+              << "). Remote dentries with no primary dentry are kept."
+              << std::endl;
+    not_leaf_bad_dentry = true;
+  };
+  auto scan_not_leaf = [&](const std::string &oid,
+                           const std::map<std::string, bufferlist> &items) {
+    for (const auto &[key, bl] : items) {
+      string dname;
+      snapid_t last;
+      dentry_key_t::decode_helper(key, dname, last);
+      if (last != CEPH_NOSNAP) {
+        if (last > last_snap)
+          last_snap = last;
+        continue;
+      }
+      try {
+        auto q = bl.cbegin();
+        snapid_t dnfirst;
+        decode(dnfirst, q);
+        if (dnfirst <= CEPH_MAXSNAP && dnfirst - 1 > last_snap)
+          last_snap = dnfirst - 1;
+        char dentry_type;
+        decode(dentry_type, q);
+        if (dentry_type == 'L' || dentry_type == 'l') {
+          inodeno_t ino;
+          unsigned char d_type;
+          mempool::mds_co::string alternate_name;
+          CDentry::decode_remote(dentry_type, ino, d_type, alternate_name, q);
+          not_leaf_remote_links[ino]++;
+          continue;
+        } else if (dentry_type != 'I' && dentry_type != 'i') {
+          not_leaf_bad(oid, dname,
+                       fmt::format("unknown dentry type {:#x}",
+                                   static_cast<unsigned char>(dentry_type)));
+          continue;
+        }
+        InodeStore inode;
+        if (dentry_type == 'i') {
+          mempool::mds_co::string alternate_name;
+          DECODE_START(2, q);
+          if (struct_v >= 2)
+            decode(alternate_name, q);
+          inode.decode(q);
+          DECODE_FINISH(q);
+        } else {
+          inode.decode_bare(q);
+        }
+        const inodeno_t ino = inode.inode->ino;
+        if (!not_leaf_inos.contains(ino, 1))
+          not_leaf_inos.insert(ino);
+        if (inode.snap_blob.length()) {
+          sr_t srnode;
+          auto p = inode.snap_blob.cbegin();
+          decode(srnode, p);
+          for (const auto &[snapid, info] : srnode.snaps) {
+            if (info.ino == ino && info.snapid == snapid)
+              not_leaf_snaps.emplace(snapid, info);
+          }
+          if (!srnode.past_parents.empty()) {
+            snapid_t last = srnode.past_parents.rbegin()->first;
+            if (last + 1 > snaprealm_v2_since)
+              snaprealm_v2_since = last + 1;
+          }
+        }
+        if (inode.old_inodes && !inode.old_inodes->empty()) {
+          auto _last_snap = inode.old_inodes->rbegin()->first;
+          if (_last_snap > last_snap)
+            last_snap = _last_snap;
+        }
+      } catch (const buffer::error &err) {
+        not_leaf_bad(oid, dname, err.what());
+      }
+    }
+  };
+
+  // Return the link count to write for the inode `ino` with `nlink`
+  // dentries in the leaves and the link count `has`, or -1 if `has` can
+  // stay. A remote dentry in a dirfrag object of the root that is not a
+  // leaf can be live: never write a link count below the count with these
+  // dentries. A link count that is too high only keeps a stray inode, but
+  // a link count that is too low can lose data. If a dentry in these
+  // objects does not decode, it can be a remote dentry too: then lower no
+  // link count.
+  bool high_nlink_kept = false;
+  auto nlink_to_write = [&](inodeno_t ino, int nlink, int has) {
+    auto it = not_leaf_remote_links.find(ino);
+    const int max_nlink =
+      nlink + (it == not_leaf_remote_links.end() ? 0 : it->second);
+    if (has >= nlink && has <= max_nlink) {
+      return -1;
+    }
+    if (has > max_nlink && not_leaf_bad_dentry) {
+      dout(4) << "keeping link count " << has << " of " << ino
+              << ", expected " << max_nlink << dendl;
+      if (!high_nlink_kept) {
+        std::cerr << "scan_links: a dentry in a dirfrag object of the root"
+                  << " directory that is not a leaf does not decode. Link"
+                  << " counts that are too high are not lowered in this run"
+                  << " (for example ino " << ino << ": link count " << has
+                  << ", expected " << max_nlink << ")." << std::endl;
+        high_nlink_kept = true;
+      }
+      return -1;
+    }
+    return max_nlink;
+  };
+
   enum {
     SCAN_INOS = 1,
     CHECK_LINK,
@@ -1659,12 +1865,33 @@ int DataScan::scan_links()
         continue;
       }
 
+      // See above: the first step reads a dirfrag object of the root that
+      // is not a leaf, the second step skips it
+      const bool not_leaf = dir_ino == CEPH_INO_ROOT && have_root_tree &&
+                            !root_tree.is_leaf(frag_t(frag_id));
+      if (not_leaf && step == CHECK_LINK) {
+        continue;
+      }
+
       std::map<std::string, bufferlist> items;
       r = metadata_io.omap_get_vals(oid, "", (uint64_t)-1, &items);
       if (r < 0) {
         derr << "Error getting omap from '" << oid << "': " << cpp_strerror(r)
              << dendl;
         return r;
+      }
+
+      if (not_leaf) {
+        if (!items.empty()) {
+          std::cerr << "scan_links: ignoring the object " << oid << " with "
+                    << items.size() << " dentries: dirfrag "
+                    << frag_t(frag_id) << " is not a leaf of the fragment"
+                    << " tree " << std::as_const(root_tree)
+                    << " of the root directory."
+                    << std::endl;
+        }
+        scan_not_leaf(oid, items);
+        continue;
       }
 
       for (auto& p : items) {
@@ -1754,7 +1981,8 @@ int DataScan::scan_links()
 		  nlink = r->second;
 		if (!MDS_INO_IS_STRAY(dir_ino))
 		  nlink++;
-		if (inode.inode->nlink != nlink) {
+		nlink = nlink_to_write(ino, nlink, inode.inode->nlink);
+		if (nlink >= 0) {
 		  derr << "Bad nlink on " << ino << " expected " << nlink
 		       << " has " << inode.inode->nlink << dendl;
 		  bad_nlink_inos[ino] = link_info_t(dir_ino, frag_id, dname, inode.inode);
@@ -1831,7 +2059,21 @@ int DataScan::scan_links()
             if (step == SCAN_INOS) {
               remote_links[ino]++;
             } else if (step == CHECK_LINK) {
-              if (!used_inos.contains(ino, 1)) {
+              if (!used_inos.contains(ino, 1) &&
+                  not_leaf_inos.contains(ino, 1)) {
+                derr << "Remote link dentry 0x" << std::hex << dir_ino
+                     << std::dec << "/" << dname << ": the primary dentry of"
+                     << " ino " << ino << " is only in a dirfrag object of"
+                     << " the root directory that is not a leaf. Keeping the"
+                     << " remote dentry." << dendl;
+              } else if (!used_inos.contains(ino, 1) && not_leaf_bad_dentry) {
+                derr << "Remote link dentry 0x" << std::hex << dir_ino
+                     << std::dec << "/" << dname << ": no primary dentry of"
+                     << " ino " << ino << " was found, but a dentry in a"
+                     << " dirfrag object of the root directory that is not a"
+                     << " leaf does not decode. Keeping the remote dentry."
+                     << dendl;
+              } else if (!used_inos.contains(ino, 1)) {
                 derr << "Bad remote link dentry 0x" << std::hex << dir_ino
                      << std::dec << "/" << dname << ", ino " << ino
                      << " not found" << dendl;
@@ -1864,6 +2106,11 @@ int DataScan::scan_links()
       }
     }
   }
+
+  // The inodes of the dirfrag objects of the root that are not leaves
+  // count for the inode tables too
+  used_inos.union_of(not_leaf_inos);
+  not_leaf_inos.clear();
 
   map<unsigned, uint64_t> max_ino_map;
   {
@@ -1945,7 +2192,8 @@ int DataScan::scan_links()
     if (!MDS_INO_IS_STRAY(newest.dirino))
       nlink++;
 
-    if (nlink != newest.nlink) {
+    nlink = nlink_to_write(p.first, nlink, newest.nlink);
+    if (nlink >= 0) {
       derr << "Dup primaries - Bad nlink on " << p.first << " expected "
            << nlink << " has " << newest.nlink << dendl;
       bad_nlink_inos[p.first] = newest;
@@ -1967,6 +2215,12 @@ int DataScan::scan_links()
           last_snap = pi->snap_seq;
       }
     });
+
+    // The snapshots of the dirfrag objects of the root that are not
+    // leaves. For the same snapshot, the dentries of the leaves win.
+    snaps.insert(make_move_iterator(begin(not_leaf_snaps)),
+                 make_move_iterator(end(not_leaf_snaps)));
+    not_leaf_snaps.clear();
 
     if (!snaps.empty()) {
       if (snaps.rbegin()->first > last_snap)
@@ -2071,13 +2325,30 @@ int DataScan::scan_links()
   dout(10) << "updating snaptable" << dendl;
 
   {
-    SnapServer snaptable;
+    ScanLinksSnapServer snaptable;
     snaptable.set_rank(0);
     bool dirty = false;
     int r = metadata_driver->load_table(&snaptable);
     if (r < 0) {
       snaptable.reset_state();
       dirty = true;
+    } else if (not_leaf_bad_dentry) {
+      // A dentry in a dirfrag object of the root that is not a leaf does
+      // not decode. It can be the dentry of a snaprealm: keep each snapshot
+      // of the table that no dentry gave. The cost is a snapshot that
+      // stays in the table, not a lost snapshot.
+      std::ostringstream kept;
+      for (const auto &[snapid, info] : snaptable.get_snaps()) {
+        if (snaps.emplace(snapid, info).second) {
+          kept << " " << snapid.val;
+        }
+      }
+      if (!kept.str().empty()) {
+        std::cerr << "scan_links: a dentry in a dirfrag object of the root"
+                  << " directory that is not a leaf does not decode. Keeping"
+                  << " the snapshots of the snap table that no other dentry"
+                  << " refers to:" << kept.str() << "." << std::endl;
+      }
     }
     if (snaptable.force_update(last_snap, snaprealm_v2_since, snaps))
       dirty = true;
@@ -2781,11 +3052,28 @@ int MetadataDriver::get_frag_of(
   // The primary dentry for dirino
   InodeStore existing_dentry;
 
+  // A base parent (the root directory) has its fragment tree in its inode
+  // object: read the dentry from the dirfrag that this fragment tree
+  // gives. Do not read the dirfrag 0/0 first: after a split of the root,
+  // the object 1.00000000 is not a leaf, and it can hold old dentries
+  // (from "cephfs-journal-tool event recover_dentries"). If the inode
+  // object is not readable, try the dirfrag 0/0, as for other parents.
+  frag_t first_frag;
+  bool first_frag_known = false;
+  if (MDS_INO_IS_BASE(parent_ino)) {
+    r = get_frag_of(parent_ino, parent_dname, &first_frag, depth + 1);
+    if (r == 0) {
+      first_frag_known = true;
+    } else if (r != -ENOENT) {
+      return r;
+    }
+  }
+
   // See if we can find ourselves in dirfrag zero of the parent: this
   // is a fast path that avoids needing to go further up the tree
   // if the parent isn't fragmented (worst case we would have to
   // go all the way to the root)
-  r = read_dentry(parent_ino, frag_t(), parent_dname, &existing_dentry);
+  r = read_dentry(parent_ino, first_frag, parent_dname, &existing_dentry);
   if (r >= 0) {
     // Great, fast path: return the fragtree from here
     if (existing_dentry.inode->ino != dirino) {
@@ -2798,6 +3086,10 @@ int MetadataDriver::get_frag_of(
     *result_ft = existing_dentry.pick_dirfrag(target_dname);
     dout(20) << "frag is " << *result_ft << dendl;
     return 0;
+  } else if (r == -ENOENT && first_frag_known) {
+    // The dentry is not in the dirfrag that the fragtree of the base
+    // parent gives
+    return -ENOENT;
   } else if (r == -ENOENT) {
     // Dentry not present in 0th frag, must read parent's fragtree
     if (depth >= GET_FRAG_OF_MAX_DEPTH) {
