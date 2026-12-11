@@ -243,8 +243,14 @@ static bool uses_async_ll(const BenchConfig& config)
   return config.async_io || config.zero_copy;
 }
 
-// Zero-copy async slot: write payload is wrap_static of write_buf (stable until
-// callback); read completion owns a ceph_bufferlist that we put after iovec touch.
+static bool conf_bool_is_on(const std::string& v)
+{
+  return v == "1" || v == "true" || v == "True" || v == "yes" || v == "on";
+}
+
+// Zero-copy async slot: write path allocates a ceph_bufferlist, copies from
+// write_buf into it, then ceph_ll_async_write consumes the handle; read
+// completion owns a ceph_bufferlist that we put after iovec touch.
 struct ZeroCopyIOContext {
   struct ceph_io_completion comp{};
   std::vector<char> write_buf;
@@ -330,6 +336,23 @@ int setup_mount(struct ceph_mount_info **cmount, const BenchConfig& config, std:
     if (int rc = ceph_conf_set(*cmount, "client_oc", config.client_oc.c_str()); rc < 0) {
       out_stream << "Failed to set client_oc option: " << strerror(-rc) << endl;
       return cleanup_on_fail(rc);
+    }
+  }
+
+  // Zero-copy is Filer-only: refuse ObjectCacher before init instead of failing
+  // later with -EOPNOTSUPP on each submit.
+  if (config.zero_copy) {
+    char oc_buf[32] = {0};
+    if (int rc = ceph_conf_get(*cmount, "client_oc", oc_buf, sizeof(oc_buf));
+        rc < 0) {
+      out_stream << "Failed to get client_oc option: " << strerror(-rc) << endl;
+      return cleanup_on_fail(rc);
+    }
+    if (conf_bool_is_on(oc_buf)) {
+      out_stream << "Error: --zero-copy is incompatible with client_oc "
+                    "(ObjectCacher); pass --client-oc 0"
+                 << endl;
+      return cleanup_on_fail(-EINVAL);
     }
   }
 
@@ -2354,7 +2377,8 @@ int main(int argc, char **argv) {
     ("progress-interval", po::value<int>(&config.progress_interval)->default_value(10), "Progress update interval in percent (1-100)")
     ("async-io", po::bool_switch(&config.async_io), "Use asynchronous I/O with ceph_ll_nonblocking_readv_writev")
     ("zero-copy", po::bool_switch(&config.zero_copy),
-     "Use zero-copy async I/O (ceph_ll_async_read/write + bufferlist; exclusive with --async-io)")
+     "Use zero-copy async I/O (ceph_ll_async_read/write + bufferlist; "
+     "requires --client-oc 0; exclusive with --async-io)")
     ("async-write-fsync", po::bool_switch(&config.async_write_fsync),
      "With async-io/zero-copy, fsync each write (Ganesha-style)")
     ("shared-file", po::bool_switch(&config.shared_file),
@@ -2432,6 +2456,13 @@ int main(int argc, char **argv) {
 
     if (config.async_io && config.zero_copy) {
       cerr << "Error: --async-io and --zero-copy are mutually exclusive\n";
+      return 1;
+    }
+
+    if (config.zero_copy && !config.client_oc.empty() &&
+        conf_bool_is_on(config.client_oc)) {
+      cerr << "Error: --zero-copy is incompatible with client_oc "
+              "(ObjectCacher); use --client-oc 0\n";
       return 1;
     }
 
