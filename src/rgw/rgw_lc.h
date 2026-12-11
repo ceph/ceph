@@ -563,6 +563,7 @@ public:
   bool valid();
 
   std::multimap<std::string, LCRule>& get_rule_map() { return rule_map; }
+  const std::multimap<std::string, LCRule>& get_rule_map() const { return rule_map; }
   std::multimap<std::string, lc_op>& get_prefix_map() { return prefix_map; }
 /*
   void create_default(std::string id, std::string name) {
