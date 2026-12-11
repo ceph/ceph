@@ -189,8 +189,22 @@ struct device_superblock_t {
   uint64_t feature = 0;          ///< device_feature_t bits
   uint32_t nvme_block_size = 0;  ///< NVMe logical block size (E2E protection)
 
+  // --- v2: ExtBlkDev support ---
+  /// Identity of the ExtBlkDev plugin attached when the device was created,
+  /// e.g. "fcm". Its later absence means SeaStore has silently reverted to
+  /// reporting the drive's inflated logical capacity, which is worth a
+  /// health warning. Empty when no plugin was attached.
+  std::string capability_provider;
+  /// False while the store is mounted, true once a clean unmount has
+  /// drained every outstanding discard. A mount that finds it false knows
+  /// regions may have been freed without being discarded, and runs the
+  /// reconciliation sweep. Defaults to false so that the first mount after
+  /// an upgrade sweeps once -- correct, since such a store has by
+  /// definition never discarded anything.
+  bool clean_unmount = false;
+
   DENC(device_superblock_t, v, p) {
-    DENC_START(1, 1, p);
+    DENC_START(2, 1, p);
     denc(v.version, p);
     denc(v.shard_num, p);
     denc(v.segment_size, p);
@@ -206,6 +220,13 @@ struct device_superblock_t {
     denc(v.crc, p);
     denc(v.feature, p);
     denc(v.nvme_block_size, p);
+    // compat stays at 1, so older code reads a v2 superblock and simply
+    // ignores these -- correct, because it neither discards nor records a
+    // provider.
+    if (struct_v >= 2) {
+      denc(v.capability_provider, p);
+      denc(v.clean_unmount, p);
+    }
     DENC_FINISH(p);
   }
 
@@ -396,6 +417,31 @@ public:
    */
   virtual ExtBlkDevProvider* get_capability_provider() const {
     return nullptr;
+  }
+
+  /**
+   * True when the previous shutdown did not drain its discards, so regions
+   * may have been freed without being discarded and the reconciliation
+   * sweep has to run.
+   *
+   * Valid on a shard's device object after mount(), which is when the
+   * superblock is read -- deliberately before record_mount_state() rewrites
+   * the flag, so a crash between the two still sweeps next time.
+   */
+  virtual bool needs_discard_reconciliation() const { return false; }
+
+  /**
+   * Persist "mounted" (clean=false) or "cleanly unmounted" (clean=true).
+   *
+   * Called on the primary core, on the root device object: at mount after
+   * every shard has read the superblock, and at unmount after every shard
+   * has drained. Doing it from one place avoids having N shards coordinate
+   * writes to the one device-wide superblock. The device is opened and
+   * closed around the write, because the root object holds no handle
+   * between mkfs and teardown.
+   */
+  virtual seastar::future<> record_mount_state(bool clean) {
+    return seastar::now();
   }
 
   virtual ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_io_buffer(

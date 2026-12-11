@@ -180,6 +180,12 @@ public:
     return capability.get();
   }
 
+  bool needs_discard_reconciliation() const final {
+    return !super.clean_unmount;
+  }
+
+  seastar::future<> record_mount_state(bool clean) final;
+
   /**
    * This shard's share of the device's logical address space.
    *

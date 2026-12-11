@@ -809,6 +809,12 @@ seastar::future<> OSD::_send_boot()
   if (!cache_backend.empty()) {
     m->metadata["seastore_cache_backend"] = cache_backend;
   }
+  // Physical/logical capacity of a thin-provisioned or compressing drive,
+  // from whichever ExtBlkDev plugin is attached. Named to mirror classic's
+  // bluestore_bdev_fcm_* keys so existing tooling can find either.
+  for (auto &[key, value] : co_await store.get_device_metadata()) {
+    m->metadata[key] = value;
+  }
   co_await monc->send_message(std::move(m));
 }
 
@@ -1293,18 +1299,19 @@ void OSD::check_debug_levels()
 
 void OSD::update_stats()
 {
-  gate.dispatch_in_background("statfs", *this, [this] {
-    return store.stat().then([this](store_statfs_t&& st) {
-      return get_shard_services().update_osd_stat(
-        get_shard_services().get_up_epoch(),
-        heartbeat->get_peers(),
-        st
-      ).then([this, st] {
-        return check_full_status(st);
-      });
-    });
+  gate.dispatch_in_background("statfs", *this, [this]() -> seastar::future<> {
+    auto st = co_await store.stat();
+    // Objectstore health warnings travel to the monitor inside osd_stat, the
+    // same channel BlueStore uses via statfs(buf, alerts). PGMap already
+    // knows how to aggregate them; Crimson simply never populated the field.
+    auto alerts = co_await store.collect_alerts();
+    co_await get_shard_services().update_osd_stat(
+      get_shard_services().get_up_epoch(),
+      heartbeat->get_peers(),
+      st,
+      std::move(alerts));
+    co_await check_full_status(st);
   });
-
 }
 
 std::string_view OSD::full_state_name(full_state_t state)

@@ -699,6 +699,12 @@ public:
     return cleaner ? cleaner->is_storage_full() : false;
   }
 
+  /// Discard everything currently free, across every cleaner. Run in the
+  /// background after an unclean mount; see AsyncCleaner::reconcile_discards.
+  seastar::future<> reconcile_discards() {
+    return background_process.reconcile_discards();
+  }
+
   void account_conflict_pending_free(paddr_t addr, extent_len_t len) {
     background_process.account_conflict_pending_free(addr, len);
   }
@@ -1135,6 +1141,15 @@ private:
         return cold_cleaner->get_alive_ratio() >= 0.99;
       }
       return main_cleaner->get_alive_ratio() >= 0.99;
+    }
+
+    seastar::future<> reconcile_discards() {
+      if (main_cleaner) {
+        co_await main_cleaner->reconcile_discards();
+      }
+      if (cold_cleaner) {
+        co_await cold_cleaner->reconcile_discards();
+      }
     }
 
     const AsyncCleaner* get_main_cleaner() const {

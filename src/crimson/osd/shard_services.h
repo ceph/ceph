@@ -288,7 +288,8 @@ private:
   void update_osd_stat(
     epoch_t up_epoch,
     const Heartbeat::osds_t& peers,
-    const store_statfs_t& st);
+    const store_statfs_t& st,
+    osd_alert_list_t alerts = {});
   void inc_osd_stat_repaired() {
     osd_stat.num_shards_repaired++;
   }

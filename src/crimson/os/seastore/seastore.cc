@@ -832,6 +832,14 @@ Device::access_ertr::future<> SeaStore::_mount()
       return mshard_store->mount_managers();
     });
   });
+
+  // Every shard has now read the superblock and recorded whether the last
+  // shutdown was clean, so it is safe to overwrite the flag. Deliberately
+  // after, not before: a crash in between then still leaves it false and the
+  // next mount sweeps, which is the conservative direction.
+  for (auto &device : data_devices) {
+    co_await device->record_mount_state(false);
+  }
   INFO("done");
 }
 
@@ -849,6 +857,21 @@ seastar::future<> SeaStore::Shard::mount_managers()
     crimson::ct_error::assert_all(
       "Invalid error in mount_managers"
   ));
+
+  // The allocator has just been rebuilt from authoritative metadata, so if
+  // the last shutdown was unclean this is the moment its free set is known
+  // to be exactly the set of regions that are safe to discard. Run it in
+  // the background: the sweep is rate limited and must not delay mount.
+  const bool needs_sweep = std::ranges::any_of(
+    data_devices,
+    [](const auto *dev) { return dev->needs_discard_reconciliation(); });
+  if (needs_sweep &&
+      crimson::common::local_conf().get_val<bool>("seastore_enable_discard")) {
+    INFO("previous shutdown was unclean, starting discard reconciliation");
+    std::ignore = seastar::with_gate(discard_sweep_gate, [this] {
+      return transaction_manager->reconcile_discards();
+    });
+  }
 }
 
 seastar::future<> SeaStore::umount()
@@ -865,6 +888,13 @@ seastar::future<> SeaStore::umount()
       ));
     });
   });
+
+  // Every shard has closed, which drained its discard queue, so there are
+  // now no regions that were freed without being discarded. Recording that
+  // is what lets the next mount skip the reconciliation sweep.
+  for (auto &device : data_devices) {
+    co_await device->record_mount_state(true);
+  }
   INFO("done");
 }
 
@@ -873,6 +903,8 @@ base_ertr::future<> SeaStore::Shard::umount()
   if(!store_active) {
     co_return;
   }
+  // The sweep holds references into the devices we are about to close.
+  co_await discard_sweep_gate.close();
   if (transaction_manager) {
     co_await transaction_manager->close();
   }
@@ -1135,6 +1167,84 @@ seastar::future<store_statfs_t> SeaStore::stat() const
     DEBUG("done, stat={}", final_stats);
     return seastar::make_ready_future<store_statfs_t>(std::move(final_stats));
   });
+}
+
+void SeaStore::Shard::collect_alerts(osd_alert_list_t &alerts) const
+{
+  for (const auto *dev : data_devices) {
+    if (auto *provider = dev->get_capability_provider()) {
+      provider->collect_alerts(alerts);
+    }
+  }
+}
+
+seastar::future<osd_alert_list_t> SeaStore::collect_alerts() const
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  // Most of these conditions are properties of the device, so every shard
+  // reports them identically. Gather the distinct messages per class and
+  // join once, otherwise `ceph health detail` would repeat each warning
+  // smp::count times.
+  using msg_set_t = std::map<std::string, std::set<std::string>>;
+  auto distinct = co_await shard_stores.map_reduce0(
+    [](auto &local_store) {
+      osd_alert_list_t alerts;
+      for (const auto &mshard_store : local_store.mshard_stores) {
+        mshard_store->collect_alerts(alerts);
+      }
+      msg_set_t out;
+      for (const auto &[cls, joined] : alerts) {
+        std::string_view rest{joined};
+        while (!rest.empty()) {
+          auto pos = rest.find("; ");
+          out[cls].emplace(rest.substr(0, pos));
+          if (pos == std::string_view::npos) {
+            break;
+          }
+          rest.remove_prefix(pos + 2);
+        }
+      }
+      return out;
+    },
+    msg_set_t{},
+    [](msg_set_t acc, msg_set_t shard) {
+      for (auto &[cls, msgs] : shard) {
+        acc[cls].insert(msgs.begin(), msgs.end());
+      }
+      return acc;
+    });
+
+  osd_alert_list_t result;
+  for (const auto &[cls, msgs] : distinct) {
+    std::string &v = result[cls];
+    for (const auto &m : msgs) {
+      if (!v.empty()) {
+        v += "; ";
+      }
+      v += m;
+    }
+  }
+  co_return result;
+}
+
+seastar::future<std::map<std::string, std::string>>
+SeaStore::get_device_metadata() const
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  // Fixed properties of the drive, identical on every shard, so one shard's
+  // view is the whole answer.
+  std::map<std::string, std::string> out;
+  co_await shard_stores.invoke_on(primary_core, [&out](auto &local_store) {
+    for (const auto &mshard_store : local_store.mshard_stores) {
+      for (const auto *dev : mshard_store->get_data_devices()) {
+        if (auto *provider = dev->get_capability_provider()) {
+          const auto &md = provider->get_metadata();
+          out.insert(md.begin(), md.end());
+        }
+      }
+    }
+  });
+  co_return out;
 }
 
 seastar::future<bool> SeaStore::is_any_shard_storage_full() const

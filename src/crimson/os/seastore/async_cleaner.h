@@ -1306,6 +1306,15 @@ public:
     return seastar::now();
   }
 
+  /**
+   * Discard everything currently free on the underlying devices.
+   *
+   * Run in the background after an unclean mount. Safe precisely because
+   * the free set has just been rebuilt from authoritative metadata, so
+   * anything in it is by definition unreferenced.
+   */
+  virtual seastar::future<> reconcile_discards() { return seastar::now(); }
+
   virtual bool should_block_io_on_clean() const = 0;
 
   virtual bool can_clean_space() const = 0;
@@ -1498,6 +1507,8 @@ public:
   bool try_reserve_projected_usage(std::size_t) final;
 
   void release_projected_usage(size_t) final;
+
+  seastar::future<> reconcile_discards() final;
 
   bool should_block_io_on_clean() const final {
     assert(background_callback->is_ready());
@@ -1900,6 +1911,8 @@ public:
   bool try_reserve_projected_usage(std::size_t) final;
 
   void release_projected_usage(size_t) final;
+
+  seastar::future<> reconcile_discards() final;
 
   bool should_block_io_on_clean() const final {
     return false;

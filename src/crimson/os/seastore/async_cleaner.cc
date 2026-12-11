@@ -2029,6 +2029,18 @@ void apply_capability_over(store_statfs_t &st, DeviceIter begin, DeviceIter end)
 
 }
 
+seastar::future<> SegmentCleaner::reconcile_discards()
+{
+  if (!sm_group) {
+    co_return;
+  }
+  for (auto *sm : sm_group->get_segment_managers()) {
+    if (sm) {
+      co_await sm->reconcile_discards();
+    }
+  }
+}
+
 void SegmentCleaner::apply_device_capability(store_statfs_t &st) const
 {
   if (!sm_group) {
@@ -2037,6 +2049,18 @@ void SegmentCleaner::apply_device_capability(store_statfs_t &st) const
   auto sms = sm_group->get_segment_managers();
   std::vector<const Device*> devices(sms.begin(), sms.end());
   apply_capability_over(st, devices.begin(), devices.end());
+}
+
+seastar::future<> RBMCleaner::reconcile_discards()
+{
+  if (!rb_group) {
+    co_return;
+  }
+  for (auto *rbm : rb_group->get_rb_managers()) {
+    if (rbm) {
+      co_await rbm->reconcile_discards();
+    }
+  }
 }
 
 void RBMCleaner::apply_device_capability(store_statfs_t &st) const
