@@ -8529,9 +8529,11 @@ bool MDCache::shutdown_export_strays()
 
   bool mds0_active = mds->mdsmap->is_active(mds_rank_t(0));
   bool all_exported = false;
+  bool reintegrating = false;
 
 again:
   auto next = shutdown_export_next;
+  reintegrating = false;
 
   for (int i = 0; i < NUM_STRAY; ++i) {
     CInode *strayi = strays[i];
@@ -8587,6 +8589,20 @@ again:
 	  goto done;
 	}
 
+	/* The StrayManager sent a rename for this stray that this function
+	 * did not start, for example in reintegrate_stray(). Then
+	 * migrate_stray() does nothing. If this rank is the leader of that
+	 * rename, nothing removes the inode from shutdown_exporting_strays.
+	 * Do not add the inode. Examine the stray again on a later pass:
+	 * the rename moves it, or migrate_stray() moves it after a failure.
+	 */
+	if (dn->reintegration_reqid &&
+	    !shutdown_exporting_strays.count(dnl->get_inode()->ino())) {
+	  dout(10) << "reintegrating " << *dn << dendl;
+	  reintegrating = true;
+	  continue;
+	}
+
 	auto ret = shutdown_exporting_strays.insert(dnl->get_inode()->ino());
 	if (!ret.second) {
 	  dout(10) << "already exporting/purging " << *dn << dendl;
@@ -8623,7 +8639,8 @@ again:
       shutdown_export_next.second.clear();
       goto again;
     }
-    all_exported = true;
+    // the scan started at the first stray dirfrag: it examined each stray
+    all_exported = !reintegrating;
   }
 
 done:
