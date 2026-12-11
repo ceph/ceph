@@ -614,6 +614,28 @@ wait
             "timeout": "1h"
         })
 
+    def test_replay_with_one_event_per_segment(self):
+        """
+        That a journal written with mds_log_events_per_segment=1 is intact
+        and replays. Each segment holds its boundary event and one other
+        event.
+        """
+        self.config_set('mds', 'mds_log_events_per_segment', '1')
+        self.addCleanup(self.config_rm, 'mds', 'mds_log_events_per_segment')
+        self.mount_a.run_shell_payload(
+            "mkdir one && for i in $(seq 1 500); do echo $i > one/f$i; done")
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        out = self.fs.journal_tool(["journal", "inspect"], 0)
+        self.assertIn("Overall journal integrity: OK", out)
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(len(self.mount_a.ls("one")), 500)
+        self.mount_a.run_shell_payload(
+            "for i in $(seq 1 500); do test $(cat one/f$i) = $i || exit 1; "
+            "done")
+
     def test_journal_import_from_empty_dump_file(self):
         """
         That the 'journal import' recognizes empty file read and errors out.
