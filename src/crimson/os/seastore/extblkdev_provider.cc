@@ -119,8 +119,13 @@ public:
           auto result = fn();
           seastar::alien::run_on(
             alien, shard,
-            [pr, result = std::move(result)]() mutable {
-              pr->set_value(std::move(result));
+            [pr, result = std::move(result)]() mutable noexcept {
+              // run_on() demands noexcept. Nothing here is expected to
+              // throw, but swallowing beats std::terminate if it does.
+              try {
+                pr->set_value(std::move(result));
+              } catch (...) {
+              }
               delete pr;
             });
         });
@@ -266,9 +271,15 @@ private:
 
         seastar::alien::run_on(
           *alien_for_thread, shard,
-          [token, rc, state, alerts = std::move(alerts)]() mutable {
-            ExtBlkDevProvider::dispatch_poll_result(
-              token, rc, state, std::move(alerts));
+          [token, rc, state, alerts = std::move(alerts)]() mutable noexcept {
+            // run_on() demands noexcept. Dropping a capacity sample is
+            // survivable -- the next poll supersedes it -- so swallow
+            // rather than terminate the OSD.
+            try {
+              ExtBlkDevProvider::dispatch_poll_result(
+                token, rc, state, std::move(alerts));
+            } catch (...) {
+            }
           });
 
         l.lock();
@@ -611,9 +622,6 @@ void ExtBlkDevProvider::register_metrics()
   std::vector<sm::label_instance> labels{
     sm::label_instance("device", std::to_string(device_id))};
 
-  auto phys_total = [this]() -> double { return cached ? cached->device_physical_total : 0; };
-  auto log_total = [this]() -> double { return cached ? cached->device_logical_total : 0; };
-
   metrics.add_group("seastore_extblkdev", {
     sm::make_counter(
       "query_errors", [this] { return query_error_count; },
@@ -627,10 +635,12 @@ void ExtBlkDevProvider::register_metrics()
       },
       sm::description("age of the newest successful capacity query"), labels),
     sm::make_gauge(
-      "dev_phy_size", phys_total,
+      "dev_phy_size",
+      [this]() -> double { return cached ? cached->device_physical_total : 0; },
       sm::description("device physical (NAND) size"), labels),
     sm::make_gauge(
-      "dev_log_size", log_total,
+      "dev_log_size",
+      [this]() -> double { return cached ? cached->device_logical_total : 0; },
       sm::description("device logical size"), labels),
     sm::make_gauge(
       "part_phy_size", [this]() -> double { return cached ? cached->physical_total : 0; },
