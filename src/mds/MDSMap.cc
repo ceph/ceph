@@ -1345,9 +1345,9 @@ void MDSMap::calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_g
   members.clear();
 
   const mds_info_t* best = nullptr;
-  // A daemon in up:active is a better leader than a daemon in
-  // up:stopping: such a daemon leaves the cluster when its rank is
-  // stopped.
+  // A daemon in up:active is a better leader than a daemon in up:draining
+  // or up:stopping: such a daemon leaves the cluster when its rank is
+  // drained or stopped.
   auto better_leader = [](const mds_info_t& l, const mds_info_t* r) {
     if (r == nullptr)
       return true;
@@ -1361,16 +1361,18 @@ void MDSMap::calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_g
   for (const auto& [gid, info] : mds_info) {
     if (info.rank == MDS_RANK_NONE)
       continue;
-    /* A daemon in up:stopping serves clients until it has
+    /* A daemon in up:draining or up:stopping serves clients until it has
      * exported its metadata, so it must quiesce its metadata. A daemon of
      * an older release in up:stopping is not a member: it resets its
      * quiesce agent, and its inactive responder acknowledges a quiesce
      * without the roots. The leader counts a root that an ack does not list
      * as QUIESCING, so such a member keeps each set in QUIESCING until the
-     * timeout.
+     * timeout. Only a daemon of this release can be in up:draining (see
+     * mds_info_t::can_drain()).
      */
     const bool member =
       info.state == STATE_ACTIVE ||
+      info.state == STATE_DRAINING ||
       (info.state == STATE_STOPPING && info.quiesces_when_stopping());
     if (!member)
       continue;

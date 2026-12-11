@@ -1761,7 +1761,7 @@ private:
    */
   bool has_auth_subtree_except_mdsdir() const;
   /**
-   * Return true if this rank is in up:stopping, the last
+   * Return true if this rank is in up:draining or up:stopping, the last
    * shutdown_pass() reached its steps after the exports (see
    * is_shutdown_exported()), the rank has no import in progress, and:
    * - on the root rank: it has no unclosed client session. The root rank
