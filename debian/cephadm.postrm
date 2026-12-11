@@ -21,7 +21,12 @@ set -e
 
 case "$1" in
     remove)
-	deluser --remove-home cephadm
+	# deluser needs the perl package for --remove-home, and minimal
+	# installs only ship perl-base. userdel comes from passwd, which
+	# adduser already depends on.
+	if getent passwd cephadm >/dev/null; then
+		userdel --remove cephadm
+	fi
     ;;
 
     purge)
