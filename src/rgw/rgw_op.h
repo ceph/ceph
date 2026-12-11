@@ -483,6 +483,37 @@ protected:
   // Used by decrypt filter for range clamping. For non-AEAD modes, equals s->obj_size.
   off_t encrypted_obj_size{0};
 
+  // the settings of each bucket that a large object's segments are read
+  // from, which apply to those segments instead of s->bucket's
+  struct segment_bucket {
+    perm_bucket_state perm;
+    // whether the bucket's policy, or the requester's, has conditions on
+    // object or resource tags
+    bool existing_obj_tag = false;
+    bool resource_tag = false;
+    // the Swift account ACL of the bucket's owner, as s->user_acl holds
+    // the one of s->bucket's owner
+    RGWAccessControlPolicy owner_acl;
+  };
+  std::map<rgw_bucket, segment_bucket> segment_buckets;
+  int get_segment_bucket(rgw::sal::Bucket* bucket,
+                         const RGWAccessControlPolicy& bucket_acl,
+                         const boost::optional<rgw::IAM::Policy>& bucket_policy,
+                         const segment_bucket** out, optional_yield y);
+  int verify_user_manifest_part(
+    rgw::sal::Bucket* bucket,
+    rgw::sal::Object* part,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    optional_yield y);
+  int verify_user_manifest_listing(
+    rgw::sal::Bucket* bucket,
+    const std::string& obj_prefix,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    bool* may_list,
+    optional_yield y);
+
   int init_common();
 public:
   RGWGetObj() {
@@ -532,6 +563,12 @@ public:
     const off_t start_ofs,
     const off_t end_ofs,
     bool swift_slo);
+  int verify_user_manifest_entry(
+    rgw::sal::Bucket* bucket,
+    const rgw_bucket_dir_entry& ent,
+    const RGWAccessControlPolicy& bucket_acl,
+    const boost::optional<rgw::IAM::Policy>& bucket_policy,
+    optional_yield y);
   int handle_user_manifest(const char *prefix, optional_yield y);
   int handle_slo_manifest(bufferlist& bl, optional_yield y);
 
@@ -2358,6 +2395,29 @@ extern int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Dr
 extern int rgw_build_object_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
 				     req_state *s, bool prefetch_data, optional_yield y);
 extern void rgw_build_iam_environment(req_state* s);
+
+/* The IAM environment of a direct request, by the caller of the request
+ * whose environment is request_env, for an object or bucket with these
+ * attrs: the keys of request_env that describe the caller and its
+ * connection, and the tags in attrs under the keys the policies ask for.
+ * The other keys of request_env describe what the request itself did and
+ * named, such as the name of a missing object in s3:prefix, and are left
+ * out. */
+int rgw_segment_iam_environment(const rgw::IAM::Environment& request_env,
+                                const rgw::sal::Attrs& attrs,
+                                bool existing_obj_tag, bool resource_tag,
+                                rgw::IAM::Environment& env);
+
+/* The IAM environment of a ListObjects of prefix, max_keys at a time and
+ * without a delimiter, in a bucket with these attrs, by the caller of the
+ * request whose environment is request_env, as
+ * RGWListBucket::verify_permission() builds it. */
+int rgw_listing_iam_environment(const rgw::IAM::Environment& request_env,
+                                const rgw::sal::Attrs& bucket_attrs,
+                                bool resource_tag,
+                                const std::string& prefix,
+                                unsigned max_keys,
+                                rgw::IAM::Environment& env);
 
 inline int get_system_versioning_params(req_state *s,
 					uint64_t *olh_epoch,
