@@ -4,9 +4,8 @@ Upgrading Ceph
 
 .. _cephadm-upgrade:
 
-Cephadm can safely upgrade Ceph from one point release to the next.  For
-example, you can upgrade from v15.2.0 (the first Octopus release) to the next
-point release, v15.2.1.
+Cephadm can safely upgrade Ceph from one point release to the next. For
+example, you can upgrade from v19.2.0 to the next point release, v19.2.1.
 
 The automated upgrade process follows Ceph best practices.  For example:
 
@@ -632,10 +631,9 @@ daemon with:
 
 .. note::
 
-   If you are on a very early version of cephadm (early Octopus), the ``orch
-   daemon redeploy`` command may not have the ``--image`` flag. In that case,
-   you must manually set the Manager container image and then redeploy
-   the Manager:
+   If your ``cephadm`` build predates the ``--image`` flag on
+   ``orch daemon redeploy``, set the Manager container image manually and then
+   redeploy the Manager:
 
    .. prompt:: bash #
 

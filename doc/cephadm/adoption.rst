@@ -32,11 +32,11 @@ Preparation
       cephadm prepare-host
 
 #. Choose a version of Ceph to use for the conversion. This procedure will work
-   with any release of Ceph that is Octopus (15.2.z) or later.  The
-   latest stable release of Ceph is the default. You might be upgrading from an
-   earlier Ceph release at the same time that you're performing this
-   conversion.  If you are upgrading from an earlier release, make sure to
-   follow any upgrade-related instructions for that release.
+   with any Ceph release that is v15.2.z or later. The latest stable release of
+   Ceph is the default. You might be upgrading from an earlier Ceph release at
+   the same time that you're performing this conversion. If you are upgrading
+   from an earlier release, make sure to follow any upgrade-related
+   instructions for that release.
 
    Pass the Ceph container image to cephadm with the following command:
 
