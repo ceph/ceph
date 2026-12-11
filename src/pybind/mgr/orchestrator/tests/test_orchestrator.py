@@ -301,15 +301,16 @@ def test_orch_device_ls():
         }
         m = OrchestratorCli('orchestrator', 0, 0)
         r = m._handle_command(None, cmd)
-        expected_out = 'HOST          PATH      TYPE     DEVICE ID   SIZE  AVAILABLE  REFRESHED  REJECT REASONS  \n'\
-                       'ceph-node-1   /dev/vdb  unknown  None          0   Yes        0s ago                     \n'\
-                       'ceph-node-2   /dev/vdb  unknown  None          0   Yes        0s ago                     \n'\
-                       'ceph-node-10  /dev/vdb  unknown  None          0   Yes        0s ago                     '
+        expected_out = 'HOST          PATH      TYPE     DEVICE ID   SIZE  AVAILABLE  REFRESHED  REJECT REASONS\n'\
+                       'ceph-node-1   /dev/vdb  unknown  None          0   Yes        0s ago\n'\
+                       'ceph-node-2   /dev/vdb  unknown  None          0   Yes        0s ago\n'\
+                       'ceph-node-10  /dev/vdb  unknown  None          0   Yes        0s ago'
         expected_out = [c for c in expected_out if c.isalpha()]
         actual_out = [c for c in r.stdout if c.isalpha()]
         assert r.retval == 0
         assert expected_out == actual_out
         assert r.stderr == ''
+        assert all(not line.endswith(' ') for line in r.stdout.splitlines())
 
 
 def test_preview_table_osd_smoke():
