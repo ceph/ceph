@@ -188,7 +188,10 @@ Before a split, the object of the root directory is ``1.00000000``. After a
 split with the default ``mds_bal_split_bits`` of 3, the objects of the root
 directory are ``1.03000000`` through ``1.03e00000``.
 
-Rank 0 owns the dirfrags of the root directory.
+Rank 0 owns the dirfrags of the root directory. During a drain of rank 0, the
+MDS splits the root directory and moves its dirfrags to the other ranks (see
+:ref:`cephfs-drain-rank-0`). When no drain of rank 0 is requested, a rank
+that owns a dirfrag of the root directory sends it back to rank 0.
 
 The root directory has no parent dentry, so its fragment tree is only in the
 root inode object, ``1.00000000.inode``. If this object is lost, the recovery

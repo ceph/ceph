@@ -74,10 +74,17 @@ they give a rank to the MDS daemon in one of these conditions:
 
 The procedure above makes sure that the second condition occurs.
 
+.. note:: You cannot use ``ceph fs drain`` during the upgrade to Vampire. The
+   drain commands need all Monitors and all MDS daemons of the file system to
+   run Vampire or later. Use them for later upgrades and for maintenance (see
+   :ref:`cephfs-drain`). Clear each drain before you start a ``cephadm``
+   upgrade: the upgrade waits until each rank in the ``in`` set is active.
+
 The Vampire release adds the incompat feature ``fragmented root directory``.
 This feature lets the MDS fragment the root directory (see
-:ref:`cephfs-root-dirfrags`). To show the features of a file system, run
-this command:
+:ref:`cephfs-root-dirfrags`). The drain of rank 0 needs this feature (see
+:ref:`cephfs-drain-rank-0`). To show the features of a file system, run this
+command:
 
 ::
 

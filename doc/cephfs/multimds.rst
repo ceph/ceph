@@ -116,6 +116,356 @@ When a daemon finishes stopping, it will respawn itself and go back to being a
 standby.
 
 
+.. _cephfs-drain:
+
+Draining a rank
+~~~~~~~~~~~~~~~
+
+Drain a rank before you replace or upgrade its MDS daemon. A rank that drains
+moves its metadata to the other ranks while the file system continues to serve
+clients. When the drain is complete, the rank has no MDS daemon, no metadata,
+and an empty journal. A standby daemon can then start the rank quickly,
+because the standby daemon has no journal to replay. An operator, or a tool,
+runs the drain commands.
+
+The Monitors keep two sets of ranks for each file system:
+
+- The *draining set* holds the ranks that you asked to drain. A rank stays in
+  the draining set until you clear the drain. Each rank in the draining set is
+  also in the ``in`` set. Rank 0 can be in the draining set.
+- The *drained set* holds the ranks whose drain is complete. A drained rank
+  stays in the ``in`` set, but no MDS daemon holds it. A drained rank is not
+  failed, so the file system is not degraded. Rank 0 is never in the drained
+  set.
+
+No standby daemon takes a rank that is in the draining set and in the drained
+set. ``ceph fs dump`` and ``ceph fs get <fs_name>`` show the two sets as
+``draining`` and ``drained``. ``ceph fs status`` shows a rank in
+``up:draining`` with the state ``draining``, and a drained rank with the state
+``drained``. It shows rank 0 in the draining set with the state ``active``.
+``ceph -s`` and ``ceph mds stat`` show the number of drained ranks, for
+example::
+
+    mds: 2/3 daemons up (1 drained), 2 standby
+
+While a rank is in the draining set or in the drained set, the health warning
+``FS_WITH_DRAINING_RANK`` occurs (see :ref:`cephfs-health-messages`).
+
+The ``ceph fs drain`` command has these requirements:
+
+- All Monitors must run Vampire or later. Otherwise, the command fails with
+  ``EPERM``.
+- All MDS daemons of the file system must run Vampire or later. Otherwise, the
+  command fails with ``EOPNOTSUPP``.
+- The rank must be a number from 0 to 255, and the rank must exist.
+  Otherwise, the command fails with ``EINVAL`` or ``ENOENT``.
+- The rank must not be in the ``up:creating``, ``up:starting``, or
+  ``up:stopping`` state. Otherwise, the command fails with ``EBUSY``. Retry the
+  command when the rank is active.
+- One other rank must be able to take metadata. Otherwise, the command fails
+  with ``EINVAL``. Such a rank has these properties:
+
+  - It is in the ``in`` set, and it is lower than ``max_mds``.
+  - It is not in the draining set or in the drained set.
+  - It is not damaged, and its MDS daemon is not in ``up:stopping`` or
+    ``up:draining``.
+
+  A failed rank and a rank in a recovery state can take metadata.
+- To drain rank 0, the file system must have the incompat feature
+  ``fragmented root directory``. Otherwise, the command fails with
+  ``EOPNOTSUPP``. A drain of another rank does not need this feature. Rank 0
+  has more requirements (see :ref:`cephfs-drain-rank-0`).
+
+You can drain rank 0 and other ranks at the same time, if one rank remains
+that can take metadata.
+
+``ceph fs drain`` of a rank that drains, or of a drained rank that is held,
+does nothing and returns 0. If you cleared the drain of a drained rank, and
+no standby daemon started the rank yet, ``ceph fs drain`` holds the rank
+drained again.
+``ceph fs clear-drain`` of a rank that is not in the draining set does nothing
+and returns 0.
+
+Clients and MDS daemons older than Vampire see ``up:draining`` as
+``up:stopping``.
+
+To replace the MDS daemon of a rank other than 0, do these steps. For rank 0,
+see :ref:`cephfs-drain-rank-0`.
+
+#. Drain the rank:
+
+   .. prompt:: bash #
+
+      ceph fs drain <fs_name> <rank>
+
+   The Monitors move the MDS daemon of the rank from ``up:active`` to
+   ``up:draining``. In ``up:draining``, the MDS daemon continues to serve its
+   clients. It exports all its subtrees to the other ranks and moves its stray
+   entries to rank 0. Then it closes its client sessions and flushes its
+   journal, like an MDS daemon in ``up:stopping``. The stray entries go only
+   to rank 0, so the drain does not finish while rank 0 is not in
+   ``up:active``. When clients write in the directories of the rank, the
+   drain can take minutes (see `Clients during a drain`_).
+
+   If the rank is failed, the standby daemon that takes the rank goes through
+   the recovery states and then to ``up:draining``. The rank does not go to
+   ``up:active``.
+
+#. Wait until the drain is complete. ``ceph fs status`` shows the rank with
+   the state ``drained``, and ``ceph fs dump`` shows the rank in the
+   ``drained`` set. The Monitors write a cluster log message of this form::
+
+      mds.<name> finished draining rank <rank> in filesystem <fs_name>; rank stays drained until 'ceph fs clear-drain'
+
+   If you cleared the drain before the end, the message ends with ``drain was
+   cleared, a standby daemon will start the rank``. If the rank is not lower
+   than ``max_mds``, the message ends with ``the monitor stops the rank when
+   it is the highest rank``. The MDS daemon that drained the rank restarts and
+   becomes a standby daemon.
+
+#. Do the maintenance. For example, upgrade or replace the MDS daemon.
+
+#. Clear the drain:
+
+   .. prompt:: bash #
+
+      ceph fs clear-drain <fs_name> <rank>
+
+   The Monitors give the rank to a standby daemon. The standby daemon starts
+   the rank in ``up:starting``, and then the rank goes to ``up:active``.
+
+If you clear the drain while the MDS daemon is in ``up:draining``, the MDS
+daemon finishes the drain. Then a standby daemon starts the rank immediately.
+
+A drain, or a stop after a lower ``max_mds``, can take longer while the file
+system is busy. If an export cannot get its locks, the rank cancels the
+export. The rank tries the export again at the next tick, which is 5 seconds
+by default (``mds_tick_interval``). When clients write in the directories that
+leave the rank, a drain or a stop can take minutes. The rank tries each export
+again, and the drain ends.
+
+Clients during a drain
+~~~~~~~~~~~~~~~~~~~~~~
+
+- A rank in ``up:draining`` continues to serve the clients that have a
+  session with it.
+- A rank in ``up:draining`` accepts no new client session, like a rank in
+  ``up:stopping``. A client with no session with the rank sends its requests
+  to an active rank, which forwards them. If a request needs metadata that the
+  rank still owns, the request waits until the drain ends. The request then
+  completes with no error.
+- Rank 0 stays in ``up:active`` while it drains, and it accepts new client
+  sessions.
+- A client that writes in a directory that moves to another rank can wait some
+  seconds one time. The same occurs for each export of a subtree.
+- At the end of the drain, the rank closes its client sessions. A request of a
+  client of this release usually waits for a short time. A request of an
+  older client can wait for some seconds, usually 5 or fewer, until the client
+  gets the new MDS map.
+- ``ceph fs subvolume evict`` works while a rank drains.
+
+Limits of a drain
+~~~~~~~~~~~~~~~~~
+
+- A drain or a stop of a rank waits while a subvolume under quarantine is a
+  subtree of the rank (see :doc:`fs-volumes`). The drain continues when you
+  disable the quarantine.
+- While a rank other than 0 is in ``up:draining``, the automatic balancer
+  (``balance_automate``) moves no subtree on any rank. A rank in
+  ``up:stopping`` has the same effect. Export pins and the drain itself are
+  not affected.
+- A quiesce set can delay a drain (see :ref:`cephfs-drain-quiesce`).
+- If an MDS daemon of an older release holds a rank in the draining set, the
+  drain does not start. The health warning ``FS_WITH_DRAINING_RANK`` shows
+  this case. This can occur only if the file system had no MDS daemon when
+  you ran ``ceph fs drain``.
+- The ``cephadm`` upgrade waits until each rank in the ``in`` set is in
+  ``up:active``. Clear each drain before you start a ``cephadm`` upgrade.
+
+While a rank is in the draining set or in the drained set, the other ranks
+send no metadata to the rank:
+
+- The balancer does not move metadata to the rank.
+- An export pin (``ceph.dir.pin``) to the rank waits until the rank can take
+  metadata again. The pin does not change.
+- Ephemeral pins (see :ref:`cephfs-ephemeral-pinning`) select only the other
+  ranks.
+
+After you clear the drain, the pins move their directories back to the rank.
+
+The drain sets have these effects on other commands:
+
+- A drained rank stays in the ``in`` set. The file system does not start a new
+  rank in its place, and the ``MDS_UP_LESS_THAN_MAX`` health warning does not
+  occur.
+- ``ceph fs set <fs_name> max_mds <n>`` fails with ``EBUSY`` if a rank drains
+  or is drained, and no rank lower than ``<n>`` can take metadata. Clear a
+  drain first.
+- If a lower ``max_mds`` stops a drained rank, the rank stops immediately: the
+  Monitors remove it from the ``in`` set and from the drain sets.
+- If a lower ``max_mds`` stops an active rank in the draining set, the rank
+  goes to ``up:stopping``. At the end of the stop, the Monitors remove the
+  rank from the draining set.
+- ``ceph fs set <fs_name> down true`` stops all ranks, so it clears all drains
+  of the file system.
+- ``ceph fs fail <fs_name>`` and ``ceph fs set <fs_name> joinable false`` do
+  not change the draining set and the drained set.
+
+
+.. _cephfs-drain-quiesce:
+
+Drains and quiesce
+~~~~~~~~~~~~~~~~~~
+
+A quiesce (see :ref:`fs-volumes-subvolume-quiesce`) also works while a rank
+drains or stops. The MDS daemons in ``up:active``, ``up:draining``, and
+``up:stopping`` are the members of the quiesce database cluster, and each
+member quiesces its metadata. An MDS daemon of a release older than Vampire
+in ``up:stopping`` is not a member. Rank 0 stays in ``up:active`` while it is
+in the draining set, so it is a usual member. A rank that drains or stops,
+and that has no subtree left, completes a quiesce request immediately.
+
+No rank exports, splits, or merges a dirfrag on the path of a quiesce root,
+from the root directory to the quiesce root. This rule applies in each rank
+state, until the quiesce set is released, canceled, or expired. A quiesce
+cancels such an export or fragment operation if the operation has not frozen
+its dirfrags yet. The other subtrees of the rank continue to move.
+
+For this reason, a drain and a lower ``max_mds`` can wait for a quiesce set.
+The drain or the stop of a rank waits while a quiesce root is in or below a
+subtree that the rank owns. The drain or the stop continues by itself when the
+quiesce set is released, canceled, or expired.
+
+A quiesce set whose root is in the metadata of another rank does not hold the
+rank. This is also true for a set that was ``QUIESCED`` before the drain or
+the stop started. The rank leaves, and the set stays ``QUIESCED`` on the
+other ranks. A release of the set then gives ``RELEASED``.
+
+A failover of a rank cancels all quiesce sets, also while a rank drains.
+
+``ceph fs set <fs_name> down true`` stops the ranks one at a time. A rank
+other than 0 waits for a quiesce set as in a stop after a lower
+``max_mds``. Rank 0 stops last and does not wait for a quiesce set. Rank 0
+evicts its clients first, and the set stays ``QUIESCED``.
+
+Each quiesce path starts in the root directory. Thus, a quiesce set also
+delays the drain of rank 0:
+
+- If the root directory has one dirfrag, rank 0 does not split it until the
+  quiesce set ends.
+- If the root directory is split, the dirfrag that holds the first component
+  of the quiesce path does not move until the quiesce set ends.
+
+
+.. _cephfs-drain-rank-0:
+
+Draining rank 0
+~~~~~~~~~~~~~~~
+
+Rank 0 is the authority of the inode of the root directory. Rank 0 also serves
+the snapshot table of the file system. For these reasons,
+rank 0 never goes to ``up:draining`` and never becomes drained. While rank 0
+is in the draining set, its MDS daemon stays in ``up:active`` and continues to
+serve clients.
+
+While rank 0 is in the draining set, the MDS cluster moves the other metadata
+of rank 0 to the other ranks:
+
+- Rank 0 exports its subtrees to the other ranks.
+- Rank 0 splits the root directory into dirfrags before it exports a dirfrag
+  of the root directory. It never exports the root directory as one dirfrag.
+  With the default settings, the root directory gets 8 dirfrags (see
+  ``mds_bal_split_bits``). If ``max_mds`` is large, the root directory gets
+  more dirfrags: at least ``mds_export_ephemeral_distributed_factor``
+  multiplied by ``max_mds``, rounded up to a power of two.
+- The dirfrags of the root directory go to the other ranks, like the dirfrags
+  of a directory with a distributed ephemeral pin. Empty dirfrags also move.
+- After a failover of rank 0 or an increase of ``max_mds``, rank 0 can need
+  more dirfrags. Then it splits the dirfrags again before it exports more.
+- If ``max_mds`` is larger than the number of ranks, some dirfrags of the root
+  directory belong to a rank that does not exist. Rank 0 sends these dirfrags
+  to another rank, and the drain of rank 0 completes. When an MDS daemon
+  takes the missing rank, the dirfrags move to that rank.
+
+Rank 0 then keeps only the inode of the root directory, its MDS directory
+(``~mds0``) with its stray entries, the snapshot table, and its client
+sessions.
+
+The drain of rank 0 has these requirements:
+
+- The file system must have the incompat feature ``fragmented root
+  directory``. Otherwise, the Monitors refuse ``ceph fs drain <fs_name> 0``.
+  For this feature and for the fragmentation of the root directory, see
+  :ref:`cephfs-root-dirfrags`.
+- The ``mds_bal_export_pin`` option must be ``true``, which is the default. If
+  the option is ``false``, rank 0 writes a warning to the cluster log, and the
+  dirfrags of the root directory stay on rank 0.
+
+To replace the MDS daemon of rank 0, do these steps:
+
+#. Drain rank 0:
+
+   .. prompt:: bash #
+
+      ceph fs drain <fs_name> 0
+
+#. Wait until rank 0 writes this message to the cluster log::
+
+      mds.0 drained: all dirfrags of / are on other ranks
+
+   The MDS daemon of rank 0 writes this message when its part of the drain
+   is complete. After a failover of rank 0, the new MDS daemon writes the
+   message again. To see the subtrees that rank 0 still owns, run this
+   command:
+
+   .. prompt:: bash #
+
+      ceph tell mds.<fs_name>:0 get subtrees
+
+#. Make sure that a standby daemon is available to take rank 0. For example,
+   upgrade a standby daemon first.
+
+#. Fail the MDS daemon of rank 0:
+
+   .. prompt:: bash #
+
+      ceph mds fail <fs_name>:0
+
+   A standby daemon takes rank 0. The failover usually takes a few seconds.
+
+#. Clear the drain:
+
+   .. prompt:: bash #
+
+      ceph fs clear-drain <fs_name> 0
+
+   The other ranks send the dirfrags of the root directory back to rank 0.
+   Directories with an export pin to rank 0 also move back. If the root
+   directory has fewer than ``mds_bal_split_size`` entries, rank 0 merges its
+   dirfrags into one dirfrag. A quiesce of a path in the root directory can
+   delay the merge. The merge continues after the quiesce ends. If rank 0
+   fails over before the merge, the root directory can stay split. A split
+   root directory causes no problem.
+
+During the failover of rank 0, client operations on paths that the other
+ranks own continue. Some operations need the inode of the root directory.
+These operations wait until the new MDS daemon of rank 0 is active:
+
+- ``stat`` of the root directory.
+- A directory listing (``readdir``) of the root directory.
+- A lookup of a name directly in the root directory, if the client does not
+  know the name yet.
+- Other operations directly in the root directory, for example create and
+  unlink of a file.
+- Snapshot operations, because rank 0 keeps the snapshot table.
+
+Operations in child directories that the client already knows do not wait.
+
+While rank 0 is in the draining set, scrub and the metrics work as usual,
+because rank 0 stays in ``up:active``. The balancer does not move metadata to
+rank 0.
+
+
 .. _cephfs-pinning:
 
 Manually pinning directory trees to a particular rank

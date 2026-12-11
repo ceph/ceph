@@ -5,6 +5,23 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* CephFS: The new ``ceph fs drain <fs_name> <rank>`` command drains an MDS
+  rank before its MDS daemon is replaced or upgraded. A rank other than 0
+  goes to the new state ``up:draining``, moves its metadata to the other
+  ranks, and flushes its journal. Then the rank is drained: it stays in the
+  file system with no MDS daemon, no metadata, and an empty journal, until
+  ``ceph fs clear-drain <fs_name> <rank>``. Rank 0 stays ``up:active`` and
+  moves the dirfrags of the root directory to the other ranks, so that a
+  failover of rank 0 stops fewer client operations. An MDS daemon in
+  ``up:draining`` takes part in a quiesce, and a quiesce set delays the
+  drain until the set ends. ``ceph fs dump`` shows the new ``draining`` and
+  ``drained`` rank sets. ``ceph fs status`` shows the states ``draining`` and
+  ``drained``. The new health warning ``FS_WITH_DRAINING_RANK`` names each
+  rank that drains or is drained. A drained rank also needs ``ceph fs
+  clear-drain`` before a ``cephadm`` upgrade. All Monitors and all MDS
+  daemons of the file system must run Vampire. Clients and MDS daemons older
+  than Vampire see ``up:draining`` as ``up:stopping``.
+
 * CephFS: The MDS now fragments the root directory like other directories.
   This needs the new MDS map incompat feature ``fragmented root directory``.
   A new file system gets the feature when its first MDS daemon starts. An

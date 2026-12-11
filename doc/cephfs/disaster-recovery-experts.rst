@@ -122,7 +122,9 @@ another rank keeps, rank 0 writes a cluster log message of this form::
     mds.1 keeps 8 dirfrag(s) of the root directory that mds.0 also claims: mds.0 gives up its claim
 
 Some seconds after the ranks are active, rank 0 writes the fragment tree of
-the other ranks to the root inode object. A reset of the journal of rank 0
+the other ranks to the root inode object. If rank 0 is in the draining set,
+it moves the dirfrags of the root directory to the other ranks again after
+the recovery (see :ref:`cephfs-drain-rank-0`). A reset of the journal of rank 0
 only has these limits:
 
 - If the root inode object can have an old fragment tree, run

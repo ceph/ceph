@@ -40,6 +40,10 @@ N6 -> S0 [color=green,penwidth=2.0];
 node [color=purple,peripheries=2];
 S3 [label="up:stopping"]
 S0 -> S3 [color=purple,penwidth=2.0];
+S4 [label="up:draining"]
+S0 -> S4 [color=purple,penwidth=2.0];
+N6 -> S4 [color=purple,penwidth=2.0];
+N7 -> S4 [color=purple,penwidth=2.0];
 
 // terminal (but "in")
 node [shape=polygon,sides=6,color=red,peripheries=2];
@@ -52,6 +56,7 @@ N6 -> D0 [color=red,penwidth=2.0];
 N7 -> D0 [color=red,penwidth=2.0];
 S0 -> D0 [color=red,penwidth=2.0];
 S3 -> D0 [color=red,penwidth=2.0];
+S4 -> D0 [color=red,penwidth=2.0];
 D0 -> N3 [color=red,penwidth=2.0];
 
 // terminal (but not "in")
@@ -65,11 +70,20 @@ N6 -> D1 [color=black,penwidth=2.0];
 N7 -> D1 [color=black,penwidth=2.0];
 S0 -> D1 [color=black,penwidth=2.0];
 S3 -> D1 [color=black,penwidth=2.0];
+S4 -> D1 [color=black,penwidth=2.0];
 D1 -> D0 [color=red,penwidth=2.0]
 
 node [shape=polygon,sides=6,color=purple,peripheries=1];
 D3 [label="down:stopped"]
 S3 -> D3 [color=purple,penwidth=2.0];
 N6 -> D3 [color=purple,penwidth=2.0];
+
+// terminal (but "in")
+node [shape=polygon,sides=6,color=purple,peripheries=2];
+D4 [label="down:drained"]
+S4 -> D4 [color=purple,penwidth=2.0];
+N6 -> D4 [color=purple,penwidth=2.0];
+D4 -> D3 [color=purple,penwidth=2.0];
+D4 -> N2 [color=orange,penwidth=2.0];
 
 }

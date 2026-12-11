@@ -21,7 +21,7 @@ Synopsis
 
 | **ceph** **df** *{detail}*
 
-| **ceph** **fs** [ *add_data_pool* \| *authorize* \| *dump* \| *feature ls* \| *flag set* \| *get* \| *ls* \| *lsflags* \| *new* \| *rename* \| *reset* \| *required_client_features add* \| *required_client_features rm* \| *rm* \| *rm_data_pool* \| *set* \| *swap* ] ...
+| **ceph** **fs** [ *add_data_pool* \| *authorize* \| *clear-drain* \| *drain* \| *dump* \| *feature ls* \| *flag set* \| *get* \| *ls* \| *lsflags* \| *new* \| *rename* \| *reset* \| *required_client_features add* \| *required_client_features rm* \| *rm* \| *rm_data_pool* \| *set* \| *swap* ] ...
 
 | **ceph** **fsid**
 
@@ -404,6 +404,22 @@ Usage::
     ceph fs authorize [--key-type=<cipher>] <fs_name> client.<client_id> <path> <perms> [<path> <perms>...]
 
 The output is the new key in the ``.ini`` file format with caps. If ``--key-type`` is omitted, the cluster's preferred cipher is used.
+
+Subcommand ``clear-drain`` clears the drain of an MDS rank. A standby MDS
+daemon can then hold the rank again.
+
+Usage::
+
+    ceph fs clear-drain <fs-name> <rank>
+
+Subcommand ``drain`` moves the metadata of an MDS rank to the other ranks.
+Then the MDS daemon of the rank leaves the rank. The rank stays drained until
+``ceph fs clear-drain``. Rank 0 stays active and moves the dirfrags of the
+root directory to the other ranks.
+
+Usage::
+
+    ceph fs drain <fs-name> <rank>
 
 Subcommand ``dump`` displays the FSMap at the given epoch (default: current).
 This includes all file system settings, MDS daemons and the ranks they hold

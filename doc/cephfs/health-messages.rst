@@ -231,6 +231,48 @@ other daemons, please see :ref:`health-checks`.
     configuration variable. This health warning is generated when the number
     of MDS ranks falls below this configured value.
 
+``FS_WITH_DRAINING_RANK``
+-------------------------
+
+  Message
+    "N MDS rank(s) is/are draining or drained"
+
+  Description
+    One or more ranks are in the draining set or in the drained set (see
+    :ref:`cephfs-drain`). ``ceph health detail`` shows one line for each
+    rank. The line starts with ``fs <fs_name> rank <rank>`` and ends with one
+    of these texts:
+
+    - ``is draining``: the rank moves its metadata to the other ranks. Wait
+      until the drain is complete.
+    - ``is draining and stays up:active; run 'ceph fs clear-drain <fs_name>
+      0' to end the drain``: rank 0 drains in ``up:active``. Clear the drain
+      after the maintenance of rank 0. During a failover of rank 0, the line
+      ends with ``is draining``.
+    - ``is drained and held; run 'ceph fs clear-drain <fs_name> <rank>' to
+      start it again``: the drain is complete. Do the maintenance, and then
+      clear the drain.
+    - ``is drained; a standby daemon will start it``: the drain was cleared.
+      Make sure that a standby daemon is available.
+    - ``is drained; no standby daemon starts it while the file system is not
+      joinable``: the drain was cleared, but the file system is not joinable.
+      To start the rank, run ``ceph fs set <fs_name> joinable true``.
+    - ``is drained; max_mds is <n>, the monitor stops the rank when it is the
+      highest rank``: the rank is not lower than ``max_mds``. No action is
+      necessary.
+    - ``is in the draining set and is stopping; max_mds is <n>``: a lower
+      ``max_mds`` stops the rank. The stop removes the rank from the draining
+      set at its end.
+    - ``is in the draining set and has no daemon``: the rank is failed or
+      damaged, so it does not drain now. Correct the cause, or clear the
+      drain.
+    - ``is in the draining set, but daemon mds.<name> does not support a
+      drain``: an MDS daemon of an older release holds the rank. Upgrade the
+      MDS daemon, or clear the drain.
+
+    The warning clears when no rank is in the draining set or in the drained
+    set.
+
 ``MDS_ALL_DOWN``
 ----------------------------
 

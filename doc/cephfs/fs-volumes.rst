@@ -1763,6 +1763,8 @@ closed: all capability checks treat the subvolume as quarantined until the
 authoritative state is available.
 
 
+.. _fs-volumes-subvolume-quiesce:
+
 Subvolume Quiesce
 -----------------
 
@@ -1796,6 +1798,9 @@ daemons, which operates at a file system path granularity.
 The ``volumes`` plugin merely maps the subvolume names to their corresponding paths on the given file system
 and then issues the corresponding ``quiesce db`` command to the MDS. You can learn more about the low-level service
 in the :ref:`developer guides <dev_mds_internals_quiesce>`.
+
+A quiesce can delay the drain or the stop of an MDS rank. See
+:ref:`cephfs-drain-quiesce`.
 
 Operations
 ~~~~~~~~~~

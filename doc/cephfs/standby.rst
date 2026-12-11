@@ -191,6 +191,10 @@ MDS with lower affinity. This process is also done for ``standby-replay`` daemon
 if a regular standby has stronger affinity than the ``standby-replay`` MDS, it will
 replace the standby-replay MDS.
 
+The Monitors do not replace an MDS in ``up:draining`` with a standby that has
+stronger affinity, because the replacement would interrupt the drain (see
+:ref:`cephfs-drain`).
+
 For example, given this stable and healthy file system:
 
 ::
