@@ -1027,6 +1027,7 @@ private:
 			       size_t read_len,
 			       bufferlist* bl);
   void _check_vselector_LNF();
+  bool _get_wal_envelope_mode_at_mount();
   int revert_wal_to_plain(
     const std::string& dir,
     const std::string& name
