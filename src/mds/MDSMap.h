@@ -323,6 +323,18 @@ public:
     members = qdb_cluster_members; 
   }
 
+  /**
+   * Calculate the quiesce db cluster from the daemons in this map. The
+   * members are the daemons in up:active. The leader is the member with
+   * the lowest rank.
+   *
+   * The result depends only on this map. The monitor does not calculate
+   * the cluster again for a map that did not change.
+   *
+   * @param leader set to MDS_GID_NONE if there is no member
+   */
+  void calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_gid_t> &members) const;
+
   mds_gid_t get_quiesce_db_cluster_leader() const {
     return qdb_cluster_leader;
   }
