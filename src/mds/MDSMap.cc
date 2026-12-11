@@ -622,6 +622,56 @@ void MDSMap::get_health_checks(health_check_map_t *checks) const
     check.detail.push_back(css->str());
   }
 
+  // FS_WITH_DRAINING_RANK
+  if (!draining.empty() || !drained.empty()) {
+    /* MDSMonitor sets %num% to the number of detail lines. There is one
+     * detail line for each rank, so the summary counts ranks.
+     */
+    std::set<mds_rank_t> ranks;
+    get_draining_or_drained_mds_set(ranks);
+    health_check_t& check = checks->add(
+      "FS_WITH_DRAINING_RANK", HEALTH_WARN,
+      "%num% MDS rank%plurals% %isorare% draining or drained", ranks.size());
+    for (const auto& rank : ranks) {
+      CachedStackStringStream css;
+      *css << "fs " << fs_name << " rank " << rank;
+      if (is_drained(rank) && rank >= get_max_mds()) {
+        // MDSMonitor::maybe_resize_cluster() stops it, also if it is held
+        *css << " is drained; max_mds is " << get_max_mds()
+             << ", the monitor stops the rank when it is the highest rank";
+      } else if (is_drained(rank) && is_drain_requested(rank)) {
+        *css << " is drained and held; run 'ceph fs clear-drain " << fs_name
+             << " " << rank << "' to start it again";
+      } else if (is_drained(rank) && !joinable()) {
+        // MDSMonitor::maybe_resize_cluster() starts no rank
+        *css << " is drained; no standby daemon starts it while the file "
+                "system is not joinable";
+      } else if (is_drained(rank)) {
+        *css << " is drained; a standby daemon will start it";
+      } else if (!is_up(rank)) {
+        // for example a failed or damaged rank: it does not drain now
+        *css << " is in the draining set and has no daemon";
+      } else if (rank == 0 && is_active(rank)) {
+        // rank 0 drains in up:active and is never drained. After a failover
+        // the rank is in a recovery state: the last branch applies.
+        *css << " is draining and stays up:active; run 'ceph fs clear-drain "
+             << fs_name << " 0' to end the drain";
+      } else if (is_stopping(rank)) {
+        // MDSMonitor::maybe_resize_cluster() stops the highest rank when it
+        // is up:active, also if it is in the draining set
+        *css << " is in the draining set and is stopping; max_mds is "
+             << get_max_mds();
+      } else if (is_active(rank) && !get_info(rank).can_drain()) {
+        // MDSMonitor::maybe_drain_ranks() cannot start the drain
+        *css << " is in the draining set, but daemon mds."
+             << get_info(rank).name << " does not support a drain";
+      } else {
+        *css << " is draining";
+      }
+      check.detail.push_back(css->str());
+    }
+  }
+
   // MDS_ALL_DOWN
   if ((mds_rank_t)get_num_up_mds() == 0 && get_max_mds() > 0) {
     health_check_t &check = checks->add(
