@@ -57,6 +57,60 @@ def test_upgrade_daemons_offline_hosts(cephadm_module: CephadmOrchestrator):
                     cephadm_module.upgrade._upgrade_daemons(_to_upgrade, 'target_image', ['digest1'])
 
 
+@pytest.mark.parametrize(
+    'limit, redeploy_only, expected_ids, remaining',
+    [
+        (2, [False] * 4, ['1', '2'], 0),
+        (0, [False] * 4, [], 0),
+        (None, [False] * 4, ['1', '2', '3', '4'], None),
+        (5, [False] * 4, ['1', '2', '3', '4'], 1),
+        (2, [False, True, False, False], ['1', '2', '3'], 0),
+        (1, [False, True, False, True], ['1', '2'], 0),
+        (0, [True] * 4, ['1', '2', '3', '4'], 0),
+    ],
+    ids=['limited', 'exhausted', 'unlimited', 'under-limit',
+         'mixed', 'redeploy-at-limit', 'redeploy-only'],
+)
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+def test_upgrade_daemons_honors_limit(
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+    limit: Optional[int],
+    redeploy_only: List[bool],
+    expected_ids: List[str],
+    remaining: Optional[int],
+) -> None:
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.2.7',
+        daemon_types=['osd'],
+        total_count=limit,
+        remaining_count=limit,
+    )
+    to_upgrade = [
+        (DaemonDescription(daemon_type='osd', daemon_id=str(i), hostname='host1'), redeploy)
+        for i, redeploy in enumerate(redeploy_only, 1)
+    ]
+
+    with mock.patch(
+        "cephadm.serve.CephadmServe._run_cephadm",
+        _run_cephadm(json.dumps({'repo_digests': [target_digest]})),
+    ), mock.patch.object(cephadm_module, '_daemon_action') as daemon_action:
+        cephadm_module.upgrade._upgrade_daemons(to_upgrade, target_digest, [target_digest])
+
+    assert daemon_action.call_count == len(expected_ids)
+    redeployed = [c.args[0].daemon_id for c in daemon_action.call_args_list]
+    assert redeployed == expected_ids
+    assert cephadm_module.upgrade.upgrade_state.remaining_count == remaining
+    assert [c.kwargs['image'] for c in daemon_action.call_args_list] == [
+        None if redeploy_only[int(i) - 1] else target_digest for i in expected_ids
+    ]
+
+
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
 def test_do_upgrade_offline_hosts(cephadm_module: CephadmOrchestrator):
     with with_host(cephadm_module, 'test'):
