@@ -8396,9 +8396,14 @@ bool MDCache::shutdown_pass()
   // trim the log such that the cache eventually becomes clean.
   if (mds->mdlog->get_num_segments() > 0 && !mds->mdlog->is_capped()) {
     auto ls = mds->mdlog->get_current_segment();
-    if (ls->num_events > 1 || !ls->dirty_dirfrags.empty()) {
+    if (ls->num_events > 1 || !ls->dirty_dirfrags.empty() ||
+        ls->seq != mds->mdlog->get_last_major_segment_seq()) {
       // Current segment contains events other than subtreemap or
-      // there are dirty dirfrags (see CDir::log_mark_dirty())
+      // there are dirty dirfrags (see CDir::log_mark_dirty()) or
+      // it is a minor segment. MDLog::_trim_expired_segments() removes
+      // expired segments only up to a later major segment. If the last
+      // segment is minor, the log keeps more than one segment, and the
+      // rank does not finish.
       auto sle = create_subtree_map();
       mds->mdlog->submit_entry(sle);
       mds->mdlog->flush();
