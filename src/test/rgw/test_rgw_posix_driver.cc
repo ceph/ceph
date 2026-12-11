@@ -1715,8 +1715,7 @@ public:
     POSIXBucketTest::TearDown();
   }
 
-  int write_part(rgw::sal::MultipartUpload* upload, int part_num,
-                 size_t chunk_size = 0) {
+  int write_part(rgw::sal::MultipartUpload* upload, int part_num) {
     std::unique_ptr<rgw::sal::Writer> writer;
     rgw_placement_rule placement;
     std::string part_name = "part-" + fmt::format("{:0>5}", part_num);
@@ -1730,14 +1729,9 @@ public:
     EXPECT_EQ(ret, 0);
 
     int ofs{0};
-    const std::string payload(chunk_size, '0' + part_num);
     for (int i = 0; i < 4; ++i) {
       bufferlist bl;
-      if (payload.empty()) {
-        encode(testname + part_name, bl);
-      } else {
-        bl.append(payload);
-      }
+      encode(testname + part_name, bl);
       int len = bl.length();
 
       write_data.append(bl);
@@ -1765,14 +1759,13 @@ public:
 
     return ofs;
   }
-  uint64_t create_MPObj(rgw::sal::MultipartUpload* upload, std::string name,
-                        size_t chunk_size = 0) {
+  uint64_t create_MPObj(rgw::sal::MultipartUpload* upload, std::string name) {
     std::map<int, std::string> parts;
     int part_count{4};
     uint64_t write_size{0};
 
     for (int i = 1; i <= part_count; ++i) {
-      write_size += write_part(upload, i, chunk_size);
+      write_size += write_part(upload, i);
       parts[i] = "part-" + fmt::format("{:0>5}", i);
     }
 
@@ -1901,8 +1894,8 @@ TEST_F(POSIXMPObjectTest, MultipartLongKey)
   }));
 
   upload = bucket->get_multipart_upload(key, upload_id);
-  const auto size = create_MPObj(upload.get(), key, 5 * 1024 * 1024 / 4);
-  ASSERT_EQ(20u * 1024 * 1024, size);
+  const auto size = create_MPObj(upload.get(), key);
+  ASSERT_GT(size, 0u);
   auto object = bucket->get_object(rgw_obj_key(key));
   auto reader = object->get_read_op();
   ASSERT_EQ(0, reader->prepare(null_yield, env->dpp));

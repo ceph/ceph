@@ -506,6 +506,8 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
 {
   string upload_id;
   upload_id = s->info.args.get("uploadId");
+  // A multipart metadata object can borrow storage owned by the upload.
+  std::unique_ptr<rgw::sal::MultipartUpload> upload;
   std::unique_ptr<rgw::sal::Object> mpobj;
   rgw_obj obj;
 
@@ -519,7 +521,6 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
   // 'copy_src' is used to make this function backward compatible.
   if (!upload_id.empty() && !copy_src) {
     /* multipart upload */
-    std::unique_ptr<rgw::sal::MultipartUpload> upload;
     upload = bucket->get_multipart_upload(object->get_name(), upload_id);
     mpobj = upload->get_meta_obj();
     mpobj->set_in_extra_data(true);
