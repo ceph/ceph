@@ -62,6 +62,14 @@ namespace crimson::os::seastore {
  */
 class DiscardQueue {
 public:
+  /// Issue one discard. Returns 0, or a negative errno; -EOPNOTSUPP means
+  /// the device cannot discard. Taken as a callback rather than a driver
+  /// reference because the two SeaStore backends reach their devices through
+  /// unrelated abstractions (BlockIODriver and NVMeIODriver), and because it
+  /// makes the queue trivially testable against a mock.
+  using discard_fn_t =
+    std::function<seastar::future<int>(uint64_t offset, uint64_t length)>;
+  using supported_fn_t = std::function<bool()>;
   /// Return a region to the allocator. Invoked only for hold=true regions,
   /// and only once their discard has completed or been abandoned.
   using release_fn_t = std::function<void(uint64_t offset, uint64_t length)>;
@@ -69,7 +77,8 @@ public:
   using validate_fn_t = std::function<bool(uint64_t offset, uint64_t length)>;
 
   DiscardQueue(device_id_t device_id,
-               BlockIODriver &driver,
+               discard_fn_t discard_fn,
+               supported_fn_t supported_fn,
                release_fn_t release_fn);
   ~DiscardQueue();
 
@@ -104,8 +113,7 @@ public:
   /// Discard a range directly, bypassing the queue. Used by the mkfs
   /// whole-device discard and by the reconciliation sweep, both of which
   /// want to control their own pacing.
-  BlockIODriver::discard_ertr::future<> discard_now(
-    uint64_t offset, uint64_t length);
+  seastar::future<int> discard_now(uint64_t offset, uint64_t length);
 
 private:
   seastar::future<> run();
@@ -114,7 +122,8 @@ private:
   void register_metrics();
 
   device_id_t device_id;
-  BlockIODriver &driver;
+  discard_fn_t discard_fn;
+  supported_fn_t supported_fn;
   release_fn_t release_fn;
   validate_fn_t validate_fn;
 

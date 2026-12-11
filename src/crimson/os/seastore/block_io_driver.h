@@ -110,6 +110,36 @@ public:
 using BlockIODriverRef = std::unique_ptr<BlockIODriver>;
 
 /**
+ * raw_discard
+ *
+ * The one implementation of "tell the device this range is free", shared by
+ * the segmented backend's BlockIODriver and the random-block backend's
+ * NVMeIODriver.
+ *
+ * Which primitive applies depends on the backing store, and neither works
+ * for both. On a raw block device it is ioctl(BLKDISCARD): Seastar's
+ * file::discard() is fallocate(PUNCH_HOLE|KEEP_SIZE), which the kernel maps
+ * to write-zeroes-with-unmap for a block device and which many drives reject
+ * outright, and BLKDISCARD is the primitive BlueStore has years of field
+ * experience with. On a regular file (vstart, and the CI configuration)
+ * punch-hole is the only thing that means anything -- and it genuinely
+ * shrinks the file's allocated size, which is what lets the fake FCM plugin
+ * model reclaimed capacity honestly.
+ *
+ * Both go through Seastar's syscall thread pool, so neither blocks the
+ * reactor. BLKDISCARD in particular is synchronous in the kernel and can
+ * take a long time over a large range, so callers must chunk.
+ *
+ * @return 0 on success, or a negative errno. -EOPNOTSUPP means the device
+ *         cannot discard at all and the caller should stop asking.
+ */
+seastar::future<int> raw_discard(
+  seastar::file &device,
+  bool is_block_device,
+  uint64_t offset,
+  uint64_t length);
+
+/**
  * make_block_io_driver
  *
  * The single point that selects the I/O transport. Returns the SPDK driver

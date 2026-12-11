@@ -586,9 +586,8 @@ options:
     Crimson requires plugins built against crimson-common, hence the
     _crimson suffix on the in-tree FCM plugin. "fcm_fake" is a simulator for
     test clusters without FCM hardware; it reports SIMULATED capacity and
-    raises a permanent health warning saying so. Empty (the default)
+    raises a permanent health warning saying so. Unset (the default)
     disables the feature entirely, and no plugin is dlopen()ed.
-  default: ""
   see_also:
   - seastore_require_extblkdev_plugin
   - seastore_enable_discard

@@ -40,10 +40,12 @@ bool discard_enabled()
 } // anonymous namespace
 
 DiscardQueue::DiscardQueue(device_id_t device_id,
-                           BlockIODriver &driver,
+                           discard_fn_t discard_fn,
+                           supported_fn_t supported_fn,
                            release_fn_t release_fn)
   : device_id(device_id),
-    driver(driver),
+    discard_fn(std::move(discard_fn)),
+    supported_fn(std::move(supported_fn)),
     release_fn(std::move(release_fn))
 {
   register_metrics();
@@ -60,7 +62,7 @@ bool DiscardQueue::enqueue(uint64_t offset, uint64_t length, bool hold)
   if (length == 0) {
     return false;
   }
-  if (stopping || !discard_enabled() || !driver.is_discard_supported()) {
+  if (stopping || !discard_enabled() || !supported_fn()) {
     return false;
   }
 
@@ -164,42 +166,39 @@ seastar::future<bool> DiscardQueue::issue(uint64_t offset, uint64_t length)
   LOG_PREFIX(DiscardQueue::issue);
   if (validate_fn && !validate_fn(offset, length)) {
     // seastore_discard_validate_free caught a range that is no longer free.
-    // That would be a violation of the ordering invariant and would destroy
-    // live data, so refuse rather than proceed.
+    // Proceeding would destroy live data, so stop here rather than trust the
+    // invariant we are in the middle of disproving.
     ERROR("{} REFUSING discard of poffset=0x{:x}~0x{:x}: range is not free",
           device_id_printer_t{device_id}, offset, length);
     ceph_abort_msg("discard ordering violation");
   }
 
-  co_return co_await driver.discard(offset, length
-  ).safe_then([this, length] {
+  int r = co_await discard_fn(offset, length);
+  if (r == 0) {
     ++stat_ops;
     stat_bytes += length;
-    return seastar::make_ready_future<bool>(true);
-  }).handle_error(
-    crimson::ct_error::operation_not_supported::handle([this, FNAME] {
-      // Latched inside the driver; nothing further to do but stop queueing.
-      WARN("{} device does not support discard", device_id_printer_t{device_id});
-      return seastar::make_ready_future<bool>(false);
-    }),
-    crimson::ct_error::input_output_error::handle([this, FNAME, offset, length] {
-      ++stat_errors;
-      ERROR("{} discard failed poffset=0x{:x}~0x{:x}",
-            device_id_printer_t{device_id}, offset, length);
-      return seastar::make_ready_future<bool>(false);
-    })
-  );
+    co_return true;
+  }
+  if (r == -EOPNOTSUPP) {
+    WARN("{} device does not support discard", device_id_printer_t{device_id});
+    co_return false;
+  }
+  ++stat_errors;
+  ERROR("{} discard failed poffset=0x{:x}~0x{:x}: {}",
+        device_id_printer_t{device_id}, offset, length, r);
+  co_return false;
 }
 
-BlockIODriver::discard_ertr::future<> DiscardQueue::discard_now(
-  uint64_t offset, uint64_t length)
+seastar::future<int> DiscardQueue::discard_now(uint64_t offset, uint64_t length)
 {
-  return driver.discard(offset, length
-  ).safe_then([this, length] {
+  int r = co_await discard_fn(offset, length);
+  if (r == 0) {
     ++stat_ops;
     stat_bytes += length;
-    return BlockIODriver::discard_ertr::now();
-  });
+  } else {
+    ++stat_errors;
+  }
+  co_return r;
 }
 
 seastar::future<> DiscardQueue::drain()
@@ -245,7 +244,7 @@ void DiscardQueue::collect_alerts(osd_alert_list_t &alerts) const
     }
     v.append(msg);
   };
-  if (!driver.is_discard_supported()) {
+  if (!supported_fn()) {
     add("device does not support discard");
   }
   if (is_backlog_exceeded()) {

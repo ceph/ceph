@@ -314,44 +314,63 @@ public:
     if (length == 0) {
       return discard_ertr::now();
     }
-    TRACE("poffset=0x{:x}~0x{:x} ...", offset, length);
-
-    auto fut = is_block_device
-      ? seastar::do_with(
-          std::array<uint64_t, 2>{offset, length},
-          [this](auto &range) {
-            return device.ioctl(BLKDISCARD, range.data()).discard_result();
-          })
-      : device.discard(offset, length);
-
-    return std::move(fut).then([FNAME, offset, length] {
-      TRACE("poffset=0x{:x}~0x{:x} done", offset, length);
-      return discard_ertr::now();
-    }).handle_exception(
-      [this, FNAME, offset, length](auto e) -> discard_ertr::future<> {
-      int err = 0;
-      try {
-        std::rethrow_exception(e);
-      } catch (const std::system_error &se) {
-        err = se.code().value();
-      } catch (...) {
+    return raw_discard(device, is_block_device, offset, length
+    ).then([this, FNAME, offset, length](int r) -> discard_ertr::future<> {
+      if (r == 0) {
+        return discard_ertr::now();
       }
-      if (err == EOPNOTSUPP || err == ENOTSUP || err == EINVAL) {
+      if (r == -EOPNOTSUPP) {
         // The device has told us it cannot do this. Latch off rather than
         // retry forever: SeaStore falls back to releasing space without
-        // discarding it and raises a health warning.
-        ERROR("poffset=0x{:x}~0x{:x} discard unsupported ({}), "
-              "disabling discard for this device", offset, length, err);
+        // discarding it, and raises a health warning.
+        ERROR("poffset=0x{:x}~0x{:x} discard unsupported, "
+              "disabling discard for this device", offset, length);
         discard_unsupported = true;
         return crimson::ct_error::operation_not_supported::make();
       }
-      ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, length, e);
+      ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, length, r);
       return crimson::ct_error::input_output_error::make();
     });
   }
 };
 
 } // anonymous namespace
+
+seastar::future<int> raw_discard(
+  seastar::file &device,
+  bool is_block_device,
+  uint64_t offset,
+  uint64_t length)
+{
+  LOG_PREFIX(raw_discard);
+  if (length == 0) {
+    co_return 0;
+  }
+  TRACE("poffset=0x{:x}~0x{:x} is_block_device={} ...",
+        offset, length, is_block_device);
+  try {
+    if (is_block_device) {
+      // BLKDISCARD takes a two-element array of {offset, length}.
+      std::array<uint64_t, 2> range{offset, length};
+      co_await device.ioctl(BLKDISCARD, range.data());
+    } else {
+      co_await device.discard(offset, length);
+    }
+  } catch (const std::system_error &se) {
+    int err = se.code().value();
+    // EINVAL from BLKDISCARD means the device has no discard support (or the
+    // range is misaligned, which for us would be a bug); treat it the same
+    // as an explicit refusal so the caller latches off instead of spinning.
+    if (err == EOPNOTSUPP || err == ENOTSUP || err == EINVAL) {
+      co_return -EOPNOTSUPP;
+    }
+    co_return -err;
+  } catch (...) {
+    co_return -EIO;
+  }
+  TRACE("poffset=0x{:x}~0x{:x} done", offset, length);
+  co_return 0;
+}
 
 BlockIODriverRef make_block_io_driver(
   const std::string &path,

@@ -81,7 +81,9 @@ public:
 	      int = 0)
     : CephContext{}
   {}
-  CephContext(CephContext&&) = default;
+  // Defined out of line: the raw _plugin_registry below has to be stolen
+  // rather than copied, or both objects would delete it.
+  CephContext(CephContext&&) noexcept;
   ~CephContext();
 
   uint32_t get_module_type() const;
@@ -106,7 +108,7 @@ public:
    * contract (see ExtBlkDevInterface.h).
    */
   ceph::PluginRegistry *get_plugin_registry() {
-    return _plugin_registry.get();
+    return _plugin_registry;
   }
   crimson::common::ConfigProxy& _conf;
   crimson::common::PerfCountersCollection& _perf_counters_collection;
@@ -114,7 +116,10 @@ public:
   void put();
 private:
   std::unique_ptr<CryptoRandom> _crypto_random;
-  std::unique_ptr<ceph::PluginRegistry> _plugin_registry;
+  // Raw rather than unique_ptr: the defaulted move constructor below would
+  // otherwise need PluginRegistry to be complete in every translation unit
+  // that includes this header. The classic CephContext does the same.
+  ceph::PluginRegistry *_plugin_registry = nullptr;
   unsigned nref = 1;
 };
 }
