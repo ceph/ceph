@@ -66,6 +66,17 @@ int detail::cls_register_cxx_method_impl(cls_handle_t hclass, const char *method
   return (hmethod != NULL);
 }
 
+int detail::cls_register_cxx_method_impl(cls_handle_t hclass, const char *method,
+                            int flags,
+			    cls_method_ro_cxx_call_t class_call, cls_method_handle_t *handle)
+{
+  ClassHandler::ClassData *cls = (ClassHandler::ClassData *)hclass;
+  cls_method_handle_t hmethod = (cls_method_handle_t)cls->register_cxx_method(method, flags, class_call);
+  if (handle)
+    *handle = hmethod;
+  return (hmethod != NULL);
+}
+
 int cls_unregister_method(cls_method_handle_t handle)
 {
   ClassHandler::ClassMethod *method = (ClassHandler::ClassMethod *)handle;
@@ -92,7 +103,7 @@ void cls_unregister_filter(cls_filter_handle_t handle)
   filter->unregister();
 }
 
-int cls_cxx_read(cls_method_context_t hctx, int ofs, int len,
+int cls_cxx_read(cls_method_ro_context_t hctx, int ofs, int len,
 		 ceph::buffer::list *outbl)
 {
   return cls_cxx_read2(hctx, ofs, len, outbl, 0);
@@ -135,7 +146,7 @@ int cls_gen_rand_base64(char *dest, int size) /* size should be the required str
   return 0;
 }
 
-void cls_cxx_subop_version(cls_method_context_t hctx, std::string *s)
+void cls_cxx_subop_version(cls_method_ro_context_t hctx, std::string *s)
 {
   if (!s)
     return;

@@ -32,7 +32,7 @@ static int cls_queue_init(cls_method_context_t hctx, bufferlist *in, bufferlist 
   return queue_init(hctx, op);
 }
 
-static int cls_queue_get_capacity(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_queue_get_capacity(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   cls_queue_get_capacity_ret op_ret;
   auto ret = queue_get_capacity(hctx, op_ret);
@@ -70,7 +70,7 @@ static int cls_queue_enqueue(cls_method_context_t hctx, bufferlist *in, bufferli
   return queue_write_head(hctx, head);
 }
 
-static int cls_queue_list_entries(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_queue_list_entries(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
   cls_queue_list_op op;

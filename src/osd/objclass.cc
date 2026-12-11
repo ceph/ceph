@@ -30,6 +30,12 @@ using ceph::real_time;
 
 static constexpr int dout_subsys = ceph_subsys_objclass;
 
+static inline PrimaryLogPG::OpContext **to_pctx(cls_method_ro_context_t hctx)
+{
+  return reinterpret_cast<PrimaryLogPG::OpContext **>(
+    const_cast<cls_method_context_t>(hctx));
+}
+
 
 int cls_call(cls_method_context_t hctx, const char *cls, const char *method,
 	     char *indata, int datalen, char **outdata, int *outdatalen)
@@ -60,10 +66,10 @@ int cls_call(cls_method_context_t hctx, const char *cls, const char *method,
   return r;
 }
 
-int cls_getxattr(cls_method_context_t hctx, const char *name,
+int cls_getxattr(cls_method_ro_context_t hctx, const char *name,
 		 char **outdata, int *outdatalen)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> nops(1);
   OSDOp& op = nops[0];
   int r;
@@ -102,10 +108,10 @@ int cls_setxattr(cls_method_context_t hctx, const char *name,
   return r;
 }
 
-int cls_read(cls_method_context_t hctx, int ofs, int len,
+int cls_read(cls_method_ro_context_t hctx, int ofs, int len,
 	     char **outdata, int *outdatalen)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   ops[0].op.op = CEPH_OSD_OP_SYNC_READ;
   ops[0].op.extent.offset = ofs;
@@ -123,9 +129,9 @@ int cls_read(cls_method_context_t hctx, int ofs, int len,
   return *outdatalen;
 }
 
-int cls_get_request_origin(cls_method_context_t hctx, entity_inst_t *origin)
+int cls_get_request_origin(cls_method_ro_context_t hctx, entity_inst_t *origin)
 {
-  PrimaryLogPG::OpContext **pctx = static_cast<PrimaryLogPG::OpContext **>(hctx);
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   *origin = (*pctx)->op->get_req()->get_orig_source_inst();
   return 0;
 }
@@ -147,9 +153,9 @@ int cls_cxx_remove(cls_method_context_t hctx)
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
 
-int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime)
+int cls_cxx_stat(cls_method_ro_context_t hctx, uint64_t *size, time_t *mtime)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   int ret;
   ops[0].op.op = CEPH_OSD_OP_STAT;
@@ -172,9 +178,9 @@ int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime)
   return 0;
 }
 
-int cls_cxx_stat2(cls_method_context_t hctx, uint64_t *size, ceph::real_time *mtime)
+int cls_cxx_stat2(cls_method_ro_context_t hctx, uint64_t *size, ceph::real_time *mtime)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   int ret;
   ops[0].op.op = CEPH_OSD_OP_STAT;
@@ -197,10 +203,10 @@ int cls_cxx_stat2(cls_method_context_t hctx, uint64_t *size, ceph::real_time *mt
   return 0;
 }
 
-int cls_cxx_read2(cls_method_context_t hctx, int ofs, int len,
+int cls_cxx_read2(cls_method_ro_context_t hctx, int ofs, int len,
                   bufferlist *outbl, uint32_t op_flags)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   int ret;
   ops[0].op.op = CEPH_OSD_OP_SYNC_READ;
@@ -272,10 +278,10 @@ int cls_cxx_write_zero(cls_method_context_t hctx, int ofs, int len)
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
 
-int cls_cxx_getxattr(cls_method_context_t hctx, const char *name,
+int cls_cxx_getxattr(cls_method_ro_context_t hctx, const char *name,
                      bufferlist *outbl)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> nops(1);
   OSDOp& op = nops[0];
   int r;
@@ -291,9 +297,9 @@ int cls_cxx_getxattr(cls_method_context_t hctx, const char *name,
   return outbl->length();
 }
 
-int cls_cxx_getxattrs(cls_method_context_t hctx, map<string, bufferlist> *attrset)
+int cls_cxx_getxattrs(cls_method_ro_context_t hctx, map<string, bufferlist> *attrset)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> nops(1);
   OSDOp& op = nops[0];
   int r;
@@ -339,10 +345,10 @@ int cls_cxx_snap_revert(cls_method_context_t hctx, snapid_t snapid)
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
 
-int cls_cxx_map_get_all_vals(cls_method_context_t hctx, map<string, bufferlist>* vals,
+int cls_cxx_map_get_all_vals(cls_method_ro_context_t hctx, map<string, bufferlist>* vals,
                              bool *more)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -371,11 +377,11 @@ int cls_cxx_map_get_all_vals(cls_method_context_t hctx, map<string, bufferlist>*
   return vals->size();
 }
 
-int cls_cxx_map_get_keys(cls_method_context_t hctx, const string &start_obj,
+int cls_cxx_map_get_keys(cls_method_ro_context_t hctx, const string &start_obj,
 			 uint64_t max_to_get, set<string> *keys,
                          bool *more)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -399,11 +405,11 @@ int cls_cxx_map_get_keys(cls_method_context_t hctx, const string &start_obj,
   return keys->size();
 }
 
-int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
+int cls_cxx_map_get_vals(cls_method_ro_context_t hctx, const string &start_obj,
 			 const string &filter_prefix, uint64_t max_to_get,
 			 map<string, bufferlist> *vals, bool *more)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -428,9 +434,9 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
   return vals->size();
 }
 
-int cls_cxx_map_read_header(cls_method_context_t hctx, bufferlist *outbl)
+int cls_cxx_map_read_header(cls_method_ro_context_t hctx, bufferlist *outbl)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -444,10 +450,10 @@ int cls_cxx_map_read_header(cls_method_context_t hctx, bufferlist *outbl)
   return 0;
 }
 
-int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
+int cls_cxx_map_get_val(cls_method_ro_context_t hctx, const string &key,
 			bufferlist *outbl)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -477,11 +483,11 @@ int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
   return 0;
 }
 
-int cls_cxx_map_get_vals_by_keys(cls_method_context_t hctx,
+int cls_cxx_map_get_vals_by_keys(cls_method_ro_context_t hctx,
                                  const std::set<std::string> &keys,
                                  std::map<std::string, bufferlist> *map)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
   int ret;
@@ -588,10 +594,10 @@ int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key)
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
 
-int cls_cxx_list_watchers(cls_method_context_t hctx,
+int cls_cxx_list_watchers(cls_method_ro_context_t hctx,
 			  obj_list_watch_response_t *watchers)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx = to_pctx(hctx);
   vector<OSDOp> nops(1);
   OSDOp& op = nops[0];
   int r;
@@ -610,58 +616,58 @@ int cls_cxx_list_watchers(cls_method_context_t hctx,
   return 0;
 }
 
-uint64_t cls_current_version(cls_method_context_t hctx)
+uint64_t cls_current_version(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
 
   return ctx->pg->get_last_user_version();
 }
 
-int cls_current_subop_num(cls_method_context_t hctx)
+int cls_current_subop_num(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
 
   return ctx->processed_subop_count;
 }
 
-uint64_t cls_get_features(cls_method_context_t hctx)
+uint64_t cls_get_features(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->pg->get_osdmap()->get_up_osd_features();
 }
 
-uint64_t cls_get_client_features(cls_method_context_t hctx)
+uint64_t cls_get_client_features(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->op->get_req()->get_connection()->get_features();
 }
 
-ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx)
+ceph_release_t cls_get_required_osd_release(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->pg->get_osdmap()->require_osd_release;
 }
 
-ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
+ceph_release_t cls_get_min_compatible_client(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->pg->get_osdmap()->get_require_min_compat_client();
 }
 
-const ConfigProxy& cls_get_config(cls_method_context_t hctx)
+const ConfigProxy& cls_get_config(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->pg->get_cct()->_conf;
 }
 
-const object_info_t& cls_get_object_info(cls_method_context_t hctx)
+const object_info_t& cls_get_object_info(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->obs->oi;
 }
 
-int cls_get_snapset_seq(cls_method_context_t hctx, uint64_t *snap_seq) {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+int cls_get_snapset_seq(cls_method_ro_context_t hctx, uint64_t *snap_seq) {
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   if (!ctx->new_obs.exists || (ctx->new_obs.oi.is_whiteout() &&
                                ctx->obc->ssc->snapset.clones.empty())) {
     return -ENOENT;
@@ -696,21 +702,21 @@ int cls_cxx_chunk_write_and_set(cls_method_context_t hctx, int ofs, int len,
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
 
-int cls_get_manifest_ref_count(cls_method_context_t hctx, string fp_oid)
+int cls_get_manifest_ref_count(cls_method_ro_context_t hctx, string fp_oid)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
   return ctx->pg->get_manifest_ref_count(ctx->obc, fp_oid, ctx->op);
 }
 
-uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+uint64_t cls_get_osd_min_alloc_size(cls_method_ro_context_t hctx) {
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
 
   return ctx->pg->get_min_alloc_size();
 }
 
-uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx)
+uint64_t cls_get_pool_stripe_width(cls_method_ro_context_t hctx)
 {
-  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext *ctx = *to_pctx(hctx);
 
   return ctx->pg->get_pool().stripe_width;
 }

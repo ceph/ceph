@@ -31,14 +31,20 @@ static constexpr int dout_subsys = ceph_subsys_objclass;
 using interruptor =
   ::crimson::interruptible::interruptor<crimson::osd::IOInterruptCondition>;
 
-static inline int execute_osd_op(cls_method_context_t hctx, OSDOp& op)
+static inline crimson::osd::OpsExecuter* to_ops_executer(cls_method_ro_context_t hctx)
+{
+  return reinterpret_cast<crimson::osd::OpsExecuter*>(
+    const_cast<cls_method_context_t>(hctx));
+}
+
+static inline int execute_osd_op(cls_method_ro_context_t hctx, OSDOp& op)
 {
   // we can expect the memory under `ret` will be still fine after
   // executing the osd op as we're running inside `seastar::thread`
   // created for us by `seastar::async` in `::do_op_call()`.
   int ret = 0;
   using osd_op_errorator = crimson::osd::OpsExecuter::osd_op_errorator;
-  reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->execute_op(op)
+  to_ops_executer(hctx)->execute_op(op)
   .handle_error_interruptible(
     osd_op_errorator::all_same_way([&ret] (const std::error_code& err) {
       assert(err.value() > 0);
@@ -62,7 +68,7 @@ int cls_call(cls_method_context_t hctx, const char *cls, const char *method,
   return 0;
 }
 
-int cls_getxattr(cls_method_context_t hctx,
+int cls_getxattr(cls_method_ro_context_t hctx,
                  const char *name,
                  char **outdata,
                  int *outdatalen)
@@ -78,7 +84,7 @@ int cls_setxattr(cls_method_context_t hctx,
   return 0;
 }
 
-int cls_read(cls_method_context_t hctx,
+int cls_read(cls_method_ro_context_t hctx,
              int ofs, int len,
              char **outdata,
              int *outdatalen)
@@ -86,13 +92,13 @@ int cls_read(cls_method_context_t hctx,
   return 0;
 }
 
-int cls_get_request_origin(cls_method_context_t hctx, entity_inst_t *origin)
+int cls_get_request_origin(cls_method_ro_context_t hctx, entity_inst_t *origin)
 {
   assert(origin);
 
   try {
     const auto& message = \
-      reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->get_message();
+      to_ops_executer(hctx)->get_message();
     *origin = message.get_orig_source_inst();
     return 0;
   } catch (crimson::osd::error& e) {
@@ -113,7 +119,7 @@ int cls_cxx_remove(cls_method_context_t hctx)
   return execute_osd_op(hctx, op);
 }
 
-int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime)
+int cls_cxx_stat(cls_method_ro_context_t hctx, uint64_t *size, time_t *mtime)
 {
   OSDOp op{CEPH_OSD_OP_STAT};
   if (const auto ret = execute_osd_op(hctx, op); ret < 0) {
@@ -137,7 +143,7 @@ int cls_cxx_stat(cls_method_context_t hctx, uint64_t *size, time_t *mtime)
   return 0;
 }
 
-int cls_cxx_stat2(cls_method_context_t hctx,
+int cls_cxx_stat2(cls_method_ro_context_t hctx,
                   uint64_t *size,
                   ceph::real_time *mtime)
 {
@@ -159,7 +165,7 @@ int cls_cxx_stat2(cls_method_context_t hctx,
   }
 }
 
-int cls_cxx_read2(cls_method_context_t hctx,
+int cls_cxx_read2(cls_method_ro_context_t hctx,
                   int ofs,
                   int len,
                   bufferlist *outbl,
@@ -241,7 +247,7 @@ int cls_cxx_write_zero(cls_method_context_t hctx, int offset, int len)
   return execute_osd_op(hctx, op);
 }
 
-int cls_cxx_getxattr(cls_method_context_t hctx,
+int cls_cxx_getxattr(cls_method_ro_context_t hctx,
                      const char *name,
                      bufferlist *outbl)
 {
@@ -255,7 +261,7 @@ int cls_cxx_getxattr(cls_method_context_t hctx,
   return outbl->length();
 }
 
-int cls_cxx_getxattrs(cls_method_context_t hctx,
+int cls_cxx_getxattrs(cls_method_ro_context_t hctx,
                       map<string, bufferlist> *attrset)
 {
   OSDOp op{CEPH_OSD_OP_GETXATTRS};
@@ -290,7 +296,7 @@ int cls_cxx_snap_revert(cls_method_context_t hctx, snapid_t snapid)
   return execute_osd_op(hctx, op);
 }
 
-int cls_cxx_map_get_all_vals(cls_method_context_t hctx,
+int cls_cxx_map_get_all_vals(cls_method_ro_context_t hctx,
                              map<string, bufferlist>* vals,
                              bool *more)
 {
@@ -314,7 +320,7 @@ int cls_cxx_map_get_all_vals(cls_method_context_t hctx,
   return vals->size();
 }
 
-int cls_cxx_map_get_keys(cls_method_context_t hctx,
+int cls_cxx_map_get_keys(cls_method_ro_context_t hctx,
                          const std::string& start_obj,
                          const uint64_t max_to_get,
                          std::set<std::string>* const keys,
@@ -336,7 +342,7 @@ int cls_cxx_map_get_keys(cls_method_context_t hctx,
   return keys->size();
 }
 
-int cls_cxx_map_get_vals(cls_method_context_t hctx,
+int cls_cxx_map_get_vals(cls_method_ro_context_t hctx,
                          const std::string& start_obj,
                          const std::string& filter_prefix,
                          const uint64_t max_to_get,
@@ -360,7 +366,7 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx,
   return vals->size();
 }
 
-int cls_cxx_map_get_vals_by_keys(cls_method_context_t hctx,
+int cls_cxx_map_get_vals_by_keys(cls_method_ro_context_t hctx,
 				 const std::set<std::string> &keys,
 				 std::map<std::string, ceph::bufferlist> *vals)
 {
@@ -378,7 +384,7 @@ int cls_cxx_map_get_vals_by_keys(cls_method_context_t hctx,
   return 0;
 }
 
-int cls_cxx_map_read_header(cls_method_context_t hctx, bufferlist *outbl)
+int cls_cxx_map_read_header(cls_method_ro_context_t hctx, bufferlist *outbl)
 {
   OSDOp op{CEPH_OSD_OP_OMAPGETHEADER};
   if (const auto ret = execute_osd_op(hctx, op); ret < 0) {
@@ -388,7 +394,7 @@ int cls_cxx_map_read_header(cls_method_context_t hctx, bufferlist *outbl)
   return 0;
 }
 
-int cls_cxx_map_get_val(cls_method_context_t hctx,
+int cls_cxx_map_get_val(cls_method_ro_context_t hctx,
                         const string &key,
                         bufferlist *outbl)
 {
@@ -468,7 +474,7 @@ int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key)
   return execute_osd_op(hctx, op);
 }
 
-int cls_cxx_list_watchers(cls_method_context_t hctx,
+int cls_cxx_list_watchers(cls_method_ro_context_t hctx,
                           obj_list_watch_response_t *watchers)
 {
   OSDOp op{CEPH_OSD_OP_LIST_WATCHERS};
@@ -485,70 +491,70 @@ int cls_cxx_list_watchers(cls_method_context_t hctx,
   return 0;
 }
 
-uint64_t cls_current_version(cls_method_context_t hctx)
+uint64_t cls_current_version(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   return ox->get_last_user_version();
 }
 
 
-int cls_current_subop_num(cls_method_context_t hctx)
+int cls_current_subop_num(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   // in contrast to classical OSD, crimson doesn't count OP_CALL and
   // OP_STAT which seems fine regarding how the plugins we take care
   // about use this part of API.
   return ox->get_processed_rw_ops_num();
 }
 
-uint64_t cls_get_features(cls_method_context_t hctx)
+uint64_t cls_get_features(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   return ox->get_up_osd_features();
 }
 
-uint64_t cls_get_client_features(cls_method_context_t hctx)
+uint64_t cls_get_client_features(cls_method_ro_context_t hctx)
 {
   try {
     const auto& message = \
-      reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->get_message();
+      to_ops_executer(hctx)->get_message();
     return message.get_features();
   } catch (crimson::osd::error& e) {
     return -e.code().value();
   }
 }
 
-uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx)
+uint64_t cls_get_pool_stripe_width(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   return ox->get_pool_stripe_width();
 }
 
-ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx)
+ceph_release_t cls_get_required_osd_release(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   return ox->get_require_osd_release();
 }
 
-ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
+ceph_release_t cls_get_min_compatible_client(cls_method_ro_context_t hctx)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   return ox->get_require_min_compat_client();
 }
 
-const ConfigProxy& cls_get_config(cls_method_context_t hctx)
+const ConfigProxy& cls_get_config(cls_method_ro_context_t hctx)
 {
   return crimson::common::local_conf();
 }
 
-const object_info_t& cls_get_object_info(cls_method_context_t hctx)
+const object_info_t& cls_get_object_info(cls_method_ro_context_t hctx)
 {
-  return reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->get_object_info();
+  return to_ops_executer(hctx)->get_object_info();
 }
 
-int cls_get_snapset_seq(cls_method_context_t hctx, uint64_t *snap_seq)
+int cls_get_snapset_seq(cls_method_ro_context_t hctx, uint64_t *snap_seq)
 {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  auto* ox = to_ops_executer(hctx);
   auto obc = ox->get_obc();
   if (!obc->obs.exists ||
       (obc->obs.oi.is_whiteout() &&
@@ -570,13 +576,13 @@ int cls_cxx_chunk_write_and_set(cls_method_context_t hctx,
   return 0;
 }
 
-int cls_get_manifest_ref_count(cls_method_context_t hctx, string fp_oid)
+int cls_get_manifest_ref_count(cls_method_ro_context_t hctx, string fp_oid)
 {
   return 0;
 }
 
-uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
-  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+uint64_t cls_get_osd_min_alloc_size(cls_method_ro_context_t hctx) {
+  auto* ox = to_ops_executer(hctx);
   // the first call on a PG may have to ask the store, possibly on
   // another core. We are in a `seastar::thread`, so we can wait.
   return interruptor::green_get(ox->get_store_min_alloc_size());
