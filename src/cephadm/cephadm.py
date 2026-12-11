@@ -101,7 +101,6 @@ from cephadmlib.container_engines import (
 )
 from cephadmlib.data_utils import (
     dict_get_join,
-    parse_ini_section,
     get_legacy_daemon_fsid,
     is_fsid,
     normalize_image_digest,
@@ -706,41 +705,14 @@ def create_daemon_dirs(
 
     if keyring:
         keyring_path = os.path.join(data_dir, 'keyring')
-        config_json = fetch_configs(ctx)
-        key_path_exists = False
-        key_path_content = 'N/A'
-        try:
-            key_path_exists = os.path.exists(keyring_path)
-            key_path_content = open(keyring_path, 'r').read()
-        except Exception:
-            pass
-        update_bluestore_label_osd_keyring = False
-        if (
-            ident.daemon_type == 'osd'
-            and key_path_exists
-            and key_path_content != keyring
-        ):
-            # The raw keyring strings differ, but the difference may only be
-            # caps (e.g. existing keyring has no caps while the new one does).
-            # Extract just the bare key value from both sides and only trigger
-            # the bluestore-label update when the key itself has changed.
-            existing_key = parse_ini_section(key_path_content, ident.daemon_name, 'key')
-            new_key = parse_ini_section(keyring, ident.daemon_name, 'key')
-            if existing_key and new_key and existing_key != new_key:
-                # need to update keyring with ceph-bluestore-tool
-                update_bluestore_label_osd_keyring = True
-            else:
-                logger.debug(
-                    'OSD keyring key value unchanged (only caps differ); '
-                    'skipping bluestore-label keyring update for %s',
-                    ident.daemon_id,
+        if ident.daemon_type == 'osd':
+            osd_daemon_form = OSD.create(ctx, ident)
+            if osd_daemon_form.detect_modified_cephx_keyring(ctx, ident, keyring):
+                osd_daemon_form.rotate_osd_lv_keyring(
+                    ctx, keyring=keyring
                 )
         with write_new(keyring_path, owner=(uid, gid)) as f:
             f.write(keyring)
-        if update_bluestore_label_osd_keyring:
-            osd_daemon_form = OSD.create(ctx, ident)
-            # osd_daemon_form = OSD.init(ctx, ctx.fsid, ident.daemon_id)
-            osd_daemon_form.rotate_osd_lv_keyring(ctx, keyring_path)
 
     if daemon_type in Monitoring.components.keys():
         config_json = fetch_configs(ctx)
