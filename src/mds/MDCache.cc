@@ -12247,6 +12247,17 @@ bool MDCache::can_fragment(CInode *diri, const std::vector<CDir*>& dirs)
     dout(7) << "can_fragment: directory inode is quiesced" << dendl;
     return false;
   }
+  /* A quiesce_path request keeps an auth pin on a dentry of each dirfrag
+   * on its path until the set is released. Such a dirfrag cannot freeze,
+   * and the requests in the dirfrag would wait for the freeze.
+   */
+  for (const auto& dir : dirs) {
+    if (is_on_quiesce_path(dir)) {
+      dout(7) << "can_fragment: dirfrag is on the path of a quiesce root "
+              << *dir << dendl;
+      return false;
+    }
+  }
   if (diri->ino() == CEPH_INO_ROOT) {
     dout(7) << "can_fragment: i won't fragment root direcory" << dendl;
     return false;
@@ -14788,6 +14799,7 @@ void MDCache::quiesce_overdrive_path(CInode* in)
     // the root of an export that freezes a dirfrag of the chain is on the
     // chain too
     migrator->quiesce_overdrive_export(dir);
+    quiesce_overdrive_fragmenting_async(dir);
     return false;
   });
 }
@@ -14857,10 +14869,11 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
    * freeze step until the set is released: this request keeps auth pins
    * on the dentries of the path, and the quiesce keeps auth pins below
    * the root. While the tree freezes, the other requests in it wait too.
-   * Cancel such an export if it is not frozen yet, and do not start a new
-   * one (see Migrator::export_dir()). The quiesce of a quarantine holds
-   * no auth pins: its path is the inode number of the root, without
-   * dentries.
+   * A split or a merge of a dirfrag on the path also waits in the freeze
+   * step. Cancel such an export or fragment operation if it is not frozen
+   * yet, and do not start a new one (see Migrator::export_dir() and
+   * can_fragment()). The quiesce of a quarantine holds no auth pins: its
+   * path is the inode number of the root, without dentries.
    */
   if (!qfinisher->quarantine &&
       quiesce_path_roots.try_emplace(mdr->reqid, rootino).second) {

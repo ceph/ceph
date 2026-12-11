@@ -1646,7 +1646,7 @@ private:
 
   void quiesce_overdrive_fragmenting_async(CDir* dir);
   /**
-   * Cancel each export that is not frozen yet
+   * Cancel each export and each fragment operation that is not frozen yet
    * and that freezes a dirfrag of the path of the quiesce root in. Look
    * at each dirfrag from the parent dirfrag of in up to the root
    * directory.
