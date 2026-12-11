@@ -2872,6 +2872,128 @@ TEST(BlueFS, test_fsync_extendlog_race) {
   fs.umount();
 }
 
+string capture_log_dump(BlueFS& fs)
+{
+  int newstdout = dup(STDOUT_FILENO);
+  ceph_assert(newstdout >= 0);
+  int pipefd[2];
+  int piperes = pipe(pipefd);
+  ceph_assert(piperes >= 0);
+  dup2(pipefd[1], STDOUT_FILENO);
+  std::string captured;
+  std::thread thr([&]{
+    char cbuf[1024];
+    int r;
+    while ((r = read(pipefd[0], cbuf, sizeof(cbuf))) > 0) {
+      captured.append(cbuf, r);
+      //write(newstdout, cbuf, r);
+    }
+  });
+  fs.log_dump();
+  dup2(newstdout, STDOUT_FILENO);
+  close(newstdout);
+  close(pipefd[1]);
+  thr.join();
+  close(pipefd[0]);
+  return captured;
+}
+
+// test to force multiple callers to stuck in BlueFS::_extend_log()
+TEST(BlueFS, test_many_extend_log_during_compaction) {
+  uint64_t max_log_runway = 65536;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_compact_log_sync", "false");
+  conf.SetVal("bluefs_log_compact_min_size", "5000000");
+  conf.SetVal("bluefs_min_log_runway", "32768");
+  conf.SetVal("bluefs_max_log_runway", std::to_string(max_log_runway).c_str());
+  conf.ApplyChanges();
+
+  uint64_t size = 1048576 * 128;
+  TempBdev bdev{size};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.maybe_verify_layout({ BlueFS::BDEV_DB, false, false }));
+
+  constexpr size_t workers_cnt = 15;
+  std::thread worker_threads[workers_cnt];
+  ceph::mutex work_mutex = ceph::make_mutex("work-mutex");
+  size_t work_progress = 0;
+
+  auto worker_thread = [&]() {
+    BlueFS::FileWriter* hh;
+    {
+      std::lock_guard wl(work_mutex);
+      usleep(100000);
+      //std::cout << "add work dir " << work_progress << std::endl;
+      fs.rmdir(std::to_string(work_progress) + std::string(max_log_runway, '-'));
+      work_progress++;
+      //std::cout << "rm  work dir " << work_progress << std::endl;
+      fs.mkdir(std::to_string(work_progress) + std::string(max_log_runway, '-'));
+
+      ASSERT_EQ(0, fs.open_for_write("dir", "file" + std::to_string(work_progress), &hh, false));
+      hh->append("foo", 3);
+    }
+    fs.fsync(hh);
+    fs.close_writer(hh);
+  };
+
+  auto async_compact_point = [&](uint32_t position) {
+    if (position == 6) {
+      //std::cout << "compact #" << position << std::endl;
+      for (size_t i = 0; i < workers_cnt; i++) {
+        worker_threads[i] = std::thread(worker_thread);
+      }
+      sleep(2);
+      //std::cout << "compact continues..." << std::endl;
+      fs.tracepoint_async_compact = nullptr;
+    }
+  };
+
+  ASSERT_EQ(0, fs.mkdir("dir"));
+  fs.sync_metadata(false);
+  fs.tracepoint_async_compact = async_compact_point;
+
+  //initialize state for workers
+  fs.mkdir(std::to_string(work_progress) + std::string(max_log_runway, '-'));
+
+  // triggering bluefs log compaction
+  std::string longdir(max_log_runway, 'a');
+  for (int i = 0; i < 40; i++) {
+    //std::cout << "adding dir #" << i << std::endl;
+    fs.mkdir(longdir);
+    fs.rmdir(longdir);
+    fs.sync_metadata(false); //at some point we will trigger compaction
+    longdir.push_back('a');
+  }
+
+  for (auto& t : worker_threads) {
+    if (t.joinable()) {
+      t.join();
+    }
+  }
+
+  fs.umount(true);
+  string captured = capture_log_dump(fs);
+  istringstream parser(captured);
+  std::string oneline;
+  int update_inc = 0;
+  int empty_txc = 0;
+  while (getline(parser, oneline)) {
+    if (oneline.contains("op_file_update_inc  delta(ino ")) update_inc++;
+    if (oneline.contains("op_file_update_inc  delta(ino 1 ")) update_inc--;
+    if (oneline.contains("txn(seq ") &&
+        oneline.contains(" len 0x0 crc 0xffffffff)")) empty_txc++;
+
+    //std::cout << oneline.substr(0, 100) << std::endl;
+  }
+
+  EXPECT_EQ(update_inc, workers_cnt);
+  EXPECT_EQ(empty_txc, 0);
+}
+
 TEST(FileWriter, get_flush_buffer) {
   size_t block_size = 32;
   BlueFS::FileRef file = ceph::make_ref<BlueFS::File>();
