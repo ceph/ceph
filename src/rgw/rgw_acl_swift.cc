@@ -13,6 +13,7 @@
 #include "rgw_common.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_acl_swift.h"
+#include "rgw_auth.h"
 #include "rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -234,6 +235,25 @@ void merge_policy(uint32_t rw_mask, const RGWAccessControlPolicy& src,
       dest.get_acl().add_grant(grant);
     }
   }
+}
+
+bool may_set_container_acls(const DoutPrefixProvider* dpp,
+                            const rgw::auth::Identity& identity,
+                            const rgw_owner& bucket_owner,
+                            const RGWAccessControlPolicy& account_acl)
+{
+  if (identity.is_owner_of(bucket_owner)) {
+    return true;
+  }
+  /* The account ACL a request carries is that of the owner its bucket's ACL
+   * names. Where that is someone else, its grants are not the owner's. */
+  if (account_acl.get_owner().id != bucket_owner) {
+    return false;
+  }
+  /* get_perm() rather than verify_permission(), which would count the
+   * read-write grant (READ_OBJS|WRITE_OBJS) as full control. */
+  return account_acl.get_perm(dpp, identity, SWIFT_PERM_ADMIN, nullptr) ==
+      SWIFT_PERM_ADMIN;
 }
 
 void format_container_acls(const RGWAccessControlPolicy& policy,
