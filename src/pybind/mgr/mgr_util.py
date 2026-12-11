@@ -187,11 +187,13 @@ class CephfsConnectionPool(object):
     Pool of LibCephFS mounts per filesystem.
 
     Two modes keep ordinary volumes ops and snapshot-clone/cptree from sharing
-    a mount with conflicting client_alternate_name_visible / client_fscrypt_as:
+    a mount with conflicting alternate_name / fscrypt semantics. Mode is applied
+    via per-mount Client setters (not conf_set): LibCephFS(rados_inst=mgr.rados)
+    shares one cct/_conf, so conf_set would poison every mount.
 
-    * MODE_NORMAL — default client semantics (mint alternate_name on create).
-    * MODE_CLONE  — ciphertext/backup semantics for cptree (no mint; copy
-      alternate_name / fscrypt xattrs from the source).
+    * MODE_NORMAL — mint alternate_name on create (visible=false, fscrypt_as=true).
+    * MODE_CLONE  — no mint; cptree copies alternate_name / fscrypt xattrs
+      (visible=true, fscrypt_as=false).
     """
 
     MODE_NORMAL = "normal"
@@ -261,15 +263,19 @@ class CephfsConnectionPool(object):
             self.fs.conf_set("client_quota", "false")
             self.fs.conf_set("client_respect_subvolume_snapshot_visibility",
                              "false")
-            if self.mode == CephfsConnectionPool.MODE_CLONE:
-                # Read/write ciphertext. Do not mint fscrypt nonce or
-                # alternate_name; cptree copies those from the source inode.
-                self.fs.conf_set("client_fscrypt_as", "false")
-                self.fs.conf_set("client_alternate_name_visible", "true")
-            # MODE_NORMAL: leave client defaults (fscrypt_as=true,
-            # alternate_name_visible=false) so create/mkdir mint alternate_name.
             logger.debug("CephFS initializing...")
             self.fs.init()
+            # Per-mount overrides — never conf_set these on a shared
+            # rados/cct (LibCephFS(rados_inst=mgr.rados) shares one conf
+            # across all mounts; conf_set would poison MODE_NORMAL).
+            if self.mode == CephfsConnectionPool.MODE_CLONE:
+                # No mint; cptree copies alternate_name / fscrypt xattrs.
+                self.fs.set_alternate_name_visible(True)
+                self.fs.set_fscrypt_as(False)
+            else:
+                # Mint alternate_name on create under charmap parents.
+                self.fs.set_alternate_name_visible(False)
+                self.fs.set_fscrypt_as(True)
             logger.debug("CephFS mounting...")
             self.fs.mount(filesystem_name=self.fs_name.encode('utf-8'))
             logger.debug("Connection to cephfs '{0}' mode={1} complete".format(
