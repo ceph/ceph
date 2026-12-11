@@ -12,6 +12,7 @@ import os.path
 from time import sleep
 
 from teuthology.contextutil import safe_while
+from teuthology.exceptions import CommandFailedError
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 
@@ -337,6 +338,56 @@ class QuiesceTestCase(CephFSTestCase):
         reqid = self._reqid_tostr(J['op']['reqid'])
         self._wait_for_quiesce_complete(reqid, timeout=timeout)
         self._verify_quiesce(root=path)
+        return reqid
+
+    def _quiesce_in_time(self, path, timeout, rank=0):
+        """
+        Quiesce the path and fail if the quiesce is not complete in
+        `timeout` seconds. Return the reqid of the quiesce op.
+
+        Do not use --await: the command does not return before the quiesce
+        is complete. At the timeout, save the cache and the ops of the MDS
+        in the archive, then kill the quiesce op.
+        """
+        start = time.time()
+        J = self.fs.rank_tell(["quiesce", "path", path], rank=rank)
+        reqid = self._reqid_tostr(J['op']['reqid'])
+        while True:
+            try:
+                op = self.fs.get_op(reqid, rank=rank)['type_data']
+            except CommandFailedError as e:
+                # A quiesce op that ends with an error leaves the op list.
+                self.fail(f"quiesce of {path} is not complete: "
+                          f"op get {reqid} failed: {e}")
+            elapsed = time.time() - start
+            if op['flag_point'] == self.FP_QUIESCE_COMPLETE:
+                break
+            if elapsed > timeout:
+                log.info(f"op:\n{op}")
+                try:
+                    self._make_archive()
+                    status = self.fs.status()
+                    cache = self.fs.read_cache(path, rank=rank, path=f"/tmp/mds.{rank}-cache", status=status)
+                    (fd, fpath) = tempfile.mkstemp(prefix=f"mds.{rank}-cache_", dir=self.archive)
+                    with os.fdopen(fd, "wt") as f:
+                        os.fchmod(fd, 0o644)
+                        f.write(f"{json.dumps(cache, indent=2)}")
+                        log.error(f"cache written to {fpath}")
+                    ops = self.fs.get_ops(locks=True, rank=rank, path=f"/tmp/mds.{rank}-ops", status=status)
+                    (fd, fpath) = tempfile.mkstemp(prefix=f"mds.{rank}-ops_", dir=self.archive)
+                    with os.fdopen(fd, "wt") as f:
+                        os.fchmod(fd, 0o644)
+                        f.write(f"{json.dumps(ops, indent=2)}")
+                        log.error(f"ops written to {fpath}")
+                except Exception:
+                    # Do not hide the timeout behind an error of the dump.
+                    log.exception("cannot save the cache and the ops")
+                self.fs.kill_op(reqid, rank=rank)
+                self.fail(f"quiesce of {path} is not complete after "
+                          f"{elapsed:.0f}s: {op['flag_point']}")
+            time.sleep(0.5)
+        log.info(f"quiesce of {path} took {elapsed:.1f}s")
+        self.assertEqual(op['result'], 0)
         return reqid
 
 class TestQuiesce(QuiesceTestCase):
@@ -962,6 +1013,49 @@ class TestQuiesceMultiRank(QuiesceTestCase):
         self.assertFalse(ino0['is_auth'])
         self.assertTrue(ino0['quiesce_block'])
 
+    def test_quiesce_cancels_freezing_export(self):
+        """
+        That a quiesce cancels the export of a directory on the path of the
+        quiesce root when the export is not frozen yet, and completes.
+
+        A lock on a file in the directory keeps an auth pin, so the export
+        stays in the freezing state.
+        """
+
+        self._configure_subvolume()
+        self.mount_a.run_shell_payload(
+            "mkdir -p a/q a/other && for i in $(seq 1 10); do "
+            "echo $i > a/q/f$i; echo $i > a/other/f$i; done")
+        a = f"{self.subvolume}/a"
+
+        def export_states():
+            states = self.fs.rank_tell(["dump_export_states"], rank=0)
+            log.info(f"export states of rank 0: {states}")
+            return [s['state'] for s in states if s['path'] == a]
+
+        op = self.fs.rank_tell(["lock", "path", f"{a}/other/f1", "xattr:x",
+                                "--await"], rank=0)
+        lock_op = self._reqid_tostr(op['reqid'])
+        self.fs.rank_tell(["export", "dir", a, "1"], rank=0)
+        self.wait_until_true(lambda: export_states() == ["freezing"],
+                             timeout=30, period=1)
+
+        try:
+            quiesce_op = self._quiesce_in_time(f"{a}/q", 15)
+        except AssertionError:
+            # let the export continue, so that the teardown does not wait
+            self.fs.kill_op(lock_op, rank=0)
+            raise
+
+        # rank 0 canceled the export and keeps the directory
+        self.wait_until_true(lambda: export_states() == [], timeout=30,
+                             period=1)
+        self.assertNotIn(a, [s['dir']['path'] for s in
+                             self._get_subtrees(rank=1)
+                             if s['auth_first'] == 1])
+        self.fs.kill_op(lock_op, rank=0)
+        self.fs.kill_op(quiesce_op, rank=0)
+        self.mount_a.run_shell_payload("test $(cat a/other/f10) = 10")
 
     # TODO: test for quiesce_counter
 
