@@ -2087,14 +2087,20 @@ int MetadataDriver::inject_lost_and_found(
 }
 
 
+// The maximum number of ancestors that get_frag_of() examines to find the
+// fragtree of a directory. Each ancestor adds a stack frame.
+static constexpr unsigned GET_FRAG_OF_MAX_DEPTH = 1024;
+
 int MetadataDriver::get_frag_of(
     inodeno_t dirino,
     const std::string &target_dname,
-    frag_t *result_ft)
+    frag_t *result_ft,
+    unsigned depth)
 {
   object_t root_frag_oid = InodeStore::get_object_name(dirino, frag_t(), "");
 
-  dout(20) << "dirino=" << dirino << " target_dname=" << target_dname << dendl;
+  dout(20) << "dirino=" << dirino << " target_dname=" << target_dname
+           << " depth=" << depth << dendl;
 
   // Find and load fragtree if existing dirfrag
   // ==========================================
@@ -2152,25 +2158,36 @@ int MetadataDriver::get_frag_of(
   if (r >= 0) {
     // Great, fast path: return the fragtree from here
     if (existing_dentry.inode->ino != dirino) {
-      dout(4) << "Unexpected inode in dentry! 0x" << std::hex
-              << existing_dentry.inode->ino
-              << " vs expected 0x" << dirino << std::dec << dendl;
+      dout(4) << "Unexpected inode in dentry! " << existing_dentry.inode->ino
+              << " vs expected " << dirino << dendl;
       return -ENOENT;
     }
     dout(20) << "fast path, fragtree is "
-             << existing_dentry.dirfragtree << dendl;
+             << std::as_const(existing_dentry.dirfragtree) << dendl;
     *result_ft = existing_dentry.pick_dirfrag(target_dname);
     dout(20) << "frag is " << *result_ft << dendl;
     return 0;
-  } else if (r != -ENOENT) {
+  } else if (r == -ENOENT) {
     // Dentry not present in 0th frag, must read parent's fragtree
+    if (depth >= GET_FRAG_OF_MAX_DEPTH) {
+      dout(4) << "Too many ancestors of " << dirino
+              << ": cannot determine fragtree" << dendl;
+      return -ENOENT;
+    }
     frag_t parent_frag;
-    r = get_frag_of(parent_ino, parent_dname, &parent_frag);
+    r = get_frag_of(parent_ino, parent_dname, &parent_frag, depth + 1);
     if (r == 0) {
       // We have the parent fragtree, so try again to load our dentry
       r = read_dentry(parent_ino, parent_frag, parent_dname, &existing_dentry);
       if (r >= 0) {
-        // Got it!
+        // Got it! As in the fast path, the dentry can be of a different
+        // directory, for example after a rename with an old backtrace.
+        if (existing_dentry.inode->ino != dirino) {
+          dout(4) << "Unexpected inode in dentry! "
+                  << existing_dentry.inode->ino << " vs expected " << dirino
+                  << dendl;
+          return -ENOENT;
+        }
         *result_ft = existing_dentry.pick_dirfrag(target_dname);
         dout(20) << "resolved via parent, frag is " << *result_ft << dendl;
         return 0;
