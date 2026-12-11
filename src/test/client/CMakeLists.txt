@@ -1,10 +1,22 @@
 if(${WITH_CEPHFS})
+  add_executable(unittest_zerocopy_client_buffer
+    zerocopy_client_buffer.cc
+    $<TARGET_OBJECTS:unit-main>
+    )
+  add_ceph_unittest(unittest_zerocopy_client_buffer)
+  target_link_libraries(unittest_zerocopy_client_buffer
+    client
+    global
+    ceph-common
+    )
+
   add_executable(ceph_test_client
     main.cc
     alternate_name.cc
     ll_api.cc
     ops.cc
     nonblocking.cc
+    zerocopy_io.cc
     commands.cc
     syncio.cc
     fscrypt_conf.cc
