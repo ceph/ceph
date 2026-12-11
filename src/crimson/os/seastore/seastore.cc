@@ -1227,24 +1227,38 @@ seastar::future<osd_alert_list_t> SeaStore::collect_alerts() const
   co_return result;
 }
 
+std::map<std::string, std::string> SeaStore::Shard::get_device_metadata() const
+{
+  std::map<std::string, std::string> out;
+  for (const auto *dev : data_devices) {
+    if (auto *provider = dev->get_capability_provider()) {
+      const auto &md = provider->get_metadata();
+      out.insert(md.begin(), md.end());
+    }
+  }
+  return out;
+}
+
 seastar::future<std::map<std::string, std::string>>
 SeaStore::get_device_metadata() const
 {
   ceph_assert(seastar::this_shard_id() == primary_core);
-  // Fixed properties of the drive, identical on every shard, so one shard's
-  // view is the whole answer.
-  std::map<std::string, std::string> out;
-  co_await shard_stores.invoke_on(primary_core, [&out](auto &local_store) {
-    for (const auto &mshard_store : local_store.mshard_stores) {
-      for (const auto *dev : mshard_store->get_data_devices()) {
-        if (auto *provider = dev->get_capability_provider()) {
-          const auto &md = provider->get_metadata();
-          out.insert(md.begin(), md.end());
-        }
+  // These are fixed properties of the drive, so every shard reports the
+  // same thing; merging is just a way of not caring which shard answers.
+  co_return co_await shard_stores.map_reduce0(
+    [](auto &local_store) {
+      std::map<std::string, std::string> out;
+      for (const auto &mshard_store : local_store.mshard_stores) {
+        auto md = mshard_store->get_device_metadata();
+        out.insert(md.begin(), md.end());
       }
-    }
-  });
-  co_return out;
+      return out;
+    },
+    std::map<std::string, std::string>{},
+    [](auto acc, auto shard) {
+      acc.insert(shard.begin(), shard.end());
+      return acc;
+    });
 }
 
 seastar::future<bool> SeaStore::is_any_shard_storage_full() const

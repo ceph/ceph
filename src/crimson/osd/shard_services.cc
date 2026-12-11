@@ -1475,7 +1475,12 @@ void OSDSingletonState::update_osd_stat(
   osd_stat.up_from = up_epoch;
   osd_stat.hb_peers = peers;
   osd_stat.statfs = st;
-  osd_stat.os_alerts = std::move(alerts);
+  // os_alerts is keyed by OSD id, as classic's OSD::heartbeat() does: the
+  // monitor merges each OSD's map into the cluster-wide view.
+  osd_stat.os_alerts.clear();
+  if (!alerts.empty()) {
+    osd_stat.os_alerts[whoami].swap(alerts);
+  }
   osd_stat.seq = (static_cast<uint64_t>(up_epoch) << 32
   ) | osd_stat_seq;
 }

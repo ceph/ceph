@@ -222,6 +222,10 @@ public:
 
     void collect_alerts(osd_alert_list_t &alerts) const override final;
 
+    /// Device properties worth reporting in `ceph osd metadata`, from
+    /// whichever ExtBlkDev plugin is attached. Empty when none is.
+    std::map<std::string, std::string> get_device_metadata() const;
+
     omap_root_t select_log_omap_root(Onode& onode) const;
 
     // Error injection
