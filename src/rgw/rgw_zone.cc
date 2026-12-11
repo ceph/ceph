@@ -161,6 +161,8 @@ void RGWZoneParams::decode_json(JSONObj *obj)
   JSONDecoder::decode_json("user_swift_pool", user_swift_pool, obj);
   JSONDecoder::decode_json("user_uid_pool", user_uid_pool, obj);
   JSONDecoder::decode_json("otp_pool", otp_pool, obj);
+  // json from older releases lacks this key, so keep the current pool
+  JSONDecoder::decode_json("oidc_pool", oidc_pool, oidc_pool, obj);
   JSONDecoder::decode_json("notif_pool", notif_pool, obj);
   JSONDecoder::decode_json("topics_pool", topics_pool, obj);
   JSONDecoder::decode_json("account_pool", account_pool, obj);
@@ -193,6 +195,7 @@ void RGWZoneParams::dump(Formatter *f) const
   encode_json("user_swift_pool", user_swift_pool, f);
   encode_json("user_uid_pool", user_uid_pool, f);
   encode_json("otp_pool", otp_pool, f);
+  encode_json("oidc_pool", oidc_pool, f);
   encode_json("notif_pool", notif_pool, f);
   encode_json("topics_pool", topics_pool, f);
   encode_json("account_pool", account_pool, f);
