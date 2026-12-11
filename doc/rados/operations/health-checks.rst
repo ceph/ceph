@@ -1277,10 +1277,11 @@ is raised when that estimate plus the caches exceeds the OSD's
   set, otherwise :confval:`bluestore_cache_size_hdd` or
   :confval:`bluestore_cache_size_ssd`, depending on the OSD's primary
   device. With the default :confval:`bluestore_rocksdb_cfs`, RocksDB also
-  keeps a separate block cache for onodes, sized by ``rocksdb_cache_size``
-  (512 MiB by default). The warning is raised when that size, plus the onode
-  block cache, plus ``osd_memory_base`` exceeds ``osd_memory_target``. With
-  the defaults, an SSD-backed OSD with cache autotuning disabled raises it.
+  keeps a separate block cache for onodes. Its
+  ``bluestore_cache_kv_onode_ratio`` share of the cache size is part of that
+  size, but any part of the onode block cache beyond that share is not. The
+  warning is raised when that size, plus any such part of the onode block
+  cache, plus ``osd_memory_base`` exceeds ``osd_memory_target``.
 - When ``rocksdb_cache_type`` is not ``binned_lru``, the caches are not
   autotuned even with ``bluestore_cache_autotune`` enabled, and the warning
   is raised as when autotuning is disabled.

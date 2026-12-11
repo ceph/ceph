@@ -240,13 +240,14 @@ to memory fragmentation and other allocator overhead.
 
 With the default column family sharding, RocksDB keeps a separate block cache
 for onodes. When the caches are autotuned, the autotuner sizes it within this
-budget. When they are not, it is sized by ``rocksdb_cache_size`` and is not part
-of this budget. The cache size, plus that onode block cache when the caches are
-not autotuned, plus :confval:`osd_memory_base` should fit within
-:confval:`osd_memory_target`, because cephadm budgets a host's memory by each
-OSD's ``osd_memory_target``, and container deployments often derive
-``osd_memory_target`` from the memory limit. An OSD whose caches do not fit
-raises the ``BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET`` health warning. See
+budget. When they are not, its ``bluestore_cache_kv_onode_ratio`` share of the
+cache size is part of this budget, but any part of it beyond that share is not.
+The cache size, plus any such part of the onode block cache, plus
+:confval:`osd_memory_base` should fit within :confval:`osd_memory_target`,
+because cephadm budgets a host's memory by each OSD's ``osd_memory_target``,
+and container deployments often derive ``osd_memory_target`` from the memory
+limit. An OSD whose caches do not fit raises the
+``BLUESTORE_CACHE_EXCEEDS_MEMORY_TARGET`` health warning. See
 :ref:`health-checks`.
 
 The configured cache-memory budget can be used to store the following types of
