@@ -29,6 +29,7 @@
 #include "common/ceph_argparse.h"
 #include "common/common_init.h"
 #include "common/Formatter.h"
+#include "common/JSONFormatter.h"
 #include "include/stringify.h"
 #include "include/Context.h"
 #include "osd/osd_types.h"
@@ -279,6 +280,126 @@ TEST_F(CrushWrapperTest, rename_bucket_or_item) {
   int osd0id = c->get_item_id("osd0");
   EXPECT_EQ(0, c->rename_item("osd.0", "osd0renamed", &ss));
   EXPECT_EQ(osd0id, c->get_item_id("osd0renamed"));
+}
+
+TEST_F(CrushWrapperTest, rename_bucket_with_device_class) {
+  std::unique_ptr<CrushWrapper> c(new CrushWrapper);
+
+  const int ROOT_TYPE = 2;
+  c->set_type_name(ROOT_TYPE, "root");
+  const int HOST_TYPE = 1;
+  c->set_type_name(HOST_TYPE, "host");
+  const int OSD_TYPE = 0;
+  c->set_type_name(OSD_TYPE, "osd");
+
+  int rootno;
+  c->add_bucket(0, CRUSH_BUCKET_STRAW2, CRUSH_HASH_RJENKINS1,
+                ROOT_TYPE, 0, NULL, NULL, &rootno);
+  c->set_item_name(rootno, "default");
+
+  map<string, string> loc;
+  loc["root"] = "default";
+  loc["host"] = "host0";
+  ASSERT_EQ(0, c->insert_item(cct, 0, 1.0, "osd.0", loc));
+  ASSERT_EQ(0, c->insert_item(cct, 1, 1.0, "osd.1", loc));
+  ASSERT_EQ(0, c->set_item_class(0, "ssd"));
+  ASSERT_EQ(0, c->set_item_class(1, "hdd"));
+  ASSERT_EQ(0, c->rebuild_roots_with_classes(cct));
+
+  stringstream ss;
+  int rno = c->add_simple_rule("test_rule", "host0", "host", "ssd",
+                               "firstn", pg_pool_t::TYPE_REPLICATED, &ss);
+  ASSERT_GE(rno, 0) << ss.str();
+
+  int host0_id = c->get_item_id("host0");
+  int ssd_cid = c->get_class_id("ssd");
+  int hdd_cid = c->get_class_id("hdd");
+  int ssd_shadow = c->class_bucket[host0_id][ssd_cid];
+  int hdd_shadow = c->class_bucket[host0_id][hdd_cid];
+  int root_ssd_shadow = c->class_bucket[rootno][ssd_cid];
+  int root_hdd_shadow = c->class_bucket[rootno][hdd_cid];
+  ASSERT_STREQ("host0~ssd", c->get_item_name(ssd_shadow));
+  ASSERT_STREQ("host0~hdd", c->get_item_name(hdd_shadow));
+  ASSERT_STREQ("default~ssd", c->get_item_name(root_ssd_shadow));
+  ASSERT_STREQ("default~hdd", c->get_item_name(root_hdd_shadow));
+
+  // Renaming a shadow bucket directly is rejected.
+  ss.str("");
+  EXPECT_EQ(-EINVAL, c->can_rename_bucket("host0~ssd", "bad_rename", &ss));
+  EXPECT_EQ(-EINVAL, c->rename_bucket("host0~ssd", "bad_rename", &ss));
+
+  // Renaming the bucket updates all of its shadow buckets without affecting
+  // ancestor shadow buckets.
+  ss.str("");
+  ASSERT_EQ(0, c->rename_bucket("host0", "host0-renamed", &ss)) << ss.str();
+  EXPECT_EQ(host0_id, c->get_item_id("host0-renamed"));
+  EXPECT_FALSE(c->name_exists("host0"));
+  EXPECT_TRUE(c->name_exists("host0-renamed"));
+  EXPECT_STREQ("host0-renamed~ssd", c->get_item_name(ssd_shadow));
+  EXPECT_STREQ("host0-renamed~hdd", c->get_item_name(hdd_shadow));
+  EXPECT_FALSE(c->name_exists("host0~ssd"));
+  EXPECT_TRUE(c->name_exists("host0-renamed~ssd"));
+  EXPECT_FALSE(c->name_exists("host0~hdd"));
+  EXPECT_TRUE(c->name_exists("host0-renamed~hdd"));
+  EXPECT_STREQ("default~ssd", c->get_item_name(root_ssd_shadow));
+  EXPECT_STREQ("default~hdd", c->get_item_name(root_hdd_shadow));
+
+  // Renaming the ancestor root updates its own shadow buckets without
+  // affecting descendant shadow buckets.
+  ss.str("");
+  ASSERT_EQ(0, c->rename_bucket("default", "default-renamed", &ss)) << ss.str();
+  EXPECT_STREQ("default-renamed~ssd", c->get_item_name(root_ssd_shadow));
+  EXPECT_STREQ("default-renamed~hdd", c->get_item_name(root_hdd_shadow));
+  EXPECT_STREQ("host0-renamed~ssd", c->get_item_name(ssd_shadow));
+  EXPECT_STREQ("host0-renamed~hdd", c->get_item_name(hdd_shadow));
+
+  // split_id_class (used by crushtool -d) must resolve to the renamed bucket.
+  int orig_id = 0, out_cid = -1;
+  EXPECT_EQ(0, c->split_id_class(ssd_shadow, &orig_id, &out_cid));
+  EXPECT_EQ(host0_id, orig_id);
+  EXPECT_EQ(ssd_cid, out_cid);
+  EXPECT_EQ(0, c->split_id_class(hdd_shadow, &orig_id, &out_cid));
+  EXPECT_EQ(host0_id, orig_id);
+  EXPECT_EQ(hdd_cid, out_cid);
+
+  // Rule dump reflects the renamed shadow bucket.
+  ceph::JSONFormatter jf;
+  c->dump_rule(rno, &jf);
+  stringstream rule_out;
+  jf.flush(rule_out);
+  EXPECT_NE(string::npos, rule_out.str().find("\"host0-renamed~ssd\""))
+    << rule_out.str();
+  EXPECT_EQ(string::npos, rule_out.str().find("\"host0~ssd\""))
+    << rule_out.str();
+
+  // Rebuilding device-class roots preserves shadow bucket IDs and names.
+  ASSERT_EQ(0, c->rebuild_roots_with_classes(cct));
+  EXPECT_EQ(ssd_shadow, c->class_bucket[host0_id][ssd_cid]);
+  EXPECT_EQ(hdd_shadow, c->class_bucket[host0_id][hdd_cid]);
+  EXPECT_EQ(root_ssd_shadow, c->class_bucket[rootno][ssd_cid]);
+  EXPECT_EQ(root_hdd_shadow, c->class_bucket[rootno][hdd_cid]);
+  EXPECT_STREQ("host0-renamed~ssd", c->get_item_name(ssd_shadow));
+  EXPECT_STREQ("host0-renamed~hdd", c->get_item_name(hdd_shadow));
+  EXPECT_STREQ("default-renamed~ssd", c->get_item_name(root_ssd_shadow));
+  EXPECT_STREQ("default-renamed~hdd", c->get_item_name(root_hdd_shadow));
+
+  // Re-running the same rename remains idempotent (-EALREADY).
+  ss.str("");
+  EXPECT_EQ(-EALREADY, c->rename_bucket("host0", "host0-renamed", &ss));
+
+  // Legacy map recovery: simulate a pre-fix map where the bucket was renamed
+  // to "host0-renamed" while its shadow kept the old name "host0~ssd", and
+  // verify renaming back to "host0" succeeds instead of failing with -EEXIST.
+  c->name_map[ssd_shadow] = "host0~ssd";
+  bufferlist bl;
+  c->encode(bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+  CrushWrapper legacy;
+  auto p = bl.cbegin();
+  legacy.decode(p);
+  ss.str("");
+  ASSERT_EQ(0, legacy.rename_bucket("host0-renamed", "host0", &ss)) << ss.str();
+  EXPECT_STREQ("host0~ssd", legacy.get_item_name(ssd_shadow));
+  EXPECT_STREQ("host0~hdd", legacy.get_item_name(hdd_shadow));
 }
 
 TEST_F(CrushWrapperTest, check_item_loc) {
