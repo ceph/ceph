@@ -275,6 +275,21 @@ void MDBalancer::handle_export_pins(void)
     cd->inode->check_pin_policy(export_pin);
 
     if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
+      /* While the root rank drains, split each dirfrag of the root to
+       * get_ephemeral_dist_frag_bits() bits first, and then export it.
+       * Do not export a dirfrag of the root with fewer bits: queue the
+       * root, and the first loop splits the dirfrag on a later call.
+       * Only an active rank splits. A rank that stops or drains exports
+       * the dirfrag to the rank of its hash, and that rank splits it.
+       * Else the rank keeps the dirfrag and never finishes, for example
+       * when max_mds grows during its drain.
+       */
+      if (cd->inode->is_root() && mds->is_active() &&
+          cd->get_frag().bits() < mdcache->get_ephemeral_dist_frag_bits()) {
+        dout(20) << "split before export " << *cd << dendl;
+        cd->inode->queue_export_pin(MDS_RANK_EPHEMERAL_DIST);
+        continue;
+      }
       export_pin = mdcache->hash_into_rank_bucket(cd->ino(), cd->get_frag());
     } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
       export_pin = mdcache->hash_into_rank_bucket(cd->ino());

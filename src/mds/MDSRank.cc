@@ -773,6 +773,10 @@ void MDSRankDispatcher::tick()
     if (whoami == 0 && mdsmap->is_drain_requested(whoami)) {
       mdcache->drain_root_rank_pass();
     }
+    /* Merge the dirfrags of the root after the drain of rank 0. Do this
+     * before the cancel of a stale fragment freeze, for the same reason.
+     */
+    mdcache->maybe_merge_root_dirfrags();
     mdcache->find_stale_fragment_freeze();
     mdcache->migrator->find_stale_export_freeze();
 

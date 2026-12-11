@@ -273,12 +273,44 @@ class MDCache {
   /**
    * Get the export pin of the root directory. The MDS sets it: the root
    * has no export pin of an operator. Each dirfrag of the root belongs on
-   * the root rank.
+   * the root rank. While the root rank is in the draining set, the root
+   * is like a directory with a distributed ephemeral pin: each dirfrag
+   * goes to the rank of hash_into_rank_bucket(), which is never a
+   * draining rank.
    *
-   * @returns the root rank on the other ranks, MDS_RANK_NONE on the root
-   * rank
+   * @returns MDS_RANK_EPHEMERAL_DIST while the root rank drains, else the
+   * root rank on the other ranks and MDS_RANK_NONE on the root rank
    */
   mds_rank_t get_root_export_pin() const;
+  /**
+   * Return true if the root rank is in the draining set and the file
+   * system allows dirfrags of the root: the dirfrags of the root go to
+   * the other ranks.
+   */
+  bool is_root_rank_draining() const;
+  /**
+   * The rank completed the import of the dirfrag `dir` of the root. On
+   * the root rank, when the drain of the root rank is not requested, this
+   * is the end of a drain cycle: request the merge of the root. This also
+   * covers a daemon that took the root rank after "fs clear-drain <fs> 0"
+   * and did not see the map that cleared the drain. A root that the root
+   * rank owns completely at its start is not merged here: the balancer
+   * rules for size apply to it. A daemon in up:replay or
+   * up:standby-replay does not request the merge.
+   */
+  void root_dirfrag_imported(CDir *dir);
+  /**
+   * After the drain of the root rank is cleared, merge the dirfrags of
+   * the root on the root rank. Wait until all dirfrags of the root are
+   * back on the root rank, then merge them into one dirfrag. If the root
+   * has mds_bal_split_size entries or more, let the balancer merge the
+   * dirfrags like for other directories. The root rank calls this on each
+   * tick and when it imports a dirfrag of the root, until the root has one
+   * dirfrag. A merge can stop before it is done, for example for a
+   * quiesce: then the next call starts a new merge. Only an active rank
+   * starts the merge.
+   */
+  void maybe_merge_root_dirfrags();
   /**
    * Queue a flush of the journal because the dirfrags of the root changed
    * (see MDSRank::queue_journal_flush()). Do nothing when
@@ -909,6 +941,10 @@ private:
    * Export the subtrees of rank 0 while it is in the draining set, except
    * the dirfrags of the root directory and the MDS directory of rank 0.
    * Rank 0 stays up:active and runs this pass on each tick.
+   *
+   * MDBalancer::handle_export_pins() moves the dirfrags of the root (see
+   * get_root_export_pin()). When rank 0 has no root dirfrag and no other
+   * subtree with entries, write one line in the cluster log for the drain.
    */
   void drain_root_rank_pass();
   /**
@@ -1772,6 +1808,12 @@ private:
   bool export_ephemeral_distributed_config;
   bool export_ephemeral_random_config;
   unsigned export_ephemeral_dist_frag_bits;
+
+  // drain_root_rank_pass() wrote its cluster log line for this drain
+  bool root_drain_reported = false;
+  bool root_drain_warned = false;
+  // the drain of the root rank was cleared, merge the root dirfrags
+  bool root_merge_pending = false;
 
   // Stores the symlink target on the file object's head
   bool symlink_recovery;

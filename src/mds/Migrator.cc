@@ -3405,6 +3405,10 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
     // reexport!
     export_empty_import(dir);
   }
+
+  // merge the root dirfrags that come back after a drain
+  if (dir->inode->is_root())
+    mdcache->root_dirfrag_imported(dir);
 }
 
 void Migrator::dump_export_states(Formatter *f)
