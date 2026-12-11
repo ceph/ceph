@@ -322,7 +322,16 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   for (const auto& src : merge_sources) {
     // merge_collection only works inside one store, so the source must be
     // on the same core AND the same store shard as the target.
-    if (co_await get_pg_core_and_store(src) != target_mapping) {
+    if (co_await get_pg_core_and_store(src) == target_mapping) {
+      continue;
+    }
+    // ...unless it is already fully copied to the target's shard.
+    const bool staged = co_await container().invoke_on(
+      target_mapping.first,
+      [src](ShardServices& target_svc) {
+        return target_svc.is_merge_source_staged(src);
+      });
+    if (!staged) {
       cross_shard_source = src.pgid;
       break;
     }
@@ -335,23 +344,6 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   co_await abort_seastore_cross_shard_merge(
     target, *cross_shard_source, &merge_sources, true);
   co_return false;
-}
-
-seastar::future<bool> ShardServices::seastore_pending_merge_shards_ok(
-  spg_t pgid,
-  unsigned pg_num,
-  unsigned pg_num_pending)
-{
-  // Both PGs in a merge call this, so first work out which merge we are in.
-  // Example: pg_num 16 -> 15, so 2.f merges into 2.7.
-  //   called by 2.f: is_merge_source() says yes and sets target = 2.7
-  //   called by 2.7: is_merge_source() says no, target stays 2.7
-  // Then is_split(15 -> 16) on 2.7 gives the sources: {2.f}.
-  spg_t target = pgid;
-  pgid.is_merge_source(pg_num, pg_num_pending, &target);
-  std::set<spg_t> merge_sources;
-  target.is_split(pg_num_pending, pg_num, &merge_sources);
-  co_return co_await seastore_merge_shards_ok(target, merge_sources);
 }
 
 //function with which we read objects from source pg on that shard
@@ -553,6 +545,120 @@ seastar::future<> ShardServices::write_staging_chunk(
   }
   co_await crimson::os::with_store_do_transaction(
     store, std::move(coll), std::move(t));
+}
+
+seastar::future<> ShardServices::copy_merge_source_to_target_shard(
+  spg_t source,
+  spg_t target,
+  store_index_t source_store_index,
+  crimson::os::CollectionRef source_coll)
+{
+  LOG_PREFIX(ShardServices::copy_merge_source_to_target_shard);
+  // Find where target lives (e.g. 2.7 -> shard 0, store 0).
+  const auto [target_core, target_store] =
+    co_await get_pg_core_and_store(target);
+  const core_id_t source_core = seastar::this_shard_id();
+  const coll_t staging = merge_staging_cid(source);
+  INFO("copying source {} (shard {}) to staging {} on target {} (shard {})",
+       source, source_core, staging, target, target_core);
+
+  // On target's shard (e.g. shard 0): drop any old note for source and
+  // start from an empty temp box. An old copy may be stale.
+  co_await container().invoke_on(
+    target_core,
+    [source, staging, target_store](ShardServices& target_svc) {
+      target_svc.clear_merge_source_staged(source);
+      return target_svc.make_empty_staging_collection(target_store, staging);
+    });
+
+  // Read a batch here (source's shard), write it into the temp box on
+  // target's shard, until no objects are left (e.g. a,b / c,d / e).
+  const uint64_t chunk =
+    crimson::common::local_conf()->osd_target_transaction_size;
+  ghobject_t next;
+  uint64_t copied = 0;
+  do {
+    auto [objs, cursor] = co_await read_collection_chunk(
+      source_store_index, source_coll, next, chunk);
+    copied += objs.size();
+    // foreign_ptr: the batch is freed back on this shard when done.
+    auto fobjs = seastar::make_foreign(
+      std::make_unique<std::vector<copied_object_t>>(std::move(objs)));
+    co_await container().invoke_on(
+      target_core,
+      [target_store, staging, fobjs = std::move(fobjs)]
+      (ShardServices& target_svc) {
+        return target_svc.write_staging_chunk(target_store, staging, *fobjs);
+      });
+    next = cursor;
+  } while (next != ghobject_t::get_max());
+
+  // Copy done: note on target's shard that source is fully copied there,
+  // and where its original lives (e.g. 2.f -> core 1, store 0).
+  co_await container().invoke_on(
+    target_core,
+    [source, source_core, source_store_index](ShardServices& target_svc) {
+      target_svc.local_state.staged_merge_sources[source] =
+        {source_core, source_store_index};
+    });
+  INFO("source {} staged on shard {}: {} objects", source, target_core, copied);
+}
+
+seastar::future<bool> ShardServices::prepare_seastore_merge_source(
+  spg_t source,
+  store_index_t source_store_index,
+  crimson::os::CollectionRef source_coll,
+  unsigned pg_num,
+  unsigned pg_num_pending)
+{
+  LOG_PREFIX(ShardServices::prepare_seastore_merge_source);
+  // Only seastore has the per-shard problem.
+  if (!is_seastore_objectstore()) {
+    co_return true;
+  }
+  // Is source really merging? If so, find its target 
+  spg_t target;
+  if (!source.is_merge_source(pg_num, pg_num_pending, &target)) {
+    co_return true;
+  }
+  // Same (core, store) as target: normal merge works, no copy needed.
+  if (co_await get_pg_core_and_store(source) ==
+      co_await get_pg_core_and_store(target)) {
+    co_return true;
+  }
+  // Different shards: copy source to target's shard, then say READY.
+  try {
+    co_await copy_merge_source_to_target_shard(
+      source, target, source_store_index, std::move(source_coll));
+    co_return true;
+  } catch (const std::exception& e) {
+    ERROR("copy of source {} to target {}'s shard failed: {}; stopping merge",
+          source, target, e.what());
+  }
+  // Copy failed: cancel this merge (one source, one target).
+  co_await abort_seastore_cross_shard_merge(
+    target, source.pgid, nullptr, true);
+  co_return false;
+}
+
+seastar::future<> ShardServices::remove_merged_source_collection(spg_t source)
+{
+  LOG_PREFIX(ShardServices::remove_merged_source_collection);
+  // Find where the original lives (e.g. 2.f -> core 1, store 0).
+  auto it = local_state.staged_merge_sources.find(source);
+  if (it == local_state.staged_merge_sources.end()) {
+    co_return;
+  }
+  const auto [source_core, source_store] = it->second;
+  local_state.staged_merge_sources.erase(it);
+  INFO("merge committed; removing original collection of {} on shard {}",
+       source, source_core);
+  // Delete it on its own shard.
+  co_await container().invoke_on(
+    source_core,
+    [source, source_store](ShardServices& source_svc) {
+      return source_svc.remove_collection_fully(source_store, coll_t(source));
+    });
 }
 
 Ref<PG> PerShardState::get_pg(spg_t pgid)
