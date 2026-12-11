@@ -6,9 +6,10 @@ Multisite Sync Policy
 
 .. versionadded:: Octopus
 
-.. warning:: Sync policy configured with ``radosgw-admin`` is planned for
-   deprecation in a future release. See :ref:`radosgw-sync-policy-deprecation`
-   before you build new deployments on it.
+.. deprecated:: Vampire
+   Sync policy configured with ``radosgw-admin`` is deprecated. See
+   :ref:`radosgw-sync-policy-deprecation` before you build new deployments
+   on it.
 
 Multisite bucket-granularity sync policy provides fine grained control of data movement between buckets in different zones. It extends the zone sync mechanism. Previously buckets were being treated symmetrically, that is -- each (data) zone holds a mirror of that bucket that should be the same as all the other zones. Whereas leveraging the bucket-granularity sync policy is possible for buckets to diverge, and a bucket can pull data from other buckets (ones that don't share its name or its ID) in different zone.  The sync process was assuming therefore that the bucket sync source and the bucket sync destination were always referring to the same bucket, now that is not the case anymore.
 
@@ -43,13 +44,15 @@ A wildcard zone, and a wildcard bucket parameter in the policy defines all relev
 
 .. _radosgw-sync-policy-deprecation:
 
-Planned Deprecation
-~~~~~~~~~~~~~~~~~~~
+Deprecation
+~~~~~~~~~~~
 
 Zonegroup and bucket sync policy that is managed with the ``radosgw-admin
-sync group``, ``sync group flow`` and ``sync group pipe`` commands is planned
-for deprecation in a future release and for removal after that. Nothing
-changes yet. Existing policies keep working, and no action is needed now.
+sync group``, ``sync group flow`` and ``sync group pipe`` commands is
+deprecated as of the Vampire release. The commands will not be removed until
+at least two major releases after the release that provides their
+replacement, described below. Existing policies keep working, and no action
+is needed now.
 
 The direction for multisite replication is:
 
@@ -57,12 +60,12 @@ The direction for multisite replication is:
   the default multisite configuration, and it doesn't need sync policy.
 - Replication from one bucket to another is configured by the bucket owner
   with the S3 bucket replication API (``PutBucketReplication``). This API
-  currently needs a zonegroup sync policy. That requirement is planned to be
-  removed, and until then the zonegroup policy that it needs stays supported.
+  currently needs a zonegroup sync policy. The release that removes this
+  requirement provides the replacement.
 
 Sync policy can make the same bucket differ between the zones of one
-zonegroup. That behavior will not be supported after the deprecation. Avoid
-it in new deployments where you can. This includes:
+zonegroup. That behavior will not be supported once the commands are
+removed. Avoid it in new deployments where you can. This includes:
 
 - groups in the ``forbidden`` state, and bucket-level sync policy set with
   ``radosgw-admin ... --bucket``
