@@ -4,6 +4,8 @@ import pathlib
 import unittest
 from unittest import mock
 
+import pytest
+
 from .fixtures import (
     cephadm_fs,
     import_cephadm,
@@ -745,6 +747,45 @@ def test_deploy_ceph_exporter_container(cephadm_fs, funkypatch):
         assert f.read() == 'XXXXXXX'
     with open(basedir / 'keyring') as f:
         assert f.read() == 'YYYYYY'
+
+
+@pytest.mark.parametrize('memory_limit, expected', [(2147483648, '--memory 2147483648'), (None, None)])
+def test_deploy_fcm_dedup_container_memory_limit(cephadm_fs, funkypatch, memory_limit, expected):
+    _common_patches(funkypatch)
+    funkypatch.patch('cephadmlib.daemons.fcm_dedup.make_run_dir')
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'fcm-dedup.0'
+        ctx.image = 'quay.io/ceph/ceph:latest'
+        ctx.reconfig = False
+        ctx.allow_ptrace = False
+        if memory_limit is not None:
+            ctx.memory_limit = memory_limit
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+        }
+        _cephadm._common_deploy(ctx)
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/fcm-dedup.0')
+    with open(basedir / 'unit.run') as f:
+        run_cmd = f.read().splitlines()[-1]
+    assert '--entrypoint /usr/bin/fcm-dedup' in run_cmd
+    argv = run_cmd.split()
+    if expected:
+        assert expected in run_cmd
+        # exactly one --memory, whose value is the byte count
+        assert argv.count('--memory') == 1
+        assert argv[argv.index('--memory') + 1] == str(memory_limit)
+    else:
+        assert '--memory' not in argv
+    # a bare "-e NAME VALUE" makes podman take VALUE as the image name;
+    # fcm-dedup is not an OSD, so POD_MEMORY_LIMIT is not needed at all
+    assert 'POD_MEMORY_LIMIT' not in run_cmd
+    with open(basedir / 'unit.meta') as f:
+        assert json.load(f)['memory_limit'] == memory_limit
 
 
 def test_deploy_and_rm_iscsi(cephadm_fs, funkypatch):
