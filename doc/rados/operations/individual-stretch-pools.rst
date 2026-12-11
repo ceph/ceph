@@ -231,10 +231,10 @@ Erasure-Coded Pools Spread Across Zones
 An erasure-coded pool with a large ``m`` can survive the loss of a zone on its
 own, without stretch mode or an individual stretch pool. Its shards are spread
 over three or more zones, usually with a CRUSH MSR rule that places a fixed
-number of shards in each zone (see :ref:`rados-crush-msr-rules`), possibly
-combined with the LRC plugin, and ``m`` is large enough that the shards left
-after one zone is lost still reach ``min_size``. Such a pool is set up entirely
-by hand, and this documentation does not describe how. It is an ordinary
+number of shards in each zone (see :ref:`rados-crush-msr-rules`), and ``m``
+is large enough that the shards left after one zone is lost still reach
+``min_size``. Such a pool is set up entirely by hand, and this documentation
+does not describe how. It is an ordinary
 erasure-coded pool, so Ceph does not handle zone failures for it: as for an
 individual stretch pool, see `Operator Responsibilities`_ and `Limitations`_.
 

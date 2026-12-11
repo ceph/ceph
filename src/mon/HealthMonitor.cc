@@ -1490,18 +1490,20 @@ void HealthMonitor::check_erasure_code_profiles(health_check_map_t *checks)
       }
     }
 
-    // Check for plugins and techniques that are deprecated in Umbrella
+    // Check for plugins and techniques that are deprecated: shec, clay and
+    // non-reed_sol_van jerasure techniques (Umbrella) and lrc (Vampire)
     auto plugin = erasure_code_profile.second.find("plugin");
     if (plugin != erasure_code_profile.second.end()) {
       const string& plugin_name = erasure_code_profile.second.at("plugin");
 
-      // Check if plugin is clay, shec (including legacy variants) or legacy jerasure
+      // Check if plugin is clay, shec (including legacy variants), lrc or legacy jerasure
       if (plugin_name == "clay" ||
           plugin_name == "shec" ||
           plugin_name == "shec_generic" ||
           plugin_name == "shec_sse3" ||
           plugin_name == "shec_sse4" ||
           plugin_name == "shec_neon" ||
+          plugin_name == "lrc" ||
           plugin_name == "jerasure_generic" ||
           plugin_name == "jerasure_sse3" ||
           plugin_name == "jerasure_sse4" ||

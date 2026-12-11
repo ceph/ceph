@@ -48,6 +48,15 @@
   Elasticsearch can populate it with bucket notifications. The
   upcoming S3 Inventory feature also covers some of the use case.
 
+* RADOS: The LRC erasure code plugin is deprecated in Vampire. Support for
+  the LRC plugin, and for the SHEC and CLAY plugins and the Jerasure
+  techniques other than ``reed_sol_van`` (which were deprecated in Umbrella),
+  will be removed in the Whiplash release, not the Vampire release as
+  previously announced. The ``DEPRECATED_EC_PLUGIN`` health warning now also
+  reports erasure code profiles that use the LRC plugin. Data in pools that
+  use these plugins or techniques should be migrated to pools that use a
+  supported plugin and technique before upgrading to Whiplash.
+
 * RADOS: Erasure-coded (FastEC) and replicated pools can be stretched over two
   zones, one pool at a time, with ``ceph osd pool create --num_zones 2`` or
   ``ceph osd pool set <pool> num_zones 2``. See "Upgrading from Earlier

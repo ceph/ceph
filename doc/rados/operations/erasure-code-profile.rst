@@ -27,8 +27,9 @@ same time.
 
 .. warning:: In the Umbrella release, the SHEC and CLAY plugins are deprecated.
    All Jerasure techniques, other than the default ``reed_sol_van`` technique,
-   are also deprecated. Support for these deprecated plugins and techniques
-   will be removed in the Whiplash release.
+   are also deprecated. In the Vampire release, the LRC plugin is deprecated.
+   Support for these deprecated plugins and techniques will be removed in the
+   Whiplash release.
 
 .. _list of available plugins:
 
