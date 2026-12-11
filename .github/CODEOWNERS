@@ -300,6 +300,7 @@ README*                                         @ceph/doc-writers
 /do_cmake.sh                                    @ceph/build-sig
 /install-deps.sh                                @ceph/build-sig
 /make-debs.sh                                   @ceph/build-sig
+/make-dist                                      @ceph/build-sig
 /make-srpm.sh                                   @ceph/build-sig
 /run-make-check.sh                              @ceph/build-sig
 /src/script/build-with-container.py             @ceph/build-sig
