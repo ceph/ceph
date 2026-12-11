@@ -38,6 +38,14 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: A Swift TempURL request is now refused with 400 when it carries the
+  ``multipart-manifest`` query parameter with a value other than ``get``, the
+  ``extract-archive`` query parameter (except with a prefix TempURL), or the
+  ``X-Amz-Copy-Source`` or ``X-Object-Version-Id`` header, or when it uses the
+  ``COPY`` method. A TempURL request may still carry ``multipart-manifest=get``,
+  ``filename``, ``inline`` and query parameters that do not change the
+  operation.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
