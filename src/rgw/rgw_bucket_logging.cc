@@ -189,6 +189,23 @@ std::string random_string() {
   return str;
 }
 
+// Stagger concurrent time-based rollover attempts so fewer threads race on
+// the same RMW. Race detection remains; this only reduces contention.
+void sleep_rollover_jitter(const DoutPrefixProvider* dpp, optional_yield y) {
+  thread_local std::mt19937 rng{std::random_device{}()};
+  std::uniform_int_distribution<int> dist(100, 500);
+  const auto delay = std::chrono::milliseconds{dist(rng)};
+  ldpp_dout(dpp, 20) << "INFO: sleeping " << delay.count()
+                     << "ms before logging object rollover to reduce races" << dendl;
+  if (y) {
+    boost::asio::steady_timer timer{y.get_yield_context().get_executor(), delay};
+    boost::system::error_code ec;
+    timer.async_wait(y.get_yield_context()[ec]);
+  } else {
+    std::this_thread::sleep_for(delay);
+  }
+}
+
 // create a string that start with an incremenatl counter
 // of INC charecters and ends with a random string of RND characters
 // fallback to a random string of INC+RND characters
@@ -602,6 +619,7 @@ int log_record(rgw::sal::Driver* driver,
     if (ceph::coarse_real_time::clock::now() > time_to_commit) {
       ldpp_dout(dpp, 20) << "INFO: logging object '" << obj_name << "' exceeded its time, will be committed to logging bucket '" <<
         target_bucket_id << "'" << dendl;
+      sleep_rollover_jitter(dpp, y);
       if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket, y, false, &objv_tracker, true, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
         set_journal_err(err_message);
         return ret;
