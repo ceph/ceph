@@ -19,6 +19,7 @@ from ..constants import (
     DATA_DIR_MODE,
 )
 from ..context import CephadmContext
+from ..data_utils import parse_ini_section
 from ..deployment_utils import to_deployment_container
 from ..exceptions import Error
 from ..call_wrappers import call, call_throws, CallVerbosity
@@ -446,26 +447,70 @@ class OSD(Ceph):
             return '/usr/bin/ceph-osd-crimson'
         return '/usr/bin/ceph-osd'
 
-    def rotate_osd_lv_keyring(
-        self, ctx: CephadmContext, keyring_path: str
-    ) -> None:
-        keyring_content = read_file([keyring_path])
-        if not keyring_content or keyring_content == 'Unknown':
-            raise Error(
-                f'Failed to find OSD keyring content at expected path: {keyring_path}'
+    def detect_modified_cephx_keyring(
+        self,
+        ctx: CephadmContext,
+        osd_ident: DaemonIdentity,
+        osd_cephx_keyring: str,
+    ) -> bool:
+        if osd_ident.daemon_type != 'osd':
+            return False
+        data_dir = osd_ident.data_dir(ctx.data_dir)
+        keyring_path = os.path.join(data_dir, 'keyring')
+        key_path_exists = False
+        key_path_content = 'N/A'
+        try:
+            key_path_exists = os.path.exists(keyring_path)
+            key_path_content = open(keyring_path, 'r').read()
+        except Exception:
+            pass
+        update_bluestore_label_osd_keyring = False
+        if key_path_exists and key_path_content != osd_cephx_keyring:
+            # The raw keyring strings differ, but the difference may only be
+            # caps (e.g. existing keyring has no caps while the new one does).
+            # Extract just the bare key value from both sides and only trigger
+            # the bluestore-label update when the key itself has changed.
+            existing_key = parse_ini_section(
+                key_path_content, osd_ident.daemon_name, 'key'
             )
-        actual_keyring = keyring_content
+            new_key = parse_ini_section(
+                osd_cephx_keyring, osd_ident.daemon_name, 'key'
+            )
+            if existing_key and new_key and existing_key != new_key:
+                # need to update keyring with ceph-bluestore-tool
+                update_bluestore_label_osd_keyring = True
+            else:
+                logger.debug(
+                    'OSD keyring key value unchanged (only caps differ); '
+                    'skipping bluestore-label keyring update for %s',
+                    osd_ident.daemon_id,
+                )
+        return update_bluestore_label_osd_keyring
+
+    def rotate_osd_lv_keyring(
+        self, ctx: CephadmContext, keyring: str = '', keyring_path: str = ''
+    ) -> None:
+        if not keyring and not keyring_path:
+            raise Error(
+                'Got request to rotate OSD keyring with no keyring or '
+                'file path to keyring provided'
+            )
+        if not keyring:
+            keyring = read_file([keyring_path])
+            if not keyring or keyring == 'Unknown':
+                raise Error(
+                    f'Failed to find OSD keyring content at expected path: {keyring_path}'
+                )
         # if our keyring is the full thing with sections and caps, we don't want that
         # just the actual keyring itself
+        actual_keyring: str = ''
         try:
             actual_keyring = (
-                keyring_content.split('key =', 1)[1]
-                .split('caps', 1)[0]
-                .strip()
+                keyring.split('key =', 1)[1].split('caps', 1)[0].strip()
             )
         except IndexError:
             logger.error(
-                f'Failed to parse keyring from {keyring_content} for rotation of key for osd.{self.identity.daemon_id}'
+                f'Failed to parse keyring from {keyring} for rotation of key for osd.{self.identity.daemon_id}'
             )
         c_v_container = CephContainer(
             ctx,
