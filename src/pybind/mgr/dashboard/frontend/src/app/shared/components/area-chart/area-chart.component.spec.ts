@@ -4,6 +4,7 @@ import { DatePipe } from '@angular/common';
 import { ChartsModule } from '@carbon/charts-angular';
 import { AreaChartComponent } from './area-chart.component';
 import { NumberFormatterService } from '../../services/number-formatter.service';
+import { FormatterService } from '../../services/formatter.service';
 import { ChartPoint } from '../../models/area-chart-point';
 
 describe('AreaChartComponent', () => {
@@ -80,6 +81,30 @@ describe('AreaChartComponent', () => {
         write: expect.any(String)
       })
     });
+  });
+
+  it.each([
+    [0.234182, '0.23 ms'],
+    [1.175423, '1.18 ms'],
+    [0.004, '0 ms'],
+    [0.005, '0.01 ms'],
+    [1.2, '1.2 ms'],
+    [1250, '1250 ms'],
+    [0, '0 ms']
+  ] as const)('shows %s ms using the existing chart precision', (value, label) => {
+    const formatter = new NumberFormatterService(new FormatterService());
+    (numberFormatterService.formatFromTo as jest.Mock).mockImplementation(
+      formatter.formatFromTo.bind(formatter)
+    );
+    component.dataUnit = 'ms';
+    component.chartTitle = 'Latency';
+    component.rawData = [{ timestamp: new Date(), values: { Read: value } }];
+    const emit = jest.spyOn(component.currentFormattedValues, 'emit');
+    component.ngOnChanges({ rawData: new SimpleChange(null, component.rawData, true) });
+    expect(component.chartOptions.axes.left.title).toBe('Latency (ms)');
+    expect(component.chartOptions.axes.left.ticks.formatter(0.234, 0)).toBe('0.2');
+    expect(component.chartOptions.tooltip.valueFormatter(value, 'Read')).toBe(label);
+    expect(emit.mock.calls[0][0].values.Read).toBe(label);
   });
 
   it('should set correct chartOptions based on max value', () => {
