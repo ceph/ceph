@@ -1,0 +1,108 @@
+roles:
+# Coverage for smb cluster bind_addrs and same-host colocation (#76675)
+- - host.a
+  - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - client.0
+- - host.b
+  - cephadm.exclude
+overrides:
+  ceph:
+    log-only-match:
+      - CEPHADM_
+tasks:
+- smb.configure_samba_client_container:
+    role: host.b
+- cephadm:
+    single_host_defaults: true
+
+- cephadm.shell:
+    host.a:
+      - ceph fs volume create cephfs
+- cephadm.wait_for_service:
+    service: mds.cephfs
+
+- cephadm.shell:
+    host.a:
+      - cmd: ceph fs subvolumegroup create cephfs smb
+      - cmd: ceph fs subvolume create cephfs sv1 --group-name=smb --protocols=smb
+      - cmd: ceph fs subvolume create cephfs sv2 --group-name=smb --protocols=smb
+      - cmd: ceph mgr module enable smb
+      - cmd: sleep 30
+      # Colocate two clusters on the same host using bind_addrs + distinct ports
+      - cmd: |
+          HOST_IP=$(ceph orch host ls --format=json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["addr"])')
+          cat > /tmp/smb-bind-addrs.yaml <<EOF
+          - resource_type: ceph.smb.cluster
+            cluster_id: bind1
+            auth_mode: user
+            user_group_settings:
+              - {source_type: resource, ref: ugbind}
+            bind_addrs:
+              - address: ${HOST_IP}
+            placement:
+              count: 1
+          - resource_type: ceph.smb.cluster
+            cluster_id: bind2
+            auth_mode: user
+            user_group_settings:
+              - {source_type: resource, ref: ugbind}
+            bind_addrs:
+              - address: ${HOST_IP}
+            custom_ports:
+              smb: 4455
+              smbmetrics: 9909
+            placement:
+              count: 1
+          - resource_type: ceph.smb.usersgroups
+            users_groups_id: ugbind
+            values:
+              users:
+                - {name: user1, password: t3stP4ss1}
+              groups: []
+          - resource_type: ceph.smb.share
+            cluster_id: bind1
+            share_id: share1
+            cephfs:
+              volume: cephfs
+              subvolumegroup: smb
+              subvolume: sv1
+              path: /
+          - resource_type: ceph.smb.share
+            cluster_id: bind2
+            share_id: share2
+            cephfs:
+              volume: cephfs
+              subvolumegroup: smb
+              subvolume: sv2
+              path: /
+          EOF
+          ceph smb apply -i /tmp/smb-bind-addrs.yaml
+- cephadm.wait_for_service:
+    service: smb.bind1
+- cephadm.wait_for_service:
+    service: smb.bind2
+
+- cephadm.shell:
+    host.a:
+      - cmd: ceph smb show ceph.smb.cluster.bind1 --format=json | grep -q '"address"'
+      - cmd: ceph smb show ceph.smb.cluster.bind2 --format=json | grep -q '"address"'
+      - cmd: ceph smb cluster ls --format=yaml | grep -qx -- '- bind1'
+      - cmd: ceph smb cluster ls --format=yaml | grep -qx -- '- bind2'
+# Client access against both colocated services
+- template.exec:
+    host.b:
+      - sleep 30
+      - "{{ctx.samba_client_container_cmd|join(' ')}} smbclient -U user1%t3stP4ss1 //{{'host.a'|role_to_remote|attr('ip_address')}}/share1 -c ls"
+      - "{{ctx.samba_client_container_cmd|join(' ')}} smbclient -p4455 -U user1%t3stP4ss1 //{{'host.a'|role_to_remote|attr('ip_address')}}/share2 -c ls"
+
+- cephadm.shell:
+    host.a:
+      - cmd: ceph smb cluster rm bind1 --recursive
+      - cmd: ceph smb cluster rm bind2 --recursive
+- cephadm.wait_for_service_not_present:
+    service: smb.bind1
+- cephadm.wait_for_service_not_present:
+    service: smb.bind2
