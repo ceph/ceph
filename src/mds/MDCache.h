@@ -744,19 +744,6 @@ private:
   void add_replay_ino_alloc(inodeno_t ino) {
     cap_imports_missing.insert(ino); // avoid opening ino during cache rejoin
   }
-  const cap_reconnect_t *get_replay_cap_reconnect(inodeno_t ino, client_t client) {
-    if (cap_imports.count(ino) &&
-	cap_imports[ino].count(client) &&
-	cap_imports[ino][client].count(MDS_RANK_NONE)) {
-      return &cap_imports[ino][client][MDS_RANK_NONE];
-    }
-    return NULL;
-  }
-  void remove_replay_cap_reconnect(inodeno_t ino, client_t client) {
-    ceph_assert(cap_imports[ino].size() == 1);
-    ceph_assert(cap_imports[ino][client].size() == 1);
-    cap_imports.erase(ino);
-  }
   void wait_replay_cap_reconnect(inodeno_t ino, MDSContext *c) {
     cap_reconnect_waiters[ino].push_back(c);
   }

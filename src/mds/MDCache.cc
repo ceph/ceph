@@ -6115,50 +6115,83 @@ void MDCache::export_remaining_imported_caps()
 
 Capability* MDCache::try_reconnect_cap(CInode *in, Session *session)
 {
-  client_t client = session->info.get_client();
-  Capability *cap = nullptr;
-  const cap_reconnect_t *rc = get_replay_cap_reconnect(in->ino(), client);
-  if (!rc)
+  client_t caller = session->info.get_client();
+  auto it = cap_imports.find(in->ino());
+  if (it == cap_imports.end())
     return nullptr;
 
-  if (session->is_closed()) {
-    // The session reconnected but was closed (e.g. evicted) before its
-    // replayed request ran.  Its client will never use or release the
-    // cap, and the closed session is no longer in the sessionmap, so
-    // drop the reconnected cap instead of attaching it.
-    dout(10) << "try_reconnect_cap client." << client
-	     << " session closed, dropping reconnected cap on " << *in << dendl;
-    remove_replay_cap_reconnect(in->ino(), client);
-    mds->logger->inc(l_mds_closed_session_caps_skipped);
-  } else {
-    cap = in->reconnect_cap(client, *rc, session);
-    dout(10) << "try_reconnect_cap client." << client
-	     << " reconnect wanted " << ccap_string(rc->capinfo.wanted)
-	     << " issue " << ccap_string(rc->capinfo.issued)
-	     << " on " << *in << dendl;
-    remove_replay_cap_reconnect(in->ino(), client);
+  auto clients = std::move(it->second);
+  cap_imports.erase(it);
+  cap_imports_missing.erase(in->ino());
 
+  Capability *ret = nullptr;
+  bool imported = false;
+  for (auto& client_entry : clients) {
+    client_t client = client_entry.first;
+    // The caller's session may already be closed and gone from the
+    // sessionmap (mds_replay_unsafe_with_closed_session). Keep that
+    // pointer so the cap is dropped instead of attached.
+    Session *s = (client == caller) ? session :
+      mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+    if (!s || s->is_closed()) {
+      dout(10) << "try_reconnect_cap client." << client
+	       << (!s ? " session missing" : " session closed")
+	       << ", dropping reconnected cap on " << *in << dendl;
+      if (s && s->is_closed())
+	mds->logger->inc(l_mds_closed_session_caps_skipped);
+      continue;
+    }
+    for (auto& from_entry : client_entry.second) {
+      mds_rank_t frommds = from_entry.first;
+      const cap_reconnect_t& icr = from_entry.second;
+      Capability *cap = in->reconnect_cap(client, icr, s);
+      dout(10) << "try_reconnect_cap client." << client
+	       << " from mds." << frommds
+	       << " reconnect wanted " << ccap_string(icr.capinfo.wanted)
+	       << " issue " << ccap_string(icr.capinfo.issued)
+	       << " on " << *in << dendl;
+      add_reconnected_cap(client, in->ino(), icr);
+      // Client reconnect stores locks under MDS_RANK_NONE. A peer export
+      // can carry the same flockbl, and held_locks is a multimap.
+      if (frommds == MDS_RANK_NONE)
+	mds->server->recover_filelocks(in, icr.flockbl, client.v);
+      if (frommds >= 0) {
+	if (cap->get_last_seq() == 0) // don't increase mseq if cap already exists
+	  cap->inc_mseq();
+	do_cap_import(s, in, cap, icr.capinfo.cap_id, 0, 0, frommds, 0);
+      }
+      imported = true;
+      if (client == caller)
+	ret = cap;
+
+      if (icr.snap_follows > 0 && icr.snap_follows < in->first - 1) {
+	if (SnapRealm *realm = in->find_snaprealm())
+	  rebuild_need_snapflush(in, realm, client, icr.snap_follows);
+      }
+    }
+  }
+
+  if (imported) {
     if (in->is_replicated()) {
       mds->locker->try_eval(in, CEPH_CAP_LOCKS);
     } else {
       int dirty_caps = 0;
       auto p = reconnected_caps.find(in->ino());
       if (p != reconnected_caps.end()) {
-	auto q = p->second.find(client);
-	if (q != p->second.end())
-	  dirty_caps = q->second.dirty_caps;
+	for (auto& q : p->second)
+	  dirty_caps |= q.second.dirty_caps;
       }
       in->choose_lock_states(dirty_caps);
       dout(15) << " chose lock states on " << *in << dendl;
     }
   }
 
-  auto it = cap_reconnect_waiters.find(in->ino());
-  if (it != cap_reconnect_waiters.end()) {
-    mds->queue_waiters(it->second);
-    cap_reconnect_waiters.erase(it);
+  auto w = cap_reconnect_waiters.find(in->ino());
+  if (w != cap_reconnect_waiters.end()) {
+    mds->queue_waiters(w->second);
+    cap_reconnect_waiters.erase(w);
   }
-  return cap;
+  return ret;
 }
 
 
