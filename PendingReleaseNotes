@@ -43,6 +43,15 @@
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
   restart. Running RGWs will ignore the change.
 
+* RGW: Multisite sync policy that is configured with ``radosgw-admin sync
+  group`` and the related ``flow`` and ``pipe`` commands is planned for
+  deprecation in a future release. Existing policies keep working. New
+  deployments should rely on the default multisite configuration, where
+  every zone in a zonegroup contains every bucket, and on the S3 bucket
+  replication API for replication between buckets. A migration path will
+  be provided before the commands are removed. See the "Planned
+  Deprecation" section of the multisite sync policy documentation.
+
 * RGW: The Elasticsearch sync module is deprecated in Vampire and will
   be removed in the X release. People wanting to continue using
   Elasticsearch can populate it with bucket notifications. The
