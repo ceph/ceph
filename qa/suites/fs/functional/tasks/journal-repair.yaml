@@ -9,6 +9,8 @@ overrides:
       - Behind on trimming
       - error reading sessionmap
       - Error recovering journal
+      - FS_WITH_DRAINING_RANK
+      - draining or drained
       - unmatched fragstat on 0x1,
       - inconsistent rstat on inode 0x1,
 tasks:

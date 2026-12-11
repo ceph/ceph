@@ -22,8 +22,306 @@ log = logging.getLogger(__name__)
 
 class RootDirfragAuthMixin(object):
     """
-    Helpers for the tests of the journal with a fragmented root directory.
+    Helpers for the tests of a journal reset when ranks other than rank 0
+    own the dirfrags of a fragmented root.
     """
+
+    @staticmethod
+    def _dirfrag_name(leaf):
+        """
+        Return the name of a dirfrag of the root in "get subtrees", for
+        example "0x1.010*", for a leaf from dirfrag_leaves().
+        """
+        bits = leaf['bits']
+        if bits == 0:
+            return "0x1"
+        value = leaf['value'] >> (24 - bits)
+        return f"0x1.{value:0{bits}b}*"
+
+    def _root_dirfrag_auths(self, ranks):
+        """
+        Return {rank: {dirfrag: (auth_first, auth_second)}} for the dirfrags
+        of the root in the subtree map of each rank.
+        """
+        result = {}
+        for rank in ranks:
+            subtrees = self._get_subtrees(rank=rank, path="")
+            result[rank] = {s['dir']['dirfrag']: (s['auth_first'], s['auth_second'])
+                            for s in subtrees
+                            if re.match(r"^0x1(\.|$)", s['dir']['dirfrag'])}
+        return result
+
+    def _wait_root_dirfrags_agree(self, ranks, nleaves, exclude=None, only=None,
+                                  timeout=120):
+        """
+        Wait until the ranks agree on the auth of each dirfrag of the root:
+        each rank that has a dirfrag in its subtree map gives it the same
+        auth, with no second auth, and the auth rank has it. The ranks
+        together have `nleaves` dirfrags of the root. No dirfrag is on rank
+        `exclude`, and each dirfrag is on rank `only`, if given.
+
+        :return {dirfrag: auth rank}
+        """
+        result = {}
+
+        def agree():
+            auths = self._root_dirfrag_auths(ranks)
+            log.info(f"auth of the root dirfrags on each rank: {auths}")
+            merged = {}
+            for rank, frags in auths.items():
+                for frag, auth in frags.items():
+                    merged.setdefault(frag, set()).add(auth)
+            if len(merged) != nleaves:
+                return False
+            result.clear()
+            for frag, values in merged.items():
+                if len(values) != 1:
+                    return False
+                auth_first, auth_second = values.pop()
+                if auth_second != -2 or auth_first not in ranks:
+                    return False
+                if frag not in auths[auth_first]:
+                    return False
+                if auth_first == exclude:
+                    return False
+                if only is not None and auth_first != only:
+                    return False
+                result[frag] = auth_first
+            return True
+
+        self.wait_until_true(agree, timeout=timeout, period=2)
+        return result
+
+    def _reset_journals(self, ranks, clear_drain=False, flush=True,
+                        before_reset=None):
+        """
+        Unmount the client, flush the journal of each rank, fail the file
+        system, and reset the journal and the session table of each rank in
+        `ranks`. Then start the file system again.
+
+        :param flush: if False, do not flush the journals. Then the recent
+                      changes are only in the journals.
+        :param before_reset: a function to call when the file system is
+                             failed, before the reset.
+        """
+        # Unmount first. The client flushes its dirty caps, for example the
+        # sizes of new files, and then closes its sessions. umount_wait()
+        # does not always wait for this, so wait for the end of the
+        # sessions. A journal reset drops the changes that are only in the
+        # journal of a rank that is reset. A rank that is not reset keeps
+        # the changes in its journal.
+        self.mount_a.umount_wait()
+        up_ranks = [r['rank'] for r in self.fs.get_ranks()]
+        self.wait_until_true(
+            lambda: all(self.fs.rank_tell(["session", "ls"], rank=r) == []
+                        for r in up_ranks),
+            timeout=60, period=1)
+        if flush:
+            for rank in up_ranks:
+                self.fs.rank_tell(["flush", "journal"], rank=rank)
+        self.fs.fail()
+        if clear_drain:
+            self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        if before_reset is not None:
+            before_reset()
+        for rank in ranks:
+            self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], rank)
+            self.fs.table_tool([f"{self.fs.name}:{rank}", "reset", "session"])
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+
+    def _journal_events(self, rank):
+        """
+        Return the event types, and the dirfrags of the root in the events,
+        of the journal of `rank`. The file system must be failed. The
+        dirfrags come from the metablobs that the tool dumps, and from the
+        base dirfrags of the import and export events: the tool does not
+        dump the metablob of these events.
+        """
+        out = self.fs.journal_tool(["event", "get", "list"], rank, quiet=True)
+        types = re.findall(r" 0x[0-9a-f]+ (\w+): ", out)
+        remote = self.fs.tool_remote
+        path = remote.mktemp(suffix=".json")
+        try:
+            self.fs.journal_tool(["event", "get", "json", "--path", path],
+                                 rank, quiet=True)
+            events = json.loads(remote.sh(["cat", path]))
+        finally:
+            remote.sh(["rm", "-f", path])
+        frags = set()
+
+        def walk(obj):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    if (key in ("dirfrag", "base dirfrag") and
+                            isinstance(value, str)):
+                        if re.match(r"^0x1(\.|$)", value):
+                            frags.add(value)
+                    else:
+                        walk(value)
+            elif isinstance(obj, list):
+                for value in obj:
+                    walk(value)
+        walk(events)
+        log.info(f"journal of rank {rank}: events {types}, "
+                 f"dirfrags of the root {sorted(frags)}")
+        return types, frags
+
+    def _check_root(self, root):
+        """
+        Check that each entry of the workload is in the root, and that a
+        new file in the root is possible.
+        """
+        if not self.mount_a.is_mounted():
+            self.mount_a.mount_wait()
+        root.validate(self)
+        self.mount_a.run_shell(["sudo", "touch", "new_after_reset"])
+        self.assertIn("new_after_reset", self.mount_a.ls(sudo=True))
+
+    def _check_root_stats(self, roots, timeout=30):
+        """
+        Check that the stats of the root agree with the tree: the root
+        holds the entries of each FragmentedRoot of `roots` and nothing
+        else, and each directory of a workload holds one file. The client
+        mounts again, so that it does not give stats from its cache. Rank
+        0 updates the recursive stats of the root from the dirfrags of the
+        other ranks some seconds later, so wait up to `timeout` seconds.
+        """
+        names = [n for root in roots for n in root.names]
+        nfiles = sum(len(root.files) for root in roots)
+        ndirs = sum(len(root.dirs) for root in roots)
+        expected = {
+            "ceph.dir.entries": nfiles + ndirs,
+            "ceph.dir.files": nfiles,
+            "ceph.dir.subdirs": ndirs,
+            "ceph.dir.rfiles": nfiles + ndirs,
+            # the root counts itself in rsubdirs
+            "ceph.dir.rsubdirs": ndirs + 1,
+            "ceph.dir.rentries": nfiles + 2 * ndirs + 1,
+        }
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        ls = self.mount_a.run_shell(["sudo", "ls", "-A"]).stdout.getvalue()
+        self.assertEqual(sorted(ls.split()), sorted(names))
+
+        def stats():
+            return {key: int(self.mount_a.getfattr(".", key, sudo=True))
+                    for key in expected}
+
+        def correct():
+            got = stats()
+            log.info(f"stats of the root: {got}, expected: {expected}")
+            return got == expected
+        self.wait_until_true(correct, timeout=timeout, period=5)
+
+    def _restart(self, roots, before_start=None):
+        """
+        Fail the file system and start it again. Check that the ranks become
+        active, that no MDS daemon stopped, that each entry of `roots` is in
+        the root, and that a new file in the root is possible.
+
+        :param before_start: a function to call when the file system is
+                             failed, before the start.
+        """
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        if before_start is not None:
+            before_start()
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        for name, daemon in self.fs.mds_daemons.items():
+            self.assertTrue(daemon.running(), f"mds.{name} stopped")
+        self.mount_a.mount_wait()
+        for root in roots:
+            root.validate(self)
+        name = f"new_after_restart_{len(roots)}"
+        self.mount_a.run_shell(["sudo", "touch", name])
+        self.assertIn(name, self.mount_a.ls(sudo=True))
+
+    def _check_rank_0_exported_nothing(self):
+        """
+        Check that rank 0 exported no subtree since it started. After a
+        journal reset of rank 0 only, the other ranks keep the dirfrags of
+        the root that their journals claim. If rank 0 took them, rank 0,
+        which is in the draining set, would export them again.
+        """
+        exported = self.fs.rank_tell(["perf", "dump", "mds"], rank=0)['mds']['exported']
+        log.info(f"rank 0 exported {exported} subtrees since it started")
+        self.assertEqual(exported, 0)
+
+    def _check_daemons_running(self):
+        """
+        Check that no MDS daemon stopped. With vstart_runner.py, running()
+        tests the process. Under teuthology, running() is true while the
+        daemon is known, and check_status() returns the exit status of a
+        daemon that stopped, or raises an error.
+        """
+        for name, daemon in self.fs.mds_daemons.items():
+            self.assertTrue(daemon.running(), f"mds.{name} stopped")
+            self.assertIsNone(daemon.check_status(), f"mds.{name} stopped")
+
+    def _debug_subtrees(self):
+        """
+        Make each MDS journal a test subtree map after each event
+        (mds_debug_subtrees). The replay of a journal compares each subtree
+        map after the first one with the cache, and the MDS stops on a
+        difference (ESubtreeMap::replay()). So a second restart after a
+        journal reset of rank 0 fails if the journal of rank 0 does not
+        record the dirfrags of the root that rank 0 gave up. vstart.sh sets
+        the option, but teuthology does not: set it in the test. Call this
+        before the first restart after the reset.
+        """
+        self.config_set('mds', 'mds_debug_subtrees', 'true')
+        self.addCleanup(self.config_rm, 'mds', 'mds_debug_subtrees')
+
+    def _keep_log_segments(self):
+        """
+        Make the MDS keep all log segments, so that the journal of rank 0
+        still has the reset and the EXPORT events of the give-up at the
+        second restart. Each test subtree map starts a new log segment
+        (MDLog::_submit_entry()), and vstart_runner.py sets
+        mds_log_max_segments to 10: then rank 0 trims the segment of the
+        reset some seconds after the restart. Call this before the first
+        restart after the reset.
+
+        A value in the configuration file has priority over "ceph config
+        set". So set the option in each MDS that runs, because a standby
+        does not read the file again before it takes a rank. Also write
+        the option to the file, for each MDS that restarts: the file then
+        has the key twice, and the last line wins. tearDown() removes only
+        this line, and setUp() restarts the MDS daemons. Call this when no
+        MDS starts: an MDS that is not in the FSMap reads the file when it
+        starts, and an MDS that stops reads the file when it starts again.
+        """
+        key, value = 'mds_log_max_segments', '100000'
+        self.set_conf('mds', key, value)
+        for mds_id in self._mds_ids_in_fsmap():
+            try:
+                self.run_ceph_cmd("tell", f"mds.{mds_id}", "config", "set",
+                                  key, value)
+            except CommandFailedError:
+                log.info(f"mds.{mds_id} does not run: it reads the file "
+                         f"when it starts")
+
+    def _stop_root_journal_flush(self):
+        """
+        Stop the automatic journal flush after a change of the fragment tree
+        of the root (mds_flush_journal_after_root_fragment), so that the
+        journal of rank 0 keeps the reset and the EXPORT events of the
+        give-up. While no command flushes the journal, only this flush and
+        the trim of log segments (_keep_log_segments()) remove events from
+        the journal. The helper waits until each MDS uses the value. After
+        that, an MDS starts no new flush: it tests the option again before
+        it starts a flush that it queued. A flush that runs at that time
+        ends. The restart after the reset stops each such flush, so call
+        this before the first restart after the reset.
+        """
+        self._set_mds_config('mds_flush_journal_after_root_fragment', 'false')
 
     def _mds_ids_in_fsmap(self):
         """
@@ -63,6 +361,27 @@ class RootDirfragAuthMixin(object):
             except CommandFailedError:
                 return False
         self.wait_until_true(in_use, timeout=30, period=1)
+
+    @staticmethod
+    def _give_up_line(rank, count):
+        """
+        Return the cluster log line of rank 0 when it gives up its claim on
+        `count` dirfrags of the root that `rank` also claims.
+        """
+        return (f"mds.{rank} keeps {count} dirfrag(s) of the root directory "
+                f"that mds.0 also claims: mds.0 gives up its claim")
+
+    def _check_give_up_events(self, count):
+        """
+        Return a function that checks, with the file system failed, that
+        the journal of rank 0 has one EXPORT event for each of the `count`
+        dirfrags of the root that rank 0 gave up after the reset.
+        """
+        def check():
+            types, _ = self._journal_events(0)
+            self.assertIn("RESETJOURNAL", types)
+            self.assertEqual(types.count("EXPORT"), count)
+        return check
 
 
 class TestJournalRepair(RootDirfragAuthMixin, CephFSTestCase):
@@ -527,6 +846,140 @@ wait
             return on_disk == sorted(leaves) and pos != expire_pos
         self.wait_until_true(flushed, timeout=60, period=2)
 
+    def _wait_journal_flushed(self, rank):
+        """
+        Wait until no segment of the journal of `rank` expires, and the
+        expire position of the journal header on disk is the expire
+        position in the memory of the rank, with no change between two
+        polls. Then the last flush of the rank ended and wrote the journal
+        header. Call this when the last flush is queued already and starts
+        with no delay (mds_flush_journal_after_root_fragment_interval is
+        0): a flush takes much less time than the two polls.
+        """
+        last = []
+
+        def flushed():
+            mds_log = self.fs.rank_tell(["perf", "dump", "mds_log"],
+                                        rank=rank)['mds_log']
+            state = (mds_log['segexg'], mds_log['expos'],
+                     self._journal_expire_pos(rank))
+            log.info(f"journal of rank {rank}: expiring segments {state[0]}, "
+                     f"expire_pos {state[1]:#x}, on disk {state[2]:#x}")
+            done = state[0] == 0 and state[1] == state[2]
+            result = done and last == [state]
+            last[:] = [state] if done else []
+            return result
+        self.wait_until_true(flushed, timeout=60, period=2)
+
+    def test_flush_after_root_fragment(self):
+        """
+        That the ranks flush their journals after a fragment operation on
+        the root, with no other activity: after the split at the start of a
+        drain of rank 0, and after the merge when the drain is cleared, the
+        root inode object has the new fragment tree, and the journals of
+        rank 0 and rank 1 have no event of the operation and no event of a
+        dirfrag of the root that the operation replaced. The recovery tools
+        read the root inode object and the journals.
+
+        Rank 1 owns a pinned directory below the root, so it has a replica
+        of the dirfrag of the root that holds the dentry of the directory.
+        A subtree map has the path from each subtree to the root
+        (EMetaBlob::TO_ROOT), so a subtree map of rank 1 has a lump of the
+        dirfrag 0x1. The test flushes the journal of rank 1 after the pin:
+        the new log segment starts with such a subtree map. The test checks
+        that lump before the drain. Rank 1 flushes when it gets the notify
+        of the split, so after the split its journal must have no lump of
+        0x1. Rank 1 also flushes when it gets the notify of the merge and
+        when its export of a dirfrag of the root ends. After the merge, its
+        journal must have no import of a dirfrag of the root.
+
+        The test checks the journals after the last flush of each rank.
+        The flushes of a rank follow each other with no minimum interval,
+        so that the last flush starts when the rank queues it.
+        """
+        FragmentedRoot.configure(self)
+        self._set_mds_config('mds_flush_journal_after_root_fragment_interval', 0)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        pinned = root.dirs[0]
+        self.mount_a.setfattr(pinned, "ceph.dir.pin", "1")
+        self.wait_until_true(
+            lambda: any(s['dir']['path'] == f"/{pinned}" and s['auth_first'] == 1
+                        for s in self._get_subtrees(rank=1, path=f"/{pinned}")),
+            timeout=60, period=2)
+
+        # Start a log segment on rank 1. Its subtree map has the pinned
+        # directory and the path to the root.
+        self.fs.rank_asok(["flush", "journal"], rank=1)
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        types, frags = self._journal_events(1)
+        self.assertIn("0x1", frags)
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        expire_pos = self._journal_expire_pos()
+
+        # Rank 0 splits the root and moves each dirfrag to rank 1. Rank 1
+        # queues a flush when it gets the notify of the split.
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        leaves = [f['str'] for f in root.leaves]
+        root.wait_dirfrags_on_rank(self, 1)
+        self._wait_root_flush(root, leaves, expire_pos)
+        self._wait_journal_flushed(1)
+
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        types, frags = self._journal_events(0)
+        self.assertNotIn("FRAGMENT", types)
+        self.assertNotIn("0x1", frags)
+        types, frags = self._journal_events(1)
+        self.assertNotIn("0x1", frags)
+
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        expire_pos = self._journal_expire_pos()
+
+        # The dirfrags come back to rank 0, and rank 0 merges them. Rank 1
+        # queues its last flush when it gets the notify of the merge.
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self.wait_until_true(
+            lambda: [f['str'] for f in self.fs.dirfrag_leaves("/")] == ["0/0"],
+            timeout=120, period=2)
+        self._wait_root_flush(root, ["0/0"], expire_pos)
+        self.wait_until_true(
+            lambda: [f['str'] for f in
+                     self.fs.dirfrag_leaves("/", rank=1)] == ["0/0"],
+            timeout=60, period=2)
+        self._wait_journal_flushed(1)
+
+        self.fs.fail()
+        types, frags = self._journal_events(0)
+        self.assertNotIn("FRAGMENT", types)
+        self.assertEqual(sorted(frags - {"0x1"}), [])
+        types, frags = self._journal_events(1)
+        self.assertNotIn("IMPORTSTART", types)
+        self.assertEqual(sorted(frags - {"0x1"}), [])
+
+        # The flushes removed the import and the export of the dirfrags of
+        # the root from the journal of rank 1, so this restart does not
+        # replay them. TestRootDirfragReplay tests that replay, with the
+        # automatic flush off. The file system must start again.
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        root.validate(self)
+        self.mount_a.run_shell(["sudo", "touch", "new_after_restart"])
+        self.assertIn("new_after_restart", self.mount_a.ls(sudo=True))
+
     def _wait_inode_object_leaves(self, root, leaves, what, timeout=60):
         """
         Wait until the root inode object on disk has a fragment tree with
@@ -663,6 +1116,48 @@ wait
             timeout=interval + 10, period=2)
         self.assertEqual(sorted(root.inode_object_leaves()), sorted(leaves))
 
+    def test_flush_after_root_fragment_other_rank(self):
+        """
+        That the root inode object gets the new fragment tree, with no
+        other activity, when rank 1 splits a dirfrag of the root that it
+        owns, and when rank 1 merges it again. Rank 0 gathers the change of
+        the fragment tree from rank 1, journals it, and flushes its
+        journal.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+
+        # Rank 0 splits the root and moves each dirfrag to rank 1
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        leaves = [f['str'] for f in root.leaves]
+        root.wait_dirfrags_on_rank(self, 1)
+        self._wait_inode_object_leaves(root, leaves, "split of rank 0")
+
+        def rank_1_leaves():
+            return sorted(f['str'] for f in self.fs.dirfrag_leaves("/", rank=1))
+
+        counters = self.fs.rank_tell(["perf", "dump", "mds"], rank=1)['mds']
+        frag = leaves[0]
+        self.fs.rank_tell(["dirfrag", "split", "/", frag, "1"], rank=1)
+        self._wait_fragment_end(1, "dir_split", counters['dir_split'])
+        split = rank_1_leaves()
+        self.assertEqual(len(split), len(leaves) + 1)
+        self.assertNotIn(frag, split)
+        self._wait_inode_object_leaves(root, split, "split of rank 1")
+
+        self.fs.rank_tell(["dirfrag", "merge", "/", frag], rank=1)
+        self._wait_fragment_end(1, "dir_merge", counters['dir_merge'])
+        self.assertEqual(rank_1_leaves(), sorted(leaves))
+        self._wait_inode_object_leaves(root, leaves, "merge of rank 1")
+        root.validate(self)
+
     def test_recover_dentries_fragmented_root(self):
         """
         That "recover_dentries" writes the entries of a fragmented root from
@@ -765,6 +1260,377 @@ wait
         self.mount_a.mount_wait()
         root.validate(self)
         root.check_new_files(self)
+
+    def test_reset_fragmented_root(self):
+        """
+        That the recovery procedure for all ranks gives a file system in
+        which each entry of a fragmented root is reachable, when another rank
+        owned the dirfrags of the root and its journal held entries of the
+        root.
+
+        The procedure: recover_dentries and journal reset for each rank, a
+        reset of the session tables, and "fs reset".
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+
+        # Rank 0 drains: it moves each dirfrag of the root to rank 1
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        # These entries go to the journal of rank 1
+        root2 = FragmentedRoot(self.fs, self.mount_a, prefix="fr2")
+        root2.write()
+        self.mount_a.umount_wait()
+        self.fs.fail()
+
+        on_disk = root2.leaf_of(root2.leaf_entries(root.leaves))
+        log.info(f"entries of rank 1 on disk before recover_dentries: {on_disk}")
+        self.assertNotEqual(sorted(on_disk.keys()), sorted(root2.names))
+
+        # Invoke recover_dentries quietly, because otherwise log spews millions of lines
+        self.fs.journal_tool(["event", "recover_dentries", "summary"], 0, quiet=True)
+        self.fs.journal_tool(["event", "recover_dentries", "summary"], 1, quiet=True)
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 1)
+        self.fs.table_tool(["all", "reset", "session"])
+        self.run_ceph_cmd('fs', 'reset', self.fs.name, '--yes-i-really-mean-it')
+        FragmentedRoot.check_compat(self, self.fs)
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+
+        self.fs.set_joinable(True) # redundant with `fs reset`
+        status = self.fs.wait_for_daemons()
+        self.assertEqual(len(list(self.fs.get_ranks(status=status))), 1)
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root2.validate(self)
+        root.check_new_files(self)
+
+    def test_reset_root_rank_fragmented_root(self):
+        """
+        That after a journal reset of rank 0 only, rank 1 keeps each dirfrag
+        of a fragmented root that its intact journal claims, and that the
+        file system starts again after that.
+
+        After the reset, rank 0 and rank 1 claim the same dirfrags. The
+        claim of rank 1 wins on each rank, and rank 0 records in its journal
+        that it gives up its claim. The second restart replays the journals
+        again: the subtree maps in the journal of each rank must agree with
+        the replayed cache.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        self._debug_subtrees()
+        self._keep_log_segments()
+        self._stop_root_journal_flush()
+        with self.assert_cluster_log(self._give_up_line(1, len(root.leaves))):
+            self._reset_journals([0])
+        self._wait_root_dirfrags_agree([0, 1], len(root.leaves), only=1)
+        self._check_rank_0_exported_nothing()
+        self._check_root(root)
+
+        log.info("start the file system again after the reset")
+        self._restart([root],
+                      before_start=self._check_give_up_events(len(root.leaves)))
+        self._wait_root_dirfrags_agree([0, 1], len(root.leaves), only=1)
+        self._check_rank_0_exported_nothing()
+
+    def test_reset_root_rank_unflushed_journal(self):
+        """
+        That a journal reset of rank 0 only keeps the changes that are only
+        in the journal of rank 1, when rank 1 owns the dirfrags of a
+        fragmented root: new entries of the root and the sizes of new
+        files. No recover_dentries runs. After the procedure of the
+        documentation (a repair scrub of the root), the stats of the root
+        agree with the tree, and a second scrub finds no error.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        root.wait_dirfrags_on_rank(self, 1)
+        self.fs.rank_tell(["flush", "journal"], rank=1)
+
+        # These entries, and the sizes of the files, go to the journal of
+        # rank 1 only: no rank flushes its journal after this.
+        root2 = FragmentedRoot(self.fs, self.mount_a, prefix="fr2")
+        root2.write()
+
+        def check_on_disk():
+            on_disk = root2.leaf_of(root2.leaf_entries(root.leaves))
+            log.info(f"entries of rank 1 on disk before the reset: "
+                     f"{len(on_disk)} of {len(root2.names)}: {on_disk}")
+            self.assertNotEqual(sorted(on_disk.keys()), sorted(root2.names))
+
+        with self.assert_cluster_log(self._give_up_line(1, len(root.leaves))):
+            self._reset_journals([0], flush=False, before_reset=check_on_disk)
+        self._wait_root_dirfrags_agree([0, 1], len(root.leaves), only=1)
+        self._check_rank_0_exported_nothing()
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root2.validate(self)
+
+        # The reset drops the changes of the stats of the root that only
+        # the journal of rank 0 has. When rank 0 gathers the scatter locks
+        # of the root, it finds the errors, logs "unmatched fragstat" and
+        # "inconsistent rstat" for the root, and corrects the stats. This
+        # can occur before the repair scrub, so the test does not assert
+        # the stats before the scrub. The repair scrub is the procedure of
+        # the documentation. The test checks the final stats, and that a
+        # second scrub finds no error.
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        before = {key: self.mount_a.getfattr(".", key, sudo=True)
+                  for key in ("ceph.dir.entries", "ceph.dir.files",
+                              "ceph.dir.subdirs", "ceph.dir.rfiles",
+                              "ceph.dir.rsubdirs", "ceph.dir.rentries")}
+        log.info(f"stats of the root before the repair scrub: {before}")
+        root.scrub(self)
+        self._check_root_stats([root, root2])
+        with self.assert_cluster_log("Scrub error on", present=False):
+            out = self.fs.run_scrub(["start", "/", "recursive"])
+            self.assertEqual(out["return_code"], 0)
+            self.assertTrue(self.fs.wait_until_scrub_complete(
+                tag=out["scrub_tag"], sleep=5))
+        for rank in (0, 1):
+            self.assertEqual(self.fs.rank_tell(["damage", "ls"], rank=rank),
+                             [])
+
+    def _check_old_inode_object(self, root, saved):
+        """
+        Reset the journal of rank 0 only, after the copy `saved` of the root
+        inode object is written back as the root inode object. Its fragment
+        tree does not agree with the dirfrags of rank 1. Check that rank 1
+        keeps each dirfrag of the root, that the two ranks have the fragment
+        tree of rank 1, that rank 0 writes that tree to the root inode
+        object, and that the file system starts again.
+
+        In the resolve, rank 0 splits or merges its dirfrags of the root in
+        memory to make the dirfrags that rank 1 claims, and gives them up.
+        When it is active, it journals the root inode with the new fragment
+        tree and flushes its journal, with no other activity.
+        """
+        leaves = sorted(f['str'] for f in root.leaves)
+
+        def write_back():
+            self.fs.radosm(["cp", saved, "1.00000000.inode"])
+            self.fs.radosm(["rm", saved])
+            log.info(f"root inode object written back: leaves "
+                     f"{root.inode_object_leaves()}, leaves of rank 1: {leaves}")
+
+        self._debug_subtrees()
+        with self.assert_cluster_log(self._give_up_line(1, len(leaves))):
+            self._reset_journals([0], before_reset=write_back)
+        self._wait_inode_object_leaves(
+            root, leaves, "start of the ranks after the reset", timeout=30)
+        self._wait_root_dirfrags_agree([0, 1], len(leaves), only=1)
+        self._check_rank_0_exported_nothing()
+        for rank in (0, 1):
+            self.assertEqual(
+                sorted(f['str'] for f in self.fs.dirfrag_leaves("/", rank=rank)),
+                leaves)
+        self._check_root(root)
+
+        # The flush of rank 0 removed the reset and the EXPORT events of the
+        # give-up from its journal: this restart replays a journal that
+        # starts after them.
+        def check_journal():
+            types, _ = self._journal_events(0)
+            self.assertNotIn("RESETJOURNAL", types)
+            self.assertNotIn("EXPORT", types)
+        log.info("start the file system again after the reset")
+        self._restart([root], before_start=check_journal)
+        self._wait_root_dirfrags_agree([0, 1], len(leaves), only=1)
+
+    def test_reset_root_rank_inode_object_before_split(self):
+        """
+        That a journal reset of rank 0 only, with a root inode object from
+        before the split of the root, keeps each dirfrag of the root on
+        rank 1. Rank 0 claims the dirfrag 0/0. It must not merge the
+        dirfrags of rank 1.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        # Write the statistics of the workload to the root inode object
+        # first. With the statistics of an empty root, the client takes the
+        # root as empty and complete, and does not read the entries.
+        self.fs.rank_tell(["flush", "journal"], rank=0)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        saved = "saved_root_inode"
+        self.fs.radosm(["cp", "1.00000000.inode", saved])
+
+        # Rank 0 splits the root and moves each dirfrag to rank 1
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        self._check_old_inode_object(root, saved)
+
+    def test_reset_root_rank_inode_object_more_leaves(self):
+        """
+        That a journal reset of rank 0 only, with a root inode object that
+        has more leaves than the fragment tree of rank 1, keeps each dirfrag
+        of the root on rank 1. Rank 0 claims dirfrags inside a dirfrag of
+        rank 1. It must not split the dirfrags of rank 1.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        leaves = [f['str'] for f in root.leaves]
+        root.wait_dirfrags_on_rank(self, 1)
+        self._wait_inode_object_leaves(root, leaves, "split of rank 0")
+
+        # Rank 1 splits a dirfrag of the root, and merges it again. Keep a
+        # copy of the root inode object with the split dirfrag.
+        counters = self.fs.rank_tell(["perf", "dump", "mds"], rank=1)['mds']
+        frag = leaves[0]
+        self.fs.rank_tell(["dirfrag", "split", "/", frag, "1"], rank=1)
+        self._wait_fragment_end(1, "dir_split", counters['dir_split'])
+        split = sorted(f['str'] for f in self.fs.dirfrag_leaves("/", rank=1))
+        self.assertEqual(len(split), len(leaves) + 1)
+        self._wait_inode_object_leaves(root, split, "split of rank 1")
+        saved = "saved_root_inode"
+        self.fs.radosm(["cp", "1.00000000.inode", saved])
+
+        self.fs.rank_tell(["dirfrag", "merge", "/", frag], rank=1)
+        self._wait_fragment_end(1, "dir_merge", counters['dir_merge'])
+        self._wait_inode_object_leaves(root, leaves, "merge of rank 1")
+
+        self._check_old_inode_object(root, saved)
+
+    def test_reset_root_rank_fail_before_tree_write(self):
+        """
+        That after a journal reset of rank 0 only, with a root inode object
+        from before the split of the root, rank 0 writes the fragment tree
+        of rank 1 to the root inode object also when rank 0 fails again
+        before it writes the tree. At the next start, rank 0 makes the
+        dirfrags of rank 1 in the replay of its EXPORT events, and the
+        resolve finds no change of the fragment tree. The EXPORT events
+        must mark the fragment tree of the root dirty again.
+
+        Rank 0 must not write the tree before the second failure. Only
+        Locker::scatter_writebehind() journals the root inode with the new
+        tree, and only a nudge of the dirfragtree lock starts it:
+        - Locker::scatter_tick() nudges no lock while
+          mds_scatter_nudge_interval is larger than the time of the test.
+        - LogSegment::try_to_expire() nudges the lock, but rank 0 keeps
+          all log segments, and nothing flushes its journal.
+        - No client uses the file system until the second start.
+        The test checks the journal of rank 0 and the root inode object
+        before the second start.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        # See test_reset_root_rank_inode_object_before_split()
+        self.fs.rank_tell(["flush", "journal"], rank=0)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        saved = "saved_root_inode"
+        self.fs.radosm(["cp", "1.00000000.inode", saved])
+
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        leaves = sorted(f['str'] for f in root.leaves)
+        root.wait_dirfrags_on_rank(self, 1)
+
+        def write_back():
+            self.fs.radosm(["cp", saved, "1.00000000.inode"])
+            self.fs.radosm(["rm", saved])
+
+        self._debug_subtrees()
+        self._keep_log_segments()
+        self._set_mds_config('mds_scatter_nudge_interval', 100000)
+        with self.assert_cluster_log(self._give_up_line(1, len(leaves))):
+            self._reset_journals([0], before_reset=write_back)
+        self._wait_root_dirfrags_agree([0, 1], len(leaves), only=1)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        log.info("fail rank 0 again before it writes the fragment tree")
+        self.fs.fail()
+        types, _ = self._journal_events(0)
+        self.assertIn("RESETJOURNAL", types)
+        self.assertEqual(types.count("EXPORT"), len(leaves))
+        self.assertNotIn("UPDATE", types)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        self._set_mds_config('mds_scatter_nudge_interval', None)
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        self._wait_inode_object_leaves(
+            root, leaves, "second start after the reset", timeout=30)
+        self._wait_root_dirfrags_agree([0, 1], len(leaves), only=1)
+        self._check_root(root)
+
+    def test_reset_all_ranks_fragmented_root(self):
+        """
+        That after a journal reset of all ranks, without "fs reset", rank 0
+        owns each dirfrag of a fragmented root that rank 1 owned before the
+        reset, and that the root stays split: no dirfrag of the root comes
+        back to rank 0 by an import, so rank 0 does not merge the root.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        # Clear the drain while the file system is down, so that rank 0
+        # keeps the dirfrags that it claims after the reset.
+        self._reset_journals([0, 1], clear_drain=True)
+        self._wait_root_dirfrags_agree([0, 1], len(root.leaves), only=0)
+        # Wait for more than two ticks of rank 0: the root stays split
+        tick = float(self.fs.get_config("mds_tick_interval",
+                                        service_type="mds"))
+        time.sleep(2 * tick + 2)
+        self.assertEqual(sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+                         sorted(f['str'] for f in root.leaves))
+        self._check_root(root)
 
     def test_table_tool(self):
         self.mount_a.run_shell(["touch", "foo"])
@@ -1127,3 +1993,544 @@ wait
         log.info("Verifying that directory contents are readable...")
         dir_list = self.mount_a.run_shell(["ls", test_dir])
         self.assertIn("file_19", dir_list.stdout.getvalue().strip())
+
+
+class TestRootDirfragReplay(RootDirfragAuthMixin, CephFSTestCase):
+    """
+    Restart the file system while the journal of rank 1 has the import, and
+    the export, of dirfrags of the root. A drain of rank 0 moves the dirfrags
+    of the root to rank 1, and a clear-drain moves them back.
+    """
+    MDSS_REQUIRED = 2
+
+    def setUp(self):
+        super().setUp()
+        # A rank flushes its journal when the dirfrags of the root change,
+        # for example when its export of a dirfrag of the root ends. Then
+        # the journal of rank 1 has no import and no export of the dirfrags
+        # of the root at the restart, and the tests do not replay them.
+        self.config_set('mds', 'mds_flush_journal_after_root_fragment', 'false')
+        self.addCleanup(self.config_rm, 'mds',
+                        'mds_flush_journal_after_root_fragment')
+
+    def _check_rank_1_journal(self, exported=True):
+        """
+        Return a function that checks, with the file system failed, that
+        the journal of rank 1 has the import of dirfrags of the root, and
+        their export if `exported`. The tests replay these events.
+        """
+        def check():
+            types, frags = self._journal_events(1)
+            self.assertIn("IMPORTSTART", types)
+            if exported:
+                self.assertIn("EXPORT", types)
+            self.assertNotEqual(sorted(frags - {"0x1"}), [])
+        return check
+
+    def _wait_merged(self):
+        """
+        Wait until rank 0 owns the root as one dirfrag again.
+        """
+        self.wait_until_true(
+            lambda: [f['str'] for f in self.fs.dirfrag_leaves("/")] == ["0/0"],
+            timeout=120, period=2)
+
+    def test_restart_after_root_dirfrags_return(self):
+        """
+        That the file system starts again after rank 1 imported the dirfrags
+        of the root and exported them back to rank 0. The replay of the
+        import marks the scatter locks of the root inode dirty on rank 1,
+        where the root inode is not auth.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self._wait_merged()
+        self._restart([root], before_start=self._check_rank_1_journal())
+
+    def test_clear_drain_while_failed(self):
+        """
+        That the dirfrags of the root go back to rank 0, and that rank 0
+        merges them, when the drain of rank 0 is cleared while the file
+        system is failed. No rank sees a map that clears the drain: the
+        ranks start with the drain cleared. Rank 0 merges the root because
+        the dirfrags of the root come back to it.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        start = time.time()
+        self._wait_merged()
+        log.info(f"rank 0 owns the root as one dirfrag "
+                 f"{time.time() - start:.1f}s after the ranks became active")
+        self._wait_root_dirfrags_agree([0, 1], 1, only=0)
+        self._check_root(root)
+
+    def test_restart_while_root_dirfrags_move(self):
+        """
+        That the file system starts again at three points of a drain of
+        rank 0 and the clear-drain after it, when rank 1 changed entries of
+        the root in its dirfrags: while rank 1 owns the dirfrags of the
+        root, after rank 0 merged them, and after a second drain, with the
+        drain cleared while the file system is failed. After the last
+        restart, rank 1 sends the dirfrags back and rank 0 merges them.
+
+        Each restart unmounts the client first, so no restart catches an
+        export in progress.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+
+        # Rank 1 journals these entries with the fragstat of its dirfrags
+        root2 = FragmentedRoot(self.fs, self.mount_a, prefix="fr2")
+        root2.write()
+        log.info("restart while rank 1 owns the dirfrags of the root")
+        self._restart([root, root2],
+                      before_start=self._check_rank_1_journal(exported=False))
+        # Rank 0 is still in the draining set: it moves the dirfrags to rank
+        # 1 again.
+        root.wait_dirfrags_on_rank(self, 1)
+
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self._wait_merged()
+        log.info("restart after rank 0 merged the dirfrags of the root")
+        self._restart([root, root2], before_start=self._check_rank_1_journal())
+
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+        root3 = FragmentedRoot(self.fs, self.mount_a, prefix="fr3")
+        root3.write()
+
+        # Clear the drain while the file system is failed, so that the
+        # ranks start with the drain cleared. After the start, rank 1 sends
+        # the dirfrags back, and rank 0 merges them. A restart during the
+        # move back is not deterministic: when all dirfrags are back on
+        # rank 0 before the restart, the root stays split.
+        check_journal = self._check_rank_1_journal(exported=False)
+
+        def clear_drain():
+            check_journal()
+            self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        log.info("restart with the drain cleared while the file system is failed")
+        self._restart([root, root2, root3], before_start=clear_drain)
+        self._wait_merged()
+
+
+class TestJournalResetThreeRanks(RootDirfragAuthMixin, CephFSTestCase):
+    MDSS_REQUIRED = 3
+
+    def _pinned_auths(self, pinned):
+        """
+        Return {rank: [(auth_first, auth_second)]} for the subtree of the
+        directory /`pinned` in the subtree map of each rank.
+        """
+        result = {}
+        for rank in (0, 1, 2):
+            subtrees = [s for s in self._get_subtrees(rank=rank, path=f"/{pinned}")
+                        if s['dir']['path'] == f"/{pinned}"]
+            result[rank] = [(s['auth_first'], s['auth_second']) for s in subtrees]
+        log.info(f"/{pinned} in the subtree map of each rank: {result}")
+        return result
+
+    def _check_after_reset(self, root, auth, pinned):
+        """
+        Check that ranks 1 and 2 still own the dirfrags of the root in
+        `auth`, that rank 0 exported nothing, and that rank 2 owns the
+        subtree /`pinned` on each rank that has it in its subtree map.
+
+        Wait for the subtree /`pinned`: after a restart, rank 2 does not
+        have the entries of the directory in its cache, and it can export
+        this empty import to rank 1, the auth of the inode
+        (Migrator::export_empty_import()). Then the export pin moves it
+        back to rank 2, but only when rank 1 has entries of the directory
+        in its cache (MDBalancer::handle_export_pins()). So read the
+        directory while the test waits.
+        """
+        self.assertEqual(
+            self._wait_root_dirfrags_agree([0, 1, 2], len(root.leaves),
+                                           exclude=0),
+            auth)
+        self._check_rank_0_exported_nothing()
+        if not self.mount_a.is_mounted():
+            self.mount_a.mount_wait()
+
+        def pinned_on_rank_2():
+            self.mount_a.run_shell(["sudo", "ls", pinned])
+            auths = self._pinned_auths(pinned)
+            return ((2, -2) in auths[2] and
+                    all(v == (2, -2) for values in auths.values()
+                        for v in values))
+        self.wait_until_true(pinned_on_rank_2, timeout=60, period=2)
+
+    def test_reset_root_rank_fragmented_root(self):
+        """
+        That after a journal reset of rank 0 only, ranks 1 and 2 keep the
+        dirfrags of a fragmented root that their intact journals claim, and
+        rank 2 keeps a directory below a dirfrag of rank 1 that is pinned to
+        rank 2.
+
+        Rank 0 claims each dirfrag of the root with no bounds. A rank in
+        resolve applies such a claim of rank 0 only after it has the claims
+        of all ranks, so that the claim of rank 1, with the pinned directory
+        as a bound, is known first in each order of the resolve messages.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        auth = self._wait_root_dirfrags_agree([0, 1, 2], len(root.leaves),
+                                              exclude=0)
+        self.assertEqual(sorted(set(auth.values())), [1, 2])
+
+        # Find a directory of the workload whose dentry is in a dirfrag of
+        # rank 1, and pin it to rank 2.
+        for rank in (1, 2):
+            self.fs.rank_tell(["flush", "journal"], rank=rank)
+        leaf_of = root.leaf_of()
+        rank_of_leaf = {leaf['str']: auth[self._dirfrag_name(leaf)]
+                        for leaf in root.leaves}
+        pinned = [d for d in root.dirs if rank_of_leaf.get(leaf_of[d]) == 1][0]
+        log.info(f"pin /{pinned} (dentry in {leaf_of[pinned]}) to rank 2")
+        self.mount_a.setfattr(pinned, "ceph.dir.pin", "2")
+        self.wait_until_true(
+            lambda: (2, -2) in self._pinned_auths(pinned)[2],
+            timeout=60, period=2)
+
+        self._debug_subtrees()
+        self._keep_log_segments()
+        self._stop_root_journal_flush()
+        counts = {rank: list(auth.values()).count(rank) for rank in (1, 2)}
+        with self.assert_cluster_log(self._give_up_line(1, counts[1])), \
+                self.assert_cluster_log(self._give_up_line(2, counts[2])):
+            self._reset_journals([0])
+        self._check_after_reset(root, auth, pinned)
+        self._check_root(root)
+
+        log.info("start the file system again after the reset")
+        self._restart([root],
+                      before_start=self._check_give_up_events(len(root.leaves)))
+        self._check_after_reset(root, auth, pinned)
+
+
+class TestJournalResetStandbyReplay(RootDirfragAuthMixin, CephFSTestCase):
+    MDSS_REQUIRED = 4
+
+    def _check_standby_replay_of_reset(self, name, nleaves):
+        """
+        Check that the standby-replay daemon `name` of rank 0 replayed the
+        journal of rank 0 from the reset, with the EXPORT events of the
+        `nleaves` dirfrags of the root that rank 0 gave up.
+
+        The daemon of rank 0 started with the journal that the reset made,
+        and it expired no log segment, so its journal still starts with
+        the reset. A standby-replay daemon reads the journal from its
+        start. Its counter of replayed events must reach the reset and the
+        EXPORT events, and its cache must have no dirfrag of the root with
+        rank 0 as auth: the reset claims each dirfrag for rank 0, and only
+        the EXPORT events take them away.
+        """
+        active = self.fs.get_rank(rank=0)['name']
+        mds_log = self.fs.mds_tell(["perf", "dump", "mds_log"],
+                                   mds_id=active)['mds_log']
+        log.info(f"mds_log counters of mds.{active}: {mds_log}")
+        self.assertEqual(mds_log['segex'], 0)
+        self.assertEqual(mds_log['segtrm'], 0)
+
+        def replayed():
+            counters = self.fs.mds_tell(["perf", "dump", "mds_log"],
+                                        mds_id=name)['mds_log']
+            subtrees = self.fs.mds_tell(["get", "subtrees"], mds_id=name)
+            root_auths = [(s['dir']['dirfrag'], s['auth_first'])
+                          for s in subtrees if s['dir']['path'] == ""]
+            log.info(f"mds.{name} replayed {counters['replayed']} events, "
+                     f"dirfrags of the root in its cache: {root_auths}")
+            return (counters['replayed'] >= 1 + nleaves and
+                    0 not in [auth for _, auth in root_auths])
+        self.wait_until_true(replayed, timeout=60, period=2)
+
+    def test_reset_root_rank_standby_replay(self):
+        """
+        That a standby-replay daemon of rank 0 follows the journal of rank 0
+        after a journal reset of rank 0 only, and takes rank 0 when the
+        active daemon fails. After the reset, the journal of rank 0 has the
+        EXPORT events of the dirfrags of the root that rank 0 gave up to
+        rank 1, and the standby-replay daemon replays them. Rank 1 keeps
+        each dirfrag of the root after the takeover.
+
+        Rank 0 keeps all log segments and does not flush its journal, so
+        the standby-replay daemon starts at the reset.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.fs.set_allow_standby_replay(True)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        root.wait_dirfrags_on_rank(self, 1)
+        nleaves = len(root.leaves)
+
+        self._debug_subtrees()
+        self._keep_log_segments()
+        self._stop_root_journal_flush()
+        with self.assert_cluster_log(self._give_up_line(1, nleaves)):
+            self._reset_journals([0])
+        self._wait_root_dirfrags_agree([0, 1], nleaves, only=1)
+
+        # get_replay() returns only a daemon in up:standby-replay
+        def standby_replay():
+            replay = self.fs.get_replay(rank=0)
+            log.info(f"standby-replay daemon of rank 0: {replay}")
+            return replay is not None
+        self.wait_until_true(standby_replay, timeout=60, period=2)
+        replay = self.fs.get_replay(rank=0)
+        self._check_standby_replay_of_reset(replay['name'], nleaves)
+
+        # Events of rank 0 after the start of the standby-replay daemon,
+        # for example the session of the client
+        self._check_root(root)
+
+        # The daemon stays in standby-replay while it follows the journal
+        start = time.time()
+        while time.time() - start < 30:
+            current = self.fs.get_replay(rank=0)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['gid'], replay['gid'])
+            time.sleep(2)
+        self.fs.wait_for_daemons()
+        self._check_daemons_running()
+
+        log.info(f"fail the active daemon of rank 0, mds.{replay['name']} "
+                 f"takes rank 0")
+        self.fs.rank_fail(rank=0)
+        status = self.fs.wait_for_daemons()
+        self.assertEqual(self.fs.get_rank(rank=0, status=status)['gid'],
+                         replay['gid'])
+        self._check_daemons_running()
+        self._wait_root_dirfrags_agree([0, 1], nleaves, only=1)
+        self._check_rank_0_exported_nothing()
+        root.validate(self)
+        self.mount_a.run_shell(["sudo", "touch", "new_after_takeover"])
+        self.assertIn("new_after_takeover", self.mount_a.ls(sudo=True))
+
+
+class TestRootMergeStandbyReplay(RootDirfragAuthMixin, CephFSTestCase):
+    """
+    A drain of rank 0 and a clear-drain with a standby-replay daemon of
+    rank 0. Only an active daemon of rank 0 merges the dirfrags of the
+    root.
+    """
+    MDSS_REQUIRED = 3
+
+    def _wait_standby_replay(self):
+        """
+        Wait until rank 0 has a standby-replay daemon, and return its info.
+        """
+        def standby_replay():
+            replay = self.fs.get_replay(rank=0)
+            log.info(f"standby-replay daemon of rank 0: {replay}")
+            return replay is not None
+        self.wait_until_true(standby_replay, timeout=60, period=2)
+        return self.fs.get_replay(rank=0)
+
+    def _wait_replayed_root(self, name, nleaves=None):
+        """
+        Wait until the standby-replay daemon `name` replayed the events
+        that gave the dirfrags of the root their current auth. If
+        `nleaves` is given, its cache must have `nleaves` dirfrags of the
+        root, all with rank 0 as auth. Else no dirfrag of the root in its
+        cache has rank 0 as auth: the cache can drop a dirfrag that another
+        rank owns.
+        """
+        def replayed():
+            subtrees = self.fs.mds_tell(["get", "subtrees"], mds_id=name)
+            auths = [s['auth_first'] for s in subtrees
+                     if re.match(r"^0x1(\.|$)", s['dir']['dirfrag'])]
+            log.info(f"auth of the root dirfrags on mds.{name}: {auths}")
+            if nleaves is None:
+                return 0 not in auths
+            return len(auths) == nleaves and set(auths) == {0}
+        self.wait_until_true(replayed, timeout=60, period=2)
+
+    def _check_standby_replay_stays(self, replay, seconds):
+        """
+        Check that the daemon `replay` stays the standby-replay daemon of
+        rank 0 for `seconds`.
+        """
+        start = time.time()
+        while time.time() - start < seconds:
+            current = self.fs.get_replay(rank=0)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['gid'], replay['gid'])
+            time.sleep(2)
+        self._check_daemons_running()
+
+    def _take_over_rank_0(self, replay):
+        """
+        Fail the active daemon of rank 0, and check that the standby-replay
+        daemon `replay` becomes the active daemon of rank 0.
+        """
+        log.info(f"fail the active daemon of rank 0, mds.{replay['name']} "
+                 f"takes rank 0")
+        self.fs.rank_fail(rank=0)
+        status = self.fs.wait_for_daemons()
+        self.assertEqual(self.fs.get_rank(rank=0, status=status)['gid'],
+                         replay['gid'])
+        self._check_daemons_running()
+
+    def test_clear_drain_before_export(self):
+        """
+        That a standby-replay daemon of rank 0 does not merge the root when
+        the drain of rank 0 is cleared before rank 0 exported a dirfrag of
+        the root. Each dirfrag of the root is auth in the cache of the
+        standby-replay daemon then. Only the active daemon of rank 0 can
+        journal the merge.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.fs.set_allow_standby_replay(True)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        nleaves = len(root.leaves)
+        replay = self._wait_standby_replay()
+        self._wait_replayed_root(replay['name'], nleaves)
+
+        # export_dir() refuses a dirfrag of a quiesced inode: the dirfrags
+        # of the root stay on rank 0 while the root is quiesced.
+        op = self.fs.rank_tell(["quiesce", "path", "/", "--await"], rank=0)
+        log.info(f"quiesce of the root: {op}")
+        reqid = self._reqid_tostr(op['op']['reqid'])
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        tick = float(self.fs.get_config("mds_tick_interval",
+                                        service_type="mds"))
+        time.sleep(2 * tick + 1)
+        self._wait_root_dirfrags_agree([0, 1], nleaves, only=0)
+        self._check_rank_0_exported_nothing()
+
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self._check_standby_replay_stays(replay, 30)
+        self._wait_replayed_root(replay['name'], nleaves)
+
+        # The active daemon of rank 0 merges the root after the quiesce.
+        # Rank 0 counts the merge when it ends: a takeover before the end
+        # rolls back the merge.
+        merges = self.fs.rank_tell(["perf", "dump", "mds"],
+                                   rank=0)['mds']['dir_merge']
+        self.fs.kill_op(reqid, rank=0)
+        self.wait_until_true(
+            lambda: self.fs.rank_tell(["perf", "dump", "mds"],
+                                      rank=0)['mds']['dir_merge'] > merges,
+            timeout=120, period=2)
+        self.assertEqual([f['str'] for f in self.fs.dirfrag_leaves("/")],
+                         ["0/0"])
+        self._wait_root_dirfrags_agree([0, 1], 1, only=0)
+        self._check_daemons_running()
+
+        self._take_over_rank_0(replay)
+        self._wait_root_dirfrags_agree([0, 1], 1, only=0)
+        self._check_root(root)
+
+    def test_takeover_keeps_split_root(self):
+        """
+        That a standby-replay daemon of rank 0 that takes rank 0 does not
+        merge a root that rank 0 split by hand. Before the split, a drain
+        of rank 0 and a clear-drain moved the dirfrags of the root to rank
+        1 and back, and the standby-replay daemon saw the map that cleared
+        the drain. No dirfrag of the root comes back to rank 0 after the
+        split, so the root stays split.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.fs.set_allow_standby_replay(True)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        replay = self._wait_standby_replay()
+        self.run_ceph_cmd("fs", "drain", self.fs.name, "0")
+        self.wait_until_true(lambda: len(self.fs.dirfrag_leaves("/")) > 1,
+                             timeout=60, period=2)
+        root.leaves = self.fs.dirfrag_leaves("/")
+        root.wait_dirfrags_on_rank(self, 1)
+        self._wait_replayed_root(replay['name'])
+
+        merges = self.fs.rank_tell(["perf", "dump", "mds"],
+                                   rank=0)['mds']['dir_merge']
+        self.run_ceph_cmd("fs", "clear-drain", self.fs.name, "0")
+        self.wait_until_true(
+            lambda: [f['str'] for f in self.fs.dirfrag_leaves("/")] == ["0/0"],
+            timeout=120, period=2)
+        self._wait_root_dirfrags_agree([0, 1], 1, only=0)
+        # Rank 0 counts the merge when it ends. Until then, it refuses the
+        # split.
+        self.wait_until_true(
+            lambda: self.fs.rank_tell(["perf", "dump", "mds"],
+                                      rank=0)['mds']['dir_merge'] > merges,
+            timeout=60, period=1)
+
+        # A takeover before the end of the split rolls back the split
+        splits = self.fs.rank_tell(["perf", "dump", "mds"],
+                                   rank=0)['mds']['dir_split']
+        root.split()
+        nleaves = len(root.leaves)
+        self.wait_until_true(
+            lambda: self.fs.rank_tell(["perf", "dump", "mds"],
+                                      rank=0)['mds']['dir_split'] > splits,
+            timeout=60, period=1)
+        self._wait_replayed_root(replay['name'], nleaves)
+        self._check_daemons_running()
+
+        self._take_over_rank_0(replay)
+        # Wait for more than two ticks of the new active daemon
+        tick = float(self.fs.get_config("mds_tick_interval",
+                                        service_type="mds"))
+        time.sleep(2 * tick + 2)
+        self.assertEqual(sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+                         sorted(f['str'] for f in root.leaves))
+        self._wait_root_dirfrags_agree([0, 1], nleaves, only=0)
+        self._check_root(root)
