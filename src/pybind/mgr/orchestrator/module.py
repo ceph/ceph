@@ -1859,29 +1859,35 @@ Usage:
         return HandleCommandResult(stdout=completion.result_str())
 
     @OrchestratorCLICommand.Write('orch daemon')
-    def _daemon_action(self, action: DaemonAction, name: str, force: bool = False) -> HandleCommandResult:
-        """Start, stop, restart, redeploy or reconfig for a specific daemon"""
-        if '.' not in name:
-            raise OrchestratorError('%s is not a valid daemon name' % name)
-        completion = self.daemon_action(action.value, name, force=force)
-        raise_if_exception(completion)
-        return HandleCommandResult(stdout=completion.result_str())
+    def _daemon_action(self, action: DaemonAction, names: List[str], force: bool = False) -> HandleCommandResult:
+        """Start, stop, restart, redeploy or reconfig for specific daemon(s)"""
+        outs: List[str] = []
+        for name in names:
+            if '.' not in name:
+                raise OrchestratorError('%s is not a valid daemon name' % name)
+            completion = self.daemon_action(action.value, name, force=force)
+            raise_if_exception(completion)
+            outs.append(completion.result_str())
+        return HandleCommandResult(stdout='\n'.join(outs))
 
     @OrchestratorCLICommand.Write('orch daemon redeploy')
     def _daemon_action_redeploy(self,
-                                name: str,
+                                names: List[str],
                                 image: Optional[str] = None,
                                 force: bool = False) -> HandleCommandResult:
-        """Redeploy a daemon (with a specific image)"""
-        if '.' not in name:
-            raise OrchestratorError('%s is not a valid daemon name' % name)
+        """Redeploy daemon(s) (with a specific image)"""
         if image is not None and not is_valid_container_image_ref(image):
             raise OrchestratorError(
                 f'Invalid container image {image!r} (not a valid container image reference)'
             )
-        completion = self.daemon_action("redeploy", name, image=image, force=force)
-        raise_if_exception(completion)
-        return HandleCommandResult(stdout=completion.result_str())
+        outs: List[str] = []
+        for name in names:
+            if '.' not in name:
+                raise OrchestratorError('%s is not a valid daemon name' % name)
+            completion = self.daemon_action("redeploy", name, image=image, force=force)
+            raise_if_exception(completion)
+            outs.append(completion.result_str())
+        return HandleCommandResult(stdout='\n'.join(outs))
 
     @OrchestratorCLICommand.Write('orch daemon rm')
     def _daemon_rm(self,
