@@ -1354,6 +1354,12 @@ private:
   void set_readonly() { readonly = true; }
 
   void handle_resolve(const cref_t<MMDSResolve> &m);
+  bool is_root_dirfrag_of_other_rank(CDir *dir) const;
+  void apply_root_rank_claim(dirfrag_t df, const std::vector<dirfrag_t>& bounds,
+                             bool replay);
+  void give_up_root_dirfrag(CDir *dir, const std::vector<dirfrag_t>& bounds,
+                            mds_rank_t to);
+  void mark_root_fragtree_dirty(const fragtree_t& old_fragtree);
   void handle_resolve_ack(const cref_t<MMDSResolveAck> &m);
   void process_delayed_resolve();
   void discard_delayed_resolve(mds_rank_t who);
@@ -1467,6 +1473,11 @@ private:
   std::map<dirfrag_t, std::vector<dirfrag_t> > my_ambiguous_imports;
   // from MMDSResolves
   std::map<mds_rank_t, std::map<dirfrag_t, std::vector<dirfrag_t> > > other_ambiguous_imports;
+  // claims of the root rank on dirfrags of the root inode; a rank in
+  // up:resolve applies them when it has the claims of all ranks
+  std::map<dirfrag_t, std::vector<dirfrag_t>> root_rank_claims;
+  // the root rank: the fragment tree of the root at resolve_start()
+  std::optional<fragtree_t> root_fragtree_at_resolve_start;
 
   std::map<CInode*, int> uncommitted_peer_rename_olddir;  // peer: preserve the non-auth dir until seeing commit.
   std::map<CInode*, int> uncommitted_peer_unlink;  // peer: preserve the unlinked inode until seeing commit.

@@ -100,6 +100,7 @@
 #include "events/EUpdate.h"
 #include "events/EPeerUpdate.h"
 #include "events/EImportFinish.h"
+#include "events/EExport.h"
 #include "events/EFragment.h"
 #include "events/ECommitted.h"
 #include "events/EPurged.h"
@@ -2850,6 +2851,9 @@ void MDCache::resolve_start(MDSContext *resolve_done_)
       if (rootdir->get_dir_auth().first != mds->get_nodeid())
         adjust_subtree_auth(rootdir, CDIR_AUTH_UNKNOWN);
     }
+  } else if (root && root->is_auth()) {
+    // maybe_resolve_finish() compares the fragment tree of the root
+    root_fragtree_at_resolve_start = root->dirfragtree;
   }
   resolve_gather = recovery_set;
 
@@ -3069,6 +3073,10 @@ void MDCache::handle_mds_failure(mds_rank_t who)
   resolve_gather.insert(who);
   discard_delayed_resolve(who);
   ambiguous_peer_updates.erase(who);
+  if (who == mds->mdsmap->get_root()) {
+    // the next daemon of the root rank sends its own claims
+    root_rank_claims.clear();
+  }
 
   rejoin_gather.insert(who);
   rejoin_weak_applied.erase(who);
@@ -3467,13 +3475,63 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
   // update my dir_auth values
   //   need to do this on recoverying nodes _and_ bystanders (to resolve ambiguous
   //   migrations between other nodes)
+  /* After a journal reset of the root rank, the root rank claims each leaf
+   * of the root (EResetJournal::replay()). A rank with an intact journal
+   * can claim the same dirfrags, for example after "fs drain <fs> <root
+   * rank>". The rank whose journal claims a dirfrag of the root keeps it:
+   * - The claims of the root rank on dirfrags of the root inode go to
+   *   apply_root_rank_claim(). It does not change a dirfrag of the root
+   *   that another rank owns. A rank in up:resolve applies these claims
+   *   only when it has the claims of all ranks, because a claim of the
+   *   root rank has no bounds after the reset. Applied first, it would
+   *   take the subtrees below the dirfrag that a third rank owns.
+   * - The root rank in up:resolve gives up its claim on a dirfrag that
+   *   another rank claims, and journals that (give_up_root_dirfrag()).
+   *   If the root inode object has an older fragment tree, the root rank
+   *   splits or merges its dirfrags of the root in memory first. At the
+   *   end of the resolve, maybe_resolve_finish() finds the changed tree,
+   *   and the root rank writes it when it is active
+   *   (mark_root_fragtree_dirty()).
+   * With consistent journals, two ranks never claim the same dirfrag, and
+   * these rules change nothing.
+   */
+  const mds_rank_t root_rank = mds->mdsmap->get_root();
+  const bool keep_root_claims = from == root_rank && mds->is_resolve();
+  if (keep_root_claims)
+    root_rank_claims.clear();
+  unsigned given_up = 0;
   for (const auto& p : m->subtrees) {
     dout(10) << "peer claims " << p.first << " bounds " << p.second << dendl;
+    if (from == root_rank && p.first.ino == CEPH_INO_ROOT) {
+      if (keep_root_claims) {
+        dout(10) << " apply the claim of the root rank on " << p.first
+                 << " when all ranks claimed their subtrees" << dendl;
+        root_rank_claims[p.first] = p.second;
+      } else {
+        apply_root_rank_claim(p.first, p.second, !survivor);
+      }
+      continue;
+    }
+    const bool root_rank_resolve = p.first.ino == CEPH_INO_ROOT &&
+                                   mds->get_nodeid() == root_rank &&
+                                   mds->is_resolve();
     CDir *dir = get_force_dirfrag(p.first, !survivor);
     if (!dir)
       continue;
+    if (root_rank_resolve && dir->is_subtree_root() &&
+        dir->get_dir_auth() == mds_authority_t(root_rank, CDIR_AUTH_UNKNOWN)) {
+      give_up_root_dirfrag(dir, p.second, from);
+      ++given_up;
+      continue;
+    }
     adjust_bounded_subtree_auth(dir, p.second, from);
     try_subtree_merge(dir);
+  }
+  if (given_up > 0) {
+    mds->clog->info() << "mds." << from << " keeps " << given_up
+                      << " dirfrag(s) of the root directory that mds."
+                      << root_rank << " also claims: mds." << root_rank
+                      << " gives up its claim";
   }
 
   show_subtrees();
@@ -3496,8 +3554,175 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
   
   // did i get them all?
   resolve_gather.erase(from);
-  
+
   maybe_resolve_finish();
+}
+
+/*
+ * true if dir is a dirfrag of the root inode, and a subtree root of one
+ * rank other than the root rank. That rank can be this rank.
+ */
+bool MDCache::is_root_dirfrag_of_other_rank(CDir *dir) const
+{
+  if (dir->ino() != CEPH_INO_ROOT || !dir->is_subtree_root())
+    return false;
+  const auto& auth = dir->get_dir_auth();
+  return auth.first >= 0 && auth.first != mds->mdsmap->get_root() &&
+         auth.second == CDIR_AUTH_UNKNOWN;
+}
+
+/*
+ * Apply a claim of the root rank on the dirfrag df of the root inode. Skip
+ * each dirfrag of the cache that a different rank owns (see
+ * handle_resolve()). Do not merge or split such a dirfrag to make the
+ * fragment of the claim: the claim comes from the fragment tree in the root
+ * inode object, which can be older than the dirfrags of the other ranks.
+ */
+void MDCache::apply_root_rank_claim(dirfrag_t df,
+                                    const vector<dirfrag_t>& bounds,
+                                    bool replay)
+{
+  const mds_rank_t root_rank = mds->mdsmap->get_root();
+  dout(10) << __func__ << " " << df << " bounds " << bounds << dendl;
+
+  CInode *diri = get_inode(df.ino);
+  if (!diri)
+    return;
+
+  // the dirfrags of the cache that overlap the fragment of the claim
+  std::vector<CDir*> overlap;
+  if (CDir *dir = diri->get_dirfrag(df.frag); dir) {
+    overlap.push_back(dir);
+  } else {
+    overlap = diri->get_dirfrags_under(df.frag).second;
+    if (overlap.empty()) {
+      // a dirfrag of the cache can contain the fragment
+      for (const auto& dir : diri->get_dirfrags()) {
+        if (dir->get_frag().contains(df.frag))
+          overlap.push_back(dir);
+      }
+    }
+  }
+
+  bool other_rank = false;
+  for (const auto& dir : overlap) {
+    if (is_root_dirfrag_of_other_rank(dir)) {
+      other_rank = true;
+      break;
+    }
+  }
+
+  if (!other_rank) {
+    CDir *dir = get_force_dirfrag(df, replay);
+    if (!dir)
+      return;
+    adjust_bounded_subtree_auth(dir, bounds, root_rank);
+    try_subtree_merge(dir);
+    return;
+  }
+
+  /* Apply the claim to each overlapping dirfrag that no other rank owns.
+   * Each such dirfrag gets all bounds of the claim, also a bound that is
+   * below a different dirfrag of the root. That is correct only because
+   * a claim of the root rank on the root inode has no bounds here: an
+   * overlap with a dirfrag of another rank occurs only after a journal
+   * reset of the root rank, and EResetJournal::replay() claims each leaf
+   * of the root with no bounds.
+   */
+  for (const auto& dir : overlap) {
+    if (is_root_dirfrag_of_other_rank(dir)) {
+      dout(10) << " skip the claim of the root rank mds." << root_rank
+               << " on " << df << ": mds." << dir->get_dir_auth().first
+               << " owns " << *dir << dendl;
+      continue;
+    }
+    adjust_bounded_subtree_auth(dir, bounds, root_rank);
+    try_subtree_merge(dir);
+  }
+}
+
+/*
+ * The root rank in up:resolve gives the dirfrag dir of the root inode,
+ * which it claims, to the rank `to` that also claims it. Journal an EExport,
+ * so that the next replay of the journal of this rank ends with the same
+ * subtrees, and the subtree maps in the journal agree with the cache.
+ */
+void MDCache::give_up_root_dirfrag(CDir *dir, const vector<dirfrag_t>& bounds,
+                                   mds_rank_t to)
+{
+  dout(7) << __func__ << " " << *dir << " to mds." << to
+          << " bounds " << bounds << dendl;
+
+  EExport *le = new EExport(mds->mdlog, dir, to);
+  le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
+  // The dirty flag of the fragment tree makes each replay of this event
+  // mark the dirfragtree lock of the root dirty (EMetaBlob::replay()).
+  // The resolve can have changed the fragment tree of the root, and the
+  // root inode object has the new tree only after
+  // Locker::scatter_writebehind(). If this rank fails before that, the
+  // next replay makes the dirfrag again, and the resolve then finds no
+  // change of the tree (see mark_root_fragtree_dirty()).
+  le->metablob.add_fragmented_dir(dir, false, true);
+
+  // Change the auth before the submit, as Migrator::handle_export_ack()
+  // does: the submit can journal a subtree map, and the map must not
+  // have the dirfrag as a subtree of this rank.
+  adjust_bounded_subtree_auth(dir, bounds, to);
+  try_subtree_merge(dir);
+
+  // The bounds that stay subtrees of this rank. At replay, a bound that
+  // is not a subtree yet becomes a subtree of this rank.
+  set<CDir*> subtree_bounds;
+  get_subtree_bounds(dir, subtree_bounds);
+  for (const auto& bound : subtree_bounds) {
+    if (bound->get_dir_auth().first != mds->get_nodeid())
+      continue;
+    le->get_bounds().insert(bound->dirfrag());
+    le->metablob.add_dir_context(bound);
+    le->metablob.add_dir(bound, false);
+  }
+
+  // disambiguate_my_imports() flushes the journal at the end of resolve
+  mds->mdlog->submit_entry(le);
+}
+
+/*
+ * The root rank in up:resolve changed the fragment tree of the root inode
+ * in memory, to make a dirfrag that another rank claims or imports
+ * (get_force_dirfrag()). maybe_resolve_finish() finds the change. This
+ * occurs after a journal reset of the root rank, when the root inode
+ * object has an older fragment tree than the dirfrags of the other
+ * ranks. It can also occur after an ordinary failure of the root rank,
+ * when another rank split or merged a dirfrag of the root and the root
+ * rank did not journal the root inode yet; then the rejoin marks the
+ * lock dirty anyway. No event of the resolve has the new tree, so the
+ * root inode object keeps the old tree, and the recovery tools read the
+ * tree from that object.
+ *
+ * Mark the dirfragtree lock of the root inode dirty and add the root to
+ * the dirty dirfragtree list of the current log segment, as
+ * EMetaBlob::replay() does for a dirfrag with a dirty fragment tree.
+ * Unlike the replay, do not set CDir::STATE_DIRTYDFT: that flag tells
+ * the auth of the inode about a change on another rank, and this rank
+ * is the auth of the root inode. No event records this mark. For each
+ * dirfrag that the root rank gives up, the EExport of
+ * give_up_root_dirfrag() has the dirty flag of the fragment tree, so that
+ * a replay of the journal marks the lock again.
+ *
+ * This writes nothing in up:resolve. In up:clientreplay and up:active,
+ * Locker::scatter_tick() nudges the lock, and LogSegment::try_to_expire()
+ * also nudges it before the segment expires. Then
+ * Locker::scatter_writebehind() journals the root inode with the new
+ * fragment tree. Until then, the log segment cannot expire.
+ */
+void MDCache::mark_root_fragtree_dirty(const fragtree_t& old_fragtree)
+{
+  dout(10) << __func__ << " the resolve changed the fragtree of the root"
+           << " from " << old_fragtree << " to " << root->dirfragtree
+           << ": mark the dirfragtree lock dirty" << dendl;
+  mds->locker->mark_updated_scatterlock(&root->dirfragtreelock);
+  mds->mdlog->get_current_segment()->dirty_dirfrag_dirfragtree.push_back(
+    &root->item_dirty_dirfrag_dirfragtree);
 }
 
 void MDCache::process_delayed_resolve()
@@ -3527,11 +3752,28 @@ void MDCache::maybe_resolve_finish()
   }
 
   dout(10) << "maybe_resolve_finish got all resolves+resolve_acks, done." << dendl;
+  if (!root_rank_claims.empty()) {
+    // all ranks claimed their subtrees: apply the claims of the root rank
+    // on the dirfrags of the root inode (see handle_resolve())
+    for (const auto& [df, bounds] : root_rank_claims)
+      apply_root_rank_claim(df, bounds, true);
+    root_rank_claims.clear();
+    show_subtrees();
+  }
   disambiguate_my_imports();
   finish_committed_leaders();
 
   if (resolve_done) {
     ceph_assert(mds->is_resolve());
+    if (root_fragtree_at_resolve_start) {
+      // The claims of other ranks and the ambiguous imports can split or
+      // merge dirfrags of the root (get_force_dirfrag()).
+      const fragtree_t old_fragtree =
+        std::move(*root_fragtree_at_resolve_start);
+      root_fragtree_at_resolve_start.reset();
+      if (!(root->dirfragtree == old_fragtree))
+        mark_root_fragtree_dirty(old_fragtree);
+    }
     trim_unlinked_inodes();
     recalc_auth_bits(false);
     resolve_done.release()->complete(0);
