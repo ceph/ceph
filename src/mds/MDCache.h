@@ -860,7 +860,18 @@ private:
 
   void shutdown_start();
   void shutdown_check();
-  bool shutdown_pass();
+  /* Run one pass of the stop of this rank. Return true when
+   * the rank can finish. If show_state is false, do not dump the cache
+   * and the subtrees at a high debug level.
+   */
+  bool shutdown_pass(bool show_state);
+  /* True if the last shutdown_pass() found that all subtrees and strays
+   * left this rank. Then the remaining steps close the client sessions,
+   * trim the log and empty the cache. Each pass sets the value again.
+   */
+  bool is_shutdown_exported() const {
+    return shutdown_exported;
+  }
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
   /**
@@ -1648,6 +1659,7 @@ private:
   RecoveryQueue recovery_queue;
 
   // shutdown
+  bool shutdown_exported = false;
   std::set<inodeno_t> shutdown_exporting_strays;
   std::pair<dirfrag_t, std::string> shutdown_export_next;
 
