@@ -70,6 +70,7 @@ describe('Services page', () => {
     services.clickServiceTab('snmp-gateway', 'Daemons');
     services.checkServiceStatus('snmp-gateway');
 
+    services.navigateTo();
     services.deleteService('snmp-gateway');
   });
 
@@ -81,6 +82,7 @@ describe('Services page', () => {
     services.clickServiceTab('snmp-gateway', 'Daemons');
     services.checkServiceStatus('snmp-gateway');
 
+    services.navigateTo();
     services.deleteService('snmp-gateway');
   });
 
@@ -92,6 +94,7 @@ describe('Services page', () => {
     services.clickServiceTab('snmp-gateway', 'Daemons');
     services.checkServiceStatus('snmp-gateway');
 
+    services.navigateTo();
     services.deleteService('snmp-gateway');
   });
 
