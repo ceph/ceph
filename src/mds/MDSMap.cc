@@ -1398,6 +1398,29 @@ bool MDSMap::is_degraded() const {
   return false;
 }
 
+bool MDSMap::have_drain_target(mds_rank_t max_mds, mds_rank_t except) const
+{
+  for (const auto& rank : in) {
+    // A rank with no daemon that is not failed (for example after "mds
+    // rmfailed") gets a daemon only when max_mds grows.
+    if (!is_in(rank)) {
+      continue;
+    }
+    if (rank == except || rank >= max_mds) {
+      continue;
+    }
+    if (is_draining_or_drained(rank) || damaged.count(rank)) {
+      continue;
+    }
+    // get_state() is STATE_NULL for a rank with no daemon
+    if (is_stopping_or_draining(rank)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 bool MDSMap::have_inst(mds_rank_t m) const {
   return up.count(m);
 }

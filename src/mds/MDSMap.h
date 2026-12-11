@@ -608,6 +608,15 @@ public:
     return is_clientreplay(m) || is_active(m) || is_stopping_or_draining(m);
   }
   /**
+   * Return true if a rank can take the metadata of the ranks that drain or
+   * stop. Such a rank is up or failed, is not `except`, is below `max_mds`,
+   * is not in the draining set or the drained set, and is not damaged. If
+   * the rank has a daemon, the daemon is not up:stopping or up:draining. A
+   * failed rank and a rank in a recovery state count: they come back.
+   */
+  bool have_drain_target(mds_rank_t max_mds,
+                         mds_rank_t except = MDS_RANK_NONE) const;
+  /**
    * True if a rank in this state is up and in: it replays, recovers or
    * serves metadata.
    */
