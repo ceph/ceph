@@ -487,6 +487,69 @@ class OSD(Ceph):
                 )
         return update_bluestore_label_osd_keyring
 
+    def update_lockbox_keyring(
+        self, ctx: CephadmContext, data_dir: str, uid: int, gid: int
+    ) -> None:
+        if not self._lockbox_key:
+            # if the cephadm mgr module didn't pass us a lockbox key
+            # this should not be an encrypted OSD and we don't need to do this
+            return
+
+        # This function will update the LV tag even if the lockbox keyring is the
+        # the same. The idea behind that is that we'd need to spin up a
+        # ceph-volume container and do `lvm list` anyway to check if
+        # the key has changed so updating the key is equally as expensive
+        # as checking and setting it to the same value doesn't break anything
+        logger.info(
+            'Setting lockbox key in OSD.%s LV tags',
+            str(self.identity.daemon_id),
+        )
+        actual_lockbox_secret = parse_ini_section(
+            self._lockbox_key, f'client.osd-lockbox.{self._osd_fsid}', 'key'
+        )
+        if not isinstance(actual_lockbox_secret, str):
+            raise Error(
+                'Got unexpected type %s for lockbox secret',
+                type(actual_lockbox_secret).__name__,
+            )
+
+        # The "ceph-volume set-lockbox-secret" command takes the lockbox keyring over stdin
+        c_v_container = CephContainer(
+            ctx,
+            image=ctx.image,
+            privileged=True,
+            entrypoint='ceph-volume',
+            container_args=['-i'],
+            args=[
+                'lvm',
+                'set-lockbox-secret',
+                '--osd-id',
+                str(self.identity.daemon_id),
+                '--osd-fsid',
+                str(self._osd_fsid),
+            ],
+            volume_mounts=get_ceph_mounts_for_type(
+                ctx, ctx.fsid, 'ceph-volume'
+            ),
+        )
+        out, err, ret = call(
+            ctx,
+            c_v_container.run_cmd(),
+            verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
+            stdin=actual_lockbox_secret.strip(),
+        )
+        if ret:
+            raise Error(
+                'Got error using ceph-volume lvm set-lockbox-secret to update lockbox secret '
+                f'for osd.{self.identity.daemon_id}\n'
+                f'Out:{out}\n'
+                f'Err:{err}'
+            )
+        with write_new(
+            os.path.join(data_dir, 'lockbox.keyring'), owner=(uid, gid)
+        ) as f:
+            f.write(self._lockbox_key)
+
     def rotate_osd_lv_keyring(
         self, ctx: CephadmContext, keyring: str = '', keyring_path: str = ''
     ) -> None:

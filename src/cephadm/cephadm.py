@@ -707,6 +707,10 @@ def create_daemon_dirs(
         keyring_path = os.path.join(data_dir, 'keyring')
         if ident.daemon_type == 'osd':
             osd_daemon_form = OSD.create(ctx, ident)
+            # Note: rotate the lockbox secret before the cephx key if needed.
+            # The lockbox key is used to get the dm-crypt key from the mon
+            # db in the case of an encrypted OSD.
+            osd_daemon_form.update_lockbox_keyring(ctx, data_dir, uid, gid)
             if osd_daemon_form.detect_modified_cephx_keyring(ctx, ident, keyring):
                 osd_daemon_form.rotate_osd_lv_keyring(
                     ctx, keyring=keyring
