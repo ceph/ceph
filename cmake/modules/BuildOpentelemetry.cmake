@@ -215,7 +215,7 @@ function(build_opentelemetry)
     PREFIX "opentelemetry-cpp"
     CMAKE_ARGS ${opentelemetry_CMAKE_ARGS}
     BUILD_COMMAND ${make_cmd}
-    INSTALL_COMMAND ${install_cmd}
+    INSTALL_COMMAND ${CMAKE_COMMAND} -E env --unset=DESTDIR ${install_cmd}
     BINARY_DIR ${opentelemetry_BINARY_DIR}
     BUILD_BYPRODUCTS ${opentelemetry_BYPRODUCTS}
     DEPENDS ${dependencies}
