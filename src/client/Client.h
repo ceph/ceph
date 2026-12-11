@@ -2362,6 +2362,7 @@ private:
   bool _vxattrcb_mirror_info_exists(Inode *in);
   size_t _vxattrcb_mirror_info(Inode *in, char *val, size_t size);
 
+  Dentry *_alternate_name_dentry(Inode *in, Dentry *dn);
   int _set_alternate_name(Inode *in, const void *val, size_t size,
 			  const UserPerm& perms, Dentry *dn);
   int _get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen);

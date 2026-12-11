@@ -15759,15 +15759,21 @@ int Client::_do_setxattr(Inode *in, const char *name, const void *value,
   if (flags & XATTR_REPLACE)
     xattr_flags |= CEPH_XATTR_REPLACE;
 
+  Dentry *adn = nullptr;
+  if (flags & VXATTR_ALTNAME) {
+    adn = _alternate_name_dentry(in, dn);
+    if (!adn) {
+      return -ENOTSUP;
+    }
+  }
+
   MetaRequest *req = new MetaRequest(CEPH_MDS_OP_SETXATTR);
   filepath path;
   in->make_nosnap_relative_path(path);
 
-  if (flags & VXATTR_ALTNAME) {
-    // alternate_name belongs to one dentry. Name the link the caller
-    // walked: parent directory inode plus that dentry's name. An
-    // inode-only caller has no path, so use the first cached parent.
-    Dentry *adn = dn ? dn : in->get_first_parent();
+  if (adn) {
+    // alternate_name belongs to one dentry. Name that link: parent
+    // directory inode plus the dentry's name.
     filepath fp(adn->dir->parent_inode->ino);
     fp.push_dentry(adn->name);
     req->set_filepath(std::move(fp));
@@ -16235,6 +16241,27 @@ size_t Client::_vxattrcb_caps(Inode *in, char *val, size_t size)
   return snprintf(val, size, "%s/0x%x", ccap_string(issued).c_str(), issued);
 }
 
+/*
+ * ceph.alternate_name belongs to a dentry, not an inode. A path caller
+ * passes the dentry it walked. An inode-only caller (fd, ll_*, and so
+ * all of ceph-fuse) has no path, so use the inode's cached dentry if it
+ * has exactly one. With none (trimmed while an fd is open, unlinked
+ * while open, looked up by number) or several (hardlinks), the link
+ * can't be identified: return nullptr.
+ */
+Dentry *Client::_alternate_name_dentry(Inode *in, Dentry *dn)
+{
+  if (dn) {
+    return dn;
+  }
+  if (in->dentries.size() != 1) {
+    ldout(cct, 10) << __func__ << ": no single dentry for " << *in
+		   << " (" << in->dentries.size() << " cached)" << dendl;
+    return nullptr;
+  }
+  return in->get_first_parent();
+}
+
 int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
 			       const UserPerm& perms, Dentry *dn)
 {
@@ -16246,25 +16273,23 @@ int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
 
 int Client::_get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen)
 {
-  int r = 0;
-  // Path lookup names one link. Inode-only callers have no path, so
-  // they fall back to whichever parent is first in the cache.
-  if (!dn && in->dentries.size() > 1) {
-    // bail if inode only caller as we cannot determine which dn is
-    // the correct for a link.
-    return -ENOTSUP;
+  if (!alternate_name_visible || fscrypt_as) {
+    return -ENODATA;
   }
 
-  Dentry *adn = dn ? dn : in->get_first_parent();
-  if (!alternate_name_visible || fscrypt_as || adn->alternate_name.empty()) {
-    r = -ENODATA;
-  } else {
-    r = adn->alternate_name.length();
-    if (r >= buflen) {
-       return -ERANGE;
-    }
-    memcpy(buf, adn->alternate_name.c_str(), r);
+  Dentry *adn = _alternate_name_dentry(in, dn);
+  if (!adn) {
+    return -ENOTSUP;
   }
+  if (adn->alternate_name.empty()) {
+    return -ENODATA;
+  }
+
+  int r = adn->alternate_name.length();
+  if (r >= buflen) {
+    return -ERANGE;
+  }
+  memcpy(buf, adn->alternate_name.c_str(), r);
   return r;
 }
 
@@ -19862,7 +19887,12 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   if (S_ISLNK(src_mode)) {
     char linkpath[4096];
 
-    int link_size = readlink(spath, linkpath, 4096, perms);
+    // leave room for the terminating NUL
+    int link_size = readlink(spath, linkpath, sizeof(linkpath) - 1, perms);
+    if (link_size < 0) {
+      ldout(cct, 10) << "fcopyfile could not read symlink=" << spath << " r=" << link_size << dendl;
+      return link_size;
+    }
     linkpath[link_size] = '\0';
 
     int r = do_symlinkat(linkpath, CEPHFS_AT_FDCWD, dpath, perms, alt_name, foptions);
@@ -19910,6 +19940,10 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
         if (r < 0) {
           ldout(cct, 10) << "fcopyfile: error reading copy data, r=" << r << dendl;
           goto out;
+        } else if (r == 0) {
+          // end of file: the source is shorter than its size at lookup
+          // (truncated since); the copy has what is there.
+          break;
         } else {
 	  len = r;
 	}
@@ -19931,6 +19965,12 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
 	  goto out;
 	}
       }
+    }
+
+    // the copy is on disk once fcopyfile() returns.
+    r = fsync(dest, false);
+    if (r < 0) {
+      ldout(cct, 10) << "fcopyfile: error syncing dest file=" << dpath << " r=" << r << dendl;
     }
     out:
       close(dest);
