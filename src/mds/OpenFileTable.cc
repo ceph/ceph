@@ -297,11 +297,19 @@ void OpenFileTable::_commit_finish(int r, uint64_t log_seq, MDSContext *fin)
   num_pending_commit--;
 
   {
+    /* Take the waiters out of the map before they run. A waiter can add a
+     * new waiter for a sequence that this commit covers: for example,
+     * LogSegment::try_to_expire() waits again when the committed sequence
+     * is equal to the sequence of its segment. The new waiter must stay in
+     * the map for the next commit.
+     */
+    std::vector<Context*> finished;
     auto last = waiting_for_commit.upper_bound(log_seq);
     for (auto it = waiting_for_commit.begin(); it != last; it++) {
-      finish_contexts(g_ceph_context, it->second);
+      finished.insert(finished.end(), it->second.begin(), it->second.end());
     }
     waiting_for_commit.erase(waiting_for_commit.begin(), last);
+    finish_contexts(g_ceph_context, finished);
   }
 
   if (fin)
