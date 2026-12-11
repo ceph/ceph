@@ -131,6 +131,12 @@ class PerShardState {
   // PGMap state
   PGMap pg_map;
 
+  // Merge sources fully copied to THIS shard.
+  // Key: source PG.
+  // Value: where the original source lives (core, store), so we can
+  // delete it after the merge.
+  std::map<spg_t, std::pair<core_id_t, store_index_t>> staged_merge_sources;
+
   seastar::future<> stop_pgs();
   std::map<pg_t, pg_stat_t> get_pg_stats();
   seastar::future<> broadcast_map_to_pgs(
@@ -398,6 +404,17 @@ private:
   void clear_sent_ready_to_merge();
   void prune_pools_merge_stopped_reported();
   void prune_sent_ready_to_merge();
+};
+
+// An in-memory copy of ONE object from a merge source PG, used to
+// carry that object from the source's shard to the target's shard.
+// This struct is not the staging container on the target shard; it is just the carrier.
+struct copied_object_t {
+  ghobject_t oid;
+  ceph::bufferlist data;
+  std::map<std::string, ceph::bufferlist, std::less<>> attrs;
+  ceph::bufferlist omap_header;
+  std::map<std::string, ceph::bufferlist> omap;
 };
 
 /**
@@ -804,6 +821,82 @@ public:
   // while another would abort.
   seastar::future<bool> seastore_merge_shards_ok(
     spg_t target, const std::set<spg_t>& merge_sources);
+
+  // Runs on the source PG's shard  Reads up to
+  // num_obj_we_want objects of `coll`, starting at `start`, into
+  // copied_object_t boxes.It does not write to the target.
+  // Returns the boxes plus where the next call should start
+  // (ghobject_t::get_max() once all objects are read).
+  seastar::future<std::tuple<std::vector<copied_object_t>, ghobject_t>>
+  read_collection_chunk(
+    store_index_t store_index,
+    crimson::os::CollectionRef coll,
+    ghobject_t start,
+    uint64_t num_obj_we_want);
+
+  // Name of the temp box for a cross-shard merge: the source's TEMP
+  // collection (e.g. 2.f_TEMP), created on the TARGET's store.
+  // Only computes the name; does not create anything. Crimson uses TEMP
+  // collections for nothing else, so load_pgs can spot leftovers.
+  static coll_t merge_staging_cid(spg_t source) {
+    return coll_t(source).get_temp();
+  }
+
+  // Remove every object in `cid` on this shard, then the
+  // collection itself. Used for the original source collection once the
+  // merge has committed , and for leftover staging collections.
+  seastar::future<> remove_collection_fully(
+    store_index_t store_index, coll_t cid);
+
+  // Runs on the target's shard. Makes sure the temp box
+  // exists and is empty: removes any old copy left by a cancelled merge,
+  // then creates a new collection. Does not copy any objects into it.
+  seastar::future<> make_empty_staging_collection(
+    store_index_t store_index,
+    coll_t staging);
+
+  // Runs on the target's shard. Writes one chunk of objects (read on the
+  // source's shard by read_collection_chunk) into the existing temp box
+  // `staging`, in one transaction. Copies all bytes into this shard's
+  // memory first. Does not create the temp box.
+  seastar::future<> write_staging_chunk(
+    store_index_t store_index,
+    coll_t staging,
+    const std::vector<copied_object_t>& objs);
+
+  // Checks if source in staged_merge_sources fully copied to this shard
+  bool is_merge_source_staged(spg_t source) const {
+    return local_state.staged_merge_sources.contains(source);
+  }
+  // Remove source from staged_merge_sources(stale note removed).
+  void clear_merge_source_staged(spg_t source) {
+    local_state.staged_merge_sources.erase(source);
+  }
+
+  // Copies all objects of source (e.g. 2.f) into the temp box on
+  // target's (e.g. 2.7) shard, a batch at a time, then adds source to
+  // staged_merge_sources there. Fails on any read/write error.
+  seastar::future<> copy_merge_source_to_target_shard(
+    spg_t source,
+    spg_t target,
+    store_index_t source_store_index,
+    crimson::os::CollectionRef source_coll);
+
+  // Called by a merge source (e.g. 2.f) before it sends READY.
+  // Same shard as target, or not seastore: returns true, nothing to do.
+  // Different shard: copies source to target's shard (true), or if the
+  // copy fails, cancels the merge (false).
+  seastar::future<bool> prepare_seastore_merge_source(
+    spg_t source,
+    store_index_t source_store_index,
+    crimson::os::CollectionRef source_coll,
+    unsigned pg_num,
+    unsigned pg_num_pending);
+
+  // After a cross-shard merge is saved: delete source's ORIGINAL
+  // collection (e.g. 2.f on shard 1) and its note in
+  // staged_merge_sources. Does nothing if source was not copied.
+  seastar::future<> remove_merged_source_collection(spg_t source);
 
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
