@@ -144,8 +144,11 @@ master zonegroup.
 See :ref:`radosgw-pools` for instructions on creating and tuning pools for the
 Ceph Object Gateway.
 
-See :ref:`Sync Policy Config <radosgw-multisite-sync-policy>` for instructions
-on defining fine-grained bucket sync policy rules.
+A working multi-site deployment does **not** require a sync policy. Zone-to-zone
+replication works with the default configuration described in this guide.
+:ref:`Sync Policy Config <radosgw-multisite-sync-policy>` is an optional
+advanced feature for fine-grained, bucket-level control of data movement; skip
+it unless you need that behavior.
 
 .. _radosgw-multisite-cephadm:
 
