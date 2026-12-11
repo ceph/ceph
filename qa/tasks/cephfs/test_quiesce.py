@@ -14,6 +14,7 @@ from time import sleep
 from teuthology.contextutil import safe_while
 from teuthology.exceptions import CommandFailedError
 
+from tasks.ceph_test_case import TestTimeoutError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 
 log = logging.getLogger(__name__)
@@ -700,6 +701,222 @@ class TestQuiesce(QuiesceTestCase):
             self.fs.kill_op(op1)
             self.fs.kill_op(op2)
             time.sleep(5)
+
+    def _dirfrag_leaves(self, path):
+        return [f['str'] for f in
+                self.fs.rank_tell(["dirfrag", "ls", path], rank=0)]
+
+    def _fragment_ops(self):
+        ops = self.fs.rank_tell(["ops"], rank=0)['ops']
+        return [o['description'] for o in ops
+                if 'fragmentdir' in o['description']]
+
+    def _check_not_fragmented(self, path, seconds):
+        """
+        For `seconds`, check that the directory has one dirfrag and that no
+        fragment operation runs.
+        """
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.assertEqual(self._dirfrag_leaves(path), ["0/0"])
+            self.assertEqual(self._fragment_ops(), [])
+            time.sleep(1)
+
+    def test_quiesce_blocks_split_on_path(self):
+        """
+        That the MDS does not split a directory fragment on the path of a
+        quiesce root while the quiesce holds, and that lookups in the
+        directory do not wait. The split happens after the release.
+        """
+
+        self.config_set('mds', 'mds_bal_split_size', '10')
+        self.addCleanup(self.config_rm, 'mds', 'mds_bal_split_size')
+        self.config_set('mds', 'mds_bal_merge_size', '0')
+        self.addCleanup(self.config_rm, 'mds', 'mds_bal_merge_size')
+
+        reqid = self.quiesce_and_verify(self.subvolume)
+        # The quiesce root is below /volumes. The mount is the root of the
+        # file system.
+        # Without the fix, a split of /volumes stays in the freezing state
+        # and the creates wait until the release. A process that waits in
+        # FUSE does not stop on a kill, so a timeout of the command does
+        # not end the wait: release the quiesce at the timeout instead.
+        start = time.time()
+        p = self.mount_a.run_shell_payload(
+            "for i in $(seq 1 30); do touch volumes/x$i; done", wait=False)
+        while not p.finished and time.time() - start < 30:
+            time.sleep(1)
+        if not p.finished:
+            self.fs.kill_op(reqid)
+            try:
+                self.wait_until_true(lambda: p.finished, timeout=60,
+                                     period=1)
+            except TestTimeoutError:
+                log.error("the creates in /volumes did not end in 60s "
+                          "after the release of the quiesce")
+                self.fail("the creates in /volumes waited for the quiesce "
+                          "and did not end after the release")
+            self.fail("the creates in /volumes waited for the release of "
+                      "the quiesce")
+        p.wait()
+        log.info(f"30 creates in /volumes took {time.time() - start:.1f}s")
+        # more than the split interval of the balancer
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            start = time.time()
+            self.mount_a.run_shell_payload(
+                "ls volumes > /dev/null && stat volumes/x1 > /dev/null")
+            self.assertLess(time.time() - start, 5, "a lookup waited")
+            self.assertEqual(self._dirfrag_leaves("/volumes"), ["0/0"])
+            self.assertEqual(self._fragment_ops(), [])
+            time.sleep(1)
+
+        self.fs.kill_op(reqid)
+        self.mount_a.run_shell_payload("touch volumes/y")
+        self.wait_until_true(
+            lambda: len(self._dirfrag_leaves("/volumes")) > 1, timeout=60,
+            period=1)
+
+    def test_split_command_on_quiesce_path(self):
+        """
+        That "dirfrag split" of a directory fragment on the path of a
+        quiesce root does nothing while the quiesce holds, and splits the
+        directory fragment after the release. The command does not report
+        the refusal.
+        """
+
+        reqid = self.quiesce_and_verify(self.subvolume)
+        self.fs.rank_tell(["dirfrag", "split", "/volumes", "0/0", "1"])
+        self._check_not_fragmented("/volumes", 10)
+
+        self.fs.kill_op(reqid)
+        self.fs.rank_tell(["dirfrag", "split", "/volumes", "0/0", "1"])
+        self.wait_until_true(
+            lambda: len(self._dirfrag_leaves("/volumes")) == 2, timeout=30,
+            period=1)
+
+    def test_quiesce_cancels_freezing_split(self):
+        """
+        That a quiesce cancels the split of a directory fragment on the path
+        of the quiesce root when the split is not frozen yet, and completes.
+
+        A lock on a file in the directory keeps an auth pin, so the split
+        stays in the freezing state.
+        """
+
+        self.mount_a.run_shell_payload(
+            "mkdir -p d/q && for i in $(seq 1 10); do echo $i > d/f$i; "
+            "echo $i > d/q/f$i; done")
+        op = self.fs.rank_tell(["lock", "path", "/d/f1", "xattr:x",
+                                "--await"], rank=0)
+        lock_op = self._reqid_tostr(op['reqid'])
+        self.fs.rank_tell(["dirfrag", "split", "/d", "0/0", "1"])
+        self.wait_until_true(lambda: len(self._fragment_ops()) == 1,
+                             timeout=30, period=1)
+        self.assertEqual(self._dirfrag_leaves("/d"), ["0/0"])
+
+        try:
+            quiesce_op = self._quiesce_in_time("/d/q", 15)
+        except AssertionError:
+            # let the split continue, so that the teardown does not wait
+            self.fs.kill_op(lock_op, rank=0)
+            raise
+
+        # the split was canceled: it does not happen after the lock goes
+        self.fs.kill_op(lock_op, rank=0)
+        self._check_not_fragmented("/d", 10)
+        self.fs.kill_op(quiesce_op, rank=0)
+        self.mount_a.run_shell_payload("test $(cat d/f10) = 10")
+
+    def _split_in_two(self, path):
+        """
+        Split the directory in two directory fragments, and keep the MDS
+        from a merge or a split by size.
+        """
+        for key, value in (('mds_bal_merge_size', '0'),
+                           ('mds_bal_split_size', '100000')):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+        self.fs.rank_tell(["dirfrag", "split", path, "0/0", "1"])
+        self.wait_until_true(
+            lambda: len(self._dirfrag_leaves(path)) == 2 and
+            self._fragment_ops() == [], timeout=30, period=1)
+        return self._dirfrag_leaves(path)
+
+    def _check_not_merged(self, path, leaves, seconds):
+        """
+        For `seconds`, check that the directory keeps the fragments
+        `leaves` and that no fragment operation runs.
+        """
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.assertEqual(self._dirfrag_leaves(path), leaves)
+            self.assertEqual(self._fragment_ops(), [])
+            time.sleep(1)
+
+    def test_merge_command_on_quiesce_path(self):
+        """
+        That "dirfrag merge" of the directory fragments on the path of a
+        quiesce root does nothing while the quiesce holds, and merges them
+        after the release.
+        """
+
+        leaves = self._split_in_two("/volumes")
+        reqid = self.quiesce_and_verify(self.subvolume)
+        self.fs.rank_tell(["dirfrag", "merge", "/volumes", "0/0"])
+        self._check_not_merged("/volumes", leaves, 10)
+
+        self.fs.kill_op(reqid)
+        self.fs.rank_tell(["dirfrag", "merge", "/volumes", "0/0"])
+        self.wait_until_true(
+            lambda: self._dirfrag_leaves("/volumes") == ["0/0"], timeout=30,
+            period=1)
+
+    def test_quiesce_cancels_freezing_merge(self):
+        """
+        That a quiesce cancels the merge of directory fragments on the path
+        of the quiesce root when the merge is not frozen yet, and completes.
+        That the merge does not start again while the quiesce holds.
+
+        A lock on a file in the directory keeps an auth pin, so the merge
+        stays in the freezing state.
+
+        Without the fix, the path traversal of the quiesce also cancels the
+        merge, but the MDS queues the merge again. The queued merge starts
+        only if the dirfrags are smaller than mds_bal_merge_size.
+        """
+
+        self.mount_a.run_shell_payload(
+            "mkdir -p d/q && for i in $(seq 1 10); do echo $i > d/f$i; "
+            "echo $i > d/q/f$i; done")
+        leaves = self._split_in_two("/d")
+        op = self.fs.rank_tell(["lock", "path", "/d/f1", "xattr:x",
+                                "--await"], rank=0)
+        lock_op = self._reqid_tostr(op['reqid'])
+        self.fs.rank_tell(["dirfrag", "merge", "/d", "0/0"])
+        self.wait_until_true(lambda: len(self._fragment_ops()) == 1,
+                             timeout=30, period=1)
+        self.assertEqual(self._dirfrag_leaves("/d"), leaves)
+        # let a queued merge of /d start
+        self.config_set('mds', 'mds_bal_merge_size', '100')
+
+        try:
+            quiesce_op = self._quiesce_in_time("/d/q", 15)
+        except AssertionError:
+            # let the merge continue, so that the teardown does not wait
+            self.fs.kill_op(lock_op, rank=0)
+            raise
+
+        # the merge was canceled: it does not happen after the lock goes
+        self.fs.kill_op(lock_op, rank=0)
+        try:
+            self._check_not_merged("/d", leaves, 10)
+        except AssertionError:
+            # let the merge continue, so that the teardown does not wait
+            self.fs.kill_op(quiesce_op, rank=0)
+            raise
+        self.fs.kill_op(quiesce_op, rank=0)
+        self.mount_a.run_shell_payload("test $(cat d/f10) = 10")
 
 class TestQuiesceMultiRank(QuiesceTestCase):
     """
