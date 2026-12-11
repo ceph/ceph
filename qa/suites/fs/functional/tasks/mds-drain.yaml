@@ -1,0 +1,14 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - FS_WITH_DRAINING_RANK
+      - draining or drained
+      - cannot move the dirfrags of /
+      - slow request
+      - RECENT_CRASH
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_mds_drain
