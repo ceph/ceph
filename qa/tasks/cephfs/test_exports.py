@@ -2,6 +2,8 @@ import logging
 import random
 import signal
 import time
+from io import StringIO
+from textwrap import dedent
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -193,6 +195,132 @@ class TestExportPin(CephFSTestCase):
         self._wait_subtrees([('/1', 1), ("/9/8", 0)], status=self.status, rank=0)
         self.mount_a.run_shell_payload("mv 9/8 1/2")
         self._wait_subtrees([('/1', 1), ("/1/2/8", 0)], status=self.status, rank=0)
+
+    def test_stop_with_no_writer_gap(self):
+        """
+        That a client that writes in directories of a stopping rank does
+        not wait for that rank at the end of the stop. The rank closes the
+        session of the client, and the client sends its next requests to
+        the new auth rank. From the close to 3 s after the rank stopped,
+        the longest time with no create is less than 1 s. Before, the
+        client opened a new session with the stopping rank and waited for
+        the next MDSMap: the longest gaps were 1.99 s to 2.67 s. With the
+        correction they were 0.05 s to 0.06 s.
+
+        The test finds the time of the close with a tight poll of the
+        sessions of the rank. The window starts at the start of the last
+        poll that saw a session, or directly before the stop command if
+        no poll saw a session. It can start early by the duration of two
+        polls, but not late. The test can detect a gap of 1 s or more that
+        starts at the close or later. It cannot detect a shorter gap, or a
+        wait of the writers before the close: the export of the subtrees
+        of the rank can make such a wait. If the two polls take more than
+        0.5 s, the window starts at the end of the first poll that saw no
+        session, and the test logs a warning. Then the test can miss a gap
+        shorter than 1 s plus the duration of the two polls.
+        """
+        writer_script = dedent("""
+            import os, sys, time
+            d = sys.argv[1]
+            stop = os.path.join(d, "stop")
+            i = 0
+            with open(os.path.join(d, "progress"), "a") as progress:
+                while not os.path.exists(stop):
+                    with open(os.path.join(d, "w%d" % i), "w") as f:
+                        f.write(str(i))
+                    progress.write("%f\\n" % time.time())
+                    progress.flush()
+                    i += 1
+                    time.sleep(0.05)
+            """)
+        dirs = ["gap0", "gap1"]
+        for d in dirs:
+            self.mount_a.run_shell_payload(f"mkdir {d} && touch {d}/keep")
+            self.mount_a.setfattr(d, "ceph.dir.pin", "2")
+            self._wait_subtrees([(f"/{d}", 2)], rank=2, path=f"/{d}")
+        name = self.fs.get_rank(rank=2)['name']
+
+        def open_sessions():
+            try:
+                sessions = self.fs.mds_asok(['session', 'ls'], mds_id=name)
+            except CommandFailedError:
+                return None
+            return len([s for s in sessions
+                        if s['state'] in ("open", "opening", "stale")])
+
+        script = self.mount_a.client_remote.mktemp(data=writer_script)
+        writers = [self.mount_a.run_shell_payload(f"python3 {script} {d}",
+                                                  wait=False)
+                   for d in dirs]
+        t_down = None
+        try:
+            self.wait_until_true(lambda: (open_sessions() or 0) > 0,
+                                 timeout=30)
+            time.sleep(3)
+            # Poll only the sessions of rank 2, with no sleep, to find the
+            # time of the close. "seen" is the last poll that saw a session
+            # (at first the time directly before the stop command) and
+            # "zero" the first poll that saw none (or no rank).
+            self.assertTrue(open_sessions(), "rank 2 has no session")
+            begin = time.time()
+            seen = (begin, begin)
+            self.fs.set_max_mds(2)
+            deadline = time.time() + 120
+            while True:
+                self.assertLess(time.time(), deadline,
+                                "rank 2 did not close the sessions")
+                begin = time.time()
+                count = open_sessions()
+                end = time.time()
+                if not count:
+                    zero = (begin, end)
+                    break
+                seen = (begin, end)
+            while 2 in self.fs.get_mds_map()['in']:
+                self.assertLess(time.time(), deadline, "rank 2 did not stop")
+                time.sleep(0.2)
+            t_down = time.time()
+            time.sleep(3)
+        finally:
+            self.mount_a.run_shell_payload(
+                " ; ".join(f"touch {d}/stop" for d in dirs), timeout=30,
+                check_status=False)
+            self.wait_until_true(lambda: all(w.finished for w in writers),
+                                 timeout=60)
+        self.assertIsNotNone(t_down, "rank 2 did not stop")
+        # The close came after the start of the last poll that saw a
+        # session, and before the end of the first poll that saw none.
+        uncertainty = zero[1] - seen[0]
+        log.info(f"close of the sessions: uncertainty {uncertainty:.2f}s "
+                 f"(polls of {seen[1] - seen[0]:.2f}s and "
+                 f"{zero[1] - zero[0]:.2f}s)")
+        if uncertainty <= 0.5:
+            t_close = seen[0]
+        else:
+            # The window can include a wait of the writers before the
+            # close: start it after the first poll that saw no session.
+            t_close = zero[1]
+            log.warning(f"slow polls: the window starts {uncertainty:.2f}s "
+                        f"after the start of the last poll that saw a "
+                        f"session; the test can miss a gap shorter than "
+                        f"{1 + uncertainty:.2f}s")
+        # The writers record the time of the client host. Compare it with
+        # the local time in the middle of the call.
+        before = time.time()
+        p = self.mount_a.client_remote.run(args=["date", "+%s.%N"],
+                                           stdout=StringIO())
+        skew = (float(p.stdout.getvalue().strip())
+                - (before + time.time()) / 2)
+        start, end = t_close + skew, t_down + skew + 3
+        for d, w in zip(dirs, writers):
+            w.wait()
+            times = [float(t) for t in
+                     self.mount_a.read_file(f"{d}/progress").split()]
+            points = [start] + [t for t in times if start < t < end] + [end]
+            gap = max(b - a for a, b in zip(points, points[1:]))
+            log.info(f"{d}: longest gap {gap:.2f}s after the close of the "
+                     f"sessions")
+            self.assertLess(gap, 1.0)
 
     def test_getfattr(self):
         # pin /1 to rank 0
