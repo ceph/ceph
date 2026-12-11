@@ -40,6 +40,9 @@ public:
     crimson::ct_error::enoent>;
   using close_ertr = crimson::errorator<
     crimson::ct_error::input_output_error>;
+  using discard_ertr = crimson::errorator<
+    crimson::ct_error::input_output_error,
+    crimson::ct_error::operation_not_supported>;
 
   virtual ~BlockIODriver() = default;
 
@@ -77,6 +80,26 @@ public:
     device_id_t device_id,
     uint64_t offset,
     std::vector<bufferptr> ptrs) = 0;
+
+  /**
+   * Tell the device that [offset, offset+length) no longer holds data.
+   *
+   * On a compressing or thin-provisioned drive this is not a performance
+   * nicety: space that SeaStore has freed but never discarded stays occupied
+   * on the physical media, so skipping it is a permanent capacity leak.
+   *
+   * Returns operation_not_supported when the device or transport cannot
+   * discard; callers must treat that as "stop trying", not as an I/O error.
+   * The caller is responsible for chunking: a single very large discard can
+   * occupy a syscall thread for a long time.
+   */
+  virtual discard_ertr::future<> discard(
+    uint64_t offset,
+    uint64_t length) = 0;
+
+  /// False when discard() will always return operation_not_supported, so the
+  /// caller can skip the machinery entirely.
+  virtual bool is_discard_supported() const = 0;
 
   /// Allocate a buffer suitable for DMA on this transport. The default is a
   /// plain page-aligned buffer; the SPDK driver overrides this to allocate

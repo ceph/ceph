@@ -43,6 +43,16 @@ public:
   read_ertr::future<> readv(
     device_id_t device_id, uint64_t offset, std::vector<bufferptr> ptrs) final;
 
+  // Discard over SPDK needs an NVMe Dataset Management command, which this
+  // driver does not yet model. Reporting it as unsupported makes SeaStore
+  // skip the discard pipeline entirely and raise a health warning, rather
+  // than silently believing space was reclaimed. See the SPDK limitation in
+  // doc/dev/crimson/FCM_Crimson_Design.md.
+  bool is_discard_supported() const final { return false; }
+  discard_ertr::future<> discard(uint64_t offset, uint64_t length) final {
+    return crimson::ct_error::operation_not_supported::make();
+  }
+
   ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_io_buffer(size_t len) final;
 
 private:
