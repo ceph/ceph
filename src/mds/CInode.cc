@@ -5664,7 +5664,8 @@ void CInode::maybe_export_pin(bool update)
   auto&& balancer = mdcache->mds->balancer;
   if (!balancer->get_bal_export_pin())
     return;
-  if (!is_dir() || !is_normal())
+  // the MDS sets the export pin of the root (see get_export_pin())
+  if (!is_dir() || (!is_normal() && !is_root()))
     return;
 
   dout(15) << __func__ << " update=" << update << " " << *this << dendl;
@@ -5791,6 +5792,12 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
   auto export_pin = balancer->get_bal_export_pin();
   if (!export_pin)
     return MDS_RANK_NONE;
+
+  /* The MDS sets the export pin of the root. The root does not give it to
+   * its descendants: the loop below stops at a system inode.
+   */
+  if (is_root())
+    return mdcache->get_root_export_pin();
 
   /* An inode that is export pinned may not necessarily be a subtree root, we
    * need to traverse the parents. A base or system inode cannot be pinned.

@@ -1296,9 +1296,12 @@ void MDBalancer::hit_inode(CInode *in, int type)
 void MDBalancer::maybe_fragment(CDir *dir, bool hot)
 {
   // split/merge
+  // not mdsdir, and the root only if the file system allows it
+  const bool can_fragment_base = dir->inode->is_root() &&
+                                 mds->mdcache->allows_root_dirfrags();
   if (bal_fragment_dirs && bal_fragment_interval > 0 &&
       dir->is_auth() &&
-      !dir->inode->is_base() &&  // not root/mdsdir (for now at least)
+      (!dir->inode->is_base() || can_fragment_base) &&
       !dir->inode->is_stray()) { // not straydir
 
     // split

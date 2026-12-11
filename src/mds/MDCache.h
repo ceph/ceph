@@ -264,6 +264,22 @@ class MDCache {
   }
 
   /**
+   * Return true if the file system allows dirfrags of the root directory:
+   * the MDSMap has the incompat feature "fragmented root directory". An
+   * MDS daemon without this feature cannot recover a rank of a file system
+   * with a fragmented root.
+   */
+  bool allows_root_dirfrags() const;
+  /**
+   * Get the export pin of the root directory. The MDS sets it: the root
+   * has no export pin of an operator. Each dirfrag of the root belongs on
+   * the root rank.
+   *
+   * @returns the root rank on the other ranks, MDS_RANK_NONE on the root
+   * rank
+   */
+  mds_rank_t get_root_export_pin() const;
+  /**
    * Queue a flush of the journal because the dirfrags of the root changed
    * (see MDSRank::queue_journal_flush()). Do nothing when
    * mds_flush_journal_after_root_fragment is false: then a test can keep
