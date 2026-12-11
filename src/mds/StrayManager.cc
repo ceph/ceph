@@ -454,6 +454,17 @@ void StrayManager::queue_delayed(CDentry *dn)
   }
 }
 
+void StrayManager::dequeue_delayed(CDentry *dn)
+{
+  if (!dn->item_stray.is_on_list())
+    return;
+
+  dout(10) << __func__ << " " << *dn << dendl;
+  dn->item_stray.remove_myself();
+  num_strays_delayed--;
+  logger->set(l_mdc_num_strays_delayed, num_strays_delayed);
+}
+
 void StrayManager::advance_delayed()
 {
   if (!started)

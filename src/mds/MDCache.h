@@ -323,6 +323,11 @@ class MDCache {
     stray_manager.drop_requests_to(who);
   }
 
+  void dequeue_delayed_stray(CDentry *dn)
+  {
+    stray_manager.dequeue_delayed(dn);
+  }
+
   void _send_discover(discover_info_t& dis);
   discover_info_t& _create_discover(mds_rank_t mds) {
     ceph_tid_t t = ++discover_last_tid;
