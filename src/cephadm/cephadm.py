@@ -5989,6 +5989,11 @@ def _add_deploy_parser_args(
         default=None,
         help="dm-crypt key for OSD, needed for deployment if OSD's cephx keyring has been rotated"
     )
+    parser_deploy.add_argument(
+        '--osd-lockbox-key',
+        default=None,
+        help="lockbox key for OSD, needed for deployment if OSD's lockbox keyring has been rotated"
+    )
 
 
 def _name_opts(parser: argparse.ArgumentParser) -> None:

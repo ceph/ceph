@@ -404,10 +404,12 @@ class OSD(Ceph):
         ident: DaemonIdentity,
         osd_fsid: Optional[str] = None,
         osd_dm_crypt_key: Optional[str] = None,
+        lockbox_key: Optional[str] = None,
     ) -> None:
         super().__init__(ctx, ident)
         self._osd_fsid = osd_fsid
         self._osd_dm_crypt_key: str = osd_dm_crypt_key or ''
+        self._lockbox_key: str = lockbox_key or ''
 
     @classmethod
     def create(cls, ctx: CephadmContext, ident: DaemonIdentity) -> 'OSD':
@@ -417,7 +419,8 @@ class OSD(Ceph):
                 'Creating an OSD daemon form without an OSD FSID value'
             )
         osd_dm_crypt_key = getattr(ctx, 'osd_dm_crypt_key', None)
-        return cls(ctx, ident, osd_fsid, osd_dm_crypt_key)
+        osd_lockbox_key = getattr(ctx, 'osd_lockbox_key', None)
+        return cls(ctx, ident, osd_fsid, osd_dm_crypt_key, osd_lockbox_key)
 
     @staticmethod
     def get_sysctl_settings() -> List[str]:

@@ -1735,6 +1735,17 @@ class CephadmServe:
                     })
                     if not rc and ckg_out:
                         daemon_params['osd_dm_crypt_key'] = ckg_out
+                        # If we got a dm crypt key this is an encrypted OSD.
+                        # Also grab the lockbox secret in case it needs to
+                        # to be updated in the OSD's LV tags. The lockbox
+                        # keyring's auth entity is formatted as
+                        # client.osd-lockbox.<osd-uuid>
+                        rc, auth_get_out, auth_get_err = self.mgr.mon_command({
+                            'prefix': 'auth get',
+                            'entity': f'client.osd-lockbox.{osd_uuid}',
+                        })
+                        if not rc and auth_get_out:
+                            daemon_params['osd_lockbox_key'] = auth_get_out
 
                 if reconfig:
                     daemon_params['reconfig'] = True
