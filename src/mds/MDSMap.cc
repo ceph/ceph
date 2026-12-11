@@ -79,6 +79,7 @@ CompatSet MDSMap::get_compat_set_all() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SNAPREALM_V2);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
@@ -98,6 +99,7 @@ CompatSet MDSMap::get_compat_set_default() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SNAPREALM_V2);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
