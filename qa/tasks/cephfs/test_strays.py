@@ -965,6 +965,58 @@ touch pin/placeholder
         # self.assertEqual(self.get_mdc_stat("strays_created", mds_id=rank_0_id), 1)
         # https://github.com/ceph/ceph/pull/44335#issuecomment-1125940158
 
+    def test_purge_migrated_stray_after_close(self):
+        """
+        That a stray that migrates to rank 0 while a client holds the
+        file open is purged when the client closes the file.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+        size_mb = 8
+
+        # The balancer does not export an empty directory.
+        self.mount_a.run_shell_payload("""
+mkdir pin
+touch pin/placeholder
+""")
+        self._force_migrate("pin")
+
+        # Hold the file open, so that the client keeps its caps.
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.write_n_mb("pin/open_file", size_mb)
+        ino = self.mount_a.path_to_ino("pin/open_file")
+
+        # Unlink the dentry: rank 1 gets a stray with a link count of 0.
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+        enqueued = self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id)
+
+        # Shut down rank 1: it migrates the stray to rank 0.
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+        self.wait_until_true(lambda: self._is_stopped(1), timeout=60)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_0_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+
+        # The client still holds caps, so rank 0 does not purge the stray.
+        self.assertEqual(
+            self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id), enqueued)
+        self.assertTrue(self.fs.data_objects_present(ino, size_mb * 1024 * 1024))
+
+        # Close the file. The release of the caps must start the purge,
+        # with no restart of rank 0.
+        self.mount_a.kill_background(p)
+        self._wait_for_counter("mds_cache", "strays_enqueued", enqueued + 1,
+                               mds_id=rank_0_id)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_0_id),
+            expect_val=0, timeout=60)
+        self.wait_until_true(
+            lambda: self.fs.data_objects_absent(ino, size_mb * 1024 * 1024),
+            timeout=60)
+
     def assert_backtrace(self, ino, expected_path):
         """
         Assert that the backtrace in the data pool for an inode matches
