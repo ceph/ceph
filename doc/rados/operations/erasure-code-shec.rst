@@ -5,7 +5,7 @@ SHEC erasure code plugin
 .. deprecated:: Umbrella
    
 The SHEC plugin is deprecated. Support for this plugin will be removed in
-the Vampire release.
+the Whiplash release.
 
 The *shec* plugin encapsulates the `multiple SHEC
 <https://tracker.ceph.com/projects/ceph/wiki/Shingled_Erasure_Code_(SHEC)>`_

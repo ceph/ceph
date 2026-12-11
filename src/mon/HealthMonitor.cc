@@ -1538,8 +1538,8 @@ void HealthMonitor::check_erasure_code_profiles(health_check_map_t *checks)
   if (!deprecated_details.empty()) {
     ostringstream ss;
     ss << "1 or more EC profiles are using a plugin and/or technique that are "
-       << "deprecated in the Umbrella release. This will be unsupported in the V release. "
-       << "Migrate objects to a new pool that uses a supported plugin and technique. ";
+       << "deprecated. These will be unsupported in the Whiplash release. "
+       << "Migrate objects to a new pool that uses a supported plugin and technique.";
     auto &d = checks->add("DEPRECATED_EC_PLUGIN", HEALTH_WARN, ss.str(), deprecated_details.size());
     d.detail.swap(deprecated_details);
   }
