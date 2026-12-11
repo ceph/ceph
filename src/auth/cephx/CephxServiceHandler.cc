@@ -345,11 +345,16 @@ int CephxServiceHandler::handle_request(
 	      ldout(cct, 10) << " adding key for service "
 			     << ceph_entity_type_name(service_id) << dendl;
 	      CephXSessionAuthInfo svc_info;
-	      key_server->build_session_auth_info(
+	      int r = key_server->build_session_auth_info(
 		service_id,
 		info.ticket,
-                used_key->get_type(),
+		used_key->get_type(),
 		svc_info);
+	      if (r < 0) {
+		ldout(cct, 10) << "   missing key for service "
+			       << ceph_entity_type_name(service_id) << dendl;
+		continue;
+	      }
 	      info_vec.push_back(svc_info);
 	    }
 	  }

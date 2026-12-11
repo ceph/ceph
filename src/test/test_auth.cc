@@ -11,6 +11,7 @@
 #include "auth/KeyRing.h"
 #include "auth/RotatingKeyRing.h"
 #include "auth/cephx/CephxClientHandler.h"
+#include "auth/cephx/CephxKeyServer.h"
 #include "auth/cephx/CephxProtocol.h"
 #include "common/Clock.h"
 
@@ -780,4 +781,91 @@ TEST_F(CephxClientTickets, skip_mgr_ticket_without_expiry)
 				       {CEPH_ENTITY_TYPE_OSD, 3600},
 				       {CEPH_ENTITY_TYPE_MGR, 0}}));
   ASSERT_FALSE(client->need_tickets());
+}
+
+namespace {
+
+ExpiringCryptoKey make_expiring_key(CephContext* cct, utime_t expiration)
+{
+  ExpiringCryptoKey ek;
+  EXPECT_EQ(0, ek.key.create(cct, CEPH_CRYPTO_AES));
+  ek.expiration = expiration;
+  return ek;
+}
+
+} // anonymous namespace
+
+TEST(KeyServerData, get_service_secret_rejects_all_expired)
+{
+  auto cct = g_ceph_context;
+  KeyServerData data;
+  utime_t now = ceph_clock_now();
+
+  RotatingSecrets& rs = data.rotating_secrets[CEPH_ENTITY_TYPE_OSD];
+  rs.secrets[2] = make_expiring_key(cct, now - utime_t(7200, 0));
+  rs.secrets[3] = make_expiring_key(cct, now - utime_t(3600, 0));
+  rs.secrets[4] = make_expiring_key(cct, now - utime_t(600, 0));
+
+  CryptoKey secret;
+  uint64_t secret_id = 0;
+  double ttl = 0.0;
+  EXPECT_FALSE(data.get_service_secret(cct, CEPH_ENTITY_TYPE_OSD,
+				       secret, secret_id, ttl));
+}
+
+TEST(KeyServerData, get_service_secret_handles_empty_and_small_expired)
+{
+  auto cct = g_ceph_context;
+  utime_t now = ceph_clock_now();
+  CryptoKey secret;
+  uint64_t secret_id = 0;
+  double ttl = 0.0;
+
+  // empty rotating_secrets map for the service
+  {
+    KeyServerData data;
+    data.rotating_secrets[CEPH_ENTITY_TYPE_OSD];
+    EXPECT_FALSE(data.get_service_secret(cct, CEPH_ENTITY_TYPE_OSD,
+					 secret, secret_id, ttl));
+  }
+
+  // single expired secret
+  {
+    KeyServerData data;
+    data.rotating_secrets[CEPH_ENTITY_TYPE_OSD].secrets[1] =
+      make_expiring_key(cct, now - utime_t(60, 0));
+    EXPECT_FALSE(data.get_service_secret(cct, CEPH_ENTITY_TYPE_OSD,
+					 secret, secret_id, ttl));
+  }
+
+  // two expired secrets
+  {
+    KeyServerData data;
+    auto& rs = data.rotating_secrets[CEPH_ENTITY_TYPE_OSD];
+    rs.secrets[1] = make_expiring_key(cct, now - utime_t(3600, 0));
+    rs.secrets[2] = make_expiring_key(cct, now - utime_t(60, 0));
+    EXPECT_FALSE(data.get_service_secret(cct, CEPH_ENTITY_TYPE_OSD,
+					 secret, secret_id, ttl));
+  }
+}
+
+TEST(KeyServerData, get_service_secret_falls_back_to_next_and_caps_ttl)
+{
+  auto cct = g_ceph_context;
+  KeyServerData data;
+  utime_t now = ceph_clock_now();
+
+  RotatingSecrets& rs = data.rotating_secrets[CEPH_ENTITY_TYPE_OSD];
+  rs.secrets[2] = make_expiring_key(cct, now - utime_t(3600, 0));
+  rs.secrets[3] = make_expiring_key(cct, now - utime_t(10, 0));
+  rs.secrets[4] = make_expiring_key(cct, now + utime_t(120, 0));
+
+  CryptoKey secret;
+  uint64_t secret_id = 0;
+  double ttl = 0.0;
+  ASSERT_TRUE(data.get_service_secret(cct, CEPH_ENTITY_TYPE_OSD,
+				      secret, secret_id, ttl));
+  EXPECT_EQ(4u, secret_id);
+  EXPECT_GT(ttl, 0.0);
+  EXPECT_LE(ttl, 120.0);
 }
