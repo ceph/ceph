@@ -2412,6 +2412,8 @@ int Client::make_request(MetaRequest *request,
   if (use_mds >= 0)
     request->resend_mds = use_mds;
 
+  // the rank that the last forward of an MDS named for this request
+  mds_rank_t fwd_mds = MDS_RANK_NONE;
   MetaSessionRef session = NULL;
   while (1) {
     if (request->aborted())
@@ -2444,6 +2446,32 @@ int Client::make_request(MetaRequest *request,
 	wait_on_list(waiting_for_mdsmap);
       }
       continue;
+    }
+
+    /* A rank in up:stopping drops each session open request until it
+     * leaves the MDSMap. If the client has no open session with such a
+     * rank and chose the rank itself (from the fragment map or at random;
+     * the callers that give use_mds also choose a random rank), send the
+     * request to an active rank. That rank forwards the request to the
+     * auth rank if necessary. After a forward to the rank, open the
+     * session and wait: the rank is the auth, and an active rank would
+     * forward the request back to it.
+     */
+    if (mds != fwd_mds && mdsmap->is_stopping(mds) &&
+	!have_open_session(mds)) {
+      mds_rank_t other = _get_random_active_mds();
+      if (other != MDS_RANK_NONE) {
+	ldout(cct, 10) << " target mds." << mds << " is "
+		       << ceph_mds_state_name(mds_state)
+		       << " and has no open session, trying mds." << other
+		       << dendl;
+	if (hash_diri) {
+	  // do not choose the rank from the fragment map again
+	  _fragmap_remove_stopped_mds(hash_diri, mds);
+	}
+	request->resend_mds = other;
+	continue;
+      }
     }
 
     // open a session?
@@ -2490,6 +2518,8 @@ int Client::make_request(MetaRequest *request,
     // did we get a reply?
     if (request->reply)
       break;
+    // only handle_client_request_forward() sets resend_mds during the wait
+    fwd_mds = request->resend_mds;
   }
 
   if (!request->reply) {
@@ -3655,6 +3685,13 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 	  kick_flushing_caps(session.get());
 	  signal_context_list(session->waiting_for_open);
 	  wake_up_session_caps(session.get(), true);
+	} else if (newstate == MDSMap::STATE_STOPPING &&
+		   session->state == MetaSession::STATE_OPENING) {
+	  /* The rank drops the session open request. Wake up the requests
+	   * that wait for the session, so that they do not wait until the
+	   * rank leaves the MDSMap (see make_request()).
+	   */
+	  signal_context_list(session->waiting_for_open);
 	}
 	connect_mds_targets(mds);
       }
@@ -19722,6 +19759,21 @@ mds_rank_t Client::_get_random_up_mds() const
     return MDS_RANK_NONE;
   std::set<mds_rank_t>::const_iterator p = up.begin();
   for (int n = rand() % up.size(); n; n--)
+    ++p;
+  return *p;
+}
+
+mds_rank_t Client::_get_random_active_mds() const
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  std::set<mds_rank_t> active;
+  mdsmap->get_active_mds_set(active);
+
+  if (active.empty())
+    return MDS_RANK_NONE;
+  auto p = active.begin();
+  for (int n = rand() % active.size(); n; n--)
     ++p;
   return *p;
 }
