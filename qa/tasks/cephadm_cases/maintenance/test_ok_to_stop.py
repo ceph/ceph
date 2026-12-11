@@ -17,17 +17,6 @@ class TestOkToStop(HostManagementTestCase):
     # ------------------------------------------------------------------
     # cluster state
     # ------------------------------------------------------------------
-    def _pgs_in_state(self, state: str) -> int:
-        summary = self.ceph_json('pg', 'stat')['pg_summary']
-        return sum(
-            s['num'] for s in summary['num_pg_by_state'] if s['name'] == state
-        )
-
-    def _all_pgs_active_clean(self) -> bool:
-        summary = self.ceph_json('pg', 'stat')['pg_summary']
-        clean = self._pgs_in_state('active+clean')
-        return clean == summary['num_pgs']
-
     def _pool_pgs_undersized(self, pool: str) -> bool:
         # The pool is empty, so its PGs never become 'degraded' (that
         # requires num_objects_degraded > 0); losing a replica only makes
@@ -111,7 +100,7 @@ class TestOkToStop(HostManagementTestCase):
         )
 
         # wait until ALL PGs across all pools reach active+clean
-        self.poll('all PGs active+clean', self._all_pgs_active_clean)
+        self.poll('all PGs active+clean', self.all_pgs_active_clean)
 
         # negative: with STANDBY_MGR_HOST's OSDs down, stopping
         # host_without_mgr would leave 1/3 replicas < min_size
@@ -146,11 +135,24 @@ class TestOkToStop(HostManagementTestCase):
         )
         self.assertIn('unsafe to stop osd', res.err)
 
+        # negative: maintenance enter runs the same ok-to-stop check, so
+        # it is refused too
+        res = self.ceph(
+            'orch', 'host', 'maintenance', 'enter', host_without_mgr,
+            check=False,
+        )
+        self.assertNotEqual(
+            res.rc,
+            0,
+            'maintenance enter unexpectedly succeeded with reduced '
+            f'redundancy: {res!r}',
+        )
+
         # let the OSDs come back (the cleanup's unset is then a no-op)
         self.ceph('osd', 'unset', 'noup')
 
         # wait until ALL PGs across all pools reach active+clean
-        self.poll('all PGs active+clean', self._all_pgs_active_clean)
+        self.poll('all PGs active+clean', self.all_pgs_active_clean)
 
         # restore verified: ok-to-stop flips back to success
         self.assertEqual(
