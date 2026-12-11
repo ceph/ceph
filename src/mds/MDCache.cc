@@ -980,6 +980,16 @@ MDSCacheObject *MDCache::get_object(const MDSCacheObjectInfo &info)
 }
 
 
+void MDCache::queue_root_journal_flush(std::string_view reason)
+{
+  if (!g_conf().get_val<bool>("mds_flush_journal_after_root_fragment")) {
+    dout(10) << __func__ << ": " << reason << ": no flush, "
+             << "mds_flush_journal_after_root_fragment is false" << dendl;
+    return;
+  }
+  mds->queue_journal_flush(reason);
+}
+
 // ====================================================================
 // consistent hash ring
 
@@ -13271,6 +13281,15 @@ void MDCache::_fragment_old_purged(dirfrag_t basedirfrag, int bits, const MDRequ
 
   finish_uncommitted_fragment(basedirfrag, EFragment::OP_FINISH);
 
+  /* The root inode object gets the new fragment tree of the root only
+   * when the log segment of the operation expires. Until then, the
+   * journal also keeps the events of the old dirfrags of the root. The
+   * recovery tools read the two. A rank with little work can keep the
+   * segment for a long time, so flush the journal.
+   */
+  if (basedirfrag.ino == CEPH_INO_ROOT)
+    queue_root_journal_flush("fragment operation on the root directory ended");
+
   if (mds->logger) {
     if (bits > 0) {
       mds->logger->inc(l_mds_dir_split);
@@ -13387,6 +13406,16 @@ void MDCache::handle_fragment_notify(const cref_t<MMDSFragmentNotify> &notify)
     }
 
     mds->queue_waiters(waiters);
+
+    /* The journal of this rank can have lumps of the dirfrags of the root
+     * that the operation replaced, for example as the context of a subtree
+     * below the root in a subtree map. "recover_dentries" would write
+     * their entries into objects that are no longer dirfrags of the root.
+     */
+    if (diri->is_root()) {
+      queue_root_journal_flush(
+        "another rank changed the dirfrags of the root directory");
+    }
   } else {
     ceph_abort();
   }

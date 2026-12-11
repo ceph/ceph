@@ -1047,6 +1047,135 @@ void MDSRank::handle_write_error_with_lock(int err)
   handle_write_error(err);
 }
 
+void MDSRank::queue_journal_flush(std::string_view reason)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+
+  switch (queued_journal_flush) {
+  case QueuedJournalFlush::QUEUED:
+    dout(10) << __func__ << ": " << reason << ": a flush is queued already"
+             << dendl;
+    return;
+  case QueuedJournalFlush::RUNNING:
+    dout(10) << __func__ << ": " << reason
+             << ": flush again after the flush in progress" << dendl;
+    queued_journal_flush_again = true;
+    return;
+  case QueuedJournalFlush::IDLE:
+    break;
+  }
+
+  if (is_stopping()) {
+    dout(10) << __func__ << ": " << reason
+             << ": no flush, the rank trims its journal when it leaves" << dendl;
+    return;
+  }
+
+  queued_journal_flush = QueuedJournalFlush::QUEUED;
+
+  /* Keep a minimum interval between the end of the last flush and the
+   * start of the next one. The first flush after a quiet time starts
+   * immediately.
+   */
+  const auto interval = g_conf().get_val<std::chrono::seconds>(
+    "mds_flush_journal_after_root_fragment_interval");
+  const auto now = mono_clock::now();
+  if (is_active() && interval.count() > 0 &&
+      queued_journal_flush_end != mono_clock::zero() &&
+      now < queued_journal_flush_end + interval) {
+    const double delay = std::chrono::duration<double>(
+      queued_journal_flush_end + interval - now).count();
+    dout(5) << __func__ << ": " << reason << ": queue a flush in " << delay
+            << "s, at the end of the minimum interval" << dendl;
+    queued_journal_flush_event = timer.add_event_after(
+      delay,
+      new LambdaContext([this](int) {
+        queued_journal_flush_event = nullptr;
+        start_queued_journal_flush();
+      }));
+    return;
+  }
+
+  auto fin = new MDSInternalContextWrapper(this,
+    new LambdaContext([this](int r) {
+      start_queued_journal_flush();
+    }));
+  if (is_active()) {
+    dout(5) << __func__ << ": " << reason << ": queue a flush" << dendl;
+    queue_waiter(fin);
+  } else {
+    dout(5) << __func__ << ": " << reason
+            << ": flush when the rank is active" << dendl;
+    wait_for_active(fin);
+  }
+}
+
+void MDSRank::cancel_queued_journal_flush()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (queued_journal_flush_event) {
+    timer.cancel_event(queued_journal_flush_event);
+    queued_journal_flush_event = nullptr;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+  }
+}
+
+void MDSRank::start_queued_journal_flush()
+{
+  ceph_assert(queued_journal_flush == QueuedJournalFlush::QUEUED);
+  /* The rank can leave up:active after the flush was queued, or become
+   * up:draining in place of up:active. C_Flush_Journal does nothing then.
+   * A rank that drains or stops trims its journal when it leaves. A new
+   * flush is not necessary: the repeat flag is set only while a flush
+   * runs, and the end of that flush cleared it.
+   */
+  if (!is_active()) {
+    dout(5) << __func__ << ": no flush: the rank is not active" << dendl;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+    return;
+  }
+  /* A queued flush can start some time after the request: at the end of
+   * the minimum interval, or when the rank becomes active. Do not start it
+   * if the operator set the option to false in that time.
+   */
+  if (!g_conf().get_val<bool>("mds_flush_journal_after_root_fragment")) {
+    dout(5) << __func__ << ": no flush: "
+            << "mds_flush_journal_after_root_fragment is false" << dendl;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+    return;
+  }
+  queued_journal_flush = QueuedJournalFlush::RUNNING;
+  dout(5) << __func__ << dendl;
+
+  auto ss = std::make_shared<std::ostringstream>();
+  auto fin = new LambdaContext([this, ss](int r) {
+    finish_queued_journal_flush(r, ss->str());
+  });
+  auto flush = new C_Flush_Journal(mdcache, mdlog, this, ss.get(), fin);
+  flush->send();
+}
+
+void MDSRank::finish_queued_journal_flush(int r, std::string_view err)
+{
+  ceph_assert(queued_journal_flush == QueuedJournalFlush::RUNNING);
+  queued_journal_flush = QueuedJournalFlush::IDLE;
+  queued_journal_flush_end = mono_clock::now();
+  if (r == 0) {
+    dout(5) << __func__ << ": the journal is flushed" << dendl;
+  } else {
+    dout(1) << "flush of the journal failed: "
+            << (err.empty() ? cpp_strerror(r) : std::string(err)) << dendl;
+  }
+  /* Request the next flush as the first one: the request tests
+   * mds_flush_journal_after_root_fragment and the minimum interval.
+   */
+  if (queued_journal_flush_again) {
+    queued_journal_flush_again = false;
+    mdcache->queue_root_journal_flush(
+      "events after the start of the last flush");
+  }
+}
+
 void *MDSRank::ProgressThread::entry()
 {
   std::unique_lock l(mds->mds_lock);

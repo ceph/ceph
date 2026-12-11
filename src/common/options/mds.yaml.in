@@ -1155,6 +1155,45 @@ options:
   fmt_desc: Ceph will verify directory fragmentation invariants
     when convenient (developers only).
   with_legacy: true
+- name: mds_flush_journal_after_root_fragment
+  type: bool
+  level: dev
+  desc: flush the journal when the dirfrags of the root directory change
+  long_desc: An MDS rank flushes its journal when a fragment operation on the
+    root directory ends, when the root rank gathers a change of the fragment
+    tree of the root directory, when a rank learns of a fragment operation on
+    the root directory, and when a rank exports a dirfrag of the root
+    directory. Then the root inode object has the current fragment tree, and
+    the journal has no events of the old dirfrags. Tests set this option to
+    false to keep the fragment tree only in the journal. When the option
+    becomes false, a queued flush does not start, and a flush that runs
+    continues to its end.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_flush_journal_after_root_fragment_interval
+- name: mds_flush_journal_after_root_fragment_interval
+  type: secs
+  level: dev
+  desc: minimum interval between two journal flushes after a change of the
+    dirfrags of the root directory
+  long_desc: An MDS rank starts a journal flush of
+    mds_flush_journal_after_root_fragment no earlier than this interval after
+    the end of its last such flush. A request in the interval starts one flush
+    when the interval ends, unless mds_flush_journal_after_root_fragment is
+    false at that time. The first flush after a quiet time starts
+    immediately. 0 means no interval.
+  default: 10
+  min: 0
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_flush_journal_after_root_fragment
 - name: mds_debug_auth_pins
   type: bool
   level: dev

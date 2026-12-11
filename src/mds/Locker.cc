@@ -5447,6 +5447,20 @@ void Locker::scatter_writebehind_finish(ScatterLock *lock, MutationRef& mut)
   if (lock->is_stable())
     lock->finish_waiters(ScatterLock::WAIT_STABLE);
 
+  /* The root rank gathered a change of the fragment tree of the root from
+   * another rank, for example a split or a merge of a dirfrag of the
+   * root that the other rank owns, or the resolve after a journal reset
+   * changed the tree (MDCache::mark_root_fragtree_dirty()). The root
+   * inode object gets the new fragment tree only when the log segment of
+   * this event expires. A root rank with little work can keep the segment
+   * for a long time, so flush the journal. The event is safe and the root
+   * inode is dirty in its segment here.
+   */
+  if (lock->get_type() == CEPH_LOCK_IDFT && in->is_root()) {
+    mds->mdcache->queue_root_journal_flush(
+      "fragment tree of the root directory changed");
+  }
+
   //scatter_eval_gather(lock);
 }
 

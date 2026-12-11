@@ -997,6 +997,7 @@ void MDSDaemon::suicide()
   }
   if (mds_rank) {
     mds_rank->cancel_shutdown_tick();
+    mds_rank->cancel_queued_journal_flush();
   }
 
   clean_up_admin_socket();

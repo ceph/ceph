@@ -263,6 +263,14 @@ class MDCache {
     return export_ephemeral_random_config;
   }
 
+  /**
+   * Queue a flush of the journal because the dirfrags of the root changed
+   * (see MDSRank::queue_journal_flush()). Do nothing when
+   * mds_flush_journal_after_root_fragment is false: then a test can keep
+   * the fragment tree of the root only in the journal.
+   */
+  void queue_root_journal_flush(std::string_view reason);
+
   bool get_symlink_recovery(void) const {
     return symlink_recovery;
   }

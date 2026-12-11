@@ -250,6 +250,34 @@ class MDSRank {
 
     void update_mlogger();
 
+    /* Start the procedure of the "flush journal" command, and do not
+     * wait for it. MDCache::queue_root_journal_flush() calls this when the
+     * dirfrags of the root directory change: on the rank that did a
+     * fragment operation on a dirfrag of the root, on the root rank after
+     * it journals a change of the fragment tree of the root that it
+     * gathered from another rank or that its resolve after a journal
+     * reset made, on a rank that gets the notify of a
+     * fragment operation on the root, and on a rank after its export of a
+     * dirfrag of the root ends. Then the root inode object gets the new
+     * fragment tree, and the journals no longer have the old dirfrags.
+     *
+     * A rank that is not active yet starts the flush when it becomes
+     * active. A rank that stops or drains does not flush. A call while a
+     * flush runs causes one more flush after it, because the first flush
+     * does not cover the new events.
+     *
+     * A flush starts no earlier than
+     * mds_flush_journal_after_root_fragment_interval after the end of the
+     * last flush of this function. A call in that interval starts one
+     * flush when the interval ends. A fragment operation on the root can
+     * occur often, for example when the balancer splits and merges a hot
+     * root: the interval limits the number of flushes.
+     *
+     * A queued flush does not start if mds_flush_journal_after_root_fragment
+     * is false when the flush is about to start. A flush that runs ends.
+     */
+    void queue_journal_flush(std::string_view reason);
+
     void queue_waiter(MDSContext *c) {
       finished_queue.push_back(c);
       progress_thread.signal();
@@ -287,6 +315,10 @@ class MDSRank {
      * shutdown_tick()). Call it with mds_lock held.
      */
     void cancel_shutdown_tick();
+    /* Cancel the timer event of a flush that queue_journal_flush()
+     * delayed. Call it with mds_lock held.
+     */
+    void cancel_queued_journal_flush();
 
     /**
      * Call this periodically if inside a potentially long running piece
@@ -685,6 +717,17 @@ class MDSRank {
     double inject_journal_corrupt_dentry_first = 0.0;
 private:
     bool send_status = true;
+
+    // State of the flush of queue_journal_flush()
+    enum class QueuedJournalFlush { IDLE, QUEUED, RUNNING };
+    QueuedJournalFlush queued_journal_flush = QueuedJournalFlush::IDLE;
+    bool queued_journal_flush_again = false;
+    // timer event that starts a queued flush after the minimum interval
+    Context *queued_journal_flush_event = nullptr;
+    // end of the last flush of queue_journal_flush(), zero before it
+    mono_time queued_journal_flush_end = mono_clock::zero();
+    void start_queued_journal_flush();
+    void finish_queued_journal_flush(int r, std::string_view err);
 
     // The metadata pool won't change in the whole life time of the fs,
     // with this we can get rid of the mds_lock in many places too.
