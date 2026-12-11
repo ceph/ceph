@@ -134,11 +134,11 @@ namespace rgw { namespace cksum {
     };
 
     Cksum(Type _type = Type::none)
-      : type(_type), flags(FLAG_V2)
+      : type(_type), digest{}, flags(FLAG_V2)
     {}
 
     Cksum(Type _type, const char* _data, CtorStyle style)
-      : type(_type), flags(FLAG_V2)
+      : type(_type), digest{}, flags(FLAG_V2)
     {
       const auto& ckd = checksums[uint16_t(type)];
       switch (style) {
