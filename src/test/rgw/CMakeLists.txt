@@ -10,7 +10,7 @@ set(CMAKE_JOB_POOL_LINK heavy_link_job_pool)
 function(add_catch2_test_rgw test_name)
 add_catch2_test(${test_name}
  ${ARGV1}
- EXTRA_LIBS rgw_common ${rgw_libs}
+ EXTRA_LIBS librados ceph-common ${EXTRALIBS} rgw_common ${rgw_libs}
  EXTRA_INCS ${rgw_incs}
  EXTRA_INCS "SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw")
 endfunction()
