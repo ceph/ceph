@@ -20,7 +20,52 @@ from tasks.workunit import task as workunit
 log = logging.getLogger(__name__)
 
 
-class TestJournalRepair(CephFSTestCase):
+class RootDirfragAuthMixin(object):
+    """
+    Helpers for the tests of the journal with a fragmented root directory.
+    """
+
+    def _mds_ids_in_fsmap(self):
+        """
+        Return the names of the MDS daemons in the FSMap: the daemons that
+        run and send beacons to the monitors.
+        """
+        return sorted(info['name'] for info in self.fs.status().get_all())
+
+    def _set_mds_config(self, key, value):
+        """
+        Set the option `key` of the MDS in the monitors, and wait until each
+        MDS uses the value. None removes the setting.
+
+        A cleanup removes the setting when the test ends.
+        """
+        if value is None:
+            self.config_rm('mds', key)
+            value = self.config_get('mds', key)
+        else:
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+
+        def same(a, b):
+            try:
+                return float(a) == float(b)
+            except ValueError:
+                return str(a).lower() == str(b).lower()
+
+        # An MDS that is not in the FSMap, for example after a respawn,
+        # reads the value of the monitors when it starts.
+        def in_use():
+            try:
+                return all(
+                    same(self.fs.mds_tell(["config", "get", key],
+                                          mds_id=mds_id)[key], value)
+                    for mds_id in self._mds_ids_in_fsmap())
+            except CommandFailedError:
+                return False
+        self.wait_until_true(in_use, timeout=30, period=1)
+
+
+class TestJournalRepair(RootDirfragAuthMixin, CephFSTestCase):
     MDSS_REQUIRED = 2
 
     def test_inject_to_empty(self):
@@ -482,6 +527,142 @@ wait
             return on_disk == sorted(leaves) and pos != expire_pos
         self.wait_until_true(flushed, timeout=60, period=2)
 
+    def _wait_inode_object_leaves(self, root, leaves, what, timeout=60):
+        """
+        Wait until the root inode object on disk has a fragment tree with
+        the leaves `leaves`, at most `timeout` seconds, with no other
+        activity.
+        """
+        start = time.time()
+
+        def written():
+            on_disk = sorted(root.inode_object_leaves())
+            log.info(f"root inode object: leaves {on_disk}")
+            return on_disk == sorted(leaves)
+        self.wait_until_true(written, timeout=timeout, period=2)
+        log.info(f"the root inode object has the fragment tree "
+                 f"{time.time() - start:.1f}s after the {what}")
+
+    def _wait_fragment_end(self, rank, counter, before):
+        """
+        Wait until the perf counter `counter` ("dir_split" or "dir_merge")
+        of `rank` is more than `before`. The rank counts a fragment
+        operation when it ends. Until then, the MDS refuses a new operation
+        on the same dirfrags.
+        """
+        self.wait_until_true(
+            lambda: self.fs.rank_tell(["perf", "dump", "mds"],
+                                      rank=rank)['mds'][counter] > before,
+            timeout=60, period=1)
+
+    # Lines of the MDS log, at debug level 5, of an automatic journal flush
+    # that waits for the end of the minimum interval, and of a queued flush
+    # that does not start because the flush is off.
+    DELAYED_FLUSH_LINE = "at the end of the minimum interval"
+    NO_FLUSH_LINE = "no flush: mds_flush_journal_after_root_fragment is false"
+
+    def _mds_log_count(self, rank, pattern):
+        """
+        Count the lines that match `pattern` in the log file of the MDS of
+        `rank`. The daemon gives the path of its log file, because the path
+        is not the same with teuthology and with vstart_runner.py.
+        """
+        name = self.fs.get_rank(rank=rank)['name']
+        log_file = self.fs.rank_tell(['config', 'get', 'log_file'],
+                                     rank=rank)['log_file']
+        remote = self.fs.mon_manager.find_remote('mds', name)
+        out = remote.run(args=['grep', '-c', pattern, log_file],
+                         stdout=StringIO(), check_status=False)
+        return int(out.stdout.getvalue().strip() or 0)
+
+    def _mds_log_level(self, rank, level):
+        """
+        Make the MDS of `rank` write the lines of debug level `level` to
+        its log file, if its level is lower. setUp() of the next test
+        restarts the MDS daemons, which removes the setting.
+        """
+        value = self.fs.rank_tell(["config", "get", "debug_mds"],
+                                  rank=rank)["debug_mds"]
+        if int(value.split("/")[0]) < level:
+            self.fs.rank_tell(["config", "set", "debug_mds", str(level)],
+                              rank=rank)
+
+    def test_flush_interval_after_root_fragment(self):
+        """
+        That a rank flushes its journal after a second fragment operation
+        on the root also when the operation ends in the minimum interval
+        between two automatic flushes
+        (mds_flush_journal_after_root_fragment_interval, default value).
+        The rank splits the root, and merges it when the split ends: the
+        flush after the merge waits for the end of the interval, and the
+        root inode object has the final fragment tree at most the interval
+        and 20 seconds after the end of the merge.
+        """
+        FragmentedRoot.configure(self)
+        interval = float(self.fs.get_config(
+            "mds_flush_journal_after_root_fragment_interval",
+            service_type="mds"))
+        self.assertGreater(interval, 0)
+        self._mds_log_level(0, 5)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        delayed = self._mds_log_count(0, self.DELAYED_FLUSH_LINE)
+        counters = self.fs.rank_tell(["perf", "dump", "mds"], rank=0)['mds']
+        root.split()
+        self._wait_fragment_end(0, "dir_split", counters['dir_split'])
+        self.fs.rank_tell(["dirfrag", "merge", "/", "0/0"], rank=0)
+        self._wait_fragment_end(0, "dir_merge", counters['dir_merge'])
+        self._wait_inode_object_leaves(root, ["0/0"], "merge",
+                                       timeout=interval + 20)
+        self.assertGreater(self._mds_log_count(0, self.DELAYED_FLUSH_LINE),
+                           delayed, "no flush waited for the interval")
+
+    def test_no_delayed_flush_after_option_off(self):
+        """
+        That a rank does not start a flush that waits for the end of the
+        minimum interval when mds_flush_journal_after_root_fragment becomes
+        false before that end. The rank splits the root, and merges it when
+        the split ends. The flush after the merge waits for the end of the
+        interval, and the test sets the option to false before that end.
+        Then the rank logs that it starts no flush, and the root inode
+        object keeps the fragment tree of the split.
+        """
+        FragmentedRoot.configure(self)
+        interval = 30
+        self._set_mds_config(
+            'mds_flush_journal_after_root_fragment_interval', interval)
+        self._mds_log_level(0, 5)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        delayed = self._mds_log_count(0, self.DELAYED_FLUSH_LINE)
+        no_flush = self._mds_log_count(0, self.NO_FLUSH_LINE)
+        counters = self.fs.rank_tell(["perf", "dump", "mds"], rank=0)['mds']
+        root.split()
+        leaves = [f['str'] for f in root.leaves]
+        self._wait_fragment_end(0, "dir_split", counters['dir_split'])
+        # The flush after the split starts immediately, and its end starts
+        # the interval. The flush writes the root inode object before it
+        # ends, so the interval starts at most one poll before the test
+        # sees the tree.
+        self._wait_inode_object_leaves(root, leaves, "split")
+        split_written = time.time()
+
+        self.fs.rank_tell(["dirfrag", "merge", "/", "0/0"], rank=0)
+        self._wait_fragment_end(0, "dir_merge", counters['dir_merge'])
+        self.wait_until_true(
+            lambda: self._mds_log_count(0, self.DELAYED_FLUSH_LINE) > delayed,
+            timeout=30, period=1)
+        self._set_mds_config('mds_flush_journal_after_root_fragment', 'false')
+        # The option must be off before the end of the interval
+        self.assertLess(time.time() - split_written, interval - 5)
+
+        self.wait_until_true(
+            lambda: self._mds_log_count(0, self.NO_FLUSH_LINE) > no_flush,
+            timeout=interval + 10, period=2)
+        self.assertEqual(sorted(root.inode_object_leaves()), sorted(leaves))
+
     def test_recover_dentries_fragmented_root(self):
         """
         That "recover_dentries" writes the entries of a fragmented root from
@@ -535,6 +716,54 @@ wait
         self.mount_a.mount_wait()
         root.validate(self)
         root2.validate(self)
+        root.check_new_files(self)
+
+    def test_recover_dentries_root_fragtree_in_journal(self):
+        """
+        That "recover_dentries" writes the fragment tree of the root from the
+        journal into the root inode object, and that after a journal reset
+        the MDS opens each dirfrag of a fragmented root.
+
+        This test protects the part of recover_dentries that writes the root
+        inode. The MDS does not flush its journal after the split here
+        (mds_flush_journal_after_root_fragment is false), so the fragment
+        tree of the split is only in the journal when the file system fails.
+        A rank that fails before the automatic flush ends leaves this state.
+        In test_recover_dentries_fragmented_root the automatic flush writes
+        the root inode object before the tool runs.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds_flush_journal_after_root_fragment', 'false')
+        self.addCleanup(self.config_rm, 'mds',
+                        'mds_flush_journal_after_root_fragment')
+        self.fs.set_joinable(False) # no unintended failover
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        leaves = sorted(f['str'] for f in root.leaves)
+        self.mount_a.umount_wait()
+
+        # Do not flush the journal: the fragment tree of the root is only in
+        # the journal
+        self.fs.fail()
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        self.fs.journal_tool(["event", "recover_dentries", "summary"], 0, quiet=True)
+        self.assertEqual(sorted(root.inode_object_leaves()), leaves)
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool(["0", "reset", "session"])
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")), leaves)
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
         root.check_new_files(self)
 
     def test_table_tool(self):
