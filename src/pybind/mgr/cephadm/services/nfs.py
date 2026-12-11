@@ -91,20 +91,7 @@ class NFSService(CephService):
 
     def fence(self, service_name: str, daemon_id: str) -> None:
         logger.info(f'Fencing old nfs.{daemon_id}')
-
-        rados_user = self.get_daemon_user(service_name, daemon_id)
-        entity = self.get_auth_entity(daemon_id, rados_user=rados_user)
-
-        # as new auth entity is common across cluster, we will need to delete it for last daemon
-        if rados_user == service_name and self.mgr.cache.get_daemons_by_service(service_name):
-            logger.debug(f'Not removing key for {entity} as daemons still exists')
-            return
-
-        logger.info(f'Removing key for {entity}')
-        ret, out, err = self.mgr.mon_command({
-            'prefix': 'auth rm',
-            'entity': entity,
-        })
+        self.remove_nfs_keyring(service_name, daemon_id)
 
         # TODO: block/fence this entity (in case it is still running somewhere)
 
@@ -733,9 +720,13 @@ class NFSService(CephService):
         rados_user = self.get_daemon_user(service_name, daemon_id)
         entity = self.get_auth_entity(daemon_id, rados_user=rados_user)
 
-        # as new auth entity is common across cluster, we will need to delete it for last daemon
-        if rados_user == service_name and self.mgr.cache.get_daemons_by_service(service_name):
-            logger.debug(f'Not removing key for {entity} as daemons still exists')
+        # The entity is shared by all daemons of the service. Keep it while the
+        # service exists, since a replacement daemon may not be in the cache yet;
+        # purge() removes it once the service is deleted.
+        if rados_user == service_name and (
+                service_name in self.mgr.spec_store.active_specs
+                or self.mgr.cache.get_daemons_by_service(service_name)):
+            logger.debug(f'Not removing key for {entity} as service still uses it')
             return
 
         logger.info(f'Removing key for {entity}')
@@ -790,6 +781,10 @@ class NFSService(CephService):
     def purge(self, service_name: str) -> None:
         # Clear after all daemons are gone (post_remove already cleaned keys).
         self._clear_legacy_nfs_store_markers(service_name)
+        self.mgr.mon_command({
+            'prefix': 'auth rm',
+            'entity': self.get_auth_entity('', rados_user=service_name),
+        })
 
         if service_name not in self.mgr.spec_store:
             return
