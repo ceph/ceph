@@ -2724,3 +2724,450 @@ class TestDrainRank0(DrainTestCase):
             self.assertEqual(self.fs.rank_tell(["damage", "ls"], rank=rank),
                              [])
         self._check_rank0_subtrees()
+
+
+class TestDrainQuiesce(DrainTestCase):
+    """
+    Quiesce sets during a drain. A daemon in up:draining is a member of the
+    quiesce db cluster. No rank exports or fragments a dirfrag on the path
+    of a quiesce root (from / to the root) while the set is not released.
+    The other subtrees of a draining rank move during the hold, and the
+    drain ends after the release. A draining rank that has no metadata on
+    the path of a set leaves, and the set stays QUIESCED.
+    """
+
+    # A writer that is not below a quiesce root can wait some seconds for
+    # the freeze of an export. It must not wait for the complete hold.
+    MAX_GAP = 10
+    HOLD = 30
+
+    @staticmethod
+    def _done_in(times, start, end):
+        return [t for t in times if start < t < end]
+
+    def _set_state(self, set_id):
+        status, out = self._quiesce_db("--set-id", set_id, "--query")
+        self.assertEqual(status, 0, f"query of {set_id}: {out}")
+        return out['sets'][set_id]['state']['name']
+
+    def _release_state(self, set_id):
+        """
+        Release the set and return its state.
+        """
+        status, out = self._quiesce_db("--set-id", set_id, "--release",
+                                       "--await")
+        self.assertEqual(status, 0, f"release of {set_id}: {out}")
+        self._quiesce_set_ids.remove(set_id)
+        return out['sets'][set_id]['state']['name']
+
+    def _check_held(self, rank, paths, seconds):
+        """
+        For `seconds`, check that the rank stays in up:draining and stays
+        auth for each subtree of `paths`.
+        """
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.assertEqual(self._rank_state(rank), "up:draining")
+            auth = self._auth_paths(rank)
+            for path in paths:
+                self.assertIn(path, auth, f"rank {rank} exported {path}")
+            time.sleep(2)
+
+    def _root_frag_of(self, rank, name):
+        """
+        Return the dirfrag of the root, from the cache of `rank`, that holds
+        the dentry `name`, or None if the cache of `rank` does not have the
+        dentry.
+        """
+        dirs = self.fs.rank_asok(['dump', 'dir', '/', 'true'], rank=rank)
+        for d in dirs:
+            for dn in d.get('dentries', []):
+                if dn['path'].strip("/") == name:
+                    log.info(f"rank {rank}: dentry {name} is in the root "
+                             f"dirfrag {d['dirfrag']}")
+                    return d['dirfrag']
+        return None
+
+    def _stop_writers(self, writers):
+        return {path: self._stop_progress_writer(path, w)
+                for path, w in writers.items()}
+
+    def _check_writers(self, times, blocked, free, t_q, t_rel):
+        """
+        Check that the writers of `blocked` (below a quiesce root) made a
+        create before the quiesce and no create in the hold, and that the
+        writers of `free` had no long gap.
+        """
+        for path in blocked:
+            self.assertNotEqual([t for t in times[path] if t < t_q], [],
+                                f"the writer in {path} did not start")
+            self.assertEqual(self._done_in(times[path], t_q + 1, t_rel), [],
+                             f"the writer in {path} was not blocked")
+        for path in free:
+            gap = self._longest_gap(times[path], t_q, t_rel)
+            log.info(f"writer in {path}: longest gap {gap:.1f}s in the hold")
+            self.assertLess(gap, self.MAX_GAP, f"the writer in {path} waited")
+
+    def test_quiesce_while_draining(self):
+        """
+        Rank 2 is in up:draining, and its daemon is a member of the quiesce
+        db cluster. A set on a directory of rank 2 reaches QUIESCED, and a
+        writer below the quiesce root is blocked. Rank 2 keeps the subtree
+        that holds the quiesce root until the release; its other subtree
+        leaves. Then the drain ends.
+        """
+        self._setup_ranks(3)
+        self._make_dir("h/w", files=5)
+        self._make_dir("h/other", files=5)
+        self._make_dir("b", files=10)
+        self._pin("b", 2)
+        writers = {p: self._start_progress_writer(p)
+                   for p in ("h/w", "h/other")}
+        hold = self._hold_draining(2, path="h")
+        mdsmap = self._mdsmap()
+        self.assertIn(self._rank_gid(2, mdsmap), mdsmap['qdb_cluster'])
+        self.wait_until_true(lambda: not self._is_auth("/b", 2), timeout=120,
+                             period=1)
+
+        self._quiesce("/h/w", "w")
+        t_q = self._client_time()
+        self._check_held(2, ["/h"], 10)
+        # the second set holds the drain alone
+        self._release(hold)
+        self._check_held(2, ["/h"], 15)
+        mdsmap = self._mdsmap()
+        self.assertIn(self._rank_gid(2, mdsmap), mdsmap['qdb_cluster'])
+        t_rel = self._client_time()
+        self._release("w")
+        # Writers in the directories of the rank make its exports fail and
+        # try again at each tick: stop them before the wait.
+        times = self._stop_writers(writers)
+        self._wait_drained(2)
+
+        self._check_writers(times, ["h/w"], ["h/other"], t_q, t_rel)
+        self.mount_a.run_shell_payload("test $(cat b/f10) = 10")
+
+    def _quiesce_then_drain(self, nested):
+        """
+        Quiesce a directory of rank 2, then drain rank 2. Rank 2 exports
+        its other subtree in the hold, and keeps the subtrees on the path
+        of the quiesce root. A writer below the quiesce root is blocked; a
+        writer in the same subtree, but not below the root, has no long
+        gap. The drain ends after the release.
+        """
+        self._setup_ranks(3)
+        root = "a/n/q" if nested else "a/q"
+        self._make_dir(f"{root}/s0", files=20)
+        self._make_dir("a/other", files=10)
+        self._make_dir("b", files=10)
+        held = ["/a"]
+        self._pin("a", 2)
+        if nested:
+            self._pin("a/n", 2)
+            held.append("/a/n")
+        self._pin("b", 2)
+        writers = {p: self._start_progress_writer(p)
+                   for p in (f"{root}/s0", "a/other")}
+        time.sleep(3)
+
+        self._quiesce(f"/{root}", "q")
+        t_q = self._client_time()
+        self._drain(2)
+        self._wait_rank_state(2, "up:draining")
+        self.wait_until_true(lambda: not self._is_auth("/b", 2), timeout=120,
+                             period=1)
+        self._check_held(2, held, self.HOLD)
+        t_rel = self._client_time()
+        self._release("q")
+        # Writers in the directories of the rank make its exports fail and
+        # try again at each tick: stop them before the wait.
+        times = self._stop_writers(writers)
+        self._wait_drained(2)
+
+        self._check_writers(times, [f"{root}/s0"], ["a/other"], t_q, t_rel)
+        self.mount_a.run_shell_payload(
+            f"test $(cat {root}/s0/f20) = 20 && test $(cat b/f10) = 10")
+
+    def test_quiesce_then_drain(self):
+        self._quiesce_then_drain(nested=False)
+
+    def test_quiesce_nested_subtree_then_drain(self):
+        self._quiesce_then_drain(nested=True)
+
+    def test_quiesce_then_drain_rank0(self):
+        """
+        Quiesce /a/q, then drain rank 0. The dirfrag of the root that holds
+        the dentry "a" is on the path of the quiesce root: rank 0 does not
+        split the root and does not export it in the hold. Writers in the
+        root and in /c have no long gap. After the release rank 0 moves the
+        root dirfrags to the other ranks.
+        """
+        self._setup_ranks(3)
+        names = self._make_root_entries(count=20)
+        self._make_dir("a/q/s0", files=20)
+        self._make_dir("c", files=5)
+        writers = {p: self._start_progress_writer(p)
+                   for p in (".", "c", "a/q/s0")}
+        time.sleep(3)
+
+        self._quiesce("/a/q", "q")
+        t_q = self._client_time()
+        watcher = self._watch_cluster_log()
+        self._drain(0)
+        deadline = time.time() + self.HOLD
+        while time.time() < deadline:
+            self.assertEqual(self._root_leaves(), ["0/0"])
+            self.assertEqual(self._root_frags(0), ["0x1"])
+            self.assertEqual(self._rank_state(0), "up:active")
+            time.sleep(2)
+        t_rel = self._client_time()
+        self._release("q")
+        self._wait_root_drained()
+        self._wait_cluster_log(watcher, self.ROOT_DRAINED)
+
+        times = self._stop_writers(writers)
+        self._check_writers(times, ["a/q/s0"], [".", "c"], t_q, t_rel)
+        self._check_root_entries(names)
+
+    def test_quiesce_while_rank0_drains(self):
+        """
+        Drain rank 0, and quiesce /a/q when rank 0 has split the root. The
+        set reaches QUIESCED, and a writer below the quiesce root is
+        blocked. In the hold rank 0 keeps the root dirfrag on the path of
+        the quiesce root, the other root dirfrags leave, and a writer in /c
+        has no long gap. After the release rank 0 moves the last root
+        dirfrag, and the cluster log has the "drained" line.
+        """
+        self._setup_ranks(3)
+        names = self._make_root_entries(count=40)
+        self._make_dir("a/q/s0", files=20)
+        self._make_dir("c", files=5)
+        writers = {p: self._start_progress_writer(p) for p in ("c", "a/q/s0")}
+        time.sleep(3)
+
+        watcher = self._watch_cluster_log()
+        self._drain(0)
+        self.wait_until_true(lambda: self._root_frags(0) != ["0x1"],
+                             timeout=120, period=0.2)
+        self._quiesce("/a/q", "q")
+        t_q = self._client_time()
+        if self._root_frags(0) == []:
+            self.skipTest("rank 0 moved all root dirfrags before the set "
+                          "was QUIESCED")
+        self.wait_until_true(lambda: len(self._root_frags(0)) == 1,
+                             timeout=self.HOLD, period=2)
+        # The root dirfrag that rank 0 keeps is the one on the path of the
+        # quiesce root: the one that holds the dentry "a".
+        kept = self._root_frags(0)
+        self.assertEqual(kept, [self._root_frag_of(0, "a")])
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            self.assertEqual(self._root_frags(0), kept)
+            self.assertEqual(self._rank_state(0), "up:active")
+            time.sleep(2)
+        self.assertFalse(self._cluster_log_has(watcher, self.ROOT_DRAINED))
+        t_rel = self._client_time()
+        self._release("q")
+        self._wait_root_drained()
+        self._wait_cluster_log(watcher, self.ROOT_DRAINED)
+
+        times = self._stop_writers(writers)
+        self._check_writers(times, ["a/q/s0"], ["c"], t_q, t_rel)
+        self._check_root_entries(names)
+
+    def test_drain_with_quiesce_on_other_rank(self):
+        """
+        A set is QUIESCED with its root on rank 0, then rank 2 drains. Rank
+        2 has no metadata on the path of the set: it ends its drain in the
+        hold, and its daemon is not replaced. The set stays QUIESCED, a
+        writer below the root stays blocked, and the release gives
+        RELEASED.
+        """
+        self._setup_ranks(3)
+        self._make_dir("q/p0/s0", files=10)
+        self._pin("q/p0", 0, wait=False)
+        self._make_dir("w2", files=10)
+        self._pin("w2", 2)
+        writers = {p: self._start_progress_writer(p)
+                   for p in ("q/p0/s0", "w2")}
+        time.sleep(3)
+
+        self._quiesce("/q/p0", "qb")
+        t_q = self._client_time()
+        gid2 = self._rank_gid(2)
+        first_epoch = self._fsmap_epoch()
+        self._drain(2)
+        self._wait_drained(2, timeout=120)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            self.assertEqual(self._set_state("qb"), "QUIESCED")
+            time.sleep(2)
+        t_rel = self._client_time()
+        self.assertEqual(self._release_state("qb"), "RELEASED")
+
+        history = self._rank_history(2, first_epoch)
+        self.assertEqual({gid for _, gid, _ in history if gid is not None},
+                         {gid2})
+        times = self._stop_writers(writers)
+        self._check_writers(times, ["q/p0/s0"], [], t_q, t_rel)
+        self.mount_a.run_shell_payload("test $(cat w2/f10) = 10")
+
+    def test_drain_with_quiescing_set(self):
+        """
+        Rank 2 drains and leaves while a set is QUIESCING. The set does not
+        wait for the rank that left: it reaches QUIESCED, and the release
+        gives RELEASED.
+        """
+        self._setup_ranks(3)
+        for i in range(3):
+            self._make_dir(f"q/p0/s{i}", files=5)
+        # Each level of the tree waits for the delay on rank 0. The setUp of
+        # the next test restarts the daemons, which removes the setting.
+        self.fs.rank_tell(["config", "set", "mds_cache_quiesce_delay",
+                           "10000"], rank=0)
+        self._quiesce_set_ids.append("qs")
+        status, out = self._quiesce_db("/q", "--set-id", "qs", "--timeout",
+                                       "300", "--expiration", "3600")
+        self.assertEqual(status, 0, f"quiesce of /q: {out}")
+        self.assertEqual(self._set_state("qs"), "QUIESCING")
+
+        self._drain(2)
+        self._wait_drained(2, timeout=120)
+        state = self._set_state("qs")
+        if state != "QUIESCING":
+            self.skipTest(f"the set was {state} before rank 2 left")
+        status, out = self._quiesce_db("--set-id", "qs", "--await")
+        self.assertEqual(status, 0, f"await of qs: {out}")
+        self.assertEqual(out['sets']['qs']['state']['name'], "QUIESCED")
+        self.assertEqual(self._release_state("qs"), "RELEASED")
+
+    def _strays(self, rank):
+        return self.fs.rank_asok(['perf', 'dump', 'mds_cache'],
+                                 rank=rank)['mds_cache']['num_strays']
+
+    def _has_root_inode(self, rank):
+        """
+        True if the cache of the rank holds the root inode.
+        """
+        try:
+            out = self.fs.rank_asok(['dump', 'inode', '1'], rank=rank)
+        except CommandFailedError:
+            return False
+        return bool(out)
+
+    def _stray_on_rank2_without_session(self):
+        """
+        Make a stray on rank 2 that has a remote link on rank 0, and move
+        the other metadata of rank 2 to rank 0. At the end the client has
+        no session with rank 2 and is unmounted. A session would keep the
+        root inode in the cache of rank 2: rank 2 gives caps on its replica
+        of the root to the client.
+        """
+        self._make_dir("q/s0", files=10)
+        self._pin("q", 0, wait=False)
+        self._make_dir("w2", files=1)
+        self._make_dir("l", files=1)
+        self._pin("w2", 2)
+        self._pin("l", 0, wait=False)
+        self.mount_a.run_shell_payload("echo data > w2/orig && "
+                                       "ln w2/orig l/link")
+        # Empty the cache of rank 2. Else it reintegrates the stray when
+        # the unlink ends.
+        self.mount_a.umount_wait()
+        self.fs.rank_asok(['flush', 'journal'], rank=2)
+        self.fs.rank_asok(['cache', 'drop'], rank=2)
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["rm", "-f", "w2/orig"])
+        self.wait_until_equal(lambda: self._strays(2), expect_val=1,
+                              timeout=60, reject_fn=lambda x: x > 1)
+
+        self._pin("w2", 0)
+        self.wait_until_true(
+            lambda: [path for path in self._auth_paths(2)
+                     if not path.startswith("~mds")] == [],
+            timeout=60, period=1)
+        self.mount_a.umount_wait()
+        self.assertEqual(self._strays(2), 1)
+        self.assertEqual(self.fs.rank_asok(['session', 'ls'], rank=2), [])
+        self.fs.rank_asok(['flush', 'journal'], rank=2)
+
+    def test_new_set_on_draining_rank_without_root(self):
+        """
+        Rank 2 drains. It has no client session and no auth subtree other
+        than its MDS directory, and it cannot finish the migration of its
+        stray: mds_log_pause stops its journal. It removes the root inode
+        from its cache. A new set that starts then reaches QUIESCED: rank 2
+        is a member, and it has no metadata below the quiesce root.
+        """
+        self._setup_ranks(3)
+        self._stray_on_rank2_without_session()
+
+        name2 = self._rank_name(2)
+        self.fs.mds_asok(['config', 'set', 'mds_log_pause', 'true'],
+                         mds_id=name2)
+        try:
+            self._drain(2)
+            self._wait_rank_state(2, "up:draining", timeout=60)
+            self.wait_until_true(lambda: not self._has_root_inode(2),
+                                 timeout=120, period=1)
+            mdsmap = self._mdsmap()
+            info = self._rank_info(2, mdsmap)
+            self.assertEqual(info['state'], "up:draining")
+            self.assertIn(info['gid'], mdsmap['qdb_cluster'])
+
+            self._quiesce("/q", "nr")
+            self.assertEqual(self._rank_state(2), "up:draining")
+            self.assertFalse(self._has_root_inode(2))
+        finally:
+            self.fs.mds_asok(['config', 'set', 'mds_log_pause', 'false'],
+                             mds_id=name2)
+        self._wait_drained(2)
+        self.assertEqual(self._set_state("nr"), "QUIESCED")
+        self.assertEqual(self._release_state("nr"), "RELEASED")
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("test $(cat l/link) = data")
+
+    def test_quiesce_sets_during_drain(self):
+        """
+        Sets one after the other, each held for a short time, on a root in
+        a subtree of the draining rank. No daemon aborts, and the drain
+        ends in a bounded time after the last set.
+        """
+        self._setup_ranks(3)
+        self._make_dir("a/q/s0", files=20)
+        self._make_dir("a/other", files=10)
+        self._make_dir("b", files=10)
+        self._pin("a", 2)
+        self._pin("b", 2)
+        writer = self._start_progress_writer("a/other")
+        gids = {r: self._rank_gid(r) for r in (0, 1, 2)}
+        first_epoch = self._fsmap_epoch()
+
+        self._drain(2)
+        self._wait_rank_state(2, "up:draining")
+        deadline = time.time() + 60
+        n = 0
+        drained_during_sets = False
+        while time.time() < deadline:
+            self._quiesce("/a/q", f"seq{n}", timeout=60)
+            time.sleep(1)
+            self._release(f"seq{n}")
+            drained_during_sets |= self._is_drained(2)
+            n += 1
+            time.sleep(1)
+        t_last = time.time()
+        self._wait_drained(2, timeout=120)
+        log.info(f"{n} sets; rank 2 drained {time.time() - t_last:.1f}s "
+                 f"after the last set; drained between two sets: "
+                 f"{drained_during_sets}")
+
+        mdsmap = self._mdsmap()
+        for r in (0, 1):
+            self.assertEqual(self._rank_gid(r, mdsmap), gids[r],
+                             f"the daemon of rank {r} was replaced")
+        history = self._rank_history(2, first_epoch)
+        self.assertEqual({gid for _, gid, _ in history if gid is not None},
+                         {gids[2]})
+        self._stop_progress_writer("a/other", writer)
+        self.mount_a.run_shell_payload(
+            "test $(cat a/q/s0/f20) = 20 && test $(cat b/f10) = 10")
