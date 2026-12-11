@@ -1685,14 +1685,35 @@ class FilesystemBase(MDSClusterBase):
         else:
             return True
 
-    def list_dirfrag(self, dir_ino):
+    @staticmethod
+    def dirfrag_obj_name(dir_ino, frag=None):
+        """
+        Return the name of the object of a dirfrag in the metadata pool.
+
+        :param frag: a leaf from dirfrag_leaves(), or None for the dirfrag 0/0
+        """
+        enc = 0 if frag is None else (frag['bits'] << 24) | frag['value']
+        return "{0:x}.{1:08x}".format(dir_ino, enc)
+
+    def dirfrag_leaves(self, path, rank=0):
+        """
+        Return the leaves of the fragment tree of the directory at `path`,
+        as MDS rank `rank` knows it. Use the auth rank of the directory inode,
+        for example rank 0 for the root directory.
+
+        :return a list of dicts like {"value": 0, "bits": 3, "str": "0/3"}
+        """
+        return self.rank_tell(["dirfrag", "ls", path], rank=rank)
+
+    def list_dirfrag(self, dir_ino, frag=None):
         """
         Read the named object and return the list of omap keys
 
+        :param frag: a leaf from dirfrag_leaves(), or None for the dirfrag 0/0
         :return a list of 0 or more strings
         """
 
-        dirfrag_obj_name = "{0:x}.00000000".format(dir_ino)
+        dirfrag_obj_name = self.dirfrag_obj_name(dir_ino, frag)
 
         try:
             key_list_str = self.radosmo(["listomapkeys", dirfrag_obj_name], stdout=StringIO())
