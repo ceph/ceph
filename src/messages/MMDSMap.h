@@ -32,6 +32,9 @@ public:
   // don't really need map_fs_name. it was accidentally added in 51af2346fdf
   // set it to empty string.
   std::string map_fs_name = std::string();
+  // Sender only: the map has a daemon in up:draining. Peers older than
+  // Vampire need a map that shows this daemon as up:stopping.
+  bool has_draining = false;
 
   version_t get_epoch() const { return epoch; }
   const ceph::buffer::list& get_encoded() const { return encoded; }
@@ -44,6 +47,7 @@ protected:
     SafeMessage{CEPH_MSG_MDS_MAP, HEAD_VERSION, COMPAT_VERSION},
     fsid(f) {
     epoch = mm.get_epoch();
+    has_draining = mm.get_num_mds(MDSMap::STATE_DRAINING) > 0;
     mm.encode(encoded, -1);  // we will reencode with fewer features as necessary
   }
 
@@ -73,7 +77,8 @@ public:
     if ((features & CEPH_FEATURE_PGID64) == 0 ||
 	(features & CEPH_FEATURE_MDSENC) == 0 ||
 	(features & CEPH_FEATURE_MSG_ADDR2) == 0 ||
-	!HAVE_FEATURE(features, SERVER_NAUTILUS)) {
+	!HAVE_FEATURE(features, SERVER_NAUTILUS) ||
+	(has_draining && !HAVE_FEATURE(features, SERVER_VAMPIRE))) {
       // reencode for old clients.
       MDSMap m;
       m.decode(encoded);

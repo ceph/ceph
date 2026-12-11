@@ -425,7 +425,9 @@ public:
       const mds_rank_t leader_rank);
 
   /**
-   * Assign an MDS cluster rank to a standby daemon
+   * Assign an MDS cluster rank to a standby daemon. A stopped rank or a
+   * drained rank starts in STATE_STARTING. The rank must not be held: a
+   * rank in the drained set must not be in the draining set.
    */
   void promote(
       mds_gid_t standby_gid,
@@ -440,6 +442,41 @@ public:
    * as a side effect (like standby replays)
    */
   std::vector<mds_gid_t> stop(mds_gid_t who);
+
+  /**
+   * Add `rank` to the draining set of the file system `fscid`. The rank
+   * must be in. A daemon that holds the rank drains it. If the rank is
+   * already drained, the rank is held again: no standby takes it.
+   */
+  void drain(fs_cluster_id_t fscid, mds_rank_t rank);
+
+  /**
+   * A daemon reports that it finished draining its rank: remove the
+   * daemon, like stop(). The rank stays in and goes into the drained set.
+   * The draining set does not change. If the rank is not in the draining
+   * set (an operator cleared the drain while the daemon was draining), a
+   * standby starts the rank again.
+   *
+   * @returns a list of any additional GIDs that were removed from the map
+   * as a side effect (like standby replays)
+   */
+  std::vector<mds_gid_t> drained(mds_gid_t who);
+
+  /**
+   * Clear the drain of `rank` in the file system `fscid`: remove the rank
+   * from the draining set. A drained rank stays in the drained set until
+   * a standby takes it.
+   *
+   * @returns true if the map changed
+   */
+  bool clear_drain(fs_cluster_id_t fscid, mds_rank_t rank);
+
+  /**
+   * Stop the drained rank `rank` of the file system `fscid` (the cluster
+   * shrinks): the rank leaves the in, drained and draining sets, and goes
+   * into the stopped set.
+   */
+  void stop_drained(fs_cluster_id_t fscid, mds_rank_t rank);
 
   /**
    * The rank held by 'who', if any, is to be relinquished, and
@@ -727,6 +764,15 @@ protected:
   std::map<mds_gid_t, epoch_t> standby_epochs;
 
 private:
+  /**
+   * Remove the daemon `who` that holds a rank, and the standby-replay
+   * daemons that follow the rank. The rank leaves the up set. The caller
+   * puts the rank in the correct set.
+   *
+   * @returns the GIDs of the standby-replay daemons that were removed
+   */
+  std::vector<mds_gid_t> remove_rank_daemon(mds_gid_t who);
+
   epoch_t struct_version = 0;
 };
 WRITE_CLASS_ENCODER_FEATURES(FSMap)

@@ -249,18 +249,24 @@ void FSMap::print(ostream& out) const
 void FSMap::print_daemon_summary(ostream& out) const
 {
   // this appears in the "services:" section of "ceph status"
-  int num_up = 0, num_in = 0, num_failed = 0;
+  int num_up = 0, num_in = 0, num_failed = 0, num_drained = 0;
   int num_standby_replay = 0;
   for ([[maybe_unused]] auto& [fscid, fs] : filesystems) {
     num_up += fs.mds_map.get_num_up_mds();
     num_in += fs.mds_map.get_num_in_mds();
     num_failed += fs.mds_map.get_num_failed_mds();
+    num_drained += fs.mds_map.get_num_drained_mds();
     num_standby_replay += fs.mds_map.get_num_standby_replay_mds();
   }
   int num_standby = standby_daemons.size();
   out << num_up << "/" << num_in << " daemons up";
-  if (num_failed) {
+  if (num_failed && num_drained) {
+    out << " (" << num_failed << " failed, " << num_drained << " drained)";
+  } else if (num_failed) {
     out << " (" << num_failed << " failed)";
+  } else if (num_drained) {
+    // a drained rank is in, but it has no daemon
+    out << " (" << num_drained << " drained)";
   }
   if (num_standby) {
     out << ", " << num_standby << " standby";
@@ -431,9 +437,11 @@ void FSMap::print_summary(Formatter *f, ostream *out) const
 
   size_t failed = 0;
   size_t damaged = 0;
+  size_t drained = 0;
   for ([[maybe_unused]] const auto& [fscid, fs] : filesystems) {
     failed += fs.mds_map.failed.size();
     damaged += fs.mds_map.damaged.size();
+    drained += fs.mds_map.drained.size();
   }
 
   if (failed > 0) {
@@ -449,6 +457,14 @@ void FSMap::print_summary(Formatter *f, ostream *out) const
       f->dump_unsigned("damaged", damaged);
     } else {
       *out << ", " << damaged << " damaged";
+    }
+  }
+
+  if (drained > 0) {
+    if (f) {
+      f->dump_unsigned("drained", drained);
+    } else {
+      *out << ", " << drained << " drained";
     }
   }
   //if (stopped.size())
@@ -985,6 +1001,20 @@ void FSMap::sanity(bool pending) const
       mds_gid_t gid = j.second;
       ceph_assert(fs.mds_map.mds_info.count(gid) == 1);
     }
+
+    for (const auto& rank : fs.mds_map.draining) {
+      ceph_assert(fs.mds_map.in.count(rank) == 1);
+    }
+    for (const auto& rank : fs.mds_map.drained) {
+      // Rank 0 keeps the root inode and stays up:active while it drains:
+      // it is never drained.
+      ceph_assert(rank != 0);
+      ceph_assert(fs.mds_map.in.count(rank) == 1);
+      ceph_assert(fs.mds_map.up.count(rank) == 0);
+      ceph_assert(fs.mds_map.failed.count(rank) == 0);
+      ceph_assert(fs.mds_map.damaged.count(rank) == 0);
+      ceph_assert(fs.mds_map.stopped.count(rank) == 0);
+    }
   }
 
   for (const auto &i : standby_daemons) {
@@ -1042,6 +1072,12 @@ void FSMap::promote(
 
   if (mds_map.stopped.erase(assigned_rank)) {
     // The cluster is being expanded with a stopped rank
+    info.state = MDSMap::STATE_STARTING;
+  } else if (mds_map.drained.count(assigned_rank)) {
+    // A drained rank has an empty journal and no metadata, like a stopped
+    // rank. A held rank (also in the draining set) must stay drained.
+    ceph_assert(mds_map.draining.count(assigned_rank) == 0);
+    mds_map.drained.erase(assigned_rank);
     info.state = MDSMap::STATE_STARTING;
   } else if (!mds_map.is_in(assigned_rank)) {
     // The cluster is being expanded with a new rank
@@ -1113,11 +1149,20 @@ void FSMap::erase(mds_gid_t who, epoch_t blocklist_epoch)
         // the rank ever existed so that next time it's handed out
         // to a gid it'll go back into CREATING.
         fs.mds_map.in.erase(info.rank);
+        fs.mds_map.draining.erase(info.rank);
+      } else if (info.state == MDSMap::STATE_STARTING &&
+                 info.rank > 0 &&
+                 fs.mds_map.get_last_in_mds() > info.rank) {
+        // A higher rank is in, so this rank was drained (see promote()).
+        // Keep the rank in, so that "in" has no gap, and make it drained
+        // again: the next standby starts it.
+        fs.mds_map.drained.insert(info.rank);
       } else if (info.state == MDSMap::STATE_STARTING) {
         // If this gid didn't make it past STARTING, then forget
         // the rank ever existed so that next time it's handed out
         // to a gid it'll go back into STARTING.
         fs.mds_map.in.erase(info.rank);
+        fs.mds_map.draining.erase(info.rank);
         fs.mds_map.stopped.insert(info.rank);
       } else {
         // Put this rank into the failed list so that the next available
@@ -1144,6 +1189,10 @@ void FSMap::damaged(mds_gid_t who, epoch_t blocklist_epoch)
 
   erase(who, blocklist_epoch);
   fs.mds_map.failed.erase(rank);
+  // erase() makes a rank in up:starting drained again when a higher rank is
+  // in. A damaged rank is not drained: it stays in "in" and in "damaged",
+  // and "mds repaired" makes it failed.
+  fs.mds_map.drained.erase(rank);
   fs.mds_map.damaged.insert(rank);
 
   ceph_assert(fs.mds_map.epoch == epoch);
@@ -1188,14 +1237,12 @@ void FSMap::insert(const MDSMap::mds_info_t &new_info)
   standby_epochs[new_info.global_id] = epoch;
 }
 
-std::vector<mds_gid_t> FSMap::stop(mds_gid_t who)
+std::vector<mds_gid_t> FSMap::remove_rank_daemon(mds_gid_t who)
 {
   ceph_assert(mds_roles.at(who) != FS_CLUSTER_ID_NONE);
   auto& fs = filesystems.at(mds_roles.at(who));
   const auto &info = fs.mds_map.mds_info.at(who);
   fs.mds_map.up.erase(info.rank);
-  fs.mds_map.in.erase(info.rank);
-  fs.mds_map.stopped.insert(info.rank);
 
   // Also drop any standby replays that were following this rank
   std::vector<mds_gid_t> standbys;
@@ -1221,6 +1268,65 @@ std::vector<mds_gid_t> FSMap::stop(mds_gid_t who)
   return standbys;
 }
 
+std::vector<mds_gid_t> FSMap::stop(mds_gid_t who)
+{
+  ceph_assert(mds_roles.at(who) != FS_CLUSTER_ID_NONE);
+  auto& fs = filesystems.at(mds_roles.at(who));
+  const mds_rank_t rank = fs.mds_map.mds_info.at(who).rank;
+
+  auto standbys = remove_rank_daemon(who);
+  fs.mds_map.in.erase(rank);
+  fs.mds_map.draining.erase(rank);
+  fs.mds_map.stopped.insert(rank);
+  return standbys;
+}
+
+
+void FSMap::drain(fs_cluster_id_t fscid, mds_rank_t rank)
+{
+  auto& fs = filesystems.at(fscid);
+  ceph_assert(fs.mds_map.in.count(rank) == 1);
+  fs.mds_map.draining.insert(rank);
+  fs.mds_map.epoch = epoch;
+  fs.mds_map.modified = ceph_clock_now();
+}
+
+std::vector<mds_gid_t> FSMap::drained(mds_gid_t who)
+{
+  ceph_assert(mds_roles.at(who) != FS_CLUSTER_ID_NONE);
+  auto& fs = filesystems.at(mds_roles.at(who));
+  const mds_rank_t rank = fs.mds_map.mds_info.at(who).rank;
+  // Rank 0 keeps the root inode and stays up:active while it drains: it
+  // never reports down:drained.
+  ceph_assert(rank != 0);
+
+  auto standbys = remove_rank_daemon(who);
+  fs.mds_map.drained.insert(rank);
+  return standbys;
+}
+
+bool FSMap::clear_drain(fs_cluster_id_t fscid, mds_rank_t rank)
+{
+  auto& fs = filesystems.at(fscid);
+  if (fs.mds_map.draining.erase(rank) == 0) {
+    return false;
+  }
+  fs.mds_map.epoch = epoch;
+  fs.mds_map.modified = ceph_clock_now();
+  return true;
+}
+
+void FSMap::stop_drained(fs_cluster_id_t fscid, mds_rank_t rank)
+{
+  auto& fs = filesystems.at(fscid);
+  ceph_assert(fs.mds_map.drained.count(rank) == 1);
+  fs.mds_map.drained.erase(rank);
+  fs.mds_map.draining.erase(rank);
+  fs.mds_map.in.erase(rank);
+  fs.mds_map.stopped.insert(rank);
+  fs.mds_map.epoch = epoch;
+  fs.mds_map.modified = ceph_clock_now();
+}
 
 /**
  * Given one of the following forms:

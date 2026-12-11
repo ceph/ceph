@@ -240,6 +240,14 @@ void MDSMap::dump(Formatter *f) const
   for (set<mds_rank_t>::const_iterator p = stopped.begin(); p != stopped.end(); ++p)
     f->dump_int("mds", *p);
   f->close_section();
+  f->open_array_section("draining");
+  for (const auto& r : draining)
+    f->dump_int("mds", r);
+  f->close_section();
+  f->open_array_section("drained");
+  for (const auto& r : drained)
+    f->dump_int("mds", r);
+  f->close_section();
   f->open_object_section("info");
   for (const auto& [gid, info] : mds_info) {
     char s[25]; // 'gid_' + len(str(ULLONG_MAX)) + '\0'
@@ -295,6 +303,15 @@ std::list<MDSMap> MDSMap::generate_test_instances()
   m.session_timeout = 61;
   m.session_autoclose = 301;
   m.max_file_size = 1<<24;
+  ls.push_back(m);
+
+  // a map with a draining rank, a held drained rank and a drained rank
+  // that waits for a standby
+  m.max_mds = 4;
+  m.in = {0, 1, 2, 3};
+  m.failed = {0, 1};
+  m.draining = {1, 2};
+  m.drained = {2, 3};
   ls.push_back(std::move(m));
 
   return ls;
@@ -324,7 +341,9 @@ void MDSMap::print(ostream& out) const
       << "up\t" << up << "\n"
       << "failed\t" << failed << "\n"
       << "damaged\t" << damaged << "\n"
-      << "stopped\t" << stopped << "\n";
+      << "stopped\t" << stopped << "\n"
+      << "draining\t" << draining << "\n"
+      << "drained\t" << drained << "\n";
   out << "data_pools\t" << data_pools << "\n";
   out << "metadata_pool\t" << metadata_pool << "\n";
   out << "inline_data\t" << (inline_data_enabled ? "enabled" : "disabled") << "\n";
@@ -408,6 +427,14 @@ void MDSMap::print_summary(Formatter *f, ostream *out) const
       f->dump_unsigned("damaged", damaged.size());
     } else {
       *out << ", " << damaged.size() << " damaged";
+    }
+  }
+
+  if (!drained.empty()) {
+    if (f) {
+      f->dump_unsigned("drained", drained.size());
+    } else {
+      *out << ", " << drained.size() << " drained";
     }
   }
   //if (stopped.size())
@@ -625,6 +652,19 @@ void MDSMap::get_health_checks(health_check_map_t *checks) const
   }
 }
 
+MDSMap::DaemonState MDSMap::mds_info_t::get_state_for_features(uint64_t features) const
+{
+  /* Peers older than Vampire do not know up:draining. A draining daemon
+   * does the same work as a stopping daemon, so they see up:stopping. With
+   * up:stopping, old clients continue to send requests to the rank and old
+   * MDS daemons continue to treat the rank as a metadata participant.
+   */
+  if (state == STATE_DRAINING && !HAVE_FEATURE(features, SERVER_VAMPIRE)) {
+    return STATE_STOPPING;
+  }
+  return state;
+}
+
 void MDSMap::mds_info_t::encode_versioned(bufferlist& bl, uint64_t features) const
 {
   __u8 v = 10;
@@ -636,7 +676,7 @@ void MDSMap::mds_info_t::encode_versioned(bufferlist& bl, uint64_t features) con
   encode(name, bl);
   encode(rank, bl);
   encode(inc, bl);
-  encode((int32_t)state, bl);
+  encode((int32_t)get_state_for_features(features), bl);
   encode(state_seq, bl);
   if (v < 8) {
     encode(addrs.legacy_addr(), bl, features);
@@ -668,7 +708,7 @@ void MDSMap::mds_info_t::encode_unversioned(bufferlist& bl) const
   encode(name, bl);
   encode(rank, bl);
   encode(inc, bl);
-  encode((int32_t)state, bl);
+  encode((int32_t)get_state_for_features(0), bl);
   encode(state_seq, bl);
   encode(addrs.legacy_addr(), bl, 0);
   encode(laggy_since, bl);
@@ -816,7 +856,7 @@ void MDSMap::encode(bufferlist& bl, uint64_t features) const
   encode(data_pools, bl);
   encode(cas_pool, bl);
 
-  __u16 ev = 20;
+  __u16 ev = 21;
   encode(ev, bl);
   encode(compat, bl);
   encode(metadata_pool, bl);
@@ -848,6 +888,8 @@ void MDSMap::encode(bufferlist& bl, uint64_t features) const
   encode(qdb_cluster_leader, bl);
   encode(qdb_cluster_members, bl);
   encode(standby_enable_host_anti_affinity, bl);
+  encode(draining, bl);
+  encode(drained, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -1012,6 +1054,11 @@ void MDSMap::decode(bufferlist::const_iterator& p)
     decode(standby_enable_host_anti_affinity, p);
   }
 
+  if (ev >= 21) {
+    decode(draining, p);
+    decode(drained, p);
+  }
+
   /* All MDS since at least v14.0.0 understand INLINE */
   /* TODO: remove after R is released */
   compat.incompat.insert(MDS_FEATURE_INCOMPAT_INLINE);
@@ -1130,14 +1177,25 @@ bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next)
     // Except...
     if (prev == MDSMap::STATE_REJOIN &&
         (next == MDSMap::STATE_ACTIVE ||    // No need to do client replay
-         next == MDSMap::STATE_STOPPED)) {  // no subtrees
+         next == MDSMap::STATE_STOPPED ||   // no subtrees
+         next == MDSMap::STATE_DRAINED)) {  // no subtrees, rank draining
       return true;         
+    }
+    if ((prev == MDSMap::STATE_REJOIN || prev == MDSMap::STATE_CLIENTREPLAY) &&
+        next == MDSMap::STATE_DRAINING) {
+      // The monitor sets up:draining in place of up:active when the rank
+      // is in MDSMap::draining.
+      return true;
     }
     return next == prev + 1;
   } else if (prev == MDSMap::STATE_ACTIVE) {
-    return next == MDSMap::STATE_STOPPING;
+    return next == MDSMap::STATE_STOPPING ||
+           next == MDSMap::STATE_DRAINING;
   } else if (prev == MDSMap::STATE_STOPPING) {
     return next == MDSMap::STATE_STOPPED;
+  } else if (prev == MDSMap::STATE_DRAINING) {
+    // A rank that drains always finishes, also when the drain is cleared.
+    return next == MDSMap::STATE_DRAINED;
   } else {
     derr << __func__ << ": Unknown prev state "
          << ceph_mds_state_name(prev) << "(" << prev << ")" << dendl;
@@ -1240,7 +1298,7 @@ void MDSMap::get_recovery_mds_set(std::set<mds_rank_t>& s) const {
   for (const auto& p : damaged)
     s.insert(p);
   for (const auto& p : mds_info)
-    if (p.second.state >= STATE_REPLAY && p.second.state <= STATE_STOPPING)
+    if (is_up_and_in_state(p.second.state))
       s.insert(p.second.rank);
 }
 
@@ -1248,7 +1306,7 @@ void MDSMap::get_mds_set_lower_bound(std::set<mds_rank_t>& s, DaemonState first)
   for (std::map<mds_gid_t, mds_info_t>::const_iterator p = mds_info.begin();
        p != mds_info.end();
        ++p)
-    if (p->second.state >= first && p->second.state <= STATE_STOPPING)
+    if (p->second.state >= first && is_up_and_in_state(p->second.state))
       s.insert(p->second.rank);
 }
 

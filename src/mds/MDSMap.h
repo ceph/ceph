@@ -100,7 +100,16 @@ public:
     // State which a daemon may send to MDSMonitor in its beacon
     // to indicate that offline repair is required.  Daemon must stop
     // immediately after indicating this state.
-    STATE_DAMAGED   = CEPH_MDS_STATE_DAMAGED
+    STATE_DAMAGED   = CEPH_MDS_STATE_DAMAGED,
+
+    // up, exporting metadata because the rank is in MDSMap::draining
+    // (-> drained). Like STOPPING, but the rank stays in and comes back
+    // later. Rank 0 never uses this state.
+    STATE_DRAINING  = CEPH_MDS_STATE_DRAINING,
+    // State which a daemon sends to MDSMonitor in its beacon when it
+    // finished draining. The MDSMonitor then moves the rank to
+    // MDSMap::drained. The rank stays in, but no daemon holds it.
+    STATE_DRAINED   = CEPH_MDS_STATE_DRAINED
 
     /*
      * In addition to explicit states, an MDS rank implicitly in state:
@@ -108,8 +117,10 @@ public:
      *    is in MDSMap::stopped
      *  - FAILED if it is not currently associated with an MDS daemon gid but it
      *    is in MDSMap::failed
+     *  - DRAINED if it is not currently associated with an MDS daemon gid but
+     *    it is in MDSMap::drained (a drained rank is also in MDSMap::in)
      *  - DNE if it is not currently associated with an MDS daemon gid and it is
-     *    missing from both MDSMap::failed and MDSMap::stopped
+     *    missing from MDSMap::failed, MDSMap::stopped and MDSMap::drained
      */
   } DaemonState;
 
@@ -141,6 +152,19 @@ public:
 
     const entity_addrvec_t& get_addrs() const {
       return addrs;
+    }
+
+    /**
+     * Get the state to encode for a peer with the given features. Peers
+     * without SERVER_VAMPIRE see up:draining as up:stopping.
+     */
+    DaemonState get_state_for_features(uint64_t features) const;
+
+    /**
+     * Return true if the daemon knows up:draining and can drain its rank.
+     */
+    bool can_drain() const {
+      return HAVE_FEATURE(mds_features, SERVER_VAMPIRE);
     }
 
     /**
@@ -403,6 +427,9 @@ public:
   int get_num_failed_mds() const {
     return failed.size();
   }
+  int get_num_drained_mds() const {
+    return drained.size();
+  }
   unsigned get_num_standby_replay_mds() const {
     unsigned num = 0;
     for (auto& i : mds_info) {
@@ -455,6 +482,30 @@ public:
   void get_stopped_mds_set(std::set<mds_rank_t>& s) const {
     s = stopped;
   }
+  /**
+   * Get the ranks that an operator asked to drain. A rank stays in this
+   * set until the drain is cleared, also after it is drained. A rank in
+   * this set is also "in".
+   */
+  void get_draining_mds_set(std::set<mds_rank_t>& s) const {
+    s = draining;
+  }
+  /**
+   * Get the ranks that finished draining. A drained rank stays "in", but
+   * no daemon holds it. If the rank is also in the draining set, it is
+   * held: no standby takes it. Otherwise a standby starts it again.
+   */
+  void get_drained_mds_set(std::set<mds_rank_t>& s) const {
+    s = drained;
+  }
+  /**
+   * Get the ranks that must not receive metadata: the union of the
+   * draining set and the drained set.
+   */
+  void get_draining_or_drained_mds_set(std::set<mds_rank_t>& s) const {
+    s = draining;
+    s.insert(drained.begin(), drained.end());
+  }
   void get_recovery_mds_set(std::set<mds_rank_t>& s) const;
 
   void get_mds_set_lower_bound(std::set<mds_rank_t>& s, DaemonState first) const;
@@ -490,7 +541,8 @@ public:
     return !is_degraded() &&
         get_num_mds(CEPH_MDS_STATE_CREATING) == 0 &&
         get_num_mds(CEPH_MDS_STATE_STARTING) == 0 &&
-        get_num_mds(CEPH_MDS_STATE_STOPPING) == 0;
+        get_num_mds(CEPH_MDS_STATE_STOPPING) == 0 &&
+        get_num_mds(CEPH_MDS_STATE_DRAINING) == 0;
   }
 
   // mds states
@@ -501,6 +553,19 @@ public:
 
   bool is_failed(mds_rank_t m) const   { return failed.count(m); }
   bool is_stopped(mds_rank_t m) const    { return stopped.count(m); }
+  /* The rank is in the draining set: the rank drains when it is up (rank 0
+   * stays active), and no standby takes it when it is drained. */
+  bool is_drain_requested(mds_rank_t m) const { return draining.count(m); }
+  /* The rank is in MDSMap::in, but is_in() is false: no daemon holds it and
+   * it is not failed. */
+  bool is_drained(mds_rank_t m) const    { return drained.count(m); }
+  /**
+   * True if the rank must not receive metadata: it drains or it is drained.
+   * Subtree pinning and the balancer use this to select target ranks.
+   */
+  bool is_draining_or_drained(mds_rank_t m) const {
+    return is_drain_requested(m) || is_drained(m);
+  }
 
   bool is_dne(mds_rank_t m) const      { return in.count(m) == 0; }
   bool is_dne_gid(mds_gid_t gid) const     { return mds_info.count(gid) == 0; }
@@ -532,11 +597,22 @@ public:
   bool is_clientreplay(mds_rank_t m) const { return get_state(m) == STATE_CLIENTREPLAY; }
   bool is_active(mds_rank_t m) const  { return get_state(m) == STATE_ACTIVE; }
   bool is_stopping(mds_rank_t m) const { return get_state(m) == STATE_STOPPING; }
+  bool is_draining(mds_rank_t m) const { return get_state(m) == STATE_DRAINING; }
+  bool is_stopping_or_draining(mds_rank_t m) const {
+    return is_stopping(m) || is_draining(m);
+  }
   bool is_active_or_stopping(mds_rank_t m) const {
-    return is_active(m) || is_stopping(m);
+    return is_active(m) || is_stopping_or_draining(m);
   }
   bool is_clientreplay_or_active_or_stopping(mds_rank_t m) const {
-    return is_clientreplay(m) || is_active(m) || is_stopping(m);
+    return is_clientreplay(m) || is_active(m) || is_stopping_or_draining(m);
+  }
+  /**
+   * True if a rank in this state is up and in: it replays, recovers or
+   * serves metadata.
+   */
+  static bool is_up_and_in_state(DaemonState s) {
+    return (STATE_REPLAY <= s && s <= STATE_STOPPING) || s == STATE_DRAINING;
   }
 
   mds_gid_t get_standby_replay(mds_rank_t r) const;
@@ -667,6 +743,12 @@ protected:
 
   // which ranks are failed, stopped, damaged (i.e. not held by a daemon)
   std::set<mds_rank_t> failed, stopped, damaged;
+  // ranks that an operator asked to drain (subset of "in"), until the
+  // drain is cleared
+  std::set<mds_rank_t> draining;
+  // ranks that finished draining (subset of "in"; disjoint from "up",
+  // "failed", "damaged" and "stopped"; never rank 0)
+  std::set<mds_rank_t> drained;
   std::map<mds_rank_t, mds_gid_t> up;        // who is in those roles
   std::map<mds_gid_t, mds_info_t> mds_info;
 
