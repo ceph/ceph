@@ -142,6 +142,19 @@ public:
       return addrs;
     }
 
+    /**
+     * Return true if the daemon quiesces its metadata in up:stopping. A
+     * daemon of an older release in up:stopping resets its quiesce agent,
+     * and its inactive responder acknowledges a quiesce without the roots.
+     * The leader counts a root that an ack does not list as QUIESCING, so
+     * such a member keeps each set in QUIESCING until the timeout. If the
+     * MDSMap is degraded, the responder reports each QUIESCING root as
+     * failed.
+     */
+    bool quiesces_when_stopping() const {
+      return HAVE_FEATURE(mds_features, SERVER_VAMPIRE);
+    }
+
     void encode(ceph::buffer::list& bl, uint64_t features) const {
       if ((features & CEPH_FEATURE_MDSENC) == 0 ) encode_unversioned(bl);
       else encode_versioned(bl, features);
@@ -325,8 +338,11 @@ public:
 
   /**
    * Calculate the quiesce db cluster from the daemons in this map. The
-   * members are the daemons in up:active. The leader is the member with
-   * the lowest rank.
+   * members are the daemons in up:active, and the daemons
+   * in up:stopping that quiesce their metadata (see
+   * mds_info_t::quiesces_when_stopping()). The leader is the member in
+   * up:active with the lowest rank. If no member is up:active, the leader
+   * is the member in up:stopping with the lowest rank.
    *
    * The result depends only on this map. The monitor does not calculate
    * the cluster again for a map that did not change.

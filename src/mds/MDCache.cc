@@ -8391,6 +8391,10 @@ bool MDCache::shutdown_pass(bool show_state)
 
   shutdown_exported = true;
 
+  // the quiesce of a set must not keep a rank with nothing to quiesce here
+  if (is_leaving_with_nothing_to_quiesce())
+    shutdown_drop_quiesce_holds();
+
   // close out any sessions (and open files!) before we try to trim the log, etc.
   if (mds->sessionmap.have_unclosed_sessions()) {
     if (!mds->server->terminating_sessions)
@@ -14756,6 +14760,164 @@ void MDCache::add_quiesce(CInode* parent, CInode* in)
   }
 }
 
+bool MDCache::has_auth_subtree_except_mdsdir() const
+{
+  for (const auto& [dir, bounds] : subtrees) {
+    if (dir->is_auth() && !dir->get_inode()->is_mdsdir())
+      return true;
+  }
+  return false;
+}
+
+bool MDCache::is_leaving_with_nothing_to_quiesce(bool root_path) const
+{
+  /* A leaving rank accepts no new import, but an import can be in
+   * progress: the exporter does not cancel it when the importer starts to
+   * leave. CDir::is_auth() is false on the importer until the import data
+   * arrives.
+   */
+  if (!mds->is_stopping() || migrator->is_importing())
+    return false;
+  /* The root rank keeps the root inode and all metadata that it did not
+   * export, and MDCache::trim() can remove its root dirfrags from the
+   * subtree map. Thus use the client sessions, not the subtrees. The root
+   * rank goes to up:stopping only as the last rank in the "in" set
+   * (MDSMonitor::maybe_resize_cluster()). After its client sessions are
+   * closed, no client request can change metadata. The requests of a
+   * session are killed when the session closes
+   * (Server::journal_close_session()). An internal request that belongs
+   * to no session can still run, for example the rename of
+   * StrayManager::reintegrate_stray() or a scrub repair. Use the rank
+   * number: trim() can remove the root inode from the cache.
+   */
+  if (mds->get_nodeid() == mds->mdsmap->get_root())
+    return shutdown_exported && !mds->sessionmap.have_unclosed_sessions();
+  if (has_auth_subtree_except_mdsdir())
+    return false;
+  /* shutdown_pass() sets shutdown_exported only after a pass that found no
+   * stray to migrate and, on a rank other than rank 0, no auth subtree. A
+   * stray of this rank with a remote link below the quiesce root is
+   * metadata that a client can change through that link.
+   *
+   * A path from the root inode needs no wait for the strays when the root
+   * inode is not in the cache and the rank has no client session. Each
+   * inode below the root that is in the cache pins its parents up to the
+   * root inode. Thus the rank has no metadata and no replica below the
+   * quiesce root, but for a stray with a remote link there: the parents of
+   * a stray end at the MDS directory. With no client session, the rank
+   * gave no cap on such a stray, and a leaving rank opens no new session.
+   * path_traverse() cannot discover the root inode: it returns -ESTALE,
+   * and the set fails. Usually a client session keeps the root inode: the
+   * rank gives caps on its replica of the root.
+   */
+  return shutdown_exported ||
+    (root_path && !root && !mds->sessionmap.have_unclosed_sessions());
+}
+
+bool MDCache::quiesce_path_drop_holds(const MDRequestRef& mdr)
+{
+  ceph_assert(mdr->internal_op == CEPH_MDS_OP_QUIESCE_PATH);
+
+  if (mdr->has_more() && !mdr->more()->waiting_on_peer.empty()) {
+    dout(10) << __func__ << ": waits for a peer, keep " << *mdr << dendl;
+    return false;
+  }
+
+  uint64_t nops = 0;
+  if (mdr->has_more()) {
+    /* A kill can complete the finisher of a quiesce_inode request: the
+     * gather of its parent op, or a retry of mdr. A parent op that runs
+     * again starts a new op for each inode that is not in quiesce_ops.
+     * Thus keep quiesce_ops until each op in it is killed.
+     */
+    auto& qops = mdr->more()->quiesce_ops;
+    std::set<metareqid_t> killed;
+    for (;;) {
+      std::vector<metareqid_t> todo;
+      for (const auto& [ino, reqid] : qops) {
+        if (!killed.contains(reqid))
+          todo.push_back(reqid);
+      }
+      if (todo.empty())
+        break;
+      for (const auto& reqid : todo) {
+        killed.insert(reqid);
+        if (auto it = active_requests.find(reqid); it != active_requests.end()) {
+          MDRequestRef qimdr = it->second;
+          dout(20) << __func__ << ": killing quiesce op " << *qimdr << dendl;
+          request_kill(qimdr);
+          if (!(++nops % mds->heartbeat_reset_grace())) {
+            mds->heartbeat_reset();
+          }
+        }
+      }
+    }
+    qops.clear();
+  }
+
+  const auto nlocks = mdr->locks.size();
+  // request_drop_locks() sends OP_FINISH to each peer that holds a remote
+  // auth pin for mdr
+  mds->locker->request_drop_locks(mdr);
+  mdr->drop_local_auth_pins();
+  for (auto& [obj, stat] : mdr->object_states) {
+    if (stat.remote_auth_pinned != MDS_RANK_NONE)
+      mdr->_clear_remote_auth_pinned(stat);
+  }
+  mdr->put_stickydirs();
+  mdr->drop_pins();
+  // the objects can go from the cache now: forget them
+  mdr->object_states.clear();
+  quiesce_path_roots.erase(mdr->reqid);
+
+  dout(10) << __func__ << ": killed " << nops << " quiesce ops, dropped "
+           << nlocks << " locks of " << *mdr << dendl;
+  mdr->mark_event("dropped the quiesce locks and pins on a leaving rank");
+  return true;
+}
+
+void MDCache::shutdown_drop_quiesce_holds()
+{
+  ceph_assert(is_leaving_with_nothing_to_quiesce());
+
+  /* A complete request keeps its locks and pins until the agent cancels it
+   * at the release. Here they protect no metadata that a client request
+   * can change:
+   * - On a rank other than the root rank, the rank is the auth of nothing
+   *   below the quiesce root, and its replicas give only read caps. Each
+   *   rank that is the auth of a dentry of the path keeps its own rdlock
+   *   on it.
+   * - On the root rank, no client session is left, and no other rank is
+   *   in the "in" set. An internal request that belongs to no session can
+   *   still run, for example the rename of
+   *   StrayManager::reintegrate_stray() or a scrub repair.
+   * But the replicas and the quiesce_inode requests keep the cache of this
+   * rank from becoming empty, so the rank cannot finish until the release.
+   *
+   * A request that is not complete holds its locks until it runs again.
+   * Then it takes the early completion of dispatch_quiesce_path(), which
+   * drops them.
+   */
+  std::vector<MDRequestRef> complete;
+  for (const auto& [reqid, mdr] : active_requests) {
+    if (mdr->internal_op != CEPH_MDS_OP_QUIESCE_PATH ||
+        mdr->internal_op_finish != nullptr ||
+        mdr->killed || mdr->dead)
+      continue;
+    const bool holds = !mdr->locks.empty() || !mdr->object_states.empty() ||
+      (mdr->has_more() && !mdr->more()->quiesce_ops.empty()) ||
+      quiesce_path_roots.contains(reqid);
+    if (holds)
+      complete.push_back(mdr);
+  }
+  for (const auto& mdr : complete) {
+    if (quiesce_path_drop_holds(mdr)) {
+      dout(5) << __func__ << ": dropped the quiesce locks and pins of "
+              << *mdr << dendl;
+    }
+  }
+}
+
 /* Call f for each dirfrag on the path of the quiesce root in: the parent
  * dirfrag of in, then the parent dirfrag of each ancestor, up to the root
  * directory. Stop when f returns true.
@@ -14820,18 +14982,65 @@ void MDCache::quiesce_overdrive_export_async(CDir* dir)
 
 void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
 {
-  if (!mds->is_active()) {
+  if (mdr->internal_op_finish == nullptr) {
+    /* A retry of a complete request, for example from the kill of its
+     * quiesce_inode request for the root in quiesce_path_drop_holds().
+     */
+    dout(20) << __func__ << " " << *mdr << " already complete" << dendl;
+    return;
+  }
+
+  // a rank in up:stopping serves clients until it has
+  // exported its metadata
+  if (!(mds->is_active() || mds->is_stopping())) {
     dout(20) << __func__ << " is not active!" << dendl;
     mds->server->respond_to_request(mdr, -EAGAIN);
     return;
   }
 
-  ceph_assert(mdr->internal_op_finish);
-
   dout(5) << __func__ << ": dispatching " << *mdr << dendl;
 
   C_MDS_QuiescePath* qfinisher = static_cast<C_MDS_QuiescePath*>(mdr->internal_op_finish);
   ceph_assert(qfinisher->mdr == mdr);
+
+  /* On a rank in up:stopping with nothing to quiesce (see
+   * is_leaving_with_nothing_to_quiesce()), no client request can change
+   * metadata through this rank: the other ranks quiesce their subtrees.
+   * An internal request that belongs to no session can still run on the
+   * root rank. Do not traverse the path: the traverse gets replicas from
+   * the other ranks, or pins the metadata of the root rank, and the rank
+   * must trim them before it can finish. At the end the cache is empty and
+   * the MDS directory is closed. A rank that still migrates a stray, with
+   * no root inode in its cache and no client session, also has nothing
+   * below a path from the root that a client can change, and the traverse
+   * would fail with -ESTALE.
+   *
+   * An earlier attempt of this request can hold locks, pins and
+   * quiesce_inode requests. Drop them. Clear internal_op_finish first: the
+   * kill of the quiesce_inode request for the root can retry this request.
+   */
+  const bool root_path = mdr->get_filepath().get_ino() == CEPH_INO_ROOT;
+  if (is_leaving_with_nothing_to_quiesce(root_path)) {
+    const char* reason;
+    if (mds->get_nodeid() == mds->mdsmap->get_root()) {
+      reason = "no client session";
+    } else if (shutdown_exported) {
+      reason = "no auth subtree";
+    } else {
+      reason = "no auth subtree, no root inode in cache and no client session";
+    }
+    dout(5) << __func__ << ": " << reason << ", quiesce complete " << *mdr
+            << dendl;
+    mdr->mark_event(std::string("quiesce complete: leaving rank with ") +
+                    reason);
+    mdr->result = 0;
+    mdr->internal_op_finish = nullptr; // prevent ::request_kill recursion
+    quiesce_path_drop_holds(mdr);
+    qfinisher->complete(0);
+    /* caller kills this op */
+    return;
+  }
+
   auto& qs = *qfinisher->qs;
   auto delay = g_conf().get_val<std::chrono::milliseconds>("mds_cache_quiesce_delay");
   auto splitauth = g_conf().get_val<bool>("mds_cache_quiesce_splitauth");

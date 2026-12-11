@@ -1658,6 +1658,42 @@ private:
    * unfreeze waiter list.
    */
   void quiesce_overdrive_export_async(CDir* dir);
+  /**
+   * Return true if this rank is the auth of a subtree, or one of the two
+   * auths of a subtree that it exports, other than an MDS directory.
+   */
+  bool has_auth_subtree_except_mdsdir() const;
+  /**
+   * Return true if this rank is in up:stopping, the last
+   * shutdown_pass() reached its steps after the exports (see
+   * is_shutdown_exported()), the rank has no import in progress, and:
+   * - on the root rank: it has no unclosed client session. The root rank
+   *   stops as the last rank, so no client and no other rank can change
+   *   metadata then.
+   * - on each other rank: it has no auth subtree other than its MDS
+   *   directory. Then it has no metadata below a quiesce root.
+   * On such a rank, a quiesce protects nothing that can change.
+   *
+   * With `root_path` (the caller has a path from the root inode), a rank
+   * other than the root rank also needs no shutdown_exported if the root
+   * inode is not in its cache and it has no client session. Then it has
+   * no metadata and no replica below the root, and it gave no cap on a
+   * stray, also while it migrates a stray.
+   */
+  bool is_leaving_with_nothing_to_quiesce(bool root_path = false) const;
+  /**
+   * Drop what the quiesce_path request mdr holds: its quiesce_inode
+   * requests, its locks, its auth pins, its cache pins and its record in
+   * quiesce_path_roots. Keep mdr in active_requests: the quiesce agent
+   * cancels it with its request id at the release. Return false, and drop
+   * nothing, while mdr waits for a peer.
+   */
+  bool quiesce_path_drop_holds(const MDRequestRef& mdr);
+  /**
+   * On a rank for which is_leaving_with_nothing_to_quiesce() is true, drop
+   * what each complete quiesce_path request holds.
+   */
+  void shutdown_drop_quiesce_holds();
   void dispatch_quiesce_path(const MDRequestRef& mdr);
   void dispatch_quiesce_inode(const MDRequestRef& mdr);
 
