@@ -3,7 +3,7 @@
 Test our tools for recovering the content of damaged journals
 """
 
-from io import StringIO
+from io import BytesIO, StringIO
 import re
 import json
 import logging
@@ -14,6 +14,7 @@ import tempfile
 from teuthology.exceptions import CommandFailedError, ConnectionLostError
 from tasks.cephfs.filesystem import ObjectNotFound, ROOT_INO
 from tasks.cephfs.cephfs_test_case import CephFSTestCase, for_teuthology
+from tasks.cephfs.fragmented_root import FragmentedRoot
 from tasks.workunit import task as workunit
 
 log = logging.getLogger(__name__)
@@ -454,6 +455,87 @@ wait
         self.assertEqual(len(list(self.fs.get_ranks(status=status))), 1)
         self.mount_a.mount_wait()
         self.mount_a.run_shell(["ls", "-R"], wait=True)
+
+    def _journal_expire_pos(self, rank=0):
+        """
+        Return the expire position in the journal header of `rank` on disk.
+        """
+        # Give a new buffer: the default buffer of radosmo() keeps the
+        # output of earlier calls.
+        blob = self.fs.radosmo(["get", f"{0x200 + rank:x}.00000000", "-"],
+                               stdout=BytesIO())
+        header = json.loads(self.fs.dencoder("Journaler::Header", blob))
+        return header['journal_header']['expire_pos']
+
+    def _wait_root_flush(self, root, leaves, expire_pos):
+        """
+        Wait for the flush of the journal of rank 0 that follows a fragment
+        operation on the root: the root inode object has a fragment tree
+        with the leaves `leaves`, and the expire position of the journal of
+        rank 0 is no longer `expire_pos`. The MDS starts this flush itself.
+        """
+        def flushed():
+            on_disk = sorted(root.inode_object_leaves())
+            pos = self._journal_expire_pos()
+            log.info(f"root inode object: leaves {on_disk}; journal of rank 0: "
+                     f"expire_pos {pos:#x} (before {expire_pos:#x})")
+            return on_disk == sorted(leaves) and pos != expire_pos
+        self.wait_until_true(flushed, timeout=60, period=2)
+
+    def test_recover_dentries_fragmented_root(self):
+        """
+        That "recover_dentries" writes the entries of a fragmented root from
+        the journal into the dirfrag objects of the root, and that after a
+        journal reset and "scan_links" the MDS opens each dirfrag of the
+        root and each entry is in the root.
+        """
+        FragmentedRoot.configure(self)
+        self.fs.set_joinable(False) # no unintended failover
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        expire_pos = self._journal_expire_pos()
+        root.split()
+
+        # Wait for the flush of the journal that the MDS starts after the
+        # split. Until this flush, the journal has the events from before
+        # the split, with entries for the dirfrag 0/0 of the root.
+        # recover_dentries would write these entries into the object
+        # 1.00000000, which is not a leaf. The tool does not correct this
+        # case.
+        self._wait_root_flush(root, [f['str'] for f in root.leaves], expire_pos)
+
+        # These entries are only in the journal
+        root2 = FragmentedRoot(self.fs, self.mount_a, prefix="fr2")
+        root2.write()
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        on_disk = root2.leaf_of(root2.leaf_entries(root.leaves))
+        log.info(f"entries in the journal on disk before recover_dentries: {on_disk}")
+        self.assertNotEqual(sorted(on_disk.keys()), sorted(root2.names))
+
+        self.fs.journal_tool(["event", "recover_dentries", "summary"], 0, quiet=True)
+        self.assertEqual(self.fs.list_dirfrag(ROOT_INO), [])
+        out = self.fs.radosmo(["getomapheader", "1.00000000"], stdout=StringIO())
+        self.assertRegex(out, r"header \(0 bytes\)")
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool(["0", "reset", "session"])
+        self.fs.data_scan(["scan_links"])
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root2.validate(self)
+        root.check_new_files(self)
 
     def test_table_tool(self):
         self.mount_a.run_shell(["touch", "foo"])
