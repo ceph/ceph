@@ -1009,6 +1009,17 @@ void MDCache::queue_root_journal_flush(std::string_view reason)
 /*
  * hashing implementation based on Lamping and Veach's Jump Consistent Hash: https://arxiv.org/pdf/1406.2294.pdf
 */
+static int64_t jump_consistent_hash(uint64_t hash, int64_t buckets)
+{
+  int64_t b = -1, j = 0;
+  while (j < buckets) {
+    b = j;
+    hash = hash*2862933555777941757ULL + 1;
+    j = (b + 1) * (double(1LL << 31) / double((hash >> 33) + 1));
+  }
+  return b;
+}
+
 mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
 {
   const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
@@ -1018,16 +1029,27 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
   if (fg)
     hash = rjhash64(hash + rjhash64(fg.value()));
 
-  int64_t b = -1, j = 0;
-  while (j < max_mds) {
-    b = j;
-    hash = hash*2862933555777941757ULL + 1;
-    j = (b + 1) * (double(1LL << 31) / double((hash >> 33) + 1));
-  }
   // verify bounds before returning
-  auto result = mds_rank_t(b);
+  auto result = mds_rank_t(jump_consistent_hash(hash, max_mds));
   ceph_assert(result >= 0 && result < max_mds);
-  return result;
+
+  if (!mds->mdsmap->is_draining_or_drained(result))
+    return result;
+
+  /* The rank drains or is drained: hash again into the ranks that can take
+   * metadata. Only the subtrees of the excluded ranks move. They come back
+   * when the drain is cleared.
+   */
+  std::vector<mds_rank_t> targets;
+  for (mds_rank_t r = 0; r < max_mds; ++r) {
+    if (!mds->mdsmap->is_draining_or_drained(r))
+      targets.push_back(r);
+  }
+  if (targets.empty())
+    return MDS_RANK_NONE;
+  auto b = jump_consistent_hash(rjhash64(hash), targets.size());
+  ceph_assert(b >= 0 && b < (int64_t)targets.size());
+  return targets[b];
 }
 
 
@@ -15701,7 +15723,8 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     mds_rank_t export_pin = in->get_export_pin(false);
     dout(10) << " delayed export_pin=" << export_pin << " on " << *in 
              << " max_mds=" << max_mds << dendl;
-    if (export_pin >= mdsmap.get_max_mds()) {
+    if (export_pin >= mdsmap.get_max_mds() ||
+        (export_pin >= 0 && mdsmap.is_draining_or_drained(export_pin))) {
       it++;
       continue;
     }
@@ -15711,8 +15734,15 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     in->queue_export_pin(export_pin);
   }
 
-  if (mdsmap.get_max_mds() != oldmap.get_max_mds()) {
-    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds change." << dendl;
+  // ranks that cannot be an export pin target
+  auto get_excluded = [](const MDSMap& m) {
+    std::set<mds_rank_t> s;
+    m.get_draining_or_drained_mds_set(s);
+    return s;
+  };
+  if (mdsmap.get_max_mds() != oldmap.get_max_mds() ||
+      get_excluded(mdsmap) != get_excluded(oldmap)) {
+    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds or drain change." << dendl;
     /* copy to vector to avoid removals during iteration */
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());

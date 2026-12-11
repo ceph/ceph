@@ -68,6 +68,15 @@ using namespace std;
 #define MIN_REEXPORT 5  // will automatically reexport
 #define MIN_OFFLOAD 10   // point at which i stop trying, close enough
 
+/* Get the number of ranks that are in and that are not drained. A drained
+ * rank is in, but it has no daemon: it sends no load and gets no replicas.
+ */
+static unsigned get_num_in_not_drained(const MDSMap &mdsmap)
+{
+  std::set<mds_rank_t> drained;
+  mdsmap.get_drained_mds_set(drained);
+  return mdsmap.get_num_in_mds() - drained.size();
+}
 
 int MDBalancer::proc_message(const cref_t<Message> &m)
 {
@@ -146,7 +155,9 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
 
 bool MDBalancer::test_rank_mask(mds_rank_t rank)
 {
-  return mds->mdsmap->get_bal_rank_mask_bitset().test(rank);
+  // a rank that drains or is drained must not import metadata
+  return mds->mdsmap->get_bal_rank_mask_bitset().test(rank) &&
+         !mds->mdsmap->is_draining_or_drained(rank);
 }
 
 void MDBalancer::handle_export_pins(void)
@@ -165,7 +176,10 @@ void MDBalancer::handle_export_pins(void)
     mds_rank_t export_pin = in->get_export_pin(false);
     in->check_pin_policy(export_pin);
 
-    if (export_pin >= max_mds) {
+    if (export_pin >= max_mds ||
+        (export_pin >= 0 && mds->mdsmap->is_draining_or_drained(export_pin))) {
+      // MDCache::handle_mdsmap queues the pin again when the rank can
+      // take metadata
       dout(20) << " delay export_pin=" << export_pin << " on " << *in << dendl;
       in->state_clear(CInode::STATE_QUEUEDEXPORTPIN);
       q.erase(cur);
@@ -270,7 +284,8 @@ void MDBalancer::handle_export_pins(void)
       dout(25) << "auth tree " << *cd << " export_pin=" << export_pin << dendl;
 
     if (export_pin >= 0 && export_pin != mds->get_nodeid() &&
-	export_pin < mds->mdsmap->get_max_mds()) {
+	export_pin < mds->mdsmap->get_max_mds() &&
+	!mds->mdsmap->is_draining_or_drained(export_pin)) {
       mdcache->migrator->export_dir(cd, export_pin);
     }
   }
@@ -563,7 +578,8 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
 
   if (mds->mdsmap->get_num_mdss_in_rank_mask_bitset() > 0)
   {
-    unsigned cluster_size = mds->get_mds_map()->get_num_in_mds();
+    // wait for the load of each rank that has a daemon
+    unsigned cluster_size = get_num_in_not_drained(*mds->get_mds_map());
     if (mds_load.size() == cluster_size) {
       // let's go!
       //export_empties();  // no!
@@ -771,7 +787,6 @@ void MDBalancer::prep_rebalance(int beat)
       state.targets[rank] = 0.0;
     }
   } else {
-    int cluster_size = mds->get_mds_map()->get_num_in_mds();
     mds_rank_t whoami = mds->get_nodeid();
     rebalance_time = clock::now();
 
@@ -796,9 +811,8 @@ void MDBalancer::prep_rebalance(int beat)
 
     double total_load = 0.0;
     multimap<double,mds_rank_t> load_map;
-    for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-      mds_load_t& load = mds_load.at(i);
-
+    // A drained rank has no load: it has no daemon.
+    for (auto& [i, load] : mds_load) {
       double l = load.mds_load(bal_mode) * load_fac;
       mds_meta_load[i] = l;
 
@@ -814,8 +828,23 @@ void MDBalancer::prep_rebalance(int beat)
       load_map.insert(pair<double,mds_rank_t>( l, i ));
     }
 
+    // A rank that drains or is drained takes no load.
+    unsigned num_importers = mds->mdsmap->get_num_mdss_in_rank_mask_bitset();
+    {
+      std::set<mds_rank_t> excluded;
+      mds->mdsmap->get_draining_or_drained_mds_set(excluded);
+      for (const auto& r : excluded) {
+	if (mds->mdsmap->get_bal_rank_mask_bitset().test(r) && num_importers > 0)
+	  num_importers--;
+      }
+    }
+    if (num_importers == 0) {
+      dout(7) << "no rank can import metadata" << dendl;
+      return;
+    }
+
     // target load
-    target_load = total_load / (double)mds->mdsmap->get_num_mdss_in_rank_mask_bitset();
+    target_load = total_load / (double)num_importers;
     dout(7) << "my load " << my_load
 	    << "   target " << target_load
 	    << "   total " << total_load
@@ -948,14 +977,21 @@ int MDBalancer::mantle_prep_rebalance()
   }
 
   /* prepare for balancing */
-  int cluster_size = mds->get_mds_map()->get_num_in_mds();
   rebalance_time = clock::now();
   mds->mdcache->migrator->clear_export_queue();
+
+  /* Mantle indexes the metrics by rank. A drained rank is in, but it has
+   * no daemon and no load: give it an empty load.
+   */
+  int cluster_size = mds->get_mds_map()->get_num_in_mds();
 
   /* fill in the metrics for each mds by grabbing load struct */
   vector < map<string, double> > metrics (cluster_size);
   for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-    mds_load_t& load = mds_load.at(i);
+    mds_load_t load;
+    if (auto it = mds_load.find(i); it != mds_load.end()) {
+      load = it->second;
+    }
 
     metrics[i] = {{"auth.meta_load", load.auth.meta_load()},
                   {"all.meta_load", load.all.meta_load()},
@@ -1353,7 +1389,7 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
       if (dir_pop >= bal_replicate_threshold) {
 	// replicate
 	double rdp = dir->pop_me.get(META_POP_IRD).get();
-	rd_adj = rdp / mds->get_mds_map()->get_num_in_mds() - rdp;
+	rd_adj = rdp / get_num_in_not_drained(*mds->get_mds_map()) - rdp;
 	rd_adj /= 2.0;  // temper somewhat
 
 	dout(5) << "replicating dir " << *dir << " pop " << dir_pop << " .. rdp " << rdp << " adj " << rd_adj << dendl;

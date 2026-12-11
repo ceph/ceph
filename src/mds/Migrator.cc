@@ -937,6 +937,9 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (!mds->mdsmap->is_active(dest)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination not active" << dendl;
     return;
+  } else if (mds->mdsmap->is_draining_or_drained(dest)) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination is draining" << dendl;
+    return;
   } else if (mds->is_cluster_degraded()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": cluster degraded" << dendl;
     return;
