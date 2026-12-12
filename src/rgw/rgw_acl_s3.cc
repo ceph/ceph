@@ -539,19 +539,6 @@ static int resolve_grant(const DoutPrefixProvider* dpp, optional_yield y,
   }
 }
 
-/**
- * Interfaces with the webserver's XML handling code
- * to parse it in a way that makes sense for the rgw.
- */
-class RGWACLXMLParser_S3 : public RGWXMLParser
-{
-  CephContext *cct;
-
-  XMLObj *alloc_obj(const char *el) override;
-public:
-  explicit RGWACLXMLParser_S3(CephContext *_cct) : cct(_cct) {}
-};
-
 XMLObj *RGWACLXMLParser_S3::alloc_obj(const char *el)
 {
   XMLObj * obj = NULL;
@@ -608,9 +595,10 @@ bool acl_group_to_uri(ACLGroupTypeEnum group, std::string& uri)
 
 int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
                  rgw::sal::Driver* driver, std::string_view document,
-                 RGWAccessControlPolicy& policy, std::string& err_msg)
+                 uint64_t max_grants, RGWAccessControlPolicy& policy,
+                 std::string& err_msg)
 {
-  RGWACLXMLParser_S3 parser(dpp->get_cct());
+  RGWACLXMLParser_S3 parser(max_grants);
   if (!parser.init()) {
     return -EINVAL;
   }
