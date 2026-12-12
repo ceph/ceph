@@ -179,6 +179,15 @@ public:
   DaemonStateCollection get_by_service(const std::string &svc_name) const;
   DaemonStateCollection get_all() const {return all;}
 
+  /**
+   * RGW daemons are indexed by gid and carry their name in the "id"
+   * metadata key.  Map a target whose name contains "rgw" to the key
+   * of the rgw daemon it names: "client.rgw.<id>" picks the daemon
+   * whose "id" is <id>, and a name with no '.' picks the last rgw
+   * daemon.  Returns `key` unchanged when nothing matches.
+   */
+  DaemonKey resolve_rgw_key(const DaemonKey& key) const;
+
   template<typename Callback, typename...Args>
   auto with_daemons_by_server(Callback&& cb, Args&&... args) const ->
     decltype(cb(by_server, std::forward<Args>(args)...)) {
