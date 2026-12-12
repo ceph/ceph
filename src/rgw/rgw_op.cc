@@ -7947,6 +7947,13 @@ void RGWCompleteMultipart::execute(optional_yield y)
     // cases where the upload completed successfully but was later overwritten
     // or deleted
     if (check_previously_completed(parts)) {
+      // the stored checksum is of the plaintext: return it only to a request
+      // that passes the encryption check the completion itself made
+      op_ret = verify_encryption(s->object->get_attrs(),
+                                 cksum ? cksum->type : rgw::cksum::Type::none);
+      if (op_ret < 0) {
+        return;
+      }
       ldpp_dout(this, 4) << "NOTICE: This multipart completion is already completed" << dendl;
       op_ret = 0;
       return;
@@ -8338,6 +8345,10 @@ void RGWListMultipart::execute(optional_yield y)
       op_ret = -EIO;
     }
   }
+  if (op_ret < 0)
+    return;
+
+  op_ret = verify_encryption(attrs, upload->cksum_type);
   if (op_ret < 0)
     return;
 
