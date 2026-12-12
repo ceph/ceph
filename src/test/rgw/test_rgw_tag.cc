@@ -2,7 +2,10 @@
 // vim: ts=8 sw=2 smarttab
 
 #include "gtest/gtest.h"
+#include "rgw_common.h"
 #include "rgw_tag.h"
+#include "rgw_tag_s3.h"
+#include "rgw_xml.h"
 
 using namespace std;
 
@@ -214,4 +217,107 @@ TEST(RGWObjTagsDecode, EmptyBufferlist)
 
   EXPECT_THROW(dst.decode(iter), buffer::error);
   EXPECT_EQ(dst.count(), 0u);
+}
+
+// ---------- Repeated keys ----------
+
+// Parse a Tagging document the way PutObjectTagging, PutBucketTagging and
+// the POST upload form do.
+static int tags_from_xml(const string& xml, RGWObjTags& dest) {
+  RGWXMLParser parser;
+  if (!parser.init() || !parser.parse(xml.c_str(), xml.size(), 1)) {
+    return -EINVAL;
+  }
+  RGWObjTagging_S3 tagging;
+  RGWXMLDecoder::decode_xml("Tagging", tagging, &parser);
+  return tagging.rebuild(dest);
+}
+
+static string tagging_xml(const string& tags) {
+  return "<Tagging><TagSet>" + tags + "</TagSet></Tagging>";
+}
+
+TEST(RGWObjTagsRepeatedKey, CheckAndAddTagRefusesKeyAlreadyPresent)
+{
+  RGWObjTags tags;
+  ASSERT_EQ(tags.check_and_add_tag("color", "red"), 0);
+  EXPECT_EQ(tags.check_and_add_tag("color", "blue"), -ERR_INVALID_TAG);
+  EXPECT_EQ(tags.check_and_add_tag("color", "red"), -ERR_INVALID_TAG);
+  ASSERT_EQ(tags.count(), 1u);
+  EXPECT_EQ(tags.get_tags().find("color")->second, "red");
+}
+
+TEST(RGWObjTagsRepeatedKey, HeaderStringIsRefused)
+{
+  for (const char* input : {"color=red&color=blue",
+                            "color=blue&color=red",
+                            "color=red&color=red",
+                            "color=red&other=x&color=blue",
+                            "color&color",
+                            "color=red&c%6Flor=blue"}) {
+    RGWObjTags tags;
+    EXPECT_EQ(tags.set_from_string(input), -ERR_INVALID_TAG) << input;
+  }
+}
+
+TEST(RGWObjTagsRepeatedKey, HeaderStringWithDistinctKeysIsAccepted)
+{
+  // tag keys are case-sensitive, so these are two keys
+  RGWObjTags tags;
+  ASSERT_EQ(tags.set_from_string("color=red&Color=blue&other="), 0);
+  EXPECT_EQ(tags.count(), 3u);
+}
+
+TEST(RGWObjTagsRepeatedKey, XmlIsRefused)
+{
+  RGWObjTags tags;
+  EXPECT_EQ(tags_from_xml(tagging_xml(
+      "<Tag><Key>color</Key><Value>red</Value></Tag>"
+      "<Tag><Key>color</Key><Value>blue</Value></Tag>"), tags),
+    -ERR_INVALID_TAG);
+
+  RGWObjTags same;
+  EXPECT_EQ(tags_from_xml(tagging_xml(
+      "<Tag><Key>color</Key><Value>red</Value></Tag>"
+      "<Tag><Key>color</Key><Value>red</Value></Tag>"), same),
+    -ERR_INVALID_TAG);
+}
+
+TEST(RGWObjTagsRepeatedKey, XmlWithDistinctKeysIsAccepted)
+{
+  RGWObjTags tags;
+  ASSERT_EQ(tags_from_xml(tagging_xml(
+      "<Tag><Key>color</Key><Value>red</Value></Tag>"
+      "<Tag><Key>Color</Key><Value>blue</Value></Tag>"), tags), 0);
+  EXPECT_EQ(tags.count(), 2u);
+}
+
+TEST(RGWObjTagsRepeatedKey, BinaryEncodedTagsKeepBothValues)
+{
+  // tag sets stored before repeated keys were refused still decode
+  RGWObjTags src;
+  src.add_tag("color", "red");
+  src.add_tag("color", "blue");
+  bufferlist bl = encode_tags(src);
+
+  RGWObjTags dst;
+  auto iter = bl.cbegin();
+  ASSERT_NO_THROW(dst.decode(iter));
+  ASSERT_EQ(dst.count(), 2u);
+  EXPECT_EQ(dst.get_tags().count("color"), 2u);
+}
+
+TEST(RGWObjTagsRepeatedKey, PlainTextTagsKeepBothValues)
+{
+  // a multipart upload stored the x-amz-tagging string as sent
+  bufferlist bl = plain_text_bl("color=red&color=blue");
+
+  RGWObjTags dst;
+  auto iter = bl.cbegin();
+  ASSERT_NO_THROW(dst.decode(iter));
+  ASSERT_EQ(dst.count(), 2u);
+  auto range = dst.get_tags().equal_range("color");
+  ASSERT_NE(range.first, range.second);
+  EXPECT_EQ(range.first->second, "red");
+  EXPECT_EQ(std::next(range.first)->second, "blue");
 }
