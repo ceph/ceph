@@ -5,6 +5,7 @@
 #define RBD_MIRROR_IMAGE_REPLAYER_CREATE_IMAGE_REQUEST_H
 
 #include "include/int_types.h"
+#include "common/config_proxy.h"
 #include "include/types.h"
 #include "include/rados/librados.hpp"
 #include "cls/rbd/cls_rbd_types.h"
@@ -95,6 +96,11 @@ private:
   PoolMetaCache* m_pool_meta_cache;
   cls::rbd::MirrorImageMode m_mirror_image_mode;
   Context *m_on_finish;
+
+  // the daemon's config with the local pool's overrides applied: used to
+  // pick the data pool and handed to CreateRequest / CloneRequest, which
+  // keep a reference to it until they complete
+  ConfigProxy m_config;
 
   librados::IoCtx m_remote_parent_io_ctx;
   ImageCtxT *m_remote_parent_image_ctx = nullptr;

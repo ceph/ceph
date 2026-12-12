@@ -2,7 +2,9 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test/rbd_mirror/test_mock_fixture.h"
+#include "cls/rbd/cls_rbd_client.h"
 #include "include/rbd/librbd.hpp"
+#include "include/rbd_types.h"
 #include "librbd/ImageState.h"
 #include "librbd/Operations.h"
 #include "test/librados_test_stub/MockTestMemIoCtxImpl.h"
@@ -35,6 +37,8 @@ template<>
 struct CreateRequest<librbd::MockTestImageCtx> {
   static CreateRequest *s_instance;
   Context *on_finish = nullptr;
+  std::string data_pool;
+  std::string journal_pool;
 
   static CreateRequest *create(const ConfigProxy& config, IoCtx &ioctx,
                                const std::string &imgname,
@@ -50,6 +54,8 @@ struct CreateRequest<librbd::MockTestImageCtx> {
     EXPECT_FALSE(non_primary_global_image_id.empty());
     EXPECT_FALSE(primary_mirror_uuid.empty());
     EXPECT_FALSE(skip_mirror_enable);
+    image_options.get(RBD_IMAGE_OPTION_DATA_POOL, &s_instance->data_pool);
+    s_instance->journal_pool = config.get_val<std::string>("rbd_journal_pool");
     s_instance->on_finish = on_finish;
     s_instance->construct(ioctx);
     return s_instance;
@@ -367,6 +373,43 @@ TEST_F(TestMockImageReplayerCreateImageRequest, Create) {
                                                    mock_remote_image_ctx, &ctx);
   request->send();
   ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockImageReplayerCreateImageRequest, CreatePoolConfigOverrides) {
+  // "rbd config pool set <pool> <key> <value>" stores the override in the
+  // pool itself, not in the daemon's config. Neither option can change at
+  // runtime, so both must reach image creation through the request's own
+  // copy of the config.
+  ceph::bufferlist data_pool_bl;
+  data_pool_bl.append("local-data-pool");
+  ceph::bufferlist journal_pool_bl;
+  journal_pool_bl.append("local-journal-pool");
+  ASSERT_EQ(0, librbd::cls_client::metadata_set(
+                 &m_local_io_ctx, RBD_INFO,
+                 {{"conf_rbd_default_data_pool", data_pool_bl},
+                  {"conf_rbd_journal_pool", journal_pool_bl}}));
+
+  librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
+  MockCreateRequest mock_create_request;
+
+  InSequence seq;
+  expect_create_image(mock_create_request, m_local_io_ctx, 0);
+
+  C_SaferCond ctx;
+  MockThreads mock_threads(m_threads);
+  MockCreateImageRequest *request = create_request(&mock_threads, "global uuid",
+                                                   "remote uuid", "image name",
+                                                   "101241a7c4c9",
+                                                   mock_remote_image_ctx, &ctx);
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+  ASSERT_EQ("local-data-pool", mock_create_request.data_pool);
+  ASSERT_EQ("local-journal-pool", mock_create_request.journal_pool);
+
+  ASSERT_EQ(0, librbd::cls_client::metadata_remove(
+                 &m_local_io_ctx, RBD_INFO, "conf_rbd_default_data_pool"));
+  ASSERT_EQ(0, librbd::cls_client::metadata_remove(
+                 &m_local_io_ctx, RBD_INFO, "conf_rbd_journal_pool"));
 }
 
 TEST_F(TestMockImageReplayerCreateImageRequest, CreateError) {
