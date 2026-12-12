@@ -5,6 +5,8 @@ import errno
 import random
 import logging
 import collections
+import base64
+import stat
 import uuid
 import unittest
 from hashlib import md5
@@ -11471,6 +11473,287 @@ class TestMisc(TestVolumesHelper):
 
         self._fs_cmd("subvolume", "rm", self.volname, subvolume)
 
+        self._wait_for_trash_empty()
+
+
+class TestSubvolumeTemplate(TestVolumesHelper):
+    """Export a subvolume template and recreate the subvolume from it."""
+
+    def _export_template(self, volname, subvolname, groupname=None):
+        args = ["subvolume", "template", "export", volname, subvolname]
+        if groupname:
+            args.extend(("--group_name", groupname))
+        return self._fs_cmd(*args).strip()
+
+    def _decode_template(self, token):
+        return json.loads(base64.b64decode(token))
+
+    def _subvolume_info(self, volname, subvolname, groupname=None):
+        return json.loads(self._get_subvolume_info(volname, subvolname, groupname))
+
+    def _remove_volume(self, volname):
+        self._fs_cmd("volume", "rm", volname, "--yes-i-really-mean-it")
+
+    def test_export_v2_fields(self):
+        # A v2 export records the UUID, the name-directory snap root, and the layout attributes.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                     "--size", "1048576", "--uid", "1000", "--gid", "1001",
+                     "--mode", "750")
+        self._fs_cmd("subvolume", "snapshot_visibility", "set",
+                     self.volname, subvolume, "false")
+
+        info = self._subvolume_info(self.volname, subvolume)
+        spec = self._decode_template(self._export_template(self.volname, subvolume))
+
+        self.assertEqual(spec["version"], 2)
+        self.assertEqual(spec["uuid"], os.path.basename(info["path"]))
+        self.assertEqual(spec["group"], "_nogroup")
+        self.assertEqual(spec["subvol"], subvolume)
+        self.assertEqual(spec["path"], info["path"])
+        self.assertEqual(spec["snap_root"], os.path.dirname(info["path"]))
+        self.assertEqual(spec["type"], "subvolume")
+        self.assertEqual(spec["state"], "complete")
+        self.assertEqual(spec["uid"], info["uid"])
+        self.assertEqual(spec["gid"], info["gid"])
+        self.assertEqual(spec["mode"], stat.S_IMODE(info["mode"]))
+        self.assertEqual(spec["quota_bytes"], info["bytes_quota"])
+        self.assertFalse(spec["snaps_visible"])
+        self.assertEqual(spec["data_pool"], info["data_pool"])
+        self.assertIsNone(spec["pool_namespace"])
+        self.assertIn("snapshot-retention", info["features"])
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_export_v1_snap_root(self):
+        # A v1 subvolume that has a snapshot stays v1, and its snap root is the UUID directory.
+        subvolume = self._gen_subvol_name()
+        self._create_v1_subvolume(subvolume)
+
+        info = self._subvolume_info(self.volname, subvolume)
+        spec = self._decode_template(self._export_template(self.volname, subvolume))
+
+        self.assertEqual(spec["version"], 1)
+        self.assertEqual(spec["snap_root"], spec["path"])
+        self.assertEqual(spec["path"], info["path"])
+        self.assertNotIn("snapshot-retention", info["features"])
+
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "fake")
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_export_rejects_retained_subvolume(self):
+        # Export fails for a snapshot-retained subvolume because its state is not complete.
+        subvolume = self._gen_subvol_name()
+        snap = self._gen_subvol_snap_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snap)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        self.negtest_ceph_cmd(
+            f"fs subvolume template export {self.volname} {subvolume}",
+            retval=errno.EINVAL, errmsgs="not complete")
+
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snap)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_on_another_volume(self):
+        # Creating on another filesystem keeps the template UUID and uses that filesystem's data pool.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--mode", "750")
+        token = self._export_template(self.volname, subvolume)
+        spec = self._decode_template(token)
+        dest = self._gen_vol_name()
+        self._fs_cmd("volume", "create", dest)
+        try:
+            self._fs_cmd("subvolume", "create", dest, subvolume, "--template", token)
+            info = self._subvolume_info(dest, subvolume)
+            self.assertEqual(os.path.basename(info["path"]), spec["uuid"])
+            self.assertEqual(info["state"], "complete")
+            self.assertIn("snapshot-retention", info["features"])
+            self.assertEqual(stat.S_IMODE(info["mode"]), spec["mode"])
+            dest_pool = json.loads(self._get_volume_info(dest))["pools"]["data"][0]["name"]
+            self.assertEqual(info["data_pool"], dest_pool)
+        finally:
+            self._remove_volume(dest)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_v1_subvolume_stays_v1(self):
+        # A v1 template creates a v1 subvolume on the destination.
+        subvolume = self._gen_subvol_name()
+        self._create_v1_subvolume(subvolume)
+        token = self._export_template(self.volname, subvolume)
+        spec = self._decode_template(token)
+        dest = self._gen_vol_name()
+        self._fs_cmd("volume", "create", dest)
+        try:
+            self._fs_cmd("subvolume", "create", dest, subvolume, "--template", token)
+            info = self._subvolume_info(dest, subvolume)
+            self.assertEqual(os.path.basename(info["path"]), spec["uuid"])
+            self.assertNotIn("snapshot-retention", info["features"])
+        finally:
+            self._remove_volume(dest)
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, "fake")
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_uses_requested_pool(self):
+        # --pool_layout selects the data pool. The pool recorded in the token is not used.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        token = self._export_template(self.volname, subvolume)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+        pool = "template_pool_{0}".format(subvolume)
+        pool_id = self.fs.add_data_pool(pool)
+        self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                     "--template", token, "--pool_layout", pool)
+        info = self._subvolume_info(self.volname, subvolume)
+        try:
+            self.assertEqual(info["data_pool"], pool)
+        except AssertionError:
+            self.assertEqual(int(info["data_pool"]), pool_id)
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_keeps_hidden_snapshots(self):
+        # snaps_visible false in the token is applied on the destination.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        self._fs_cmd("subvolume", "snapshot_visibility", "set",
+                     self.volname, subvolume, "false")
+        token = self._export_template(self.volname, subvolume)
+        self.assertFalse(self._decode_template(token)["snaps_visible"])
+
+        dest = self._gen_vol_name()
+        self._fs_cmd("volume", "create", dest)
+        try:
+            self._fs_cmd("subvolume", "create", dest, subvolume, "--template", token)
+            visible = self._fs_cmd("subvolume", "snapshot_visibility", "get",
+                                   dest, subvolume).strip()
+            self.assertIn(visible, ("false", "0"))
+        finally:
+            self._remove_volume(dest)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_refreshes_same_uuid(self):
+        # create --template on a complete subvolume with the same UUID rewrites its attributes.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        self._fs_cmd("subvolume", "snapshot_visibility", "set",
+                     self.volname, subvolume, "false")
+        token = self._export_template(self.volname, subvolume)
+        self._fs_cmd("subvolume", "snapshot_visibility", "set",
+                     self.volname, subvolume, "true")
+
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--template", token)
+        visible = self._fs_cmd("subvolume", "snapshot_visibility", "get",
+                               self.volname, subvolume).strip()
+        self.assertIn(visible, ("false", "0"))
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_rejects_different_uuid(self):
+        # create --template fails with EEXIST when the name already exists with another UUID.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        token = self._export_template(self.volname, subvolume)
+        spec = self._decode_template(token)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        info = self._subvolume_info(self.volname, subvolume)
+        self.assertNotEqual(os.path.basename(info["path"]), spec["uuid"])
+
+        self.negtest_ceph_cmd(
+            f"fs subvolume create {self.volname} {subvolume} --template {token}",
+            retval=errno.EEXIST, errmsgs="already exists")
+        info = self._subvolume_info(self.volname, subvolume)
+        self.assertNotEqual(os.path.basename(info["path"]), spec["uuid"])
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_on_retained_subvolume(self):
+        # A snapshot-retained v2 subvolume gains an incarnation at the template UUID, and its snapshots stay.
+        subvolume = self._gen_subvol_name()
+        snap = self._gen_subvol_snap_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snap)
+        token = self._export_template(self.volname, subvolume)
+        spec = self._decode_template(token)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--retain-snapshots")
+
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--template", token)
+        info = self._subvolume_info(self.volname, subvolume)
+        self.assertEqual(info["state"], "complete")
+        self.assertEqual(os.path.basename(info["path"]), spec["uuid"])
+        snaps = json.loads(self._fs_cmd("subvolume", "snapshot", "ls",
+                                        self.volname, subvolume))
+        self.assertIn(snap, [s["name"] for s in snaps])
+
+        self._fs_cmd("subvolume", "snapshot", "rm", self.volname, subvolume, snap)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
+    def test_create_requires_matching_name_and_group(self):
+        # The subvolume name and group must match the token, and the group must already exist.
+        subvolume = self._gen_subvol_name()
+        group = self._gen_subvol_grp_name()
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+        token = self._export_template(self.volname, subvolume, group)
+
+        self.negtest_ceph_cmd(
+            f"fs subvolume create {self.volname} {subvolume} --template {token}",
+            retval=errno.EINVAL, errmsgs="does not match")
+        other = self._gen_subvol_name()
+        self.negtest_ceph_cmd(
+            f"fs subvolume create {self.volname} {other} --group_name {group} "
+            f"--template {token}",
+            retval=errno.EINVAL, errmsgs="does not match")
+
+        dest = self._gen_vol_name()
+        self._fs_cmd("volume", "create", dest)
+        try:
+            self.negtest_ceph_cmd(
+                f"fs subvolume create {dest} {subvolume} --group_name {group} "
+                f"--template {token}",
+                retval=errno.ENOENT, errmsgs="does not exist")
+            self._fs_cmd("subvolumegroup", "create", dest, group)
+            self._fs_cmd("subvolume", "create", dest, subvolume,
+                         "--group_name", group, "--template", token)
+            info = self._subvolume_info(dest, subvolume, group)
+            self.assertEqual(os.path.basename(info["path"]),
+                             self._decode_template(token)["uuid"])
+        finally:
+            self._remove_volume(dest)
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_create_rejects_layout_options(self):
+        # Layout options that the token already carries are rejected together with --template.
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        token = self._export_template(self.volname, subvolume)
+        for option in ("--size 1", "--uid 1", "--gid 1", "--mode 755",
+                       "--namespace-isolated", "--earmark nfs",
+                       "--normalization nfd", "--casesensitive 0",
+                       "--enctag tag", "--protocols smb"):
+            self.negtest_ceph_cmd(
+                f"fs subvolume create {self.volname} {subvolume} "
+                f"--template {token} {option}",
+                retval=errno.EINVAL, errmsgs="cannot pass")
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
         self._wait_for_trash_empty()
 
 
