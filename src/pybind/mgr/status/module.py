@@ -194,21 +194,24 @@ class Module(MgrModule):
             pools_table.right_padding_width = 2
             for pool_id in [metadata_pool_id] + data_pool_ids:
                 pool_type = "metadata" if pool_id == metadata_pool_id else "data"
-                stats = pool_stats[pool_id]
+                # an MDSMap id may be a pool migration's source stub: show
+                # the pool that holds the data now; the id stays as stored
+                name, used, avail = mgr_util.pool_migration_usage(
+                    pools, pool_stats, pool_id)
 
                 if output_format in ('json', 'json-pretty'):
                     json_output['pools'].append({
                         'id': pool_id,
-                        'name': pools[pool_id]['pool_name'],
+                        'name': name,
                         'type': pool_type,
-                        'used': stats['bytes_used'],
-                        'avail': stats['max_avail']
+                        'used': used,
+                        'avail': avail
                     })
                 else:
                     pools_table.add_row([
-                        pools[pool_id]['pool_name'], pool_type,
-                        mgr_util.format_bytes(stats['bytes_used'], 5),
-                        mgr_util.format_bytes(stats['max_avail'], 5)
+                        name, pool_type,
+                        mgr_util.format_bytes(used, 5),
+                        mgr_util.format_bytes(avail, 5)
                     ])
 
             if output_format in ('json', 'json-pretty'):

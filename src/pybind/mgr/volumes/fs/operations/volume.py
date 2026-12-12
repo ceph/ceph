@@ -7,6 +7,7 @@ from typing import List, Tuple
 from contextlib import contextmanager
 
 import orchestrator
+import mgr_util
 
 from .lock import GlobalLock
 from ..exception import VolumeException, IndexException
@@ -51,9 +52,15 @@ def get_pool_names(mgr, volname):
         return None, None
 
     osdmap = mgr.get("osd_map")
-    pools = dict([(p['pool'], p['pool_name']) for p in osdmap['pools']])
-    metadata_pool = pools[metadata_pool_id]
-    data_pools = [pools[id] for id in data_pool_ids]
+    pools = dict([(p['pool'], p) for p in osdmap['pools']])
+    # an MDSMap id may be a pool migration's source stub: name the pool that
+    # holds the data now (its target), which renaming or removing the
+    # volume's pools must act on (removing it removes the whole chain)
+
+    def name(pool_id):
+        return pools[mgr_util.pool_migration_tip(pools, pool_id)]['pool_name']
+    metadata_pool = name(metadata_pool_id)
+    data_pools = [name(id) for id in data_pool_ids]
     return metadata_pool, data_pools
 
 def get_pool_ids(mgr, volname):

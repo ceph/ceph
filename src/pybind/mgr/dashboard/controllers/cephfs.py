@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import cephfs
 import cherrypy
+from mgr_util import pool_migration_chain, pool_migration_tip
 
 from .. import mgr
 from ..exceptions import DashboardException
@@ -496,12 +497,15 @@ class CephFS(RESTController):
         pools_table = []
         for pool_id in [metadata_pool_id] + data_pool_ids:
             pool_type = "metadata" if pool_id == metadata_pool_id else "data"
-            stats = pool_stats[pool_id]
+            # an MDSMap id may be a pool migration's source stub: show the
+            # pool that holds the data now, with the bytes of its whole chain
+            tip = pool_migration_tip(pools, pool_id)
             pools_table.append({
-                "pool": pools[pool_id]['pool_name'],
+                "pool": pools[tip]['pool_name'],
                 "type": pool_type,
-                "used": stats['stored'],
-                "avail": stats['max_avail']
+                "used": sum(pool_stats.get(i, {}).get('stored', 0)
+                            for i in pool_migration_chain(pools, pool_id)),
+                "avail": pool_stats[tip]['max_avail']
             })
 
         standby_table = self.get_standby_table(fsmap['standbys'], mds_versions)
@@ -880,8 +884,12 @@ class CephFsUi(CephFS):
         the UI
         """
         pools = []
+        osd_pools = {p['pool']: p for p in mgr.get('osd_map')['pools']}
         for fs in CephFS_.list_filesystems(all_info=True):
-            pools.extend(fs['mdsmap']['data_pools'] + [fs['mdsmap']['metadata_pool']])
+            for pool_id in fs['mdsmap']['data_pools'] + [fs['mdsmap']['metadata_pool']]:
+                # with the other pools of its migration chain: after a pool
+                # migration the pool's name has the target's id
+                pools.extend(pool_migration_chain(osd_pools, pool_id))
         return pools
 
 

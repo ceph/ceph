@@ -225,16 +225,19 @@ class VolumeClient(CephfsClient["Module"]):
                         pool_type = "metadata"
                     else:
                         pool_type = "data"
+                    # an MDSMap id may be a pool migration's source stub
+                    name, used, avail = mgr_util.pool_migration_usage(
+                        pools, pool_stats, pool_id)
                     if human_readable:
                         vol_info_dict["pools"][pool_type].append({
-                                        'name': pools[pool_id]['pool_name'],
-                                        'used': mgr_util.format_bytes(pool_stats[pool_id]['bytes_used'], 5),
-                                        'avail': mgr_util.format_bytes(pool_stats[pool_id]['max_avail'], 5)})
+                                        'name': name,
+                                        'used': mgr_util.format_bytes(used, 5),
+                                        'avail': mgr_util.format_bytes(avail, 5)})
                     else:
                         vol_info_dict["pools"][pool_type].append({
-                                        'name': pools[pool_id]['pool_name'],
-                                        'used': pool_stats[pool_id]['bytes_used'],
-                                        'avail': pool_stats[pool_id]['max_avail']})
+                                        'name': name,
+                                        'used': used,
+                                        'avail': avail})
 
                 mon_addr_lst = []
                 mon_map_mons = self.mgr.get('mon_map')['mons']

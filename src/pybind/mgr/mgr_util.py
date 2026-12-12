@@ -44,6 +44,67 @@ ConfEntity = NewType('ConfEntity', str)
 
 Module_T = TypeVar('Module_T', bound="MgrModule")
 
+
+# Pool migration: after 'ceph osd pool migrate X' the old pool id is a source
+# stub (named .migrate-N, with migration_target) and the name X belongs to the
+# migration target (with migration_root). Ids stored before the migration
+# (MDSMap pools, RBD headers, schedules) are the stub's; a lookup by name
+# gives the target's. The helpers take the 'pools' of the osd_map, by id.
+
+def is_pool_migration_stub(pool: Dict[str, Any]) -> bool:
+    """True for a pool migration source stub: it holds no data of its own
+    once the migration is done, and its target has its name."""
+    return 'migration_target' in pool
+
+
+def pool_migration_tip(pools_by_id: Dict[int, Dict[str, Any]],
+                       pool_id: int) -> int:
+    """The pool that holds the data now: the target of a source stub (every
+    stub of a chain points at the newest pool), else pool_id. Use it for a
+    pool's name, stats and settings."""
+    pool = pools_by_id.get(pool_id)
+    if pool and pool.get('migration_target') in pools_by_id:
+        return pool['migration_target']
+    return pool_id
+
+
+def pool_migration_root(pools_by_id: Dict[int, Dict[str, Any]],
+                        pool_id: int) -> int:
+    """The id to store and compare for a pool: the root of its migration
+    chain, the same for every pool of the chain, else pool_id."""
+    pool = pools_by_id.get(pool_id)
+    if not pool:
+        return pool_id
+    if 'migration_root' in pool:
+        return pool['migration_root']
+    tip = pools_by_id.get(pool.get('migration_target', -1))
+    if tip and 'migration_root' in tip:
+        return tip['migration_root']
+    return pool_id
+
+
+def pool_migration_chain(pools_by_id: Dict[int, Dict[str, Any]],
+                         pool_id: int) -> List[int]:
+    """Every pool of the migration chain of pool_id, the target last."""
+    tip = pool_migration_tip(pools_by_id, pool_id)
+    chain = [i for i, p in pools_by_id.items()
+             if p.get('migration_target') == tip]
+    return sorted(chain) + [tip]
+
+
+def pool_migration_usage(pools_by_id: Dict[int, Dict[str, Any]],
+                         pool_stats: Dict[int, Dict[str, Any]],
+                         pool_id: int) -> Tuple[str, int, int]:
+    """Name, bytes used and bytes available of the pool that pool_id is in
+    now: the target's name, the bytes of the whole chain (a running migration
+    leaves some objects in the sources) and the target's space."""
+    tip = pool_migration_tip(pools_by_id, pool_id)
+    used = sum(pool_stats.get(i, {}).get('bytes_used', 0)
+               for i in pool_migration_chain(pools_by_id, pool_id))
+    return (pools_by_id[tip]['pool_name'], used,
+            pool_stats.get(tip, {}).get('max_avail', 0))
+
+
 (
     BLACK,
     RED,
