@@ -236,7 +236,6 @@ public:
 };
 class TempURLSignature {
   friend TempURLEngine;
-  using BadSignatureHelper = TempURLEngine::SignatureHelper;
   template<typename HASHFLAVOR, SignatureFlavor SIGNATUREFLAVOR>
   class SignatureHelper_x : public TempURLEngine::SignatureHelper
   {
@@ -258,27 +257,7 @@ class TempURLSignature {
 };
 
 std::unique_ptr<TempURLEngine::SignatureHelper> TempURLEngine::SignatureHelper::get_sig_helper(std::string_view x) {
-  size_t pos = x.find(':');
-  if (pos == x.npos || pos <= 0) {
-    switch(x.length()) {
-    case CEPH_CRYPTO_HMACSHA1_DIGESTSIZE*2:
-      return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA1,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    case CEPH_CRYPTO_HMACSHA256_DIGESTSIZE*2:
-      return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA256,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    case CEPH_CRYPTO_HMACSHA512_DIGESTSIZE*2:
-      return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA512,rgw::auth::swift::SignatureFlavor::BARE_HEX>>();
-    }
-    return std::make_unique<TempURLSignature::BadSignatureHelper>();
-  }
-  std::string_view type { x.substr(0,pos) };
-  if (type == "sha1") {
-    return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA1,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  } else if (type == "sha256") {
-    return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA256,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  } else if (type == "sha512") {
-    return std::make_unique<TempURLSignature::SignatureHelper_x<ceph::crypto::HMACSHA512,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
-  }
-  return std::make_unique<TempURLSignature::BadSignatureHelper>();
+  return swift_digests::make<SignatureHelper, TempURLSignature::SignatureHelper_x>(x);
 };
 
 class TempURLEngine::PrefixableSignatureHelper {
