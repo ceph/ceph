@@ -29,6 +29,7 @@
 
 #include <gtest/gtest.h>
 
+#include <ctime>
 #include <map>
 #include <string>
 
@@ -447,6 +448,86 @@ TEST_F(DisableSignatureUrl, OptionOffDeniesNothing)
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED, run({}, V4_QUERY));
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED,
             run({{"HTTP_AUTHORIZATION", V4_HEADER}}, V4_QUERY_NO_SIG));
+}
+
+/* A credential scope names the access key, date, region and service the
+ * signature was made for; it has to match the request. */
+class SigV4Credentials : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+
+  static std::string now()
+  {
+    const time_t t = std::time(nullptr);
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &tm);
+    return buf;
+  }
+
+  int parse(const std::string& credential, const std::string& date,
+            bool is_s3_op)
+  {
+    RGWEnv env;
+    env.init(cct);
+    env.set("HTTP_AUTHORIZATION", "AWS4-HMAC-SHA256 Credential=" + credential +
+                                      ",SignedHeaders=host,Signature=00");
+    env.set("HTTP_X_AMZ_DATE", date);
+    RGWProcessEnv penv;
+    req_state s(cct, penv, &env, 0);
+    std::string_view access_key_id, credential_scope, signedheaders, signature,
+        date_out, session_token;
+    return rgw::auth::s3::parse_v4_credentials(
+        s.info, access_key_id, credential_scope, signedheaders, signature,
+        date_out, session_token, false /* using_qs */, is_s3_op, &s);
+  }
+};
+
+TEST_F(SigV4Credentials, AcceptsS3Scope)
+{
+  const std::string date = now();
+  EXPECT_EQ(0, parse("AKID/" + date.substr(0, 8) + "/us-east-1/s3/aws4_request",
+                     date, true));
+}
+
+TEST_F(SigV4Credentials, RejectsOtherService)
+{
+  const std::string date = now();
+  const std::string scope = "AKID/" + date.substr(0, 8) +
+                            "/us-east-1/sts/aws4_request";
+  EXPECT_EQ(-EACCES, parse(scope, date, true));
+  /* STS, IAM, SNS and S3 vector ops are not S3 requests */
+  EXPECT_EQ(0, parse(scope, date, false));
+}
+
+TEST_F(SigV4Credentials, RejectsScopeDateMismatch)
+{
+  const std::string date = now();
+  EXPECT_EQ(-EACCES,
+            parse("AKID/19990101/us-east-1/s3/aws4_request", date, true));
+}
+
+TEST_F(SigV4Credentials, RejectsWrongTerminator)
+{
+  const std::string date = now();
+  EXPECT_EQ(-EINVAL,
+            parse("AKID/" + date.substr(0, 8) + "/us-east-1/s3/aws4_requestX",
+                  date, true));
+}
+
+/* x-amz-content-sha256 is mandatory for header-signed requests; only
+ * presigned URLs may fall back to UNSIGNED-PAYLOAD. */
+TEST(SigV4PayloadHash, RequiresContentShaForHeaderAuth)
+{
+  RGWEnv env;
+  env.init(g_ceph_context);
+  req_info info(g_ceph_context, &env);
+  EXPECT_EQ(nullptr, rgw::auth::s3::get_v4_exp_payload_hash(info, false));
+  EXPECT_STREQ(rgw::auth::s3::AWS4_UNSIGNED_PAYLOAD_HASH,
+               rgw::auth::s3::get_v4_exp_payload_hash(info, true));
+  env.set("HTTP_X_AMZ_CONTENT_SHA256", "deadbeef");
+  EXPECT_STREQ("deadbeef", rgw::auth::s3::get_v4_exp_payload_hash(info, false));
 }
 
 } // anonymous namespace
