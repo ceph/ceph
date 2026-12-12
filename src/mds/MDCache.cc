@@ -7956,6 +7956,17 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
     return;
   }
 
+  if (auto delay = g_conf().get_val<double>("mds_inject_cache_expire_delay");
+      unlikely(delay > 0)) {
+    if (inject_delayed_expires.insert(m.get()).second) {
+      dout(0) << __func__ << " delaying cache_expire from mds." << from
+	      << " by " << delay << "s (injected)" << dendl;
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, m));
+      return;
+    }
+    inject_delayed_expires.erase(m.get());
+  }
+
   set<SimpleLock *> gather_locks;
   // loop over realms
   for (const auto &p : m->realms) {
@@ -12612,6 +12623,24 @@ void MDCache::dispatch_fragment_dir(const MDRequestRef& mdr, bool abort_if_freez
       mdr->aborted = true;
     }
 
+    if (!mdr->aborted && info.all_frozen && diri->is_auth() &&
+        !info.inject_gather_done &&
+        g_conf().get_val<bool>("mds_inject_fragment_frozen_gather")) {
+      // testing only: flush the scattered stats into the inode while the
+      // dirfrags are frozen, so that the frozen dirfrags miss the update of
+      // their accounted stats
+      info.inject_gather_done = true;
+      dout(0) << __func__ << ": forcing a scatter gather on " << *diri
+              << " (injected)" << dendl;
+      auto ls = mds->mdlog->get_current_segment();
+      mds->locker->mark_updated_scatterlock(&diri->filelock);
+      ls->dirty_dirfrag_dir.push_back(&diri->item_dirty_dirfrag_dir);
+      mds->locker->mark_updated_scatterlock(&diri->nestlock);
+      ls->dirty_dirfrag_nest.push_back(&diri->item_dirty_dirfrag_nest);
+      mds->locker->scatter_nudge(&diri->filelock, nullptr, true);
+      mds->locker->scatter_nudge(&diri->nestlock, nullptr, true);
+    }
+
     if (!mdr->aborted) {
       MutationImpl::LockOpVec lov;
       lov.add_wrlock(&diri->dirfragtreelock);
@@ -12989,7 +13018,21 @@ void MDCache::handle_fragment_notify(const cref_t<MMDSFragmentNotify> &notify)
 
     mds->queue_waiters(waiters);
   } else {
-    ceph_abort();
+    ceph_assert(notify->is_ack_wanted());
+    auto em = make_message<MCacheExpire>(mds->get_nodeid());
+    auto p = notify->basebl.cbegin();
+    while (!p.end()) {
+      // decode replica dirfrag
+      DECODE_START(1, p);
+      dirfrag_t df;
+      __u32 nonce;
+      decode(df, p);
+      decode(nonce, p);
+      em->add_dir(df, df, nonce);
+      // ignore the rest
+      DECODE_FINISH(p)
+    }
+    mds->send_message_mds(em, from);
   }
 
   if (notify->is_ack_wanted()) {
@@ -13111,7 +13154,8 @@ void MDCache::rollback_uncommitted_fragments()
 	dirfrag_rollback rollback;
 	decode(rollback, bp);
 
-	dir->fnode = rollback.fnode;
+	dir->reset_fnode(std::move(rollback.fnode));
+	dir->update_projected_version();
 
 	dir->mark_dirty(mut->ls);
 
