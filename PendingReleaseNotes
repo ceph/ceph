@@ -4,6 +4,22 @@
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
+* RADOS: The OSD now keeps data that it reads only once out of its caches.
+  Recovery reads on the source OSD (replicated pushes and the shard reads of
+  an EC reconstruction) are issued with ``FADVISE_DONTNEED``, as scrub reads
+  already are. BlueStore's onode cache and its ``binned_lru`` RocksDB block
+  caches hold each new entry in a probation part and admit it to the main
+  cache only when it is used again in two later cache age bins, so a scrub,
+  a backfill or a bulk ingest no longer displaces the cached working set or
+  grows the OSD toward ``osd_memory_target``. An onode evicted from the main
+  part and looked up again soon afterward returns to it at once.
+  ``bluestore_onode_cache_probation_ratio`` and
+  ``rocksdb_cache_probation_ratio`` set the size of the probation part;
+  setting either to ``0`` restores that cache's previous behavior.
+  ``bluestore_onode_cache_probation_floor`` sets how many onodes per shard
+  probation may hold when the shard's budget allows. The
+  ``onodes_probation`` perf counter reports the number of onodes on
+  probation.
 
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
