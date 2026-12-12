@@ -839,6 +839,11 @@ void OSDMap::Incremental::encode(ceph::buffer::list& bl, uint64_t features) cons
     } else if (!HAVE_FEATURE(features, SERVER_REEF)) {
       v = 8;
     }
+    if (v >= 9 && (!new_vpools.empty() || !old_vpools.empty() ||
+		   !new_vpool_quotas.empty() || !new_vpool_full.empty() ||
+		   !new_vpools_purging.empty() || !old_vpools_purging.empty())) {
+      v = 10;
+    }
     ENCODE_START(v, 1, bl); // client-usable data
     encode(fsid, bl);
     encode(epoch, bl);
@@ -900,6 +905,14 @@ void OSDMap::Incremental::encode(ceph::buffer::list& bl, uint64_t features) cons
     if (v >= 9) {
       encode(new_pg_upmap_primary, bl);
       encode(old_pg_upmap_primary, bl);
+    }
+    if (v >= 10) {
+      encode(new_vpools, bl);
+      encode(old_vpools, bl);
+      encode(new_vpool_quotas, bl);
+      encode(new_vpool_full, bl);
+      encode(new_vpools_purging, bl);
+      encode(old_vpools_purging, bl);
     }
     ENCODE_FINISH(bl); // client-usable data
   }
@@ -1131,7 +1144,7 @@ void OSDMap::Incremental::decode(ceph::buffer::list::const_iterator& bl)
     return;
   }
   {
-    DECODE_START(9, bl); // client-usable data
+    DECODE_START(10, bl); // client-usable data
     decode(fsid, bl);
     decode(epoch, bl);
     decode(modified, bl);
@@ -1185,6 +1198,14 @@ void OSDMap::Incremental::decode(ceph::buffer::list::const_iterator& bl)
     if (struct_v >= 9) {
       decode(new_pg_upmap_primary, bl);
       decode(old_pg_upmap_primary, bl);
+    }
+    if (struct_v >= 10) {
+      decode(new_vpools, bl);
+      decode(old_vpools, bl);
+      decode(new_vpool_quotas, bl);
+      decode(new_vpool_full, bl);
+      decode(new_vpools_purging, bl);
+      decode(old_vpools_purging, bl);
     }
     DECODE_FINISH(bl); // client-usable data
   }
@@ -2714,6 +2735,38 @@ int OSDMap::apply_incremental(const Incremental &inc)
     last_in_change = inc.new_last_in_change;
   }
 
+  for (auto id : inc.old_vpools) {
+    vpools.erase(id);
+    vpool_quotas.erase(id);
+    vpools_full.erase(id);
+  }
+  for (auto& [id, vp] : inc.new_vpools) {
+    vpools[id] = vp;
+  }
+  for (auto& [id, q] : inc.new_vpool_quotas) {
+    if (!vpools.count(id)) {
+      continue;
+    }
+    if (q.first == 0 && q.second == 0) {
+      vpool_quotas.erase(id);
+    } else {
+      vpool_quotas[id] = q;
+    }
+  }
+  for (auto id : inc.old_vpools_purging) {
+    vpools_purging.erase(id);
+  }
+  for (auto& [id, vp] : inc.new_vpools_purging) {
+    vpools_purging[id] = vp;
+  }
+  for (auto& [id, full] : inc.new_vpool_full) {
+    if (full && vpools.count(id)) {
+      vpools_full.insert(id);
+    } else {
+      vpools_full.erase(id);
+    }
+  }
+
   for (const auto &pname : inc.new_pool_names) {
     auto pool_name_entry = pool_name.find(pname.first);
     if (pool_name_entry != pool_name.end()) {
@@ -3522,6 +3575,16 @@ int64_t OSDMap::lookup_pg_pool_name(std::string_view name) const {
   return p->second;
 }
 
+int64_t OSDMap::lookup_vpool_name(std::string_view name) const
+{
+  for (auto& [id, vp] : vpools) {
+    if (vp.second == name) {
+      return id;
+    }
+  }
+  return -ENOENT;
+}
+
 void OSDMap::_pg_to_up_acting_osds(
   const pg_t& pg, vector<int> *up, int *up_primary,
   vector<int> *acting, int *acting_primary,
@@ -3855,6 +3918,9 @@ void OSDMap::encode(ceph::buffer::list& bl, uint64_t features) const
     } else if (!HAVE_FEATURE(features, SERVER_REEF)) {
       v = 9;
     }
+    if (v >= 10 && (!vpools.empty() || !vpools_purging.empty())) {
+      v = 11;
+    }
     ENCODE_START(v, 1, bl); // client-usable data
     // base
     encode(fsid, bl);
@@ -3933,6 +3999,12 @@ void OSDMap::encode(ceph::buffer::list& bl, uint64_t features) const
       encode(pg_upmap_primaries, bl);
     } else {
       ceph_assert(pg_upmap_primaries.empty());
+    }
+    if (v >= 11) {
+      encode(vpools, bl);
+      encode(vpool_quotas, bl);
+      encode(vpools_full, bl);
+      encode(vpools_purging, bl);
     }
     ENCODE_FINISH(bl); // client-usable data
   }
@@ -4197,7 +4269,7 @@ void OSDMap::decode(ceph::buffer::list::const_iterator& bl)
    * Since we made it past that hurdle, we can use our normal paths.
    */
   {
-    DECODE_START(10, bl); // client-usable data
+    DECODE_START(11, bl); // client-usable data
     // base
     decode(fsid, bl);
     decode(epoch, bl);
@@ -4278,6 +4350,17 @@ void OSDMap::decode(ceph::buffer::list::const_iterator& bl)
       decode(pg_upmap_primaries, bl);
     } else {
       pg_upmap_primaries.clear();
+    }
+    if (struct_v >= 11) {
+      decode(vpools, bl);
+      decode(vpool_quotas, bl);
+      decode(vpools_full, bl);
+      decode(vpools_purging, bl);
+    } else {
+      vpools_purging.clear();
+      vpools.clear();
+      vpool_quotas.clear();
+      vpools_full.clear();
     }
     DECODE_FINISH(bl); // client-usable data
   }
@@ -4576,6 +4659,29 @@ void OSDMap::dump(Formatter *f, CephContext *cct,
   f->dump_stream("fsid") << get_fsid();
   f->dump_stream("created") << get_created();
   f->dump_stream("modified") << get_modified();
+  f->open_array_section("virtual_pools");
+  for (auto& [id, vp] : vpools) {
+    f->open_object_section("virtual_pool");
+    f->dump_int("pool", id);
+    f->dump_string("pool_name", vp.second);
+    f->dump_int("base_pool", vp.first);
+    f->dump_string("namespace_prefix", vpool_nspace_prefix(id));
+    auto quota = get_vpool_quota(id);
+    f->dump_unsigned("quota_max_objects", quota.first);
+    f->dump_unsigned("quota_max_bytes", quota.second);
+    f->dump_bool("full_quota", is_vpool_full(id));
+    f->close_section();
+  }
+  f->close_section();
+  f->open_array_section("virtual_pools_purging");
+  for (auto& [id, vp] : vpools_purging) {
+    f->open_object_section("virtual_pool");
+    f->dump_int("pool", id);
+    f->dump_int("base_pool", vp.first);
+    f->dump_unsigned("removed_epoch", vp.second);
+    f->close_section();
+  }
+  f->close_section();
   f->dump_stream("last_up_change") << last_up_change;
   f->dump_stream("last_in_change") << last_in_change;
   f->dump_string("flags", get_flag_string());
@@ -8533,6 +8639,12 @@ void OSDMap::check_health(CephContext *cct,
         stringstream ss;
         ss << "pool '" << pool_name << "' is nearfull";
         nearfull_detail.push_back(ss.str());
+      }
+    }
+    for (auto id : vpools_full) {
+      if (auto p = vpools.find(id); p != vpools.end()) {
+	full_detail.push_back("virtual pool '" + p->second.second +
+			      "' is full (running out of quota)");
       }
     }
     if (!full_detail.empty()) {

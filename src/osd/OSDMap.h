@@ -369,6 +369,17 @@ public:
     mempool::osdmap::map<pg_t,mempool::osdmap::vector<int32_t>> new_pg_upmap;
     mempool::osdmap::map<pg_t,mempool::osdmap::vector<std::pair<int32_t,int32_t>>> new_pg_upmap_items;
     mempool::osdmap::map<pg_t, int32_t> new_pg_upmap_primary;
+    /// virtual pools: id -> (base pool, name)
+    std::map<int64_t, std::pair<int64_t, std::string>> new_vpools;
+    std::set<int64_t> old_vpools;
+    /// virtual pool quotas: id -> (max objects, max bytes), 0 = no limit
+    std::map<int64_t, std::pair<uint64_t, uint64_t>> new_vpool_quotas;
+    /// virtual pools that went over or came back under their quota
+    std::map<int64_t, bool> new_vpool_full;
+    /// removed virtual pools whose objects are to be deleted:
+    /// id -> (base pool, epoch of removal); and those that are done
+    std::map<int64_t, std::pair<int64_t, epoch_t>> new_vpools_purging;
+    std::set<int64_t> old_vpools_purging;
     mempool::osdmap::set<pg_t> old_pg_upmap, old_pg_upmap_items, old_pg_upmap_primary;
     mempool::osdmap::map<int64_t, snap_interval_set_t> new_removed_snaps;
     mempool::osdmap::map<int64_t, snap_interval_set_t> new_purged_snaps;
@@ -547,6 +558,20 @@ private:
   mempool::osdmap::map<pg_t,mempool::osdmap::vector<int32_t>> pg_upmap; ///< remap pg
   mempool::osdmap::map<pg_t,mempool::osdmap::vector<std::pair<int32_t,int32_t>>> pg_upmap_items; ///< remap osds in up set
   mempool::osdmap::map<pg_t, int32_t> pg_upmap_primaries; ///< remap primary of a pg
+
+  /**
+   * Virtual pools (prototype). A virtual pool has an id and a name like a
+   * pool, but no PGs: its objects live in its base pool, in namespaces
+   * that start with vpool_nspace_prefix(id). id -> (base pool, name).
+   */
+  std::map<int64_t, std::pair<int64_t, std::string>> vpools;
+  /// id -> (max objects, max bytes); 0 = no limit
+  std::map<int64_t, std::pair<uint64_t, uint64_t>> vpool_quotas;
+  /// virtual pools that are over their quota: writes to them are refused
+  std::set<int64_t> vpools_full;
+  /// removed virtual pools whose objects the PGs of the base pool still
+  /// have to delete: id -> (base pool, epoch of removal)
+  std::map<int64_t, std::pair<int64_t, epoch_t>> vpools_purging;
 
   mempool::osdmap::map<int64_t,pg_pool_t> pools;
   mempool::osdmap::map<int64_t,std::string> pool_name;
@@ -1271,6 +1296,63 @@ public:
   }
 
   int64_t lookup_pg_pool_name(std::string_view name) const;
+
+  // -- virtual pools --
+  const std::map<int64_t, std::pair<int64_t, std::string>>& get_vpools() const {
+    return vpools;
+  }
+  /// id of the virtual pool of that name, or -ENOENT
+  int64_t lookup_vpool_name(std::string_view name) const;
+  /// base pool of a virtual pool, or -1 if id is not a virtual pool
+  int64_t get_vpool_base(int64_t id) const {
+    auto p = vpools.find(id);
+    return p == vpools.end() ? -1 : p->second.first;
+  }
+  const std::map<int64_t, std::pair<int64_t, epoch_t>>& get_vpools_purging() const {
+    return vpools_purging;
+  }
+  /// base pool of a virtual pool, also of one that is being purged; or -1
+  int64_t get_vpool_base_any(int64_t id) const {
+    if (auto p = vpools_purging.find(id); p != vpools_purging.end()) {
+      return p->second.first;
+    }
+    return get_vpool_base(id);
+  }
+  std::pair<uint64_t, uint64_t> get_vpool_quota(int64_t id) const {
+    auto p = vpool_quotas.find(id);
+    return p == vpool_quotas.end() ? std::pair<uint64_t, uint64_t>{0, 0} : p->second;
+  }
+  bool is_vpool_full(int64_t id) const {
+    return vpools_full.count(id);
+  }
+  bool has_vpool_full() const {
+    return !vpools_full.empty();
+  }
+  /// prefix of the namespace of every object of a virtual pool
+  static std::string vpool_nspace_prefix(int64_t id) {
+    return "vpool." + std::to_string(id) + "/";
+  }
+  /// the virtual pool a namespace belongs to by its prefix, or -1
+  static int64_t vpool_from_nspace(std::string_view nspace) {
+    constexpr std::string_view pre = "vpool.";
+    if (nspace.size() <= pre.size() || nspace.substr(0, pre.size()) != pre)
+      return -1;
+    int64_t id = 0;
+    size_t i = pre.size();
+    for (; i < nspace.size() && nspace[i] >= '0' && nspace[i] <= '9'; ++i) {
+      id = id * 10 + (nspace[i] - '0');
+      if (id < 0)
+	return -1;
+    }
+    if (i == pre.size() || i >= nspace.size() || nspace[i] != '/')
+      return -1;
+    return id;
+  }
+  /// the pool that holds the objects: the base pool for a virtual pool
+  int64_t get_data_pool(int64_t id) const {
+    int64_t base = get_vpool_base(id);
+    return base >= 0 ? base : id;
+  }
 
   int64_t get_pool_max() const {
     return pool_max;
