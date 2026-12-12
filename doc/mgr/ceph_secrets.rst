@@ -4,6 +4,10 @@
 Ceph Secrets Module
 ===================
 
+.. meta::
+   :description: The ceph secret commands, secret paths and URIs, and the CephSecretsClient API of the ceph_secrets Manager module, which will be available starting with Vampire.
+   :ceph-page-type: reference
+
 The ``ceph_secrets`` Manager module provides centralized secret storage for
 Ceph operators and Ceph Manager modules.  Instead of embedding plaintext
 credentials in service specifications or configuration objects, secrets are

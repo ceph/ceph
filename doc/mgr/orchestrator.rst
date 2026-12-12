@@ -5,6 +5,10 @@
 Orchestrator CLI
 ================
 
+.. meta::
+   :description: The orchestrator CLI (ceph orch): its terms, the status command, commands that create and remove MDS, RGW and NFS services, service actions, and how to set the backend.
+   :ceph-page-type: reference
+
 This module provides a command line interface (CLI) for orchestrator modules.
 The commands are carried out by an orchestrator backend: the cephadm
 ``ceph-mgr`` module, which manages hosts directly over SSH.

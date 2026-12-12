@@ -4,6 +4,10 @@
 Cephadm and Docker Engine: Live Restore
 =======================================
 
+.. meta::
+   :description: How cephadm runs Ceph daemons under Docker with detached containers and systemd units, and how Docker Live Restore keeps them online while the Docker Engine restarts.
+   :ceph-page-type: concept
+
 When Docker is used as the container engine, cephadm configures each Ceph
 daemon's systemd service unit differently from how it configures Podman-based
 units. This section describes those differences and explains how Docker's

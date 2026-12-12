@@ -2,6 +2,10 @@
 MON Service
 ===========
 
+.. meta::
+   :description: The cephadm Monitor service specification fields, including placement and CRUSH locations, and the commands that set the Monitor subnet and place Monitors on a network or move them to a new one.
+   :ceph-page-type: reference
+
 .. _deploy_additional_monitors:
 
 Deploying additional Monitors 
