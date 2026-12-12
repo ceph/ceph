@@ -83,6 +83,7 @@ KernelDevice::KernelDevice(CephContext* cct, aio_callback_t cb, void *cbpriv, ai
     injecting_crash(0)
 {
   cct->_conf.add_observer(this);
+  _update_sort_io(cct->_conf);
   fd_directs.resize(WRITE_LIFE_MAX, -1);
   fd_buffereds.resize(WRITE_LIFE_MAX, -1);
 
@@ -1090,6 +1091,19 @@ void KernelDevice::aio_submit(IOContext *ioc)
     return;
   }
 
+  // Resolve auto here because the config observer can run during device
+  // detection.
+  const auto sort_mode = sort_io_mode.load(std::memory_order_relaxed);
+  if (sort_mode == sort_io_t::ON ||
+      (sort_mode == sort_io_t::AUTO && rotational)) {
+    // BlueStore queues reads in blob order. Sorting by offset helps
+    // adjacent reads merge.
+    // list::sort() relinks nodes, preserving each iocb's iovec pointer.
+    ioc->pending_aios.sort([](const aio_t& a, const aio_t& b) {
+      return a.offset < b.offset;
+    });
+  }
+
   // move these aside, and get our end iterator position now, as the
   // aios might complete as soon as they are submitted and queue more
   // wal aio's.
@@ -1730,6 +1744,7 @@ std::vector<std::string> KernelDevice::get_tracked_keys()
     "bdev_async_discard_threads"s,
     "bdev_async_discard"s,
     "bdev_enable_discard"s,
+    "bdev_sort_io"s,
   };
 }
 
@@ -1740,4 +1755,19 @@ void KernelDevice::handle_conf_change(const ConfigProxy& conf,
       changed.count("bdev_enable_discard")) {
     _discard_update_threads();
   }
+  if (changed.count("bdev_sort_io")) {
+    _update_sort_io(conf);
+  }
+}
+
+void KernelDevice::_update_sort_io(const ConfigProxy& conf)
+{
+  // Hold the config lock through the store so an older update cannot win.
+  std::string mode;
+  conf.with_val<std::string>("bdev_sort_io", [&](const std::string& val) {
+    mode = val;
+    sort_io_mode = mode == "on" ? sort_io_t::ON :
+                   mode == "off" ? sort_io_t::OFF : sort_io_t::AUTO;
+  });
+  dout(10) << __func__ << " bdev_sort_io " << mode << dendl;
 }
