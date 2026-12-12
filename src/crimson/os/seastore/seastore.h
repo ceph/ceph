@@ -798,6 +798,12 @@ public:
   private:
     std::string root;
     const uint32_t max_object_size;
+    // Read once per mount. ObjectDataHandler is built per data op, and
+    // looking this up by string on each _write showed up in profiles.
+    const extent_len_t delta_based_overwrite_max_extent_size;
+    // seastore_debug_inject_read_err, read once per mount. The read path
+    // checks this before touching the injected-error sets.
+    const bool debug_inject_read_err;
     bool is_test;
 
     Device* primary_device = nullptr;
@@ -871,9 +877,7 @@ public:
   }
 
   uint64_t get_max_object_size() const override final {
-    return std::min<uint64_t>(
-      crimson::common::local_conf()->osd_max_object_size,
-      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"));
+    return max_object_size;
   }
 
   std::optional<std::string_view> get_omap_header_attr_name() const override {
@@ -984,6 +988,8 @@ private:
   };
   std::string root;
   MDStoreRef mdstore;
+  // min(osd_max_object_size, seastore_default_max_object_size), read once.
+  const uint64_t max_object_size;
   Device* primary_device = nullptr; // the lowest-id device in
                                     // cache_devices or data_devices
                                     // if cache_devices is empty.

@@ -130,6 +130,10 @@ SeaStore::Shard::Shard(
   :root(root),
    max_object_size(
      get_conf<uint64_t>("seastore_default_max_object_size")),
+   delta_based_overwrite_max_extent_size(
+     get_conf<Option::size_t>("seastore_data_delta_based_overwrite")),
+   debug_inject_read_err(
+     get_conf<bool>("seastore_debug_inject_read_err")),
    is_test(is_test),
    throttler(
       get_conf<uint64_t>("seastore_max_concurrent_transactions")),
@@ -158,7 +162,10 @@ SeaStore::SeaStore(
   const std::string& root,
   MDStoreRef mdstore)
   : root(root),
-    mdstore(std::move(mdstore))
+    mdstore(std::move(mdstore)),
+    max_object_size(std::min<uint64_t>(
+      crimson::common::local_conf()->osd_max_object_size,
+      get_conf<uint64_t>("seastore_default_max_object_size")))
 {
   store_shard_nums = seastar::this_smp_shard_count();
 }
@@ -1636,7 +1643,7 @@ SeaStore::Shard::_read(
     size - offset :
     std::min(size - offset, len);
 
-  return ObjectDataHandler(max_object_size).read(
+  return ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size).read(
     ObjectDataHandler::context_t{
       *transaction_manager,
       t,
@@ -2055,7 +2062,7 @@ SeaStore::Shard::_fiemap(
     size - off:
     std::min(size - off, len);
   return seastar::do_with(
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [this, off, adjust_len, &t, &onode](auto &objhandler) {
     return objhandler.fiemap(
       ObjectDataHandler::context_t{
@@ -2847,7 +2854,8 @@ SeaStore::Shard::_migrate_onode(
       ? L_ADDR_NULL
       : onode->get_layout().object_data.get().get_reserved_data_base(),
     d_onode->get_hobj());
-  ObjectDataHandler objHandler(max_object_size);
+  ObjectDataHandler objHandler(
+    max_object_size, delta_based_overwrite_max_extent_size);
   co_await _maybe_copy_on_write(ctx, *onode, objHandler);
 
   if (auto prefix = onode->get_clone_prefix(); prefix) {
@@ -2901,7 +2909,7 @@ SeaStore::Shard::_remove(
       get_omap_root(omap_type_t::XATTR, *onode));
   }).si_then([this, &ctx, &onode] {
     return seastar::do_with(
-      ObjectDataHandler(max_object_size),
+      ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
       [&onode, this, &ctx](auto &objhandler)
     {
       return _maybe_copy_on_write(ctx, *onode, objhandler
@@ -2930,7 +2938,7 @@ SeaStore::Shard::_touch(
   internal_context_t &ctx,
   Onode &onode)
 {
-  auto objhandler = ObjectDataHandler(max_object_size);
+  auto objhandler = ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size);
   co_await objhandler.touch(ObjectDataHandler::context_t{
     *transaction_manager,
     *ctx.transaction,
@@ -2965,7 +2973,7 @@ SeaStore::Shard::_write(
   }
   return seastar::do_with(
     std::move(_bl),
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [=, this, &ctx, &onode](auto &bl, auto &objhandler)
   {
     return _maybe_copy_on_write(ctx, onode, objhandler
@@ -2989,7 +2997,7 @@ SeaStore::Shard::_clone(
   Onode &d_onode)
 {
   return seastar::do_with(
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [this, &ctx, &onode, &d_onode](auto &objHandler)
   {
     auto &object_size = onode.get_layout().size;
@@ -3080,7 +3088,7 @@ SeaStore::Shard::_clone_range(
       std::max<uint64_t>(srcoff + length, d_object_size));
   }
   return seastar::do_with(
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [=, this, &ctx](auto &objHandler) {
     return objHandler.clone_range(
       ObjectDataHandler::context_t{
@@ -3112,7 +3120,7 @@ SeaStore::Shard::_zero(
     *ctx.transaction,
     std::max<uint64_t>(offset + len, object_size));
   return seastar::do_with(
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [=, this, &ctx, &onode](auto &objhandler)
   {
     return _maybe_copy_on_write(ctx, onode, objhandler
@@ -3167,7 +3175,7 @@ SeaStore::Shard::_truncate(
 {
   onode.update_onode_size(*ctx.transaction, size);
   return seastar::do_with(
-    ObjectDataHandler(max_object_size),
+    ObjectDataHandler(max_object_size, delta_based_overwrite_max_extent_size),
     [=, this, &ctx, &onode](auto &objhandler)
   {
     return _maybe_copy_on_write(ctx, onode, objhandler
@@ -4271,7 +4279,7 @@ SeaStore::Shard::omaptree_rm_key(
 // Error injection implementation
 bool SeaStore::Shard::_debug_data_eio(const ghobject_t& o) const
 {
-  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (!debug_inject_read_err) {
     return false;
   }
   return debug_data_error_objects.count(o) > 0;
@@ -4279,7 +4287,7 @@ bool SeaStore::Shard::_debug_data_eio(const ghobject_t& o) const
 
 bool SeaStore::Shard::_debug_mdata_eio(const ghobject_t& o) const
 {
-  if (!crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (!debug_inject_read_err) {
     return false;
   }
   return debug_mdata_error_objects.count(o) > 0;
@@ -4287,7 +4295,7 @@ bool SeaStore::Shard::_debug_mdata_eio(const ghobject_t& o) const
 
 void SeaStore::Shard::_debug_obj_on_delete(const ghobject_t& o)
 {
-  if (crimson::common::local_conf().get_val<bool>("seastore_debug_inject_read_err")) {
+  if (debug_inject_read_err) {
     debug_data_error_objects.erase(o);
     debug_mdata_error_objects.erase(o);
   }

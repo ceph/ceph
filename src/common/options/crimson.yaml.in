@@ -297,6 +297,8 @@ options:
   level: dev
   desc: default logical address space reservation for SeaStore objects' data
   default: 16777216
+  flags:
+  - startup
 # TODO: implement sub-extent checksum and deprecate this configuration.
 - name: seastore_full_integrity_check
   type: bool
@@ -485,6 +487,8 @@ options:
         is equal to or less than the value, otherwise do overwrite based on
         remapping, set to 0 to enforce the remap-based overwrite.
   default: 0
+  flags:
+  - startup
 - name: seastore_disable_end_to_end_data_protection
   type: bool
   level: dev
@@ -568,3 +572,5 @@ options:
   level: dev
   default: false
   desc: Inject read errors for testing scrub and repair functionality
+  flags:
+  - startup
