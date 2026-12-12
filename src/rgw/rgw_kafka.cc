@@ -18,6 +18,7 @@
 #include <boost/functional/hash.hpp>
 #include <boost/lockfree/queue.hpp>
 #include "common/Clock.h" // for ceph_clock_now()
+#include "common/TlsPolicy.h"
 #include "common/dout.h"
 #include "include/utime.h"
 
@@ -488,6 +489,49 @@ bool new_producer(connection_t* conn) {
     }
     if (rd_kafka_conf_set(conf.get(), "enable.ssl.certificate.verification", conn->verify_ssl ? "true" : "false", errstr,
                           sizeof(errstr)) != RD_KAFKA_CONF_OK) goto conf_error;
+  }
+
+  if (conn->use_ssl) {
+    const auto tls_policy = ceph::tls::resolve_policy(conn->cct->_conf, conn->cct);
+    if (!tls_policy.valid) {
+      snprintf(errstr, sizeof(errstr), "invalid security_profile: %s",
+               tls_policy.profile.c_str());
+      goto conf_error;
+    }
+    if (!tls_policy.groups.empty()) {
+      if (rd_kafka_conf_set(conf.get(), "ssl.curves.list", tls_policy.groups.c_str(), errstr,
+                            sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+        goto conf_error;
+      }
+      ldout(conn->cct, 20) << "Kafka connect: configured ssl.curves.list="
+                           << tls_policy.groups << dendl;
+    }
+    if (!tls_policy.ciphers.empty() && tls_policy.ciphers != "DEFAULT") {
+      if (rd_kafka_conf_set(conf.get(), "ssl.cipher.suites", tls_policy.ciphers.c_str(), errstr,
+                            sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+        goto conf_error;
+      }
+      ldout(conn->cct, 20) << "Kafka connect: configured ssl.cipher.suites="
+                           << tls_policy.ciphers << dendl;
+    }
+    if (!tls_policy.sigalgs.empty() && tls_policy.sigalgs != "DEFAULT") {
+      if (rd_kafka_conf_set(conf.get(), "ssl.sigalgs.list", tls_policy.sigalgs.c_str(), errstr,
+                            sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+        goto conf_error;
+      }
+      ldout(conn->cct, 20) << "Kafka connect: configured ssl.sigalgs.list="
+                           << tls_policy.sigalgs << dendl;
+    }
+    if (!tls_policy.ciphersuites.empty() && tls_policy.ciphersuites != "DEFAULT") {
+      ldout(conn->cct, 5) << "Kafka connect: librdkafka does not expose a TLS 1.3 ciphersuites "
+                             "property; tls_ciphersuites is not applied directly (configure "
+                             "OpenSSL system_default instead)" << dendl;
+    }
+    if (!tls_policy.min_version.empty() && tls_policy.min_version != "DEFAULT") {
+      ldout(conn->cct, 5) << "Kafka connect: librdkafka does not expose a minimum TLS protocol "
+                             "version property; tls_min_version is not applied directly "
+                             "(configure OpenSSL system_default instead)" << dendl;
+    }
   }
 
   // set the global callback for delivery success/fail

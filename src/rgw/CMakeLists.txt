@@ -395,6 +395,7 @@ target_link_libraries(rgw_common
     Boost::context
     Boost::url
     ${FMT_LIB}
+    ceph-tls-openssl
     OpenSSL::SSL
     BLAKE3::blake3)
 target_include_directories(rgw_common
@@ -510,6 +511,7 @@ if(WITH_RADOSGW_STANDALONE)
     Boost::context
     Boost::url
     ${FMT_LIB}
+    ceph-tls-openssl
     OpenSSL::SSL
     BLAKE3::blake3)
   target_include_directories(rgw_common_standalone

@@ -20,6 +20,7 @@ if(WITH_RADOSGW_AMQP_ENDPOINT)
   set(amqp_mock_src
     amqp_mock.cc amqp_url.c)
   add_library(amqp_mock STATIC ${amqp_mock_src})
+  target_link_libraries(amqp_mock PRIVATE OpenSSL::SSL)
 endif()
 
 if(WITH_RADOSGW_KAFKA_ENDPOINT)
