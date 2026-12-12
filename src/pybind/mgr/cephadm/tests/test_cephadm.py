@@ -3518,6 +3518,50 @@ Traceback (most recent call last):
                 pass
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_concurrent_osd_create_deploys_once(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        # 'ceph orch daemon add osd' and the serve loop's apply of the same
+        # OSD spec may create OSDs on the same host concurrently. Both then
+        # list the new OSD; it must still be deployed only once.
+        async def _run(host, entity, command, args, **kwargs):
+            if command == 'ceph-volume' and 'lvm' in args and 'list' in args:
+                return json.dumps({
+                    '1': [{
+                        'tags': {
+                            'ceph.cluster_fsid': cephadm_module._cluster_fsid,
+                            'ceph.osd_fsid': 'uuid',
+                            'ceph.osdspec_affinity': '',
+                        },
+                        'type': 'data'
+                    }]
+                }), '', 0
+            if command == ['_orch', 'deploy']:
+                # a deployment takes a while: let the other creator run
+                await asyncio.sleep(0.2)
+            return '{}', '', 0
+
+        _run_cephadm.side_effect = _run
+        with with_host(cephadm_module, 'test', refresh_hosts=False):
+            cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+                'osds': [{'osd': 1, 'up_from': 0, 'up': 0, 'uuid': 'uuid'}]
+            })
+
+            dg = DriveGroupSpec(service_type='osd', service_id='')
+            cmds = ['lvm batch --no-auto /dev/sdb']
+
+            async def _two_creators() -> None:
+                await asyncio.gather(
+                    cephadm_module.osd_service.create_single_host(dg, 'test', cmds, replace_osd_ids=[]),
+                    cephadm_module.osd_service.create_single_host(dg, 'test', cmds, replace_osd_ids=[]))
+
+            cephadm_module.wait_async(_two_creators())
+
+            deploys = [c for c in _run_cephadm.mock_calls
+                       if c.args[1:3] == ('osd.1', ['_orch', 'deploy'])]
+            assert len(deploys) == 1
+            assert cephadm_module.cache.has_daemon('osd.1', 'test')
+            cephadm_module._remove_daemons([('osd.1', 'test')])
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_osd_activate_datadevice_fail(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         with with_host(cephadm_module, 'test', refresh_hosts=False):
