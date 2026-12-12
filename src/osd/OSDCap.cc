@@ -447,7 +447,10 @@ struct OSDCapParser : qi::grammar<Iterator, OSDCap()>
 
     spaces = +ascii::space;
 
-    wildcard = (lit('*') | lit("all")) [_val = "*"];
+    // "all" is a wildcard only as a whole word. Without the lookahead it
+    // matches the start of a tag key or value such as "allfs", and since an
+    // alternative is not retried once it matched, the parse fails on "fs".
+    wildcard = (lit('*') | (lit("all") >> !char_("a-zA-Z0-9_./-"))) [_val = "*"];
 
     pool_name %= -(spaces >> lit("pool") >> (lit('=') | spaces) >> str);
     nspace %= (spaces >> lit("namespace")
