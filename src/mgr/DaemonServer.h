@@ -371,10 +371,10 @@ public:
                          MgrSession* session, std::stringstream& ss);
   void dump_pg_ready(ceph::Formatter *f);
 
-  bool asok_command(std::string_view admin_command,
-                    const cmdmap_t& cmdmap,
-                    Formatter *f,
-                    std::ostream& ss);
+  int asok_command(std::string_view admin_command,
+                   const cmdmap_t& cmdmap,
+                   Formatter *f,
+                   std::ostream& ss);
 };
 
 class StatsAutotuner {
