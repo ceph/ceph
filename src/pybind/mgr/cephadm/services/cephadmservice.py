@@ -180,6 +180,7 @@ class CephadmDaemonDeploySpec:
                  extra_container_args: Optional[ArgumentList] = None,
                  extra_entrypoint_args: Optional[ArgumentList] = None,
                  init_containers: Optional[List[InitContainerSpec]] = None,
+                 service_unique_id: Optional[str] = None,
                  ):
         """
         A data struction to encapsulate `cephadm deploy ...
@@ -225,6 +226,10 @@ class CephadmDaemonDeploySpec:
         self.extra_container_args = extra_container_args
         self.extra_entrypoint_args = extra_entrypoint_args
         self.init_containers = init_containers
+
+        # orchestrator-generated identifier passed to the daemon on the command
+        # line (--service_unique_id); set per daemon type (currently only rgw).
+        self.service_unique_id = service_unique_id
 
     def __setattr__(self, name: str, value: Any) -> None:
         if value is not None and name in ('extra_container_args', 'extra_entrypoint_args'):
