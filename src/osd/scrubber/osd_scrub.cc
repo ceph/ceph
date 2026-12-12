@@ -60,7 +60,25 @@ std::ostream& OsdScrub::gen_prefix(std::ostream& out, std::string_view fn) const
 void OsdScrub::dump_scrubs(ceph::Formatter* f) const
 {
   ceph_assert(f != nullptr);
-  m_queue.dump_scrubs(*f);
+  Formatter::ArraySection all_scrubs_section{*f, "scrubs"sv};
+
+  // the targets waiting in the scrub queue (the queue lock is held only
+  // for the duration of this call)
+  m_queue.dump_queued_scrub_targets(*f);
+
+  // followed by the targets that are being scrubbed. Those are not in
+  // the scrub queue.
+  // Note that the two sets are sampled separately (and under two
+  // different locks). A PG that is just now starting or completing a scrub
+  // session might, on rare occasions, be listed as both queued and active,
+  // or not be listed at all.
+  for (const auto& e : m_resource_bookkeeper.get_active_scrubs()) {
+    Formatter::ObjectSection job_section{*f, "scrub"sv};
+    e.dump(*f);
+    f->dump_bool("eligible", true);
+    f->dump_bool("queued", false);
+    f->dump_bool("active", true);
+  }
 }
 
 void OsdScrub::dump_scrub_reservations(ceph::Formatter* f) const
@@ -441,14 +459,11 @@ void OsdScrub::remove_from_osd_queue(spg_t pgid)
 }
 
 std::unique_ptr<Scrub::LocalResourceWrapper> OsdScrub::inc_scrubs_local(
-    bool is_high_priority)
+    bool is_high_priority,
+    const Scrub::SchedEntry& active_target)
 {
-  return m_resource_bookkeeper.inc_scrubs_local(is_high_priority);
-}
-
-void OsdScrub::dec_scrubs_local()
-{
-  m_resource_bookkeeper.dec_scrubs_local();
+  return m_resource_bookkeeper.inc_scrubs_local(
+      is_high_priority, active_target);
 }
 
 void OsdScrub::mark_pg_scrub_blocked(spg_t blocked_pg)
