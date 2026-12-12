@@ -2521,6 +2521,61 @@ set<std::string> PGMap::osd_parentage(const OSDMap& osdmap, int id) const
   return reporters_by_subtree;
 }
 
+PGMap::overdue_scrubs_t PGMap::get_overdue_scrubs(
+  CephContext *cct,
+  const OSDMap& osdmap,
+  utime_t now,
+  const overdue_scrub_cb_t& on_not_scrubbed,
+  const overdue_scrub_cb_t& on_not_deep_scrubbed) const
+{
+  overdue_scrubs_t overdue;
+  if (!cct->_conf->mon_warn_pg_not_scrubbed_ratio &&
+      !cct->_conf->mon_warn_pg_not_deep_scrubbed_ratio) {
+    return overdue;
+  }
+  for (auto& p : pg_stat) {
+    int64_t pnum = p.first.pool();
+    auto pool = osdmap.get_pg_pool(pnum);
+    if (!pool)
+      continue;
+    if (cct->_conf->mon_warn_pg_not_scrubbed_ratio) {
+      double scrub_max_interval = 0;
+      pool->opts.get(pool_opts_t::SCRUB_MAX_INTERVAL, &scrub_max_interval);
+      if (scrub_max_interval <= 0) {
+        scrub_max_interval = cct->_conf->osd_scrub_max_interval;
+      }
+      const double age = (cct->_conf->mon_warn_pg_not_scrubbed_ratio * scrub_max_interval) +
+        scrub_max_interval;
+      utime_t cutoff = now;
+      cutoff -= age;
+      if (p.second.last_scrub_stamp < cutoff) {
+        ++overdue.not_scrubbed;
+        if (on_not_scrubbed) {
+          on_not_scrubbed(p.first, p.second);
+        }
+      }
+    }
+    if (cct->_conf->mon_warn_pg_not_deep_scrubbed_ratio) {
+      double deep_scrub_interval = 0;
+      pool->opts.get(pool_opts_t::DEEP_SCRUB_INTERVAL, &deep_scrub_interval);
+      if (deep_scrub_interval <= 0) {
+        deep_scrub_interval = cct->_conf->osd_deep_scrub_interval;
+      }
+      double deep_age = (cct->_conf->mon_warn_pg_not_deep_scrubbed_ratio * deep_scrub_interval) +
+        deep_scrub_interval;
+      utime_t deep_cutoff = now;
+      deep_cutoff -= deep_age;
+      if (p.second.last_deep_scrub_stamp < deep_cutoff) {
+        ++overdue.not_deep_scrubbed;
+        if (on_not_deep_scrubbed) {
+          on_not_deep_scrubbed(p.first, p.second);
+        }
+      }
+    }
+  }
+  return overdue;
+}
+
 void PGMap::get_health_checks(
   CephContext *cct,
   const OSDMap& osdmap,
@@ -3474,59 +3529,32 @@ void PGMap::get_health_checks(
     list<string> detail, deep_detail;
     int detail_max = max, deep_detail_max = max;
     int detail_more = 0, deep_detail_more = 0;
-    int detail_total = 0, deep_detail_total = 0;
-    for (auto& p : pg_stat) {
-      int64_t pnum =  p.first.pool();
-      auto pool = osdmap.get_pg_pool(pnum);
-      if (!pool)
-        continue;
-      if (cct->_conf->mon_warn_pg_not_scrubbed_ratio) {
-        double scrub_max_interval = 0;
-        pool->opts.get(pool_opts_t::SCRUB_MAX_INTERVAL, &scrub_max_interval);
-        if (scrub_max_interval <= 0) {
-          scrub_max_interval = cct->_conf->osd_scrub_max_interval;
+    const auto overdue = get_overdue_scrubs(
+      cct, osdmap, now,
+      [&](const pg_t& pgid, const pg_stat_t& stat) {
+        if (detail_max > 0) {
+          ostringstream ss;
+          ss << "pg " << pgid << " not scrubbed since "
+             << stat.last_scrub_stamp;
+          detail.push_back(ss.str());
+          --detail_max;
+        } else {
+          ++detail_more;
         }
-        const double age = (cct->_conf->mon_warn_pg_not_scrubbed_ratio * scrub_max_interval) +
-          scrub_max_interval;
-        utime_t cutoff = now;
-        cutoff -= age;
-        if (p.second.last_scrub_stamp < cutoff) {
-          if (detail_max > 0) {
-            ostringstream ss;
-            ss << "pg " << p.first << " not scrubbed since "
-               << p.second.last_scrub_stamp;
-            detail.push_back(ss.str());
-            --detail_max;
-          } else {
-            ++detail_more;
-          }
-          ++detail_total;
+      },
+      [&](const pg_t& pgid, const pg_stat_t& stat) {
+        if (deep_detail_max > 0) {
+          ostringstream ss;
+          ss << "pg " << pgid << " not deep-scrubbed since "
+             << stat.last_deep_scrub_stamp;
+          deep_detail.push_back(ss.str());
+          --deep_detail_max;
+        } else {
+          ++deep_detail_more;
         }
-      }
-      if (cct->_conf->mon_warn_pg_not_deep_scrubbed_ratio) {
-        double deep_scrub_interval = 0;
-        pool->opts.get(pool_opts_t::DEEP_SCRUB_INTERVAL, &deep_scrub_interval);
-        if (deep_scrub_interval <= 0) {
-          deep_scrub_interval = cct->_conf->osd_deep_scrub_interval;
-        }
-        double deep_age = (cct->_conf->mon_warn_pg_not_deep_scrubbed_ratio * deep_scrub_interval) +
-          deep_scrub_interval;
-        utime_t deep_cutoff = now;
-        deep_cutoff -= deep_age;
-        if (p.second.last_deep_scrub_stamp < deep_cutoff) {
-          if (deep_detail_max > 0) {
-            ostringstream ss;
-            ss << "pg " << p.first << " not deep-scrubbed since "
-               << p.second.last_deep_scrub_stamp;
-            deep_detail.push_back(ss.str());
-            --deep_detail_max;
-          } else {
-            ++deep_detail_more;
-          }
-          ++deep_detail_total;
-        }
-      }
-    }
+      });
+    const int64_t detail_total = overdue.not_scrubbed;
+    const int64_t deep_detail_total = overdue.not_deep_scrubbed;
     if (detail_total) {
       ostringstream ss;
       ss << detail_total << " pgs not scrubbed in time";
@@ -3710,13 +3738,26 @@ int process_pg_map_command(
 
   stringstream ds;
   if (prefix == "pg stat") {
+    // the same counts that PG_NOT_SCRUBBED and PG_NOT_DEEP_SCRUBBED report
+    const auto overdue = pg_map.get_overdue_scrubs(
+      g_ceph_context, osdmap, ceph_clock_now());
     if (f) {
       f->open_object_section("pg_summary");
       pg_map.print_oneline_summary(f, NULL);
+      f->dump_unsigned("num_pgs_not_scrubbed", overdue.not_scrubbed);
+      f->dump_unsigned("num_pgs_not_deep_scrubbed",
+                       overdue.not_deep_scrubbed);
       f->close_section();
       f->flush(ds);
     } else {
       ds << pg_map;
+      if (overdue.not_scrubbed) {
+        ds << "; " << overdue.not_scrubbed << " pgs not scrubbed in time";
+      }
+      if (overdue.not_deep_scrubbed) {
+        ds << "; " << overdue.not_deep_scrubbed
+           << " pgs not deep-scrubbed in time";
+      }
     }
     odata->append(ds);
     return 0;
