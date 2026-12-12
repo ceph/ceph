@@ -1,16 +1,15 @@
 import { AfterViewChecked, Component, ElementRef, OnInit, ViewChild } from '@angular/core';
+import { UntypedFormControl, Validators } from '@angular/forms';
+import { ActivatedRoute, Router } from '@angular/router';
+
+import * as _ from 'lodash';
+
+import { RgwTopicService } from '~/app/shared/api/rgw-topic.service';
+import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
+import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { CdForm } from '~/app/shared/forms/cd-form';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
-import { UntypedFormControl, Validators } from '@angular/forms';
-import * as _ from 'lodash';
-import { TextAreaJsonFormatterService } from '~/app/shared/services/text-area-json-formatter.service';
-import { RgwTopicService } from '~/app/shared/api/rgw-topic.service';
-import { NotificationType } from '~/app/shared/enum/notification-type.enum';
-import { ActivatedRoute, Router } from '@angular/router';
-import { NotificationService } from '~/app/shared/services/notification.service';
-
-import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { CdValidators } from '~/app/shared/forms/cd-validators';
 import {
   AMQP_ACK_LEVEL,
@@ -25,8 +24,11 @@ import {
   UrlProtocol,
   Endpoint
 } from '~/app/shared/models/topic.model';
+import { NotificationService } from '~/app/shared/services/notification.service';
+import { TextAreaJsonFormatterService } from '~/app/shared/services/text-area-json-formatter.service';
 
 const BASE_URL = 'rgw/destination';
+
 @Component({
   selector: 'cd-rgw-topic-form',
   templateUrl: './rgw-topic-form.component.html',
@@ -93,6 +95,7 @@ export class RgwTopicFormComponent extends CdForm implements OnInit, AfterViewCh
     this.topicForm.get('password')?.valueChanges.subscribe(() => this.setMechanism());
     this.topicForm.get('endpointType')?.valueChanges.subscribe((option: string) => {
       this.ackLevels = Object.values(option === Endpoint.AMQP ? AMQP_ACK_LEVEL : KAFKA_ACK_LEVEL);
+      this.topicForm.get('password')?.updateValueAndValidity({ emitEvent: false });
     });
     this.kafkaMechanism = Object.values(KAFKA_MECHANISM);
 
@@ -166,7 +169,20 @@ export class RgwTopicFormComponent extends CdForm implements OnInit, AfterViewCh
       enable_ssl: new UntypedFormControl(true),
       cloud_events: new UntypedFormControl(),
       user: new UntypedFormControl(),
-      password: new UntypedFormControl(),
+      password: new UntypedFormControl('', {
+        validators: [
+          CdValidators.custom('specialCharacters', (value: string) => {
+            if (!value) {
+              return false;
+            }
+            const endpointType = this.topicForm?.get('endpointType')?.value;
+            if (endpointType !== Endpoint.AMQP && endpointType !== Endpoint.KAFKA) {
+              return false;
+            }
+            return /[^A-Za-z0-9._-]/.test(value);
+          })
+        ]
+      }),
       vhost: new UntypedFormControl(),
       ca_location: new UntypedFormControl(),
       amqp_exchange: new UntypedFormControl(),
@@ -390,6 +406,7 @@ export class RgwTopicFormComponent extends CdForm implements OnInit, AfterViewCh
   }
 
   submitAction() {
+    this.topicForm.get('password')?.markAsDirty();
     if (this.topicForm.invalid || this.topicForm.pending) {
       return this.topicForm.setErrors({ cdSubmitButton: true });
     }
