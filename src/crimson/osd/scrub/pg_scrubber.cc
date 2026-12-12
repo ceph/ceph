@@ -6,6 +6,7 @@
 #include <fmt/ranges.h>
 #include <seastar/core/sleep.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd_operations/scrub_events.h"
@@ -90,7 +91,15 @@ spg_t PGScrubber::get_pg_id() const
   return pg.get_pgid();
 }
 
-PGScrubber::PGScrubber(PG &pg) : pg(pg), dpp(pg), machine(*this, this), m_mode_desc("inactive")
+PGScrubber::PGScrubber(PG &pg)
+  : pg(pg),
+    dpp(pg),
+    machine(*this, this),
+    m_preemption_data([] {
+      return crimson::common::local_conf().get_val<uint64_t>(
+        "osd_scrub_max_preemptions");
+    }),
+    m_mode_desc("inactive")
 {
   m_scrub_job.emplace(pg.pgid, pg.pg_whoami.osd);
 
@@ -157,6 +166,9 @@ void PGScrubber::on_interval_change()
   handle_event(events::reset_t{});
   waiting_for_update = std::nullopt;
   pending_writes.clear();
+  // m_inflight_writes is not cleared here: each registration is owned by a
+  // client request, which is interrupted now, and removes it on its way out.
+  m_inflight_writes_cv.broadcast();
   if (pg.get_info().last_complete > last_applied_durable) {
     last_applied_durable = pg.get_info().last_complete;
   }
@@ -1040,7 +1052,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     MOSDRepScrub &m = *static_cast<MOSDRepScrub*>(&_m);
     DEBUGDPP("MOSDRepScrub: {}", pg, m);
     handle_event(events::replica_scan_t{
- m.start, m.end, m.scrub_to, m.deep
+	m.start, m.end, m.scrub_to, m.deep, m.allow_preemption
       });
     break;
   }
@@ -1051,7 +1063,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     auto iter = m.get_data().cbegin();
     ::decode(map, iter);
     handle_event(scan_range_complete_t{
-	m.from, std::move(map)
+	m.from, std::move(map), m.preempted
       });
     break;
   }
@@ -1115,18 +1127,162 @@ void PGScrubber::send_granted_by_reserver(const AsyncScrubResData& res_data)
   handle_event(events::reserver_granted_t{res_data});
 }
 
+void write_admission_t::release()
+{
+  if (!scrubber) {
+    return;
+  }
+  auto &writes = scrubber->m_inflight_writes;
+  writes.erase(writes.iterator_to(*this));
+  // a chunk might be waiting for this write before fixing its version
+  scrubber->m_inflight_writes_cv.broadcast();
+  scrubber = nullptr;
+}
+
+bool PGScrubber::has_inflight_writes(
+  const hobject_t &begin,
+  const hobject_t &end) const
+{
+  auto it = m_inflight_writes.lower_bound(begin);
+  return it != m_inflight_writes.end() && it->hoid < end;
+}
+
+bool PGScrubber::write_blocked_by_scrub(const hobject_t &soid)
+{
+  LOG_PREFIX(PGScrubber::write_blocked_by_scrub);
+  // no chunk is reserved, or the chunk's range was already freed (by an
+  // earlier write preempting the chunk), or the object is not in it
+  if (!blocked || blocked->freed ||
+      soid < blocked->begin || soid >= blocked->end) {
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_intersects();
+  }
+  DEBUGDPP("{} can preempt? {} already preempted? {}",
+	   pg, soid, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted());
+
+  if (m_preemption_data.was_preempted()) {
+    // the chunk is already doomed (a replica reported its scan as
+    // preempted). No reason to hold the write back.
+    return false;
+  }
+
+  if (m_preemption_data.is_preemptable()) {
+    INFODPP("{} preempted (chunk: {}, {})",
+	    pg, soid, *blocked, m_preemption_data);
+
+    // signal the preemption. The scrub machine, and the chunk scans, will
+    // notice at their next step.
+    m_preemption_data.do_preempt();
+
+    // free the range we were scrubbing. Note that the range remains
+    // 'reserved' until the scrub machine is done with the chunk.
+    blocked->freed = true;
+    blocked->p.set_value();
+    // ScrubReserveRange might be waiting for in-flight writes. No need to.
+    m_inflight_writes_cv.broadcast();
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_blocked();
+  }
+  DEBUGDPP("{} blocked, waiting for scrub (chunk: {})", pg, soid, *blocked);
+  return true;
+}
+
+bool PGScrubber::try_admit_write(
+  const hobject_t &hoid,
+  write_admission_t &admission)
+{
+  if (write_blocked_by_scrub(hoid)) {
+    return false;
+  }
+  // there must be no suspension point between the check above and the
+  // registration of the write. See write_admission_t.
+  ceph_assert(!admission.is_registered());
+  admission.hoid = hoid;
+  admission.scrubber = this;
+  m_inflight_writes.insert(admission);
+  return true;
+}
+
+PGScrubber::ifut<> PGScrubber::wait_for_chunk(
+  hobject_t hoid,
+  write_admission_t &admission)
+{
+  LOG_PREFIX(PGScrubber::wait_for_chunk);
+  // entered only after try_admit_write() failed, i.e. 'blocked' is set
+  do {
+    co_await interruptor::make_interruptible(blocked->p.get_shared_future());
+    DEBUGDPP("hoid: {} woken up, re-checking", pg, hoid);
+  } while (!try_admit_write(hoid, admission));
+}
+
 PGScrubber::ifut<> PGScrubber::wait_scrub(
   PGScrubber::BlockingEvent::TriggerI&& trigger,
-  const hobject_t &hoid)
+  const hobject_t &hoid,
+  bool write_ordered,
+  write_admission_t *admission)
 {
-  LOG_PREFIX(PGScrubber::wait_scrub);
-  if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
-    DEBUGDPP("blocked: {}, hoid: {}", pg, *blocked, hoid);
-    return trigger.maybe_record_blocking(
-      blocked->p.get_shared_future(),
-      *this);
-  } else {
+  if (!write_ordered) {
+    // only ops that must be ordered with writes are held back by the
+    // scrubber. The scan itself only reads the store, and the scrubber's
+    // own object updates take the object lock.
     return seastar::now();
+  }
+  ceph_assert(admission);
+  if (try_admit_write(hoid, *admission)) {
+    return seastar::now();
+  }
+  return trigger.maybe_record_blocking(
+    wait_for_chunk(hoid, *admission),
+    *this);
+}
+
+void PGScrubber::on_replica_scan_request(
+  const hobject_t &begin,
+  const hobject_t &end,
+  eversion_t version,
+  bool allow_preemption)
+{
+  LOG_PREFIX(PGScrubber::on_replica_scan_request);
+  m_replica_chunk = replica_chunk_t{begin, end, version};
+  m_preemption_data.reset();
+  m_preemption_data.force_preemptability(allow_preemption);
+  DEBUGDPP("[{}, {}) as of {}. is_preemptable? {}",
+	   pg, begin, end, version, m_preemption_data.is_preemptable());
+}
+
+void PGScrubber::on_replica_scan_done()
+{
+  m_replica_chunk.reset();
+  m_preemption_data.reset();
+}
+
+void PGScrubber::maybe_preempt_replica_scrub(
+  const hobject_t &soid,
+  eversion_t version)
+{
+  if (!m_replica_chunk ||
+      soid < m_replica_chunk->begin || soid >= m_replica_chunk->end) {
+    return;
+  }
+  LOG_PREFIX(PGScrubber::maybe_preempt_replica_scrub);
+  DEBUGDPP("{} ({}) can preempt? {} already preempted? {} (scanning as of {})",
+	   pg, soid, version, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted(), m_replica_chunk->version);
+
+  if (version <= m_replica_chunk->version) {
+    // one of the writes the scan is waiting for
+    return;
+  }
+  if (m_preemption_data.do_preempt()) {
+    INFODPP("{} ({}) preempted the replica scrub of [{}, {})",
+	    pg, soid, version, m_replica_chunk->begin, m_replica_chunk->end);
   }
 }
 
@@ -1136,6 +1292,7 @@ void PGScrubber::notify_scrub_start(bool deep)
   DEBUGDPP("deep: {}", pg, deep);
   m_is_deep = deep;
   update_op_mode_text();
+  m_preemption_data.reset();
 
   // Dual-store approach matching classic OSD:
   // - Always clear shallow_errors (both shallow and deep scrubs recreate it)
@@ -1239,8 +1396,14 @@ void PGScrubber::release_range()
   DEBUGDPP("blocked: {}, releasing pg background_process_lock (range {} .. {})",
 	   pg, *blocked, blocked->begin, blocked->end);
   pg.background_process_lock.unlock();
-  blocked->p.set_value();
+  if (!blocked->freed) {
+    // (otherwise - the promise was already resolved, when the chunk was
+    // preempted)
+    blocked->p.set_value();
+  }
   blocked = std::nullopt;
+  // the reserve op might still be waiting for in-flight writes
+  m_inflight_writes_cv.broadcast();
 }
 
 void PGScrubber::scan_range(
@@ -1268,7 +1431,9 @@ void PGScrubber::scan_range(
 	start,
 	end,
 	deep,
-	false /* allow preemption -- irrelevant for replicas TODO */,
+	// the replica may abandon its scan (if a write to the range reaches
+	// it) only as long as we, too, are allowed to do so
+	m_preemption_data.is_preemptable(),
 	64 /* priority, TODO */,
 	false /* high_priority TODO */),
       pg.get_osdmap_epoch());
@@ -2533,13 +2698,12 @@ void PGScrubber::emit_scrub_result(
     pg.kick_snap_trim();
 }
 
-void PGScrubber::scan_snaps(const ScrubMap &map)
+std::vector<PGScrubber::clone_snaps_t> PGScrubber::clones_to_check(
+  const ScrubMap &map) const
 {
-  LOG_PREFIX(PGScrubber::scan_snaps);
+  LOG_PREFIX(PGScrubber::clones_to_check);
   INFODPP("_scan_snaps start", pg);
-  // Parse the scrub map and spawn one ScrubSnapMapperRepair per clone.
-  // The repair op does the blocking KV read + compare + write inside
-  // interruptor::async(), keeping this reactor-thread function non-blocking.
+  std::vector<clone_snaps_t> clones;
 
   hobject_t head;
   SnapSet snapset;
@@ -2578,15 +2742,39 @@ void PGScrubber::scan_snaps(const ScrubMap &map)
         DEBUGDPP("no clone_snaps for {} in {}", pg, hoid, snapset);
         continue;
       }
-      std::set<snapid_t> obj_snaps{p->second.begin(), p->second.end()};
-
-      DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
-               pg, hoid, obj_snaps);
-      std::ignore = pg.get_shard_services().start_operation_may_interrupt<
-        interruptor, ScrubSnapMapperRepair>(
-          &pg, hoid, obj_snaps);
+      clones.emplace_back(
+        hoid, std::set<snapid_t>{p->second.begin(), p->second.end()});
     }
   }
+  return clones;
+}
+
+void PGScrubber::scan_snaps(const ScrubMap &map)
+{
+  LOG_PREFIX(PGScrubber::scan_snaps);
+  // Start one ScrubSnapMapperRepair per clone. The repair op does the
+  // blocking KV read + compare + write inside interruptor::async(), keeping
+  // this reactor-thread function non-blocking.
+  const auto clones = clones_to_check(map);
+
+  // The chunk must wait for these operations: its range, and the PG's
+  // background_process_lock, are held until WaitDigestUpdate is done. That
+  // keeps both the client writes to the chunk's objects and the snap trimmer
+  // away from the mapper entries being checked.
+  // All are accounted for before any is started. The extra one makes sure
+  // the count cannot drop to zero - and the scrub machine be notified, while
+  // it is still processing the event that got us here - should operations
+  // complete before we are done here. WaitDigestUpdate checks the count on
+  // entry.
+  m_digest_updates_pending += clones.size() + 1;
+  for (const auto &[hoid, obj_snaps] : clones) {
+    DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
+             pg, hoid, obj_snaps);
+    std::ignore = pg.get_shard_services().start_operation_may_interrupt<
+      interruptor, ScrubSnapMapperRepair>(
+        &pg, hoid, obj_snaps, m_digest_updates_generation);
+  }
+  --m_digest_updates_pending;
 }
 
 std::string_view PGScrubber::registration_state() const
@@ -2644,6 +2832,7 @@ void PGScrubber::reset_internal_state()
 {
   ++m_digest_updates_generation;
   m_digest_updates_pending = 0;
+  m_preemption_data.reset();
   clear_queued_or_active();
   m_objects_scrubbed_in_chunk = 0;
   m_fixed_count = 0;

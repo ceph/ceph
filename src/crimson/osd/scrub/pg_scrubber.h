@@ -5,8 +5,10 @@
 
 #include <set>
 
+#include <boost/intrusive/set.hpp>
 #include <fmt/format.h>
 
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/shared_future.hh>
 
 #include "crimson/common/operation.h"
@@ -37,6 +39,57 @@ struct blocked_range_t {
   hobject_t begin;
   hobject_t end;
   seastar::shared_promise<> p;
+  /// identifies this specific reservation of the range. See
+  /// PGScrubber::is_range_reserved().
+  uint64_t serial{0};
+  /**
+   * Set when the chunk is preempted by a client write: client writes are
+   * no longer held back by the range ('p' was already resolved).
+   * The range is still 'reserved', though: the chunk still holds the PG's
+   * background_process_lock, and may still have scans in progress.
+   */
+  bool freed{false};
+};
+
+class PGScrubber;
+
+/**
+ * write_admission_t
+ *
+ * The registration of a client write with the scrubber, from the moment
+ * the write passes the scrub gate (PGScrubber::wait_scrub()) and until
+ * its log entry can be found in the PG's projected log.
+ *
+ * Passing the gate and logging the write are not one step: an admitted
+ * write must still lock and load its object, and execute, before it is
+ * assigned a version. A chunk reserving its range in that window would not
+ * find the write in the log, and the shards might then scan the object on
+ * either side of the write. That is why ScrubReserveRange waits for the
+ * writes registered in its range before fixing the version to scrub.
+ *
+ * Owned by the client request. The registration is dropped by release(),
+ * or when the object is destroyed (e.g. when the request is interrupted).
+ */
+class write_admission_t : public boost::intrusive::set_base_hook<> {
+  friend class PGScrubber;
+  PGScrubber *scrubber{nullptr};
+  hobject_t hoid;
+
+ public:
+  write_admission_t() = default;
+  write_admission_t(const write_admission_t &) = delete;
+  write_admission_t &operator=(const write_admission_t &) = delete;
+  ~write_admission_t() { release(); }
+
+  bool is_registered() const { return scrubber != nullptr; }
+  void release();
+
+  struct key_of_t {
+    using type = hobject_t;
+    const type &operator()(const write_admission_t &w) const {
+      return w.hoid;
+    }
+  };
 };
 
 /**
@@ -72,6 +125,7 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   friend class ::crimson::osd::ScrubFindRange;
   friend class ::crimson::osd::ScrubReserveRange;
   friend class ::crimson::osd::ScrubSleep;
+  friend class write_admission_t;
 
   using interruptor = ::crimson::interruptible::interruptor<
     ::crimson::osd::IOInterruptCondition>;
@@ -88,6 +142,76 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   ScrubMachine machine;
 
   std::optional<blocked_range_t> blocked;
+
+  /// the preemption state of the chunk being scrubbed (primary), or of the
+  /// chunk scan requested by the primary (replica).
+  preemption_data_t m_preemption_data;
+
+  /**
+   * Replica only: the chunk scan requested by the primary, from the moment
+   * the request was received (i.e. possibly before the scan itself has
+   * started) and until that scan is done.
+   */
+  struct replica_chunk_t {
+    hobject_t begin;
+    hobject_t end;
+    /// the scan is of the range as of this version: all writes up to it
+    /// are waited for before scanning.
+    eversion_t version;
+  };
+  std::optional<replica_chunk_t> m_replica_chunk;
+
+  /// the serial number given to the last reservation of a range
+  uint64_t m_last_range_serial{0};
+
+  /// the client writes that are past the scrub gate, but not yet in the
+  /// projected log. See write_admission_t.
+  using inflight_writes_t = boost::intrusive::multiset<
+    write_admission_t,
+    boost::intrusive::key_of_value<write_admission_t::key_of_t>>;
+  inflight_writes_t m_inflight_writes;
+
+  /// signalled whenever ScrubReserveRange should re-evaluate its wait for
+  /// in-flight writes: a write admission was released, or the reserved
+  /// range is no more.
+  seastar::condition_variable m_inflight_writes_cv;
+
+  /// is any object in [begin, end) the target of a registered (i.e.
+  /// admitted, but not yet logged) client write?
+  bool has_inflight_writes(const hobject_t &begin, const hobject_t &end) const;
+
+  /// is the range reserved by the reservation identified by 'serial' still
+  /// held? (it is not, if the chunk was abandoned)
+  bool is_range_reserved(uint64_t serial) const {
+    return blocked && blocked->serial == serial;
+  }
+
+  /**
+   * write_blocked_by_scrub
+   *
+   * Must the write-ordered op targeting 'soid' wait for the chunk being
+   * scrubbed? Mirrors the classic PgScrubber::write_blocked_by_scrub():
+   * - the op is not affected if its object is not in the chunk;
+   * - if the chunk may still be preempted, the op preempts it. The chunk
+   *   is marked as preempted, and its range is freed: this op, and all the
+   *   following ones, may proceed. The scrub will discard whatever was
+   *   collected for the chunk, and re-try it (as a smaller chunk);
+   * - otherwise (the number of preemptions allowed for the chunk was
+   *   exhausted, or its scrub maps were already collected) - the op waits.
+   */
+  bool write_blocked_by_scrub(const hobject_t &soid);
+
+  /**
+   * the scrub-gate check performed for a write-ordered op. If the op may
+   * proceed (see write_blocked_by_scrub()), it is registered as an
+   * in-flight write, and 'true' is returned.
+   * Never suspends: the check and the registration are one step.
+   */
+  bool try_admit_write(const hobject_t &hoid, write_admission_t &admission);
+
+  /// the slow path of wait_scrub(): wait for the chunk to complete, then
+  /// re-check (as a new chunk might have reserved the range by then).
+  ifut<> wait_for_chunk(hobject_t hoid, write_admission_t &admission);
 
   std::optional<eversion_t> waiting_for_update;
 
@@ -218,10 +342,53 @@ public:
   /// delay next retry of this PG after a replica reservation failure
   void flag_reservations_failure();
 
-  /// maybe block an op trying to mutate hoid until chunk is complete
+  /**
+   * wait_scrub
+   *
+   * The scrub 'gate' every client op passes before locking its object.
+   * A write-ordered op targeting an object in the chunk being scrubbed
+   * either preempts that chunk, or is blocked until that chunk is done
+   * (see write_blocked_by_scrub()). Other ops (i.e. reads) are not
+   * checked, as in the classic OSD (see PrimaryLogPG::do_op()).
+   *
+   * A write-ordered op that is let through is registered in 'admission'.
+   * The caller must hold on to that registration until the op's log entry
+   * is in the projected log (or the op is done). See write_admission_t.
+   */
   ifut<> wait_scrub(
     PGScrubber::BlockingEvent::TriggerI&& trigger,
-    const hobject_t &hoid);
+    const hobject_t &hoid,
+    bool write_ordered,
+    write_admission_t *admission);
+
+  /// replica: the primary has requested a scan of [begin, end) as of
+  /// 'version'
+  void on_replica_scan_request(
+    const hobject_t &begin,
+    const hobject_t &end,
+    eversion_t version,
+    bool allow_preemption);
+
+  /// replica: the requested chunk scan was completed (or dropped)
+  void on_replica_scan_done();
+
+  /**
+   * maybe_preempt_replica_scrub
+   *
+   * Replica only. To be called for each replicated write, before it is
+   * applied. If the object written is in the range the primary has asked us
+   * to scan, and the primary allowed that scan to be preempted, the scan
+   * is marked as preempted. It will stop at its next step, and will tell the
+   * primary so (MOSDRepScrubMap::preempted).
+   *
+   * Only a write that is newer than the version the scan was requested for
+   * preempts it: the older ones are those the scan is told to wait for, and
+   * may reach us after the scan request did (the two travel through
+   * different pipelines).
+   *
+   * The write itself is never held back.
+   */
+  void maybe_preempt_replica_scrub(const hobject_t &soid, eversion_t version);
 
   /// Update scrub job scheduling (called when config changes or pool info changes)
   void update_scrub_job();
@@ -276,12 +443,33 @@ public:
   /// Handle mid-scrub abort by re-enqueuing the job
   void on_mid_scrub_abort(delay_cause_t issue);
 
+  /// a clone, and the snaps it should be mapped to in the SnapMapper
+  using clone_snaps_t = std::pair<hobject_t, std::set<snapid_t>>;
+
+  /**
+   * clones_to_check
+   *
+   * Extract, from the local scrub map of a chunk, the clones in that
+   * chunk and the snaps each of them belongs to - according to the
+   * snapset stored in the SS_ATTR of the matching head object. These are
+   * the entries the local SnapMapper is expected to hold.
+   */
+  std::vector<clone_snaps_t> clones_to_check(const ScrubMap &map) const;
+
   /**
    * scan_snaps
    *
-   * Validate the local SnapMapper against the authoritative snapset stored
-   * in each head object's SS_ATTR, and repair any discrepancies.
-   * Called on the primary after each local scrub map is built.
+   * Primary only. Validate the local SnapMapper against the chunk's
+   * snapsets (see clones_to_check()), repairing any discrepancy.
+   *
+   * Called once all the maps of the chunk are in, and the chunk can no
+   * longer be discarded. One ScrubSnapMapperRepair operation is started
+   * per clone. The chunk is not done until all of them are: they are
+   * counted, and waited for, together with the chunk's digest updates
+   * (i.e. must be called after emit_chunk_result()).
+   *
+   * (a replica checks its SnapMapper as part of its chunk scan - see
+   * ScrubScan::run())
    *
    * @param map  The local shard's scrub map for the current chunk
    */
@@ -297,6 +485,8 @@ public:
   /// Track the total number of objects scrubbed across all chunks
   int64_t m_objects_scrubbed_in_chunk{0};
 
+  /// the number of object updates initiated for the current chunk and not
+  /// yet completed: the digest updates, and the SnapMapper checks & repairs.
   unsigned m_digest_updates_pending{0};
   uint64_t m_digest_updates_generation{0};
 
@@ -341,6 +531,7 @@ public:
 
 private:
   DoutPrefixProvider &get_dpp() override { return dpp; }
+  preemption_data_t &get_preemptor() override { return m_preemption_data; }
 
   void schedule_scrub_with_osd() override;
   void rm_from_osd_scrubbing() override;
@@ -482,9 +673,10 @@ struct formatter<crimson::osd::scrub::blocked_range_t> {
               FormatContext& ctx) const {
     return fmt::format_to(
         ctx.out(),
-        "blocked_range[{} -> {}]",
+        "blocked_range[{} -> {}{}]",
         r.begin,
-        r.end);
+        r.end,
+        r.freed ? " (freed)" : "");
   }
 };
 
