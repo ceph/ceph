@@ -5571,9 +5571,6 @@ RGWOp *RGWHandler_REST_Bucket_S3::get_obj_op(bool get_data) const
 RGWOp *RGWHandler_REST_Bucket_S3::op_get()
 {
   /* XXX maybe we could replace this with an indexing operation */
-  if (s->info.args.sub_resource_exists("encryption"))
-    return nullptr;
-
   if (s->info.args.sub_resource_exists("logging"))
     return RGWHandler_REST_BucketLogging_S3::create_get_op();
 
@@ -5641,8 +5638,6 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_head()
 
 RGWOp *RGWHandler_REST_Bucket_S3::op_put()
 {
-  if (s->info.args.sub_resource_exists("encryption"))
-    return nullptr;
   if (s->info.args.sub_resource_exists("logging"))
     return RGWHandler_REST_BucketLogging_S3::create_put_op();
   if (s->info.args.sub_resource_exists("versioning"))
@@ -5691,9 +5686,6 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
 
 RGWOp *RGWHandler_REST_Bucket_S3::op_delete()
 {
-  if (s->info.args.sub_resource_exists("encryption"))
-    return nullptr;
-
   if (is_tagging_op()) {
     return new RGWDeleteBucketTags_ObjStore_S3;
   } else if (is_cors_op()) {
