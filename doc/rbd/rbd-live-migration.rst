@@ -52,10 +52,11 @@ The live-migration process is comprised of three steps:
    mode, the source image will also be linked to the target image and marked
    read-only.
 
-   Similar to `layered images`_, attempts to read uninitialized data extents
-   within the target image will internally redirect the read to the source
-   image, and writes to uninitialized extents within the target will internally
-   deep-copy the overlapping source image block to the target image.
+   Similar to :ref:`layered images <rbd-snapshot-layering>`, attempts to read
+   uninitialized data extents within the target image will internally redirect
+   the read to the source image, and writes to uninitialized extents within the
+   target will internally deep-copy the overlapping source image block to the
+   target image.
 
 
 #. **Execute Migration:** This is a background operation that deep-copies all
@@ -430,5 +431,4 @@ to the original source image being restored::
         migration_source
 
 
-.. _layered images: ../rbd-snapshot/#layering
 .. _NBD URI specification: https://github.com/NetworkBlockDevice/nbd/blob/master/doc/uri.md

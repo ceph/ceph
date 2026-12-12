@@ -29,7 +29,7 @@ the Ceph Storage Cluster:
 This guide provides a high-level introduction to using ``librados``. 
 Refer to :doc:`../../architecture/index` for additional details of the Ceph
 Storage Cluster. To use the API, you need a running Ceph Storage Cluster. 
-See `Installation (Quick)`_ for details.
+See :doc:`Installation (Quick) </start/index>` for details.
 
 
 Step 1: Getting librados
@@ -65,6 +65,8 @@ headers for C/C++ under ``/usr/include/rados``:
 
    ls /usr/include/rados
 
+
+.. _librados-intro-python:
 
 Getting librados for Python
 ---------------------------
@@ -196,10 +198,11 @@ wants to read or write data, it creates an I/O context and binds to a
 :term:`Pool`. The pool has an associated :term:`CRUSH rule` that defines how it
 will place data in the storage cluster. Via the I/O context, the client 
 provides the object name to ``librados``, which takes the object name
-and the cluster map (i.e., the topology of the cluster) and `computes`_ the
-placement group and `OSD`_  for locating the data. Then the client application
-can read or write data. The client app doesn't need to learn about the topology
-of the cluster directly.
+and the cluster map (i.e., the topology of the cluster) and
+:ref:`computes <arch-calculating-pg-ids>` the placement group and
+:ref:`OSD <arch-mapping-pgs-to-osds>`  for locating the data. Then the client
+application can read or write data. The client app doesn't need to learn about
+the topology of the cluster directly.
 
 .. ditaa::
             +--------+  Retrieves  +---------------+
@@ -219,8 +222,8 @@ of the cluster directly.
 
 The Ceph Storage Cluster handle encapsulates the client configuration, including:
 
-- The `user ID`_ for ``rados_create()`` or user name for ``rados_create2()`` 
-  (preferred).
+- The :ref:`user ID <user-management-cli>` for ``rados_create()`` or user name
+  for ``rados_create2()`` (preferred).
 - The :term:`cephx` authentication key
 - The Monitor ID and IP address
 - Logging levels
@@ -559,9 +562,9 @@ Step 3: Creating an I/O Context
 Once your app has a cluster handle and a connection to a Ceph Storage Cluster,
 you may create an I/O Context and begin reading and writing data. An I/O Context
 binds the connection to a specific pool. The user must have appropriate
-`CAPS`_ permissions to access the specified pool. For example, a user with read
-access but not write access will only be able to read data. I/O Context 
-functionality includes:
+:ref:`CAPS <user-management-capabilities>` permissions to access the specified
+pool. For example, a user with read access but not write access will only be
+able to read data. I/O Context functionality includes:
 
 - Write/read data and extended attributes
 - List and iterate over objects and extended attributes
@@ -607,8 +610,9 @@ RADOS enables you to interact both synchronously and asynchronously. Once your
 app has an I/O Context, read/write operations only require you to know the
 object/xattr name. The CRUSH algorithm encapsulated in ``librados`` uses the
 cluster map to identify the appropriate OSD. OSD daemons handle the replication,
-as described in `Smart Daemons Enable Hyperscale`_. The ``librados`` library also 
-maps objects to placement groups, as described in  `Calculating PG IDs`_.
+as described in :ref:`Smart Daemons Enable Hyperscale <arch_smart_daemons>`. The
+``librados`` library also maps objects to placement groups, as described in
+:ref:`Calculating PG IDs <arch-calculating-pg-ids>`.
 
 The following examples use the default ``data`` pool. However, you may also
 use the API to list pools, ensure they exist, or create and delete pools. For 
@@ -1089,13 +1093,3 @@ metadata. Replicated pools support omap. Since Umbrella, erasure-coded pools
 with EC optimizations enabled do too, except Crimson pools. Deep scrub raises
 the ``LARGE_OMAP_OBJECTS`` health warning for an object with more than 200,000
 keys or more than 1 GiB of omap values. See :ref:`health-checks`.
-
-
-
-.. _user ID: ../../operations/user-management#command-line-usage
-.. _CAPS: ../../operations/user-management#authorization-capabilities
-.. _Installation (Quick): ../../../start
-.. _Smart Daemons Enable Hyperscale: ../../../architecture/scalability-high-availability#smart-daemons-enable-hyperscale
-.. _Calculating PG IDs: ../../../architecture/dynamic-cluster-management#calculating-pg-ids
-.. _computes: ../../../architecture/dynamic-cluster-management#calculating-pg-ids
-.. _OSD: ../../../architecture/dynamic-cluster-management#mapping-pgs-to-osds

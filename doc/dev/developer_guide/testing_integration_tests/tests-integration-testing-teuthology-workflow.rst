@@ -165,6 +165,8 @@ https://github.com/ceph/ceph-ci/branches.
    For example, ``wip-$yourname-feature-centos9-only``. This helps to get quicker builds 
    and save resources when you don't require binaries for other distros. 
 
+.. _teuthology-scheduling-test-run:
+
 Scheduling Test Run
 -------------------
 
@@ -175,9 +177,11 @@ Integration tests are organized into “suites”, which are defined in ``qa/sui
 sub-directory of the Ceph repository. These test suites can be run with the teuthology-suite 
 command. 
 
-See `Suites Inventory`_ for a list of available suites of integration tests.
+See :ref:`Suites Inventory <teuthology-suites-inventory>` for a list of
+available suites of integration tests.
 
-More details understanding of how these test suites are defined can be found on `Integration Test Introduction Page`_.
+More details understanding of how these test suites are defined can be found on
+:ref:`Integration Test Introduction Page <teuthology-how-tests-are-defined>`.
 
 Triggering Teuthology Tests
 ***************************
@@ -229,8 +233,9 @@ teuthology. This procedure explains how to run tests using teuthology.
       =============  =========================================================
 
    .. note:: The priority number present in the command above is a placeholder. 
-      Do not use it in your own tests. See `Testing Priority`_ for information 
-      about recommended values.
+      Do not use it in your own tests. See :ref:`Testing
+      Priority <teuthology-testing-priority>` for information about recommended
+      values.
 
    .. note:: Do not issue a command without a priority number. The default 
       value is 1000, a value so large that your job is unlikely ever to run.
@@ -326,7 +331,8 @@ contents of the file for the ``modules`` attribute. For ``cephfs-shell.yaml``
 the ``modules`` attribute is ``tasks.cephfs.test_cephfs_shell``. This means
 that it triggers all tests in ``qa/tasks/cephfs/test_cephfs_shell.py``.
 
-Read more about how to `Filter Tests by their Description`_.
+Read more about how to :ref:`Filter Tests by their
+Description <teuthology-filtering-tests>`.
 
 Viewing Test Results
 ---------------------
@@ -336,6 +342,8 @@ Pulpito Dashboard
 
 After the teuthology job is scheduled, the status and results of the test run 
 can be checked at https://pulpito.ceph.com/.
+
+.. _teuthology-archives:
 
 Teuthology Archives
 *******************
@@ -432,12 +440,8 @@ Following's the definition of new options introduced in this section:
 .. _Pulpito: http://pulpito.front.sepia.ceph.com/
 .. _Running Your First Test: ../../running-tests-locally/#running-your-first-test
 .. _Shaman: https://shaman.ceph.com/builds/ceph/
-.. _Suites Inventory: ../tests-integration-testing-teuthology-intro/#suites-inventory
-.. _Testing Priority: ../tests-integration-testing-teuthology-intro/#testing-priority
 .. _Triggering Tests: ../tests-integration-testing-teuthology-workflow/#triggering-tests
-.. _Integration Test Introduction Page: ../tests-integration-testing-teuthology-intro/#how-integration-tests-are-defined
 .. _tests-sentry-developers-guide: ../tests-sentry-developers-guide/
 .. _smithi: https://wiki.sepia.ceph.com/doku.php?id=hardware:smithi
 .. _teuthology installation guide: https://docs.ceph.com/projects/teuthology/en/latest/INSTALL.html#installation-and-setup
-.. _Filter Tests by their Description: ../tests-integration-testing-teuthology-intro/#filtering-tests-by-their-description
 .. _developer playground machine: https://wiki.sepia.ceph.com/doku.php?id=devplayground

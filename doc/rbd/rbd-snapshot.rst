@@ -9,8 +9,10 @@ time: a checkpoint. One of the advanced features of Ceph block devices is that
 you can create snapshots of images to retain point-in-time state history.  Ceph
 also supports snapshot layering, which allows you to clone images (for example,
 VM images) quickly and easily. Ceph block device snapshots are managed using
-the ``rbd`` command and several higher-level interfaces, including `QEMU`_,
-`libvirt`_, `OpenStack`_, `OpenNebula`_ and `CloudStack`_.
+the ``rbd`` command and several higher-level interfaces, including
+:doc:`QEMU <qemu-rbd>`, :doc:`libvirt <libvirt>`,
+:doc:`OpenStack <rbd-openstack>`, `OpenNebula`_ and
+:doc:`CloudStack <rbd-cloudstack>`.
 
 .. important:: To use RBD snapshots, you must have a running Ceph cluster.
 
@@ -175,6 +177,8 @@ For example:
 
 
 .. index:: Ceph Block Device; snapshot layering
+
+.. _rbd-snapshot-layering:
 
 Layering
 ========
@@ -371,8 +375,4 @@ For example:
    a flattened image takes up more storage space than a layered clone does.
 
 
-.. _QEMU: ../qemu-rbd/
-.. _OpenStack: ../rbd-openstack/
 .. _OpenNebula: https://docs.opennebula.io/stable/product/virtual_machines_operation/virtual_machines/vm_resources/#managing-disk-snapshots
-.. _CloudStack: ../rbd-cloudstack/
-.. _libvirt: ../libvirt/

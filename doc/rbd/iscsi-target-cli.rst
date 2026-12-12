@@ -59,9 +59,7 @@ to the *Installing* section:
 **Installing:**
 
 If you are using the upstream ceph-iscsi package follow the
-`manual install instructions`_.
-
-.. _`manual install instructions`: ../iscsi-target-cli-manual-install
+:doc:`manual install instructions <iscsi-target-cli-manual-install>`.
 
 .. toctree::
    :hidden:

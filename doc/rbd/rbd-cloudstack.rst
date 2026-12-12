@@ -60,9 +60,10 @@ the pool. ::
 
    ceph osd pool create cloudstack
    
-See `Create a Pool`_ for details on specifying the number of placement groups
-for your pools, and `Placement Groups`_ for details on the number of placement
-groups you should set for your pools.
+See :ref:`Create a Pool <createpool>` for details on specifying the number of
+placement groups for your pools, and :doc:`Placement
+Groups </rados/operations/placement-groups>` for details on the number of
+placement groups you should set for your pools.
 
 A newly created pool must be initialized prior to use. Use the ``rbd`` tool
 to initialize the pool::
@@ -82,7 +83,8 @@ access to the ``cloudstack`` pool. ::
 Use the information returned by the command in the next step when adding the 
 Primary Storage.
 
-See `User Management`_ for additional details.
+See :doc:`User Management </rados/operations/user-management>` for additional
+details.
 
 Add Primary Storage
 ===================
@@ -141,11 +143,8 @@ Limitations
 
 
 
-.. _Create a Pool: ../../rados/operations/pools#createpool
-.. _Placement Groups: ../../rados/operations/placement-groups
 .. _Install and Configure QEMU: ../qemu-rbd
 .. _Install and Configure libvirt: ../libvirt
 .. _KVM Hypervisor Host Installation: https://docs.cloudstack.apache.org/en/latest/installguide/hypervisor/kvm.html
 .. _Storage Tags: https://docs.cloudstack.apache.org/en/latest/adminguide/storage.html#storage-tags
 .. _Create a New Disk Offering: https://docs.cloudstack.apache.org/en/latest/adminguide/service_offerings.html#creating-a-new-disk-offering
-.. _User Management: ../../rados/operations/user-management

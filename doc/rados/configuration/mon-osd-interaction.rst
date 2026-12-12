@@ -111,6 +111,8 @@ your Ceph configuration file, or by setting the value at runtime.
 
 .. index:: peering failure
 
+.. _mon-osd-report-peering-failure:
+
 OSDs Report Peering Failure
 ===========================
 

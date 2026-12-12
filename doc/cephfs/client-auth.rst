@@ -70,7 +70,8 @@ Supplying ``all`` or ``*`` as the file system name grants access to every file
 system. It is usually necessary to quote ``*`` to protect it from the
 shell.
 
-See `User Management - Add a User to a Keyring`_ for more on user management.
+See :ref:`User Management - Add a User to a Keyring <add-a-user-to-a-keyring>`
+for more on user management.
 
 To restrict a client to only the specified sub-directory, mention the specified
 directory while mounting. Use a command of the following form: 
@@ -146,8 +147,6 @@ in the ``bar`` directory of file system ``cephfs_a``::
         caps: [mon] allow r
         caps: [osd] allow rw tag cephfs data=cephfs_a
 
-
-.. _User Management - Add a User to a Keyring: ../../rados/operations/user-management/#add-a-user-to-a-keyring
 
 Network restriction
 ===================

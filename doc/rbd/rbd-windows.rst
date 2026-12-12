@@ -4,15 +4,17 @@ RBD on Windows
 
 The ``rbd`` command can be used to create, remove, import, export, map or
 unmap images exactly like it would on Linux. Make sure to check the
-`RBD basic commands`_ guide.
+:doc:`RBD basic commands <rados-rbd-cmds>` guide.
 
 ``librbd.dll`` is also available for applications that can natively use Ceph.
 
-Please check the `installation guide`_ to get started.
+Please check the :doc:`installation guide </install/windows-install>` to get
+started.
 
 .. note:: 
 
-   Please see the `OS recommendations`_ regarding client package support.
+   Please see the :doc:`OS recommendations </start/os-recommendations>`
+   regarding client package support.
 
 Windows service
 ===============
@@ -226,15 +228,12 @@ VM.
 Troubleshooting
 ===============
 
-Please consult the `Windows troubleshooting`_ page.
+Please consult the :doc:`Windows
+troubleshooting </install/windows-troubleshooting>` page.
 
-.. _Windows troubleshooting: ../../install/windows-troubleshooting
-.. _installation guide: ../../install/windows-install
-.. _RBD basic commands: ../rados-rbd-cmds
 .. _WNBD driver: https://github.com/cloudbase/wnbd
 .. _Msvm_StorageAllocationSettingData: https://docs.microsoft.com/en-us/windows/win32/hyperv_v2/msvm-storageallocationsettingdata
 .. _WMI: https://docs.microsoft.com/en-us/windows/win32/wmisdk/wmi-start-page
 .. _san command: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/san
 .. _StorageSetting command: https://learn.microsoft.com/en-us/powershell/module/storage/set-storagesetting?view=windowsserver2022-ps
 .. _SAN policy reference: https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-partitionmanager-sanpolicy
-.. _OS recommendations: ../../start/os-recommendations

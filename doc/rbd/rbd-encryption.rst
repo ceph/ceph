@@ -48,8 +48,8 @@ details.
    though it may still occupy storage resources.
 
 .. note::
-   Images with the `journal feature`_ enabled cannot be formatted and encrypted
-   by RBD clients.
+   Images with the :ref:`journal feature <rbd-mirroring-enable-journaling>`
+   enabled cannot be formatted and encrypted by RBD clients.
 
 Encryption Load
 =================
@@ -104,7 +104,7 @@ be stored in-memory by the RBD client until the image is closed.
 
 .. note::
    Encryption load can be automatically applied when mounting RBD images as
-   block devices via `rbd-nbd`_.
+   block devices via :doc:`rbd-nbd </man/8/rbd-nbd>`.
 
 Supported Formats
 =================
@@ -156,8 +156,8 @@ The LUKS header size can vary (up to 136MiB in LUKS2), but is usually up to
 performance, the encryption format will set the data offset to be aligned with
 the image stripe period size. For example, expect a minimum overhead of 8MiB if
 using an image configured with an 8MiB object size and a minimum overhead of
-12MiB if using an image configured with a 4MiB object size and `stripe count`_
-of 3.
+12MiB if using an image configured with a 4MiB object size and :ref:`stripe
+count <man-rbd-striping>` of 3.
 
 In LUKS1, sectors, which are the minimal encryption units, are fixed at 512
 bytes. LUKS2 supports larger sectors, and for better performance we set
@@ -257,7 +257,4 @@ Here is an example of a command that maps a formatted clone:
 
    rbd device map -t nbd -o encryption-passphrase-file=clone-passphrase.bin,encryption-passphrase-file=passphrase.bin mypool/myclone
 
-.. _journal feature: ../rbd-mirroring/#enable-image-journaling-feature
 .. _Supported Formats: #supported-formats
-.. _rbd-nbd: ../../man/8/rbd-nbd
-.. _stripe count: ../../man/8/rbd/#striping

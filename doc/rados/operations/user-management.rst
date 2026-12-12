@@ -100,6 +100,8 @@ best practice wherever possible.
    the user space associated with the Ceph File System is not the same as the
    user space associated with a Ceph Storage Cluster user.
 
+.. _user-management-capabilities:
+
 Authorization (Capabilities)
 ----------------------------
 
@@ -884,6 +886,8 @@ To generate a pending key without using ``auth rotate-pending``:
 .. prompt:: bash #
 
     ceph auth get-or-create-pending <entity>
+
+.. _user-management-cli:
 
 Command Line Usage
 ==================
