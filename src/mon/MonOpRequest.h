@@ -95,6 +95,8 @@ private:
   ConnectionRef con;
   bool forwarded_to_leader;
   op_type_t op_type;
+  /// shared by the audit log entries of a command
+  std::string audit_event_id;
 
   MonOpRequest(Message *req, OpTracker *tracker) :
     TrackedOp(tracker,
@@ -171,6 +173,13 @@ public:
 
   void set_session(MonSession *s) {
     session.reset(s);
+  }
+
+  const std::string& get_audit_event_id() const {
+    return audit_event_id;
+  }
+  void set_audit_event_id(std::string id) {
+    audit_event_id = std::move(id);
   }
 
   bool is_src_mon() const {

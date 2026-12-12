@@ -17,7 +17,9 @@
 
 #include <iomanip> // for std::setw()
 #include <iterator>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <stdlib.h>
 #include <signal.h>
@@ -99,6 +101,7 @@
 #include "mon/HealthMonitor.h"
 #include "common/config.h"
 #include "common/cmdparse.h"
+#include "common/StackStringStream.h"
 #include "include/ceph_assert.h"
 #include "include/compat.h"
 #include "mgr/DaemonHealthMetric.h"
@@ -153,32 +156,90 @@ static ostream& _prefix(std::ostream *_dout, const Monitor *mon) {
 		<< "(" << mon->get_state_name() << ") e" << mon->monmap->get_epoch() << " ";
 }
 
+/**
+ * The payload of an audit log entry of a command (see LogEntry::payload):
+ *
+ *   {"type": "mon_command",
+ *    "data": {"name": ..., "addrs": ..., "entity_name": ...,
+ *             "cmd": {...}, "cmd_state": ..., "cmd_retval": ...,
+ *             "event_id": ...}}
+ *
+ * cmd is the command as the client sent it, but only its prefix if the
+ * command's arguments are kept out of the log ("config set" and
+ * "config-key set"). The client's name, addrs and entity_name are left
+ * out if its session is gone (s is null), and cmd_retval until the
+ * command has a result. The entries of one command share its event_id,
+ * which the command's first payload makes.
+ *
+ * Entries logged at debug, those of read-only commands, carry no payload:
+ * they make up most of the audit channel, and the monitors store the
+ * payload with the entry.
+ */
+static std::string command_audit_payload(
+  MonOpRequest& op,
+  const MonSession *s,
+  const cmdmap_t& cmdmap,
+  std::string_view state,
+  std::optional<int> retval)
+{
+  // kept when the command is dispatched again (C_Command::_finish(-EAGAIN))
+  if (op.get_audit_event_id().empty()) {
+    uuid_d id;
+    id.generate_random();
+    op.set_audit_event_id(id.to_string());
+  }
+  const auto& event_id = op.get_audit_event_id();
+  return LogEntry::make_payload("mon_command", [&](Formatter *f) {
+    if (s) {
+      f->dump_stream("name") << s->name;
+      f->dump_stream("addrs") << s->addrs;
+      f->dump_stream("entity_name") << s->entity_name;
+    }
+    f->open_object_section("cmd");
+    cmdmap_dump(cmdmap, f);
+    f->close_section();
+    f->dump_string("cmd_state", state);
+    if (retval) {
+      f->dump_int("cmd_retval", *retval);
+    }
+    f->dump_string("event_id", event_id);
+  });
+}
+
 void Monitor::C_Command::_finish(int r) {
   auto m = op->get_req<MMonCommand>();
   if (r >= 0) {
-    std::ostringstream ss;
+    CachedStackStringStream css;
+    MonSession *s = nullptr;
     if (!op->get_req()->get_connection()) {
-      ss << "connection dropped for command ";
+      *css << "connection dropped for command ";
     } else {
-      MonSession *s = op->get_session();
+      s = op->get_session();
 
       // if client drops we may not have a session to draw information from.
       if (s) {
-	ss << "from='" << s->name << " " << s->addrs << "' "
-	   << "entity='" << s->entity_name << "' ";
+	*css << "from='" << s->name << " " << s->addrs << "' "
+	     << "entity='" << s->entity_name << "' ";
       } else {
-	ss << "session dropped for command ";
+	*css << "session dropped for command ";
       }
     }
     cmdmap_t cmdmap;
-    std::ostringstream ds;
+    CachedStackStringStream ds;
     std::string prefix;
-    cmdmap_from_json(m->cmd, &cmdmap, ds);
+    cmdmap_from_json(m->cmd, &cmdmap, *ds);
     cmd_getval(cmdmap, "prefix", prefix);
-    if (prefix != "config set" && prefix != "config-key set")
-      ss << "cmd='" << m->cmd << "': finished";
+    if (prefix != "config set" && prefix != "config-key set") {
+      *css << "cmd='" << m->cmd << "': finished";
+    } else {
+      // keep the arguments out of the payload too, but not which command
+      // it was
+      std::erase_if(cmdmap, [](const auto& p) { return p.first != "prefix"; });
+    }
 
-    mon.audit_clog->info() << ss.str();
+    mon.audit_clog->do_log(
+      CLOG_INFO, css->strv(),
+      command_audit_payload(*op, s, cmdmap, "finished", rc));
     mon.reply_command(op, rc, rs, rdata, version);
   }
   else if (r == -ECANCELED)
@@ -3749,23 +3810,38 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
+  // the audit log entries of read-only commands are debug, with no payload
+  clog_type audit_prio = cmd_is_rw ? CLOG_INFO : CLOG_DEBUG;
+  auto audit_payload = [&](std::string_view state, std::optional<int> retval) {
+    if (!cmd_is_rw) {
+      return std::string{};
+    }
+    return command_audit_payload(*op, session, cmdmap, state, retval);
+  };
+
   if (!_allowed_command(session, service, prefix, cmdmap,
                         param_str_map, mon_cmd)) {
     dout(1) << __func__ << " access denied" << dendl;
-    if (prefix != "config set" && prefix != "config-key set")
-      (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
-        << "from='" << session->name << " " << session->addrs << "' "
-        << "entity='" << session->entity_name << "' "
-        << "cmd=" << m->cmd << ":  access denied";
+    if (prefix != "config set" && prefix != "config-key set") {
+      CachedStackStringStream css;
+      *css << "from='" << session->name << " " << session->addrs << "' "
+           << "entity='" << session->entity_name << "' "
+           << "cmd=" << m->cmd << ":  access denied";
+      audit_clog->do_log(audit_prio, css->strv(),
+                         audit_payload("access denied", -EACCES));
+    }
     reply_command(op, -EACCES, "access denied", 0);
     return;
   }
 
-  if (prefix != "config set" && prefix != "config-key set")
-    (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
-        << "from='" << session->name << " " << session->addrs << "' "
-        << "entity='" << session->entity_name << "' "
-        << "cmd=" << m->cmd << ": dispatch";
+  if (prefix != "config set" && prefix != "config-key set") {
+    CachedStackStringStream css;
+    *css << "from='" << session->name << " " << session->addrs << "' "
+         << "entity='" << session->entity_name << "' "
+         << "cmd=" << m->cmd << ": dispatch";
+    audit_clog->do_log(audit_prio, css->strv(),
+                       audit_payload("dispatch", std::nullopt));
+  }
 
   // compat kludge for legacy clients trying to tell commands that are
   // new.  see bottom of MonCommands.h.  we need to handle both (1)

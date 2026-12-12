@@ -7,6 +7,8 @@
 
 #include "LogEntry.h"
 #include "Formatter.h"
+#include "JSONFormatter.h"
+#include "StackStringStream.h"
 #include "include/stringify.h"
 
 using std::list;
@@ -206,7 +208,7 @@ void LogEntry::log_to_syslog(string level, string facility) const
 void LogEntry::encode(bufferlist& bl, uint64_t features) const
 {
   assert(HAVE_FEATURE(features, SERVER_NAUTILUS));
-  ENCODE_START(5, 5, bl);
+  ENCODE_START(6, 5, bl);
   __u16 t = prio;
   encode(name, bl);
   encode(rank, bl);
@@ -216,12 +218,13 @@ void LogEntry::encode(bufferlist& bl, uint64_t features) const
   encode(t, bl);
   encode(msg, bl);
   encode(channel, bl);
+  encode(payload, bl);
   ENCODE_FINISH(bl);
 }
 
 void LogEntry::decode(bufferlist::const_iterator& bl)
 {
-  DECODE_START_LEGACY_COMPAT_LEN(5, 2, 2, bl);
+  DECODE_START_LEGACY_COMPAT_LEN(6, 2, 2, bl);
   if (struct_v < 5) {
     __u16 t;
     entity_inst_t who;
@@ -256,6 +259,9 @@ void LogEntry::decode(bufferlist::const_iterator& bl)
     prio = (clog_type)t;
     decode(msg, bl);
     decode(channel, bl);
+    if (struct_v >= 6) {
+      decode(payload, bl);
+    }
   }
   DECODE_FINISH(bl);
 }
@@ -270,13 +276,39 @@ void LogEntry::dump(Formatter *f) const
   f->dump_string("channel", channel);
   f->dump_stream("priority") << prio;
   f->dump_string("message", msg);
+  if (!payload.empty()) {
+    f->dump_string("payload", payload);
+  }
 }
 
 list<LogEntry> LogEntry::generate_test_instances()
 {
   list<LogEntry> o;
   o.emplace_back();
+  o.emplace_back();
+  o.back().channel = CLOG_CHANNEL_AUDIT;
+  o.back().msg = "from='client.4100' cmd=frob: finished";
+  o.back().payload = make_payload("test", [](Formatter *f) {
+    f->dump_string("cmd", "frob");
+    f->dump_int("cmd_retval", 0);
+  });
   return o;
+}
+
+std::string LogEntry::make_payload(
+  std::string_view type,
+  const std::function<void(Formatter*)>& dump_data)
+{
+  ceph::JSONFormatter f;
+  f.open_object_section("payload");
+  f.dump_string("type", type);
+  f.open_object_section("data");
+  dump_data(&f);
+  f.close_section();
+  f.close_section();
+  CachedStackStringStream css;
+  f.flush(*css);
+  return css->str();
 }
 
 
