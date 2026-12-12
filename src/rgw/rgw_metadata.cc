@@ -388,16 +388,6 @@ int RGWMetadataManager::mutate(const string& metadata_key,
   return handler->mutate(entry, mtime, objv_tracker, y, dpp, op_type, f);
 }
 
-int RGWMetadataManager::get_shard_id(const string& section, const string& entry, int *shard_id)
-{
-  RGWMetadataHandler *handler = get_handler(section);
-  if (!handler) {
-    return -EINVAL;
-  }
-
-  return handler->get_shard_id(entry, shard_id);
-}
-
 struct list_keys_handle {
   void *handle;
   RGWMetadataHandler *handler;
