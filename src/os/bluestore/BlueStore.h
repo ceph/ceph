@@ -1473,6 +1473,7 @@ private:
   void _validate_bdev();
   void _close_bdev();
 
+  int _create_bluefs_vselector(BlueFSVolumeSelector* &vselector);
   int _minimal_open_bluefs(bool create);
   void _minimal_close_bluefs();
   int _open_bluefs(bool create, bool read_only);
@@ -1788,8 +1789,14 @@ public:
   }
   int umount() override;
 
-  int open_db_environment(KeyValueDB **pdb, bool read_only, bool to_repair);
-  int close_db_environment();
+  int create_db();
+  int open_db(bool rw_mode = true);
+  int open_db_half(bool rw_mode = true);
+  int close_db();
+  KeyValueDB* get_db();
+
+  int open_bluefs(bool rw_mode = true);
+  int close_bluefs();
   BlueFS* get_bluefs();
 
   int write_meta(const std::string& key, const std::string& value) override;
@@ -1797,10 +1804,6 @@ public:
   int read_meta_check(const std::string& key, std::string *value);
 
   int read_meta_conf_check_env();
-
-  // open in read-only and limited mode
-  int cold_open();
-  int cold_close();
 
   int fsck(bool deep) override {
     return _fsck(deep ? FSCK_DEEP : FSCK_REGULAR, false);
@@ -2120,9 +2123,7 @@ public:
   const PerfCounters* get_bluefs_perf_counters() const {
     return bluefs->get_perf_counters();
   }
-  KeyValueDB* get_kv() {
-    return db;
-  }
+
   BlockDevice* get_bdev() {
     return bdev;
   }
