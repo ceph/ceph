@@ -775,7 +775,9 @@ static int unpack_json_command(lua_State *L, struct clslua_hctx *ctx,
     std::string& script, std::string& handler, std::string& input,
     size_t *input_len)
 {
-  std::string json_input(ctx->inbl->c_str());
+  // the input is not null-terminated, and c_str() of an empty bufferlist is
+  // a null pointer
+  std::string json_input = ctx->inbl->to_str();
   json_spirit::mValue value;
 
   if (!json_spirit::read(json_input, value)) {
