@@ -148,7 +148,20 @@
       </cd-alert-panel>
     </div>
   }
-  @if (safeToPerform) {
+  @if (wipeOsdDisks()) {
+    <div class="danger mb-3">
+      <cd-alert-panel
+        type="warning"
+        alertTitle="OSD disks will be wiped"
+        i18n-alertTitle
+        i18n
+      >
+        After the OSD is removed, all data and LVM and partition information on its disks is erased
+        so the disks can be reused. If a managed OSD service spec matches these disks, cephadm will
+        deploy new OSDs on them automatically; set the spec to unmanaged first to prevent this.
+      </cd-alert-panel>
+    </div>
+  } @else if (safeToPerform) {
     <div class="danger mb-3">
       <cd-alert-panel type="info">
         <span i18n>
@@ -208,6 +221,13 @@
           ariaLabel="preserve"
           i18n
           >Preserve OSD ID(s) for replacement.</cds-checkbox
+        >
+        <cds-checkbox
+          id="zap"
+          formControlName="zap"
+          ariaLabel="zap"
+          i18n
+          >Wipe OSD disks</cds-checkbox
         >
       </div>
     </ng-container>

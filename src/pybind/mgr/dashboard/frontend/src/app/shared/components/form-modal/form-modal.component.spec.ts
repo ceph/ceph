@@ -45,6 +45,17 @@ describe('InputModalComponent', () => {
         label: 'Size',
         value: 2048,
         validators: [CdValidators.binaryMin(1024), CdValidators.binaryMax(3072)]
+      },
+      {
+        type: 'checkbox',
+        name: 'checkboxField',
+        label: 'Check me',
+        value: false,
+        typeConfig: {
+          helperText: 'Some helper text',
+          checkedWarningTitle: 'Some warning title',
+          checkedWarning: 'Some warning text'
+        }
       }
     ],
     submitButtonText: 'Submit button name',
@@ -104,8 +115,35 @@ describe('InputModalComponent', () => {
     expect(submitted).toEqual({
       dimlessBinary: 2048,
       requiredField: 'some-value',
-      optionalField: null
+      optionalField: null,
+      checkboxField: false
     });
+  });
+
+  it('should render a checkbox field with its helper text', () => {
+    fh.expectElementVisible('cds-checkbox', true);
+    fh.expectTextToBe('.cds--form__helper-text', 'Some helper text');
+  });
+
+  it('should show the checkbox warning only while checked', () => {
+    fh.expectElementVisible('cd-alert-panel', false);
+
+    component.formGroup.get('checkboxField').setValue(true);
+    fixture.detectChanges();
+    fh.expectElementVisible('cd-alert-panel', true);
+    const alert = fixture.nativeElement.querySelector('cd-alert-panel');
+    expect(alert.textContent).toContain('Some warning title');
+    expect(alert.textContent).toContain('Some warning text');
+
+    component.formGroup.get('checkboxField').setValue(false);
+    fixture.detectChanges();
+    fh.expectElementVisible('cd-alert-panel', false);
+  });
+
+  it('gives back the checkbox value on submit', () => {
+    component.formGroup.get('checkboxField').setValue(true);
+    component.onSubmitForm(component.formGroup.value);
+    expect(submitted).toEqual(jasmine.objectContaining({ checkboxField: true }));
   });
 
   it('tests required field validation', () => {
@@ -149,7 +187,8 @@ describe('InputModalComponent', () => {
     expect(submitted).toEqual({
       dimlessBinary: 3072,
       requiredField: 'some-value',
-      optionalField: null
+      optionalField: null,
+      checkboxField: false
     });
   });
 });

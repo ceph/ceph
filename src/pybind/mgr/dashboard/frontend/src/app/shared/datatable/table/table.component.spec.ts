@@ -733,6 +733,21 @@ describe('TableComponent', () => {
       expect(executingElement.nativeElement.textContent.trim()).toBe(`(${state})`);
     };
 
+    it('should pass the latest row to reused cells when only row state changes', () => {
+      component.identifier = 'id';
+      component.localColumns = component.columns = [{ prop: 'id', name: 'ID' }];
+      component.ngOnInit();
+      component.ngAfterViewInit();
+
+      component.data = [{ id: 1 }];
+      component.useData();
+      const updatedRow = { id: 1, cdExecuting: 'deleting' };
+      component.data = [updatedRow];
+      component.useData();
+
+      expect(component.model.data[0][0].data.row).toBe(updatedRow);
+    });
+
     const testEditingTemplate = (editing = false) => {
       component.autoReload = -1;
 

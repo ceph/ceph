@@ -101,7 +101,8 @@ export class HostService extends ApiClient {
     labels: string[] = [],
     maintenance = false,
     force = false,
-    drain = false
+    drain = false,
+    zapOsdDevices = false
   ) {
     return this.http.put(
       `${this.baseURL}/${hostname}`,
@@ -110,7 +111,8 @@ export class HostService extends ApiClient {
         labels: labels,
         maintenance: maintenance,
         force: force,
-        drain: drain
+        drain: drain,
+        zap_osd_devices: zapOsdDevices
       },
       { headers: { Accept: this.getVersionHeaderValue(0, 1) } }
     );
