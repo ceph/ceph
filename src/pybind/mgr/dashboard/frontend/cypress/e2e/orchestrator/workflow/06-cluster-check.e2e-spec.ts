@@ -19,10 +19,10 @@ describe('when cluster creation is completed', () => {
     onboarding.navigateTo();
     onboarding.onboarding();
 
-    // Explicitly skip OSD Creation Step so that it prevents from
-    // deploying OSDs to the hosts automatically.
+    // Leave Create OSDs without creating any OSDs; Tearsheet Next acts as skip
+    // so final Add Storage does not deploy OSDs automatically.
     onboarding.selectStep('Create OSDs');
-    cy.get('#skipStepBtn').click();
+    onboarding.clickNext();
 
     onboarding.selectStep('Review');
     onboarding.submitStorage();
