@@ -178,15 +178,19 @@ class CephFS(RESTController):
         data_pool: Optional[str] = None,
         metadata_pool: Optional[str] = None
     ):
-        service_spec_str = '1 '
-        if 'labels' in service_spec['placement']:
-            for label in service_spec['placement']['labels']:
-                service_spec_str += f'label:{label},'
-            service_spec_str = service_spec_str[:-1]
-        if 'hosts' in service_spec['placement']:
-            for host in service_spec['placement']['hosts']:
-                service_spec_str += f'{host} '
-            service_spec_str = service_spec_str[:-1]
+        placement = service_spec.get('placement') or {}
+        label = placement.get('label') or ''
+        hosts = placement.get('hosts') or []
+        if not isinstance(label, str) or not isinstance(hosts, list):
+            raise DashboardException(
+                msg=f'Invalid placement {placement}: label must be a string, hosts a list',
+                component='cephfs')
+        if label:
+            service_spec_str = f'label:{label}'
+        elif hosts:
+            service_spec_str = ' '.join(hosts)
+        else:
+            service_spec_str = '1'
 
         error_code, _, err = mgr.remote(
             'volumes',

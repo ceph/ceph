@@ -6,6 +6,7 @@ import urllib.parse
 from collections import defaultdict
 
 import cephfs
+from ceph.deployment.service_spec import PlacementSpec
 
 try:
     from mock import Mock, patch
@@ -61,6 +62,51 @@ class CephFsTest(ControllerTestCase):
         self.cephFs._append_mds_metadata(mds_versions, 'foo')
         self.assertEqual(len(mds_versions), 1)
         self.assertEqual(mds_versions['bar'], ['foo'])
+
+
+class CephFSCreateTest(ControllerTestCase):
+    @classmethod
+    def setup_server(cls):
+        cls.setup_controllers([CephFS])
+
+    def setUp(self):
+        patcher = patch('dashboard.mgr.remote', Mock(return_value=(0, '', '')))
+        self.remote = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _create(self, placement):
+        self._post('/api/cephfs', {
+            'name': VOL_NAME,
+            'service_spec': {'placement': placement, 'unmanaged': False}
+        })
+
+    def _mds_placement(self):
+        module, cmd, _, args = self.remote.call_args[0]
+        self.assertEqual((module, cmd), ('volumes', '_cmd_fs_volume_create'))
+        return PlacementSpec.from_string(args['placement'])
+
+    def test_placement(self):
+        cases = [
+            ({'label': 'mds'}, PlacementSpec(label='mds')),
+            ({'hosts': ['host1', 'host2']}, PlacementSpec(hosts=['host1', 'host2'])),
+            ({'hosts': ['node-1.example.com']}, PlacementSpec(hosts=['node-1.example.com'])),
+            ({'hosts': []}, PlacementSpec(count=1)),
+            ({}, PlacementSpec(count=1)),
+        ]
+        for placement, expected in cases:
+            with self.subTest(placement=placement):
+                self.remote.reset_mock()
+                self._create(placement)
+                self.assertStatus(201)
+                self.assertEqual(self._mds_placement(), expected)
+
+    def test_invalid_placement_is_rejected(self):
+        for placement in ({'label': ['mds']}, {'hosts': 'host1'}):
+            with self.subTest(placement=placement):
+                self.remote.reset_mock()
+                self._create(placement)
+                self.assertStatus(400)
+                self.remote.assert_not_called()
 
 
 class HasMirroringMdsCapsTest(unittest.TestCase):
