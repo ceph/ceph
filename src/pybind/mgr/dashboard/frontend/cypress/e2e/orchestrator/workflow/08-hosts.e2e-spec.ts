@@ -25,9 +25,9 @@ describe('Host Page', () => {
 
   // rgw is needed for testing the force maintenance
   it('should create rgw services', () => {
+    services.navigateTo();
     services.navigateTo('create');
     services.addService('rgw', false, 4);
-    services.navigateTo('index');
     services.checkExist('rgw.foo', true);
   });
 
