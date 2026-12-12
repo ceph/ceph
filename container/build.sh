@@ -33,7 +33,13 @@ REMOVE_LOCAL_IMAGES set to 'false' if you want to keep local images
 For a release build: (from ceph.git, built and pushed to download.ceph.com)
 CI_CONTAINER: must be 'false'
 and you must also add
-VERSION (for instance, 19.1.0) for tagging the image
+VERSION (for instance, 19.1.0 or 23.1.0-rc.1) for tagging the image.
+  The default is the version of the checkout from the top-level VERSION
+  file (src/script/ceph_version.py nice --git). The script stops if
+  ceph_version.py cannot give the version, for example outside a git work
+  tree; then set VERSION. The image tag is v<VERSION>-<builddate>, with
+  each '+' changed to '-', because an image tag cannot contain '+'
+  (24.0.0-dev+142.gabcdef123 gives v24.0.0-dev-142.gabcdef123-<builddate>).
 REMOVE_LOCAL_IMAGES set to 'false' if you want to keep local images
 
 You can avoid the push step (for testing) by setting NO_PUSH to anything
@@ -63,8 +69,17 @@ else
     CONTAINER_REPO_HOSTNAME=${CONTAINER_REPO_HOSTNAME:-quay.ceph.io}
     CONTAINER_REPO_ORGANIZATION=${CONTAINER_REPO_ORGANIZATION:-ceph}
     CONTAINER_REPO=${CONTAINER_REPO:-prerelease-${REPO_ARCH}}
-    # default: most-recent annotated tag
-    VERSION=${VERSION:-$(git describe --abbrev=0)}
+    # default: the version of the checkout from the VERSION file, for
+    # example 23.1.0-rc.1 at the tag v23.1.0-rc.1, or
+    # 24.0.0-dev+142.gabcdef123 at a commit without the release tag.
+    # Do not rely on "set -e" here: "bash build.sh" does not set it.
+    if [[ -z "${VERSION}" ]] ; then
+        version_script="$(dirname "${BASH_SOURCE[0]}")/../src/script/ceph_version.py"
+        if ! VERSION=$("${version_script}" nice --git) || [[ -z "${VERSION}" ]] ; then
+            echo "ERROR: ${version_script} nice --git cannot give the version; set VERSION" >&2
+            exit 1
+        fi
+    fi
 fi
 
 # check for existence of all required variables
@@ -242,10 +257,13 @@ if [[ ${CI_CONTAINER} == "true" ]] ; then
     fi
 else
     #
-    # non-CI build.  Tags are like v19.1.0-20240701
+    # non-CI build.  Tags are like v19.1.0-20240701 or
+    # v23.1.0-rc.1-20261201.  An image tag cannot contain '+', so change
+    # the '+' of SemVer build metadata to '-':
+    # 24.0.0-dev+142.gabcdef123 gives v24.0.0-dev-142.gabcdef123-20261201
     # push to quay.ceph.io/ceph/prerelease-$REPO_ARCH
     #
-    version_tag=${repopath}:v${VERSION}-${builddate}
+    version_tag=${repopath}:v${VERSION//+/-}-${builddate}
 
     ${CONTAINER_ENGINE} tag ${image_id} ${version_tag}
     if [[ -z "${NO_PUSH}" ]] ; then

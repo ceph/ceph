@@ -86,8 +86,9 @@ function TEST_ok_to_upgrade_invalid_args() {
 
     # test with invalid ceph_version formats
     crush_bucket=$(ceph osd tree | grep host | awk '{ print $4 }')
-    ceph_versions=("" "foo" "20" "20.3.0" "20.3.0-1234" \
-                   "20.3.0-1234-g" "20.1.0-145.el")
+    ceph_versions=("" "foo" "20" "20.3" "20.3.0-1234" \
+                   "20.3.0-1234-g" "20.1.0-145.el" "v23.1.0" "23.1.0-" \
+                   "23.1.0+" "23.1.0-rc..1")
     for ver in "${ceph_versions[@]}"; do
       ! ceph osd ok-to-upgrade $crush_bucket $ver || return 1
     done
@@ -95,6 +96,23 @@ function TEST_ok_to_upgrade_invalid_args() {
     # Invalid max parameter
     max=-20
     ! ceph osd ok-to-upgrade $crush_bucket $ver $max|| return 1
+
+    # test with valid ceph_version formats: SemVer versions of the VERSION
+    # file, and the upstream and downstream formats of older builds. The
+    # versions use major version 99, so that no build can have them: if
+    # the OSD ran the target version, the command would report it as
+    # upgraded. The only OSD runs a different version, and there is no
+    # pool, so the command must report that the OSD can be upgraded.
+    local valid_versions=("99.1.0" "99.0.0-dev" "99.0.0-rc.1" \
+                          "99.0.0-stream" "99.0.0-dev+1234.g63ca1ffb5" \
+                          "99.0.0-dev+g63ca1ffb5" "99.0.0-3803-g0123456789a" \
+                          "99.1.0-144.el9cp")
+    local res
+    for ver in "${valid_versions[@]}"; do
+      res=$(ceph osd ok-to-upgrade $crush_bucket $ver --format=json) || return 1
+      test $(echo $res | jq '.ok_to_upgrade') = true || return 1
+      test $(echo $res | jq '.osds_ok_to_upgrade | length') -eq 1 || return 1
+    done
 }
 
 function TEST_ok_to_upgrade_replicated_pool() {

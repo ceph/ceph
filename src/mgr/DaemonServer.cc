@@ -49,6 +49,7 @@
 #include "common/errno.h"
 #include "common/JSONFormatter.h"
 #include "common/pick_address.h"
+#include "common/short_version.h"
 #include "common/TextTable.h"
 #include "crush/CrushWrapper.h"
 
@@ -2357,16 +2358,15 @@ bool DaemonServer::_handle_command(
       cmdctx->reply(-EINVAL, ss);
       return true;
     }
-    // Validate ceph_version format. The pattern is generic and  matches
-    // the upstream and downstream version formats. Note that the suffix
-    // matches either the upstream Git format or the downstream OS format.
-    std::regex ceph_version_pattern
-      (R"(^(\d+)\.(\d+)\.(\d+)-(\d+)(-g[0-9a-f]+|\.el\d+[a-z]+)$)");
-    std::smatch matches;
-    if (!std::regex_match(ceph_version, matches, ceph_version_pattern)) {
+    // Validate ceph_version format. Accept the SemVer versions of the
+    // VERSION file, and the upstream Git and downstream OS formats of
+    // older builds.
+    if (!ceph::short_version_is_valid(ceph_version)) {
       ss << "Invalid Ceph version (short) format. The format to use is the"
          << " same as 'ceph_version_short' found in OSD metadata."
-         << " Examples: \"20.3.0-3803-g63ca1ffb5a2\", \"20.1.0-144.el9cp\".";
+         << " Examples: \"23.1.0\", \"23.1.0-rc.1\","
+         << " \"23.1.0-dev+1234.g63ca1ffb5\", \"20.3.0-3803-g63ca1ffb5a2\","
+         << " \"20.1.0-144.el9cp\".";
       cmdctx->reply(-EINVAL, ss);
       return true;
     }

@@ -21,31 +21,69 @@ base=${1:-/tmp/release}
 releasedir=$base/$ID/WORKDIR
 rm -fr $(dirname $releasedir)
 
-# git describe provides a version that is
+# Without a version argument, take the version from the VERSION file and the
+# state of HEAD. "ceph_version.py nice --git" gives a version that is
 # a) human readable
 # b) is unique for each commit
-# c) compares higher than any previous commit
+# c) compares higher than any previous commit (except in a shallow clone,
+#    where the version has no commit count)
 # d) contains the short hash of the commit
+# for example 22.0.0-dev+170123.g0123456ab.
 #
 # CI builds compute the version at an earlier stage, via the same method. Since
 # git metadata is not part of the source distribution, we take the version as
 # an argument to this script.
 #
+# make-dist names the tarball and its top directory ceph-$vers. The Debian
+# upstream version uses "~" for the pre-release part (22.0.0~dev). The build
+# metadata goes into the Debian revision, before the packaging revision:
+# 22.0.0~dev-170123.g0123456ab.1jammy.
+#
+# ceph_version.py exits with status 1 if a version argument is not a version
+# of the Ceph version scheme, or if it has a number at the start of the
+# pre-release part. Examples are an old "git describe" version
+# (19.3.0-7462-g565e5c65) and a downstream version (18.2.1-123.el9). Only
+# then use the old rules: the argument is the upstream version without
+# changes. Stop on each other failure of the script, for example if python3
+# or the script is missing, and on each failure without a version argument.
+#
 if [ -z "${2}" ]; then
-    vers=$(git describe --match "v*" | sed s/^v//)
-    dvers=${vers}-1
+    if ! vers=$(src/script/ceph_version.py nice --git); then
+        echo "make-debs.sh: cannot get the version from the VERSION file and git" >&2
+        exit 1
+    fi
+    revision=1
 else
     vers=${2}
-    dvers=${vers}-1${VERSION_CODENAME}
+    revision=1${VERSION_CODENAME}
+fi
+status=0
+upstream=$(src/script/ceph_version.py deb-upstream --version "$vers") || status=$?
+if [ "$status" -eq 0 ]; then
+    if ! dvers=$(src/script/ceph_version.py deb-version --deb-revision "$revision" --version "$vers"); then
+        echo "make-debs.sh: cannot get the Debian version of $vers" >&2
+        exit 1
+    fi
+elif [ "$status" -eq 1 ] && [ -n "${2}" ] && src/script/ceph_version.py core --version 0.0.0 > /dev/null; then
+    # Python also exits with status 1 if it cannot start the script, so
+    # the check above makes sure that the script runs. The check does not
+    # read the VERSION file: the CI job ceph-dev-pipeline runs this script
+    # in a partial copy of the source tarball without that file.
+    echo "make-debs.sh: $vers is not a version of the Ceph version scheme; use the old rules"
+    upstream=$vers
+    dvers=${vers}-${revision}
+else
+    echo "make-debs.sh: src/script/ceph_version.py failed with status $status" >&2
+    exit 1
 fi
 
-test -f "ceph-$vers.tar.bz2" || ./make-dist $vers
+test -f "ceph-$vers.tar.bz2" || ./make-dist "$vers"
 #
 # rename the tarball to match debian conventions and extract it
 #
 mkdir -p $releasedir
-mv ceph-$vers.tar.bz2 $releasedir/ceph_$vers.orig.tar.bz2
-tar -C $releasedir --no-same-owner -jxf $releasedir/ceph_$vers.orig.tar.bz2
+mv "ceph-$vers.tar.bz2" "$releasedir/ceph_$upstream.orig.tar.bz2"
+tar -C $releasedir --no-same-owner -jxf "$releasedir/ceph_$upstream.orig.tar.bz2"
 
 #
 # Optionally disable -dbg package builds

@@ -40,6 +40,18 @@ health mute DAEMON_OLD_VERSION --sticky``. Be sure, however, to run ``ceph
 health unmute DAEMON_OLD_VERSION`` after the upgrade has finished so that any
 future, unexpected instances are not masked.
 
+The health check reports each daemon that does not run the highest version.
+The monitor compares the ``ceph_version_short`` values of the daemons by
+Semantic Versioning 2.0 precedence. A pre-release (for example,
+``23.1.0-rc.1``) is lower than its release (``23.1.0``). A build of the
+earlier version format (for example, ``19.2.3-10-g1234abcd``) is higher than
+the release that it is based on (``19.2.3``). If two versions differ only in
+the build metadata, the build metadata sets the order. For example,
+``23.1.0-dev+9.g1234abcd5`` is lower than ``23.1.0-dev+10.g5678abcd9``. The
+monitor orders a version with an unknown suffix (for example, ``19.2.1.5``)
+by its ``X.Y.Z`` part. Such a version is lower than all other versions with
+the same ``X.Y.Z`` part.
+
 MON_DOWN
 ________
 

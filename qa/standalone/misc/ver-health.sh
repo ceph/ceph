@@ -224,6 +224,49 @@ function TEST_check_version_health_3() {
     ceph health detail | grep -q "osd.0 is running an older version of ceph: 02.00.00-gversion-test" || return 1
 }
 
+# Test that the newest version is found by version order, not text order.
+# As text, "99.0.0" is lower than "99.0.0-rc.1", but a release is newer
+# than its pre-release.
+function TEST_check_version_health_semver_order() {
+    local dir=$1
+
+    # Asssume MON_A is leader?
+    CEPH_ARGS="$ORIG_CEPH_ARGS --mon-host=$CEPH_MON_A "
+    # setup
+    setup $dir || return 1
+
+    # create a cluster with two monitors and three osds
+    run_mon $dir a --public-addr=$CEPH_MON_A --mon_warn_older_version_delay=0 || return 1
+    run_mon $dir b --public-addr=$CEPH_MON_B --mon_warn_older_version_delay=0 || return 1
+    run_osd $dir 0 || return 1
+    run_osd $dir 1 || return 1
+    run_osd $dir 2 || return 1
+
+    sleep 5
+    ceph health detail
+    # should not see this yet
+    ceph health detail | grep DAEMON_OLD_VERSION && return 1
+
+    local real_version=$(ceph osd metadata 0 --format=json | jq -r '.ceph_version_short')
+    test -n "$real_version" || return 1
+
+    kill_daemons $dir KILL osd.1
+    ceph_debug_version_for_testing=99.0.0-rc.1 activate_osd $dir 1
+    kill_daemons $dir KILL osd.2
+    ceph_debug_version_for_testing=99.0.0 activate_osd $dir 2
+
+    wait_for_health_string "HEALTH_ERR .*There are daemons running multiple old versions of ceph" || return 1
+
+    ceph health detail
+    ceph health detail | grep -q "^[[]ERR[]] DAEMON_OLD_VERSION: There are daemons running multiple old versions of ceph" || return 1
+    # osd.2 runs the newest version: 99.0.0
+    ceph health detail | grep -qF "osd.1 is running an older version of ceph: 99.0.0-rc.1" || return 1
+    ceph health detail | grep -qF "mon.a mon.b osd.0 are running an older version of ceph: $real_version" || return 1
+    ceph health detail | grep -q "osd.2 .*running an older version" && return 1
+    ceph health detail | grep -q "older version of ceph: 99.0.0$" && return 1
+    return 0
+}
+
 main ver-health "$@"
 
 # Local Variables:

@@ -172,6 +172,12 @@ For example, to upgrade to v20.2.3, run the following command:
 
   ceph orch upgrade start --ceph-version 20.2.3
 
+The version can also be a pre-release, for example ``23.0.0-rc.1``. A
+container image tag cannot contain ``+``. If the version has build metadata,
+cephadm replaces the ``+`` with ``-`` in the image tag. For example, the
+version ``23.0.0-dev+170123.g0123456ab`` gives the image
+``quay.io/ceph/ceph:v23.0.0-dev-170123.g0123456ab``.
+
 .. note::
 
    Upgrade to the latest point release of the target major release, and read
@@ -361,17 +367,25 @@ Downgrading
 ===========
 
 Ceph does not support downgrading a cluster to an earlier major release.
-Cephadm refuses to start such a downgrade, and it also refuses to move a
-cluster from a stable release to a release candidate or a development release.
+Cephadm refuses to start such a downgrade. Cephadm also refuses these
+downgrades in the same major release:
+
+- A downgrade to an earlier minor release, for example from 23.1.0 to
+  23.0.0-stream.
+- A downgrade to a pre-release (a development release or a release candidate)
+  that is earlier than the current version, for example from 23.1.0 to
+  23.1.0-rc.1, or from 23.0.0-stream to 23.0.0-rc.1.
+
 When cephadm has upgraded every OSD to a new major release, it raises the
 ``require_osd_release`` flag in the OSD map to that release, so no manual step
 is needed. This is a one-way step: the flag can't be lowered again, and OSDs
 from an earlier release can no longer start.
 
-Cephadm does not prevent a downgrade to an earlier point release of the same
-major release, for example from 20.2.1 to 20.2.0, but such downgrades are not
-supported. They may work in some situations and fail in others. They are not
-recommended, and they are done only at the administrator's risk. If you are
+Cephadm does not prevent a downgrade to an earlier patch release of the same
+major and minor release, for example from 20.2.1 to 20.2.0, but such
+downgrades are not supported. They may work in some situations and fail in
+others. They are not recommended, and they are done only at the
+administrator's risk. If you are
 tempted to downgrade to an earlier point release, consider instead a
 configuration workaround, or an upgrade to a later point release or a later
 major release. You can also build a local custom container image of the

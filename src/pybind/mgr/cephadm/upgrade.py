@@ -18,7 +18,9 @@ from cephadm.registry import Registry
 from cephadm.serve import CephadmServe
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
 from cephadm.utils import (
+    CephVersion,
     ceph_release_to_major,
+    ceph_version_image_tag,
     name_to_config_section,
     CEPH_UPGRADE_ORDER,
     CEPH_TYPES,
@@ -625,19 +627,25 @@ class CephadmUpgrade:
             ok_to_upgrade_report)
         return self._ok_to_upgrade_osds_in_crush_bucket is not None
 
-    def _get_current_version(self) -> Tuple[int, int, str]:
+    def _get_current_ceph_version(self) -> CephVersion:
+        # The text is "ceph version X.Y.Z[-pre][+build] (sha) name (type)".
+        # Older and downstream builds have other suffixes, for example
+        # "-N-gSHA" or "-N.el9cp". If the version is not valid SemVer, use
+        # its leading "X.Y[.Z]" numbers. If the version does not start with
+        # "X.Y", parse_lenient() raises ValueError, as int() did before.
         current_version = self.mgr.version.split('ceph version ')[1]
-        (current_major, current_minor, _) = current_version.split('-')[0].split('.', 2)
-        return (int(current_major), int(current_minor), current_version)
+        return CephVersion.parse_lenient(current_version.split()[0])
+
+    def _get_current_version(self) -> Tuple[int, int, str]:
+        v = self._get_current_ceph_version()
+        return (v.major, v.minor, str(v))
 
     def _check_target_version(self, version: str) -> Optional[str]:
         try:
-            v = version.split('.', 2)
-            (major, minor) = (int(v[0]), int(v[1]))
-            assert minor >= 0
-            # patch might be a number or {number}-g{sha1}
+            target = CephVersion.parse_lenient(version)
         except ValueError:
             return 'version must be in the form X.Y.Z (e.g., 15.2.3)'
+        major, minor = target.major, target.minor
         if major < 15 or (major == 15 and minor < 2):
             return 'cephadm only supports octopus (15.2.0) or later'
 
@@ -649,7 +657,11 @@ class CephadmUpgrade:
             return f'ceph cannot downgrade major versions (from {current_version} to {version})'
         if current_major == major:
             if current_minor > minor:
-                return f'ceph cannot downgrade to a {"rc" if minor == 1 else "dev"} release'
+                return f'ceph cannot downgrade to an earlier minor release (from {current_version} to {version})'
+            # A move from a release to a lower pre-release, or from a
+            # pre-release to a lower one, is a downgrade.
+            if target.is_prerelease and target < self._get_current_ceph_version():
+                return f'ceph cannot downgrade to a pre-release (from {current_version} to {version})'
 
         # check mon min
         monmap = self.mgr.get("mon_map")
@@ -1038,7 +1050,7 @@ class CephadmUpgrade:
                     'Cannot start upgrade. Found host(s) with a CPU that '
                     f'cannot run ceph version {version}:\n'
                     + '\n'.join(self._host_cpu_isa_error_detail(isa_errors)))
-            target_name = self.mgr.container_image_base + ':v' + version
+            target_name = self.mgr.container_image_base + ':' + ceph_version_image_tag(version)
         elif image:
             target_name = normalize_image_digest(image, self.mgr.default_registry)
         else:

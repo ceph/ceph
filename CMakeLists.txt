@@ -1,7 +1,17 @@
 cmake_minimum_required(VERSION 3.22.1)
 
+# The VERSION file holds the Ceph version, for example "22.0.0-dev".
+# cmake/modules/CephVersion.cmake gives the grammar of the file.
+# CMake accepts only numeric project versions, so split off the pre-release part.
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/")
+include(CephVersion)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
+ceph_read_version_file(CEPH_VERSION_FULL ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
+ceph_parse_version("${CEPH_VERSION_FULL}" CEPH_VERSION_CORE CEPH_VERSION_PRERELEASE)
+
 project(ceph
-  VERSION 22.0.0
+  VERSION ${CEPH_VERSION_CORE}
   LANGUAGES CXX C ASM)
 
 foreach(policy CMP0127 CMP0135

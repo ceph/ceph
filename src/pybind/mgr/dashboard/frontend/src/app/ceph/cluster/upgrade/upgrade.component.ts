@@ -17,6 +17,30 @@ import { Router } from '@angular/router';
 import { RefreshIntervalService } from '~/app/shared/services/refresh-interval.service';
 import { VERSION_PREFIX } from '~/app/shared/constants/app.constants';
 
+/**
+ * Return the version to show on the upgrade page from the output of
+ * "ceph --version".
+ *
+ * - A legacy development build (13.1.0-419-g251e2515b5 ...) gives only
+ *   the release version: 13.1.0.
+ * - A development build with SemVer build metadata
+ *   (22.0.0-dev+169066.gcb03ba2e3 ...) gives the version without the build
+ *   metadata and without the text after it: 22.0.0-dev.
+ * - Other version strings, for example a release or a tagged pre-release,
+ *   are left unchanged.
+ */
+export function displayVersion(summaryVersion: string): string {
+  const versionString = summaryVersion.replace(VERSION_PREFIX, '').trim();
+  const legacy = versionString.match(/^(\d+\.\d+\.\d+)-\d+-g[0-9a-f]+/i);
+  if (legacy) {
+    return legacy[1];
+  }
+  const semver = versionString.match(
+    /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\+[0-9A-Za-z.-]+(?:\s|$)/
+  );
+  return semver ? semver[1] : versionString;
+}
+
 @Component({
   selector: 'cd-upgrade',
   templateUrl: './upgrade.component.html',
@@ -74,12 +98,7 @@ export class UpgradeComponent implements OnInit, OnDestroy {
 
     this.subs.add(
       this.summaryService.subscribe((summary) => {
-        const versionString = summary.version.replace(VERSION_PREFIX, '').trim();
-        // Match legacy Ceph versions that include a build suffix
-        // (e.g. 13.1.0-419-g251e2515b5) and extract only the semantic version.
-        // Newer version formats without this suffix are left unchanged.
-        const match = versionString.match(/^(\d+\.\d+\.\d+)-\d+-g[0-9a-f]+/i);
-        this.version = match ? match[1] : versionString;
+        this.version = displayVersion(summary.version);
         this.executingTasks = summary.executing_tasks.filter((tasks) =>
           tasks.name.includes('progress/Upgrade')
         )[0];

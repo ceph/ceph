@@ -1,6 +1,6 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
-import { UpgradeComponent } from './upgrade.component';
+import { displayVersion, UpgradeComponent } from './upgrade.component';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { SummaryService } from '~/app/shared/services/summary.service';
 import { BehaviorSubject, of } from 'rxjs';
@@ -85,6 +85,10 @@ describe('UpgradeComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should show the version without the legacy build suffix', () => {
+    expect(component.version).toBe('17.0.0');
   });
 
   it('should load the view once check for upgrade is done', () => {
@@ -220,5 +224,52 @@ describe('UpgradeComponent', () => {
       '#clusterStatus cd-icon[type="warning"]'
     );
     expect(warningIcon).toBeNull();
+  });
+});
+
+describe('displayVersion', () => {
+  const SHA = 'cb03ba2e3c1d7e0f9a8b7c6d5e4f3a2b1c0d9e8f';
+
+  it('should give only the release version of a legacy development build', () => {
+    expect(displayVersion(`${VERSION_PREFIX} 13.1.0-419-g251e2515b5 (${SHA}) mimic (dev)`)).toBe(
+      '13.1.0'
+    );
+    expect(displayVersion(`${VERSION_PREFIX} 19.3.0-142-gabcdef1 (${SHA}) squid (dev)`)).toBe(
+      '19.3.0'
+    );
+  });
+
+  it('should remove the build metadata of a SemVer development build', () => {
+    expect(
+      displayVersion(`${VERSION_PREFIX} 22.0.0-dev+169066.gcb03ba2e3 (${SHA}) vampire (dev)`)
+    ).toBe('22.0.0-dev');
+    expect(displayVersion(`${VERSION_PREFIX} 22.0.0-dev+169066.gcb03ba2e3`)).toBe('22.0.0-dev');
+  });
+
+  it('should remove the build metadata of a pre-release or release build from git', () => {
+    expect(
+      displayVersion(`${VERSION_PREFIX} 23.1.0-rc.1+170001.g0123456ab (${SHA}) whiplash (rc)`)
+    ).toBe('23.1.0-rc.1');
+    expect(
+      displayVersion(`${VERSION_PREFIX} 23.1.1+170101.g0123456ab (${SHA}) whiplash (stable)`)
+    ).toBe('23.1.1');
+  });
+
+  it('should leave a tagged pre-release unchanged', () => {
+    expect(displayVersion(`${VERSION_PREFIX} 23.0.0-rc.1 (${SHA}) whiplash (rc)`)).toBe(
+      `23.0.0-rc.1 (${SHA}) whiplash (rc)`
+    );
+    expect(displayVersion(`${VERSION_PREFIX} 23.0.0-stream (${SHA}) whiplash (rc)`)).toBe(
+      `23.0.0-stream (${SHA}) whiplash (rc)`
+    );
+  });
+
+  it('should leave a release unchanged', () => {
+    expect(displayVersion(`${VERSION_PREFIX} 19.2.1 (${SHA}) squid (stable)`)).toBe(
+      `19.2.1 (${SHA}) squid (stable)`
+    );
+    expect(displayVersion(`${VERSION_PREFIX} 23.1.0 (${SHA}) whiplash (stable)`)).toBe(
+      `23.1.0 (${SHA}) whiplash (stable)`
+    );
   });
 });

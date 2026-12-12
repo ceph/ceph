@@ -475,6 +475,10 @@ add_executable(unittest_versioned_variant test_versioned_variant.cc)
 add_ceph_unittest(unittest_versioned_variant)
 target_link_libraries(unittest_versioned_variant common)
 
+add_executable(unittest_short_version test_short_version.cc)
+add_ceph_unittest(unittest_short_version)
+target_link_libraries(unittest_short_version common)
+
 if(WITH_SYSTEMD)
   add_executable(unittest_journald_logger test_journald_logger.cc)
   target_link_libraries(unittest_journald_logger ceph-common)

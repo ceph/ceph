@@ -291,7 +291,7 @@ README*                                         @ceph/doc-writers
 /qa/overrides/upgrade_ignorelist_health.yaml    @ceph/core @ceph/ceph-release-manager
 /qa/releases                                    @ceph/ceph-release-manager
 /qa/suites/upgrade                              @ceph/core @ceph/ceph-release-manager
-/src/ceph_release                               @ceph/ceph-release-manager
+/VERSION                                        @ceph/ceph-release-manager
 
 # build scripts and tools
 /ceph.spec.in                                   @ceph/build-sig
