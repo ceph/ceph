@@ -27,6 +27,7 @@
 #include "crimson/osd/osd_operations/peering_event.h"
 #include "crimson/osd/state.h"
 
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "osd/PeeringState.h"
 #include "osd/osd_types.h"
@@ -306,6 +307,9 @@ private:
   seastar::future<> handle_update_log_missing_reply(
     crimson::net::ConnectionRef conn,
     Ref<MOSDPGUpdateLogMissingReply> m);
+  /// a client's MOSDBackoff (its ack of a backoff): to the PG
+  seastar::future<> handle_backoff(crimson::net::ConnectionRef conn,
+                                   Ref<MOSDBackoff> m);
   seastar::future<> handle_pg_pct(
     crimson::net::ConnectionRef conn,
     Ref<MOSDPGPCT> m);

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <set>
 
 #include "crimson/common/smp_helpers.h"
 #include "crimson/net/Connection.h"
@@ -32,6 +33,11 @@ struct OSDConnectionPriv : public crimson::net::Connection::user_private_t {
   // on the first watch (most connections never watch anything).
   std::unique_ptr<WatchConState> watch_conn_state;
   WatchConState &ensure_watch_conn_state();
+
+  // The PGs that sent backoffs on this connection, for OSD::ms_handle_reset()
+  // to forget them. Added to by the PGs (from their reactors), on their
+  // first backoff on this connection; cleared on reset only.
+  std::set<spg_t> backoff_pgs;
 
   // out-of-line (defined in watch_conn.cc): WatchConState is incomplete here, so
   // the unique_ptr member's construction/destruction must not be instantiated in
