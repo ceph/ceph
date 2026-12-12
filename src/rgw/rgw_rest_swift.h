@@ -252,6 +252,8 @@ class RGWFormPost : public RGWPostObj_ObjStore {
   std::string get_current_filename() const override;
   std::string get_current_content_type() const override;
   std::size_t get_max_file_size() /*const*/;
+  std::size_t get_max_file_count() /*const*/;
+  bool count_file();
   bool is_next_file_to_upload() override;
   bool is_integral();
   bool is_non_expired();
@@ -261,6 +263,8 @@ class RGWFormPost : public RGWPostObj_ObjStore {
   boost::optional<post_form_part> current_data_part;
   std::string prefix;
   bool stream_done = false;
+  std::size_t max_file_count = 0;
+  std::size_t file_count = 0;
 
   class SignatureHelper;
   using BadSignatureHelper = SignatureHelper;
