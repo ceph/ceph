@@ -61,7 +61,7 @@ Non Trivial Configuration
       },
       "connections": [
           {
-            "connection_id": <id>,
+            "id": <id>,
             "access_key": <access>,
             "secret": <secret>,
             "endpoint": <endpoint>,
@@ -69,7 +69,7 @@ Non Trivial Configuration
           } ... ],
       "acl_profiles": [
           {
-            "acls_id": <id>, # acl mappings
+            "id": <id>, # acl mappings
             "acls": [ {
                 "type": <id | email | uri>,
                 "source_id": <id>,
@@ -92,8 +92,9 @@ Non Trivial Configuration
 
 * ``connection`` (container)
 
-  Represents a connection to the remote cloud service. Contains ``connection_id``, ``access_key``,
-  ``secret``, ``endpoint``, and ``host_style``.
+  Represents a connection to the remote cloud service. Contains ``access_key``,
+  ``secret``, ``endpoint``, and ``host_style``. An entry of the ``connections``
+  array also contains ``id`` (string). A profile refers to it as ``connection_id``.
 
 * ``access_key`` (string)
 
@@ -155,8 +156,8 @@ Non Trivial Configuration
 
 * ``acl_profile`` (container)
  
-  Each profile contains ``acls_id`` (string) that represents the profile, and ``acls`` array that
-  holds a list of ``acl_mappings``.
+  Each profile contains ``id`` (string) that represents the profile, and ``acls`` array that
+  holds a list of ``acl_mappings``. A profile refers to it as ``acls_id``.
 
 * ``profiles`` (array)
 
