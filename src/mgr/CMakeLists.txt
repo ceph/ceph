@@ -50,7 +50,7 @@ if(WITH_MGR)
     $<TARGET_PROPERTY:RocksDB::RocksDB,INTERFACE_INCLUDE_DIRECTORIES>)
   target_link_libraries(ceph-mgr
     osdc heap_profiler
-    global-static ceph-common
+    global-static ceph-common ceph-tls-openssl
     Boost::python${MGR_PYTHON_VERSION_MAJOR}${MGR_PYTHON_VERSION_MINOR}
     Python3::Python
     ${ALLOC_LIBS}

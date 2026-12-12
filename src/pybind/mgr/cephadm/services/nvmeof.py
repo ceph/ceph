@@ -72,6 +72,43 @@ class NvmeofService(CephService):
         self.mgr._check_pool_exists(spec.pool, spec.service_name())
         self.mgr._check_pool_supports_omap(spec.pool, spec.service_name())
 
+    @staticmethod
+    def _get_tls_policy(mgr: Any) -> Dict[str, str]:
+        raw = mgr.get_tls_policy() if hasattr(mgr, 'get_tls_policy') else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    @classmethod
+    def _resolve_nvmeof_tls_policy(cls, mgr: Any) -> Dict[str, str]:
+        policy = cls._get_tls_policy(mgr)
+        keys = ('min_version', 'groups', 'ciphersuites', 'ciphers', 'sigalgs')
+        return {k: policy[k] for k in keys if policy.get(k)}
+
+    @staticmethod
+    def _effective_sock_impl_options(
+        spec: NvmeofServiceSpec, tls_policy: Dict[str, str]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge SPDK SSL tls_version=13 into sock_impl_options when TLSv1.3 is required."""
+        if tls_policy.get('min_version') != 'TLSv1.3':
+            return spec.sock_impl_options
+        if spec.sock_impl_options is None:
+            return {
+                'ssl': {
+                    'recv_buf_size': 2097152,
+                    'send_buf_size': 2097152,
+                    'tls_version': 13,
+                }
+            }
+        opts: Dict[str, Any] = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in spec.sock_impl_options.items()
+        }
+        ssl_opts = opts.setdefault('ssl', {})
+        if isinstance(ssl_opts, dict):
+            ssl_opts.setdefault('tls_version', 13)
+        return opts
+
     @classmethod
     def _get_service_dependencies(
         cls,
@@ -106,6 +143,9 @@ class NvmeofService(CephService):
         if nvmeof_spec.discovery_addr_map:
             deps.append(
                 f'discovery_addr_map: {sorted(nvmeof_spec.discovery_addr_map.items())}')
+        tls_policy = cls._resolve_nvmeof_tls_policy(mgr)
+        for k, v in sorted(tls_policy.items()):
+            deps.append(f'tls_policy_{k}: {v}')
         return deps
 
     def choose_next_action(
@@ -129,7 +169,10 @@ class NvmeofService(CephService):
         if step.action is utils.Action.RECONFIG:
             sym_diff = set(curr_deps).symmetric_difference(last_deps)
 
-            if any(dep.startswith('encryption_key:') for dep in sym_diff):
+            if any(
+                dep.startswith(('encryption_key:', 'tls_policy_'))
+                for dep in sym_diff
+            ):
                 return replace(step, action=utils.Action.REDEPLOY)
 
         return step
@@ -224,10 +267,13 @@ class NvmeofService(CephService):
         self.mgr.cert_mgr.register_self_signed_cert_key_pair(spec.service_name(), NVMEOF_CLIENT_CERT_LABEL)
         self.configure_tls(spec, daemon_spec)
 
+        tls_policy = self._resolve_nvmeof_tls_policy(self.mgr)
+        eff_sock_impl_options = self._effective_sock_impl_options(spec, tls_policy)
+
         # TODO: check if we can force jinja2 to generate dicts with double quotes instead of using json.dumps
         transport_tcp_options = json.dumps(spec.transport_tcp_options) if spec.transport_tcp_options else None
         iobuf_options = json.dumps(spec.iobuf_options) if spec.iobuf_options else None
-        sock_impl_options = json.dumps(spec.sock_impl_options) if spec.sock_impl_options else None
+        sock_impl_options = json.dumps(eff_sock_impl_options) if eff_sock_impl_options else None
         name = f'{utils.name_to_config_section(self.TYPE)}.{nvmeof_gw_id}'
         rados_id = name[len('client.'):] if name.startswith('client.') else name
 
@@ -277,6 +323,8 @@ class NvmeofService(CephService):
             daemon_spec.extra_files[NVMEOF_ENCRYPTION_KEY_PATH_FILE] = spec.encryption_key_path
 
         daemon_spec.final_config, _ = self.generate_config(deploy_ctx)
+        if tls_policy:
+            daemon_spec.final_config['tls_policy'] = tls_policy
         daemon_spec.deps = self.get_dependencies(self.mgr, spec, daemon_spec.daemon_type)
         return daemon_spec
 
