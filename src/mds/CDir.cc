@@ -2022,6 +2022,15 @@ CDentry *CDir::_load_dentry(
 	  mdcache->insert_taken_inos(in->ino());
           dn = add_primary_dentry(dname, in, std::move(alternate_name), first, last); // link
         }
+        if (inode->is_stray()) {
+          // A stray that was trimmed from the cache and is loaded again.
+          // Mark it as scan_stray_dir() marks what it finds when the rank
+          // starts, or nothing evaluates it when its last reference is
+          // dropped.
+          dn->state_set(CDentry::STATE_STRAY);
+          if (in->get_inode()->nlink == 0)
+            in->state_set(CInode::STATE_ORPHAN);
+        }
         dout(12) << "_fetched  got " << *dn << " " << *in << dendl;
 
         if (in->get_inode()->is_dirty_rstat())
