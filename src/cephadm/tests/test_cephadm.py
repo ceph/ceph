@@ -4379,6 +4379,33 @@ class TestGapListTimer:
         assert 'rgw-gap-list.py' not in script
         assert '"reason\\": \\"script_missing' in script
 
+    def test_no_promexport_without_pushgateway(self, tmp_path):
+        script, _ = self._deploy(tmp_path, {})
+        assert '--promexport' not in script
+        assert 'metrics/job' not in script
+
+    def test_promexport_posts_with_tls_material(self, tmp_path):
+        script, _ = self._deploy(
+            tmp_path,
+            {
+                'pushgateway_url': 'https://push.example:9091/',
+                'root_cert': 'CA',
+                'client_cert': 'CERT',
+                'client_key': 'KEY',
+            },
+        )
+        assert '--promexport' in script
+        assert '-X PUT' in script
+        assert '--max-time 15' in script
+        assert (
+            'https://push.example:9091/metrics/job/rgw-gap-list/sync_pool/index'
+            in script
+        )
+        cdata = '/var/lib/ceph/rgw-gap-list/ceph-host.abc'
+        assert f'--cacert {cdata}/gap-list-push-ca.pem' in script
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        assert (data / 'gap-list-push.key').read_text() == 'KEY'
+
     def test_extra_opts_with_hash_produces_valid_bash(self, tmp_path):
         # A stray '#' in extra_opts must not comment out the rest of the
         # generated command line; each token is shell-quoted.
