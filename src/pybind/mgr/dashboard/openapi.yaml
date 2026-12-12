@@ -14402,7 +14402,7 @@ paths:
       parameters:
       - default: false
         description: If true, return detailed cluster info including backends, placement,
-          enable_nfsv3, and enable_rdma
+          and enable_rdma
         in: query
         name: info
         schema:
@@ -14424,8 +14424,14 @@ paths:
                           ip:
                             description: Backend IP address
                             type: string
+                          monitoring_port:
+                            description: NFS daemon monitoring port
+                            type: integer
                           port:
-                            description: Backend port
+                            description: NFS daemon data port
+                            type: integer
+                          rdma_port:
+                            description: NFS daemon RDMA port
                             type: integer
                           status:
                             description: Backend daemon status
@@ -14435,12 +14441,27 @@ paths:
                         - ip
                         type: object
                       type: array
+                    bind_addrs:
+                      description: Per-host bind address mappings
+                      items:
+                        properties:
+                          hostname:
+                            description: Hostname
+                            type: string
+                          ip:
+                            description: IP address
+                            type: string
+                        required: &id146
+                        - hostname
+                        - ip
+                        type: object
+                      type: array
                     deployment_type:
                       description: Deployment type (standalone, active-active, or
                         active-passive)
                       type: string
                     enable_nfsv3:
-                      description: Whether NFSv3 is enabled for the cluster
+                      description: Whether NFSv3 protocol is enabled
                       type: boolean
                     enable_rdma:
                       description: Whether RDMA transport is enabled for the cluster
@@ -14451,12 +14472,29 @@ paths:
                     ingress_mode:
                       description: Ingress mode
                       type: string
+                    ingress_placement:
+                      description: Ingress placement specification
+                      properties:
+                        count:
+                          description: Number of ingress daemons
+                          type: integer
+                        hosts:
+                          description: List of ingress hosts
+                          items:
+                            type: string
+                          type: array
+                      type: object
                     monitor_port:
-                      description: Monitor port
+                      description: Ingress monitor port
                       type: integer
                     name:
                       description: Cluster identifier
                       type: string
+                    networks:
+                      description: Public networks the NFS service listens on
+                      items:
+                        type: string
+                      type: array
                     placement:
                       description: Orchestrator placement specification
                       properties:
@@ -14473,13 +14511,13 @@ paths:
                           type: string
                       type: object
                     port:
-                      description: Ingress port
+                      description: Ingress frontend port
                       type: integer
                     virtual_ip:
                       description: Virtual IP address
                       type: string
                   type: object
-                required: &id146
+                required: &id147
                 - name
                 - backend
                 - placement
@@ -14498,8 +14536,14 @@ paths:
                           ip:
                             description: Backend IP address
                             type: string
+                          monitoring_port:
+                            description: NFS daemon monitoring port
+                            type: integer
                           port:
-                            description: Backend port
+                            description: NFS daemon data port
+                            type: integer
+                          rdma_port:
+                            description: NFS daemon RDMA port
                             type: integer
                           status:
                             description: Backend daemon status
@@ -14507,12 +14551,25 @@ paths:
                         required: *id145
                         type: object
                       type: array
+                    bind_addrs:
+                      description: Per-host bind address mappings
+                      items:
+                        properties:
+                          hostname:
+                            description: Hostname
+                            type: string
+                          ip:
+                            description: IP address
+                            type: string
+                        required: *id146
+                        type: object
+                      type: array
                     deployment_type:
                       description: Deployment type (standalone, active-active, or
                         active-passive)
                       type: string
                     enable_nfsv3:
-                      description: Whether NFSv3 is enabled for the cluster
+                      description: Whether NFSv3 protocol is enabled
                       type: boolean
                     enable_rdma:
                       description: Whether RDMA transport is enabled for the cluster
@@ -14523,12 +14580,29 @@ paths:
                     ingress_mode:
                       description: Ingress mode
                       type: string
+                    ingress_placement:
+                      description: Ingress placement specification
+                      properties:
+                        count:
+                          description: Number of ingress daemons
+                          type: integer
+                        hosts:
+                          description: List of ingress hosts
+                          items:
+                            type: string
+                          type: array
+                      type: object
                     monitor_port:
-                      description: Monitor port
+                      description: Ingress monitor port
                       type: integer
                     name:
                       description: Cluster identifier
                       type: string
+                    networks:
+                      description: Public networks the NFS service listens on
+                      items:
+                        type: string
+                      type: array
                     placement:
                       description: Orchestrator placement specification
                       properties:
@@ -14545,13 +14619,13 @@ paths:
                           type: string
                       type: object
                     port:
-                      description: Ingress port
+                      description: Ingress frontend port
                       type: integer
                     virtual_ip:
                       description: Virtual IP address
                       type: string
                   type: object
-                required: *id146
+                required: *id147
                 type: array
           description: OK
         '400':
@@ -14729,13 +14803,34 @@ paths:
                         ip:
                           description: Backend IP address
                           type: string
+                        monitoring_port:
+                          description: NFS daemon monitoring port
+                          type: integer
                         port:
-                          description: Backend port
+                          description: NFS daemon data port
+                          type: integer
+                        rdma_port:
+                          description: NFS daemon RDMA port
                           type: integer
                         status:
                           description: Backend daemon status
                           type: string
-                      required: &id147
+                      required: &id148
+                      - hostname
+                      - ip
+                      type: object
+                    type: array
+                  bind_addrs:
+                    description: Per-host bind address mappings
+                    items:
+                      properties:
+                        hostname:
+                          description: Hostname
+                          type: string
+                        ip:
+                          description: IP address
+                          type: string
+                      required: &id149
                       - hostname
                       - ip
                       type: object
@@ -14744,7 +14839,7 @@ paths:
                     description: Deployment type (standalone, active-active, or active-passive)
                     type: string
                   enable_nfsv3:
-                    description: Whether NFSv3 is enabled for the cluster
+                    description: Whether NFSv3 protocol is enabled
                     type: boolean
                   enable_rdma:
                     description: Whether RDMA transport is enabled for the cluster
@@ -14755,12 +14850,29 @@ paths:
                   ingress_mode:
                     description: Ingress mode
                     type: string
+                  ingress_placement:
+                    description: Ingress placement specification
+                    properties:
+                      count:
+                        description: Number of ingress daemons
+                        type: integer
+                      hosts:
+                        description: List of ingress hosts
+                        items:
+                          type: string
+                        type: array
+                    type: object
                   monitor_port:
-                    description: Monitor port
+                    description: Ingress monitor port
                     type: integer
                   name:
                     description: Cluster identifier
                     type: string
+                  networks:
+                    description: Public networks the NFS service listens on
+                    items:
+                      type: string
+                    type: array
                   placement:
                     description: Orchestrator placement specification
                     properties:
@@ -14777,12 +14889,12 @@ paths:
                         type: string
                     type: object
                   port:
-                    description: Ingress port
+                    description: Ingress frontend port
                     type: integer
                   virtual_ip:
                     description: Virtual IP address
                     type: string
-                required: &id148
+                required: &id150
                 - name
                 - backend
                 - placement
@@ -14800,20 +14912,39 @@ paths:
                         ip:
                           description: Backend IP address
                           type: string
+                        monitoring_port:
+                          description: NFS daemon monitoring port
+                          type: integer
                         port:
-                          description: Backend port
+                          description: NFS daemon data port
+                          type: integer
+                        rdma_port:
+                          description: NFS daemon RDMA port
                           type: integer
                         status:
                           description: Backend daemon status
                           type: string
-                      required: *id147
+                      required: *id148
+                      type: object
+                    type: array
+                  bind_addrs:
+                    description: Per-host bind address mappings
+                    items:
+                      properties:
+                        hostname:
+                          description: Hostname
+                          type: string
+                        ip:
+                          description: IP address
+                          type: string
+                      required: *id149
                       type: object
                     type: array
                   deployment_type:
                     description: Deployment type (standalone, active-active, or active-passive)
                     type: string
                   enable_nfsv3:
-                    description: Whether NFSv3 is enabled for the cluster
+                    description: Whether NFSv3 protocol is enabled
                     type: boolean
                   enable_rdma:
                     description: Whether RDMA transport is enabled for the cluster
@@ -14824,12 +14955,29 @@ paths:
                   ingress_mode:
                     description: Ingress mode
                     type: string
+                  ingress_placement:
+                    description: Ingress placement specification
+                    properties:
+                      count:
+                        description: Number of ingress daemons
+                        type: integer
+                      hosts:
+                        description: List of ingress hosts
+                        items:
+                          type: string
+                        type: array
+                    type: object
                   monitor_port:
-                    description: Monitor port
+                    description: Ingress monitor port
                     type: integer
                   name:
                     description: Cluster identifier
                     type: string
+                  networks:
+                    description: Public networks the NFS service listens on
+                    items:
+                      type: string
+                    type: array
                   placement:
                     description: Orchestrator placement specification
                     properties:
@@ -14846,12 +14994,12 @@ paths:
                         type: string
                     type: object
                   port:
-                    description: Ingress port
+                    description: Ingress frontend port
                     type: integer
                   virtual_ip:
                     description: Virtual IP address
                     type: string
-                required: *id148
+                required: *id150
                 type: object
           description: OK
         '400':
@@ -14866,6 +15014,95 @@ paths:
       security:
       - jwt: []
       summary: Get a single NFS-Ganesha cluster
+      tags:
+      - NFS-Ganesha
+    put:
+      description: Update an NFS-Ganesha cluster by re-applying the spec.
+      parameters:
+      - description: Cluster identifier
+        in: path
+        name: cluster_id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                bind_addrs:
+                  description: Host to IP bind address mappings
+                  items:
+                    type: object
+                  type: array
+                enable_nfsv3:
+                  description: Enable NFSv3 protocol
+                  type: boolean
+                enable_rdma:
+                  description: Enable NFS over RDMA
+                  type: boolean
+                ingress:
+                  description: Enable ingress
+                  type: boolean
+                ingress_mode:
+                  description: Ingress mode
+                  type: string
+                ingress_placement:
+                  description: Ingress placement spec
+                  type: string
+                monitoring_port:
+                  description: Monitoring port
+                  type: integer
+                networks:
+                  description: Public networks
+                  items:
+                    type: string
+                  type: array
+                placement:
+                  description: Placement spec as string (e.g. "2 host1 host2") or
+                    object with hosts/label/count properties
+                  type: string
+                port:
+                  description: Port to use
+                  type: integer
+                rdma_port:
+                  description: RDMA port
+                  type: integer
+                virtual_ip:
+                  description: Virtual IP for ingress
+                  type: string
+              type: object
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+            application/vnd.ceph.api.v1.0+json:
+              schema:
+                type: object
+          description: Resource updated.
+        '202':
+          content:
+            application/json:
+              schema:
+                type: object
+            application/vnd.ceph.api.v1.0+json:
+              schema:
+                type: object
+          description: Operation is still executing. Please check the task queue.
+        '400':
+          description: Operation exception. Please check the response body for details.
+        '401':
+          description: Unauthenticated access. Please login first.
+        '403':
+          description: Unauthorized access. Please check your permissions.
+        '500':
+          description: Unexpected error. Please check the response body for the stack
+            trace.
+      security:
+      - jwt: []
+      summary: Update an NFS cluster
       tags:
       - NFS-Ganesha
   /api/nfs-ganesha/export:
@@ -14901,7 +15138,7 @@ paths:
                           squash:
                             description: Client squash policy
                             type: string
-                        required: &id149
+                        required: &id151
                         - addresses
                         - access_type
                         - squash
@@ -14928,7 +15165,7 @@ paths:
                         user_id:
                           description: User id
                           type: string
-                      required: &id150
+                      required: &id152
                       - name
                       type: object
                     path:
@@ -14954,7 +15191,7 @@ paths:
                         type: string
                       type: array
                   type: object
-                required: &id151
+                required: &id153
                 - export_id
                 - path
                 - cluster_id
@@ -14989,7 +15226,7 @@ paths:
                           squash:
                             description: Client squash policy
                             type: string
-                        required: *id149
+                        required: *id151
                         type: object
                       type: array
                     cluster_id:
@@ -15013,7 +15250,7 @@ paths:
                         user_id:
                           description: User id
                           type: string
-                      required: *id150
+                      required: *id152
                       type: object
                     path:
                       description: Export path
@@ -15038,7 +15275,7 @@ paths:
                         type: string
                       type: array
                   type: object
-                required: *id151
+                required: *id153
                 type: array
           description: OK
         '400':
@@ -15162,7 +15399,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: &id152
+                      required: &id154
                       - addresses
                       - access_type
                       - squash
@@ -15189,7 +15426,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: &id153
+                    required: &id155
                     - name
                     type: object
                   path:
@@ -15214,7 +15451,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id154
+                required: &id156
                 - export_id
                 - path
                 - cluster_id
@@ -15248,7 +15485,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: *id152
+                      required: *id154
                       type: object
                     type: array
                   cluster_id:
@@ -15272,7 +15509,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: *id153
+                    required: *id155
                     type: object
                   path:
                     description: Export path
@@ -15296,7 +15533,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id154
+                required: *id156
                 type: object
           description: Resource created.
         '202':
@@ -15408,7 +15645,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: &id155
+                      required: &id157
                       - addresses
                       - access_type
                       - squash
@@ -15435,7 +15672,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: &id156
+                    required: &id158
                     - name
                     type: object
                   path:
@@ -15460,7 +15697,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id157
+                required: &id159
                 - export_id
                 - path
                 - cluster_id
@@ -15494,7 +15731,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: *id155
+                      required: *id157
                       type: object
                     type: array
                   cluster_id:
@@ -15518,7 +15755,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: *id156
+                    required: *id158
                     type: object
                   path:
                     description: Export path
@@ -15542,7 +15779,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id157
+                required: *id159
                 type: object
           description: OK
         '400':
@@ -15674,7 +15911,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: &id158
+                      required: &id160
                       - addresses
                       - access_type
                       - squash
@@ -15701,7 +15938,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: &id159
+                    required: &id161
                     - name
                     type: object
                   path:
@@ -15726,7 +15963,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id160
+                required: &id162
                 - export_id
                 - path
                 - cluster_id
@@ -15760,7 +15997,7 @@ paths:
                         squash:
                           description: Client squash policy
                           type: string
-                      required: *id158
+                      required: *id160
                       type: object
                     type: array
                   cluster_id:
@@ -15784,7 +16021,7 @@ paths:
                       user_id:
                         description: User id
                         type: string
-                    required: *id159
+                    required: *id161
                     type: object
                   path:
                     description: Export path
@@ -15808,7 +16045,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id160
+                required: *id162
                 type: object
           description: Resource updated.
         '202':
@@ -19035,7 +19272,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id161
+                required: &id163
                 - list_of_flags
                 type: object
             application/vnd.ceph.api.v1.0+json:
@@ -19046,7 +19283,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id161
+                required: *id163
                 type: object
           description: OK
         '400':
@@ -19095,7 +19332,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id162
+                required: &id164
                 - list_of_flags
                 type: object
             application/vnd.ceph.api.v1.0+json:
@@ -19106,7 +19343,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id162
+                required: *id164
                 type: object
           description: Resource updated.
         '202':
@@ -19149,7 +19386,7 @@ paths:
                   osd:
                     description: OSD ID
                     type: integer
-                required: &id163
+                required: &id165
                 - osd
                 - flags
                 type: object
@@ -19164,7 +19401,7 @@ paths:
                   osd:
                     description: OSD ID
                     type: integer
-                required: *id163
+                required: *id165
                 type: object
           description: OK
         '400':
@@ -19237,7 +19474,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id164
+                required: &id166
                 - added
                 - removed
                 - ids
@@ -19260,7 +19497,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id164
+                required: *id166
                 type: object
           description: Resource updated.
         '202':
@@ -19357,7 +19594,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id165
+                required: &id167
                 - safe_to_destroy
                 - active
                 - missing_stats
@@ -19390,7 +19627,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id165
+                required: *id167
                 type: object
           description: OK
         '400':
@@ -19943,7 +20180,7 @@ paths:
                           value:
                             description: ''
                             type: integer
-                        required: &id166
+                        required: &id168
                         - description
                         - nick
                         - type
@@ -19951,10 +20188,10 @@ paths:
                         - units
                         - value
                         type: object
-                    required: &id167
+                    required: &id169
                     - .cache_bytes
                     type: object
-                required: &id168
+                required: &id170
                 - mon.a
                 type: object
             application/vnd.ceph.api.v1.0+json:
@@ -19984,11 +20221,11 @@ paths:
                           value:
                             description: ''
                             type: integer
-                        required: *id166
+                        required: *id168
                         type: object
-                    required: *id167
+                    required: *id169
                     type: object
-                required: *id168
+                required: *id170
                 type: object
           description: OK
         '400':
@@ -20308,7 +20545,7 @@ paths:
                         type:
                           description: ''
                           type: string
-                      required: &id169
+                      required: &id171
                       - type
                       type: object
                     hit_set_period:
@@ -20350,7 +20587,7 @@ paths:
                         target_version:
                           description: ''
                           type: string
-                      required: &id170
+                      required: &id172
                       - ready_epoch
                       - last_epoch_started
                       - last_epoch_clean
@@ -20379,7 +20616,7 @@ paths:
                         pg_num_min:
                           description: ''
                           type: integer
-                      required: &id171
+                      required: &id173
                       - pg_num_min
                       - pg_num_max
                       type: object
@@ -20465,7 +20702,7 @@ paths:
                       description: ''
                       type: integer
                   type: object
-                required: &id172
+                required: &id174
                 - pool
                 - pool_name
                 - flags
@@ -20591,7 +20828,7 @@ paths:
                         type:
                           description: ''
                           type: string
-                      required: *id169
+                      required: *id171
                       type: object
                     hit_set_period:
                       description: ''
@@ -20632,7 +20869,7 @@ paths:
                         target_version:
                           description: ''
                           type: string
-                      required: *id170
+                      required: *id172
                       type: object
                     min_read_recency_for_promote:
                       description: ''
@@ -20655,7 +20892,7 @@ paths:
                         pg_num_min:
                           description: ''
                           type: integer
-                      required: *id171
+                      required: *id173
                       type: object
                     pg_autoscale_mode:
                       description: ''
@@ -20739,7 +20976,7 @@ paths:
                       description: ''
                       type: integer
                   type: object
-                required: *id172
+                required: *id174
                 type: array
           description: OK
         '400':
@@ -23171,7 +23408,7 @@ paths:
                       description: Zone Group
                       type: string
                   type: object
-                required: &id173
+                required: &id175
                 - id
                 - version
                 - server_hostname
@@ -23206,7 +23443,7 @@ paths:
                       description: Zone Group
                       type: string
                   type: object
-                required: *id173
+                required: *id175
                 type: array
           description: OK
         '400':
@@ -24433,7 +24670,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: &id174
+                required: &id176
                 - list_of_users
                 type: object
             application/vnd.ceph.api.v1.0+json:
@@ -24444,7 +24681,7 @@ paths:
                     items:
                       type: string
                     type: array
-                required: *id174
+                required: *id176
                 type: object
           description: OK
         '400':
@@ -26332,14 +26569,14 @@ paths:
                           items:
                             type: string
                           type: array
-                      required: &id175
+                      required: &id177
                       - cephfs
                       type: object
                     system:
                       description: ''
                       type: boolean
                   type: object
-                required: &id176
+                required: &id178
                 - name
                 - description
                 - scopes_permissions
@@ -26363,13 +26600,13 @@ paths:
                           items:
                             type: string
                           type: array
-                      required: *id175
+                      required: *id177
                       type: object
                     system:
                       description: ''
                       type: boolean
                   type: object
-                required: *id176
+                required: *id178
                 type: array
           description: OK
         '400':
@@ -26776,7 +27013,7 @@ paths:
                       description: Certificate target (service name or hostname)
                       type: string
                   type: object
-                required: &id177
+                required: &id179
                 - cert_name
                 - scope
                 - signed_by
@@ -26819,7 +27056,7 @@ paths:
                       description: Certificate target (service name or hostname)
                       type: string
                   type: object
-                required: *id177
+                required: *id179
                 type: array
           description: OK
         '400':
@@ -26853,7 +27090,7 @@ paths:
                   certificate:
                     description: Root CA certificate in PEM format
                     type: string
-                required: &id178
+                required: &id180
                 - certificate
                 type: object
             application/vnd.ceph.api.v1.0+json:
@@ -26862,7 +27099,7 @@ paths:
                   certificate:
                     description: Root CA certificate in PEM format
                     type: string
-                required: *id178
+                required: *id180
                 type: object
           description: OK
         '400':
@@ -27130,7 +27367,7 @@ paths:
                       description: Settings Value
                       type: boolean
                   type: object
-                required: &id179
+                required: &id181
                 - name
                 - default
                 - type
@@ -27153,7 +27390,7 @@ paths:
                       description: Settings Value
                       type: boolean
                   type: object
-                required: *id179
+                required: *id181
                 type: array
           description: OK
         '400':
@@ -27364,7 +27601,7 @@ paths:
                               source_type:
                                 description: resource
                                 type: string
-                            required: &id180
+                            required: &id182
                             - source_type
                             - ref
                             type: object
@@ -27372,7 +27609,7 @@ paths:
                         realm:
                           description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                           type: string
-                      required: &id181
+                      required: &id183
                       - realm
                       - join_sources
                       type: object
@@ -27386,7 +27623,7 @@ paths:
                         count:
                           description: Number of instances to place
                           type: integer
-                      required: &id182
+                      required: &id184
                       - count
                       type: object
                     public_addrs:
@@ -27401,7 +27638,7 @@ paths:
                             description: Defines where the system will assign the
                               managed IPs.
                             type: string
-                        required: &id183
+                        required: &id185
                         - address
                         - destination
                         type: object
@@ -27419,13 +27656,13 @@ paths:
                           source_type:
                             description: resource
                             type: string
-                        required: &id184
+                        required: &id186
                         - source_type
                         - ref
                         type: object
                       type: array
                   type: object
-                required: &id185
+                required: &id187
                 - resource_type
                 - cluster_id
                 - auth_mode
@@ -27466,13 +27703,13 @@ paths:
                               source_type:
                                 description: resource
                                 type: string
-                            required: *id180
+                            required: *id182
                             type: object
                           type: array
                         realm:
                           description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                           type: string
-                      required: *id181
+                      required: *id183
                       type: object
                     intent:
                       description: Desired state of the resource, e.g., 'present'
@@ -27484,7 +27721,7 @@ paths:
                         count:
                           description: Number of instances to place
                           type: integer
-                      required: *id182
+                      required: *id184
                       type: object
                     public_addrs:
                       description: Public Address
@@ -27498,7 +27735,7 @@ paths:
                             description: Defines where the system will assign the
                               managed IPs.
                             type: string
-                        required: *id183
+                        required: *id185
                         type: object
                       type: array
                     resource_type:
@@ -27514,11 +27751,11 @@ paths:
                           source_type:
                             description: resource
                             type: string
-                        required: *id184
+                        required: *id186
                         type: object
                       type: array
                   type: object
-                required: *id185
+                required: *id187
                 type: array
           description: OK
         '400':
@@ -27591,7 +27828,7 @@ paths:
                                       source_type:
                                         description: resource
                                         type: string
-                                    required: &id186
+                                    required: &id188
                                     - source_type
                                     - ref
                                     type: object
@@ -27599,7 +27836,7 @@ paths:
                                 realm:
                                   description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                                   type: string
-                              required: &id187
+                              required: &id189
                               - realm
                               - join_sources
                               type: object
@@ -27613,7 +27850,7 @@ paths:
                                 count:
                                   description: Number of instances to place
                                   type: integer
-                              required: &id188
+                              required: &id190
                               - count
                               type: object
                             public_addrs:
@@ -27628,7 +27865,7 @@ paths:
                                     description: Defines where the system will assign
                                       the managed IPs.
                                     type: string
-                                required: &id189
+                                required: &id191
                                 - address
                                 - destination
                                 type: object
@@ -27647,12 +27884,12 @@ paths:
                                   source_type:
                                     description: resource
                                     type: string
-                                required: &id190
+                                required: &id192
                                 - source_type
                                 - ref
                                 type: object
                               type: array
-                          required: &id191
+                          required: &id193
                           - resource_type
                           - cluster_id
                           - auth_mode
@@ -27670,7 +27907,7 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: &id192
+                      required: &id194
                       - resource
                       - state
                       - success
@@ -27679,7 +27916,7 @@ paths:
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: &id193
+                required: &id195
                 - results
                 - success
                 type: object
@@ -27720,13 +27957,13 @@ paths:
                                       source_type:
                                         description: resource
                                         type: string
-                                    required: *id186
+                                    required: *id188
                                     type: object
                                   type: array
                                 realm:
                                   description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                                   type: string
-                              required: *id187
+                              required: *id189
                               type: object
                             intent:
                               description: Desired state of the resource, e.g., 'present'
@@ -27738,7 +27975,7 @@ paths:
                                 count:
                                   description: Number of instances to place
                                   type: integer
-                              required: *id188
+                              required: *id190
                               type: object
                             public_addrs:
                               description: Public Address
@@ -27752,7 +27989,7 @@ paths:
                                     description: Defines where the system will assign
                                       the managed IPs.
                                     type: string
-                                required: *id189
+                                required: *id191
                                 type: object
                               type: array
                             resource_type:
@@ -27769,10 +28006,10 @@ paths:
                                   source_type:
                                     description: resource
                                     type: string
-                                required: *id190
+                                required: *id192
                                 type: object
                               type: array
-                          required: *id191
+                          required: *id193
                           type: object
                         state:
                           description: The current state of the resource,                        e.g.,
@@ -27781,13 +28018,13 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: *id192
+                      required: *id194
                       type: object
                     type: array
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: *id193
+                required: *id195
                 type: object
           description: Resource created.
         '202':
@@ -27900,7 +28137,7 @@ paths:
                             source_type:
                               description: resource
                               type: string
-                          required: &id194
+                          required: &id196
                           - source_type
                           - ref
                           type: object
@@ -27908,7 +28145,7 @@ paths:
                       realm:
                         description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                         type: string
-                    required: &id195
+                    required: &id197
                     - realm
                     - join_sources
                     type: object
@@ -27922,7 +28159,7 @@ paths:
                       count:
                         description: Number of instances to place
                         type: integer
-                    required: &id196
+                    required: &id198
                     - count
                     type: object
                   public_addrs:
@@ -27937,7 +28174,7 @@ paths:
                           description: Defines where the system will assign the managed
                             IPs.
                           type: string
-                      required: &id197
+                      required: &id199
                       - address
                       - destination
                       type: object
@@ -27955,12 +28192,12 @@ paths:
                         source_type:
                           description: resource
                           type: string
-                      required: &id198
+                      required: &id200
                       - source_type
                       - ref
                       type: object
                     type: array
-                required: &id199
+                required: &id201
                 - resource_type
                 - cluster_id
                 - auth_mode
@@ -28000,13 +28237,13 @@ paths:
                             source_type:
                               description: resource
                               type: string
-                          required: *id194
+                          required: *id196
                           type: object
                         type: array
                       realm:
                         description: Domain realm, e.g., 'DOMAIN1.SINK.TEST'
                         type: string
-                    required: *id195
+                    required: *id197
                     type: object
                   intent:
                     description: Desired state of the resource, e.g., 'present' or
@@ -28018,7 +28255,7 @@ paths:
                       count:
                         description: Number of instances to place
                         type: integer
-                    required: *id196
+                    required: *id198
                     type: object
                   public_addrs:
                     description: Public Address
@@ -28032,7 +28269,7 @@ paths:
                           description: Defines where the system will assign the managed
                             IPs.
                           type: string
-                      required: *id197
+                      required: *id199
                       type: object
                     type: array
                   resource_type:
@@ -28048,10 +28285,10 @@ paths:
                         source_type:
                           description: resource
                           type: string
-                      required: *id198
+                      required: *id200
                       type: object
                     type: array
-                required: *id199
+                required: *id201
                 type: object
           description: OK
         '400':
@@ -28089,7 +28326,7 @@ paths:
                         username:
                           description: Username for authentication
                           type: string
-                      required: &id200
+                      required: &id202
                       - username
                       - password
                       type: object
@@ -28109,7 +28346,7 @@ paths:
                       description: ceph.smb.join.auth
                       type: string
                   type: object
-                required: &id201
+                required: &id203
                 - resource_type
                 - auth_id
                 - intent
@@ -28129,7 +28366,7 @@ paths:
                         username:
                           description: Username for authentication
                           type: string
-                      required: *id200
+                      required: *id202
                       type: object
                     auth_id:
                       description: Unique identifier for the join auth resource
@@ -28147,7 +28384,7 @@ paths:
                       description: ceph.smb.join.auth
                       type: string
                   type: object
-                required: *id201
+                required: *id203
                 type: array
           description: OK
         '400':
@@ -28200,7 +28437,7 @@ paths:
                                 username:
                                   description: Username for authentication
                                   type: string
-                              required: &id202
+                              required: &id204
                               - username
                               - password
                               type: object
@@ -28219,7 +28456,7 @@ paths:
                             resource_type:
                               description: ceph.smb.join.auth
                               type: string
-                          required: &id203
+                          required: &id205
                           - resource_type
                           - auth_id
                           - intent
@@ -28233,7 +28470,7 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: &id204
+                      required: &id206
                       - resource
                       - state
                       - success
@@ -28242,7 +28479,7 @@ paths:
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: &id205
+                required: &id207
                 - results
                 - success
                 type: object
@@ -28265,7 +28502,7 @@ paths:
                                 username:
                                   description: Username for authentication
                                   type: string
-                              required: *id202
+                              required: *id204
                               type: object
                             auth_id:
                               description: Unique identifier for the join auth resource
@@ -28282,7 +28519,7 @@ paths:
                             resource_type:
                               description: ceph.smb.join.auth
                               type: string
-                          required: *id203
+                          required: *id205
                           type: object
                         state:
                           description: The current state of the resource,                        e.g.,
@@ -28291,13 +28528,13 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: *id204
+                      required: *id206
                       type: object
                     type: array
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: *id205
+                required: *id207
                 type: object
           description: Resource created.
         '202':
@@ -28393,7 +28630,7 @@ paths:
                       username:
                         description: Username for authentication
                         type: string
-                    required: &id206
+                    required: &id208
                     - username
                     - password
                     type: object
@@ -28412,7 +28649,7 @@ paths:
                   resource_type:
                     description: ceph.smb.join.auth
                     type: string
-                required: &id207
+                required: &id209
                 - resource_type
                 - auth_id
                 - intent
@@ -28431,7 +28668,7 @@ paths:
                       username:
                         description: Username for authentication
                         type: string
-                    required: *id206
+                    required: *id208
                     type: object
                   auth_id:
                     description: Unique identifier for the join auth resource
@@ -28448,7 +28685,7 @@ paths:
                   resource_type:
                     description: ceph.smb.join.auth
                     type: string
-                required: *id207
+                required: *id209
                 type: object
           description: OK
         '400':
@@ -28504,7 +28741,7 @@ paths:
                       volume:
                         description: Name of the CephFS file system
                         type: string
-                    required: &id208
+                    required: &id210
                     - volume
                     - path
                     - provider
@@ -28548,7 +28785,7 @@ paths:
                   write_iops_limit:
                     description: 'QoS: max write IOPS (0=disabled)'
                     type: integer
-                required: &id209
+                required: &id211
                 - resource_type
                 - cluster_id
                 - share_id
@@ -28588,7 +28825,7 @@ paths:
                       volume:
                         description: Name of the CephFS file system
                         type: string
-                    required: *id208
+                    required: *id210
                     type: object
                   cluster_id:
                     description: Unique identifier for the cluster
@@ -28627,7 +28864,7 @@ paths:
                   write_iops_limit:
                     description: 'QoS: max write IOPS (0=disabled)'
                     type: integer
-                required: *id209
+                required: *id211
                 type: object
           description: OK
         '400':
@@ -28695,7 +28932,7 @@ paths:
                                 volume:
                                   description: Name of the CephFS file system
                                   type: string
-                              required: &id210
+                              required: &id212
                               - volume
                               - path
                               - provider
@@ -28739,7 +28976,7 @@ paths:
                             write_iops_limit:
                               description: 'QoS: max write IOPS (0=disabled)'
                               type: integer
-                          required: &id211
+                          required: &id213
                           - resource_type
                           - cluster_id
                           - share_id
@@ -28762,7 +28999,7 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: &id212
+                      required: &id214
                       - resource
                       - state
                       - success
@@ -28771,7 +29008,7 @@ paths:
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: &id213
+                required: &id215
                 - results
                 - success
                 type: object
@@ -28807,7 +29044,7 @@ paths:
                                 volume:
                                   description: Name of the CephFS file system
                                   type: string
-                              required: *id210
+                              required: *id212
                               type: object
                             cluster_id:
                               description: Unique identifier for the cluster
@@ -28846,7 +29083,7 @@ paths:
                             write_iops_limit:
                               description: 'QoS: max write IOPS (0=disabled)'
                               type: integer
-                          required: *id211
+                          required: *id213
                           type: object
                         state:
                           description: The current state of the resource,                        e.g.,
@@ -28855,13 +29092,13 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: *id212
+                      required: *id214
                       type: object
                     type: array
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: *id213
+                required: *id215
                 type: object
           description: Resource created.
         '202':
@@ -29054,7 +29291,7 @@ paths:
                       volume:
                         description: Name of the CephFS file system
                         type: string
-                    required: &id214
+                    required: &id216
                     - volume
                     - path
                     - provider
@@ -29098,7 +29335,7 @@ paths:
                   write_iops_limit:
                     description: 'QoS: max write IOPS (0=disabled)'
                     type: integer
-                required: &id215
+                required: &id217
                 - resource_type
                 - cluster_id
                 - share_id
@@ -29138,7 +29375,7 @@ paths:
                       volume:
                         description: Name of the CephFS file system
                         type: string
-                    required: *id214
+                    required: *id216
                     type: object
                   cluster_id:
                     description: Unique identifier for the cluster
@@ -29177,7 +29414,7 @@ paths:
                   write_iops_limit:
                     description: 'QoS: max write IOPS (0=disabled)'
                     type: integer
-                required: *id215
+                required: *id217
                 type: object
           description: OK
         '400':
@@ -29231,7 +29468,7 @@ paths:
                               name:
                                 description: The name of the group
                                 type: string
-                            required: &id216
+                            required: &id218
                             - name
                             type: object
                           type: array
@@ -29246,17 +29483,17 @@ paths:
                               password:
                                 description: The password for the user
                                 type: string
-                            required: &id217
+                            required: &id219
                             - name
                             - password
                             type: object
                           type: array
-                      required: &id218
+                      required: &id220
                       - users
                       - groups
                       type: object
                   type: object
-                required: &id219
+                required: &id221
                 - resource_type
                 - users_groups_id
                 - intent
@@ -29292,7 +29529,7 @@ paths:
                               name:
                                 description: The name of the group
                                 type: string
-                            required: *id216
+                            required: *id218
                             type: object
                           type: array
                         users:
@@ -29306,13 +29543,13 @@ paths:
                               password:
                                 description: The password for the user
                                 type: string
-                            required: *id217
+                            required: *id219
                             type: object
                           type: array
-                      required: *id218
+                      required: *id220
                       type: object
                   type: object
-                required: *id219
+                required: *id221
                 type: array
           description: OK
         '400':
@@ -29372,7 +29609,7 @@ paths:
                                           username:
                                             description: Username for authentication
                                             type: string
-                                        required: &id220
+                                        required: &id222
                                         - username
                                         - password
                                         type: object
@@ -29393,7 +29630,7 @@ paths:
                                       resource_type:
                                         description: ceph.smb.join.auth
                                         type: string
-                                    required: &id221
+                                    required: &id223
                                     - resource_type
                                     - auth_id
                                     - intent
@@ -29407,7 +29644,7 @@ paths:
                                   success:
                                     description: Indicates if the operation was successful
                                     type: boolean
-                                required: &id222
+                                required: &id224
                                 - resource
                                 - state
                                 - success
@@ -29417,7 +29654,7 @@ paths:
                               description: Indicates if the overall operation was
                                 successful
                               type: boolean
-                          required: &id223
+                          required: &id225
                           - results
                           - success
                           type: object
@@ -29428,7 +29665,7 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: &id224
+                      required: &id226
                       - resource
                       - state
                       - success
@@ -29437,7 +29674,7 @@ paths:
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: &id225
+                required: &id227
                 - results
                 - success
                 type: object
@@ -29467,7 +29704,7 @@ paths:
                                           username:
                                             description: Username for authentication
                                             type: string
-                                        required: *id220
+                                        required: *id222
                                         type: object
                                       auth_id:
                                         description: Unique identifier for the join
@@ -29486,7 +29723,7 @@ paths:
                                       resource_type:
                                         description: ceph.smb.join.auth
                                         type: string
-                                    required: *id221
+                                    required: *id223
                                     type: object
                                   state:
                                     description: The current state of the resource,                        e.g.,
@@ -29495,14 +29732,14 @@ paths:
                                   success:
                                     description: Indicates if the operation was successful
                                     type: boolean
-                                required: *id222
+                                required: *id224
                                 type: object
                               type: array
                             success:
                               description: Indicates if the overall operation was
                                 successful
                               type: boolean
-                          required: *id223
+                          required: *id225
                           type: object
                         state:
                           description: The current state of the resource,                        e.g.,
@@ -29511,13 +29748,13 @@ paths:
                         success:
                           description: Indicates if the operation was successful
                           type: boolean
-                      required: *id224
+                      required: *id226
                       type: object
                     type: array
                   success:
                     description: Indicates if the overall operation was successful
                     type: boolean
-                required: *id225
+                required: *id227
                 type: object
           description: Resource created.
         '202':
@@ -29629,7 +29866,7 @@ paths:
                             name:
                               description: The name of the group
                               type: string
-                          required: &id226
+                          required: &id228
                           - name
                           type: object
                         type: array
@@ -29644,16 +29881,16 @@ paths:
                             password:
                               description: The password for the user
                               type: string
-                          required: &id227
+                          required: &id229
                           - name
                           - password
                           type: object
                         type: array
-                    required: &id228
+                    required: &id230
                     - users
                     - groups
                     type: object
-                required: &id229
+                required: &id231
                 - resource_type
                 - users_groups_id
                 - intent
@@ -29688,7 +29925,7 @@ paths:
                             name:
                               description: The name of the group
                               type: string
-                          required: *id226
+                          required: *id228
                           type: object
                         type: array
                       users:
@@ -29702,12 +29939,12 @@ paths:
                             password:
                               description: The password for the user
                               type: string
-                          required: *id227
+                          required: *id229
                           type: object
                         type: array
-                    required: *id228
+                    required: *id230
                     type: object
-                required: *id229
+                required: *id231
                 type: object
           description: OK
         '400':
@@ -29760,7 +29997,7 @@ paths:
                             pool:
                               description: ''
                               type: integer
-                          required: &id230
+                          required: &id232
                           - pool
                           type: object
                         name:
@@ -29775,7 +30012,7 @@ paths:
                         success:
                           description: ''
                           type: boolean
-                      required: &id231
+                      required: &id233
                       - name
                       - metadata
                       - begin_time
@@ -29808,14 +30045,14 @@ paths:
                       warnings:
                         description: ''
                         type: integer
-                    required: &id232
+                    required: &id234
                     - warnings
                     - errors
                     type: object
                   version:
                     description: ''
                     type: string
-                required: &id233
+                required: &id235
                 - health_status
                 - mgr_id
                 - mgr_host
@@ -29855,7 +30092,7 @@ paths:
                             pool:
                               description: ''
                               type: integer
-                          required: *id230
+                          required: *id232
                           type: object
                         name:
                           description: ''
@@ -29869,7 +30106,7 @@ paths:
                         success:
                           description: ''
                           type: boolean
-                      required: *id231
+                      required: *id233
                       type: object
                     type: array
                   have_mon_connection:
@@ -29893,12 +30130,12 @@ paths:
                       warnings:
                         description: ''
                         type: integer
-                    required: *id232
+                    required: *id234
                     type: object
                   version:
                     description: ''
                     type: string
-                required: *id233
+                required: *id235
                 type: object
           description: OK
         '400':
@@ -29955,7 +30192,7 @@ paths:
                             pool:
                               description: ''
                               type: integer
-                          required: &id234
+                          required: &id236
                           - pool
                           type: object
                         name:
@@ -29970,7 +30207,7 @@ paths:
                         success:
                           description: ''
                           type: boolean
-                      required: &id235
+                      required: &id237
                       - name
                       - metadata
                       - begin_time
@@ -29982,7 +30219,7 @@ paths:
                       - exception
                       type: object
                     type: array
-                required: &id236
+                required: &id238
                 - executing_tasks
                 - finished_tasks
                 type: object
@@ -30014,7 +30251,7 @@ paths:
                             pool:
                               description: ''
                               type: integer
-                          required: *id234
+                          required: *id236
                           type: object
                         name:
                           description: finished tasks name
@@ -30028,10 +30265,10 @@ paths:
                         success:
                           description: ''
                           type: boolean
-                      required: *id235
+                      required: *id237
                       type: object
                     type: array
-                required: *id236
+                required: *id238
                 type: object
           description: OK
         '400':
@@ -30135,7 +30372,7 @@ paths:
                           mode:
                             description: ''
                             type: string
-                        required: &id237
+                        required: &id239
                         - active
                         - mode
                         type: object
@@ -30162,7 +30399,7 @@ paths:
                             items:
                               type: string
                             type: array
-                        required: &id238
+                        required: &id240
                         - cluster_changed
                         - active_changed
                         type: object
@@ -30183,7 +30420,7 @@ paths:
                               straw2:
                                 description: ''
                                 type: integer
-                            required: &id239
+                            required: &id241
                             - straw2
                             type: object
                           bucket_sizes:
@@ -30195,7 +30432,7 @@ paths:
                               '3':
                                 description: ''
                                 type: integer
-                            required: &id240
+                            required: &id242
                             - '1'
                             - '3'
                             type: object
@@ -30208,7 +30445,7 @@ paths:
                               '11':
                                 description: ''
                                 type: integer
-                            required: &id241
+                            required: &id243
                             - '1'
                             - '11'
                             type: object
@@ -30298,7 +30535,7 @@ paths:
                               straw_calc_version:
                                 description: ''
                                 type: integer
-                            required: &id242
+                            required: &id244
                             - choose_local_tries
                             - choose_local_fallback_tries
                             - choose_total_tries
@@ -30320,7 +30557,7 @@ paths:
                             - require_feature_tunables5
                             - has_v5_rules
                             type: object
-                        required: &id243
+                        required: &id245
                         - num_devices
                         - num_types
                         - num_buckets
@@ -30348,7 +30585,7 @@ paths:
                               ever_enabled_multiple:
                                 description: ''
                                 type: boolean
-                            required: &id244
+                            required: &id246
                             - enable_multiple
                             - ever_enabled_multiple
                             type: object
@@ -30363,7 +30600,7 @@ paths:
                           total_num_mds:
                             description: ''
                             type: integer
-                        required: &id245
+                        required: &id247
                         - count
                         - feature_flags
                         - num_standby_mds
@@ -30388,7 +30625,7 @@ paths:
                           num_with_osd:
                             description: ''
                             type: integer
-                        required: &id246
+                        required: &id248
                         - num
                         - num_with_mon
                         - num_with_mds
@@ -30413,7 +30650,7 @@ paths:
                                   x86_64:
                                     description: ''
                                     type: integer
-                                required: &id247
+                                required: &id249
                                 - x86_64
                                 type: object
                               ceph_version:
@@ -30422,7 +30659,7 @@ paths:
                                   ceph version 16.0.0-3151-gf202994fcf:
                                     description: ''
                                     type: integer
-                                required: &id248
+                                required: &id250
                                 - ceph version 16.0.0-3151-gf202994fcf
                                 type: object
                               cpu:
@@ -30431,7 +30668,7 @@ paths:
                                   Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz:
                                     description: ''
                                     type: integer
-                                required: &id249
+                                required: &id251
                                 - Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz
                                 type: object
                               distro:
@@ -30440,7 +30677,7 @@ paths:
                                   centos:
                                     description: ''
                                     type: integer
-                                required: &id250
+                                required: &id252
                                 - centos
                                 type: object
                               distro_description:
@@ -30449,7 +30686,7 @@ paths:
                                   CentOS Linux 8 (Core):
                                     description: ''
                                     type: integer
-                                required: &id251
+                                required: &id253
                                 - CentOS Linux 8 (Core)
                                 type: object
                               kernel_description:
@@ -30458,7 +30695,7 @@ paths:
                                   '#1 SMP Wed Jul 1 19:53:01 UTC 2020':
                                     description: ''
                                     type: integer
-                                required: &id252
+                                required: &id254
                                 - '#1 SMP Wed Jul 1 19:53:01 UTC 2020'
                                 type: object
                               kernel_version:
@@ -30467,7 +30704,7 @@ paths:
                                   5.7.7-200.fc32.x86_64:
                                     description: ''
                                     type: integer
-                                required: &id253
+                                required: &id255
                                 - 5.7.7-200.fc32.x86_64
                                 type: object
                               os:
@@ -30476,10 +30713,10 @@ paths:
                                   Linux:
                                     description: ''
                                     type: integer
-                                required: &id254
+                                required: &id256
                                 - Linux
                                 type: object
-                            required: &id255
+                            required: &id257
                             - arch
                             - ceph_version
                             - os
@@ -30498,7 +30735,7 @@ paths:
                                   x86_64:
                                     description: ''
                                     type: integer
-                                required: &id256
+                                required: &id258
                                 - x86_64
                                 type: object
                               ceph_version:
@@ -30507,7 +30744,7 @@ paths:
                                   ceph version 16.0.0-3151-gf202994fcf:
                                     description: ''
                                     type: integer
-                                required: &id257
+                                required: &id259
                                 - ceph version 16.0.0-3151-gf202994fcf
                                 type: object
                               cpu:
@@ -30516,7 +30753,7 @@ paths:
                                   Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz:
                                     description: ''
                                     type: integer
-                                required: &id258
+                                required: &id260
                                 - Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz
                                 type: object
                               distro:
@@ -30525,7 +30762,7 @@ paths:
                                   centos:
                                     description: ''
                                     type: integer
-                                required: &id259
+                                required: &id261
                                 - centos
                                 type: object
                               distro_description:
@@ -30534,7 +30771,7 @@ paths:
                                   CentOS Linux 8 (Core):
                                     description: ''
                                     type: integer
-                                required: &id260
+                                required: &id262
                                 - CentOS Linux 8 (Core)
                                 type: object
                               kernel_description:
@@ -30543,7 +30780,7 @@ paths:
                                   '#1 SMP Wed Jul 1 19:53:01 UTC 2020':
                                     description: ''
                                     type: integer
-                                required: &id261
+                                required: &id263
                                 - '#1 SMP Wed Jul 1 19:53:01 UTC 2020'
                                 type: object
                               kernel_version:
@@ -30552,7 +30789,7 @@ paths:
                                   5.7.7-200.fc32.x86_64:
                                     description: ''
                                     type: integer
-                                required: &id262
+                                required: &id264
                                 - 5.7.7-200.fc32.x86_64
                                 type: object
                               os:
@@ -30561,7 +30798,7 @@ paths:
                                   Linux:
                                     description: ''
                                     type: integer
-                                required: &id263
+                                required: &id265
                                 - Linux
                                 type: object
                               osd_objectstore:
@@ -30570,7 +30807,7 @@ paths:
                                   bluestore:
                                     description: ''
                                     type: integer
-                                required: &id264
+                                required: &id266
                                 - bluestore
                                 type: object
                               rotational:
@@ -30579,10 +30816,10 @@ paths:
                                   '1':
                                     description: ''
                                     type: integer
-                                required: &id265
+                                required: &id267
                                 - '1'
                                 type: object
-                            required: &id266
+                            required: &id268
                             - osd_objectstore
                             - rotational
                             - arch
@@ -30594,7 +30831,7 @@ paths:
                             - distro_description
                             - distro
                             type: object
-                        required: &id267
+                        required: &id269
                         - osd
                         - mon
                         type: object
@@ -30617,7 +30854,7 @@ paths:
                                 items:
                                   type: string
                                 type: array
-                            required: &id268
+                            required: &id270
                             - persistent
                             - optional
                             type: object
@@ -30636,7 +30873,7 @@ paths:
                           v2_addr_mons:
                             description: ''
                             type: integer
-                        required: &id269
+                        required: &id271
                         - count
                         - features
                         - min_mon_release
@@ -30660,7 +30897,7 @@ paths:
                           require_osd_release:
                             description: ''
                             type: string
-                        required: &id270
+                        required: &id272
                         - count
                         - require_osd_release
                         - require_min_compat_client
@@ -30703,7 +30940,7 @@ paths:
                             type:
                               description: ''
                               type: string
-                          required: &id271
+                          required: &id273
                           - pool
                           - type
                           - pg_num
@@ -30733,7 +30970,7 @@ paths:
                           num_pools:
                             description: ''
                             type: integer
-                        required: &id272
+                        required: &id274
                         - num_pools
                         - num_images_by_pool
                         - mirroring_by_pool
@@ -30764,7 +31001,7 @@ paths:
                           zones:
                             description: ''
                             type: integer
-                        required: &id273
+                        required: &id275
                         - count
                         - zones
                         - zonegroups
@@ -30776,7 +31013,7 @@ paths:
                           rgw:
                             description: ''
                             type: integer
-                        required: &id274
+                        required: &id276
                         - rgw
                         type: object
                       usage:
@@ -30797,14 +31034,14 @@ paths:
                           total_used_bytes:
                             description: ''
                             type: integer
-                        required: &id275
+                        required: &id277
                         - pools
                         - pg_num
                         - total_used_bytes
                         - total_bytes
                         - total_avail_bytes
                         type: object
-                    required: &id276
+                    required: &id278
                     - leaderboard
                     - report_version
                     - report_timestamp
@@ -30828,7 +31065,7 @@ paths:
                     - balancer
                     - crashes
                     type: object
-                required: &id277
+                required: &id279
                 - report
                 - device_report
                 type: object
@@ -30850,7 +31087,7 @@ paths:
                           mode:
                             description: ''
                             type: string
-                        required: *id237
+                        required: *id239
                         type: object
                       channels:
                         description: ''
@@ -30875,7 +31112,7 @@ paths:
                             items:
                               type: string
                             type: array
-                        required: *id238
+                        required: *id240
                         type: object
                       crashes:
                         description: ''
@@ -30894,7 +31131,7 @@ paths:
                               straw2:
                                 description: ''
                                 type: integer
-                            required: *id239
+                            required: *id241
                             type: object
                           bucket_sizes:
                             description: ''
@@ -30905,7 +31142,7 @@ paths:
                               '3':
                                 description: ''
                                 type: integer
-                            required: *id240
+                            required: *id242
                             type: object
                           bucket_types:
                             description: ''
@@ -30916,7 +31153,7 @@ paths:
                               '11':
                                 description: ''
                                 type: integer
-                            required: *id241
+                            required: *id243
                             type: object
                           compat_weight_set:
                             description: ''
@@ -31004,9 +31241,9 @@ paths:
                               straw_calc_version:
                                 description: ''
                                 type: integer
-                            required: *id242
+                            required: *id244
                             type: object
-                        required: *id243
+                        required: *id245
                         type: object
                       fs:
                         description: ''
@@ -31023,7 +31260,7 @@ paths:
                               ever_enabled_multiple:
                                 description: ''
                                 type: boolean
-                            required: *id244
+                            required: *id246
                             type: object
                           filesystems:
                             description: ''
@@ -31036,7 +31273,7 @@ paths:
                           total_num_mds:
                             description: ''
                             type: integer
-                        required: *id245
+                        required: *id247
                         type: object
                       hosts:
                         description: ''
@@ -31056,7 +31293,7 @@ paths:
                           num_with_osd:
                             description: ''
                             type: integer
-                        required: *id246
+                        required: *id248
                         type: object
                       leaderboard:
                         description: ''
@@ -31076,7 +31313,7 @@ paths:
                                   x86_64:
                                     description: ''
                                     type: integer
-                                required: *id247
+                                required: *id249
                                 type: object
                               ceph_version:
                                 description: ''
@@ -31084,7 +31321,7 @@ paths:
                                   ceph version 16.0.0-3151-gf202994fcf:
                                     description: ''
                                     type: integer
-                                required: *id248
+                                required: *id250
                                 type: object
                               cpu:
                                 description: ''
@@ -31092,7 +31329,7 @@ paths:
                                   Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz:
                                     description: ''
                                     type: integer
-                                required: *id249
+                                required: *id251
                                 type: object
                               distro:
                                 description: ''
@@ -31100,7 +31337,7 @@ paths:
                                   centos:
                                     description: ''
                                     type: integer
-                                required: *id250
+                                required: *id252
                                 type: object
                               distro_description:
                                 description: ''
@@ -31108,7 +31345,7 @@ paths:
                                   CentOS Linux 8 (Core):
                                     description: ''
                                     type: integer
-                                required: *id251
+                                required: *id253
                                 type: object
                               kernel_description:
                                 description: ''
@@ -31116,7 +31353,7 @@ paths:
                                   '#1 SMP Wed Jul 1 19:53:01 UTC 2020':
                                     description: ''
                                     type: integer
-                                required: *id252
+                                required: *id254
                                 type: object
                               kernel_version:
                                 description: ''
@@ -31124,7 +31361,7 @@ paths:
                                   5.7.7-200.fc32.x86_64:
                                     description: ''
                                     type: integer
-                                required: *id253
+                                required: *id255
                                 type: object
                               os:
                                 description: ''
@@ -31132,9 +31369,9 @@ paths:
                                   Linux:
                                     description: ''
                                     type: integer
-                                required: *id254
+                                required: *id256
                                 type: object
-                            required: *id255
+                            required: *id257
                             type: object
                           osd:
                             description: ''
@@ -31145,7 +31382,7 @@ paths:
                                   x86_64:
                                     description: ''
                                     type: integer
-                                required: *id256
+                                required: *id258
                                 type: object
                               ceph_version:
                                 description: ''
@@ -31153,7 +31390,7 @@ paths:
                                   ceph version 16.0.0-3151-gf202994fcf:
                                     description: ''
                                     type: integer
-                                required: *id257
+                                required: *id259
                                 type: object
                               cpu:
                                 description: ''
@@ -31161,7 +31398,7 @@ paths:
                                   Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz:
                                     description: ''
                                     type: integer
-                                required: *id258
+                                required: *id260
                                 type: object
                               distro:
                                 description: ''
@@ -31169,7 +31406,7 @@ paths:
                                   centos:
                                     description: ''
                                     type: integer
-                                required: *id259
+                                required: *id261
                                 type: object
                               distro_description:
                                 description: ''
@@ -31177,7 +31414,7 @@ paths:
                                   CentOS Linux 8 (Core):
                                     description: ''
                                     type: integer
-                                required: *id260
+                                required: *id262
                                 type: object
                               kernel_description:
                                 description: ''
@@ -31185,7 +31422,7 @@ paths:
                                   '#1 SMP Wed Jul 1 19:53:01 UTC 2020':
                                     description: ''
                                     type: integer
-                                required: *id261
+                                required: *id263
                                 type: object
                               kernel_version:
                                 description: ''
@@ -31193,7 +31430,7 @@ paths:
                                   5.7.7-200.fc32.x86_64:
                                     description: ''
                                     type: integer
-                                required: *id262
+                                required: *id264
                                 type: object
                               os:
                                 description: ''
@@ -31201,7 +31438,7 @@ paths:
                                   Linux:
                                     description: ''
                                     type: integer
-                                required: *id263
+                                required: *id265
                                 type: object
                               osd_objectstore:
                                 description: ''
@@ -31209,7 +31446,7 @@ paths:
                                   bluestore:
                                     description: ''
                                     type: integer
-                                required: *id264
+                                required: *id266
                                 type: object
                               rotational:
                                 description: ''
@@ -31217,11 +31454,11 @@ paths:
                                   '1':
                                     description: ''
                                     type: integer
-                                required: *id265
+                                required: *id267
                                 type: object
-                            required: *id266
+                            required: *id268
                             type: object
-                        required: *id267
+                        required: *id269
                         type: object
                       mon:
                         description: ''
@@ -31242,7 +31479,7 @@ paths:
                                 items:
                                   type: string
                                 type: array
-                            required: *id268
+                            required: *id270
                             type: object
                           ipv4_addr_mons:
                             description: ''
@@ -31259,7 +31496,7 @@ paths:
                           v2_addr_mons:
                             description: ''
                             type: integer
-                        required: *id269
+                        required: *id271
                         type: object
                       osd:
                         description: ''
@@ -31276,7 +31513,7 @@ paths:
                           require_osd_release:
                             description: ''
                             type: string
-                        required: *id270
+                        required: *id272
                         type: object
                       pools:
                         description: ''
@@ -31315,7 +31552,7 @@ paths:
                             type:
                               description: ''
                               type: string
-                          required: *id271
+                          required: *id273
                           type: object
                         type: array
                       rbd:
@@ -31334,7 +31571,7 @@ paths:
                           num_pools:
                             description: ''
                             type: integer
-                        required: *id272
+                        required: *id274
                         type: object
                       report_id:
                         description: ''
@@ -31362,7 +31599,7 @@ paths:
                           zones:
                             description: ''
                             type: integer
-                        required: *id273
+                        required: *id275
                         type: object
                       services:
                         description: ''
@@ -31370,7 +31607,7 @@ paths:
                           rgw:
                             description: ''
                             type: integer
-                        required: *id274
+                        required: *id276
                         type: object
                       usage:
                         description: ''
@@ -31390,11 +31627,11 @@ paths:
                           total_used_bytes:
                             description: ''
                             type: integer
-                        required: *id275
+                        required: *id277
                         type: object
-                    required: *id276
+                    required: *id278
                     type: object
-                required: *id277
+                required: *id279
                 type: object
           description: OK
         '400':
@@ -31446,7 +31683,7 @@ paths:
                   username:
                     description: Username of the user
                     type: string
-                required: &id278
+                required: &id280
                 - username
                 - roles
                 - name
@@ -31485,7 +31722,7 @@ paths:
                   username:
                     description: Username of the user
                     type: string
-                required: *id278
+                required: *id280
                 type: object
           description: OK
         '400':
