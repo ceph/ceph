@@ -934,6 +934,9 @@
 * RADOS: The `ceph osd pool set threshold` command is deprecated in favor of the
   `ceph config set mgr mgr/pg_autoscaler/threshold` command.
 
+* RADOS: The `ceph osd pool get threshold` command is deprecated in favor of the
+  `ceph config get mgr mgr/pg_autoscaler/threshold` command.
+
 >=19.2.1
 
 * CephFS: The `fs subvolume create` command now allows tagging subvolumes through option
