@@ -72,7 +72,8 @@ to the client.
 A backoff request has four properties:
 
 #. the op code (block, unblock, or ack-block)
-#. *id*, a unique id assigned within this session
+#. *id*, a unique id: unique within the OSD instance (older OSDs assigned
+   ids unique within the session only)
 #. hobject_t begin
 #. hobject_t end
 
@@ -87,6 +88,14 @@ the backoff.  The backoff remains in effect until the backoff is
 cleared (via an 'unblock' message) or the OSD session is closed.  A
 *ack_block* message is sent back to the OSD immediately to acknowledge
 receipt of the backoff.
+
+The OSD keeps a backoff in the session of the connection it was sent on,
+and drops it when that connection resets. A client with several
+connections to one OSD therefore tracks each backoff with the connection
+it came on: an unblock lifts only the backoff of its own connection (ids
+may repeat across connections), and a connection's reset ends only the
+backoffs that came on it. A request is held while any backoff covers it,
+whatever connection the backoff came on.
 
 When an unblock is
 received, it will reference a specific id that the client previous had
