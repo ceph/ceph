@@ -17,6 +17,7 @@ from threading import Event
 
 from ceph.deployment.service_spec import PrometheusSpec
 from cephadm.cert_mgr import CertMgr
+from cephadm.keyed_lock import KeyedLock
 from .utils import get_default_ssh_config
 from cephadm.tlsobject_store import TLSObjectScope, TLSObjectException
 from ceph.deployment.tls_utils import (
@@ -714,6 +715,18 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         # for serve()
         self.run = True
         self.event = Event()
+        # per-name locks, see named_lock()
+        self._named_locks: KeyedLock[str] = KeyedLock()
+        # ephemeral D3N device allocations, keyed by (service, host) (see
+        # rgw_d3n.D3NDevicePlanner). Created here rather than on first use:
+        # the per-host lock below cannot guard the creation of the map it
+        # lives in, so two hosts planned concurrently on a fresh mgr would
+        # each build their own map and one set of allocations would be lost.
+        self._d3n_device_alloc: Dict[Tuple[str, str], Dict[str, str]] = {}
+        # guards _d3n_device_alloc. One lock per host: both the conflict check
+        # and the allocations it guards are per host, so daemons on different
+        # hosts can be planned at the same time.
+        self.d3n_alloc_locks: KeyedLock[str] = KeyedLock()
         self.ssh = ssh.SSHManager(self)
 
         if self.get_store('pause'):
@@ -4262,24 +4275,46 @@ Then run the following:
             self.events.from_orch_error(e)
             raise
 
+    @contextmanager
+    def named_lock(self, key: str) -> Iterator[None]:
+        """Serialize a read-modify-write sequence that is identified by a name.
+
+        The name is just a label agreed between the callers that touch one
+        piece of state: usually a mon store key, but it can name any group of
+        keys or an external object (see the smb cluster-meta section).
+        Unrelated names do not wait for each other.
+
+        Blocking I/O under the lock is expected (mon store writes, RADOS
+        round-trips) - keep the section small. For taking more than one lock,
+        see the lock order in cephadm/keyed_lock.py.
+        """
+        with self._named_locks.hold(key):
+            yield
+
     def _get_alertmanager_credentials(self) -> Tuple[str, str]:
-        user = self.get_store(AlertmanagerService.USER_CFG_KEY)
-        password = self.get_store(AlertmanagerService.PASS_CFG_KEY)
-        if user is None or password is None:
-            user = 'admin'
-            password = 'admin'
-            self.set_store(AlertmanagerService.USER_CFG_KEY, user)
-            self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
+        # defaults are written when missing, so serialize the read-then-write
+        # against the other writers
+        with self.named_lock(AlertmanagerService.WEB_CREDENTIALS_LOCK):
+            user = self.get_store(AlertmanagerService.USER_CFG_KEY)
+            password = self.get_store(AlertmanagerService.PASS_CFG_KEY)
+            if user is None or password is None:
+                user = 'admin'
+                password = 'admin'
+                self.set_store(AlertmanagerService.USER_CFG_KEY, user)
+                self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
         return (user, password)
 
     def _get_prometheus_credentials(self) -> Tuple[str, str]:
-        user = self.get_store(PrometheusService.USER_CFG_KEY)
-        password = self.get_store(PrometheusService.PASS_CFG_KEY)
-        if user is None or password is None:
-            user = 'admin'
-            password = 'admin'
-            self.set_store(PrometheusService.USER_CFG_KEY, user)
-            self.set_store(PrometheusService.PASS_CFG_KEY, password)
+        # defaults are written when missing, so serialize the read-then-write
+        # against the other writers
+        with self.named_lock(PrometheusService.WEB_CREDENTIALS_LOCK):
+            user = self.get_store(PrometheusService.USER_CFG_KEY)
+            password = self.get_store(PrometheusService.PASS_CFG_KEY)
+            if user is None or password is None:
+                user = 'admin'
+                password = 'admin'
+                self.set_store(PrometheusService.USER_CFG_KEY, user)
+                self.set_store(PrometheusService.PASS_CFG_KEY, password)
         return (user, password)
 
     @handle_orch_error
@@ -4301,8 +4336,11 @@ Then run the following:
 
     @handle_orch_error
     def set_prometheus_access_info(self, user: str, password: str) -> str:
-        self.set_store(PrometheusService.USER_CFG_KEY, user)
-        self.set_store(PrometheusService.PASS_CFG_KEY, password)
+        # same lock as _get_prometheus_credentials(), so this CLI handler
+        # cannot interleave with the missing-credential defaults it writes
+        with self.named_lock(PrometheusService.WEB_CREDENTIALS_LOCK):
+            self.set_store(PrometheusService.USER_CFG_KEY, user)
+            self.set_store(PrometheusService.PASS_CFG_KEY, password)
         return 'prometheus credentials updated correctly'
 
     @handle_orch_error
@@ -4408,8 +4446,11 @@ Then run the following:
 
     @handle_orch_error
     def set_alertmanager_access_info(self, user: str, password: str) -> str:
-        self.set_store(AlertmanagerService.USER_CFG_KEY, user)
-        self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
+        # same lock as _get_alertmanager_credentials(), so this CLI handler
+        # cannot interleave with the missing-credential defaults it writes
+        with self.named_lock(AlertmanagerService.WEB_CREDENTIALS_LOCK):
+            self.set_store(AlertmanagerService.USER_CFG_KEY, user)
+            self.set_store(AlertmanagerService.PASS_CFG_KEY, password)
         return 'alertmanager credentials updated correctly'
 
     @handle_orch_error
@@ -4609,8 +4650,11 @@ Then run the following:
             self._raise_non_editable_cert_error(cert_name, consumer, service_name, hostname)
 
         key_name = cert_name.replace('_cert', '_key')
-        self.cert_mgr.save_cert(cert_name, cert, service_name, hostname, user_made=True, editable=True)
-        self.cert_mgr.save_key(key_name, key, service_name, hostname, user_made=True, editable=True)
+        # written as a pair, so a daemon being prepared meanwhile never reads
+        # this certificate next to the key it replaces
+        self.cert_mgr.save_cert_key_pair(
+            cert_name, key_name, cert, key,
+            service_name=service_name, host=hostname, user_made=True, editable=True)
         return "Certificate/key pair set correctly"
 
     @handle_orch_error
