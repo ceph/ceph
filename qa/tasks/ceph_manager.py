@@ -1755,6 +1755,10 @@ class CephManager:
             prefixcmd += ['timeout', str(timeoutcmd)]
 
         if self.cephadm:
+            # Same bound as get_ceph_cmd(): a command whose monitor goes away
+            # after it has authenticated otherwise waits forever.
+            if timeoutcmd is None:
+                prefixcmd += ['timeout', str(kwargs.get('timeout', 120))]
             prefixcmd += ['ceph']
             cmd = prefixcmd + list(kwargs['args'])
             return shell(self.ctx, self.cluster, self.controller,
