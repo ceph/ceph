@@ -405,6 +405,13 @@ public:
     return -EOPNOTSUPP;
   }
 
+  /// Size of the block cache that a column family gets of its own, when
+  /// its options give it one without a size. Set before open; a column
+  /// family that shares the default block cache is not affected.
+  virtual int set_cache_size(const std::string& prefix, uint64_t) {
+    return -EOPNOTSUPP;
+  }
+
   virtual int set_cache_high_pri_pool_ratio(double ratio) {
     return -EOPNOTSUPP;
   }

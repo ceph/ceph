@@ -4511,6 +4511,12 @@ int BlueStore::_prepare_db_environment(bool create, bool read_only,
   FreelistManager::setup_merge_operators(db, freelist_type);
   db->set_merge_operator(PREFIX_STAT, merge_op);
   db->set_cache_size(cache_kv_ratio * cache_size);
+  // A block cache that the onode column family has of its own (the default
+  // bluestore_rocksdb_cfs gives it one) is created at its share of
+  // cache_size, as the default one is, and not at rocksdb_cache_size.
+  // MempoolThread resizes it from there when it autotunes it; otherwise it
+  // keeps that size.
+  db->set_cache_size(PREFIX_OBJ, cache_kv_onode_ratio * cache_size);
   return 0;
 }
 
