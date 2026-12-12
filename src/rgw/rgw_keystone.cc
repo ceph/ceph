@@ -91,7 +91,7 @@ static inline std::string read_secret(const std::string& file_path)
       s.append(buf, len);
     }
     boost::algorithm::trim(s);
-    if (s.back() == '\n')
+    if (!s.empty() && s.back() == '\n')
       s.pop_back();
   }
   return s;
@@ -108,6 +108,18 @@ std::string CephCtxConfig::get_admin_password() const noexcept  {
     }
   }
   return empty;
+}
+
+/* Resolve the Keystone application credential secret used by the barbican
+ * user. The file takes precedence over the inline option, so the secret can be
+ * kept out of the config database and logs. */
+static std::string get_barbican_app_cred_secret(CephContext* cct)
+{
+  auto& path = cct->_conf->rgw_keystone_barbican_application_credential_secret_path;
+  if (!path.empty()) {
+    return read_secret(path);
+  }
+  return cct->_conf->rgw_keystone_barbican_application_credential_secret;
 }
 
 int Service::get_admin_token(const DoutPrefixProvider *dpp,
@@ -197,6 +209,15 @@ int Service::get_keystone_barbican_token(const DoutPrefixProvider *dpp,
 
   std::string token_url = config.get_endpoint_url();
   if (token_url.empty()) {
+    return -EINVAL;
+  }
+
+  if (!cct->_conf->rgw_keystone_barbican_application_credential_id.empty() &&
+      get_barbican_app_cred_secret(cct).empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_keystone_barbican_application_credential_id is set "
+                      << "but its secret is empty or unreadable; set "
+                      << "rgw_keystone_barbican_application_credential_secret_path "
+                      << "or rgw_keystone_barbican_application_credential_secret" << dendl;
     return -EINVAL;
   }
 
@@ -584,6 +605,27 @@ void rgw::keystone::AdminTokenRequest::dump(Formatter* const f) const
 
 void rgw::keystone::BarbicanTokenRequest::dump(Formatter* const f) const
 {
+  /* An application credential is already bound to a project, so no scope is
+   * sent. The user's ID stays the same, which keeps existing Barbican ACLs
+   * valid while credentials are rotated. */
+  if (!cct->_conf->rgw_keystone_barbican_application_credential_id.empty()) {
+    f->open_object_section("token_request");
+      f->open_object_section("auth");
+        f->open_object_section("identity");
+          f->open_array_section("methods");
+            f->dump_string("", "application_credential");
+          f->close_section();
+          f->open_object_section("application_credential");
+            encode_json("id",
+                        cct->_conf->rgw_keystone_barbican_application_credential_id, f);
+            encode_json("secret", get_barbican_app_cred_secret(cct), f);
+          f->close_section();
+        f->close_section();
+      f->close_section();
+    f->close_section();
+    return;
+  }
+
   f->open_object_section("token_request");
     f->open_object_section("auth");
       f->open_object_section("identity");

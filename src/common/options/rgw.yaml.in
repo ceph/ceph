@@ -992,6 +992,43 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_keystone_barbican_application_credential_id
+  type: str
+  level: advanced
+  desc: Keystone application credential ID used to access barbican secrets.
+  long_desc: When set, the gateway authenticates to Keystone with this
+    application credential instead of the barbican user name and password.
+  fmt_desc: The ID of a Keystone application credential used to authenticate
+    to `Barbican`_ instead of a user name and password. An application credential
+    belongs to the same user, so several can exist at once and be rotated
+    without changing the user ID that Barbican ACLs refer to. Requires
+    ``rgw_keystone_barbican_application_credential_secret`` or
+    ``rgw_keystone_barbican_application_credential_secret_path``.
+  services:
+  - rgw
+  see_also:
+  - rgw_keystone_barbican_application_credential_secret
+  - rgw_keystone_barbican_application_credential_secret_path
+  with_legacy: true
+- name: rgw_keystone_barbican_application_credential_secret
+  type: str
+  level: advanced
+  desc: Secret of the Keystone application credential used for barbican.
+  fmt_desc: The secret of the application credential. It is preferred to
+    configure ``rgw_keystone_barbican_application_credential_secret_path``
+    to avoid exposing the secret.
+  services:
+  - rgw
+  with_legacy: true
+- name: rgw_keystone_barbican_application_credential_secret_path
+  type: str
+  level: advanced
+  desc: Path to a file containing the Keystone application credential secret.
+  fmt_desc: Path to a file containing the secret of the application credential.
+    Takes precedence over ``rgw_keystone_barbican_application_credential_secret``.
+  services:
+  - rgw
+  with_legacy: true
 - name: rgw_keystone_accepted_roles
   type: str
   level: advanced
