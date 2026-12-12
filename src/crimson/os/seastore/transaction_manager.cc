@@ -1216,8 +1216,19 @@ TransactionManager::alloc_and_copy_data_extents(
   for (auto &extent : extents) {
     auto &ext = *extent;
     assert(off + ext.get_length() <= length);
-    iter.copy(ext.get_length(), ext.get_bptr().c_str());
-    off += ext.get_length();
+    auto ext_len = ext.get_length();
+    auto cur_ptr = iter.get_current_ptr();
+    if (cur_ptr.length() >= ext_len) {
+      ceph::bufferptr slice(cur_ptr, 0, ext_len);
+      if (slice.is_page_aligned() && slice.is_n_page_sized()) {
+        ext.adopt_bptr(std::move(slice));
+        iter += ext_len;
+        off += ext_len;
+        continue;
+      }
+    }
+    iter.copy(ext_len, ext.get_mutable_bptr().c_str());
+    off += ext_len;
   }
 }
 
@@ -1459,16 +1470,15 @@ TransactionManager::promote_extent(
     for (auto &extent : promoted_raw_extents) {
       auto slice_laddr = (orig_laddr + offset).checked_to_laddr();
       auto slice_length = extent->get_length();
-      extent->rewrite(t, *orig_ext, offset, false);
+      // zero-copy: take a slice of orig_ext's buffer when it is page
+      // aligned, instead of copying it
+      extent->rewrite_adopt(t, *orig_ext, offset, false);
       if (extent->get_paddr().is_absolute()) {
         assert(!cache->is_on_cold_tier(extent->get_paddr()));
       }
 
       auto lext = extent->cast<LogicalChildNode>();
       lext->set_laddr(slice_laddr);
-      //TODO: this memory copy should be saved
-      orig_ext->get_bptr().copy_out(
-        offset, slice_length, lext->get_bptr().c_str());
       lext->set_last_committed_crc(lext->calc_crc32c());
 
       promoted_extents.push_back(lext);
@@ -1513,11 +1523,11 @@ TransactionManager::promote_extent(
       assert(!cache->is_on_cold_tier(lext->get_paddr()));
     }
     t.touch_laddr_prefix(orig_ext->get_laddr().get_object_prefix());
-    //TODO: this memory copy should be saved
-    orig_ext->get_bptr().copy_out(
-      0,
-      orig_ext->get_length(),
-      lext->get_bptr().c_str());
+    // no rewrite_adopt() here: this branch promotes non-data extents, which
+    // write through the layout pointers on_set_bptr() installed rather than
+    // through get_mutable_bptr(), so sharing orig_ext's buffer would let a
+    // later mutation of either one scribble on the other.  rewrite() above
+    // has already copied the data.
     promoted_extents.push_back(lext);
     auto remapped_cold_extent = cache->alloc_remapped_extent_by_type(
       t,
