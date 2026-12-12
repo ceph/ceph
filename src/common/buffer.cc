@@ -1434,6 +1434,9 @@ static ceph::spinlock debug_lock;
   void buffer::list::append(const ptr& bp, unsigned off, unsigned len)
   {
     ceph_assert(len+off <= bp.length());
+    if (len == 0) {
+      return;
+    }
     if (!_buffers.empty()) {
       ptr &l = _buffers.back();
       if (l._raw == bp._raw && l.end() == bp.start() + off) {
