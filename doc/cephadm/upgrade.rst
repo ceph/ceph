@@ -2,6 +2,10 @@
 Upgrading Ceph
 ==============
 
+.. meta::
+   :description: Upgrade a cluster that cephadm manages to a new release.
+   :ceph-page-type: procedure
+
 .. _cephadm-upgrade:
 
 Cephadm can safely upgrade Ceph from one point release to the next.  For

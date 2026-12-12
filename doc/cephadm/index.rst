@@ -4,6 +4,10 @@
 Cephadm
 =======
 
+.. meta::
+   :description: Cephadm, which deploys and manages a Ceph cluster in containers: install or adopt a cluster, manage hosts and services, upgrade it, and troubleshoot it.
+   :ceph-page-type: assembly
+
 ``cephadm`` is a utility that is used to manage a Ceph cluster. 
 
 Here is a list of some of the things that ``cephadm`` can do:

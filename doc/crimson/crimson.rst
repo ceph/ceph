@@ -4,6 +4,10 @@
 Crimson (Tech Preview)
 ======================
 
+.. meta::
+   :description: Deploy Crimson OSDs, a tech preview not for production use, with cephadm: set the required flags and CPU allocation, choose an object store backend, and read metrics.
+   :ceph-page-type: procedure
+
 Crimson is the next generation ``ceph-osd``. It is designed to deliver enhanced
 performance on fast network and storage devices by leveraging modern
 technologies including DPDK and SPDK.
