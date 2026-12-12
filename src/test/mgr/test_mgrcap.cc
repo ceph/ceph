@@ -14,6 +14,7 @@
  */
 
 #include <iostream>
+#include <sstream>
 
 #include "gtest/gtest.h"
 #include "include/stringify.h"
@@ -264,6 +265,37 @@ TEST(MgrCap, NetworkIPv6)
       cap.is_capable(nullptr, {}, "foo", "", "asdf", {}, true, true, true, b));
   ASSERT_FALSE(
       cap.is_capable(nullptr, {}, "foo", "", "asdf", {}, true, true, true, c));
+}
+
+TEST(MgrCap, InvalidNetwork)
+{
+  // parse() keeps accepting these so stored caps still decode, but
+  // validate_networks() must refuse them
+  for (auto& str : {
+      "allow * network 999.999.999.999/24"s,
+      "allow * network 1.2.3.4/33"s,
+      "allow * network 2001:db8::1/129"s,
+      // the grammar takes brackets, but parse_network() does not
+      "allow * network [aa:bb::1]/128"s,
+      "allow r, allow * network 10.0.0.0/8, allow * network 1.2.3.4/33"s,
+      "profile crash network 1.2.3.4/33"s}) {
+    MgrCap cap;
+    ASSERT_TRUE(cap.parse(str, nullptr)) << str;
+    std::ostringstream err;
+    ASSERT_FALSE(cap.validate_networks(&err)) << str;
+    ASSERT_NE(err.str().find("invalid network"), std::string::npos) << str;
+  }
+
+  for (auto& str : {
+      "allow *"s,
+      "allow * network 0.0.0.0/0"s,
+      "allow * network 1.2.3.4/32"s,
+      "allow * network aa:bb::1/128"s,
+      "allow r, allow * network 10.0.0.0/8, allow * network ::/0"s}) {
+    MgrCap cap;
+    ASSERT_TRUE(cap.parse(str, nullptr)) << str;
+    ASSERT_TRUE(cap.validate_networks(nullptr)) << str;
+  }
 }
 
 TEST(MgrCap, CommandRegEx)
