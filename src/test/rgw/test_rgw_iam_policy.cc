@@ -1463,6 +1463,9 @@ TEST(MatchPolicy, Action)
   EXPECT_TRUE(match_policy("a:b:c", "A:B:C", flag)); // case insensitive
   EXPECT_TRUE(match_policy("a:*:e", "a:bcd:e", flag));
   EXPECT_FALSE(match_policy("a:*", "a:b:c", flag)); // cannot span segments
+  // each segment is compared on its own, whatever the length of the others
+  EXPECT_TRUE(match_policy("*:a:b*", "BB:A:BB", flag));
+  EXPECT_FALSE(match_policy("a:?:*:a", "a:::a", flag)); // ? needs a character
 }
 
 TEST(MatchPolicy, ARN)
@@ -1472,6 +1475,15 @@ TEST(MatchPolicy, ARN)
   EXPECT_FALSE(match_policy("a:b:c", "A:B:C", flag)); // case sensitive
   EXPECT_TRUE(match_policy("a:*:e", "a:bcd:e", flag));
   EXPECT_FALSE(match_policy("a:*", "a:b:c", flag)); // cannot span segments
+  // each segment is compared on its own, whatever the length of the others
+  EXPECT_TRUE(match_policy("*:a:b*", "bb:a:bb", flag));
+  EXPECT_FALSE(match_policy("a:?:*:a", "a:::a", flag)); // ? needs a character
+  EXPECT_TRUE(match_policy("arn:aws:iam::*:role/admin",
+                           "arn:aws:iam::123456789012:role/admin", flag));
+  EXPECT_FALSE(match_policy("arn:aws:iam::*:role/admin",
+                            "arn:aws:iam::123456789012:role/other", flag));
+  EXPECT_TRUE(match_policy("arn:aws:sns:*:*:topic",
+                           "arn:aws:sns:us-east-1:123456789012:topic", flag));
 }
 
 Action_t set_range_bits(std::uint64_t start, std::uint64_t end)
@@ -1515,6 +1527,16 @@ TEST(Condition, ArnLike)
     EXPECT_TRUE(ArnLike.eval({{key, "arn:aws:s3:::bucket"}}, nullptr));
     EXPECT_FALSE(ArnLike.eval({{key, "arn:aws:s3:::BUCKET"}}, nullptr));
     EXPECT_FALSE(ArnLike.eval({{key, "arn:aws:s3:::user"}}, nullptr));
+  }
+  {
+    Condition ArnLike{TokenID::ArnLike, key.data(), key.size(), false};
+    ArnLike.vals.push_back("arn:aws:sns:*:*:topic");
+
+    EXPECT_TRUE(ArnLike.eval(
+        {{key, "arn:aws:sns:us-east-1:123456789012:topic"}}, nullptr));
+    EXPECT_TRUE(ArnLike.eval({{key, "arn:aws:sns:zg:tenant:topic"}}, nullptr));
+    EXPECT_FALSE(ArnLike.eval(
+        {{key, "arn:aws:sns:us-east-1:123456789012:other"}}, nullptr));
   }
 }
 
