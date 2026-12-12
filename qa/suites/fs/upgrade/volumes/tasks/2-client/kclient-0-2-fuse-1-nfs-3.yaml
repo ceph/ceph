@@ -1,0 +1,14 @@
+# IO clients: client.0 (no snaps) and client.2 (two snaps) are kernel,
+# client.1 (one snap) is ceph-fuse. client.3 (admin) is always kernel.
+# An NFS client on client.3's node mounts a v1/v2 subvolume that is
+# exported through NFS-Ganesha by its pre-v3 path (see
+# volumes_upgrade.setup).
+# NB: ceph-fuse must come first: it unmounts any (kernel) mounts already
+# present that it was not asked to mount.
+overrides:
+  volumes_upgrade:
+    nfs_client: client.3
+tasks:
+- ceph-fuse: [client.1]
+- kclient: [client.0, client.2, client.3]
+- print: "**** done client"
