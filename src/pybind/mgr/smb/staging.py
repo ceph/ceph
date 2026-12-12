@@ -32,6 +32,7 @@ from .enums import (
     State,
     UserGroupSourceType,
 )
+from .fs import CephFSSubvolumeResolutionError
 from .internal import (
     ClusterEntry,
     JoinAuthEntry,
@@ -888,6 +889,26 @@ def _check_share_rgw(share: resources.Share, staging: Staging) -> None:
         )
 
 
+def _subvolume_error(
+    share: resources.Share, err: CephFSSubvolumeResolutionError
+) -> ErrorResult:
+    return ErrorResult(
+        share, msg=f"unable to resolve subvolume: {err.reason}"
+    )
+
+
+def _is_unchanged_share(share: resources.Share, staging: Staging) -> bool:
+    """Return true if the share already exists and is identical to the
+    version being checked.
+    """
+    if staging.is_new(share):
+        return False
+    prev = ShareEntry.from_store(
+        staging.destination_store, share.cluster_id, share.share_id
+    ).get_share()
+    return prev.to_simplified() == share.to_simplified()
+
+
 def _check_share_cephfs(
     share: resources.Share,
     staging: Staging,
@@ -907,7 +928,20 @@ def _check_share_cephfs(
         raise ErrorResult(
             share, msg="path is not a valid directory in volume"
         )
-    _check_case_sensitivity_settings(share, toolbox)
+    except CephFSSubvolumeResolutionError as err:
+        if err.is_missing and _is_unchanged_share(share, staging):
+            # Re-applying an existing share that is not being modified (for
+            # example a full spec containing a share whose subvolume was
+            # removed) must not fail. The share is reported as stale when
+            # the cluster is synced.
+            log.debug('unchanged share %r has a missing subvolume', share)
+            return
+        raise _subvolume_error(share, err)
+    try:
+        _check_case_sensitivity_settings(share, toolbox)
+    except CephFSSubvolumeResolutionError as err:
+        # the subvolume can vanish between the checks
+        raise _subvolume_error(share, err)
     if earmark_resolver:
         earmark = earmark_resolver.get_earmark(
             volpath,
