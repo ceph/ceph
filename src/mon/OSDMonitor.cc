@@ -13064,6 +13064,20 @@ int OSDMonitor::parse_pgid(const cmdmap_t& cmdmap, stringstream &ss,
   return 0;
 }
 
+// true if a file system uses pool, or another pool of its pool migration
+// chain: an fs created or extended after a migration has the target's id,
+// one from before it the stub's
+static bool pool_chain_in_use_by_fs(const FSMap& fsmap, const OSDMap& osdmap,
+                                    int64_t pool)
+{
+  for (auto id : osdmap.get_pool_migration_chain(pool)) {
+    if (fsmap.pool_in_use(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 				      const cmdmap_t& cmdmap)
 {
@@ -16290,7 +16304,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pp->snap_exists(snapname.c_str())) {
       ss << "pool " << poolstr << " snap " << snapname << " already exists";
     } else {
-      if (const auto& fsmap = mon.mdsmon()->get_fsmap(); fsmap.pool_in_use(pool)) {
+      if (const auto& fsmap = mon.mdsmon()->get_fsmap();
+          pool_chain_in_use_by_fs(fsmap, osdmap, pool)) {
 	dout(20) << "pool-level snapshots have been disabled for pools "
 		    "attached to an fs - poolid:" << pool << dendl;
 	err = -EOPNOTSUPP;
@@ -17136,6 +17151,15 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // source pool exists and so does the destination pool
       ss << "pool '" << destpoolstr << "' already exists";
       err = -EEXIST;
+      goto reply_no_propose;
+    }
+    if (const pg_pool_t *p = osdmap.get_pg_pool(pool_src);
+        p && p->is_migration_src()) {
+      // the name of a migrated pool is its target's; a stub keeps .migrate-N
+      ss << "pool '" << srcpoolstr << "' is a pool migration source pool for "
+         << "pool '" << osdmap.get_pool_name(*p->migration_target)
+         << "'; rename that pool instead";
+      err = -EPERM;
       goto reply_no_propose;
     }
 
@@ -18300,7 +18324,8 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 
   if (m->op == POOL_OP_CREATE_SNAP ||
       m->op == POOL_OP_CREATE_UNMANAGED_SNAP) {
-    if (const auto& fsmap = mon.mdsmon()->get_fsmap(); fsmap.pool_in_use(m->pool)) {
+    if (const auto& fsmap = mon.mdsmon()->get_fsmap();
+        pool_chain_in_use_by_fs(fsmap, osdmap, m->pool)) {
       dout(20) << "monitor-managed snapshots have been disabled for pools "
 		  " attached to an fs - pool:" << m->pool << dendl;
       _pool_op_reply(op, -EOPNOTSUPP, osdmap.get_epoch());

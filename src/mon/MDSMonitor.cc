@@ -1276,6 +1276,12 @@ bool MDSMonitor::preprocess_command(MonOpRequestRef op)
       }
     }
   } else if (prefix == "fs ls") {
+    // An MDSMap pool id may be a pool migration's source stub: show the
+    // name of the pool that holds the data now. The ids stay as stored.
+    const OSDMap& osdmap = mon.osdmon()->osdmap;
+    auto pool_name = [&osdmap](int64_t id) -> const string& {
+      return osdmap.get_pool_name(osdmap.get_pool_migration_tip(id));
+    };
     if (f) {
       f->open_array_section("filesystems");
       for (const auto& [fscid, fs] : fsmap) {
@@ -1285,8 +1291,7 @@ bool MDSMonitor::preprocess_command(MonOpRequestRef op)
           f->dump_string("name", mds_map.fs_name);
           /* Output both the names and IDs of pools, for use by
            * humans and machines respectively */
-          f->dump_string("metadata_pool", mon.osdmon()->osdmap.get_pool_name(
-                mds_map.metadata_pool));
+          f->dump_string("metadata_pool", pool_name(mds_map.metadata_pool));
           f->dump_int("metadata_pool_id", mds_map.metadata_pool);
           f->open_array_section("data_pool_ids");
           for (const auto &id : mds_map.data_pools) {
@@ -1296,7 +1301,7 @@ bool MDSMonitor::preprocess_command(MonOpRequestRef op)
 
           f->open_array_section("data_pools");
           for (const auto &id : mds_map.data_pools) {
-            const auto &name = mon.osdmon()->osdmap.get_pool_name(id);
+            const auto &name = pool_name(id);
             f->dump_string("data_pool", name);
           }
           f->close_section();
@@ -1308,14 +1313,12 @@ bool MDSMonitor::preprocess_command(MonOpRequestRef op)
     } else {
       for (const auto& [fscid, fs] : fsmap) {
         const MDSMap &mds_map = fs.get_mds_map();
-        const string &md_pool_name = mon.osdmon()->osdmap.get_pool_name(
-            mds_map.metadata_pool);
+        const string &md_pool_name = pool_name(mds_map.metadata_pool);
         
         ds << "name: " << mds_map.fs_name << ", metadata pool: "
            << md_pool_name << ", data pools: [";
         for (const auto &id : mds_map.data_pools) {
-          const string &pool_name = mon.osdmon()->osdmap.get_pool_name(id);
-          ds << pool_name << " ";
+          ds << pool_name(id) << " ";
         }
         ds << "]" << std::endl;
       }

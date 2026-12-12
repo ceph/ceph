@@ -40,6 +40,32 @@ using std::ostream;
 
 static const auto& APP_NAME_CEPHFS = pg_pool_t::APPLICATION_NAME_CEPHFS;
 
+// The data pool of the file system that is poolid or another pool of
+// poolid's pool migration chain, or -1. After a migration a name gives the
+// target's id while the MDSMap keeps the id it was given (often the stub's).
+static int64_t find_data_pool_in_chain(const OSDMap& osdmap,
+                                       const MDSMap& mds_map, int64_t poolid)
+{
+  for (auto id : mds_map.get_data_pools()) {
+    if (osdmap.is_same_pool_migration_chain(id, poolid)) {
+      return id;
+    }
+  }
+  return -1;
+}
+
+// Tag every pool of poolid's pool migration chain with the file system's
+// application metadata: the MDSMap keeps a pool's id from before a migration
+// (the source stub's), while the target holds the data and has the name.
+static void application_enable_chain(Monitor *mon, int64_t poolid,
+                                     const string &key, const string &fs_name)
+{
+  for (auto id : mon->osdmon()->osdmap.get_pool_migration_chain(poolid)) {
+    mon->osdmon()->do_application_enable(id, APP_NAME_CEPHFS, key, fs_name,
+                                         true);
+  }
+}
+
 class FlagSetHandler : public FileSystemCommandHandler
 {
   public:
@@ -230,9 +256,10 @@ class FsNewHandler : public FileSystemCommandHandler
     cmd_getval(cmdmap, "allow_dangerous_metadata_overlay", allow_overlay);
 
     for (const auto& [fscid, fs] : std::as_const(fsmap)) {
-      const vector<int64_t> &data_pools = fs.get_mds_map().get_data_pools();
-      if ((std::find(data_pools.begin(), data_pools.end(), data) != data_pools.end()
-	   || fs.get_mds_map().get_metadata_pool() == metadata)
+      const OSDMap& osdmap = mon->osdmon()->osdmap;
+      if ((find_data_pool_in_chain(osdmap, fs.get_mds_map(), data) >= 0
+	   || osdmap.is_same_pool_migration_chain(
+	        fs.get_mds_map().get_metadata_pool(), metadata))
 	  && !allow_overlay) {
 	ss << "Filesystem '" << fs_name
 	   << "' is already using one of the specified RADOS pools. This should ONLY be done in emergencies and after careful reading of the documentation. Pass --allow-dangerous-metadata-overlay to permit this.";
@@ -318,12 +345,8 @@ class FsNewHandler : public FileSystemCommandHandler
       ss << "new fs with metadata pool " << metadata << " and data pool " << data;
       ss << set_fsops_info;
 
-      mon->osdmon()->do_application_enable(data,
-					   pg_pool_t::APPLICATION_NAME_CEPHFS,
-					   "data", fs_name, true);
-      mon->osdmon()->do_application_enable(metadata,
-					   pg_pool_t::APPLICATION_NAME_CEPHFS,
-					   "metadata", fs_name, true);
+      application_enable_chain(mon, data, "data", fs_name);
+      application_enable_chain(mon, metadata, "metadata", fs_name);
       mon->osdmon()->do_set_pool_opt(metadata,
 				     pool_opts_t::RECOVERY_PRIORITY,
 				     static_cast<int64_t>(5));
@@ -1088,6 +1111,17 @@ class AddDataPoolHandler : public FileSystemCommandHandler
       }
     }
 
+    // no-op when the data_pool already on fs, under its own id or as
+    // another pool of its pool migration chain
+    if (auto* fsp = fsmap.get_filesystem(fs_name); fsp) {
+      int64_t id = find_data_pool_in_chain(mon->osdmon()->osdmap,
+                                           fsp->get_mds_map(), poolid);
+      if (id >= 0) {
+        ss << "data pool " << id << " is already on fs " << fs_name;
+        return 0;
+      }
+    }
+
     int r = _check_pool(mon->osdmon()->osdmap, poolid, POOL_DATA_EXTRA, false, &ss);
     if (r != 0) {
       return r;
@@ -1099,19 +1133,12 @@ class AddDataPoolHandler : public FileSystemCommandHandler
         return -ENOENT;
     }
 
-    // no-op when the data_pool already on fs
-    if (fsp->get_mds_map().is_data_pool(poolid)) {
-      ss << "data pool " << poolid << " is already on fs " << fs_name;
-      return 0;
-    }
-
     if (!mon->osdmon()->is_writeable()) {
       // not allowed to write yet, so retry when we can
       mon->osdmon()->wait_for_writeable(op, new PaxosService::C_RetryMessage(mon->mdsmon(), op));
       return -EAGAIN;
     }
-    mon->osdmon()->do_application_enable(poolid, APP_NAME_CEPHFS, "data",
-					 fs_name, true);
+    application_enable_chain(mon, poolid, "data", fs_name);
     mon->osdmon()->propose_pending();
 
     fsmap.modify_filesystem(
@@ -1361,13 +1388,11 @@ class RenameFilesystemHandler : public FileSystemCommandHandler
     }
 
     for (const auto p : fsp->get_mds_map().get_data_pools()) {
-      mon->osdmon()->do_application_enable(p, APP_NAME_CEPHFS, "data",
-					   new_fs_name, true);
+      application_enable_chain(mon, p, "data", new_fs_name);
     }
 
-    mon->osdmon()->do_application_enable(
-      fsp->get_mds_map().get_metadata_pool(), APP_NAME_CEPHFS, "metadata",
-      new_fs_name, true);
+    application_enable_chain(mon, fsp->get_mds_map().get_metadata_pool(),
+                             "metadata", new_fs_name);
     mon->osdmon()->propose_pending();
 
     auto f = [new_fs_name](auto&& fs) {
@@ -1542,20 +1567,16 @@ class SwapFilesystemHandler : public FileSystemCommandHandler
     // Finally, the swap begins.
     // Swap CephFS names on OSD pool application tag
     for (const auto p : fs1p->get_mds_map().get_data_pools()) {
-      mon->osdmon()->do_application_enable(p, APP_NAME_CEPHFS, "data",
-					   fs2_name, true);
+      application_enable_chain(mon, p, "data", fs2_name);
     }
-    mon->osdmon()->do_application_enable(
-      fs1p->get_mds_map().get_metadata_pool(), APP_NAME_CEPHFS, "metadata",
-      fs2_name, true);
+    application_enable_chain(mon, fs1p->get_mds_map().get_metadata_pool(),
+                             "metadata", fs2_name);
 
     for (const auto p : fs2p->get_mds_map().get_data_pools()) {
-      mon->osdmon()->do_application_enable(p, APP_NAME_CEPHFS, "data",
-					   fs1_name, true);
+      application_enable_chain(mon, p, "data", fs1_name);
     }
-    mon->osdmon()->do_application_enable(
-      fs2p->get_mds_map().get_metadata_pool(), APP_NAME_CEPHFS, "metadata",
-      fs1_name, true);
+    application_enable_chain(mon, fs2p->get_mds_map().get_metadata_pool(),
+                             "metadata", fs1_name);
     mon->osdmon()->propose_pending();
 
     // Now swap CephFS names and, optionally, FSCIDs.
@@ -1628,6 +1649,14 @@ class RemoveDataPoolHandler : public FileSystemCommandHandler
     if (fsp == nullptr) {
         ss << "filesystem '" << fs_name << "' does not exist";
         return -ENOENT;
+    }
+
+    // the fs keeps the id the pool had when it was added: after a pool
+    // migration the name gives another pool of the chain
+    if (int64_t id = find_data_pool_in_chain(mon->osdmon()->osdmap,
+                                             fsp->get_mds_map(), poolid);
+        id >= 0) {
+      poolid = id;
     }
 
     if (fsp->get_mds_map().get_first_data_pool() == poolid) {
@@ -1934,7 +1963,10 @@ int FileSystemCommandHandler::_check_pool(
     return -ENOENT;
   }
 
-  if (pool->has_snaps()) {
+  // the pool snaps of a migrated pool are kept on its chain root
+  const pg_pool_t *snap_pool =
+    osd_map.get_pg_pool(osd_map.get_pool_migration_root_or_self(pool_id));
+  if (pool->has_snaps() || (snap_pool && snap_pool->has_snaps())) {
     *ss << "pool(" << pool_id <<") already has mon-managed snaps; "
 	   "can't attach pool to fs";
     return -EOPNOTSUPP;

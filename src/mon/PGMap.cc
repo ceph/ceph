@@ -784,16 +784,22 @@ ceph_statfs PGMapDigest::get_statfs(OSDMap &osdmap,
   object_stat_sum_t sum;
 
   if (data_pool) {
-    auto i = pg_pool_sum.find(*data_pool);
-    if (i != pg_pool_sum.end()) {
-      sum = i->second.stats.sum;
-      filter = true;
+    // A file system's data pool id may be a pool migration's source stub:
+    // count the objects of every pool of the chain (a running migration has
+    // some left in the sources) and the space of the pool they go to now.
+    for (auto id : osdmap.get_pool_migration_chain(*data_pool)) {
+      auto i = pg_pool_sum.find(id);
+      if (i != pg_pool_sum.end()) {
+        sum.add(i->second.stats.sum);
+        filter = true;
+      }
     }
   }
 
   if (filter) {
     statfs.kb_used = (sum.num_bytes >> 10);
-    statfs.kb_avail = get_pool_free_space(osdmap, *data_pool) >> 10;
+    statfs.kb_avail = get_pool_free_space(
+      osdmap, osdmap.get_pool_migration_tip(*data_pool)) >> 10;
     statfs.num_objects = sum.num_objects;
     statfs.kb = statfs.kb_used + statfs.kb_avail;
   } else {
