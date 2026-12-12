@@ -804,6 +804,7 @@ private:
   void opened_undef_dirfrag(CDir *dir) {
     rejoin_undef_dirfrags.erase(dir);
   }
+  bool inject_stale_undef_dirfrag(CDir *dir);
 
   void reissue_all_caps();
 
@@ -1458,6 +1459,7 @@ private:
   std::set<mds_rank_t> rejoin_ack_sent;    // nodes i sent a rejoin to
   std::set<mds_rank_t> rejoin_ack_gather;  // nodes from whom i need a rejoin ack
   Context *rejoin_ack_delay_event = nullptr;  // pending mds_debug_rejoin_ack_delay timer
+  bool rejoin_stale_undef_injected = false;  // mds_inject_rejoin_stale_undef_dirfrag
   std::map<mds_rank_t,std::map<inodeno_t,std::map<client_t,Capability::Import> > > rejoin_imported_caps;
   std::map<inodeno_t,std::pair<mds_rank_t,std::map<client_t,Capability::Export> > > rejoin_peer_exports;
 

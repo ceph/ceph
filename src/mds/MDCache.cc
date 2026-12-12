@@ -5364,6 +5364,11 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
     ceph_assert(dir);
     auto q = p.second.cbegin();
     dir->_decode_base(q);
+    if (dir->state_test(CDir::STATE_REJOINUNDEF)) {
+      // the auth's base defines it; there is nothing left to fetch
+      dir->state_clear(CDir::STATE_REJOINUNDEF);
+      opened_undef_dirfrag(dir);
+    }
     dout(10) << " got dir replica " << *dir << dendl;
   }
 
@@ -6280,11 +6285,22 @@ bool MDCache::open_undef_inodes_dirfrags()
   // dirfrag -> (fetch_complete, keys_to_fetch)
   map<CDir*, pair<bool, std::vector<dentry_key_t> > > fetch_queue;
   int count = 0;
-  for (auto& dir : rejoin_undef_dirfrags) {
-    ceph_assert(dir->get_version() == 0);
+  for (auto it = rejoin_undef_dirfrags.begin();
+       it != rejoin_undef_dirfrags.end(); ) {
+    CDir *dir = *it;
+    if (dir->get_version() != 0) {
+      // something loaded it without taking it off the list; it is
+      // defined, so there is nothing to fetch
+      dout(0) << "open_undef_inodes_dirfrags " << *dir
+	      << " is already loaded, skipping" << dendl;
+      dir->state_clear(CDir::STATE_REJOINUNDEF);
+      it = rejoin_undef_dirfrags.erase(it);
+      continue;
+    }
     fetch_queue.emplace(std::piecewise_construct, std::make_tuple(dir), std::make_tuple());
     if (!(++count % mds->heartbeat_reset_grace()))
       mds->heartbeat_reset();
+    ++it;
   }
 
   if (g_conf().get_val<bool>("mds_dir_prefetch")) {
@@ -6344,6 +6360,17 @@ bool MDCache::open_undef_inodes_dirfrags()
   return true;
 }
 
+bool MDCache::inject_stale_undef_dirfrag(CDir *dir)
+{
+  if (rejoin_stale_undef_injected ||
+      !g_conf().get_val<bool>("mds_inject_rejoin_stale_undef_dirfrag"))
+    return false;
+  rejoin_stale_undef_injected = true;
+  dout(0) << __func__ << " leaving loaded " << *dir
+	  << " on rejoin_undef_dirfrags" << dendl;
+  return true;
+}
+
 void MDCache::opened_undef_inode(CInode *in) {
   dout(10) << "opened_undef_inode " << *in << dendl;
   rejoin_undef_inodes.erase(in);
@@ -6355,9 +6382,12 @@ void MDCache::opened_undef_inode(CInode *in) {
       ceph_assert(dir);
       rejoin_undef_dirfrags.erase(dir);
       in->force_dirfrags();
+      // the leaves split from the invented frag_t() dirfrag are undefined
+      // too; any other dirfrag of the inode is loaded already
       auto&& ls = in->get_dirfrags();
       for (const auto& dir : ls) {
-	rejoin_undef_dirfrags.insert(dir);
+	if (dir->state_test(CDir::STATE_REJOINUNDEF))
+	  rejoin_undef_dirfrags.insert(dir);
       }
     }
   }
@@ -12047,6 +12077,8 @@ void MDCache::adjust_dir_fragments(CInode *diri,
   if (srcfrags.empty())
     return;
 
+  const size_t first_result = resultfrags->size();
+
   // split
   CDir *parent_dir = diri->get_parent_dir();
   CDir *parent_subtree = 0;
@@ -12149,6 +12181,16 @@ void MDCache::adjust_dir_fragments(CInode *diri,
     }
 
     resultfrags->push_back(f);
+  }
+
+  if (mds->is_rejoin()) {
+    // what was split or merged from undefined dirfrags is undefined too;
+    // close_dirfrag() took the source dirfrags off the list
+    for (size_t i = first_result; i < resultfrags->size(); ++i) {
+      CDir *dir = (*resultfrags)[i];
+      if (dir->state_test(CDir::STATE_REJOINUNDEF))
+	rejoin_undef_dirfrags.insert(dir);
+    }
   }
 }
 
