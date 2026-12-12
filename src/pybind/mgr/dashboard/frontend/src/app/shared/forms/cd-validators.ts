@@ -338,35 +338,41 @@ export class CdValidators {
 
   /**
    * Validator that requires that both specified controls have the same value.
-   * Error will be added to the `path2` control.
+   * Marks the form group invalid and also sets the error on the `path2` control
+   * so the field-level UI can display the mismatch message.
    * @param {string} path1 A dot-delimited string that define the path to the control.
    * @param {string} path2 A dot-delimited string that define the path to the control.
-   * @return {ValidatorFn} Returns a validator function that always returns `null`.
-   *   If the validation fails an error map with the `match` property will be set
-   *   on the `path2` control.
+   * @return {ValidatorFn} Returns `{ match: true }` when values differ, otherwise `null`.
+   *   The `match` error is also mirrored onto the `path2` control for display.
    */
   static match(path1: string, path2: string): ValidatorFn {
-    return (control: AbstractControl): { [key: string]: any } => {
+    return (control: AbstractControl): { [key: string]: any } | null => {
       const ctrl1 = control.get(path1);
       const ctrl2 = control.get(path2);
       if (!ctrl1 || !ctrl2) {
         return null;
       }
-      if (ctrl1.value !== ctrl2.value) {
-        const errors = _.merge({}, ctrl2.errors, { match: true });
-        ctrl2.setErrors(errors);
-      } else {
-        const hasError = ctrl2.hasError('match');
-        if (hasError) {
-          // Remove the 'match' error. If no more errors exists, then set
-          // the error value to 'null', otherwise the field is still marked
-          // as invalid.
-          const errors = ctrl2.errors;
-          _.unset(errors, 'match');
-          ctrl2.setErrors(_.isEmpty(_.keys(errors)) ? null : errors);
+      const clearMatchError = () => {
+        if (!ctrl2.hasError('match')) {
+          return;
         }
+        // Remove the 'match' error. If no more errors exist, then set
+        // the error value to 'null', otherwise the field is still marked
+        // as invalid.
+        const errors = { ...ctrl2.errors };
+        _.unset(errors, 'match');
+        ctrl2.setErrors(_.isEmpty(_.keys(errors)) ? null : errors);
+      };
+      if (!ctrl2.value || ctrl1.value === ctrl2.value) {
+        clearMatchError();
+        return null;
       }
-      return null;
+      if (!ctrl2.hasError('match')) {
+        ctrl2.setErrors({ ...ctrl2.errors, match: true });
+      }
+      // Return a group-level error so the form stays invalid even if a later
+      // child-only validation pass clears the mirrored field error.
+      return { match: true };
     };
   }
 
