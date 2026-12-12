@@ -66,9 +66,10 @@ A banner payload has the form::
   __le64 peer_required_features
 
 This is a new, distinct feature bit namespace (CEPH_MSGR2_*).
-Currently, only CEPH_MSGR2_FEATURE_REVISION_1 is defined. It is
-supported but not required, so that msgr2.0 and msgr2.1 peers
-can talk to each other.
+CEPH_MSGR2_FEATURE_REVISION_1 is supported but not required, so that
+msgr2.0 and msgr2.1 peers can talk to each other.  The other features
+(on-wire compression, `Key exchange (forward secrecy)`_ and
+`Key update`_) are optional too.
 
 If the remote party advertises required features we don't support, we
 can disconnect.
@@ -271,6 +272,7 @@ Authentication
     __le32 num_preferred_modes;
     list<__le32> mode  // CEPH_CON_MODE_*
     method specific payload
+    key shares  // only if both peers advertise KEY_SHARE, see below
 
 * TAG_AUTH_BAD_METHOD server -> client: reject client-selected auth method::
 
@@ -300,9 +302,89 @@ Authentication
     __le64 global_id
     __le32 connection mode // CEPH_CON_MODE_*
     method specific payload
+    key share  // only if both peers advertise KEY_SHARE, see below
 
   - The server is the one to decide authentication has completed and what
     the final connection mode will be.
+
+Key exchange (forward secrecy)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If both peers advertise ``CEPH_MSGR2_FEATURE_KEY_SHARE`` (bit 2) in their
+banners, TAG_AUTH_REQUEST ends with a list of key shares, one per group
+the client accepts::
+
+    __le32 num_key_shares   // 0: no key exchange
+    list<key share>
+
+and TAG_AUTH_DONE ends with a single key share field.  A key share is::
+
+    __le32 len   // 0 in TAG_AUTH_DONE: no key exchange
+    __le16 group
+    u8 key[len - 2]
+
+The groups are:
+
+=====  ==================  ===========================  ===========================
+group  name                client key                   server key
+=====  ==================  ===========================  ===========================
+1      X25519              public key (32 bytes)        public key (32 bytes)
+2      X-Wing              public key (1216 bytes)      ciphertext (1120 bytes)
+3      SecP256r1MLKEM768   P-256 point || ML-KEM-768    P-256 point || ML-KEM-768
+                           public key (1249 bytes)      ciphertext (1153 bytes)
+4      ML-KEM-1024         public key (1568 bytes)      ciphertext (1568 bytes)
+5      SecP384r1MLKEM1024  P-384 point || ML-KEM-1024   P-384 point || ML-KEM-1024
+                           public key (1665 bytes)      ciphertext (1665 bytes)
+=====  ==================  ===========================  ===========================
+
+X-Wing is the X25519 + ML-KEM-768 hybrid KEM of
+draft-connolly-cfrg-xwing-kem.  SecP256r1MLKEM768 is the hybrid of the
+same name in draft-ietf-tls-ecdhe-mlkem: P-256 ECDH (uncompressed points)
+and ML-KEM-768, whose shared secret is the 32-byte ECDH secret followed by
+the 32-byte ML-KEM secret.  SecP384r1MLKEM1024 is built the same way
+from P-384 and ML-KEM-1024 (48-byte ECDH secret).  Both only use
+FIPS-approved algorithms.  ML-KEM-1024 is the FIPS 203 KEM alone, as
+CNSA 2.0 names it.
+
+The groups are negotiated by their ids, not by feature bits.  The client
+sends a fresh key share of every group in its ``ms_pfs_groups`` if any
+of its preferred modes is a secure mode.  The server picks the first
+group of its own ``ms_pfs_groups`` that the client sent a share of, and
+ignores the other shares, including those of groups it does not know.
+It answers with its key share of that group if it picks a secure mode,
+otherwise (or if there is no common group) with an empty field: an
+X25519 public key of its own, or the encapsulation against the client's
+public key.  A new group therefore only needs a new group id, and the
+choice never costs an extra round trip.  A client fails the connection
+if the server answers with a group it did not offer.
+
+Each side then gets the shared secret ``Z`` of the group (32 bytes for
+X25519, X-Wing and ML-KEM-1024, 64 bytes for SecP256r1MLKEM768, 80 bytes
+for SecP384r1MLKEM1024) and replaces the connection secret ``S`` that the
+auth method produced with the output of CatKDF (ETSI TS 103 744, clause
+8.2.3) in its HKDF instantiation, without a label::
+
+    psk     = first L bytes of S
+    info    = "ceph msgr2 key share" || group id (u16 little-endian)
+    context = H(len(info) || info || len(client_key) || client_key ||
+                len(server_key) || server_key)
+    S'      = HKDF-H(salt = L zero bytes, ikm = psk || Z,
+                     info = context, length = len(S))
+
+where ``len()`` is a 32-bit big-endian length, ``client_key`` and
+``server_key`` are the key material (without the group id) of the picked
+group only, and ``H`` with output length ``L`` follows the ETSI parameter
+sets for the hybrids: SHA-256 for SecP256r1MLKEM768 and SHA-384 for
+SecP384r1MLKEM1024.  For the other groups ``H`` is SHA-384 in the
+secure-aes256 mode and SHA-256 in the secure mode.  ``S`` is 64 random
+bytes from CephX, so ``psk`` keeps its full strength.  For the hybrids
+``Z`` is the ECDH secret followed by the ML-KEM secret, the order of the
+ETSI parameter sets.  The stream key and
+nonces are then taken from ``S'`` exactly as from ``S``.  The private keys
+and ``Z`` are discarded once ``S'`` is computed.  All key shares and the
+banners are part of the pre-auth frames that TAG_AUTH_SIGNATURE covers,
+so a man in the middle cannot remove a group from the client's offer
+unnoticed.
 
 
 Example of authentication phase interaction when the client uses an
@@ -354,6 +436,22 @@ Post-auth frame format
 Depending on the negotiated connection mode from TAG_AUTH_DONE, the
 connection either stays in crc mode or switches to the corresponding
 secure mode (msgr2.0-secure or msgr2.1-secure).
+
+The frames below show the AES-128-GCM cipher of CEPH_CON_MODE_SECURE.
+CEPH_CON_MODE_SECURE_AES256 uses AES-256-GCM with the same nonce, tag
+and block sizes, so its frames look exactly the same.  The connection
+secret is ``key || rx nonce || tx nonce``: 16 + 12 + 12 bytes for
+AES-128-GCM and 32 + 12 + 12 bytes for AES-256-GCM.  AES-128-GCM uses
+``key`` for both directions.  AES-256-GCM uses it only to derive one key
+per direction, the period 0 keys of the key update (see below)::
+
+  K(0) = HKDF-SHA384(salt = 0^32, ikm = key,
+                     info = "ceph msgr2 key update" || d || le64(0), 32)
+
+with ``d`` = 0 from client to server and 1 from server to client.  The
+two nonces start at independent random values, so with a single key the
+two directions could repeat each other's nonces; with a key per
+direction, each key's nonces are unique by construction.
 
 msgr2.0-secure mode
 ~~~~~~~~~~~~~~~~~~~
@@ -545,6 +643,40 @@ where epilogue is::
     zero padding (15 bytes)
 
 late_status has the same meaning as in msgr2.1-crc mode.
+
+Key update
+~~~~~~~~~~
+
+If both peers advertise ``CEPH_MSGR2_FEATURE_KEY_UPDATE`` (bit 3) in their
+banners, either side of a connection in a secure mode can replace the key
+of the direction it sends in, without a new handshake.  It sends::
+
+    TAG_KEY_UPDATE
+    __le64 period     // the number of this key update in this direction
+    __le32 len        // 32
+    u8 salt[len]      // random
+
+encrypted with the current key, and encrypts every later frame with the
+next key.  The receiver switches to the next key once it has decrypted
+TAG_KEY_UPDATE.  Periods start at 1 and go up by one; a receiver fails
+the connection on any other value or another salt length.  The key is
+derived as the key update scheme of BSI TR-02102-1 (section 3.3)
+recommends, with HKDF::
+
+    K(t+1) = HKDF-H(salt = salt, ikm = K(t),
+                    info = "ceph msgr2 key update" || d || t,
+                    length = len(K(t)))
+
+where ``K(0)`` is the stream key of the connection, ``t`` the period
+(u64 little-endian), ``d`` one byte for the direction (0 from client to
+server, 1 from server to client), so that the two directions get
+different keys, and ``H`` SHA-384 for AES-256-GCM and SHA-256 for
+AES-128-GCM.  The old key is wiped.  The nonce counter goes on across
+key updates.
+
+Each side decides on its own when to update its key: after
+``ms_key_update_bytes`` bytes were encrypted with it, or when it sends a
+frame and the key is older than ``ms_key_update_interval``.
 
 Compression
 -----------
@@ -873,6 +1005,13 @@ Once a session is established, we can exchange messages.
     ceph_timestamp stamp
 
   - Time stamp is from the TAG_KEEPALIVE2 we are responding to.
+
+* TAG_KEY_UPDATE: replace the key of the sender's direction, see
+  `Key update`_::
+
+    __le64 period
+    __le32 len
+    u8 salt[len]
 
 * TAG_CLOSE: terminate a connection
 

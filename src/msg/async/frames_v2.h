@@ -65,7 +65,8 @@ enum class Tag : __u8 {
   KEEPALIVE2_ACK,
   ACK,
   COMPRESSION_REQUEST,
-  COMPRESSION_DONE
+  COMPRESSION_DONE,
+  KEY_UPDATE
 };
 
 struct segment_t {
@@ -546,6 +547,29 @@ protected:
   using ControlFrame::ControlFrame;
 };
 
+// AUTH_REQUEST with ephemeral key shares, one per key exchange group the
+// client accepts, used instead of AuthRequestFrame when both peers
+// advertise CEPH_MSGR2_FEATURE_KEY_SHARE.  The list is empty if the
+// client does not want forward secrecy.
+struct AuthRequestKeyShareFrame
+    : public ControlFrame<AuthRequestKeyShareFrame,
+                          uint32_t, // auth method
+                          std::vector<uint32_t>, // preferred modes
+                          bufferlist, // auth payload
+                          std::vector<bufferlist>> { // key shares
+  static const Tag tag = Tag::AUTH_REQUEST;
+  using ControlFrame::Encode;
+  using ControlFrame::Decode;
+
+  inline uint32_t &method() { return get_val<0>(); }
+  inline std::vector<uint32_t> &preferred_modes() { return get_val<1>(); }
+  inline bufferlist &auth_payload() { return get_val<2>(); }
+  inline std::vector<bufferlist> &key_shares() { return get_val<3>(); }
+
+protected:
+  using ControlFrame::ControlFrame;
+};
+
 struct AuthBadMethodFrame : public ControlFrame<AuthBadMethodFrame,
                                                 uint32_t, // method
                                                 int32_t,  // result
@@ -599,6 +623,28 @@ struct AuthDoneFrame : public ControlFrame<AuthDoneFrame,
   inline uint64_t &global_id() { return get_val<0>(); }
   inline uint32_t &con_mode() { return get_val<1>(); }
   inline bufferlist &auth_payload() { return get_val<2>(); }
+
+protected:
+  using ControlFrame::ControlFrame;
+};
+
+// AUTH_DONE with the server's ephemeral key share, of one of the groups
+// the client offered, used instead of AuthDoneFrame when both peers
+// advertise CEPH_MSGR2_FEATURE_KEY_SHARE.  The key share is empty if no
+// key exchange takes place.
+struct AuthDoneKeyShareFrame : public ControlFrame<AuthDoneKeyShareFrame,
+                                                   uint64_t, // global id
+                                                   uint32_t, // connection mode
+                                                   bufferlist, // auth method payload
+                                                   bufferlist> { // key share
+  static const Tag tag = Tag::AUTH_DONE;
+  using ControlFrame::Encode;
+  using ControlFrame::Decode;
+
+  inline uint64_t &global_id() { return get_val<0>(); }
+  inline uint32_t &con_mode() { return get_val<1>(); }
+  inline bufferlist &auth_payload() { return get_val<2>(); }
+  inline bufferlist &key_share() { return get_val<3>(); }
 
 protected:
   using ControlFrame::ControlFrame;
@@ -897,6 +943,25 @@ struct CompressionDoneFrame : public ControlFrame<CompressionDoneFrame,
 
   inline bool &is_compress() { return get_val<0>(); }
   inline uint32_t &method() { return get_val<1>(); }
+
+protected:
+  using ControlFrame::ControlFrame;
+};
+
+// Sent in secure mode, if both peers support CEPH_MSGR2_FEATURE_KEY_UPDATE,
+// to replace the key of the sender's direction.  It is encrypted with the
+// old key; every later frame in that direction uses the new key, see
+// ceph::crypto::onwire::TxHandler::update_key().  The period counts the
+// key updates of the direction, starting at 1.
+struct KeyUpdateFrame : public ControlFrame<KeyUpdateFrame,
+                                            uint64_t,     // period
+                                            bufferlist> { // salt
+  static const Tag tag = Tag::KEY_UPDATE;
+  using ControlFrame::Encode;
+  using ControlFrame::Decode;
+
+  inline uint64_t &period() { return get_val<0>(); }
+  inline bufferlist &salt() { return get_val<1>(); }
 
 protected:
   using ControlFrame::ControlFrame;

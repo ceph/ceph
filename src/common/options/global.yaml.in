@@ -1012,7 +1012,7 @@ options:
 - name: ms_mon_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-mon connections in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for intra-mon connections in order of preference
   fmt_desc: the connection mode (or permitted modes) to use between Monitors.
   default: secure crc
   see_also:
@@ -1026,7 +1026,7 @@ options:
 - name: ms_mon_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to mons
+  desc: Allowed connection modes (crc, secure, secure-aes256) for connections to mons
   fmt_desc: A list of permitted modes for clients or
     other Ceph daemons to use when connecting to Monitors.
   default: secure crc
@@ -1041,7 +1041,7 @@ options:
 - name: ms_mon_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients to Monitors in
+  desc: Connection modes (crc, secure, secure-aes256) for connections from clients to Monitors in
     order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients or non-Monitor daemons to use when
@@ -1058,7 +1058,7 @@ options:
 - name: ms_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-cluster connections in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for intra-cluster connections in order of preference
   fmt_desc: connection mode (or permitted modes) used
     for intra-cluster communication between Ceph daemons.  If multiple
     modes are listed, the modes listed first are preferred.
@@ -1071,7 +1071,7 @@ options:
 - name: ms_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to daemons
+  desc: Allowed connection modes (crc, secure, secure-aes256) for connections to daemons
   fmt_desc: a list of permitted modes for clients to use
     when connecting to the cluster.
   default: crc secure
@@ -1083,7 +1083,7 @@ options:
 - name: ms_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients in order of preference
+  desc: Connection modes (crc, secure, secure-aes256) for connections from clients in order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients to use (or allow) when talking to a Ceph
     cluster.
@@ -1091,6 +1091,75 @@ options:
   see_also:
   - ms_cluster_mode
   - ms_service_mode
+  flags:
+  - startup
+- name: ms_pfs
+  type: str
+  level: advanced
+  desc: Forward secrecy for secure msgr2 connections (off, prefer, require)
+  long_desc: With prefer or require, secure (secure, secure-aes256)
+    connections add an ephemeral key exchange (one of ms_pfs_groups) to
+    the stream key, so that a later compromise of the CephX keys does not
+    reveal recorded traffic.  prefer uses it when the peer supports it and
+    has a group in common; require also refuses secure connections
+    without it.  crc connections are not affected.
+  default: 'off'
+  enum_values:
+  - 'off'
+  - prefer
+  - require
+  see_also:
+  - ms_pfs_groups
+  - ms_cluster_mode
+  - ms_service_mode
+  - ms_client_mode
+  flags:
+  - startup
+- name: ms_pfs_groups
+  type: str
+  level: advanced
+  desc: Key exchange groups for ms_pfs, in order of preference
+  long_desc: A list of key exchange groups (xwing, secp256r1mlkem768,
+    mlkem1024, secp384r1mlkem1024, x25519).  A client offers a key share
+    of each group, a server picks the first group of its own list that
+    the client offered.  xwing is the X25519 + ML-KEM-768 hybrid,
+    secp256r1mlkem768 the P-256 + ML-KEM-768 hybrid made of FIPS-approved
+    algorithms, mlkem1024 ML-KEM-1024 alone as CNSA 2.0 names it, and
+    secp384r1mlkem1024 the P-384 + ML-KEM-1024 hybrid.  All of them also
+    protect recorded traffic against a future quantum computer and need
+    OpenSSL 3.5 or later.  x25519 is classical only.  Groups that are not
+    available are skipped.  Ignored when ms_pfs is off.
+  default: xwing x25519
+  see_also:
+  - ms_pfs
+  flags:
+  - startup
+- name: ms_key_update_bytes
+  type: size
+  level: advanced
+  desc: Replace the stream key after this many bytes in one direction
+  long_desc: In the secure modes, a connection replaces the key it sends
+    with after it has encrypted this many bytes with it, if the peer
+    supports key updates.  The new key is derived from the old one, which
+    is then wiped, so the traffic encrypted before a key update stays
+    protected if a later key leaks, and each key protects a bounded amount
+    of data.  0 turns the byte limit off.
+  default: 64_G
+  see_also:
+  - ms_key_update_interval
+  flags:
+  - startup
+- name: ms_key_update_interval
+  type: secs
+  level: advanced
+  desc: Replace the stream key after this many seconds
+  long_desc: In the secure modes, a connection replaces the key it sends
+    with when it sends a frame and the key is older than this, if the peer
+    supports key updates.  See ms_key_update_bytes.  0 turns the time
+    limit off.
+  default: 1_hr
+  see_also:
+  - ms_key_update_bytes
   flags:
   - startup
 - name: ms_osd_compress_mode
@@ -2403,7 +2472,12 @@ options:
 - name: cephx_require_version
   type: int
   level: advanced
-  desc: CephX version required (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required (1 = pre-mimic, 2 = mimic+, 3 = full-length challenge
+    response)
+  long_desc: With 3, the monitors accept only the full HMAC-SHA256 challenge response
+    when an entity authenticates, not the 64-bit response older clients send. Older
+    clients and kernels, and entities with legacy "aes" keys, can then no longer
+    authenticate.
   default: 2
   with_legacy: true
 - name: cephx_cluster_require_signatures
@@ -2416,7 +2490,8 @@ options:
 - name: cephx_cluster_require_version
   type: int
   level: advanced
-  desc: CephX version required by the cluster from clients (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required by the cluster from clients (1 = pre-mimic, 2 = mimic+,
+    3 = full-length challenge response)
   default: 2
   with_legacy: true
 - name: cephx_service_require_signatures
@@ -2429,7 +2504,8 @@ options:
 - name: cephx_service_require_version
   type: int
   level: advanced
-  desc: CephX version required from Ceph services (1 = pre-mimic, 2 = mimic+)
+  desc: CephX version required from Ceph services (1 = pre-mimic, 2 = mimic+, 3 =
+    full-length challenge response)
   default: 2
   with_legacy: true
 # Default to signing session messages if supported

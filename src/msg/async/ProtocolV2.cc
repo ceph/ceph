@@ -1,7 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <type_traits>
+#include <openssl/crypto.h>
 
 #include "ProtocolV2.h"
 #include "AsyncMessenger.h"
@@ -11,7 +13,10 @@
 #include "common/errno.h"
 #include "include/random.h"
 #include "auth/AuthClient.h"
+#include "auth/Crypto.h"
+#include "auth/AuthRegistry.h"
 #include "auth/AuthServer.h"
+#include "include/str_list.h"
 #include "auth/AuthSessionHandler.h" // for struct DecryptionError
 
 #define dout_subsys ceph_subsys_ms
@@ -91,6 +96,7 @@ ProtocolV2::ProtocolV2(AsyncConnection *connection)
     : Protocol(2, connection),
       state(NONE),
       peer_supported_features(0),
+      kex_conf(messenger->get_msgr2_kex_config()),
       client_cookie(0),
       server_cookie(0),
       global_seq(0),
@@ -107,6 +113,213 @@ ProtocolV2::ProtocolV2(AsyncConnection *connection)
                    &session_compression_handlers),
       next_tag(static_cast<Tag>(0)),
       keepalive(false) {
+}
+
+#undef dout_prefix
+#define dout_prefix *_dout << "Msgr2KexConfig "
+Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
+  using ceph::crypto::onwire::KeyExchange;
+  key_update_bytes = cct->_conf.get_val<Option::size_t>("ms_key_update_bytes");
+  key_update_interval = std::chrono::duration_cast<
+    ceph::coarse_mono_clock::duration>(
+      cct->_conf.get_val<std::chrono::seconds>("ms_key_update_interval"));
+  const auto pfs = cct->_conf.get_val<std::string>("ms_pfs");
+  if (pfs == "require") {
+    pfs_mode = pfs_mode_t::REQUIRE;
+  } else if (pfs == "prefer") {
+    pfs_mode = pfs_mode_t::PREFER;
+  } else {
+    pfs_mode = pfs_mode_t::OFF;
+  }
+  if (pfs_mode != pfs_mode_t::OFF) {
+    for (const auto& name :
+           get_str_vec(cct->_conf.get_val<std::string>("ms_pfs_groups"))) {
+      const uint16_t group = KeyExchange::group_from_name(name);
+      if (group == KeyExchange::GROUP_NONE) {
+        lderr(cct) << "ms_pfs_groups: unknown group " << name << dendl;
+      } else if (!KeyExchange::is_group_supported(group)) {
+        ldout(cct, 1) << "ms_pfs_groups: " << name
+                      << " is not available in this OpenSSL build or"
+                      << " configuration" << dendl;
+      } else if (std::find(pfs_groups.begin(), pfs_groups.end(), group) ==
+                 pfs_groups.end()) {
+        pfs_groups.push_back(group);
+      }
+    }
+    if (pfs_groups.empty()) {
+      if (pfs_mode == pfs_mode_t::REQUIRE) {
+        // every secure connection will be refused, see check_key_exchange()
+        lderr(cct) << "ms_pfs = require but ms_pfs_groups has"
+                   << " no usable group" << dendl;
+      } else {
+        pfs_mode = pfs_mode_t::OFF;
+      }
+    }
+  }
+}
+
+#undef dout_prefix
+#define dout_prefix _conn_prefix(_dout)
+
+uint64_t ProtocolV2::get_supported_features() const {
+  uint64_t features = CEPH_MSGR2_SUPPORTED_FEATURES;
+  if (kex_conf.pfs_mode == Msgr2KexConfig::pfs_mode_t::OFF) {
+    features &= ~CEPH_MSGR2_FEATURE_KEY_SHARE;
+  }
+  return features;
+}
+
+void ProtocolV2::reset_key_update() {
+  tx_key_bytes = 0;
+  tx_key_stamp = ceph::coarse_mono_clock::now();
+}
+
+// Sends KEY_UPDATE and switches to the next tx key once the current one
+// has encrypted key_update_bytes or is older than key_update_interval;
+// len is the size of the frame just appended.  Returns false if the
+// frame cannot be built.
+bool ProtocolV2::maybe_update_tx_key(uint64_t len) {
+  using ceph::crypto::onwire::KEY_UPDATE_SALT_LEN;
+  auto& tx = session_stream_handlers.tx;
+  if (!tx || !HAVE_MSGR2_FEATURE(peer_supported_features, KEY_UPDATE)) {
+    return true;
+  }
+  tx_key_bytes += len;
+  const auto now = ceph::coarse_mono_clock::now();
+  const auto bytes = kex_conf.key_update_bytes;
+  const auto interval = kex_conf.key_update_interval;
+  if (!(bytes && tx_key_bytes >= bytes) &&
+      !(interval != interval.zero() && now - tx_key_stamp >= interval)) {
+    return true;
+  }
+
+  ceph::bufferlist salt;
+  salt.push_back(ceph::buffer::create(KEY_UPDATE_SALT_LEN));
+  cct->random()->get_bytes(salt.c_str(), KEY_UPDATE_SALT_LEN);
+  const uint64_t period = tx->get_key_period() + 1;
+  auto key_update_frame = KeyUpdateFrame::Encode(period, salt);
+  ceph::bufferlist bl;
+  try {
+    bl = key_update_frame.get_buffer(tx_frame_asm);
+    tx->update_key(std::string_view(salt.c_str(), salt.length()));
+  } catch (const std::exception &e) {
+    ldout(cct, 1) << __func__ << " " << e.what() << dendl;
+    return false;
+  }
+  connection->outgoing_bl.claim_append(bl);
+  ldout(cct, 5) << __func__ << " tx key period " << period << " after "
+                << tx_key_bytes << " bytes" << dendl;
+  tx_key_bytes = 0;
+  tx_key_stamp = now;
+  return true;
+}
+
+bool ProtocolV2::is_key_share_negotiated() const {
+  return kex_conf.pfs_mode != Msgr2KexConfig::pfs_mode_t::OFF &&
+    HAVE_MSGR2_FEATURE(peer_supported_features, KEY_SHARE);
+}
+
+// Server side: answers the client's key share of the first group in
+// ms_pfs_groups that the client offered.  Shares of other groups,
+// including unknown ones, are ignored.  Returns false if the share of
+// the picked group is malformed.
+bool ProtocolV2::answer_key_share() {
+  using ceph::crypto::onwire::KeyExchange;
+  for (const uint16_t group : kex_conf.pfs_groups) {
+    for (const auto& share : peer_key_shares) {
+      if (KeyExchange::get_key_share_group(share) != group) {
+        continue;
+      }
+      key_exchange = KeyExchange::answer(share);
+      if (!key_exchange) {
+        lderr(cct) << __func__ << " invalid " << KeyExchange::group_name(group)
+                   << " key share from peer " << *connection->peer_addrs
+                   << dendl;
+        return false;
+      }
+      return true;
+    }
+  }
+  ldout(cct, 1) << __func__ << " no common key exchange group with peer "
+                << *connection->peer_addrs << dendl;
+  return true;
+}
+
+// Client side: picks our key exchange of the group that the server
+// answered with.  Returns false if we did not offer that group.
+bool ProtocolV2::pick_key_exchange() {
+  using ceph::crypto::onwire::KeyExchange;
+  const uint16_t group = KeyExchange::get_key_share_group(peer_key_share);
+  for (auto& kex : offered_key_exchanges) {
+    if (kex->get_group() == group) {
+      key_exchange = std::move(kex);
+      offered_key_exchanges.clear();
+      return true;
+    }
+  }
+  lderr(cct) << __func__ << " peer " << *connection->peer_addrs
+             << " answered with a key share of group " << group
+             << " that was not offered" << dendl;
+  return false;
+}
+
+// Called once the connection mode is known, with key_exchange set up on
+// the server by answer_key_share() and on the client by
+// pick_key_exchange(), and before the client hands AUTH_DONE to the auth
+// client.  Refuses the connection if the server's key share does not
+// fit, or if ms_pfs = require and there is no key exchange.  On the
+// client, computes the shared secret from the server's key share.
+bool ProtocolV2::check_key_exchange(bool is_client, uint32_t con_mode) {
+  using ceph::crypto::onwire::KeyExchange;
+  auth_meta->key_exchange = KeyExchange::GROUP_NONE;
+  const bool secure = con_mode == CEPH_CON_MODE_SECURE ||
+    con_mode == CEPH_CON_MODE_SECURE_AES256;
+  if (!secure) {
+    if (is_client && peer_key_share.length()) {
+      // the server only answers with a key share in a secure mode
+      lderr(cct) << __func__ << " key share in a "
+                 << ceph_con_mode_name(con_mode) << " connection" << dendl;
+      return false;
+    }
+    key_exchange.reset();
+    return true;
+  }
+  if (!key_exchange) {
+    if (kex_conf.pfs_mode == Msgr2KexConfig::pfs_mode_t::REQUIRE) {
+      lderr(cct) << __func__ << " no key exchange with peer "
+                 << *connection->peer_addrs << ", refused by ms_pfs = require"
+                 << dendl;
+      return false;
+    }
+    return true;
+  }
+  if (is_client) {
+    const bool ok = key_exchange->set_server_key_share(peer_key_share);
+    peer_key_share.clear();
+    if (!ok) {
+      lderr(cct) << __func__ << " invalid key share from peer "
+                 << *connection->peer_addrs << dendl;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Mixes the ephemeral key exchange checked by check_key_exchange(), if
+// any, into the connection secret that the auth method produced, and
+// drops the key exchange.
+void ProtocolV2::derive_stream_secret() {
+  using ceph::crypto::onwire::KeyExchange;
+  if (!key_exchange) {
+    return;
+  }
+  const uint16_t group = key_exchange->get_group();
+  key_exchange->derive(&auth_meta->connection_secret,
+                       auth_meta->con_mode == CEPH_CON_MODE_SECURE_AES256);
+  key_exchange.reset();
+  auth_meta->key_exchange = group;
+  ldout(cct, 5) << __func__ << " derived the stream key with "
+                << KeyExchange::group_name(group) << dendl;
 }
 
 ProtocolV2::~ProtocolV2() {
@@ -256,6 +469,10 @@ void ProtocolV2::reset_security() {
   session_stream_handlers.tx.reset(nullptr);
   pre_auth.rxbuf.clear();
   pre_auth.txbuf.clear();
+  key_exchange.reset();
+  offered_key_exchanges.clear();
+  peer_key_share.clear();
+  peer_key_shares.clear();
 }
 
 // it's expected the `write_lock` is held while calling this method.
@@ -608,8 +825,9 @@ bool ProtocolV2::append_frame(F& frame) {
 
   ldout(cct, 25) << __func__ << " assembled frame " << bl.length()
                  << " bytes " << tx_frame_asm << dendl;
+  const uint64_t len = bl.length();
   connection->outgoing_bl.claim_append(bl);
-  return true;
+  return maybe_update_tx_key(len);
 }
 
 void ProtocolV2::handle_message_ack(uint64_t seq) {
@@ -797,6 +1015,8 @@ void ProtocolV2::dump(Formatter *f) {
     f->dump_string("con_mode", ceph_con_mode_name(auth_meta->con_mode));
   }
   f->dump_bool("rev1", HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1));
+  f->dump_bool("key_share",
+               HAVE_MSGR2_FEATURE(peer_supported_features, KEY_SHARE));
   f->dump_unsigned("connect_seq", connect_seq);
   f->dump_unsigned("peer_global_seq", peer_global_seq);
 
@@ -809,6 +1029,18 @@ void ProtocolV2::dump(Formatter *f) {
       "tx", session_stream_handlers.tx
                 ? session_stream_handlers.tx->cipher_name()
                 : "PLAIN");
+  f->dump_string(
+      "key_exchange",
+      ceph::crypto::onwire::KeyExchange::group_name(
+        auth_meta ? auth_meta->key_exchange : 0));
+  f->dump_bool("key_update",
+               HAVE_MSGR2_FEATURE(peer_supported_features, KEY_UPDATE));
+  if (session_stream_handlers.rx && session_stream_handlers.tx) {
+    f->dump_unsigned("rx_key_period",
+                     session_stream_handlers.rx->get_key_period());
+    f->dump_unsigned("tx_key_period",
+                     session_stream_handlers.tx->get_key_period());
+  }
   f->close_section();  // crypto
 
   f->open_object_section("compression");
@@ -906,9 +1138,14 @@ CtPtr ProtocolV2::_banner_exchange(CtRef callback) {
   ldout(cct, 20) << __func__ << dendl;
   bannerExchangeCallback = &callback;
 
+  key_exchange.reset();
+  offered_key_exchanges.clear();
+  peer_key_share.clear();
+  peer_key_shares.clear();
+
   ceph::bufferlist banner_payload;
   using ceph::encode;
-  encode((uint64_t)CEPH_MSGR2_SUPPORTED_FEATURES, banner_payload, 0);
+  encode((uint64_t)get_supported_features(), banner_payload, 0);
   encode((uint64_t)CEPH_MSGR2_REQUIRED_FEATURES, banner_payload, 0);
 
   ceph::bufferlist bl;
@@ -996,7 +1233,7 @@ CtPtr ProtocolV2::_handle_peer_banner_payload(rx_buffer_t &&buffer, int r) {
 
   // Check feature bit compatibility
 
-  uint64_t supported_features = CEPH_MSGR2_SUPPORTED_FEATURES;
+  uint64_t supported_features = get_supported_features();
   uint64_t required_features = CEPH_MSGR2_REQUIRED_FEATURES;
 
   if ((required_features & peer_supported_features) != required_features) {
@@ -1223,6 +1460,7 @@ CtPtr ProtocolV2::handle_read_frame_dispatch() {
     case Tag::WAIT:
     case Tag::COMPRESSION_REQUEST:
     case Tag::COMPRESSION_DONE:
+    case Tag::KEY_UPDATE:
       return handle_frame_payload();
     case Tag::MESSAGE:
       return handle_message();
@@ -1341,6 +1579,8 @@ CtPtr ProtocolV2::handle_frame_payload() {
       return handle_compression_request(payload);
     case Tag::COMPRESSION_DONE:
       return handle_compression_done(payload);
+    case Tag::KEY_UPDATE:
+      return handle_key_update(payload);
     default:
       ceph_abort();
   }
@@ -1734,6 +1974,40 @@ CtPtr ProtocolV2::handle_keepalive2(ceph::bufferlist &payload)
   return CONTINUE(read_frame);
 }
 
+CtPtr ProtocolV2::handle_key_update(ceph::bufferlist &payload)
+{
+  using ceph::crypto::onwire::KEY_UPDATE_SALT_LEN;
+  auto& rx = session_stream_handlers.rx;
+  if (state != READY) {
+    lderr(cct) << __func__ << " not in ready state!" << dendl;
+    return _fault();
+  }
+  if (!rx || !HAVE_MSGR2_FEATURE(peer_supported_features, KEY_UPDATE)) {
+    lderr(cct) << __func__ << " KEY_UPDATE without "
+               << (rx ? "the key update feature" : "encryption") << dendl;
+    return _fault();
+  }
+
+  auto key_update_frame = KeyUpdateFrame::Decode(payload);
+  const uint64_t period = key_update_frame.period();
+  auto& salt = key_update_frame.salt();
+  if (period != rx->get_key_period() + 1 ||
+      salt.length() != KEY_UPDATE_SALT_LEN) {
+    lderr(cct) << __func__ << " bad KEY_UPDATE: period " << period
+               << " after " << rx->get_key_period() << ", salt length "
+               << salt.length() << dendl;
+    return _fault();
+  }
+  try {
+    rx->update_key(std::string_view(salt.c_str(), salt.length()));
+  } catch (const std::exception &e) {
+    lderr(cct) << __func__ << " " << e.what() << dendl;
+    return _fault();
+  }
+  ldout(cct, 5) << __func__ << " rx key period " << period << dendl;
+  return CONTINUE(read_frame);
+}
+
 CtPtr ProtocolV2::handle_keepalive2_ack(ceph::bufferlist &payload)
 {
   ldout(cct, 20) << __func__
@@ -1815,6 +2089,37 @@ CtPtr ProtocolV2::send_auth_request(std::vector<uint32_t> &allowed_methods) {
 
   INTERCEPT(9);
 
+  if (is_key_share_negotiated()) {
+    // One key pair of every group in ms_pfs_groups per connection
+    // attempt, kept across AUTH_BAD_METHOD retries; the server picks one.
+    // Only worth it if a secure mode may be picked.
+    const bool want_secure = std::any_of(
+      preferred_modes.begin(), preferred_modes.end(),
+      AuthRegistry::is_secure_mode);
+    if (!want_secure) {
+      // e.g. a retry after AUTH_BAD_METHOD that fell back to crc
+      offered_key_exchanges.clear();
+    } else if (offered_key_exchanges.empty()) {
+      for (const uint16_t group : kex_conf.pfs_groups) {
+        try {
+          offered_key_exchanges.push_back(
+            ceph::crypto::onwire::KeyExchange::start(group));
+        } catch (const std::exception &e) {
+          // the server then picks another group, or none
+          lderr(cct) << __func__ << " "
+                     << ceph::crypto::onwire::KeyExchange::group_name(group)
+                     << ": " << e.what() << dendl;
+        }
+      }
+    }
+    std::vector<ceph::bufferlist> key_shares;
+    for (const auto& kex : offered_key_exchanges) {
+      key_shares.push_back(kex->get_key_share());
+    }
+    auto frame = AuthRequestKeyShareFrame::Encode(
+      auth_meta->auth_method, preferred_modes, bl, key_shares);
+    return WRITE(frame, "auth request", read_frame);
+  }
   auto frame = AuthRequestFrame::Encode(auth_meta->auth_method, preferred_modes,
                                         bl);
   return WRITE(frame, "auth request", read_frame);
@@ -1895,7 +2200,34 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
     return _fault();
   }
 
-  auto auth_done = AuthDoneFrame::Decode(payload);
+  uint64_t global_id;
+  uint32_t con_mode;
+  ceph::bufferlist auth_payload;
+  if (is_key_share_negotiated()) {
+    auto auth_done = AuthDoneKeyShareFrame::Decode(payload);
+    global_id = auth_done.global_id();
+    con_mode = auth_done.con_mode();
+    auth_payload = std::move(auth_done.auth_payload());
+    peer_key_share = std::move(auth_done.key_share());
+  } else {
+    auto auth_done = AuthDoneFrame::Decode(payload);
+    global_id = auth_done.global_id();
+    con_mode = auth_done.con_mode();
+    auth_payload = std::move(auth_done.auth_payload());
+  }
+
+  // Refuse a key exchange that does not fit (or its absence under
+  // ms_pfs = require) before the auth client takes the connection as
+  // authenticated: MonClient would make this monitor the active one.
+  const bool secure = con_mode == CEPH_CON_MODE_SECURE ||
+    con_mode == CEPH_CON_MODE_SECURE_AES256;
+  if (peer_key_share.length() && secure && !pick_key_exchange()) {
+    return _fault();
+  }
+  offered_key_exchanges.clear();
+  if (!check_key_exchange(/*is_client=*/true, con_mode)) {
+    return _fault();
+  }
 
   ceph_assert(messenger->auth_client);
   auto am = auth_meta;
@@ -1903,9 +2235,9 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
   int r = messenger->auth_client->handle_auth_done(
     connection,
     am.get(),
-    auth_done.global_id(),
-    auth_done.con_mode(),
-    auth_done.auth_payload(),
+    global_id,
+    con_mode,
+    auth_payload,
     &am->session_key,
     &am->connection_secret);
   connection->lock.lock();
@@ -1916,10 +2248,15 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
   if (r < 0) {
     return _fault();
   }
-  auth_meta->con_mode = auth_done.con_mode();
+  auth_meta->con_mode = con_mode;
+  derive_stream_secret();
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
   session_stream_handlers = ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, *auth_meta, /*new_nonce_format=*/is_rev1, /*crossed=*/false);
+  // the handlers have their own copy of the key, which the key update
+  // replaces; K(0) must not stay behind
+  auth_meta->wipe_connection_secret();
+  reset_key_update();
 
   state = AUTH_CONNECTING_SIGN;
 
@@ -2281,19 +2618,34 @@ CtPtr ProtocolV2::handle_auth_request(ceph::bufferlist &payload) {
     return _fault();
   }
 
-  auto request = AuthRequestFrame::Decode(payload);
-  ldout(cct, 10) << __func__ << " AuthRequest(method=" << request.method()
-		 << ", preferred_modes=" << request.preferred_modes()
-                 << ", payload_len=" << request.auth_payload().length() << ")"
+  uint32_t method;
+  std::vector<uint32_t> preferred_modes;
+  ceph::bufferlist auth_payload;
+  if (is_key_share_negotiated()) {
+    auto request = AuthRequestKeyShareFrame::Decode(payload);
+    method = request.method();
+    preferred_modes = std::move(request.preferred_modes());
+    auth_payload = std::move(request.auth_payload());
+    peer_key_shares = std::move(request.key_shares());
+  } else {
+    auto request = AuthRequestFrame::Decode(payload);
+    method = request.method();
+    preferred_modes = std::move(request.preferred_modes());
+    auth_payload = std::move(request.auth_payload());
+  }
+  ldout(cct, 10) << __func__ << " AuthRequest(method=" << method
+		 << ", preferred_modes=" << preferred_modes
+                 << ", payload_len=" << auth_payload.length()
+                 << ", key_shares=" << peer_key_shares.size() << ")"
                  << dendl;
-  auth_meta->auth_method = request.method();
+  auth_meta->auth_method = method;
   auth_meta->con_mode = messenger->auth_server->pick_con_mode(
     connection->get_peer_type(), auth_meta->auth_method,
-    request.preferred_modes());
+    preferred_modes);
   if (auth_meta->con_mode == CEPH_CON_MODE_UNKNOWN) {
     return _auth_bad_method(-EOPNOTSUPP);
   }
-  return _handle_auth_request(request.auth_payload(), false);
+  return _handle_auth_request(auth_payload, false);
 }
 
 CtPtr ProtocolV2::_auth_bad_method(int r)
@@ -2339,6 +2691,27 @@ CtPtr ProtocolV2::_handle_auth_request(ceph::bufferlist& auth_payload, bool more
     INTERCEPT(10);
     state = AUTH_ACCEPTING_SIGN;
 
+    if (auth_meta->is_mode_secure() && !peer_key_shares.empty()) {
+      const bool ok = answer_key_share();
+      peer_key_shares.clear();
+      if (!ok) {
+        return _fault();
+      }
+    }
+    peer_key_shares.clear();
+    if (!check_key_exchange(/*is_client=*/false, auth_meta->con_mode)) {
+      return _fault();
+    }
+    ceph::bufferlist key_share;
+    if (key_exchange) {
+      key_share = key_exchange->get_key_share();
+    }
+    derive_stream_secret();
+    if (is_key_share_negotiated()) {
+      auto auth_done = AuthDoneKeyShareFrame::Encode(
+        connection->peer_global_id, auth_meta->con_mode, reply, key_share);
+      return WRITE(auth_done, "auth done", finish_auth);
+    }
     auto auth_done = AuthDoneFrame::Encode(connection->peer_global_id,
                                            auth_meta->con_mode,
                                            reply);
@@ -2364,6 +2737,8 @@ CtPtr ProtocolV2::finish_auth()
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
   session_stream_handlers = ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, *auth_meta, /*new_nonce_format=*/is_rev1, /*crossed=*/true);
+  auth_meta->wipe_connection_secret();
+  reset_key_update();
 
   const auto sig = auth_meta->session_key.empty() ? sha256_digest_t() :
     auth_meta->session_key.hmac_sha256(cct, pre_auth.rxbuf);
@@ -2403,11 +2778,9 @@ CtPtr ProtocolV2::handle_auth_signature(ceph::bufferlist &payload)
 
   const auto actual_tx_sig = auth_meta->session_key.empty() ?
     sha256_digest_t() : auth_meta->session_key.hmac_sha256(cct, pre_auth.txbuf);
-  if (sig_frame.signature() != actual_tx_sig) {
-    ldout(cct, 2) << __func__ << " pre-auth signature mismatch"
-                  << " actual_tx_sig=" << actual_tx_sig
-                  << " sig_frame.signature()=" << sig_frame.signature()
-                  << dendl;
+  const auto sig = sig_frame.signature();
+  if (CRYPTO_memcmp(sig.v, actual_tx_sig.v, sig.SIZE) != 0) {
+    ldout(cct, 2) << __func__ << " pre-auth signature mismatch" << dendl;
     return _fault();
   } else {
     ldout(cct, 20) << __func__ << " pre-auth signature success"
@@ -2893,6 +3266,7 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
         reconnecting=reconnecting,
         tx_is_rev1=tx_frame_asm.get_is_rev1(),
         rx_is_rev1=rx_frame_asm.get_is_rev1(),
+        peer_supported_features=peer_supported_features,
         temp_stream_handlers=std::move(temp_stream_handlers),
         temp_compression_handlers=std::move(temp_compression_handlers)
       ](ConnectedSocket &cs) mutable {
@@ -2910,6 +3284,10 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
           existing->open_write = false;
           exproto->session_stream_handlers = std::move(temp_stream_handlers);
           exproto->session_compression_handlers = std::move(temp_compression_handlers);
+          // the handlers come with the features they were negotiated
+          // with, which decide whether KEY_UPDATE may be sent
+          exproto->peer_supported_features = peer_supported_features;
+          exproto->reset_key_update();
           if (!reconnecting) {
             exproto->tx_frame_asm.set_is_rev1(tx_is_rev1);
             exproto->rx_frame_asm.set_is_rev1(rx_is_rev1);

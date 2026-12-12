@@ -13,6 +13,7 @@
  */
 
 #include "Auth.h"
+#include "common/ceph_crypto.h"
 #include "common/ceph_json.h"
 #include "common/Formatter.h"
 
@@ -210,4 +211,16 @@ std::list<RotatingSecrets> RotatingSecrets::generate_test_instances() {
   ExpiringCryptoKey eck{};
   ls.back().add(eck);
   return ls;
+}
+
+AuthConnectionMeta::~AuthConnectionMeta()
+{
+  wipe_connection_secret();
+}
+
+void AuthConnectionMeta::wipe_connection_secret()
+{
+  ::TOPNSPC::crypto::zeroize_for_security(connection_secret.data(),
+					  connection_secret.size());
+  connection_secret.clear();
 }

@@ -5,6 +5,41 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* Messenger: A new msgr2 connection mode, ``secure-aes256``, encrypts with
+  AES-256-GCM instead of the AES-128-GCM of ``secure`` mode, with one key
+  per direction.  It can be
+  added in front of the ``ms_*_mode`` options (e.g. ``secure-aes256
+  secure crc``) at any time: peers that predate it fall back to the next
+  mode.  Make it the only mode only once every daemon and client has
+  been upgraded.  Kernel clients use
+  ``ms_mode=secure-aes256`` or ``ms_mode=prefer-secure-aes256``.
+
+* Messenger: The new ``ms_pfs`` option (``off``, ``prefer``, ``require``;
+  default ``off``) adds forward secrecy to secure msgr2 connections: an
+  ephemeral key exchange is mixed into the stream key, so that a later
+  compromise of CephX keys does not reveal recorded traffic.  The new
+  ``ms_pfs_groups`` option (default ``xwing x25519``) lists the key
+  exchange groups in order of preference: the post-quantum hybrids
+  ``xwing`` (X25519 + ML-KEM-768), ``secp256r1mlkem768`` (P-256 +
+  ML-KEM-768) and ``secp384r1mlkem1024`` (P-384 + ML-KEM-1024), and
+  ``mlkem1024`` (ML-KEM-1024 alone, as in CNSA 2.0), which need OpenSSL
+  3.5 or later, and ``x25519``.
+
+* Messenger: Secure msgr2 connections now replace their stream keys from
+  time to time, without a new handshake, if both ends support it: after
+  ``ms_key_update_bytes`` bytes (default 64 GiB) or
+  ``ms_key_update_interval`` (default one hour) per key.  Each new key is
+  derived from the old one, which is then wiped.
+
+* CephX: Clients and daemons now also send the full 256-bit HMAC as their
+  challenge response, next to the 64-bit value older monitors check. With
+  ``cephx_require_version`` set to 3, monitors accept only the full HMAC
+  and use 128-bit challenges instead of 64-bit ones, and so do OSDs, MDSs
+  and managers for the authorizers of incoming connections (set it in
+  ``global``); older clients and entities with legacy ``aes`` keys can
+  then no longer authenticate. The default stays 2. See
+  :ref:`rados-cephx-config-ref`.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

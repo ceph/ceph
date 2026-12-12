@@ -20,7 +20,6 @@
 #include "CephxProtocol.h"
 
 #include "auth/KeyRing.h"
-#include "include/random.h"
 #include "common/ceph_context.h"
 #include "common/config.h"
 #include "common/dout.h"
@@ -53,6 +52,7 @@ void CephxClientHandler::reset()
   ldout(cct,10) << __func__ << dendl;
   starting = true;
   server_challenge = 0;
+  server_challenge_ext = 0;
 }
 
 int CephxClientHandler::build_request(bufferlist& bl) const
@@ -79,7 +79,14 @@ int CephxClientHandler::build_request(bufferlist& bl) const
     }
 
     CephXAuthenticate req;
-    req.client_challenge = ceph::util::generate_random_number<uint64_t>();
+    cct->random()->get_bytes(reinterpret_cast<char*>(&req.client_challenge),
+			     sizeof(req.client_challenge));
+    // the other half of a 128-bit client challenge, never 0
+    do {
+      cct->random()->get_bytes(
+	reinterpret_cast<char*>(&req.client_challenge_ext),
+	sizeof(req.client_challenge_ext));
+    } while (!req.client_challenge_ext);
     std::string error;
     cephx_calc_client_server_challenge(cct, secret, server_challenge,
 				       req.client_challenge, &req.key, error);
@@ -87,6 +94,11 @@ int CephxClientHandler::build_request(bufferlist& bl) const
       ldout(cct, 20) << "cephx_calc_client_server_challenge error: " << error << dendl;
       return -EIO;
     }
+    // for servers that check the whole response (cephx_require_version 3)
+    cephx_calc_client_server_proof(cct, secret, server_challenge,
+				   req.client_challenge, &req.proof,
+				   server_challenge_ext,
+				   req.client_challenge_ext);
 
     req.old_ticket = ticket_handler->ticket;
 
@@ -160,8 +172,10 @@ int CephxClientHandler::handle_response(
       return -EPERM;
     }
     server_challenge = ch.server_challenge;
+    server_challenge_ext = ch.server_challenge_ext;
     ldout(cct, 10) << " got initial server challenge "
-		   << std::hex << server_challenge << std::dec << dendl;
+		   << std::hex << server_challenge << " "
+		   << server_challenge_ext << std::dec << dendl;
     starting = false;
 
     tickets.invalidate_ticket(CEPH_ENTITY_TYPE_AUTH);

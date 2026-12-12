@@ -107,6 +107,20 @@ Prior to nautilus,::
           ``server_challenge`` is vulnerable to MitM attacks. This can be
           considered a DoS filter and little else.
 
+``CephXAuthenticate`` v4 also carries ``proof``, the full
+HMAC-SHA256 that ``key`` folds to 64 bits, and v5 ``client_challenge_ext``,
+64 more random bits of client challenge.  With ``cephx_require_version`` 3
+the monitor sends ``CephxServerChallenge`` v2, which adds
+``server_challenge_ext``, so that both challenges have 128 bits, and the
+proof is then::
+
+  proof = HMAC-SHA256(principal_secret, server_challenge || client_challenge
+                      || server_challenge_ext || client_challenge_ext)
+
+At version 2 and below the monitor keeps sending the v1 challenge (older
+clients and the kernel accept no other length) and the proof leaves the
+extensions out.
+
 The monitor looks up ``principal_secret`` in database, and verifies the key is
 correct.  If ``old_ticket`` is present, verify that it is valid and reuse the
 same ``global_id``. Otherwise, the monitors assign a new ``global_id``::
@@ -292,10 +306,11 @@ When a connection is opened, an "authorizer" payload is sent::
     }
 
     CephxAuthorize msg {
-      u8 2
+      u8 2                    # 3 when answering a 128-bit challenge
       u64 nonce               # random from client
       bool have_challenge = false
       u64 server_challenge_plus_one = 0
+      u64 server_challenge_ext  # v3 only: echoed from the challenge
     }
 
 Note that prior to the Luminous v12.2.6 or Mimic v13.2.2 releases, the
@@ -329,8 +344,14 @@ attacks)::
 where::
 
     CephxAuthorizeChallenge {
+      u8 1                        # 2 with server_challenge_ext
       u64 server_challenge        # random from server
+      u64 server_challenge_ext    # v2 only, random, not 0
     }
+
+With ``cephx_require_version`` 3 (or ``cephx_cluster_require_version``
+for daemons, ``cephx_service_require_version`` for clients) set for the
+service, it sends v2, so that the challenge has 128 bits.
 
 The client decrypts and updates its CephxAuthorize msg accordingly,
 resending most of the same information as before::
@@ -347,15 +368,19 @@ resending most of the same information as before::
 where::
 
     CephxAuthorize msg {
-      u8 2
+      u8 2                             # 3 with server_challenge_ext
       u64 nonce                        # (new) random from client
       bool have_challenge = true
       u64 server_challenge_plus_one    # server_challenge + 1
+      u64 server_challenge_ext         # v3 only, as in the challenge
     }
 
 The server validates the ticket as before, and then also verifies the
 msg nonce has it's challenge + 1, confirming this is a live
-authentication attempt (not a replay).
+authentication attempt (not a replay).  After a 128-bit challenge it also
+requires the echoed ``server_challenge_ext``, even if the required version
+was lowered in between; older clients ignore the extension and are
+refused.
 
 Finally, the server responds with a reply that proves its authenticity
 to the client.  It also includes some entropy to use for encryption of
