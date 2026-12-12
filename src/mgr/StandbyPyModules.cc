@@ -15,14 +15,19 @@
 #include "StandbyPyModules.h"
 
 #include "common/Finisher.h"
+#include "common/config_proxy.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "global/global_context.h"
 
 #include "mgr/MgrContext.h"
 #include "mgr/Gil.h"
 
 // For ::mgr_store_prefix
 #include "PyModuleRegistry.h"
+
+#include <chrono>
+#include <future>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -43,33 +48,41 @@ StandbyPyModules::StandbyPyModules(
   state.set_mgr_map(mgr_map_);
 }
 
-// FIXME: completely identical to ActivePyModules
-void StandbyPyModules::shutdown()
+std::set<std::string> StandbyPyModules::shutdown()
 {
-  std::lock_guard locker(lock);
+  const auto timeout =
+      g_conf().get_val<std::chrono::seconds>("mgr_module_shutdown_timeout");
 
-  // Signal modules to drop out of serve() and/or tear down resources
-  for (auto &i : modules) {
-    auto module = i.second.get();
-    const auto& name = i.first;
-    dout(10) << "waiting for module " << name << " to shutdown" << dendl;
-    lock.unlock();
-    module->shutdown();
-    lock.lock();
-    dout(10) << "module " << name << " shutdown" << dendl;
+  // Signal all modules first so they wind down in parallel, then wait
+  // for all of them against one deadline. Don't hold our lock while
+  // waiting: module shutdown() code may call back into us.
+  std::map<std::string, std::future<void>> pending;
+  {
+    std::lock_guard l(lock);
+    for (auto& [name, module] : modules) {
+      dout(10) << "shutting down module " << name << dendl;
+      pending.emplace(name, module->start_shutdown());
+    }
   }
 
-  // For modules implementing serve(), finish the threads where we
-  // were running that.
-  for (auto &i : modules) {
-    lock.unlock();
-    dout(10) << "joining thread for module " << i.first << dendl;
-    i.second->thread.join();
-    dout(10) << "joined thread for module " << i.first << dendl;
-    lock.lock();
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  std::set<std::string> abandoned;
+  for (auto& [name, fut] : pending) {
+    if (fut.wait_until(deadline) == std::future_status::timeout) {
+      derr << "module " << name << " shutdown() did not finish within "
+           << timeout.count() << "s; abandoning it" << dendl;
+      abandoned.insert(name);
+    } else {
+      dout(10) << "module " << name << " shutdown" << dendl;
+    }
   }
 
-  modules.clear();
+  // Keep abandoned modules: their code may still be running.
+  std::lock_guard l(lock);
+  std::erase_if(modules, [&abandoned](const auto& m) {
+    return !abandoned.contains(m.first);
+  });
+  return abandoned;
 }
 
 void StandbyPyModules::start_one(PyModuleRef py_module)

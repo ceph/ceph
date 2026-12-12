@@ -18,10 +18,14 @@
 
 #include "PyModule.h"
 
+#include "common/config_proxy.h"
 #include "common/debug.h"
+#include "global/global_context.h"
 #include "mgr/Gil.h"
 
 #include "PyModuleRunner.h"
+
+#include <future>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -80,25 +84,34 @@ int PyModuleRunner::serve()
   return r;
 }
 
-void PyModuleRunner::shutdown()
+std::future<void> PyModuleRunner::start_shutdown()
 {
   ceph_assert(pClassInstance != nullptr);
 
-  Gil gil(py_module->pMyThreadState, true);
+  // Run the call and the serve() thread join off this thread so a hung
+  // module cannot block the caller (e.g. standby->active promotion).
+  std::packaged_task<void()> task([this] {
+    {
+      Gil gil(py_module->pMyThreadState, true);
+      auto pValue = PyObject_CallMethod(pClassInstance,
+          const_cast<char*>("shutdown"), nullptr);
+      if (pValue != nullptr) {
+        Py_DECREF(pValue);
+      } else {
+        derr << "Failed to invoke shutdown() on " << get_name() << dendl;
+        derr << handle_pyerror(true, get_name(), "PyModuleRunner::shutdown") << dendl;
+      }
+    }
+    thread.join();
+  });
+  auto fut = task.get_future();
+  make_named_thread("mgr-mod-stop", std::move(task)).detach();
 
-  auto pValue = PyObject_CallMethod(pClassInstance,
-      const_cast<char*>("shutdown"), nullptr);
-
-  if (pValue != NULL) {
-    Py_DECREF(pValue);
-  } else {
-    derr << "Failed to invoke shutdown() on " << get_name() << dendl;
-    derr << handle_pyerror(true, get_name(), "PyModuleRunner::shutdown") << dendl;
-  }
   if (py_module->perfcounter) {
     py_module->perfcounter->set(py_module->l_pym_alive, 0);
   }
   dead = true;
+  return fut;
 }
 
 void PyModuleRunner::log(const std::string &record)
