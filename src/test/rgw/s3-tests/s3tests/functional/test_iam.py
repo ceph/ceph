@@ -3145,3 +3145,101 @@ def test_get_account_summary_policy(iam_root):
   assert 'UsersQuota' in summary
   assert 'GroupsQuota' in summary
   assert 'AccessKeysPerUserQuota' in summary
+
+@pytest.mark.iam_account
+def test_delete_role_race_with_policy_write(iam_root):
+  """Regression test for https://tracker.ceph.com/issues/81345 and #81346:
+  DeleteRole racing PutRolePolicy/AttachRolePolicy must never both succeed,
+  and a racing policy write must never return EntityAlreadyExists."""
+  import concurrent.futures
+  import threading
+
+  path = get_iam_path_prefix()
+  trust = json.dumps({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"AWS": "*"},
+      "Action": ["sts:AssumeRole"],
+    }],
+  })
+  perm = json.dumps({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": "*",
+    }],
+  })
+  managed_arn = "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"
+
+  c_del = get_iam_root_client()
+  c_pol = get_iam_root_client()
+
+  for i in range(60):
+    role_name = make_iam_name(f'race-role-{i}-')
+    iam_root.create_role(
+      RoleName=role_name,
+      Path=path,
+      AssumeRolePolicyDocument=trust,
+    )
+    barrier = threading.Barrier(2)
+
+    def do_delete():
+      barrier.wait()
+      try:
+        c_del.delete_role(RoleName=role_name)
+        return (200, None)
+      except ClientError as exc:
+        return _get_status_and_error_code(exc.response)
+
+    def do_policy():
+      barrier.wait()
+      try:
+        if i % 2 == 0:
+          c_pol.put_role_policy(
+            RoleName=role_name,
+            PolicyName='p1',
+            PolicyDocument=perm,
+          )
+        else:
+          c_pol.attach_role_policy(
+            RoleName=role_name,
+            PolicyArn=managed_arn,
+          )
+        return (200, None)
+      except ClientError as exc:
+        return _get_status_and_error_code(exc.response)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+      f_del = pool.submit(do_delete)
+      f_pol = pool.submit(do_policy)
+      del_res = f_del.result()
+      pol_res = f_pol.result()
+
+    try:
+      # #81345: DeleteRole and PutRolePolicy/AttachRolePolicy must never both succeed
+      assert not (del_res[0] == 200 and pol_res[0] == 200), (
+        f"round {i}: DeleteRole and policy write both succeeded (role deleted with policy!)"
+      )
+      # #81346: racing policy write must never return EntityAlreadyExists
+      assert pol_res[1] != 'EntityAlreadyExists', (
+        f"round {i}: policy write returned unexpected {pol_res}"
+      )
+      if del_res[0] != 200:
+        assert del_res == (409, 'DeleteConflict'), f"round {i}: unexpected delete result {del_res}"
+      if pol_res[0] != 200:
+        assert pol_res == (404, 'NoSuchEntity'), f"round {i}: unexpected policy result {pol_res}"
+    finally:
+      try:
+        iam_root.delete_role_policy(RoleName=role_name, PolicyName='p1')
+      except ClientError:
+        pass
+      try:
+        iam_root.detach_role_policy(RoleName=role_name, PolicyArn=managed_arn)
+      except ClientError:
+        pass
+      try:
+        iam_root.delete_role(RoleName=role_name)
+      except ClientError:
+        pass
