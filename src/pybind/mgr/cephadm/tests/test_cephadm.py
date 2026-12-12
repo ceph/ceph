@@ -212,7 +212,7 @@ class TestCephadm(object):
             ("https://[2001:0db8:85a3::8a2e:0370:7334]/prometheus", "prometheus multi-cluster targets updated"),  # Valid IPv6 without port
         ]
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), CephadmOrchestrator.apply_prometheus, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), host='test'):
                 for url, expected_output in test_cases:
                     c = cephadm_module.set_prometheus_target(url)
                     assert wait(cephadm_module, c) == expected_output
@@ -227,7 +227,7 @@ class TestCephadm(object):
             ("http://[fe80:2030:31:24]:9090", "Invalid url. 'fe80:2030:31:24' does not appear to be an IPv4 or IPv6 address")  # Invalid IPv6
         ]
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), CephadmOrchestrator.apply_prometheus, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), host='test'):
                 for url, expected_output in test_cases:
                     c = cephadm_module.set_prometheus_target(url)
                     assert wait(cephadm_module, c) == expected_output
@@ -432,7 +432,7 @@ class TestCephadm(object):
                 ]
 
                 with with_service(cephadm_module, ServiceSpec('rgw', 'r.z'),
-                                  CephadmOrchestrator.apply_rgw, 'test', status_running=True):
+                                  host='test', status_running=True):
                     make_daemons_running(cephadm_module, 'mds.name')
 
                     c = cephadm_module.describe_service()
@@ -469,9 +469,9 @@ class TestCephadm(object):
         with with_host(cephadm_module, 'host1'):
             with with_host(cephadm_module, 'host2'):
                 with with_service(cephadm_module, ServiceSpec('mgr', placement=PlacementSpec(count=2)),
-                                  CephadmOrchestrator.apply_mgr, '', status_running=True):
+                                  status_running=True):
                     with with_service(cephadm_module, MDSSpec('mds', 'test-id', placement=PlacementSpec(count=2)),
-                                      CephadmOrchestrator.apply_mds, '', status_running=True):
+                                      status_running=True):
 
                         # with no service-type. Should provide info fot both services
                         c = cephadm_module.describe_service()
@@ -721,7 +721,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.module.HostCache.save_host")
     def test_daemon_check(self, _save_host, cephadm_module: CephadmOrchestrator, action):
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='grafana'), CephadmOrchestrator.apply_grafana, 'test') as d_names:
+            with with_service(cephadm_module, ServiceSpec(service_type='grafana'), host='test') as d_names:
                 [daemon_name] = d_names
 
                 cephadm_module._schedule_daemon_action(daemon_name, action)
@@ -745,8 +745,7 @@ class TestCephadm(object):
             with with_service(
                 cephadm_module,
                 ServiceSpec(service_type='grafana'),
-                CephadmOrchestrator.apply_grafana,
-                'test',
+                host='test',
             ) as d_names:
                 [daemon_name] = d_names
 
@@ -784,8 +783,7 @@ class TestCephadm(object):
             with with_service(
                 cephadm_module,
                 ServiceSpec(service_type='grafana'),
-                CephadmOrchestrator.apply_grafana,
-                'test',
+                host='test',
             ) as d_names:
                 [daemon_name] = d_names
 
@@ -840,8 +838,7 @@ class TestCephadm(object):
             with with_service(
                 cephadm_module,
                 ServiceSpec(service_type='grafana'),
-                CephadmOrchestrator.apply_grafana,
-                'test',
+                host='test',
             ) as d_names:
                 [daemon_name] = d_names
 
@@ -1009,7 +1006,7 @@ class TestCephadm(object):
                 }
             )
 
-            with with_service(cephadm_module, ServiceSpec(service_type='mon'), CephadmOrchestrator.apply_mon, 'test') as d_names:
+            with with_service(cephadm_module, ServiceSpec(service_type='mon'), host='test') as d_names:
                 [daemon_name] = d_names
 
                 cephadm_module._set_extra_ceph_conf('[mon]\nk=v')
@@ -1072,7 +1069,7 @@ class TestCephadm(object):
                 }
             )
 
-            with with_service(cephadm_module, ServiceSpec(service_type='mon', crush_locations={'test': ['datacenter=a', 'rack=2']}), CephadmOrchestrator.apply_mon, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='mon', crush_locations={'test': ['datacenter=a', 'rack=2']}), host='test'):
                 _run_cephadm.assert_called_with(
                     'test',
                     'mon.test',
@@ -1111,7 +1108,7 @@ class TestCephadm(object):
     def test_extra_container_args(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='crash', extra_container_args=['--cpus=2', '--quiet']), CephadmOrchestrator.apply_crash):
+            with with_service(cephadm_module, ServiceSpec(service_type='crash', extra_container_args=['--cpus=2', '--quiet'])):
                 _run_cephadm.assert_called_with(
                     'test',
                     'crash.test',
@@ -1159,7 +1156,7 @@ class TestCephadm(object):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         host = 'node1.example.org'
         with with_host(cephadm_module, host):
-            with with_service(cephadm_module, ServiceSpec(service_type='crash'), CephadmOrchestrator.apply_crash):
+            with with_service(cephadm_module, ServiceSpec(service_type='crash')):
                 deploys = [
                     call for call in _run_cephadm.call_args_list
                     if len(call.args) >= 3
@@ -1182,8 +1179,7 @@ class TestCephadm(object):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         with with_host(cephadm_module, 'test'):
             with with_service(cephadm_module, ServiceSpec(service_type='node-exporter',
-                              extra_entrypoint_args=['--collector.textfile.directory=/var/lib/node_exporter/textfile_collector', '--some-other-arg']),
-                              CephadmOrchestrator.apply_node_exporter):
+                              extra_entrypoint_args=['--collector.textfile.directory=/var/lib/node_exporter/textfile_collector', '--some-other-arg'])):
                 _run_cephadm.assert_called_with(
                     'test',
                     'node-exporter.test',
@@ -1226,8 +1222,7 @@ class TestCephadm(object):
         with with_host(cephadm_module, 'test'):
             with with_service(cephadm_module, ServiceSpec(service_type='node-exporter',
                               extra_entrypoint_args=['--collector.textfile.directory=/var/lib/node_exporter/textfile_collector', '--some-other-arg'],
-                              extra_container_args=['--cpus=2', '--quiet']),
-                              CephadmOrchestrator.apply_node_exporter):
+                              extra_container_args=['--cpus=2', '--quiet'])):
                 _run_cephadm.assert_called_with(
                     'test',
                     'node-exporter.test',
@@ -1277,8 +1272,7 @@ class TestCephadm(object):
         with with_host(cephadm_module, 'test'):
             with with_service(cephadm_module, ServiceSpec(service_type='node-exporter',
                               extra_entrypoint_args=['--entrypoint-arg-with-value value', '--some-other-arg   3'],
-                              extra_container_args=['--cpus    2', '--container-arg-with-value value']),
-                              CephadmOrchestrator.apply_node_exporter):
+                              extra_container_args=['--cpus    2', '--container-arg-with-value value'])):
                 _run_cephadm.assert_called_with(
                     'test',
                     'node-exporter.test',
@@ -1344,7 +1338,7 @@ class TestCephadm(object):
         ]
         tc_joined = '\n'.join(test_cert)
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='crash', custom_configs=configs), CephadmOrchestrator.apply_crash):
+            with with_service(cephadm_module, ServiceSpec(service_type='crash', custom_configs=configs)):
                 _run_cephadm(
                     'test',
                     'crash.test',
@@ -1386,7 +1380,7 @@ class TestCephadm(object):
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     def test_daemon_check_post(self, cephadm_module: CephadmOrchestrator):
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='grafana'), CephadmOrchestrator.apply_grafana, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='grafana'), host='test'):
 
                 # Make sure, _check_daemons does a redeploy due to monmap change:
                 cephadm_module.mock_store_set('_ceph_get', 'mon_map', {
@@ -1404,14 +1398,14 @@ class TestCephadm(object):
                         {'prefix': 'dashboard set-grafana-api-url', 'value': 'https://host_fqdn:3000'},
                         None)
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), CephadmOrchestrator.apply_prometheus, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='prometheus'), host='test'):
                 with mock.patch("cephadm.module.CephadmOrchestrator.mon_command") as _mon_cmd:
                     CephadmServe(cephadm_module)._check_daemons()
                     _mon_cmd.assert_any_call(
                         {'prefix': 'dashboard set-prometheus-api-host', 'value': 'http://host_fqdn:9095'},
                         None)
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, ServiceSpec(service_type='alertmanager'), CephadmOrchestrator.apply_alertmanager, 'test'):
+            with with_service(cephadm_module, ServiceSpec(service_type='alertmanager'), host='test'):
                 with mock.patch("cephadm.module.CephadmOrchestrator.mon_command") as _mon_cmd:
                     CephadmServe(cephadm_module)._check_daemons()
                     _mon_cmd.assert_any_call(
@@ -1424,7 +1418,7 @@ class TestCephadm(object):
         # https://tracker.ceph.com/issues/52866
         with with_host(cephadm_module, 'test1'):
             with with_host(cephadm_module, 'test2'):
-                with with_service(cephadm_module, IscsiServiceSpec(service_id='foobar', pool='pool', placement=PlacementSpec(host_pattern='*')), CephadmOrchestrator.apply_iscsi, 'test'):
+                with with_service(cephadm_module, IscsiServiceSpec(service_id='foobar', pool='pool', placement=PlacementSpec(host_pattern='*')), host='test'):
 
                     CephadmServe(cephadm_module)._apply_all_services()
                     assert len(cephadm_module.cache.get_daemons_by_type('iscsi')) == 2
@@ -2792,18 +2786,18 @@ class TestCephadm(object):
             ], error_ok=True)
 
     @pytest.mark.parametrize(
-        "spec, meth",
+        "spec",
         [
-            (ServiceSpec('mgr'), CephadmOrchestrator.apply_mgr),
-            (ServiceSpec('crash'), CephadmOrchestrator.apply_crash),
-            (ServiceSpec('prometheus'), CephadmOrchestrator.apply_prometheus),
-            (ServiceSpec('grafana'), CephadmOrchestrator.apply_grafana),
-            (ServiceSpec('node-exporter'), CephadmOrchestrator.apply_node_exporter),
-            (ServiceSpec('alertmanager'), CephadmOrchestrator.apply_alertmanager),
-            (ServiceSpec('rbd-mirror'), CephadmOrchestrator.apply_rbd_mirror),
-            (ServiceSpec('cephfs-mirror'), CephadmOrchestrator.apply_rbd_mirror),
-            (ServiceSpec('mds', service_id='fsname'), CephadmOrchestrator.apply_mds),
-            (ServiceSpec(
+            ServiceSpec('mgr'),
+            ServiceSpec('crash'),
+            ServiceSpec('prometheus'),
+            ServiceSpec('grafana'),
+            ServiceSpec('node-exporter'),
+            ServiceSpec('alertmanager'),
+            ServiceSpec('rbd-mirror'),
+            ServiceSpec('cephfs-mirror'),
+            ServiceSpec('mds', service_id='fsname'),
+            ServiceSpec(
                 'mds', service_id='fsname',
                 placement=PlacementSpec(
                     hosts=[HostPlacementSpec(
@@ -2812,9 +2806,9 @@ class TestCephadm(object):
                         network=''
                     )]
                 )
-            ), CephadmOrchestrator.apply_mds),
-            (RGWSpec(service_id='foo'), CephadmOrchestrator.apply_rgw),
-            (RGWSpec(
+            ),
+            RGWSpec(service_id='foo'),
+            RGWSpec(
                 service_id='bar',
                 rgw_realm='realm', rgw_zone='zone',
                 placement=PlacementSpec(
@@ -2824,17 +2818,17 @@ class TestCephadm(object):
                         network=''
                     )]
                 )
-            ), CephadmOrchestrator.apply_rgw),
-            (NFSServiceSpec(
+            ),
+            NFSServiceSpec(
                 service_id='name',
-            ), CephadmOrchestrator.apply_nfs),
-            (IscsiServiceSpec(
+            ),
+            IscsiServiceSpec(
                 service_id='name',
                 pool='pool',
                 api_user='user',
                 api_password='password'
-            ), CephadmOrchestrator.apply_iscsi),
-            (CustomContainerSpec(
+            ),
+            CustomContainerSpec(
                 service_id='hello-world',
                 image='quay.io/hello-world/hello-world:latest',
                 uid=65534,
@@ -2855,16 +2849,16 @@ class TestCephadm(object):
                 args=['--no-healthcheck'],
                 envs=['SECRET=password'],
                 ports=[8080, 8443]
-            ), CephadmOrchestrator.apply_container),
+            ),
         ]
     )
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     @mock.patch("cephadm.services.nfs.NFSService.run_grace_tool", mock.MagicMock())
     @mock.patch("cephadm.services.nfs.NFSService.create_rados_config_obj", mock.MagicMock())
     @mock.patch("cephadm.services.nfs.NFSService.purge", mock.MagicMock())
-    def test_apply_save(self, spec: ServiceSpec, meth, cephadm_module: CephadmOrchestrator):
+    def test_apply_save(self, spec: ServiceSpec, cephadm_module: CephadmOrchestrator):
         with with_host(cephadm_module, 'test'):
-            with with_service(cephadm_module, spec, meth, 'test'):
+            with with_service(cephadm_module, spec, host='test'):
                 pass
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
@@ -2895,8 +2889,8 @@ class TestCephadm(object):
             config={'test': 'foo'}
         )
         with with_host(cephadm_module, 'host1'), with_host(cephadm_module, 'host2'):
-            c = cephadm_module.apply_mds(spec)
-            out = wait(cephadm_module, c)
+            c = cephadm_module.apply([spec])
+            [out] = wait(cephadm_module, c)
             match_glob(out, "Scheduled mds.fsname update...")
             CephadmServe(cephadm_module)._apply_all_services()
 
@@ -2906,8 +2900,8 @@ class TestCephadm(object):
 
             ok_to_stop.side_effect = False
 
-            c = cephadm_module.apply_mds(spec)
-            out = wait(cephadm_module, c)
+            c = cephadm_module.apply([spec])
+            [out] = wait(cephadm_module, c)
             match_glob(out, "Scheduled mds.fsname update...")
             CephadmServe(cephadm_module)._apply_all_services()
 
