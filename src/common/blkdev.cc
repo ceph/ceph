@@ -560,7 +560,7 @@ static int block_device_run_vendor_nvme(
   // sudoers.d/ceph-smartctl only lets the ceph user run the helper, which
   // validates its arguments and execs the fixed nvme command line
   SubProcessTimed nvmecli(
-    "sudo", SubProcess::CLOSE, SubProcess::PIPE, SubProcess::CLOSE,
+    "sudo", SubProcess::CLOSE, SubProcess::PIPE, SubProcess::PIPE,
     timeout);
   nvmecli.add_cmd_args(
     BLOCK_DEVICE_HEALTH_HELPER,
@@ -576,10 +576,11 @@ static int block_device_run_vendor_nvme(
 
   bufferlist output;
   ret = output.read_fd(nvmecli.get_stdout(), 100*1024);
+  bufferlist errbl;
+  // Drain stderr before join(); join() closes the pipe fds.
+  errbl.read_fd(nvmecli.get_stderr(), 100 * 1024);
   if (ret < 0) {
-    bufferlist err;
-    err.read_fd(nvmecli.get_stderr(), 100 * 1024);
-    *result = std::string("failed to execute nvme: ") + err.to_str();
+    *result = std::string("failed to execute nvme: ") + errbl.to_str();
   } else {
     ret = 0;
     *result = output.to_str();
@@ -587,6 +588,9 @@ static int block_device_run_vendor_nvme(
 
   if (nvmecli.join() != 0) {
     *result = std::string("nvme returned an error: ") + nvmecli.err();
+    if (!errbl.to_str().empty()) {
+      *result += "\nstderr:\n" + errbl.to_str();
+    }
     return -EINVAL;
   }
 
@@ -630,7 +634,7 @@ static int block_device_run_smartctl(const string& devname, int timeout,
   // sudoers.d/ceph-smartctl only lets the ceph user run the helper, which
   // validates the device path and execs `smartctl -x --json=o <dev>`
   SubProcessTimed smartctl(
-    "sudo", SubProcess::CLOSE, SubProcess::PIPE, SubProcess::CLOSE,
+    "sudo", SubProcess::CLOSE, SubProcess::PIPE, SubProcess::PIPE,
     timeout);
   smartctl.add_cmd_args(
     BLOCK_DEVICE_HEALTH_HELPER,
@@ -646,6 +650,9 @@ static int block_device_run_smartctl(const string& devname, int timeout,
 
   bufferlist output;
   ret = output.read_fd(smartctl.get_stdout(), 100*1024);
+  bufferlist errbl;
+  // Drain stderr before join(); join() closes the pipe fds.
+  errbl.read_fd(smartctl.get_stderr(), 100 * 1024);
   if (ret < 0) {
     *result = std::string("failed read smartctl output: ") + cpp_strerror(-ret);
   } else {
@@ -664,7 +671,8 @@ static int block_device_run_smartctl(const string& devname, int timeout,
   // Bit 7: The device self-test log contains records of errors.  [ATA only] Failed self-tests outdated by a newer successful extended self-test are ignored.
   if (joinerr & 3) {
     *result = "smartctl returned an error ("s + stringify(joinerr) +
-      "): stderr:\n"s + smartctl.err() + "\nstdout:\n"s + *result;
+      "): stderr:\n"s + errbl.to_str() + "\n"s + smartctl.err() +
+      "\nstdout:\n"s + *result;
     return -EINVAL;
   }
 
