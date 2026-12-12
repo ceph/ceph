@@ -2,10 +2,9 @@
  Monitor Command API
 ====================
 
-This page lists the admin commands that Monitors and Managers expose through
-``ceph tell`` / ``ceph daemon`` style interfaces. The tables below are
-generated from the command tables in the Ceph source so that the published
-docs stay aligned with the binary.
+This page lists Monitor and Manager admin commands exposed through
+``ceph tell`` / ``ceph daemon`` admin socket interfaces. The tables below are
+generated from the command tables in the Ceph source.
 
 - Manager module commands come from ``src/pybind/mgr``.
 - Built-in Monitor and Manager commands come from
