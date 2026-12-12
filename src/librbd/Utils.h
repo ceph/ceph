@@ -264,6 +264,22 @@ int create_ioctx(librados::IoCtx& src_io_ctx, const std::string& pool_desc,
                  const std::optional<std::string>& pool_namespace,
                  librados::IoCtx* dst_io_ctx);
 
+/**
+ * The id to store and compare for a pool across a pool migration.
+ *
+ * After a pool migration the old pool id is a source stub and the pool's
+ * name gives the migration target's id, so an IoCtx opened by name has
+ * another id than the one in the headers written before the migration.
+ * Both map to the root of the migration chain, which is returned here (the
+ * pool's own id outside a migration chain, or if the lookup fails).
+ */
+int64_t get_pool_migration_root(librados::IoCtx& io_ctx, int64_t pool_id);
+inline int64_t get_pool_migration_root(librados::IoCtx& io_ctx) {
+  return get_pool_migration_root(io_ctx, io_ctx.get_id());
+}
+/// true if two pool ids are one pool or pools of one migration chain
+bool is_same_pool(librados::IoCtx& io_ctx, int64_t pool_a, int64_t pool_b);
+
 int snap_create_flags_api_to_internal(CephContext *cct, uint32_t api_flags,
                                       uint64_t *internal_flags);
 

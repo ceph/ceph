@@ -174,7 +174,11 @@ void CloneRequest<I>::handle_open_parent(int r) {
   }
 
   m_parent_snap_id = m_parent_image_ctx->snap_id;
-  m_pspec = {m_parent_io_ctx.get_id(), m_parent_io_ctx.get_namespace(),
+  // the chain root id of the parent's pool: after a pool migration a pool
+  // opened by name has the migration target's id (see
+  // util::get_pool_migration_root())
+  m_pspec = {util::get_pool_migration_root(m_parent_io_ctx),
+             m_parent_io_ctx.get_namespace(),
              m_parent_image_id, m_parent_snap_id};
   validate_parent();
 }

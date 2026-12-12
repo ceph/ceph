@@ -168,6 +168,22 @@ int create_ioctx(librados::IoCtx& src_io_ctx, const std::string& pool_desc,
   return 0;
 }
 
+int64_t get_pool_migration_root(librados::IoCtx& io_ctx, int64_t pool_id) {
+  librados::Rados rados(io_ctx);
+  int64_t root;
+  if (pool_id < 0 || rados.pool_get_migration_root(pool_id, &root) < 0) {
+    return pool_id;
+  }
+  return root;
+}
+
+bool is_same_pool(librados::IoCtx& io_ctx, int64_t pool_a, int64_t pool_b) {
+  return pool_a == pool_b ||
+    (pool_a >= 0 && pool_b >= 0 &&
+     get_pool_migration_root(io_ctx, pool_a) ==
+       get_pool_migration_root(io_ctx, pool_b));
+}
+
 int snap_create_flags_api_to_internal(CephContext *cct, uint32_t api_flags,
                                       uint64_t *internal_flags) {
   *internal_flags = 0;

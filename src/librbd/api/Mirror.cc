@@ -482,7 +482,10 @@ int Mirror<I>::image_enable(I *ictx, mirror_image_mode_t mode,
     std::shared_lock image_locker{ictx->image_lock};
     ImageCtx *parent = ictx->parent;
     if (parent) {
-      if (parent->md_ctx.get_id() != ictx->md_ctx.get_id() ||
+      // the parent is opened by the id in the child's header, the child by
+      // name, so after a pool migration one pool has two ids
+      if (!util::is_same_pool(ictx->md_ctx, parent->md_ctx.get_id(),
+                              ictx->md_ctx.get_id()) ||
           !relax_same_pool_parent_check) {
         cls::rbd::MirrorImage mirror_image_internal;
         r = cls_client::mirror_image_get(&(parent->md_ctx), parent->id,

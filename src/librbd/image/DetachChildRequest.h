@@ -73,6 +73,7 @@ private:
 
   librados::IoCtx m_parent_io_ctx;
   cls::rbd::ParentImageSpec m_parent_spec;
+  int64_t m_child_pool_id = -1;
   std::string m_parent_header_name;
 
   cls::rbd::SnapshotNamespace m_parent_snap_namespace;

@@ -48,7 +48,8 @@ void AttachChildRequest<I>::v1_add_child() {
   ldout(m_cct, 15) << dendl;
 
   librados::ObjectWriteOperation op;
-  cls_client::add_child(&op, {m_parent_image_ctx->md_ctx.get_id(), "",
+  cls_client::add_child(&op, {util::get_pool_migration_root(
+                                m_parent_image_ctx->md_ctx), "",
                               m_parent_image_ctx->id,
                               m_parent_snap_id}, m_image_ctx->id);
 
@@ -118,7 +119,8 @@ void AttachChildRequest<I>::v1_remove_child_from_old_parent() {
   ldout(m_cct, 15) << dendl;
 
   librados::ObjectWriteOperation op;
-  cls_client::remove_child(&op, {m_old_parent_image_ctx->md_ctx.get_id(),
+  cls_client::remove_child(&op, {util::get_pool_migration_root(
+                                   m_old_parent_image_ctx->md_ctx),
                                  m_old_parent_image_ctx->md_ctx.get_namespace(),
                                  m_old_parent_image_ctx->id,
                                  m_old_parent_snap_id}, m_image_ctx->id);
@@ -180,7 +182,7 @@ void AttachChildRequest<I>::v2_child_attach() {
 
   librados::ObjectWriteOperation op;
   cls_client::child_attach(&op, m_parent_snap_id,
-                           {m_image_ctx->md_ctx.get_id(),
+                           {util::get_pool_migration_root(m_image_ctx->md_ctx),
                             m_image_ctx->md_ctx.get_namespace(),
                             m_image_ctx->id});
 
@@ -222,7 +224,7 @@ void AttachChildRequest<I>::v2_child_detach_from_old_parent() {
 
   librados::ObjectWriteOperation op;
   cls_client::child_detach(&op, m_old_parent_snap_id,
-                           {m_image_ctx->md_ctx.get_id(),
+                           {util::get_pool_migration_root(m_image_ctx->md_ctx),
                             m_image_ctx->md_ctx.get_namespace(),
                             m_image_ctx->id});
 

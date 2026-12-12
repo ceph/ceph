@@ -29,6 +29,7 @@ namespace {
 
 typedef std::pair<int64_t, std::string> Pool;
 typedef std::vector<Pool> Pools;
+typedef std::vector<cls::rbd::ParentImageSpec> ParentImageSpecs;
 
 template <typename I>
 std::ostream& operator<<(std::ostream& os,
@@ -56,11 +57,13 @@ std::ostream& operator<<(std::ostream& os,
 template <typename I>
 class C_ScanPoolChildren : public C_AsyncObjectThrottle<I> {
 public:
+  // one op for each pool and parent spec: idx runs over pspecs x pools
   C_ScanPoolChildren(AsyncObjectThrottle<I> &throttle, I *image_ctx,
-                     const cls::rbd::ParentImageSpec &pspec, const Pools &pools,
-                     size_t pool_idx)
-    : C_AsyncObjectThrottle<I>(throttle, *image_ctx), m_pspec(pspec),
-      m_pool(pools[pool_idx]) {
+                     const ParentImageSpecs &pspecs, const Pools &pools,
+                     size_t idx)
+    : C_AsyncObjectThrottle<I>(throttle, *image_ctx),
+      m_pspec(pspecs[idx / pools.size()]),
+      m_pool(pools[idx % pools.size()]) {
   }
 
   int send() override {
@@ -253,17 +256,28 @@ void SnapshotUnprotectRequest<I>::send_scan_pool_children() {
   std::list<Pool> pool_list;
   rados.pool_list2(pool_list);
 
-  cls::rbd::ParentImageSpec pspec(image_ctx.md_ctx.get_id(),
-                                  image_ctx.md_ctx.get_namespace(),
-                                  image_ctx.id, m_snap_id);
+  // v1 children are recorded under the parent pool's id at clone time: the
+  // chain root id since pool migration, the pool's own id before. After a
+  // pool migration an image opened by name has the migration target's id,
+  // so look under both.
+  ParentImageSpecs pspecs;
+  pspecs.emplace_back(util::get_pool_migration_root(image_ctx.md_ctx),
+                      image_ctx.md_ctx.get_namespace(), image_ctx.id,
+                      m_snap_id);
+  if (pspecs.front().pool_id != image_ctx.md_ctx.get_id()) {
+    pspecs.emplace_back(image_ctx.md_ctx.get_id(),
+                        image_ctx.md_ctx.get_namespace(), image_ctx.id,
+                        m_snap_id);
+  }
   Pools pools(pool_list.begin(), pool_list.end());
 
   Context *ctx = this->create_callback_context();
   typename AsyncObjectThrottle<I>::ContextFactory context_factory(
     boost::lambda::bind(boost::lambda::new_ptr<C_ScanPoolChildren<I> >(),
-      boost::lambda::_1, &image_ctx, pspec, pools, boost::lambda::_2));
+      boost::lambda::_1, &image_ctx, pspecs, pools, boost::lambda::_2));
   AsyncObjectThrottle<I> *throttle = new AsyncObjectThrottle<I>(
-    nullptr, image_ctx, context_factory, ctx, NULL, 0, pools.size());
+    nullptr, image_ctx, context_factory, ctx, NULL, 0,
+    pools.size() * pspecs.size());
   throttle->start_ops(
     image_ctx.config.template get_val<uint64_t>("rbd_concurrent_management_ops"));
 }

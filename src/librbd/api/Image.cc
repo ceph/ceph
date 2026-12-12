@@ -384,6 +384,17 @@ int Image<I>::list_descendants(
 
   librados::Rados rados(ictx->md_ctx);
 
+  // v1 children are recorded under the parent pool's id at clone time: the
+  // chain root id since pool migration, the pool's own id before. After a
+  // pool migration an image opened by name has the migration target's id.
+  std::set<int64_t> v1_parent_pool_ids{
+    parent_spec.pool_id,
+    librbd::util::get_pool_migration_root(ictx->md_ctx, parent_spec.pool_id)};
+  if (librbd::util::is_same_pool(ictx->md_ctx, parent_spec.pool_id,
+                                 ictx->md_ctx.get_id())) {
+    v1_parent_pool_ids.insert(ictx->md_ctx.get_id());
+  }
+
   // search all pools for clone v1 children dependent on this snapshot
   std::list<std::pair<int64_t, std::string> > pools;
   int r = rados.pool_list2(pools);
@@ -418,12 +429,17 @@ int Image<I>::list_descendants(
     }
 
     std::set<std::string> image_ids;
-    r = cls_client::get_children(&ioctx, RBD_CHILDREN, parent_spec,
-                                 image_ids);
-    if (r < 0 && r != -ENOENT) {
-      lderr(cct) << "error reading list of children from pool " << it.second
-                 << dendl;
-      return r;
+    for (auto pool_id : v1_parent_pool_ids) {
+      auto spec = parent_spec;
+      spec.pool_id = pool_id;
+      std::set<std::string> ids;
+      r = cls_client::get_children(&ioctx, RBD_CHILDREN, spec, ids);
+      if (r < 0 && r != -ENOENT) {
+        lderr(cct) << "error reading list of children from pool " << it.second
+                   << dendl;
+        return r;
+      }
+      image_ids.insert(ids.begin(), ids.end());
     }
 
     for (auto& image_id : image_ids) {

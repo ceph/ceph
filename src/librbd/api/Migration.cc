@@ -1953,14 +1953,18 @@ int Migration<I>::relink_child(I *from_image_ctx, I *to_image_ctx,
     }
   }
 
+  // the child's header has the parent pool's id at clone time, and an image
+  // opened by name has the migration target's id after a pool migration
   if (migration_abort &&
-      parent_spec.pool_id == to_image_ctx->md_ctx.get_id() &&
+      util::is_same_pool(to_image_ctx->md_ctx, parent_spec.pool_id,
+                         to_image_ctx->md_ctx.get_id()) &&
       parent_spec.pool_namespace == to_image_ctx->md_ctx.get_namespace() &&
       parent_spec.image_id == to_image_ctx->id &&
       parent_spec.snap_id == to_snap_id) {
     ldout(m_cct, 10) << "no need for parent re-attach" << dendl;
   } else {
-    if (parent_spec.pool_id != from_image_ctx->md_ctx.get_id() ||
+    if (!util::is_same_pool(from_image_ctx->md_ctx, parent_spec.pool_id,
+                            from_image_ctx->md_ctx.get_id()) ||
         parent_spec.pool_namespace != from_image_ctx->md_ctx.get_namespace() ||
         parent_spec.image_id != from_image_ctx->id ||
         parent_spec.snap_id != from_snap.id) {
@@ -1971,7 +1975,7 @@ int Migration<I>::relink_child(I *from_image_ctx, I *to_image_ctx,
       return -ESTALE;
     }
 
-    parent_spec.pool_id = to_image_ctx->md_ctx.get_id();
+    parent_spec.pool_id = util::get_pool_migration_root(to_image_ctx->md_ctx);
     parent_spec.pool_namespace = to_image_ctx->md_ctx.get_namespace();
     parent_spec.image_id = to_image_ctx->id;
     parent_spec.snap_id = to_snap_id;

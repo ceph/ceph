@@ -58,17 +58,20 @@ void DetachChildRequest<I>::send() {
     return;
   }
 
+  // the child was attached with its pool's id at the time: the chain root
+  // id since pool migration, the pool's own id before (see below)
+  m_child_pool_id = util::get_pool_migration_root(m_image_ctx.md_ctx);
   clone_v2_child_detach();
 }
 
 template <typename I>
 void DetachChildRequest<I>::clone_v2_child_detach() {
   auto cct = m_image_ctx.cct;
-  ldout(cct, 5) << dendl;
+  ldout(cct, 5) << "child_pool_id=" << m_child_pool_id << dendl;
 
   librados::ObjectWriteOperation op;
   cls_client::child_detach(&op, m_parent_spec.snap_id,
-                           {m_image_ctx.md_ctx.get_id(),
+                           {m_child_pool_id,
                             m_image_ctx.md_ctx.get_namespace(),
                             m_image_ctx.id});
 
@@ -102,6 +105,13 @@ void DetachChildRequest<I>::handle_clone_v2_child_detach(int r) {
     lderr(cct) << "error detaching child from parent: " << cpp_strerror(r)
                << dendl;
     finish(r);
+    return;
+  }
+  if (r == -ENOENT && m_child_pool_id != m_image_ctx.md_ctx.get_id()) {
+    // attached by a client that used the id of a pool opened by name, which
+    // after a pool migration is the migration target's
+    m_child_pool_id = m_image_ctx.md_ctx.get_id();
+    clone_v2_child_detach();
     return;
   }
 

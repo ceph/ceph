@@ -45,12 +45,22 @@ snap_t get_group_snap_id(I* ictx,
   ceph_assert(ceph_mutex_is_locked(ictx->image_lock));
   auto it = ictx->snap_ids.lower_bound({cls::rbd::GroupSnapshotNamespace{},
                                         ""});
+  auto in_ns = std::get_if<cls::rbd::GroupSnapshotNamespace>(
+    &in_snap_namespace);
   for (; it != ictx->snap_ids.end(); ++it) {
     if (it->first.first == in_snap_namespace) {
       return it->second;
-    } else if (!std::holds_alternative<cls::rbd::GroupSnapshotNamespace>(
-		 it->first.first)) {
+    }
+    auto ns = std::get_if<cls::rbd::GroupSnapshotNamespace>(&it->first.first);
+    if (ns == nullptr) {
       break;
+    }
+    // the group's pool id at snapshot time: after a pool migration the group
+    // pool opened by name has another id of its migration chain
+    if (in_ns != nullptr && ns->group_id == in_ns->group_id &&
+        ns->group_snapshot_id == in_ns->group_snapshot_id &&
+        util::is_same_pool(ictx->md_ctx, ns->group_pool, in_ns->group_pool)) {
+      return it->second;
     }
   }
   return CEPH_NOSNAP;
@@ -138,12 +148,50 @@ int group_image_remove(librados::IoCtx& group_ioctx, string group_id,
   ldout(cct, 20) << "removing image " << image_id
 		 << " image id " << image_header_oid << dendl;
 
-  cls::rbd::GroupSpec group_spec(group_id, group_ioctx.get_id());
+  // The group's records carry the pool ids they were written with: chain
+  // root ids since pool migration, the pools' own ids before it. After a
+  // pool migration a pool opened by name has another id of its chain, so
+  // use the ids that are recorded.
+  int64_t group_pool_id = group_ioctx.get_id();
+  {
+    cls::rbd::GroupSpec ref;
+    if (cls_client::image_group_get(&image_ioctx, image_header_oid, &ref) == 0 &&
+        ref.group_id == group_id &&
+        util::is_same_pool(group_ioctx, ref.pool_id, group_pool_id)) {
+      group_pool_id = ref.pool_id;
+    }
+  }
+  int64_t image_pool_id = image_ioctx.get_id();
+  {
+    cls::rbd::GroupImageSpec start;
+    std::vector<cls::rbd::GroupImageStatus> page;
+    bool found = false;
+    do {
+      page.clear();
+      if (cls_client::group_image_list(&group_ioctx, group_header_oid, start,
+                                       1024, &page) < 0) {
+        break;
+      }
+      for (auto& st : page) {
+        if (st.spec.image_id == image_id &&
+            util::is_same_pool(group_ioctx, st.spec.pool_id, image_pool_id)) {
+          image_pool_id = st.spec.pool_id;
+          found = true;
+          break;
+        }
+      }
+      if (!page.empty()) {
+        start = page.rbegin()->spec;
+      }
+    } while (!found && page.size() == 1024);
+  }
 
-  cls::rbd::GroupImageStatus incomplete_st(image_id, image_ioctx.get_id(),
+  cls::rbd::GroupSpec group_spec(group_id, group_pool_id);
+
+  cls::rbd::GroupImageStatus incomplete_st(image_id, image_pool_id,
 				cls::rbd::GROUP_IMAGE_LINK_STATE_INCOMPLETE);
 
-  cls::rbd::GroupImageSpec spec(image_id, image_ioctx.get_id());
+  cls::rbd::GroupImageSpec spec(image_id, image_pool_id);
 
   int r = cls_client::group_image_set(&group_ioctx, group_header_oid,
 				      incomplete_st);
@@ -735,16 +783,19 @@ int Group<I>::image_add(librados::IoCtx& group_ioctx, const char *group_name,
   ldout(cct, 20) << "adding image " << image_name
 		 << " image id " << image_header_oid << dendl;
 
+  // chain root pool ids, which stay the same across a pool migration
+  const int64_t image_pool_id = util::get_pool_migration_root(image_ioctx);
   cls::rbd::GroupImageStatus incomplete_st(
-    image_id, image_ioctx.get_id(),
+    image_id, image_pool_id,
     cls::rbd::GROUP_IMAGE_LINK_STATE_INCOMPLETE);
   cls::rbd::GroupImageStatus attached_st(
-    image_id, image_ioctx.get_id(), cls::rbd::GROUP_IMAGE_LINK_STATE_ATTACHED);
+    image_id, image_pool_id, cls::rbd::GROUP_IMAGE_LINK_STATE_ATTACHED);
 
   r = cls_client::group_image_set(&group_ioctx, group_header_oid,
 				  incomplete_st);
 
-  cls::rbd::GroupSpec group_spec(group_id, group_ioctx.get_id());
+  cls::rbd::GroupSpec group_spec(group_id,
+                                 util::get_pool_migration_root(group_ioctx));
 
   if (r < 0) {
     lderr(cct) << "error adding image reference to group: "
@@ -756,7 +807,7 @@ int Group<I>::image_add(librados::IoCtx& group_ioctx, const char *group_name,
   if (r < 0) {
     lderr(cct) << "error adding group reference to image: "
 	       << cpp_strerror(-r) << dendl;
-    cls::rbd::GroupImageSpec spec(image_id, image_ioctx.get_id());
+    cls::rbd::GroupImageSpec spec(image_id, image_pool_id);
     cls_client::group_image_remove(&group_ioctx, group_header_oid, spec);
     // Ignore errors in the clean up procedure.
     return r;
@@ -965,8 +1016,10 @@ int Group<I>::snap_create(librados::IoCtx& group_ioctx,
   group_snap.state = cls::rbd::GROUP_SNAPSHOT_STATE_INCOMPLETE;
   group_snap.snaps = image_snaps;
 
-  cls::rbd::GroupSnapshotNamespace ne{group_ioctx.get_id(), group_id,
-                                      group_snap.id};
+  // the chain root id of the group's pool, which stays the same across a
+  // pool migration
+  cls::rbd::GroupSnapshotNamespace ne{util::get_pool_migration_root(group_ioctx),
+                                      group_id, group_snap.id};
 
   r = cls_client::group_snap_set(&group_ioctx, group_header_oid, group_snap);
   if (r == -EEXIST) {
