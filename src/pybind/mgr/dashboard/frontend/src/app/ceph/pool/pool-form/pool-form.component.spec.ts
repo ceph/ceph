@@ -21,6 +21,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { ErasureCodeProfile } from '~/app/shared/models/erasure-code-profile';
 import { Permission } from '~/app/shared/models/permissions';
 import { PoolFormInfo } from '~/app/shared/models/pool-form-info';
+import { ConfigurationService } from '~/app/shared/api/configuration.service';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
@@ -42,6 +43,7 @@ describe('PoolFormComponent', () => {
   let ecpService: ErasureCodeProfileService;
   let crushRuleService: CrushRuleService;
   let poolPermissions: Permission;
+  let configOptPermissions: Permission;
   let authStorageService: AuthStorageService;
 
   const setPgNum = (pgs: number): AbstractControl => {
@@ -107,6 +109,7 @@ describe('PoolFormComponent', () => {
       erasure_code_profiles: [ecp1],
       pg_autoscale_default_mode: 'off',
       pg_autoscale_modes: ['off', 'warn', 'on'],
+      ec_optimizations_default: false,
       used_rules: {
         used_rule: ['some.pool.uses.it']
       },
@@ -162,9 +165,11 @@ describe('PoolFormComponent', () => {
     navigationSpy = spyOn(router, 'navigate').and.stub();
     authStorageService = TestBed.inject(AuthStorageService);
     spyOn(authStorageService, 'getPermissions').and.callFake(() => ({
-      pool: poolPermissions
+      pool: poolPermissions,
+      configOpt: configOptPermissions
     }));
     poolPermissions = new Permission(['update', 'delete', 'read', 'create']);
+    configOptPermissions = new Permission(['read']);
     setUpPoolComponent();
 
     component.loadingReady();
@@ -247,7 +252,7 @@ describe('PoolFormComponent', () => {
       // crushRule is auto-selected when replicated rules exist, so it is valid.
       formHelper.expectValid('crushRule');
       // Other fields are valid by default.
-      ['size', 'erasureProfile', 'ecOverwrites'].forEach((name) => formHelper.expectValid(name));
+      ['size', 'erasureProfile', 'ecOptimizations'].forEach((name) => formHelper.expectValid(name));
       expect(component.form.get('compression').valid).toBeTruthy();
     });
 
@@ -293,6 +298,76 @@ describe('PoolFormComponent', () => {
       form.get('crushRule').updateValueAndValidity();
       setPgNum(1);
       expect(form.valid).toBeTruthy();
+    });
+
+    it('shows the EC optimizations checkbox for erasure pools', () => {
+      formHelper.setValue('poolType', 'erasure');
+      fixture.detectChanges();
+      expect(fixture.debugElement.query(By.css('#ec-optimizations'))).toBeTruthy();
+      expect(fixture.debugElement.query(By.css('#ec-overwrites'))).toBeNull();
+    });
+
+    describe('EC optimizations enabled by the cluster setting', () => {
+      const setUpWithClusterDefault = () => {
+        infoReturn.ec_optimizations_default = true;
+        setUpPoolComponent();
+        formHelper.setValue('poolType', 'erasure');
+        fixture.detectChanges();
+      };
+
+      it('shows the checkbox checked and read-only', () => {
+        setUpWithClusterDefault();
+        const checkbox = fixture.debugElement.query(By.css('#ec-optimizations'));
+        expect(checkbox.componentInstance.readOnly).toBe(true);
+        expect(form.getValue('ecOptimizations')).toBe(true);
+        expect(component.ecOptimizationsSetByCluster).toBe(true);
+        expect(component.ecOptimizationsHelperText).toContain('On by default');
+      });
+
+      it('asks users without config permission to contact an administrator', () => {
+        setUpWithClusterDefault();
+        expect(fixture.debugElement.query(By.css('#ec-optimizations-disable'))).toBeNull();
+        expect(component.ecOptimizationsHelperText).toContain('Ask an administrator');
+      });
+
+      it('offers to disable the cluster setting to users with config permission', () => {
+        configOptPermissions = new Permission(['read', 'update']);
+        setUpWithClusterDefault();
+        expect(fixture.debugElement.query(By.css('#ec-optimizations-disable'))).toBeTruthy();
+        expect(component.ecOptimizationsHelperText).not.toContain('Ask an administrator');
+        const helper = fixture.debugElement.query(
+          By.css('#ec-optimizations .cds--form__helper-text')
+        );
+        expect(helper.nativeElement.textContent).toContain('On by default');
+        expect(helper.query(By.css('#ec-optimizations-disable')).nativeElement.textContent).toBe(
+          'Turn off'
+        );
+      });
+
+      it('disables the cluster setting in the global section and unlocks the checkbox', () => {
+        configOptPermissions = new Permission(['read', 'update']);
+        setUpWithClusterDefault();
+        const modalService = TestBed.inject(ModalCdsService);
+        spyOn(modalService, 'show').and.callFake((_c: any, opts: any) => {
+          opts.onSubmit();
+          return {} as any;
+        });
+        spyOn(modalService, 'dismissAll');
+        const createSpy = spyOn(TestBed.inject(ConfigurationService), 'create').and.returnValue(
+          of({})
+        );
+
+        component.disableEcOptimizationsForCluster();
+
+        expect(createSpy).toHaveBeenCalledWith({
+          name: 'osd_pool_default_flag_ec_optimizations',
+          value: [{ section: 'global', value: 'false' }],
+          force_update: false
+        });
+        expect(component.ecOptimizationsSetByCluster).toBe(false);
+        expect(form.getValue('ecOptimizations')).toBe(false);
+        expect(modalService.dismissAll).toHaveBeenCalled();
+      });
     });
 
     it('auto-selects `crushRule` with multiple crush rules', () => {
@@ -1143,6 +1218,32 @@ describe('PoolFormComponent', () => {
       expect(component.selectedEcp).toEqual(ecp2);
     });
 
+    describe('fastEc on erasure code profile modal', () => {
+      let modalRef: any;
+
+      beforeEach(() => {
+        modalRef = { submitAction: of() };
+        spyOn(TestBed.inject(ModalCdsService), 'show').and.returnValue(modalRef);
+      });
+
+      it('is false when EC optimizations are not selected', () => {
+        component.addErasureCodeProfile();
+        expect(modalRef.fastEc).toBe(false);
+      });
+
+      it('is true when EC optimizations are selected', () => {
+        formHelper.setValue('ecOptimizations', true);
+        component.addErasureCodeProfile();
+        expect(modalRef.fastEc).toBe(true);
+      });
+
+      it('is true when EC optimizations are enabled by default on the cluster', () => {
+        component.info.ec_optimizations_default = true;
+        component.addErasureCodeProfile();
+        expect(modalRef.fastEc).toBe(true);
+      });
+    });
+
     it('should select the newly created profile before it appears in the listing', () => {
       const name = 'pendingProfile';
       const ecp2 = new ErasureCodeProfile();
@@ -1333,7 +1434,8 @@ describe('PoolFormComponent', () => {
               pool_type: 'erasure',
               pg_autoscale_mode: 'off',
               erasure_code_profile: 'ecp1',
-              pg_num: 4
+              pg_num: 4,
+              flags: ['ec_overwrites']
             },
             o
           )
@@ -1366,6 +1468,7 @@ describe('PoolFormComponent', () => {
           pool_type: 'erasure',
           pg_autoscale_mode: 'off',
           pg_num: 4,
+          flags: ['ec_overwrites'],
           application_metadata: ['cephfs', 'rgw']
         });
       });
@@ -1382,13 +1485,28 @@ describe('PoolFormComponent', () => {
         });
       });
 
-      it('creates ec pool with ec_overwrite flag', () => {
+      it('creates ec pool with ec_optimizations flag', () => {
         component.data.applications.selected = ['cephfs', 'rgw'];
         setMultipleValues({
-          ecOverwrites: true
+          ecOptimizations: true
         });
         expectEcSubmit({
-          flags: ['ec_overwrites'],
+          flags: ['ec_overwrites', 'ec_optimizations'],
+          application_metadata: ['cephfs', 'rgw']
+        });
+      });
+
+      it('leaves ec_optimizations to the cluster default when it is enabled', () => {
+        infoReturn.ec_optimizations_default = true;
+        setUpPoolComponent();
+        component.data.applications.selected = ['cephfs', 'rgw'];
+        setMultipleValues({
+          name: 'ecPool',
+          poolType: 'erasure',
+          pgNum: 4
+        });
+        form.get('crushRule').updateValueAndValidity();
+        expectEcSubmit({
           application_metadata: ['cephfs', 'rgw']
         });
       });
@@ -1483,7 +1601,7 @@ describe('PoolFormComponent', () => {
       it('ignores erasure only set settings for replicated pools', () => {
         setMultipleValues({
           erasureProfile: { name: 'ecpMinimalMock' }, // Will be ignored
-          ecOverwrites: true // Will be ignored
+          ecOptimizations: true // Will be ignored
         });
         /**
          *  As pgCalc is triggered through profile changes, which is normally not possible,
@@ -1564,6 +1682,53 @@ describe('PoolFormComponent', () => {
       expect(component.editing).toBeTruthy();
     });
 
+    describe('EC optimizations on an erasure pool', () => {
+      let updateSpy: jasmine.Spy;
+      const editEcPool = (flags: string) => {
+        pool.type = 'erasure';
+        pool.erasure_code_profile = 'ecp1';
+        pool.flags_names = flags;
+        setUrl('/pool/edit/somePoolName');
+        fixture.detectChanges();
+        updateSpy = spyOn(poolService, 'update').and.stub();
+      };
+      const submittedFlags = () => {
+        component.submit();
+        return updateSpy.calls.mostRecent().args[0].flags;
+      };
+
+      it('shows the pool flag as checked and read-only when already enabled', () => {
+        editEcPool('ec_overwrites,ec_optimizations');
+        const checkbox = fixture.debugElement.query(By.css('#ec-optimizations'));
+        expect(form.getValue('ecOptimizations')).toBe(true);
+        expect(checkbox.componentInstance.readOnly).toBe(true);
+        expect(component.ecOptimizationsHelperText).toContain('On for this pool');
+        expect(submittedFlags()).toBeUndefined();
+      });
+
+      it('lets the user enable it when the pool does not have it', () => {
+        editEcPool('ec_overwrites');
+        const checkbox = fixture.debugElement.query(By.css('#ec-optimizations'));
+        expect(form.getValue('ecOptimizations')).toBe(false);
+        expect(checkbox.componentInstance.readOnly).toBe(false);
+        formHelper.setValue('ecOptimizations', true);
+        expect(submittedFlags()).toEqual(['ec_optimizations']);
+      });
+
+      it('sends no flags when left unchanged', () => {
+        editEcPool('ec_overwrites');
+        expect(submittedFlags()).toBeUndefined();
+      });
+
+      it('notes that the cluster setting only applies to new pools', () => {
+        infoReturn.ec_optimizations_default = true;
+        editEcPool('ec_overwrites');
+        expect(component.ecOptimizationsLocked).toBe(false);
+        expect(component.ecOptimizationsHelperText).toContain('only applies to new pools');
+        expect(fixture.debugElement.query(By.css('#ec-optimizations-disable'))).toBeNull();
+      });
+    });
+
     describe('after ngOnInit', () => {
       beforeEach(() => {
         setUrl('/pool/edit/somePoolName');
@@ -1572,7 +1737,7 @@ describe('PoolFormComponent', () => {
 
       it('disabled inputs', () => {
         fixture.detectChanges();
-        const disabled = ['poolType', 'crushRule', 'size', 'erasureProfile', 'ecOverwrites'];
+        const disabled = ['poolType', 'crushRule', 'size', 'erasureProfile'];
         disabled.forEach((controlName) => {
           return expect(form.get(controlName).disabled).toBeTruthy();
         });
