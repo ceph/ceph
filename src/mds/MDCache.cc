@@ -199,6 +199,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
   export_ephemeral_random_config =  g_conf().get_val<bool>("mds_export_ephemeral_random");
   export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
+  bal_export_pin = g_conf().get_val<bool>("mds_bal_export_pin");
 
   symlink_recovery = g_conf().get_val<bool>("mds_symlink_recovery");
   kill_dirfrag_at = static_cast<enum dirfrag_killpoint>(g_conf().get_val<int64_t>("mds_kill_dirfrag_at"));
@@ -254,6 +255,9 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   }
   if (changed.count("mds_export_ephemeral_random_max")) {
     export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
+  }
+  if (changed.count("mds_bal_export_pin")) {
+    bal_export_pin = g_conf().get_val<bool>("mds_bal_export_pin");
   }
 
   if (changed.count("mds_kill_dirfrag_at")) {
