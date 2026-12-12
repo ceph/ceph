@@ -450,8 +450,11 @@ void RGWPSCreateTopicOp::execute(optional_yield y) {
     }
   }
   const RGWPubSub ps(driver, get_account_or_tenant(s->owner.id), *s->penv.site);
+  // permission to overwrite an existing topic does not make the requester its
+  // owner: the topic keeps its owner, as with SetTopicAttributes
+  const rgw_owner& owner = topic ? topic->owner : s->owner.id;
   op_ret = ps.create_topic(this, topic_name, dest, topic_arn.to_string(),
-                           opaque_data, s->owner.id, policy_text, y);
+                           opaque_data, owner, policy_text, y);
   if (op_ret < 0) {
     ldpp_dout(this, 4) << "failed to create topic '" << topic_name << "', ret=" << op_ret << dendl;
     return;

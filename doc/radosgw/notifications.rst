@@ -351,6 +351,11 @@ generated. A successful response includes the topic's `ARN`_
 (the "Amazon Resource Name", a unique identifier used to reference the topic).
 To update a topic, use the same command that you used to create it (but when
 updating, use the name of an existing topic and different endpoint values).
+The update replaces the topic's attributes, its policy included, with those in
+the request, and does not change the topic's owner, also when it is made by a
+user that the topic's policy allows ``sns:CreateTopic``. A principal allowed
+``sns:CreateTopic`` or ``sns:SetTopicAttributes`` on a topic controls the
+topic's endpoint and its policy.
 Topic names must contain only alphanumeric characters, hyphens, and underscores,
 and must be between 1 and 256 characters long. To relax these requirements, use:
 
@@ -721,6 +726,12 @@ This deletes the specified topic.
       considered an error.
     - Deleting a topic does not automatically delete all notifications associated
       with it.
+    - If another user then creates a topic of the same name, the notifications
+      that were configured with the deleted topic do not deliver to it. They
+      deliver to a topic of that name again only once the owner of the deleted
+      topic creates it again, or once they are configured again. This does not
+      apply to notifications created while the ``notification_v2`` zone feature
+      was not enabled: configure them again once it is enabled.
 
 The response has the following format:
 

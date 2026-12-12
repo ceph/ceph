@@ -1110,6 +1110,23 @@ static inline std::string get_shard_name(const std::string& topic_name, const ui
   return (shard_id == 0) ? topic_name : fmt::format("{}.{}", topic_name, shard_id);
 }
 
+// a notification stores a copy of the topic it was configured with, and the
+// topic is loaded again by name for each event. if the topic of that name now
+// has another owner, it is not the topic the notification was configured with:
+// it was deleted and created again by someone else.
+// a v1 notification, also after its migration to v2, stores its auto-generated
+// topic instead: its owner is the creator of the notification, so it cannot be
+// checked this way. only that copy has a name other than the name it delivers
+// to: every v2 writer sets dest.arn_topic to the topic's own name, and the v1
+// migration tells the auto-generated topics apart by the same test
+static bool topic_owner_changed(const rgw_pubsub_topic& stored,
+                                const rgw_pubsub_topic& reloaded) {
+  if (stored.name != stored.dest.arn_topic) {
+    return false;
+  }
+  return stored.owner != reloaded.owner;
+}
+
 int publish_reserve(const DoutPrefixProvider* dpp,
                     const SiteConfig& site,
                     const EventTypeList& event_types,
@@ -1132,8 +1149,8 @@ int publish_reserve(const DoutPrefixProvider* dpp,
     }
   }
   for (auto& bucket_topic : bucket_topics.topics) {
-    rgw_pubsub_topic_filter& topic_filter = bucket_topic.second;
-    rgw_pubsub_topic& topic_cfg = topic_filter.topic;
+    const rgw_pubsub_topic_filter& topic_filter = bucket_topic.second;
+    const rgw_pubsub_topic& stored_topic = topic_filter.topic;
     for (auto& event_type : event_types) {
       if (!notification_match(res, topic_filter, event_type, req_tags)) {
         // notification does not apply to req_state
@@ -1141,8 +1158,8 @@ int publish_reserve(const DoutPrefixProvider* dpp,
       }
       ldpp_dout(res.dpp, 20)
           << "INFO: notification: '" << topic_filter.s3_id << "' on topic: '"
-          << topic_cfg.dest.arn_topic << "' and bucket: '"
-          << res.bucket->get_name() << "' (unique topic: '" << topic_cfg.name
+          << stored_topic.dest.arn_topic << "' and bucket: '"
+          << res.bucket->get_name() << "' (unique topic: '" << stored_topic.name
           << "') apply to event of type: '" << to_string(event_type) << "'"
           << dendl;
 
@@ -1150,13 +1167,14 @@ int publish_reserve(const DoutPrefixProvider* dpp,
       const std::string& topic_tenant = std::visit(fu2::overload(
           [] (const rgw_user& u) -> std::string { return u.tenant; },
           [] (const rgw_account_id& a) -> std::string { return a; }
-          ), topic_cfg.owner);
+          ), stored_topic.owner);
       const RGWPubSub ps(res.store, topic_tenant, site);
-      int ret = ps.get_topic(res.dpp, topic_cfg.dest.arn_topic,
+      rgw_pubsub_topic topic_cfg;
+      int ret = ps.get_topic(res.dpp, stored_topic.dest.arn_topic,
                              topic_cfg, res.yield, nullptr);
       if (ret < 0) {
         ldpp_dout(res.dpp, 1)
-            << "INFO: failed to load topic: " << topic_cfg.dest.arn_topic
+            << "INFO: failed to load topic: " << stored_topic.dest.arn_topic
             << ". error: " << ret
             << " while reserving persistent notification event" << dendl;
         if (ret == -ENOENT) {
@@ -1168,6 +1186,15 @@ int publish_reserve(const DoutPrefixProvider* dpp,
         ldpp_dout(res.dpp, 1)
             << "WARN: Using the stored topic from bucket notification struct."
             << dendl;
+        topic_cfg = stored_topic;
+      } else if (topic_owner_changed(stored_topic, topic_cfg)) {
+        ldpp_dout(res.dpp, 1)
+            << "INFO: topic: " << stored_topic.dest.arn_topic
+            << " of notification: '" << topic_filter.s3_id
+            << "' is owned by: " << topic_cfg.owner << " and not by: "
+            << stored_topic.owner
+            << " as when the notification was configured. skipping" << dendl;
+        continue;
       }
 
       cls_2pc_reservation::id_t res_id = cls_2pc_reservation::NO_ID;
