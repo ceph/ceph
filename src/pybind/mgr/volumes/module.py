@@ -55,8 +55,13 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                    f'name=name,type=CephString,goodchars={goodchars} '
                    'name=placement,type=CephString,req=false '
                   f'name=meta_pool,type=CephString,goodchars={goodchars},req=false '
-                  f'name=data_pool,type=CephString,goodchars={goodchars},req=false ',
-            'desc': "Create a CephFS volume",
+                  f'name=data_pool,type=CephString,goodchars={goodchars},req=false '
+                   'name=force,type=CephBool,req=false '
+                   'name=yes_i_really_really_mean_it,type=CephBool,req=false ',
+            'desc': "Create a CephFS volume. Pass --force to use an "
+                    "erasure-coded pool as the data pool, and "
+                    "--yes-i-really-really-mean-it to use an erasure-coded "
+                    "pool as the metadata pool (tech preview)",
             'perm': 'rw'
         },
         {
@@ -771,7 +776,10 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         placement = cmd.get('placement', '')
         data_pool = cmd.get('data_pool', None)
         meta_pool = cmd.get('meta_pool', None)
-        return self.vc.create_fs_volume(vol_id, placement, data_pool, meta_pool)
+        force = cmd.get('force', False)
+        yes_i_really_really_mean_it = cmd.get('yes_i_really_really_mean_it', False)
+        return self.vc.create_fs_volume(vol_id, placement, data_pool, meta_pool,
+                                        force, yes_i_really_really_mean_it)
 
     @mgr_cmd_wrap
     def _cmd_fs_volume_rm(self, inbuf, cmd):

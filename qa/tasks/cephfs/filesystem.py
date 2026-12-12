@@ -561,7 +561,7 @@ class FilesystemBase(MDSClusterBase):
         self.data_pool_name = None
         self.data_pools = None
         self.fs_config = fs_config
-        self.ec_profile = fs_config.get('ec_profile')
+        self._init_pool_types(fs_config)
 
         client_list = list(misc.all_roles_of_type(self._ctx.cluster, 'client'))
         self.client_id = client_list[0]
@@ -582,6 +582,64 @@ class FilesystemBase(MDSClusterBase):
         # poke our methods.
         if not hasattr(self._ctx, "filesystem"):
             self._ctx.filesystem = self
+
+    @staticmethod
+    def _parse_pool_type(tokens):
+        """
+        Return (is_erasure, profile_tokens) from a pool_types token list.
+
+        The list holds a "type=<type>" token plus the erasure-code-profile
+        settings for an EC pool, e.g. ['type=erasure', 'k=2', 'm=2'].
+
+        teuthology appends lists when it merges facets, so an opt-out token
+        must win over a "type=erasure" from another facet:
+
+        - "type=replicated" makes a metadata or default data pool replicated.
+        - "type=none" means "do not create this pool" (used for the extra
+          data pool) and also wins over "type=erasure" for any key.
+        """
+        if not tokens:
+            return False, []
+        is_erasure = ('type=erasure' in tokens
+                      and 'type=replicated' not in tokens
+                      and 'type=none' not in tokens)
+        profile_tokens = [t for t in tokens if not t.startswith('type=')]
+        return is_erasure, profile_tokens
+
+    def _init_pool_types(self, fs_config):
+        """
+        Parse the pool_types section of the cephfs config:
+
+          pool_types:
+            metadata_pool: [type=erasure, k=2, m=2, ...]
+            data_pool: [type=erasure, k=2, m=2, ...]
+            extra_data_pool: [type=erasure, k=2, m=2, ...]
+
+        metadata_pool and data_pool select an EC metadata pool and an EC
+        default data pool (passed to "fs new"). extra_data_pool adds an EC
+        data pool with "fs add_data_pool" and sets it on the root directory
+        layout. Pools not listed are replicated (or not created, for the
+        extra data pool).
+        """
+        pool_types = dict(fs_config.get('pool_types', {}))
+
+        # Legacy key: ec_profile selected an EC extra data pool set on the
+        # root layout, with "disabled" as the opt-out.
+        legacy_ec = fs_config.get('ec_profile')
+        if legacy_ec:
+            if 'disabled' in legacy_ec:
+                legacy_tokens = ['type=none']
+            else:
+                legacy_tokens = ['type=erasure'] + list(legacy_ec)
+            pool_types['extra_data_pool'] = \
+                list(pool_types.get('extra_data_pool', [])) + legacy_tokens
+
+        self.metadata_pool_is_erasure, self.metadata_pool_ec_profile = \
+            self._parse_pool_type(pool_types.get('metadata_pool', []))
+        self.data_pool_is_erasure, self.data_pool_ec_profile = \
+            self._parse_pool_type(pool_types.get('data_pool', []))
+        self.extra_data_pool_is_erasure, self.extra_data_pool_ec_profile = \
+            self._parse_pool_type(pool_types.get('extra_data_pool', []))
 
     def dead(self):
         try:
@@ -725,38 +783,88 @@ class FilesystemBase(MDSClusterBase):
 
         # will use the ec pool to store the data and a small amount of
         # metadata still goes to the primary data pool for all files.
-        if not metadata_overlay and self.ec_profile and 'disabled' not in self.ec_profile:
+        if not metadata_overlay and self.extra_data_pool_is_erasure:
             self.target_size_ratio = 0.05
 
         log.debug("Creating filesystem '{0}'".format(self.name))
 
-        try:
-            self.run_ceph_cmd('osd', 'pool', 'create',self.metadata_pool_name,
+        # --- Build the pool that will be passed as the default data pool to fs new ---
+        # For EC data: create the EC pool now (with omap support) and use it directly.
+        # For replicated data: create the ordinary replicated pool as before.
+        if self.data_pool_is_erasure:
+            ec_data_profile_name = data_pool_name + "_ec_profile"
+            log.debug("EC data profile tokens: %s", self.data_pool_ec_profile)
+            cmd = ['osd', 'erasure-code-profile', 'set', ec_data_profile_name]
+            cmd.extend(self.data_pool_ec_profile)
+            self.run_ceph_cmd(*cmd)
+            try:
+                self.run_ceph_cmd(
+                    'osd', 'pool', 'create', data_pool_name,
+                    'erasure', ec_data_profile_name,
+                    '--pg_num_min', str(self.pg_num_min),
+                    '--target_size_ratio', str(self.target_size_ratio_ec))
+            except CommandFailedError as e:
+                if e.exitstatus == 22:  # nautilus couldn't specify --pg_num_min option
+                    self.run_ceph_cmd(
+                        'osd', 'pool', 'create', data_pool_name,
+                        str(self.pg_num_min), 'erasure', ec_data_profile_name)
+                else:
+                    raise
+            self.run_ceph_cmd('osd', 'pool', 'set', data_pool_name,
+                              'allow_ec_overwrites', 'true')
+            self.run_ceph_cmd('osd', 'pool', 'set', data_pool_name,
+                              'allow_ec_optimizations', 'true')
+        else:
+            try:
+                self.run_ceph_cmd('osd', 'pool', 'create', data_pool_name,
+                                  str(self.pg_num),
+                                  '--pg_num_min', str(self.pg_num_min),
+                                  '--target_size_ratio',
+                                  str(self.target_size_ratio))
+            except CommandFailedError as e:
+                if e.exitstatus == 22:  # nautilus couldn't specify --pg_num_min option
+                    self.run_ceph_cmd('osd', 'pool', 'create',
+                                      data_pool_name, str(self.pg_num),
+                                      str(self.pg_num_min))
+                else:
+                    raise
+
+        # --- Create the metadata pool (EC or replicated) ---
+        if self.metadata_pool_is_erasure:
+            ec_meta_profile_name = self.metadata_pool_name + "_ec_profile"
+            log.debug("EC metadata profile tokens: %s", self.metadata_pool_ec_profile)
+            cmd = ['osd', 'erasure-code-profile', 'set', ec_meta_profile_name]
+            cmd.extend(self.metadata_pool_ec_profile)
+            self.run_ceph_cmd(*cmd)
+            self.run_ceph_cmd('osd', 'pool', 'create', self.metadata_pool_name,
+                              'erasure', ec_meta_profile_name,
                               '--pg_num_min', str(self.pg_num_min))
-
-            self.run_ceph_cmd('osd', 'pool', 'create', data_pool_name,
-                              str(self.pg_num),
-                              '--pg_num_min', str(self.pg_num_min),
-                              '--target_size_ratio',
-                              str(self.target_size_ratio))
-        except CommandFailedError as e:
-            if e.exitstatus == 22: # nautilus couldn't specify --pg_num_min option
-                self.run_ceph_cmd('osd', 'pool', 'create',
-                                  self.metadata_pool_name,
-                                  str(self.pg_num_min))
-
-                self.run_ceph_cmd('osd', 'pool', 'create',
-                                  data_pool_name, str(self.pg_num),
-                                  str(self.pg_num_min))
-            else:
-                raise
+            self.run_ceph_cmd('osd', 'pool', 'set', self.metadata_pool_name,
+                              'allow_ec_overwrites', 'true')
+            self.run_ceph_cmd('osd', 'pool', 'set', self.metadata_pool_name,
+                              'allow_ec_optimizations', 'true')
+        else:
+            try:
+                self.run_ceph_cmd('osd', 'pool', 'create', self.metadata_pool_name,
+                                  '--pg_num_min', str(self.pg_num_min))
+            except CommandFailedError as e:
+                if e.exitstatus == 22:  # nautilus couldn't specify --pg_num_min option
+                    self.run_ceph_cmd('osd', 'pool', 'create',
+                                      self.metadata_pool_name,
+                                      str(self.pg_num_min))
+                else:
+                    raise
 
         args = ["fs", "new", self.name, self.metadata_pool_name, data_pool_name]
+        # An EC default data pool needs --force; an EC metadata pool is
+        # confirmed with --yes-i-really-really-mean-it.
+        if self.data_pool_is_erasure:
+            args.append('--force')
         if recover:
             args.append('--recover')
         if metadata_overlay:
             args.append('--allow-dangerous-metadata-overlay')
-        if yes_i_really_really_mean_it:
+        if yes_i_really_really_mean_it or self.metadata_pool_is_erasure:
             args.append('--yes-i-really-really-mean-it')
         if fs_ops:
             args.append('set')
@@ -765,11 +873,11 @@ class FilesystemBase(MDSClusterBase):
         self.run_ceph_cmd(*args)
 
         if not recover:
-            if self.ec_profile and 'disabled' not in self.ec_profile:
+            if self.extra_data_pool_is_erasure:
                 ec_data_pool_name = data_pool_name + "_ec"
-                log.debug("EC profile is %s", self.ec_profile)
+                log.debug("EC profile is %s", self.extra_data_pool_ec_profile)
                 cmd = ['osd', 'erasure-code-profile', 'set', ec_data_pool_name]
-                cmd.extend(self.ec_profile)
+                cmd.extend(self.extra_data_pool_ec_profile)
                 self.run_ceph_cmd(*cmd)
                 try:
                     self.run_ceph_cmd(

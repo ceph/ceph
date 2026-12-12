@@ -141,8 +141,10 @@ class VolumeClient(CephfsClient["Module"]):
 
     ### volume operations -- create, rm, ls
 
-    def create_fs_volume(self, volname, placement, data_pool, meta_pool):
-        return create_volume(self.mgr, volname, placement, data_pool, meta_pool)
+    def create_fs_volume(self, volname, placement, data_pool, meta_pool,
+                         force=False, yes_i_really_really_mean_it=False):
+        return create_volume(self.mgr, volname, placement, data_pool, meta_pool,
+                             force, yes_i_really_really_mean_it)
 
     def delete_fs_volume(self, volname, confirm):
         if confirm != "--yes-i-really-mean-it":

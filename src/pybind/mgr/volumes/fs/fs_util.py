@@ -27,9 +27,14 @@ def rename_pool(mgr, pool_name, new_pool_name):
                'destpool': new_pool_name}
     return mgr.mon_command(command)
 
-def create_filesystem(mgr, fs_name, metadata_pool, data_pool):
+def create_filesystem(mgr, fs_name, metadata_pool, data_pool, force=False,
+                      yes_i_really_really_mean_it=False):
     command = {'prefix': 'fs new', 'fs_name': fs_name, 'metadata': metadata_pool,
                'data': data_pool}
+    if force:
+        command['force'] = True
+    if yes_i_really_really_mean_it:
+        command['yes_i_really_really_mean_it'] = True
     return mgr.mon_command(command)
 
 def remove_filesystem(mgr, fs_name):
