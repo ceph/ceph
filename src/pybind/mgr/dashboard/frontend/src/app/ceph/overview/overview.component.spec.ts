@@ -203,12 +203,14 @@ describe('OverviewComponent', () => {
           severity: expect.any(String)
         })
       );
-      expect(vm.osd).toEqual(
-        expect.objectContaining({
-          value: '2/2 in/up',
-          severity: expect.any(String)
-        })
-      );
+      expect(vm.osd).toEqual({
+        severity: expect.any(String),
+        total: 2,
+        up: 2,
+        down: 0,
+        in: 2,
+        out: 0
+      });
       expect(vm.hosts).toEqual(
         expect.objectContaining({
           value: '0 / 5 available',
@@ -250,6 +252,83 @@ describe('OverviewComponent', () => {
 
     const sub = component.healthCardVm$.subscribe((vm) => {
       expect(vm.overallSystemSev).toBe(SeverityIconMap[2]);
+      sub.unsubscribe();
+      done();
+    });
+
+    mockRefreshIntervalService.intervalData$.next();
+  });
+
+  it('healthCardVm$ should compute OSD down and out counts', (done) => {
+    const mockData: HealthSnapshotMap = {
+      fsid: 'fsid-osd',
+      health: { status: 'HEALTH_WARN', checks: {} },
+      monmap: { num_mons: 3, quorum: [0, 1, 2] } as any,
+      mgrmap: { num_active: 1, num_standbys: 1 } as any,
+      osdmap: { num_osds: 10, up: 8, in: 7 } as any,
+      pgmap: {
+        pgs_by_state: [{ state_name: 'active+clean', count: 497 }],
+        num_pools: 14,
+        bytes_used: 3236978688,
+        bytes_total: 325343772672,
+        num_pgs: 497,
+        write_bytes_sec: 0,
+        read_bytes_sec: 0,
+        recovering_bytes_per_sec: 0
+      },
+      num_hosts: 1,
+      num_hosts_down: 0
+    } as any;
+
+    mockHealthService.getHealthSnapshot.mockReturnValue(of(mockData));
+
+    const sub = component.healthCardVm$.subscribe((vm) => {
+      expect(vm.osd).toEqual({
+        severity: SeverityIconMap[2],
+        total: 10,
+        up: 8,
+        down: 2,
+        in: 7,
+        out: 3
+      });
+      sub.unsubscribe();
+      done();
+    });
+
+    mockRefreshIntervalService.intervalData$.next();
+  });
+
+  it('healthCardVm$ should default OSD counts to zero when osdmap is missing', (done) => {
+    const mockData: HealthSnapshotMap = {
+      fsid: 'fsid-no-osd',
+      health: { status: 'HEALTH_OK', checks: {} },
+      monmap: { num_mons: 3, quorum: [0, 1, 2] } as any,
+      mgrmap: { num_active: 1, num_standbys: 1 } as any,
+      pgmap: {
+        pgs_by_state: [{ state_name: 'active+clean', count: 497 }],
+        num_pools: 14,
+        bytes_used: 3236978688,
+        bytes_total: 325343772672,
+        num_pgs: 497,
+        write_bytes_sec: 0,
+        read_bytes_sec: 0,
+        recovering_bytes_per_sec: 0
+      },
+      num_hosts: 1,
+      num_hosts_down: 0
+    } as any;
+
+    mockHealthService.getHealthSnapshot.mockReturnValue(of(mockData));
+
+    const sub = component.healthCardVm$.subscribe((vm) => {
+      expect(vm.osd).toEqual({
+        severity: SeverityIconMap[0],
+        total: 0,
+        up: 0,
+        down: 0,
+        in: 0,
+        out: 0
+      });
       sub.unsubscribe();
       done();
     });

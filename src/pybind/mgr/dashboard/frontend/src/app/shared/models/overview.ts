@@ -77,6 +77,15 @@ export interface HealthCardSubStateVM {
   severity: string;
 }
 
+export interface HealthCardOsdVM {
+  severity: string;
+  total: number;
+  up: number;
+  down: number;
+  in: number;
+  out: number;
+}
+
 export interface HardwareStatusCount {
   icon: string;
   count: number;
@@ -117,7 +126,7 @@ export interface HealthCardVM {
 
   mon: HealthCardSubStateVM;
   mgr: HealthCardSubStateVM;
-  osd: HealthCardSubStateVM;
+  osd: HealthCardOsdVM;
   hosts: HealthCardSubStateVM;
 }
 
@@ -556,7 +565,14 @@ export function buildHealthCardVM(d: HealthSnapshotMap): HealthCardVM {
       value: $localize`${mgrActive} active, ${mgrStandby} standby`,
       severity: SeverityIconMap[mgrSev]
     },
-    osd: { value: $localize`${osdIn}/${osdUp} in/up`, severity: SeverityIconMap[osdSev] },
+    osd: {
+      severity: SeverityIconMap[osdSev],
+      total: osdTotal,
+      up: osdUp,
+      down: osdDown,
+      in: osdIn,
+      out: osdOut
+    },
     hosts: {
       value: $localize`${hostsAvailable} / ${hostsTotal} available`,
       severity: SeverityIconMap[hostsSev]
