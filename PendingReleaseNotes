@@ -96,6 +96,14 @@
 
 * RGW: The default value of ``rgw_rest_conn_ip_fail_timeout_secs`` changed
   from ``2`` to ``30`` seconds.
+* RGW: GC now stores entries in per-shard FIFOs
+  (``gc.fifo.N`` in the GC pool). The legacy ``gc.N`` queue objects are no
+  longer created on new clusters; on upgraded clusters they are drained
+  but receive no new entries. Support for the pre-Octopus omap-based GC
+  format has been removed: clusters upgrading from a release that still has
+  GC entries in omap must run ``radosgw-admin gc process --include-all`` on
+  an Octopus or later release before upgrading, or those entries will not be
+  processed and their tail objects will leak.
 
 * RGW: RGW can now return free TCMalloc memory to the OS periodically. It is
   off by default. Set ``rgw_heap_release_interval`` to a number of seconds to
