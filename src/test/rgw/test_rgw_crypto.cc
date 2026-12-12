@@ -13,11 +13,13 @@
  *
  */
 #include <iostream>
+#include <optional>
 #include "global/global_init.h"
 #include "common/ceph_argparse.h"
 #include "rgw_common.h"
 #include "rgw_rados.h"
 #include "rgw_crypt.h"
+#include "rgw_process_env.h"
 #include <gtest/gtest.h>
 #include "include/ceph_assert.h"
 #define dout_subsys ceph_subsys_rgw
@@ -1580,6 +1582,101 @@ TEST(TestRGWCrypto, verify_transition_encrypt_decrypt_roundtrip)
     std::string result = get_sink.get_sink();
     ASSERT_EQ(result.size(), test_size);
     ASSERT_EQ(memcmp(result.data(), plaintext.data(), test_size), 0);
+  }
+}
+
+namespace {
+
+// an SSE-C key and its MD5, as base64 headers and as the stored attribute
+constexpr const char* sse_c_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+constexpr const char* sse_c_key_md5 = "WYUzG87JcbJiEiqhylrUEQ==";
+const std::string sse_c_key_md5_bin(
+    "\x59\x85\x33\x1b\xce\xc9\x71\xb2\x62\x12\x2a\xa1\xca\x5a\xd4\x11", 16);
+
+int prepare_decrypt(const std::optional<std::string>& mode,
+                    http_op op,
+                    bool copy_source,
+                    std::unique_ptr<BlockCrypt>* block_crypt,
+                    const std::map<std::string, std::string>& headers = {},
+                    std::map<std::string, bufferlist> attrs = {})
+{
+  RGWProcessEnv penv;
+  RGWEnv env;
+  for (const auto& [name, value] : headers) {
+    env.set(name, value);
+  }
+  req_state s(g_ceph_context, penv, &env, 0);
+  s.op = op;
+  if (mode) {
+    attrs[RGW_ATTR_CRYPT_MODE].append(*mode);
+  }
+  return rgw_s3_prepare_decrypt(&s, null_yield, attrs, block_crypt,
+                                nullptr, copy_source);
+}
+
+} // anonymous namespace
+
+TEST(TestRGWCrypto, prepare_decrypt_without_mode_is_unencrypted)
+{
+  for (auto op : {OP_GET, OP_HEAD, OP_PUT, OP_POST}) {
+    for (bool copy_source : {false, true}) {
+      std::unique_ptr<BlockCrypt> block_crypt;
+      ASSERT_EQ(0, prepare_decrypt(std::nullopt, op, copy_source, &block_crypt));
+      ASSERT_EQ(nullptr, block_crypt);
+      ASSERT_EQ(0, prepare_decrypt(std::nullopt, op, copy_source, nullptr));
+    }
+  }
+}
+
+TEST(TestRGWCrypto, prepare_decrypt_refuses_unknown_mode)
+{
+  // modes no radosgw writes today, as a newer radosgw might
+  for (const std::string mode : {"SSE-C-AES256-XTS", "SSE-KMS-SIV",
+                                 "AES256-GCM-SIV", "RGW-AUTO-V2", ""}) {
+    for (auto op : {OP_GET, OP_HEAD, OP_PUT, OP_POST}) {
+      for (bool copy_source : {false, true}) {
+        std::unique_ptr<BlockCrypt> block_crypt;
+        ASSERT_EQ(-ERR_NOT_IMPLEMENTED,
+                  prepare_decrypt(mode, op, copy_source, &block_crypt))
+            << "mode '" << mode << "'";
+        ASSERT_EQ(nullptr, block_crypt);
+        ASSERT_EQ(-ERR_NOT_IMPLEMENTED,
+                  prepare_decrypt(mode, op, copy_source, nullptr))
+            << "mode '" << mode << "'";
+      }
+    }
+  }
+}
+
+TEST(TestRGWCrypto, prepare_decrypt_still_handles_known_modes)
+{
+  // without the customer key headers, SSE-C is refused by its own checks,
+  // not as an unknown mode
+  for (const std::string mode : {"SSE-C-AES256", "SSE-C-AES256-GCM"}) {
+    std::unique_ptr<BlockCrypt> block_crypt;
+    int r = prepare_decrypt(mode, OP_GET, false, &block_crypt);
+    ASSERT_NE(0, r) << mode;
+    ASSERT_NE(-ERR_NOT_IMPLEMENTED, r) << mode;
+  }
+
+  // with them, SSE-C-AES256 yields its BlockCrypt, also for a copy source
+  for (bool copy_source : {false, true}) {
+    const std::string prefix = copy_source ?
+        "HTTP_X_AMZ_COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_" :
+        "HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_";
+    const std::map<std::string, std::string> headers = {
+      {"SERVER_PORT_SECURE", "443"},
+      {prefix + "ALGORITHM", "AES256"},
+      {prefix + "KEY", sse_c_key},
+      {prefix + "KEY_MD5", sse_c_key_md5},
+    };
+    std::map<std::string, bufferlist> attrs;
+    attrs[RGW_ATTR_CRYPT_KEYMD5].append(sse_c_key_md5_bin);
+    std::unique_ptr<BlockCrypt> block_crypt;
+    ASSERT_EQ(0, prepare_decrypt(std::string("SSE-C-AES256"),
+                                 copy_source ? OP_PUT : OP_GET, copy_source,
+                                 &block_crypt, headers, attrs));
+    ASSERT_NE(nullptr, block_crypt);
   }
 }
 
