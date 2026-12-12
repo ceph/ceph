@@ -92,7 +92,6 @@ int RadosRealmWatcher::watch_start(const DoutPrefixProvider* dpp,
   if (r < 0) {
     ldpp_dout(dpp, -1) << "Failed to open pool " << pool
         << " with " << cpp_strerror(-r) << dendl;
-    rados.shutdown();
     return r;
   }
 
@@ -103,7 +102,6 @@ int RadosRealmWatcher::watch_start(const DoutPrefixProvider* dpp,
     ldpp_dout(dpp, -1) << "Failed to watch " << oid
         << " with " << cpp_strerror(-r) << dendl;
     pool_ctx.close();
-    rados.shutdown();
     return r;
   }
 
