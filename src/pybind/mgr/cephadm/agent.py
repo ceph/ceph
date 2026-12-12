@@ -18,6 +18,7 @@ from mgr_util import verify_tls_files
 import tempfile
 from cephadm.services.service_registry import service_registry
 from cephadm.services.agent import CephadmAgent
+from cephadm.ssl_certs import SSLCerts
 from cephadm.tlsobject_types import TLSCredentials
 from cephadm.utils import get_node_proxy_status_value
 
@@ -189,6 +190,14 @@ class AgentEndpoint:
     def _get_agent_certificates(self) -> TLSCredentials:
         host = self.mgr.get_hostname()
         tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(CephadmAgent.TYPE, host)
+        # An endpoint certificate issued before Authority Key Identifier was
+        # added is rejected by the agent, which runs on the host Python and
+        # uses ssl.create_default_context() (VERIFY_X509_STRICT since 3.13).
+        if tls_creds and not SSLCerts.certificate_has_authority_key_identifier(tls_creds.cert):
+            self.mgr.log.info(
+                'Replacing agent endpoint certificate that has no Authority Key Identifier'
+            )
+            tls_creds = TLSCredentials('', '')
         if not tls_creds:
             tls_creds = self.mgr.cert_mgr.generate_cert(host, self.mgr.get_mgr_ip(), duration_in_days=CEPHADM_AGENT_CERT_DURATION)
             self.mgr.cert_mgr.save_self_signed_cert_key_pair(CephadmAgent.TYPE, tls_creds, host=host)

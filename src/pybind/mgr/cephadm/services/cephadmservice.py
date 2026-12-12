@@ -21,6 +21,7 @@ from orchestrator import (
 )
 from orchestrator._interface import daemon_type_to_service
 from cephadm import utils
+from cephadm.ssl_certs import SSLCerts
 from cephadm.tlsobject_types import TLSObjectScope, TLSCredentials, EMPTY_TLS_CREDENTIALS
 from ceph.deployment.tls_utils import (
     extract_ips_and_fqdns_from_cert,
@@ -416,6 +417,13 @@ class CephadmService(metaclass=ABCMeta):
         ip = ip_addr or self.mgr.inventory.get_addr(daemon_spec.host)
         host_fqdn = self.mgr.get_fqdn(daemon_spec.host)
         tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(svc_name, daemon_spec.host, label)
+        if tls_creds and not SSLCerts.certificate_has_authority_key_identifier(tls_creds.cert):
+            logger.info(
+                'Replacing cephadm-signed certificate for %s on %s (%s): '
+                'missing Authority Key Identifier',
+                svc_name, daemon_spec.host, label,
+            )
+            tls_creds = EMPTY_TLS_CREDENTIALS
         if not tls_creds:
             tls_creds = self.mgr.cert_mgr.generate_cert(host_fqdn, ip)
             self.mgr.cert_mgr.save_self_signed_cert_key_pair(svc_name, tls_creds, host=daemon_spec.host, label=label)
@@ -639,6 +647,13 @@ class CephadmService(metaclass=ABCMeta):
         ips = ips or [self.mgr.inventory.get_addr(daemon_spec.host)]
         fqdns = fqdns or [self.mgr.get_fqdn(daemon_spec.host)]
         tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(svc_spec.service_name(), daemon_spec.host)
+        if tls_creds and not SSLCerts.certificate_has_authority_key_identifier(tls_creds.cert):
+            logger.info(
+                'Replacing cephadm-signed certificate for %s on %s: '
+                'missing Authority Key Identifier',
+                svc_spec.service_name(), daemon_spec.host,
+            )
+            tls_creds = EMPTY_TLS_CREDENTIALS
         if tls_creds:
             combined_fqdns = sorted(set(s.lower() for s in fqdns + custom_sans))
             cert_ips, cert_fqdns = extract_ips_and_fqdns_from_cert(tls_creds.cert)
