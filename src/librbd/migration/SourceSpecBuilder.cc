@@ -124,9 +124,9 @@ int SourceSpecBuilder<I>::build_stream(
 
   auto& type = type_value_it->second.get_str();
   if (type == "file") {
-    if (!local_file_source_allowed()) {
-      lderr(cct) << "refusing local file migration source: this process "
-                 << "has not opted in" << dendl;
+    if (!file_source_permitted(cct)) {
+      lderr(cct) << "refusing file migration source: this process has not "
+                 << "opted in" << dendl;
       return -EPERM;
     }
     stream->reset(FileStream<I>::create(m_image_ctx, stream_obj));

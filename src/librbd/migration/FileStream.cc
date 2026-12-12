@@ -137,9 +137,9 @@ FileStream<I>::~FileStream() {
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
-  if (!local_file_source_allowed()) {
-    lderr(m_cct) << "refusing local file migration source: this process "
-                 << "has not opted in" << dendl;
+  if (!file_source_permitted(m_cct)) {
+    lderr(m_cct) << "refusing file migration source: this process has not "
+                 << "opted in" << dendl;
     on_finish->complete(-EPERM);
     return;
   }
@@ -152,12 +152,23 @@ void FileStream<I>::open(Context* on_finish) {
   }
 
   auto& file_path = file_path_value.get_str();
-  ldout(m_cct, 10) << "file_path=" << file_path << dendl;
+  std::string canonical_path;
+  int r = authorize_file_source(m_cct, file_path, &canonical_path);
+  if (r < 0) {
+    on_finish->complete(r);
+    return;
+  }
 
-  m_file_no = ::open(file_path.c_str(), O_RDONLY);
+  ldout(m_cct, 10) << "file_path=" << canonical_path << dendl;
+
+#ifdef O_NOFOLLOW
+  m_file_no = ::open(canonical_path.c_str(), O_RDONLY | O_NOFOLLOW);
+#else
+  m_file_no = ::open(canonical_path.c_str(), O_RDONLY);
+#endif
   if (m_file_no < 0) {
-    int r = -errno;
-    lderr(m_cct) << "failed to open file '" << file_path << "': "
+    r = -errno;
+    lderr(m_cct) << "failed to open file '" << canonical_path << "': "
                  << cpp_strerror(r) << dendl;
     on_finish->complete(r);
     return;
@@ -213,9 +224,9 @@ void FileStream<I>::read(io::Extents&& byte_extents, bufferlist* data,
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
-  if (!local_file_source_allowed()) {
-    lderr(m_cct) << "refusing local file migration source: this process "
-                 << "has not opted in" << dendl;
+  if (!file_source_permitted(m_cct)) {
+    lderr(m_cct) << "refusing file migration source: this process has not "
+                 << "opted in" << dendl;
     on_finish->complete(-EPERM);
     return;
   }

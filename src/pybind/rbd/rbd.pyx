@@ -1004,10 +1004,11 @@ class RBD(object):
 
     def migration_allow_local_file_source(self, allow):
         """
-        Allow this process to open a local file named by an import-only
+        Allow this process to open any file named by an import-only
         migration source-spec. The default is disabled. The rbd CLI enables
-        it for its own process. Leave it disabled in ceph-mgr, rbd-mirror,
-        rbd-nbd, and QEMU.
+        it for its own process. Leave it disabled in daemons. QEMU and
+        rbd-nbd open a file only when rbd_migration_file_source_prefix is
+        set in the process config. ceph-mgr and rbd-mirror never open one.
         """
         cdef bint _allow = allow
         rbd_migration_allow_local_file_source(_allow)

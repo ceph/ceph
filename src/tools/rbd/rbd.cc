@@ -9,9 +9,10 @@ int main(int argc, const char **argv)
   #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
   #endif
-  // The rbd CLI is the local importer. Every subcommand that opens an image
-  // during a file import (prepare, execute, commit, abort, status, compare)
-  // runs in this process. Daemons that link librbd do not opt in.
+  // The rbd CLI names the file it imports. Every subcommand that opens an
+  // image during a file import runs in this process. QEMU and rbd-nbd do
+  // not call this; they are limited to rbd_migration_file_source_prefix.
+  // ceph-mgr and rbd-mirror never open a file source.
   rbd_migration_allow_local_file_source(true);
   rbd::Shell shell;
   return shell.execute(argc, argv);

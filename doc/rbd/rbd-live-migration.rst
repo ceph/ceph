@@ -264,15 +264,26 @@ For example, to import a raw-format image from a file located at
             }
         }
 
-librbd opens a ``file`` stream only after the process calls
-``rbd_migration_allow_local_file_source()``. The ``rbd`` CLI does this for
-its own process, so ``rbd migration prepare``, ``execute``, ``commit``, and
-``abort`` of a local file continue to work, as do other ``rbd`` commands that
-open the image while that import is in progress. ceph-mgr (including
-``rbd task add migration execute``), rbd-mirror, rbd-nbd, and QEMU do not
-opt in. Those processes fail the open with ``-EPERM`` and do not read the
-path stored in the image header. Run ``rbd migration execute`` on the host
-that has the file.
+The path is stored in the image header and can be written by a pool client.
+librbd opens it in two cases. The ``rbd`` CLI calls
+``rbd_migration_allow_local_file_source()`` for its own process, so
+``rbd migration prepare``, ``execute``, ``commit``, and ``abort`` of a file
+continue to work, as do other ``rbd`` commands that open the image while
+that import is in progress. ``rbd migration prepare`` stores the absolute
+path and leaves symlinks unresolved, so a later open on another host uses
+the path the operator named.
+
+QEMU and rbd-nbd do not call that function. They open a file source only
+when ``rbd_migration_file_source_prefix`` is set in the process
+configuration (``ceph.conf`` or the daemon config, not image or pool
+metadata) to an absolute directory, and the resolved file stays inside
+that directory. A symlink that resolves outside the directory fails with
+``-EPERM``. Point the prefix at the directory that holds the file,
+including an NFS or SMB mount shared with the host that ran prepare.
+A live import is then performed by QEMU or rbd-nbd on that host.
+
+ceph-mgr (including ``rbd task add migration execute``) and rbd-mirror
+never open a file source. Those opens fail with ``-EPERM``.
 
 The ``http`` stream can be used to import from a remote HTTP or HTTPS web
 server. Its ``source-spec`` JSON is encoded as follows::

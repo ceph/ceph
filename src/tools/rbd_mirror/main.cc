@@ -9,6 +9,7 @@
 #include "common/perf_counters_collection.h"
 #include "global/global_init.h"
 #include "global/signal_handler.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "Mirror.h"
 #include "Types.h"
 
@@ -36,6 +37,11 @@ static void handle_signal(int signum)
 
 int main(int argc, const char **argv)
 {
+  // A pool client can store a file path in an image header. This daemon
+  // does not open it, including when rbd_migration_file_source_prefix is
+  // set for QEMU or rbd-nbd.
+  librbd::migration::prohibit_file_source();
+
   auto args = argv_to_vec(argc, argv);
   if (args.empty()) {
     std::cerr << argv[0] << ": -h or --help for usage" << std::endl;
