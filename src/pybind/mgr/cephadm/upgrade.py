@@ -1090,9 +1090,13 @@ class CephadmUpgrade:
                     'Upgrade to %s (not %s) already in progress' %
                     (self.upgrade_state._target_name, target_name))
             if self.upgrade_state.paused:
-                self.upgrade_state.paused = False
-                self._save_upgrade_state()
-                return 'Resumed upgrade to %s' % self.target_image
+                # Starting the same upgrade again is how users typically
+                # retry after fixing the cause of a failure (e.g. an image
+                # that could not be pulled), so resume it the same way as
+                # 'upgrade resume': clear the stored error and the UPGRADE_*
+                # health warnings, and wake the serve loop. Otherwise the
+                # stale error keeps being reported while the upgrade runs.
+                return self.upgrade_resume()
             return 'Upgrade to %s in progress' % self.target_image
 
         running_mgr_count = len([daemon for daemon in self.mgr.cache.get_daemons_by_type(
