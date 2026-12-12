@@ -3546,7 +3546,6 @@ int BlueStore::_open_fm(KeyValueDB::Transaction t,
   // When allocation-info is stored in a single file we set freelist_type to "null"
   if (can_have_null_fm) {
     freelist_type = "null";
-    need_to_destage_allocation_file = true;
   }
   fm = FreelistManager::create(cct, freelist_type, PREFIX_ALLOC);
   ceph_assert(fm);
@@ -3706,6 +3705,7 @@ int BlueStore::_init_alloc()
 
       if (before_expansion_bdev_size > 0 &&
           before_expansion_bdev_size < bdev_label.size) {
+        // The far hook for expand_devices() call
         // we grow the allocation range, must reflect it in the allocation file
         size_t delta = bdev_label.size - before_expansion_bdev_size;
         dout(10) << __func__ << " expanding allocator with 0x" << std::hex
@@ -3713,7 +3713,7 @@ int BlueStore::_init_alloc()
                  << std::dec << dendl;
         alloc->init_add_free(before_expansion_bdev_size,
                              delta);
-        need_to_destage_allocation_file = true;
+        _mark_allocator_changed();
       }
     } else {
       // This must mean that we had an unplanned shutdown and didn't manage to destage the allocator
@@ -3740,19 +3740,6 @@ int BlueStore::_init_alloc()
           << std::dec << dendl;
   dtr_init_alloc_done();
   return 0;
-}
-
-void BlueStore::_post_init_alloc()
-{
-  int r = 0;
-  if (fm->is_null_manager()) {
-    // Now that we load the allocation map we need to invalidate the file as new allocation won't be reflected
-    // Changes to the allocation map (alloc/release) are not updated inline and will only be stored on umount()
-    // This means that we should not use the existing file on failure case (unplanned shutdown) and must resort
-    //  to recovery from RocksDB::ONodes
-    r = invalidate_allocation_file_on_bluefs();
-  }
-  ceph_assert(r >= 0);
 }
 
 void BlueStore::_close_alloc()
@@ -4267,10 +4254,6 @@ int BlueStore::_open_db_and_around(
     goto out_alloc;
   }
 
-  if (!read_only) {
-    _post_init_alloc();
-  }
-
   if (replay_deferred && !keys_to_remove.empty()) {
     KeyValueDB::Transaction deferred_keys_remove_txn = db->get_transaction();
     for (auto& s : keys_to_remove) {
@@ -4280,25 +4263,9 @@ int BlueStore::_open_db_and_around(
   }
 
   // when function is called in repair mode (to_repair=true) we skip db->open()/create()
-  // we can't change bluestore allocation so no need to invlidate allocation-file
-  if (fm->is_null_manager() && !read_only && !to_repair) {
-    // Now that we load the allocation map we need to invalidate the file as new allocation won't be reflected
-    // Changes to the allocation map (alloc/release) are not updated inline and will only be stored on umount()
-    // This means that we should not use the existing file on failure case (unplanned shutdown) and must resort
-    //  to recovery from RocksDB::ONodes
-    r = invalidate_allocation_file_on_bluefs();
-    if (r != 0) {
-      derr << __func__ << "::NCB::invalidate_allocation_file_on_bluefs() failed!" << dendl;
-      goto out_alloc;
-    }
-  }
-
-  // when function is called in repair mode (to_repair=true) we skip db->open()/create()
   if (!is_db_rotational() && !read_only && !to_repair && cct->_conf->bluestore_allocation_from_file) {
     dout(5) << __func__ << "::NCB::Commit to Null-Manager" << dendl;
     commit_to_null_manager();
-    need_to_destage_allocation_file = true;
-    dout(10) << __func__ << "::NCB::need_to_destage_allocation_file was set" << dendl;
   }
 
   return 0;
@@ -5600,6 +5567,7 @@ int BlueStore::expand_devices(ostream& out)
         for (auto p = new_free.begin(); p != new_free.end(); ++p) {
           alloc->init_add_free(p.get_start(), p.get_len());
         }
+        _mark_allocator_changed();
       }
 
       dout(1) << __func__
@@ -7395,6 +7363,10 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 
   std::vector<uint64_t> bdev_labels_broken;
   std::vector<uint64_t> bdev_labels_in_repair;
+  // We are setting used_blocks to detect misreferences.
+  // But when collision is detected we should still keep block on,
+  // otherwise later 'fm' and 'used_blocks' compare will fail.
+  std::set<uint64_t> bdev_labels_used_blocks_to_unset;
   uint64_t_btree_t used_omap_head;
   uint64_t_btree_t used_sbids;
 
@@ -7507,12 +7479,13 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
     for (size_t i = 0; i < bdev_label_positions.size(); i++) {
       uint64_t position = bdev_label_positions[i];
       uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
-      if (position + length <= bdev_label.size) {
+      if (position != BDEV_FIRST_LABEL_POSITION && position + length <= bdev_label.size) {
         apply_for_bitset_range(position, length, alloc_size, used_blocks,
           [&](uint64_t pos, mempool_dynamic_bitset& bs) {
             bs.set(pos);
           }
         );
+        bdev_labels_used_blocks_to_unset.emplace(position);
       }
     }
   }
@@ -7804,15 +7777,15 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 	dout(20) << __func__ << " check misreference for col:" << c->cid
 		  << " obj:" << oid << dendl;
 
-  OnodeRef o;
-  try {
-    bluestore_decode::throwing_guard g;
-    o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
-    o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
-  } catch (const ceph::buffer::error& e) {
-    derr << "fsck error: " << oid << " corrupted onode encoding: " << e.what() << dendl;
-    continue;
-  }
+        OnodeRef o;
+        try {
+          bluestore_decode::throwing_guard g;
+          o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
+          o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+        } catch (const ceph::buffer::error& e) {
+          derr << "fsck error: " << oid << " corrupted onode encoding: " << e.what() << dendl;
+          continue;
+        }
 	mempool::bluestore_fsck::set<BlobRef> blobs;
 
 	for (auto& e : o->extent_map.extent_map) {
@@ -7953,9 +7926,20 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
 	fm->release(it.get_start(), it.get_len(), txn);
       }
       alloc->release(to_release);
+      {
+        interval_set<uint64_t> to_remove;
+        uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
+        for (auto& offset : bdev_labels_broken) {
+          to_remove.insert(offset, length);
+        }
+        to_remove.intersection_of(to_release);
+        for (auto& e : to_remove) {
+          bdev_labels_used_blocks_to_unset.erase(e.first);
+        }
+      }
       to_release.clear();
     } // if (it) {
-  } //if (repair && repairer.preprocess_misreference()) {
+  } //if (repair && repairer.preprocess_misreference())
   sb_info.clear();
   sb_ref_counts.reset();
 
@@ -8109,30 +8093,24 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
       }
     }
 
-    // skip freelist vs allocated compare when we have Null fm
-    if (!fm->is_null_manager()) {
+    // recovered vs allocator stored compare
+    {
       dout(1) << __func__ << " checking freelist vs allocated" << dendl;
       if (!bdev->supported_bdev_label()) {
         // it should be 0 labels if labels are not supported
         ceph_assert(bdev_label_valid_locations.empty());
       }
       //unmark extra bdev copies, will collide with the check
-
-      std::vector<uint64_t> sum = bdev_label_valid_locations;
-      sum.insert(sum.end(), bdev_labels_in_repair.begin(), bdev_labels_in_repair.end());
-      for (uint64_t location : sum) {
+      for (uint64_t location : bdev_labels_used_blocks_to_unset) {
         uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
-        if (location != BDEV_FIRST_LABEL_POSITION) {
-          apply_for_bitset_range(location, length, alloc_size, used_blocks,
-            [&](uint64_t pos, mempool_dynamic_bitset& bs) {
-              bs.reset(pos);
-            }
-          );
-        }
+        apply_for_bitset_range(location, length, alloc_size, used_blocks,
+          [&](uint64_t pos, mempool_dynamic_bitset& bs) {
+            bs.reset(pos);
+          }
+        );
       }
-      fm->enumerate_reset();
-      uint64_t offset, length;
-      while (fm->enumerate_next(db, &offset, &length)) {
+      auto mark_free_range = [&](uint64_t offset, uint64_t length) -> void
+      {
         bool intersects = false;
         apply_for_bitset_range(
           offset, length, alloc_size, used_blocks,
@@ -8151,8 +8129,9 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
                          << length << std::dec << dendl;
               } else {
                 intersects = true;
+                ++errors;
                 if (repair) {
-                  repairer.fix_false_free(db, fm,
+                  repairer.fix_false_free(db, alloc, fm,
                                           pos * min_alloc_size,
                                           min_alloc_size);
                 }
@@ -8166,14 +8145,34 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
           derr << "fsck error: free extent 0x" << std::hex << offset
                << "~" << length << std::dec
                << " intersects allocated blocks" << dendl;
-          ++errors;
+        }
+      };
+
+      int restore_code = 0;
+      if (!fm->is_null_manager()) {
+        fm->enumerate_reset();
+        uint64_t offset, length;
+        while (fm->enumerate_next(db, &offset, &length)) {
+          mark_free_range(offset, length);
+        }
+        fm->enumerate_reset();
+      } else {
+        uint64_t num = 0;
+        uint64_t bytes = 0;
+        restore_code = __restore_allocator(
+          [&](uint64_t offset, uint64_t length) {
+            mark_free_range(offset, length);
+            return true;
+          },
+          &num, &bytes);
+        if (restore_code != 0) {
+          dout(5) << "Allocator file not readable, check skipped" << dendl;
         }
       }
-      fm->enumerate_reset();
 
       // check for leaked extents
       size_t count = used_blocks.count();
-      if (used_blocks.size() != count) {
+      if (used_blocks.size() != count && restore_code == 0) {
         ceph_assert(used_blocks.size() > count);
         used_blocks.flip();
         size_t start = used_blocks.find_first();
@@ -8188,9 +8187,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
                    << ((cur + 1 - start) * fm->get_alloc_size()) << std::dec
                    << dendl;
               if (repair) {
-                repairer.fix_leaked(db,
-                                    fm,
-                                    start * min_alloc_size,
+                repairer.fix_leaked(db, alloc, fm, start * min_alloc_size,
                                     (cur + 1 - start) * min_alloc_size);
               }
               start = next;
@@ -8202,6 +8199,10 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
         used_blocks.flip();
       }
     }
+  }
+  if (repair) {
+    // repair might change allocator state, but is not doing it using transactions
+    _mark_allocator_changed();
   }
   if (repair) {
     if (per_pool_omap != OMAP_PER_PG) {
@@ -8328,6 +8329,7 @@ void BlueStore::inject_leaked(uint64_t len)
 					   min_alloc_size * 256, -1, &exts);
   ceph_assert(alloc_len >= 0); // generally we do not expect any errors
   if (fm->is_null_manager()) {
+    _mark_allocator_changed();
     return;
   }
 
@@ -8343,8 +8345,6 @@ void BlueStore::inject_leaked(uint64_t len)
 
 void BlueStore::inject_false_free(coll_t cid, ghobject_t oid)
 {
-  ceph_assert(!fm->is_null_manager());
-
   KeyValueDB::Transaction txn;
   OnodeRef o;
   CollectionRef c = _get_collection(cid);
@@ -8375,7 +8375,14 @@ void BlueStore::inject_false_free(coll_t cid, ghobject_t oid)
 	if (p->is_valid()) {
 	  dout(20) << __func__ << " release 0x" << std::hex << p->offset
 	           << "~" << p->length << std::dec << dendl;
-	  fm->release(p->offset, p->length, txn);
+          if (fm->is_null_manager()) {
+            interval_set<uint64_t> to_release;
+            to_release.insert(p->offset, p->length);
+            alloc->release(to_release);
+            _mark_allocator_changed();
+          } else {
+            fm->release(p->offset, p->length, txn);
+          }
 	  injected = true;
 	  break;
 	}
@@ -11371,6 +11378,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
 {
   ceph_assert(txc->get_state() == TransContext::STATE_KV_QUEUED);
+  _mark_allocator_changed();
   {
 #if defined(WITH_LTTNG)
     auto start = mono_clock::now();
@@ -16492,32 +16500,34 @@ bool BlueStoreRepairer::fix_statfs(KeyValueDB *db,
   return true;
 }
 
-bool BlueStoreRepairer::fix_leaked(KeyValueDB *db,
-				   FreelistManager* fm,
-				   uint64_t offset, uint64_t len)
+bool BlueStoreRepairer::fix_leaked(
+  KeyValueDB *db, Allocator* alloc, FreelistManager* fm,
+  uint64_t offset, uint64_t len)
 {
   std::lock_guard l(lock);
-  ceph_assert(!fm->is_null_manager());
-
-  if (!fix_fm_leaked_txn) {
-    fix_fm_leaked_txn = db->get_transaction();
+  if (!fm->is_null_manager()) {
+    if (!fix_fm_leaked_txn) {
+      fix_fm_leaked_txn = db->get_transaction();
+    }
+    fm->release(offset, len, fix_fm_leaked_txn);
   }
+  alloc->init_add_free(offset, len);
   ++to_repair_cnt;
-  fm->release(offset, len, fix_fm_leaked_txn);
   return true;
 }
-bool BlueStoreRepairer::fix_false_free(KeyValueDB *db,
-				       FreelistManager* fm,
-				       uint64_t offset, uint64_t len)
+bool BlueStoreRepairer::fix_false_free(
+  KeyValueDB *db, Allocator* alloc, FreelistManager* fm,
+  uint64_t offset, uint64_t len)
 {
   std::lock_guard l(lock);
-  ceph_assert(!fm->is_null_manager());
-
-  if (!fix_fm_false_free_txn) {
-    fix_fm_false_free_txn = db->get_transaction();
+  if (!fm->is_null_manager()) {
+    if (!fix_fm_false_free_txn) {
+      fix_fm_false_free_txn = db->get_transaction();
+    }
+    fm->allocate(offset, len, fix_fm_false_free_txn);
   }
+  alloc->init_rm_free(offset, len);
   ++to_repair_cnt;
-  fm->allocate(offset, len, fix_fm_false_free_txn);
   return true;
 }
 
