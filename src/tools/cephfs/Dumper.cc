@@ -82,6 +82,26 @@ int Dumper::recover_journal(Journaler *journaler)
 }
 
 
+// The export keeps the journal data at its original offset in a sparse
+// file, so the output must be able to grow to the end of the journal even
+// though the hole in front of the data takes no space.  On Linux, seeking
+// or writing past the maximum file size of the destination file system
+// fails with EINVAL or EFBIG, which on its own says nothing about why.
+static void explain_file_size_error(int err, const char *dump_file,
+                                    uint64_t start, uint64_t end)
+{
+  if (err != EINVAL && err != EFBIG) {
+    return;
+  }
+  derr << "The export is a sparse file with the journal data at offset 0x"
+       << std::hex << start << std::dec << ", so " << dump_file
+       << " has to be able to grow to " << end << " bytes ("
+       << byte_u_t(end) << "), although the hole before the data takes no"
+       << " space. The file system holding it probably does not allow files"
+       << " that large; export to a file system with a larger maximum file"
+       << " size." << dendl;
+}
+
 int Dumper::dump(const char *dump_file)
 {
   int r = 0;
@@ -139,6 +159,7 @@ int Dumper::dump(const char *dump_file)
     if (seeked == (off64_t)-1) {
       r = errno;
       derr << "Error " << r << " (" << cpp_strerror(r) << ") seeking to 0x" << std::hex << start << std::dec << dendl;
+      explain_file_size_error(r, dump_file, start, end);
       ::close(fd);
       return r;
     }
@@ -172,6 +193,7 @@ int Dumper::dump(const char *dump_file)
       r = bl.write_fd(fd);
       if (r) {
         derr << "Error " << r << " (" << cpp_strerror(r) << ") writing journal file" << dendl;
+        explain_file_size_error(-r, dump_file, start, end);
         ::close(fd);
         return r;
       }
