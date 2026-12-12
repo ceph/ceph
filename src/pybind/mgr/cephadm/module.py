@@ -3266,21 +3266,24 @@ Then run the following:
                     svc_desc.size *= 2
             sm[nm] = svc_desc
 
-        # factor daemons into status
-        for h, dm in self.cache.get_daemons_with_volatile_status():
+        def wanted(dd: orchestrator.DaemonDescription) -> bool:
+            if dd.daemon_type is None:
+                # let the assert below report it
+                return True
+            if service_type and service_type != daemon_type_to_service(dd.daemon_type):
+                return False
+            if service_name and service_name != dd.service_name():
+                return False
+            return True
+
+        # factor daemons into status; filter before the cache copies each
+        # daemon, so describing one service does not copy every daemon
+        for h, dm in self.cache.get_daemons_with_volatile_status(daemon_filter=wanted):
             for name, dd in dm.items():
                 assert dd.hostname is not None, f'no hostname for {dd!r}'
                 assert dd.daemon_type is not None, f'no daemon_type for {dd!r}'
 
                 n: str = dd.service_name()
-
-                if (
-                    service_type
-                    and service_type != daemon_type_to_service(dd.daemon_type)
-                ):
-                    continue
-                if service_name and service_name != n:
-                    continue
 
                 if n not in sm:
                     # new unmanaged service
@@ -3324,17 +3327,21 @@ Then run the following:
             self._invalidate_daemons_and_kick_serve(host)
             self.log.debug('Kicked serve() loop to refresh all daemons')
 
+        def wanted(dd: orchestrator.DaemonDescription) -> bool:
+            if daemon_type is not None and daemon_type != dd.daemon_type:
+                return False
+            if daemon_id is not None and daemon_id != dd.daemon_id:
+                return False
+            if service_name is not None and service_name != dd.service_name():
+                return False
+            return True
+
         result = []
-        for h, dm in self.cache.get_daemons_with_volatile_status():
-            if host and h != host:
-                continue
+        # filter before the cache copies each daemon, so listing one host or
+        # service does not cost as much as listing the whole cluster
+        for h, dm in self.cache.get_daemons_with_volatile_status(host=host or None,
+                                                                 daemon_filter=wanted):
             for name, dd in dm.items():
-                if daemon_type is not None and daemon_type != dd.daemon_type:
-                    continue
-                if daemon_id is not None and daemon_id != dd.daemon_id:
-                    continue
-                if service_name is not None and service_name != dd.service_name():
-                    continue
                 if not dd.memory_request and dd.daemon_type in ['osd', 'mon']:
                     dd.memory_request = cast(Optional[int], self.get_foreign_ceph_option(
                         dd.name(),
@@ -3698,11 +3705,10 @@ Then run the following:
         # Report list of affected OSDs?
         if not force and service_name.startswith('osd.'):
             osds_msg = {}
-            for h, dm in self.cache.get_daemons_with_volatile_status():
-                osds_to_remove = []
-                for name, dd in dm.items():
-                    if dd.daemon_type == 'osd' and dd.service_name() == service_name:
-                        osds_to_remove.append(str(dd.daemon_id))
+            for h, dm in self.cache.get_daemons_with_volatile_status(
+                    daemon_filter=lambda dd: (dd.daemon_type == 'osd'
+                                              and dd.service_name() == service_name)):
+                osds_to_remove = [str(dd.daemon_id) for dd in dm.values()]
                 if osds_to_remove:
                     osds_msg[h] = osds_to_remove
             if osds_msg:
