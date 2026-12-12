@@ -3518,7 +3518,10 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
 
-  if (state->is_olh) {
+  // an olh head exists, so a reset removes it with remove_rgw_head_obj, which
+  // keeps its olh xattrs. writing the olh tag from state here could undo an
+  // olh change made since the read
+  if (state->is_olh && !reset_obj) {
     op.setxattr(RGW_ATTR_OLH_ID_TAG, state->olh_tag);
   }
 
@@ -3955,13 +3958,7 @@ public:
       }
 
       // filter out olh attributes
-      iter = src_attrs.lower_bound(RGW_ATTR_OLH_PREFIX);
-      while (iter != src_attrs.end()) {
-        if (!boost::algorithm::starts_with(iter->first, RGW_ATTR_OLH_PREFIX)) {
-          break;
-        }
-        iter = src_attrs.erase(iter);
-      }
+      RGWRados::erase_olh_attrs(src_attrs);
     }
 
     int ret = attrs_handler(src_attrs);
@@ -5943,6 +5940,10 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
   attrs.erase(RGW_ATTR_TAIL_TAG);
   attrs.erase(RGW_ATTR_SHARE_MANIFEST);
   attrs.erase(RGW_ATTR_BLAKE3);
+  // the head of a null version may also be the olh. its olh xattrs are owned
+  // by the olh ops, and the head reset (remove_rgw_head_obj) keeps them, so
+  // a transition must never write them, or it can undo an olh update
+  erase_olh_attrs(attrs);
 
   ACLOwner owner;
   if (auto i = attrs.find(RGW_ATTR_ACL); i != attrs.end()) {
@@ -6239,6 +6240,8 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
     }
   }
   attrs.erase(RGW_ATTR_TAIL_TAG);
+  // the head may also be the olh; its olh xattrs belong to the olh ops
+  erase_olh_attrs(attrs);
 
   {
     bufferlist bl;
@@ -7072,6 +7075,15 @@ void RGWRados::remove_rgw_head_obj(ObjectWriteOperation& op)
   list<string> prefixes;
   prefixes.push_back(RGW_ATTR_OLH_PREFIX);
   cls_rgw_remove_obj(op, prefixes);
+}
+
+void RGWRados::erase_olh_attrs(map<string, bufferlist>& attrs)
+{
+  auto i = attrs.lower_bound(RGW_ATTR_OLH_PREFIX);
+  while (i != attrs.end() &&
+         boost::algorithm::starts_with(i->first, RGW_ATTR_OLH_PREFIX)) {
+    i = attrs.erase(i);
+  }
 }
 
 void RGWRados::cls_obj_check_prefix_exist(ObjectOperation& op, const string& prefix, bool fail_if_exist)
