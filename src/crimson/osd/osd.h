@@ -34,6 +34,7 @@
 #include "osd/PGPeeringEvent.h"
 
 class MCommand;
+class MMonGetPurgedSnapsReply;
 class MOSDMap;
 class MOSDPGPCT;
 class MOSDRepOpReply;
@@ -189,6 +190,20 @@ class OSD final : public crimson::net::Dispatcher,
   /// updated periodically by the tick_timer
   uint64_t snap_trim_queue_total = 0;
 
+  /// the epochs (start, last] asked of the monitor by the pending
+  /// purged-snaps request, and when it was (last) sent
+  struct purged_snaps_request_t {
+    epoch_t start = 0;
+    epoch_t last = 0;
+    seastar::lowres_clock::time_point sent;
+  };
+  std::optional<purged_snaps_request_t> purged_snaps_request;
+  bool purged_snaps_scrub_running = false;
+  /// held by the purged snaps scrub. Closed (i.e. waited for) before the
+  /// PGs are stopped - unlike 'gate', which stop() only waits for after
+  /// the PGs are stopped.
+  seastar::gate purged_snaps_scrub_gate;
+
   DebugLevelGuard debug_level_guard;
 
   seastar::timer<seastar::lowres_clock> stats_timer;
@@ -335,8 +350,36 @@ private:
   seastar::future<> update_heartbeat_peers();
   friend class PGAdvanceMap;
 
+  // --- purged snaps (see osd/purged_snaps.h)
+
+  /// add to 't' the update of the purged_snaps rows with 'new_purged'
+  /// (the first update creates the purged_snaps object).
+  /// handle_osd_map_lock must be held until 't' is committed.
+  seastar::future<> record_purged_snaps(
+    ceph::os::Transaction& t,
+    const ceph::osd::purged_snaps::by_epoch_t& new_purged);
+
+  /// called on every tick: if the purged snaps of some epochs are not
+  /// recorded (superblock.purged_snaps_last is behind the current epoch),
+  /// ask the monitor for them. A request that is not answered in time is
+  /// re-sent. Note that booting does not wait for this.
+  void maybe_get_purged_snaps();
+  /// ask the monitor for the purged snaps of the epochs not yet recorded
+  seastar::future<> get_purged_snaps();
+  seastar::future<> handle_get_purged_snaps_reply(
+    Ref<MMonGetPurgedSnapsReply> m);
+
+  /// called on every tick: scrub the purged snaps once per scrub interval
+  void maybe_scrub_purged_snaps();
+
 public:
   seastar::future<> send_beacon();
+  /// find the clones still mapped to purged snaps (in all PGs), and
+  /// requeue those snaps for trimming
+  seastar::future<> scrub_purged_snaps();
+  /// forget which purged snaps were recorded: they are all fetched
+  /// again from the monitor (see maybe_get_purged_snaps())
+  seastar::future<> reset_purged_snaps_last();
   seastar::future<double> run_bench(int64_t count,
     int64_t bsize,
     int64_t osize,
