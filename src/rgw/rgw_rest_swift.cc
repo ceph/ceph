@@ -2163,20 +2163,14 @@ bool RGWFormPost::is_integral()
                     get_part_str(ctrl_parts, "max_file_count", "0"),
                     get_part_str(ctrl_parts, "expires", "0"));
 
-    const char* local_sig = sig_helper->get_signature();
-    if (!local_sig) local_sig = "???";
-
-    ldpp_dout(this, 20) << "FormPost signature [" << temp_url_key_num << "]"
-                      << " (calculated): " << local_sig << dendl;
-
     r = sig_helper->is_equal_to(form_signature);
-    if (!r) {
-      ldpp_dout(this, 5) << "FormPost's signature mismatch: "
-                       << local_sig << " != " << form_signature << dendl;
-    }
     if (r) {
+      ldpp_dout(this, 20) << "FormPost signature match: key ["
+                          << temp_url_key_num << "]" << dendl;
       break;
     }
+    ldpp_dout(this, 5) << "FormPost signature mismatch: key ["
+                       << temp_url_key_num << "]" << dendl;
   }
 
   return r;
