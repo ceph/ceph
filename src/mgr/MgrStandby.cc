@@ -23,6 +23,8 @@
 #include "include/str_list.h"
 #include "perfglue/heap_profiler.h"
 
+#include "common/TlsOpenSSL.h"
+#include "common/TlsPolicy.h"
 #include "include/stringify.h"
 #include "include/util.h" // for collect_sys_info()
 #include "global/global_context.h"
@@ -108,7 +110,7 @@ MgrStandby::~MgrStandby() {
 
 std::vector<std::string> MgrStandby::get_tracked_keys() const noexcept
 {
-  return {
+  std::vector<std::string> keys = {
     // clog & admin clog
     "clog_to_monitors"s,
     "clog_to_syslog"s,
@@ -121,6 +123,9 @@ std::vector<std::string> MgrStandby::get_tracked_keys() const noexcept
     "host"s,
     "fsid"s
   };
+  auto tls_keys = ceph::tls::tracked_config_keys();
+  keys.insert(keys.end(), tls_keys.begin(), tls_keys.end());
+  return keys;
 }
 
 void MgrStandby::handle_conf_change(
@@ -147,6 +152,15 @@ void MgrStandby::handle_conf_change(
 	      << "active, respawning"
 	      << dendl;
       respawn();
+    }
+  }
+  if (ceph::tls::is_tracked_config_change(changed)) {
+    const auto policy = ceph::tls::resolve_policy(conf, cct);
+    if (ceph::tls::apply_openssl_system_default_policy(cct, policy)) {
+      finisher.queue(new LambdaContext([this](int) {
+        py_module_registry.reload_ssl_contexts();
+        py_module_registry.handle_config_notify();
+      }));
     }
   }
 }
@@ -286,6 +300,9 @@ int MgrStandby::init()
   objecter.init();
   objecter.start();
   timer.init();
+
+  ceph::tls::apply_openssl_system_default_policy(
+      cct, ceph::tls::resolve_policy(cct->_conf, cct));
 
   py_module_registry.init();
   mgr_perf_start(g_ceph_context);

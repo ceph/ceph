@@ -1826,6 +1826,21 @@ Example:
 TLS Credential Resource
 ------------------------
 
+.. note::
+   When Ceph's cluster-wide ``security_profile`` is set to a named profile
+   such as ``fips-140-3``, ``cnsa-2.0-transitional``, or ``cnsa-2.0``,
+   ``mgr/smb`` automatically applies corresponding SMB 3.1.1 protocol,
+   cipher, and signing restrictions via ``server min protocol``,
+   ``server smb3 encryption algorithms``, and
+   ``server smb3 signing algorithms``, as well as a matching GnuTLS
+   ``tls priority``. These defaults do not force
+   ``smb encrypt = required`` and can still be overridden via
+   ``custom_smb_global_options``. For clusters with the ``keybridge``
+   KMIP feature enabled, ``cephadm`` also applies all five resolved global
+   TLS policy knobs via a FIPS-safe OpenSSL configuration overlay. Note
+   that the ``remote-control`` gRPC listener uses ``grpcio`` with bundled
+   BoringSSL and is not governed by OpenSSL configuration.
+
 TLS credential resources store copies of TLS files such as Certificates, Keys,
 or CA Certificates.
 A TLS credential resource supports the following fields:

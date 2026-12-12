@@ -237,6 +237,23 @@ class SMBService(CephService):
     def _rgw_creds_uri(self, cluster_id: str) -> Optional[str]:
         return self._lookup_rgw_creds_uri(self.mgr, cluster_id)
 
+    @staticmethod
+    def _get_tls_policy(mgr: Any) -> Dict[str, str]:
+        raw = mgr.get_tls_policy() if hasattr(mgr, 'get_tls_policy') else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    @classmethod
+    def _resolve_keybridge_tls_policy(
+        cls, mgr: Any, smb_spec: SMBSpec
+    ) -> Dict[str, str]:
+        if 'keybridge' not in (smb_spec.features or []):
+            return {}
+        policy = cls._get_tls_policy(mgr)
+        keys = ('min_version', 'groups', 'ciphersuites', 'ciphers', 'sigalgs')
+        return {k: policy[k] for k in keys if policy.get(k)}
+
     def generate_config(
             self,
             deploy_ctx: DaemonDeployContext,
@@ -320,6 +337,11 @@ class SMBService(CephService):
             _add_cfg(files, k_name, _to_keyring(ext_cluster))
         if smb_spec.tunables:
             config_blobs['tunables'] = smb_spec.tunables
+        keybridge_tls_policy = self._resolve_keybridge_tls_policy(
+            self.mgr, smb_spec
+        )
+        if keybridge_tls_policy:
+            config_blobs['tls_policy'] = keybridge_tls_policy
 
         logger.debug(
             'smb generate_config: %r', _redacted_config(config_blobs)
@@ -632,6 +654,9 @@ class SMBService(CephService):
 
         rgw_creds_uri = cls._lookup_rgw_creds_uri(mgr, smb_spec.cluster_id) or ''
         out.append(Dep.FIELD('rgw_creds_uri', rgw_creds_uri))
+        keybridge_tls_policy = cls._resolve_keybridge_tls_policy(mgr, smb_spec)
+        for k, v in sorted(keybridge_tls_policy.items()):
+            out.append(Dep.FIELD(f'tls_policy.{k}', v))
         return out
 
     def choose_next_action(
@@ -650,6 +675,7 @@ class SMBService(CephService):
             needs_redeploy_prefixes = (
                 Dep.FIELD('features', ''),
                 Dep.FIELD('rgw_creds_uri', ''),
+                Dep.FIELD('tls_policy.', '').rstrip('='),
             )
             if any(
                 d.startswith(p)
