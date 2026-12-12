@@ -44,25 +44,40 @@ void cls_refcount_set(librados::ObjectWriteOperation& op, list<string>& refs)
   op.exec(method::set, in);
 }
 
-int cls_refcount_read(librados::IoCtx& io_ctx, string& oid, list<string> *refs, bool implicit_ref)
+void cls_refcount_read(librados::ObjectOperation& op,
+                       bool implicit_ref, bufferlist& bl)
 {
-  bufferlist in, out;
+  bufferlist in;
   cls_refcount_read_op call;
   call.implicit_ref = implicit_ref;
   encode(call, in);
-  int r = io_ctx.exec(oid, method::read, in, out);
-  if (r < 0)
-    return r;
+  op.exec(method::read, in, &bl, nullptr);
+}
 
+int cls_refcount_read_decode(const bufferlist& bl,
+                             std::list<std::string> &refs)
+{
   cls_refcount_read_ret ret;
   try {
-    auto iter = out.cbegin();
+    auto iter = bl.cbegin();
     decode(ret, iter);
-  } catch (ceph::buffer::error& err) {
+  } catch (const ceph::buffer::error&) {
     return -EIO;
   }
 
-  *refs = ret.refs;
+  refs = std::move(ret.refs);
+  return 0;
+}
 
-  return r;
+int cls_refcount_read(librados::IoCtx& io_ctx, string& oid, list<string> *refs, bool implicit_ref)
+{
+  bufferlist bl;
+  librados::ObjectReadOperation op;
+  cls_refcount_read(op, implicit_ref, bl);
+
+  int r = io_ctx.operate(oid, &op, nullptr);
+  if (r < 0)
+    return r;
+
+  return cls_refcount_read_decode(bl, *refs);
 }

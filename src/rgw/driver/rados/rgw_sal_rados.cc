@@ -35,6 +35,7 @@
 #include "librados/AioCompletionImpl.h"
 #include "rgw_asio_thread.h"
 
+#include "cls/refcount/cls_refcount_client.h"
 #include "cls/rgw/cls_rgw_client.h"
 
 #include "rgw_acl.h"
@@ -1214,12 +1215,14 @@ int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int max
   return ret;
 }
 
-std::unique_ptr<MultipartUpload> RadosBucket::get_multipart_upload(
-				  const std::string& oid,
-				  std::optional<std::string> upload_id,
-				  ACLOwner owner, ceph::real_time mtime)
+auto RadosBucket::get_multipart_upload(const DoutPrefixProvider* dpp,
+                                       optional_yield y,
+                                       const std::string& oid,
+                                       std::optional<std::string> upload_id,
+                                       ACLOwner owner, ceph::real_time mtime)
+  -> std::unique_ptr<MultipartUpload>
 {
-  return std::make_unique<RadosMultipartUpload>(this->store, this, oid, upload_id,
+  return std::make_unique<RadosMultipartUpload>(dpp, y, this->store, this, oid, upload_id,
 						std::move(owner), mtime);
 }
 
@@ -1253,7 +1256,7 @@ int RadosBucket::list_multiparts(const DoutPrefixProvider *dpp,
         .id = rgw_user(dentry.meta.owner),
         .display_name = dentry.meta.owner_display_name
       };
-      uploads.push_back(this->get_multipart_upload(key.name,
+      uploads.push_back(this->get_multipart_upload(dpp, y, key.name,
 			std::nullopt, std::move(owner), dentry.meta.mtime));
     }
   }
@@ -1294,7 +1297,8 @@ int RadosBucket::abort_multiparts(const DoutPrefixProvider* dpp,
 
     if (!uploads.empty()) {
       for (const auto& upload : uploads) {
-	ret = upload->abort(dpp, cct, y);
+        auto& radosupload = dynamic_cast<RadosMultipartUpload&>(*upload);
+        ret = radosupload.do_abort(dpp, cct, y);
         if (ret < 0) {
 	  // we're doing a best-effort; if something cannot be found,
 	  // log it and keep moving forward
@@ -3451,11 +3455,6 @@ int RadosObject::chown(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-std::unique_ptr<MPSerializer> RadosObject::get_serializer(const DoutPrefixProvider *dpp, optional_yield y, const std::string& lock_name)
-{
-  return std::make_unique<MPRadosSerializer>(dpp, y, store, this, lock_name);
-}
-
 int RadosObject::transition(Bucket* bucket,
 			    const rgw_placement_rule& placement_rule,
 			    const real_time& mtime,
@@ -4194,6 +4193,17 @@ int RadosObject::swift_versioning_copy(const ACLOwner& owner, const rgw_user& re
                                         y);
 }
 
+RadosMultipartUpload::RadosMultipartUpload(
+    const DoutPrefixProvider* dpp, optional_yield y,
+    RadosStore* _store, Bucket* _bucket, const std::string& oid,
+    std::optional<std::string> upload_id, ACLOwner owner,
+    ceph::real_time _mtime)
+  : StoreMultipartUpload(_bucket), store(_store), mp_obj(oid, upload_id),
+    owner(owner), mtime(_mtime),
+    serializer(dpp, y, store, bucket, mp_obj, "RGWCompleteMultipart")
+{
+}
+
 int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
                                                  CephContext *cct, optional_yield y,
                                                  const rgw_obj& obj,
@@ -4306,18 +4316,169 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+// return all of the part prefixes in a completed multipart object manifest
+static auto get_manifest_prefixes(const DoutPrefixProvider* dpp,
+                                  const RGWObjManifest& manifest)
+{
+  rgw::sal::MultipartUpload::prefix_map_t prefixes;
+
+  const auto end = manifest.obj_end(dpp);
+  for (auto i = manifest.obj_begin(dpp); i != end; ++i) {
+    auto& set = prefixes[i.get_cur_part_id()];
+    if (const auto& p = i.get_cur_override_prefix(); !p.empty()) {
+      set.insert(p);
+    } else {
+      set.insert(manifest.get_prefix());
+    }
+  }
+
+  return prefixes;
+}
+
+static constexpr std::string_view ABORTED = "ABORTED";
 
 int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct, optional_yield y)
 {
+  bufferlist aborted_tag;
+  aborted_tag.append(ABORTED);
+
+  // flag the upload as aborted so racing Aborts/Completes will be rejected
+  int ret = serializer.write_meta(dpp, y,
+      [&aborted_tag] (::rados::cls::lock::Lock& lock,
+                      librados::ObjectWriteOperation& op)
+      {
+        // TODO: RadosBucket::abort_multiparts() calls this without a lock, but
+        // we should still assert in other cases
+#if 0
+        // assert that we still hold our lock
+        lock.assert_locked_exclusive(&op);
+#endif
+        // assert that we haven't set a completion tag yet
+        op.cmpxattr(RGW_ATTR_MP_COMPLETION_TAG, LIBRADOS_CMPXATTR_OP_EQ, bufferlist());
+        op.setxattr(RGW_ATTR_MP_COMPLETION_TAG, aborted_tag);
+      });
+  if (ret == -ECANCELED) {
+    // RGW_ATTR_MP_COMPLETION_TAG was already set. read the updated attrs
+    rgw_placement_rule *tail_placement = nullptr;
+    rgw::sal::Attrs meta_attrs;
+    ret = get_info(dpp, y, &tail_placement, &meta_attrs);
+    if (ret < 0) {
+      return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+    }
+
+    auto i = meta_attrs.find(RGW_ATTR_MP_COMPLETION_TAG);
+    if (i == meta_attrs.end()) {
+      // the write failed because RGW_ATTR_MP_COMPLETION_TAG was already
+      // set, but it was subsequently removed. return a retryable error
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+    const bufferlist& target_tag = i->second;
+
+    if (target_tag.contents_equal(aborted_tag)) {
+      // AbortMultipartUpload started but didn't finish yet
+      return do_abort(dpp, cct, y);
+    }
+
+    // check whether the head object exists and matches the completion tag
+    auto head_key = rgw_obj_key{mp_obj.get_key(), "null"};
+    if (auto v = meta_attrs.find(RGW_ATTR_MP_COMPLETION_INSTANCE);
+        v != meta_attrs.end()) {
+      head_key.instance = v->second.to_str();
+    }
+    auto head = RadosObject{store, head_key, bucket};
+    ret = head.load_obj_state(dpp, y);
+    if (bufferlist existing_tag; ret >= 0 &&
+        head.get_attr(RGW_ATTR_ID_TAG, existing_tag) &&
+        existing_tag.contents_equal(target_tag)) {
+      // a previous Complete succeeded in writing the head object, but we didn't
+      // finish cleanup
+      auto meta_obj = get_meta_obj();
+
+      // remove any part prefixes that weren't in the committed object manifest
+      std::list<rgw_obj_index_key> remove_objs;
+      if (auto* manifest = head.get_manifest(); manifest) {
+        auto processed_prefixes = get_manifest_prefixes(dpp, *manifest);
+
+        std::ignore = cleanup_orphaned_parts(dpp, cct, y, meta_obj->get_obj(),
+                                             remove_objs, processed_prefixes);
+      }
+      // delete the multipart meta object
+      constexpr int flags = rgw::sal::FLAG_PREVENT_VERSIONING;
+      std::ignore = meta_obj->delete_object(dpp, y, flags, &remove_objs, nullptr);
+
+      // because the upload already completed, fail abort with NoSuchUpload
+      return -ERR_NO_SUCH_UPLOAD;
+    }
+
+    // fetch the first part in the multipart meta object's listing
+    int marker = 0;
+    bool truncated = false;
+    ret = list_parts(dpp, cct, 1, marker, &marker, &truncated, y);
+    if (ret < 0) {
+      return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+    }
+    if (parts.empty()) {
+      return -EINVAL;
+    }
+    const std::string oid = mp_obj.get_part(parts.begin()->first);
+    rgw_obj first_part;
+    first_part.init_ns(bucket->get_key(), oid, mp_ns);
+
+    if (!tail_placement) {
+      return -EINVAL;
+    }
+    ret = check_deleted(dpp, y, *tail_placement, first_part);
+    if (ret < 0) {
+      // if the first part was deleted, then a prior Complete or Abort
+      // started but did not finish cleanup. do that now before returning
+      std::ignore = do_abort(dpp, cct, y);
+      return ret;
+    }
+
+    // once we've verified that this upload has not completed or aborted,
+    // try to take over exclusive access via COMPLETION_TAG
+    ret = serializer.write_meta(dpp, y,
+        [&target_tag, &aborted_tag] (
+            ::rados::cls::lock::Lock& lock,
+            librados::ObjectWriteOperation& op)
+        {
+          // assert that we still hold our lock
+          lock.assert_locked_exclusive(&op);
+          // assert that we're overwriting the same tag we read above
+          op.cmpxattr(RGW_ATTR_MP_COMPLETION_TAG, LIBRADOS_CMPXATTR_OP_EQ, target_tag);
+          op.setxattr(RGW_ATTR_MP_COMPLETION_TAG, aborted_tag);
+        });
+    if (ret < 0) {
+      // if we raced again here, just return a retryable error
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+
+    // after successfully recovering the COMPLETION_TAG, allow the
+    // multipart upload to complete
+  }
+  if (ret < 0) {
+    return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+  }
+  if (ret < 0) {
+    // the meta object was already flagged or deleted
+    // TODO: recover from ECANCELED errors
+    return -ERR_NO_SUCH_UPLOAD;
+  }
+
+  return do_abort(dpp, cct, y);
+}
+
+int RadosMultipartUpload::do_abort(const DoutPrefixProvider* dpp,
+                                   CephContext* cct,
+                                   optional_yield y)
+{
   std::unique_ptr<rgw::sal::Object> meta_obj = get_meta_obj();
-  meta_obj->set_in_extra_data(true);
-  meta_obj->set_hash_source(mp_obj.get_key());
   cls_rgw_obj_chain chain;
   list<rgw_obj_index_key> remove_objs;
   bool truncated;
   int marker = 0;
-  int ret = 0;
   uint64_t parts_accounted_size = 0;
+  int ret = 0;
 
   prefix_map_t processed_prefixes;
 
@@ -4343,10 +4504,9 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
         RadosMultipartPart* obj_part = dynamic_cast<RadosMultipartPart*>(part_it->second.get());
 
         if (obj_part->info.manifest.empty()) {
-          std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(
-            rgw_obj_key(obj_part->oid, std::string(), RGW_OBJ_NS_MULTIPART));
-          obj->set_hash_source(mp_obj.get_key());
-          ret = obj->delete_object(dpp, y, 0, nullptr, nullptr);
+          auto obj = RadosObject{store, rgw_obj_key(obj_part->oid, std::string(), RGW_OBJ_NS_MULTIPART), bucket};
+          obj.set_hash_source(mp_obj.get_key());
+          ret = obj.delete_object(dpp, y, 0, nullptr, nullptr);
           if (ret < 0 && ret != -ENOENT)
             return ret;
         } else {
@@ -4421,9 +4581,24 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
   return (ret == -ENOENT) ? -ERR_NO_SUCH_UPLOAD : ret;
 }
 
+
+int MPRadosSerializer::write_meta(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  const meta_write_func auto& func)
+{
+  librados::ObjectWriteOperation op;
+  op.assert_exists();
+  func(lock_state, op);
+  return rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
+}
+
 std::unique_ptr<rgw::sal::Object> RadosMultipartUpload::get_meta_obj()
 {
-  return bucket->get_object(rgw_obj_key(get_meta(), string(), mp_ns));
+  auto obj = std::make_unique<RadosObject>(
+      store, rgw_obj_key(get_meta(), string(), mp_ns), bucket);
+  obj->set_in_extra_data(true);
+  obj->set_hash_source(get_key());
+  return obj;
 }
 
 int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, ACLOwner& owner, rgw_placement_rule& dest_placement, rgw::sal::Attrs& attrs)
@@ -4436,7 +4611,6 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
   do {
     char buf[33];
     string tmp_obj_name;
-    std::unique_ptr<rgw::sal::Object> obj;
     gen_rand_alphanumeric(store->ctx(), buf, sizeof(buf) - 1);
     std::string upload_id = MULTIPART_UPLOAD_ID_PREFIX; /* v2 upload id */
     upload_id.append(buf);
@@ -4444,16 +4618,15 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
     mp_obj.init(oid, upload_id);
     tmp_obj_name = mp_obj.get_meta();
 
-    obj = bucket->get_object(rgw_obj_key(tmp_obj_name, string(), mp_ns));
+    auto obj = rgw_obj{bucket->get_key(), rgw_obj_key(tmp_obj_name, string(), mp_ns)};
     // the meta object will be indexed with 0 size, we c
-    obj->set_in_extra_data(true);
-    obj->set_hash_source(oid);
+    obj.set_in_extra_data(true);
+    obj.index_hash_source = oid;
 
 
-    const RGWBucketInfo& bucket_info = obj->get_bucket()->get_info();
+    const RGWBucketInfo& bucket_info = bucket->get_info();
 
-    RGWRados::Object op_target(store->getRados(), bucket_info,
-			       obj_ctx, obj->get_obj());
+    RGWRados::Object op_target(store->getRados(), bucket_info, obj_ctx, obj);
     RGWRados::Object::Write obj_op(&op_target);
 
     op_target.set_versioning_disabled(true); /* no versioning for multipart meta */
@@ -4591,6 +4764,55 @@ int RadosMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext 
   return 0;
 }
 
+int RadosMultipartUpload::check_deleted(const DoutPrefixProvider* dpp,
+                                        optional_yield y,
+                                        const rgw_placement_rule& placement,
+                                        const rgw_obj& first_part)
+{
+  // issue cls_refcount_read() on the first tail object to check
+  // whether it's been garbage collected
+  rgw_raw_obj raw_obj;
+  store->get_raw_obj(placement, first_part, &raw_obj);
+
+  rgw_rados_ref ref;
+  int ret = store->getRados()->get_raw_obj_ref(dpp, raw_obj, &ref);
+  if (ret < 0) {
+    return ret;
+  }
+
+  librados::ObjectReadOperation op;
+  constexpr bool implicit_ref = true;
+  bufferlist bl;
+  cls_refcount_read(op, implicit_ref, bl);
+
+  ret = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), nullptr, y);
+  if (ret == -ENOENT) {
+    // the first part was removed by garbage collection, which means
+    // the multipart upload was aborted, or completed then removed
+    // or overwritten
+    return -ERR_NO_SUCH_UPLOAD;
+  } else if (ret < 0) {
+    return ret;
+  }
+
+  std::list<std::string> tags;
+  ret = cls_refcount_read_decode(bl, tags);
+  if (ret < 0) {
+    return ret;
+  }
+  if (std::find(tags.begin(), tags.end(), "") == tags.end()) {
+    // if the wildcard reference (empty tag) was removed, that means
+    // the multipart upload completed and a copy was created before
+    // the original upload was removed or overwritten
+    return -ERR_NO_SUCH_UPLOAD;
+  }
+
+  // TODO: scan the gc queue and fail with ERR_NO_SUCH_UPLOAD
+  // TODO: check cls_refcount_read() again
+
+  return 0;
+}
+
 int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
 				   optional_yield y, CephContext* cct,
 				   map<int, string>& part_etags,
@@ -4629,6 +4851,7 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   }
   // AEAD: (S3 part number, GCM salt) per selected part, in manifest-segment order.
   std::vector<std::pair<uint32_t, std::string>> part_keys;
+  std::optional<rgw_obj> first_part;
 
   do {
     ret = list_parts(dpp, cct, max_parts, marker, &marker, &truncated, y);
@@ -4681,6 +4904,9 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
       string oid = mp_obj.get_part(part->info.num);
       rgw_obj src_obj;
       src_obj.init_ns(bucket->get_key(), oid, mp_ns);
+      if (!first_part) {
+        first_part = src_obj;
+      }
 
       auto [it, inserted] = processed_prefixes.emplace(part->info.num, boost::container::flat_set<std::string>{});
 
@@ -4771,10 +4997,11 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   });
   attrs[RGW_ATTR_ETAG] = std::move(etag_bl);
 
-  rgw_placement_rule* ru;
-  ru = &placement;
   rgw::sal::Attrs mpu_attrs; // don't overwrite the target object attrs we are updating
-  ret = RadosMultipartUpload::get_info(dpp, y, &ru, &mpu_attrs);
+  ret = get_info(dpp, y, nullptr, &mpu_attrs);
+  if (ret < 0) {
+    return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+  }
 
   if (upload_information.obj_retention_exist) {
     bufferlist obj_retention_bl;
@@ -4831,10 +5058,137 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
 
+  // record this completion's tag, the ID tag its head will carry, and the
+  // version it writes: its own instance in a version-enabled bucket,
+  // otherwise the null one
+  bufferlist tag_bl;
+  tag_bl.append(tag.c_str(), tag.size() + 1);
+  {
+    const std::string& instance = target_obj->get_instance();
+    bufferlist instance_bl;
+    instance_bl.append(instance.empty() ? "null" : instance);
+
+    ret = serializer.write_meta(dpp, y,
+        [&tag_bl, &instance_bl] (::rados::cls::lock::Lock& lock,
+                                 librados::ObjectWriteOperation& op)
+        {
+          // assert that we still hold our lock
+          lock.assert_locked_exclusive(&op);
+          // assert that we haven't set a completion tag yet
+          op.cmpxattr(RGW_ATTR_MP_COMPLETION_TAG, LIBRADOS_CMPXATTR_OP_EQ, bufferlist());
+          op.setxattr(RGW_ATTR_MP_COMPLETION_TAG, tag_bl);
+          op.setxattr(RGW_ATTR_MP_COMPLETION_INSTANCE, instance_bl);
+        });
+    if (ret == -ECANCELED) {
+      // RGW_ATTR_MP_COMPLETION_TAG was already set. read the updated attrs
+      rgw_placement_rule *tail_placement = nullptr;
+      rgw::sal::Attrs meta_attrs;
+      ret = get_info(dpp, y, &tail_placement, &meta_attrs);
+      if (ret < 0) {
+        return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+      }
+
+      auto i = meta_attrs.find(RGW_ATTR_MP_COMPLETION_TAG);
+      if (i == meta_attrs.end()) {
+        // the write failed because RGW_ATTR_MP_COMPLETION_TAG was already
+        // set, but it was subsequently removed. return a retryable error
+        return -ERR_SERVICE_UNAVAILABLE;
+      }
+      const bufferlist& target_tag = i->second;
+      const bufferlist& target_etag = attrs[RGW_ATTR_ETAG];
+
+      if (target_tag.contents_equal(ABORTED.data(), ABORTED.size())) {
+        // AbortMultipartUpload started but didn't finish yet. finish
+        // that cleanup then return NoSuchUpload
+        std::ignore = do_abort(dpp, cct, y);
+        return -ERR_NO_SUCH_UPLOAD;
+      }
+
+      auto head_key = rgw_obj_key{mp_obj.get_key(), "null"};
+      if (auto v = meta_attrs.find(RGW_ATTR_MP_COMPLETION_INSTANCE);
+          v != meta_attrs.end()) {
+        head_key.instance = v->second.to_str();
+      }
+      auto head = RadosObject{store, head_key, bucket};
+      ret = head.load_obj_state(dpp, y);
+      if (bufferlist existing_tag, existing_etag; ret >= 0 &&
+        head.get_attr(RGW_ATTR_ID_TAG, existing_tag) &&
+        head.get_attr(RGW_ATTR_ETAG, existing_etag) &&
+        existing_tag.contents_equal(target_tag) &&
+        existing_etag.contents_equal(target_etag)) {
+        // answer with the version the earlier completion wrote, not the one
+        // generated for this request
+        if (head_key.need_to_encode_instance()) {
+          target_obj->set_instance(head_key.instance);
+        }
+        target_obj->set_attrs(head.get_attrs());
+
+        // replace processed_prefixes with the ones committed to this object's
+        // manifest so that cleanup_orphaned_parts() doesn't remove any
+        processed_prefixes.clear();
+        if (auto* manifest = head.get_manifest(); manifest) {
+          processed_prefixes = get_manifest_prefixes(dpp, *manifest);
+        }
+        return 0;
+      }
+
+      if (!tail_placement || !first_part) {
+        return -EINVAL;
+      }
+      ret = check_deleted(dpp, y, *tail_placement, *first_part);
+      if (ret < 0) {
+        // if the first part was deleted, then a prior Complete or Abort
+        // started but did not finish cleanup. do that now before returning
+        std::ignore = do_abort(dpp, cct, y);
+        return ret;
+      }
+
+      // once we've verified that this upload has not completed or aborted,
+      // try to take over exclusive access via COMPLETION_TAG
+      ret = serializer.write_meta(dpp, y,
+          [&target_tag, &tag_bl, &instance_bl] (
+              ::rados::cls::lock::Lock& lock,
+              librados::ObjectWriteOperation& op)
+          {
+            // assert that we still hold our lock
+            lock.assert_locked_exclusive(&op);
+            // assert that we're overwriting the same tag we read above
+            op.cmpxattr(RGW_ATTR_MP_COMPLETION_TAG, LIBRADOS_CMPXATTR_OP_EQ, target_tag);
+            op.setxattr(RGW_ATTR_MP_COMPLETION_TAG, tag_bl);
+            op.setxattr(RGW_ATTR_MP_COMPLETION_INSTANCE, instance_bl);
+          });
+      if (ret < 0) {
+        // if we raced again here, just return a retryable error
+        return -ERR_SERVICE_UNAVAILABLE;
+      }
+
+      // after successfully recovering the COMPLETION_TAG, allow the
+      // multipart upload to complete
+    }
+    if (ret < 0) {
+      return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+    }
+  }
+
   const req_context rctx{dpp, y, nullptr};
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
-  if (ret < 0)
+  if (ret < 0) {
+    if (ret != -ETIMEDOUT) {
+      // the head was not written, so a retry may still complete the upload
+      std::ignore = serializer.write_meta(dpp, y,
+          [&tag_bl] (::rados::cls::lock::Lock&,
+                     librados::ObjectWriteOperation& op)
+          {
+            // note that we don't assert_locked_exclusive() here, so we can clear this
+            // state after lock expiration. just assert that we're clearing the
+            // same completion tag we set before
+            op.cmpxattr(RGW_ATTR_MP_COMPLETION_TAG, LIBRADOS_CMPXATTR_OP_EQ, tag_bl);
+            op.rmxattr(RGW_ATTR_MP_COMPLETION_TAG);
+            op.rmxattr(RGW_ATTR_MP_COMPLETION_INSTANCE);
+          });
+    }
     return ret;
+  }
 
   return ret;
 }
@@ -4867,9 +5221,7 @@ int RadosMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield
   }
 
   /* We need either attributes or placement, so we need a read */
-  std::unique_ptr<rgw::sal::Object> meta_obj;
-  meta_obj = get_meta_obj();
-  meta_obj->set_in_extra_data(true);
+  std::unique_ptr<rgw::sal::Object> meta_obj = get_meta_obj();
 
   multipart_upload_info upload_info;
   bufferlist headbl;
@@ -4947,8 +5299,31 @@ std::unique_ptr<Writer> RadosMultipartUpload::get_writer(
 				 ptail_placement_rule, part_num, part_num_str, obj->get_trace());
 }
 
-MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
-                                     RadosStore* store, RadosObject* obj,
+int RadosMultipartUpload::try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y)
+{
+  return serializer.try_lock(dpp, dur, y);
+}
+
+int RadosMultipartUpload::unlock(const DoutPrefixProvider *dpp, optional_yield y)
+{
+  return serializer.unlock(dpp, y);
+}
+
+bool RadosMultipartUpload::is_locked()
+{
+  return serializer.is_locked();
+}
+
+void RadosMultipartUpload::clear_locked()
+{
+  serializer.clear_locked();
+}
+
+MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider* dpp,
+                                     optional_yield y,
+                                     RadosStore* store,
+                                     Bucket* bucket,
+                                     const RGWMPObj& mp_obj,
                                      const std::string& lock_name)
   : dpp(dpp),
     y(y),
@@ -4957,14 +5332,22 @@ MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yie
     timer(ex),
     cond(ex)
 {
-  rgw_pool meta_pool;
-  rgw_raw_obj raw_obj;
+  auto rados = store->getRados();
+  const auto& placement = bucket->get_placement_rule();
 
-  obj->get_raw_obj(&raw_obj);
+  rgw_obj obj{bucket->get_key(), rgw_obj_key{mp_obj.get_meta(), "", mp_ns}};
+  obj.set_in_extra_data(true);
+  obj.index_hash_source = mp_obj.get_key();
+
+  // get raw object name
+  rgw_raw_obj raw_obj;
+  rados->obj_to_raw(placement, obj, &raw_obj);
   oid = raw_obj.oid;
-  store->getRados()->get_obj_data_pool(obj->get_bucket()->get_placement_rule(),
-				       obj->get_obj(), &meta_pool);
-  store->getRados()->open_pool_ctx(dpp, meta_pool, ioctx, true, true);
+
+  // open an IoCtx for its pool
+  rgw_pool meta_pool;
+  rados->get_obj_data_pool(placement, obj, &meta_pool);
+  rados->open_pool_ctx(dpp, meta_pool, ioctx, true, true);
 }
 
 MPRadosSerializer::~MPRadosSerializer()
@@ -4974,7 +5357,7 @@ MPRadosSerializer::~MPRadosSerializer()
 }
 
 static void renewal(const DoutPrefixProvider* dpp,
-                    rgw::sal::MPSerializer& serializer,
+                    MPRadosSerializer& serializer,
                     librados::IoCtx& ioctx,
                     const std::string& oid,
                     rados::cls::lock::Lock lock,
