@@ -682,8 +682,8 @@ bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
       break;
 
   case DW_OP_fbreg: {
-      Dwarf_Op *fb_expr;
-      size_t fb_exprlen;
+      Dwarf_Op *fb_expr = nullptr;
+      size_t fb_exprlen = 0;
       int res = fb_attr ? dwarf_getlocation_addr(fb_attr, pc, &fb_expr, &fb_exprlen, 1) : -1;
       if (res != 1) {
         cerr << "Error: translate_expr failed to get fb_expr" << endl;
