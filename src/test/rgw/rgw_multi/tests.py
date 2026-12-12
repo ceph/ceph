@@ -6903,6 +6903,108 @@ def test_copy_obj_perm_check_between_zonegroups(zonegroup):
             assert e.response['Error']['Code'] == 'AccessDenied'
 
 
+def test_object_metadata_internal_mtime_sync():
+    """Logged metadata updates replicate without changing public timestamps."""
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    zones = [z for z in conns.rw_zones if z.zone.has_buckets()]
+    if len(zones) < 2:
+        raise SkipTest('requires two writable zones')
+
+    for origin in zones:
+        peer = next(z for z in zones if z != origin)
+        bucket = gen_bucket_name()
+        conns.master_zone.s3_client.create_bucket(
+            Bucket=bucket, ObjectLockEnabledForBucket=True)
+        zonegroup_meta_checkpoint(zonegroup)
+        version = origin.s3_client.put_object(
+            Bucket=bucket, Key='metadata', Body=b'unchanged data')['VersionId']
+        args = dict(Bucket=bucket, Key='metadata', VersionId=version)
+        expected_head = origin.s3_client.head_object(**args)
+        for zone in zones:
+            if zone != origin:
+                zone_bucket_checkpoint(zone.zone, origin.zone, bucket)
+        expected_listing = {zone.name: bucket_list(zone, bucket) for zone in zones}
+        def object_stat(zone):
+            output, _ = zone.zone.cluster.admin(
+                ['object', 'stat', '--bucket', bucket, '--object', 'metadata',
+                 '--object-version', version], read_only=True)
+            return json.loads(output)
+
+        initial_mtime = object_stat(origin)['mtime']
+        previous_internal = None
+
+        def verify(writer):
+            nonlocal previous_internal
+            expected_tags = writer.s3_client.get_object_tagging(**args)['TagSet']
+            expected_acl = writer.s3_client.get_object_acl(**args)['Grants']
+            expected_head = writer.s3_client.head_object(**args)
+            stat = object_stat(writer)
+            eq(stat['mtime'], initial_mtime)
+            internal = stat['attrs']['user.rgw.rgw-internal-mtime']
+            if previous_internal is not None:
+                assert internal > previous_internal
+            for zone in zones:
+                if zone != writer:
+                    zone_bucket_checkpoint(zone.zone, writer.zone, bucket)
+                eq(zone.s3_client.get_object_tagging(**args)['TagSet'], expected_tags)
+                eq(zone.s3_client.get_object_acl(**args)['Grants'], expected_acl)
+                head = zone.s3_client.head_object(**args)
+                for name in ('ObjectLockMode', 'ObjectLockRetainUntilDate',
+                             'ObjectLockLegalHoldStatus'):
+                    eq(head.get(name), expected_head.get(name))
+                response = zone.s3_client.get_object(**args)
+                try:
+                    eq(response['Body'].read(), b'unchanged data')
+                finally:
+                    response['Body'].close()
+                eq(head['LastModified'], public_mtime)
+                eq(head['ETag'], etag)
+                stat = object_stat(zone)
+                eq(stat['mtime'], initial_mtime)
+                eq(stat['attrs']['user.rgw.rgw-internal-mtime'], internal)
+                eq([(v['name'], v['instance'], v['meta']['mtime'])
+                    for v in bucket_list(zone, bucket)],
+                   [(v['name'], v['instance'], v['meta']['mtime'])
+                    for v in expected_listing[zone.name]])
+                for method in (zone.s3_client.get_object, zone.s3_client.head_object):
+                    try:
+                        response = method(**args, IfModifiedSince=public_mtime)
+                    except ClientError as error:
+                        eq(error.response['ResponseMetadata']['HTTPStatusCode'], 304)
+                    else:
+                        if 'Body' in response:
+                            response['Body'].close()
+                        raise AssertionError('unchanged object did not return 304')
+                    response = method(**args, IfUnmodifiedSince=public_mtime)
+                    try:
+                        eq(response['ResponseMetadata']['HTTPStatusCode'], 200)
+                    finally:
+                        if 'Body' in response:
+                            response['Body'].close()
+
+            previous_internal = internal
+
+        public_mtime, etag = expected_head['LastModified'], expected_head['ETag']
+        for writer, seconds in ((origin, 600), (peer, 1200)):
+            writer.s3_client.put_object_retention(
+                **args, Retention={'Mode': 'GOVERNANCE',
+                                   'RetainUntilDate': object_lock_retain_until(seconds)})
+            verify(writer)
+            for status in ('ON', 'OFF'):
+                writer.s3_client.put_object_legal_hold(**args, LegalHold={'Status': status})
+                verify(writer)
+            for value in ('first', 'second'):
+                writer.s3_client.put_object_tagging(
+                    **args, Tagging={'TagSet': [{'Key': 'update', 'Value': value}]})
+                verify(writer)
+            writer.s3_client.delete_object_tagging(**args)
+            verify(writer)
+            for acl in ('public-read', 'private'):
+                writer.s3_client.put_object_acl(**args, ACL=acl)
+                verify(writer)
+
+
 def test_object_lock_sync():
     lock_config = {
         'ObjectLockEnabled': 'Enabled',
