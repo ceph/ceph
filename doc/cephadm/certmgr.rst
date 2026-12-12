@@ -103,6 +103,13 @@ Service specs that support SSL/TLS can define the following fields:
   ``ssl_key``, and ``cephadm-signed`` when it contains neither. A spec that
   contains only one of them is rejected.
 
+When a spec is applied, Cephadm checks the ``inline`` certificate, or the
+``reference`` certificate of a service with service scope. If the certificate
+is invalid, has expired, or does not match its private key, the spec is
+rejected and the running service is left unchanged. If the certificate is
+inside the renewal threshold, the spec is applied and the command prints a
+warning.
+
 With ``reference``, leave ``ssl_cert`` and ``ssl_key`` out. Cephadm reads the
 certificate and key stored in certmgr under the names
 ``<service_type>_ssl_cert`` and ``<service_type>_ssl_key``, with hyphens in the

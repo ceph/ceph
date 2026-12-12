@@ -4978,6 +4978,40 @@ Then run the following:
                 )
         return cert_warning
 
+    def _check_user_provided_cert(self, spec: ServiceSpec) -> str:
+        """
+        Check the user-provided service certificate before the spec is stored.
+
+        This covers certificates embedded in the spec (inline) and the ones already
+        present in the certmgr store for services with service scope (reference). An
+        invalid or expired certificate is rejected, like ``certmgr cert-key set``
+        does. A certificate that is merely close to its expiration only produces a
+        warning: it still works, and rejecting it would block any other change to a
+        running service until the certificate is renewed.
+        """
+        svc = service_registry.get_service(spec.service_type)
+        service_name = spec.service_name()
+        cert: Optional[str] = None
+        key: Optional[str] = None
+        if spec.is_using_certificates_source(CertificateSource.INLINE):
+            cert, key = spec.ssl_cert, spec.ssl_key
+        elif spec.is_using_certificates_source(CertificateSource.REFERENCE) \
+                and svc.SCOPE == TLSObjectScope.SERVICE:
+            cert = self.cert_mgr.get_cert(svc.cert_name, service_name=service_name)
+            key = self.cert_mgr.get_key(svc.key_name, service_name=service_name)
+
+        if not cert:
+            return ''
+
+        cert_info = self.cert_mgr.check_certificate_state(svc.cert_name, service_name, cert, key)
+        if not cert_info.is_valid:
+            raise OrchestratorError(
+                f"Cannot apply the spec of service '{service_name}': {cert_info.get_status_description()}"
+            )
+        if cert_info.is_close_to_expiration:
+            return f'\n\nWarning: {cert_info.get_status_description()}\n'
+        return ''
+
     def _is_adding_nvmeof_group_to_existing_service(self, nvmeof_spec: NvmeofServiceSpec) -> bool:
         """
         Check whether this spec is assigning a group to an existing NVMe-oF
@@ -5152,6 +5186,7 @@ Then run the following:
 
         self._check_and_migrate_legacy_rgw_frontend_ssl_field(spec)
         cert_warning = self._check_cert_source(spec)
+        cert_warning += self._check_user_provided_cert(spec)
 
         if spec.service_type == 'nvmeof':
             nvmeof_spec = cast(NvmeofServiceSpec, spec)
