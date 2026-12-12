@@ -332,6 +332,10 @@ cdef nogil:
         pass
     void ceph_set_session_timeout(ceph_mount_info *cmount, unsigned timeout):
         pass
+    int ceph_set_alternate_name_visible(ceph_mount_info *cmount, int visible):
+        return 0
+    int ceph_set_fscrypt_as(ceph_mount_info *cmount, int enabled):
+        return 0
     int ceph_get_file_layout(ceph_mount_info *cmount, int fh, int *stripe_unit, int *stripe_count, int *object_size, int *pg_pool):
         pass
     int ceph_get_file_pool_name(ceph_mount_info *cmount, int fh, char *buf, size_t buflen):

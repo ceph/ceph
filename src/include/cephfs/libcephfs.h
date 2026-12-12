@@ -2419,6 +2419,24 @@ void ceph_set_uuid(struct ceph_mount_info *cmount, const char *uuid);
 void ceph_set_session_timeout(struct ceph_mount_info *cmount, unsigned timeout);
 
 /**
+ * Per-mount alternate_name visibility (does not mutate shared cct conf).
+ * @param cmount the ceph mount handle to use.
+ * @param visible non-zero to expose/preserve alternate_name without minting
+ *
+ * Must be called after ceph_init. Pins the value against later conf changes.
+ */
+int ceph_set_alternate_name_visible(struct ceph_mount_info *cmount, int visible);
+
+/**
+ * Per-mount fscrypt access semantics (does not mutate shared cct conf).
+ * @param cmount the ceph mount handle to use.
+ * @param enabled non-zero to enable fscrypt_as semantics
+ *
+ * Must be called after ceph_init. Pins the value against later conf changes.
+ */
+int ceph_set_fscrypt_as(struct ceph_mount_info *cmount, int enabled);
+
+/**
  * Start to reclaim states of other client
  * @param cmount the ceph mount handle to use.
  * @param uuid uuid of client whose states need to be reclaimed

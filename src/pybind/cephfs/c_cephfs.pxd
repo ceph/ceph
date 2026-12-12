@@ -228,6 +228,8 @@ cdef extern from "cephfs/libcephfs.h" nogil:
     uint32_t ceph_get_cap_return_timeout(ceph_mount_info *cmount)
     void ceph_set_uuid(ceph_mount_info *cmount, const char *uuid)
     void ceph_set_session_timeout(ceph_mount_info *cmount, unsigned timeout)
+    int ceph_set_alternate_name_visible(ceph_mount_info *cmount, int visible)
+    int ceph_set_fscrypt_as(ceph_mount_info *cmount, int enabled)
     int ceph_get_file_layout(ceph_mount_info *cmount, int fh, int *stripe_unit, int *stripe_count, int *object_size, int *pg_pool)
     int ceph_get_file_pool_name(ceph_mount_info *cmount, int fh, char *buf, size_t buflen)
     int ceph_get_default_data_pool_name(ceph_mount_info *cmount, char *buf, size_t buflen)

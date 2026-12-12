@@ -19457,6 +19457,28 @@ void Client::set_session_timeout(unsigned timeout)
   metadata["timeout"] = stringify(timeout);
 }
 
+void Client::set_alternate_name_visible(bool visible)
+{
+  RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
+  ceph_assert(iref_reader.is_state_satisfied());
+
+  std::scoped_lock l(client_lock);
+  alternate_name_visible = visible;
+  alternate_name_visible_overridden = true;
+  ldout(cct, 10) << __func__ << " " << visible << dendl;
+}
+
+void Client::set_fscrypt_as(bool as)
+{
+  RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
+  ceph_assert(iref_reader.is_state_satisfied());
+
+  std::scoped_lock l(client_lock);
+  fscrypt_as = as;
+  fscrypt_as_overridden = true;
+  ldout(cct, 10) << __func__ << " " << as << dendl;
+}
+
 // called before mount
 int Client::start_reclaim(const std::string& uuid, unsigned flags,
 			  const std::string& fs_name)
@@ -19680,7 +19702,8 @@ void Client::handle_conf_change(const ConfigProxy& conf,
     if (cct->_conf->client_acl_type == "posix_acl")
       acl_type = POSIX_ACL;
   }
-  if (changed.count("client_alternate_name_visible")) {
+  if (changed.count("client_alternate_name_visible") &&
+      !alternate_name_visible_overridden) {
     alternate_name_visible = cct->_conf.get_val<bool>("client_alternate_name_visible");
   }
   if (changed.count("client_oc_size")) {
@@ -19718,7 +19741,7 @@ void Client::handle_conf_change(const ConfigProxy& conf,
     respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(
       "client_respect_subvolume_snapshot_visibility");
   }
-  if (changed.count("client_fscrypt_as")) {
+  if (changed.count("client_fscrypt_as") && !fscrypt_as_overridden) {
     fscrypt_as = cct->_conf.get_val<bool>(
       "client_fscrypt_as");
   }

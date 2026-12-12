@@ -4,7 +4,12 @@ from logging import getLogger
 
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
-from tasks.cephfs.mount import NoSuchAttributeError, InvalidArgumentError, DirectoryNotEmptyError
+from tasks.cephfs.mount import (
+    NoSuchAttributeError,
+    InvalidArgumentError,
+    DirectoryNotEmptyError,
+    OperationNotPermittedError,
+)
 
 log = getLogger(__name__)
 
@@ -355,6 +360,55 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
         self.fs.flush()
 
         self.mount_a.run_shell_payload("stat foo/b")
+
+
+class TestAlternateNameVisible(CephFSTestCase, CharMapMixin):
+    """
+    client_alternate_name_visible=true (fscrypt/cptree backup) interactions
+    with charmap parents.
+    """
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 1
+
+    def test_set_alternate_name_under_casesensitive_charmap(self):
+        """
+        Creating under a case-sensitive charmap parent with
+        client_alternate_name_visible=true must not mint alternate_name, so a
+        nested fscrypt restore can set ciphertext alternate_name via vxattr.
+
+        Setting ceph.dir.normalization (even to "") enables charmap with the
+        default normalization while casesensitive remains true. MDS rejects
+        overwriting a non-empty alternate_name with EPERM, so a premature
+        mint on create would break backup.
+        """
+        self.mount_a.remount(mntargs=[
+            "--client_alternate_name_visible=true",
+            "--client_fscrypt_as=false",
+        ])
+
+        self.mount_a.run_shell_payload("mkdir foo")
+        # empty value installs the default normalization (nfd); casesensitive
+        # stays true — Chris Hoffman's fscrypt-under-charmap backup scenario
+        self.mount_a.setfattr("foo", "ceph.dir.normalization", "")
+        self.check_cs("foo", casesensitive=True, normalization="nfd")
+
+        self.mount_a.run_shell_payload("mkdir foo/enc1 && touch foo/enc1/filea")
+
+        # Must succeed: create must have left alternate_name empty
+        self.mount_a.setfattr("foo/enc1/filea", "ceph.alternate_name", "ciphertext")
+        self.assertEqual(
+            self.mount_a.getfattr("foo/enc1/filea", "ceph.alternate_name"),
+            "ciphertext")
+
+        # Overwrite of a different value remains forbidden
+        try:
+            self.mount_a.setfattr(
+                "foo/enc1/filea", "ceph.alternate_name", "other",
+                helpfulexception=True)
+        except OperationNotPermittedError:
+            pass
+        else:
+            self.fail("overwrite of alternate_name should fail with EPERM")
 
 
 class TestCharMapRecovery(CephFSTestCase, CharMapMixin):
