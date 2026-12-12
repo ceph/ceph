@@ -3145,3 +3145,57 @@ def test_get_account_summary_policy(iam_root):
   assert 'UsersQuota' in summary
   assert 'GroupsQuota' in summary
   assert 'AccessKeysPerUserQuota' in summary
+
+@pytest.mark.iam_account
+def test_concurrent_create_same_name_user_and_group(iam_root):
+  """Regression test for atomic exclusive account resource creation
+  (https://tracker.ceph.com/issues/81347 and #81348): concurrent CreateUser
+  or CreateGroup with the same name must succeed at most once."""
+  import concurrent.futures
+  import threading
+
+  path = get_iam_path_prefix()
+  user_name = make_iam_name('dup-race-u-')
+  group_name = make_iam_name('dup-race-g-')
+
+  try:
+    b1 = threading.Barrier(8)
+    def cr_user(_):
+      c = get_iam_root_client()
+      b1.wait()
+      try:
+        c.create_user(UserName=user_name, Path=path)
+        return (200, None)
+      except ClientError as exc:
+        return _get_status_and_error_code(exc.response)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+      u_results = list(pool.map(cr_user, range(8)))
+
+    assert sum(1 for s, _ in u_results if s == 200) == 1, u_results
+    assert all(r == (409, 'EntityAlreadyExists') for r in u_results if r[0] != 200), u_results
+
+    b2 = threading.Barrier(8)
+    def cr_group(_):
+      c = get_iam_root_client()
+      b2.wait()
+      try:
+        c.create_group(GroupName=group_name, Path=path)
+        return (200, None)
+      except ClientError as exc:
+        return _get_status_and_error_code(exc.response)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+      g_results = list(pool.map(cr_group, range(8)))
+
+    assert sum(1 for s, _ in g_results if s == 200) == 1, g_results
+    assert all(r == (409, 'EntityAlreadyExists') for r in g_results if r[0] != 200), g_results
+  finally:
+    try:
+      iam_root.delete_user(UserName=user_name)
+    except ClientError:
+      pass
+    try:
+      iam_root.delete_group(GroupName=group_name)
+    except ClientError:
+      pass

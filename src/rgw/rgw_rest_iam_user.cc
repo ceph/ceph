@@ -183,7 +183,7 @@ void RGWCreateUser_IAM::execute(optional_yield y)
     if (std::cmp_greater_equal(count, account.max_users)) {
       s->err.message = fmt::format("User limit {} exceeded",
                                    account.max_users);
-      op_ret = ERR_LIMIT_EXCEEDED;
+      op_ret = -ERR_LIMIT_EXCEEDED;
       return;
     }
   }
