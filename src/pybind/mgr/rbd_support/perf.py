@@ -10,7 +10,7 @@ from threading import Condition, Lock, Thread
 from typing import cast, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from .common import (GLOBAL_POOL_KEY, authorize_request, extract_pool_key,
-                     get_rbd_pools, PoolKeyT)
+                     get_rbd_pools_by_own_id, PoolKeyT)
 
 QUERY_POOL_ID = "pool_id"
 QUERY_POOL_ID_MAP = "pool_id_map"
@@ -374,7 +374,7 @@ class PerfHandler:
                 # processing period
                 user_query[QUERY_POOL_ID_MAP] = {
                     pool_id: pool_name for pool_id, pool_name
-                    in get_rbd_pools(self.module).items()}
+                    in get_rbd_pools_by_own_id(self.module).items()}
 
         self.log.debug("register_query: pool_key={}, query_ids={}".format(
             pool_key, user_query[QUERY_IDS]))

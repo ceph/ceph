@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone, timedelta
 from dateutil.parser import parse, isoparse
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from .common import get_rbd_pools
+from .common import get_rbd_pools, get_pool_id
 if TYPE_CHECKING:
     from .module import Module
 
@@ -124,6 +124,9 @@ class LevelSpec:
                 pool_id = module.rados.pool_lookup(pool_name)
                 if pool_id is None:
                     raise ValueError("pool {} does not exist".format(pool_name))
+                # the id schedules are stored under (it stays the same across
+                # a pool migration)
+                pool_id = get_pool_id(module, pool_id)
                 if pool_id not in get_rbd_pools(module):
                     raise ValueError("{} is not an RBD pool".format(pool_name))
                 pool_id = str(pool_id)

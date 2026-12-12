@@ -5,7 +5,8 @@ import logging
 
 import rados
 from mgr_module import CommandResult
-from mgr_util import get_most_recent_rate, get_time_series_rates, name_to_config_section
+from mgr_util import get_most_recent_rate, get_time_series_rates, \
+    is_pool_migration_stub, name_to_config_section
 
 from .. import mgr
 from ..model.rgw import EncryptionConfig, EncryptionTypes, KmipConfig, \
@@ -123,8 +124,11 @@ class CephService(object):
         osd_map = mgr.get('osd_map')
         if not application:
             return osd_map['pools']
+        # a pool migration source stub keeps its pool's applications, but its
+        # target has the pool's name and its data
         return [pool for pool in osd_map['pools']
-                if application in pool.get('application_metadata', {})]
+                if application in pool.get('application_metadata', {})
+                and not is_pool_migration_stub(pool)]
 
     @classmethod
     def get_pool_list_with_stats(cls, application=None):
