@@ -72,7 +72,7 @@ std::string CephCtxConfig::get_endpoint_url() const noexcept
 /* secrets */
 const std::string CephCtxConfig::empty{""};
 
-static inline std::string read_secret(const std::string& file_path)
+std::string read_secret(const std::string& file_path)
 {
   using namespace std;
 
@@ -91,8 +91,6 @@ static inline std::string read_secret(const std::string& file_path)
       s.append(buf, len);
     }
     boost::algorithm::trim(s);
-    if (s.back() == '\n')
-      s.pop_back();
   }
   return s;
 }
@@ -100,7 +98,12 @@ static inline std::string read_secret(const std::string& file_path)
 std::string CephCtxConfig::get_admin_password() const noexcept  {
   auto& apv = g_ceph_context->_conf->rgw_keystone_admin_password_path;
   if (!apv.empty()) {
-    return read_secret(apv);
+    auto password = read_secret(apv);
+    if (password.empty()) {
+      ldout(g_ceph_context, 0) << "ERROR: rgw_keystone_admin_password_path names "
+          << apv << ", which is missing, unreadable, or empty" << dendl;
+    }
+    return password;
   } else {
     auto& apv = g_ceph_context->_conf->rgw_keystone_admin_password;
     if (!apv.empty()) {
@@ -145,6 +148,13 @@ int Service::issue_admin_token_request(const DoutPrefixProvider *dpp,
   std::string token_url = config.get_endpoint_url();
   if (token_url.empty()) {
     return -EINVAL;
+  }
+  // fail as Keystone would reject an empty password, so the client sees the
+  // same error as for a wrong one
+  if (config.get_admin_password().empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: no Keystone admin password, so no admin "
+        "token request" << dendl;
+    return -EACCES;
   }
 
   bufferlist token_bl;
