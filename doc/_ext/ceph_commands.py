@@ -284,6 +284,9 @@ class CephMgrCommands(Directive):
         # make diskprediction_local happy
         mock_imports += ['numpy',
                          'scipy']
+        # make mds_partitioner happy
+        mock_imports += ['pandas']
+
         for m in mock_imports:
             args = {}
             parts = m.split('=', 1)
