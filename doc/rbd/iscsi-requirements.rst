@@ -2,6 +2,10 @@
 iSCSI Gateway Requirements
 ==========================
 
+.. meta::
+   :description: The gateway node count, memory and OSD heartbeat settings recommended for a Ceph iSCSI gateway deployment.
+   :ceph-page-type: reference
+
 .. include:: iscsi-deprecation.inc.rst
 
 It is recommended to provision two to four iSCSI gateway nodes to

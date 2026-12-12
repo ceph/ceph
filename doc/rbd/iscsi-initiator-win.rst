@@ -2,6 +2,10 @@
 iSCSI Initiator for Microsoft Windows
 -------------------------------------
 
+.. meta::
+   :description: Set up the iSCSI initiator, MPIO and CHAP on a Microsoft Windows Server host, set the multipath load balancing policy with mpclaim, and tune the timeout and retry settings.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 **Prerequisite:**

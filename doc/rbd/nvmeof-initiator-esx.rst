@@ -2,6 +2,10 @@
 NVMe/TCP Initiator for VMware ESX
 ---------------------------------
 
+.. meta::
+   :description: Enable NVMe/TCP on a VMware ESXi host, discover and connect to the Ceph NVMe-oF gateway subsystem with esxcli, and verify that its namespaces appear as devices.
+   :ceph-page-type: procedure
+
 Prerequisites
 =============
 

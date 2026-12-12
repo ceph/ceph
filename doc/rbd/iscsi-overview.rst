@@ -4,6 +4,10 @@
 Ceph iSCSI Gateway
 ==================
 
+.. meta::
+   :description: Export images as SCSI disks over iSCSI to clients without Ceph support; the iSCSI gateway is deprecated, and new deployments should not use it.
+   :ceph-page-type: assembly
+
 .. include:: iscsi-deprecation.inc.rst
 
 The iSCSI Gateway presents a Highly Available (HA) iSCSI target that exports

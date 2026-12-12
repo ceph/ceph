@@ -4,6 +4,10 @@
 NVMe-oF Service
 ===============
 
+.. meta::
+   :description: Deploy NVMe-oF gateway daemons as the cephadm nvmeof service with ceph orch apply nvmeof, naming a gateway group and a placement.
+   :ceph-page-type: procedure
+
 The NVMe-oF gateway exports RBD images to clients over NVMe/TCP. Cephadm
 deploys and manages the gateway daemons as the ``nvmeof`` service. To deploy
 them, run a command of the following form:

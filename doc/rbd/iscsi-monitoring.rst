@@ -2,6 +2,10 @@
 Monitoring Ceph iSCSI gateways
 ------------------------------
 
+.. meta::
+   :description: Install the gwtop tool and the Performance Co-Pilot LIO agent on the iSCSI gateway nodes, and read the I/O metrics it shows for each exported RBD image.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 Ceph provides a tool for iSCSI gateway environments

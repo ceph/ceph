@@ -2,6 +2,10 @@
 iSCSI Initiator for VMware ESX
 ------------------------------
 
+.. meta::
+   :description: Enable the software iSCSI adapter on a VMware ESX host, set its initiator name and CHAP credentials, add a gateway address as a dynamic target, and verify the ALUA multipath setup.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 **Prerequisite:**
