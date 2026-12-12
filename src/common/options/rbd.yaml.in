@@ -880,3 +880,16 @@ options:
   default: 0
   services:
   - rbd
+- name: rbd_migration_file_source_prefix
+  type: str
+  level: advanced
+  desc: directory under which a client may open a migration file source
+  long_desc: Absolute directory. librbd opens an import-only migration stream
+    of type file when the resolved path stays inside this directory. The rbd
+    CLI is not limited by this option. An empty value refuses file sources in
+    processes that have not called rbd_migration_allow_local_file_source().
+    Read from the process configuration only. Image and pool metadata cannot
+    set it. ceph-mgr and rbd-mirror never open a file source. A prefix of /
+    is refused.
+  services:
+  - rbd

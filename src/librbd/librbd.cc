@@ -43,6 +43,7 @@
 #include "librbd/api/Image.h"
 #include "librbd/api/Io.h"
 #include "librbd/api/Migration.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "librbd/api/Mirror.h"
 #include "librbd/api/Namespace.h"
 #include "librbd/api/Pool.h"
@@ -989,6 +990,10 @@ namespace librbd {
     int r = librbd::rename(src_io_ctx, srcname, destname);
     tracepoint(librbd, rename_exit, r);
     return r;
+  }
+
+  void RBD::allow_local_file_source(bool allow) {
+    librbd::migration::allow_local_file_source(allow);
   }
 
   int RBD::migration_prepare(IoCtx& io_ctx, const char *image_name,
@@ -4648,6 +4653,11 @@ extern "C" int rbd_rename(rados_ioctx_t src_p, const char *srcname,
   int r = librbd::rename(src_io_ctx, srcname, destname);
   tracepoint(librbd, rename_exit, r);
   return r;
+}
+
+extern "C" void rbd_migration_allow_local_file_source(bool allow)
+{
+  librbd::migration::allow_local_file_source(allow);
 }
 
 extern "C" int rbd_migration_prepare(rados_ioctx_t p, const char *image_name,

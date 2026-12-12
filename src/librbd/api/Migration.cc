@@ -35,6 +35,7 @@
 #include "librbd/image/Types.h"
 #include "librbd/internal.h"
 #include "librbd/migration/FormatInterface.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "librbd/migration/OpenSourceImageRequest.h"
 #include "librbd/migration/NativeFormat.h"
 #include "librbd/mirror/DisableRequest.h"
@@ -525,7 +526,18 @@ int Migration<I>::prepare_import(
   }
 
   auto cct = reinterpret_cast<CephContext *>(dest_io_ctx.cct());
-  ldout(cct, 10) << source_spec << " -> "
+
+  // Store the absolute path the operator named. Symlinks stay unresolved
+  // here; the opening host resolves them and checks its own prefix.
+  std::string spec = source_spec;
+  int r = ::librbd::migration::absolutize_file_source_spec(&spec);
+  if (r < 0) {
+    lderr(cct) << "failed to absolutize file migration source: "
+               << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  ldout(cct, 10) << spec << " -> "
                  << dest_io_ctx.get_pool_name() << "/"
                  << dest_image_name << ", opts=" << opts << dendl;
 
@@ -534,11 +546,11 @@ int Migration<I>::prepare_import(
   C_SaferCond open_ctx;
   auto req = migration::OpenSourceImageRequest<I>::create(
     dest_io_ctx, nullptr, CEPH_NOSNAP,
-    {-1, "", "", "", source_spec, {}, 0, false}, &src_image_ctx, &src_rados,
+    {-1, "", "", "", spec, {}, 0, false}, &src_image_ctx, &src_rados,
     &open_ctx);
   req->send();
 
-  int r = open_ctx.wait();
+  r = open_ctx.wait();
   if (r < 0) {
     lderr(cct) << "failed to open source image: " << cpp_strerror(r) << dendl;
     return r;
@@ -564,7 +576,7 @@ int Migration<I>::prepare_import(
   // use json-spirit to clean-up json formatting
   json_spirit::mObject source_spec_object;
   json_spirit::mValue json_root;
-  if(json_spirit::read(source_spec, json_root)) {
+  if(json_spirit::read(spec, json_root)) {
     try {
       source_spec_object = json_root.get_obj();
     } catch (std::runtime_error&) {
