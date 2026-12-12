@@ -704,8 +704,8 @@ class NodeAssignmentTest(NamedTuple):
             [],
             {},
             {0: {0: None}, 1: {0: None}, 2: {0: None}},
-            ['nfs:host3(rank=0.0 *:2049,9587,31311)', 'nfs:host2(rank=1.0 *:2049,9587,31311)', 'nfs:host1(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host3(rank=0.0 *:2049,9587,31311)', 'nfs:host2(rank=1.0 *:2049,9587,31311)', 'nfs:host1(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host3(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=2.0 *:2049,9587,31311,50051)'],
             []
         ),
         # 21: ranked, exist
@@ -718,8 +718,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {1: '0.1'}},
             {0: {1: '0.1'}, 1: {0: None}, 2: {0: None}},
-            ['nfs:host1(rank=0.1 *:2049,9587,31311)', 'nfs:host3(rank=1.0 *:2049,9587,31311)', 'nfs:host2(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host3(rank=1.0 *:2049,9587,31311)', 'nfs:host2(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.1 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.0 *:2049,9587,31311,50051)', 'nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=1.0 *:2049,9587,31311,50051)', 'nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
             []
         ),
         # ranked, exist, different ranks
@@ -733,8 +733,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {1: '0.1'}, 1: {1: '1.1'}},
             {0: {1: '0.1'}, 1: {1: '1.1'}, 2: {0: None}},
-            ['nfs:host1(rank=0.1 *:2049,9587,31311)', 'nfs:host2(rank=1.1 *:2049,9587,31311)', 'nfs:host3(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host3(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.1 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.1 *:2049,9587,31311,50051)', 'nfs:host3(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=2.0 *:2049,9587,31311,50051)'],
             []
         ),
         # ranked, exist, different ranks (2)
@@ -748,8 +748,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {1: '0.1'}, 1: {1: '1.1'}},
             {0: {1: '0.1'}, 1: {1: '1.1'}, 2: {0: None}},
-            ['nfs:host1(rank=0.1 *:2049,9587,31311)', 'nfs:host3(rank=1.1 *:2049,9587,31311)', 'nfs:host2(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host2(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.1 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.1 *:2049,9587,31311,50051)', 'nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
             []
         ),
         # ranked, exist, extra ranks
@@ -764,8 +764,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {5: '0.5'}, 1: {5: '1.5'}},
             {0: {5: '0.5'}, 1: {5: '1.5'}, 2: {0: None}},
-            ['nfs:host1(rank=0.5 *:2049,9587,31311)', 'nfs:host2(rank=1.5 *:2049,9587,31311)', 'nfs:host3(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host3(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.5 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.5 *:2049,9587,31311,50051)', 'nfs:host3(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=2.0 *:2049,9587,31311,50051)'],
             ['nfs.4.5']
         ),
         # 25: ranked, exist, extra ranks (scale down: kill off high rank)
@@ -780,7 +780,7 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {5: '0.5'}, 1: {5: '1.5'}, 2: {5: '2.5'}},
             {0: {5: '0.5'}, 1: {5: '1.5'}, 2: {5: '2.5'}},
-            ['nfs:host1(rank=0.5 *:2049,9587,31311)', 'nfs:host2(rank=1.5 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.5 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.5 *:2049,9587,31311,50051)'],
             [],
             ['nfs.2.5']
         ),
@@ -796,8 +796,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {5: '0.5'}, 1: {5: '1.5'}, 2: {5: '2.5'}},
             {0: {5: '0.5'}, 1: {5: '1.5', 6: None}, 2: {5: '2.5'}},
-            ['nfs:host1(rank=0.5 *:2049,9587,31311)', 'nfs:host3(rank=1.6 *:2049,9587,31311)'],
-            ['nfs:host3(rank=1.6 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.5 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.6 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=1.6 *:2049,9587,31311,50051)'],
             ['nfs.2.5', 'nfs.1.5']
         ),
         # ranked, exist, duplicate rank
@@ -812,8 +812,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {0: '0.0'}, 1: {2: '1.2'}},
             {0: {0: '0.0'}, 1: {2: '1.2'}, 2: {0: None}},
-            ['nfs:host1(rank=0.0 *:2049,9587,31311)', 'nfs:host3(rank=1.2 *:2049,9587,31311)', 'nfs:host2(rank=2.0 *:2049,9587,31311)'],
-            ['nfs:host2(rank=2.0 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.2 *:2049,9587,31311,50051)', 'nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
+            ['nfs:host2(rank=2.0 *:2049,9587,31311,50051)'],
             ['nfs.1.1']
         ),
         # 28: ranked, all gens stale (failure during update cycle)
@@ -827,8 +827,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {2: '0.2'}, 1: {2: '1.2', 3: '1.3'}},
             {0: {2: '0.2'}, 1: {2: '1.2', 3: '1.3', 4: None}},
-            ['nfs:host1(rank=0.2 *:2049,9587,31311)', 'nfs:host3(rank=1.4 *:2049,9587,31311)'],
-            ['nfs:host3(rank=1.4 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.2 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.4 *:2049,9587,31311,50051)'],
+            ['nfs:host3(rank=1.4 *:2049,9587,31311,50051)'],
             ['nfs.1.2']
         ),
         # ranked, not enough hosts (with colocation, 4th daemon can be placed)
@@ -842,8 +842,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {2: '0.2'}, 1: {2: '1.2'}},
             {0: {2: '0.2'}, 1: {2: '1.2'}, 2: {0: None}, 3: {0: None}},
-            ['nfs:host1(rank=0.2 *:2049,9587,31311)', 'nfs:host2(rank=1.2 *:2049,9587,31311)', 'nfs:host3(rank=2.0 *:2049,9587,31311)', 'nfs:host3(rank=3.0 *:2050,9588,31312)'],
-            ['nfs:host3(rank=2.0 *:2049,9587,31311)', 'nfs:host3(rank=3.0 *:2050,9588,31312)'],
+            ['nfs:host1(rank=0.2 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.2 *:2049,9587,31311,50051)', 'nfs:host3(rank=2.0 *:2049,9587,31311,50051)', 'nfs:host3(rank=3.0 *:2050,9588,31312,50052)'],
+            ['nfs:host3(rank=2.0 *:2049,9587,31311,50051)', 'nfs:host3(rank=3.0 *:2050,9588,31312,50052)'],
             []
         ),
         # ranked, scale down
@@ -858,8 +858,8 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {2: '0.2'}, 1: {2: '1.2'}, 2: {2: '2.2'}},
             {0: {2: '0.2', 3: None}, 1: {2: '1.2'}, 2: {2: '2.2'}},
-            ['nfs:host2(rank=0.3 *:2049,9587,31311)'],
-            ['nfs:host2(rank=0.3 *:2049,9587,31311)'],
+            ['nfs:host2(rank=0.3 *:2049,9587,31311,50051)'],
+            ['nfs:host2(rank=0.3 *:2049,9587,31311,50051)'],
             ['nfs.0.2', 'nfs.1.2', 'nfs.2.2']
         ),
         # NFS colocation - count > hosts, ports should increment
@@ -870,10 +870,10 @@ class NodeAssignmentTest(NamedTuple):
             [],
             {},
             {0: {0: None}, 1: {0: None}, 2: {0: None}, 3: {0: None}},
-            ['nfs:host2(rank=0.0 *:2049,9587,31311)', 'nfs:host1(rank=1.0 *:2049,9587,31311)',
-             'nfs:host2(rank=2.0 *:2050,9588,31312)', 'nfs:host1(rank=3.0 *:2050,9588,31312)'],
-            ['nfs:host2(rank=0.0 *:2049,9587,31311)', 'nfs:host1(rank=1.0 *:2049,9587,31311)',
-             'nfs:host2(rank=2.0 *:2050,9588,31312)', 'nfs:host1(rank=3.0 *:2050,9588,31312)'],
+            ['nfs:host2(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=1.0 *:2049,9587,31311,50051)',
+             'nfs:host2(rank=2.0 *:2050,9588,31312,50052)', 'nfs:host1(rank=3.0 *:2050,9588,31312,50052)'],
+            ['nfs:host2(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=1.0 *:2049,9587,31311,50051)',
+             'nfs:host2(rank=2.0 *:2050,9588,31312,50052)', 'nfs:host1(rank=3.0 *:2050,9588,31312,50052)'],
             []
         ),
         # NFS colocation with existing daemons
@@ -887,9 +887,9 @@ class NodeAssignmentTest(NamedTuple):
             ],
             {0: {1: '0.1'}, 1: {1: '1.1'}},
             {0: {1: '0.1'}, 1: {1: '1.1'}, 2: {0: None}, 3: {0: None}},
-            ['nfs:host1(rank=0.1 *:2049,9587,31311)', 'nfs:host2(rank=1.1 *:2049,9587,31311)',
-             'nfs:host2(rank=2.0 *:2050,9588,31312)', 'nfs:host1(rank=3.0 *:2050,9588,31312)'],
-            ['nfs:host2(rank=2.0 *:2050,9588,31312)', 'nfs:host1(rank=3.0 *:2050,9588,31312)'],
+            ['nfs:host1(rank=0.1 *:2049,9587,31311,50051)', 'nfs:host2(rank=1.1 *:2049,9587,31311,50051)',
+             'nfs:host2(rank=2.0 *:2050,9588,31312,50052)', 'nfs:host1(rank=3.0 *:2050,9588,31312,50052)'],
+            ['nfs:host2(rank=2.0 *:2050,9588,31312,50052)', 'nfs:host1(rank=3.0 *:2050,9588,31312,50052)'],
             []
         ),
         # NFS colocation with custom ports
@@ -900,10 +900,10 @@ class NodeAssignmentTest(NamedTuple):
             [],
             {},
             {0: {0: None}, 1: {0: None}, 2: {0: None}, 3: {0: None}},
-            ['nfs:host2(rank=0.0 *:2049,9587,31311)', 'nfs:host1(rank=1.0 *:2049,9587,31311)',
-             'nfs:host2(rank=2.0 *:3049,9588,31315)', 'nfs:host1(rank=3.0 *:3049,9588,31315)'],
-            ['nfs:host2(rank=0.0 *:2049,9587,31311)', 'nfs:host1(rank=1.0 *:2049,9587,31311)',
-             'nfs:host2(rank=2.0 *:3049,9588,31315)', 'nfs:host1(rank=3.0 *:3049,9588,31315)'],
+            ['nfs:host2(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=1.0 *:2049,9587,31311,50051)',
+             'nfs:host2(rank=2.0 *:3049,9588,31315,50052)', 'nfs:host1(rank=3.0 *:3049,9588,31315,50052)'],
+            ['nfs:host2(rank=0.0 *:2049,9587,31311,50051)', 'nfs:host1(rank=1.0 *:2049,9587,31311,50051)',
+             'nfs:host2(rank=2.0 *:3049,9588,31315,50052)', 'nfs:host1(rank=3.0 *:3049,9588,31315,50052)'],
             []
         ),
     ])
@@ -2041,7 +2041,7 @@ def test_blocking_daemon_host(
             ],
             [],
             None,
-            ['nfs:host1(*:2049,9587,31311)'],
+            ['nfs:host1(*:2049,9587,31311,50051)'],
             [],
             ['nfs.nfs2']  # to_remove
         ),
@@ -2085,7 +2085,7 @@ def test_blocking_daemon_host(
                 DaemonDescription('keepalived', 'ingress4', 'host4'),
             ],
             None,
-            ['nfs:host3(*:2049,9587,31311)', 'nfs:host4(*:2049,9587,31311)'],
+            ['nfs:host3(*:2049,9587,31311,50051)', 'nfs:host4(*:2049,9587,31311,50051)'],
             [],
             ['nfs.nfs1', 'nfs.nfs2']  # to_remove
         ),
@@ -2105,7 +2105,7 @@ def test_blocking_daemon_host(
                 DaemonDescription('keepalived', 'ingress3', 'host3'),
             ],
             {0: {1: '0.1', 2: '0.2'}, 1: {1: '1.1'}},
-            ['nfs:host1(rank=0.2 *:2049,9587,31311)', 'nfs:host3(rank=1.1 *:2049,9587,31311)'],
+            ['nfs:host1(rank=0.2 *:2049,9587,31311,50051)', 'nfs:host3(rank=1.1 *:2049,9587,31311,50051)'],
             [],
             ['nfs.0.1']
         ),
