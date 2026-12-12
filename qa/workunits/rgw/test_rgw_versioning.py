@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
 import logging as log
+import datetime
 import json
+import tempfile
 import uuid
 import botocore
 import time
@@ -25,6 +27,8 @@ DISPLAY_NAME = 'Versioning Testing'
 ACCESS_KEY = 'LTA662PVVDTDWX6M2AB0'
 SECRET_KEY = 'pvtchqajgzqx5581t6qbddbkj0bgf3a69qdkjcea'
 BUCKET_NAME = 'versioning-bucket'
+LOCK_BUCKET_NAME = 'versioning-lock-bucket'
+BUCKET_VERSIONS_SUSPENDED = 0x4  # bucket info flag, src/rgw/rgw_common.h
 DATA_POOL = 'default.rgw.buckets.data'
 CEPH_CFG_PROPAGATION_WAIT = 5  # seconds for 'ceph config set/rm' to reach radosgw
 
@@ -393,6 +397,47 @@ def main():
     finally:
         outer_bucket.object_versions.all().delete()
         outer_bucket.delete()
+
+    # TESTCASE 'verify that lifecycle expiration keeps a current version under legal hold on an object-lock bucket with versioning suspended'
+    log.debug('TEST: verify that lifecycle expiration keeps a current version under legal hold on an object-lock bucket with versioning suspended\n')
+    client = connection.meta.client
+    client.create_bucket(Bucket=LOCK_BUCKET_NAME, ObjectLockEnabledForBucket=True)
+    held_version = client.put_object(Bucket=LOCK_BUCKET_NAME, Key='held', Body=b'data',
+                                     ObjectLockLegalHoldStatus='ON')['VersionId']
+    client.put_object(Bucket=LOCK_BUCKET_NAME, Key='plain', Body=b'data')
+    # PutBucketVersioning refuses to suspend versioning on an object-lock bucket,
+    # so suspend it in the bucket instance metadata
+    bucket_id = json.loads(exec_cmd(f'radosgw-admin bucket stats --bucket {LOCK_BUCKET_NAME}'))['id']
+    instance_key = f'bucket.instance:{LOCK_BUCKET_NAME}:{bucket_id}'
+    instance = json.loads(exec_cmd(f'radosgw-admin metadata get {instance_key}'))
+    instance['data']['bucket_info']['flags'] |= BUCKET_VERSIONS_SUSPENDED
+    with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
+        json.dump(instance, f)
+        f.flush()
+        exec_cmd(f'radosgw-admin metadata put {instance_key} --infile {f.name}')
+    assert client.get_bucket_versioning(Bucket=LOCK_BUCKET_NAME)['Status'] == 'Suspended'
+    client.put_bucket_lifecycle_configuration(Bucket=LOCK_BUCKET_NAME, LifecycleConfiguration={
+        'Rules': [{'ID': 'expire-current', 'Filter': {'Prefix': ''}, 'Status': 'Enabled',
+                   'Expiration': {'Date': datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)}}]})
+
+    def version_keys():
+        resp = client.list_object_versions(Bucket=LOCK_BUCKET_NAME)
+        return [(v['Key'], v['VersionId']) for v in resp.get('Versions', [])]
+    # the expiration of the object without a legal hold shows that lifecycle
+    # has processed the bucket; lc process fails or does nothing while
+    # another lifecycle worker has the bucket's shard, so retry it
+    deadline = time.time() + 60
+    while any(k == 'plain' for k, _ in version_keys()):
+        assert time.time() < deadline, 'lifecycle did not expire the object without a legal hold'
+        exec_cmd(f'radosgw-admin lc process --bucket {LOCK_BUCKET_NAME}', check_retcode=False)
+        time.sleep(1)
+    assert version_keys() == [('held', held_version)], \
+      'lifecycle expiration removed a current version under legal hold'
+
+    client.put_object_legal_hold(Bucket=LOCK_BUCKET_NAME, Key='held', VersionId=held_version,
+                                 LegalHold={'Status': 'OFF'})
+    client.delete_object(Bucket=LOCK_BUCKET_NAME, Key='held', VersionId=held_version)
+    client.delete_bucket(Bucket=LOCK_BUCKET_NAME)
 
     # Clean up
     log.debug("Deleting bucket {}".format(BUCKET_NAME))
