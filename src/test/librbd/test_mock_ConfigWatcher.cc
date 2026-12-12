@@ -39,6 +39,7 @@ public:
 
   void SetUp() override {
     TestMockFixture::SetUp();
+    m_cct->_conf.apply_changes(nullptr);
 
     ASSERT_EQ(0, open_image(m_image_name, &m_image_ctx));
   }
