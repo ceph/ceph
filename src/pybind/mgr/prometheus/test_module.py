@@ -96,6 +96,187 @@ ceph_disk_occupation_display{ceph_daemon="osd.5+osd.6",device="/dev/dm-1",instan
         self.assertEqual(str(cm.exception), "joins must be callable")
 
 
+class TestOSDCrushLocation(TestCase):
+    TYPES = [
+        {'type_id': 0, 'name': 'osd'},
+        {'type_id': 1, 'name': 'host'},
+        {'type_id': 2, 'name': 'chassis'},
+        {'type_id': 3, 'name': 'rack'},
+        {'type_id': 11, 'name': 'root'},
+    ]
+
+    def setUp(self):
+        from prometheus.module import crush_location_labels, crush_locations
+        self.crush_location_labels = crush_location_labels
+        self.crush_locations = crush_locations
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        static = Module._setup_static_metrics(self.module)
+        self.module.metrics = {'osd_crush_location': static['osd_crush_location']}
+
+    @staticmethod
+    def _bucket(id_, name, type_id, items):
+        return {'id': id_, 'name': name, 'type_id': type_id,
+                'items': [{'id': i, 'weight': 65536, 'pos': pos}
+                          for pos, i in enumerate(items)]}
+
+    def _crush(self, buckets, types=None):
+        return {'types': self.TYPES if types is None else types,
+                'buckets': buckets, 'devices': []}
+
+    def _rack_tree(self):
+        # Two hosts in one rack, plus the hdd shadow tree. The shadow buckets
+        # have higher ids than the real ones, so a parent lookup that did not
+        # skip them would find them first.
+        return self._crush([
+            self._bucket(-1, 'default', 11, [-6]),
+            self._bucket(-2, 'default~hdd', 11, [-3]),
+            self._bucket(-3, 'rack1~hdd', 3, [-4, -5]),
+            self._bucket(-4, 'node1~hdd', 1, [0, 1]),
+            self._bucket(-5, 'node2~hdd', 1, [2]),
+            self._bucket(-6, 'rack1', 3, [-7, -8]),
+            self._bucket(-7, 'node1', 1, [0, 1]),
+            self._bucket(-8, 'node2', 1, [2]),
+        ])
+
+    def _collect(self, crush, osd_ids):
+        osd_map = {'osds': [{'osd': i, 'up': 0, 'in': 0} for i in osd_ids]}
+        Module.get_osd_crush_location(self.module, osd_map, crush)
+        return self.module.metrics['osd_crush_location']
+
+    def test_labels_are_bucket_types_in_use(self):
+        # osd is a device type, and chassis is used only by a shadow bucket
+        crush = self._rack_tree()
+        crush['buckets'].append(self._bucket(-9, 'c1~hdd', 2, []))
+        self.assertEqual(self.crush_location_labels(crush),
+                         [(1, 'host'), (3, 'rack'), (11, 'root')])
+
+    def test_invalid_bucket_name_is_skipped(self):
+        # CrushWrapper::is_shadow_item() is any name that is not a valid
+        # CRUSH name, not just one with ~. Such a name could also break the
+        # exposition format if it became a label value.
+        # bad"name has the higher id, so it would be node1's parent
+        crush = self._crush([
+            self._bucket(-1, 'bad"name', 2, [-3]),
+            self._bucket(-2, 'default', 11, [-3]),
+            self._bucket(-3, 'node1', 1, [0]),
+        ])
+        metric = self._collect(crush, [0])
+        self.assertEqual(metric.labelnames, ('ceph_daemon', 'host', 'root'))
+        self.assertEqual(metric.value, {('osd.0', 'node1', 'default'): 1})
+
+    def test_one_series_per_osd(self):
+        # osd.3 is in the OSD map but in no bucket. All four are down and
+        # out, which does not change their location.
+        metric = self._collect(self._rack_tree(), [0, 1, 2, 3])
+        self.assertEqual(metric.labelnames,
+                         ('ceph_daemon', 'host', 'rack', 'root'))
+        self.assertEqual(metric.value, {
+            ('osd.0', 'node1', 'rack1', 'default'): 1,
+            ('osd.1', 'node1', 'rack1', 'default'): 1,
+            ('osd.2', 'node2', 'rack1', 'default'): 1,
+            ('osd.3', '', '', ''): 1,
+        })
+
+    def test_expfmt(self):
+        expfmt = self._collect(self._rack_tree(), [0]).str_expfmt()
+        self.assertIn('# TYPE ceph_osd_crush_location untyped', expfmt)
+        self.assertIn(
+            '\nceph_osd_crush_location{ceph_daemon="osd.0",host="node1",'
+            'rack="rack1",root="default"} 1.0', expfmt)
+
+    def test_only_in_shadow_tree(self):
+        crush = self._crush([
+            self._bucket(-1, 'default', 11, [-3]),
+            self._bucket(-2, 'default~ssd', 11, [5]),
+            self._bucket(-3, 'node1', 1, []),
+        ])
+        self.assertEqual(self._collect(crush, [5]).value,
+                         {('osd.5', '', ''): 1})
+
+    def test_no_buckets(self):
+        metric = self._collect(self._crush([]), [0])
+        self.assertEqual(metric.labelnames, ('ceph_daemon',))
+        self.assertIn('\nceph_osd_crush_location{ceph_daemon="osd.0"} 1.0',
+                      metric.str_expfmt())
+
+    def test_no_osds(self):
+        self.assertEqual(self._collect(self._rack_tree(), []).value, {})
+
+    def test_malformed_dump_is_logged(self):
+        # a bucket without a name: logged, no samples, nothing raised
+        metric = self._collect(self._crush([{'id': -1, 'type_id': 1}]), [0])
+        self.assertEqual(metric.labelnames, ('ceph_daemon',))
+        self.assertEqual(metric.value, {})
+        self.module.log.error.assert_called_once()
+
+    def test_labels_follow_the_map(self):
+        self._collect(self._rack_tree(), [0, 1, 2])
+        crush = self._crush([
+            self._bucket(-1, 'default', 11, [-2]),
+            self._bucket(-2, 'node1', 1, [0]),
+        ])
+        metric = self._collect(crush, [0])
+        self.assertEqual(metric.labelnames, ('ceph_daemon', 'host', 'root'))
+        self.assertEqual(metric.value, {('osd.0', 'node1', 'default'): 1})
+
+    def test_linked_under_two_roots(self):
+        # node2 is also linked under ssd-root. As in
+        # CrushWrapper::get_immediate_parent(), the parent with the higher
+        # bucket id wins, whatever the order of the dump.
+        for ssd_root_id, rack, root in ((-9, 'rack1', 'default'),
+                                        (-2, '', 'ssd-root')):
+            buckets = [b for b in self._rack_tree()['buckets']
+                       if b['id'] != ssd_root_id]
+            buckets.append(self._bucket(ssd_root_id, 'ssd-root', 11, [-8]))
+            for order in (buckets, buckets[::-1]):
+                with self.subTest(ssd_root_id=ssd_root_id, reverse=order is not buckets):
+                    locations = self.crush_locations(self._crush(order), [2])
+                    self.assertEqual(locations[2].get(1), 'node2')
+                    self.assertEqual(locations[2].get(3, ''), rack)
+                    self.assertEqual(locations[2].get(11), root)
+
+    def test_osd_in_two_hosts(self):
+        crush = self._crush([
+            self._bucket(-1, 'default', 11, [-3, -2]),
+            self._bucket(-2, 'node1', 1, [0]),
+            self._bucket(-3, 'node2', 1, [0]),
+        ])
+        self.assertEqual(self._collect(crush, [0]).value,
+                         {('osd.0', 'node1', 'default'): 1})
+
+    def test_nearest_bucket_of_a_type_wins(self):
+        crush = self._crush([
+            self._bucket(-1, 'default', 11, [-2]),
+            self._bucket(-2, 'row1', 3, [-3]),
+            self._bucket(-3, 'rack1', 3, [-4]),
+            self._bucket(-4, 'node1', 1, [0]),
+        ])
+        self.assertEqual(self.crush_locations(crush, [0]),
+                         {0: {1: 'node1', 3: 'rack1', 11: 'default'}})
+
+    def test_loop_is_bounded(self):
+        crush = self._crush([
+            self._bucket(-1, 'node1', 1, [-2]),
+            self._bucket(-2, 'rack1', 3, [-1, 0]),
+        ])
+        self.assertEqual(self.crush_locations(crush, [0]),
+                         {0: {3: 'rack1', 1: 'node1'}})
+
+    def test_label_names(self):
+        names = ['host', 'my-rack', '1zone', 'instance', 'ceph_daemon',
+                 'cluster', 'job', '__x', 'a-b', 'crush_a_b', 'a.b']
+        types = [{'type_id': i, 'name': n} for i, n in enumerate(names, 1)]
+        buckets = [self._bucket(-i, 'b{}'.format(i), i, [])
+                   for i in range(1, len(names) + 1)]
+        labels = [label for _, label in
+                  self.crush_location_labels(self._crush(buckets, types))]
+        self.assertEqual(labels, [
+            'host', 'my_rack', 'crush_1zone', 'crush_instance',
+            'crush_ceph_daemon', 'crush_cluster', 'crush_job', 'crush___x',
+            'a_b', 'crush_a_b', 'crush_a_b_'])
+
+
 class HealthHistoryTest(TestCase):
     def setUp(self):
         self.mgr = mock.MagicMock()
