@@ -139,9 +139,6 @@
     data sync status                 get data sync status of the specified source zone
     data sync init                   init data sync for the specified source zone
     data sync run                    run data sync for the specified source zone
-    pool add                         add an existing pool for data placement
-    pool rm                          remove an existing pool from data placement set
-    pools list                       list placement active set
     policy                           read bucket/object policy
     log list                         list log objects
     log show                         dump a log from specific object or (bucket + date + bucket-id)
