@@ -80,6 +80,10 @@ class DaemonWatchdog(Greenlet):
 
     def bark(self, reason):
         self.log("BARK! unmounting mounts and killing all daemons")
+        # Once the monitors are killed, the next ceph command of any task
+        # times out, and that would otherwise become the job's failure reason.
+        if 'failure_reason' not in self.ctx.summary:
+            self.ctx.summary['failure_reason'] = BarkError(reason).message
         if hasattr(self.ctx, 'mounts'):
             for mount in self.ctx.mounts.values():
                 try:
@@ -87,11 +91,11 @@ class DaemonWatchdog(Greenlet):
                 except:
                     self.logger.exception("ignoring exception:")
         daemons = []
-        daemons.extend(filter(lambda daemon: not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('osd', cluster=self.cluster)))
-        daemons.extend(filter(lambda daemon: not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mds', cluster=self.cluster)))
-        daemons.extend(filter(lambda daemon: not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mon', cluster=self.cluster)))
-        daemons.extend(filter(lambda daemon: not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('rgw', cluster=self.cluster)))
-        daemons.extend(filter(lambda daemon: not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mgr', cluster=self.cluster)))
+        daemons.extend(filter(lambda daemon: daemon.running() and not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('osd', cluster=self.cluster)))
+        daemons.extend(filter(lambda daemon: daemon.running() and not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mds', cluster=self.cluster)))
+        daemons.extend(filter(lambda daemon: daemon.running() and not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mon', cluster=self.cluster)))
+        daemons.extend(filter(lambda daemon: daemon.running() and not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('rgw', cluster=self.cluster)))
+        daemons.extend(filter(lambda daemon: daemon.running() and not daemon.finished(), self.ctx.daemons.iter_daemons_of_role('mgr', cluster=self.cluster)))
 
         for daemon in daemons:
             try:
@@ -125,11 +129,11 @@ class DaemonWatchdog(Greenlet):
             mgrs = self.ctx.daemons.iter_daemons_of_role('mgr', cluster=self.cluster)
 
             daemon_failures = []
-            daemon_failures.extend(filter(lambda daemon: daemon.finished(), osds))
-            daemon_failures.extend(filter(lambda daemon: daemon.finished(), mons))
-            daemon_failures.extend(filter(lambda daemon: daemon.finished(), mdss))
-            daemon_failures.extend(filter(lambda daemon: daemon.finished(), rgws))
-            daemon_failures.extend(filter(lambda daemon: daemon.finished(), mgrs))
+            daemon_failures.extend(filter(lambda daemon: daemon.running() and daemon.finished(), osds))
+            daemon_failures.extend(filter(lambda daemon: daemon.running() and daemon.finished(), mons))
+            daemon_failures.extend(filter(lambda daemon: daemon.running() and daemon.finished(), mdss))
+            daemon_failures.extend(filter(lambda daemon: daemon.running() and daemon.finished(), rgws))
+            daemon_failures.extend(filter(lambda daemon: daemon.running() and daemon.finished(), mgrs))
 
             for daemon in daemon_failures:
                 name = daemon.role + '.' + daemon.id_
