@@ -17,6 +17,7 @@
 
 #include "common/fair_mutex.h"
 #include "include/common_fwd.h"
+#include "include/utime.h"
 
 enum {
   l_mdl_first = 5000,
@@ -39,6 +40,18 @@ enum {
   l_mdl_rdpos,
   l_mdl_jlat,
   l_mdl_replayed,
+  l_mdl_smap_build,
+  l_mdl_smap_encode,
+  l_mdl_smap_bytes,
+  l_mdl_smap_seg_bytes,
+  l_mdl_smap_subtrees,
+  l_mdl_smap_bounds,
+  l_mdl_smap_dirs,
+  l_mdl_smap_inodes,
+  l_mdl_smap_ckpt_set,
+  l_mdl_smap_ckpt_rm,
+  l_mdl_smap_ckpt_commit,
+  l_mdl_smap_ckpt_load,
   l_mdl_last,
 };
 
@@ -144,6 +157,17 @@ public:
   void shutdown();
 
   void finish_head_waiters();
+
+  uint64_t get_next_event_seq() const { return event_seq + 1; }
+
+  // subtree map checkpoint
+  int load_subtree_ckpt(std::map<std::string, bufferlist>& ctx,
+                        std::vector<uint64_t>& versions);
+  void maybe_advance_subtree_ckpt();
+  void _subtree_ckpt_versions_read(int r, std::vector<uint64_t>&& versions);
+  void _subtree_ckpt_committed(int r, uint64_t seq, utime_t start);
+  void reset_subtree_ckpt(MDSContext *c);
+  void _subtree_ckpt_reset(int r, MDSContext *c);
 
   LogSegment::seq_t submit_entry(LogEvent *e, MDSLogContextBase* c = 0) {
     std::lock_guard l(submit_mutex);
@@ -319,6 +343,21 @@ protected:
   std::atomic_uint64_t safe_batch_max_us;
 
 private:
+  // the version of each subtree map checkpoint shard, once known
+  std::vector<uint64_t> smap_ckpt_versions;
+  bool smap_ckpt_busy = false;
+  bool smap_ckpt_head_wait = false;
+  uint64_t smap_ckpt_broken_at = 0;
+  bool subtree_ckpt_reached(uint64_t v) const {
+    if (smap_ckpt_versions.empty())
+      return false;
+    for (auto x : smap_ckpt_versions) {
+      if (x < v)
+        return false;
+    }
+    return true;
+  }
+
   friend class C_MaybeExpiredSegment;
   friend class C_MDL_Flushed;
   friend class C_MDL_SafeKick;
@@ -352,6 +391,8 @@ private:
   std::set<LogSegmentRef> expired_segments;
   std::set<LogSegmentRef> expiring_segments;
   uint64_t minor_segments_since_last_major_segment = 0;
+  uint64_t last_subtree_map_pos = 0;  // accessed by submit thread
+  void note_subtree_map(ESubtreeMap *sle, utime_t build);
   double log_warn_factor;
 
   // log trimming decay counter

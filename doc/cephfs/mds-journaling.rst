@@ -133,6 +133,122 @@ proceed, in particular the MDSTable operations. The MDS uses this event when
 creating a rank or shutting it down. No subtree map is required when replaying
 the rank from this initial state.
 
+Subtree map checkpoint
+~~~~~~~~~~~~~~~~~~~~~~
+
+Besides the list of subtree roots and bounds, an ``ESubtreeMap`` journals the
+context that ties them to the root: their dirfrags, and every dirfrag and dentry
+on the way up, with full inodes. With many subtrees, for example many export
+pins, this context is large, and it is journaled again in every major segment
+although it barely changes.
+
+With :confval:`mds_subtree_map_checkpoint` enabled, each MDS keeps this context
+in 16 omap objects in the metadata pool, ``mds<rank>_subtreemap.<shard>``, and
+an ``ESubtreeMap`` journals only the dirfrags and dentries that changed since
+the previous one. The list of subtree roots and bounds is still journaled in
+full. The objects move forward to the oldest major segment once the journal
+head is past it, and the journal is not trimmed beyond a major segment before
+they have. Replay reads the objects before it replays the first
+``ESubtreeMap``. So ``ceph tell mds.<fs_name>:<rank> flush journal`` may return
+before the journal is trimmed to the last major segment: the rest of the trim
+follows as the objects move forward, a few round trips to the metadata pool for
+each major segment.
+
+The first ``ESubtreeMap`` after the MDS starts, or after the option was turned
+off, journals the whole context and replaces what the objects hold. A rank that
+starts a new journal, when it is created or started again after it was stopped,
+first removes the objects its earlier journal left behind.
+
+A standby-replay daemon reads the objects too. If the active MDS moved them past
+the ``ESubtreeMap`` the daemon replays, the daemon restarts, as it does when the
+journal is trimmed under it.
+
+The checkpoint holds only copies: what it holds is also in the backing store
+or in the journal. ``cephfs-journal-tool event recover_dentries`` does not need
+it.
+
+An MDS that does not know about the checkpoint cannot replay such a journal.
+The option therefore takes effect only once the file system has the incompat
+feature ``subtree map checkpoint``. Unlike the other MDS incompat features, a
+file system does not get it when an MDS with this support takes a rank, and a
+new file system does not have it either: without it, the journal stays readable
+by older MDS daemons, so older and newer MDS daemons can serve the file system
+together during an upgrade. Add the feature before enabling the option, once
+every MDS daemon of the file system supports it. This works while the file
+system is up:
+
+.. prompt:: bash #
+
+   ceph fs compat <fs_name> add_incompat 13 "subtree map checkpoint"
+   ceph config set mds mds_subtree_map_checkpoint true
+
+From then on, older MDS daemons cannot join the file system. Upgrade the
+monitors first, as usual: an older monitor adds the feature to a file system
+when an MDS with this support takes a rank, as it does with the other features.
+A subtree map that carries changes is also encoded so that an older MDS refuses
+to decode it.
+
+Turning the option off makes the next ``ESubtreeMap`` journal the whole
+context. Once the older segments are trimmed, the journal no longer depends on
+the objects.
+
+Downgrading to an older major release is not supported. To go back to MDS
+daemons of the same release that lack this support, take the file system down
+with the option off, so that every rank stops with a journal that holds no
+``ESubtreeMap`` with changes, then remove the feature:
+
+.. prompt:: bash #
+
+   ceph config set mds mds_subtree_map_checkpoint false
+   ceph fs set <fs_name> down true
+   ceph fs status <fs_name>  # wait until no rank is up
+   ceph fs compat <fs_name> rm_incompat 13
+   # downgrade and restart the MDS daemons
+   ceph fs set <fs_name> down false
+
+An older MDS that replays a journal with such an ``ESubtreeMap`` fails to decode
+it and marks the rank damaged. Start MDS daemons with this support again, clear
+the damage with ``ceph mds repaired <fs_name>:<rank>``, and downgrade as above.
+
+If the objects of a rank are missing, or do not match its journal, the MDS
+logs ``failed to load the subtree map checkpoint`` and marks the rank damaged
+instead of replaying without the context. See
+:ref:`disaster-recovery-experts` for how to recover.
+
+Context-only inodes
+~~~~~~~~~~~~~~~~~~~
+
+Every journal event carries the inodes of the directories on the way to the
+dentries it changes, and every ``ESubtreeMap`` carries those of the subtree roots
+and bounds and of the directories above them. Replay needs them to rebuild the
+path, not their xattrs or old inodes (one per snapshot that changed a
+directory), yet these can make up most of the subtree map: large xattrs on the
+directories of many export pins, for example.
+
+With :confval:`mds_journal_context_only` enabled, these inodes are journaled
+without their xattrs and old inodes, in the journal and in the subtree map
+checkpoint. Replay keeps those of an inode that is already in its cache. For an
+inode that replay adds, the MDS loads them before it serves requests: from the
+dentry in the parent dirfrag object for an inode of its own, which is current
+because any later change is journaled with the whole inode, and from the rejoin
+of the other MDSs for a replica. An inode that cannot be loaded is counted in
+the ``mds_cache`` counter ``context_only_failed`` and logged in the cluster log.
+
+As with the checkpoint, the option takes effect only once the file system has
+the incompat feature ``context-only journal inodes``, which it gets only on
+request:
+
+.. prompt:: bash #
+
+   ceph fs compat <fs_name> add_incompat 14 "context-only journal inodes"
+   ceph config set mds mds_journal_context_only true
+
+``cephfs-journal-tool event recover_dentries`` keeps the xattrs and old
+inodes of the dentries on disk when it writes such an inode. To go back to MDS
+daemons of the same release that lack this support, turn the option off, take
+the file system down, and remove the feature with
+``ceph fs compat <fs_name> rm_incompat 14``.
+
 
 Configurations
 --------------
@@ -154,3 +270,8 @@ The target maximum number of segments is controlled by:
 
 The MDS will often sit a little above this number due to non-major segments
 awaiting trimming up to the next major segment.
+
+Whether the context of the subtree map is kept in checkpoint objects instead of
+being journaled in every major segment is controlled by:
+
+.. confval:: mds_subtree_map_checkpoint

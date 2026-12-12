@@ -96,6 +96,7 @@
 
 #include "events/EMetaBlob.h"
 #include "events/ESubtreeMap.h"
+#include "include/ceph_hash.h"
 #include "events/ELid.h"
 #include "events/EUpdate.h"
 #include "events/EPeerUpdate.h"
@@ -199,6 +200,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
   export_ephemeral_random_config =  g_conf().get_val<bool>("mds_export_ephemeral_random");
   export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
+  journal_context_only_config = g_conf().get_val<bool>("mds_journal_context_only");
 
   symlink_recovery = g_conf().get_val<bool>("mds_symlink_recovery");
   kill_dirfrag_at = static_cast<enum dirfrag_killpoint>(g_conf().get_val<int64_t>("mds_kill_dirfrag_at"));
@@ -239,6 +241,8 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     /* copy to vector to avoid removals during iteration */
     ephemeral_pin_config_changed = true;
   }
+  if (changed.count("mds_journal_context_only"))
+    journal_context_only_config = g_conf().get_val<bool>("mds_journal_context_only");
   if (changed.count("mds_export_ephemeral_random")) {
     export_ephemeral_random_config = g_conf().get_val<bool>("mds_export_ephemeral_random");
     dout(10) << "Migrating any ephemeral random pinned inodes" << dendl;
@@ -375,6 +379,9 @@ void MDCache::remove_inode(CInode *o)
     ceph_assert(!dn->is_dirty());
     dn->dir->unlink_inode(dn);   // leave dentry ... FIXME?
   }
+
+  if (o->state_test(CInode::STATE_CONTEXTONLY))
+    context_only_inode_filled(o);
 
   if (o->is_dirty())
     o->mark_clean();
@@ -984,10 +991,83 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
  * merge with parent and/or child subtrees, if is it appropriate.
  * merge can ONLY happen if both parent and child have unambiguous auth.
  */
+/*
+ * @dir has just become a subtree root inside @root's subtree: move the
+ * bounds of @root that are nested beneath @dir under @dir.
+ *
+ * Scanning every bound of @root costs O(bounds) for each new subtree,
+ * so adding many bounds one by one (e.g. replaying an ESubtreeMap with
+ * a big bound list) is quadratic.  A new subtree usually has few cached
+ * descendants, so walk the cache below @dir instead, stopping at the
+ * first subtree roots, and fall back to the scan only when the walk
+ * gets longer than the scan would be.
+ */
+void MDCache::claim_nested_bounds(CDir *root, CDir *dir)
+{
+  auto& rbounds = subtrees.at(root);
+  auto& dbounds = subtrees.at(dir);
+
+  std::vector<CDir*> found;
+  std::vector<CDir*> stack{dir};
+  size_t budget = rbounds.size();
+  bool walked = true;
+  while (!stack.empty() && walked) {
+    CDir *d = stack.back();
+    stack.pop_back();
+    for (auto it = d->begin(); it != d->end(); ++it) {
+      if (budget-- == 0) {
+	walked = false;
+	break;
+      }
+      auto dnl = it->second->get_linkage();
+      if (!dnl->is_primary())
+	continue;
+      CInode *in = dnl->get_inode();
+      if (!in->is_dir())
+	continue;
+      for (CDir *sub : in->get_dirfrags()) {
+	if (sub->is_subtree_root())
+	  found.push_back(sub);
+	else
+	  stack.push_back(sub);
+      }
+    }
+  }
+
+  if (walked) {
+    for (auto b : found) {
+      auto p = rbounds.find(b);
+      if (p == rbounds.end())
+	continue;
+      dout(10) << "  claiming child bound " << *b << dendl;
+      dbounds.insert(b);
+      rbounds.erase(p);
+    }
+    if (!g_conf()->mds_debug_subtrees)
+      return;
+    // debug: the scan below must find nothing more to claim.
+    for (auto b : rbounds)
+      ceph_assert(get_subtree_root(b->get_parent_dir()) != dir);
+    return;
+  }
+
+  auto p = rbounds.begin();
+  while (p != rbounds.end()) {
+    if (get_subtree_root((*p)->get_parent_dir()) == dir) {
+      dout(10) << "  claiming child bound " << **p << dendl;
+      dbounds.insert(*p);
+      p = rbounds.erase(p);
+    } else {
+      ++p;
+    }
+  }
+}
+
 void MDCache::adjust_subtree_auth(CDir *dir, mds_authority_t auth, bool adjust_pop)
 {
   dout(7) << "adjust_subtree_auth " << dir->get_dir_auth() << " -> " << auth
 	  << " on " << *dir << dendl;
+  note_subtree_change();
 
   show_subtrees();
 
@@ -1019,16 +1099,7 @@ void MDCache::adjust_subtree_auth(CDir *dir, mds_authority_t auth, bool adjust_p
     dir->set_dir_auth(auth);
     
     // move items nested beneath me, under me.
-    auto p = subtrees[root].begin();
-    while (p != subtrees[root].end()) {
-      if (get_subtree_root((*p)->get_parent_dir()) == dir) {
-	// move under me
-	dout(10) << "  claiming child bound " << **p << dendl;
-	subtrees[dir].insert(*p); 
-	p = subtrees[root].erase(p);
-      } else
-	++p;
-    }
+    claim_nested_bounds(root, dir);
     
     // i am a bound of the parent subtree.
     subtrees[root].insert(dir); 
@@ -1090,6 +1161,7 @@ void MDCache::try_subtree_merge_at(CDir *dir, set<CInode*> *to_eval, bool adjust
   
   if (parent != dir &&				// we have a parent,
       parent->dir_auth == dir->dir_auth) {	// auth matches,
+    note_subtree_change();
     // merge with parent.
     dout(10) << "  subtree merge at " << *dir << dendl;
     dir->set_dir_auth(CDIR_AUTH_DEFAULT);
@@ -1137,6 +1209,7 @@ void MDCache::adjust_bounded_subtree_auth(CDir *dir, const set<CDir*>& bounds, m
 	  << " on " << *dir
 	  << " bounds " << bounds
 	  << dendl;
+  note_subtree_change();
 
   show_subtrees();
 
@@ -1170,16 +1243,7 @@ void MDCache::adjust_bounded_subtree_auth(CDir *dir, const set<CDir*>& bounds, m
     dir->set_dir_auth(auth);
     
     // move items nested beneath me, under me.
-    auto p = subtrees[root].begin();
-    while (p != subtrees[root].end()) {
-      if (get_subtree_root((*p)->get_parent_dir()) == dir) {
-	// move under me
-	dout(10) << "  claiming child bound " << **p << dendl;
-	subtrees[dir].insert(*p); 
-	p = subtrees[root].erase(p);
-      } else
-	++p;
-    }
+    claim_nested_bounds(root, dir);
     
     // i am a bound of the parent subtree.
     subtrees[root].insert(dir); 
@@ -1375,6 +1439,7 @@ CDir *MDCache::get_projected_subtree_root(CDir *dir)
 void MDCache::remove_subtree(CDir *dir)
 {
   dout(10) << "remove_subtree " << *dir << dendl;
+  note_subtree_change();
   auto it = subtrees.find(dir);
   ceph_assert(it != subtrees.end());
   subtrees.erase(it);
@@ -1466,6 +1531,7 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 {
   dout(10) << "adjust_subtree_after_rename " << *diri << " from " << *olddir << dendl;
+  note_subtree_change();
 
   CDir *newdir = diri->get_parent_dir();
 
@@ -2630,18 +2696,178 @@ void MDCache::_move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag
   }
 }
 
-ESubtreeMap *MDCache::create_subtree_map() 
+/*
+ * Journal only the part of the subtree map context that changed since the
+ * previous subtree map.  The context is the same as what
+ * EMetaBlob::add_dir_context(TO_ROOT) and add_dir() would journal for each
+ * dir in @dirs: every dirfrag on the way to the root, and the dentry of each
+ * of their inodes.  A dirfrag or dentry is journaled again when its fnode,
+ * inode, xattrs, old inodes, snaprealm, fragtree or place changes.
+ */
+std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
+  const std::vector<CDir*>& dirs, uint64_t seq)
 {
-  dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, " 
-	   << num_subtrees_fullauth() << " fullauth"
-	   << dendl;
+  auto ck = std::make_shared<SubtreeMapCkpt>();
+  ck->reset = (smap_ckpt_prev == 0);
+  ck->prev = smap_ckpt_prev;
+  if (ck->reset) {
+    smap_ckpt_dirs.clear();
+    smap_ckpt_dentries.clear();
+  }
+  const uint64_t gen = ++smap_ckpt_gen;
+  const uint64_t features = mds->mdsmap->get_up_features();
+  const bool context_only = journal_context_only();
 
-  show_subtrees();
+  auto mix = [](uint64_t h, uint64_t v) {
+    return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+  };
+  // a changed key of a reused CDir/CDentry address: drop the old key first,
+  // the delta applies the removals before the sets
+  auto update = [&](smap_ckpt_ent& e, bool fresh, std::string&& key,
+		    bufferlist&& val) {
+    if (!fresh && e.key != key)
+      ck->rm.insert(e.key);
+    e.key = std::move(key);
+    ck->set[e.key] = std::move(val);
+  };
 
-  ESubtreeMap *le = new ESubtreeMap();
-  
-  map<dirfrag_t, CDir*> dirs_to_add;
+  EMetaBlob scratch;
+  EMetaBlob::dirlump slump;
+  // the values share the buffers of one arena: a delta stays in memory with
+  // its log segment, and a buffer of its own per value would be a page each
+  bufferlist arena;
+  auto take = [&arena](size_t off) {
+    bufferlist bl;
+    bl.substr_of(arena, off, arena.length() - off);
+    return bl;
+  };
+  std::unordered_map<const CDir*, uint32_t> depth_of;
+  depth_of.reserve(dirs.size() * 2);
+  std::vector<CDir*> chain;
 
+  for (CDir *dir : dirs) {
+    // walk up to the root, or to a dirfrag already done
+    chain.clear();
+    uint32_t depth = 0;
+    for (CDir *d = dir; ; ) {
+      if (auto it = depth_of.find(d); it != depth_of.end()) {
+	depth = it->second + 1;
+	break;
+      }
+      chain.push_back(d);
+      CDentry *pdn = d->get_inode()->get_projected_parent_dn();
+      if (!pdn)
+	break;
+      d = pdn->get_dir();
+    }
+
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it, ++depth) {
+      CDir *d = *it;
+      depth_of[d] = depth;
+      CInode *diri = d->get_inode();
+
+      // the dentry of the dir's inode, in its parent dirfrag
+      if (CDentry *pdn = diri->get_projected_parent_dn(); pdn) {
+	ceph_assert(depth > 0);
+	ceph_assert(pdn->get_projected_linkage()->is_primary());
+	CInode *in = pdn->get_projected_linkage()->get_inode();
+	in->last_journaled = seq;  // as if journaled in this map, see add_dir_context()
+	auto [it2, fresh] = smap_ckpt_dentries.try_emplace(pdn);
+	auto& e = it2->second;
+	if (e.gen != gen) {
+	  e.gen = gen;
+	  CDir *pd = pdn->get_dir();
+	  uint64_t place = mix(mix(pd->ino().val, pd->get_frag().value() |
+				   ((uint64_t)pd->get_frag().bits() << 32)),
+			       depth);
+	  place = mix(place, ceph_str_hash_rjenkins(pdn->get_name().data(),
+						    pdn->get_name().size()));
+	  uint64_t misc = mix(mix(pdn->first, pdn->last), in->oldest_snap);
+	  for (const auto& [f, b] : in->dirfragtree._splits)
+	    misc = mix(misc, ((uint64_t)f.value() << 32) ^ (f.bits() << 8) ^ (uint32_t)b);
+	  misc = mix(misc, in->is_ephemeral_rand());
+	  const auto& pi = in->get_projected_inode();
+	  // a context-only entry does not change with the xattrs or old inodes
+	  std::array<uint64_t, 8> sig = {
+	    (uint64_t)pi.get(), pi->version,
+	    context_only ? 1 : (uint64_t)in->get_projected_xattrs().get(),
+	    context_only ? 1 : (uint64_t)in->get_old_inodes().get(),
+	    (uint64_t)in->get_projected_srnode(),
+	    pdn->get_projected_version(), misc, place};
+	  if (fresh || e.sig != sig) {
+	    e.sig = sig;
+	    slump._get_dfull().clear();
+	    scratch.add_primary_dentry(slump, pdn, nullptr, context_only ?
+				       EMetaBlob::fullbit::STATE_CONTEXT_ONLY : 0);
+	    size_t off = arena.length();
+	    slump.get_dfull().back().encode(arena, features);
+	    bufferlist bl = take(off);
+	    std::string key = SubtreeMapCkpt::dir_key(depth - 1, pd->dirfrag());
+	    key += '|';
+	    key += pdn->get_name();
+	    update(e, fresh, std::move(key), std::move(bl));
+	  }
+	}
+      }
+
+      // the dirfrag
+      auto [it3, fresh] = smap_ckpt_dirs.try_emplace(d);
+      auto& e = it3->second;
+      if (e.gen != gen) {
+	e.gen = gen;
+	const auto& pf = d->get_projected_fnode();
+	std::array<uint64_t, 8> sig = {
+	  (uint64_t)pf.get(), pf->version, d->ino().val,
+	  d->get_frag().value() | ((uint64_t)d->get_frag().bits() << 32),
+	  depth, 0, 0, 0};
+	if (fresh || e.sig != sig) {
+	  e.sig = sig;
+	  size_t off = arena.length();
+	  pf->encode(arena);
+	  update(e, fresh, SubtreeMapCkpt::dir_key(depth, d->dirfrag()),
+		 take(off));
+	}
+      }
+    }
+  }
+
+  // whatever was not visited left the context
+  for (auto it = smap_ckpt_dirs.begin(); it != smap_ckpt_dirs.end(); ) {
+    if (it->second.gen != gen) {
+      ck->rm.insert(it->second.key);
+      it = smap_ckpt_dirs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = smap_ckpt_dentries.begin(); it != smap_ckpt_dentries.end(); ) {
+    if (it->second.gen != gen) {
+      ck->rm.insert(it->second.key);
+      it = smap_ckpt_dentries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // a key that is set again stays
+  for (const auto& [k, v] : ck->set)
+    ck->rm.erase(k);
+
+  dout(10) << __func__ << (ck->reset ? " reset" : " prev ") << ck->prev
+	   << " set " << ck->set.size() << " rm " << ck->rm.size()
+	   << " of " << smap_ckpt_dirs.size() << " dirfrags "
+	   << smap_ckpt_dentries.size() << " dentries" << dendl;
+  return ck;
+}
+
+/*
+ * The subtree map as journaled: every auth subtree with its bounds, minus
+ * the auth subtrees nested in another one (folded into it, with their
+ * bounds), and adjusted for projected renames.
+ */
+void MDCache::_create_subtree_list_slow(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::map<dirfrag_t, CDir*>& dirs_to_add)
+{
   if (myin) {
     CDir* mydir = myin->get_dirfrag(frag_t());
     dirs_to_add[mydir->dirfrag()] = mydir;
@@ -2663,13 +2889,13 @@ ESubtreeMap *MDCache::create_subtree_map()
     if (migrator->is_ambiguous_import(dir->dirfrag()) ||
 	my_ambiguous_imports.count(dir->dirfrag())) {
       dout(15) << " ambig subtree " << *dir << dendl;
-      le->ambiguous_subtrees.insert(dir->dirfrag());
+      ambig.insert(dir->dirfrag());
     } else {
       dout(15) << " auth subtree " << *dir << dendl;
     }
 
     dirs_to_add[dir->dirfrag()] = dir;
-    le->subtrees[dir->dirfrag()].clear();
+    out[dir->dirfrag()].clear();
 
     // bounds
     size_t nbounds = bounds.size();
@@ -2681,7 +2907,7 @@ ESubtreeMap *MDCache::create_subtree_map()
         dout(15) << "  subtree bound " << *bound << dendl;
       }
       dirs_to_add[bound->dirfrag()] = bound;
-      le->subtrees[dir->dirfrag()].push_back(bound->dirfrag());
+      out[dir->dirfrag()].push_back(bound->dirfrag());
     }
   }
 
@@ -2705,26 +2931,26 @@ ESubtreeMap *MDCache::create_subtree_map()
 	}
 
 	if (dir->is_subtree_root()) {
-	  if (le->subtrees.count(newparent->dirfrag()) &&
+	  if (out.count(newparent->dirfrag()) &&
 	      oldparent->get_dir_auth() != newparent->get_dir_auth())
 	    dirs_to_add[dir->dirfrag()] = dir;
 	  // children are fine.  change parent.
 	  _move_subtree_map_bound(dir->dirfrag(), oldparent->dirfrag(), newparent->dirfrag(),
-				  le->subtrees);
+				  out);
 	} else {
 	  // mid-subtree.
 
 	  if (oldparent->get_dir_auth() != newparent->get_dir_auth()) {
 	    dout(10) << " creating subtree for " << dir->dirfrag() << dendl;
 	    // if oldparent is auth, subtree is mine; include it.
-	    if (le->subtrees.count(oldparent->dirfrag())) {
+	    if (out.count(oldparent->dirfrag())) {
 	      dirs_to_add[dir->dirfrag()] = dir;
-	      le->subtrees[dir->dirfrag()].clear();
+	      out[dir->dirfrag()].clear();
 	    }
 	    // if newparent is auth, subtree is a new bound
-	    if (le->subtrees.count(newparent->dirfrag())) {
+	    if (out.count(newparent->dirfrag())) {
 	      dirs_to_add[dir->dirfrag()] = dir;
-	      le->subtrees[newparent->dirfrag()].push_back(dir->dirfrag());  // newparent is auth; new bound
+	      out[newparent->dirfrag()].push_back(dir->dirfrag());  // newparent is auth; new bound
 	    }
 	    newparent = dir;
 	  }
@@ -2733,7 +2959,7 @@ ESubtreeMap *MDCache::create_subtree_map()
 	  for (auto& bound : subtrees.at(oldparent)) {
 	    if (dir->contains(bound->get_parent_dir()))
 	      _move_subtree_map_bound(bound->dirfrag(), oldparent->dirfrag(), newparent->dirfrag(),
-				      le->subtrees);
+				      out);
 	  }
 	}
       }
@@ -2744,32 +2970,212 @@ ESubtreeMap *MDCache::create_subtree_map()
   // subtrees than needed due to migrations that are just getting
   // started or just completing.  but on replay, the "live" map will
   // be simple and we can do a straight comparison.
-  for (auto& [frag, bfrags] : le->subtrees) {
-    if (le->ambiguous_subtrees.count(frag))
+  for (auto& [frag, bfrags] : out) {
+    if (ambig.count(frag))
       continue;
-    unsigned i = 0;
-    while (i < bfrags.size()) {
+    // bfrags doubles as the work list: the bounds of a swallowed subtree
+    // are appended and checked in turn.  Keep the survivors in a new
+    // vector, erasing them in place is quadratic in the number of bounds.
+    std::vector<dirfrag_t> kept;
+    kept.reserve(bfrags.size());
+    for (size_t i = 0; i < bfrags.size(); ++i) {
       dirfrag_t b = bfrags[i];
-      if (le->subtrees.count(b) &&
-	  le->ambiguous_subtrees.count(b) == 0) {
-	auto& bb = le->subtrees.at(b);
-	dout(10) << "simplify: " << frag << " swallowing " << b << " with bounds " << bb << dendl;
-	for (auto& r : bb) {
-	  bfrags.push_back(r);
-        }
+      auto q = out.find(b);
+      if (q != out.end() &&
+	  ambig.count(b) == 0) {
+	dout(10) << "simplify: " << frag << " swallowing " << b << " with bounds " << q->second << dendl;
+	bfrags.insert(bfrags.end(), q->second.begin(), q->second.end());
 	dirs_to_add.erase(b);
-	le->subtrees.erase(b);
-	bfrags.erase(bfrags.begin() + i);
+	out.erase(q);
       } else {
-	++i;
+	kept.push_back(b);
       }
     }
+    bfrags.swap(kept);
   }
 
-  for (auto &p : dirs_to_add) {
-    CDir *dir = p.second;
-    le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
-    le->metablob.add_dir(dir, false);
+}
+
+/*
+ * The same as _create_subtree_list_slow() when there is no projected rename,
+ * without a map entry for every subtree: an auth subtree is folded into the
+ * auth subtree right above it unless either is ambiguous, and the bounds
+ * left are the subtrees of other MDSs and the ambiguous ones.
+ */
+void MDCache::_create_subtree_list(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::vector<CDir*>& dirs)
+{
+  const mds_rank_t me = mds->get_nodeid();
+  auto ambiguous = [&](CDir *d) {
+    return migrator->is_ambiguous_import(d->dirfrag()) ||
+	   my_ambiguous_imports.count(d->dirfrag());
+  };
+  // the auth subtree that a non-ambiguous auth subtree is folded into
+  auto fold_parent = [&](CDir *dir) -> CDir* {
+    CDir *pd = dir->get_parent_dir();
+    if (!pd)
+      return nullptr;
+    CDir *p = get_subtree_root(pd);
+    if (p->get_dir_auth().first != me || ambiguous(p))
+      return nullptr;
+    return p;
+  };
+
+  if (myin)
+    dirs.push_back(myin->get_dirfrag(frag_t()));
+
+  std::unordered_map<CDir*, std::vector<dirfrag_t>*> kept;
+  // where each auth subtree seen so far is folded into
+  std::unordered_map<CDir*, CDir*> top;
+  CDir *last = nullptr;
+  std::vector<dirfrag_t> *last_bounds = nullptr;
+  for (auto& [dir, bounds] : subtrees) {
+    // journal subtree as "ours" if we are
+    //   me, -2
+    //   me, me
+    //   me, !me (may be importing and ambiguous!)
+    if (dir->get_dir_auth().first != me)
+      continue;
+
+    bool amb = ambiguous(dir);
+    CDir *k = dir;
+    if (!amb) {
+      while (CDir *p = fold_parent(k)) {
+	if (auto it = top.find(p); it != top.end()) {
+	  k = it->second;
+	  break;
+	}
+	k = p;
+      }
+      if (!bounds.empty())
+	top.emplace(dir, k);  // only a subtree with nested ones is looked up
+    }
+
+    std::vector<dirfrag_t> *kb;
+    if (k == last) {
+      kb = last_bounds;
+    } else if (auto it = kept.find(k); it != kept.end()) {
+      kb = it->second;
+    } else {
+      kb = &out[k->dirfrag()];
+      kept.emplace(k, kb);
+    }
+    last = k;
+    last_bounds = kb;
+
+    if (k == dir) {
+      dout(15) << (amb ? " ambig subtree " : " auth subtree ") << *dir << dendl;
+      if (amb)
+	ambig.insert(dir->dirfrag());
+      dirs.push_back(dir);
+    }
+    for (CDir *b : bounds) {
+      if (!amb && b->get_dir_auth().first == me && !ambiguous(b))
+	continue;  // folded, its bounds come with it
+      kb->push_back(b->dirfrag());
+      dirs.push_back(b);
+    }
+  }
+}
+
+/*
+ * _create_subtree_list() walks every subtree, and a large subtree map holds
+ * mds_lock for that walk in every major segment.  Reuse the last list while
+ * no subtree or subtree auth changed.  An ambiguous import changes the list
+ * without such a change, so the list is not reused while importing.
+ */
+void MDCache::_create_subtree_list_cached(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  std::vector<CDir*>& dirs)
+{
+  const bool reuse = !migrator->is_importing() && my_ambiguous_imports.empty();
+  if (reuse && subtree_list_cache.gen == subtree_gen) {
+    dout(15) << __func__ << " reusing the list of gen " << subtree_gen << dendl;
+    out = subtree_list_cache.subtrees;
+    dirs = subtree_list_cache.dirs;
+    return;
+  }
+  _create_subtree_list(out, ambig, dirs);
+  if (reuse) {
+    ceph_assert(ambig.empty());
+    subtree_list_cache.gen = subtree_gen;
+    subtree_list_cache.subtrees = out;
+    subtree_list_cache.dirs = dirs;
+  } else {
+    subtree_list_cache.gen = 0;
+  }
+}
+
+ESubtreeMap *MDCache::create_subtree_map(bool test)
+{
+  dout(10) << "create_subtree_map " << num_subtrees() << " subtrees, "
+	   << num_subtrees_fullauth() << " fullauth"
+	   << dendl;
+
+  show_subtrees();
+
+  ESubtreeMap *le = new ESubtreeMap();
+  std::vector<CDir*> dirs;
+
+  if (projected_subtree_renames.empty()) {
+    _create_subtree_list_cached(le->subtrees, le->ambiguous_subtrees, dirs);
+    // Not for the test maps, which mds_debug_subtrees journals after every
+    // other event: building the list the old way each time would keep
+    // mds_lock busy with many subtrees.
+    if (g_conf()->mds_debug_subtrees && !test) {
+      std::map<dirfrag_t, std::vector<dirfrag_t>> s2;
+      std::set<dirfrag_t> a2;
+      std::map<dirfrag_t, CDir*> d2;
+      _create_subtree_list_slow(s2, a2, d2);
+      auto sorted = [](std::map<dirfrag_t, std::vector<dirfrag_t>> m) {
+	for (auto& [k, v] : m)
+	  std::sort(v.begin(), v.end());
+	return m;
+      };
+      std::set<dirfrag_t> d1;
+      for (CDir *d : dirs)
+	d1.insert(d->dirfrag());
+      std::set<dirfrag_t> d2s;
+      for (const auto& [df, d] : d2)
+	d2s.insert(df);
+      if (sorted(le->subtrees) != sorted(s2) || a2 != le->ambiguous_subtrees ||
+	  d1 != d2s) {
+	derr << "create_subtree_map mismatch: " << le->subtrees << " vs " << s2
+	     << ", ambiguous " << le->ambiguous_subtrees << " vs " << a2 << dendl;
+	ceph_abort();
+      }
+    }
+  } else {
+    std::map<dirfrag_t, CDir*> dirs_to_add;
+    _create_subtree_list_slow(le->subtrees, le->ambiguous_subtrees, dirs_to_add);
+    for (const auto& [df, dir] : dirs_to_add)
+      dirs.push_back(dir);
+  }
+
+  bool use_ckpt = false;
+  if (!test && g_conf().get_val<bool>("mds_subtree_map_checkpoint") &&
+      !mds->is_stopping()) {
+    // An MDS without checkpoint support must not take over a journal
+    // written with it, so wait until the file system has the feature.
+    if (mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT)) {
+      use_ckpt = true;
+    } else if (!smap_ckpt_warned) {
+      dout(1) << "mds_subtree_map_checkpoint is on, but the file system lacks"
+	      << " the incompat feature " << MDS_FEATURE_INCOMPAT_SUBTREEMAP_CKPT
+	      << "; journaling the whole subtree map" << dendl;
+      smap_ckpt_warned = true;
+    }
+  }
+  if (use_ckpt) {
+    le->ckpt = build_subtree_map_ckpt(dirs, mds->mdlog->get_next_event_seq());
+  } else {
+    if (!test)
+      smap_ckpt_invalidate();
+    for (CDir *dir : dirs) {
+      le->metablob.add_dir_context(dir, EMetaBlob::TO_ROOT);
+      le->metablob.add_dir(dir, false);
+    }
   }
 
   dout(15) << " subtrees " << le->subtrees << dendl;
@@ -5565,6 +5971,11 @@ void MDCache::rejoin_gather_finish()
     return;
   }
 
+  // before the acks carry the inodes to the other MDSs
+  start_context_only_fill();
+  if (wait_context_only_must())
+    return;
+
   if (open_undef_inodes_dirfrags())
     return;
 
@@ -6269,6 +6680,305 @@ void MDCache::open_snaprealms()
   ceph_assert(rejoin_done);
   rejoin_done.release()->complete(0);
   reconnected_caps.clear();
+}
+
+bool MDCache::journal_context_only()
+{
+  if (!journal_context_only_config)
+    return false;
+  // An MDS that does not know context-only fullbits would replay them as
+  // inodes without xattrs, so wait until the file system has the feature.
+  if (mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_CONTEXT_ONLY))
+    return true;
+  if (!context_only_warned) {
+    dout(1) << "mds_journal_context_only is on, but the file system lacks"
+	    << " the incompat feature " << MDS_FEATURE_INCOMPAT_CONTEXT_ONLY
+	    << "; journaling whole inodes" << dendl;
+    context_only_warned = true;
+  }
+  return false;
+}
+
+void MDCache::add_context_only_inode(CInode *in)
+{
+  dout(20) << __func__ << " " << *in << dendl;
+  in->state_set(CInode::STATE_CONTEXTONLY);
+  context_only_inodes.insert(in);
+  if (logger)
+    logger->inc(l_mdc_context_only_added);
+}
+
+void MDCache::context_only_inode_filled(CInode *in)
+{
+  dout(20) << __func__ << " " << *in << dendl;
+  in->state_clear(CInode::STATE_CONTEXTONLY);
+  context_only_inodes.erase(in);
+  // a read that is queued or in flight for it still completes, and
+  // _context_only_kick() runs then
+  context_only_requested.erase(in);
+  context_only_must.erase(in);
+}
+
+class C_IO_MDC_ContextOnlyFetched : public MDCacheIOContext {
+public:
+  dirfrag_t df;
+  object_t oid;
+  std::vector<vinodeno_t> inos;
+  std::set<std::string> keys;
+  std::map<std::string, bufferlist> vals;
+  int rval = 0;
+  C_IO_MDC_ContextOnlyFetched(MDCache *c, dirfrag_t d, object_t o) :
+    MDCacheIOContext(c), df(d), oid(std::move(o)) {}
+  void finish(int r) override {
+    mdcache->_context_only_fetched(this, r < 0 ? r : rval);
+  }
+  void print(std::ostream& out) const override {
+    out << "context_only_fetch(" << df << ")";
+  }
+};
+
+/*
+ * Fill in the xattrs and old inodes of the auth inodes that replay added
+ * from context-only fullbits.  Every change of them since the inode was
+ * last stored is journaled in a whole fullbit, which replay applies and
+ * which clears the flag, so the copy in the parent dirfrag object is the
+ * current one.  Replicas get theirs with the rejoin ack.
+ *
+ * The reads start when replay is done, so that they overlap with resolve,
+ * reconnect and the exchange of the rejoin messages.  Only the inodes the
+ * rejoin acks or cap imports carry hold up rejoin_gather_finish(); the
+ * others are waited for before the MDS goes active, see
+ * wait_context_only_fill().  Called again from rejoin_gather_finish() for
+ * the inodes that became ours in resolve.
+ */
+void MDCache::start_context_only_fill()
+{
+  if (context_only_inodes.size() == context_only_requested.size())
+    return;
+
+  std::map<CDir*, C_IO_MDC_ContextOnlyFetched*> fetch;
+  size_t n = 0, nonauth = 0, deferred = 0;
+  for (CInode *in : context_only_inodes) {
+    if (context_only_requested.count(in))
+      continue;
+    CDentry *dn = in->get_parent_dn();
+    if (!in->is_auth() || !dn || !dn->get_dir()->is_auth()) {
+      ++nonauth;
+      continue;
+    }
+    CDir *dir = dn->get_dir();
+    if (mds->is_replay() && !uncommitted_fragments.empty()) {
+      // an uncommitted fragment op is rolled back when resolve or
+      // reconnect starts: read after that, from the frags it leaves
+      bool busy = false;
+      for (const auto& [df, uf] : uncommitted_fragments) {
+	if (df.ino == dir->ino()) {
+	  busy = true;
+	  break;
+	}
+      }
+      if (busy) {
+	++deferred;
+	continue;
+      }
+    }
+    auto& fin = fetch[dir];
+    if (!fin)
+      fin = new C_IO_MDC_ContextOnlyFetched(this, dir->dirfrag(),
+					    dir->get_ondisk_object());
+    std::string key;
+    dn->key().encode(key);
+    fin->keys.insert(std::move(key));
+    fin->inos.push_back(in->vino());
+    context_only_requested.insert(in);
+    ++n;
+  }
+  dout(10) << __func__ << " " << n << " auth inodes in " << fetch.size()
+	   << " dirfrags, " << nonauth << " replicas wait for the rejoin ack, "
+	   << deferred << " wait for a fragment rollback" << dendl;
+  if (fetch.empty())
+    return;
+  if (context_only_fill_start == utime_t())
+    context_only_fill_start = ceph_clock_now();
+  context_only_fill_inodes += n;
+  context_only_fill_reads += fetch.size();
+  for (auto& [dir, fin] : fetch)
+    context_only_queue.push_back(fin);
+  _context_only_issue();
+}
+
+void MDCache::_context_only_issue()
+{
+  // at most half of the objecter throttle: a full one would block in
+  // op_submit with mds_lock held
+  uint64_t window = g_conf().get_val<uint64_t>(
+      "mds_journal_context_only_fill_max_inflight");
+  if (auto ops = g_conf().get_val<uint64_t>("objecter_inflight_ops"); ops)
+    window = std::min<uint64_t>(window, std::max<uint64_t>(1, ops / 2));
+  window = std::max<uint64_t>(1, window);
+  int count = 0;
+  while (context_only_inflight < window && !context_only_queue.empty()) {
+    auto fin = context_only_queue.front();
+    context_only_queue.pop_front();
+    ObjectOperation rd;
+    rd.omap_get_vals_by_keys(fin->keys, &fin->vals, &fin->rval);
+    ++context_only_inflight;
+    mds->objecter->read(fin->oid, object_locator_t(mds->get_metadata_pool()),
+			rd, CEPH_NOSNAP, nullptr, 0,
+			new C_OnFinisher(fin, mds->finisher));
+    if (!(++count % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+  }
+}
+
+void MDCache::_context_only_fetched(C_IO_MDC_ContextOnlyFetched *f, int r)
+{
+  dout(10) << __func__ << " " << f->df << " " << f->inos.size()
+	   << " inodes, " << f->vals.size() << " found, r=" << r << dendl;
+  ceph_assert(context_only_inflight > 0);
+  --context_only_inflight;
+  for (const auto& vino : f->inos) {
+    CInode *in = get_inode(vino);
+    if (!in || !in->state_test(CInode::STATE_CONTEXTONLY))
+      continue;  // trimmed, or filled meanwhile
+    CDentry *dn = in->get_parent_dn();
+    std::string key;
+    if (dn)
+      dn->key().encode(key);
+    auto it = dn ? f->vals.find(key) : f->vals.end();
+    bool ok = false;
+    if (r >= 0 && it != f->vals.end()) {
+      try {
+	auto q = it->second.cbegin();
+	snapid_t first;
+	char type;
+	decode(first, q);
+	decode(type, q);
+	if (type == 'i' || type == 'I') {
+	  InodeStore st;
+	  if (type == 'i') {
+	    mempool::mds_co::string alternate_name;
+	    DECODE_START(2, q);
+	    if (struct_v >= 2)
+	      decode(alternate_name, q);
+	    st.decode(q);
+	    DECODE_FINISH(q);
+	  } else {
+	    st.decode_bare(q);
+	  }
+	  if (st.inode->ino == in->ino()) {
+	    in->reset_xattrs(std::move(st.xattrs));
+	    in->reset_old_inodes(std::move(st.old_inodes));
+	    if (in->is_any_old_inodes()) {
+	      snapid_t min_first = in->get_old_inodes()->rbegin()->first + 1;
+	      if (min_first > in->first)
+		in->first = min_first;
+	    }
+	    ok = true;
+	  }
+	}
+      } catch (const ceph::buffer::error& e) {
+	dout(0) << __func__ << " bad dentry in " << f->df << ": " << e.what()
+		<< dendl;
+      }
+    }
+    context_only_inode_filled(in);
+    if (ok) {
+      dout(15) << __func__ << " filled " << *in << dendl;
+      logger->inc(l_mdc_context_only_loaded);
+    } else {
+      // The stored dentry is gone or broken: the same as a dentry that
+      // cannot be loaded, so record it in the damage table.
+      logger->inc(l_mdc_context_only_failed);
+      CachedStackStringStream css;
+      *css << "could not load the xattrs and old inodes of " << in->ino()
+	   << " (journaled as path context) from " << f->df << ", r=" << r;
+      dout(0) << css->strv() << dendl;
+      mds->clog->error() << css->strv();
+      if (dn)
+	dn->get_dir()->go_bad_dentry(dn->last, dn->get_name());
+    }
+  }
+  _context_only_issue();
+  _context_only_kick();
+}
+
+void MDCache::_context_only_kick()
+{
+  if (context_only_must_waiting && context_only_must.empty()) {
+    context_only_must_waiting = false;
+    context_only_must_wait += ceph_clock_now() - context_only_must_since;
+    if (mds->is_rejoin() && rejoin_gather.empty() &&
+	rejoin_ack_gather.count(mds->get_nodeid()))
+      rejoin_gather_finish();
+  }
+  if (context_only_requested.empty() && context_only_inflight == 0 &&
+      context_only_queue.empty() && context_only_fill_start != utime_t()) {
+    dout(1) << "context-only fill: " << context_only_fill_inodes
+	    << " inodes from " << context_only_fill_reads << " dirfrags in "
+	    << (ceph_clock_now() - context_only_fill_start)
+	    << " s, rejoin waited " << context_only_must_wait << " s" << dendl;
+    logger->tset(l_mdc_context_only_fill_time,
+		 ceph_clock_now() - context_only_fill_start);
+    logger->tset(l_mdc_context_only_rejoin_wait, context_only_must_wait);
+    context_only_fill_start = utime_t();
+    finish_contexts(g_ceph_context, context_only_waiters);
+  }
+}
+
+/*
+ * Called by rejoin_gather_finish(): the rejoin acks carry the replicated
+ * inodes whole, and the cap imports send the xattrs to the clients, so
+ * those inodes must be filled first.  Their reads go to the head of the
+ * queue.
+ */
+bool MDCache::wait_context_only_must()
+{
+  if (!context_only_must_computed) {
+    context_only_must_computed = true;
+    for (CInode *in : context_only_requested) {
+      if (in->is_replicated() || cap_imports.count(in->ino()) ||
+	  rejoin_peer_exports.count(in->ino()))
+	context_only_must.insert(in);
+    }
+    if (!context_only_must.empty()) {
+      std::stable_partition(context_only_queue.begin(),
+			    context_only_queue.end(),
+	  [this](C_IO_MDC_ContextOnlyFetched *f) {
+	    for (const auto& vino : f->inos) {
+	      CInode *in = get_inode(vino);
+	      if (in && context_only_must.count(in))
+		return true;
+	    }
+	    return false;
+	  });
+    }
+    dout(10) << __func__ << " " << context_only_must.size() << " of "
+	     << context_only_requested.size() << " inodes needed before the"
+	     << " rejoin acks" << dendl;
+  }
+  if (context_only_must.empty())
+    return false;
+  if (!context_only_must_waiting) {
+    context_only_must_waiting = true;
+    context_only_must_since = ceph_clock_now();
+  }
+  return true;
+}
+
+/*
+ * Called by MDSRank::rejoin_done(): no request may see an inode without
+ * its xattrs, and nothing may store one.
+ */
+bool MDCache::wait_context_only_fill(MDSContext *c)
+{
+  if (context_only_requested.empty() && context_only_inflight == 0 &&
+      context_only_queue.empty())
+    return false;
+  dout(1) << " waiting for " << context_only_requested.size()
+	  << " context-only inodes to be filled" << dendl;
+  context_only_waiters.push_back(c);
+  return true;
 }
 
 bool MDCache::open_undef_inodes_dirfrags()
@@ -7281,12 +7991,60 @@ std::pair<bool, uint64_t> MDCache::trim_lru(uint64_t count, expiremap& expiremap
 }
 
 /*
+ * Trim a non-auth, non-bound subtree, drop an empty pinned subtree or
+ * export an empty import.
+ *
+ * @return true if the subtree was trimmed or exported
+ */
+bool MDCache::trim_subtree(CDir *dir, expiremap& expiremap)
+{
+  CInode *diri = dir->get_inode();
+  if (dir->is_auth()) {
+    if (diri->is_auth() && !diri->is_base()) {
+      /* this situation should correspond to an export pin */
+      if (dir->get_num_head_items() == 0 && dir->get_num_ref() == 1) {
+        /* pinned empty subtree, try to drop */
+        if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
+          dout(20) << "trimming empty pinned subtree " << *dir << dendl;
+          dir->state_clear(CDir::STATE_AUXSUBTREE);
+          remove_subtree(dir);
+          diri->close_dirfrag(dir->dirfrag().frag);
+        }
+      }
+    } else if (!diri->is_auth() && !diri->is_base() && dir->get_num_head_items() == 0) {
+      if (dir->state_test(CDir::STATE_EXPORTING) ||
+         !(mds->is_active() || mds->is_stopping()) ||
+         dir->is_freezing() || dir->is_frozen())
+        return false;
+
+      migrator->export_empty_import(dir);
+      return true;
+    }
+  } else if (!diri->is_auth() && dir->get_num_ref() <= 1) {
+    // only subtree pin
+    if (diri->get_num_ref() > diri->get_num_subtree_roots()) {
+      return false;
+    }
+
+    // don't trim subtree root if its auth MDS is recovering.
+    // This simplify the cache rejoin code.
+    if (dir->is_subtree_root() && rejoin_ack_gather.count(dir->get_dir_auth().first))
+      return false;
+    trim_dirfrag(dir, 0, expiremap);
+    return true;
+  }
+  return false;
+}
+
+/*
  * note: only called while MDS is active or stopping... NOT during recovery.
  * however, we may expire a replica whose authority is recovering.
  *
  * @param count is number of dentries to try to expire
+ * @param subtree if set, only this subtree is checked for trimming instead
+ *                of all of them
  */
-std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
+std::pair<bool, uint64_t> MDCache::trim(uint64_t count, CDir *subtree)
 {
   uint64_t used = cache_size();
   uint64_t limit = cache_memory_limit;
@@ -7304,43 +8062,19 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
   auto& trimmed = result.second;
 
   // trim non-auth, non-bound subtrees
-  for (auto p = subtrees.begin(); p != subtrees.end();) {
-    CDir *dir = p->first;
-    ++p;
-    CInode *diri = dir->get_inode();
-    if (dir->is_auth()) {
-      if (diri->is_auth() && !diri->is_base()) {
-        /* this situation should correspond to an export pin */
-        if (dir->get_num_head_items() == 0 && dir->get_num_ref() == 1) {
-          /* pinned empty subtree, try to drop */
-          if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
-            dout(20) << "trimming empty pinned subtree " << *dir << dendl;
-            dir->state_clear(CDir::STATE_AUXSUBTREE);
-            remove_subtree(dir);
-            diri->close_dirfrag(dir->dirfrag().frag);
-          }
-        }
-      } else if (!diri->is_auth() && !diri->is_base() && dir->get_num_head_items() == 0) {
-        if (dir->state_test(CDir::STATE_EXPORTING) ||
-           !(mds->is_active() || mds->is_stopping()) ||
-           dir->is_freezing() || dir->is_frozen())
-          continue;
-
-        migrator->export_empty_import(dir);
-        ++trimmed;
-      }
-    } else if (!diri->is_auth() && dir->get_num_ref() <= 1) {
-      // only subtree pin
-      if (diri->get_num_ref() > diri->get_num_subtree_roots()) {
-        continue;
-      }
-
-      // don't trim subtree root if its auth MDS is recovering.
-      // This simplify the cache rejoin code.
-      if (dir->is_subtree_root() && rejoin_ack_gather.count(dir->get_dir_auth().first))
-        continue;
-      trim_dirfrag(dir, 0, expiremap);
+  if (subtree) {
+    /*
+     * Only look at the given subtree: walking every subtree costs a lot
+     * with many of them, and the periodic trim walks them all anyway.
+     */
+    if (subtrees.count(subtree) && trim_subtree(subtree, expiremap))
       ++trimmed;
+  } else {
+    for (auto p = subtrees.begin(); p != subtrees.end();) {
+      CDir *dir = p->first;
+      ++p;
+      if (trim_subtree(dir, expiremap))
+        ++trimmed;
     }
   }
 
@@ -12034,6 +12768,7 @@ void MDCache::adjust_dir_fragments(CInode *diri,
   dout(10) << "adjust_dir_fragments " << basefrag << " bits " << bits
 	   << " srcfrags " << srcfrags
 	   << " on " << *diri << dendl;
+  note_subtree_change();
 
   // adjust fragtree
   // yuck.  we may have discovered the inode while it was being fragmented.
@@ -14257,6 +14992,17 @@ void MDCache::register_perfcounters()
     pcb.add_u64_counter(l_mdc_cache_trim_throttle, "cache_trim_throttle",
                         "Cache trim throttle counter", "ctt",
                         PerfCountersBuilder::PRIO_INTERESTING);
+
+    pcb.add_u64_counter(l_mdc_context_only_added, "context_only_added",
+                        "Inodes added by replay from context-only fullbits");
+    pcb.add_u64_counter(l_mdc_context_only_loaded, "context_only_loaded",
+                        "Context-only inodes filled in from their dirfrag");
+    pcb.add_u64_counter(l_mdc_context_only_failed, "context_only_failed",
+                        "Context-only inodes that could not be filled in");
+    pcb.add_time(l_mdc_context_only_fill_time, "context_only_fill_time",
+                 "Time to fill in the context-only inodes at the last failover");
+    pcb.add_time(l_mdc_context_only_rejoin_wait, "context_only_rejoin_wait",
+                 "Time rejoin waited for context-only inodes at the last failover");
 
     logger.reset(pcb.create_perf_counters());
     g_ceph_context->get_perfcounters_collection()->add(logger.get());

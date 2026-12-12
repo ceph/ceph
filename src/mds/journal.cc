@@ -17,6 +17,7 @@
 #include "common/debug.h"
 #include "osdc/Journaler.h"
 #include "events/ESubtreeMap.h"
+#include "include/ceph_hash.h"
 #include "events/ESession.h"
 #include "events/ESessions.h"
 
@@ -44,6 +45,10 @@
 #include "include/denc.h"
 #include "include/random.h" // for ceph::util::generate_random_number()
 #include "include/stringify.h"
+#include "common/Thread.h"
+
+#include <atomic>
+#include <thread>
 
 #include "messages/MMDSTableRequest.h"
 
@@ -475,10 +480,9 @@ void EMetaBlob::add_dir_context(CDir *dir, int mode)
   parents.splice(parents.begin(), maybe);
 
   dout(20) << "EMetaBlob::add_dir_context final: " << parents << dendl;
-  for (const auto& dentry : parents) {
-    ceph_assert(dentry->get_projected_linkage()->is_primary());
-    add_dentry(dentry, false);
-  }
+  const bool context_only = mds->mdcache->journal_context_only();
+  for (const auto& dentry : parents)
+    add_context_dentry(dentry, context_only);
 }
 
 void EMetaBlob::update_segment(LogSegmentRef const &ls)
@@ -504,7 +508,9 @@ void EMetaBlob::update_segment(LogSegmentRef const &ls)
 // EMetaBlob::fullbit
 
 void EMetaBlob::fullbit::encode(bufferlist& bl, uint64_t features) const {
-  ENCODE_START(9, 5, bl);
+  // a decoder that does not know STATE_CONTEXT_ONLY would replay the
+  // missing xattrs and old inodes as removed
+  ENCODE_START(10, is_context_only() ? 10 : 5, bl);
   encode(dn, bl);
   encode(dnfirst, bl);
   encode(dnlast, bl);
@@ -536,7 +542,7 @@ void EMetaBlob::fullbit::encode(bufferlist& bl, uint64_t features) const {
 }
 
 void EMetaBlob::fullbit::decode(bufferlist::const_iterator &bl) {
-  DECODE_START(9, bl);
+  DECODE_START(10, bl);
   decode(dn, bl);
   decode(dnfirst, bl);
   decode(dnlast, bl);
@@ -630,13 +636,19 @@ std::list<EMetaBlob::fullbit> EMetaBlob::fullbit::generate_test_instances()
   ls.emplace_back("/testdn", "", 0, 0, 0,
 		  _inode, fragtree, _xattrs, "", 0, empty_snapbl,
 		  false, nullptr);
+  ls.emplace_back("/testdn", "", 0, 0, 0,
+		  _inode, fragtree, nullptr, "", 0, empty_snapbl,
+		  STATE_CONTEXT_ONLY, nullptr);
   return ls;
 }
 
 void EMetaBlob::fullbit::update_inode(MDSRank *mds, CInode *in)
 {
   in->reset_inode(std::move(inode));
-  in->reset_xattrs(std::move(xattrs));
+  // a context-only fullbit has no xattrs and old inodes: keep those in
+  // the cache, the caller deals with an inode that has none yet
+  if (!is_context_only())
+    in->reset_xattrs(std::move(xattrs));
   if (in->is_dir()) {
     if (is_export_ephemeral_random()) {
       dout(15) << "random ephemeral pin on " << *in << dendl;
@@ -662,7 +674,11 @@ void EMetaBlob::fullbit::update_inode(MDSRank *mds, CInode *in)
   } else if (in->is_symlink()) {
     in->symlink = symlink;
   }
-  in->reset_old_inodes(std::move(old_inodes));
+  if (!is_context_only()) {
+    in->reset_old_inodes(std::move(old_inodes));
+    if (in->state_test(CInode::STATE_CONTEXTONLY))
+      mds->mdcache->context_only_inode_filled(in);
+  }
   if (in->is_any_old_inodes()) {
     snapid_t min_first = in->get_old_inodes()->rbegin()->first + 1;
     if (min_first > in->first)
@@ -900,6 +916,36 @@ auto EMetaBlob::dirlump::generate_test_instances() -> std::list<dirlump>
 /**
  * EMetaBlob proper
  */
+void EMetaBlob::encode_lumps_parallel(uint64_t features,
+                                      unsigned nthreads) const
+{
+  std::vector<const dirlump*> lumps;
+  lumps.reserve(lump_map.size());
+  for (const auto& [df, lump] : lump_map)
+    lumps.push_back(&lump);
+
+  // Each lump is encoded on its own, so the threads share nothing but
+  // the index of the next batch.
+  constexpr size_t batch = 64;
+  std::atomic<size_t> next{0};
+  auto work = [&] {
+    for (;;) {
+      size_t i = next.fetch_add(batch);
+      if (i >= lumps.size())
+        break;
+      size_t end = std::min(i + batch, lumps.size());
+      for (; i < end; i++)
+        lumps[i]->encode_bits_ahead(features);
+    }
+  };
+  std::vector<std::thread> threads;
+  for (unsigned t = 1; t < nthreads; t++)
+    threads.push_back(make_named_thread("md_lump_enc", work));
+  work();
+  for (auto& t : threads)
+    t.join();
+}
+
 void EMetaBlob::encode(bufferlist& bl, uint64_t features) const
 {
   ENCODE_START(8, 5, bl);
@@ -1386,6 +1432,8 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	in = new CInode(mds->mdcache, dn->is_auth(), fb.dnfirst, fb.dnlast);
 	fb.update_inode(mds, in);
 	mds->mdcache->add_inode(in);
+	if (fb.is_context_only())
+	  mds->mdcache->add_context_only_inode(in);
 	if (!dn->get_linkage()->is_null()) {
 	  if (dn->get_linkage()->is_primary()) {
 	    unlinked[dn->get_linkage()->get_inode()] = dir;
@@ -2786,21 +2834,105 @@ void EPeerUpdate::replay(MDSRank *mds)
 // -----------------------
 // ESubtreeMap
 
+unsigned SubtreeMapCkpt::shard_of(const std::string& key)
+{
+  return ceph_str_hash_rjenkins(key.data(), key.size()) % SHARDS;
+}
+
+std::string SubtreeMapCkpt::object_name(int rank, unsigned shard)
+{
+  char s[64];
+  snprintf(s, sizeof(s), "mds%d_subtreemap.%x", rank, shard);
+  return s;
+}
+
+std::string SubtreeMapCkpt::dir_key(uint32_t depth, dirfrag_t df)
+{
+  char s[64];
+  snprintf(s, sizeof(s), "%04x|%016llx.%02x.%06x", depth,
+	   (unsigned long long)df.ino.val, df.frag.bits(), df.frag.value());
+  return s;
+}
+
+/*
+ * Rebuild the subtree map context from the checkpoint keys: a dirfrag key
+ * sorts right before the dentries in it, and a lower depth sorts first.
+ */
+int SubtreeMapCkpt::build_metablob(const std::map<std::string, bufferlist>& ctx,
+				   EMetaBlob& mb)
+{
+  EMetaBlob::dirlump *lump = nullptr;
+  std::string lump_key;
+  for (const auto& [key, val] : ctx) {
+    auto bar = key.find('|', 5);
+    try {
+      if (bar == std::string::npos) {
+	unsigned depth, bits, value;
+	unsigned long long ino;
+	if (sscanf(key.c_str(), "%x|%llx.%x.%x", &depth, &ino, &bits, &value) != 4)
+	  return -EINVAL;
+	auto fnode = CDir::allocate_fnode();
+	auto p = val.cbegin();
+	fnode->decode(p);
+	lump = &mb.add_dir(dirfrag_t(inodeno_t(ino), frag_t(value, bits)),
+			   fnode, false);
+	lump_key = key;
+      } else {
+	if (!lump || key.compare(0, bar, lump_key) != 0)
+	  return -EINVAL;
+	auto p = val.cbegin();
+	lump->add_dfull(p);
+	lump->nfull++;
+      }
+    } catch (const ceph::buffer::error&) {
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+void SubtreeMapCkpt::encode(bufferlist& bl) const
+{
+  ENCODE_START(1, 1, bl);
+  encode(reset, bl);
+  encode(prev, bl);
+  encode(set, bl);
+  encode(rm, bl);
+  ENCODE_FINISH(bl);
+}
+
+void SubtreeMapCkpt::decode(bufferlist::const_iterator& bl)
+{
+  DECODE_START(1, bl);
+  decode(reset, bl);
+  decode(prev, bl);
+  decode(set, bl);
+  decode(rm, bl);
+  DECODE_FINISH(bl);
+}
+
 void ESubtreeMap::encode(bufferlist& bl, uint64_t features) const
 {
-  ENCODE_START(6, 5, bl);
+  // A map with a checkpoint delta cannot be replayed without the
+  // checkpoint objects, so an MDS that does not know about them must
+  // refuse it instead of skipping the delta.  Maps without one stay
+  // readable by older MDSs.
+  ENCODE_START(7, ckpt ? 7 : 5, bl);
   encode(stamp, bl);
   encode(metablob, bl, features);
   encode(subtrees, bl);
   encode(ambiguous_subtrees, bl);
   encode(expire_pos, bl);
   encode(seq, bl);
+  encode((bool)ckpt, bl);
+  if (ckpt)
+    encode(*ckpt, bl);
   ENCODE_FINISH(bl);
 }
  
 void ESubtreeMap::decode(bufferlist::const_iterator &bl)
 {
-  DECODE_START_LEGACY_COMPAT_LEN(6, 5, 5, bl);
+  DECODE_START_LEGACY_COMPAT_LEN(7, 5, 5, bl);
   if (struct_v >= 2)
     decode(stamp, bl);
   decode(metablob, bl);
@@ -2811,6 +2943,14 @@ void ESubtreeMap::decode(bufferlist::const_iterator &bl)
     decode(expire_pos, bl);
   if (struct_v >= 6)
     decode(seq, bl);
+  if (struct_v >= 7) {
+    bool has_ckpt;
+    decode(has_ckpt, bl);
+    if (has_ckpt) {
+      ckpt = std::make_shared<SubtreeMapCkpt>();
+      decode(*ckpt, bl);
+    }
+  }
   DECODE_FINISH(bl);
 }
 
@@ -2841,19 +2981,53 @@ void ESubtreeMap::dump(Formatter *f) const
   f->close_section(); // ambiguous subtrees
 
   f->dump_int("expire position", expire_pos);
+  if (ckpt) {
+    f->open_object_section("checkpoint");
+    f->dump_bool("reset", ckpt->reset);
+    f->dump_unsigned("prev", ckpt->prev);
+    f->dump_unsigned("set", ckpt->set.size());
+    f->dump_unsigned("rm", ckpt->rm.size());
+    f->close_section();
+  }
 }
 
 std::list<ESubtreeMap> ESubtreeMap::generate_test_instances()
 {
   std::list<ESubtreeMap> ls;
   ls.emplace_back();
+
+  auto& m = ls.emplace_back();
+  dirfrag_t root(inodeno_t(1), frag_t());
+  dirfrag_t bound(inodeno_t(0x10000000000), frag_t());
+  m.subtrees[root].push_back(bound);
+  m.expire_pos = 4194304;
+  m.ckpt = std::make_shared<SubtreeMapCkpt>();
+  m.ckpt->prev = 7;
+  m.ckpt->set[SubtreeMapCkpt::dir_key(1, bound)].append("fnode");
+  m.ckpt->rm.insert(SubtreeMapCkpt::dir_key(2, dirfrag_t(inodeno_t(0x10000000001), frag_t())));
   return ls;
 }
 
-void ESubtreeMap::replay(MDSRank *mds) 
+bool ESubtreeMap::ckpt_base_usable() const
+{
+  if (!ckpt || ckpt_base_versions.size() != SubtreeMapCkpt::SHARDS)
+    return false;
+  for (auto v : ckpt_base_versions) {
+    if (v != get_seq() && v != ckpt->prev)
+      return false;
+  }
+  return true;
+}
+
+void ESubtreeMap::replay(MDSRank *mds)
 {
   if (expire_pos && expire_pos > mds->mdlog->journaler->get_expire_pos())
     mds->mdlog->journaler->set_expire_pos(expire_pos);
+
+  // keep the delta: the checkpoint is moved forward with it once the
+  // segments before this one are trimmed
+  if (ckpt)
+    get_segment()->smap_ckpt = ckpt;
 
   // suck up the subtree map?
   if (mds->mdcache->is_subtrees()) {
@@ -2952,7 +3126,53 @@ void ESubtreeMap::replay(MDSRank *mds)
   
   // first, stick the spanning tree in my cache
   //metablob.print(*_dout);
-  metablob.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  if (ckpt) {
+    std::map<std::string, bufferlist> ctx;
+    if (ckpt->reset) {
+      ctx = ckpt->set;
+    } else {
+      if (ckpt_base_versions.size() != SubtreeMapCkpt::SHARDS) {
+	mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			   << " needs the subtree map checkpoint, not loaded";
+	mds->damaged();
+	ceph_abort();  // Should be unreachable because damaged() calls respawn()
+      }
+      // each shard is either at this map already, or at the previous one
+      // and needs this delta
+      for (unsigned i = 0; i < SubtreeMapCkpt::SHARDS; i++) {
+	auto v = ckpt_base_versions[i];
+	if (v != get_seq() && v != ckpt->prev) {
+	  mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			     << " seq " << get_seq() << " prev " << ckpt->prev
+			     << ": subtree map checkpoint shard " << i
+			     << " is at " << v;
+	  mds->damaged();
+	  ceph_abort();  // Should be unreachable because damaged() calls respawn()
+	}
+      }
+      ctx.swap(ckpt_base);
+      for (const auto& k : ckpt->rm) {
+	if (ckpt_base_versions[SubtreeMapCkpt::shard_of(k)] == ckpt->prev)
+	  ctx.erase(k);
+      }
+      for (const auto& [k, v] : ckpt->set) {
+	if (ckpt_base_versions[SubtreeMapCkpt::shard_of(k)] == ckpt->prev)
+	  ctx[k] = v;
+      }
+    }
+    EMetaBlob mb;
+    if (SubtreeMapCkpt::build_metablob(ctx, mb) < 0) {
+      mds->clog->error() << "replayed ESubtreeMap at " << get_start_off()
+			 << ": corrupt subtree map checkpoint";
+      mds->damaged();
+      ceph_abort();  // Should be unreachable because damaged() calls respawn()
+    }
+    dout(10) << "ESubtreeMap.replay -- context from checkpoint, "
+	     << ctx.size() << " keys" << dendl;
+    mb.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  } else {
+    metablob.replay(mds, get_segment(), EVENT_SUBTREEMAP);
+  }
   
   // restore import/export maps
   for (map<dirfrag_t, vector<dirfrag_t> >::iterator p = subtrees.begin();

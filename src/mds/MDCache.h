@@ -15,8 +15,10 @@
 #ifndef CEPH_MDCACHE_H
 #define CEPH_MDCACHE_H
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -71,6 +73,7 @@ class Session;
 class QuarantineTracker;
 
 class ESubtreeMap;
+struct SubtreeMapCkpt;
 
 struct MutationImpl;
 struct MDRequestImpl;
@@ -129,6 +132,17 @@ enum {
 
   l_mdc_cache_trim_throttle,
 
+  // inodes replay added from context-only fullbits
+  l_mdc_context_only_added,
+  // ... whose xattrs and old inodes were loaded from their dirfrag
+  l_mdc_context_only_loaded,
+  // ... that could not be loaded
+  l_mdc_context_only_failed,
+  // time from the first read to the last one done, at the last failover
+  l_mdc_context_only_fill_time,
+  // ... of which rejoin waited for the inodes the rejoin acks need
+  l_mdc_context_only_rejoin_wait,
+
   l_mdc_last,
 };
 
@@ -154,6 +168,8 @@ static const int PREDIRTY_DIR = 2;     // update parent dir mtime/size
 static const int PREDIRTY_SHALLOW = 4; // only go to immediate parent (for easier rollback)
 
 using namespace std::literals::chrono_literals;
+
+class C_IO_MDC_ContextOnlyFetched;
 
 class MDCache {
  public:
@@ -354,6 +370,7 @@ class MDCache {
       c.push_back(p.first);
     }
   }
+  void claim_nested_bounds(CDir *root, CDir *dir);
   void adjust_subtree_auth(CDir *root, mds_authority_t auth, bool adjust_pop=true);
   void adjust_subtree_auth(CDir *root, mds_rank_t a, mds_rank_t b=CDIR_AUTH_UNKNOWN) {
     adjust_subtree_auth(root, mds_authority_t(a,b));
@@ -548,7 +565,78 @@ class MDCache {
   
   void _move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag_t newparent,
 			       std::map<dirfrag_t,std::vector<dirfrag_t> >& subtrees);
-  ESubtreeMap *create_subtree_map();
+  ESubtreeMap *create_subtree_map(bool test=false);
+  void _create_subtree_list(std::map<dirfrag_t, std::vector<dirfrag_t>>& out,
+			    std::set<dirfrag_t>& ambig, std::vector<CDir*>& dirs);
+  void _create_subtree_list_slow(std::map<dirfrag_t, std::vector<dirfrag_t>>& out,
+				 std::set<dirfrag_t>& ambig,
+				 std::map<dirfrag_t, CDir*>& dirs_to_add);
+  void _create_subtree_list_cached(
+    std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+    std::vector<CDir*>& dirs);
+  // the subtree map or the auth of a subtree changed
+  void note_subtree_change() {
+    ++subtree_gen;
+  }
+
+  /*
+   * Subtree map checkpoint (mds_subtree_map_checkpoint): what each dirfrag
+   * and dentry of the subtree map context looked like when it was last
+   * journaled, so that a subtree map journals only what changed.
+   */
+  struct smap_ckpt_ent {
+    std::string key;
+    std::array<uint64_t, 8> sig{};
+    uint64_t gen = 0;
+  };
+  std::shared_ptr<SubtreeMapCkpt> build_subtree_map_ckpt(
+    const std::vector<CDir*>& dirs, uint64_t seq);
+  // the next checkpointed subtree map replaces all of the context
+  void smap_ckpt_invalidate() {
+    smap_ckpt_dirs.clear();
+    smap_ckpt_dentries.clear();
+    smap_ckpt_prev = 0;
+  }
+  void note_smap_ckpt_journaled(uint64_t seq) {
+    smap_ckpt_prev = seq;
+  }
+  std::unordered_map<const CDir*, smap_ckpt_ent> smap_ckpt_dirs;
+  std::unordered_map<const CDentry*, smap_ckpt_ent> smap_ckpt_dentries;
+  uint64_t smap_ckpt_gen = 0;
+  bool smap_ckpt_warned = false;
+
+  /* mds_journal_context_only: the inodes on the path of an event, and the
+   * context of a subtree map, are journaled without xattrs and old inodes.
+   * Replay adds the inodes that are not in the cache yet without them, and
+   * they are filled in before the MDS answers any request: by the rejoin
+   * ack for a replica, from the parent dirfrag object for an auth inode.
+   */
+  bool journal_context_only();
+  void add_context_only_inode(CInode *in);
+  void context_only_inode_filled(CInode *in);
+  void start_context_only_fill();
+  bool wait_context_only_must();
+  bool wait_context_only_fill(MDSContext *c);
+  void _context_only_issue();
+  void _context_only_fetched(C_IO_MDC_ContextOnlyFetched *f, int r);
+  void _context_only_kick();
+  // flagged inodes; of them, the auth ones with a read queued or in flight
+  std::set<CInode*> context_only_inodes;
+  std::set<CInode*> context_only_requested;
+  // the ones the rejoin acks or cap imports need
+  std::set<CInode*> context_only_must;
+  bool context_only_must_computed = false;
+  bool context_only_must_waiting = false;
+  std::deque<C_IO_MDC_ContextOnlyFetched*> context_only_queue;
+  uint64_t context_only_inflight = 0;
+  MDSContext::vec context_only_waiters;
+  utime_t context_only_fill_start, context_only_must_since;
+  utime_t context_only_must_wait;
+  uint64_t context_only_fill_inodes = 0, context_only_fill_reads = 0;
+  bool journal_context_only_config = false;
+  bool context_only_warned = false;
+  // the seq of the last checkpointed subtree map; 0: the next one is a reset
+  uint64_t smap_ckpt_prev = 0;
 
   class QuiesceStatistics {
 public:
@@ -824,7 +912,8 @@ private:
   size_t get_cache_size() { return lru.lru_get_size(); }
 
   // trimming
-  std::pair<bool, uint64_t> trim(uint64_t count=0);
+  std::pair<bool, uint64_t> trim(uint64_t count=0, CDir *subtree=nullptr);
+  bool trim_subtree(CDir *dir, expiremap& expiremap);
 
   bool trim_non_auth_subtree(CDir *directory);
   void standby_trim_segment(LogSegmentRef const& ls);
@@ -1420,6 +1509,17 @@ private:
 
   /* subtree keys and each tree's non-recursive nested subtrees (the "bounds") */
   std::map<CDir*,std::set<CDir*> > subtrees;
+  /*
+   * The last _create_subtree_list() result, valid while subtree_gen stays
+   * the same and nothing is imported.  The dirs are subtree roots, pinned
+   * while they stay in the subtree map.
+   */
+  struct subtree_list_cache_t {
+    uint64_t gen = 0;
+    std::map<dirfrag_t, std::vector<dirfrag_t>> subtrees;
+    std::vector<CDir*> dirs;
+  } subtree_list_cache;
+  uint64_t subtree_gen = 1;
   std::map<CInode*,std::list<std::pair<CDir*,CDir*> > > projected_subtree_renames;  // renamed ino -> target dir
 
   // -- requests --

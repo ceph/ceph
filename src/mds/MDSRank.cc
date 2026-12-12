@@ -1743,10 +1743,14 @@ void MDSRank::boot_start(BootStep step, int r)
       } else {
         dout(2) << "Booting: " << step << ": positioning at end of old mds log" << dendl;
         mdlog->append();
-        auto sle = mdcache->create_subtree_map();
-        mdlog->submit_entry(sle);
-        mdlog->flush();
-        mdlog->wait_for_safe(new C_MDS_VoidFn(this, &MDSRank::starting_done));
+        // the new journal counts its seqs from the start again
+        mdlog->reset_subtree_ckpt(new MDSInternalContextWrapper(this,
+          new LambdaContext([this](int r) {
+            auto sle = mdcache->create_subtree_map();
+            mdlog->submit_entry(sle);
+            mdlog->flush();
+            mdlog->wait_for_safe(new C_MDS_VoidFn(this, &MDSRank::starting_done));
+          })));
       }
       break;
     case MDS_BOOT_REPLAY_DONE:
@@ -1952,6 +1956,10 @@ void MDSRank::replay_done()
   mdlog->get_journaler()->set_writeable();
   mdlog->get_journaler()->trim_tail();
 
+  // read back what context-only fullbits left out, while resolve and
+  // reconnect go on
+  mdcache->start_context_only_fill();
+
   if (mdsmap->get_tableserver() == whoami &&
       snapserver->upgrade_format()) {
     dout(1) << "upgrading snaptable format" << dendl;
@@ -2079,6 +2087,9 @@ void MDSRank::rejoin_done()
     mdcache->wait_for_uncommitted_fragments(new C_MDS_VoidFn(this, &MDSRank::rejoin_done));
     return;
   }
+
+  if (mdcache->wait_context_only_fill(new C_MDS_VoidFn(this, &MDSRank::rejoin_done)))
+    return;
 
   // funny case: is our cache empty?  no subtrees?
   if (!mdcache->is_subtrees()) {
@@ -2223,6 +2234,7 @@ void MDSRank::boot_create()
   // start with a fresh journal
   dout(10) << "boot_create creating fresh journal" << dendl;
   mdlog->create(fin.new_sub());
+  mdlog->reset_subtree_ckpt(fin.new_sub());
 
   // open new journal segment, but do not journal subtree map (yet)
   auto le = new ELid();
@@ -3850,6 +3862,47 @@ void MDSRank::create_logger()
     mds_plb.add_u64(l_mds_dispatch_queue_len, "q", "Dispatch queue length");
     mds_plb.add_u64_counter(l_mds_exported, "exported", "Exports");
     mds_plb.add_u64_counter(l_mds_imported, "imported", "Imports");
+    mds_plb.add_u64_counter(l_mds_export_cancel, "export_cancel",
+                            "Exports cancelled");
+    mds_plb.add_u64_counter(l_mds_export_trylock_fail, "export_trylock_fail",
+                            "Exports cancelled for failing to take locks after freezing");
+    mds_plb.add_time_avg(l_mds_export_freeze_lat, "export_freeze_lat",
+                         "Time to freeze the subtree of an export");
+    mds_plb.add_u64_counter(l_mds_import_prep_fail, "import_prep_fail",
+                            "Imports failed in the prep stage");
+    mds_plb.add_u64_counter(l_mds_export_fast, "export_fast",
+                            "Empty and clean subtrees exported without the prep stage");
+    mds_plb.add_u64_counter(l_mds_export_trimmed, "export_trimmed",
+                            "Unused dentries dropped from subtrees before exporting them");
+    mds_plb.add_time_avg(l_mds_export_frozen_lat, "export_frozen_lat",
+                         "Time the subtree of an export stays frozen");
+    {
+      // values are in usec and exported inodes
+      PerfHistogramCommon::axis_config_d time_axis{
+        "Time (usec)",
+        PerfHistogramCommon::SCALE_LOG2,
+        0,
+        100,  // 100 usec
+        24,   // up to ~7 minutes
+      };
+      PerfHistogramCommon::axis_config_d size_axis{
+        "Exported inodes",
+        PerfHistogramCommon::SCALE_LOG2,
+        0,
+        1,
+        24,
+      };
+      mds_plb.add_u64_counter_histogram(
+        l_mds_export_freeze_hist, "export_freeze_histogram",
+        time_axis, size_axis,
+        "Histogram of the time to freeze the subtree of a finished export"
+        " and its exported inodes");
+      mds_plb.add_u64_counter_histogram(
+        l_mds_export_frozen_hist, "export_frozen_histogram",
+        time_axis, size_axis,
+        "Histogram of the time the subtree of a finished export stays frozen"
+        " and its exported inodes");
+    }
     mds_plb.add_u64_counter(l_mds_openino_backtrace_fetch, "openino_backtrace_fetch",
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",
@@ -4232,6 +4285,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_inject_journal_corrupt_dentry_first",
     "mds_inject_migrator_session_race",
     "mds_inject_rename_corrupt_dentry_first",
+    "mds_journal_context_only",
     "mds_kill_dirfrag_at",
     "mds_kill_shutdown_at",
     "mds_log_event_large_threshold",

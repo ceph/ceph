@@ -1,0 +1,11 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - MDS_TRIM
+      - behind on trimming
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_subtree_map_ckpt

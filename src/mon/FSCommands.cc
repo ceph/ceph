@@ -898,7 +898,12 @@ class CompatSetHandler : public FileSystemCommandHandler
         return -EINVAL;
       }
 
-      if (fsp->get_mds_map().get_num_up_mds() > 0) {
+      // A feature that a file system gets only on request may be added
+      // while it is up, once every MDS daemon of the file system supports
+      // it; a standby without it no longer takes a rank.
+      const auto* on_request = subop == "add_incompat" ?
+        MDSMap::find_incompat_on_request(feature) : nullptr;
+      if (!on_request && fsp->get_mds_map().get_num_up_mds() > 0) {
         ss << "file system must be failed or down; use `ceph fs fail` to bring down";
         return -EBUSY;
       }
@@ -925,6 +930,20 @@ class CompatSetHandler : public FileSystemCommandHandler
           return -EINVAL;
         }
         auto f = CompatSet::Feature(feature, feature_str);
+        if (on_request && !cs.incompat.contains(feature)) {
+          if (feature_str != on_request->name) {
+            ss << "incompat feature " << feature << " is `"
+               << on_request->name << "'";
+            return -EINVAL;
+          }
+          for (const auto& [gid, info] : fsp->get_mds_map().get_mds_info()) {
+            if (!info.compat.incompat.contains(feature)) {
+              ss << info.human_name() << " does not support incompat feature "
+                 << *on_request;
+              return -EBUSY;
+            }
+          }
+        }
         if (subop == "add_compat") {
           if (cs.compat.contains(feature)) {
             auto name = cs.compat.get_name(feature);
