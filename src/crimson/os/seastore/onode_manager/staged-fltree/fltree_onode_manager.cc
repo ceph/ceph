@@ -157,13 +157,7 @@ FLTreeOnodeManager::contains_onode_ret FLTreeOnodeManager::contains_onode(
   const coll_t &cid,
   const ghobject_t &hoid)
 {
-  return collection_exists(trans, cid
-  ).si_then([this, &trans, &cid, &hoid](bool exists) {
-    if (!exists) {
-      return contains_onode_iertr::make_ready_future<bool>(false);
-    }
-    return tree_for(cid).contains(trans, hoid);
-  });
+  co_return co_await tree_for(cid).contains(trans, hoid);
 }
 
 FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
@@ -172,26 +166,14 @@ FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
   const ghobject_t &hoid)
 {
   LOG_PREFIX(FLTreeOnodeManager::get_onode);
-  return collection_exists(trans, cid
-  ).si_then([this, &trans, &cid, &hoid, FNAME](bool exists) -> get_onode_ret {
-    if (!exists) {
-      DEBUGT("no collection for {}", trans, cid);
-      return crimson::ct_error::enoent::make();
-    }
-    return tree_for(cid).find(
-      trans, hoid
-    ).si_then([&hoid, &trans, FNAME](auto cursor) -> get_onode_ret {
-      if (cursor.is_end()) {
-        DEBUGT("no entry for {}", trans, hoid);
-        return crimson::ct_error::enoent::make();
-      }
-      auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
-      assert(val->get_clone_prefix());
-      return get_onode_iertr::make_ready_future<OnodeRef>(
-        val
-      );
-    });
-  });
+  auto cursor = co_await tree_for(cid).find(trans, hoid);
+  if (cursor.is_end()) {
+    DEBUGT("no entry for {} in {}", trans, hoid, cid);
+    co_await get_onode_iertr::future<>(crimson::ct_error::enoent::make());
+  }
+  auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
+  assert(val->get_clone_prefix());
+  co_return val;
 }
 
 namespace {
@@ -312,10 +294,6 @@ FLTreeOnodeManager::list_onodes_ret FLTreeOnodeManager::list_onodes(
 {
   LOG_PREFIX(FLTreeOnodeManager::list_onodes);
   DEBUGT("start {}, end {}, limit {}", trans, start, end, limit);
-  if (!co_await collection_exists(trans, cid)) {
-    DEBUGT("no collection for {}", trans, cid);
-    co_return list_onodes_bare_ret{std::vector<ghobject_t>{}, ghobject_t::get_max()};
-  }
   auto &tree = tree_for(cid);
   std::vector<ghobject_t> objects;
   auto cursor = co_await tree.lower_bound(trans, start);

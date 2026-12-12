@@ -6,6 +6,7 @@
 #include <ostream>
 
 #include "common/hobject.h"
+#include "crimson/common/coroutine.h"
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/seastore/logging.h"
 
@@ -159,22 +160,27 @@ class Btree {
 
   /*
    * lookup
+   *
+   * The lookups find nothing if the tree does not exist (see
+   * NodeExtentManager::get_super()).
    */
 
   eagain_ifuture<Cursor> begin(Transaction& t) {
-    return get_root(t).si_then([this, &t](auto root) {
-      return root->lookup_smallest(get_context(t));
-    }).si_then([this](auto cursor) {
-      return Cursor{this, cursor};
-    });
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
+    auto cursor = co_await root->lookup_smallest(get_context(t));
+    co_return Cursor{this, cursor};
   }
 
   eagain_ifuture<Cursor> last(Transaction& t) {
-    return get_root(t).si_then([this, &t](auto root) {
-      return root->lookup_largest(get_context(t));
-    }).si_then([this](auto cursor) {
-      return Cursor(this, cursor);
-    });
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
+    auto cursor = co_await root->lookup_largest(get_context(t));
+    co_return Cursor(this, cursor);
   }
 
   Cursor end() {
@@ -182,35 +188,29 @@ class Btree {
   }
 
   eagain_ifuture<bool> contains(Transaction& t, const ghobject_t& obj) {
-    return seastar::do_with(
-      key_hobj_t{obj},
-      [this, &t](auto& key) -> eagain_ifuture<bool> {
-        return get_root(t).si_then([this, &t, &key](auto root) {
-          // TODO: improve lower_bound()
-          return root->lower_bound(get_context(t), key);
-        }).si_then([](auto result) {
-          return MatchKindBS::EQ == result.match();
-        });
-      }
-    );
+    key_hobj_t key{obj};
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return false;
+    }
+    // TODO: improve lower_bound()
+    auto result = co_await root->lower_bound(get_context(t), key);
+    co_return MatchKindBS::EQ == result.match();
   }
 
   eagain_ifuture<Cursor> find(Transaction& t, const ghobject_t& obj) {
-    return seastar::do_with(
-      key_hobj_t{obj},
-      [this, &t](auto& key) -> eagain_ifuture<Cursor> {
-        return get_root(t).si_then([this, &t, &key](auto root) {
-          // TODO: improve lower_bound()
-          return root->lower_bound(get_context(t), key);
-        }).si_then([this](auto result) {
-          if (result.match() == MatchKindBS::EQ) {
-            return Cursor(this, result.p_cursor);
-          } else {
-            return Cursor::make_end(this);
-          }
-        });
-      }
-    );
+    key_hobj_t key{obj};
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
+    // TODO: improve lower_bound()
+    auto result = co_await root->lower_bound(get_context(t), key);
+    if (result.match() == MatchKindBS::EQ) {
+      co_return Cursor(this, result.p_cursor);
+    } else {
+      co_return Cursor::make_end(this);
+    }
   }
 
   /**
@@ -221,16 +221,13 @@ class Btree {
    * doesn't exist.
    */
   eagain_ifuture<Cursor> lower_bound(Transaction& t, const ghobject_t& obj) {
-    return seastar::do_with(
-      key_hobj_t{obj},
-      [this, &t](auto& key) -> eagain_ifuture<Cursor> {
-        return get_root(t).si_then([this, &t, &key](auto root) {
-          return root->lower_bound(get_context(t), key);
-        }).si_then([this](auto result) {
-          return Cursor(this, result.p_cursor);
-        });
-      }
-    );
+    key_hobj_t key{obj};
+    auto root = co_await get_root_if_exists(t);
+    if (!root) {
+      co_return Cursor::make_end(this);
+    }
+    auto result = co_await root->lower_bound(get_context(t), key);
+    co_return Cursor(this, result.p_cursor);
   }
 
   eagain_ifuture<Cursor> get_next(Transaction& t, Cursor& cursor) {
@@ -363,12 +360,27 @@ class Btree {
     return {*nm, value_builder, t};
   }
 
-  eagain_ifuture<Ref<Node>> get_root(Transaction& t) {
+  // Null if the tree does not exist, see NodeExtentManager::get_super().
+  eagain_ifuture<Ref<Node>> get_root_if_exists(Transaction& t) {
     auto root = root_tracker->get_root(t);
     if (root) {
       return seastar::make_ready_future<Ref<Node>>(root);
     } else {
       return Node::load_root(get_context(t), *root_tracker);
+    }
+  }
+
+  // For the modifiers and stats: the tree must exist.
+  eagain_ifuture<Ref<Node>> get_root(Transaction& t) {
+    auto root = root_tracker->get_root(t);
+    if (root) {
+      return seastar::make_ready_future<Ref<Node>>(root);
+    } else {
+      return Node::load_root(get_context(t), *root_tracker
+      ).si_then([](auto root) {
+        ceph_assert(root);
+        return root;
+      });
     }
   }
 

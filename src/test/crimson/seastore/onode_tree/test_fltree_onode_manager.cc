@@ -59,11 +59,46 @@ struct onode_item_t {
   }
 };
 
+// Passes each call to the real collection manager, and counts the
+// collection node reads.
+struct counting_coll_manager_t final : CollectionManager {
+  CollectionManager &inner;
+  std::size_t coll_node_reads = 0;
+
+  explicit counting_coll_manager_t(CollectionManager &inner) : inner(inner) {}
+
+  mkfs_ret mkfs(Transaction &t) final {
+    return inner.mkfs(t);
+  }
+  get_coll_node_ret get_coll_node(
+    const coll_root_t &coll_root, Transaction &t) final {
+    ++coll_node_reads;
+    return inner.get_coll_node(coll_root, t);
+  }
+  create_ret create(
+    coll_root_t &root, Transaction &t, coll_t cid, coll_info_t info) final {
+    return inner.create(root, t, cid, info);
+  }
+  list_ret list(const coll_root_t &root, Transaction &t) final {
+    return inner.list(root, t);
+  }
+  remove_ret remove(
+    const coll_root_t &coll_root, Transaction &t, coll_t cid) final {
+    return inner.remove(coll_root, t, cid);
+  }
+  update_ret update(
+    const coll_root_t &coll_root, Transaction &t,
+    coll_t cid, coll_info_t info) final {
+    return inner.update(coll_root, t, cid, info);
+  }
+};
+
 struct fltree_onode_manager_test_t
     : public seastar_test_suite_t, TMTestState {
   using iterator_t = typename KVPool<onode_item_t>::iterator_t;
 
   collection_manager::FlatCollectionManagerRef collection_manager;
+  std::unique_ptr<counting_coll_manager_t> counting_coll_manager;
   FLTreeOnodeManagerRef manager;
   // the manager keys its trees by collection; this test uses a single one
   const coll_t cid{spg_t{pg_t{0, 0}}};
@@ -80,12 +115,15 @@ struct fltree_onode_manager_test_t
     return TMTestState::_init().then([this] {
       collection_manager.reset(
         new collection_manager::FlatCollectionManager(*tm));
-      manager.reset(new FLTreeOnodeManager(*tm, *collection_manager));
+      counting_coll_manager.reset(
+        new counting_coll_manager_t(*collection_manager));
+      manager.reset(new FLTreeOnodeManager(*tm, *counting_coll_manager));
     });
   }
 
   virtual seastar::future<> _destroy() final {
     manager.reset();
+    counting_coll_manager.reset();
     collection_manager.reset();
     return TMTestState::_destroy();
   }
@@ -251,6 +289,65 @@ struct fltree_onode_manager_test_t
     });
   }
 
+  // the same steps as SeaStore::Shard::_create_collection()
+  void create_collection(Transaction &t, const coll_t &c) {
+    auto coll_root = with_trans_intr(t, [&](auto &t) {
+      return tm->read_collection_root(t);
+    }).unsafe_get();
+    with_trans_intr(t, [&](auto &t) {
+      return collection_manager->create(
+        coll_root, t, c, coll_info_t(0, L_ADDR_NULL));
+    }).unsafe_get();
+    if (coll_root.must_update()) {
+      tm->write_collection_root(t, coll_root);
+    }
+    with_trans_intr(t, [&](auto &t) {
+      return manager->create_tree(t, c);
+    }).unsafe_get();
+  }
+
+  // the same steps as SeaStore::Shard::_remove_collection()
+  void remove_collection(Transaction &t, const coll_t &c) {
+    auto coll_root = with_trans_intr(t, [&](auto &t) {
+      return tm->read_collection_root(t);
+    }).unsafe_get();
+    with_trans_intr(t, [&](auto &t) {
+      return collection_manager->remove(coll_root, t, c);
+    }).unsafe_get();
+    manager->remove_tree(c);
+    if (coll_root.must_update()) {
+      tm->write_collection_root(t, coll_root);
+    }
+  }
+
+  // get_onode(): true if found, false on enoent
+  bool get_onode(Transaction &t, const coll_t &c, const ghobject_t &oid) {
+    return with_trans_intr(t, [&](auto &t) {
+      return manager->get_onode(t, c, oid);
+    }).safe_then([](auto) {
+      return seastar::make_ready_future<bool>(true);
+    }).handle_error(
+      crimson::ct_error::enoent::handle([] {
+        return seastar::make_ready_future<bool>(false);
+      }),
+      crimson::ct_error::assert_all("unexpected error in get_onode")
+    ).get();
+  }
+
+  bool contains_onode(Transaction &t, const coll_t &c, const ghobject_t &oid) {
+    return with_trans_intr(t, [&](auto &t) {
+      return manager->contains_onode(t, c, oid);
+    }).unsafe_get();
+  }
+
+  std::size_t count_onodes(Transaction &t, const coll_t &c) {
+    auto [objects, next] = with_trans_intr(t, [&](auto &t) {
+      return manager->list_onodes(
+        t, c, ghobject_t(), ghobject_t::get_max(), LIST_LIMIT);
+    }).unsafe_get();
+    return objects.size();
+  }
+
   fltree_onode_manager_test_t() {}
 };
 
@@ -336,6 +433,120 @@ TEST_P(fltree_onode_manager_test_t, 2_synthetic)
     validate_onodes(start, end);
 
     validate_list_onodes(pool);
+  });
+}
+
+TEST_P(fltree_onode_manager_test_t, 3_collection_node_reads)
+{
+  run_async([this] {
+    uint64_t block_size = tm->get_block_size();
+    auto pool = KVPool<onode_item_t>::create_range(
+        {0, 10}, {128, 256}, block_size);
+    with_onodes_write(pool.begin(), pool.end(),
+        [](auto& t, auto& onode, auto& item) {
+      item.initialize(t, onode);
+    });
+    restart();
+    // The transaction holds the onodes it found, like SeaStore does, so the
+    // onode tree root stays loaded: the first lookup reads the collection
+    // node, and the next lookups do not.
+    for (int round = 0; round < 2; ++round) {
+      with_onodes_process(pool.begin(), pool.end(),
+          [this](auto& t, auto& oids, auto& items) {
+        counting_coll_manager->coll_node_reads = 0;
+        std::vector<OnodeRef> held;
+        for (auto tup : boost::combine(oids, items)) {
+          ghobject_t oid;
+          onode_item_t* p_item;
+          boost::tie(oid, p_item) = tup;
+          auto onode = with_trans_intr(t, [&](auto &t) {
+            return manager->get_onode(t, cid, oid);
+          }).unsafe_get();
+          p_item->validate(*onode);
+          held.push_back(onode);
+          EXPECT_TRUE(contains_onode(t, cid, oid));
+        }
+        EXPECT_EQ(count_onodes(t, cid), LIST_LIMIT);
+        EXPECT_EQ(counting_coll_manager->coll_node_reads, 1u);
+      });
+    }
+    // Nothing holds the root between the lookups, so each lookup loads it
+    // again: one collection node read for each lookup, not two.
+    with_onodes_process(pool.begin(), pool.end(),
+        [this](auto& t, auto& oids, auto& items) {
+      for (auto& oid : oids) {
+        counting_coll_manager->coll_node_reads = 0;
+        EXPECT_TRUE(get_onode(t, cid, oid));
+        EXPECT_EQ(counting_coll_manager->coll_node_reads, 1u);
+        counting_coll_manager->coll_node_reads = 0;
+        EXPECT_TRUE(contains_onode(t, cid, oid));
+        EXPECT_EQ(counting_coll_manager->coll_node_reads, 1u);
+      }
+    });
+  });
+}
+
+TEST_P(fltree_onode_manager_test_t, 4_collection_lifecycle)
+{
+  run_async([this] {
+    const coll_t other{spg_t{pg_t{1, 0}}};
+    uint64_t block_size = tm->get_block_size();
+    auto pool = KVPool<onode_item_t>::create_range(
+        {0, 1}, {128, 256}, block_size);
+    auto p_kv = *pool.begin();
+    const auto oid = p_kv->key;
+
+    with_transaction([&](auto& t) {
+      // the collection does not exist yet: not found, and no assert
+      EXPECT_FALSE(get_onode(t, other, oid));
+      EXPECT_FALSE(contains_onode(t, other, oid));
+      EXPECT_EQ(count_onodes(t, other), 0u);
+
+      // made in this transaction: mkfs loads the new root, so the
+      // lookups do not read the collection node
+      create_collection(t, other);
+      auto onode = with_trans_intr(t, [&](auto &t) {
+        return manager->get_or_create_onode(t, other, oid);
+      }).unsafe_get();
+      p_kv->value.initialize(t, *onode);
+      counting_coll_manager->coll_node_reads = 0;
+      EXPECT_TRUE(get_onode(t, other, oid));
+      EXPECT_TRUE(contains_onode(t, other, oid));
+      EXPECT_EQ(counting_coll_manager->coll_node_reads, 0u);
+    });
+
+    restart();
+    with_transaction([&](auto& t) {
+      counting_coll_manager->coll_node_reads = 0;
+      OnodeRef onode = with_trans_intr(t, [&](auto &t) {
+        return manager->get_onode(t, other, oid);
+      }).unsafe_get();
+      p_kv->value.validate(*onode);
+      EXPECT_TRUE(contains_onode(t, other, oid));
+      EXPECT_EQ(counting_coll_manager->coll_node_reads, 1u);
+    });
+
+    with_transaction([&](auto& t) {
+      // the root is loaded in this transaction; after the removal the
+      // collection is not found
+      OnodeRef onode = with_trans_intr(t, [&](auto &t) {
+        return manager->get_onode(t, other, oid);
+      }).unsafe_get();
+      with_trans_intr(t, [&](auto &t) {
+        return manager->erase_onode(t, other, onode);
+      }).unsafe_get();
+      remove_collection(t, other);
+      EXPECT_FALSE(get_onode(t, other, oid));
+      EXPECT_FALSE(contains_onode(t, other, oid));
+      EXPECT_EQ(count_onodes(t, other), 0u);
+    });
+
+    // after the commit, the removed collection is still not found, and
+    // the first collection still works
+    with_transaction([&](auto& t) {
+      EXPECT_FALSE(get_onode(t, other, oid));
+      EXPECT_EQ(count_onodes(t, cid), 0u);
+    });
   });
 }
 
