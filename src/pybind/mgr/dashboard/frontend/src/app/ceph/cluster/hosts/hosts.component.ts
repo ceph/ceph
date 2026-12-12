@@ -33,7 +33,7 @@ const BASE_URL = 'hosts';
 // Props of columns that display host hardware facts. Used in transformHostsData to mark them unavailable
 const HOST_FACT_PROPS = new Set([
   'cpu_count',
-  'cpu_cores',
+  'cpu_cores_total',
   'memory_total_bytes',
   'raw_capacity',
   'hdd_count',
@@ -266,7 +266,7 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
       },
       {
         name: $localize`Cores`,
-        prop: 'cpu_cores',
+        prop: 'cpu_cores_total',
         cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       },
@@ -400,6 +400,7 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         const totalMemoryBytes = this.hostService.getTotalMemoryBytes(hostFacts);
         const rawCapacityBytes = this.hostService.getRawCapacityBytes(hostFacts);
 
+        hostKey['cpu_cores_total'] = this.hostService.getTotalCpuCores(hostFacts);
         hostKey['memory_total_bytes'] = this.emptyPipe.transform(totalMemoryBytes);
         hostKey['raw_capacity'] = this.emptyPipe.transform(rawCapacityBytes);
       });
