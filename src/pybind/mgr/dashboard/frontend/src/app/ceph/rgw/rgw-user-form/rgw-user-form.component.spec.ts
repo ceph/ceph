@@ -218,7 +218,7 @@ describe('RgwUserFormComponent', () => {
       ).componentInstance;
     });
     it('disable creation (create)', () => {
-      spyOn(rgwUserService, 'create');
+      spyOn(rgwUserService, 'create').and.returnValue(observableOf([]));
       formHelper.setValue('max_buckets_mode', -1, true);
       let spyRateLimit = jest.spyOn(childComponent, 'getRateLimitFormValue');
       component.onSubmit();
@@ -253,7 +253,7 @@ describe('RgwUserFormComponent', () => {
     });
 
     it('unlimited buckets (create)', () => {
-      spyOn(rgwUserService, 'create');
+      spyOn(rgwUserService, 'create').and.returnValue(observableOf([]));
       formHelper.setValue('max_buckets_mode', 0, true);
       let spyRateLimit = jest.spyOn(childComponent, 'getRateLimitFormValue');
       component.onSubmit();
@@ -288,7 +288,7 @@ describe('RgwUserFormComponent', () => {
     });
 
     it('custom (create)', () => {
-      spyOn(rgwUserService, 'create');
+      spyOn(rgwUserService, 'create').and.returnValue(observableOf([]));
       formHelper.setValue('max_buckets_mode', 1, true);
       formHelper.setValue('max_buckets', 100, true);
       let spyRateLimit = jest.spyOn(childComponent, 'getRateLimitFormValue');
@@ -364,6 +364,27 @@ describe('RgwUserFormComponent', () => {
         NotificationType.success,
         `Created Object Gateway user 'null'`
       );
+    });
+
+    it('shows the action and server detail when user creation fails', () => {
+      const error = {
+        status: 400,
+        error: { detail: 'User limit for this account has been reached (max_users=2, current=2)' },
+        preventDefault: jest.fn()
+      };
+      spyOn(rgwUserService, 'create').and.returnValue(throwError(error));
+      formHelper.setValue('suspended', true, true);
+      const setErrors = spyOn(component.userForm, 'setErrors').and.stub();
+
+      component.onSubmit();
+
+      expect(error.preventDefault).toHaveBeenCalled();
+      expect(notificationService.show).toHaveBeenCalledWith(
+        NotificationType.error,
+        'Unable to create user',
+        error.error.detail
+      );
+      expect(setErrors).toHaveBeenCalledWith({ cdSubmitButton: true });
     });
 
     it('tests update success notification', () => {
@@ -713,7 +734,7 @@ describe('RgwUserFormComponent', () => {
       ).componentInstance;
     });
     it('create with account id & account root user', () => {
-      spyOn(rgwUserService, 'create');
+      spyOn(rgwUserService, 'create').and.returnValue(observableOf([]));
       formHelper.setValue('account_id', 'RGW12312312312312312', true);
       formHelper.setValue('account_root_user', true, true);
       component.onSubmit();
