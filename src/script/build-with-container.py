@@ -583,6 +583,8 @@ class Context:
         # ensure there's only one value on this line, otherwise we could be
         # reading garbage, or an arbitary shell command
         values = shlex.split(temp_value)
+        if not values:
+            return ""
         if len(values) != 1:
             raise ValueError(f"unexpected value in env file: {found!r}")
         return values[0]
@@ -596,8 +598,8 @@ class Context:
         engine's own env-passthrough) and is never written into any
         generated command, exception, or log message.
         """
-        from_env = os.environ.get('GITHUB_TOKEN')
-        from_file = self.lookup_env_file('GITHUB_TOKEN')
+        from_env = os.environ.get('GITHUB_TOKEN') or None
+        from_file = self.lookup_env_file('GITHUB_TOKEN') or None
         log.debug("Environment GITHUB_TOKEN present=%r", from_env is not None)
         log.debug(
             "Env file GITHUB_TOKEN present=%r", from_file is not None
