@@ -223,6 +223,21 @@ seastar::future<Ref<PG>> ShardServices::extract_pg(spg_t pgid) {
   co_return pg;
 }
 
+seastar::future<bool> ShardServices::has_local_pg(spg_t pgid)
+{
+  // lookup only, no mapping means no PG on this OSD.
+  core_id_t core = pg_to_shard_mapping.get_pg_mapping(pgid);
+  if (core == NULL_CORE) {
+    co_return false;
+  }
+  // A mapping can exist without the PG (seen in log of failed run
+  // ); check the PG is really loaded on that shard.
+  co_return co_await container().invoke_on(
+    core, [pgid](ShardServices& svc) {
+      return bool(svc.local_state.pg_map.get_pg(pgid));
+    });
+}
+
 seastar::future<> ShardServices::register_merge_source(
     spg_t target,
     spg_t source)

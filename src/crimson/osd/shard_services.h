@@ -808,6 +808,8 @@ public:
   }
 
   seastar::future<Ref<PG>> extract_pg(spg_t pgid);
+  // Check if the PG exists on this OSD.
+  seastar::future<bool> has_local_pg(spg_t pgid);
   // Hand the source PG off to the target PG's rendezvous, hopping shards
   // if needed. The consumer side (target PG) waits via
   // PG::collect_merge_sources(); cleanup happens when the target drops the

@@ -321,6 +321,18 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   LOG_PREFIX(PGAdvanceMap::finish_merge_source);
   DEBUG("{}: committing rctx before handoff to target {}", *this, parent);
   co_await pg->complete_rctx(std::move(rctx));
+  // Target not on this OSD: this is a leftover copy of the source
+  // (e.g. pg C on osd.0, which moved to osd.1 and osd.2 where target PG
+  // lives). The merge happens on those OSDs, so delete this copy.
+  if (!co_await shard_services.has_local_pg(parent)) {
+    INFO("{}: target {} not on this OSD; deleting leftover source {}",
+         *this, parent, pg->get_pgid());
+    co_await pg->stop();
+    co_await shard_services.remove_pg(pg->get_pgid());
+    co_await shard_services.remove_collection_fully(
+      pg->get_store_index(), coll_t(pg->get_pgid()));
+    co_return;
+  }
   // Seastore: if target (e.g. 2.7) is on another shard, copy this PG's
   // objects there first (2.f_TEMP). This runs on every OSD holding the
   // PG, replicas too, and target waits in collect_merge_sources until
