@@ -241,6 +241,16 @@ class NFSService(CephService):
             deps.append(f'tls_min_version: {nfs_spec.tls_min_version}')
         if nfs_spec.tls_ciphers is not None:
             deps.append(f'tls_ciphers: {nfs_spec.tls_ciphers}')
+        has_kmip = bool(
+            nfs_spec.kmip_cert
+            and nfs_spec.kmip_key
+            and nfs_spec.kmip_ca_cert
+            and nfs_spec.kmip_host_list
+        )
+        if nfs_spec.ssl or has_kmip:
+            resolved_tls = cls._resolve_nfs_tls_policy(mgr, nfs_spec)
+            for k, v in sorted(resolved_tls['overlay'].items()):
+                deps.append(f'tls_policy_{k}: {v}')
         # Ceph client object cache related
         if nfs_spec.enable_client_object_cache:
             deps.append(f'enable_client_object_cache: {nfs_spec.enable_client_object_cache}')
@@ -370,6 +380,49 @@ class NFSService(CephService):
                 sorted(rdma_members), sorted(members),
             )
 
+    @staticmethod
+    def _get_tls_policy(mgr: Any) -> Dict[str, str]:
+        raw = mgr.get_tls_policy() if hasattr(mgr, 'get_tls_policy') else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    @classmethod
+    def _resolve_nfs_tls_policy(
+        cls, mgr: Any, nfs_spec: NFSServiceSpec
+    ) -> Dict[str, Any]:
+        """Resolve effective NFS-Ganesha TLS settings from global TLS policy + spec overrides.
+
+        Note: upstream NFS-Ganesha/libntirpc passes TLS_Ciphers to
+        SSL_CTX_set_cipher_list() (TLS 1.2 only), so TLS 1.3 ciphersuites,
+        groups, and sigalgs are enforced via the FIPS-safe OPENSSL_CONF overlay
+        (which also governs KMIP BYOK OpenSSL connections).
+        """
+        policy = cls._get_tls_policy(mgr)
+        eff_min_version = nfs_spec.tls_min_version or policy.get('min_version') or None
+        eff_ciphers = nfs_spec.tls_ciphers if nfs_spec.tls_ciphers is not None else (
+            policy.get('ciphers') or None
+        )
+
+        overlay: Dict[str, str] = {}
+        if eff_min_version:
+            overlay['min_version'] = eff_min_version
+        if policy.get('groups'):
+            overlay['groups'] = policy['groups']
+        if policy.get('ciphersuites'):
+            overlay['ciphersuites'] = policy['ciphersuites']
+        # Respect explicit per-spec tls_ciphers without conflicting CipherString in OPENSSL_CONF.
+        if nfs_spec.tls_ciphers is None and policy.get('ciphers'):
+            overlay['ciphers'] = policy['ciphers']
+        if policy.get('sigalgs'):
+            overlay['sigalgs'] = policy['sigalgs']
+
+        return {
+            'tls_min_version': eff_min_version,
+            'tls_ciphers': eff_ciphers,
+            'overlay': overlay,
+        }
+
     def generate_config(
             self,
             deploy_ctx: DaemonDeployContext,
@@ -455,6 +508,16 @@ class NFSService(CephService):
         elif nfs_spec.enable_rdma:
             rdma_port = nfs_spec.rdma_port
 
+        resolved_tls = (
+            self._resolve_nfs_tls_policy(self.mgr, nfs_spec)
+            if (nfs_spec.ssl or add_kmip_block)
+            else {
+                'tls_min_version': nfs_spec.tls_min_version,
+                'tls_ciphers': nfs_spec.tls_ciphers,
+                'overlay': {},
+            }
+        )
+
         def get_ganesha_conf() -> str:
             context: Dict[str, Any] = {
                 "user": rados_user,
@@ -476,8 +539,8 @@ class NFSService(CephService):
                 "rdma_port": rdma_port,
                 "cluster_id": self.mgr._cluster_fsid,
                 "tls_add": nfs_spec.ssl,
-                "tls_ciphers": nfs_spec.tls_ciphers,
-                "tls_min_version": nfs_spec.tls_min_version,
+                "tls_ciphers": resolved_tls['tls_ciphers'],
+                "tls_min_version": resolved_tls['tls_min_version'],
                 "tls_ktls": nfs_spec.tls_ktls,
                 "tls_debug": nfs_spec.tls_debug,
                 "kmip_addrs": nfs_spec.kmip_host_list if add_kmip_block else None,
@@ -550,6 +613,9 @@ class NFSService(CephService):
                     'tls_key.pem': tls_creds.key,
                     'tls_ca_cert.pem': tls_creds.ca_cert,
                 })
+
+            if resolved_tls['overlay']:
+                config['tls_policy'] = resolved_tls['overlay']
 
             config.update(
                 self.get_config_and_keyring(
