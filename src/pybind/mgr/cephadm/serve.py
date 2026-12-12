@@ -30,6 +30,7 @@ from orchestrator import OrchestratorError, set_exception_subject, OrchestratorE
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.schedule import HostAssignment, HostSelector
 from cephadm.autotune import MemoryAutotuner
+from cephadm.inventory import spec_snapshot
 from cephadm.utils import forall_hosts, cephadmNoImage, is_repo_digest, \
     CephadmNoImage, CEPH_TYPES, ContainerInspectInfo, SpecialHostLabels, \
     build_ceph_volume_cmd
@@ -93,6 +94,12 @@ class CephadmServe:
         self.log = logger
         self.last_certificates_check: Optional[datetime.datetime] = None
         self._daemon_retry_requested = False
+        # Per serve-loop-pass bookkeeping used to record the last spec that was
+        # fully applied (``ceph orch spec last-success get``).
+        # service_name -> snapshot of the spec revision that was applied
+        self._applied_spec_snapshots: dict[str, dict[str, Any]] = {}
+        # services whose apply was skipped or failed in this pass
+        self._incomplete_specs: set[str] = set()
 
     def serve(self) -> None:
         """
@@ -147,6 +154,12 @@ class CephadmServe:
                         continue  # did something, refresh
 
                     self._check_daemons()
+
+                    try:
+                        self._record_last_working_specs()
+                    except Exception as e:
+                        # a reporting feature must not stop the serve loop
+                        self.log.exception(f'Failed to record last working specs: {e}')
 
                     self._check_certificates()
 
@@ -734,11 +747,20 @@ class CephadmServe:
         for name in ['CEPHADM_APPLY_SPEC_FAIL', 'CEPHADM_DAEMON_PLACE_FAIL']:
             self.mgr.remove_health_warning(name)
         self.mgr.apply_spec_fails = []
+        self._applied_spec_snapshots = {}
+        self._incomplete_specs = set()
         for spec in specs:
+            # snapshot the exact revision being applied *before* applying it,
+            # so a spec replaced or mutated in the meantime is not recorded.
+            snapshot = spec_snapshot(spec)
+            self.mgr.spec_store.applying = {spec.service_name(): snapshot}
             try:
                 if self._apply_service(spec):
                     r = True
+                if spec.service_name() not in self._incomplete_specs:
+                    self._applied_spec_snapshots[spec.service_name()] = snapshot
             except Exception as e:
+                self._mark_spec_incomplete(spec.service_name())
                 msg = f'Failed to apply {spec.service_name()} spec {spec}: {str(e)}'
                 self.log.exception(msg)
                 self.mgr.events.for_service(spec, 'ERROR', 'Failed to apply: ' + str(e))
@@ -750,9 +772,42 @@ class CephadmServe:
                                             f"Failed to apply {len(self.mgr.apply_spec_fails)} service(s): {','.join(x[0] for x in self.mgr.apply_spec_fails)}",
                                             len(self.mgr.apply_spec_fails),
                                             warnings)
+        self.mgr.spec_store.applying = {}
         self.mgr.update_watched_hosts()
         self.mgr.tuned_profile_utils._write_all_tuned_profiles()
         return r
+
+    def _mark_spec_incomplete(self, service_name: str) -> None:
+        """The current serve loop pass did not fully apply *service_name*."""
+        self._incomplete_specs.add(service_name)
+
+    def _record_last_working_specs(self) -> None:
+        """Record the specs whose apply did not fail in this serve loop pass.
+
+        Runs after _check_daemons(), on a pass where _apply_all_services()
+        made no changes. A spec is recorded unless its apply failed (or was
+        skipped) in this pass, or it was replaced or modified while it was
+        being applied.
+        """
+        for name, snapshot in self._applied_spec_snapshots.items():
+            if name in self._incomplete_specs:
+                continue
+            for daemon, failed_at in self.mgr.spec_store.start_failed_daemons(name).items():
+                # a daemon that failed to start is running again, or is gone from
+                # every host, as seen by host refreshes after the failure (not a
+                # stale cache entry)
+                dd = self.mgr.cache.get_daemon(daemon) if self.mgr.cache.has_daemon(daemon) else None
+                if dd and dd.status != DaemonDescriptionStatus.running:
+                    continue
+                hosts = [dd.hostname or ''] if dd else self.mgr.cache.get_hosts()
+                refreshed = [self.mgr.cache.last_daemon_update.get(h) for h in hosts]
+                if all(t and t > failed_at for t in refreshed):
+                    self.mgr.spec_store.clear_start_failed(name, daemon)
+            current = self.mgr.spec_store.active_specs.get(name)
+            if current is None or spec_snapshot(current) != snapshot:
+                continue
+            self.mgr.spec_store.mark_last_working_spec(name, snapshot)
+        self._applied_spec_snapshots = {}
 
     def _apply_service_config(self, spec: ServiceSpec) -> None:
         if spec.config:
@@ -786,6 +841,9 @@ class CephadmServe:
                         self.log.warning(msg)
                         options_failed_to_set.append(msg)
 
+            if invalid_config_options or options_failed_to_set:
+                # the spec's config was not (fully) applied
+                self._mark_spec_incomplete(spec.service_name())
             if invalid_config_options:
                 self.mgr.set_health_warning('CEPHADM_INVALID_CONFIG_OPTION', f'Ignoring {len(invalid_config_options)} invalid config option(s)', len(
                     invalid_config_options), invalid_config_options)
@@ -858,6 +916,8 @@ class CephadmServe:
         rc, out, err = self.mgr.mon_command(zone_update_cmd)
         rgw_spec.update_endpoints = (rc != 0)  # keep trying on failure
         if rc != 0:
+            # zone endpoints not updated: don't record this spec as last-success
+            self._mark_spec_incomplete(rgw_spec.service_name())
             self.log.error(f'Error when trying to update rgw zone: {err}')
             self.mgr.set_health_warning('CEPHADM_RGW', 'Cannot update rgw endpoints, error: {err}', 1,
                                         [f'Cannot update rgw endpoints for daemon {rgw_spec.service_name()}, error: {err}'])
@@ -876,9 +936,11 @@ class CephadmServe:
         service_name = spec.service_name()
         if spec.unmanaged:
             self.log.debug('Skipping unmanaged service %s' % service_name)
+            self._mark_spec_incomplete(service_name)
             return False
         if spec.preview_only:
             self.log.debug('Skipping preview_only service %s' % service_name)
+            self._mark_spec_incomplete(service_name)
             return False
         self.log.debug('Applying service %s spec' % service_name)
 
@@ -889,6 +951,7 @@ class CephadmServe:
             except Exception:
                 self.log.info(
                     'Delaying applying agent spec until cephadm endpoint root cert created')
+                self._mark_spec_incomplete(service_name)
                 return False
 
         self._apply_service_config(spec)
@@ -1029,6 +1092,7 @@ class CephadmServe:
                                         f"Failed to apply {len(self.mgr.apply_spec_fails)} service(s): {','.join(x[0] for x in self.mgr.apply_spec_fails)}",
                                         len(self.mgr.apply_spec_fails),
                                         warnings)
+            self._mark_spec_incomplete(service_name)
             return False
 
         r = None
@@ -1037,6 +1101,7 @@ class CephadmServe:
         final_count = len(daemons) + len(slots_to_add) - len(daemons_to_remove)
         if service_type in ['mon', 'mgr'] and final_count < 1:
             self.log.debug('cannot scale mon|mgr below 1)')
+            self._mark_spec_incomplete(service_name)
             return False
 
         # progress
@@ -1188,6 +1253,7 @@ class CephadmServe:
                 self.mgr.cache.append_tmp_daemon(slot.hostname, sd)
 
             if daemon_place_fails:
+                self._mark_spec_incomplete(service_name)
                 self.mgr.set_health_warning('CEPHADM_DAEMON_PLACE_FAIL', f'Failed to place {len(daemon_place_fails)} daemon(s)', len(
                     daemon_place_fails), daemon_place_fails)
 
@@ -1512,12 +1578,14 @@ class CephadmServe:
                 except OrchestratorError as e:
                     self.log.exception(e)
                     self.mgr.events.from_orch_error(e)
+                    self._mark_spec_incomplete(dd.service_name())
                     if dd.daemon_type in daemons_post:
                         del daemons_post[dd.daemon_type]
                     # continue...
                 except Exception as e:
                     self.log.exception(e)
                     self.mgr.events.for_daemon_from_exception(dd.name(), e)
+                    self._mark_spec_incomplete(dd.service_name())
                     if dd.daemon_type in daemons_post:
                         del daemons_post[dd.daemon_type]
                     # continue...
@@ -1821,6 +1889,7 @@ class CephadmServe:
                     self.mgr.log.error(
                         f'[{daemon_spec.host}] Deployment of {daemon_spec.name()} '
                         f'failed during "systemctl start" command')
+                    self.mgr.spec_store.mark_start_failed(daemon_spec.service_name, daemon_spec.name())
                 elif code:
                     # some other failure earlier in the deploy process. Just raise an exception
                     # the same as we would in _run_cephadm on a nonzero rc
@@ -1970,6 +2039,7 @@ class CephadmServe:
             if not code:
                 # remove item from cache
                 self.mgr.cache.rm_daemon(host, name)
+                self.mgr.spec_store.clear_start_failed(dd.service_name(), name)
             self.mgr.cache.invalidate_host_daemons(host)
 
             if not no_post_remove:

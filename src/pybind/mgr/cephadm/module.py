@@ -5261,6 +5261,11 @@ Then run the following:
         return results
 
     @handle_orch_error
+    def get_last_success_specs(self) -> Dict[str, ServiceSpec]:
+        specs = {name: self.spec_store.get_last_working_spec(name) for name in self.spec_store.all_specs}
+        return {name: spec for name, spec in specs.items() if spec}
+
+    @handle_orch_error
     def apply_mgr(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
 

@@ -46,7 +46,7 @@ see `Daemon Status`_.
 
 .. prompt:: bash #
 
-    ceph orch ls [--service_type type] [--service_name name] [--export] [--format f] [--refresh]
+    ceph orch ls [--service_type type] [--service_name name] [--export] [--last-success] [--format f] [--refresh]
 
 Discover the status of a particular service:
 
@@ -65,6 +65,39 @@ and that YAML can be used with the ``ceph orch apply -i`` command.
 
 For information about retrieving the specifications of single services
 (including examples of commands), see :ref:`orchestrator-cli-service-spec-retrieve`.
+
+.. _orchestrator-cli-last-success-spec:
+
+Last successfully applied specification
+---------------------------------------
+
+``ceph orch ls --export`` shows the most recently submitted specification of
+a service, even if cephadm failed to apply it. To show the last specification
+of each service that cephadm applied successfully, add ``--last-success``:
+
+.. prompt:: bash #
+
+    ceph orch ls --service_name <name> --export --last-success
+
+If an apply fails, you can save this output and apply it again with
+``ceph orch apply -i`` to return to the previous specification. Services for
+which nothing has been recorded yet are left out. When ``--service_name`` is
+given, the command fails with an error if the service does not exist or
+nothing has been recorded for it yet.
+
+A specification counts as successfully applied once cephadm has applied it
+with no error reported: no failure to place, deploy, or start a daemon, no
+rejected ``config:`` option, and no failed RGW endpoint update. It does not
+mean that the service works. The following are still recorded:
+
+* Daemons that start cleanly but then fail at runtime, for example because of
+  a bad ``config:`` value or a container argument that only fails later.
+* OSD specifications whose device filters match no devices.
+* Specifications applied while some of the target hosts are offline or in
+  maintenance, when cephadm skips those hosts without reporting an error.
+
+A specification whose daemon failed to start (``systemctl start`` failed) is
+recorded once that daemon is seen running again, or once it is removed.
 
 
 Daemon Status
