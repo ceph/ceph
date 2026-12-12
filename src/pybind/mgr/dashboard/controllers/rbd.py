@@ -14,13 +14,15 @@ import rbd
 from .. import mgr
 from ..controllers.pool import RBDPool
 from ..exceptions import DashboardException
+from ..plugins.ttl_cache import ttl_cache_invalidator
 from ..security import Scope
 from ..services.ceph_service import CephService
 from ..services.exception import handle_rados_error, handle_rbd_error, serialize_dashboard_exception
-from ..services.rbd import MIRROR_IMAGE_MODE, RbdConfiguration, \
-    RbdImageMetadataService, RbdMirroringService, RbdService, \
-    RbdSnapshotService, format_bitmask, format_features, get_image_spec, \
-    parse_image_spec, rbd_call, rbd_image_call
+from ..services.rbd import MIRROR_IMAGE_MODE, POOL_NAMESPACES_CACHE, \
+    RBD_IMAGE_REFS_CACHE_REFERENCE, RbdConfiguration, RbdImageMetadataService, \
+    RbdMirroringService, RbdService, RbdSnapshotService, format_bitmask, \
+    format_features, get_image_spec, parse_image_spec, rbd_call, \
+    rbd_image_call
 from ..tools import ViewCache, str_to_bool
 from . import APIDoc, APIRouter, BaseController, CreatePermission, \
     DeletePermission, Endpoint, EndpointDoc, ReadPermission, RESTController, \
@@ -317,6 +319,7 @@ class RbdSnapshot(RESTController):
               'child_image_name': '{child_image_name}'}, 2.0)
     @RESTController.Resource('POST')
     @allow_empty_body
+    @ttl_cache_invalidator(RBD_IMAGE_REFS_CACHE_REFERENCE)
     def clone(self, image_spec, snapshot_name, child_pool_name,
               child_image_name, child_namespace=None, obj_size=None, features=None,
               stripe_unit=None, stripe_count=None, data_pool=None,
@@ -442,6 +445,7 @@ class RbdTrash(RESTController):
     @RESTController.Resource('POST')
     @CreatePermission
     @allow_empty_body
+    @ttl_cache_invalidator(RBD_IMAGE_REFS_CACHE_REFERENCE)
     def restore(self, image_id_spec, new_image_name):
         """Restore an image from trash."""
         pool_name, namespace, image_id = parse_image_spec(image_id_spec)
@@ -467,6 +471,7 @@ class RbdNamespace(RESTController):
         super().__init__()
         self.rbd_inst = rbd.RBD()
 
+    @ttl_cache_invalidator(POOL_NAMESPACES_CACHE)
     def create(self, pool_name, namespace):
         with mgr.rados.open_ioctx(pool_name) as ioctx:
             namespaces = self.rbd_inst.namespace_list(ioctx)
@@ -477,6 +482,7 @@ class RbdNamespace(RESTController):
                     component='rbd')
             return self.rbd_inst.namespace_create(ioctx, namespace)
 
+    @ttl_cache_invalidator(POOL_NAMESPACES_CACHE)
     def delete(self, pool_name, namespace):
         with mgr.rados.open_ioctx(pool_name) as ioctx:
             # pylint: disable=unbalanced-tuple-unpacking
