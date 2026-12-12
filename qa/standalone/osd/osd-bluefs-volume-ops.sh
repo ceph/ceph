@@ -646,6 +646,67 @@ function TEST_bluestore_expand_with_allocmap_recovery() {
     echo PASSED
     return 0
 }
+
+function prime_osd_dir() {
+    local dev=$1
+    local path=$2
+    CEPH_ARGS= ceph-bluestore-tool --no-mon-config prime-osd-dir \
+        --dev $dev --path $path
+}
+
+function TEST_prime_osd_dir_replaces_links() {
+    local dir=$1
+    local osd_data=$dir/prime-mkfs
+    local primed=$dir/prime
+    local outside=$PWD/$dir/outside
+    local name
+
+    mkdir -p $osd_data $primed $outside || return 1
+    # no monitor: --mkfs with --no-mon-config only writes the device
+    CEPH_ARGS= ceph-osd --no-mon-config --admin-socket= --run-dir=$dir \
+        --log-file=$dir/prime-mkfs.log --mkfs -i 0 \
+        --fsid $(uuidgen) --osd-uuid $(uuidgen) \
+        --osd-objectstore bluestore --osd-data $osd_data \
+        --bluestore-block-create=true --bluestore-block-size=1073741824 \
+        --key $(ceph-authtool --gen-print-key) || return 1
+    local dev=$osd_data/block
+
+    prime_osd_dir $dev $primed || return 1
+    for name in whoami keyring ceph_fsid fsid type ready ; do
+        [ -f $primed/$name ] && [ ! -L $primed/$name ] || return 1
+    done
+    [ "$(cat $primed/whoami)" = 0 ] || return 1
+    [ "$(cat $primed/type)" = bluestore ] || return 1
+
+    # a regular file is rewritten and keeps its mode
+    chmod 0640 $primed/ready || return 1
+    echo stale > $primed/whoami || return 1
+    prime_osd_dir $dev $primed || return 1
+    [ "$(stat -c %a $primed/ready)" = 640 ] || return 1
+    [ "$(cat $primed/whoami)" = 0 ] || return 1
+
+    # symbolic links at these names are replaced, not followed
+    echo unchanged > $outside/existing || return 1
+    ln -sf $outside/existing $primed/whoami || return 1
+    ln -sf $outside/absent $primed/ready || return 1
+    ln -sf $outside/absent-keyring $primed/keyring || return 1
+    prime_osd_dir $dev $primed || return 1
+    [ "$(cat $outside/existing)" = unchanged ] || return 1
+    [ ! -e $outside/absent ] && [ ! -e $outside/absent-keyring ] || return 1
+    for name in whoami keyring ready ; do
+        [ -f $primed/$name ] && [ ! -L $primed/$name ] || return 1
+    done
+    [ "$(cat $primed/whoami)" = 0 ] || return 1
+
+    # a --path that is a symbolic link is refused
+    ln -s $outside $dir/prime-link || return 1
+    prime_osd_dir $dev $dir/prime-link && return 1
+    [ ! -e $outside/whoami ] || return 1
+
+    echo PASSED
+    return 0
+}
+
 main osd-bluefs-volume-ops "$@"
 
 # Local Variables:

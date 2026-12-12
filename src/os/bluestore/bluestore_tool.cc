@@ -11,6 +11,7 @@
 #include <fstream>
 #include <time.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "global/global_init.h"
 #include "common/ceph_argparse.h"
@@ -31,6 +32,49 @@ namespace po = boost::program_options;
 void usage(po::options_description &desc)
 {
   cout << desc << std::endl;
+}
+
+// Replace the entry `name` in the directory `dir_fd` with a new file holding
+// `val`. The new file is written under a temporary name and renamed over the
+// entry, so whatever the entry is (a symbolic link, a hard link) is replaced
+// and never written through. An existing regular file's owner and permission
+// bits carry over to its replacement. On failure `*failed` is the name the
+// error concerns: the temporary file's, or `name` if the rename failed.
+static int write_osd_dir_file(int dir_fd, const string& name, const string& val,
+                              string* failed)
+{
+  const string tmp = "." + name + ".tmp";
+  *failed = tmp;
+  struct stat st;
+  bool replace_regular =
+    ::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+    S_ISREG(st.st_mode);
+  if (::unlinkat(dir_fd, tmp.c_str(), 0) < 0 && errno != ENOENT) {
+    return -errno;
+  }
+  int fd = ::openat(dir_fd, tmp.c_str(),
+                    O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW|O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return -errno;
+  }
+  int r = safe_write(fd, val.c_str(), val.size());
+  if (r == 0 && replace_regular &&
+      (::fchown(fd, st.st_uid, st.st_gid) < 0 ||
+       ::fchmod(fd, st.st_mode & 0777) < 0)) {
+    r = -errno;
+  }
+  if (r == 0 && ::fsync(fd) < 0) {
+    r = -errno;
+  }
+  ::close(fd);
+  if (r == 0 && ::renameat(dir_fd, tmp.c_str(), dir_fd, name.c_str()) < 0) {
+    r = -errno;
+    *failed = name;
+  }
+  if (r < 0) {
+    ::unlinkat(dir_fd, tmp.c_str(), 0);
+  }
+  return r;
 }
 
 void validate_path(CephContext *cct, const string& path, bool bluefs)
@@ -770,7 +814,13 @@ int main(int argc, char **argv)
     label.meta["path_block"] = devs.front();
     label.meta["type"] = "bluestore";
     label.meta["fsid"] = stringify(label.osd_uuid);
-    
+
+    int dir_fd = ::open(path.c_str(), O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir_fd < 0) {
+      cerr << "error opening osd dir " << path << ": " << cpp_strerror(errno)
+	   << std::endl;
+      exit(EXIT_FAILURE);
+    }
     for (auto kk : {
 	"whoami",
 	  "osd_key",
@@ -783,29 +833,29 @@ int main(int argc, char **argv)
       if (i == label.meta.end()) {
 	continue;
       }
-      string p = path + "/" + k;
+      string name = k;
       string v = i->second;
       if (k == "osd_key") {
-	p = path + "/keyring";
+	name = "keyring";
 	v = "[osd.";
 	v += label.meta["whoami"];
 	v += "]\nkey = " + i->second;
       }
       v += "\n";
-      int fd = ::open(p.c_str(), O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC, 0600);
-      if (fd < 0) {
-	cerr << "error writing " << p << ": " << cpp_strerror(errno)
-	     << std::endl;
-	exit(EXIT_FAILURE);
-      }
-      int r = safe_write(fd, v.c_str(), v.size());
+      string failed;
+      r = write_osd_dir_file(dir_fd, name, v, &failed);
       if (r < 0) {
-	cerr << "error writing to " << p << ": " << cpp_strerror(errno)
-	     << std::endl;
+	cerr << "error writing " << path << "/" << failed << ": "
+	     << cpp_strerror(r) << std::endl;
 	exit(EXIT_FAILURE);
       }
-      ::close(fd);
     }
+    if (::fsync(dir_fd) < 0) {
+      cerr << "error syncing osd dir " << path << ": " << cpp_strerror(errno)
+	   << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    ::close(dir_fd);
   }
   else if (action == "show-label") {
     JSONFormatter jf(true);

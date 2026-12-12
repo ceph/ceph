@@ -188,6 +188,26 @@
   longer start, because no remaining backend can open one; reconfigure the
   namespace to fsdax with ``ndctl`` or re-provision them before upgrading.
 
+* BlueStore: ``ceph-bluestore-tool prime-osd-dir`` now writes each file it
+  populates (``whoami``, ``keyring``, ``ceph_fsid``, ``fsid``, ``type`` and
+  ``ready``) to a new file that replaces the old entry, instead of rewriting
+  the entry in place. A symbolic link at one of these names is replaced by a
+  regular file rather than followed, and a regular file that is replaced keeps
+  its owner and permission bits. A ``--path`` that is itself a symbolic link is
+  now refused; pass the OSD directory itself.
+
+* ceph-volume: The keyrings it writes into an OSD directory, including
+  ``lockbox.keyring`` for encrypted OSDs, are now written to a new file that
+  replaces whatever entry has their name. An existing ``lockbox.keyring`` is
+  kept only if it is a regular file; a symbolic link at that name is replaced.
+
+* ceph-volume: Activation no longer resolves symbolic links in an OSD
+  directory when it hands ownership to the ceph user: the directory and its
+  ``block``, ``block.db`` and ``block.wal`` links are chowned themselves, and
+  each device is chowned through its own path rather than through the link to
+  it. An OSD directory path (``/var/lib/ceph/osd/<cluster>-<id>``) that is a
+  symbolic link is no longer supported.
+
 * RBD: The PMEM backend of the persistent write log cache has been removed,
   together with the ``rwl`` value of the ``rbd_persistent_cache_mode`` option
   and the ``WITH_RBD_RWL`` build option. It targeted the same discontinued
