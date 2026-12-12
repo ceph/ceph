@@ -315,19 +315,27 @@ struct ObjectOperation {
     osd_op.op.alloc_hint.expected_write_size = expected_write_size;
     osd_op.op.alloc_hint.flags = flags;
   }
+  // source_pg identifies the requesting source PG. start_obj is a position,
+  // not an identity: it can be a sentinel (min/max), so the target must not
+  // derive the source PG from its hash.
   void add_pg_pool_migration_reserve(int op, const hobject_t& start_obj,
                                      int64_t num_bytes, int64_t num_objects,
-                                     epoch_t epoch) {
+                                     epoch_t epoch, const pg_t& source_pg) {
     using ceph::encode;
     OSDOp& osd_op = add_op(op);
     encode(start_obj, osd_op.indata);
     encode(epoch, osd_op.indata);
+    encode(source_pg, osd_op.indata);
     osd_op.op.pool_migration_reserve.num_bytes = num_bytes;
     osd_op.op.pool_migration_reserve.num_objects = num_objects;
   }
-  void add_pg_pool_migration_release(int op) {
+  // source_pg identifies the releasing source PG, so the target can drop that
+  // source's still-queued reservation request as well as an already-granted
+  // reservation.
+  void add_pg_pool_migration_release(int op, const pg_t& source_pg) {
     using ceph::encode;
-    add_op(op);
+    OSDOp& osd_op = add_op(op);
+    encode(source_pg, osd_op.indata);
   }
 
   // ------
@@ -354,15 +362,17 @@ struct ObjectOperation {
   void pg_pool_migration_reserve(const hobject_t& start_obj,
                                  int64_t num_bytes,
                                  int64_t num_objects,
-                                 epoch_t epoch) {
+                                 epoch_t epoch,
+                                 const pg_t& source_pg) {
     add_pg_pool_migration_reserve(CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE,
                                   start_obj, num_bytes, num_objects,
-                                  epoch);
+                                  epoch, source_pg);
     flags |= CEPH_OSD_FLAG_PGOP;
   }
 
-  void pg_pool_migration_release() {
-    add_pg_pool_migration_release(CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE);
+  void pg_pool_migration_release(const pg_t& source_pg) {
+    add_pg_pool_migration_release(CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE,
+                                  source_pg);
     flags |= CEPH_OSD_FLAG_PGOP;
   }
 
@@ -2319,21 +2329,19 @@ public:
     ceph::buffer::list bl;   // raw data read to here
 
     // Pool Migration specific attributes
-  	std::list<librados::ListObjectImpl> tgt_list;
-  	std::list<librados::ListObjectImpl> src_list;
-  	std::list<librados::ListObjectImpl> intermediate_list;
+    std::list<librados::ListObjectImpl> tgt_list;
+    std::list<librados::ListObjectImpl> src_list;
+    std::list<librados::ListObjectImpl> intermediate_list;
 
-  	collection_list_handle_t end_of_tgt;
+    uint64_t src_pool_id = -1;
+    uint64_t tgt_pool_id = -1;
 
-	uint64_t src_pool_id = -1;
-	uint64_t tgt_pool_id = -1;
+    collection_list_handle_t src_pos;
 
-  	collection_list_handle_t src_pos;
-
-  	enum stage {TGT_READ, SRC_READ, TGT_SECOND_READ};
-  	stage current_stage = TGT_READ;
-  	bool end_of_triple_read = false;
-  	// End of Pool Migration attributes
+    enum stage {TGT_READ, SRC_READ, TGT_SECOND_READ};
+    stage current_stage = TGT_READ;
+    bool end_of_triple_read = false;
+    // End of Pool Migration attributes
 
     std::list<librados::ListObjectImpl> list;
 
@@ -2808,8 +2816,6 @@ private:
 		   epoch_t reply_epoch);
 
   void combine_result_lists(NListContext *list_context);
-
-  static uint32_t reverse_bits_32(uint32_t n);
 
   void resend_mon_ops();
 
